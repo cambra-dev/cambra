@@ -210,8 +210,8 @@ pub trait Iterable(C):
 
 # --- Indexing ----------------------------------------------------------------------------------
 
-# `values(c)` returns the key-to-value function of `c`. A structural collection returns itself,
-# and a nominal type returns what its instance of `Indexable` defines.
+# `values(c)` returns the key-to-value function of `c`, which a subscript reads. A structural
+# collection returns itself, and a nominal type returns what its instance of `Indexable` defines.
 @Builtin
 pub trait Indexable(C):
     Values <: _ |=> _

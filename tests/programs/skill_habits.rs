@@ -144,7 +144,7 @@ const ROWS: &[Row] = &[
                     s = "abc"
                     s[0]
                 "#},
-                "Expected a function, found {String where",
+                "No Indexable instance for Indexable::values: operand 1 is String",
             ),
             refused(
                 indoc! {r#"
@@ -516,30 +516,6 @@ const ROWS: &[Row] = &[
                     xs[int_to_uint(1)]!
                 "},
                 "20",
-            ),
-        ],
-    ),
-    row(
-        "`m[k]` where `m` is a parameter",
-        &[
-            refused(
-                indoc! {r#"
-                    def look(m, k):
-                        match m[k]:
-                            case Option::some(v): v
-                            case Option::none: 0
-                    look(map(["a": 1]), "a")
-                "#},
-                "Unsupported: checked lookup `c[k]` needs the collection's type at this point",
-            ),
-            value(
-                indoc! {r#"
-                    m = map(["a": 1])
-                    def look(k):
-                        m[k].unwrap_or(0)
-                    look("a")
-                "#},
-                "1",
             ),
         ],
     ),

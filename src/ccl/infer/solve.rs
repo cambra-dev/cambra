@@ -3688,15 +3688,21 @@ fn run_instance_primitive(expr: &mut Expr, instances: &InstanceTable) {
     }
 }
 
+/// Whether `function` is a trait function whose obligation the collection rule answers.
+pub(crate) fn answered_by_collection_rule(function: &Expr) -> bool {
+    matches!(
+        &function.node,
+        TypedExprNode::TraitFn { obligation, .. }
+            if obligation.get().is_some_and(|o| matches!(o.answer(), Answer::Collection))
+    )
+}
+
 /// The argument of `expr`, moved out of it, when `expr` is a call the collection rule answers.
 pub(crate) fn collection_rule_argument(expr: &mut Expr) -> Option<Expr> {
     let TypedExprNode::Apply { argument, function } = &expr.node else {
         return None;
     };
-    let TypedExprNode::TraitFn { obligation, .. } = &function.node else {
-        return None;
-    };
-    if !matches!(obligation.get()?.answer(), Answer::Collection) {
+    if !answered_by_collection_rule(function) {
         return None;
     }
     debug_assert!(

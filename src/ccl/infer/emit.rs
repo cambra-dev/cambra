@@ -1645,11 +1645,11 @@ pub(super) fn emit_apply<C: Typing>(
                     .to_string(),
             )));
         };
-        let [_, key] = pair.as_slice() else {
+        let [values, key] = pair.as_slice() else {
             unreachable!("`lookup?`'s argument typed as a two-element Tuple");
         };
         let key = key.clone_preserving_ids();
-        return emit_lookup_checked(function, &collection, &key, &key_ty, ctx);
+        return emit_lookup_checked(function, &collection, values, &key, &key_ty, ctx);
     }
     // The arguments of a call with several are a tuple, which A-normalization may have put
     // under `let`s naming its operands, and each component passes to one parameter: a borrowed
@@ -2024,50 +2024,35 @@ fn argument_parts(argument: &Expr) -> Option<&[Expr]> {
     }
 }
 
-/// Check the key against the collection domain's base and return the supplied value type.
-/// Presence is not a typing obligation here: reads check it at runtime, and writes can add keys.
-/// See `src/ccl/design/collections.md`, "The checked lookup `𝑐[𝑘]`".
-fn keyed_access_value<C: Typing>(
-    keys: &Type,
-    value: Type,
-    key_ty: &Type,
-    at: &dyn Fn() -> String,
-    ctx: &mut C,
-) -> Result<Type, LocatedInferError> {
-    // A common-supertype constraint would widen mismatched key types instead of rejecting
-    // them. Keep the collection's base as the upper bound; only presence is checked later.
-    // A range's base is `UInt`: `0..𝑛` states which keys are present, and a key outside it is
-    // a lookup that answers `none`.
-    let base = match keys.peel_refinements() {
-        Type::UIntRange(_) => &Type::Base(BaseType::UInt),
-        base => base,
-    };
-    ctx.require_sub(key_ty, base, at)?;
-    Ok(value)
-}
-
 /// Type the **checked** lookup `(𝑐, 𝑘) ▷ lookup?`: the codomain `𝑐[𝑘]` names, wrapped in
 /// `Option`.
 ///
-/// The key is related to the collection's keys and nothing is applied at it
-/// ([`keyed_access_value`]); presence is what the operator decides at runtime.
+/// The key and the actual positions are compared by `Equatable` when the values type
+/// arrives; presence is what the operator decides at runtime.
 fn emit_lookup_checked<C: Typing>(
     function: &mut Expr,
     collection: &Type,
+    values: &Expr,
     key: &Expr,
     key_ty: &Type,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
-    let (keys, binder, codomain) = keyed_access_types(ctx.solver(), collection)
-        .ok_or_else(|| not_a_keyed_access(collection, "checked lookup `c[k]`"))
-        .map_err(|e| ctx.raise(e))?;
-    let value = ctx.keyed_value_at(&codomain, binder.as_ref(), key, &function.ty);
-    let at_key = keyed_access_value(
-        &keys,
-        value,
-        key_ty,
+    // Eliminate a sum by projecting its witnesses through the values term. The
+    // payload reads the actual positions; the comparison requirement reads their
+    // comparison types from the original collection.
+    let term = crate::ccl::ccl_utils::predicate_term(ctx.solver(), values);
+    let view = crate::ccl::subst::Subst::eliminating(std::rc::Rc::new(term))
+        .apply_type_in(ctx.solver(), collection);
+    let binder = Name::fresh("__key");
+    let (_keys, codomain) =
+        ctx.as_function_at(&view, &binder, &|| "checked lookup collection".to_string())?;
+    let at_key = ctx.keyed_value_at(&codomain, Some(&binder), key, &function.ty);
+    ctx.require_trait(
+        Trait::lookup_key(),
+        function.node_id(),
+        &[collection, key_ty],
+        None,
         &|| "checked lookup key".to_string(),
-        ctx,
     )?;
     // `Option(V)` requires `Equatable(V, V)`, which no constructor call checks here (`std`'s
     // `type Option(T) requires Equatable(T, T)`, `stdlib/src/std.cambra`).

@@ -142,8 +142,8 @@ copies: `NominalDecl::instantiate` opens, substitutes and closes the declaration
 `subst::discharge_binders` discharges a family's arguments into its body. The following
 rewrites for messages or checks keep them too: the respelling of an error raised in a dropped
 definition (`typecheck_discarded_definition`), and the rename that gives a slot's predicate its
-binder for a check (`check_slot_predicates`). So does a family application delivered to a trait
-obligation in the frame of the variable it reaches (`notify_lower`'s holder edge,
+binder for a check (`check_slot_predicates`). So does each bound delivered to a trait
+obligation in the operand's frame (`notify_lower`'s holder edge,
 `deliver_in_frame`, `TraitObligation::redeliver` and `link_watches`), and so do the reductions that
 compute a term's normal form (`ccl_utils::normal_form`), which mint no node a tree holds. Every
 other substitution and conversion duplicates. This includes the generalization performed by

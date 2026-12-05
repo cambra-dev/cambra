@@ -19,7 +19,7 @@ rule.
 | --- | --- | --- |
 | `{"a": 1}` or `{a: 1}` as a record | `(a=1, b="x")`; `{…}` is type syntax only (spec [2.4 Atoms](../../../../docs/chl-spec.md#24-atoms)) | `` `{…}` is type syntax: a record type `{field: T}` or a tuple type `{T, U}`; a map is constructed with `map([k: v])` `` |
 | `t[0]` on a tuple | `t.0` | `Expected a function, found {…}` with a hint to project |
-| `s[0]`, `s[1:3]` on a string | no subscript on a string: `string::slice(s, 0, 1)` is the first character, `string::slice(s, 1, 3)` the next two, and `string::slice(s, -2, string::len(s))` the last two | `s[0]`: `Expected a function, found {String where …}`; `s[1:3]`: parse error, `found ':', expected binary operator, comparison operator, boolean operator, postfix operation, 'if', '<<', '->', '=>', '\|=>', '**', ']', '!', or ','` |
+| `s[0]`, `s[1:3]` on a string | no subscript on a string: `string::slice(s, 0, 1)` is the first character, `string::slice(s, 1, 3)` the next two, and `string::slice(s, -2, string::len(s))` the last two | `s[0]`: ``No Indexable instance for Indexable::values: operand 1 is String, and no instance of `Indexable` accepts a type there``; `s[1:3]`: parse error, `found ':', expected binary operator, comparison operator, boolean operator, postfix operation, 'if', '<<', '->', '=>', '\|=>', '**', ']', '!', or ','` |
 | `true`, `None` | `True`, `False`; absence is `Option::none` of `Option(T)` | `Unbound variable: 'true'` |
 | `7 / 2`, `7 % 2` | `7 // 2`; there are no floats and no `%` operator: `math::mod(7, 2)`, after `import std::math`, is Python's `7 % 2`; `**` is integer power; `&`, `\|`, `^` are `Bool` operators | `lex error`, labelled `unrecognized token` |
 | `abs(x)`, `max(a, b)`, `min(a, b)` | `import std::math`, then `math::abs(x)`, `math::max_of(a, b)` and `math::min_of(a, b)`; `max` and `min` are aggregates over one collection | `Unbound variable: 'abs'` / `aggregate functions require exactly one argument` |
@@ -34,7 +34,6 @@ rule.
 | `m: dict = {…}` as a `Map` | `box(map([k: v, …]))`; `map(…)` re-keys a list of pairs, `box` makes it a `Map` | `Annotation mismatch: annotated as Map(String, Int), but inferred as …`; as a `Cell` initializer or an argument, ``(a plain collection reached a sum — a collection becomes a sum only through `box`)`` |
 | `m = {}` as an empty map | `m: Map(String, Int) = empty_map()`, or `counts: Cell(Map(String, Int)) := empty_map()`. The annotation gives the key and value types, which an unannotated `empty_map()` has none of | `Nothing determines the type of this expression` |
 | `m.get(k)`, `m.get(k, d)` | `m[k]` is an `Option(V)`: `m[k].unwrap_or(d)` is the value, or `d` where the key is absent, and `match` arms `case Option::some(v):` and `case Option::none:` tell the two apart; on a list, `xs[i]!` unwraps where `i` is a `UInt` proven below the list's length, as in `xs[int_to_uint(1)]!` (spec [3.9 Subscript and attribute access](../../../../docs/chl-spec.md#39-subscript-and-attribute-access)) | ``no type this module declares or reaches has a method `get` `` |
-| `m[k]` where `m` is a parameter | bind the collection with `=` in the scope that looks it up, or iterate it | ``Unsupported: checked lookup `c[k]` needs the collection's type at this point…`` |
 
 ## Functions
 

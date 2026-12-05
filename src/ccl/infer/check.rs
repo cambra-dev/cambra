@@ -266,6 +266,49 @@ impl CheckCtx {
                 trait_.name()
             )
         }
+        if trait_.reads_lookup_key() {
+            let [collection, key] = operand_types else {
+                unreachable!("lookup key comparison has two operands")
+            };
+            let Some(mut comparison) = crate::ccl::infer::solver::traits::lookup_comparison_types(
+                &mut self.solver,
+                collection,
+            ) else {
+                if collection.is_unresolved_variable() {
+                    return Ok(None);
+                }
+                let located = self.raise(InferError::LookupPositionsNotComparable {
+                    collection: Box::new((*collection).clone()),
+                    concatenated: false,
+                });
+                self.errors.push(located);
+                return Ok(None);
+            };
+            let equatable = self.instances.std_trait(StdTrait::Equatable);
+            let mut seen: Vec<Type> = Vec::new();
+            while let Some(position) = comparison.next(&mut self.solver) {
+                if crate::ccl::infer::solver::traits::tags_a_part(&position) {
+                    let located = self.raise(InferError::LookupPositionsNotComparable {
+                        collection: Box::new((*collection).clone()),
+                        concatenated: true,
+                    });
+                    self.errors.push(located);
+                    return Ok(None);
+                }
+                if seen.iter().any(|seen| seen.same_with_witnesses(&position)) {
+                    continue;
+                }
+                seen.push(position.clone());
+                self.require_trait_now(
+                    equatable.clone(),
+                    _operator_node_id,
+                    &[*key, &position],
+                    None,
+                    at,
+                )?;
+            }
+            return Ok(None);
+        }
         // A nominal type compares by value where the program declares the instance.
         if trait_.is_structural()
             && let [one, other] = operand_types

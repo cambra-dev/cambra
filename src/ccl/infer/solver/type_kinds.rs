@@ -114,19 +114,17 @@ impl Query<'_> {
 
     pub(super) fn kind_comparison_type(&mut self, kind: &TypeKind) -> ComparisonType {
         let mut comparison = ComparisonType::Empty;
-        let result =
-            visit_conjunctions(vec![Test::admission(kind)], &mut Vec::new(), &mut |tests| {
-                match self.common_comparison_type(tests) {
-                    ComparisonType::Empty => {}
-                    ComparisonType::Uniform(ty) => match &comparison {
-                        ComparisonType::Empty => comparison = ComparisonType::Uniform(ty),
-                        ComparisonType::Uniform(held) if held.same_with_witnesses(&ty) => {}
-                        _ => return ControlFlow::Break(()),
-                    },
-                    ComparisonType::Undetermined => return ControlFlow::Break(()),
-                }
-                ControlFlow::Continue(())
-            });
+        let result = self.visit_comparison_types(kind, &mut |ty| {
+            if undecided_type(&ty) {
+                return ControlFlow::Break(());
+            }
+            match &comparison {
+                ComparisonType::Empty => comparison = ComparisonType::Uniform(ty),
+                ComparisonType::Uniform(held) if held.same_with_witnesses(&ty) => {}
+                _ => return ControlFlow::Break(()),
+            }
+            ControlFlow::Continue(())
+        });
         match result {
             ControlFlow::Break(()) => ComparisonType::Undetermined,
             ControlFlow::Continue(()) => comparison,
@@ -143,6 +141,56 @@ impl Query<'_> {
         let comparison = self.kind_comparison_type(kind);
         self.witness_comparison_types.truncate(outer);
         comparison
+    }
+
+    /// The comparison types that a comparison must support. A comparison type can still read a
+    /// type parameter because the comparison requirement is itself checked in that parameter's
+    /// scope.
+    pub(super) fn comparison_choices_in(
+        &mut self,
+        kind: &TypeKind,
+        witnesses: &[Witness],
+    ) -> Option<Vec<Type>> {
+        let outer = self.witness_comparison_types.len();
+        self.enter_witnesses(witnesses);
+        let mut choices: Vec<Type> = Vec::new();
+        let result = self.visit_comparison_types(kind, &mut |ty| {
+            if !choices.iter().any(|held| held.same_with_witnesses(&ty)) {
+                choices.push(ty);
+            }
+            ControlFlow::Continue(())
+        });
+        self.witness_comparison_types.truncate(outer);
+        result.is_continue().then_some(choices)
+    }
+
+    fn visit_comparison_types(
+        &mut self,
+        kind: &TypeKind,
+        visit: &mut impl FnMut(Type) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        visit_conjunctions(vec![Test::admission(kind)], &mut Vec::new(), &mut |tests| {
+            if let Some(members) = finite_candidates(tests) {
+                for ty in members {
+                    if self.accepts(ty, tests) != Some(false) {
+                        visit(self.comparison_type(ty))?;
+                    }
+                }
+                return ControlFlow::Continue(());
+            }
+            if has_range_bound(tests) {
+                return if self.range_lengths(tests).0.is_empty() {
+                    ControlFlow::Continue(())
+                } else {
+                    visit(Type::Base(BaseType::UInt))
+                };
+            }
+            match self.fixed_comparison_type(tests) {
+                ComparisonType::Empty => ControlFlow::Continue(()),
+                ComparisonType::Uniform(ty) => visit(ty),
+                ComparisonType::Undetermined => ControlFlow::Break(()),
+            }
+        })
     }
 
     fn enter_witnesses(&mut self, witnesses: &[Witness]) -> bool {
@@ -314,35 +362,6 @@ impl Query<'_> {
         })
     }
 
-    fn common_comparison_type(&mut self, tests: &[Test<'_>]) -> ComparisonType {
-        if let Some(members) = finite_candidates(tests) {
-            let mut found = ComparisonType::Empty;
-            for ty in members {
-                if self.accepts(ty, tests) == Some(false) {
-                    continue;
-                }
-                let comparison = self.comparison_type(ty);
-                match &found {
-                    ComparisonType::Empty if !undecided_type(&comparison) => {
-                        found = ComparisonType::Uniform(comparison)
-                    }
-                    ComparisonType::Uniform(held) if held.same_with_witnesses(&comparison) => {}
-                    _ => return ComparisonType::Undetermined,
-                }
-            }
-            return found;
-        }
-        if has_range_bound(tests) {
-            let (lengths, _) = self.range_lengths(tests);
-            return if lengths.is_empty() {
-                ComparisonType::Empty
-            } else {
-                ComparisonType::Uniform(Type::Base(BaseType::UInt))
-            };
-        }
-        self.fixed_comparison_type(tests)
-    }
-
     /// The comparison type of an upper bound the admissions share. Every member of
     /// `LosslessSubtypesOf(𝑅)` embeds in `𝑅`'s comparison type, and every member of
     /// `SubtypesOf(𝐵)`, for a scalar `𝐵`, has `𝐵`'s comparison type. A lower bound fixes none: its members reach above it.
@@ -351,6 +370,7 @@ impl Query<'_> {
             return ComparisonType::Empty;
         }
         let mut held: Option<Type> = None;
+        let mut symbolic = None;
         for test in tests.iter().filter(|test| test.positive) {
             let ty = match test.kind {
                 TypeKind::LosslessSubtypesOf(bound) => self.comparison_type(bound),
@@ -361,6 +381,7 @@ impl Query<'_> {
                 _ => continue,
             };
             if undecided_type(&ty) {
+                symbolic.get_or_insert(ty);
                 continue;
             }
             if let Some(old) = &held
@@ -370,7 +391,8 @@ impl Query<'_> {
             }
             held = Some(ty);
         }
-        held.map_or(ComparisonType::Undetermined, ComparisonType::Uniform)
+        held.or(symbolic)
+            .map_or(ComparisonType::Undetermined, ComparisonType::Uniform)
     }
 
     pub(super) fn comparison_type(&mut self, ty: &Type) -> Type {
