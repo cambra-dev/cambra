@@ -3456,6 +3456,117 @@ fn constrain_refined(
     {
         return Ok(());
     }
+    // A checked answer's presence proof requires key <: actual domain. The
+    // key is not a contribution to the collection's domain equation.
+    if !deficit.is_empty()
+        && !range_demand
+        && let Some(member) = lrefs_in_ambient
+            .iter()
+            .find_map(crate::ccl::nominal::presence_judgment)
+        && rrefs_in_ambient
+            .iter()
+            .filter(|r| !lrefs_in_ambient.contains(r) && !guard.contains(r))
+            .all(|r| crate::ccl::nominal::excludes_none(&r.predicate))
+    {
+        // A branch can already state that this particular option is
+        // present, even for an abstract domain. Prefer that proof over
+        // adding a restriction to the key.
+        if !scope.is_skip_smt()
+            && (!guard.is_empty() || !scope.facts().is_empty())
+            && super::smt::smt_sub_guarded(
+                solver,
+                lbase,
+                &lrefs_in_ambient,
+                guard,
+                &rrefs_in_ambient,
+                scope,
+            )
+            .or_else(|e| smt_undecided_is_mismatch(solver, e, lhs, rhs, sl, sr))?
+        {
+            return constrain_go(solver, lbase, rbase, sl, sr, cache, scope);
+        }
+        let crate::ccl::TypedExprNode::Member {
+            key,
+            domain,
+            source,
+        } = &member.node
+        else {
+            unreachable!("presence_judgment answers a Member")
+        };
+        let id = Subst::id();
+        if let (Some(_), Type::Infer(v)) = (source, domain) {
+            let proof_key = Type::Infer(InferVar::fresh_in(solver, v.level(solver), &v.telescope));
+            let obligation = super::traits::TraitObligation::lookup_presence(
+                key.node_id(),
+                cache.origins.1.unwrap_or(Origin::Node(key.node_id())),
+            );
+            obligation.watch(solver, &proof_key, 1);
+            constrain_go(solver, &key.ty, &proof_key, &id, &id, cache, scope)?;
+            obligation.watch_lookup_domain(solver, v, cache)?;
+        } else {
+            constrain_go(solver, &key.ty, domain, &id, &id, cache, scope)?;
+        }
+        return constrain_go(solver, lbase, rbase, sl, sr, cache, scope);
+    }
+    // Absence: every actual position must differ from the queried key.
+    // State that as an upper edge on the domain's variable, without resolving it.
+    if !deficit.is_empty()
+        && !range_demand
+        && let Some(member) = lrefs_in_ambient
+            .iter()
+            .find_map(crate::ccl::nominal::presence_judgment)
+        && rrefs_in_ambient
+            .iter()
+            .filter(|r| !lrefs_in_ambient.contains(r) && !guard.contains(r))
+            .all(|r| crate::ccl::nominal::tests_elem_is_none(&r.predicate))
+        && let crate::ccl::TypedExprNode::Member { key, domain, .. } = &member.node
+        && crate::ccl::subst::free_elem_indices(key).is_empty()
+    {
+        if !scope.is_skip_smt()
+            && (!guard.is_empty() || !scope.facts().is_empty())
+            && super::smt::smt_sub_guarded(
+                solver,
+                lbase,
+                &lrefs_in_ambient,
+                guard,
+                &rrefs_in_ambient,
+                scope,
+            )
+            .or_else(|e| smt_undecided_is_mismatch(solver, e, lhs, rhs, sl, sr))?
+        {
+            return constrain_go(solver, lbase, rbase, sl, sr, cache, scope);
+        }
+        use crate::ccl::{BinOpKind, CompareKind, Expr};
+        let carrier = match domain.peel_refinements() {
+            Type::Infer(v) => {
+                Type::Infer(InferVar::fresh_in(solver, v.level(solver), &v.telescope))
+            }
+            Type::UIntRange(_) => Type::Base(BaseType::UInt),
+            base => base.clone(),
+        };
+        let _g = crate::ccl::provenance::enter(
+            key.node_id(),
+            "infer.lookup_absence",
+            crate::ccl::provenance::Nature::Machinery,
+        );
+        let predicate = Expr::binop(
+            Expr::var(Name::elem()).with_ty(carrier.clone()),
+            BinOpKind::Compare(CompareKind::NotEquals),
+            key.as_ref().duplicate(),
+        )
+        .with_ty(Type::Base(BaseType::Bool));
+        let target = Type::refined_one(carrier, Refinement::born(Rc::new(predicate)));
+        constrain_go(
+            solver,
+            domain,
+            &target,
+            &Subst::id(),
+            &Subst::id(),
+            cache,
+            scope,
+        )?;
+        return constrain_go(solver, lbase, rbase, sl, sr, cache, scope);
+    }
     if deficit.is_empty() && !range_demand {
         // lhs's explicit layers already supply every refinement rhs requires.
         constrain_go(solver, lbase, rbase, sl, sr, cache, scope)

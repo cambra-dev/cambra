@@ -746,7 +746,7 @@ Each operator answers a projection as its row of this table states.
 | `FanOutSlot` | Pulls the shared input at its own projection and cuts its answer to it. A producer states completeness only for the region it returns, so slots at different regions each pull the one input at their own and a pull of one region retracts nothing it said of another (the debug check compares the last output inside the region pulled). A cyclic fan-out reads its input whole, because a sibling that re-enters mid-pull is answered from the cache of the last completed pull, which has to cover whatever region that sibling asks for. A projection beneath the outermost keys is read and cut as one of the outermost keys is. |
 | `Memo` | Reads its input at the projection and caches what it read; a pull over a region it has read answers from the cache cut to the projection, and a region it has not read reaches the input however quiet the input has been. The regions it has read and must read again are projections at any level, so a projection beneath the outermost keys is read and cached as one of the outermost keys is. |
 | `UnionOperator` | A flat union sends the projection to every arm; a tagged union routes it by tag, preserving enclosing paths for projections beneath the outermost keys. Each arm is read at the projection, and the combined answer is cut to the requested projection. An arm named by no key is not read. A fully released arm contributes an empty tile stating its outermost keys complete. |
-| `CheckedLookup` | A stream of keys, or of `(collection, key)` rows, is pulled at the projection, since each answer sits at its key's position; the collection is read whole, because every key is answered against all of it. One key has no keys to project and admits only `Everything` and `Nothing`. |
+| `CheckedLookup` | Pulls the input at the query positions named by the projection (`Restates::Above`). A shared collection is read whole. The projection within an option's payload cuts the answer after lookup. |
 | `ExtractFinal` | Admits `Everything` and `Nothing`. The last position of a stream is not known before the stream ends, so the source is read whole, and the one value or collection it yields is released whole. A key projection panics, a collection-valued final position included. |
 | `PermuteRecordDomain` | Reads its input whole and cuts the answer to the projection over the permuted keys: a region of record keys is componentwise, and the input's fields are renamed, so the projection is not forwarded. |
 | `FlattenTupleDomain` | Reads its input whole and cuts the answer to the projection over the flat keys, as `PermuteRecordDomain` does: the nested keys are restated flat, so the projection is not forwarded. |
@@ -2198,13 +2198,25 @@ complete, directly or through a complete row, is complete at every level. At the
 the input is one `(key, collection)` record with no keys to project, so it is read whole and the
 answer is cut to the requested projection.
 
-Both operators preserve the selected payload's layout. Completion predicates are restated from
-the source entry to the destination row. A complete entry makes each level of its value complete.
-
 A release naming part of a row's value names the same part beneath every key of that row's
 collection, a level inserted at the key's position (`with_level_inserted`). The region is exact:
 the row's own key holds the value the answer read, and the lookup never reads the others. The
 row's key and the collection's keys are released with the row.
+
+### Checked lookup
+
+`CheckedLookup` reads query keys against a shared collection or against the collection in
+each paired row. A present entry supplies a `some` arm containing the selected codomain tile.
+A missing entry supplies `none` where the collection states the queried position complete.
+
+The answer holds the query's paths. A selected payload's completion is restated from the
+entry's path to the query's path through `restate_value_reads`. An undecided query is withheld.
+A query with a growing payload holds its tag and leaves the enclosing path open. A boxed
+collection supplies its selected payload in the layout of the payload's extent.
+
+A release at a query's position passes to the input carrying the query. A release inside its
+payload is cut from subsequent answers. The shared collection remains available until a
+universal release, since multiple queries can select its same entry.
 
 ### Where a collection is materialized
 
@@ -2234,7 +2246,7 @@ bindings of a materialized value, or the row's run of a collection level beneath
 key the run lacks is decided absent once `[position, key]` is complete, and a row's run is
 complete wherever the level says so or the rows above it are complete, since completeness
 closes downward. A level holding one run for several rows is one collection they share, and a
-key it lacks is absent once the level is terminal. `Sole` and `Drain` still take the materialized
+key it lacks is absent once the level states that position complete. `Sole` and `Drain` take the materialized
 shape, since nothing reads the keys: they fold a collection whole, so the element they yield
 is the collection itself.
 

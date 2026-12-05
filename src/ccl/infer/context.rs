@@ -838,17 +838,17 @@ pub(super) struct GroupMember {
 /// ([`InferCtx::require_contribution`]), and a `let` body's type lifted past its binding
 /// ([`Typing::close_let_type`]). Recorded for every binder emission enters.
 enum ScopeExit {
-    /// A transparent `let` whose definition typed: the definition is discharged.
+    /// A transparent `let` discharges its definition or, for a failed ANF binding, its
+    /// recovery placeholder.
     Discharge(Rc<Expr>),
     /// One value over the scope, so the type keeps the name:
     ///
     /// - an opaque `let`, which carries no definiens, and whose meaning, the type it is bound
     ///   at, outlives the scope ([`InferCtx::opaque_binders`]);
+    /// - a failed source binding, which recovery retains in the tree;
     /// - a mutable variable's binder, and a `let` of a `:=` definiens: a mutable variable is
     ///   a history, the join over its seed and every write, so the definiens denotes no value
-    ///   to substitute into a type, and both are erased before any consumer of the type runs;
-    /// - a `let` whose definition did not type, or is poisoned ([`LetScheme::Poisoned`]):
-    ///   the program is already rejected.
+    ///   to substitute into a type, and both are erased before any consumer of the type runs.
     Keep,
     /// A binder taking a value per iteration or call: a lambda's parameter, a loop's or a
     /// pattern's binder, a `letrec` group member, or a chain's intermediate. The type is
@@ -2385,6 +2385,16 @@ impl InferCtx {
             self.telescope.enter_opaque(name);
             self.opaque_binders.insert(name.clone(), bound_ty.clone());
             ScopeExit::Keep
+        } else if name.is_anf_temp() && (definition.is_none() || let_scheme == LetScheme::Poisoned)
+        {
+            // A dependent use during recovery can still carry the binder into its type.
+            // Transport that type across the binding with the same stand-in as the definition.
+            let _recording = crate::ccl::provenance::enter(
+                self.current_node(),
+                "infer.recovered_definition",
+                crate::ccl::provenance::Nature::Machinery,
+            );
+            ScopeExit::Discharge(Rc::new(Expr::error().with_ty(bound_ty.clone())))
         } else {
             match definition {
                 Some(definition)
@@ -5268,6 +5278,21 @@ impl Typing for InferCtx {
         Ok((d, c))
     }
 
+    fn as_data_function_at(
+        &mut self,
+        t: &Type,
+        binder: &Name,
+        at: &dyn Fn() -> String,
+    ) -> Result<(Type, Type), LocatedInferError> {
+        let kind = crate::ccl::ty::FunKind::fresh_data_at(&mut self.solver, self.level);
+        let d = self.fresh_part(&kind);
+        let c = self.scoped(binder, &d, |ctx| ctx.fresh_part(&kind));
+        let shape =
+            Type::pi_kinded_in(&mut self.solver, binder.clone(), d.clone(), c.clone(), kind);
+        self.require_sub(t, &shape, at)?;
+        Ok((d, c))
+    }
+
     fn provide_function(
         &mut self,
         t: &Type,
@@ -5483,6 +5508,29 @@ impl Typing for InferCtx {
         enforce_bound_scope(&mut self.solver, v, "lower", &bound);
         v.bounds_mut(&mut self.solver).lower_mut().push(bound);
         Ok(applied)
+    }
+
+    fn lookup_key_term(&mut self, key: &Expr, ty: &Type) -> Expr {
+        // The ANF operands name terms inside the lookup, whereas its answer can
+        // flow into a collection element, whose join stands outside those
+        // binders. Transport the key through their recorded transparent
+        // discharges, not through a read of any type bounds.
+        let mut key =
+            crate::ccl::ccl_utils::predicate_term(&mut self.solver, key).with_ty(ty.clone());
+        for name in self.telescope.iter() {
+            if !name.is_anf_temp() || !crate::ccl::ccl_utils::is_free(name, &key) {
+                continue;
+            }
+            if let Some(ScopeExit::Discharge(term)) =
+                self.scope_exits.get(name).and_then(|e| e.last())
+            {
+                let subst =
+                    Subst::discharge(name.clone(), term.clone()).copying(crate::ccl::Ids::Kept);
+                let ty = subst.apply_type_in(&mut self.solver, &key.ty);
+                key = subst.apply_expr_in(&mut self.solver, &key).with_ty(ty);
+            }
+        }
+        key.duplicate()
     }
 
     /// Emission computes the discharge; the operator's type is not stamped yet, so

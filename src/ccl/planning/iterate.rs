@@ -322,6 +322,12 @@ fn mark_component_source(
     ctx: &mut PlanningCtx,
     memo: &PredMemo<Type>,
 ) -> Result<(), String> {
+    // A product component is an independent value, compiled with no
+    // input. A let in it may hold a collection even when its result is a
+    // scalar (a dependent lookup may keep a binder until erasure).
+    if matches!(component.node, TypedExprNode::Let { .. }) {
+        return wrap_with_iterate(component, ctx, memo, "product-component-let");
+    }
     if let TypedExprNode::Apply { argument, function } = &mut component.node
         && matches!(
             function.node,

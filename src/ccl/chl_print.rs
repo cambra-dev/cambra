@@ -924,6 +924,14 @@ impl Printer<'_, '_> {
                 let r = self.expr_inner(right, env);
                 infix(op, l, r)
             }
+            TypedExprNode::Member { key, domain, .. } => (
+                Prec::Atom,
+                format!(
+                    "({}: {})",
+                    self.expr(key, Prec::Lowest, env),
+                    self.ty(domain)
+                ),
+            ),
             TypedExprNode::UnaryOp(UnaryOpKind::Neg, operand, _) => (
                 Prec::Unary,
                 format!("-{}", self.expr(operand, Prec::Unary, env)),

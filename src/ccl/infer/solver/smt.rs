@@ -1240,6 +1240,16 @@ impl<'a> Encode<'a> {
                 } else {
                     self.ctx.false_()
                 }),
+                // On its defined inputs int_to_uint preserves the integer.
+                // Leave its partiality unasserted; treating a negative argument
+                // as another integer only weakens facts about its result.
+                TypedExprNode::Apply { function, argument }
+                    if matches!(function.node, TypedExprNode::Builtin(Builtin::IntToUint)) =>
+                {
+                    let encoded = self.expr(solver, argument)?;
+                    self.settled_operand(e, argument, encoded)?;
+                    Ok(encoded)
+                }
                 // Both operands are SMT `Int`s, so the relation between an `Int` and a `UInt`
                 // is the solver's `=`.
                 TypedExprNode::Apply { function, argument }
@@ -1282,6 +1292,7 @@ impl<'a> Encode<'a> {
                     Some(path) => self.leaf(solver, path, &e.ty),
                     None => Err(unencodable(e)),
                 },
+                TypedExprNode::Member { key, domain, .. } => self.member(solver, key, domain),
                 TypedExprNode::UnaryOp(op, inner, _) => {
                     let operand = self.expr(solver, inner)?;
                     self.settled_operand(e, inner, operand)?;
@@ -1301,7 +1312,7 @@ impl<'a> Encode<'a> {
                     // Equality is the one operation an uninterpreted sort has; the cross-sort
                     // check below rejects comparing it with any other sort.
                     if !matches!(
-                        op.unrefined(),
+                        op.logical_form().unrefined(),
                         BinOpKind::Compare(CompareKind::Equals | CompareKind::NotEquals)
                     ) {
                         self.settled_operand(e, left, l)?;
@@ -1324,6 +1335,65 @@ impl<'a> Encode<'a> {
         })
     }
 
+    /// State membership in a settled domain, without consulting a domain
+    /// variable's current bounds. Lookup proof delivery constrains the key
+    /// against the actual domain; this encoding gives later checks the same
+    /// membership proposition.
+    fn member(
+        &mut self,
+        solver: &mut Solver,
+        key: &TypedExpr,
+        domain: &Type,
+    ) -> Result<SExpr, String> {
+        if key.ty == *domain
+            && !matches!(
+                domain.peel_refinements(),
+                Type::Infer(_) | Type::Hole | Type::Undetermined(_)
+            )
+        {
+            return Ok(self.ctx.true_());
+        }
+        let mut conjuncts = Vec::new();
+        match domain.peel_refinements() {
+            Type::UIntRange(n)
+                if matches!(
+                    key.ty.peel_refinements(),
+                    Type::Base(BaseType::UInt) | Type::UIntRange(_)
+                ) =>
+            {
+                let k = self.expr(solver, key)?;
+                self.settled_operand(key, key, k)?;
+                let n = i64::try_from(*n).map_err(|_| format!("range 0..{n} exceeds an Int"))?;
+                conjuncts.push(self.ctx.gte(k, self.numeral(0)));
+                conjuncts.push(self.ctx.lt(k, self.numeral(n)));
+            }
+            base if key.ty.peel_refinements() == base
+                && !matches!(base, Type::Infer(_) | Type::Hole | Type::Undetermined(_)) => {}
+            other => return Err(format!("the domain {other} has no membership encoding")),
+        }
+        for r in domain.refinements() {
+            if crate::ccl::subst::free_elem_indices(&r.predicate)
+                .iter()
+                .any(|&up| up != 0)
+                || !crate::ccl::subst::free_elem_indices(key).is_empty()
+            {
+                return Err(format!(
+                    "membership in {domain} reads an outer refinement element"
+                ));
+            }
+            let stated =
+                crate::ccl::subst::Subst::discharge(Name::elem(), key.clone_preserving_ids())
+                    .copying(crate::ccl::Ids::Kept)
+                    .apply_expr_in(solver, &r.predicate);
+            conjuncts.push(self.proposition(solver, &stated)?);
+        }
+        Ok(if conjuncts.is_empty() {
+            self.ctx.true_()
+        } else {
+            self.ctx.and_many(conjuncts)
+        })
+    }
+
     /// `𝑙 == 𝑟` or `𝑙 != 𝑟` for two paths to a product or a nominal value, which have no
     /// sort: equal reads at every leaf ([`Encode::paths_equal`]). `None` for any other term.
     fn structural_equality(
@@ -1337,7 +1407,7 @@ impl<'a> Encode<'a> {
         else {
             return None;
         };
-        let negated = match op.unrefined() {
+        let negated = match op.logical_form().unrefined() {
             BinOpKind::Compare(CompareKind::Equals) => false,
             BinOpKind::Compare(CompareKind::NotEquals) => true,
             _ => return None,
@@ -1454,6 +1524,7 @@ impl<'a> Encode<'a> {
         match &e.node {
             TypedExprNode::Lit(Lit::Int(_)) => Some(SmtSort::Int),
             TypedExprNode::Lit(Lit::Bool(_)) => Some(SmtSort::Bool),
+            TypedExprNode::Member { .. } => Some(SmtSort::Bool),
             TypedExprNode::UnaryOp(op, _, _) => Some(match op.unrefined() {
                 UnaryOpKind::Neg => SmtSort::Int,
                 _ => SmtSort::Bool,
@@ -1478,7 +1549,7 @@ impl<'a> Encode<'a> {
         let c = self.ctx;
         // A `^` sibling computes what its operator computes and differs only in its result
         // type (`src/ccl/ops.rs`), so both are one SMT operation.
-        Ok(match op.unrefined() {
+        Ok(match op.logical_form().unrefined() {
             BinOpKind::Arithmetic(ArithmeticKind::Add) => c.plus(l, r),
             BinOpKind::Arithmetic(ArithmeticKind::Sub) => c.sub(l, r),
             // A product stays linear when one factor is a constant.

@@ -1662,10 +1662,12 @@ fn under_path_lets(path: &Path, term: Expr) -> (Expr, Vec<(TypedBinding, Name)>)
         .iter()
         .map(|(binding, _)| (binding.name.clone(), Name::fresh_like(&binding.name)))
         .collect();
+    let renaming = renames.iter().fold(Subst::id(), |subst, (from, to)| {
+        subst.extended_rename(from, to)
+    });
+    // The copied bindings also supply names in the block's refinements.
     let rename = |mut e: Expr| {
-        for (from, to) in &renames {
-            rename_var_uses(&mut e, from, to);
-        }
+        renaming.rewrite_expr(&mut e);
         e
     };
     let mut term = rename(term);
@@ -1673,6 +1675,7 @@ fn under_path_lets(path: &Path, term: Expr) -> (Expr, Vec<(TypedBinding, Name)>)
     for ((binding, bound), (_, to)) in kept.into_iter().zip(&renames).rev() {
         let mut binding = binding.duplicate();
         binding.name = to.clone();
+        binding.ty = renaming.apply_type(&binding.ty);
         if let PathBound::BlockValue { values } = bound {
             carried.push((binding, values.clone()));
             continue;

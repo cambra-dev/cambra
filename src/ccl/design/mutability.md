@@ -1489,7 +1489,8 @@ path to each block: the condition of each branch around it, first-match
   wherever the store's outputs are read, beyond the branch and ahead of the declaration of a
   channel they feed.
 - The block and the condition each take fresh copies of the bindings they read, through one another,
-  with a `match` arm's payload bound to its projection of the scrutinee. A store is placed on the
+  with a `match` arm's payload bound to its projection of the scrutinee. Types and terms both
+  refer to the copied binders by their fresh names. A store is placed on the
   top-level spine, outside every loop body and branch, so a block that reads a binding of its
   loop's body takes a copy whether it is in a branch or not.
 - A block in value position is read where it stands, at the loop's position ([A block in value

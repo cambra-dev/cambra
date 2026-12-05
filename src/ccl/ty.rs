@@ -4266,7 +4266,7 @@ impl Type {
     /// The constructor's inverse, for a rule that recovers an answer it recorded earlier
     /// rather than recomputing it.
     pub fn option_payload(&self) -> Option<&Self> {
-        match self {
+        match self.peel_refinements() {
             Type::Nominal(decl, args) if decl.is_option() => args.first(),
             _ => None,
         }
@@ -7094,6 +7094,7 @@ fn shape_rank(node: &TypedExprNode) -> u8 {
         N::Transact { .. } => 43,
         N::LetType { .. } => 44,
         N::Run { .. } => 45,
+        N::Member { .. } => 46,
     }
 }
 
@@ -7245,6 +7246,18 @@ fn cmp_term_modulo_ty_slots_go(
         ) => cmp_term_modulo_ty_slots_go(v1, v2, pairs)
             .then_with(|| cmp_cast_target_predicates(t1, t2, pairs)),
         (
+            N::Member {
+                key: k1,
+                domain: d1,
+                ..
+            },
+            N::Member {
+                key: k2,
+                domain: d2,
+                ..
+            },
+        ) => cmp_term_modulo_ty_slots_go(k1, k2, pairs).then_with(|| cmp_type_for_term(d1, d2)),
+        (
             N::BinOp {
                 left: l1,
                 op: o1,
@@ -7258,7 +7271,8 @@ fn cmp_term_modulo_ty_slots_go(
                 ..
             },
         ) => o1
-            .cmp(o2)
+            .logical_form()
+            .cmp(&o2.logical_form())
             .then_with(|| cmp_term_modulo_ty_slots_go(l1, l2, pairs))
             .then_with(|| cmp_term_modulo_ty_slots_go(r1, r2, pairs)),
         (N::UnaryOp(k1, e1, _), N::UnaryOp(k2, e2, _)) => k1
@@ -7596,7 +7610,7 @@ fn hash_term_modulo_ty_slots<H: std::hash::Hasher>(
             None => name.hash(state),
         },
         TypedExprNode::Builtin(b) => b.hash(state),
-        TypedExprNode::BinOp { op, .. } => op.hash(state),
+        TypedExprNode::BinOp { op, .. } => op.logical_form().hash(state),
         TypedExprNode::UnaryOp(kind, ..) => kind.hash(state),
         TypedExprNode::Aggregate { kind, .. } => kind.hash(state),
         TypedExprNode::VariantCtor { tag, .. } => tag.hash(state),
@@ -8496,6 +8510,22 @@ mod tests {
             refinement_hash(a),
             refinement_hash(b),
             "equal refinements must hash alike (Eq/Hash contract)",
+        );
+    }
+
+    #[test]
+    fn value_identity_and_equality_state_the_same_restriction() {
+        use crate::ccl::{BinOpKind, CompareKind};
+        let predicate = |kind| {
+            TypedExpr::binop(
+                TypedExpr::var(Name::elem()),
+                BinOpKind::Compare(kind),
+                TypedExpr::lit(Lit::Int(3)),
+            )
+        };
+        assert_same_restriction(
+            &predicate(CompareKind::SameValue),
+            &predicate(CompareKind::Equals),
         );
     }
 
