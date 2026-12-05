@@ -645,6 +645,8 @@ impl UnionProducer {
             .iter()
             .map(|tile| tile.per_group(self.tiling(), self.level, &mut |_| empty_group.clone()))
             .reduce(|mut all, one| {
+                // The merge may state a standing row whole on one arm's share alone; the meet over
+                // every arm below replaces each standing level's statement.
                 all.merge(one);
                 all
             })
@@ -653,15 +655,13 @@ impl UnionProducer {
         // own share of what lies beneath: the statements meet, as `flat_merge` meets them at
         // the level it merges. An arm released whole states `True` and constrains nothing.
         for depth in (0..self.level.index()).map(CurryLevel::new) {
+            // Each arm's completion at the depth counts what the levels above it state: a merge
+            // drops a statement beneath a path an enclosing level states.
             let met = tiles
                 .iter()
-                .filter_map(|tile| match tile.values_at(depth) {
-                    Tile::DataFunction {
-                        domain_predicate, ..
-                    } => Some(domain_predicate),
-                    _ => None,
-                })
-                .fold(Predicate::True, |all, one| all.intersect(one));
+                .filter(|tile| matches!(tile.values_at(depth), Tile::DataFunction { .. }))
+                .map(|tile| tile.completion_at(depth))
+                .fold(Predicate::True, |all, one| all.intersect(&one));
             if let Tile::DataFunction {
                 domain_predicate, ..
             } = standing.values_at_mut(depth)
@@ -2356,6 +2356,77 @@ mod tests {
         assert_eq!(values.union_arm_at(0).map(|(tag, _, _)| tag), Some(&none));
         assert_eq!(values.union_arm_at(1).map(|(tag, _, _)| tag), Some(&some));
         assert!(output.is_terminal());
+    }
+
+    /// The merge of the arms' standing rows can state row 0 whole on one arm's share alone, but
+    /// row 0 is complete only once every arm calls it complete: the meet over the arms replaces
+    /// what the merge stated.
+    #[test]
+    fn a_standing_row_one_arm_completes_stays_open_until_every_arm_does() {
+        use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
+        let uint = || Extent::Base(BaseType::UInt);
+        let tiling = Tiling::data_function(
+            uint(),
+            Tiling::data_function(
+                uint(),
+                Tiling::data_function(uint(), Tiling::cells(Extent::Base(BaseType::Int))),
+            ),
+        );
+        // Row 0 holds J key 0 with L key `l` beneath it. A closed arm states that row 0 gains no
+        // other J key and that (0, 0) gains no other L key; an open arm states nothing.
+        let arm = |l: u64, closed: bool| {
+            let (row, cell) = match closed {
+                true => (
+                    Predicate::qualified(Predicate::point(Value::UInt(0)), Predicate::True),
+                    Predicate::qualified(
+                        Predicate::exactly(&[Value::UInt(0), Value::UInt(0)]),
+                        Predicate::True,
+                    ),
+                ),
+                false => (Predicate::False, Predicate::False),
+            };
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(vec![0]),
+                    Box::new(Tile::grouped(
+                        vec![0],
+                        Tile::from_uints(vec![l]),
+                        Box::new(Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                        cell,
+                        BitSet::new(),
+                    )),
+                    row,
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let union_of = |second_closed: bool| {
+            let mut producer = UnionProducer {
+                base: ProducerBase::unowned(UnionProducer::alloc_id(), &tiling),
+                level: CurryLevel::new(2),
+                inputs: vec![
+                    Box::new(TestTileProducer::new(arm(7, true), tiling.clone())),
+                    Box::new(TestTileProducer::new(arm(8, second_closed), tiling.clone())),
+                ],
+                tags: positional(2),
+                flat: true,
+            };
+            producer.read_in_pipeline(tiling.universal_guard())
+        };
+        let one = union_of(false);
+        assert!(
+            !one.complete_keys().contains(&Value::UInt(0)),
+            "the second arm can still add to row 0: {one:?}"
+        );
+        let both = union_of(true);
+        assert!(
+            both.complete_keys().contains(&Value::UInt(0)),
+            "both arms close row 0: {both:?}"
+        );
     }
 
     #[test]
