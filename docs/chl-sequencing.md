@@ -215,8 +215,8 @@ such as `cambra exec` (a placeholder), gives the top level `sequential`, a new `
   reads and writes behave as `Mut`s.
 - **A transaction requires `Temporal`.** A cell never supplies `Temporal`.
 - **A transaction supplies a new `InOrder` to its body.** The body runs its steps in written order.
-  A transaction is atomic, and its commit position places it among the other transactions. So the
-  steps in its body need no order from the context around it.
+  A transaction is atomic, and it has no side effects. Its commit position places it among the other
+  transactions. So the steps in its body need no order from the context around it.
 
 #### Limits on a concurrent context
 
@@ -409,9 +409,10 @@ for sku -> reqs in groupby(requests, \r -> r.sku):   # SKUs run concurrently
 
 - **In a sequential context, two juxtaposed transactions commit in written order.** In a concurrent
   context, two juxtaposed transactions stay unordered.
-- **A step called inside a transaction holds the transaction's `InOrder`.** So a transaction in a
-  concurrent context can call steps. The body orders its own steps. The program does not order the
-  steps of two transactions in a concurrent context, just as it does not order their commits.
+- **A step called inside a transaction holds the transaction's `InOrder`.** A transaction body has
+  no side effects. An output inside it is sent only if the transaction commits. See
+  [Output outside the program](chl-spec.md#output-outside-the-program). So a transaction in a
+  concurrent context can call a step, and the step is ordered with the other steps in the body.
 - **A concurrent context inside a transaction writes no cell.** The transaction's cells behave as
   `Mut`s. Concurrent writers of shared state each run their own transaction inside a concurrent
   context.
