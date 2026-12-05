@@ -632,46 +632,56 @@ impl ZipProducer {
                 // fully-valid concrete rows.
                 let (paired_keys, arm_keys) =
                     flat_rows.map(|rows| (rows.paired, rows.arm_keys)).unzip();
-                let presence = paired_keys.unwrap_or_else(|| {
-                    let domains: Vec<_> = tiles
-                        .iter()
-                        .map(|tile| {
-                            let Tile::DataFunction { domain, .. } = tile else {
-                                unreachable!("Zip inputs are keyed")
-                            };
-                            domain
-                        })
-                        .collect();
-                    let outermost: Vec<_> = domains
-                        .iter()
-                        .flat_map(|domain| (0..domain.len()).map(|i| domain.index_at(i)))
-                        .collect();
-                    domains
-                        .iter()
-                        .enumerate()
-                        .map(|(arm, domain)| {
-                            let keys = Predicate::from_column_value(domain);
-                            if released[arm].is_none() {
-                                return keys;
-                            }
-                            let given = outermost
+                let domains: Vec<_> = tiles
+                    .iter()
+                    .map(|tile| {
+                        let Tile::DataFunction { domain, .. } = tile else {
+                            unreachable!("Zip inputs are keyed")
+                        };
+                        domain
+                    })
+                    .collect();
+                let mut outermost: Vec<_> = domains
+                    .iter()
+                    .flat_map(|domain| (0..domain.len()).map(|i| domain.index_at(i)))
+                    .collect();
+                outermost.sort_by(|a, b| a.partial_cmp(b).expect("keys are ordered"));
+                outermost.dedup();
+                // The outermost keys each arm has given back: held, and then released by the
+                // consumer.
+                let given_back: Vec<Predicate> = (0..tiles.len())
+                    .map(|arm| match released[arm] {
+                        None => Predicate::False,
+                        Some(_) => Predicate::union_all(
+                            outermost
                                 .iter()
                                 .filter(|key| gave_back(arm, std::slice::from_ref(*key)))
                                 .map(|key| Predicate::exactly(std::slice::from_ref(key)))
-                                .collect();
-                            keys.union(&Predicate::union_all(given))
-                        })
+                                .collect(),
+                        ),
+                    })
+                    .collect();
+                let presence = paired_keys.unwrap_or_else(|| {
+                    domains
+                        .iter()
+                        .zip(&given_back)
+                        .map(|(domain, given)| Predicate::from_column_value(domain).union(given))
                         .reduce(|a, b| a.intersect(&b))
                         .expect("Zip has inputs")
                 });
+                // A pair is complete where every arm's key is: stated, or held with its value
+                // complete, which a held scalar is (`Tile::complete_keys`). In a zip at level 1
+                // the outermost key directly holds the arm's value, so a key the arm gave back
+                // is complete for that arm although the arm no longer holds it, and the pair
+                // stays complete while another arm still holds its half. Beneath a standing
+                // level the outermost key is a group: a consumer releasing it says nothing of
+                // the rows the arm has yet to deliver under it.
                 let intersect_pred = tiles
                     .iter()
-                    .map(|tile| {
-                        if tile.values_at(CurryLevel::new(1)).holds_a_level() {
-                            tile.complete_keys()
-                        } else {
-                            tile.level_statement()
-                        }
+                    .zip(&given_back)
+                    .map(|(tile, given)| match self.level.index() {
+                        1 => tile.complete_keys().union(given),
+                        _ => tile.complete_keys(),
                     })
                     .reduce(|a, b| a.intersect(&b))
                     .expect("Zip has inputs");
@@ -2627,6 +2637,49 @@ mod tests {
         }
     }
 
+    /// A held scalar is final, so a pair whose arms both hold their key is complete though
+    /// neither arm states it; a key one arm lacks stays open.
+    #[test]
+    fn zip_states_a_pair_of_held_scalars_complete() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let input_tiling = Tiling::data_function(uint(), Tiling::cells(uint()));
+        let arm = |keys: Vec<u64>| {
+            let values = keys.iter().map(|k| k + 10).collect();
+            Tile::data_function(
+                Tile::Scalar(ColumnValue::UInts(keys)),
+                Box::new(Tile::Scalar(ColumnValue::UInts(values))),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let output_tiling = Tiling::data_function(
+            uint(),
+            Tiling::Record(HashMap::from([
+                ("a".into(), Tiling::cells(uint())),
+                ("b".into(), Tiling::cells(uint())),
+            ])),
+        );
+        let mut zip = ZipProducer {
+            level: CurryLevel::new(1),
+            state: Mutex::new(ZipState::new(2)),
+            base: ProducerBase::unowned(ZipProducer::alloc_id(), &output_tiling),
+            names: vec!["a".into(), "b".into()],
+            inputs: vec![
+                Box::new(TestTileProducer::new(
+                    arm(vec![0, 1, 2]),
+                    input_tiling.clone(),
+                )),
+                Box::new(TestTileProducer::new(arm(vec![0, 1]), input_tiling)),
+            ],
+        };
+        let out = zip.read_in_pipeline(zip.tiling().universal_guard());
+        let stated = out.level_statement();
+        for key in [0, 1] {
+            assert!(stated.contains(&Value::UInt(key)), "pair {key}: {out:?}");
+        }
+        assert!(!stated.contains(&Value::UInt(2)), "b lacks 2: {out:?}");
+    }
+
     /// Two `DataFunction` inputs with different sets of present positions.
     /// The output should restrict to the intersection of those positions.
     #[test]
@@ -3284,6 +3337,35 @@ mod tests {
             level: CurryLevel::new(1),
             state: Mutex::new(ZipState::new(2)),
         }
+    }
+
+    /// A pair stays complete after the consumer releases one arm's half: the arm no longer holds
+    /// the key, but what it held there was final.
+    #[test]
+    fn a_flat_pair_stays_complete_after_one_half_is_released() {
+        let left = Arc::new(RwLock::new(zip_rows(&[7], 100)));
+        let right = Arc::new(RwLock::new(zip_rows(&[7], 200)));
+        let mut zip = scripted_flat_zip(left.clone(), right);
+        let all = zip.tiling().universal_guard();
+        let first = zip.read_in_pipeline(all.clone());
+        assert!(
+            first.level_statement().contains(&Value::UInt(7)),
+            "{first:?}"
+        );
+        let left_half = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+            [
+                (tuple_field(0), TileGuard::Scalar(Predicate::True)),
+                (tuple_field(1), TileGuard::Scalar(Predicate::False)),
+            ]
+            .into(),
+        ))));
+        zip.release(left_half.intersect(&keys_between(7, 7)));
+        *left.write().unwrap() = zip_rows(&[], 100);
+        let second = zip.read_in_pipeline(all);
+        assert!(
+            second.level_statement().contains(&Value::UInt(7)),
+            "the right half is still held and the left half was final: {second:?}"
+        );
     }
 
     #[test]

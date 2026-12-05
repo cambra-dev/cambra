@@ -916,6 +916,13 @@ For output assembled from multiple inputs, completeness requires all contributin
 be complete. `Zip`, unions and pairing operators therefore intersect their statements.
 A fully released union arm contributes an empty tile with `True` completeness and imposes
 no further restriction.
+`Zip` reads each arm's complete keys (`Tile::complete_keys`), so a pair of held scalars is
+complete although no arm states its key. Once the consumer releases an arm's half of a pair, the
+arm no longer holds that key, and its complete keys lack it. In a zip at level 1 the key directly
+holds the arm's value, and the consumer released that value as final, so `Zip` counts the key as
+complete for that arm. The pair then stays complete while another arm still holds its half.
+Beneath a standing level the outermost key is a group, which a release does not make final, and
+`Zip` reads only the arm's complete keys.
 
 A record row is complete once all its fields are, so a field read alone can be complete earlier.
 A plain value, a scalar or a record of scalars, is complete once held, which is what the release
