@@ -533,39 +533,67 @@ placeholder), supplies it. `cambra run` starts a program that keeps running. It 
 
 **[Tentative]**
 
-- **Temporality propagates along dependencies.** A computation depends on its position's keys and on
-  the values that it uses. In a sequential context, it also depends on the statements before it,
-  because it starts after they end. Where any of these is anchored, the computation is anchored too,
-  by the same events. So an event anchors every computation that depends on it, directly or through
-  other computations.
+- **Temporality propagates along dependencies.** A computation is anchored by every event that it
+  depends on, directly or through other computations. It runs after every one of those events.
+- **Dependence is defined on the program after inlining, and before optimization.** So a pure
+  argument that a function's body does not use adds no dependence. An optimization that removes a
+  use, such as rewriting `x - x` to `0`, does not remove the dependence.
+- **A computation depends only on what it uses on the path that it takes.** A branch that is not
+  taken adds no dependence. So a value can be anchored on one path and not on another.
 - **A value is anchored by the events that anchor the computation that made it.** So temporality
   propagates from a computation to the values that it makes, and from those values to every
-  computation that uses them.
-- **A collection depends on its elements.** So storing an anchored value in a collection anchors the
-  collection, by the events that anchor the value.
-- **A computation that uses a collection depends only on the elements that it uses.** The
-  temporality of those elements propagates to the computation, and the temporality of the other
-  elements does not. Each iteration of a `for` loop or a comprehension uses one element. A lookup
-  `𝑐[𝑘]` uses one element. An aggregate such as `len(𝑐)` uses every element.
-- **Where a computation uses elements of several collections, every event that anchors one of those
-  elements anchors the computation.** The computation runs after every one of those events.
+  computation that uses them. An element of a collection is made by the computation that stored it.
 
-**[Tentative]** The checker tracks temporality in at least two ways:
+A computation depends on the following:
+
+| Computation | Depends on |
+| --- | --- |
+| Any computation | The keys of its position |
+| A statement in a sequential context | The statements before it, including the earlier iterations of its loop |
+| An expression | Each operand and argument that it uses |
+| An `if`, `match`, `and` or `or` | The condition, matched value or operands that select the path |
+| A call | Each argument that causes an effect, whether or not the body uses it |
+| A call through a function value that inlining does not resolve | The function value, as a `match` depends on the value that it matches |
+| The body of a closure | Each captured value that the body uses. The body runs at the position of the call |
+| A collection | Each of its elements |
+| An iteration of a `for` loop or a comprehension, or a lookup `𝑐[𝑘]` | The one element that it uses |
+| An aggregate such as `len(𝑐)` | Every element of its input |
+| A read of a `Mut` or a cell | The writes that it reads |
+
+Effects are strict. A call's body runs only where each argument that causes an effect has ended
+without raising, so the call depends on that argument. [Exceptions](chl-spec.md#exceptions) orders
+the arguments that cause something in the same way. A pure argument is not strict. A function body
+depends on a parameter only where it uses the parameter:
+
+```python
+def notify(user, msg):
+    http::post(user.url, msg)    # anchored by the call's position, or by user
+
+def ping(user):
+    http::post("/ping", "")      # anchored only by the call's position
+```
+
+**[Tentative]** The checker proves `Temporal` for each effect on every path on which the effect
+runs. The rules under [Anchors](#anchors) define `Temporal`. It tracks temporality in at least two
+ways:
 
 1. **Through domains.** Each iteration over a collection whose domain is temporal is anchored, as
    under [The `Temporal` trait and capability](#the-temporal-trait-and-capability).
-2. **Within a body.** The checker records whether each value in a function body is anchored. An
-   element of a collection whose domain is temporal is anchored. An expression's value is anchored
-   where one of its operands or arguments is anchored. In a sequential context, each statement after
-   an anchored statement is anchored. A call is anchored where its position is temporal or one of
-   its arguments is anchored.
+2. **Within a body.** The checker records whether each value in a function body is anchored on every
+   path. An element of a collection whose domain is temporal is anchored. An expression's value is
+   anchored where one of the operands that it uses is anchored. A value that leaves an `if` or a
+   `match` is anchored where the condition is anchored, or where the value of every branch is
+   anchored. In a sequential context, each statement after an anchored statement is anchored. A
+   call's result and the callee's effects are anchored where the call's position is temporal, where
+   an argument that causes an effect is anchored, or where an anchored argument reaches them. The
+   checker infers which parameters reach a function's result and each of its effects, as it infers a
+   `causes` clause.
 
-**[Open]** — whether and how types track temporality. `Temporal` asks only whether at least one
-event anchors a computation, so a type need not say which events. Scheduling needs the events
-themselves, and the compiler derives them from dataflow. A function type could record whether its
-result is anchored. The compiler would infer it like a `causes` clause, with a variable where the
-arguments' temporality propagates to the result. Without it, the checker does not see temporality
-that reaches a caller through a function's result.
+**[Open]** — whether and how types show temporality. `Temporal` asks only whether at least one event
+anchors a computation, so a type need not say which events. Scheduling needs the events themselves,
+and the compiler derives them from dataflow. One option names the parameters that anchor a function
+in its capability, as in `{x: X, y: Y} => Z causes Temporal(y)`. Without such a form, a signature
+that states a contract cannot say that an argument anchors the function's effects or its result.
 
 #### Positions are domains
 
@@ -1106,9 +1134,9 @@ is lost.
    The name of the command that runs a script.
 3. **The std audit.** Which std APIs require `InOrder`. The table under
    [Which functions require `InOrder`](#which-functions-require-inorder) is the starting point.
-4. **How types track temporality.** Whether `Temporal` is a trait on domains or a property that the
-   compiler tracks. Whether a function type records that its result is anchored. See
-   [Temporality propagates](#temporality-propagates).
+4. **How types show temporality.** Whether `Temporal` is a trait on domains or a property that the
+   compiler tracks. Whether a function type names the parameters that anchor its effects and its
+   result, as in `causes Temporal(y)`. See [Temporality propagates](#temporality-propagates).
 5. **The name `Temporal`.** Temporal is also the name of a durable-execution product. A reader may
    take `requires Temporal` for an integration with it. "Time-anchored" was also proposed.
 6. **Boxed collections.** `List`, `Collection` and boxed values put their domain in a sum witness.
