@@ -743,6 +743,25 @@ pub(super) fn lower_subscript(
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
     let collection = lower_expr(target, ctx)?;
+    let trait_ = ctx
+        .instances
+        .std_trait(crate::ccl::infer::solver::traits::StdTrait::Indexable);
+    let entries = ctx.tag_machinery(
+        Expr::new(TypedExprNode::TraitFn {
+            operands: (0..trait_.arity()).map(|_| Type::Hole).collect(),
+            assoc: Vec::new(),
+            trait_,
+            function: "entries".into(),
+            obligation: Default::default(),
+        }),
+        target.span,
+        "lower.indexable_entries",
+    );
+    let collection = ctx.tag_machinery(
+        Expr::apply(collection, entries),
+        target.span,
+        "lower.indexable_entries",
+    );
     let key = lower_expr(index, ctx)?;
     if checked {
         // Pair collection and key so point-free conversion can treat lookup as a morphism

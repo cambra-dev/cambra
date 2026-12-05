@@ -437,8 +437,8 @@ function supplied by a declared instance. The result is a structural collection.
 [The collection rule](type-inference.md#a-collection-is-answered-off-the-table) relates the
 operand to the associated type without resolving it during emission.
 
-Routing subscripts through this interface and typing their presence condition by membership in
-the keys remain planned.
+Both subscript forms first read the collection's `Entries`. Typing the checked result's
+presence condition by membership in the actual keys remains planned.
 
 ## Lookup: membership discharge
 
@@ -459,23 +459,25 @@ A list's proven lookup accepts a `UInt` key whose refinement entails the range b
 Lowering emits `(c, k) ▷ lookup?`. `emit_apply` intercepts that builtin application and uses
 `emit_lookup_checked` rather than the ordinary collection-application rule:
 
-1. `keyed_access_types` obtains the domain, optional key binder and codomain. For a sum,
-   its first witness must have kind `RefinementsOf(K)`; the sum is instantiated at `K`.
-   A concrete function supplies its own domain.
-2. `Typing::keyed_value_at` substitutes the key term into a dependent codomain.
-3. `keyed_access_value` constrains the key below the domain's base, peeling refinements. The
-   base of a range `0..𝑛` is `UInt`, so a list's checked lookup at a key outside the range types
-   and answers `none`.
-4. The rule returns `Option` of the value type and stamps the builtin with the concrete
-   pair-to-Option function type.
+1. Read the `Entries` type through the entries term. A sum's witnesses are projected through
+   that term; the actual domain is not replaced with a kind bound.
+2. `Typing::as_function_at` states the function shape even when the entries' type is still
+   unresolved. `Typing::keyed_value_at` substitutes the key term into the dependent codomain.
+3. The compiler's structural key comparison requirement, `__LookupKey`, waits on the entries
+   type. Each arriving data function supplies the comparison types of its positions.
+   A `UIntRanges` witness supplies `UInt`; a `RefinementsOf(K)` witness supplies the
+   comparison carrier of `K`. An enumerated kind supplies each distinct carrier separately.
+   The requirement states `Equatable(K, P)` of the key at its own type `K` and each such
+   position carrier `P`. It neither joins them nor bounds the key by a particular
+   set of present positions.
+4. The rule requires `Equatable(V, V)` of the payload for `Option(V)`, returns the option,
+   and stamps the builtin with the concrete pair-to-Option function type.
 
-The key constraint is directional. Joining the lookup key and collection keys at a common
-supertype would admit a wrong-base key by widening instead of rejecting it.
-
-An exact `Map(K, V)` parameter exposes a usable type at emission. A bounded parameter can
-still be unresolved there and is rejected; binding the collection locally or giving the
-parameter an exact annotation can avoid that boundary. `checked_lookup_boundaries` also
-covers tuple targets and range domains. A tuple is a product, not a collection lookup target.
+A structural bound may deliver the entries type after emission, including for an unannotated
+parameter or a bounded parameter. The comparison rule must not read or pin a variable's
+current lower bounds. The key's comparison carrier removes refinements without removing
+record fields; comparing keys of different widths therefore does not silently project them to
+their common fields. A tuple is a product, not a collection lookup target.
 
 Emission computes the dependent result once. Later type checks recover the payload from the
 stamped operator type rather than substituting again into predicates that planning may have
