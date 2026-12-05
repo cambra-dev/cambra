@@ -26,7 +26,7 @@ Under [8.5 Ordering and concurrency](chl-spec.md#85-ordering-and-concurrency), t
 unordered, because no data passes between them. `charge` depends on `authorize`, but only at the
 bank. No data dependency in the program carries that dependency.
 
-Three other rules make order hard to read from the program text:
+Three other rules make order hard to see in the program text:
 
 - **Constructs that the program text does not mark can order a loop.** A write to a `Mut` declared
   outside a loop orders the loop. An exception that leaves the body also orders the loop, even when
@@ -49,9 +49,9 @@ The proposal adds five mechanisms:
   more events. A function that must run anchored requires the capability `Temporal`. Anchored data
   implements the `Temporal` trait [Open]. Temporality propagates from anchored data to every
   computation that depends on it, directly or through other computations. Every element of a
-  source's stream is anchored. So reading such an element creates a temporal context. A computation
-  that observes the world, affects the world or runs a transaction runs only in a temporal context.
-  See [Temporal positions](#temporal-positions).
+  source's stream is anchored. So a computation that uses such an element runs in a temporal
+  context. A computation that observes the world, affects the world or runs a transaction runs only
+  in a temporal context. See [Temporal positions](#temporal-positions).
 - **The context decides how statements compose.** Every context holds a `Concurrency` capability.
   Its value is `sequential` or `concurrent`. Two statements written one after another run in written
   order where the value is `sequential`. They run concurrently where the value is `concurrent`. See
@@ -75,9 +75,9 @@ and requires `Temporal`. See [Transactions](#transactions).
 
 A `with` block changes only the context of its body. It sets `Concurrency`, and it supplies and
 removes capabilities. The order of the statements in the body follows from that context. No `with`
-block supplies `Temporal`. Reading an anchored element supplies `Temporal`, because the element's
-temporality propagates to the computation that reads it. For example, each iteration of a `for` loop
-over a source's stream reads one element. See [Temporality propagates](#temporality-propagates).
+block supplies `Temporal`. Using an anchored element supplies `Temporal`, because the element's
+temporality propagates to the computation that uses it. For example, each iteration of a `for` loop
+over a source's stream uses one element. See [Temporality propagates](#temporality-propagates).
 
 Ordering and `Temporal` are independent:
 
@@ -187,7 +187,7 @@ such as `cambra exec` (a placeholder), gives the top level `sequential`, a new `
 | A write to a file at a path | Yes | Yes | The file's content depends on the order of writes. |
 | A sink that writes a feed to a file | No | Through the feed | The feed's positions order its elements. |
 | Append to an unordered log | No | Yes | Its lines need no order. |
-| A clock reading | No | Yes | It observes the world and affects nothing. |
+| An observation of the clock | No | Yes | It observes the world and affects nothing. |
 | A random value from the world | No | Yes | Its entropy comes from outside the program. |
 | A pseudo-random value from a seed | No | No | It is a function of its seed and does not require `ObserveWorld`. |
 | A cell read or write | No; it requires `Transaction` | Through the transaction | A transaction's body is sequential. |
@@ -223,9 +223,9 @@ such as `cambra exec` (a placeholder), gives the top level `sequential`, a new `
 
 **[Tentative]** `with concurrency::limit(𝑛):` works like `with concurrency::unlimited():`, with one
 difference. It allows at most `𝑛` statements, loop iterations and comprehension elements in progress
-at once. A function that requires `Concurrency` can read the limit. The limit is a concurrency
-limit, and an external API can observe it. A limit on worker threads would be a parallelism limit.
-The run chooses parallelism.
+at once. The `Concurrency` capability holds the limit, so a function that requires `Concurrency` can
+use it. The limit is a concurrency limit, and an external API can observe it. A limit on worker
+threads would be a parallelism limit. The run chooses parallelism.
 
 ```python
 for req in server::requests:
@@ -246,10 +246,10 @@ statement would lend its slot. A limit on the calls to one API counts those call
 statements that wait for them. So that limit may belong on the API, as a counted lock beside
 `ReadLock(𝑙)` and `WriteLock(𝑙)`.
 
-**[Open]** — reading the available parallelism. It is parallelism, not concurrency. A program needs
-it only to choose a concurrency limit. It changes when a deployment scales or reloads, so a value
-computed from it differs between runs. Reading it would observe the world. So it would require
-`ObserveWorld` and `Temporal`, like a clock reading.
+**[Open]** — observing the available parallelism. It is parallelism, not concurrency. A program
+needs it only to choose a concurrency limit. It changes when a deployment scales or reloads, so a
+value computed from it differs between runs. It would be an observation of the world. So it would
+require `ObserveWorld` and `Temporal`, like an observation of the clock.
 
 #### Two effects in one statement
 
@@ -509,12 +509,12 @@ Each failure is held at its element's position. Over an unbounded source, the co
 - **An event anchors the computations that it triggers.** A request that reaches a source is an
   event. A startup event is also an event. An event happens before every computation that it
   anchors. A computation is anchored by zero or more events.
-- **An external call, a reading and a transaction require `Temporal`.** `Temporal` holds where at
-  least one event anchors the computation.
+- **An external call, an observation and a transaction require `Temporal`.** `Temporal` holds where
+  at least one event anchors the computation.
 - **Iterating a collection whose keys are anchored discharges `Temporal`.** A source's stream is
   such a collection. A `for` loop over it discharges `Temporal` for the loop body. A comprehension
   over it discharges `Temporal` for the element. [Temporality propagates](#temporality-propagates)
-  extends this rule to every read of an element.
+  extends this rule to every use of an element.
 - **`Temporal` is separate from `AffectWorld` and from `InOrder`.** No construct discharges
   `AffectWorld`. See [Output outside the program](chl-spec.md#output-outside-the-program).
 - **"A collection's keys are anchored" and "a function requires `Temporal`" are two properties.**
@@ -543,12 +543,12 @@ placeholder), supplies it. `cambra run` starts a program that keeps running. It 
   computation that uses them.
 - **Storing a value in a collection does not anchor the collection.** The collection is anchored by
   the events that anchor the computation that made the collection.
-- **An element's temporality propagates to the computation that reads it.** A `for` loop and a
-  comprehension read every element. A lookup `𝑐[𝑘]` reads one element. An aggregate such as `len(𝑐)`
-  reads every element.
-- **Where a computation reads elements of several collections, every event that anchors one of those
-  elements anchors the computation.** The computation runs after the last of those events. So the
-  read of an earlier element waits for the later one.
+- **An element's temporality propagates to the computation that uses it.** A `for` loop and a
+  comprehension use every element. A lookup `𝑐[𝑘]` uses one element. An aggregate such as `len(𝑐)`
+  uses every element.
+- **Where a computation uses elements of several collections, every event that anchors one of those
+  elements anchors the computation.** The computation runs after the last of those events. So its
+  use of an earlier element waits for the later one.
 
 **[Open]** — how much of this the type system tracks. `Temporal` asks only whether at least one
 event anchors a computation. So no encoding has to say which events. Scheduling and
@@ -557,22 +557,22 @@ Three encodings answer the question for `Temporal`:
 
 1. **Domains only.** The compiler tracks temporality only through domains, as under
    [The `Temporal` trait and capability](#the-temporal-trait-and-capability). Temporality does not
-   propagate from a read outside a loop. So a call that uses a looked-up value at a position that is
-   not temporal is an error.
+   propagate from a lookup outside a loop. So a call that uses a looked-up value at a position that
+   is not temporal is an error.
 2. **Within a body.** The checker also records whether each value in a function body is anchored. An
-   element read from a collection whose domain is temporal is anchored. An expression's value is
-   anchored where one of its operands or arguments is anchored. In a sequential context, each
-   statement after an anchored statement is anchored. A call is anchored where its position is
-   temporal or one of its arguments is anchored. Signatures do not change. So when a function reads
-   an element and returns a value derived from it, temporality does not propagate to the caller.
+   element of a collection whose domain is temporal is anchored. An expression's value is anchored
+   where one of its operands or arguments is anchored. In a sequential context, each statement after
+   an anchored statement is anchored. A call is anchored where its position is temporal or one of
+   its arguments is anchored. Signatures do not change. So when a function uses an element and
+   returns a value derived from it, temporality does not propagate to the caller.
 3. **In signatures.** A function type also records whether its result is anchored. The compiler
    infers it like a `causes` clause. It uses a variable where the arguments' temporality propagates
-   to the result. A function that reads an element then propagates the element's temporality to its
+   to the result. A function that uses an element then propagates the element's temporality to its
    caller.
 
-The second encoding is the proposal. It accepts every read within a body, and it changes no
-signature. When a caller needs an element's temporality, the function takes the element as an
-argument.
+The second encoding is the proposal. It accepts every use of an element within a body, and it
+changes no signature. When a caller needs an element's temporality, the function takes the element
+as an argument.
 
 #### Positions are domains
 
@@ -580,7 +580,7 @@ argument.
 defines the position of an evaluation. At the top level, the position is the run's start. Each loop
 around the evaluation extends the position by one iteration.
 [3.7 Feed operator `<<`](chl-spec.md#37-feed-operator-) holds each contribution of a feed at its
-position. So a feed's keys are positions. This document reads a position as a domain. The top
+position. So a feed's keys are positions. This document treats a position as a domain. The top
 level's position is `()`. Each loop extends the enclosing position with the domain of the collection
 that it iterates.
 
@@ -647,8 +647,8 @@ a point in time:
   level is an error.
 
 The spec gives opening a source `ObserveWorld` and binding a sink `AffectWorld`. These are the same
-effects as a reading and a call. See [7.3 Sources](chl-spec.md#73-sources). **[Open]** — whether
-`AffectWorld` and `ObserveWorld` split into a declaration and an occurrence, or whether the
+effects as an observation and a call. See [7.3 Sources](chl-spec.md#73-sources). **[Open]** —
+whether `AffectWorld` and `ObserveWorld` split into a declaration and an occurrence, or whether the
 declarations get a requirement of their own.
 
 #### Stable values
@@ -736,11 +736,11 @@ def tagged(D, xs: D |=> T) -> D |=> (T, Tag): ...
 ```
 
 `tagged(server::requests)` returns a collection over the source's domain. So iterating the result is
-anchored. An aggregate reads every element of its input. So the temporality of all of them
-propagates to its result, and a call that uses the result runs after the last event that anchors
-them. See [Temporality propagates](#temporality-propagates). An unbounded input may have no last
-event. So an aggregate over an unbounded input may not end. A computation that uses its result
-writes it with `await`. See [Completion](#completion).
+anchored. An aggregate uses every element of its input. So the temporality of all of them propagates
+to its result, and a call that uses the result runs after the last event that anchors them. See
+[Temporality propagates](#temporality-propagates). An unbounded input may have no last event. So an
+aggregate over an unbounded input may not end. A computation that uses its result writes it with
+`await`. See [Completion](#completion).
 
 ## Completion
 
@@ -1057,7 +1057,7 @@ document avoids the name "critical section", because it means a mutex to some re
 uninterruptible code to others.
 
 **[Open]** — how a program declares a lock. Also, whether a resource outside the program can back a
-lock. A lock file that another tool reads is such a resource.
+lock. A lock file that another tool checks is such a resource.
 
 ### Consequences of the external transaction model
 
@@ -1082,7 +1082,8 @@ for req in server::requests:
     audit::record(req)           # outside the block, so it holds no lock
 ```
 
-Two requests run their read and write of the configuration one at a time. So no update is lost.
+Two requests run their `fs::read` and `fs::write` of the configuration one at a time. So no update
+is lost.
 
 ## Changes to other documents
 
@@ -1096,8 +1097,11 @@ Two requests run their read and write of the configuration one at a time. So no 
   context, they run concurrently. A module's top level is concurrent. A sequential context also
   orders effects that share no data. Within a statement, at most one sub-expression has an effect
   that a sequential context orders.
-- [Inputs from outside the program](chl-spec.md#inputs-from-outside-the-program): a reading requires
-  `Temporal`. So the top-level `t = time::now()` example is an error.
+- [Inputs from outside the program](chl-spec.md#inputs-from-outside-the-program): an observation
+  requires `Temporal`. So the top-level `t = time::now()` example is an error.
+- [Inputs from outside the program](chl-spec.md#inputs-from-outside-the-program),
+  [7.5 Time](chl-spec.md#75-time-decided) and the other sections that use the term: "a reading"
+  becomes "an observation". "Read" then means only a read of a mutable variable.
 - [Output outside the program](chl-spec.md#output-outside-the-program) and
   [7.3 Sources](chl-spec.md#73-sources): opening a source and binding a sink are declarations. They
   require no `Temporal`.
@@ -1145,7 +1149,7 @@ Two requests run their read and write of the configuration one at a time. So no 
    arrives. How the run saves a timeout, so that a replay after a crash times out at the same point.
    See [Deadlines](#deadlines).
 9. **Limits on concurrent contexts.** Whether a nested concurrent context draws from the enclosing
-   limit. Whether a program can read the available parallelism. See
+   limit. Whether a program can observe the available parallelism. See
    [Limits on a concurrent context](#limits-on-a-concurrent-context).
 10. **Waits that may not end.** How a generic function such as `sum` states that its call may not
     end only for some arguments. Whether `await_final(x)` becomes `await final(x)`. See
