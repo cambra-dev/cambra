@@ -3981,8 +3981,8 @@ footprints and `await_final` dependencies even when the body makes no assignment
 > **Direction [Decided] — the top level is not temporal.** Under
 > [chl-sequencing.md](chl-sequencing.md#anchors), a reading, an external call and a transaction
 > require `Temporal`, which holds only where an event anchors the computation. Reading an anchored
-> element, such as an element of a source's stream, discharges it, because the element's anchor
-> propagates to the computation that reads it. No event anchors a module's top level, so
+> element, such as an element of a source's stream, discharges it, because the element's
+> temporality propagates to the computation that reads it. No event anchors a module's top level, so
 > `t = time::now()` there is an error. A program that acts at startup iterates a source of startup
 > events.
 
