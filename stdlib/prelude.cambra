@@ -16,4 +16,5 @@ import std use (
     Exponentiable,
     Negatable,
     Iterable,
+    Indexable,
 )

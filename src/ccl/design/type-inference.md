@@ -4775,18 +4775,14 @@ reading at all.
 
 ### A collection is answered off the table
 
-`Iterable(𝐶)` holds of a structural collection, whose `Elements` is the collection itself. A loop's
-source `𝑐` lowers to `𝑐 ▷ Iterable::elements` (`lower_loop_source`), and over a data function, a
-sum, or a feed that call returns its argument. No row states it, so it is a **collection
-rule**: a candidate beside the rows, whose state an obligation records (`CollectionRule`). Only a
-trait with a collection reading has the rule (`Trait::reads_collections`), and only `Iterable` has
-one.
+`Iterable(𝐶)` and `Indexable(𝐶)` hold of a structural collection. Its `Elements` and `Entries`
+are the collection itself. The calls `𝑐 ▷ Iterable::elements` and `𝑐 ▷ Indexable::entries`
+return `𝑐` when the structural rule answers. No instance row states this rule. The obligation
+records it beside the rows, for a trait whose `Trait::reads_collections` holds.
 
-- **The first collection applies it.** A contribution that is a function or an append history
-  clears the rows and relates the operand's variable to `Elements` (`narrow_collection`). Later
-  contributions reach `Elements` along that edge. A contribution is delivered without the edge
-  substitutions it was recorded under, so a copy of it would name a dependent source's discharged
-  binder free: a group-by's group names its key binder.
+- **The first collection applies the rule.** `narrow_structural` relates the operand's variable to
+  the associated type. Later contributions reach that type along the edge. Copying a contribution
+  would lose the substitutions recorded on its edge: a group-by's group names its key binder.
 - **A base or a nominal type rules it out**, as it rules out the product rule. A collection
   arriving after either is rejected, and a base or a nominal type arriving after a collection is
   rejected.
@@ -4801,9 +4797,9 @@ one.
 - **The requirement sweep skips the obligation** while the rule may answer, as it skips one the
   product rule answered: the rule accepts every collection, which an intersection of bases cannot
   state.
-- **Coalescing removes the call.** `𝑐 ▷ Iterable::elements` whose obligation the rule answers is
-  replaced by `𝑐` before any other rule reads it, in the tree and in each predicate copy
-  (`elements_of_a_collection`; [A call reads its obligation's
+- **Coalescing removes the call.** An application answered by the collection rule is replaced by
+  its argument before any other rule reads it, in the tree and in each predicate copy
+  (`collection_identity_argument`; [A call reads its obligation's
   answer](#a-call-reads-its-obligations-answer)). A message's predicate copy drops it the same way,
   so a diagnostic spells the source as the program does. A call a declared instance answers is
   replaced by that instance's function, as any trait function's is ([Trait
@@ -4836,11 +4832,11 @@ A contribution arriving at a position is one of six things, and each has its own
 | a **base** or a **nominal type** | `Int`, `Two(Int)` | narrows the candidate set by its head, and by a nominal type's arguments where the instances differ below it ([An instance's arguments](#an-instances-arguments)) |
 | **not determined yet** | a variable, a hole, a `Feed` place whose payload arrives separately, to every trait but `Iterable` | nothing to say |
 | a **product** | a tuple, a record | answered componentwise by a structural trait, rejected by every other ([A product is answered off the table](#a-product-is-answered-off-the-table)) |
-| a **collection** | a function, a sum; a feed, to `Iterable` | answered by `Iterable` as itself, rejected by every other trait ([A collection is answered off the table](#a-collection-is-answered-off-the-table)) |
+| a **collection** | a function, a sum; a feed, to `Iterable` | answered as itself by `Iterable` or `Indexable`, rejected by every other trait ([A collection is answered off the table](#a-collection-is-answered-off-the-table)) |
 | **determined, and none of these** | a variant | rejected — no instance accepts it ([What the tables hold](#what-the-tables-hold)) |
 | a **type parameter** | `T` in `def f(T, x: T)` | answered by a `requires` assumption naming it; otherwise its bound is offered in its place, and with no bound, `MissingRequirement` ([type-parameters.md, "Obligations under assumptions"](type-parameters.md#obligations-under-assumptions)) |
 
-A variant's rejection, and a collection's by every trait but `Iterable`, is not silence, because "no
+A variant's rejection, and a collection's by every trait without a collection rule, is not silence, because "no
 base here" is true of both it and the second row. A collection that merely failed to narrow would
 leave `[1, 2] == [3, 4]` well-typed: a comparison has no associated position to strand, so nothing
 downstream would object either.
@@ -5038,7 +5034,7 @@ The answer is one of these:
 
 Coalescing carries out an instance and the collection rule, before anything reads the node:
 
-- `𝑐 ▷ Iterable::elements` that the collection rule answers is `𝑐`.
+- `𝑐 ▷ Iterable::elements` and `𝑐 ▷ Indexable::entries` that the collection rule answers are `𝑐`.
 - A trait function's call or an operator that a declared instance answers becomes a use of the
   instance's function ([Trait functions](#trait-functions),
   [An operator's instance](#an-operators-instance)).
