@@ -440,15 +440,15 @@ impl RecordTrie {
 
     /// Translate occupied dictionary slots before the ordinary interval sweep.
     /// Two deliveries may give the same number to completely different keys.
-    fn reindex(&self, other: &Self, clip: bool) -> Option<Option<Node>> {
-        if self.fields == other.fields {
-            return Some(Some(other.root.clone()));
+    fn reindex(&self, target: &[Field], clip: bool) -> Option<Option<Node>> {
+        if std::ptr::eq(target, self.fields.as_ref()) || target == self.fields.as_ref() {
+            return Some(Some(self.root.clone()));
         }
-        if self.fields.len() != other.fields.len() {
+        if target.len() != self.fields.len() {
             return None;
         }
         let mut maps = Vec::new();
-        for (field, src) in self.fields.iter().zip(other.fields.iter()) {
+        for (field, src) in target.iter().zip(self.fields.iter()) {
             if field.name != src.name || field.kind != src.kind {
                 return None;
             }
@@ -505,31 +505,32 @@ impl RecordTrie {
             }
             (!joined.is_empty()).then(|| Node::Branch(joined.into()))
         }
-        Some(translate(&other.root, &maps))
+        Some(translate(&self.root, &maps))
     }
 
     pub(super) fn boxes(arms: &[Predicate]) -> Option<Predicate> {
         if arms.len() < 2 {
             return None;
         }
-        let mut trie = Self {
-            fields: Self::schema(arms)?,
-            root: Node::Accept,
-        };
-        // Balance the reductions: adding one box at a time would walk the
-        // accumulated tree for every new box.
-        fn build(trie: &RecordTrie, boxes: &[Predicate]) -> Option<Option<Node>> {
-            if let [one] = boxes {
-                return trie.encode(one);
+        let fields = Self::schema(arms)?;
+        Some(match Self::encode_union(&fields, arms, false)? {
+            Some(root) => Self { fields, root }.finish(),
+            None => Predicate::False,
+        })
+    }
+
+    fn encode_union(fields: &[Field], arms: &[Predicate], clip: bool) -> Option<Option<Node>> {
+        match arms {
+            [] => Some(None),
+            [one] => Self::encode(fields, one, clip),
+            many => {
+                let (left, right) = many.split_at(many.len() / 2);
+                Some(Op::Join.apply(
+                    Self::encode_union(fields, left, clip)?.as_ref(),
+                    Self::encode_union(fields, right, clip)?.as_ref(),
+                ))
             }
-            let (left, right) = boxes.split_at(boxes.len() / 2);
-            Some(Op::Join.apply(build(trie, left)?.as_ref(), build(trie, right)?.as_ref()))
         }
-        let Some(root) = build(&trie, arms)? else {
-            return Some(Predicate::False);
-        };
-        trie.root = root;
-        Some(trie.finish())
     }
 
     /// Materialize disjoint products in the original field domains for structural consumers.
@@ -687,8 +688,8 @@ impl RecordTrie {
                     fields: fields.into(),
                     root: Node::Accept,
                 };
-                compact.root = compact
-                    .reindex(&self, true)
+                compact.root = self
+                    .reindex(&compact.fields, true)
                     .expect("same fields with only reachable coordinates")
                     .expect("nonempty result");
                 self = compact;
@@ -747,35 +748,27 @@ impl RecordTrie {
         )
     }
 
-    fn encode(&self, pred: &Predicate) -> Option<Option<Node>> {
-        self.encode_region(pred, false)
-    }
-
-    fn encode_region(&self, pred: &Predicate, clip: bool) -> Option<Option<Node>> {
+    fn encode(schema: &[Field], pred: &Predicate, clip: bool) -> Option<Option<Node>> {
         if let Predicate::Record(RecordPredicate::Indexed(other)) = pred {
-            return self.reindex(other, clip);
+            return other.reindex(schema, clip);
         }
         if pred == &Predicate::False {
             return Some(None);
         }
         if let Predicate::Or(arms) = pred {
-            let mut root = None;
-            for arm in arms {
-                root = Op::Join.apply(root.as_ref(), self.encode_region(arm, clip)?.as_ref());
-            }
-            return Some(root);
+            return Self::encode_union(schema, arms, clip);
         }
         let record = match pred {
             Predicate::True => None,
             Predicate::Record(RecordPredicate::Factorized(fields))
-                if fields.len() == self.fields.len() =>
+                if fields.len() == schema.len() =>
             {
                 Some(fields)
             }
             _ => return None,
         };
         let mut child = Node::Accept;
-        for coordinate in self.fields.iter().rev() {
+        for coordinate in schema.iter().rev() {
             let kind = coordinate.kind;
             let field = match record {
                 Some(r) => r.get(&coordinate.name)?,
@@ -854,17 +847,13 @@ impl RecordTrie {
                 fields = merged;
             }
         }
-        let index = Self {
-            fields,
-            root: Node::Accept,
-        };
         if let (Some(a), Some(b)) = (
-            index.encode_region(left, matches!(op, Op::Meet)),
-            index.encode_region(right, !matches!(op, Op::Join)),
+            Self::encode(&fields, left, matches!(op, Op::Meet)),
+            Self::encode(&fields, right, !matches!(op, Op::Join)),
         ) {
             return op
                 .apply(a.as_ref(), b.as_ref())
-                .map_or(Predicate::False, |root| Self { root, ..index }.finish());
+                .map_or(Predicate::False, |root| Self { root, fields }.finish());
         }
         // A general region can admit values outside the materialized dictionary.
         let left = left.structural_region();
