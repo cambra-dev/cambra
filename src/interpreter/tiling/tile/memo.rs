@@ -55,7 +55,17 @@ impl Tile {
         let before = self.to_guard().union(released);
         #[cfg(test)]
         let snapshots = CacheSnapshotCheck::enter(self);
+        // Only a statement completes a row: an item cannot arrive beneath a path already stated
+        // complete, so an append that changes no statement completes nothing. The statements
+        // are read, not the rows.
+        let stated = self.values_hold_a_level().then(|| self.statements_guard(0));
         let delta = self.append_direct(incoming, projection, tiling, released);
+        if let Some(stated) = stated {
+            let changed = guard_minus(&self.statements_guard(0), &stated);
+            if !changed.is_empty() {
+                self.state_touched_rows_whole(&changed.touched_keys());
+            }
+        }
         #[cfg(test)]
         {
             drop(snapshots);
@@ -154,6 +164,81 @@ impl Tile {
         self.close_memo_positions(tiling);
         // A closure can add a statement without adding a physical item.
         guard_minus(&arrived.union(&self.statements_guard(0)), &known)
+    }
+
+    /// Whether this collection's values hold a level, so a value can complete in parts.
+    fn values_hold_a_level(&self) -> bool {
+        matches!(self, Tile::DataFunction { codomain, .. } if codomain.holds_a_level())
+    }
+
+    /// Add to each level's statement the held paths at and beneath the `touched` outermost keys
+    /// whose values are whole although no statement names them ([`Tile::held_paths_whole_at`]).
+    ///
+    /// A value holding a level can complete in parts: a whole-row read while its collection is
+    /// open, then a read of that collection alone, which carries only the collection's
+    /// statement. Each part states only itself, so no delivery states the row. The cache states
+    /// it, so that a reader of its statement ([`Tile::completion_at`]) reads the row complete, as
+    /// a reader of its guard does, and the statement survives a release of the row's parts.
+    ///
+    /// Only the touched rows are read, as a tile of their own: the rows whose statements the
+    /// append changed. A level whose values hold no level is skipped, so a row completed by its
+    /// scalar fields alone stays unstated.
+    ///
+    /// The statements beneath a newly stated path are left in place here, although the path's
+    /// statement covers them: dropping them in the same append that states the path
+    /// ([`Tile::drop_covered_completion`]) makes the induction store read that row's positions
+    /// as undecided, since it reads the levels beneath a row by their own statements
+    /// (`InductionState`). A later merge still drops them.
+    fn state_touched_rows_whole(&mut self, touched: &Predicate) {
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            deleted,
+            ..
+        } = &*self
+        else {
+            return;
+        };
+        let open = touched.minus(&self.level_statement());
+        if open.is_false() {
+            return;
+        }
+        let rows: Vec<usize> = (0..domain.len())
+            .filter(|&row| !deleted.contains(row) && open.contains(&domain.index_at(row)))
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        let touched_rows = Tile::data_function(
+            domain.select_indices(rows.iter().copied(), rows.len()),
+            Box::new(codomain.select_rows(&rows)),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let mut level = CurryLevel::OUTERMOST;
+        loop {
+            let Tile::DataFunction { codomain, .. } = touched_rows.values_at(level) else {
+                unreachable!("the walk stops before a level that is no collection")
+            };
+            if !codomain.holds_a_level() {
+                break;
+            }
+            let whole = touched_rows
+                .paths_predicate(level)
+                .intersect(&touched_rows.held_paths_whole_at(level))
+                .minus(&self.completion_at(level));
+            if !whole.is_false()
+                && let Tile::DataFunction {
+                    domain_predicate, ..
+                } = self.values_at_mut(level)
+            {
+                *domain_predicate = domain_predicate.union(&whole);
+            }
+            if !codomain.is_data_function() {
+                break;
+            }
+            level = CurryLevel::new(level.index() + 1);
+        }
     }
 
     /// Insert new leaf items under their physical parent rows. A repeated parent can
@@ -1247,6 +1332,144 @@ mod tests {
             Predicate::False,
             BitSet::new(),
         )
+    }
+
+    /// A record row whose collection completes through a later read of that field alone is
+    /// stated complete at the outermost level, as the row delivered whole is: whether that read
+    /// brings the last item, or only the statement that no item follows.
+    #[rstest::rstest]
+    fn a_record_row_completed_in_parts_is_stated_at_its_key(
+        #[values(false, true)] statement_only: bool,
+    ) {
+        let ty = keyed(Tiling::Record(
+            [("k".into(), integer()), ("items".into(), keyed(integer()))].into(),
+        ));
+        let row = |items: &[u64], items_stated: Predicate, row_stated: Predicate| {
+            let record = Tile::record(
+                [
+                    ("k".into(), Tile::Scalar(ColumnValue::Ints(vec![0]))),
+                    (
+                        "items".into(),
+                        Tile::grouped(
+                            vec![0],
+                            Tile::from_uints(items.to_vec()),
+                            Box::new(Tile::Scalar(ColumnValue::Ints(
+                                items.iter().map(|&i| i as i64).collect(),
+                            ))),
+                            Predicate::qualified(Predicate::point(Value::UInt(0)), items_stated),
+                            BitSet::new(),
+                        ),
+                    ),
+                ]
+                .into(),
+            );
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(record),
+                row_stated,
+                BitSet::new(),
+            )
+        };
+        let key = Predicate::point(Value::UInt(0));
+        let whole_row = Projection::keys_at(CurryLevel::OUTERMOST, key.clone());
+        let first = Predicate::from_column_value(&Tile::from_uints(vec![0, 1, 2, 3]));
+        let rest = Predicate::True.minus(&Predicate::below(Value::UInt(4)));
+        let items_from_four = Projection::within(
+            CurryLevel::OUTERMOST,
+            key.clone(),
+            Projection::of_field("items", Projection::admitting(rest.clone())),
+        );
+
+        let mut parts = ty.empty_tile();
+        let (held, late) = match statement_only {
+            false => {
+                let mut late = row(&[4], rest, Predicate::False);
+                late.restrict_to(&items_from_four, &ty);
+                (vec![0, 1, 2, 3], late)
+            }
+            // No row reaches the cache: the read finds the items held and states the rest.
+            true => {
+                let mut late = ty.empty_tile();
+                let Tile::Record { fields, .. } = late.deepest_values_mut() else {
+                    unreachable!("the values are records")
+                };
+                let Some(Tile::DataFunction {
+                    domain_predicate, ..
+                }) = fields.get_mut("items")
+                else {
+                    unreachable!("items is a collection")
+                };
+                *domain_predicate = Predicate::qualified(key.clone(), rest);
+                (vec![0, 1, 2, 3, 4], late)
+            }
+        };
+        parts.append_unreleased(row(&held, first, Predicate::False), &whole_row, &ty);
+        parts.append_unreleased(late, &items_from_four, &ty);
+        assert!(
+            parts
+                .completion_at(CurryLevel::OUTERMOST)
+                .contains(&Value::UInt(0))
+        );
+
+        let mut whole = ty.empty_tile();
+        whole.append_unreleased(row(&[0, 1, 2, 3, 4], Predicate::True, key), &whole_row, &ty);
+        // The parts keep the statements each delivered beneath the key, which the key's own
+        // statement covers, so the two agree in what they state and release, not in spelling.
+        assert_eq!(parts.level_statement(), whole.level_statement());
+        let (parts_guard, whole_guard) = (parts.to_guard(), whole.to_guard());
+        assert!(
+            parts_guard.subsumes(&whole_guard) && whole_guard.subsumes(&parts_guard),
+            "the parts release what the whole row does: {parts_guard:?} and {whole_guard:?}"
+        );
+    }
+
+    /// Beneath an outer key, a record row whose collection is complete is stated at its own
+    /// level; the outer key, whose inner keys can still grow, is not.
+    #[test]
+    fn a_record_row_whole_in_parts_beneath_a_key_is_stated_at_its_level() {
+        let inner_path = Predicate::qualified(
+            Predicate::point(Value::UInt(0)),
+            Predicate::point(Value::UInt(0)),
+        );
+        let records = Tile::record(
+            [
+                ("k".into(), Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                (
+                    "items".into(),
+                    Tile::grouped(
+                        vec![0],
+                        Tile::from_uints(vec![0]),
+                        Box::new(Tile::Scalar(ColumnValue::Ints(vec![5]))),
+                        Predicate::qualified(inner_path, Predicate::True),
+                        BitSet::new(),
+                    ),
+                ),
+            ]
+            .into(),
+        );
+        let mut cache = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::from_uints(vec![0]),
+                Box::new(records),
+                Predicate::False,
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        cache.state_touched_rows_whole(&Predicate::point(Value::UInt(0)));
+        assert!(
+            cache
+                .completion_at(CurryLevel::new(1))
+                .contains_path(&[Value::UInt(0), Value::UInt(0)]),
+            "[0, 0]'s items are complete: {cache:?}"
+        );
+        assert!(
+            !cache.level_statement().contains(&Value::UInt(0)),
+            "key 0 can still gain inner keys: {cache:?}"
+        );
     }
 
     #[test]

@@ -943,6 +943,11 @@ held paths the guard names whole. `Tile::complete_keys` is its answer at the out
 whether a held path is complete reads one of them rather than the statement alone, as `MapResult`
 does to settle an argument and `VariantWrap` does before it wraps a payload in cell layout.
 
+A `Memo` also writes such paths into its cache's statements. After each append, it adds the held
+paths beneath the keys the delivery touched whose values `Tile::held_paths_whole_at` names whole, so
+a reader of `completion_at` reads a row complete once its parts settle, and the statement survives a
+release of the parts (`Tile::append`).
+
 ## The notification contract
 
 `Consumer::notify(region, landing)` announces a region and marks cached reads of that region
