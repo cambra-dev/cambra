@@ -618,9 +618,8 @@ fn gallery_sources() -> Vec<(String, PathBuf)> {
     out
 }
 
-/// Dump `path` as a fresh process, spawned at its repo-relative path, substituting the
-/// `{PORT}` placeholder the HTTP programs carry so they reach the compiler as
-/// the program they describe rather than as a parse error.
+/// Dump `path` as a fresh process. Replace `{PORT}` in HTTP gallery programs with `0`
+/// so the OS assigns the listener's port.
 fn dump_source(path: &Path) -> Option<Vec<u8>> {
     let text = std::fs::read_to_string(path).expect("a gallery source is readable");
     let mut spawn_path = path.strip_prefix(repo_root()).unwrap_or(path).to_path_buf();
@@ -635,7 +634,7 @@ fn dump_source(path: &Path) -> Option<Vec<u8>> {
         let dir = std::env::temp_dir().join(format!("cambra-sweep-{}", parent.to_string_lossy()));
         std::fs::create_dir_all(&dir).expect("creating the directory");
         substituted = dir.join(path.file_name().expect("a file name"));
-        std::fs::write(&substituted, text.replace("{PORT}", "8080")).expect("writing the source");
+        std::fs::write(&substituted, text.replace("{PORT}", "0")).expect("writing the source");
         spawn_path = substituted;
     }
     let output = crate::it::cli::command()
