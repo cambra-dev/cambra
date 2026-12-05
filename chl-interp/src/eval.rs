@@ -3195,6 +3195,13 @@ impl Interp {
                 if any_pending([&t, &k]) {
                     return Ok(Value::Pending);
                 }
+                let t = match t {
+                    v @ Value::Nominal { .. } => self.dispatch("Indexable", "entries", vec![v])?,
+                    other => other,
+                };
+                if matches!(t, Value::Pending) {
+                    return Ok(Value::Pending);
+                }
                 match t {
                     Value::Collection(c) => {
                         let found = c.entries().iter().find(|(key, _)| *key == k);
@@ -3213,18 +3220,8 @@ impl Interp {
                             }),
                         }
                     }
-                    Value::Record(_) if *checked => {
-                        err("a checked subscript of a product is not defined")
-                    }
-                    Value::Record(fields) => {
-                        let Value::Int(i) = k else {
-                            return err("a product is subscripted by position");
-                        };
-                        fields
-                            .into_iter()
-                            .find(|(n, _)| *n == format!("_{i}"))
-                            .map(|(_, v)| v)
-                            .ok_or_else(|| Error::Message(format!("no component _{i}")))
+                    Value::Record(_) => {
+                        err("a subscript of a product is not defined; use a projection")
                     }
                     other => err(format!("cannot subscript {other}")),
                 }
@@ -4257,6 +4254,21 @@ mod tests {
             out << total([1, 2, 3]) + total(Wrapped::new(box([4, 5])))
         "#});
         assert_eq!(v.to_string(), "[(): 15]");
+    }
+
+    #[test]
+    fn subscripts_read_indexable_entries() {
+        let v = out(indoc! {r#"
+            out = test_sink()
+            type Wrapped = List(Int)
+            instance Indexable(Wrapped):
+                Entries = List(Int)
+                def entries(c):
+                    c.extract()
+            w = Wrapped::new(box([4, 5]))
+            out << (w[1] == Option::some(5))
+        "#});
+        assert_eq!(v.to_string(), "[(): true]");
     }
 
     /// A `for` binder takes a constructor pattern apart, as the compiler does.
