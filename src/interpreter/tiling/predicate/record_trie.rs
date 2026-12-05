@@ -694,11 +694,38 @@ impl RecordTrie {
                 self = compact;
             }
         }
-        Predicate::Record(RecordPredicate::from_index(self))
+        Predicate::Record(RecordPredicate::Indexed(self))
     }
 
-    // Keep an ordinary product when the decision at every level is independent
-    // of the chosen edge. Existing consumers can still split that product.
+    /// A universal index has one full-domain edge at every field. Adjacent edges
+    /// with the same suffix were coalesced when the tree was built.
+    pub(super) fn is_universal(&self) -> bool {
+        let mut node = &self.root;
+        for field in self.fields.iter() {
+            let Node::Branch(branch) = node else {
+                unreachable!()
+            };
+            let [edge] = &branch[..] else { return false };
+            let whole = match &field.dictionary {
+                Some(dict) => {
+                    edge.lo == Cut::UInt(0)
+                        && edge.end == Cut::UInt(dict.indices.len() as u64)
+                        && Predicate::from_column_value(&dict.values).is_true()
+                }
+                None => {
+                    let (lo, end) = field.kind.bounds();
+                    edge.lo == lo && edge.end == end
+                }
+            };
+            if !whole {
+                return false;
+            }
+            node = &edge.child;
+        }
+        true
+    }
+
+    // A field split is exact only when every edge at a level admits the same suffix.
     pub(super) fn independent_fields(&self) -> Option<HashMap<SmolStr, Predicate>> {
         let mut node = &self.root;
         let mut product = Vec::new();

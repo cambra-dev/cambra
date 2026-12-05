@@ -938,15 +938,15 @@ mod tests {
             (tuple_field(1), None),
         ];
         let either = Predicate::Or(vec![tuple(vec![point(1), point(2)]), Predicate::False]);
-        assert_eq!(
-            flatten_predicate(&tuple(vec![either.clone(), point(5)]), &field_map),
-            tuple(vec![point(1), point(2), point(5)])
-        );
+        assert!(crate::interpreter::same_region(
+            &flatten_predicate(&tuple(vec![either.clone(), point(5)]), &field_map),
+            &tuple(vec![point(1), point(2), point(5)])
+        ));
         let unnamed = Predicate::record(HashMap::from([(tuple_field(0), either)]));
-        assert_eq!(
-            flatten_predicate(&unnamed, &field_map),
-            tuple(vec![point(1), point(2), Predicate::True])
-        );
+        assert!(crate::interpreter::same_region(
+            &flatten_predicate(&unnamed, &field_map),
+            &tuple(vec![point(1), point(2), Predicate::True])
+        ));
     }
 
     #[test]

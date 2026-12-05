@@ -600,6 +600,9 @@ impl Predicate {
             {
                 Some(false)
             }
+            Predicate::Record(RecordPredicate::Indexed(index)) => {
+                index.is_universal().then_some(true)
+            }
             Predicate::Intervals(i) if i.is_empty() => Some(false),
             Predicate::Intervals(i) if is_whole(i, sample(i).and_then(type_range).as_ref()) => {
                 Some(true)
@@ -641,30 +644,27 @@ impl Predicate {
     }
 
     pub fn split_record<V>(&self, fields: &HashMap<SmolStr, V>) -> HashMap<SmolStr, Predicate> {
-        match self {
-            p if p.as_bool().is_some() => fields
+        if let Some(all) = self.as_bool() {
+            return fields
                 .keys()
-                .map(|f| {
-                    (
-                        f.clone(),
-                        if p.as_bool().unwrap() {
-                            Predicate::True
-                        } else {
-                            Predicate::False
-                        },
-                    )
-                })
-                .collect(),
-            Predicate::Record(RecordPredicate::Product(m)) => {
-                assert!(fields.len() == m.len() && fields.keys().all(|f| m.contains_key(f)));
-                m.clone()
-            }
+                .map(|f| (f.clone(), if all { Self::True } else { Self::False }))
+                .collect();
+        }
+        let components = match self {
+            Self::Record(RecordPredicate::Product(m)) => m.clone(),
+            Self::Record(RecordPredicate::Indexed(index)) => index
+                .independent_fields()
+                .expect("correlated record keys cannot be split into independent fields"),
             _ => panic!(
                 "Cannot split as record with keys [{:?}]: {:?}",
                 fields.keys().collect::<Vec<_>>(),
                 self
             ),
-        }
+        };
+        assert!(
+            fields.len() == components.len() && fields.keys().all(|f| components.contains_key(f))
+        );
+        components
     }
 
     /// Returns the predicate that admits exactly the values accepted by both `self` and `other`.
