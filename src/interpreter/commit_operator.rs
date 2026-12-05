@@ -4592,21 +4592,12 @@ impl StoreFinalReadProducer {
             .enumerate()
             .filter_map(|(k, v)| v.filter(|_| whole[k]))
             .collect();
-        let answered_rows = (0..n)
-            .filter(|&k| whole[k])
-            .map(|k| Predicate::exactly(&paths[k]))
-            .fold(Predicate::False, |all, one| all.union(&one));
         // The level keeps the rows answered, and the answers take their stores' place.
         let level = out.values_at_mut(rows);
         level.retain_keys(&whole);
-        let Tile::DataFunction { codomain, .. } = level else {
-            unreachable!("retaining keys leaves a collection a collection")
-        };
-        // The values state their levels whole without knowing which rows they stand under, so
-        // they are qualified by the rows answered: a row still running holds no value yet.
         let mut values = stored_value_tile(answered, &self.value_extent);
-        values.map_level_predicates(&mut |depth, pred| pred.qualified_by(&answered_rows, depth));
-        **codomain = values;
+        values.qualify_under_rows(&std::cell::LazyCell::new(|| out.paths_predicate(rows)));
+        *out.values_at_mut(CurryLevel::new(self.levels_above)) = values;
         out
     }
 }
@@ -4885,14 +4876,12 @@ impl StoreDenseReadProducer {
         // A stored value arrives whole, so what a collection inside it states holds under the
         // path of the position holding it, which is what `read_tile`'s one-row qualification
         // says for a read with no rows above.
-        let positions = Predicate::union_all(
-            tile.paths_at(CurryLevel::new(1))
-                .iter()
-                .map(|path| Predicate::exactly(path))
-                .collect(),
-        );
-        tile.values_at_mut(CurryLevel::new(2))
-            .map_level_predicates(&mut |depth, stated| stated.qualified_by(&positions, depth));
+        let level = CurryLevel::new(2);
+        let mut values = tile.values_at_mut(level).take();
+        values.qualify_under_rows(&std::cell::LazyCell::new(|| {
+            tile.paths_predicate(CurryLevel::new(1))
+        }));
+        *tile.values_at_mut(level) = values;
         tile
     }
 }
@@ -5394,10 +5383,13 @@ impl DriverWindow {
         );
         // The rows this window holds, by path: what a column of values built without its
         // keys ([`stored_value_tile`]) can be stating anything about.
-        let held_rows = self
-            .inner_rows()
-            .map(|r| Predicate::exactly(&r.path()))
-            .fold(Predicate::False, |all, one| all.union(&one));
+        let held_rows = std::cell::LazyCell::new(|| {
+            Predicate::union_all(
+                self.inner_rows()
+                    .map(|r| Predicate::exactly(&r.path()))
+                    .collect(),
+            )
+        });
         let fields = body_input_fields(&self.read_extents, items, |i, ext| {
             // A snapshot value comes from the store, which holds one value per key per
             // tick, so it is opened into the level the body reads it as. The column states
@@ -5407,7 +5399,7 @@ impl DriverWindow {
                 self.inner_rows().map(|r| r.snapshot[i].clone()).collect(),
                 ext,
             );
-            column.map_level_predicates(&mut |depth, pred| pred.qualified_by(&held_rows, depth));
+            column.qualify_under_rows(&held_rows);
             column
         });
         let mut fields = fields;
