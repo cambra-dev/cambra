@@ -1941,12 +1941,10 @@ impl TileProducer for ProductProducer {
         let mut tile = if let Some(enclosing) = self.level.enclosing() {
             let outer_parent = &outer_parents[enclosing.index()];
             let inner_parent = &inner_parents[enclosing.index()];
-            let paths = outer_tile.paths_at(enclosing);
             let inner_rows = inner_tile.rows_by_path(enclosing);
             let outer_groups = outer_tile.values_at(self.level);
             let inner_groups = inner_tile.values_at(self.level);
-            outer_tile.regroup_beneath(self.level, self.empty_level.clone(), &mut |row| {
-                let path = &paths[row];
+            outer_tile.regroup_paths(self.level, self.empty_level.clone(), &mut |row, path| {
                 let Some(&at) = inner_rows.get(path) else {
                     return self.empty_level.clone();
                 };
