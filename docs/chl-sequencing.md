@@ -548,32 +548,24 @@ placeholder), supplies it. `cambra run` starts a program that keeps running. It 
   elements does not. Each iteration of a `for` loop or a comprehension uses one element. A lookup
   `𝑐[𝑘]` uses one element. An aggregate such as `len(𝑐)` uses every element.
 - **Where a computation uses elements of several collections, every event that anchors one of those
-  elements anchors the computation.** The computation runs after the last of those events. So its
-  use of an earlier element waits for the later one.
+  elements anchors the computation.** The computation runs after every one of those events.
 
-**[Open]** — how much of this the type system tracks. `Temporal` asks only whether at least one
-event anchors a computation. So no encoding has to say which events. Scheduling and
-[Stable values](#stable-values) need the events themselves. The compiler derives them from dataflow.
-Three encodings answer the question for `Temporal`:
+**[Tentative]** The checker tracks temporality in at least two ways:
 
-1. **Domains only.** The compiler tracks temporality only through domains, as under
-   [The `Temporal` trait and capability](#the-temporal-trait-and-capability). Temporality does not
-   propagate from a lookup outside a loop. So a call that uses a looked-up value at a position that
-   is not temporal is an error.
-2. **Within a body.** The checker also records whether each value in a function body is anchored. An
+1. **Through domains.** Each iteration over a collection whose domain is temporal is anchored, as
+   under [The `Temporal` trait and capability](#the-temporal-trait-and-capability).
+2. **Within a body.** The checker records whether each value in a function body is anchored. An
    element of a collection whose domain is temporal is anchored. An expression's value is anchored
    where one of its operands or arguments is anchored. In a sequential context, each statement after
    an anchored statement is anchored. A call is anchored where its position is temporal or one of
-   its arguments is anchored. Signatures do not change. So when a function uses an element and
-   returns a value derived from it, temporality does not propagate to the caller.
-3. **In signatures.** A function type also records whether its result is anchored. The compiler
-   infers it like a `causes` clause. It uses a variable where the arguments' temporality propagates
-   to the result. A function that uses an element then propagates the element's temporality to its
-   caller.
+   its arguments is anchored.
 
-The second encoding is the proposal. It accepts every use of an element within a body, and it
-changes no signature. When a caller needs an element's temporality, the function takes the element
-as an argument.
+**[Open]** — whether and how types track temporality. `Temporal` asks only whether at least one
+event anchors a computation, so a type need not say which events. Scheduling and
+[Stable values](#stable-values) need the events themselves, and the compiler derives them from
+dataflow. A function type could record whether its result is anchored. The compiler would infer it
+like a `causes` clause, with a variable where the arguments' temporality propagates to the result.
+Without it, the checker does not see temporality that reaches a caller through a function's result.
 
 #### Positions are domains
 
@@ -660,11 +652,10 @@ arrive. An external call's arguments have to be fixed by the events that anchor 
 transaction pins the arguments, or a rule limits the arguments to values that those events fix.
 
 Under [Temporality propagates](#temporality-propagates), the arrival of every request is an event
-that anchors `len(reqs)`, including the arrival of later requests. So `len(reqs)` waits for the end
-of `reqs`, which may not end. It is written `await len(reqs)` ([Completion](#completion)). An
-external call that uses it in the iteration for `r` waits for the end of `reqs`. The call waits
-until its arguments are fixed. So the arguments need no separate rule. Whether a transaction may pin
-a live value instead remains open.
+that anchors `len(reqs)`, including the arrival of later requests. So an external call that uses
+`len(reqs)` in the iteration for `r` runs after every request has arrived. Its arguments are fixed
+by then, so they need no separate rule. Whether a transaction may pin a live value instead remains
+open.
 
 ### Consequences of the temporal model
 
@@ -738,10 +729,8 @@ def tagged(D, xs: D |=> T) -> D |=> (T, Tag): ...
 
 `tagged(server::requests)` returns a collection over the source's domain. So iterating the result is
 anchored. An aggregate uses every element of its input. So the temporality of all of them propagates
-to its result, and a call that uses the result runs after the last event that anchors them. See
-[Temporality propagates](#temporality-propagates). An unbounded input may have no last event. So an
-aggregate over an unbounded input may not end. A computation that uses its result writes it with
-`await`. See [Completion](#completion).
+to its result, and a call that uses the result runs after every event that anchors them. See
+[Temporality propagates](#temporality-propagates).
 
 ## Completion
 
@@ -1130,8 +1119,8 @@ is lost.
    The name of the command that runs a script.
 3. **The std audit.** Which std APIs require `InOrder`. The table under
    [Which functions require `InOrder`](#which-functions-require-inorder) is the starting point.
-4. **The mechanism for `Temporal`.** Whether it is a trait on domains or a property that the
-   compiler tracks. Where the checker records how temporality propagates to values. See
+4. **How types track temporality.** Whether `Temporal` is a trait on domains or a property that the
+   compiler tracks. Whether a function type records that its result is anchored. See
    [Temporality propagates](#temporality-propagates).
 5. **The name `Temporal`.** Temporal is also the name of a durable-execution product. A reader may
    take `requires Temporal` for an integration with it. "Time-anchored" was also proposed.
