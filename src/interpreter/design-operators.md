@@ -926,12 +926,15 @@ of a record field, has not arrived. The selector states only the rows it holds: 
 arrives is the input's statement of its keys, so over an outer live source the selected collection
 stays open until that source's rows are complete.
 
-A level's statement need not name every complete key it holds. A held key is also complete where
-`Tile::to_guard` names its value whole (`TileGuard::whole_keys`): a held scalar, a collection value
-whose own level states it complete beneath the key, or a record row whose fields completed in
-separate deliveries, none of which states the row. `Tile::complete_keys` reads both sources, and
-`Tile::complete_key_set` answers the same question one key at a time. An operator deciding whether
-a held key is complete reads one of them, not `domain_predicate`.
+A level's statement need not name every complete path it holds. A held path is also complete where
+`Tile::to_guard` names its value whole (`TileGuard::whole_keys` at the outermost level): a path whose
+value is a scalar, a collection value whose own level states it complete beneath the path, or a
+record row whose fields completed in separate deliveries, none of which states the row.
+`Tile::complete_paths_at` reads both sources at a level: the paths `completion_at` states, and the
+held paths the guard names whole. `Tile::complete_keys` is its answer at the outermost level, and
+`Tile::complete_key_set` answers the same question there one key at a time. An operator deciding
+whether a held path is complete reads one of them rather than the statement alone, as `MapResult`
+does to settle an argument and `VariantWrap` does before it wraps a payload in cell layout.
 
 ## The notification contract
 
