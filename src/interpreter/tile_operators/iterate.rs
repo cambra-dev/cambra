@@ -389,6 +389,10 @@ impl TileProducer for IterateExtentProducer {
         tile.remove_guarded(TileGuard::Function(FunctionGuard::Domain(
             direct.released.clone(),
         )));
+        // A release accumulates its region into the producer's base before `release_impl` adds it
+        // to `direct.released`, and a pull on another thread can fall between the two. The base's
+        // region, read after the pull began, holds every release that region misses.
+        tile.remove_guarded(self.obsolete_guard());
         tile
     }
 
@@ -777,6 +781,34 @@ mod projection_tests {
         head.release(keys_between(0, 3));
         let rest = head.read_in_pipeline(head.tiling().universal_guard());
         assert_eq!(positions(&rest), (4..10).collect::<Vec<_>>());
+    }
+
+    /// A pull that falls between a release's update of the base and its `release_impl` answers
+    /// none of the released positions.
+    #[test]
+    fn a_pull_inside_a_release_answers_none_of_its_positions() {
+        let head = head(Extent::uint_range(10));
+        *head
+            .base()
+            .obsolete_guard
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = keys_between(0, 3);
+        let answer = head.get(head.tiling().universal_guard());
+        let Tile::DataFunction {
+            domain, deleted, ..
+        } = &answer
+        else {
+            panic!("a collection of positions, got {answer:?}")
+        };
+        let Tile::Scalar(ColumnValue::UInts(keys)) = domain.as_ref() else {
+            panic!("unexpected key type")
+        };
+        let mut live: Vec<u64> = (0..keys.len())
+            .filter(|at| !deleted.contains(*at))
+            .map(|at| keys[at])
+            .collect();
+        live.sort_unstable();
+        assert_eq!(live, (4..10).collect::<Vec<_>>());
     }
 
     #[test]
