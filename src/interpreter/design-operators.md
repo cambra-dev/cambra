@@ -272,7 +272,7 @@ Tiles use predicates to state domain completeness; guards use them to select reg
 | `True` | All values. Universal predicate; identity under `intersect`. |
 | `False` | No values. Empty predicate; annihilator under `intersect`. |
 | `Intervals(IntervalSet<Value>)` | A scalar key's admitted values, clamped to the type's range. `Predicate::at_or_below(v)` builds the prefix `≤ v`, the upper-bound streaming signal, and `Predicate::below(v)` the strict one. Never built over records. |
-| `Record(fields)` | A componentwise predicate over a record key: one predicate per field, with AND semantics. |
+| `Record` | Independent field regions form a factorized record. An interval index represents correlations between fields. |
 | `Or(arms)` | Union of the arms' regions. `flatten_or` removes nested `Or` nodes, joins two `Intervals` arms into one, joins compatible componentwise arms, and removes contained arms. When an operation keeps normalized arms, only new, clipped, or merged arms need checking. |
 | `Qualified { enclosing, here }` | Keys admitted by `here` under paths admitted by `enclosing`. See [Qualified predicates](#qualified-predicates). |
 | `Union { tags, rest }` | Predicate for each named tag of an `Extent::Union`; Boolean `rest` applies to every unnamed tag. |
@@ -423,10 +423,23 @@ remaining components. An incremental union rechecks new, clipped, or merged arms
 other survivors. Unchanged arms were already normalized against each other. It does not find every possible product representation: three or more
 arms can jointly cover one product even when no pair combines.
 
+A correlated record index tests its fields in a fixed order. Each edge covers an interval
+between two ordered cuts and selects the suffix for the remaining fields. Boolean, signed and
+unsigned integer, and string fields have native cuts. Materialized nested records, tagged
+values, and unit use dense slots sorted by their recursive field or tag coordinates. Only
+reachable slots survive a set operation, so permuting rows or combining the same batches in
+different orders gives the same index. Equal suffixes can share storage. If every field is
+independent, the result becomes a factorized predicate.
+
+Intersection and subtraction can restrict an index to existing slots. Union can reuse the index
+when the other region fits its coordinates. Algebra that needs additional values outside those
+coordinates falls back to structural products. Consumers that traverse alternatives also expand
+the index into disjoint products. Collection and function values have no ordered coordinate here.
+
 A **prefix** of a lexicographic order is a staircase of componentwise predicates: `≤ (𝑎, 𝑏)` is
 `{_0 < 𝑎} ∪ {_0 = 𝑎, _1 ≤ 𝑏}`. `domain_prefix` builds one across levels, one qualified arm per
 level, and `Predicate::at_or_below` builds one across a record key's fields. An interval is
-never built over record values, so a record key has only the componentwise algebra. A level keyed
+never built over record values, so a record prefix uses the field order. A level keyed
 by a nested loop's `(outer, inner)` pairs is released as a prefix, and a cartesian product's keys
 are stated per field, because its factors grow independently; the two meet under the same rules
 as any two componentwise predicates.
