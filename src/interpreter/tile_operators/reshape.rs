@@ -219,7 +219,14 @@ fn inverse_permutation(permutation: &[usize]) -> Vec<usize> {
 /// (`src/interpreter/design-operators.md`, "Componentwise predicates and prefixes"), so it permutes
 /// one componentwise predicate at a time.
 fn permute_componentwise(pred: &Predicate, permutation: &[usize]) -> Predicate {
-    match pred.expanded_record().as_ref() {
+    if let Some(arms) = pred.alternatives() {
+        return Predicate::union_all(
+            arms.iter()
+                .map(|arm| permute_componentwise(arm, permutation))
+                .collect(),
+        );
+    }
+    match pred {
         Predicate::True | Predicate::False => pred.clone(),
         // A field the record does not name is unconstrained.
         Predicate::Record(RecordPredicate::Factorized(fields)) => Predicate::record(
@@ -230,11 +237,6 @@ fn permute_componentwise(pred: &Predicate, permutation: &[usize]) -> Predicate {
                     let field = fields.get(&tuple_field(from)).cloned();
                     (tuple_field(at), field.unwrap_or(Predicate::True))
                 })
-                .collect(),
-        ),
-        Predicate::Or(arms) => Predicate::flatten_or(
-            arms.iter()
-                .map(|arm| permute_componentwise(arm, permutation))
                 .collect(),
         ),
         p => unreachable!(
@@ -276,14 +278,21 @@ fn tuple_field_index(field: &str) -> usize {
 /// A predicate `{a: {x: P1, y: P2}, b: P3}` on the nested domain becomes
 /// `{_0: P1, _1: P2, _2: P3}` on the flat domain.
 fn flatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)]) -> Predicate {
-    match pred.expanded_record().as_ref() {
+    if let Some(arms) = pred.alternatives() {
+        return Predicate::union_all(
+            arms.iter()
+                .map(|arm| flatten_predicate(arm, field_map))
+                .collect(),
+        );
+    }
+    match pred {
         Predicate::True | Predicate::False => pred.clone(),
         Predicate::Record(RecordPredicate::Factorized(outer_preds)) => {
             // Distribute a flattened field's alternatives, keeping sibling fields fixed.
             for (name, inner) in field_map {
                 if inner.is_some()
                     && let Some(field) = outer_preds.get(name)
-                    && let Predicate::Or(arms) = field.expanded_record().as_ref()
+                    && let Some(arms) = field.alternatives()
                 {
                     return Predicate::union_all(
                         arms.iter()
@@ -324,11 +333,6 @@ fn flatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)])
         }
         // A region of records is a union of componentwise predicates, and flattening acts one
         // componentwise predicate at a time.
-        Predicate::Or(arms) => Predicate::flatten_or(
-            arms.iter()
-                .map(|arm| flatten_predicate(arm, field_map))
-                .collect(),
-        ),
         p => panic!("FlattenTupleDomain: unsupported domain predicate: {p:?}"),
     }
 }
@@ -337,7 +341,14 @@ fn flatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)])
 ///
 /// Inverse of [`flatten_predicate`]; used when propagating release guards upstream.
 fn unflatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)]) -> Predicate {
-    match pred.expanded_record().as_ref() {
+    if let Some(arms) = pred.alternatives() {
+        return Predicate::union_all(
+            arms.iter()
+                .map(|arm| unflatten_predicate(arm, field_map))
+                .collect(),
+        );
+    }
+    match pred {
         Predicate::True | Predicate::False => pred.clone(),
         Predicate::Record(RecordPredicate::Factorized(flat_preds)) => {
             let mut outer_groups: HashMap<SmolStr, HashMap<SmolStr, Predicate>> = HashMap::new();
@@ -365,12 +376,6 @@ fn unflatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)
             }
             Predicate::record(result)
         }
-        Predicate::Or(preds) => Predicate::flatten_or(
-            preds
-                .iter()
-                .map(|p| unflatten_predicate(p, field_map))
-                .collect(),
-        ),
         p => panic!("FlattenTupleDomain: unsupported flat predicate: {p:?}"),
     }
 }

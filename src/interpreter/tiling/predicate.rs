@@ -347,13 +347,24 @@ impl Predicate {
         }
     }
 
-    /// Expose an index as a union of disjoint products. Explicit predicates,
-    /// including an existing union and its arms, are borrowed unchanged.
-    pub(crate) fn expanded_record(&self) -> std::borrow::Cow<'_, Self> {
+    /// Alternatives for consumers visiting one product at a time. Disjoint products
+    /// from a trie may still join each other and are not a normalized Or.
+    pub(crate) fn alternatives(&self) -> Option<std::borrow::Cow<'_, [Self]>> {
         match self {
             Self::Record(RecordPredicate::Indexed(t)) => {
-                std::borrow::Cow::Owned(Self::Or(t.products()))
+                Some(std::borrow::Cow::Owned(t.products()))
             }
+            Self::Or(arms) => Some(std::borrow::Cow::Borrowed(arms)),
+            _ => None,
+        }
+    }
+
+    /// Normalize without rebuilding the same index when algebra requires structural domains.
+    fn structural_region(&self) -> std::borrow::Cow<'_, Self> {
+        match self {
+            Self::Record(RecordPredicate::Indexed(t)) => std::borrow::Cow::Owned(
+                Self::normalize_changes(t.products().into_iter().map(|p| (p, true))),
+            ),
             _ => std::borrow::Cow::Borrowed(self),
         }
     }
@@ -1121,11 +1132,9 @@ impl Predicate {
                 let (enclosing, here) = self.split_qualification();
                 let halves =
                     HashMap::from([(SmolStr::from(fields.0), ()), (SmolStr::from(fields.1), ())]);
-                let expanded = here.expanded_record();
-                let arms = match expanded.as_ref() {
-                    Self::Or(arms) => arms.as_slice(),
-                    one => std::slice::from_ref(one),
-                };
+                let arms = here
+                    .alternatives()
+                    .unwrap_or_else(|| std::borrow::Cow::Borrowed(std::slice::from_ref(here)));
                 arms.iter()
                     .map(|pair| {
                         let mut split = pair.split_record(&halves);
@@ -2734,11 +2743,11 @@ mod tests {
     fn a_prefix_of_a_record_key_is_a_staircase_of_records() {
         let prefix = Predicate::at_or_below(pair(1, 0));
         assert_eq!(
-            prefix.expanded_record().as_ref(),
-            &Predicate::Or(vec![
+            prefix.alternatives().unwrap().as_ref(),
+            &[
                 record_pred(&[("_0", uint_intervals(&[0])), ("_1", Predicate::True)]),
                 record_pred(&[("_0", uint_intervals(&[1])), ("_1", uint_intervals(&[0]))]),
-            ])
+            ]
         );
         assert!(
             prefix.contains(&pair(0, 9)),

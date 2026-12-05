@@ -499,9 +499,7 @@ pub(crate) fn extract_predicate(pred: &Predicate, path: &[TilePathStep]) -> Pred
         };
     }
 
-    let expanded = pred.expanded_record();
-    let pred = expanded.as_ref();
-    if let Predicate::Or(arms) = pred {
+    if let Some(arms) = pred.alternatives() {
         return Predicate::flatten_or(
             arms.iter()
                 .map(|arm| extract_predicate(arm, path))
