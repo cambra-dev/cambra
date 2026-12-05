@@ -337,15 +337,17 @@ pub(crate) fn materialize_collections(tile: Tile) -> Tile {
             Tile::Scalar(ColumnValue::Variants(
                 runs.into_iter()
                     .map(|(from, to)| {
-                        Value::Function(
-                            (from..to)
-                                .filter(|i| !deleted.contains(*i))
-                                .map(|i| FuncBinding {
-                                    input: domain.index_at(i),
-                                    output: inner.index_at(i),
-                                })
-                                .collect(),
-                        )
+                        let mut bindings: Vec<FuncBinding> = (from..to)
+                            .filter(|i| !deleted.contains(*i))
+                            .map(|i| FuncBinding {
+                                input: domain.index_at(i),
+                                output: inner.index_at(i),
+                            })
+                            .collect();
+                        // In input order, which is the collection's position order, so two
+                        // tables compare by walking them (`Value`'s `PartialOrd`).
+                        bindings.sort_by(crate::interpreter::types::input_order);
+                        Value::Function(bindings)
                     })
                     .collect(),
             ))

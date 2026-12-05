@@ -338,6 +338,9 @@ pub enum InferError {
     /// is not a collection, which the compiler does not carry as an exception yet
     /// ([`crate::ccl::capabilities::uncompiled_exception_part`]).
     ExceptionHoldsAFunction { ty: String },
+    /// A checked lookup whose value, of type `value`, holds a collection, which the lookup
+    /// operator does not carry as its `some` payload yet.
+    LookupAnswerHoldsACollection { value: Box<Type> },
     /// A function returning a function that has `item`, which names a variable the
     /// returning function binds.
     EscapesItsVariable { item: String, every: bool },
@@ -722,6 +725,16 @@ pub enum InferError {
         /// The operator or trait function with no applicable instance, printed in the message.
         at: String,
     },
+    /// Two collections compared where a part of theirs satisfies no instance of the
+    /// comparison's trait: their positions, or their values (`docs/chl-spec.md`, "Equality and
+    /// order"). One collection alone is one whose positions are not known.
+    CollectionsNotComparable {
+        trait_: String,
+        part: crate::ccl::infer::solver::traits::CollectionPart,
+        collections: Vec<Type>,
+        /// The operator compared at, printed in the message.
+        at: String,
+    },
     /// A checked lookup into a collection whose positions no key is known to compare with: a
     /// collection whose positions are not known, or a concatenation, whose positions are tagged
     /// with the part they come from (`docs/chl-spec.md`, "3.9 Subscript and attribute access").
@@ -955,49 +968,12 @@ impl InferError {
             });
             (error, types.into_inner())
         }
-        fn same_type(a: &Type, b: &Type) -> bool {
-            use crate::ccl::ty::{TypeKind, WitnessId, WitnessRenaming, free_witness_refs};
-            fn bindings(ty: &Type, out: &mut Vec<(WitnessId, TypeKind)>) {
-                if let Type::Fun { fun_kind, .. } = ty {
-                    out.extend(
-                        fun_kind
-                            .witnesses()
-                            .iter()
-                            .map(|w| (*w.id(), w.type_kind())),
-                    );
-                }
-                ty.walk_children(|child| bindings(child, out));
-            }
-            let free = |ty: &Type| {
-                free_witness_refs(ty, &[])
-                    .into_iter()
-                    .collect::<std::collections::BTreeSet<_>>()
-            };
-            if free(a) != free(b) {
-                return false;
-            }
-            let (mut left, mut right) = (Vec::new(), Vec::new());
-            bindings(a, &mut left);
-            bindings(b, &mut right);
-            if left.len() != right.len() {
-                return false;
-            }
-            let renaming: WitnessRenaming = right
-                .iter()
-                .zip(&left)
-                .map(|((b, _), (a, _))| (*b, *a))
-                .collect();
-            let b = b.rename_witnesses(&renaming);
-            let mut kinds = Vec::new();
-            bindings(&b, &mut kinds);
-            a == &b && left.iter().zip(kinds).all(|((_, a), (_, b))| *a == b)
-        }
         let ((left, left_types), (right, right_types)) = (identity(self), identity(other));
         if left_types.len() != right_types.len()
             || !left_types
                 .iter()
                 .zip(&right_types)
-                .all(|(a, b)| same_type(a, b))
+                .all(|(a, b)| a.same_with_witnesses(b))
         {
             return false;
         }
@@ -1120,6 +1096,10 @@ impl InferError {
                 accepted.iter_mut().for_each(&mut each);
             }
             InferError::LookupPositionsNotComparable { collection, .. } => each(collection),
+            InferError::LookupAnswerHoldsACollection { value } => each(value),
+            InferError::CollectionsNotComparable { collections, .. } => {
+                collections.iter_mut().for_each(&mut each)
+            }
             InferError::UnsatisfiableOperand { requirements } => {
                 requirements.iter_mut().for_each(&mut each_requirement)
             }
@@ -1865,6 +1845,12 @@ impl std::fmt::Debug for InferError {
                 f,
                 "an exception of type `{ty}`, which holds a function, is not compiled yet"
             ),
+            InferError::LookupAnswerHoldsACollection { value } => write!(
+                f,
+                "a checked lookup whose value has type `{}`, which holds a collection, is not \
+                 compiled yet",
+                w.ty(&crate::ccl::ccl_utils::strip_refinements(value))
+            ),
             InferError::ExceptTakesPart { clause, raised } => write!(
                 f,
                 "this `except {clause}` would catch some exceptions of type `{raised}` and not \
@@ -2011,6 +1997,36 @@ impl std::fmt::Debug for InferError {
                      the only type accepted there is {accepted}",
                     position + 1,
                 )
+            }
+            InferError::CollectionsNotComparable {
+                trait_,
+                part,
+                collections,
+                at,
+            } => {
+                use crate::ccl::infer::solver::traits::CollectionPart;
+                match (part, collections.as_slice()) {
+                    (_, [collection]) => write!(
+                        f,
+                        "No {trait_} instance for {at}: the positions of {} are not known to be \
+                         comparable",
+                        w.ty(collection)
+                    ),
+                    (part, [one, other]) => {
+                        let part = match part {
+                            CollectionPart::Positions => "positions",
+                            CollectionPart::Values => "values",
+                        };
+                        write!(
+                            f,
+                            "No {trait_} instance for {at}: the {part} of {} and the {part} of \
+                             {} are not comparable",
+                            w.ty(one),
+                            w.ty(other)
+                        )
+                    }
+                    _ => unreachable!("a collection comparison names one or two collections"),
+                }
             }
             InferError::LookupPositionsNotComparable {
                 collection,

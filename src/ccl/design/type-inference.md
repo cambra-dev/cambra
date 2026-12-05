@@ -955,18 +955,21 @@ as the variable's position as well as the suspension's, and an occurrence is rec
 
 A bare variable and an open variant demand are not answers. The first answer that resolves fully
 wins; with none, the first answer with an unresolved position inside it does, which is what an upper
-bound to a partly known shape gives. Where the variable's trait obligations watch it, an answer that
-is not a base they accept, a product or a function among them, is not used
-(`accepted_position_type`): the site's fallback applies, and the conflict between the variable's
-reads and its context is reported where the two meet. An unobservable constructor argument
-constrained only by an open variant demand first looks for a closed type at its position. With none,
-the arms in the demand give a closed candidate, which the pin checks against its bounds. A variable
-met again while its own answer is being computed contributes nothing, which ends the recursion at a
-cycle. Each variable's answer is computed once per question, and a variable met again, through
-another holder or at another position of the same one, reuses it, unless the answer was computed
-while a cycle through a variable still being asked about was cut short: that answer is computed
-again on each path that meets it. Each upper bound is resolved as its own position, for the reason
-[The collapse happens at the position](#the-collapse-happens-at-the-position) gives.
+bound to a partly known shape gives. Where trait obligations watch the variable, the answer is used
+only if each of them accepts it (`accepted_position_type`). An obligation accepts a base among its
+candidates' types at that position, a product or a variant its comparison rule can still take, and a
+collection its structural rule can still take. A comparison also requires the components or the
+entries to compare by value (`TraitObligation::accepts_pin`). Where an obligation refuses the
+answer, the site's fallback applies, and the conflict between the variable's reads and its context
+is reported where the two meet. An unobservable constructor argument constrained only by an open
+variant demand first looks for a closed type at its position. With none, the arms in the demand give
+a closed candidate, which the pin checks against its bounds. A variable met again while its own
+answer is being computed contributes nothing, which ends the recursion at a cycle. Each variable's
+answer is computed once per question, and a variable met again, through another holder or at another
+position of the same one, reuses it, unless the answer was computed while a cycle through a variable
+still being asked about was cut short: that answer is computed again on each path that meets it.
+Each upper bound is resolved as its own position, for the reason [The collapse happens at the
+position](#the-collapse-happens-at-the-position) gives.
 
 The second kind covers every join. A conditional's branches, a list literal's elements and a
 polymorphic call's arguments each record their types as lower bounds on one variable. The recursion
@@ -984,13 +987,16 @@ The solver records a lower bound only on the variable that receives it, so `𝛼
 occurring in `𝑉`'s bound. Lower bounds are pushed from several places in the solver and in
 freshening, so the occurrence is indexed where it is read. `OccurrenceIndex` takes each walk's tree
 as roots, its node types and binder slots, and the first question after that sweeps the bounds
-reachable from them. Each variable occurring in a lower bound is indexed under the variable holding
-that bound and the position, with the bound's substitution applied. A variable is swept once, so a
-lower bound recorded on it afterwards is not indexed. The bounds this misses are the ones
-`specialize_use` adds when it pins a clone to its use: the use's variables were swept with the
-program's tree, and a clone variable occurring in a bound they receive then is not found through
-that occurrence. Such a variable's answer comes from its other occurrences and its upper bounds, or,
-with none, from the site's fallback, and the pin is still checked by `constrain_subtype`.
+reachable from them. An edge `𝛼 <: 𝑉` carries the watches of `𝑉` down to `𝛼` (`link_watches`). The
+sweep also visits the operands of the trait obligations watching each variable it reaches, so it
+finds a `𝑉` that is such an operand when no type of the tree holds `𝑉`. Each variable occurring in a
+lower bound is indexed under the variable holding that bound and the position, with the bound's
+substitution applied. A variable is swept once, so a lower bound recorded on it afterwards is not
+indexed. The bounds this misses are the ones `specialize_use` adds when it pins a clone to its use:
+the use's variables were swept with the program's tree, and a clone variable occurring in a bound
+they receive then is not found through that occurrence. Such a variable's answer comes from its
+other occurrences and its upper bounds, or, with none, from the site's fallback, and the pin is
+still checked by `constrain_subtype`.
 
 ##### When the pins run
 
@@ -4427,9 +4433,11 @@ Data-domain disagreement is retained separately from function-kind disagreement.
 Materialization reports `DomainJoinConflict` for incompatible domains and `KindConflict`
 for incompatible function kinds. A single surviving sum preserves its binder IDs.
 
-Nested joins of boxed conditionals flatten their enumerated candidates. A candidate is a
-domain, not itself a sum; `Witness::formed` asserts this. This does not permit nested
-introduction through `box(box(xs))`, since the outer call requires a plain collection.
+Nested joins of boxed conditionals flatten the alternatives of the binder for that collection.
+A candidate is the type of a domain, which can itself be a sum. For a boxed map with list keys,
+the outer witness selects the key type. Each key carries its own list witness within that
+type. Opening the outer sum preserves the key type's binders. `box(box(xs))` introduces no nested
+sum, since the input to `box` is a plain collection.
 
 #### Which `Case` a site realizes, and what a leg instantiates
 
@@ -5145,6 +5153,24 @@ The call's type is a variable, so the annotation names its own binder. A depende
 codomain reads the source's binder, and the annotation's codomain variable is minted in the scope
 of the binder it names, which the codomain edge renames the source's to.
 
+### Collection equality reads two independent comparison types
+
+`Equatable` admits two data functions when their respective position types and value types
+satisfy `Equatable`. The collection rule waits for data-function shapes at both operand
+positions. Each contribution supplies a pair of [comparison types](#comparison-types) for its
+positions and its values. A witness kind supplies the comparison types of each admissible
+alternative. The obligation compares the two pairs componentwise, through ordinary trait
+obligations. It does not draw a subtype edge between the collections' actual domains.
+
+Function kinds remain part of this comparison view: a nested data function must remain a data
+function. A compute function cannot answer the structural rule. The product and base rules
+remain disjoint from the collection rule. An explicit requirement over two collection types
+decomposes through the same pairs.
+
+A nominal instance with a repeated type parameter compares the type arguments with bound
+witness ids aligned (`Type::same_with_witnesses`). The kinds and free witness
+references still have to agree.
+
 ### A lookup compares the positions at their own types
 
 The checked-lookup rule emits the compiler-internal structural requirement
@@ -5184,7 +5210,7 @@ A contribution arriving at a position is one of six things, and each has its own
 | a **base** or a **nominal type** | `Int`, `Two(Int)` | narrows the candidate set by its head, and by a nominal type's arguments where the instances differ below it ([An instance's arguments](#an-instances-arguments)) |
 | **not determined yet** | a variable, a hole, a `Feed` place whose payload arrives separately | nothing to say |
 | a **product** | a tuple, a record | answered componentwise by a structural trait, rejected by every other ([A product is answered off the table](#a-product-is-answered-off-the-table)) |
-| a **collection** | a function, a sum, a read of a feed | answered as itself by `Iterable` or `Indexable`, rejected by every other trait ([A collection is answered off the table](#a-collection-is-answered-off-the-table)) |
+| a **collection** | a function, a sum, a read of a feed | answered as itself by `Iterable` or `Indexable`; for `Equatable`, compared through positions and values ([A collection is answered off the table](#a-collection-is-answered-off-the-table)) |
 | **determined, and none of these** | a variant | rejected — no instance accepts it ([What the tables hold](#what-the-tables-hold)) |
 | a **type parameter** | `T` in `def f(T, x: T)` | answered by a `requires` assumption naming it; otherwise its bound is offered in its place, and with no bound, `MissingRequirement` ([type-parameters.md, "Obligations under assumptions"](type-parameters.md#obligations-under-assumptions)) |
 
@@ -5192,10 +5218,10 @@ A trait reads a feed only through a read of it, whose type is the feed's read vi
 function. A feed is therefore a collection to `Iterable` and to `Indexable`, and a `Feed` place
 passed as a handle determines nothing to any trait.
 
-A variant's rejection, and a collection's by every trait without the collection rule, is not
-silence, because "no base here" is true of both it and the second row. A collection that merely
-failed to narrow would leave `[1, 2] == [3, 4]` well-typed: a comparison has no associated position
-to strand, so nothing downstream would object either.
+A variant's rejection, and a collection's by every other trait, is not silence, because "no base
+here" is true of both it and the second row. A collection that merely failed to narrow would leave
+`[1, 2] < [3, 4]` well-typed: a comparison has no associated position to strand, so nothing
+downstream would object either.
 
 A position that stays in the second row for the whole program — nothing ever determines it — is not a rejection either. Its obligation simply never narrows, and the variable is reported as unresolved rather than as a missing instance.
 
@@ -6224,16 +6250,16 @@ not a write-through place; this does not relax the restriction on writable argum
 #### Arm facts
 
 An arm of a `match` naming the constructors of a nominal type `N` knows which constructor built
-the value it matched. For a scrutinee `𝑠` that is a term (`smt::is_term`), the arm
+the value it matched. For a scrutinee `𝑠` that a type may state (`smt::type_may_state`), the arm
 `case N::c(𝑣):` holds two **arm facts** (`nominal::arm_facts`): `𝑠 ▷ ctor_is(N::c)`, and
 `(𝑠 ▷ ctor_payload(N::c)) == 𝑣` when `c` takes an argument. A default arm `case _:` holds
 `not (𝑠 ▷ ctor_is(N::c))` for each constructor `c` that an arm before it names
 (`nominal::default_arm_facts`). A `match` arm has no guard, so an arm before the default one
-rejects exactly the values its constructor did not build. A scrutinee that is no term cannot be
-restated without copying a program into a type, and its arms hold none. Passes after inference
-read each arm's facts off the typed `Case` (`nominal::typed_case_facts`). The term grammar is
-closed under substitution, so a scrutinee that a `let`'s discharge or an inlined call rewrites,
-`o` to `Option::some(r)`, keeps its facts.
+rejects exactly the values its constructor did not build. A scrutinee that a type may not state
+cannot be restated without copying a program into a type, and its arms hold none. Passes after
+inference read each arm's facts off the typed `Case` (`nominal::typed_case_facts`). The grammar is
+closed under substituting an expression in it for a name, so a scrutinee that a `let`'s discharge
+or an inlined call rewrites to such an expression, `o` to `Option::some(r)`, keeps its facts.
 
 The facts hold in `Γ` while the arm is typed and checked. Emission and the post-inference checks
 add them through `Typing::assuming`, coalescing through `ResolvingScope`, and inlining through
@@ -6256,12 +6282,15 @@ binds (`derived_case_refinement`). `Option::unwrap_or` is
 `match 𝑝.0 { Option::some(𝑣) → 𝑣; Option::none → 𝑝.1 }`, and its result is refined by
 `(𝑝.0 ▷ ctor_is(Option::some) and __elem == 𝑝.0 ▷ ctor_payload(Option::some)) or
 (𝑝.0 ▷ ctor_is(Option::none) and __elem == 𝑝.1)`. A default arm contributes its arm facts, the
-negation of each tag an arm before it names. A `match` with an arm whose body is not a term (`smt::is_term`) states nothing
-of its result: copying an arbitrary body into a type would copy a program into it. An arm that
-writes or feeds is no term, so the refinement stays off the `match`es the mutability phases rewrite
-into guards (`tag_case_to_guard_case`), whose re-derived type would lack it. The term grammar is
-closed under substituting a term for a name, so inlining does not change whether a `match` states
-its result.
+negation of each tag an arm before it names. A `match` with an arm whose body a type may not
+state (`smt::type_may_state`) states nothing of its result: copying an arbitrary body into a type
+would copy a program into it. A type may not state an arm that writes or feeds, so the refinement
+stays off the `match`es the mutability phases rewrite into guards (`tag_case_to_guard_case`), whose
+re-derived type would lack it. The grammar is closed under substituting an expression in it for a
+name, so such a substitution does not change whether a `match` states its result. Inlining that
+moves a definiens outside the grammar into the list elements that read its binder drops each
+refinement of a value that reads the binder outside a list literal (`inline::forget_in_types`), so
+the type a `match` recorded agrees with the one the check after inlining derives.
 
 #### Unreachable arms
 
@@ -6269,8 +6298,8 @@ A `match` naming the constructors of `N` may omit a constructor that the scrutin
 rules out. Lowering checks only that the arms name constructors of one type. Inference checks
 coverage. With no default arm, each constructor `c` that no arm names must be refuted
 (`Typing::refutes`): `Γ`, with the fact `𝑠 ▷ ctor_is(N::c)` added, entails `false`. A constructor
-that is not refuted is `InferError::UnhandledConstructors`. A scrutinee that is no term refutes
-nothing, so its `match` names every constructor.
+that is not refuted is `InferError::UnhandledConstructors`. A scrutinee that a type may not state
+refutes nothing, so its `match` names every constructor.
 
 `match o: case Option::some(v): v` is exhaustive for `o : {Option(T) where not _.is_none()}`. It
 is rejected for `o : Option({Int where False})`: the payload's refinement holds only under the

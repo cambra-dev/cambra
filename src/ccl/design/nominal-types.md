@@ -448,9 +448,16 @@ alone states its constructors (`NominalDecl::is_option`). The encoding, the arm 
 coverage proof of a `match` hold for every nominal type (`type-inference.md`,
 [Arm facts](type-inference.md#arm-facts)). Trait
 selection and the passes after inlining do not yet read a refined value of any other type. The
-argument `𝑎` is stated only when it is a term (`smt::is_term`), as the arm facts and a `match`'s
-derived refinement state only terms: any other argument would copy a program into the type. The
-solver drops what it cannot read of a term, as it drops any antecedent outside its fragment.
+argument `𝑎` is stated only when a type may state it (`smt::type_may_state`), as the arm facts
+and a `match`'s derived refinement state only what a type may state: any other argument would copy
+a program into the type. A type may state `box` of what it may state. Inlining moves a definiens
+into the list elements that read its binder and discharges the binder in every type in the
+binder's scope (`inline::discharge_in_types`), so the element `Option::some(box([1]))` and its
+list's element type both state `box([1])`. Where a type may not state the definiens, as for the
+aggregate in `[Option::some(sum([1, 2]))]`, inlining first drops each refinement of a value that
+reads the binder outside a list literal (`inline::forget_in_types`), so neither type states the
+payload, as the check after inlining derives. A type's copy of the list moves with the list.
+The solver drops what it cannot read of `𝑎`, as it drops any antecedent outside its fragment.
 
 The payload is stated with `==`, which is `Equatable`'s, and a predicate can become a term
 (`compile_refinement_predicates`). `Option(T)` therefore requires `Equatable(T, T)`, which `std`

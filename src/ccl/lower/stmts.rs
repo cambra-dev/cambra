@@ -3771,6 +3771,12 @@ fn requirement_satisfiable(
     instances: &crate::ccl::infer::solver::traits::InstanceTable,
 ) -> bool {
     use crate::ccl::infer::solver::traits::{apply_unifier, unifier};
+    if assoc.is_empty()
+        && below.is_empty()
+        && let Some(holds) = by_comparison_rule(trait_, args, instances)
+    {
+        return holds;
+    }
     let by_rule = trait_.structural_rule_admits(args, assoc)
         && below.iter().all(|(name, bound)| {
             !trait_.reads_collections()
@@ -3794,6 +3800,75 @@ fn requirement_satisfiable(
                 })
             })
         })
+}
+
+/// Whether a comparison rule can satisfy the requirement `trait_(args)`, where one reads
+/// them: a product by its components, paired by field, and two collections by their entries
+/// ([`expand_requirement`]). A type parameter beside a product or a collection is one that a
+/// use can instantiate at a comparable one. `None` where no comparison rule reads `args`.
+fn by_comparison_rule(
+    trait_: &crate::ccl::infer::solver::traits::Trait,
+    args: &[Type],
+    instances: &crate::ccl::infer::solver::traits::InstanceTable,
+) -> Option<bool> {
+    use crate::ccl::infer::solver::Solver;
+    use crate::ccl::infer::solver::traits::{
+        collection_comparison_holds, collection_comparison_views, product_components,
+        product_fields, product_shape,
+    };
+    let is_param = |a: &Type| matches!(a, Type::Param(_));
+    let is_collection = |a: &Type| matches!(a.peel_refinements(), Type::Fun { .. });
+    if trait_.compares_collections() && args.iter().any(is_collection) {
+        let [left, right] = args else {
+            return Some(false);
+        };
+        let mut solver = Solver::new();
+        let mut comparable =
+            |c: &Type| is_param(c) || collection_comparison_views(&mut solver, c).is_some();
+        if !comparable(left) || !comparable(right) {
+            return Some(false);
+        }
+        if is_param(left) || is_param(right) {
+            return Some(true);
+        }
+        return Some(collection_comparison_holds(
+            &mut solver,
+            left,
+            right,
+            &mut |_, a, b| {
+                requirement_satisfiable(trait_, &[a.clone(), b.clone()], &[], &[], instances)
+            },
+        ));
+    }
+    if trait_.is_structural() && args.iter().any(is_product) {
+        let products: Vec<&Type> = args.iter().filter(|a| is_product(a)).collect();
+        if !args.iter().all(|a| is_product(a) || is_param(a))
+            || !products.iter().all(|a| trait_.admits_product(a))
+        {
+            return Some(false);
+        }
+        let shape = product_shape(products[0]);
+        if products.iter().any(|a| product_shape(a) != shape) {
+            return Some(false);
+        }
+        if args.iter().any(is_param) {
+            return Some(true);
+        }
+        return Some(shape.iter().all(|field| {
+            let at_field: Vec<Type> = args
+                .iter()
+                .map(|a| {
+                    let i = product_fields(a)
+                        .iter()
+                        .position(|f| f == field)
+                        .expect("every operand has the shape's fields");
+                    product_components(a)[i].clone()
+                })
+                .collect();
+            requirement_satisfiable(trait_, &at_field, &[], &[], instances)
+        }));
+    }
+    None
 }
 
 /// The error for a requirement no instance satisfies, at `span`.
@@ -3823,6 +3898,56 @@ fn expand_requirement(
     out: &mut Vec<Rc<crate::ccl::ty::TraitRequirement>>,
 ) -> Result<(), LoweringError> {
     let unsatisfiable = |args: &[Type]| unsatisfiable_requirement(&trait_, args, span);
+    if trait_.compares_collections()
+        && args
+            .iter()
+            .any(|a| matches!(a.peel_refinements(), Type::Fun { .. }))
+    {
+        use crate::ccl::infer::solver::{Solver, traits::collection_comparison_views};
+        let [left, right] = args.as_slice() else {
+            return Err(unsatisfiable(&args));
+        };
+        let mut solver = Solver::new();
+        if let (Some(mut left), Some(_)) = (
+            collection_comparison_views(&mut solver, left),
+            collection_comparison_views(&mut solver, right),
+        ) {
+            while let Some(a) = left.next(&mut solver) {
+                let mut right = collection_comparison_views(&mut solver, right)
+                    .expect("the operand's comparison view exists");
+                while let Some(b) = right.next(&mut solver) {
+                    expand_requirement(
+                        trait_.clone(),
+                        vec![a.clone(), b],
+                        Vec::new(),
+                        span,
+                        check.reborrow(),
+                        out,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        // Like a product against a parameter, a collection against a parameter can be
+        // satisfied at a use where that parameter denotes a comparable collection.
+        let possible = |collection: &Type, parameter: &Type, solver: &mut Solver| {
+            matches!(parameter, Type::Param(p) if !mentions_param(collection, &[p.id]))
+                && collection_comparison_views(solver, collection).is_some()
+        };
+        if possible(left, right, &mut solver) || possible(right, left, &mut solver) {
+            out.push(Rc::new(crate::ccl::ty::TraitRequirement {
+                trait_,
+                args,
+                terms: Vec::new(),
+                effect_assoc: Vec::new(),
+                assoc,
+                binders: Vec::new(),
+                at: Some(span),
+            }));
+            return Ok(());
+        }
+        return Err(unsatisfiable(&args));
+    }
     if trait_.is_structural() && args.iter().any(is_product) {
         if !args.iter().all(|a| trait_.admits_product(a)) {
             return Err(unsatisfiable(&args));

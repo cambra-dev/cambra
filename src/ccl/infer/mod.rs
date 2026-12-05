@@ -537,6 +537,24 @@ pub(super) fn map_constrain_err(
                 at: ctx_label.to_string(),
             }
         }
+        ConstrainError::CollectionsNotComparable {
+            trait_,
+            part,
+            collections,
+            ..
+        } => InferError::CollectionsNotComparable {
+            trait_: trait_.to_string(),
+            part,
+            // The refinements a collection's values carry are no part of whether they compare.
+            collections: collections
+                .iter()
+                .map(|c| {
+                    let c = coalesce_for_error(solver, c);
+                    crate::ccl::ccl_utils::strip_refinements_in(solver, &c)
+                })
+                .collect(),
+            at: ctx_label.to_string(),
+        },
         ConstrainError::MethodCall(error) => *error,
         ConstrainError::NoTraitInstance {
             trait_,
@@ -1730,6 +1748,7 @@ fn attempt_run(
     // Which exceptions each `try` catches depends on their types, which emission has now
     // finished constraining; every check reading labels below sees what is left.
     errors.extend(sub_ctx.uncompiled_exceptions());
+    errors.extend(sub_ctx.uncompiled_lookup_answers());
     errors.extend(sub_ctx.settle_catches());
     let schemes = sub_ctx.written_schemes();
     errors.extend(

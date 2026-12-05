@@ -309,6 +309,59 @@ impl CheckCtx {
             }
             return Ok(None);
         }
+        if trait_.compares_collections()
+            && let [one, other] = operand_types
+            && operand_types
+                .iter()
+                .any(|ty| matches!(ty.peel_refinements(), Type::Fun { .. }))
+        {
+            // Check the two settled collection types by the same structural requirements
+            // that inference delivered. A computation is not a collection.
+            let requirement = crate::ccl::ty::TraitRequirement {
+                trait_: trait_.clone(),
+                args: vec![(*one).clone(), (*other).clone()],
+                terms: Vec::new(),
+                effect_assoc: Vec::new(),
+                assoc: Vec::new(),
+                binders: Vec::new(),
+                at: None,
+            };
+            if !crate::ccl::infer::solver::traits::entailed(
+                &mut self.solver,
+                &requirement,
+                &[],
+                &self.instances,
+            ) {
+                let error = match crate::ccl::infer::solver::traits::failing_collection_part(
+                    &mut self.solver,
+                    &trait_,
+                    one,
+                    other,
+                    &self.instances,
+                ) {
+                    Some((part, collections)) => InferError::CollectionsNotComparable {
+                        trait_: trait_.to_string(),
+                        part,
+                        collections: collections
+                            .iter()
+                            .map(|c| strip_refinements_in(&mut self.solver, c))
+                            .collect(),
+                        at: at(),
+                    },
+                    // A computation compared with a collection.
+                    None => InferError::NoTraitInstance {
+                        trait_: trait_.to_string(),
+                        position: 0,
+                        found: Box::new((*one).clone()),
+                        accepted: Vec::new(),
+                        at: at(),
+                    },
+                };
+                let located = self.raise(error);
+                self.errors.push(located);
+            }
+            return Ok(None);
+        }
         // A nominal type compares by value where the program declares the instance.
         if trait_.is_structural()
             && let [one, other] = operand_types
@@ -318,7 +371,7 @@ impl CheckCtx {
             let other_base = strip_refinements_in(&mut self.solver, other);
             // Inference compares at the common nominal instance. Covariant arguments
             // can carry different subtypes at the two operands.
-            let common = if one_base == other_base {
+            let common = if one_base.same_with_witnesses(&other_base) {
                 Some(one_base)
             } else if !crate::ccl::subst::type_contains_infer(&one_base)
                 && !crate::ccl::subst::type_contains_infer(&other_base)

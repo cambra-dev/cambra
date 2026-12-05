@@ -67,6 +67,7 @@ mod helpers;
 mod iterate;
 mod lookup;
 mod map;
+mod materialize;
 pub(crate) mod morsels;
 #[cfg(test)]
 mod program_run_tests;
@@ -89,6 +90,7 @@ pub use helpers::*;
 pub use iterate::*;
 pub use lookup::*;
 pub use map::*;
+pub(crate) use materialize::MaterializeValue;
 pub use reading::*;
 pub use reshape::*;
 pub use scalar::*;
@@ -1684,7 +1686,7 @@ fn names_collection_keys(guard: &TileGuard) -> bool {
 ///
 /// # Panics
 ///
-/// When a cut is needed and a held key has no order, such as a function value.
+/// When a cut is needed and a held key has no position order, such as a compute function.
 pub(crate) fn cut_at_keys(
     guard: &TileGuard,
     held: impl IntoIterator<Item = Value>,
@@ -1712,7 +1714,7 @@ pub(crate) fn cut_at_keys(
 ///
 /// # Panics
 ///
-/// When a cut is needed and a held key has no order, such as a function value.
+/// When a cut is needed and a held key has no position order, such as a compute function.
 pub(crate) fn cut_region_at_keys(
     region: &Predicate,
     held: impl IntoIterator<Item = Value>,
@@ -1727,7 +1729,7 @@ pub(crate) fn cut_region_at_keys(
     if keys.len() <= rows {
         return vec![region.clone()];
     }
-    if let Some(key) = keys.iter().find(|key| !has_order(key)) {
+    if let Some(key) = keys.iter().find(|key| !key.has_position_order()) {
         panic!("a collection is cut into morsels in key order, which the key {key:?} has none of");
     }
     keys.sort_by(|a, b| {
@@ -1743,17 +1745,6 @@ pub(crate) fn cut_region_at_keys(
         // Each cut takes its key once, in increasing index order.
         |i| std::mem::replace(&mut keys[i as usize], Value::Unit),
     )
-}
-
-/// Whether `key` has an order among the keys of its type: every value but a function, as
-/// `Value`'s `partial_cmp` orders them.
-fn has_order(key: &Value) -> bool {
-    match key {
-        Value::Function(_) | Value::ComputableFunction(_) => false,
-        Value::Record(fields) => fields.values().all(has_order),
-        Value::Union { inner, .. } => has_order(inner),
-        _ => true,
-    }
 }
 
 /// The region `region` of a collection's outermost keys over `domain`, cut before each of `cuts`,
@@ -4901,7 +4892,8 @@ mod tests {
     }
 }
 
-/// Whether every key of `extent` has an order ([`has_order`]): no key holds a function value.
+/// Whether every key of `extent` has an order ([`Value::has_position_order`]): no key holds a
+/// function value.
 pub(crate) fn keys_have_order(extent: &Extent) -> bool {
     match extent {
         Extent::Function { .. } => false,

@@ -188,6 +188,9 @@ pub(super) struct InferCtx {
     /// Each `raise`'s node and the type of what it raises, which must be one the compiler carries
     /// as an exception ([`InferCtx::uncompiled_exceptions`]).
     effect_raises: Vec<(NodeId, Type)>,
+    /// Each checked lookup's node and the type of the value it answers, which must hold no
+    /// collection ([`InferCtx::uncompiled_lookup_answers`]).
+    lookup_answers: Vec<(NodeId, Type)>,
     /// What lowering marks each marked node as: an expression statement, which an inert one
     /// is refused among, or a sink binding, whose contributions cause `AffectWorld`.
     pub(super) marks: HashMap<NodeId, crate::ccl::lower::Mark>,
@@ -1011,6 +1014,7 @@ impl InferCtx {
             capability_transactions: Vec::new(),
             capability_tries: Vec::new(),
             effect_raises: Vec::new(),
+            lookup_answers: Vec::new(),
             marks: HashMap::new(),
             selector: Default::default(),
             selection: None,
@@ -1054,6 +1058,26 @@ impl InferCtx {
                     },
                     *site,
                 ))
+            })
+            .collect()
+    }
+
+    /// An error at each checked lookup whose value's type, once emission has resolved it, holds
+    /// a collection. The lookup operator carries one scalar column as the `some` payload of a
+    /// streamed collection, so it has no payload for a value with positions of its own.
+    pub(super) fn uncompiled_lookup_answers(&mut self) -> Vec<LocatedInferError> {
+        self.lookup_answers
+            .iter()
+            .filter_map(|(site, ty)| {
+                let ty = crate::ccl::infer::solve::resolve_var_type(&mut self.solver, ty).ok()?;
+                holds_a_collection(&ty).then(|| {
+                    LocatedInferError::new(
+                        InferError::LookupAnswerHoldsACollection {
+                            value: Box::new(ty),
+                        },
+                        *site,
+                    )
+                })
             })
             .collect()
     }
@@ -5653,6 +5677,10 @@ impl Typing for InferCtx {
         self.fresh()
     }
 
+    fn record_lookup_answer(&mut self, site: NodeId, ty: &Type) {
+        self.lookup_answers.push((site, ty.clone()));
+    }
+
     fn record_raise(&mut self, site: NodeId, ty: &Type) {
         self.effect_raises.push((site, ty.clone()));
         self.record_capability(Capability::Causes(Effect::Raise(
@@ -6398,6 +6426,18 @@ fn mark_constant_family_holes(solver: &mut Solver, body: &Type, param: &smol_str
         );
     }
     body.walk_children(|c| mark_constant_family_holes(solver, c, param));
+}
+
+/// Whether a value of type `ty` holds a collection: is one, or has one among its components,
+/// fields, arms' payloads or a nominal type's arguments.
+fn holds_a_collection(ty: &Type) -> bool {
+    match ty {
+        Type::Refinement(base, _) => holds_a_collection(base),
+        Type::Tuple(ts) | Type::Nominal(_, ts) => ts.iter().any(holds_a_collection),
+        Type::Record(fs) => fs.iter().any(|(_, t)| holds_a_collection(t)),
+        Type::Variant(tags, _) => tags.iter().any(|(_, t)| holds_a_collection(t)),
+        _ => ty.is_collection(),
+    }
 }
 
 #[cfg(test)]

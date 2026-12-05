@@ -343,14 +343,229 @@ fn a_proven_lookup_in_a_function() {
     );
 }
 
-/// The general optional lookup currently has to satisfy Option's payload requirement.
-#[test]
-fn a_checked_lookup_with_collection_values_requires_payload_equality() {
+/// The lookup operator carries one scalar column as its `some` payload, so a checked lookup
+/// whose value holds a collection is refused by inference, under `cambra check` as well.
+#[rstest::rstest]
+#[case::nested_lists(
+    indoc! {r#"
+        xss = [[1, 2], [3, 4]]
+        xss[int_to_uint(1)]
+    "#},
+    "Array(2, Int)"
+)]
+#[case::boxed_values(
+    indoc! {r#"
+        m = map([1: box([1, 2])])
+        m[2] == Option::some(box([1, 2]))
+    "#},
+    "Box(Array(2, Int))"
+)]
+fn a_checked_lookup_with_collection_values_is_not_converted(
+    #[case] code: &str,
+    #[case] value: &str,
+) {
     check_compile_error(
-        indoc! {r#"
-            xss = [[1, 2], [3, 4]]
-            xss[int_to_uint(1)]
-        "#},
-        "No Equatable instance",
+        code,
+        &format!(
+            "a checked lookup whose value has type `{value}`, which holds a collection, is not \
+             compiled yet"
+        ),
     );
+}
+
+#[rstest::rstest]
+#[case::same_values("[1, 2] == [1, 2]", true)]
+#[case::different_values("[1, 2] == [1, 3]", false)]
+#[case::different_domains("[1] != [1, 2]", true)]
+#[case::maps("map([1: 10, 2: 20]) == map([2: 20, 1: 10])", true)]
+#[case::different_map_keys("map([1: 10, 2: 20]) == map([2: 10, 3: 20])", false)]
+#[case::nested("[[1, 2], [3, 4]] == [[1, 2], [3, 4]]", true)]
+#[case::nested_mismatch("[[1, 2], [3, 4]] != [[1, 2], [3, 5]]", true)]
+#[case::record("(a=1, b=[2, 3]) == (a=1, b=[2, 3])", true)]
+#[case::boxed("box([1, 2]) == box([1, 2])", true)]
+#[case::mixed("box([1, 2]) == [1, 2]", true)]
+#[case::generic(indoc! {r#"
+    def eq(a, b):
+        a == b
+    eq([1, 2], [1, 2])
+"#}, true)]
+#[case::abstract_list(indoc! {r#"
+    def eq(a: List(Int), b: List(Int)):
+        a == b
+    eq(box([1, 2]), box([1, 2]))
+"#}, true)]
+#[case::options("Option::some(box([1, 2])) == Option::some(box([1, 2]))", true)]
+#[case::streamed_options("Option::some([1, 2]) == Option::some([1, 2])", true)]
+fn collection_equality_runtime(#[case] code: &str, #[case] expected: bool) {
+    check_scalar(code, Value::Bool(expected));
+}
+
+#[rstest::rstest]
+#[case::explicit_collection_requirement(indoc! {r#"
+    def equal(T, U, a: List(T), b: List(U)) => Bool requires Equatable(List(T), List(U)):
+        a == b
+    equal(box([1, 2]), box([1, 2]))
+"#})]
+#[case::explicit_collection_parameter_requirement(indoc! {r#"
+    def equal(T, U, a: List(T), b: U) => Bool requires Equatable(List(T), U):
+        a == b
+    equal(box([1, 2]), box([1, 2]))
+"#})]
+#[case::collection_as_map_key(indoc! {r#"
+    xs = box([1, 2])
+    m = map([xs: 10, box([3, 4]): 20])
+    m[box([1, 2])] == Option::some(10)
+"#})]
+#[case::collection_key_stream(indoc! {r#"
+    m = map([box([1, 2]): 10, box([3, 4]): 20])
+    sum([m[k].unwrap_or(0) for k in [box([3, 4]), box([1, 2])]]) == 30
+"#})]
+#[case::collection_as_set_key(indoc! {r#"
+    xs = [box([1, 2]), box([1, 2]), box([2, 3])]
+    sum([1 for x in set(xs)]) == 2
+"#})]
+#[case::collection_values_per_row(indoc! {r#"
+    sum([1 for row in [[1, 2], [1, 3], [1, 2]] if row == [1, 2]]) == 2
+"#})]
+#[case::map_literal_argument_matched_in_a_payload(indoc! {r#"
+    def f(m):
+        match Option::some(m):
+            case Option::some(v): v
+            case Option::none: m
+    f(map([1: 10])) == map([1: 10])
+"#})]
+#[case::set_literal_argument_matched_in_a_payload(indoc! {r#"
+    def f(m):
+        match Option::some(m):
+            case Option::some(v): v
+            case Option::none: m
+    f(set([1, 2])) == set([2, 1])
+"#})]
+#[case::an_option_of_a_list_written_as_a_type(indoc! {r#"
+    def f(x: Option(List(Int))) => Bool:
+        x.is_none()
+    not f(Option::some(box([1, 2])))
+"#})]
+#[case::an_option_of_a_map_written_as_a_type(indoc! {r#"
+    def f(x: Option(Map(Int, Int))) => Bool:
+        x.is_none()
+    not f(Option::some(box(map([1: 2]))))
+"#})]
+#[case::an_option_of_a_tuple_written_as_a_type(indoc! {r#"
+    def f(x: Option({Int, Int})) => Bool:
+        x.is_none()
+    not f(Option::some((1, 2)))
+"#})]
+#[case::a_type_requiring_equality_of_a_list(indoc! {r#"
+    type P(T) requires Equatable(T, T) = T
+    def f(x: P(List(Int))) => Int:
+        1
+    f(P::new(box([1, 2]))) == 1
+"#})]
+fn collection_equality_additional_uses(#[case] code: &str) {
+    check_scalar(code, Value::Bool(true));
+}
+
+/// Two `Option`s holding a map a function received compare by their entries, whether the map is
+/// a literal argument, a let-bound map, or a boxed one.
+#[rstest::rstest]
+#[case::literal_argument("wrap(map([1: 10])) == wrap(map([1: 10]))")]
+#[case::let_bound(indoc! {r#"
+    a = map([1: 10])
+    wrap(a) == wrap(a)
+"#})]
+#[case::boxed(indoc! {r#"
+    a = box(map([1: 10]))
+    wrap(a) == wrap(a)
+"#})]
+#[ignore = "aborts the test binary: `==`'s Equatable obligation carries the map's key-membership \
+            refinement, which names the A-normalization temp of `wrap`'s argument, onto a \
+            variable outside that temp's scope"]
+fn options_of_a_map_argument_compare_by_entries(#[case] comparison: &str) {
+    let wrap = indoc! {r#"
+        def wrap(m):
+            Option::some(m)
+    "#};
+    check_scalar(&format!("{wrap}{comparison}"), Value::Bool(true));
+}
+
+#[rstest::rstest]
+#[case::singleton("box(map([box([1,2]): 10]))[box([1,2])].unwrap_or(0)", 10)]
+#[case::different_lengths(
+    "box(map([box([1]): 10, box([1,2]): 20]))[box([1,2])].unwrap_or(0)",
+    20
+)]
+fn a_boxed_map_can_use_boxed_collections_as_keys(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+/// An `Option` holding a collection compared with `Option::none`.
+///
+/// No value reaches the payload of `Option::none`, so it takes the type of its position, which the
+/// instance for `Option` compares with the other payload: the collection
+/// (`src/ccl/design/type-inference.md`, "The type of a position"). The cases reach that position
+/// through a binding, an annotation and a function's parameter.
+#[rstest::rstest]
+#[case::boxed_list("Option::some(box([1, 2])) == Option::none")]
+#[case::list("Option::some([1, 2]) == Option::none")]
+#[case::bound(indoc! {r#"
+    x = Option::none
+    y = Option::some(box([1, 2]))
+    x == y
+"#})]
+#[case::annotated(indoc! {r#"
+    x: Option(List(Int)) = Option::some(box([1, 2]))
+    x == Option::none
+"#})]
+#[case::annotated_parameter(indoc! {r#"
+    def f(o: Option(List(Int))) => Bool:
+        o == Option::none
+    f(Option::some(box([1, 2])))
+"#})]
+#[case::parameter(indoc! {r#"
+    def f(o) => Bool:
+        o == Option::none
+    f(Option::some(box([1, 2])))
+"#})]
+#[case::payload_parameter(indoc! {r#"
+    def f(o: List(Int)) => Bool:
+        Option::some(o) == Option::none
+    f(box([1, 2]))
+"#})]
+fn an_option_of_a_collection_compared_with_none(#[case] code: &str) {
+    check_scalar(code, Value::Bool(false));
+}
+
+/// An `Option` holding a map compared with `Option::none`. Inference reads a capability variable
+/// outside the run that minted it, and the assertion in `own_capability` panics while panicking,
+/// which aborts the process.
+#[test]
+#[ignore = "aborts the test binary: a capability variable is read outside the run that minted it"]
+fn an_option_of_a_map_compared_with_none() {
+    check_scalar(
+        "Option::some(map([1: 2])) == Option::none",
+        Value::Bool(false),
+    );
+}
+
+/// A conditional choosing between maps keyed by boxed lists is a sum whose candidates are
+/// themselves refined sums: the key type of `map([box([1]): 10])` is one.
+///
+/// Inference accepts both reads. Realizing the conditional erases every determined `box` in an
+/// arm, the keys' boxes included, while the leg keeps the site's joined key type, so the planned
+/// tree fails its check. A conditional whose arms hold boxed lists as values fails the same way:
+/// `if c: box([box([1])]) else: box([box([1, 2]), box([3])])`.
+#[rstest::rstest]
+#[case::looked_up("pick(1 == 2)[box([1, 2])].unwrap_or(0) == 20")]
+#[case::iterated("sum([1 for kv in pick(1 == 2)]) == 2")]
+#[should_panic(expected = "a plain collection reached a sum")]
+fn a_conditional_choosing_maps_keyed_by_boxed_lists(#[case] read: &str) {
+    let pick = indoc! {r#"
+        def pick(c: Bool):
+            if c:
+                box(map([box([1]): 10]))
+            else:
+                box(map([box([1, 2]): 20, box([3]): 30]))
+    "#};
+    check_scalar(&format!("{pick}{read}"), Value::Bool(true));
 }
