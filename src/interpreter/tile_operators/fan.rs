@@ -714,7 +714,9 @@ impl ZipProducer {
                 let mut standing: Vec<Predicate> = Vec::new();
                 for (arm, mut filtered) in tiles.into_iter().enumerate() {
                     for depth in 1..self.level.index() {
-                        let stated = filtered.values_at(CurryLevel::new(depth)).level_statement();
+                        // What the levels above state counts too: a merge drops a statement
+                        // beneath a path an enclosing level states.
+                        let stated = filtered.completion_at(CurryLevel::new(depth));
                         match standing.get_mut(depth - 1) {
                             Some(meet) => *meet = meet.intersect(&stated),
                             None => standing.push(stated),
@@ -901,13 +903,7 @@ impl ZipProducer {
                     .iter()
                     .any(|i| i.tiling().values_at(self.level).holds_a_level())
                 {
-                    let Tile::DataFunction {
-                        domain_predicate, ..
-                    } = out.values_at(rows_level)
-                    else {
-                        unreachable!("the pair stands beneath a collection")
-                    };
-                    let vouched = paired.union(domain_predicate);
+                    let vouched = paired.union(&out.completion_at(rows_level));
                     qualify_beneath(out.values_at_mut(self.level), &vouched);
                 }
                 out
