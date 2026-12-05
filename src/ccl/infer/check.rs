@@ -300,13 +300,47 @@ impl CheckCtx {
             }
             return Ok(None);
         }
+        if trait_.compares_collections()
+            && let [one, other] = operand_types
+            && operand_types
+                .iter()
+                .any(|ty| matches!(ty.peel_refinements(), Type::Fun { .. }))
+        {
+            // Check the two settled collection types by the same structural requirements
+            // that inference delivered. A computation is not a collection.
+            let requirement = crate::ccl::ty::TraitRequirement {
+                trait_: trait_.clone(),
+                args: vec![(*one).clone(), (*other).clone()],
+                terms: Vec::new(),
+                effect_assoc: Vec::new(),
+                assoc: Vec::new(),
+                binders: Vec::new(),
+                at: None,
+            };
+            if !crate::ccl::infer::solver::traits::entailed(
+                &mut self.solver,
+                &requirement,
+                &[],
+                &self.instances,
+            ) {
+                let located = self.raise(InferError::NoTraitInstance {
+                    trait_: trait_.to_string(),
+                    position: 0,
+                    found: Box::new((*one).clone()),
+                    accepted: Vec::new(),
+                    at: at(),
+                });
+                self.errors.push(located);
+            }
+            return Ok(None);
+        }
         // A nominal type compares by value where the program declares the instance.
         if trait_.is_structural()
             && let [one, other] = operand_types
             && let Type::Nominal(..) = strip_refinements_in(&mut self.solver, one)
         {
             if strip_refinements_in(&mut self.solver, one)
-                == strip_refinements_in(&mut self.solver, other)
+                .same_modulo_witness_binders(&strip_refinements_in(&mut self.solver, other))
                 && compares_by_value(&mut self.solver, &trait_, one, &[], &self.instances)
             {
                 return Ok(None);

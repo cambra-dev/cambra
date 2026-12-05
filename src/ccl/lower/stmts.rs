@@ -3908,6 +3908,56 @@ fn expand_requirement(
     out: &mut Vec<Rc<crate::ccl::ty::TraitRequirement>>,
 ) -> Result<(), LoweringError> {
     let unsatisfiable = |args: &[Type]| unsatisfiable_requirement(&trait_, args, span);
+    if trait_.compares_collections()
+        && args
+            .iter()
+            .any(|a| matches!(a.peel_refinements(), Type::Fun { .. }))
+    {
+        use crate::ccl::infer::solver::{Solver, traits::collection_comparison_views};
+        let [left, right] = args.as_slice() else {
+            return Err(unsatisfiable(&args));
+        };
+        let mut solver = Solver::new();
+        if let (Some(mut left), Some(_)) = (
+            collection_comparison_views(&mut solver, left),
+            collection_comparison_views(&mut solver, right),
+        ) {
+            while let Some(a) = left.next(&mut solver) {
+                let mut right = collection_comparison_views(&mut solver, right)
+                    .expect("the operand's comparison view exists");
+                while let Some(b) = right.next(&mut solver) {
+                    expand_requirement(
+                        trait_.clone(),
+                        vec![a.clone(), b],
+                        Vec::new(),
+                        span,
+                        check.reborrow(),
+                        out,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        // Like a product against a parameter, a collection against a parameter can be
+        // satisfied at a use where that parameter denotes a comparable collection.
+        let possible = |collection: &Type, parameter: &Type, solver: &mut Solver| {
+            matches!(parameter, Type::Param(p) if !mentions_param(collection, &[p.id]))
+                && collection_comparison_views(solver, collection).is_some()
+        };
+        if possible(left, right, &mut solver) || possible(right, left, &mut solver) {
+            out.push(Rc::new(crate::ccl::ty::TraitRequirement {
+                trait_,
+                args,
+                terms: Vec::new(),
+                effect_assoc: Vec::new(),
+                assoc,
+                binders: Vec::new(),
+                at: Some(span),
+            }));
+            return Ok(());
+        }
+        return Err(unsatisfiable(&args));
+    }
     if trait_.is_structural() && args.iter().any(is_product) {
         if !args.iter().all(|a| trait_.admits_product(a)) {
             return Err(unsatisfiable(&args));

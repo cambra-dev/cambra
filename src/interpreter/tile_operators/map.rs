@@ -10,8 +10,8 @@ use crate::interpreter::operator_graph::value;
 use crate::interpreter::{FieldPath, tuple_field};
 use crate::{
     interpreter::{
-        ColumnValue, Consumer, DataSourceDomainExtentImpl, Extent, Projection, SubscribeContext,
-        Value, shared_consumer,
+        ColumnValue, Consumer, DataSourceDomainExtentImpl, Extent, FunctionDef, Projection,
+        SubscribeContext, Value, shared_consumer,
     },
     pretty_graph::VizOptions,
     pretty_tree::InspectNode,
@@ -778,6 +778,40 @@ impl MapResultProducer {
             },
             _ => None,
         };
+        if let Some(FunctionDef::BinOp(crate::interpreter::BinOpKind::Compare(
+            op @ (crate::interpreter::CompareKind::Equals
+            | crate::interpreter::CompareKind::NotEquals),
+        ))) = kernel
+            && input_tile.values_at(level).holds_a_level()
+        {
+            input_tile
+                .values_at_mut(level)
+                .retain_declared_fields(f_domain_extent);
+            let answers = crate::interpreter::collection_equality::compare_rows(&input_tile, level);
+            let keep: Vec<bool> = answers.iter().map(Option::is_some).collect();
+            if let Some(above) = level.enclosing() {
+                let paths = input_tile.row_paths_at(level.index());
+                let complete = input_tile.completion_at(above);
+                let withheld: Vec<&[Value]> = paths
+                    .iter()
+                    .zip(&keep)
+                    .filter(|(path, keep)| !**keep && !complete.contains_path(path))
+                    .map(|(path, _)| path.as_slice())
+                    .collect();
+                input_tile.withhold(above, &keep, &withheld);
+            }
+            input_tile.unfollow_values_at(level);
+            let equals = *op == crate::interpreter::CompareKind::Equals;
+            *input_tile.values_at_mut(level) = Tile::Scalar(ColumnValue::Bools(
+                answers
+                    .into_iter()
+                    .flatten()
+                    .map(|answer| answer == equals)
+                    .collect(),
+            ));
+            input_tile.state_held_values_complete();
+            return input_tile;
+        }
         if let Some(keep) = kernel.and_then(|f| f.input_selection(input_tile.values_at(level))) {
             retain_readable_arguments(&mut input_tile, level, &keep);
         }
@@ -1914,6 +1948,64 @@ mod tests {
             level: CurryLevel::new(level),
         };
         map.read_in_pipeline(output.universal_guard())
+    }
+
+    #[test]
+    fn collection_equality_decides_only_ready_rows() {
+        let rows = Predicate::point(Value::UInt(0));
+        let groups = |values| {
+            Tile::grouped(
+                vec![0, 1, 2],
+                Tile::uints_from_rows([0, 0, 0]),
+                Box::new(Tile::from_ints(values)),
+                Predicate::True.qualified_by(&rows, 0),
+                BitSet::new(),
+            )
+        };
+        let pairs = Tile::tuple(vec![groups(vec![1, 2, 3]), groups(vec![1, 2, 4])]);
+        let input = Tile::data_function(
+            Tile::uints_from_rows([0, 1, 2]),
+            Box::new(pairs),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let uint = Extent::Base(BaseType::UInt);
+        let group = Tiling::data_function(uint.clone(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let pair = Tiling::tuple(&[group.clone(), group]);
+        let boolean = Extent::Base(BaseType::Bool);
+        let function_tiling = Tiling::cells(Extent::Function {
+            domain: Box::new(pair.extent()),
+            codomain: Box::new(boolean.clone()),
+        });
+        let function = Tile::single(Value::ComputableFunction(FunctionDef::BinOp(
+            crate::interpreter::BinOpKind::Compare(crate::interpreter::CompareKind::Equals),
+        )));
+        let output = Tiling::data_function(uint.clone(), Tiling::cells(boolean));
+        let out = read_test_map(
+            input,
+            Tiling::data_function(uint, pair),
+            function,
+            function_tiling,
+            &output,
+            1,
+        );
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            domain_predicate,
+            ..
+        } = out
+        else {
+            panic!("a stream of Boolean results");
+        };
+        assert_eq!(*domain, Tile::uints_from_rows([0, 2]));
+        assert_eq!(
+            *codomain,
+            Tile::Scalar(ColumnValue::Bools(vec![true, false]))
+        );
+        assert!(domain_predicate.contains(&Value::UInt(0)));
+        assert!(!domain_predicate.contains(&Value::UInt(1)));
+        assert!(domain_predicate.contains(&Value::UInt(2)));
     }
 
     #[test]
