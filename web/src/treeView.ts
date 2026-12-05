@@ -9,7 +9,7 @@
 // ancestors so they are visible.
 
 import type { Resolved, Store } from "./store";
-import { el } from "./dom";
+import { el, scrollWithin } from "./dom";
 import type { IrChild, IrNode } from "./types";
 
 // Auto-expand the tree to this depth; deeper nodes start collapsed but usable.
@@ -116,9 +116,12 @@ export class TreeView {
   private nextOrder = 0;
   private noAnchorNotice: HTMLElement | null = null;
   private readonly root: HTMLElement;
+  /** What scrolls the tree: the element it is drawn into. */
+  private readonly scroller: HTMLElement;
 
   constructor(parent: HTMLElement, store: Store, paneId: string, rootId: number) {
     this.store = store;
+    this.scroller = parent;
     this.paneId = paneId;
     this.nodeById = store.indicesFor(paneId)?.nodeById ?? new Map();
     const root = el("div", "tree-root");
@@ -334,6 +337,6 @@ export class TreeView {
 
     // Not this pane if the gesture happened here: the reader is looking at the
     // row they clicked, so scrolling it is the one motion they did not ask for.
-    if (resolved.origin !== this.paneId) topmost?.row.scrollIntoView({ block: "start" });
+    if (resolved.origin !== this.paneId && topmost) scrollWithin(this.scroller, topmost.row, "start");
   }
 }

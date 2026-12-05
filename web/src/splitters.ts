@@ -34,6 +34,57 @@ export const KEY_STEP = 16;
  */
 export type Axis = "row" | "column";
 
+/** How far `key` moves a focused divider on `axis`: `KEY_STEP` either way, or 0. */
+export function arrowDelta(axis: Axis, key: string): number {
+  const [back, forward] = axis === "row" ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
+  return key === back ? -KEY_STEP : key === forward ? KEY_STEP : 0;
+}
+
+/**
+ * Follow a drag of `divider` along `axis` from the press `e`. `move` gets the
+ * distance from the press at most once a frame, and `end` gets it on release.
+ * A press that did not move ends with no call to `end`.
+ *
+ * The distance is from where the pointer was pressed, so the divider moves as
+ * far as the pointer does rather than jumping to put its edge under it.
+ */
+export function trackDrag(
+  divider: HTMLElement,
+  axis: Axis,
+  e: PointerEvent,
+  move: (delta: number) => void,
+  end: (delta: number) => void,
+): void {
+  e.preventDefault();
+  divider.setPointerCapture?.(e.pointerId);
+  divider.classList.add("dragging");
+  document.body.classList.add(`resizing-${axis}`);
+  const at = (ev: PointerEvent) => (axis === "row" ? ev.clientX : ev.clientY);
+  const origin = at(e);
+  let latest = origin;
+  let frame = 0;
+  const moved = (ev: PointerEvent) => {
+    latest = at(ev);
+    if (frame !== 0) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      move(latest - origin);
+    });
+  };
+  const release = () => {
+    if (frame !== 0) cancelAnimationFrame(frame);
+    divider.removeEventListener("pointermove", moved);
+    divider.removeEventListener("pointerup", release);
+    divider.removeEventListener("pointercancel", release);
+    divider.classList.remove("dragging");
+    document.body.classList.remove(`resizing-${axis}`);
+    if (latest !== origin) end(latest - origin);
+  };
+  divider.addEventListener("pointermove", moved);
+  divider.addEventListener("pointerup", release);
+  divider.addEventListener("pointercancel", release);
+}
+
 export class Split {
   private readonly dividers: HTMLElement[];
 
@@ -92,9 +143,7 @@ export class Split {
       this.host.changed();
     });
     d.addEventListener("keydown", (e) => {
-      const [back, forward] =
-        this.axis === "row" ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
-      const delta = e.key === back ? -KEY_STEP : e.key === forward ? KEY_STEP : 0;
+      const delta = arrowDelta(this.axis, e.key);
       if (delta === 0) return;
       e.preventDefault();
       const drag = this.begin(i);
@@ -124,40 +173,18 @@ export class Split {
     if (e.button !== 0) return;
     const drag = this.begin(i);
     if (!drag) return;
-    e.preventDefault();
-    divider.setPointerCapture?.(e.pointerId);
-    divider.classList.add("dragging");
-    document.body.classList.add(`resizing-${this.axis}`);
-    // The pointer's position at the press, so the divider moves by how far the
-    // pointer has, rather than jumping to put its edge under the pointer.
-    const at = (ev: PointerEvent) => (this.axis === "row" ? ev.clientX : ev.clientY);
-    const origin = at(e);
-    let latest = origin;
-    let frame = 0;
-    const move = (ev: PointerEvent) => {
-      latest = at(ev);
-      if (frame !== 0) return;
-      frame = requestAnimationFrame(() => {
-        frame = 0;
-        this.show(drag.moveTo(latest - origin));
-      });
-    };
-    const release = () => {
-      if (frame !== 0) cancelAnimationFrame(frame);
-      divider.removeEventListener("pointermove", move);
-      divider.removeEventListener("pointerup", release);
-      divider.removeEventListener("pointercancel", release);
-      divider.classList.remove("dragging");
-      document.body.classList.remove(`resizing-${this.axis}`);
-      // A press that did not move changes nothing, even beside a pane already
-      // under `CLOSE_BELOW` in a small window.
-      if (latest === origin) return;
-      this.show(drag.moveTo(latest - origin));
-      this.finish(drag);
-    };
-    divider.addEventListener("pointermove", move);
-    divider.addEventListener("pointerup", release);
-    divider.addEventListener("pointercancel", release);
+    // A press that did not move changes nothing, even beside a pane already
+    // under `CLOSE_BELOW` in a small window.
+    trackDrag(
+      divider,
+      this.axis,
+      e,
+      (delta) => this.show(drag.moveTo(delta)),
+      (delta) => {
+        this.show(drag.moveTo(delta));
+        this.finish(drag);
+      },
+    );
   }
 
   /** Draw a drag in progress, tinting the pane that would close. */

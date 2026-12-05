@@ -2,8 +2,9 @@
 //
 // The dividers between the panes, through the real `renderApp`: where they
 // show, what a drag moves, the pane a drag closes, and what reopening it from
-// the Panes menu gives back. Then the two layouts (`paneLayout.ts`), and the
-// divider between the graph and the row above it.
+// the Panes menu gives back. Then the two layouts (`paneLayout.ts`), the
+// divider that sets the height of the row above the graph, and the gutter that
+// scrolls the page.
 //
 // jsdom lays nothing out and has no `PointerEvent`, so every element measures
 // `WIDTH` wide and a drag is dispatched as mouse events under pointer names.
@@ -15,6 +16,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 
 import { dumped, fixture, stubLayout } from "./__fixtures__/helpers";
 import { renderApp } from "./main";
+import { TOP_HEIGHT_KEY } from "./paneLayout";
 import { CLOSE_BELOW } from "./paneSizes";
 import { KEY_STEP } from "./splitters";
 import { Store } from "./store";
@@ -36,6 +38,9 @@ const rowDividers = () =>
 const rowPanels = () => [...root.querySelectorAll<HTMLElement>(".panes-top > .panel:not(.hidden)")];
 const graphPane = () => listMin.panes.find((p) => p.kind === "operators")!.id;
 const columnDivider = () => root.querySelector<HTMLElement>(".panes-top + .splitter")!;
+const topHeight = () =>
+  root.querySelector<HTMLElement>(".panes-top")!.style.getPropertyValue("--top-height");
+const pageScrolls = () => root.querySelector(".panels")!.classList.contains("page-scrolls");
 const regionOf = (id: string) =>
   panelFor(id).parentElement!.classList.contains("panes-bottom") ? "bottom" : "top";
 
@@ -68,6 +73,7 @@ beforeEach(() => {
     value: {
       getItem: (key: string) => entries.get(key) ?? null,
       setItem: (key: string, value: string) => void entries.set(key, value),
+      removeItem: (key: string) => void entries.delete(key),
     },
     configurable: true,
   });
@@ -182,25 +188,45 @@ describe("the graph-below layout", () => {
     expect(root.querySelector(".layout-toggle")!.getAttribute("aria-pressed")).toBe("false");
   });
 
-  it(`closes the graph dragged under ${CLOSE_BELOW}px, and gives back its height`, async () => {
-    const down = HEIGHT - CLOSE_BELOW + 5;
-    await drag(columnDivider(), down, true);
-    expect(root.querySelector(".panes-bottom")!.classList.contains("split-closing")).toBe(true);
-    columnDivider().dispatchEvent(pointer("pointerup", 500 + down));
-    expect(panelFor(graphPane()).classList.contains("hidden")).toBe(true);
-    expect(root.querySelector(".panes-bottom")!.classList.contains("hidden")).toBe(true);
-
+  it("scrolls the page, with a gutter, while the graph is under the row", () => {
+    expect(pageScrolls()).toBe(true);
+    expect(root.querySelector(".page-gutter")).not.toBeNull();
+    // The graph alone is one screen: nothing to scroll past.
+    toggle(graphPane(), false);
+    expect(pageScrolls()).toBe(false);
+    expect(columnDivider().hidden).toBe(true);
     toggle(graphPane(), true);
-    const top = root.querySelector<HTMLElement>(".panes-top")!;
-    expect(Number(top.style.getPropertyValue("--pane-weight"))).toBe(1);
+    root.querySelector<HTMLElement>(".layout-toggle")!.click();
+    expect(pageScrolls()).toBe(false);
+  });
+
+  it("sets the row's height with the divider under it, and remembers it", async () => {
+    // One screen until a drag sets it.
+    expect(topHeight()).toBe("");
+    await drag(columnDivider(), 300);
+    expect(topHeight()).toBe(`${HEIGHT + 300}px`);
+    expect(window.localStorage.getItem(TOP_HEIGHT_KEY)).toBe(String(HEIGHT + 300));
+    // The graph keeps its screen: nothing else was resized.
+    expect(panelFor(graphPane()).style.getPropertyValue("--pane-weight")).toBe("1");
+
+    root = document.createElement("div");
+    document.body.appendChild(root);
+    renderApp(root, new Store(listMin));
+    expect(topHeight()).toBe(`${HEIGHT + 300}px`);
+  });
+
+  it("moves the row's edge by a step on an arrow key, and resets it on a double-click", () => {
+    columnDivider().dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" }));
+    expect(topHeight()).toBe(`${HEIGHT + KEY_STEP}px`);
+    columnDivider().dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    expect(topHeight()).toBe("");
+    expect(window.localStorage.getItem(TOP_HEIGHT_KEY)).toBeNull();
   });
 
   it(`stops the row above at ${CLOSE_BELOW}px rather than closing it`, async () => {
     await drag(columnDivider(), -1000);
     expect(panels().every((p) => !p.classList.contains("hidden"))).toBe(true);
-    const top = root.querySelector<HTMLElement>(".panes-top")!;
-    const weight = Number(top.style.getPropertyValue("--pane-weight"));
-    expect(weight).toBe((2 * CLOSE_BELOW) / (2 * HEIGHT));
+    expect(topHeight()).toBe(`${CLOSE_BELOW}px`);
   });
 
   it("has no toggle where no pane draws a graph", () => {

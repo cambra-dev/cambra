@@ -34,7 +34,7 @@ import { type LiveFeed, OperatorDetailView } from "./operatorDetail";
 import type { Resolved, Store } from "./store";
 import type { OperatorEdge, OperatorNode, OperatorPane } from "./types";
 import { isChildEdge, roleLabel, walkStarts } from "./types";
-import { el } from "./dom";
+import { el, scrollWithin } from "./dom";
 
 const INDENT = "    ";
 const NODE_GAP = 14;
@@ -113,6 +113,8 @@ export class OperatorView {
   private readonly graph: DrawGraph;
   private readonly layout: GraphLayout;
   private readonly canvas: HTMLElement;
+  /** What scrolls the graph, above or beside the detail panel. */
+  private readonly scroller: HTMLElement;
   /** The selected operator's details, beside or under the graph. */
   readonly detail: OperatorDetailView;
   private readonly handles = new Map<number, Handle>();
@@ -144,10 +146,10 @@ export class OperatorView {
     // The graph scrolls on its own above the detail panel, so the panel stays
     // in view however far the reader has scrolled the graph.
     parent.classList.add("graph-body");
-    const scroller = el("div", "graph-scroll");
-    parent.appendChild(scroller);
+    this.scroller = el("div", "graph-scroll");
+    parent.appendChild(this.scroller);
     this.canvas = el("div", "graph-canvas");
-    scroller.appendChild(this.canvas);
+    this.scroller.appendChild(this.canvas);
     this.detail = new OperatorDetailView(parent, store, pane, live);
     // On the canvas, which outlives every drawing: a listener bound per draw
     // accumulates one handler per paint.
@@ -398,7 +400,7 @@ export class OperatorView {
     // under the reader, because a relayout would displace everything else they
     // were looking at.
     if (resolved.origin !== this.paneId) {
-      topmost?.element.scrollIntoView({ block: "center", inline: "center" });
+      if (topmost) scrollWithin(this.scroller, topmost.element, "center", "center");
     }
   }
 }

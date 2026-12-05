@@ -1,22 +1,42 @@
-// Where the panes go. In the `row` layout every pane shares one row. In the
-// `below` layout the wide panes, which draw the operator graph, take the full
-// width under a row of the rest: a graph drawn left to right needs width, and
-// the trees and the source need height.
+// Where the panes go. In the `row` layout every pane shares one row, one screen
+// tall. In the `below` layout the wide panes, which draw the operator graph,
+// take the full width under a row of the rest: a graph drawn left to right needs
+// width, and the trees and the source need height.
 //
 // Both layouts share one DOM: a top region and a bottom region, a divider
 // between them, and the panes' own dividers inside each region (`splitters.ts`).
 // The `row` layout leaves the bottom region empty. Switching layouts moves the
 // wide panels between the regions and leaves every other panel where it is, so
 // no view is rebuilt.
+//
+// In the `below` layout the page scrolls. The graph's region is one screen tall,
+// and the row above it is one screen unless the divider under it sets its height
+// in pixels. A pane with more than it shows takes the wheel until its end, so a
+// strip down the right edge, the gutter, gives the wheel a place that always
+// scrolls the page. The gutter stays put while the page moves, so a scroll begun
+// there never slides a pane under the pointer to take the wheel over. The
+// header, held at the top, does the same.
 
 import { el } from "./dom";
-import { PaneSizes, loadPaneSizes, paneSizesKey, savePaneSizes } from "./paneSizes";
+import { CLOSE_BELOW, PaneSizes, loadPaneSizes, paneSizesKey, savePaneSizes } from "./paneSizes";
 import type { PaneVisibility } from "./paneVisibility";
-import { Split, type SplitHost, type SplitItem } from "./splitters";
+import { Split, type SplitHost, type SplitItem, arrowDelta, trackDrag } from "./splitters";
 
 export type LayoutMode = "row" | "below";
 
 export const LAYOUT_KEY = "cambra-inspector:layout:v1";
+
+export const TOP_HEIGHT_KEY = "cambra-inspector:top-height:v1";
+
+/** The stored height of the row above the graph, or null for one screen. */
+export function loadTopHeight(storage: Pick<Storage, "getItem"> | null): number | null {
+  try {
+    const px = Number(storage?.getItem(TOP_HEIGHT_KEY) ?? NaN);
+    return Number.isFinite(px) && px >= CLOSE_BELOW ? px : null;
+  } catch {
+    return null;
+  }
+}
 
 /** The stored layout; `below` when none is stored or it is unreadable. */
 export function loadLayoutMode(storage: Pick<Storage, "getItem"> | null): LayoutMode {
@@ -38,7 +58,6 @@ export interface LaidPane {
   reveal: (() => void) | void;
 }
 
-// The two regions, as the vertical split's items.
 const TOP = "top";
 const BOTTOM = "bottom";
 
@@ -46,13 +65,15 @@ export class PaneLayout {
   /** The region every pane is mounted into, which holds the row of panes. */
   readonly top: HTMLElement;
   private readonly bottom: HTMLElement;
+  /** The divider under the row of panes, which sets the row's height. */
+  private readonly edge: HTMLElement;
+  private readonly gutter: HTMLElement;
   private readonly rowSizes: PaneSizes;
-  private readonly columnSizes: PaneSizes;
-  private readonly column: Split;
   private rows: Split[] = [];
   private panes: readonly LaidPane[] = [];
-  private bottomShown = false;
   private mode: LayoutMode;
+  /** The row's height in the `below` layout, or null for one screen. */
+  private topHeight: number | null;
 
   constructor(
     private readonly root: HTMLElement,
@@ -64,27 +85,16 @@ export class PaneLayout {
     this.mode = mode;
     this.top = el("div", "panes-region panes-top");
     this.bottom = el("div", "panes-region panes-bottom");
-    root.append(this.top, this.bottom);
+    this.edge = this.edgeDivider();
+    // `aria-hidden`: the gutter is a place for the wheel, and the keyboard
+    // scrolls the page without it.
+    this.gutter = el("div", "page-gutter");
+    this.gutter.title = "Scroll the page";
+    this.gutter.setAttribute("aria-hidden", "true");
+    root.append(this.top, this.edge, this.bottom, this.gutter);
     this.rowSizes = new PaneSizes(ids, this.stored("row"));
-    this.columnSizes = new PaneSizes([TOP, BOTTOM], this.stored("column"));
-    const regions: SplitItem[] = [
-      { id: TOP, label: "the panes", element: this.top },
-      { id: BOTTOM, label: "the graph", element: this.bottom },
-    ];
-    this.column = new Split(regions, this.columnSizes, "column", {
-      isVisible: (id) => this.regionPanes(id).some((p) => visibility.isVisible(p.id)),
-      // The row of panes stops at `CLOSE_BELOW` rather than closing: closing it
-      // would hide every pane in it, which is the Panes menu's to do.
-      canClose: (id) => {
-        if (id === TOP) return false;
-        const shown = this.regionPanes(BOTTOM).filter((p) => visibility.isVisible(p.id));
-        return visibility.visibleCount() > shown.length;
-      },
-      close: () => {
-        for (const p of this.regionPanes(BOTTOM)) visibility.setVisible(p.id, false);
-      },
-      changed: () => this.changed("column", this.columnSizes),
-    });
+    this.topHeight = loadTopHeight(storage);
+    this.applyTopHeight();
   }
 
   get layout(): LayoutMode {
@@ -137,13 +147,11 @@ export class PaneLayout {
       }
       region.classList.toggle("hidden", shown.length === 0);
     }
-    const bottomShown = !this.bottom.classList.contains("hidden");
-    if (bottomShown && !this.bottomShown && this.columnSizes.reopened(BOTTOM)) {
-      this.save("column", this.columnSizes);
-    }
-    this.bottomShown = bottomShown;
+    // The page scrolls when both regions show: the graph's alone is one screen.
+    const both = [this.top, this.bottom].every((r) => !r.classList.contains("hidden"));
+    this.edge.hidden = !both;
+    this.root.classList.toggle("page-scrolls", both);
     for (const split of this.rows) split.apply();
-    this.column.apply();
     if (lent) this.save("row", this.rowSizes);
   }
 
@@ -186,6 +194,77 @@ export class PaneLayout {
 
   private changed(name: string, sizes: PaneSizes): void {
     this.save(name, sizes);
+    this.measure();
+  }
+
+  /**
+   * The divider under the row of panes. Dragging it sets the row's height and
+   * lengthens or shortens the page; the graph's region keeps its one screen.
+   * The row stops at `CLOSE_BELOW` rather than closing: closing it would hide
+   * every pane in it, which is the Panes menu's to do.
+   */
+  private edgeDivider(): HTMLElement {
+    const d = el("div", "splitter splitter-column");
+    d.setAttribute("role", "separator");
+    d.setAttribute("aria-orientation", "horizontal");
+    d.setAttribute("aria-label", "Resize the panes above the graph");
+    d.setAttribute("aria-valuemin", String(CLOSE_BELOW));
+    d.tabIndex = 0;
+    const height = () => this.top.getBoundingClientRect().height;
+    d.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      const from = height();
+      trackDrag(
+        d,
+        "column",
+        e,
+        (delta) => this.setTopHeight(from + delta),
+        (delta) => {
+          this.setTopHeight(from + delta);
+          this.topHeightChanged();
+        },
+      );
+    });
+    d.addEventListener("dblclick", () => {
+      this.topHeight = null;
+      this.applyTopHeight();
+      this.topHeightChanged();
+    });
+    d.addEventListener("keydown", (e) => {
+      const delta = arrowDelta("column", e.key);
+      if (delta === 0) return;
+      e.preventDefault();
+      this.setTopHeight(height() + delta);
+      this.topHeightChanged();
+    });
+    return d;
+  }
+
+  private setTopHeight(px: number): void {
+    this.topHeight = Math.max(CLOSE_BELOW, Math.round(px));
+    this.applyTopHeight();
+  }
+
+  /** The row's height as `--top-height`, which only the `below` layout reads. */
+  private applyTopHeight(): void {
+    if (this.topHeight === null) {
+      this.top.style.removeProperty("--top-height");
+      this.edge.removeAttribute("aria-valuenow");
+      this.edge.setAttribute("aria-valuetext", "one screen");
+      return;
+    }
+    this.top.style.setProperty("--top-height", `${this.topHeight}px`);
+    this.edge.setAttribute("aria-valuenow", String(this.topHeight));
+    this.edge.setAttribute("aria-valuetext", `${this.topHeight} pixels`);
+  }
+
+  private topHeightChanged(): void {
+    try {
+      if (this.topHeight === null) this.storage?.removeItem(TOP_HEIGHT_KEY);
+      else this.storage?.setItem(TOP_HEIGHT_KEY, String(this.topHeight));
+    } catch {
+      // A refused write costs the preference, not the resize.
+    }
     this.measure();
   }
 
