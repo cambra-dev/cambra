@@ -2090,6 +2090,19 @@ fn refinement_discharged_by(argument: &Expr, param_ty: &Type, scope: &dyn ScopeE
     // The base the query runs over is the argument's value, so the `Mut` stamp comes
     // off here for the reason it does above.
     let base = arg_ty.mut_value_type().unwrap_or(arg_ty).peel_refinements();
+    if supplied
+        .iter()
+        .any(|r| crate::ccl::nominal::presence_judgment(r).is_some())
+    {
+        use crate::ccl::infer::solver::constrain::{ConstrainCache, constrain_subtype_in};
+        let mut solver = Solver::new();
+        let lhs = Type::refined(base.clone(), supplied.iter().cloned().collect());
+        let rhs = Type::refined(base.clone(), demanded.iter().cloned().collect());
+        if constrain_subtype_in(&mut solver, &lhs, &rhs, &mut ConstrainCache::new(), scope).is_ok()
+        {
+            return true;
+        }
+    }
     match smt_sub(&mut Solver::new(), base, &supplied, &demanded, scope) {
         Ok(entailed) => entailed,
         // A predicate the encoder cannot read leaves the entailment undecided, which

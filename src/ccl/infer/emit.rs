@@ -303,6 +303,10 @@ fn emit_node_inner(
         // Cast: rebuild `value`'s function type with `target`'s domain refinements.
         // See [`emit_cast`] (shared with `check_node`).
         TypedExprNode::Cast { value, target } => emit_cast(value, target, ctx)?,
+        TypedExprNode::Member { key, .. } => {
+            ctx.subexpr(key)?;
+            Type::Base(BaseType::Bool)
+        }
         TypedExprNode::Apply { function, argument } => emit_apply(function, argument, ctx)?,
 
         // Scheme-based rules: the registry lookup (which scheme for this op)
@@ -1850,8 +1854,8 @@ fn emit_lookup_checked<C: Typing>(
     let view = crate::ccl::subst::Subst::eliminating(std::rc::Rc::new(term))
         .apply_type_in(ctx.solver(), collection);
     let binder = Name::fresh("__key");
-    let (_keys, codomain) =
-        ctx.as_function_at(&view, &binder, &|| "checked lookup collection".to_string())?;
+    let (keys, codomain) =
+        ctx.as_data_function_at(&view, &binder, &|| "checked lookup collection".to_string())?;
     let at_key = ctx.keyed_value_at(&codomain, Some(&binder), key, &function.ty);
     ctx.require_trait(
         Trait::lookup_key(),
@@ -1860,17 +1864,20 @@ fn emit_lookup_checked<C: Typing>(
         None,
         &|| "checked lookup key".to_string(),
     )?;
-    // `Option(V)` requires `Equatable(V, V)`, which no constructor call checks here (`std`'s
-    // `type Option(T) requires Equatable(T, T)`, `stdlib/src/std.cambra`).
-    ctx.require_trait(
-        ctx.std_trait(StdTrait::Equatable),
-        function.node_id(),
-        &[&at_key, &at_key],
-        None,
-        &|| "the value a checked lookup answers".to_string(),
-    )?;
     let option = stamped_option(&function.ty);
-    let result = Type::option_of(&option, at_key);
+    let result = if let Some(answer) = ctx.recorded_lookup_answer(&function.ty) {
+        answer
+    } else {
+        let _g = crate::ccl::provenance::enter(
+            function.node_id(),
+            "infer.lookup_checked",
+            crate::ccl::provenance::Nature::Machinery,
+        );
+        let term = ctx.lookup_key_term(key, key_ty);
+        let refinement =
+            crate::ccl::nominal::lookup_checked_refinement(term, keys, view, &option, &at_key);
+        Type::refined_one(Type::option_of(&option, at_key), refinement)
+    };
     // Stamp the builtin with the concrete instance at this site, as `reify` does, so later
     // passes read a consistent type off the node. The domain is the pair the operator is
     // applied to, which is what op-conversion reads to size its output.
@@ -2208,6 +2215,9 @@ pub(super) fn emit_binop<C: Typing>(
     let right_ty = emit_value_read(right, ctx)?;
     let at = || crate::ccl::chl_print::chl_operator(&op);
     match sig {
+        // The producer and its binding already relate the operand types.
+        // Stating their identity must not draw a new equality requirement.
+        OpSignature::ValueIdentity => Ok((prim(BaseType::Bool), CallObligation::default())),
         OpSignature::Scheme(scheme, refinement) => {
             let result = apply_binary_scheme(ctx, scheme, &left_ty, &right_ty, &at)?;
             let ty = refine_scheme_result(
@@ -2246,6 +2256,7 @@ pub(super) fn emit_unary<C: Typing>(
         UnaryOpKind::NotRefined => "`^not`".to_string(),
     };
     match sig {
+        OpSignature::ValueIdentity => unreachable!("value identity is binary"),
         OpSignature::Scheme(scheme, refinement) => {
             let result = apply_unary_scheme(ctx, scheme, &inner_ty, &at)?;
             let ty = refine_scheme_result(
@@ -4005,11 +4016,11 @@ fn arm_facts_recording(scrut: &Expr) -> crate::ccl::provenance::RecordingGuard {
 }
 
 /// What a `match` over `scrut`, a value of the nominal type `decl`, states of its result: the
-/// disjunction over its arms of the arm's facts and `__elem == body`, the binder of the arm's
+/// disjunction over its arms of the arm's facts and `__elem ≡ body`, the binder of the arm's
 /// pattern read as the payload it binds (`src/ccl/design/type-inference.md`, "Arm facts").
 /// For `unwrap_or`'s `match 𝑝.0 { Option::some(𝑣) → 𝑣; Option::none → 𝑝.1 }` it is
-/// `(𝑝.0 ▷ ctor_is(Option::some) and __elem == 𝑝.0 ▷ ctor_payload(Option::some)) or
-/// (𝑝.0 ▷ ctor_is(Option::none) and __elem == 𝑝.1)`.
+/// `(𝑝.0 ▷ ctor_is(Option::some) and __elem ≡ 𝑝.0 ▷ ctor_payload(Option::some)) or
+/// (𝑝.0 ▷ ctor_is(Option::none) and __elem ≡ 𝑝.1)`.
 ///
 /// `None` when some arm's body is not a term ([`is_term`]): copying an arbitrary body into a
 /// type would copy a program into it, and an arm that writes or feeds is no term, which keeps
@@ -4082,7 +4093,7 @@ fn derived_case_refinement(
         }
         let mut conjuncts = facts;
         conjuncts.push(
-            Expr::binop(elem(), BinOpKind::Compare(CompareKind::Equals), body)
+            Expr::binop(elem(), BinOpKind::Compare(CompareKind::SameValue), body)
                 .with_ty(bool_ty.clone()),
         );
         let disjunct = conjuncts

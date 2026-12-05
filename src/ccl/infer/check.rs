@@ -1063,6 +1063,10 @@ impl Typing for CheckCtx {
         Ok(result)
     }
 
+    fn recorded_lookup_answer(&self, stamped: &Type) -> Option<Type> {
+        Some(stamped.codomain().expect("checked lookup's stamped answer"))
+    }
+
     /// Read the payload emission recorded rather than discharging again.
     ///
     /// `emit_lookup_checked` stamps the operator with `(collection, key) ⇒ Option(payload)`,
@@ -1235,6 +1239,10 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
         }
 
         TypedExprNode::Cast { value, target } => emit_cast(value, target, ctx)?,
+        TypedExprNode::Member { key, .. } => {
+            ctx.subexpr(key)?;
+            Type::Base(BaseType::Bool)
+        }
         TypedExprNode::Apply { function, argument } => emit_apply(function, argument, ctx)?,
 
         TypedExprNode::BinOp {

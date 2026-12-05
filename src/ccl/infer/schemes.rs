@@ -46,6 +46,8 @@ pub enum OperatorResult {
 /// operands is that they share a variable, which also forces every other lattice
 /// dimension to agree.
 pub(super) enum OpSignature {
+    /// A compiler-generated value identity, not a trait invocation.
+    ValueIdentity,
     /// A fixed signature: `and`, `or`, …, `++`, and `not`, with the refinement the operator
     /// states of its result, if it states one.
     Scheme(PolyScheme, Option<crate::ccl::RefinementTemplate>),
@@ -407,6 +409,9 @@ impl OperatorSchemes {
     /// released before the rule takes `ctx` mutably; a [`PolyScheme`] is `Rc`-shaped,
     /// so this is cheap.
     pub(super) fn binop(&self, op: BinOpKind) -> OpSignature {
+        if op == BinOpKind::Compare(crate::ccl::CompareKind::SameValue) {
+            return OpSignature::ValueIdentity;
+        }
         let refinement = refinement_of_binop(op);
         let Some(trait_) = OperatorCall::trait_of_binop(op) else {
             let scheme = match op {

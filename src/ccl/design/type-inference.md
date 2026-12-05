@@ -371,9 +371,10 @@ names its head binds in the same way. An unreadable sub-expression fails its enc
 with `ParseHole`, and the statement stands in whole. This prevents a partially read value from
 contributing constraints ([parser recovery](../../../chl-parser/design-chl-parser.md#threading-partial-asts-through-to-lowering)).
 A failed last statement leaves the placeholder as the block's value, which emission types as a
-fresh variable. The scope check admits names retained by failed definitions, as it admits
-opaque binders: neither has a usable definition to discharge (`ScopeExit::Keep`). Each contained
-error carries its own placeholder mark, retained through copying and diagnostic merging. When every
+fresh variable. Emission discharges a failed ANF binding to a recovery placeholder when
+a dependent type leaves its scope. The scope check also admits names retained in the recovered
+tree by failed definitions. Each contained error carries its own placeholder mark, retained through
+copying and diagnostic merging. When every
 lowering error is marked, the passes reach the earlier of the requested output and inference past
 parse, loading and lowering errors, and inference's errors are added to theirs. An undetermined type
 is not reported, as in a run that starts over.
@@ -4648,7 +4649,7 @@ and not a judgement that such types are incomparable.
 
 The compiler's rows mirror the interpreter's primitives (`apply_binop_column`, in
 `src/interpreter/binop.rs`), so a program inference accepts is one the interpreter can run.
-`Equatable` has a `Unit` row, which `Option(Unit)` requires (`nominal-types.md`,
+`Equatable` has a `Unit` row, which the comparison of `Option(Unit)` uses (`nominal-types.md`,
 [A constructed value states its constructor and payload](nominal-types.md#a-constructed-value-states-its-constructor-and-payload)),
 and `Orderable` has none. There is no cross-base row, since `Int` and `UInt` never join.
 
@@ -5785,7 +5786,7 @@ not a write-through place; this does not relax the restriction on writable argum
 An arm of a `match` naming the constructors of a nominal type `N` knows which constructor built
 the value it matched. For a scrutinee `𝑠` that is a term (`smt::is_term`), the arm
 `case N::c(𝑣):` holds two **arm facts** (`nominal::arm_facts`): `𝑠 ▷ ctor_is(N::c)`, and
-`(𝑠 ▷ ctor_payload(N::c)) == 𝑣` when `c` takes an argument. A default arm `case _:` holds
+`(𝑠 ▷ ctor_payload(N::c)) ≡ 𝑣` when `c` takes an argument. A default arm `case _:` holds
 `not (𝑠 ▷ ctor_is(N::c))` for each constructor `c` that an arm before it names
 (`nominal::default_arm_facts`). A `match` arm has no guard, so an arm before the default one
 rejects exactly the values its constructor did not build. A scrutinee that is no term cannot be
@@ -5810,11 +5811,11 @@ refinement.
 A `match` over a term, of a type whose values state their constructor
 (`nominal::states_constructors`, `Option` alone), states what its arms compute. Its result is
 refined by the disjunction over
-its arms of each arm's facts and `__elem == body`, the pattern's binder read as the payload it
+its arms of each arm's facts and `__elem ≡ body`, the pattern's binder read as the payload it
 binds (`derived_case_refinement`). `Option::unwrap_or` is
 `match 𝑝.0 { Option::some(𝑣) → 𝑣; Option::none → 𝑝.1 }`, and its result is refined by
-`(𝑝.0 ▷ ctor_is(Option::some) and __elem == 𝑝.0 ▷ ctor_payload(Option::some)) or
-(𝑝.0 ▷ ctor_is(Option::none) and __elem == 𝑝.1)`. A default arm contributes its arm facts, the
+`(𝑝.0 ▷ ctor_is(Option::some) and __elem ≡ 𝑝.0 ▷ ctor_payload(Option::some)) or
+(𝑝.0 ▷ ctor_is(Option::none) and __elem ≡ 𝑝.1)`. A default arm contributes its arm facts, the
 negation of each tag an arm before it names. A `match` with an arm whose body is not a term (`smt::is_term`) states nothing
 of its result: copying an arbitrary body into a type would copy a program into it. An arm that
 writes or feeds is no term, so the refinement stays off the `match`es the mutability phases rewrite
@@ -5853,7 +5854,7 @@ reads the lower side alone.
 
 `payload_pin` chooses the payload's type:
 
-1. The type of its position, from `position_type`.
+1. The type of its position, from `position_type`, if its names are in the payload's scope.
 2. Otherwise, the first type in instance-table order that every trait obligation on the payload
    accepts at that position.
 3. With no obligations, `Unit`. An empty intersection of obligations also gives `Unit`, and the

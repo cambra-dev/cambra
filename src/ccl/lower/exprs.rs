@@ -732,13 +732,11 @@ fn present_key_domain(
     Type::refined_one(key, Refinement::born(Rc::new(predicate)))
 }
 
-/// Lower `target[index]!` as application and `target[index]` as checked lookup.
-/// Neither spelling projects a product; projection uses `.` regardless of the index's shape.
+/// Lower `target[index]` as a checked lookup of the collection's entries.
 /// See `docs/chl-spec.md`, "3.9 Subscript and attribute access".
 pub(super) fn lower_subscript(
     target: &Spanned<ChlExpr>,
     index: &Spanned<ChlExpr>,
-    checked: bool,
     span: Span,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
@@ -763,34 +761,30 @@ pub(super) fn lower_subscript(
         "lower.indexable_entries",
     );
     let key = lower_expr(index, ctx)?;
-    if checked {
-        // Pair collection and key so point-free conversion can treat lookup as a morphism
-        // from a zip. Record both manufactured nodes; the caller tags the Apply root.
-        // See `src/ccl/design/provenance.md`, "The recorder".
-        // The lookup answers `std`'s `Option`, which inference reads off the stamp
-        // (`emit_lookup_checked`). A module the prelude reaches lowers after `std`.
-        let option = ctx.std_option.clone().ok_or_else(|| {
-            LoweringError::internal(
-                span,
-                "a checked lookup answers `std`'s `Option`, and this module lowers \
-                 before `std`: a std module that writes `c[k]` imports `std`",
-            )
-        })?;
-        let answer = Type::fun(Type::Hole, Type::Nominal(option, vec![Type::Hole]));
-        let op = ctx.tag_machinery(
-            Expr::builtin(Builtin::LookupChecked).with_ty(answer),
+    // Pair collection and key so point-free conversion can treat lookup as a morphism
+    // from a zip. Record both manufactured nodes; the caller tags the Apply root.
+    // See `src/ccl/design/provenance.md`, "The recorder".
+    // The lookup answers `std`'s `Option`, which inference reads off the stamp
+    // (`emit_lookup_checked`). A module the prelude reaches lowers after `std`.
+    let option = ctx.std_option.clone().ok_or_else(|| {
+        LoweringError::internal(
             span,
-            "lower.lookup_checked",
-        );
-        let pair = ctx.tag_machinery(
-            Expr::tuple(vec![collection, key]),
-            span,
-            "lower.lookup_checked.pair",
-        );
-        return Ok(Expr::apply(pair, op));
-    }
-    // Evaluate the finite function at the point.
-    Ok(Expr::apply(key, collection))
+            "a checked lookup answers `std`'s `Option`, and this module lowers \
+             before `std`: a std module that writes `c[k]` imports `std`",
+        )
+    })?;
+    let answer = Type::fun(Type::Hole, Type::Nominal(option, vec![Type::Hole]));
+    let op = ctx.tag_machinery(
+        Expr::builtin(Builtin::LookupChecked).with_ty(answer),
+        span,
+        "lower.lookup_checked",
+    );
+    let pair = ctx.tag_machinery(
+        Expr::tuple(vec![collection, key]),
+        span,
+        "lower.lookup_checked.pair",
+    );
+    Ok(Expr::apply(pair, op))
 }
 
 /// Preserve an explicit borrow's operand; ordinary arguments use value lowering.
@@ -824,6 +818,9 @@ fn is_path(expr: &ChlExpr) -> bool {
         ChlExpr::Attribute { target, .. } | ChlExpr::Subscript { target, .. } => {
             is_path(&target.node)
         }
+        ChlExpr::Unwrap(operand) if matches!(operand.node, ChlExpr::Subscript { .. }) => {
+            is_path(&operand.node)
+        }
         _ => false,
     }
 }
@@ -842,15 +839,13 @@ pub(super) fn borrowed_place(expr: &Spanned<ChlExpr>) -> Option<Spanned<ChlExpr>
             attr_span: *attr_span,
             attr_qualifier: attr_qualifier.clone(),
         },
-        ChlExpr::Subscript {
-            target,
-            index,
-            checked,
-        } => ChlExpr::Subscript {
+        ChlExpr::Subscript { target, index } => ChlExpr::Subscript {
             target: Box::new(borrowed_place(target)?),
             index: index.clone(),
-            checked: *checked,
         },
+        ChlExpr::Unwrap(operand) if matches!(operand.node, ChlExpr::Subscript { .. }) => {
+            ChlExpr::Unwrap(Box::new(borrowed_place(operand)?))
+        }
         _ => return None,
     };
     Some(Spanned::new(expr.span, node))

@@ -878,13 +878,19 @@ fn payload_pin(solver: &mut Solver, payload: &Type, ctx: &mut CoalesceCtx) -> Ty
     Type::Base(payload_trait_default(solver, v))
 }
 
-/// [`position_type`], when every trait obligation on `v` accepts it.
+/// The answer from [`position_type`] if it is in scope for `v` and satisfies its trait obligations.
 fn accepted_position_type(
     solver: &mut Solver,
     v: &Rc<crate::ccl::infer_var::InferVar>,
     ctx: &mut CoalesceCtx,
 ) -> Option<Type> {
     let position = position_type(solver, v, &mut ctx.occurrences)?;
+    if crate::ccl::subst::type_free_vars(&position)
+        .iter()
+        .any(|name| !v.telescope.contains(name))
+    {
+        return None;
+    }
     let watches = position_obligations(solver, v);
     watches
         .iter()
@@ -1909,10 +1915,8 @@ pub(super) fn check_scope_valid(
     scope: &BTreeSet<Name>,
     errors: &mut Vec<LocatedInferError>,
 ) {
-    // Opaque and failed definitions have no value to discharge (ScopeExit::Keep), so
-    // their names can occur in types above their lets. A failed definition is present
-    // only in an error-bearing tree; admitting its name does not admit a successful
-    // transparent definition whose name escaped substitution.
+    // Opaque definitions keep their names above their lets. The recovered tree can also
+    // retain names whose definitions hold a recovery placeholder.
     let mut scope = scope.clone();
     collect_kept_let_binders(expr, &mut scope);
     check_scope_valid_go(expr, &scope, errors)
@@ -2260,6 +2264,17 @@ fn resolve_binder_slot(
     level: Level,
     ctx: &mut CoalesceCtx,
 ) {
+    resolve_binder_slot_with(solver, slot, label, level, ctx, resolve_var_type)
+}
+
+fn resolve_binder_slot_with(
+    solver: &mut Solver,
+    slot: &mut Type,
+    label: impl Fn() -> String,
+    level: Level,
+    ctx: &mut CoalesceCtx,
+    resolve: impl FnOnce(&mut Solver, &Type) -> Result<Type, CoalesceError>,
+) {
     // The write pass specializes the uses in the slot's predicates; resolving it is the stamp
     // pass's.
     if ctx.pass == Pass::Write {
@@ -2269,7 +2284,7 @@ fn resolve_binder_slot(
     let source = slot.clone();
     let (resolved, pending) =
         crate::ccl::infer::solver::coalesce::collecting_memberships(solver, |solver| {
-            resolve_var_type(solver, slot)
+            resolve(solver, slot)
         });
     match resolved {
         Ok(ty) => *slot = ty,
@@ -2710,6 +2725,46 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         // both slots.
         TypedExprNode::Cast { value, .. } => {
             coalesce_node(solver, value, level, ctx);
+        }
+        TypedExprNode::Member {
+            key,
+            domain,
+            source,
+        } => {
+            coalesce_node(solver, key, level, ctx);
+            if ctx.pass == Pass::Write
+                && let Some(source) = source
+            {
+                walk_type_predicates(solver, source, level, ctx);
+            }
+            let source = if ctx.pass == Pass::Stamp {
+                source.take()
+            } else {
+                None
+            };
+            // A member's domain is the input position of the collection's
+            // shape. Resolve at that polarity: a lookup key contributes a lower
+            // bound to it, but must not become the collection's domain.
+            resolve_binder_slot_with(
+                solver,
+                domain,
+                || "lookup key domain".to_string(),
+                level,
+                ctx,
+                |solver, domain| {
+                    // A concrete producer, unlike the demand shape, has
+                    // not acquired either proof's bounds. A parameter may
+                    // remain opaque here; its shape edge is then the read.
+                    if let Some(source) = source
+                        && let Some(actual_domain) = resolve_var_type(solver, &source)?.domain()
+                    {
+                        return Ok(actual_domain);
+                    }
+                    let shape = Type::fun(domain.clone(), Type::Base(crate::ccl::BaseType::Unit));
+                    resolve_var_type(solver, &shape)
+                        .map(|shape| shape.domain().expect("resolved function's domain"))
+                },
+            );
         }
         TypedExprNode::BinOp { left, right, .. } => {
             coalesce_node(solver, left, level, ctx);
@@ -3280,8 +3335,7 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
             // has no definiens to discharge at all, so its body type lifts with
             // the binder's name still in it (`Typing::close_let_type`). Through the
             // body type: an internal `Let` transports its result without reading it.
-            // A stand-in definition (`run_with_params`) has no value to discharge, as
-            // emission kept the name over it (`ScopeExit::Keep`).
+            // A stand-in definition (`run_with_params`) has no coalesced value to substitute.
             let body_ty = body.ty.clone();
             if binding.transparency == BindingTransparency::Transparent
                 && !matches!(bound_expr.node, TypedExprNode::Error)

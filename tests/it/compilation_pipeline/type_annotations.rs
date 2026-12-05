@@ -2834,7 +2834,7 @@ fn an_option_meets_a_predicate_written_with_its_methods(
         x: {Int where _ == 5} = Option::some(1).unwrap_or(2)
         x
     "},
-    "not Option::some(1).is_none() and _ == Option::some(1).value()",
+    "not Option::some(1).is_none() and _ ≡ Option::some(1).value()",
 )]
 fn an_option_violating_a_predicate_written_with_its_methods(
     #[case] code: &str,
@@ -2845,7 +2845,7 @@ fn an_option_violating_a_predicate_written_with_its_methods(
 
 /// `unwrap_or` of an `Option::some` whose payload is computed. The result's refinement reads
 /// `Option::some(a + 1)`, which `lambda_elim` rewrites to `Option::some((a, 1) ▷ add)`; the
-/// constructor rule still reads `__elem ▷ ctor_payload(Option::some) == (a, 1) ▷ add` off it, so
+/// constructor rule still reads `__elem ▷ ctor_payload(Option::some) ≡ (a, 1) ▷ add` off it, so
 /// the re-derived type matches the recorded one.
 #[test]
 fn unwrap_or_of_some_of_a_computed_value() {
@@ -3006,24 +3006,19 @@ fn a_payload_outside_the_encoding(#[case] code: &str) {
     check_scalar(code, Value::Bool(false));
 }
 
-#[test]
-fn option_accepts_an_equatable_collection_payload() {
-    check_scalar("Option::some([1, 2]).is_none()", Value::Bool(false));
-}
-
-/// `Option(T)` requires `Equatable(T, T)`, which a constructor states, so `Option::some` of a
-/// payload with no `Equatable` instance is rejected where it is called.
+/// Construction and constructor tests impose no equality requirement on the payload.
 #[rstest]
+#[case::list("Option::some([1, 2]).is_none()")]
 #[case::nominal(indoc! {"
     type W:
         w(Int)
     Option::some(W::w(1)).is_none()
 "})]
-fn a_payload_with_no_equatable_instance(#[case] code: &str) {
-    check_compile_error(code, "No Equatable instance for this call");
+fn option_identity_constructor_test_without_equality(#[case] code: &str) {
+    check_scalar(code, Value::Bool(false));
 }
 
-/// `unit` is `Equatable`, which `Option(unit)`, a `Set`'s checked lookup, requires.
+/// `unit` is `Equatable`, including when it is compared as an Option payload.
 #[test]
 fn unit_equals_unit() {
     check_scalar("() == ()", Value::Bool(true));

@@ -272,7 +272,7 @@ fn deferred_checked_lookup_rejects_concatenated_collections() {
     );
 }
 
-/// A proven lookup can still return a collection without constructing Option(Collection).
+/// A proven lookup can extract a collection from its option.
 #[test]
 fn proven_lookup_can_return_a_collection() {
     super::helpers::check_sink(
@@ -285,15 +285,72 @@ fn proven_lookup_can_return_a_collection() {
     );
 }
 
-/// A streamed collection-valued lookup types, but conversion still cannot carry a nested payload.
+/// Ordinary unwrap preserves the collection domain under the next lookup's parameter.
 #[test]
-fn a_checked_lookup_with_collection_values_is_not_converted() {
-    check_compile_error(
+fn lookup_presence_nested_ordinary_unwrap() {
+    super::helpers::check_sink(
         indoc! {r#"
             xss = [[1, 2], [3, 4]]
-            xss[int_to_uint(1)]
+            out = test_sink()
+            out << ((xss[int_to_uint(1)])![int_to_uint(0)])!
         "#},
-        "A collection-valued codomain is the usual reason",
+        "[(): 3]",
+    );
+}
+
+#[test]
+fn checked_lookup_matches_a_collection_payload() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def read(xs, key):
+                match xs[key]:
+                    case Option::some(values):
+                        sum(values)
+                    case Option::none:
+                        -1
+
+            xs = [[1, 2], [3, 4]]
+            out = test_sink()
+            out << [read(xs, int_to_uint(k)) for k in [1, 9]]
+        "#},
+        "[(): [7, -1]]",
+    );
+}
+
+#[test]
+fn checked_lookup_matches_a_record_with_a_collection_field() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            records = [(count=2, values=[1, 2, 3]), (count=3, values=[4, 5, 6])]
+            def read(key):
+                match records[key]:
+                    case Option::some(record):
+                        record.count + sum(record.values)
+                    case Option::none:
+                        0
+            out = test_sink()
+            out << read(int_to_uint(1))
+        "#},
+        "[(): 18]",
+    );
+}
+
+#[test]
+fn checked_lookup_returns_the_collection_at_each_pairs_key() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def read(matrix, key):
+                match matrix[key]:
+                    case Option::some(values):
+                        sum(values)
+                    case Option::none:
+                        -1
+
+            matrices = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]
+            out = test_sink()
+            out << [read(m, int_to_uint(1)) for m in matrices]
+        "#},
+        "[(): [7, 15]]",
     );
 }
 
@@ -353,4 +410,156 @@ fn collection_equality_runtime(#[case] code: &str, #[case] expected: bool) {
 "#})]
 fn collection_equality_additional_uses(#[case] code: &str) {
     check_scalar(code, Value::Bool(true));
+}
+
+#[test]
+fn lookup_presence_unwraps_a_known_list_position() {
+    check_scalar(
+        indoc! {r#"
+            xs = [1,2,3]
+            answer = xs[int_to_uint(1)]
+            answer!
+        "#},
+        Value::Int(2),
+    );
+}
+
+#[test]
+fn lookup_presence_rejects_an_absent_list_position() {
+    check_compile_error(
+        indoc! {r#"
+            xs = [1,2,3]
+            answer = xs[int_to_uint(5)]
+            answer!
+        "#},
+        "Type mismatch",
+    );
+}
+
+#[test]
+fn lookup_presence_unwrap_bounds_a_lambda_key() {
+    check_scalar(
+        indoc! {r#"
+            xs = [1, 2, 3]
+            f = \i -> (xs[i])!
+            f(int_to_uint(1))
+        "#},
+        Value::Int(2),
+    );
+}
+
+#[test]
+fn lookup_presence_unwrap_rejects_an_absent_lambda_key() {
+    check_compile_error(
+        indoc! {r#"
+            xs = [1, 2, 3]
+            f = \i -> (xs[i])!
+            f(int_to_uint(5))
+        "#},
+        "Type mismatch",
+    );
+}
+
+#[test]
+fn lookup_presence_unwraps_a_mutable_list_lookup() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            xs := [1, 2, 3]
+            out = test_sink()
+            out << (xs[int_to_uint(1)])!
+        "#},
+        "[(): 2]",
+    );
+}
+
+#[test]
+fn lookup_presence_unwraps_a_nested_collection() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            xss = [[1, 2], [3, 4]]
+            out = test_sink()
+            out << sum((xss[int_to_uint(1)])!)
+        "#},
+        "[(): 7]",
+    );
+}
+
+#[test]
+fn lookup_presence_guard_unwrap() {
+    check_scalar(
+        indoc! {r#"
+            def f(xs: List(Int), k: UInt):
+                r = xs[k]
+                match r:
+                    case Option::some(_): r!
+                    case Option::none: 0
+            f(box([1, 2, 3]), int_to_uint(1))
+        "#},
+        Value::Int(2),
+    );
+}
+
+#[test]
+fn lookup_absence_proof() {
+    check_scalar(
+        indoc! {r#"
+            xs = [1, 2, 3]
+            k = int_to_uint(3)
+            r: {Option(Int) where _.is_none()} = xs[k]
+            r.is_none()
+        "#},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn lookup_absence_rejects_present_key() {
+    check_compile_error(
+        indoc! {r#"
+            xs = [1, 2, 3]
+            k = int_to_uint(1)
+            r: {Option(Int) where _.is_none()} = xs[k]
+            r.is_none()
+        "#},
+        "Annotation mismatch",
+    );
+}
+
+#[test]
+fn lookup_presence_as_map_key() {
+    check_scalar(
+        indoc! {r#"
+        xs = [1, 2]
+        k = xs[int_to_uint(0)]
+        m = map([(k, 10) for _ in [1]])
+        m[Option::some(1)] == Option::some(10)
+    "#},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn lookup_presence_nested_option() {
+    check_scalar(
+        indoc! {r#"
+        xs = [1, 2]
+        a = xs[int_to_uint(0)]
+        Option::some(a) == Option::some(Option::some(1))
+    "#},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn option_identity_does_not_pin_later_record_write() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            xs := [(a=1, b=2), (a=2, b=3)]
+            old = (xs[int_to_uint(0)])!.a
+            xs := [(a=3), (a=4)]
+            out = test_sink()
+            out << old + (xs[int_to_uint(0)])!.a
+        "#},
+        "[(): 4]",
+    );
 }

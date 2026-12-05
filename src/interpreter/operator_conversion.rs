@@ -2817,12 +2817,10 @@ fn convert_impl_inner(
             })?;
             let option_extent = ctx.extent_of(&option_ty)?;
             let collection = convert_impl(argument, None, ctx)?;
-            reject_unanswerable_lookup_collection(collection.tiling())?;
-            Ok(Arc::new(CheckedLookup::split(
-                collection,
-                keys,
-                option_extent,
-            )))
+            Ok(Arc::new(
+                CheckedLookup::split(collection, keys, &option_extent)
+                    .map_err(ConversionError::Unsupported)?,
+            ))
         }
 
         // The **checked lookup** with both operands syntactic: `(𝑐, 𝑘) ▷ lookup?` where the
@@ -2848,16 +2846,14 @@ fn convert_impl_inner(
             };
             let option_extent = ctx.extent_of(&expr.ty)?;
             let collection = convert_impl(coll_expr, None, ctx)?;
-            reject_unanswerable_lookup_collection(collection.tiling())?;
             let keys = MaterializeValue::when_needed(
                 convert_impl(key_expr, None, ctx)?,
                 CurryLevel::OUTERMOST,
             );
-            Ok(Arc::new(CheckedLookup::split(
-                collection,
-                keys,
-                option_extent,
-            )))
+            Ok(Arc::new(
+                CheckedLookup::split(collection, keys, &option_extent)
+                    .map_err(ConversionError::Unsupported)?,
+            ))
         }
 
         // A correlated inner comprehension whose type is dependent, which planning keeps as
@@ -3155,10 +3151,7 @@ fn convert_impl_inner(
                 }
                 // `lookup?` over an assembled collection of `(collection, key)` rows — what the
                 // point-free form of a lookup inside an iteration composes to. The two
-                // collection representations arrive as two shapes of field 0 and
-                // `CheckedLookup` reads whichever it is given: a nested function tile is one
-                // collection shared by every row, a scalar column is one materialized map
-                // value per row.
+                // collection layouts arrive at field 0 as a function tile or boxed map cells.
                 Builtin::LookupChecked => {
                     let option_ty = expr.ty.codomain().ok_or_else(|| {
                         ConversionError::TypeError(format!(
@@ -3168,7 +3161,7 @@ fn convert_impl_inner(
                     })?;
                     let option_extent = ctx.extent_of(&option_ty)?;
                     Ok(Arc::new(
-                        CheckedLookup::paired(input, option_extent)
+                        CheckedLookup::paired(input, &option_extent)
                             .map_err(ConversionError::Unsupported)?,
                     ))
                 }
@@ -5881,38 +5874,6 @@ fn as_curried_builtin(expr: &Expr) -> Option<Builtin> {
     as_builtin(argument)
 }
 
-/// Reject a lookup whose collection has no answer shape.
-///
-/// Two shapes answer, and `CheckedLookup` asserts rather than re-checks them. A
-/// **streamed** collection tiles as a one-level function over a **scalar** codomain: the
-/// operator searches the domain column to decide presence and carries one codomain value as
-/// the `` `some `` payload, so anything holding more than one value per key — a further
-/// domain level, a `Record`'s several columns — has nothing to put there. A
-/// **materialized** collection is one map value, as a mutable collection's mutable variable holds
-/// it; it carries its own bindings, and any value can be the payload.
-///
-/// Typing rejects the one producer of a key-dependent codomain today, so this is the
-/// boundary check for a shape that reaches op-conversion by some other route. Naming it
-/// here is what lets the runtime read a non-scalar codomain as the impossibility it is: the
-/// operator answers `None` for "the collection has not decided this key yet", and a
-/// permanent shape mismatch reported that way is a lookup that spins instead of erroring.
-fn reject_unanswerable_lookup_collection(tiling: &Tiling) -> Result<(), ConversionError> {
-    let answerable = match tiling {
-        Tiling::DataFunction { codomain, .. } => codomain.is_scalar(),
-        Tiling::Scalar(Extent::Function { .. }) => true,
-        _ => false,
-    };
-    if answerable {
-        return Ok(());
-    }
-    Err(ConversionError::Unsupported(format!(
-        "`c[k]` needs a collection that tiles either as a one-level function over a scalar \
-         codomain, so that its domain can be searched and its values carried as the `some` \
-         payload, or as one materialized map value; this one tiles as {tiling}. A \
-         collection-valued codomain is the usual reason"
-    )))
-}
-
 /// Lift `op`, holding one value per row of the iteration `open` runs inside, into the keys
 /// beneath each of those rows.
 ///
@@ -6350,6 +6311,9 @@ fn builtin_to_binop(b: Builtin) -> Option<InterpreterBinOp> {
     let Builtin::BinOp(op) = b else {
         return None;
     };
+    if op == crate::ccl::BinOpKind::Compare(crate::ccl::CompareKind::SameValue) {
+        return None;
+    }
     Some(op.into())
 }
 
