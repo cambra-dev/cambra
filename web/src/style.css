@@ -357,19 +357,40 @@ body {
   stroke-dasharray: 1.5 3.5;
   opacity: 0.9;
 }
+/* A box is a column of fixed-height lines, which `web/src/graph/box.ts` decides
+   and sizes: the layout needs each box's height before anything is drawn, so no
+   line here may wrap or change height. The padding and line heights are that
+   module's `PAD_X`, `PAD_Y`, `HEAD_LINE` and `LINE`. */
 .graph-node {
   position: absolute;
   display: flex;
-  align-items: center;
-  gap: 0.3em;
-  padding-right: 0.4em;
+  flex-direction: column;
+  padding: 2px 5px 2px 9px;
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 4px;
-  white-space: nowrap;
+  white-space: pre;
   overflow: hidden;
   font-size: 11px;
   cursor: default;
+}
+.graph-head {
+  flex: 0 0 15px;
+  line-height: 15px;
+}
+.graph-head .node-id {
+  margin-left: 1ch;
+}
+.graph-line {
+  flex: 0 0 13px;
+  line-height: 13px;
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* A wrapped tiling's continuation, set in by `INDENT`. */
+.graph-line.graph-cont {
+  padding-left: 8px;
 }
 /* Layout failed, so there are no coordinates to position against: the same
    boxes stack as rows and stay clickable, rather than the pane going blank. */
@@ -380,28 +401,12 @@ body {
   padding: 6px;
 }
 .graph-canvas.graph-listed .graph-node {
-  position: static;
+  position: relative;
 }
 .graph-failed {
   color: var(--err);
   font-size: 11px;
   padding-bottom: 4px;
-}
-/* A sink is where the program ends, which is the one distinction worth a
-   border of its own. */
-/* The tiling gives way first when a box reaches its width cap, so the label and
-   the id stay whole. */
-.graph-node .node-type {
-  min-width: 0;
-  max-width: 110px;
-  flex: 0 1 auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-size: 10px;
-}
-.graph-node .node-label,
-.graph-node .node-id {
-  flex: 0 0 auto;
 }
 /* An input's role, beside the edge where it enters a consumer that draws two
    or more. Haloed in the pane's background, so a wire passing behind it does
@@ -429,29 +434,32 @@ body {
   fill: var(--caret);
   opacity: 0.9;
 }
+/* A sink is where the program ends, which is the one distinction worth a
+   border of its own. */
 .graph-node[data-role="sink"] {
   border-color: var(--caret);
 }
 .graph-strip {
-  align-self: stretch;
-  flex: 0 0 3px;
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
   background: var(--border);
 }
 .graph-node[data-role="sink"] .graph-strip {
   background: var(--caret);
 }
-/* A constant drawn inside the operator that reads it, labelled by its type,
-   which is the only thing its own node carried. It keeps its id, because a
-   pane link may name it. */
+/* A constant drawn inside the operator that reads it, as a line of its own:
+   the input it fills, then its type, which is the only thing its own node
+   carried. It keeps its id, because a pane link may name it. Cut at the box's
+   edge; its title and, once selected, the detail panel have it whole. */
 .graph-chip {
-  font-size: 9.5px;
   color: var(--type);
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  padding: 0 0.25em;
-  max-width: 5em;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  border-radius: 2px;
+}
+.graph-chip-role {
+  color: var(--fg-muted);
 }
 /* An operator suppressed from the drawing, on the edge that replaced it. The
    edge is a two-pixel target; this is one a reader can hit. */

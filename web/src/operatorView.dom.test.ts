@@ -20,6 +20,7 @@ import {
   layoutRequestOf,
   serializeOperatorGraph,
 } from "./operatorView";
+import { LINE } from "./graph/box";
 import { drawGraphOf, isBackEdge } from "./graph/model";
 import { Store } from "./store";
 import { TreeView } from "./treeView";
@@ -253,12 +254,6 @@ describe("OperatorView", () => {
     expect(treeHost.querySelectorAll(".tree-row.selected, .tree-row.linked").length)
       .toBeGreaterThan(0);
   });
-  it("shows each operator's tiling in its box", async () => {
-    const { body, pane } = await mountGraph(listMin, "post-conversion");
-    const tiled = pane.nodes.find((n) => n.tiling && n.label !== "Constant")!;
-    const box = body.querySelector<HTMLElement>(`.graph-node[data-node-id="${tiled.nodeId}"]`)!;
-    expect(box.querySelector(".node-type")?.textContent).toBe(tiled.tiling);
-  });
 
   it("drops a layout that resolves after a later one", async () => {
     const pending: ((placed: Placed) => void)[] = [];
@@ -324,6 +319,25 @@ describe("every gallery program", () => {
     };
     expect(graph.nodes.every((n) => acyclic(n.id))).toBe(true);
   });
+
+  it.each(withOperators)(
+    "%s: draws each box's whole tiling, and the lines its height was sized for",
+    async (_, snap) => {
+      const { body, pane } = await mountGraph(snap, "post-conversion");
+      const byId = new Map(pane.nodes.map((n) => [n.nodeId, n]));
+      // The header and padding are the same for every box, so what a box's
+      // height holds beyond its lines is one number across the pane.
+      const fixed = new Set<number>();
+      for (const box of body.querySelectorAll<HTMLElement>(".graph-node[data-node-id]")) {
+        const node = byId.get(Number(box.dataset.nodeId))!;
+        const tiling = [...box.querySelectorAll(":scope > .graph-line.node-type")];
+        expect(tiling.map((l) => l.textContent).join("")).toBe(node.tiling ?? "");
+        const lines = box.querySelectorAll(":scope > .graph-line").length;
+        fixed.add(parseFloat(box.style.height) - LINE * lines);
+      }
+      expect(fixed.size).toBe(1);
+    },
+  );
 });
 
 describe("an operator's inputs", () => {
@@ -375,6 +389,33 @@ describe("an operator's inputs", () => {
     const expected = graph.edges.filter((e) => labelled.has(e.id)).map((e) => e.role).sort();
     expect(drawn).toEqual(expected);
   });
+});
+
+describe("an operator's constants", () => {
+  it.each(withOperators)(
+    "%s: each takes a line in its reader, by role, in the reader's input order",
+    async (_, snap) => {
+      const { body, pane } = await mountGraph(snap, "post-conversion");
+      for (const reader of pane.nodes) {
+        const box = body.querySelector(`.graph-node[data-node-id="${reader.nodeId}"]`);
+        if (!box) continue;
+        const drawn = [...box.querySelectorAll<HTMLElement>(":scope > .graph-chip")].map((c) => [
+          Number(c.dataset.nodeId),
+          c.querySelector(".graph-chip-role")?.textContent,
+        ]);
+        const chips = new Set(drawn.map(([id]) => id));
+        // A constant read under two roles is drawn once, at its first.
+        const first = new Map<number, string>();
+        for (const e of reader.inputs) {
+          if (chips.has(e.subscribed) && !first.has(e.subscribed)) {
+            first.set(e.subscribed, `${roleLabel(e.role)}: `);
+          }
+        }
+        const expected = [...first];
+        expect(drawn).toEqual(expected);
+      }
+    },
+  );
 });
 
 describe("the copy text", () => {

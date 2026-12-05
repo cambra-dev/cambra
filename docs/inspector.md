@@ -25,6 +25,8 @@ serves.
   elsewhere. A line per producer, because one operator builds one per `FanOut`
   branch.
 - **Operator pane** — the dataflow graph the program runs, drawn left to right.
+  A box holds the operator's kind and id, its tiling wrapped to the box's width,
+  and a line per constant it reads, named by the input the constant fills.
   An edge enters its consumer at a port of its own, in the order the consumer
   holds its inputs, and carries its role (`input`, `fn`, `0`) where the
   consumer has two or more. Selecting an operator opens a panel under the graph

@@ -188,8 +188,9 @@ The frontend is vanilla TypeScript (no framework), split into small modules:
   rendered by walking the pane's node table from `root`, cross-linked to every
   other pane.
 - `operatorView.ts` — the operator pane, drawing the subscription graph left to
-  right. Nodes are boxes, edges run producer to consumer, and the feedback edges
-  are withheld from the layout and bowed out below as back edges. An edge enters
+  right. Nodes are boxes of the lines `graph/box.ts` decides, edges run producer
+  to consumer, and the feedback edges are withheld from the layout and bowed out
+  below as back edges. An edge enters
   its consumer at a port of its own, in the order the consumer holds its
   inputs, and carries its role where the consumer draws two or more inputs.
 - `operatorDetail.ts` — the panel under the operator graph, for the operator
@@ -202,6 +203,11 @@ The frontend is vanilla TypeScript (no framework), split into small modules:
   the edge that replaced it and the second into the operator that reads it.
   Every suppressed id stays addressable: `viewItem` answers which element draws
   it, because a pane link may name any node on the wire.
+- `graph/box.ts` — what one box holds, line by line, and the size those lines
+  take: the operator's kind and id, its tiling wrapped at the 180px cap and never
+  cut, and a line per constant it reads, prefixed by the input the constant
+  fills and cut at the box's edge. The layout places boxes before any is drawn,
+  so the pane draws exactly these lines and no line may wrap in CSS.
 - `graph/layout.ts`, `graph/elk.ts` — the layout contract and its one
   implementation, kept apart so replacing the engine replaces one module. A
   layout that rejects leaves the pane listing its operators in wire order

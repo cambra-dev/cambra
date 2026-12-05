@@ -28,6 +28,7 @@ import type {
   PlacedNode,
   Point,
 } from "./graph/layout";
+import { boxOf, chipText } from "./graph/box";
 import { type DrawEdge, type DrawGraph, type DrawNode, drawGraphOf, isBackEdge } from "./graph/model";
 import { type LiveFeed, OperatorDetailView } from "./operatorDetail";
 import type { Resolved, Store } from "./store";
@@ -36,7 +37,6 @@ import { isChildEdge, roleLabel, walkStarts } from "./types";
 import { el } from "./dom";
 
 const INDENT = "    ";
-const NODE_HEIGHT = 22;
 const NODE_GAP = 14;
 const LAYER_GAP = 36;
 const PAD = 12;
@@ -44,8 +44,6 @@ const PAD = 12;
 const LABEL_HEIGHT = 12;
 /** A role label's font size against the box's, which `measure` is set at. */
 const LABEL_SCALE = 9.5 / 11;
-/** Width a node's tiling may take before it is cut with an ellipsis, in px. */
-const MAX_TILING = 110;
 /**
  * How far a back edge bows out below the lowest node in the layers it spans.
  *
@@ -56,8 +54,6 @@ const MAX_TILING = 110;
  * pane.
  */
 const BOW = 26;
-const MIN_WIDTH = 66;
-const MAX_WIDTH = 240;
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -81,6 +77,14 @@ const measure: (text: string) => number = (() => {
   ctx.font = '500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
   return (text: string) => ctx.measureText(text).width;
 })();
+
+/** A box's first line: the operator's kind and its id. */
+function headLine(label: string, id: number): HTMLElement {
+  const head = el("div", "graph-head");
+  head.appendChild(el("span", "node-label", label));
+  head.appendChild(el("span", "node-id", `#${id}`));
+  return head;
+}
 
 function svg(tag: string, attrs: Record<string, string>): SVGElement {
   const node = document.createElementNS(SVG_NS, tag);
@@ -201,9 +205,7 @@ export class OperatorView {
         row.dataset.nodeId = String(id);
         row.dataset.role = "suppressed";
         row.appendChild(el("span", "graph-strip"));
-        const where = `on the ${edge.kind} edge #${edge.from} → #${edge.to}`;
-        row.appendChild(el("span", "node-label", where));
-        row.appendChild(el("span", "node-id", `#${id}`));
+        row.appendChild(headLine(`on the ${edge.kind} edge #${edge.from} → #${edge.to}`, id));
         this.canvas.appendChild(row);
         this.handles.set(id, { element: row, order: tail });
       }
@@ -314,19 +316,26 @@ export class OperatorView {
    * selection scrolls to.
    */
   private nodeElement(node: DrawNode, order: number): HTMLElement {
+    // The lines the layout sized the box for, so the drawn box is the placed one.
+    const box = boxOf(node, measure);
     const div = el("div", "graph-node selectable");
     div.dataset.nodeId = String(node.id);
     div.dataset.role = node.role;
     div.appendChild(el("span", "graph-strip"));
-    div.appendChild(el("span", "node-label", node.label));
-    if (node.tiling !== null) div.appendChild(el("span", "node-type", node.tiling));
-    for (const chip of node.chips) {
-      const c = el("span", "graph-chip", chip.text);
+    div.appendChild(headLine(node.label, node.id));
+    box.tiling.forEach((line, i) => {
+      const cls = i === 0 ? "graph-line node-type" : "graph-line node-type graph-cont";
+      div.appendChild(el("div", cls, line));
+    });
+    for (const chip of box.chips) {
+      const c = el("div", "graph-line graph-chip");
       c.dataset.nodeId = String(chip.id);
+      c.appendChild(el("span", "graph-chip-role", `${chip.role}: `));
+      c.appendChild(el("span", "node-type", chip.text));
+      c.title = `${chipText(chip)} #${chip.id}`;
       div.appendChild(c);
       this.handles.set(chip.id, { element: c, order });
     }
-    div.appendChild(el("span", "node-id", `#${node.id}`));
     div.title = node.tiling === null ? node.label : `${node.label}\n${node.tiling}`;
     this.handles.set(node.id, { element: div, order });
     return div;
@@ -467,21 +476,10 @@ function backEdge(edge: DrawEdge, at: Map<string, PlacedNode>): Point[] | undefi
  * is the order the consumer holds its inputs on the wire.
  */
 export function layoutRequestOf(graph: DrawGraph, labelled: Set<string>): LayoutRequest {
-  const nodes = graph.nodes.map((n) => ({
-    id: String(n.id),
-    width: Math.min(
-      MAX_WIDTH,
-      Math.max(
-        MIN_WIDTH,
-        measure(n.label) +
-          (n.tiling === null ? 0 : Math.min(MAX_TILING, measure(n.tiling)) + 5) +
-          measure(`#${n.id}`) +
-          n.chips.reduce((a, c) => a + Math.min(64, measure(c.text)) + 9, 0) +
-          26,
-      ),
-    ),
-    height: NODE_HEIGHT,
-  }));
+  const nodes = graph.nodes.map((n) => {
+    const { width, height } = boxOf(n, measure);
+    return { id: String(n.id), width, height };
+  });
   const ports = new Map<number, number>();
   const edges = graph.edges
     .filter((e) => !isBackEdge(e))
