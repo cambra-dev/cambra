@@ -119,7 +119,7 @@ Ordering and `Temporal` are independent:
 | --- | --- |
 | An external call that returns a reply | its reply has been saved ([durability.md](durability.md#a-call-made-outside-the-program)) |
 | A call to a sink that sends no reply | the sink has released all of its input |
-| A `with txn::begin():` block | it has committed |
+| A `with txn::begin():` block | it has committed; its body must end ([Which waits are errors](#which-waits-are-errors)) |
 | A call to a function | every effect that it causes has ended |
 | A loop | every iteration has ended; a loop over an unbounded source may not end ([Completion](#completion)) |
 
@@ -864,6 +864,11 @@ inner loop. The outer loop iterates a bounded list, so it is not marked.
   demanded. A skipped operand of `and` or `or` adds no wait.
 - **A function whose signature promises that every call ends is an error if its body may not end.**
   Report the loop, call or membership test that may not end, and the clause.
+- **A transaction body that may not end is an error.** A transaction commits at the end of its body,
+  so a body that may not end would never commit. Report the loop, call or membership test that may
+  not end, and the `with txn::begin():`. An `await` marks something that may not end, so a
+  transaction body holds no `await`. The transaction can still wait for a value from outside its
+  body. It waits like any computation that uses a value, and the wait is marked outside the body.
 
 **[Open]** — how a generic function states that its call may not end only for some arguments.
 `sum(xs)` may not end only where `xs` is unbounded. One form is a requirement
@@ -897,7 +902,9 @@ may not end where a writer of `x` may not end.
   every deposit. So the sum is written `await sum(deposits)`. A filtered sum can settle earlier. See
   [Completing a group in an unbounded collection](#completing-a-group-in-an-unbounded-collection).
 - **A transaction that stores a whole collection consumes the collection's final value.** It waits
-  for the end of the collection, like any other consumer of the final value.
+  for the end of the collection, like any other consumer of the final value. The wait cannot be in
+  the transaction body, because the body must end. Where the collection may not end, a computation
+  outside the body takes its final value with `await`, and the body uses that value.
 
 #### Two loops writing the same variable
 
