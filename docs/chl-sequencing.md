@@ -43,15 +43,15 @@ Three other rules make order hard to read from the program text:
 The proposal adds five mechanisms:
 
 - **Temporality anchors data and computation in time.** Data or a computation is anchored when it
-  depends transitively on an event from outside the program. An element from a source is such an
-  event. Every event **happens before** the data and computation that it anchors. All anchored data
-  and computation **eventually happens**. A computation can be anchored by zero or more events. A
-  function that must run anchored requires the capability `Temporal`. Anchored data implements the
-  `Temporal` trait [Open]. Temporality propagates from anchored data to every computation that
-  depends on it, directly or through other computations. Every element of a source's stream is
-  anchored. So reading such an element creates a temporal context. A computation that observes the
-  world, affects the world or runs a transaction runs only in a temporal context. See
-  [Temporal positions](#temporal-positions).
+  depends transitively on an event from outside the program. The arrival of an element at a source
+  is such an event. Every event **happens before** the data and computation that it anchors. All
+  anchored data and computation **eventually happens**. A computation can be anchored by zero or
+  more events. A function that must run anchored requires the capability `Temporal`. Anchored data
+  implements the `Temporal` trait [Open]. Temporality propagates from anchored data to every
+  computation that depends on it, directly or through other computations. Every element of a
+  source's stream is anchored. So reading such an element creates a temporal context. A computation
+  that observes the world, affects the world or runs a transaction runs only in a temporal context.
+  See [Temporal positions](#temporal-positions).
 - **The context decides how statements compose.** Every context holds a `Concurrency` capability.
   Its value is `sequential` or `concurrent`. Two statements written one after another run in written
   order where the value is `sequential`. They run concurrently where the value is `concurrent`. See
@@ -542,23 +542,23 @@ placeholder), supplies it. `cambra run` starts a program that keeps running. It 
   propagates from a computation to the values that it makes, and from those values to every
   computation that uses them.
 - **Storing a value in a collection does not anchor the collection.** The collection is anchored by
-  the events that anchor the computation that made the collection. Each element keeps its own
-  anchor.
-- **Reading an element anchors the computation that reads it.** The element's temporality propagates
-  to the computation. A `for` loop and a comprehension read every element. A lookup `𝑐[𝑘]` reads one
-  element. An aggregate such as `len(𝑐)` reads every element.
-- **A computation that reads elements of several collections is anchored by all of their events.**
-  It runs after the last of those events. So the read of an earlier element waits for the later one.
+  the events that anchor the computation that made the collection.
+- **An element's temporality propagates to the computation that reads it.** A `for` loop and a
+  comprehension read every element. A lookup `𝑐[𝑘]` reads one element. An aggregate such as `len(𝑐)`
+  reads every element.
+- **Where a computation reads elements of several collections, every event that anchors one of those
+  elements anchors the computation.** The computation runs after the last of those events. So the
+  read of an earlier element waits for the later one.
 
 **[Open]** — how much of this the type system tracks. `Temporal` asks only whether at least one
 event anchors a computation. So no encoding has to say which events. Scheduling and
 [Stable values](#stable-values) need the events themselves. The compiler derives them from dataflow.
 Three encodings answer the question for `Temporal`:
 
-1. **Domains only.** The compiler tracks events through domains, as under
-   [The `Temporal` trait and capability](#the-temporal-trait-and-capability). A read outside a loop
-   anchors nothing. So a call that uses a looked-up value at a position that is not temporal is an
-   error.
+1. **Domains only.** The compiler tracks temporality only through domains, as under
+   [The `Temporal` trait and capability](#the-temporal-trait-and-capability). Temporality does not
+   propagate from a read outside a loop. So a call that uses a looked-up value at a position that is
+   not temporal is an error.
 2. **Within a body.** The checker also records whether each value in a function body is anchored. An
    element read from a collection whose domain is temporal is anchored. An expression's value is
    anchored where one of its operands or arguments is anchored. In a sequential context, each
@@ -658,12 +658,12 @@ declarations get a requirement of their own.
 arrive. An external call's arguments have to be fixed by the events that anchor the call. Either a
 transaction pins the arguments, or a rule limits the arguments to values that those events fix.
 
-Under [Temporality propagates](#temporality-propagates), the event of every request anchors
-`len(reqs)`, including later requests. So `len(reqs)` waits for the end of `reqs`, which may not
-end. It is written `await len(reqs)` ([Completion](#completion)). An external call that uses it in
-the iteration for `r` waits for the end of `reqs`. The call waits until its arguments are fixed. So
-the arguments need no separate rule. Whether a transaction may pin a live value instead remains
-open.
+Under [Temporality propagates](#temporality-propagates), the arrival of every request is an event
+that anchors `len(reqs)`, including the arrival of later requests. So `len(reqs)` waits for the end
+of `reqs`, which may not end. It is written `await len(reqs)` ([Completion](#completion)). An
+external call that uses it in the iteration for `r` waits for the end of `reqs`. The call waits
+until its arguments are fixed. So the arguments need no separate rule. Whether a transaction may pin
+a live value instead remains open.
 
 ### Consequences of the temporal model
 
@@ -673,8 +673,8 @@ open.
 
 - **An effect runs after every event that anchors it.** It runs once at each position at which it is
   evaluated. See [Positions are domains](#positions-are-domains).
-- **Pure code needs no anchor.** It gives the same result whenever it runs. So the compiler may run
-  it early, late or more than once. Time matters only where a value reaches an effect.
+- **Pure code need not be anchored.** It gives the same result whenever it runs. So the compiler may
+  run it early, late or more than once. Time matters only where a value reaches an effect.
 - **The top level is not temporal.** A program that acts at startup iterates a source of startup
   events:
 
@@ -687,29 +687,28 @@ for _ in sys::started():
 
 **[Tentative]** Temporality propagates in two ways:
 
-- **Through control.** `for r in server::requests:` anchors everything in its body to the event that
-  produced `r`. This includes calls whose arguments do not mention `r`.
-- **Through data.** Suppose a feed is fed in that body and iterated elsewhere. The feed anchors its
-  consumer's body too, although the consumer has its own control flow.
+- **Through control.** In `for r in server::requests:`, the event that produced `r` anchors
+  everything in the body. This includes calls whose arguments do not mention `r`.
+- **Through data.** Suppose a feed is fed in that body and iterated elsewhere. The feed's
+  temporality propagates to its consumer's body too, although the consumer has its own control flow.
 
 ```python
 run std::http(port="8080", method="POST", path="/buy") as server
 out: Feed(_)
-for r in server::requests:    # anchored by r's event
+for r in server::requests:    # anchored by the event that produced r
     purchase(parse(r))
     out << tag(r)             # out holds this contribution at r's position
-for x in out:                 # anchored: an r's event anchors every key of out
+for x in out:                 # each key of out is anchored by the event that produced its r
     notify(x)                 # once per x, so once per r
 ```
 
-No event anchors a literal collection. Iterating a literal collection in an anchored body multiplies
-the positions, but it adds no events. Iterating a literal collection at the top level anchors
-nothing:
+No event anchors a literal collection. A loop over one at the top level is not anchored. A loop over
+one in an anchored body multiplies the positions, but it adds no events:
 
 ```python
 for r in server::requests:
     for u in urls:
-        http::get(u)          # once per (r, u), after r's event
+        http::get(u)          # once per (r, u), after the event that produced r
 ```
 
 #### What the `Temporal` instances give
@@ -729,8 +728,8 @@ Suppose `out` in the example under [How temporality propagates](#how-temporality
 also fed at the top level. Then one of its sites would have the position `()`. The feed's domain
 would not be temporal, and the error would appear at `notify`.
 
-A function that preserves its argument's domain preserves the anchor. Its signature never mentions
-`Temporal`:
+Temporality propagates through a function that preserves its argument's domain. The function's
+signature never mentions `Temporal`:
 
 ```python
 def tagged(D, xs: D |=> T) -> D |=> (T, Tag): ...
@@ -738,10 +737,10 @@ def tagged(D, xs: D |=> T) -> D |=> (T, Tag): ...
 
 `tagged(server::requests)` returns a collection over the source's domain. So iterating the result is
 anchored. An aggregate reads every element of its input. So the temporality of all of them
-propagates to its result, and a call that uses the result runs after the last of their events. See
-[Temporality propagates](#temporality-propagates). An unbounded input may have no last event. So an
-aggregate over an unbounded input may not end. A computation that uses its result writes it with
-`await`. See [Completion](#completion).
+propagates to its result, and a call that uses the result runs after the last event that anchors
+them. See [Temporality propagates](#temporality-propagates). An unbounded input may have no last
+event. So an aggregate over an unbounded input may not end. A computation that uses its result
+writes it with `await`. See [Completion](#completion).
 
 ## Completion
 
@@ -1135,7 +1134,8 @@ Two requests run their read and write of the configuration one at a time. So no 
 5. **The name `Temporal`.** Temporal is also the name of a durable-execution product. A reader may
    take `requires Temporal` for an integration with it. "Time-anchored" was also proposed.
 6. **Boxed collections.** `List`, `Collection` and boxed values put their domain in a sum witness.
-   Boxing a source's collection keeps its anchor only if a witness kind can carry a trait instance.
+   Temporality propagates through boxing a source's collection only if a witness kind can carry a
+   trait instance.
 7. **Inference of source domains.** It has not been checked whether inference keeps a source's
    domain through derived collections. It has also not been checked whether inference tells an
    aggregate from a result over the same domain.
