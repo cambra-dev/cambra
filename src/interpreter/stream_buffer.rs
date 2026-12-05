@@ -408,7 +408,7 @@ mod tests {
         let mut buf = buffer_with(8);
         buf.release(
             "p",
-            Predicate::Record(HashMap::from([(
+            Predicate::record(HashMap::from([(
                 "k".into(),
                 Predicate::at_or_below(Value::UInt(4)),
             )])),

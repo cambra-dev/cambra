@@ -113,7 +113,7 @@ impl Extent {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get_yield_predicate(),
-            Self::Record(fields) => Predicate::Record(
+            Self::Record(fields) => Predicate::record(
                 fields
                     .iter()
                     .map(|(name, extent)| (name.clone(), extent.complete_region()))
