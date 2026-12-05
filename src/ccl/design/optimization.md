@@ -686,6 +686,13 @@ boundary and is rejected.
 | `Lit`, value-position `Tuple` or `Record` | `Constant` or `MakeRecord` |
 | `Source(name)` | `MapResultWithSource` reads the registered source using the supplied upstream input |
 
+### Collection equality
+
+Equality on operands carrying collection levels converts to the existing `MapResult` binary
+operation rather than a fused scalar program. Its kernel can decide a mismatch in a partial
+tile, and withholds an undecided row. See
+[Collection equality](../../interpreter/design-operators.md#collection-equality).
+
 ### Element-wise chains
 
 `operator_conversion::fusable_prefix` reads each `Compose` chain at every position where an input

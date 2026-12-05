@@ -906,9 +906,15 @@ two tuples or records must have the same shape, and every corresponding componen
 equality. A wider record is not compared only on its shared fields. A tuple orders
 lexicographically: by its first components, then, where they are equal, by its second, and so on,
 each component supporting the ordering comparators. A record does not order, since its fields have
-no order. Collection elements are not product fields, so these rules do not provide collection
-equality or order. A nominal type compares as its declaration states
+no order. A nominal type compares as its declaration states
 ([Equality and order](#equality-and-order)).
+
+Two data functions are equal when their domains have the same positions and their values at each
+position are equal. The positions' types and the corresponding value types must independently
+satisfy `Equatable`; comparison does not join them. A collection with unknown position type has
+no such guarantee. A mismatch can determine inequality before either collection is complete.
+Equality requires the domains and all corresponding values to be decided. A data function has no
+ordering comparators, and a compute function does not satisfy `Equatable`.
 
 `is` and `is not` are not operators. Membership `in` and `not in` are specified in
 [Membership expressions](#membership-expressions-decided).
@@ -928,8 +934,8 @@ _ in _ : forall (C, E) (e: E, c: C) => Bool requires r: Iterable(C), r::Elements
   `FullMap`. Key membership in a map is `k in m.keys()`. `k in m` with `k: K` is a type error,
   since the items of `m` are `(K, V)`.
 - **The item type is `Equatable`.** A nominal item type has membership only through an
-  `Equatable` instance ([Equality and order](#equality-and-order)). A collection whose items are
-  collections has no membership test. A type with an `Iterable` instance has `in` with no further
+  `Equatable` instance ([Equality and order](#equality-and-order)). A collection-valued item
+  must itself satisfy `Equatable`. A type with an `Iterable` instance has `in` with no further
   instance.
 - **A wider `e` widens the collection.** `List`, `Set` and `Map` are covariant, so with
   `ks: List(Key)` and `Key` a refinement of `String`, `"x" in ks` is checked at `List(String)`.
@@ -4726,8 +4732,9 @@ instance forall (T) Orderable(Two(T), Two(T)) requires Orderable(T, T), Equatabl
 - **A nominal type opts in.** An instance names one nominal type twice, and every constructor's
   argument must compare by value where the instance's `requires` clause holds: a base type the
   compiler compares, a product of such types, or a nominal type with its own instance, declared
-  above. A constructor with no parameters compares by its name alone. `instance Equatable(F, F)`
-  for `type F = Int => Int` is an error at the `instance`, since no function is `Equatable`.
+  above, or a data function whose positions and values satisfy `Equatable`. A constructor with no
+  parameters compares by its name alone. `instance Equatable(F, F)` for `type F = Int => Int` is
+  an error at the `instance`, since no compute function is `Equatable`.
 - **What orders by value is equal by value.** `Orderable(A, B)` requires `Equatable(A, B)`
   ([Declaring a trait](#declaring-a-trait)), so an instance of `Orderable` needs one of `Equatable`
   at its types. A requirement is not transitive: a definition that compares `T`'s values with `==`
@@ -6800,9 +6807,9 @@ declares one, and its declaration states its type. A `@Builtin def` stands in an
 and every other `@Builtin` declaration only in `std`:
 
 - **A `@Builtin` trait** holds of types beyond its instances: `Equatable` of a product whose
-  components are `Equatable`, `Orderable` of a tuple whose components are `Orderable`, and
-  `Iterable` of every structural collection, as its own `Elements`, and `Indexable` as its
-  own `Entries`.
+  components are `Equatable` and of a collection whose position and value types are
+  `Equatable`, `Orderable` of a tuple whose components are `Orderable`, `Iterable` of every
+  structural collection as its own `Elements`, and `Indexable` as its own `Entries`.
 - **A `@Builtin` instance** is for base types, and runs a primitive for each function its trait
   declares: `@Builtin instance Addable(String, String)` concatenates. Its block defines the
   trait's associated types and no function. An instance of a trait that declares no function

@@ -350,7 +350,7 @@ impl std::fmt::Display for FunctionDef {
 }
 
 /// Values in CCL
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum Value {
     Int(i64),
     UInt(u64),
@@ -376,6 +376,51 @@ pub enum Value {
     },
 }
 
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::UInt(a), Self::UInt(b)) => a == b,
+            (Self::String(a), Self::String(b)) => a == b,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Unit, Self::Unit) => true,
+            (Self::Record(a), Self::Record(b)) => a == b,
+            (Self::Union { tag: a, inner: x }, Self::Union { tag: b, inner: y }) => {
+                a == b && x == y
+            }
+            (Self::ComputableFunction(a), Self::ComputableFunction(b)) => a == b,
+            (Self::Function(a), Self::Function(b)) => bindings_equal(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Value {}
+
+/// A binding table denotes a mapping, not the order its bindings arrived in.
+fn bindings_equal(left: &[FuncBinding], right: &[FuncBinding]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    if left.iter().zip(right).all(|(a, b)| a == b) {
+        return true;
+    }
+    let mut counts = HashMap::new();
+    for binding in left {
+        *counts.entry(binding).or_insert(0usize) += 1;
+    }
+    right.iter().all(|binding| {
+        let Some(count) = counts.get_mut(binding) else {
+            return false;
+        };
+        if *count == 0 {
+            return false;
+        }
+        *count -= 1;
+        true
+    })
+}
+
 impl Hash for Value {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
@@ -385,7 +430,19 @@ impl Hash for Value {
             Value::String(s) => s.hash(state),
             Value::Bool(b) => b.hash(state),
             Value::Unit => {}
-            Value::Function(bindings) => bindings.hash(state),
+            Value::Function(bindings) => {
+                // Hash bindings independently; their arrival order is not part of the value.
+                let mut hashes = bindings
+                    .iter()
+                    .map(|binding| {
+                        let mut hash = std::collections::hash_map::DefaultHasher::new();
+                        binding.hash(&mut hash);
+                        std::hash::Hasher::finish(&hash)
+                    })
+                    .collect::<Vec<_>>();
+                hashes.sort_unstable();
+                hashes.hash(state);
+            }
             Value::Record(fields) => {
                 fields.len().hash(state);
                 let mut entries: Vec<_> = fields.iter().collect();
@@ -488,9 +545,70 @@ impl PartialOrd for Value {
                     None
                 }
             }
-            _ => todo!("Ordering not implemented yet: {self:?}"),
+            Value::Function(a) => match other {
+                Value::Function(b) if self.has_position_order() && other.has_position_order() => {
+                    Some(compare_bindings(a, b))
+                }
+                _ => None,
+            },
+            Value::ComputableFunction(_) => None,
         }
     }
+}
+
+fn canonical_compare(a: &Value, b: &Value) -> Ordering {
+    let rank = |v: &Value| match v {
+        Value::Unit => 0,
+        Value::Bool(_) => 1,
+        Value::Int(_) => 2,
+        Value::UInt(_) => 3,
+        Value::String(_) => 4,
+        Value::Record(_) => 5,
+        Value::Union { .. } => 6,
+        Value::Function(_) => 7,
+        Value::ComputableFunction(_) => unreachable!("compute functions are not comparable keys"),
+    };
+    rank(a).cmp(&rank(b)).then_with(|| match (a, b) {
+        (Value::Function(a), Value::Function(b)) => compare_bindings(a, b),
+        (Value::Union { tag: a, inner: x }, Value::Union { tag: b, inner: y }) => {
+            a.cmp(b).then_with(|| canonical_compare(x, y))
+        }
+        (Value::Record(a), Value::Record(b)) => {
+            let ordered = |fields: &HashMap<SmolStr, Value>| {
+                let mut keys = fields.keys().cloned().collect::<Vec<_>>();
+                keys.sort();
+                keys
+            };
+            let ak = ordered(a);
+            let bk = ordered(b);
+            ak.cmp(&bk).then_with(|| {
+                ak.iter()
+                    .find_map(|key| {
+                        let order = canonical_compare(&a[key], &b[key]);
+                        (!order.is_eq()).then_some(order)
+                    })
+                    .unwrap_or(Ordering::Equal)
+            })
+        }
+        _ => a.partial_cmp(b).expect("equal base ranks compare"),
+    })
+}
+
+fn compare_bindings(left: &[FuncBinding], right: &[FuncBinding]) -> Ordering {
+    let compare = |a: &FuncBinding, b: &FuncBinding| {
+        canonical_compare(&a.input, &b.input).then_with(|| canonical_compare(&a.output, &b.output))
+    };
+    let mut left = left.iter().collect::<Vec<_>>();
+    let mut right = right.iter().collect::<Vec<_>>();
+    left.sort_unstable_by(|a, b| compare(a, b));
+    right.sort_unstable_by(|a, b| compare(a, b));
+    left.iter()
+        .zip(&right)
+        .find_map(|(a, b)| {
+            let order = compare(a, b);
+            (!order.is_eq()).then_some(order)
+        })
+        .unwrap_or_else(|| left.len().cmp(&right.len()))
 }
 
 /// A value standing at a **position** of some ordered domain: a commit-clock tick, or an
@@ -718,6 +836,49 @@ impl From<bool> for Value {
 }
 
 impl Value {
+    /// Whether a value supports the runtime's internal position order.
+    /// This does not state the language's Orderable trait.
+    pub(crate) fn has_position_order(&self) -> bool {
+        match self {
+            Self::ComputableFunction(_) => false,
+            Self::Function(bindings) => bindings
+                .iter()
+                .all(|b| b.input.has_position_order() && b.output.has_position_order()),
+            Self::Record(fields) => fields.values().all(Value::has_position_order),
+            Self::Union { inner, .. } => inner.has_position_order(),
+            _ => true,
+        }
+    }
+
+    /// Project value fields to the type at which the value is read.
+    /// A collection's keys are not projected: they identify its positions.
+    pub(crate) fn retain_declared_fields(&mut self, extent: &Extent) {
+        match (self, extent) {
+            (Self::Record(fields), Extent::Record(declared)) => {
+                fields.retain(|name, value| {
+                    if let Some(extent) = declared.get(name) {
+                        value.retain_declared_fields(extent);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            (Self::Union { tag, inner }, Extent::Union(arms)) => {
+                if let Some(extent) = arms.get(tag) {
+                    inner.retain_declared_fields(extent);
+                }
+            }
+            (Self::Function(bindings), Extent::Function { codomain, .. }) => {
+                for binding in bindings {
+                    binding.output.retain_declared_fields(codomain);
+                }
+            }
+            (value, Extent::Restricted { base, .. }) => value.retain_declared_fields(base),
+            _ => {}
+        }
+    }
+
     pub fn as_bool(&self) -> bool {
         match self {
             Value::Bool(b) => *b,
@@ -801,25 +962,17 @@ impl Value {
 
 /// Whether the keys of `bindings` compare with one another, so sorting by key is a total order.
 ///
-/// [`Value`]'s comparison is defined for no function, and for records only of one field set. The
+/// [`Value`]'s comparison is undefined for compute functions and for unlike record shapes. The
 /// check compares each key with the first, which is complete for keys of one type. Union keys are
 /// the exception: two keys whose tags both differ from the first key's tag are compared by
 /// payload, which the check does not read. Such keys still compare where each arm of the union
 /// stores one type. A collection's keys are values of its key type, which meets that bound.
 fn keys_compare(bindings: &[FuncBinding]) -> bool {
-    fn orderable(value: &Value) -> bool {
-        match value {
-            Value::Function(_) | Value::ComputableFunction(_) => false,
-            Value::Record(fields) => fields.values().all(orderable),
-            Value::Union { inner, .. } => orderable(inner),
-            _ => true,
-        }
-    }
     let Some(first) = bindings.first() else {
         return true;
     };
     bindings.iter().all(|binding| {
-        orderable(&binding.input) && binding.input.partial_cmp(&first.input).is_some()
+        binding.input.has_position_order() && binding.input.partial_cmp(&first.input).is_some()
     })
 }
 
@@ -923,7 +1076,7 @@ mod tests {
     }
 
     /// Key order sorts each collection by its keys at every depth, a union's keys by tag and then
-    /// payload, and leaves a collection keyed by functions as it is.
+    /// payload, and data-function keys by their internal position order.
     #[test]
     fn key_order_sorts_every_collection_by_its_keys() {
         let arm = |tag: usize, key: u64| Value::Union {
@@ -960,7 +1113,32 @@ mod tests {
             (collection([(Value::UInt(0), Value::Int(1))]), Value::Int(1)),
             (collection([]), Value::Int(0)),
         ]);
-        assert_eq!(by_function.clone().in_key_order(), by_function);
+        assert_eq!(
+            by_function.in_key_order().as_function()[0].input,
+            collection([]),
+        );
+    }
+
+    #[test]
+    fn collection_equality_and_hash_ignore_binding_order() {
+        let a = collection([
+            (Value::UInt(0), Value::Int(1)),
+            (Value::UInt(1), Value::Int(2)),
+        ]);
+        let b = collection([
+            (Value::UInt(1), Value::Int(2)),
+            (Value::UInt(0), Value::Int(1)),
+        ]);
+        assert_eq!(a, b);
+        assert_eq!(a.partial_cmp(&b), Some(Ordering::Equal));
+        let mut index = HashMap::new();
+        index.insert(a.clone(), 42);
+        assert_eq!(index.get(&b), Some(&42));
+        assert!(crate::interpreter::Predicate::point(a.clone()).contains(&b));
+        let nested_a = collection([(a, Value::Bool(true))]);
+        let nested_b = collection([(b, Value::Bool(true))]);
+        assert_eq!(nested_a, nested_b);
+        assert_eq!(nested_a.partial_cmp(&nested_b), Some(Ordering::Equal));
     }
 
     #[test]

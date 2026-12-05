@@ -914,49 +914,12 @@ impl InferError {
             });
             (error, types.into_inner())
         }
-        fn same_type(a: &Type, b: &Type) -> bool {
-            use crate::ccl::ty::{TypeKind, WitnessId, WitnessRenaming, free_witness_refs};
-            fn bindings(ty: &Type, out: &mut Vec<(WitnessId, TypeKind)>) {
-                if let Type::Fun { fun_kind, .. } = ty {
-                    out.extend(
-                        fun_kind
-                            .witnesses()
-                            .iter()
-                            .map(|w| (*w.id(), w.type_kind())),
-                    );
-                }
-                ty.walk_children(|child| bindings(child, out));
-            }
-            let free = |ty: &Type| {
-                free_witness_refs(ty, &[])
-                    .into_iter()
-                    .collect::<std::collections::BTreeSet<_>>()
-            };
-            if free(a) != free(b) {
-                return false;
-            }
-            let (mut left, mut right) = (Vec::new(), Vec::new());
-            bindings(a, &mut left);
-            bindings(b, &mut right);
-            if left.len() != right.len() {
-                return false;
-            }
-            let renaming: WitnessRenaming = right
-                .iter()
-                .zip(&left)
-                .map(|((b, _), (a, _))| (*b, *a))
-                .collect();
-            let b = b.rename_witnesses(&renaming);
-            let mut kinds = Vec::new();
-            bindings(&b, &mut kinds);
-            a == &b && left.iter().zip(kinds).all(|((_, a), (_, b))| *a == b)
-        }
         let ((left, left_types), (right, right_types)) = (identity(self), identity(other));
         if left_types.len() != right_types.len()
             || !left_types
                 .iter()
                 .zip(&right_types)
-                .all(|(a, b)| same_type(a, b))
+                .all(|(a, b)| a.same_with_witnesses(b))
         {
             return false;
         }

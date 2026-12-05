@@ -1323,14 +1323,10 @@ fn record_types_in_two_field_orders_compare(#[case] right: &str) {
     check_scalar(&code, Value::Int(1));
 }
 
-/// A group-by's groups are themselves collections, so a checked lookup on one would carry
-/// a collection as its `Option::some` payload.
-///
-/// Rejected by inference: `Option(V)` requires `Equatable(V, V)`, and a collection has no
-/// `Equatable` instance. The key binder still discharges to the key in the answer's type, as the
-/// rejection shows (`tests/it/type_check.rs`'s `a_key_dependent_lookup_discharges_the_key_binder`).
+/// The checked lookup types its collection-valued payload but conversion still lacks
+/// a lookup operator that carries a nested tile as the some arm.
 #[test]
-fn a_group_valued_lookup_is_rejected_by_name() {
+fn a_group_valued_lookup_is_not_converted() {
     check_compile_error(
         indoc! {r#"
             g = groupby([1, 1, 2], \x -> x)
@@ -1340,7 +1336,7 @@ fn a_group_valued_lookup_is_rejected_by_name() {
                 case Option::none:
                     0
         "#},
-        "No Equatable instance for the value a checked lookup answers",
+        "A collection-valued codomain is the usual reason",
     );
 }
 

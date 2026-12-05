@@ -41,6 +41,7 @@ impl Converse {
     /// row's collection is inverted on its own. A group-by whose source varies per row of
     /// an enclosing collection is this.
     pub fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
+        let input = MaterializeValue::when_needed(input, CurryLevel::new(level.index() + 1));
         let (domain, codomain) = input
             .tiling()
             .values_at(level)
