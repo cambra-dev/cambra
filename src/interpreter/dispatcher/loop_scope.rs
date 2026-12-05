@@ -37,7 +37,9 @@ pub(super) enum LoopSchedule {
     #[default]
     New,
     BetweenRounds {
-        /// An emitted position left undecided. The next request retries it first.
+        /// The emitted positions left undecided: within a run, the one position a round parked
+        /// on; at a run's first request, those an earlier run left undecided. The next request
+        /// retries them first.
         rerun: Option<TileGuard>,
     },
     InRound {
@@ -1018,19 +1020,33 @@ impl InductionStoreProducer {
             ),
             "a loop completes one request before starting another"
         );
-        let waited = self.run().body.take_waited();
-        let covers = match &waited {
-            Some(waited) => package.guard.union(waited),
-            None => package.guard.clone(),
-        };
+        let mut waited = self.run().body.take_waited();
         if matches!(schedule, LoopSchedule::New) {
+            // An earlier run's plan held the positions its drive emitted and its store left
+            // undecided as waiting and as the round to rerun. A new plan holds neither, and the
+            // drive emits no position twice, so the run's first request takes them as waiting:
+            // it steps the store over them first and runs their round again. See
+            // `src/interpreter/design-dispatcher.md`, "Waiting for input completion".
+            let carried = self.emitted_undecided();
+            if !carried.is_empty() {
+                waited = Some(match waited {
+                    Some(waited) => waited.union(&carried),
+                    None => carried.clone(),
+                });
+            }
             // The drive reads before the opening step, so the step emits no position outside
             // a round. Each emitted position must run the body before the next store step.
             self.read_source();
             let none = self.input_tiling(InputId::ONLY).empty_guard();
             self.consume_impl(InputId::ONLY, none);
-            *schedule = LoopSchedule::BetweenRounds { rerun: None };
+            *schedule = LoopSchedule::BetweenRounds {
+                rerun: (!carried.is_empty()).then_some(carried),
+            };
         }
+        let covers = match &waited {
+            Some(waited) => package.guard.union(waited),
+            None => package.guard.clone(),
+        };
         let rows = !matches!(self.tiling(), Tiling::Store { .. });
         if rows {
             self.read_source();
@@ -1046,6 +1062,18 @@ impl InductionStoreProducer {
             waited: waited.is_some(),
             package,
         }
+    }
+
+    /// The positions the drive has emitted or read past and the store has not decided.
+    fn emitted_undecided(&self) -> TileGuard {
+        let mut emitted = None;
+        self.reach_local(self.drive(), &mut |breaker, input| {
+            emitted = Some(breaker.input_released(input));
+        });
+        let emitted = emitted.expect("a reach calls the breaker it reaches");
+        let all = self.input_tiling(InputId::ONLY).universal_guard();
+        self.unreleased_input(InputId::ONLY, &all)
+            .intersect(&emitted)
     }
 
     /// Keep `waiting`, the positions a request leaves undecided, waiting for inputs: a push that
