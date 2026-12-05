@@ -150,7 +150,7 @@ world.
 | --- | --- | --- | --- |
 | `with concurrency::sequential():` | `sequential` | a new `InOrder` | nothing |
 | `with concurrency::unlimited():` | `concurrent` | nothing | `InOrder`, `WriteLock(*)`, and writes to `Mut`s declared outside it |
-| `with txn::begin():` | `sequential` | `Transaction` | `RunTransaction` |
+| `with txn::begin():` | `sequential` | `Transaction` and a new `InOrder` | `RunTransaction` |
 | `with external::begin():` | `sequential` | a new `InOrder`, and the locks its body requires | nothing |
 
 - **Every other block takes the `Concurrency` of the block around it.** Loop bodies take it. The
@@ -169,8 +169,8 @@ such as `cambra exec` (a placeholder), gives the top level `sequential`, a new `
 **[Decided]**
 
 - **`InOrder` is a capability.** `with concurrency::sequential():` supplies a new `InOrder` to its
-  body. `with external::begin():` also supplies a new `InOrder` to its body.
-  `with concurrency::unlimited():` removes `InOrder` from its body. `cambra run` supplies no
+  body. `with txn::begin():` and `with external::begin():` also supply a new `InOrder` to their
+  bodies. `with concurrency::unlimited():` removes `InOrder` from its body. `cambra run` supplies no
   `InOrder` to a module's top level.
 - **`requires InOrder` marks a function as meant to be called from a sequential context.** It is
   part of the function's contract. The function's author chooses it. Neither `AffectWorld` nor
@@ -214,7 +214,9 @@ such as `cambra exec` (a placeholder), gives the top level `sequential`, a new `
 - **A transaction's body starts with `sequential`.** In the body, the cells that the transaction
   reads and writes behave as `Mut`s.
 - **A transaction requires `Temporal`.** A cell never supplies `Temporal`.
-- **A transaction does not supply `InOrder`.**
+- **A transaction supplies a new `InOrder` to its body.** The body runs its steps in written order.
+  A transaction is atomic, and its commit position places it among the other transactions. So the
+  steps in its body need no order from the context around it.
 
 #### Limits on a concurrent context
 
@@ -348,8 +350,9 @@ records whether its callers must order its calls:
 - **A step requires `InOrder`.** Its caller calls it where an `InOrder` holds. The call is ordered
   with the other calls that hold the same `InOrder`.
 - **A job does not require `InOrder`.** A job calls its steps inside
-  `with concurrency::sequential():`, which creates a new `InOrder` for them. The job's author
-  declares that callers need not order the job against their other effects.
+  `with concurrency::sequential():` or inside a transaction. Each of them creates a new `InOrder`
+  for the steps. The job's author declares that callers need not order the job against their other
+  effects.
 
 ```python
 def pay(o: Order):             # a step: requires InOrder, inferred from bank::debit
@@ -406,7 +409,9 @@ for sku -> reqs in groupby(requests, \r -> r.sku):   # SKUs run concurrently
 
 - **In a sequential context, two juxtaposed transactions commit in written order.** In a concurrent
   context, two juxtaposed transactions stay unordered.
-- **A step called inside a transaction takes `InOrder` from the context around the transaction.**
+- **A step called inside a transaction holds the transaction's `InOrder`.** So a transaction in a
+  concurrent context can call steps. The body orders its own steps. The program does not order the
+  steps of two transactions in a concurrent context, just as it does not order their commits.
 - **A concurrent context inside a transaction writes no cell.** The transaction's cells behave as
   `Mut`s. Concurrent writers of shared state each run their own transaction inside a concurrent
   context.
@@ -1095,10 +1100,10 @@ Two requests run their read and write of the configuration one at a time. So no 
   [Discharging requirements and effects](chl-spec.md#discharging-requirements-and-effects) gains
   `with deadline(𝑡):`, which discharges `Hang`. See [Completion](#completion).
 - [8.2 Transactions](chl-spec.md#82-transactions-with-begin): `with begin():` is spelled
-  `with txn::begin():`. It sets `sequential` for its body and requires `Temporal`. Its body may hold
-  `with concurrency::sequential():` and `with concurrency::unlimited():` blocks. The rule against a
-  nested `with` does not cover them. Every `with begin():` in the spec, the design docs and the
-  programs becomes `with txn::begin():`.
+  `with txn::begin():`. It sets `sequential` for its body, supplies a new `InOrder` to its body, and
+  requires `Temporal`. Its body may hold `with concurrency::sequential():` and
+  `with concurrency::unlimited():` blocks. The rule against a nested `with` does not cover them.
+  Every `with begin():` in the spec, the design docs and the programs becomes `with txn::begin():`.
 - [Surface language](../src/ccl/design/mutability.md#surface-language) in the mutability design: its
   design commitment says that transactional mutability is unordered. Under this document, two
   transactions juxtaposed in a sequential context commit in written order.
