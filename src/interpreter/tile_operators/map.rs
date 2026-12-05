@@ -185,16 +185,21 @@ fn retain_readable_arguments(input: &mut Tile, level: CurryLevel, keep: &[bool])
 }
 
 /// Withholds each argument at `level` of `input` that the function has not answered, the
-/// arguments outside `answered`, its settled keys: the argument's row is dropped, and its
-/// key path taken out of every level's statement, since the row arrives later beneath each
-/// prefix of the path and no level may call that prefix complete ([`Tile::withhold`]). An
-/// argument the function answers without holding it in `defined`, its domain, is a key the
-/// function states absent: its row is dropped and its path stays complete.
+/// arguments outside `answered`, its settled keys: its key path is taken out of every level's
+/// statement, since more of its value arrives later beneath each prefix of the path and no level
+/// may call that prefix complete ([`Tile::withhold`]). An argument the function answers without
+/// holding it in `defined`, its domain, is a key the function states absent: its row is dropped
+/// and its path stays complete.
+///
+/// An unanswered argument the function does not hold has no value yet, and its row is dropped.
+/// One it holds keeps its row where `stream_held`: the function's values hold a level there, so
+/// the value held is the part that has arrived, and it goes out beneath the open path.
 fn withhold_unanswered(
     input: &mut Tile,
     level: CurryLevel,
     answered: &CompleteKeys,
     defined: &Tile,
+    stream_held: bool,
 ) {
     let arguments = input.values_at(level);
     // The arguments stand beneath the keys of the level above them, so their paths are the
@@ -210,9 +215,9 @@ fn withhold_unanswered(
         .map(|i| !answered.contains(&arguments.index_at(i)))
         .collect();
     let keep: Vec<bool> = (0..arguments.len())
-        .map(|i| !unanswered[i] && defined.contains(&arguments.index_at(i)))
+        .map(|i| (stream_held || !unanswered[i]) && defined.contains(&arguments.index_at(i)))
         .collect();
-    if !keep.contains(&false) {
+    if !keep.contains(&false) && !unanswered.contains(&true) {
         return;
     }
     let paths = input.row_paths_at(level.index());
@@ -428,10 +433,11 @@ impl MapResultProducer {
     /// [`level`](Self::level) beneath the input's keys: each argument's group gathered in its
     /// place, beneath the input's levels.
     ///
-    /// An argument the function has not answered is withheld, as at a scalar-valued function
-    /// ([`withhold_unanswered`]), and one it has settled without holding is dropped. Each
-    /// gathered group is complete wherever the input calls complete the path that looks it up,
-    /// because every argument left is one the function calls complete, beneath it as well.
+    /// An argument the function has not answered is withheld ([`withhold_unanswered`]): its
+    /// path is open, and the part of its group the function holds goes out beneath it. One the
+    /// function has settled without holding is dropped. Each gathered group is complete wherever
+    /// the input calls complete the path that looks it up, because every argument beneath a
+    /// complete path is one the function calls complete, beneath it as well.
     fn apply_beneath(
         &self,
         mut input_tile: Tile,
@@ -449,11 +455,11 @@ impl MapResultProducer {
         for i in 0..f_domain.len() {
             f_index.entry(f_domain.index_at(i)).or_default().push(i);
         }
-        withhold_unanswered(&mut input_tile, self.level, answered, f_domain);
-        // Every argument left is settled and held. An argument the function settles without
-        // holding has had its row dropped by `withhold_unanswered`, so it is absent from the
-        // result. `Restrict`'s rejected keys are such arguments, because [`Self::apply`] reads
-        // the function without its deleted keys.
+        withhold_unanswered(&mut input_tile, self.level, answered, f_domain, true);
+        // Every argument left is held. An argument the function settles without holding has had
+        // its row dropped by `withhold_unanswered`, so it is absent from the result.
+        // `Restrict`'s rejected keys are such arguments, because [`Self::apply`] reads the
+        // function without its deleted keys.
         let held = input_tile.values_at(self.level);
         let groups: Vec<Vec<usize>> = (0..held.len())
             .map(|i| f_index[&held.index_at(i)].clone())
@@ -557,7 +563,7 @@ impl MapResultProducer {
                 // set records.
                 let key = input_tile.as_single();
                 let settled = key.as_ref().is_some_and(|k| answered.contains(k));
-                let rows: Vec<usize> = match key.filter(|_| settled) {
+                let rows: Vec<usize> = match key {
                     Some(k) => (0..f_domain.len())
                         .filter(|&i| f_domain.index_at(i) == k)
                         .collect(),
@@ -566,8 +572,8 @@ impl MapResultProducer {
                 // One group: with no level above, the matching keys' groups run together
                 // into the collection this application yields.
                 let mut out = gather_applied(&f_groups, &[rows]);
-                // Only a settled key's group is answered, and that group is final at every
-                // depth; an unsettled key answers nothing yet, so every level says nothing.
+                // A settled key's group is final at every depth. An unsettled key's group goes
+                // out as far as it has arrived, and every level says nothing of it yet.
                 out.map_level_predicates(&mut |_, _| match settled {
                     true => Predicate::True,
                     false => Predicate::False,
@@ -623,12 +629,11 @@ impl MapResultProducer {
             // not contain the corresponding input codomain value.
             let mut incomplete_domain = Tile::from_values(Vec::new(), &domain_extent);
 
-            // An unanswered argument keeps the part of its group that has arrived, unlike
-            // beneath more levels ([`Self::apply_beneath`]), where it is withheld. Here the
-            // output has one level, so subtracting the argument's key from that level's
-            // predicate states the group incomplete in place. Beneath more levels only
-            // [`Tile::withhold`] takes a path out of every level's statement, and it drops the
-            // row.
+            // An unanswered argument keeps the part of its group that has arrived, as beneath
+            // more levels ([`Self::apply_beneath`]). Here the output has one level, so
+            // subtracting the argument's key from that level's predicate states the group
+            // incomplete in place; beneath more levels [`Tile::withhold`] takes the path out of
+            // every level's statement.
             for i in 0..sorted_domain.len() {
                 let codomain_value = sorted_codomain_values.index_at(i);
                 if !answered.contains(&codomain_value) {
@@ -689,22 +694,26 @@ impl MapResultProducer {
         // A data function may be applied before it has answered every key: `answered`
         // separates a key the function has settled, held or stated absent, from one it has
         // not answered yet. A key whose argument the function has not answered is withheld —
-        // dropped from this tile, and subtracted from its predicate — so the consumer pulls
-        // again once the function has it. A whole value is withheld whole, as no rows, which
-        // is a value not known yet. The nested branch above draws the same distinction
-        // through `incomplete_domain`.
-        if let Tile::DataFunction { .. } = &function_tile
+        // subtracted from its predicate, so the consumer pulls again once the function has
+        // it. Where the function's values hold a level, the part of a held value that has
+        // arrived goes out beneath the open key, and the branch below states nothing of it
+        // that the function does not. A value holding no level is whole once held, so an
+        // unanswered one is not held and is withheld as no rows, a value not known yet. The
+        // nested branch above draws the same distinction through `incomplete_domain`.
+        let stream_held = matches!(&function_tile, Tile::DataFunction { codomain, .. } if codomain.holds_a_level());
+        if let Tile::DataFunction { domain: f_keys, .. } = &function_tile
             && self.level == CurryLevel::OUTERMOST
-            && !input_tile
-                .as_single()
-                .is_some_and(|key| answered.contains(&key))
+            && !input_tile.as_single().is_some_and(|key| {
+                answered.contains(&key)
+                    || (stream_held && (0..f_keys.len()).any(|i| f_keys.index_at(i) == key))
+            })
         {
             input_tile = input_tile.select_indices(std::iter::empty(), 0);
         }
         if let Tile::DataFunction { domain: f_keys, .. } = &function_tile
             && input_tile.is_data_function()
         {
-            withhold_unanswered(&mut input_tile, self.level, &answered, f_keys);
+            withhold_unanswered(&mut input_tile, self.level, &answered, f_keys, stream_held);
         }
 
         // A function whose values hold a level under a record cannot be applied through a
@@ -2194,14 +2203,9 @@ mod tests {
             else {
                 panic!("expected a group")
             };
-            assert_eq!(
-                *domain,
-                Tile::from_uints(if settled { vec![0] } else { vec![] })
-            );
-            assert_eq!(
-                *codomain,
-                Tile::from_ints(if settled { vec![42] } else { vec![] })
-            );
+            // An unsettled key's group goes out as far as it has arrived, stated open.
+            assert_eq!(*domain, Tile::from_uints(vec![0]));
+            assert_eq!(*codomain, Tile::from_ints(vec![42]));
             assert_eq!(
                 domain_predicate,
                 if settled {
@@ -2735,6 +2739,12 @@ mod tests {
 
     /// `input ▷ f` read once, for an input of one complete row 0 holding the argument 5.
     fn applied_at_five(f: Tile, value_tiling: Tiling) -> Tile {
+        let mut producer = producer_at_five(f, value_tiling);
+        producer.read_in_pipeline(producer.tiling().universal_guard())
+    }
+
+    /// `input ▷ f` for an input of one complete row 0 holding the argument 5.
+    fn producer_at_five(f: Tile, value_tiling: Tiling) -> MapResultProducer {
         let uint = || Extent::Base(BaseType::UInt);
         let fn_tiling = Tiling::data_function(uint(), value_tiling.clone());
         let in_tiling = Tiling::data_function(uint(), Tiling::cells(uint()));
@@ -2745,15 +2755,187 @@ mod tests {
             Predicate::point(Value::UInt(0)),
             BitSet::new(),
         );
-        let mut producer = MapResultProducer {
+        MapResultProducer {
             dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
             input: Box::new(TestTileProducer::new(input, in_tiling)),
             function: Box::new(TestTileProducer::new(f, fn_tiling)),
             values_are_keys: false,
             level: CurryLevel::new(1),
+        }
+    }
+
+    /// f = {5 ↦ (n: 1, xs: [7 ↦ 70])}, with `xs` stating `xs_stated` beneath 5 and nothing stated
+    /// at f's own level, and its value tiling.
+    fn record_at_five(xs_stated: Predicate) -> (Tile, Tiling) {
+        let uint = || Extent::Base(BaseType::UInt);
+        let value_tiling = Tiling::Record(HashMap::from([
+            ("n".into(), Tiling::cells(Extent::Base(BaseType::Int))),
+            (
+                "xs".into(),
+                Tiling::data_function(uint(), Tiling::cells(uint())),
+            ),
+        ]));
+        let f = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![5])),
+            Box::new(Tile::record(HashMap::from([
+                ("n".into(), Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                (
+                    "xs".into(),
+                    Tile::grouped(
+                        vec![0],
+                        Tile::Scalar(ColumnValue::UInts(vec![7])),
+                        Box::new(Tile::Scalar(ColumnValue::UInts(vec![70]))),
+                        Predicate::qualified(Predicate::point(Value::UInt(5)), xs_stated),
+                        BitSet::new(),
+                    ),
+                ),
+            ]))),
+            Predicate::False,
+            BitSet::new(),
+        );
+        (f, value_tiling)
+    }
+
+    /// The number of live `xs` items in an output of [`record_at_five`]'s values: a release
+    /// marks an item deleted.
+    fn xs_items(out: &Tile) -> usize {
+        let Tile::DataFunction { codomain, .. } = out else {
+            panic!("expected a collection, got {out:?}")
         };
-        producer.read_in_pipeline(producer.tiling().universal_guard())
+        match &**codomain {
+            Tile::Record { fields, .. } => match fields.get("xs") {
+                Some(Tile::DataFunction {
+                    domain, deleted, ..
+                }) => domain.len() - deleted.len(),
+                other => panic!("`xs` is a collection: {other:?}"),
+            },
+            other => panic!("the values are records: {other:?}"),
+        }
+    }
+
+    /// A held row whose collection is still open goes out as far as it has arrived, beneath an
+    /// open key.
+    #[test]
+    fn a_held_record_row_streams_beneath_an_open_key() {
+        let (f, value_tiling) = record_at_five(Predicate::False);
+        let out = applied_at_five(f, value_tiling);
+        let Tile::DataFunction { domain, .. } = &out else {
+            panic!("expected a collection, got {out:?}")
+        };
+        assert_eq!(domain.len(), 1, "row 0 goes out: {out:?}");
+        assert!(
+            !out.level_statement().contains(&Value::UInt(0)),
+            "row 0's items are open: {out:?}"
+        );
+        assert_eq!(xs_items(&out), 1, "the item held goes out: {out:?}");
+    }
+
+    /// What the consumer releases of a streamed row does not go out again, though the function
+    /// still holds it and the row stays open.
+    #[test]
+    fn a_released_part_of_a_streamed_row_does_not_go_out_again() {
+        let (f, value_tiling) = record_at_five(Predicate::False);
+        let mut producer = producer_at_five(f, value_tiling);
+        let all = producer.tiling().universal_guard();
+        let first = producer.read_in_pipeline(all.clone());
+        assert_eq!(xs_items(&first), 1, "{first:?}");
+        producer.release(first.to_guard());
+        let second = producer.read_in_pipeline(all);
+        assert_eq!(
+            xs_items(&second),
+            0,
+            "the released item stays released: {second:?}"
+        );
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = &second
+        else {
+            panic!("expected a collection, got {second:?}")
+        };
+        assert_eq!(domain.len(), 1, "row 0 stays: {second:?}");
+        assert!(
+            !second.level_statement().contains(&Value::UInt(0)),
+            "row 0 stays open: {second:?}"
+        );
+        let Tile::Record { absent, .. } = &**codomain else {
+            panic!("the values are records: {second:?}")
+        };
+        assert!(
+            absent.get("n").is_some_and(|rows| rows.contains(0)),
+            "the released field cell is absent: {second:?}"
+        );
+    }
+
+    /// A streamed row that settles later goes out with what arrived since the consumer's
+    /// release, and is then stated complete.
+    #[test]
+    fn a_streamed_row_settles_with_only_the_items_not_yet_released() {
+        use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+        let (open, value_tiling) = record_at_five(Predicate::False);
+        let mut producer =
+            producer_at_five(Tile::Scalar(ColumnValue::Units(0)), value_tiling.clone());
+        let fn_tiling = Tiling::data_function(Extent::Base(BaseType::UInt), value_tiling);
+        let (function, next) = ScriptedProducer::new(open, fn_tiling);
+        producer.function = Box::new(function);
+        let all = producer.tiling().universal_guard();
+        let first = producer.read_in_pipeline(all.clone());
+        producer.release(first.to_guard());
+        // f = {5 ↦ (n: 1, xs: [7 ↦ 70, 8 ↦ 80])}, its items complete beneath 5.
+        let settled = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![5])),
+            Box::new(Tile::record(HashMap::from([
+                ("n".into(), Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                (
+                    "xs".into(),
+                    Tile::grouped(
+                        vec![0],
+                        Tile::Scalar(ColumnValue::UInts(vec![7, 8])),
+                        Box::new(Tile::Scalar(ColumnValue::UInts(vec![70, 80]))),
+                        Predicate::qualified(Predicate::point(Value::UInt(5)), Predicate::True),
+                        BitSet::new(),
+                    ),
+                ),
+            ]))),
+            Predicate::False,
+            BitSet::new(),
+        );
+        *next.write().unwrap_or_else(PoisonError::into_inner) = settled;
+        let second = producer.read_in_pipeline(all);
+        assert_eq!(xs_items(&second), 1, "only item 8 is new: {second:?}");
+        assert!(
+            second.level_statement().contains(&Value::UInt(0)),
+            "row 0 has settled: {second:?}"
+        );
+    }
+
+    /// At one scalar key, a held row whose collection is open goes out with what the function
+    /// states within the key and nothing more.
+    #[test]
+    fn a_held_record_row_streams_at_one_scalar_key() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let (f, value_tiling) = record_at_five(Predicate::False);
+        let out = read_test_map(
+            Tile::Scalar(ColumnValue::UInts(vec![5])),
+            Tiling::cells(uint()),
+            f,
+            Tiling::data_function(uint(), value_tiling.clone()),
+            &value_tiling,
+            0,
+        );
+        let Tile::Record { fields, .. } = &out else {
+            panic!("expected the record, got {out:?}")
+        };
+        let Some(Tile::DataFunction {
+            domain,
+            domain_predicate,
+            ..
+        }) = fields.get("xs")
+        else {
+            panic!("`xs` is a collection: {out:?}")
+        };
+        assert_eq!(domain.len(), 1, "the item held goes out: {out:?}");
+        assert!(!domain_predicate.is_true(), "the items are open: {out:?}");
     }
 
     #[test]
@@ -3077,8 +3259,8 @@ mod tests {
 
     /// A function whose values are collections, applied at arguments two levels beneath the
     /// input's keys: an answered argument's group stands in its place, complete beneath a
-    /// complete path; an argument the function has not answered is withheld, so no level calls
-    /// its prefixes complete.
+    /// complete path; an argument the function holds but has not answered goes out as far as it
+    /// has arrived, and no level calls its prefixes complete.
     #[test]
     fn a_grouping_applied_beneath_two_levels_gathers_each_argument_s_group() {
         let uint = || Extent::Base(BaseType::UInt);
@@ -3123,22 +3305,31 @@ mod tests {
         let u = Value::UInt;
         assert_eq!(
             paths,
-            vec![vec![u(0), u(10), u(100)], vec![u(1), u(10), u(100)]],
-            "each answered argument's group, beneath its path: {out:?}"
+            vec![
+                vec![u(0), u(10), u(100)],
+                vec![u(0), u(11), u(100)],
+                vec![u(1), u(10), u(100)]
+            ],
+            "each argument's group the function holds, beneath its path: {out:?}"
         );
         assert_eq!(
             scalar_tile_to_column_value(out.deepest_values().clone()),
-            Tile::Scalar(ColumnValue::Ints(vec![7, 7]))
+            Tile::Scalar(ColumnValue::Ints(vec![7, 8, 7]))
         );
         let outer = out.completion_at(CurryLevel::new(0));
         assert!(
             outer.contains(&u(1)) && !outer.contains(&u(0)),
-            "row 0 holds a withheld argument and row 1 does not: {outer:?}"
+            "row 0 holds an unanswered argument and row 1 does not: {outer:?}"
         );
         let inner = out.completion_at(CurryLevel::new(1));
         assert!(
             inner.contains_path(&[u(0), u(10)]) && !inner.contains_path(&[u(0), u(11)]),
-            "[0, 11] was withheld: {inner:?}"
+            "[0, 11] is unanswered: {inner:?}"
+        );
+        assert!(
+            !out.completion_at(CurryLevel::new(2))
+                .contains_path(&[u(0), u(11), u(100)]),
+            "nothing beneath the open path is stated: {out:?}"
         );
         assert!(
             out.completion_at(CurryLevel::new(2))
