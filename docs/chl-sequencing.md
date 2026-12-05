@@ -561,11 +561,11 @@ placeholder), supplies it. `cambra run` starts a program that keeps running. It 
    its arguments is anchored.
 
 **[Open]** — whether and how types track temporality. `Temporal` asks only whether at least one
-event anchors a computation, so a type need not say which events. Scheduling and
-[Stable values](#stable-values) need the events themselves, and the compiler derives them from
-dataflow. A function type could record whether its result is anchored. The compiler would infer it
-like a `causes` clause, with a variable where the arguments' temporality propagates to the result.
-Without it, the checker does not see temporality that reaches a caller through a function's result.
+event anchors a computation, so a type need not say which events. Scheduling needs the events
+themselves, and the compiler derives them from dataflow. A function type could record whether its
+result is anchored. The compiler would infer it like a `causes` clause, with a variable where the
+arguments' temporality propagates to the result. Without it, the checker does not see temporality
+that reaches a caller through a function's result.
 
 #### Positions are domains
 
@@ -643,19 +643,6 @@ The spec gives opening a source `ObserveWorld` and binding a sink `AffectWorld`.
 effects as a reading and a call. See [7.3 Sources](chl-spec.md#73-sources). **[Open]** — whether
 `AffectWorld` and `ObserveWorld` split into a declaration and an occurrence, or whether the
 declarations get a requirement of their own.
-
-#### Stable values
-
-**[Open]** A temporal domain does not give a stable value at each key. In
-`[(r, len(reqs)) for r in reqs]`, the domain is temporal, but `len(reqs)` changes as requests
-arrive. An external call's arguments have to be fixed by the events that anchor the call. Either a
-transaction pins the arguments, or a rule limits the arguments to values that those events fix.
-
-Under [Temporality propagates](#temporality-propagates), the arrival of every request is an event
-that anchors `len(reqs)`, including the arrival of later requests. So an external call that uses
-`len(reqs)` in the iteration for `r` runs after every request has arrived. Its arguments are fixed
-by then, so they need no separate rule. Whether a transaction may pin a live value instead remains
-open.
 
 ### Consequences of the temporal model
 
