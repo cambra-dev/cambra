@@ -153,8 +153,10 @@ pub fn run(expr: Expr) -> Expr {
     // needs to know whether it is inside a writer body — where the writer walk
     // merges the `Case` — so it is its own walk rather than an arm of the one
     // below, and `flatten_spine` carries the same distinction ([`Spine`]).
+    // `branch_conditional_effects` runs ahead of the push of writing `Case`s, because a `Case`
+    // it makes may have a branch that writes.
     let expr = flatten_spine(
-        push_bindings_into_writing_cases(peel_effectful_outputs(expr)),
+        push_bindings_into_writing_cases(peel_effectful_outputs(branch_conditional_effects(expr))),
         Spine::OutsideLoops,
     );
     assert_writes_on_spines(&expr, Spine::OutsideLoops);
@@ -541,7 +543,8 @@ fn hoist_writer_body(binding: TypedBinding, writer_body: Expr, body: Expr, spine
             // A writing terminal no arm above sequences, a writer inside an operand,
             // would come back unchanged, and `flatten_spine` re-running on it would
             // never converge. Inlining keeps a writer bound ahead of what reads past it
-            // (`crate::ccl::inline`'s read-once guards), so none reaches here.
+            // (`crate::ccl::inline`'s read-once guards), and `branch_conditional_effects`
+            // makes a writing right operand of `and` or `or` a branch, so none reaches here.
             assert!(
                 !spine.performs(&writer_body),
                 "a write off the statement spine: inlining left a writer in value position, \
@@ -818,6 +821,134 @@ fn push_writing_cases(mut expr: Expr, in_writer_body: bool) -> Expr {
     expr
 }
 
+/// Make every write or feed that a condition performs on only some paths a branch body or a
+/// `Case`'s first guard, everywhere in `e`.
+///
+/// Inlining a writer called inside a condition leaves its writes and feeds where the call stood.
+/// Two positions there are evaluated only where an earlier part of the expression leaves the
+/// result open (`docs/chl-spec.md`, "3.5 Short-circuit `not`, `and`, `or`" and "4.5 `if` / `elif` /
+/// `else`"): the right operand of `and` or `or`, and a guard after the first of an `if` chain. No
+/// spine position ahead of the node holds such an effect, and `channelize` takes a feed as
+/// evaluated wherever the node is, so each is rewritten to the conditional it denotes:
+///
+/// - `𝑎 and 𝑏` becomes `Case[𝑎 → 𝑏; true → false]`, and `𝑎 or 𝑏` becomes
+///   `Case[𝑎 → true; true → 𝑏]`, where `𝑏` writes or feeds. `𝑏` is then a branch body, which
+///   [`push_writing_cases`], the writer walk and `channelize` take as any branch.
+/// - `Case[𝑔₁ → 𝑏₁; …; 𝑔ₖ → 𝑏ₖ; …]` becomes `Case[𝑔₁ → 𝑏₁; …; true → Case[𝑔ₖ → 𝑏ₖ; …]]`
+///   where the guard `𝑔ₖ`, `𝑘 > 1`, writes or feeds: the arms from `𝑔ₖ` on are tried exactly
+///   where every guard before them failed. `𝑔ₖ` is then the first guard of the `Case` a branch
+///   ends in. [`bind_writing_first_slot`] binds it ahead of that `Case` where it writes, or feeds
+///   on a loop body's spine, and `channelize` takes a feed in a first guard elsewhere.
+///
+/// Only an operand or a guard that writes or feeds is rewritten, so a condition with neither
+/// keeps its form. A `match` carries no guard of its own: a scrutinee `Case`'s guards are the
+/// literal `true` lowering writes.
+fn branch_conditional_effects(mut e: Expr) -> Expr {
+    e.map_children(branch_conditional_effects);
+    short_circuit_as_case(&mut e);
+    split_at_effectful_guard(&mut e);
+    e
+}
+
+/// Whether evaluating `e` writes a mutable variable or feeds a feed: the statements a loop body's
+/// spine carries ([`Spine::LoopBody`]). Where such an `e` is evaluated decides whether the effect
+/// happens, outside a loop as inside one.
+fn writes_or_feeds(e: &Expr) -> bool {
+    Spine::LoopBody.performs(e)
+}
+
+/// `𝑎 and 𝑏` as `Case[𝑎 → 𝑏; true → false]` and `𝑎 or 𝑏` as `Case[𝑎 → true; true → 𝑏]` where
+/// `𝑏` writes or feeds; see [`branch_conditional_effects`]. The node keeps its id, type and
+/// capabilities: it denotes the same value and performs the same effects.
+fn short_circuit_as_case(e: &mut Expr) {
+    let TypedExprNode::BinOp { op, right, .. } = &e.node else {
+        return;
+    };
+    if !crate::ccl::ccl_utils::short_circuits(*op) || !writes_or_feeds(right) {
+        return;
+    }
+    let _g = provenance::enter(
+        e.node_id(),
+        "letrec.short_circuit_as_case",
+        provenance::Nature::Machinery,
+    );
+    let TypedExprNode::BinOp {
+        left, op, right, ..
+    } = std::mem::replace(&mut e.node, TypedExprNode::Error)
+    else {
+        unreachable!("matched as a `BinOp` above")
+    };
+    use crate::ccl::{BinOpKind, LogicKind};
+    let (then, otherwise) = match op.unrefined() {
+        BinOpKind::BoolLogic(LogicKind::And) => (*right, bool_lit(false)),
+        BinOpKind::BoolLogic(LogicKind::Or) => (bool_lit(true), *right),
+        other => unreachable!("`short_circuits` holds only of `and` and `or`, not {other:?}"),
+    };
+    e.node = TypedExprNode::Case {
+        scrutinee: None,
+        branches: vec![
+            Branch {
+                pattern: None,
+                guard: *left,
+                body: then,
+            },
+            Branch {
+                pattern: None,
+                guard: bool_lit(true),
+                body: otherwise,
+            },
+        ],
+        refuted: Vec::new(),
+    };
+}
+
+/// Split a `Case` ahead of each guard after its first that writes or feeds; see
+/// [`branch_conditional_effects`].
+fn split_at_effectful_guard(e: &mut Expr) {
+    let TypedExprNode::Case {
+        scrutinee: None,
+        branches,
+        ..
+    } = &e.node
+    else {
+        return;
+    };
+    let Some(k) = branches
+        .iter()
+        .skip(1)
+        .position(|b| writes_or_feeds(&b.guard))
+    else {
+        return;
+    };
+    let _g = provenance::enter(
+        e.node_id(),
+        "letrec.split_at_effectful_guard",
+        provenance::Nature::Machinery,
+    );
+    let ty = e.ty.clone();
+    let TypedExprNode::Case { branches, .. } = &mut e.node else {
+        unreachable!("matched as a `Case` above")
+    };
+    let mut tried_after = Expr::new(TypedExprNode::Case {
+        scrutinee: None,
+        branches: branches.split_off(k + 1),
+        refuted: Vec::new(),
+    })
+    .with_ty(ty);
+    split_at_effectful_guard(&mut tried_after);
+    // A statement `if` ends a branch as a statement does, so a statement chain ends in `unit`.
+    let body = if matches!(tried_after.ty, Type::Base(BaseType::Unit)) {
+        Expr::expr_stmt(tried_after, unit_expr())
+    } else {
+        tried_after
+    };
+    branches.push(Branch {
+        pattern: None,
+        guard: bool_lit(true),
+        body,
+    });
+}
+
 /// **Flat-spine invariant (load-bearing).** On every statement spine, each
 /// mutable write (`MutWrite`) must appear as the *direct* `expr` child of an
 /// `ExprStmt` — never buried under another `ExprStmt`, nor as a `Let`/terminal
@@ -1014,7 +1145,9 @@ fn flatten_spine(mut e: Expr, spine: Spine) -> Expr {
 /// feed's value, a `Case`'s scrutinee or its first guard. A-normalization names an operand
 /// but leaves these slots, which bind or test a value of their own, as written, so a writer
 /// call there inlines into the slot, off the spine. The node is `e` itself, a statement `e`
-/// sequences, or a `Case` `e` binds. `None` where no such slot writes.
+/// sequences, or a `Case` `e` binds. `e` itself is a `Case` where the `Case` is the value a spine
+/// ends in: a block's last expression, or the value of a branch that [`split_at_effectful_guard`]
+/// made. `None` where no such slot writes.
 fn bind_writing_first_slot(e: &mut Expr, spine: Spine) -> Option<Expr> {
     fn first_slot(node: &mut Expr) -> Option<&mut Expr> {
         match &mut node.node {
@@ -1037,7 +1170,7 @@ fn bind_writing_first_slot(e: &mut Expr, spine: Spine) -> Option<Expr> {
     }
     let node_id = e.node_id();
     let slot = match &mut e.node {
-        TypedExprNode::MutDecl { .. } => first_slot(e)?,
+        TypedExprNode::MutDecl { .. } | TypedExprNode::Case { .. } => first_slot(e)?,
         TypedExprNode::ExprStmt { expr, .. } => first_slot(expr)?,
         TypedExprNode::Let { bound_expr, .. }
             if matches!(bound_expr.node, TypedExprNode::Case { .. }) =>

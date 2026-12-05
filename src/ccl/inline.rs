@@ -569,23 +569,27 @@ fn is_mut_written(name: &Name, expr: &Expr) -> bool {
     }
 }
 
-/// Whether `definiens` reads a mutable variable that `body` writes.
+/// Whether `definiens` writes a mutable variable or feeds a feed that it does not declare
+/// itself, by its capabilities. Such an effect stands on the statement spine, where
+/// A-normalization put the call that makes it. Moved into its use, into an operand or a
+/// declaration's value, it is off the spine, where `mut_elim` reads no write, and in a loop body
+/// no feed (`crate::ccl::mut_elim`, `flatten_spine`).
 ///
-/// Whether `definiens` writes a mutable variable it does not declare itself, by its
-/// capabilities. A write stands on the statement spine, where A-normalization put the call
-/// that makes it; moved into its use, into an operand or a declaration's value, it is off
-/// the spine, where `mut_elim` reads no write (`crate::ccl::mut_elim`, `flatten_spine`).
-fn writes_a_variable_bound_outside(definiens: &Expr) -> bool {
+/// A feed counts outside a loop body too. This pass does not track whether a binding sits in a
+/// loop body, and outside one `channelize` takes a feed in a binding's value as it takes one in
+/// the binding's use.
+fn writes_or_feeds_a_place_bound_outside(definiens: &Expr) -> bool {
     let set = definiens.capabilities.set();
-    let written: Vec<&Name> = set
+    let targets: Vec<&Name> = set
         .causes
         .iter()
         .filter_map(|e| match e {
-            crate::ccl::capabilities::Effect::Write(x) => Some(x),
+            crate::ccl::capabilities::Effect::Write(x)
+            | crate::ccl::capabilities::Effect::Append(x) => Some(x),
             _ => None,
         })
         .collect();
-    if written.is_empty() {
+    if targets.is_empty() {
         return false;
     }
     fn bound(e: &Expr, names: &mut HashSet<Name>) {
@@ -596,9 +600,11 @@ fn writes_a_variable_bound_outside(definiens: &Expr) -> bool {
     }
     let mut own = HashSet::new();
     bound(definiens, &mut own);
-    written.iter().any(|x| !own.contains(*x))
+    targets.iter().any(|x| !own.contains(*x))
 }
 
+/// Whether `definiens` reads a mutable variable that `body` writes.
+///
 /// A read moved past a write reports the variable's value at the wrong position:
 /// in `x := 1; a = x; x += 4; [a, 2]` the element is `1`, the value when `a` was
 /// bound, not `5`. This asks [`is_mut_written`]'s question over every name the
@@ -912,8 +918,8 @@ fn a_list_element_reads(name: &Name, e: &Expr) -> bool {
 ///   ([`count_free`]), which makes the rewrite a move rather than a copy.
 /// - **No read of a variable the body writes** ([`reads_a_variable_written_in`]),
 ///   for its reason: the definiens moves past whatever the body writes.
-/// - **No write of a variable the definiens does not declare**
-///   ([`writes_a_variable_bound_outside`]): moved into the element, the write is off the
+/// - **No write or feed of a place the definiens does not declare**
+///   ([`writes_or_feeds_a_place_bound_outside`]): moved into the element, the effect is off the
 ///   statement spine.
 ///
 /// An element that is a computation rather than a constant is left standing as
@@ -931,7 +937,7 @@ fn flatten_anf_bindings(mut elt: Expr) -> Expr {
     if !binding.name.is_anf_temp()
         || count_free(&binding.name, body) != 1
         || reads_a_variable_written_in(bound_expr, body)
-        || writes_a_variable_bound_outside(bound_expr)
+        || writes_or_feeds_a_place_bound_outside(bound_expr)
     {
         return elt;
     }
@@ -1220,14 +1226,14 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
             // The conditions are [`flatten_anf_bindings`]': an `AnfTemp`
             // binder, one occurrence (a refinement predicate's counted), and no
             // read of a variable the body writes; no write of a variable the body
-            // reads or writes ([`writes_what_the_body_touches`]); and no write of a
-            // variable the definiens does not declare ([`writes_a_variable_bound_outside`]).
+            // reads or writes ([`writes_what_the_body_touches`]); and no write or feed of a
+            // place the definiens does not declare ([`writes_or_feeds_a_place_bound_outside`]).
             if !binder_spelled_in_a_type
                 && binding.name.is_anf_temp()
                 && count_free(&binding.name, &body) == 1
                 && !reads_a_variable_written_in(&bound_expr, &body)
                 && !writes_what_the_body_touches(&bound_expr, &body)
-                && !writes_a_variable_bound_outside(&bound_expr)
+                && !writes_or_feeds_a_place_bound_outside(&bound_expr)
                 && !stands_in_a_value_former(&binding.name, &body)
                 && !may_raise(&bound_expr)
                 && !effect_past_a_raise(&bound_expr, &body)
@@ -1290,7 +1296,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 && anf_chain_builds_a_product(&bound_expr)
                 && !reads_a_variable_written_in(&bound_expr, &body)
                 && !writes_what_the_body_touches(&bound_expr, &body)
-                && !writes_a_variable_bound_outside(&bound_expr)
+                && !writes_or_feeds_a_place_bound_outside(&bound_expr)
                 && !may_raise(&bound_expr)
                 && !effect_past_a_raise(&bound_expr, &body)
             {

@@ -3850,3 +3850,434 @@ fn a_variable_leaving_an_if_types_as_the_join_of_its_values(
 fn a_mut_parameter_writes_whatever_the_result(#[case] code: &str, #[case] value: i64) {
     check_scalar(code, Value::int(value));
 }
+
+/// The functions that write or feed, which the cases of
+/// `a_write_or_feed_in_a_condition_happens_only_where_the_condition_is_evaluated` call.
+const CONDITION_CALLEES: &str = indoc! {"
+    def bump(c: Mut(Int)) => Int:
+        c += 1
+        c
+
+    def pop(c: Mut(Int)):
+        c += 1
+        `some(c) if c > 3 else `none
+
+    def note(out: Feed(Int), v: Int) => Bool:
+        out << v
+        v > 1
+
+"};
+
+// A call writing through `&x` or feeding `&out` in a condition takes effect exactly where the
+// condition is evaluated: a guard after the first only where every earlier guard failed, and the
+// right operand of `and` or `or` only where the left operand leaves the result open. A case whose
+// condition is evaluated on only some paths runs a path that evaluates it and one that does not.
+#[rstest]
+#[case::guard_of_an_if_a_block_ends_in(
+    indoc! {"
+        def f(n: Int) => Int:
+            x := n
+            if bump(&x) > 3:
+                x
+            else:
+                x * 10
+
+        f(3) + f(1) * 100"},
+    2004
+)]
+#[case::guard_of_a_conditional_a_block_ends_in(
+    indoc! {"
+        def f(n: Int) => Int:
+            x := n
+            1 if bump(&x) > 3 else 0
+
+        f(3) * 10 + f(1)"},
+    10
+)]
+#[case::elif_guard_of_a_statement(
+    indoc! {"
+        def f(n: Int) => Int:
+            x := n
+            t := 0
+            if n > 100:
+                t := 1
+            elif bump(&x) > 3:
+                t := 2
+            x * 10 + t
+
+        f(3) + f(1) * 100 + f(200) * 10000"},
+    20012042
+)]
+#[case::elif_guard_of_a_value(
+    indoc! {"
+        def f(n: Int) => Int:
+            x := n
+            if n > 100:
+                0
+            elif bump(&x) > 3:
+                x
+            else:
+                x * 10
+
+        f(3) + f(1) * 100 + f(200) * 10000"},
+    2004
+)]
+#[case::two_writing_guards(
+    indoc! {"
+        def f(n: Int) => Int:
+            x := n
+            if bump(&x) > 5:
+                x * 100
+            elif bump(&x) > 4:
+                x
+            else:
+                x * 10
+
+        f(3) + f(1) * 100 + f(5) * 10000"},
+    6003005
+)]
+#[case::and_right_operand(
+    indoc! {"
+        def f(n: Int) => Int:
+            x := n
+            y = n > 2 and bump(&x) > 3
+            x * 10 + (1 if y else 0)
+
+        f(3) + f(1) * 100"},
+    1041
+)]
+#[case::or_right_operand(
+    indoc! {"
+        def f(n: Int) => Int:
+            x := n
+            y = n > 2 or bump(&x) > 1
+            x * 10 + (1 if y else 0)
+
+        f(3) + f(1) * 100"},
+    2131
+)]
+#[case::and_in_a_guard(
+    indoc! {"
+        def f(n: Int) => Int:
+            x := n
+            if n > 2 and bump(&x) > 3:
+                x
+            else:
+                x * 10
+
+        f(3) + f(1) * 100"},
+    1004
+)]
+#[case::and_in_an_elif_guard(
+    indoc! {"
+        def f(n: Int) => Int:
+            x := n
+            if n > 100:
+                0
+            elif n > 2 and bump(&x) > 3:
+                x
+            else:
+                x * 10
+
+        f(3) + f(1) * 100"},
+    1004
+)]
+#[case::elif_guard_in_a_loop(
+    indoc! {"
+        x := 0
+        t := 0
+        for i in [1, 2, 3]:
+            if i == 2:
+                t += 10
+            elif bump(&x) > 1:
+                t += i
+        x * 100 + t"},
+    213
+)]
+#[case::elif_guard_of_a_value_in_a_loop(
+    indoc! {"
+        x := 0
+        t := 0
+        for i in [1, 2, 3]:
+            y = if i == 2:
+                    0
+                elif bump(&x) > 1:
+                    i
+                else:
+                    100
+            t += y
+        x * 1000 + t"},
+    2103
+)]
+#[case::or_in_a_loop(
+    indoc! {"
+        x := 0
+        t := 0
+        for i in [1, 2, 3]:
+            if i == 2 or bump(&x) > 1:
+                t += i
+        x * 100 + t"},
+    205
+)]
+#[case::elif_guard_and_its_branch_write(
+    indoc! {"
+        def f(n: Int) => Int:
+            x := n
+            t := 0
+            if n > 100:
+                t := 1
+            elif bump(&x) > 3:
+                t := bump(&x)
+            x * 10 + t
+
+        f(3) + f(1) * 100 + f(200) * 10000"},
+    20012055
+)]
+#[case::and_in_a_loop(
+    indoc! {"
+        x := 0
+        t := 0
+        for i in [1, 2, 3]:
+            if i != 2 and bump(&x) > 1:
+                t += i
+        x * 100 + t"},
+    203
+)]
+#[case::guard_of_an_if_a_branch_ends_in(
+    indoc! {"
+        def f(n: Int, c: Bool) => Int:
+            x := n
+            y = (1 if bump(&x) > 3 else 0) if c else bump(&x)
+            x * 10 + y
+
+        f(3, True) + f(3, False) * 100"},
+    4441
+)]
+#[case::guard_of_an_if_a_branch_ends_in_holding_a_sum(
+    indoc! {"
+        def f(n: Int, c: Bool) => Int:
+            x := n
+            o = (`some(1) if bump(&x) > 3 else `none) if c else `some(bump(&x))
+            match o:
+                case `some(v):
+                    x * 10 + v
+                case `none:
+                    x * 10
+
+        f(3, True) + f(1, True) * 100 + f(3, False) * 10000"},
+    442041
+)]
+#[case::guard_of_an_if_a_branch_ends_in_holding_a_sum_read_twice(
+    indoc! {"
+        def f(n: Int, c: Bool) => Int:
+            x := n
+            o = (`some(1) if bump(&x) > 3 else `none) if c else `some(bump(&x))
+            a = match o:
+                case `some(v):
+                    v
+                case `none:
+                    0
+            b = match o:
+                case `some(v):
+                    v * 10
+                case `none:
+                    0
+            x * 100 + a + b
+
+        f(3, True) + f(3, False) * 1000"},
+    444411
+)]
+#[case::guard_of_an_if_a_branch_ends_in_holding_a_sum_never_read(
+    indoc! {"
+        def f(n: Int, c: Bool) => Int:
+            x := n
+            o = (`some(1) if bump(&x) > 3 else `none) if c else `some(bump(&x))
+            x
+
+        f(3, True) + f(3, False) * 10"},
+    44
+)]
+#[case::scrutinee_of_a_match_a_block_ends_in(
+    indoc! {"
+        def f(n: Int) => Int:
+            x := n
+            match pop(&x):
+                case `some(v):
+                    v + x
+                case `none:
+                    x
+
+        f(3) + f(1) * 100"},
+    208
+)]
+#[case::feed_in_an_elif_guard(
+    indoc! {"
+        def g(out: Feed(Int), n: Int) => Int:
+            t := 0
+            if n > 100:
+                t := 1
+            elif note(&out, n):
+                t := 2
+            t
+
+        out: Feed(Int)
+        a = g(&out, 3)
+        b = g(&out, 200)
+        sum(out) * 100 + a * 10 + b"},
+    321
+)]
+#[case::feed_in_an_elif_guard_of_a_value(
+    indoc! {"
+        def g(out: Feed(Int), n: Int) => Int:
+            if n > 100:
+                0
+            elif note(&out, n):
+                1
+            else:
+                2
+
+        out: Feed(Int)
+        a = g(&out, 1)
+        b = g(&out, 3)
+        c = g(&out, 200)
+        sum(out) * 1000 + a * 100 + b * 10 + c"},
+    4210
+)]
+#[case::feed_in_an_and_right_operand(
+    indoc! {"
+        out: Feed(Int)
+        b = 1 == 2 and note(&out, 3)
+        c = 1 == 1 and note(&out, 5)
+        sum(out) * 100 + (1 if b else 0) + (10 if c else 0)"},
+    510
+)]
+#[case::feed_in_an_or_right_operand(
+    indoc! {"
+        out: Feed(Int)
+        b = 1 == 1 or note(&out, 3)
+        c = 1 == 2 or note(&out, 5)
+        sum(out) * 100 + (1 if b else 0) + (10 if c else 0)"},
+    511
+)]
+#[case::feed_in_a_guard(
+    indoc! {"
+        out: Feed(Int)
+        t := 0
+        if note(&out, 3):
+            t += 3
+        sum(out) * 100 + t"},
+    303
+)]
+#[case::feed_in_a_scrutinee(
+    indoc! {"
+        def pick(out: Feed(Int), v: Int):
+            out << v
+            `some(v) if v > 1 else `none
+
+        out: Feed(Int)
+        r = match pick(&out, 3):
+            case `some(v):
+                v
+            case `none:
+                0
+        sum(out) * 100 + r"},
+    303
+)]
+#[case::feed_in_an_elif_guard_in_a_loop(
+    indoc! {"
+        out: Feed(Int)
+        t := 0
+        for i in [1, 2, 3]:
+            if i == 2:
+                t += 10
+            elif note(&out, i):
+                t += i
+        sum(out) * 100 + t"},
+    413
+)]
+#[case::feed_in_an_elif_guard_of_a_value_in_a_loop(
+    indoc! {"
+        out: Feed(Int)
+        t := 0
+        for i in [1, 2, 3]:
+            y = if i == 2:
+                    0
+                elif note(&out, i):
+                    i
+                else:
+                    100
+            t += y
+        sum(out) * 1000 + t"},
+    4103
+)]
+#[case::feed_in_an_and_in_a_loop(
+    indoc! {"
+        out: Feed(Int)
+        t := 0
+        for i in [1, 2, 3]:
+            if i != 2 and note(&out, i):
+                t += i
+        sum(out) * 100 + t"},
+    403
+)]
+#[case::feed_in_an_or_right_operand_in_a_loop(
+    indoc! {"
+        out: Feed(Int)
+        t := 0
+        for i in [1, 2, 3]:
+            b = i == 2 or note(&out, i)
+            if b:
+                t += i
+        sum(out) * 100 + t"},
+    405
+)]
+fn a_write_or_feed_in_a_condition_happens_only_where_the_condition_is_evaluated(
+    #[case] code: &str,
+    #[case] value: i64,
+) {
+    check_scalar(&format!("{CONDITION_CALLEES}{code}"), Value::int(value));
+}
+
+// A call that feeds and returns a value, inlined into an operand inside a loop body, feeds on the
+// body's spine: inlining keeps the call bound ahead of the operand.
+#[rstest]
+#[case::operand_of_a_write(
+    indoc! {"
+        out: Feed(Int)
+        t := 0
+        for i in [1, 2, 3]:
+            t += 1 + tens(&out, i)
+        sum(out) * 1000 + t"},
+    6063
+)]
+#[case::operand_of_a_binding(
+    indoc! {"
+        out: Feed(Int)
+        t := 0
+        for i in [1, 2, 3]:
+            y = 1 + tens(&out, i)
+            t += y
+        sum(out) * 1000 + t"},
+    6063
+)]
+#[case::both_operands(
+    indoc! {"
+        out: Feed(Int)
+        t := 0
+        for i in [1, 2, 3]:
+            t += tens(&out, i) + tens(&out, 100)
+        sum(out) * 10000 + t"},
+    3063060
+)]
+fn a_feeding_call_in_an_operand_in_a_loop_feeds_on_each_iteration(
+    #[case] code: &str,
+    #[case] value: i64,
+) {
+    let tens = indoc! {"
+        def tens(out: Feed(Int), v: Int) => Int:
+            out << v
+            v * 10
+
+    "};
+    check_scalar(&format!("{tens}{code}"), Value::int(value));
+}

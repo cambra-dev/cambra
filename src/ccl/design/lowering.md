@@ -216,9 +216,13 @@ binding it reads in the scope it leaves: a `let`, or a channel group, which is w
 beneath the extracted one, as in a loop body, has become by then. A recurrence group is not copied.
 A multi-arm feeding `Case` inside a loop produces a refined-source channel for each feeding arm. A
 guarded feeding `Case` outside iteration uses a one-shot lift, and a feeding `match` arm there feeds
-through its tag's projection of the scrutinee. The cluster becomes a mutually scoped `Feed`-kind
-`LetRec`. Recognition later orders an acyclic group as `Let` bindings; an unguarded cycle between
-channels is rejected.
+through its tag's projection of the scrutinee. A `Case` evaluates its scrutinee, or its first guard
+where it has none, wherever the `Case` is evaluated, so a feed there contributes as one beside the
+`Case` does. No feed sits in any other guard or in the right operand of `and` or `or`: `mut_elim`
+makes each such feed a branch's
+([mutability.md](mutability.md#mut_elim-eliminating-overwrite-mutability)). The cluster becomes a
+mutually scoped `Feed`-kind `LetRec`. Recognition later orders an acyclic group as `Let` bindings;
+an unguarded cycle between channels is rejected.
 
 `channelize` also lifts defer-returning bindings and substitutes aliases that carry feed places.
 It drops the `ExprStmt` nodes after their feed contributions have been extracted. The
