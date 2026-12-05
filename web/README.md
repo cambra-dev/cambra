@@ -47,6 +47,7 @@ See [Running it](../docs/inspector.md#running-it). No `cargo`? After `npm run bu
 | **Hover a squiggle** in the source | The diagnostic message. Type errors underline the offending span — and still render even when the program fails to compile, since the source panel always loads. |
 | **Open the ☰ Panes menu** in the header | A checkbox per pane. Unchecking one hides it and widens the rest; the hidden set persists across reloads. Every pane is listed, Source included — the invariant is that the layout is never empty, so the last visible pane's checkbox is disabled rather than Source being pinned. Panes cannot be reordered. |
 | **Drag the divider** between two panes | Moves width between those two panes and no other; double-click resets them, and a focused divider moves 16px per arrow key. A pane dragged under 20px is tinted, and closes on release as if unchecked in the Panes menu; checking it again restores the width it had before the drag. Widths persist across reloads. |
+| **Toggle Graph below** in the header | Pressed (the default), the operator graph takes the full width under a row of the other panes, with its detail panel at its right end; the divider between the two drags like the ones between panes, and the graph closes when dragged under 20px. Released, the graph goes back in the row at its own position. The choice persists across reloads. |
 | **Click a pane's Copy button** | Copies that pane's text to the clipboard. The source pane yields the program verbatim; a tree pane yields one indented line per row; the Diagnostics pane yields each card's three lines. The button reports the outcome — a refused write says so rather than looking like it worked. |
 
 The header shows the program name, the snapshot kind (`post-inference`, or
@@ -194,7 +195,8 @@ The frontend is vanilla TypeScript (no framework), split into small modules:
   below as back edges. An edge enters
   its consumer at a port of its own, in the order the consumer holds its
   inputs, and carries its role where the consumer draws two or more inputs.
-- `operatorDetail.ts` — the panel under the operator graph, for the operator
+- `operatorDetail.ts` — the panel at the operator graph's right end, or under it
+  when the graph is in the row of panes, for the operator
   selected in that pane: its full tiling, its source line, its inputs and
   consumers by role, and the rows the live frame last carried for it. The frame
   carries every probed operator, so the panel needs no pin; it draws the rows
@@ -225,6 +227,11 @@ The frontend is vanilla TypeScript (no framework), split into small modules:
 - `splitters.ts` — the dividers, which measure the two panes beside them at the
   press, coalesce moves into one paint per frame, and hand a pane dragged shut
   to `PaneVisibility`.
+- `paneLayout.ts` — where the panes go: one row, or the wide panes (the operator
+  graph) full width under a row of the rest. Both layouts are one DOM of a top
+  and a bottom region, so switching moves the wide panels and rebuilds no view.
+  It owns both splits and applies `PaneVisibility` to the panels, the regions
+  and the dividers.
 - `paneMenu.ts` — the header's checkbox dropdown. It reads `PaneVisibility`
   rather than caching it, so an external change reaches the boxes.
 - `reload.ts` — reloading from the source pane: whether the server takes a

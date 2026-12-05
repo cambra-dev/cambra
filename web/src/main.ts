@@ -24,14 +24,13 @@
 import "./style.css";
 import { copyToClipboard } from "./clipboard";
 import { renderPaneMenu } from "./paneMenu";
-import { PaneSizes, loadPaneSizes, paneSizesKey, savePaneSizes } from "./paneSizes";
+import { type LayoutMode, PaneLayout, loadLayoutMode } from "./paneLayout";
 import {
   PaneVisibility,
   browserStorage,
   loadHiddenPanes,
   saveHiddenPanes,
 } from "./paneVisibility";
-import { Split } from "./splitters";
 import { Store } from "./store";
 import { SourceView } from "./sourceView";
 import { ElkLayout } from "./graph/elk";
@@ -200,6 +199,7 @@ function renderHeader(
   visibility: PaneVisibility,
   disposers: (() => void)[],
   live?: LiveStore,
+  layoutToggle?: HTMLElement,
 ): void {
   const header = el("div", "header");
   header.appendChild(el("span", "title", "Cambra Inspector"));
@@ -223,6 +223,7 @@ function renderHeader(
   }
 
   header.appendChild(el("span", "spacer"));
+  if (layoutToggle) header.appendChild(layoutToggle);
   renderPaneMenu(header, panes, visibility);
   parent.appendChild(header);
 }
@@ -236,6 +237,9 @@ export interface PaneDescriptor {
   badge?: string;
   // The `.panel` modifier class: "source" or "tree".
   paneClass: string;
+  // Drawn full width under the other panes in the `below` layout
+  // (`paneLayout.ts`): the operator graph, which is drawn left to right.
+  wide?: boolean;
   // The pane's plain-text rendering, produced on click rather than at render
   // time — serializing every tree on load would cost the whole IR for a button
   // most sessions never press.
@@ -317,6 +321,7 @@ export function describePanes(
         label: pane.label,
         badge: "dataflow",
         paneClass: "tree",
+        wide: true,
         copyText: () => serializeOperatorGraph(pane),
         mount: (body) => {
           // The one place the layout engine is named. `OperatorView` takes the
@@ -420,6 +425,26 @@ function renderCopyButton(copyText: () => string): HTMLButtonElement {
   return button;
 }
 
+/**
+ * The header's switch between the two layouts: pressed, the operator graph is
+ * drawn full width under the other panes.
+ */
+function renderLayoutToggle(
+  initial: LayoutMode,
+  set: (mode: LayoutMode) => void,
+): HTMLButtonElement {
+  const button = el("button", "layout-toggle", "Graph below") as HTMLButtonElement;
+  button.type = "button";
+  button.title = "Draw the operator graph full width under the other panes";
+  button.setAttribute("aria-pressed", String(initial === "below"));
+  button.addEventListener("click", () => {
+    const below = button.getAttribute("aria-pressed") !== "true";
+    button.setAttribute("aria-pressed", String(below));
+    set(below ? "below" : "row");
+  });
+  return button;
+}
+
 interface MountedPane {
   panel: HTMLElement;
   reveal: (() => void) | void;
@@ -484,69 +509,43 @@ export function renderApp(
   );
 
   root.replaceChildren();
-  renderHeader(root, store.snapshot, panes, visibility, disposers, live);
+  // Built before the panes, so the header can hold its toggle; it reaches the
+  // layout once that exists.
+  let layout: PaneLayout | null = null;
+  const toggle = panes.some((p) => p.wide)
+    ? renderLayoutToggle(loadLayoutMode(storage), (mode) => layout?.setLayout(mode))
+    : undefined;
+  renderHeader(root, store.snapshot, panes, visibility, disposers, live, toggle);
 
   const panels = el("div", "panels");
   root.appendChild(panels);
-
-  // Mounted in order, each panel appended before the next is built — the source
-  // editor measures itself against a panel that is briefly the whole row.
-  const mounted = panes.map((pane) => renderPane(panels, pane));
-
-  const sizesKey = paneSizesKey("row");
-  const sizes = new PaneSizes(
+  layout = new PaneLayout(
+    panels,
+    visibility,
+    storage,
     panes.map((pane) => pane.id),
-    storage ? loadPaneSizes(storage, sizesKey) : undefined,
+    loadLayoutMode(storage),
   );
-  const saveSizes = () => {
-    if (storage) savePaneSizes(storage, sizesKey, sizes);
-  };
-  const split = new Split(
-    panes.map((pane, i) => ({ id: pane.id, label: pane.label, element: mounted[i].panel })),
-    sizes,
-    "row",
-    {
-      isVisible: (id) => visibility.isVisible(id),
-      canClose: (id) => visibility.canHide(id),
-      close: (id) => visibility.setVisible(id, false),
-      changed: () => {
-        saveSizes();
-        // CodeMirror's own resize observer can drop a resize (see the source
-        // pane's `mount`), so a pane that changed size is measured again.
-        mounted.forEach(({ reveal }, i) => {
-          if (visibility.isVisible(panes[i].id)) reveal?.();
-        });
-      },
-    },
+
+  // Mounted in order into the row, each panel appended before the next is
+  // built — the source editor measures itself against a panel that is briefly
+  // the whole row. The layout then moves the wide panes where they go.
+  const mounted = panes.map((pane) => renderPane(layout!.top, pane));
+  layout.adopt(
+    panes.map((pane, i) => ({
+      id: pane.id,
+      label: pane.label,
+      wide: pane.wide === true,
+      panel: mounted[i].panel,
+      reveal: mounted[i].reveal,
+    })),
   );
 
   // Hidden panes keep their views. Tearing one down would leak its store
   // subscription (neither view keeps the unsubscribe handle), lose every
   // expand/collapse in a tree, and come back blank — the views react to
   // selection *changes*, and `setSelection` early-returns on an equal one.
-  const applyVisibility = (): void => {
-    const lastVisible = panes.reduce(
-      (last, pane, i) => (visibility.isVisible(pane.id) ? i : last),
-      -1,
-    );
-    let reopened = false;
-    mounted.forEach(({ panel, reveal }, i) => {
-      const visible = visibility.isVisible(panes[i].id);
-      const wasHidden = panel.classList.contains("hidden");
-      panel.classList.toggle("hidden", !visible);
-      // `.panel.last-visible` drops the divider on the rightmost pane. It
-      // cannot be `:last-child`: that is DOM order, so hiding the rightmost
-      // pane would leave a border against the window edge.
-      panel.classList.toggle("last-visible", i === lastVisible);
-      if (visible && wasHidden) {
-        sizes.reopened(panes[i].id);
-        reopened = true;
-        reveal?.();
-      }
-    });
-    split.apply();
-    if (reopened) saveSizes();
-  };
+  const applyVisibility = (): void => layout!.apply();
 
   // Pinning reveals the pane: an affordance that produced no visible result
   // would read as having done nothing.
@@ -558,7 +557,6 @@ export function renderApp(
   if (storage) {
     visibility.subscribe(() => saveHiddenPanes(storage, visibility.hiddenIds()));
   }
-  applyVisibility();
   return () => {
     for (const dispose of disposers) dispose();
   };

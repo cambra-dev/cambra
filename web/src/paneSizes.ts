@@ -124,13 +124,15 @@ export class PaneSizes {
    * `id` was shown again. If a drag closed it, the neighbour that took its
    * weight returns it, so the pane comes back at the length it had before that
    * drag. A neighbour that has since shrunk below the loan keeps what it has.
+   * Answers whether there was a loan, which changes what persists.
    */
-  reopened(id: string): void {
+  reopened(id: string): boolean {
     const loan = this.loans.get(id);
-    if (!loan) return;
+    if (!loan) return false;
     this.loans.delete(id);
     const held = this.weight(loan.to);
     if (held > loan.weight) this.weights.set(loan.to, held - loan.weight);
+    return true;
   }
 
   stored(): StoredSizes {

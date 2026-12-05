@@ -113,7 +113,7 @@ export class OperatorView {
   private readonly graph: DrawGraph;
   private readonly layout: GraphLayout;
   private readonly canvas: HTMLElement;
-  /** The selected operator's details, under the graph. */
+  /** The selected operator's details, beside or under the graph. */
   readonly detail: OperatorDetailView;
   private readonly handles = new Map<number, Handle>();
   /** The edges drawn with their role beside them: every edge into a consumer drawing two or more. */

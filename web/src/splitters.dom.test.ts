@@ -2,7 +2,8 @@
 //
 // The dividers between the panes, through the real `renderApp`: where they
 // show, what a drag moves, the pane a drag closes, and what reopening it from
-// the Panes menu gives back.
+// the Panes menu gives back. Then the two layouts (`paneLayout.ts`), and the
+// divider between the graph and the row above it.
 //
 // jsdom lays nothing out and has no `PointerEvent`, so every element measures
 // `WIDTH` wide and a drag is dispatched as mouse events under pointer names.
@@ -29,7 +30,14 @@ const panelFor = (id: string) => root.querySelector<HTMLElement>(`.panel[data-pa
 const weightOf = (id: string) => Number(panelFor(id).style.getPropertyValue("--pane-weight"));
 /** The divider after `id`'s panel, which divides it from the next visible one. */
 const dividerAfter = (id: string) => panelFor(id).nextElementSibling as HTMLElement;
-const shown = () => [...root.querySelectorAll<HTMLElement>(".splitter")].filter((d) => !d.hidden);
+/** The dividers shown between panes in the top row, and the panes shown there. */
+const rowDividers = () =>
+  [...root.querySelectorAll<HTMLElement>(".panes-top > .splitter")].filter((d) => !d.hidden);
+const rowPanels = () => [...root.querySelectorAll<HTMLElement>(".panes-top > .panel:not(.hidden)")];
+const graphPane = () => listMin.panes.find((p) => p.kind === "operators")!.id;
+const columnDivider = () => root.querySelector<HTMLElement>(".panes-top + .splitter")!;
+const regionOf = (id: string) =>
+  panelFor(id).parentElement!.classList.contains("panes-bottom") ? "bottom" : "top";
 
 function toggle(id: string, checked: boolean): void {
   const box = root.querySelector<HTMLInputElement>(`.pane-menu-panel input[value="${id}"]`)!;
@@ -41,15 +49,15 @@ function nextFrame(): Promise<void> {
   return new Promise((resolve) => requestAnimationFrame(() => resolve()));
 }
 
-const pointer = (type: string, clientX: number) =>
-  new MouseEvent(type, { button: 0, clientX, bubbles: true });
+const pointer = (type: string, at: number) =>
+  new MouseEvent(type, { button: 0, clientX: at, clientY: at, bubbles: true });
 
-/** Drag `divider` by `dx`, and release it unless `hold`. */
-async function drag(divider: HTMLElement, dx: number, hold = false): Promise<void> {
+/** Drag `divider` by `d` along its axis, and release it unless `hold`. */
+async function drag(divider: HTMLElement, d: number, hold = false): Promise<void> {
   divider.dispatchEvent(pointer("pointerdown", 500));
-  divider.dispatchEvent(pointer("pointermove", 500 + dx));
+  divider.dispatchEvent(pointer("pointermove", 500 + d));
   await nextFrame();
-  if (!hold) divider.dispatchEvent(pointer("pointerup", 500 + dx));
+  if (!hold) divider.dispatchEvent(pointer("pointerup", 500 + d));
 }
 
 beforeAll(stubLayout);
@@ -80,9 +88,9 @@ afterEach(() => {
 
 describe("the pane dividers", () => {
   it("show one between each two visible panes, and none past the last", () => {
-    expect(shown().length).toBe(panels().length - 1);
+    expect(rowDividers().length).toBe(rowPanels().length - 1);
     toggle("post-inference", false);
-    expect(shown().length).toBe(panels().length - 2);
+    expect(rowDividers().length).toBe(rowPanels().length - 1);
     // The divider before the hidden pane now divides its neighbours.
     const before = panels()[panels().indexOf(panelFor("post-inference")) - 1];
     const after = panels()[panels().indexOf(panelFor("post-inference")) + 1];
@@ -118,7 +126,7 @@ describe("the pane dividers", () => {
     const divider = dividerAfter("source");
     divider.dispatchEvent(pointer("pointerdown", 500));
     divider.dispatchEvent(pointer("pointerup", 500));
-    expect(shown().length).toBe(panels().length - 1);
+    expect(panels().every((p) => !p.classList.contains("hidden"))).toBe(true);
   });
 
   it("reset the two panes beside a divider on a double-click", async () => {
@@ -147,3 +155,62 @@ describe("the pane dividers", () => {
     expect(measure).toHaveBeenCalled();
   });
 });
+
+describe("the graph-below layout", () => {
+  const HEIGHT = 400;
+
+  it("is the default: the graph full width under a row of the other panes", () => {
+    expect(regionOf(graphPane())).toBe("bottom");
+    const others = panels().filter((p) => p.dataset.paneId !== graphPane());
+    expect(others.every((p) => regionOf(p.dataset.paneId!) === "top")).toBe(true);
+    expect(columnDivider().hidden).toBe(false);
+  });
+
+  it("toggles to one row, with the graph at its own position, and remembers", () => {
+    root.querySelector<HTMLElement>(".layout-toggle")!.click();
+    const ids = [...root.querySelectorAll<HTMLElement>(".panes-top > .panel")].map(
+      (p) => p.dataset.paneId,
+    );
+    expect(ids).toEqual(listMinRoster());
+    expect(root.querySelector(".panes-bottom")!.classList.contains("hidden")).toBe(true);
+    expect(columnDivider().hidden).toBe(true);
+
+    root = document.createElement("div");
+    document.body.appendChild(root);
+    renderApp(root, new Store(listMin));
+    expect(regionOf(graphPane())).toBe("top");
+    expect(root.querySelector(".layout-toggle")!.getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it(`closes the graph dragged under ${CLOSE_BELOW}px, and gives back its height`, async () => {
+    const down = HEIGHT - CLOSE_BELOW + 5;
+    await drag(columnDivider(), down, true);
+    expect(root.querySelector(".panes-bottom")!.classList.contains("split-closing")).toBe(true);
+    columnDivider().dispatchEvent(pointer("pointerup", 500 + down));
+    expect(panelFor(graphPane()).classList.contains("hidden")).toBe(true);
+    expect(root.querySelector(".panes-bottom")!.classList.contains("hidden")).toBe(true);
+
+    toggle(graphPane(), true);
+    const top = root.querySelector<HTMLElement>(".panes-top")!;
+    expect(Number(top.style.getPropertyValue("--pane-weight"))).toBe(1);
+  });
+
+  it(`stops the row above at ${CLOSE_BELOW}px rather than closing it`, async () => {
+    await drag(columnDivider(), -1000);
+    expect(panels().every((p) => !p.classList.contains("hidden"))).toBe(true);
+    const top = root.querySelector<HTMLElement>(".panes-top")!;
+    const weight = Number(top.style.getPropertyValue("--pane-weight"));
+    expect(weight).toBe((2 * CLOSE_BELOW) / (2 * HEIGHT));
+  });
+
+  it("has no toggle where no pane draws a graph", () => {
+    root.replaceChildren();
+    renderApp(root, new Store(fixture(dumped("type_error"))));
+    expect(root.querySelector(".layout-toggle")).toBeNull();
+  });
+});
+
+/** The pane ids in descriptor order, as the menu lists them. */
+function listMinRoster(): string[] {
+  return [...root.querySelectorAll<HTMLInputElement>(".pane-menu-panel input")].map((i) => i.value);
+}

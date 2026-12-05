@@ -116,6 +116,7 @@ body {
 .pane-menu {
   position: relative;
 }
+.layout-toggle,
 .pane-menu-button {
   font-family: var(--mono);
   font-size: 11px;
@@ -126,8 +127,16 @@ body {
   color: var(--fg-muted);
   cursor: pointer;
 }
+.layout-toggle:hover,
 .pane-menu-button:hover {
   background: rgba(127, 127, 127, 0.12);
+  color: var(--fg);
+}
+.layout-toggle {
+  margin-right: 0.4rem;
+}
+.layout-toggle[aria-pressed="true"] {
+  border-color: var(--edge);
   color: var(--fg);
 }
 .pane-menu-panel {
@@ -168,10 +177,26 @@ body {
 }
 
 /* N-pane layout: each pane gets an equal share (flex: 1 1 0). */
+/* Two regions, top and bottom (`paneLayout.ts`), each a row of panes. The
+   `row` layout leaves the bottom one empty and hidden. */
 .panels {
   display: flex;
+  flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
+}
+.panes-region {
+  display: flex;
+  flex: var(--pane-weight, 1) 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.panes-region.hidden {
+  display: none;
+}
+.panes-bottom {
+  border-top: 1px solid var(--border);
 }
 /* `--pane-weight` is the pane's share of its split, which `splitters.ts` writes
    from `paneSizes.ts`. */
@@ -245,8 +270,8 @@ body.resizing-column * {
   display: none;
 }
 /* Not `:last-child` — that is DOM order, so hiding the rightmost pane would
-   leave a border against the window edge. renderApp marks the last *visible*
-   panel instead. */
+   leave a border against the window edge. `paneLayout.ts` marks each region's
+   last visible panel instead. */
 .panel.last-visible {
   border-right: none;
 }
@@ -1144,8 +1169,20 @@ button.live-group-head:hover {
 }
 .graph-scroll {
   flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
   overflow: auto;
+}
+/* Under the other panes the graph is wide and short, so the detail panel goes
+   at its right end rather than under it. */
+.layout-below .panes-bottom .graph-body {
+  flex-direction: row;
+}
+.layout-below .panes-bottom .operator-detail {
+  flex: 0 0 380px;
+  max-height: none;
+  border-top: none;
+  border-left: 1px solid var(--border);
 }
 .operator-detail {
   flex: 0 1 auto;
@@ -1210,10 +1247,13 @@ button.live-group-head:hover {
 .detail-source-text {
   white-space: pre-wrap;
 }
+/* In a narrow pane the operator goes to the next line, whole, rather than
+   breaking between characters. */
 .detail-edge {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 0.5rem;
+  column-gap: 0.5rem;
 }
 .detail-role {
   min-width: 5em;
@@ -1226,6 +1266,7 @@ button.live-group-head:hover {
 .detail-jump {
   display: inline-flex;
   gap: 0.3rem;
+  white-space: nowrap;
   border: none;
   background: none;
   padding: 0;
