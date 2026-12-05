@@ -62,7 +62,8 @@ The proposal adds five mechanisms:
 - **`await` marks where a program can wait forever.** In a sequential context, a statement waits for
   the statement before it. In every context, a computation waits for the values that it uses. Where
   the statement or value may never end, for example because it iterates a source that never ends,
-  the program text shows the wait with `await`. See [Completion](#completion).
+  the program text shows the wait with `await`. A deadline ends a block that may not end. See
+  [Completion](#completion).
 - **An external transaction runs a block of external calls to its end.** The block runs to its end
   across crashes and reloads. It acquires the locks that its calls require. The design is deferred
   to the next reload redesign. See [External transactions](#external-transactions).
@@ -117,7 +118,7 @@ Ordering and `Temporal` are independent:
 
 | Statement | Ends when |
 | --- | --- |
-| An external call that returns a reply | its reply has been saved ([durability.md](durability.md#a-call-made-outside-the-program)) |
+| An external call that returns a reply | its reply has been saved ([durability.md](durability.md#a-call-made-outside-the-program)); the reply may never arrive ([Completion](#completion)) |
 | A call to a sink that sends no reply | the sink has released all of its input |
 | A `with txn::begin():` block | it has committed; its body must end ([Which waits are errors](#which-waits-are-errors)) |
 | A call to a function | every effect that it causes has ended |
@@ -226,10 +227,10 @@ The run chooses parallelism.
 ```python
 for req in server::requests:
     with concurrency::sequential():
-        urls = parse_urls(http::get(req.index_url))
+        urls = parse_urls(await http::get(req.index_url))
         with concurrency::limit(8):
-            pages = [http::get(u) for u in urls]   # at most 8 gets at once
-        archive::store(pages)                      # after every get has ended
+            pages = [await http::get(u) for u in urls]   # at most 8 gets at once
+        archive::store(pages)                            # after every get has ended
 ```
 
 `with concurrency::limit(1):` is not `with concurrency::sequential():`. It runs one statement at a
@@ -282,18 +283,19 @@ The opening example orders its calls with a block in the loop body:
 ```python
 for order in shop::orders:
     with concurrency::sequential():
-        financial_client::authorize(order)
-        fulfill(order)
+        await financial_client::authorize(order)
+        await fulfill(order)
         financial_client::charge(order)
 ```
 
 The loop is at the top level, so orders run concurrently. The block runs each order's three calls in
-written order. The block also makes each order a sequence of its own. See
-[Steps and jobs](#steps-and-jobs). Without the block, the loop body takes `concurrent` from the top
-level. Then, if `authorize` and `charge` require `InOrder`, the loop is an error, because a
-concurrent context holds no `InOrder`. If they do not require `InOrder`, the three calls run
-concurrently. A loop body that calls one function, such as `handle(order)`, needs no block, because
-a function body starts with `sequential`.
+written order. Each call waits for the call before it, and an external reply can fail to arrive. So
+the first two calls are written with `await`. See [Completion](#completion). The block also makes
+each order a sequence of its own. See [Steps and jobs](#steps-and-jobs). Without the block, the loop
+body takes `concurrent` from the top level. Then, if `authorize` and `charge` require `InOrder`, the
+loop is an error, because a concurrent context holds no `InOrder`. If they do not require `InOrder`,
+the three calls run concurrently. A loop body that calls one function, such as `handle(order)`,
+needs no block, because a function body starts with `sequential`.
 
 #### A concurrent context
 
@@ -352,12 +354,12 @@ records whether its callers must order its calls:
 
 ```python
 def pay(o: Order):             # a step: requires InOrder, inferred from bank::debit
-    bank::authorize(o)
+    await bank::authorize(o)
     bank::debit(o)
 
 def purchase(o: Order):        # a job
     with concurrency::sequential():
-        pay(o)
+        await pay(o)
         ship(o)
 ```
 
@@ -396,7 +398,7 @@ groups:
 for sku -> reqs in groupby(requests, \r -> r.sku):   # SKUs run concurrently
     with concurrency::sequential():
         for r in reqs:                                 # in order within one SKU
-            reserve(r)
+            await reserve(r)
 ```
 
 #### Transactions in sequential and concurrent contexts
@@ -599,7 +601,7 @@ requirement states a contract:
 ```python
 @Builtin
 def post(url: String, body: String) -> String requires InOrder, Temporal, ObserveWorld
-    causes AffectWorld
+    causes AffectWorld, Hang
 
 def notify_all(D, events: D |=> Event) requires Temporal(D):
     for e in events:           # the position is extended by D, so the body is temporal
@@ -772,6 +774,8 @@ A computation **may not end** when the compiler cannot show that it ends:
   collection may not end either.
 - **`await_final(x)` may not end where a writer of `x` may not end.**
 - **A call may not end when its function's body may not end.**
+- **An external call that returns a reply may not end.** Its reply can fail to arrive. A builtin
+  that makes such a call declares `Hang`.
 - **A block may not end when it holds a loop, call or membership test that may not end.** The body
   of a loop is a block. So a loop over a bounded collection may not end for the same reason.
 
@@ -790,10 +794,10 @@ A computation **may not end** when the compiler cannot show that it ends:
   where control can leave. See [Marking a call that can raise](#marking-a-call-that-can-raise).
 - **Each wait is marked once.** A computation that uses the value of an `await` waits too. So does
   every later statement in a sequential context. Neither is marked again.
-- **A function whose body may not end causes `Await`.** `Await` is an effect, and its name is a
-  placeholder. The compiler infers it like every effect. The body need not hold an `await`. Nothing
-  in the body waits for its last statement, so a last statement that may not end is not marked. A
-  call to the function may not end. So a wait on the call is written `await f(x)`.
+- **A function whose body may not end causes `Hang`.** `Hang` is an effect. The compiler infers it
+  like every effect. The body need not hold an `await`. Nothing in the body waits for its last
+  statement, so a last statement that may not end is not marked. A call to the function may not end.
+  So a wait on the call is written `await f(x)`.
 - **A service's loop over its requests needs no `await`.** The top level under `cambra run` is
   concurrent, so no statement waits for the loop. A loop nested in it needs no `await` either,
   unless a computation uses a value that the nested loop makes. A script's top level is sequential.
@@ -801,17 +805,17 @@ A computation **may not end** when the compiler cannot show that it ends:
 - **A written signature can promise that every call ends.** `causes only` and `causes nothing` bound
   the effects that the body may add. See
   [Writing requirements and effects](chl-spec.md#writing-requirements-and-effects). A signature
-  whose bound leaves out `Await` promises that every call ends. A request handler can promise a
-  reply this way.
+  whose bound leaves out `Hang` promises that every call ends. A request handler can promise a reply
+  this way.
 
 ```python
 def deploy(build):
-    cluster::start(build)
+    await cluster::start(build)
     await check_ready(build)     # waits for a ready report, which may never arrive
     traffic::shift(build)
 ```
 
-`deploy`'s body may not end, so `deploy` causes `Await`. A wait on a call to it is written
+`deploy`'s body may not end, so `deploy` causes `Hang`. A wait on a call to it is written
 `await deploy(build)`.
 
 A batch command can wait for the end of standard input and then print a total:
@@ -831,10 +835,10 @@ A body whose last statement may not end holds no `await`:
 ```python
 def serve(requests):
     for req in requests:    # nothing in the body waits for this loop
-        handle(req)
+        log::info(req.path)
 ```
 
-`serve` causes `Await`. A call to it at the top level under `cambra run` needs no `await`.
+`serve` causes `Hang`. A call to it at the top level under `cambra run` needs no `await`.
 
 A wait between iterations puts the `await` inside the loop body:
 
@@ -842,12 +846,45 @@ A wait between iterations puts the `await` inside the loop body:
 def drain(primary, backup):
     for conn in [primary, backup]:
         await for msg in conn.messages:    # the iteration for backup waits for this loop
-            handle(msg)
+            log::info(msg)
 ```
 
 The function body is sequential. So the iteration for `backup` waits for the iteration for
 `primary`. That iteration holds a loop over an unbounded collection, so the `await` goes on the
 inner loop. The outer loop iterates a bounded list, so it is not marked.
+
+#### Deadlines
+
+**[Tentative]**
+
+- **A deadline discharges `Hang`.** `with deadline(𝑡):` runs its block until the block ends or until
+  the time `𝑡`. If the block has not ended at `𝑡`, the block stops and raises `Timeout`. The block
+  ends either way, so it does not cause `Hang`. The spelling `with deadline(𝑡):` and the name
+  `Timeout` are placeholders.
+- **`await` is still written inside a deadline.** A wait inside the block may still not end. The
+  deadline ends the block, not the wait. In the same way, a call that can raise is still written
+  with `try` inside a `try:` block. See
+  [Marking a call that can raise](#marking-a-call-that-can-raise).
+- **Without a deadline, `Hang` reaches every caller.** A call that may not end makes the body that
+  holds it one that may not end. So `Hang` passes from each function to its callers until a deadline
+  discharges it. Nothing waits for a module's top level, so `Hang` needs no deadline there.
+- **A function whose signature leaves out `Hang` puts each computation that may not end under a
+  deadline.** A request handler that promises a reply does this for its external calls.
+
+```python
+def check_out(order):
+    with deadline(seconds(5)):                      # raises Timeout after 5 seconds
+        await financial_client::authorize(order)    # still marked inside the deadline
+        financial_client::charge(order)
+```
+
+`check_out` does not cause `Hang`. It causes `Raise(Timeout)`, so a call to it is written
+`try check_out(order)`. The name `seconds` is a placeholder.
+
+**[Open]** — how the program text shows where `Timeout` leaves a deadline block. `try` marks a call
+that can raise, and the block is not a call. The timeout can take effect wherever the block waits
+for something that has not ended. That includes an unmarked last statement, such as the call to
+`charge` above.
 
 #### Which waits are errors
 
@@ -864,20 +901,20 @@ inner loop. The outer loop iterates a bounded list, so it is not marked.
   demanded. A skipped operand of `and` or `or` adds no wait.
 - **A function whose signature promises that every call ends is an error if its body may not end.**
   Report the loop, call or membership test that may not end, and the clause.
-- **A transaction body that may not end is an error.** A transaction commits at the end of its body,
-  so a body that may not end would never commit. Report the loop, call or membership test that may
-  not end, and the `with txn::begin():`. An `await` marks something that may not end, so a
-  transaction body holds no `await`. The transaction can still wait for a value from outside its
-  body. It waits like any computation that uses a value, and the wait is marked outside the body.
+- **A transaction body that may not end is an error.** This holds for `with txn::begin():` and for
+  `with external::begin():`. A transaction commits at the end of its body, so a body that may not
+  end would never commit. An external transaction holds its locks until its body ends, so a body
+  that may not end would hold them forever. Report the loop, call or membership test that may not
+  end, and the `with` block. Each loop, call or membership test in the body that may not end goes
+  under a deadline inside the body. See [Deadlines](#deadlines). The transaction can still wait for
+  a value from outside its body. It waits like any computation that uses a value, and the wait is
+  marked outside the body.
 
 **[Open]** — how a generic function states that its call may not end only for some arguments.
 `sum(xs)` may not end only where `xs` is unbounded. One form is a requirement
 `requires Completes(xs)`. A call whose argument is bounded satisfies it. A call written with `await`
 discharges it, and so does a call that nothing waits for. The requirement could first be inferred.
 It would gain a spelling if callers need to state it in a public contract.
-
-**[Open]** — whether an external call may not end, since its reply can fail to arrive. The answer
-depends on whether every external call takes a deadline. See [Open questions](#open-questions).
 
 **[Open]** — whether `await_final(x)` becomes `await final(x)`. `await_final(x)` may not end, so
 under the rules above a wait on it would be written with `await`. `final(x)` would be a call that
@@ -967,7 +1004,7 @@ At that point, an empty group sums to zero. Grouping by `(account, day)` gives e
 the same completion condition, while new groups can still appear.
 
 An importer can leave receipt day 6 open indefinitely. So the day-4 total may not end, and
-`daily_total` causes `Await`. A caller that uses the total writes
+`daily_total` causes `Hang`. A caller that uses the total writes
 `await daily_total(batches, account, 4)`. The inference does not remove the effect. It lets the
 total settle before the whole collection ends. Suppose a caller's signature promises a reply, and
 the checker cannot show that the adjustments importer progresses. The checker then reports "This
@@ -1022,16 +1059,19 @@ These follow from the rules under [The external transaction model](#the-external
 
 ```python
 def update_config(req) requires WriteLock(config_lock):
-    cfg = fs::read(config_path)
+    cfg = await fs::read(config_path)
     fs::write(config_path, apply(cfg, req))
 
 for req in server::requests:
     with external::begin():      # acquires WriteLock(config_lock) before it starts
-        update_config(req)
+        with deadline(seconds(5)):
+            update_config(req)
     audit::record(req)           # outside the block, so it holds no lock
 ```
 
 Two requests run their read and write of the configuration one at a time. So no update is lost.
+`fs::read` may not end, so `update_config` causes `Hang`. An external transaction body must end, so
+the call is under a deadline. See [Deadlines](#deadlines).
 
 ## Changes to other documents
 
@@ -1051,6 +1091,10 @@ Two requests run their read and write of the configuration one at a time. So no 
   [7.3 Sources](chl-spec.md#73-sources): opening a source and binding a sink are declarations. They
   require no `Temporal`.
 - [Exceptions](chl-spec.md#exceptions): a call that can raise is written with `try`.
+- [6.9 Capabilities](chl-spec.md#69-capabilities): the table of effects gains `Hang`, which a
+  computation that may not end causes. The grammar for `effect` gains `"Hang"`.
+  [Discharging requirements and effects](chl-spec.md#discharging-requirements-and-effects) gains
+  `with deadline(𝑡):`, which discharges `Hang`. See [Completion](#completion).
 - [8.2 Transactions](chl-spec.md#82-transactions-with-begin): `with begin():` is spelled
   `with txn::begin():`. It sets `sequential` for its body and requires `Temporal`. Its body may hold
   `with concurrency::sequential():` and `with concurrency::unlimited():` blocks. The rule against a
@@ -1083,15 +1127,16 @@ Two requests run their read and write of the configuration one at a time. So no 
 7. **Inference of source domains.** It has not been checked whether inference keeps a source's
    domain through derived collections. It has also not been checked whether inference tells an
    aggregate from a result over the same domain.
-8. **Deadlines.** A reply that never arrives holds a sequential block open without limit. It also
-   holds open the reply to the request that started the block. Whether every external call takes a
-   deadline is open.
+8. **Deadlines.** The spelling `with deadline(𝑡):` and the name `Timeout`. How the program text
+   shows where `Timeout` leaves a deadline block. What happens to an external call whose deadline
+   passes before its reply arrives. How the run saves a timeout, so that a replay after a crash
+   times out at the same point. See [Deadlines](#deadlines).
 9. **Limits on concurrent contexts.** Whether a nested concurrent context draws from the enclosing
    limit. Whether a program can read the available parallelism. See
    [Limits on a concurrent context](#limits-on-a-concurrent-context).
-10. **Waits that may not end.** The name of the effect `Await`. How a generic function such as `sum`
-    states that its call may not end only for some arguments. Whether `await_final(x)` becomes
-    `await final(x)`. See [Marking what may not end](#marking-what-may-not-end).
+10. **Waits that may not end.** How a generic function such as `sum` states that its call may not
+    end only for some arguments. Whether `await_final(x)` becomes `await final(x)`. See
+    [Marking what may not end](#marking-what-may-not-end).
 
 ## Prior art
 
@@ -1122,8 +1167,11 @@ Two requests run their read and write of the configuration one at a time. So no 
   `await` before each call that can suspend. So the program text marks every point where control can
   leave a function and every point where it can wait. This document uses `await` only for a wait
   that may not end.
+- **Trio's cancel scopes.** `with trio.fail_after(𝑡):` cancels its block at the deadline and raises
+  `TooSlowError`. Calls inside the block are still written with `await`. `with deadline(𝑡):` works
+  the same way.
 - **Koka's `div` effect.** Koka gives a function that may not terminate the effect `div` in its
-  type, and infers it. `Await` is the same kind of effect.
+  type, and infers it. `Hang` is the same kind of effect.
 - **FRP.** reactive-banana's `reactimate` attaches effects only to an `Event`. A temporal collection
   plays the role of an event.
 - **Clock calculus.** Lustre and Lucid Synchrone type each stream with a clock. The clock propagates
