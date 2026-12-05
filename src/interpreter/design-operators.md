@@ -926,12 +926,22 @@ of a record field, has not arrived. The selector states only the rows it holds: 
 arrives is the input's statement of its keys, so over an outer live source the selected collection
 stays open until that source's rows are complete.
 
-A level's statement need not name every complete key it holds. A held key is also complete where
-`Tile::to_guard` names its value whole (`TileGuard::whole_keys`): a held scalar, a collection value
-whose own level states it complete beneath the key, or a record row whose fields completed in
-separate deliveries, none of which states the row. `Tile::complete_keys` reads both sources, and
-`Tile::complete_key_set` answers the same question one key at a time. An operator deciding whether
-a held key is complete reads one of them, not `domain_predicate`.
+A level's statement need not name every complete path it holds. A held path is also complete where
+its value is complete (`Tile::rows_complete`), whether or not any statement names it. A scalar is
+complete once held, an accumulator once terminal, and a store once its domain is closed. A record
+row is complete once every field has arrived and is complete, including fields that completed in
+separate deliveries. A collection value is complete once its level states every key beneath the
+path, apart from held keys whose values are complete. A statement at a deeper level does not
+complete it, because the collection can still gain a key whose group is empty, unless its keys
+follow the level beneath
+([Keys that follow the level beneath](#keys-that-follow-the-level-beneath)). The release guard
+cannot tell these apart, since it names a value whole once everything beneath it is releasable
+([Guard normalization](#guard-normalization)). `Tile::complete_paths_at` reads both sources at a
+level: the paths `completion_at` states, and the held paths whose values are complete.
+`Tile::complete_keys` is its answer at the outermost level, and `Tile::complete_key_set` answers
+the same question there one key at a time. An operator deciding whether a held path is complete
+reads one of them rather than the statement alone, as `MapResult` does to settle an argument and
+`VariantWrap` does before it wraps a payload in cell layout.
 
 ## The notification contract
 
