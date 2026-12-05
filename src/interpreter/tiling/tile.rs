@@ -2120,11 +2120,23 @@ impl Tile {
     /// A statement beneath the keys can finish a held row without asserting that an
     /// enclosing key which has not arrived will never arrive.
     pub(crate) fn complete_keys(&self) -> Predicate {
-        let Tile::DataFunction { domain, .. } = self else {
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = self
+        else {
             panic!("complete_keys reads a collection")
         };
+        let held = Predicate::from_column_value(domain);
+        // `to_guard` names every held key whole where the values hold no level and no field
+        // state (`to_guard_impl`), so the guard is built only where some held key can be open.
+        if !codomain.holds_a_level()
+            && !codomain.has_absent_fields()
+            && !codomain.has_record_state()
+        {
+            return self.level_statement().union(&held);
+        }
         self.level_statement()
-            .union(&Predicate::from_column_value(domain).intersect(&self.to_guard().whole_keys()))
+            .union(&held.intersect(&self.to_guard().whole_keys()))
     }
 
     /// State that the keys of the level whose values `values_at(level)` are do not follow the
