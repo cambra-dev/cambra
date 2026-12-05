@@ -621,8 +621,112 @@ impl Tile {
     /// silently. At the top level the parts are keys of the outermost collection; beneath it
     /// they are rows, because a key of the level above is a row of the level below.
     pub fn merge(&mut self, other: Tile) {
+        let touched = self.whole_row_candidates(&other);
+        self.merge_unlifted(other);
+        if let Some(touched) = touched {
+            self.state_touched_rows_whole(&touched);
+        }
+    }
+
+    /// [`Self::merge`] without stating the rows the merge completes in parts: for a caller that
+    /// states them itself, once, after its own steps.
+    fn merge_unlifted(&mut self, other: Tile) {
         self.merge_part(other, true);
         self.drop_covered_completion();
+    }
+
+    /// The outermost keys whose rows merging `part` into this collection can complete in parts,
+    /// read from `part` alone; `None` where none can. A row completes where a statement of
+    /// `part` closes a level beneath it, or where `part` brings a scalar field or an aggregation
+    /// the row lacked. The first needs a statement, so a part's statements name those keys; the
+    /// second needs no statement, so where this collection's values have absent fields or
+    /// record state, every key `part` holds is a candidate.
+    fn whole_row_candidates(&self, part: &Tile) -> Option<Predicate> {
+        let Tile::DataFunction { codomain, .. } = self else {
+            return None;
+        };
+        let Tile::DataFunction { domain, .. } = part else {
+            return None;
+        };
+        if !codomain.holds_a_level() {
+            return None;
+        }
+        let mut touched = part.statements_guard(0).touched_keys();
+        if codomain.has_absent_fields() || codomain.has_record_state() {
+            touched = touched.union(&Predicate::from_column_value(domain));
+        }
+        (!touched.is_false()).then_some(touched)
+    }
+
+    /// Add to each level's statement the held paths at and beneath the `touched` outermost keys
+    /// whose values are complete although no statement names them
+    /// ([`Tile::held_values_complete_at`]).
+    ///
+    /// A value holding a level can complete in parts: a whole-row read while its collection is
+    /// open, then a read of that collection alone, which carries only the collection's
+    /// statement. Each part states only itself, so no part states the row, and a merge that
+    /// unites the parts' statements level by level does not either. The tile states it, so that
+    /// a reader of its statement ([`Tile::completion_at`]) reads the row complete, as
+    /// [`Tile::complete_paths_at`] does, and the statement survives a release of the row's parts.
+    ///
+    /// Only the touched rows are read, as a tile of their own. A level whose values hold no
+    /// level is skipped, so a row completed by its scalar fields alone stays unstated.
+    ///
+    /// The statements beneath a newly stated path are left in place here, although the path's
+    /// statement covers them: dropping them in the same step that states the path
+    /// ([`Tile::drop_covered_completion`]) makes the induction store read that row's positions
+    /// as undecided, since it reads the levels beneath a row by their own statements
+    /// (`InductionState`). A later merge still drops them.
+    fn state_touched_rows_whole(&mut self, touched: &Predicate) {
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            deleted,
+            ..
+        } = &*self
+        else {
+            return;
+        };
+        let open = touched.minus(&self.level_statement());
+        if open.is_false() {
+            return;
+        }
+        let rows: Vec<usize> = (0..domain.len())
+            .filter(|&row| !deleted.contains(row) && open.contains(&domain.index_at(row)))
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        let touched_rows = Tile::data_function(
+            domain.select_indices(rows.iter().copied(), rows.len()),
+            Box::new(codomain.select_rows(&rows)),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let mut level = CurryLevel::OUTERMOST;
+        loop {
+            let Tile::DataFunction { codomain, .. } = touched_rows.values_at(level) else {
+                unreachable!("the walk stops before a level that is no collection")
+            };
+            if !codomain.holds_a_level() {
+                break;
+            }
+            let complete = touched_rows.held_values_complete_at(level);
+            let whole = touched_rows
+                .paths_predicate_where(level, Some(&complete))
+                .minus(&self.completion_at(level));
+            if !whole.is_false()
+                && let Tile::DataFunction {
+                    domain_predicate, ..
+                } = self.values_at_mut(level)
+            {
+                *domain_predicate = domain_predicate.union(&whole);
+            }
+            if !codomain.is_data_function() {
+                break;
+            }
+            level = CurryLevel::new(level.index() + 1);
+        }
     }
 
     /// Drop the completion a level above already states.
@@ -8887,6 +8991,148 @@ mod tests {
                 .complete_paths_at(CurryLevel::new(1))
                 .contains_path(&[Value::UInt(0), Value::UInt(0)]),
             "[0, 0] can still gain keys: {tile:?}"
+        );
+    }
+
+    // ── Tile::merge stating rows whole by parts ───────────────────────────────
+
+    /// Key 0 holding `{k: 1, items: [item ↦ item]}`, with `items` stating `items_stated` beneath
+    /// key 0 and nothing stated at the outermost level. A part read through `items` alone carries
+    /// no `k`.
+    fn part_of_row_zero(item: u64, items_stated: Predicate, with_k: bool) -> Tile {
+        let k = match with_k {
+            true => Tile::Scalar(ColumnValue::Ints(vec![1])),
+            false => Tile::Scalar(ColumnValue::Ints(vec![])),
+        };
+        let absent = match with_k {
+            true => HashMap::new(),
+            false => [("k".into(), BitSet::from_iter([0]))].into(),
+        };
+        Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::Record {
+                fields: [
+                    ("k".into(), k),
+                    (
+                        "items".into(),
+                        Tile::grouped(
+                            vec![0],
+                            Tile::from_uints(vec![item]),
+                            Box::new(Tile::Scalar(ColumnValue::Ints(vec![item as i64]))),
+                            Predicate::qualified(Predicate::point(Value::UInt(0)), items_stated),
+                            BitSet::new(),
+                        ),
+                    ),
+                ]
+                .into(),
+                absent,
+            }),
+            Predicate::False,
+            BitSet::new(),
+        )
+    }
+
+    /// Two parts of a row whose statements together close its collection merge into a row stated
+    /// complete at its key; parts that leave a gap do not.
+    #[rstest::rstest]
+    fn merging_the_parts_of_a_row_states_it_once_they_close_it(#[values(false, true)] gap: bool) {
+        let mut merged = part_of_row_zero(0, Predicate::point(Value::UInt(0)), true);
+        let rest = match gap {
+            false => Predicate::True.minus(&Predicate::point(Value::UInt(0))),
+            // Item 1 is held, so it is complete; item 2 is neither held nor stated.
+            true => Predicate::True.minus(&Predicate::at_or_below(Value::UInt(2))),
+        };
+        merged.merge(part_of_row_zero(1, rest, false));
+        assert_eq!(
+            merged.level_statement().contains(&Value::UInt(0)),
+            !gap,
+            "{merged:?}"
+        );
+    }
+
+    /// A row whose collection closed before its scalar field arrived is stated once the field
+    /// arrives, as it is when the parts arrive the other way round: the field's part carries no
+    /// statement.
+    #[test]
+    fn a_row_whose_last_field_arrives_after_its_collection_closes_is_stated() {
+        let mut merged = part_of_row_zero(0, Predicate::True, false);
+        merged.merge(Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::record(
+                [
+                    ("k".into(), Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                    (
+                        "items".into(),
+                        Tile::grouped(
+                            vec![0],
+                            Tile::from_uints(vec![]),
+                            Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
+                            Predicate::False,
+                            BitSet::new(),
+                        ),
+                    ),
+                ]
+                .into(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        ));
+        assert!(
+            merged.complete_keys().contains(&Value::UInt(0)),
+            "{merged:?}"
+        );
+        assert!(
+            merged.level_statement().contains(&Value::UInt(0)),
+            "{merged:?}"
+        );
+    }
+
+    /// Beneath an outer key, a record row whose collection is complete is stated at its own
+    /// level; the outer key, whose inner keys can still grow, is not.
+    #[test]
+    fn a_record_row_whole_in_parts_beneath_a_key_is_stated_at_its_level() {
+        let inner_path = Predicate::qualified(
+            Predicate::point(Value::UInt(0)),
+            Predicate::point(Value::UInt(0)),
+        );
+        let records = Tile::record(
+            [
+                ("k".into(), Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                (
+                    "items".into(),
+                    Tile::grouped(
+                        vec![0],
+                        Tile::from_uints(vec![0]),
+                        Box::new(Tile::Scalar(ColumnValue::Ints(vec![5]))),
+                        Predicate::qualified(inner_path, Predicate::True),
+                        BitSet::new(),
+                    ),
+                ),
+            ]
+            .into(),
+        );
+        let mut cache = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::from_uints(vec![0]),
+                Box::new(records),
+                Predicate::False,
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        cache.state_touched_rows_whole(&Predicate::point(Value::UInt(0)));
+        assert!(
+            cache
+                .completion_at(CurryLevel::new(1))
+                .contains_path(&[Value::UInt(0), Value::UInt(0)]),
+            "[0, 0]'s items are complete: {cache:?}"
+        );
+        assert!(
+            !cache.level_statement().contains(&Value::UInt(0)),
+            "key 0 can still gain inner keys: {cache:?}"
         );
     }
 

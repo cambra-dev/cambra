@@ -995,6 +995,14 @@ level: the paths `completion_at` states, and the held paths whose values are com
 the same question there one key at a time. An operator deciding whether a held path is complete
 reads one of them rather than the statement alone, as `MapResult` does to settle an argument.
 
+`Tile::merge` writes such paths into the merged statements. A merge unites the two sides'
+statements level by level, so it never states a row whose parts each stated only themselves. After
+the union, it adds the held paths at and beneath each outermost key the merged part states or, where
+the values have absent fields or record state, holds, where `Tile::held_values_complete_at` finds
+them complete. A reader of `completion_at` then reads the row complete once its parts settle,
+whichever part arrives last, and the statement survives a release of the parts. A `Memo`'s appends
+that insert items without merging take the same step (`Tile::append`).
+
 ## The notification contract
 
 `Consumer::notify(region, landing)` announces a region and marks cached reads of that region

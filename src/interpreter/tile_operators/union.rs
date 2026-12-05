@@ -645,6 +645,8 @@ impl UnionProducer {
             .iter()
             .map(|tile| tile.per_group(self.tiling(), self.level, &mut |_| empty_group.clone()))
             .reduce(|mut all, one| {
+                // The merge may state a standing row whole on one arm's share alone; the meet over
+                // every arm below replaces each standing level's statement.
                 all.merge(one);
                 all
             })
