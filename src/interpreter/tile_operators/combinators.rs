@@ -1950,21 +1950,13 @@ impl TileProducer for ProductProducer {
         inner_tile.compact();
         // A side can close a path at any ancestor. Carry that statement down once per
         // level, keeping both sides separate until the matched groups have used them.
-        let mut parents = Vec::with_capacity(self.level.index());
-        let mut outer_complete = outer_tile.level_statement();
-        let mut inner_complete = inner_tile.level_statement();
-        for depth in (1..=self.level.index()).map(CurryLevel::new) {
-            let outer = outer_complete
-                .descend(1)
-                .union(&outer_tile.values_at(depth).level_statement());
-            let inner = inner_complete
-                .descend(1)
-                .union(&inner_tile.values_at(depth).level_statement());
-            parents.push((outer_complete, inner_complete));
-            (outer_complete, inner_complete) = (outer, inner);
-        }
+        let mut outer_parents = Vec::with_capacity(self.level.index());
+        let mut inner_parents = Vec::with_capacity(self.level.index());
+        let outer_complete = outer_tile.completions_through(self.level, |p| outer_parents.push(p));
+        let inner_complete = inner_tile.completions_through(self.level, |p| inner_parents.push(p));
         let mut tile = if let Some(enclosing) = self.level.enclosing() {
-            let (outer_parent, inner_parent) = &parents[enclosing.index()];
+            let outer_parent = &outer_parents[enclosing.index()];
+            let inner_parent = &inner_parents[enclosing.index()];
             let paths = outer_tile.paths_at(enclosing);
             let inner_rows = inner_tile.rows_by_path(enclosing);
             let outer_groups = outer_tile.values_at(self.level);
@@ -1982,7 +1974,7 @@ impl TileProducer for ProductProducer {
             pair_one_level(&outer_tile, &inner_tile, self.second)
         };
         // A standing row is complete only where both sides are complete.
-        for (depth, (outer, inner)) in parents.into_iter().enumerate() {
+        for (depth, (outer, inner)) in outer_parents.into_iter().zip(inner_parents).enumerate() {
             let Tile::DataFunction {
                 domain_predicate, ..
             } = tile.values_at_mut(CurryLevel::new(depth))
