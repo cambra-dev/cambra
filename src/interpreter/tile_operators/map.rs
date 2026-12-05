@@ -118,57 +118,41 @@ fn incomplete_lookups(
     lookups: impl Iterator<Item = (Vec<Value>, Value)>,
     complete: &Predicate,
     f_domain_predicate: &Predicate,
-) -> Vec<(Value, Predicate)> {
+) -> Vec<ValueRead> {
     // Keys in the order they first appear, so the statement is spelled the same way each time.
     let mut by_key: Vec<(Value, Vec<Predicate>)> = Vec::new();
+    let mut slots = HashMap::new();
     for (path, key) in lookups {
         if !complete.contains_path(&path) || f_domain_predicate.contains(&key) {
             continue;
         }
         let path = Predicate::exactly(&path);
-        match by_key.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, paths)) => paths.push(path),
-            None => by_key.push((key, vec![path])),
-        }
+        let slot = *slots.entry(key).or_insert_with_key(|key| {
+            by_key.push((key.clone(), Vec::new()));
+            by_key.len() - 1
+        });
+        by_key[slot].1.push(path);
     }
     by_key
         .into_iter()
-        .map(|(key, paths)| (key, Predicate::flatten_or(paths)))
+        .map(|(key, paths)| ValueRead {
+            from: vec![key],
+            rows: paths.into_iter().collect(),
+            complete: false,
+        })
         .collect()
 }
 
-/// A level of the function's values, gathered beneath the input's paths, restated over those
-/// paths. `stated` is the level's statement over the function's paths, `depth` levels beneath
-/// the function's key.
-///
-/// A gathered path is complete where the input path above it is complete and the function
-/// calls complete what lies beneath the key that path looks up. Beneath a key the function
-/// calls complete, that is everything; beneath one of `incomplete` (from
-/// [`incomplete_lookups`]), it is the function's own statement within that key
-/// ([`Predicate::within`]), qualified by the paths that look it up.
+/// Restate a gathered level beneath its input paths. `complete` names the input paths
+/// complete for every field. For a lookup still open, only this field's own statement
+/// within the looked-up key applies to the input paths that looked it up.
 fn restate_gathered(
     stated: &Predicate,
     depth: usize,
     complete: &Predicate,
-    incomplete: &[(Value, Predicate)],
+    incomplete: &[ValueRead],
 ) -> Predicate {
-    let looking_up_incomplete = incomplete
-        .iter()
-        .fold(Predicate::False, |all, (_, paths)| all.union(paths));
-    let reads: Vec<_> = incomplete
-        .iter()
-        .map(|(key, rows)| ValueRead {
-            from: vec![key.clone()],
-            rows: rows.clone(),
-            complete: false,
-        })
-        .collect();
-    restate_value_reads(
-        stated,
-        depth,
-        &reads,
-        Predicate::True.qualified_by(&complete.minus(&looking_up_incomplete), depth),
-    )
+    restate_value_reads(stated, depth, incomplete, complete.descend(depth + 1))
 }
 
 /// Keep the enclosing keys aligned with the readable arguments and preserve the input's
@@ -453,9 +437,7 @@ impl MapResultProducer {
             .collect();
         let complete = input_tile.completion_at(innermost);
         let mut applied = gather_applied(f_groups, &groups);
-        applied.map_level_predicates(&mut |depth, stated| {
-            restate_gathered(stated, depth, &complete, &[])
-        });
+        applied.map_level_predicates(&mut |depth, _| complete.descend(depth + 1));
         *input_tile.values_at_mut(self.level) = applied;
         input_tile
     }
@@ -633,17 +615,13 @@ impl MapResultProducer {
             let new_domain =
                 sorted_domain.select_indices(kept_rows.iter().copied(), kept_rows.len());
 
-            // The output predicate is the input's minus the values the function has not
-            // answered. The obsolete region is excluded: there is not enough here to reason
-            // about a region the consumer has already taken.
             let domain_obsolete = match self.input.obsolete_guard() {
                 g if g.is_universal() => Predicate::True,
                 TileGuard::Function(FunctionGuard::Domain(p)) => p.clone(),
                 _ => Predicate::False,
             };
-            let incomplete_predicate =
-                Predicate::from_column_value(&incomplete_domain).minus(&domain_obsolete);
-            let output_domain_predicate = domain_predicate.minus(&incomplete_predicate);
+            let unanswered = Predicate::from_column_value(&incomplete_domain);
+            let complete = domain_predicate.minus(&unanswered);
             // Each group states its completeness over the function's paths, beneath the
             // function's key. Placed under output row `x`, it is restated over `x`'s paths
             // ([`restate_gathered`]): complete where `x` is complete in the input and the
@@ -662,8 +640,14 @@ impl MapResultProducer {
             );
             let mut applied = gather_applied(&f_groups, &groups);
             applied.map_level_predicates(&mut |depth, stated| {
-                restate_gathered(stated, depth, &domain_predicate, &incomplete)
+                restate_gathered(stated, depth, &complete, &incomplete)
             });
+            // The outer level also preserves completion for input rows already released.
+            let output_domain_predicate = if domain_obsolete.is_false() {
+                complete
+            } else {
+                domain_predicate.minus(&unanswered.minus(&domain_obsolete))
+            };
             return Tile::data_function(
                 new_domain,
                 Box::new(applied),
@@ -730,19 +714,10 @@ impl MapResultProducer {
             // the argument's path ([`restate_gathered`]), as the level-valued case above does.
             match self.level.index().checked_sub(1) {
                 Some(innermost) => {
-                    let paths = input_tile.row_paths_at(innermost + 1);
+                    // withhold_unanswered already removed every unsettled argument.
+                    // Each surviving field inherits completion from the same input paths.
                     let complete = input_tile.completion_at(CurryLevel::new(innermost));
-                    let incomplete = incomplete_lookups(
-                        paths
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, path)| (path, arguments.index_at(i))),
-                        &complete,
-                        f_domain_predicate,
-                    );
-                    gathered.map_level_predicates(&mut |depth, stated| {
-                        restate_gathered(stated, depth, &complete, &incomplete)
-                    });
+                    gathered.map_level_predicates(&mut |depth, _| complete.descend(depth + 1));
                 }
                 // A scalar argument is a lookup with no path above it, so each level states
                 // what the function states within the key looked up.
@@ -2628,6 +2603,72 @@ mod tests {
             Predicate::True,
             "both predicates True → output should be True (terminal)"
         );
+    }
+
+    #[test]
+    fn gathered_fields_share_settled_parents_and_keep_their_own_partial_paths() {
+        let uint = Extent::Base(BaseType::UInt);
+        let collection = |values| Tiling::data_function(uint.clone(), values);
+        let cell = Tiling::cells(uint.clone());
+        let child = collection(cell.clone());
+        let fields =
+            Tiling::Record([("orders".into(), child.clone()), ("returns".into(), child)].into());
+        let result_type = collection(collection(fields));
+        let input = Tile::data_function(
+            Tile::from_uints(vec![6, 7, 8, 9]),
+            Box::new(Tile::from_uints(vec![100, 101, 101, 101])),
+            Predicate::at_or_below(Value::UInt(8)),
+            BitSet::new(),
+        );
+        let field = |key| {
+            Tile::grouped(
+                vec![0, 1],
+                Tile::from_uints(vec![key, key]),
+                Box::new(Tile::from_uints(vec![1, 1])),
+                Predicate::exactly(&[101, 3, key].map(Value::UInt)),
+                BitSet::new(),
+            )
+        };
+        let days = Tile::grouped(
+            vec![0, 1],
+            Tile::from_uints(vec![3, 3]),
+            Box::new(Tile::record(
+                [("orders".into(), field(2)), ("returns".into(), field(4))].into(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let function = Tile::data_function(
+            Tile::from_uints(vec![100, 101]),
+            Box::new(days),
+            Predicate::point(Value::UInt(100)),
+            BitSet::new(),
+        );
+        let out = read_test_map(
+            input,
+            collection(cell),
+            function,
+            result_type.clone(),
+            &result_type,
+            1,
+        );
+        let Tile::Record { fields, .. } = out.values_at(CurryLevel::new(2)) else {
+            panic!("expected gathered fields")
+        };
+        for (name, own, other) in [("orders", 2, 4), ("returns", 4, 2)] {
+            let statement = fields[name].level_statement();
+            let admits = |row, day, key| statement.contains_path(&[row, day, key].map(Value::UInt));
+            assert!(
+                admits(6, 99, 99),
+                "the settled lookup completes both fields"
+            );
+            for row in [7, 8] {
+                assert!(admits(row, 3, own));
+                assert!(!admits(row, 3, other));
+                assert!(!admits(row, 5, own));
+            }
+            assert!(!admits(9, 3, own), "the input row is still open");
+        }
     }
 
     /// A function whose values are a record holding a collection, applied over a streaming

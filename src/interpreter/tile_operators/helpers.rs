@@ -227,14 +227,16 @@ pub(crate) fn restate_value_reads(
     reads: &[ValueRead],
     otherwise: Predicate,
 ) -> Predicate {
-    reads.iter().fold(otherwise, |all, read| {
-        let own = if read.complete {
-            Predicate::True
-        } else {
-            stated.within(&read.from, depth)
-        };
-        all.union(&own.qualified_by(&read.rows, depth))
-    })
+    std::iter::once(otherwise)
+        .chain(reads.iter().map(|read| {
+            let own = if read.complete {
+                Predicate::True
+            } else {
+                stated.within(&read.from, depth)
+            };
+            own.qualified_by(&read.rows, depth)
+        }))
+        .collect()
 }
 
 /// Apply a function to the input rows selected by the caller, in the same order.
