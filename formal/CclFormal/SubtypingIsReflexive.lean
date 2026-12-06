@@ -19,9 +19,11 @@ needs their preservation under the codomain extension.
 
 namespace CclFormal
 
+variable {T : Theory}
+
 /-- **Reflexivity is derivable** (for uniquely-keyed types): the model needs
 no analog of `constrain_go`'s trivial-equality short-circuit. -/
-theorem Subtyping.refl : (t : Ty) → t.WellFormed → Subtyping t t
+theorem Subtyping.refl : (t : Ty) → t.WellFormed → Subtyping T t t
   | .base b, _ => .base b
   | .uintRange _, _ => .uintRange (Nat.le_refl _)
   | .dataSource s, _ => .dataSource s
@@ -77,8 +79,8 @@ theorem Subtyping.refl : (t : Ty) → t.WellFormed → Subtyping t t
       | refined hne _ hb =>
         refine .refined rfl rfl
           (.inl (by simp; exact fun hc => absurd hc hne))
-          (deficit_self _) ?_
-        show Subtyping b.peel.1 b.peel.1
+          (Theory.Entails.refl _ _) ?_
+        show Subtyping T b.peel.1 b.peel.1
         exact Subtyping.refl b.peel.1 (Ty.WellFormed.peel_fst hb)
 termination_by t _ => sizeOf t
 decreasing_by

@@ -157,8 +157,11 @@ fn labels(code: &str) -> (String, Vec<(String, String)>) {
     "},
     "h",
     &[
-        ("h(0, 0, [1, 2])", "contributes Array(2, Int)"),
-        ("h(1, 1, [1, 2, 3])", "contributes Array(3, Int)"),
+        ("h(0, 0, [1, 2])", "contributes Array(2, {Int where _ == 1 or _ == 2})"),
+        (
+            "h(1, 1, [1, 2, 3])",
+            "contributes Array(3, {Int where _ == 1 or _ == 2 or _ == 3})",
+        ),
     ],
 )]
 fn an_error_labels_the_positions_its_edge_involves(

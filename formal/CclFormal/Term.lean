@@ -26,7 +26,9 @@ corollaries (refinement soundness, case-binder preservation) live in `WellTypedT
   through when every refinement evaluates to `true` on the value and is **blocked** otherwise.
   "Well-typed terms don't get stuck" becomes "a well-typed term is a value, steps, or is
   filter-blocked at a cast" — and refinement soundness (`⊢ e : {T | p}` and `e ⇓ v` implies `p(v) =
-  true`) holds because the cast is the only door.
+  true`) holds because the cast is the only door a program writes, and a subtype edge adds a
+  refinement only where the theory entails it, which a theory that reads values
+  (`Theory.ValueReading`) makes true of the value.
 - **The fragment is enforced *in the judgment*** (`Ty.TermFragment` premises on
   the rules that choose types freely: `lam`'s domain, `variant`'s tags, `sub`'s target), not assumed
   of the theorem statements. Hypothesizing it only at the boundary would not confine a derivation's
@@ -35,10 +37,17 @@ corollaries (refinement soundness, case-binder preservation) live in `WellTypedT
 - **`refineV` — checked values inhabit the refinement.** `cast` is the only
   refinement *door* a program can write, but preservation forces a second, value-level introduction:
   `cast p v` (refinements holding) steps to `v`, and `v`'s refined typing must come from somewhere —
-  `Subtyping` deliberately forbids refinement conjuring. `refineV` says a refinement that *evaluates
-  true on a value* types that value: the term-model face of literal-singleton typing (a refinement
-  is a fact about a value). Runtime-checked (`refinementsHold`), value-only, so it is exactly the
-  knowledge the `castV` step validates.
+  `Subtyping` adds a refinement only where the theory entails it of every value of the base, which a
+  refinement true of one value need not be. `refineV` says a refinement that *evaluates true on a
+  value* types that value: the term-model face of literal-singleton typing (a refinement is a fact
+  about a value). Runtime-checked (`refinementsHold`), value-only, so it is exactly the knowledge
+  the `castV` step validates.
+- **Typing is relative to a theory.** `HasTy Th` subsumes along `Subtyping Th`. Progress and
+  preservation hold in every theory; refinement soundness holds in every theory with a reading of
+  the values (`Theory.ValueReading`), whose point for a value holds an atom exactly when the atom
+  evaluates to `true` on it. Evaluation reads `and` and `or` as Kleene's connectives, so a
+  connective is decided by either side that decides it, and agrees with the propositional reading
+  entailment uses (`Predicate.holds_eval`).
 
 Left for later increments, recorded not dropped: `compose` (the point-free core — the source-shaped
 lambda fragment is what the typing oracle checks first), records (keyed tuples; nothing new
@@ -175,8 +184,15 @@ def Predicate.eval (v : Term) : Predicate → Option Lit
       | "add", some (.int x), some (.int y) => some (.int (x + y))
       | "sub", some (.int x), some (.int y) => some (.int (x - y))
       | "mul", some (.int x), some (.int y) => some (.int (x * y))
-      | "and", some (.bool x), some (.bool y) => some (.bool (x && y))
-      | "or", some (.bool x), some (.bool y) => some (.bool (x || y))
+      -- `and` and `or` are Kleene's: an operand that decides the result decides it whatever the
+      -- other evaluates to, so evaluation agrees with the propositional reading the relation
+      -- entails by (`Predicate.holds_eval`).
+      | "and", some (.bool false), _ => some (.bool false)
+      | "and", _, some (.bool false) => some (.bool false)
+      | "and", some (.bool true), some (.bool true) => some (.bool true)
+      | "or", some (.bool true), _ => some (.bool true)
+      | "or", _, some (.bool true) => some (.bool true)
+      | "or", some (.bool false), some (.bool false) => some (.bool false)
       | _, _, _ => none
   | .proj a _k =>
       match Predicate.eval v a with
@@ -195,6 +211,35 @@ def Predicate.eval (v : Term) : Predicate → Option Lit
 /-- Every refinement of a set holds on `v`. -/
 def Term.refinementsHold (refinements : List Predicate) (v : Term) : Bool :=
   refinements.all fun p => Predicate.eval v p == some (.bool true)
+
+/-- Evaluation is the propositional reading under the assignment that evaluation gives the atoms:
+a predicate evaluates to `true` exactly when it holds there. -/
+theorem Predicate.holds_eval {v : Term} {f : Predicate → Bool}
+    (hf : ∀ q, f q = (Predicate.eval v q == some (.bool true))) :
+    (q : Predicate) → q.holds f = (Predicate.eval v q == some (.bool true))
+  | .binop op a b => by
+      have ha := Predicate.holds_eval hf a
+      have hb := Predicate.holds_eval hf b
+      unfold Predicate.holds
+      by_cases hand : op = "and"
+      · subst hand
+        rw [if_pos rfl, ha, hb]
+        simp only [Predicate.eval]
+        generalize Predicate.eval v a = x
+        generalize Predicate.eval v b = y
+        rcases x with _ | ⟨_ | ⟨_ | _⟩ | _ | _⟩ <;> rcases y with _ | ⟨_ | ⟨_ | _⟩ | _ | _⟩ <;> rfl
+      · rw [if_neg hand]
+        by_cases hor : op = "or"
+        · subst hor
+          rw [if_pos rfl, ha, hb]
+          simp only [Predicate.eval]
+          generalize Predicate.eval v a = x
+          generalize Predicate.eval v b = y
+          rcases x with _ | ⟨_ | ⟨_ | _⟩ | _ | _⟩ <;> rcases y with _ | ⟨_ | ⟨_ | _⟩ | _ | _⟩ <;> rfl
+        · rw [if_neg hor]
+          exact hf _
+  | .elem | .var _ | .piBound _ | .litInt _ | .litBool _ | .litStr _ | .litUnit | .unop _ _
+  | .proj _ _ | .app _ _ | .lam _ | .boundVar _ | .cast _ _ => hf _
 
 /-! ## The call-by-value small-step relation -/
 
@@ -282,9 +327,9 @@ inductive Ty.TermFragment : Ty → Prop
   | refined {b ps} : (∀ p ∈ ps, p.elemOnly = true) → Ty.TermFragment b →
       Ty.TermFragment (.refined b ps)
 
-/-- `Γ ⊢ e : T` for the pure core. Contexts are de Bruijn (index 0 is the
-innermost binder). Subsumption is the concrete relation directly — with refinements closed at
-construction it carries no environments to instantiate.
+/-- `Γ ⊢ e : T` for the pure core, in the theory `Th` of the refinement predicates. Contexts are
+de Bruijn (index 0 is the innermost binder). Subsumption is the concrete relation in `Th` directly:
+with refinements closed at construction it carries no environments to instantiate.
 
 `cast` is the refinement introduction a *program* writes: it asserts its refinements on top of the
 value's type, and the small-step checks them — the pairing refinement soundness rests on. `refineV`
@@ -297,51 +342,230 @@ target, and `caseE`'s result (free only in the degenerate empty-tags elimination
 premise is vacuous and `U` is otherwise unconstrained) — require it in the term fragment
 (`Ty.TermFragment`); everything else inherits fragment membership from its
 premises (`hasTy_fragment` in `WellTypedTermsAreSafe.lean` is that invariant, stated). -/
-inductive HasTy : List Ty → Term → Ty → Prop
-  | lit {Γ} (l : Lit) : HasTy Γ (.lit l) l.ty
-  | var {Γ n T} : Γ[n]? = some T → HasTy Γ (.var n) T
+inductive HasTy (Th : Theory) : List Ty → Term → Ty → Prop
+  | lit {Γ} (l : Lit) : HasTy Th Γ (.lit l) l.ty
+  | var {Γ n T} : Γ[n]? = some T → HasTy Th Γ (.var n) T
   | lam {Γ dom body cod} :
       dom.TermFragment →
-      HasTy (dom :: Γ) body cod →
-      HasTy Γ (.lam dom body) (.fn none .compute dom cod)
+      HasTy Th (dom :: Γ) body cod →
+      HasTy Th Γ (.lam dom body) (.fn none .compute dom cod)
   | app {Γ f a name kind dom cod} :
-      HasTy Γ f (.fn name kind dom cod) → HasTy Γ a dom →
-      HasTy Γ (.app f a) cod
+      HasTy Th Γ f (.fn name kind dom cod) → HasTy Th Γ a dom →
+      HasTy Th Γ (.app f a) cod
   | letE {Γ bound body T U} :
-      HasTy Γ bound T → HasTy (T :: Γ) body U →
-      HasTy Γ (.letE bound body) U
+      HasTy Th Γ bound T → HasTy Th (T :: Γ) body U →
+      HasTy Th Γ (.letE bound body) U
   | tuple {Γ} {es : List Term} {Ts : List Ty} :
       es.length = Ts.length →
-      (∀ (i : Nat) e T, es[i]? = some e → Ts[i]? = some T → HasTy Γ e T) →
-      HasTy Γ (.tuple es) (.tuple Ts)
+      (∀ (i : Nat) e T, es[i]? = some e → Ts[i]? = some T → HasTy Th Γ e T) →
+      HasTy Th Γ (.tuple es) (.tuple Ts)
   | proj {Γ e i} {Ts : List Ty} {T : Ty} :
-      HasTy Γ e (.tuple Ts) → Ts[i]? = some T →
-      HasTy Γ (.proj e i) T
+      HasTy Th Γ e (.tuple Ts) → Ts[i]? = some T →
+      HasTy Th Γ (.proj e i) T
   | variant {Γ e tag T} {tags : List (FieldKey × Ty)} :
       Ty.TermFragment (.variant tags) →
-      HasTy Γ e T → tags.lookup tag = some T →
-      HasTy Γ (.variant tag e) (.variant tags)
+      HasTy Th Γ e T → tags.lookup tag = some T →
+      HasTy Th Γ (.variant tag e) (.variant tags)
   | caseE {Γ scrut arms U} {tags : List (FieldKey × Ty)} :
       U.TermFragment →
-      HasTy Γ scrut (.variant tags) →
+      HasTy Th Γ scrut (.variant tags) →
       (∀ tag T, tags.lookup tag = some T → (arms.lookup tag).isSome) →
       (∀ tag T body, tags.lookup tag = some T → arms.lookup tag = some body →
-        HasTy (T :: Γ) body U) →
-      HasTy Γ (.caseE scrut arms) U
+        HasTy Th (T :: Γ) body U) →
+      HasTy Th Γ (.caseE scrut arms) U
   | cast {Γ e T} {refinements : List Predicate} :
-      HasTy Γ e T →
+      HasTy Th Γ e T →
       refinements ≠ [] → (∀ p ∈ refinements, p.elemOnly = true) →
       T.isRefined = false →
-      HasTy Γ (.cast refinements e) (.refined T refinements)
+      HasTy Th Γ (.cast refinements e) (.refined T refinements)
   | refineV {Γ v T} {refinements : List Predicate} :
-      HasTy Γ v T → v.IsVal →
+      HasTy Th Γ v T → v.IsVal →
       Term.refinementsHold refinements v = true →
       refinements ≠ [] → (∀ p ∈ refinements, p.elemOnly = true) →
       T.isRefined = false →
-      HasTy Γ v (.refined T refinements)
+      HasTy Th Γ v (.refined T refinements)
   | sub {Γ e T U} :
-      HasTy Γ e T → Subtyping T U → U.TermFragment →
-      HasTy Γ e U
+      HasTy Th Γ e T → Subtyping Th T U → U.TermFragment →
+      HasTy Th Γ e U
+
+/-! ## Reading values in a theory -/
+
+/-- A reading of the term fragment's values in a theory `Th`: a point for each value, which reads
+every predicate as `Predicate.eval` does, and which a literal's own type holds. Refinement soundness
+holds in every theory with a reading (`refinement_soundness`). Without one a theory may entail what
+no value satisfies: a theory with no points entails every refinement. -/
+structure Theory.ValueReading (Th : Theory) where
+  pt : Term → Th.Point
+  atom_eval : ∀ v, v.IsVal → ∀ q, Th.atom (pt v) q = (Predicate.eval v q == some (.bool true))
+  lit_base : ∀ l, Th.inBase (pt (.lit l)) l.ty
+
+/-- A reading's point holds exactly the refinements that evaluate to `true` on its value. -/
+theorem Theory.ValueReading.allHold_eq {Th : Theory} (R : Th.ValueReading) {v : Term}
+    (hv : v.IsVal) (ps : List Predicate) :
+    Predicate.allHold (Th.atom (R.pt v)) ps = Term.refinementsHold ps v := by
+  unfold Predicate.allHold Term.refinementsHold
+  congr 1
+  funext q
+  exact Predicate.holds_eval (R.atom_eval v hv) q
+
+/-- The integer an integer literal holds; `none` for every other term. -/
+def Term.intValue : Term → Option Int
+  | .lit (.int k) => some k
+  | _ => none
+
+theorem Term.eq_of_intValue {v : Term} {k : Int} (h : v.intValue = some k) : v = .lit (.int k) := by
+  match v, h with
+  | .lit (.int _), rfl => rfl
+
+/-- At an integer literal, an atom `Predicate.boundAt` reads evaluates to its reading. -/
+theorem Predicate.eval_of_boundAt {k : Int} {b : Bool} :
+    (q : Predicate) → q.boundAt k = some b → Predicate.eval (.lit (.int k)) q = some (.bool b)
+  | .binop op .elem (.litInt n), h => by
+      unfold Predicate.boundAt at h
+      by_cases hl : op = "lt"
+      · subst hl
+        simp only [if_true, Option.some.injEq] at h
+        subst h
+        simp [Predicate.eval]
+      · by_cases hg : op = "ge"
+        · subst hg
+          simp only [hl, if_false, if_true, Option.some.injEq] at h
+          subst h
+          simp [Predicate.eval]
+        · simp [hl, hg] at h
+  | .binop op (.litInt n) .elem, h => by
+      unfold Predicate.boundAt at h
+      by_cases hg : op = "gt"
+      · subst hg
+        simp only [if_true, Option.some.injEq] at h
+        subst h
+        simp [Predicate.eval]
+      · simp [hg] at h
+
+/-- An `==` that evaluates to `true` evaluates its operands alike. -/
+theorem Predicate.eval_eq_true {v : Term} {x y : Predicate}
+    (h : (Predicate.eval v (.binop "eq" x y) == some (.bool true)) = true) :
+    ∃ z, Predicate.eval v x = some z ∧ Predicate.eval v y = some z := by
+  cases hx : Predicate.eval v x with
+  | none => simp [Predicate.eval, hx] at h
+  | some zx =>
+    cases hy : Predicate.eval v y with
+    | none => simp [Predicate.eval, hx, hy] at h
+    | some zy =>
+      simp [Predicate.eval, hx, hy] at h
+      exact ⟨zx, rfl, by simp [h]⟩
+
+/-- An atom `__elem == 𝑙` that evaluates to `true` on `v` evaluates its literal as it does
+`__elem`. -/
+theorem Predicate.eval_of_elemEquals {v : Term} {a l : Predicate} (hl : a.elemEquals = some l)
+    (ha : (Predicate.eval v a == some (.bool true)) = true) :
+    l.isLit = true ∧ Predicate.eval v l = Predicate.eval v .elem := by
+  match a, hl with
+  | .binop op x y, hl =>
+      have hop := Predicate.op_of_elemEquals hl
+      subst hop
+      dsimp only [Predicate.elemEquals] at hl
+      rw [if_pos rfl] at hl
+      obtain ⟨z, hx, hy⟩ := Predicate.eval_eq_true ha
+      by_cases h1 : (x.isElem && y.isLit) = true
+      · rw [if_pos h1] at hl
+        cases hl
+        rw [Bool.and_eq_true] at h1
+        obtain ⟨he, hlit⟩ := h1
+        obtain rfl := Predicate.eq_elem_of_isElem he
+        exact ⟨hlit, by rw [hx, hy]⟩
+      · rw [if_neg h1] at hl
+        by_cases h2 : (y.isElem && x.isLit) = true
+        · rw [if_pos h2] at hl
+          cases hl
+          rw [Bool.and_eq_true] at h2
+          obtain ⟨he, hlit⟩ := h2
+          obtain rfl := Predicate.eq_elem_of_isElem he
+          exact ⟨hlit, by rw [hx, hy]⟩
+        · rw [if_neg h2] at hl
+          exact nomatch hl
+
+/-- Two literals that evaluate alike are one literal. -/
+theorem Predicate.eq_of_eval_lit {v : Term} {l l' : Predicate} (hl : l.isLit = true)
+    (hl' : l'.isLit = true) (h : Predicate.eval v l = Predicate.eval v l') : l = l' := by
+  cases l <;> cases l' <;> simp_all [Predicate.isLit, Predicate.eval]
+
+/-- A bound `__elem < 𝑛` evaluates to `true` on `v` exactly where `v` is an integer below `𝑛`. -/
+theorem Predicate.eval_of_elemBelow {v : Term} {a : Predicate} {n : Int}
+    (h : a.elemBelow = some n) :
+    (Predicate.eval v a == some (.bool true)) = true ↔
+      ∃ k, Predicate.eval v .elem = some (.int k) ∧ k < n := by
+  match a, h with
+  | .binop op x y, h =>
+      dsimp only [Predicate.elemBelow] at h
+      by_cases hl : op = "lt"
+      · rw [if_pos hl] at h
+        subst hl
+        by_cases hx : x.isElem = true
+        · rw [if_pos hx] at h
+          obtain rfl := Predicate.eq_elem_of_isElem hx
+          cases y <;> cases h
+          constructor
+          · intro he
+            cases hve : Predicate.eval v .elem with
+            | none => simp_all [Predicate.eval]
+            | some z => cases z <;> simp_all [Predicate.eval]
+          · rintro ⟨k, hk, hkn⟩
+            simp_all [Predicate.eval]
+        · rw [if_neg hx] at h
+          exact nomatch h
+      · rw [if_neg hl] at h
+        by_cases hg : op = "gt"
+        · rw [if_pos hg] at h
+          subst hg
+          by_cases hy : y.isElem = true
+          · rw [if_pos hy] at h
+            obtain rfl := Predicate.eq_elem_of_isElem hy
+            cases x <;> cases h
+            constructor
+            · intro he
+              cases hve : Predicate.eval v .elem with
+              | none => simp_all [Predicate.eval]
+              | some z => cases z <;> simp_all [Predicate.eval]
+            · rintro ⟨k, hk, hkn⟩
+              simp_all [Predicate.eval]
+          · rw [if_neg hy] at h
+            exact nomatch h
+        · rw [if_neg hg] at h
+          exact nomatch h
+
+/-- Reading each atom by its evaluation on a value is coherent: a value equals at most one literal,
+and an integer below `𝑚` is below every `𝑛 ≥ 𝑚`. -/
+theorem Predicate.coherent_eval (v : Term) :
+    Coherent fun q => Predicate.eval v q == some (.bool true) where
+  equals hl hl' ha hb := by
+    obtain ⟨hlit, he⟩ := Predicate.eval_of_elemEquals hl ha
+    obtain ⟨hlit', he'⟩ := Predicate.eval_of_elemEquals hl' hb
+    exact Predicate.eq_of_eval_lit hlit hlit' (he.trans he'.symm)
+  below hm hn hmn ha := by
+    obtain ⟨k, hk, hkm⟩ := (Predicate.eval_of_elemBelow hm).mp ha
+    exact (Predicate.eval_of_elemBelow hn).mpr ⟨k, hk, Int.lt_of_lt_of_le hkm hmn⟩
+
+/-- The free theory reads every value: the point assigning each atom its evaluation, with the
+value's integer where the value is an integer literal, which the comparison atoms read. -/
+def Theory.free.valueReading : Theory.free.ValueReading where
+  pt v := ⟨(fun q => Predicate.eval v q == some (.bool true), v.intValue), by
+    match v.intValue with
+    | none => exact Predicate.coherent_eval v
+    | some k => exact (Predicate.coherent_eval v).readAt k⟩
+  atom_eval v _ q := by
+    show freeAtom (fun q => Predicate.eval v q == some (.bool true), v.intValue) q = _
+    cases h : v.intValue with
+    | none => rfl
+    | some k =>
+        obtain rfl := Term.eq_of_intValue h
+        simp only [freeAtom, Predicate.readAt]
+        cases hb : q.boundAt k with
+        | none => rfl
+        | some b =>
+            simp only [Option.getD_some, Predicate.eval_of_boundAt q hb]
+            cases b <;> rfl
+  lit_base l := by cases l <;> simp [Theory.free, Theory.inBase, Term.intValue, Lit.ty]
 
 /-! ## First sanity facts -/
 

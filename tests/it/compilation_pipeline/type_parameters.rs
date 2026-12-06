@@ -765,7 +765,7 @@ fn type_parameter_errors(#[case] code: &str, #[case] needle: &str) {
         pick: forall (T) T => T = keep
         1
     "},
-    "inferred as forall (A) (n: A) => ({Int where _ >= 0 and _ < 2 and ys[_]!.0 > n} |=> {Int, Int}) requires Orderable(Int, A)",
+    "inferred as forall (A) (n: A) => ({Int where _ >= 0 and _ < 2 and ys[_]!.0 > n} |=> {{Int where _ == 1 or _ == 3}, {Int where _ == 2 or _ == 4}}) requires Orderable(Int, A)",
 )]
 // A variable of the enclosing scope is one type, not a parameter.
 #[case::enclosing_scope_variable(

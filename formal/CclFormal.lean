@@ -1,5 +1,9 @@
 -- The concrete subtype relation: its grammar, the relation, and its metatheory.
 import CclFormal.Ty
+-- What a refinement predicate means: its propositional reading, and the theory a demand is
+-- decided in.
+import CclFormal.Formula
+import CclFormal.Theory
 import CclFormal.Subtyping
 import CclFormal.SubtypingIsReflexive
 import CclFormal.SubtypeChecker

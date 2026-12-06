@@ -484,6 +484,24 @@ fn test_conditional_arms_at_different_record_widths(#[case] code: &str, #[case] 
     check_scalar(code, Value::int(expected));
 }
 
+/// Arms refined at different record widths join at the narrow width, under the disjunction of
+/// their refinements. A disjunct that reads a field the narrow width lacks does not type there,
+/// so the join drops the whole disjunction, not that disjunct.
+#[test]
+fn a_disjunction_reading_a_dropped_field_is_dropped_whole() {
+    check_sink(
+        indoc! {"
+            out = test_sink()
+            c = 1 > 0
+            x: {{a: Int, b: Int} where _.b > 0} = (a=1, b=2)
+            y: {{a: Int} where _.a > 0} = (a=5)
+            z = x if c else y
+            out << z.a
+        "},
+        "[(): 1]",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Products holding a collection
 // ---------------------------------------------------------------------------

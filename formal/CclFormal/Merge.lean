@@ -1,4 +1,4 @@
-import CclFormal.Ty
+import CclFormal.Formula
 
 /-!
 # The solver's polar merge and its algebra
@@ -28,6 +28,200 @@ inductive Atom where
   | txn
 deriving Repr, DecidableEq
 
+/-! ## The `Int` chain
+
+`absorb_uint_ranges` (`coalesce.rs`) settles the atoms `Int` and `0..𝑛` at one position by the
+chain `0..𝑚 <: 0..𝑛 <: Int` for `𝑚 ≤ 𝑛`, and `chain_widest` (`compact.rs`) ranks a join's
+bounds the same way.
+-/
+
+/-- A rank in the `Int` chain: `range 𝑛` for `0..𝑛`, and `int` above every range. -/
+inductive ChainRank where
+  | range (n : Nat)
+  | int
+deriving Repr, DecidableEq
+
+namespace ChainRank
+
+/-- Strictly below in the chain. -/
+def lt : ChainRank → ChainRank → Bool
+  | .range m, .range n => decide (m < n)
+  | .range _, .int => true
+  | .int, _ => false
+
+/-- The wider of two ranks. -/
+def max : ChainRank → ChainRank → ChainRank
+  | .range m, .range n => .range (Max.max m n)
+  | _, _ => .int
+
+/-- What a positive merge keeps of a side of rank `own` beside a side of rank `other`, given the
+truth `β` of each rank's range bound: the side's own range bound where `own` lies below `other`,
+and everything otherwise. -/
+def keepsBy (β : ChainRank → Bool) (own other : ChainRank) : Bool := !(own.lt other) || β own
+
+/-- A truth of the range bounds under which a narrower range's bound implies a wider one's. -/
+def BoundsMonotone (β : ChainRank → Bool) : Prop :=
+  ∀ o t, o.lt t = true → β o = true → β t = true
+
+theorem max_comm (a b : ChainRank) : a.max b = b.max a := by
+  cases a <;> cases b <;> simp [max, Nat.max_comm]
+
+theorem max_assoc (a b c : ChainRank) : (a.max b).max c = a.max (b.max c) := by
+  cases a <;> cases b <;> cases c <;> simp [max, Nat.max_assoc]
+
+theorem max_self (a : ChainRank) : a.max a = a := by
+  cases a <;> simp [max]
+
+theorem lt_self (a : ChainRank) : a.lt a = false := by
+  cases a <;> simp [lt]
+
+theorem lt_trans {a b c : ChainRank} (h1 : a.lt b = true) (h2 : b.lt c = true) :
+    a.lt c = true := by
+  cases a <;> cases b <;> cases c <;> simp only [lt, decide_eq_true_eq, reduceCtorEq] at * <;>
+    omega
+
+theorem lt_asymm {a b : ChainRank} (h : a.lt b = true) : b.lt a = false := by
+  cases h' : b.lt a
+  · rfl
+  · have := lt_trans h h'
+    rw [lt_self] at this
+    cases this
+
+/-- `a < b ≤ c`. -/
+theorem lt_of_lt_of_not_lt {a b c : ChainRank} (h1 : a.lt b = true) (h2 : c.lt b = false) :
+    a.lt c = true := by
+  cases a <;> cases b <;> cases c <;>
+    simp only [lt, decide_eq_true_eq, decide_eq_false_iff_not, reduceCtorEq] at * <;> omega
+
+theorem eq_of_not_lt {a b : ChainRank} (h1 : a.lt b = false) (h2 : b.lt a = false) : a = b := by
+  cases a <;> cases b <;>
+    simp only [lt, decide_eq_false_iff_not, reduceCtorEq, range.injEq] at * <;> omega
+
+/-- A rank lies below the wider of it and another exactly when it lies below the other. -/
+theorem lt_max_right (o t : ChainRank) : o.lt (o.max t) = o.lt t := by
+  cases o <;> cases t
+  · simp only [lt, max]
+    exact decide_eq_decide.mpr ⟨fun _ => by omega, fun _ => by omega⟩
+  all_goals rfl
+
+/-- The wider of two ranks lies below neither. -/
+theorem max_lt_left (a b : ChainRank) : (a.max b).lt a = false := by
+  cases a <;> cases b <;> simp only [lt, max, decide_eq_false_iff_not] <;> omega
+
+theorem keepsBy_self (β : ChainRank → Bool) (a : ChainRank) : keepsBy β a a = true := by
+  simp [keepsBy, lt_self]
+
+/-- A side is kept toward the other side's rank exactly as toward the wider of the two. -/
+theorem keepsBy_max (β : ChainRank → Bool) (o t : ChainRank) :
+    keepsBy β o (o.max t) = keepsBy β o t := by
+  simp only [keepsBy, lt_max_right]
+
+/-- Keeping toward `s` and then toward `t` keeps toward `t`, for `o ≤ s ≤ t`. -/
+theorem keepsBy_trans {β : ChainRank → Bool} (hβ : BoundsMonotone β) {o s t : ChainRank}
+    (hos : s.lt o = false) (hst : t.lt s = false) :
+    (keepsBy β o s && keepsBy β s t) = keepsBy β o t := by
+  unfold keepsBy
+  cases h1 : o.lt s <;> cases h2 : s.lt t
+  · obtain rfl := eq_of_not_lt h1 hos
+    obtain rfl := eq_of_not_lt h2 hst
+    simp [lt_self]
+  · obtain rfl := eq_of_not_lt h1 hos
+    simp [h2]
+  · simp [lt_of_lt_of_not_lt h1 hst]
+  · cases hb : β o
+    · simp [lt_trans h1 h2]
+    · simp [lt_trans h1 h2, hβ o s h1 hb]
+
+/-- Keeping a side toward the other and then the pair's rank toward a third keeps it toward the
+widest of the three. -/
+theorem keepsBy_widen {β : ChainRank → Bool} (hβ : BoundsMonotone β) (o s t : ChainRank) :
+    (keepsBy β o s && keepsBy β (o.max s) t) = keepsBy β o ((o.max s).max t) := by
+  rw [← keepsBy_max β o s, ← keepsBy_max β (o.max s) t]
+  exact keepsBy_trans hβ (max_lt_left o s) (max_lt_left (o.max s) t)
+
+/-- The wider of two optional ranks, `none` being no rank at all. -/
+def omax : Option ChainRank → Option ChainRank → Option ChainRank
+  | none, w => w
+  | w, none => w
+  | some a, some b => some (a.max b)
+
+theorem omax_none_left (w : Option ChainRank) : omax none w = w := rfl
+
+theorem omax_none_right (w : Option ChainRank) : omax w none = w := by
+  cases w <;> rfl
+
+theorem omax_comm (a b : Option ChainRank) : omax a b = omax b a := by
+  cases a <;> cases b <;> simp [omax, max_comm]
+
+theorem omax_assoc (a b c : Option ChainRank) : omax (omax a b) c = omax a (omax b c) := by
+  cases a <;> cases b <;> cases c <;> simp [omax, max_assoc]
+
+theorem omax_self (a : Option ChainRank) : omax a a = a := by
+  cases a <;> simp [omax, max_self]
+
+theorem omax_isSome (a b : Option ChainRank) :
+    (omax a b).isSome = (a.isSome || b.isSome) := by
+  cases a <;> cases b <;> rfl
+
+end ChainRank
+
+/-- An atom's rank in the `Int` chain, `none` for an atom off it. -/
+def Atom.chainRank : Atom → Option ChainRank
+  | .prim .int => some .int
+  | .uintRange n => some (.range n)
+  | _ => none
+
+/-- The rank of the widest atom of the `Int` chain in a list, `none` where the list holds none. -/
+def widestRank : List Atom → Option ChainRank
+  | [] => none
+  | a :: as => ChainRank.omax a.chainRank (widestRank as)
+
+theorem widestRank_append (a b : List Atom) :
+    widestRank (a ++ b) = ChainRank.omax (widestRank a) (widestRank b) := by
+  induction a with
+  | nil => rfl
+  | cons x xs ih => simp [widestRank, ih, ChainRank.omax_assoc]
+
+theorem widestRank_isSome (a : List Atom) :
+    (widestRank a).isSome = a.any (·.chainRank.isSome) := by
+  induction a with
+  | nil => rfl
+  | cons x xs ih => simp [widestRank, ChainRank.omax_isSome, ih]
+
+/-- A member's rank is absorbed into the list's widest. -/
+theorem omax_widestRank_of_mem {x : Atom} {l : List Atom} (h : x ∈ l) :
+    ChainRank.omax x.chainRank (widestRank l) = widestRank l := by
+  induction l with
+  | nil => simp at h
+  | cons y ys ih =>
+    rw [widestRank]
+    rcases List.mem_cons.mp h with rfl | hy
+    · rw [← ChainRank.omax_assoc, ChainRank.omax_self]
+    · rw [← ChainRank.omax_assoc, ChainRank.omax_comm x.chainRank, ChainRank.omax_assoc, ih hy]
+
+theorem omax_widestRank_of_subset {l1 l2 : List Atom} (h : ∀ x ∈ l1, x ∈ l2) :
+    ChainRank.omax (widestRank l1) (widestRank l2) = widestRank l2 := by
+  induction l1 with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [widestRank, ChainRank.omax_assoc,
+      ih fun y hy => h y (List.mem_cons_of_mem _ hy), omax_widestRank_of_mem (h x (by simp))]
+
+/-- A rank absorbing every atom's rank absorbs the list's widest. -/
+theorem omax_widestRank_le {l : List Atom} {r : Option ChainRank}
+    (h : ∀ x ∈ l, ChainRank.omax x.chainRank r = r) : ChainRank.omax (widestRank l) r = r := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+      simp only [widestRank]
+      rw [ChainRank.omax_assoc, ih (fun y hy => h y (List.mem_cons_of_mem _ hy)),
+        h x (List.mem_cons_self ..)]
+
+/-- Lists with the same members have the same widest rank. -/
+theorem widestRank_congr {l1 l2 : List Atom} (h12 : ∀ x ∈ l1, x ∈ l2) (h21 : ∀ x ∈ l2, x ∈ l1) :
+    widestRank l1 = widestRank l2 := by
+  rw [← omax_widestRank_of_subset h21, ChainRank.omax_comm, omax_widestRank_of_subset h12]
+
 /-- Mirror of `compact.rs :: KindMerge`: the flat semilattice
 `unknown < {data, compute} < conflict`. `unknown` is a kind variable nothing pinned — the identity,
 since nothing *required* a kind there — and `conflict` is the absorbing state a bad kind meeting
@@ -40,20 +234,39 @@ deriving Repr, DecidableEq
 /-! ## The refinement slot
 
 `compact.rs`'s `refinements` is an `Option<RefinementSet>`, and the two states are distinct. `none`
-is "no refinement contribution here" and merges as the identity — a hole, or a bare variable whose
-content is its identity alone — while `some []` is a *value* that guarantees nothing, which is
-absorbing under the positive intersect. Collapsing them makes a bare variable erase the refinements
-a sibling bound established, which is why the slot carries the same sentinel the
-shape slots do. -/
+is "no refinement contribution here" and merges as the identity: a hole, or a bare variable whose
+content is its identity alone. `some []` is a value that guarantees nothing, which is absorbing
+under the positive join. Collapsing them makes a bare variable erase the refinements a sibling
+bound established, which is why the slot carries the same sentinel the shape slots do.
 
-/-- The refinement slot's merge: `none` is the identity, and two present sets
-intersect at a positive position and unite at a negative one
-(`merge_refinements`). -/
+The slot is compared by what its sets mean (`refinementsEquiv`): two present sets are equivalent
+when they hold alike under every coherent assignment (`Coherent`), with the comparison atoms read at
+every integer at a position of integers (`boundEquiv`). `merge_refinements` spells a positive merge
+from the sets' disjunctive normal forms: it leaves out a disjunct that requires `__elem` to equal
+two different literals, and a bound `__elem < 𝑛` another bound of its disjunct implies. Every such
+spelling is equivalent to `joinSets` in every theory.
+-/
+
+/-- The present-set case of the slot's merge: at a positive position the two sets join
+(`joinSets`), and at a negative one they unite. -/
+def mergeSets (pol : Bool) (p q : List Predicate) : List Predicate :=
+  if pol then joinSets p q else p ++ q
+
+/-- A merged set holds where either set does at a positive position, and where both do at a
+negative one. -/
+theorem allHold_mergeSets (pol : Bool) (p q : List Predicate) (v : Predicate → Bool) :
+    Predicate.allHold v (mergeSets pol p q) =
+      if pol then Predicate.allHold v p || Predicate.allHold v q
+      else Predicate.allHold v p && Predicate.allHold v q := by
+  cases pol <;> simp [mergeSets, allHold_joinSets, Predicate.allHold_append]
+
+/-- The refinement slot's merge (`merge_refinements`): `none` is the identity, and two present sets
+merge by `mergeSets`. -/
 def mergeRefinements (pol : Bool) : Option (List Predicate) → Option (List Predicate) → Option
     (List Predicate)
   | none, c => c
   | c, none => c
-  | some p1, some p2 => some (if pol then p1.filter (p2.contains ·) else p1 ++ p2)
+  | some p1, some p2 => some (mergeSets pol p1 p2)
 
 /-- The refinements a side contributes to a merge, given whether it names a shape (`own`) and
 whether the other side does (`other`), as Rust's `CompactType::contributed_refinements`. At a
@@ -68,11 +281,254 @@ def contributed (pol own other : Bool) (c : Option (List Predicate)) : Option (L
 theorem contributed_shaped (pol other : Bool) (c : Option (List Predicate)) :
     contributed pol true other c = c := rfl
 
-/-- The refinement slot's merge between two positions, `s1` and `s2` saying whether each names a
-shape. -/
-def mergeSlot (pol s1 : Bool) (c1 : Option (List Predicate)) (s2 : Bool)
-    (c2 : Option (List Predicate)) : Option (List Predicate) :=
-  mergeRefinements pol (contributed pol s1 s2 c1) (contributed pol s2 s1 c2)
+/-- A side's refinements as a positive merge widens them (`PendingJoin::mint`). Where the side's
+widest atom of the `Int` chain is a range `0..𝑛` below the other side's widest, the set gains the
+range's bound, `__elem >= 0` and `__elem < 𝑛` (`range_bound`). The merged atoms settle to the widest
+of the chain, and a side's refinements hold of its own values only, so the bound keeps them to
+those values.
+
+Rust widens a side only where both slots are present and one of them holds a predicate to name the
+bound after. The model widens a side whenever its own slot is present. Where neither present set
+holds a predicate, the join holds nothing either way. Rust builds no position that names a shape
+without a slot (`CompactType::value`), so the remaining difference never arises. -/
+def widenSlot (pol : Bool) (own other : Option ChainRank) :
+    Option (List Predicate) → Option (List Predicate)
+  | none => none
+  | some p =>
+    match pol, own, other with
+    | true, some (.range n), some t =>
+      if (ChainRank.range n).lt t then some (p ++ rangeBound n) else some p
+    | _, _, _ => some p
+
+/-- The refinement slot's merge between two positions: `s1` and `s2` say whether each names a
+shape, and `w1` and `w2` are their widest ranks in the `Int` chain. -/
+def mergeSlot (pol s1 : Bool) (w1 : Option ChainRank) (c1 : Option (List Predicate)) (s2 : Bool)
+    (w2 : Option ChainRank) (c2 : Option (List Predicate)) : Option (List Predicate) :=
+  mergeRefinements pol (widenSlot pol w1 w2 (contributed pol s1 s2 c1))
+    (widenSlot pol w2 w1 (contributed pol s2 s1 c2))
+
+/-- Equivalence on the refinement slot of a position: both absent, or two present sets that hold
+alike under every assignment `refinementsEquiv` compares them by (`Compared`). `ints` says whether
+the position's values are integers: whether it holds an atom of the `Int` chain and nothing else.
+Off the chain, two sets are equivalent when they hold alike under every coherent assignment
+(`coherentEquiv`). At a position of integers, the comparison atoms are read at every integer
+(`boundEquiv`), as
+`Theory.atom_boundAt` reads them at a point holding an `Int`. That reading satisfies some non-empty
+sets everywhere, such as `__elem < 5 or __elem >= 5`, while coalesce and the kind merge read a
+non-empty set as a refinement (`attachRefinements`, `refinementSlotEmpty`), so emptiness is compared
+beside it. -/
+def refinementsEquiv (ints : Bool) : Option (List Predicate) → Option (List Predicate) → Bool
+  | none, none => true
+  | some p1, some p2 =>
+    if ints then boundEquiv p1 p2 && (p1.isEmpty == p2.isEmpty) else coherentEquiv p1 p2
+  | _, _ => false
+
+/-! ### Reading the slot -/
+
+/-- The assignments `refinementsEquiv ints` compares slots under, each coherent: every assignment
+off the `Int` chain; at a position of integers, each reading of the comparison atoms at an integer
+(`Predicate.readAt`), and the assignment with every atom false, which a set satisfies exactly when
+it is empty. -/
+def Compared (ints : Bool) (a : Predicate → Bool) : Prop :=
+  Coherent a ∧ (ints = false ∨ (∃ v m, a = Predicate.readAt v m) ∨ a = fun _ => false)
+
+/-- A slot's truth under an assignment: `none` for an absent slot. -/
+def slotRead (a : Predicate → Bool) (c : Option (List Predicate)) : Option Bool :=
+  c.map (Predicate.allHold a)
+
+theorem allHold_allFalse (ps : List Predicate) :
+    Predicate.allHold (fun _ => false) ps = ps.isEmpty := by
+  apply Bool.eq_iff_iff.mpr
+  rw [Predicate.allHold_false, List.isEmpty_iff]
+
+/-- `refinementsEquiv` is agreement of the slots under every assignment it compares them by. -/
+theorem refinementsEquiv_iff {ints : Bool} {c d : Option (List Predicate)} :
+    refinementsEquiv ints c d = true ↔ ∀ a, Compared ints a → slotRead a c = slotRead a d := by
+  have hobs : Compared ints (fun _ => false) := ⟨Coherent.allFalse, .inr (.inr rfl)⟩
+  rcases c with _ | p <;> rcases d with _ | q
+  · simp [refinementsEquiv, slotRead]
+  · simp only [refinementsEquiv, slotRead, Option.map_none, Option.map_some, reduceCtorEq,
+      Bool.false_eq_true, false_iff]
+    exact fun h => absurd (h _ hobs) (by simp)
+  · simp only [refinementsEquiv, slotRead, Option.map_none, Option.map_some, reduceCtorEq,
+      Bool.false_eq_true, false_iff]
+    exact fun h => absurd (h _ hobs) (by simp)
+  · simp only [refinementsEquiv, slotRead, Option.map_some, Option.some.injEq]
+    cases ints
+    · simp only [Bool.false_eq_true, reduceIte, coherentEquiv_iff]
+      exact ⟨fun h a ha => h a ha.1, fun h a hc => h a ⟨hc, .inl rfl⟩⟩
+    · simp only [reduceIte, Bool.and_eq_true, beq_iff_eq, boundEquiv_iff]
+      constructor
+      · rintro ⟨hb, he⟩ a ⟨hc, h | ⟨v, m, rfl⟩ | rfl⟩
+        · cases h
+        · exact hb v m hc
+        · rw [allHold_allFalse, allHold_allFalse, he]
+      · intro h
+        refine ⟨fun v m hc => h _ ⟨hc, .inr (.inl ⟨v, m, rfl⟩)⟩, ?_⟩
+        have := h _ hobs
+        simpa [allHold_allFalse] using this
+
+/-- Slots agreeing under every assignment are equivalent. -/
+theorem refinementsEquiv_of_read {ints : Bool} {c d : Option (List Predicate)}
+    (h : ∀ a, slotRead a c = slotRead a d) : refinementsEquiv ints c d = true :=
+  refinementsEquiv_iff.mpr fun a _ => h a
+
+/-- Equivalence off the `Int` chain is equivalence at a position of integers too. -/
+theorem refinementsEquiv_of_le {i j : Bool} {c d : Option (List Predicate)}
+    (h : refinementsEquiv i c d = true) (hij : i = true → j = true) :
+    refinementsEquiv j c d = true :=
+  refinementsEquiv_iff.mpr fun a ha => refinementsEquiv_iff.mp h a (by
+    cases i
+    · exact ⟨ha.1, .inl rfl⟩
+    · obtain rfl := hij rfl
+      exact ha)
+
+theorem refinementsEquiv_some_iff {p q : List Predicate} :
+    refinementsEquiv true (some p) (some q) = true ↔
+      (∀ v m, Coherent (Predicate.readAt v m) → Predicate.allHold (Predicate.readAt v m) p =
+        Predicate.allHold (Predicate.readAt v m) q) ∧ p.isEmpty = q.isEmpty := by
+  simp only [refinementsEquiv, reduceIte, Bool.and_eq_true, beq_iff_eq, boundEquiv_iff]
+
+theorem refinementsEquiv_refl (ints : Bool) (c : Option (List Predicate)) :
+    refinementsEquiv ints c c = true :=
+  refinementsEquiv_of_read fun _ => rfl
+
+theorem refinementsEquiv_symm {ints : Bool} {a b : Option (List Predicate)}
+    (h : refinementsEquiv ints a b = true) : refinementsEquiv ints b a = true :=
+  refinementsEquiv_iff.mpr fun r hr => (refinementsEquiv_iff.mp h r hr).symm
+
+theorem refinementsEquiv_trans {ints : Bool} {a b c : Option (List Predicate)}
+    (hab : refinementsEquiv ints a b = true) (hbc : refinementsEquiv ints b c = true) :
+    refinementsEquiv ints a c = true :=
+  refinementsEquiv_iff.mpr fun r hr =>
+    (refinementsEquiv_iff.mp hab r hr).trans (refinementsEquiv_iff.mp hbc r hr)
+
+/-- The truth of each rank's range bound under an assignment: `rangeBound 𝑛` for `0..𝑛`, and
+nothing for `Int`. -/
+def rankBound (a : Predicate → Bool) : ChainRank → Bool
+  | .range n => Predicate.allHold a (rangeBound n)
+  | .int => true
+
+/-- Under an assignment compared at a position of integers, a narrower range's bound implies a wider
+one's. -/
+theorem Compared.boundsMonotone {a : Predicate → Bool} (ha : Compared true a) :
+    ChainRank.BoundsMonotone (rankBound a) := by
+  rcases ha with ⟨_, h | ⟨v, m, rfl⟩ | rfl⟩
+  · cases h
+  · intro o t hot hb
+    cases o <;> cases t <;>
+      simp_all [rankBound, allHold_rangeBound, ChainRank.lt] <;> omega
+  · intro o t hot hb
+    cases o
+    · simp [rankBound, allHold_allFalse, rangeBound] at hb
+    · simp [ChainRank.lt] at hot
+
+/-- `mergeRefinements` under one assignment: absent is the identity, and two present truths combine
+by `or` at a positive position and by `and` at a negative one. -/
+def mergeTruth (pol : Bool) : Option Bool → Option Bool → Option Bool
+  | none, y => y
+  | x, none => x
+  | some x, some y => some (if pol then x || y else x && y)
+
+@[simp] theorem mergeTruth_none_left (pol : Bool) (x : Option Bool) : mergeTruth pol none x = x :=
+  rfl
+
+@[simp] theorem mergeTruth_none_right (pol : Bool) (x : Option Bool) :
+    mergeTruth pol x none = x := by
+  cases x <;> rfl
+
+theorem mergeTruth_comm (pol : Bool) (x y : Option Bool) :
+    mergeTruth pol x y = mergeTruth pol y x := by
+  rcases x with _ | a <;> rcases y with _ | b <;> cases pol <;>
+    simp [mergeTruth, Bool.or_comm, Bool.and_comm]
+
+theorem mergeTruth_assoc (pol : Bool) (x y z : Option Bool) :
+    mergeTruth pol (mergeTruth pol x y) z = mergeTruth pol x (mergeTruth pol y z) := by
+  rcases x with _ | a <;> rcases y with _ | b <;> rcases z with _ | c <;> cases pol <;>
+    simp [mergeTruth, Bool.or_assoc, Bool.and_assoc]
+
+theorem mergeTruth_self (pol : Bool) (x : Option Bool) : mergeTruth pol x x = x := by
+  rcases x with _ | a <;> cases pol <;> simp [mergeTruth]
+
+/-- Bounding both truths bounds their positive merge. -/
+theorem mergeTruth_map_and (k : Bool) (x y : Option Bool) :
+    mergeTruth true (x.map (· && k)) (y.map (· && k)) = (mergeTruth true x y).map (· && k) := by
+  rcases x with _ | a <;> rcases y with _ | b
+  · rfl
+  · rfl
+  · rfl
+  · cases a <;> cases b <;> cases k <;> rfl
+
+theorem map_and_map_and (x : Option Bool) (k K : Bool) :
+    (x.map (· && k)).map (· && K) = x.map (· && (k && K)) := by
+  rcases x with _ | a <;> simp [Bool.and_assoc]
+
+theorem map_and_true (x : Option Bool) : x.map (· && true) = x := by
+  rcases x with _ | a <;> simp
+
+theorem map_id_bool (x : Option Bool) : x.map (fun b => b) = x := by
+  rcases x with _ | a <;> rfl
+
+theorem slotRead_mergeRefinements (a : Predicate → Bool) (pol : Bool)
+    (c d : Option (List Predicate)) :
+    slotRead a (mergeRefinements pol c d) = mergeTruth pol (slotRead a c) (slotRead a d) := by
+  rcases c with _ | p <;> rcases d with _ | q <;>
+    simp [mergeRefinements, mergeTruth, slotRead, allHold_mergeSets]
+
+theorem slotRead_contributed (a : Predicate → Bool) (pol own other : Bool)
+    (c : Option (List Predicate)) :
+    slotRead a (contributed pol own other c) =
+      if (!own && pol && other) = true then none else slotRead a c := by
+  unfold contributed
+  split <;> rfl
+
+/-- What `widenSlot` keeps of a side under an assignment. -/
+def keptBy (a : Predicate → Bool) (pol : Bool) (own other : Option ChainRank) : Bool :=
+  match pol, own, other with
+  | true, some o, some t => o.keepsBy (rankBound a) t
+  | _, _, _ => true
+
+theorem keptBy_self (a : Predicate → Bool) (pol : Bool) (w : Option ChainRank) :
+    keptBy a pol w w = true := by
+  cases pol <;> rcases w with _ | o <;> simp [keptBy, ChainRank.keepsBy_self]
+
+/-- A negative merge keeps every side's refinements. -/
+theorem keptBy_false (a : Predicate → Bool) (w1 w2 : Option ChainRank) :
+    keptBy a false w1 w2 = true := by
+  cases w1 <;> cases w2 <;> rfl
+
+/-- A merge keeps at least one side's refinements whole: at most one side's rank is below the
+other's. -/
+theorem keptBy_or (a : Predicate → Bool) (pol : Bool) (w1 w2 : Option ChainRank) :
+    (keptBy a pol w1 w2 || keptBy a pol w2 w1) = true := by
+  cases pol
+  · simp [keptBy_false]
+  rcases w1 with _ | r1 <;> rcases w2 with _ | r2
+  · rfl
+  · rfl
+  · rfl
+  cases h : r1.lt r2
+  · simp [keptBy, ChainRank.keepsBy, h]
+  · simp [keptBy, ChainRank.keepsBy, ChainRank.lt_asymm h]
+
+theorem slotRead_widenSlot (a : Predicate → Bool) (pol : Bool) (own other : Option ChainRank)
+    (c : Option (List Predicate)) :
+    slotRead a (widenSlot pol own other c) = (slotRead a c).map (· && keptBy a pol own other) := by
+  rcases c with _ | p
+  · rfl
+  cases pol <;> rcases own with _ | (_ | n) <;> rcases other with _ | t <;>
+    simp [widenSlot, keptBy, slotRead, ChainRank.keepsBy, ChainRank.lt]
+  split <;> simp_all [Predicate.allHold_append, rankBound]
+
+theorem slotRead_mergeSlot (a : Predicate → Bool) (pol s1 : Bool) (w1 : Option ChainRank)
+    (c1 : Option (List Predicate)) (s2 : Bool) (w2 : Option ChainRank)
+    (c2 : Option (List Predicate)) :
+    slotRead a (mergeSlot pol s1 w1 c1 s2 w2 c2) =
+      mergeTruth pol ((slotRead a (contributed pol s1 s2 c1)).map (· && keptBy a pol w1 w2))
+        ((slotRead a (contributed pol s2 s1 c2)).map (· && keptBy a pol w2 w1)) := by
+  simp only [mergeSlot, slotRead_mergeRefinements, slotRead_widenSlot]
+
+/-! ### The slot merge's laws -/
 
 theorem mergeRefinements_none_left (pol : Bool) (c : Option (List Predicate)) :
     mergeRefinements pol none c = c := rfl
@@ -81,148 +537,109 @@ theorem mergeRefinements_none_right (pol : Bool) (c : Option (List Predicate)) :
     mergeRefinements pol c none = c := by
   cases c <;> rfl
 
-/-- Set-semantic equality on the refinement slot, mirroring `RefinementSet`. -/
-def refinementsEquiv : Option (List Predicate) → Option (List Predicate) → Bool
-  | none, none => true
-  | some p1, some p2 => p1.all (p2.contains ·) && p2.all (p1.contains ·)
-  | _, _ => false
+theorem widenSlot_none_own (pol : Bool) (other : Option ChainRank) (c : Option (List Predicate)) :
+    widenSlot pol none other c = c := by
+  rcases c with _ | p <;> cases pol <;> rfl
 
-/-- `refinementsEquiv`, read as mutual membership. -/
-theorem refinementsEquiv_iff {p q : List Predicate} :
-    refinementsEquiv (some p) (some q) = true ↔ (∀ x ∈ p, x ∈ q) ∧ ∀ x ∈ q, x ∈ p := by
-  simp only [refinementsEquiv, Bool.and_eq_true, List.all_eq_true, List.contains_iff_mem]
+/-- Between two sides holding no atom of the `Int` chain, the slot merge is `mergeRefinements` of
+what each side contributes. -/
+theorem mergeSlot_unranked (pol s1 : Bool) (c1 : Option (List Predicate)) (s2 : Bool)
+    (c2 : Option (List Predicate)) :
+    mergeSlot pol s1 none c1 s2 none c2 =
+      mergeRefinements pol (contributed pol s1 s2 c1) (contributed pol s2 s1 c2) := by
+  simp only [mergeSlot, widenSlot_none_own]
 
-theorem refinementsEquiv_refl (c : Option (List Predicate)) : refinementsEquiv c c = true := by
-  rcases c with _ | p
-  · rfl
-  · exact refinementsEquiv_iff.mpr ⟨fun _ h => h, fun _ h => h⟩
+/-- A side naming no shape, with no slot, leaves the other side's slot as it is. -/
+theorem mergeSlot_empty_left (pol s : Bool) (w : Option ChainRank) (c : Option (List Predicate)) :
+    mergeSlot pol false none none s w c = c := by
+  rcases c with _ | p <;> cases pol <;> cases s <;> rcases w with _ | (_ | _) <;> rfl
 
-theorem refinementsEquiv_symm {a b : Option (List Predicate)} (h : refinementsEquiv a b = true) :
-    refinementsEquiv b a = true := by
-  rcases a with _ | p <;> rcases b with _ | q
-  · rfl
-  · exact absurd h (by simp [refinementsEquiv])
-  · exact absurd h (by simp [refinementsEquiv])
-  · exact refinementsEquiv_iff.mpr (refinementsEquiv_iff.mp h).symm
+theorem mergeSlot_comm (ints pol s1 : Bool) (w1 : Option ChainRank)
+    (c1 : Option (List Predicate)) (s2 : Bool) (w2 : Option ChainRank)
+    (c2 : Option (List Predicate)) :
+    refinementsEquiv ints (mergeSlot pol s1 w1 c1 s2 w2 c2) (mergeSlot pol s2 w2 c2 s1 w1 c1)
+      = true :=
+  refinementsEquiv_of_read fun a => by
+    rw [slotRead_mergeSlot, slotRead_mergeSlot, mergeTruth_comm]
 
-theorem refinementsEquiv_trans {a b c : Option (List Predicate)} (hab : refinementsEquiv a b = true)
-    (hbc : refinementsEquiv b c = true) : refinementsEquiv a c = true := by
-  rcases a with _ | p <;> rcases b with _ | q <;> rcases c with _ | r
-  case none.none.none => rfl
-  case some.some.some =>
-    obtain ⟨hpq, hqp⟩ := refinementsEquiv_iff.mp hab
-    obtain ⟨hqr, hrq⟩ := refinementsEquiv_iff.mp hbc
-    exact refinementsEquiv_iff.mpr ⟨fun x hx => hqr x (hpq x hx), fun x hx => hqp x (hrq x hx)⟩
-  -- Every remaining case has one side `none` and the other `some`, which
-  -- `refinementsEquiv` refuses.
-  all_goals simp_all [refinementsEquiv]
-
-/-- The two present-set cases, read as membership: what every law below reduces
-to once the `none` identity arms are out of the way. -/
-private theorem mergeRefinements_mem (pol : Bool) (p q : List Predicate) (x : Predicate) :
-    (x ∈ (mergeRefinements pol (some p) (some q)).getD [] ↔
-      if pol then x ∈ p ∧ x ∈ q else x ∈ p ∨ x ∈ q) := by
-  cases pol <;>
-    simp only [mergeRefinements, Bool.false_eq_true, reduceIte, Option.getD_some, List.mem_append,
-      List.mem_filter, List.contains_iff_mem]
-
-theorem mergeRefinements_comm (pol : Bool) (a b : Option (List Predicate)) :
-    refinementsEquiv (mergeRefinements pol a b) (mergeRefinements pol b a) = true := by
-  rcases a with _ | p <;> rcases b with _ | q <;>
-    first
-    | exact refinementsEquiv_refl _
-    | skip
-  cases pol <;>
-    simp only [mergeRefinements, Bool.false_eq_true, reduceIte] <;>
-    refine refinementsEquiv_iff.mpr ⟨fun x hx => ?_, fun x hx => ?_⟩ <;>
-    simp only [List.mem_append, List.mem_filter, List.contains_iff_mem] at hx ⊢ <;>
-    first
-    | exact hx.symm
-    | exact ⟨hx.2, hx.1⟩
-
-theorem mergeRefinements_idem (pol : Bool) (a : Option (List Predicate)) :
-    refinementsEquiv (mergeRefinements pol a a) a = true := by
-  rcases a with _ | p
-  · rfl
-  cases pol <;>
-    simp only [mergeRefinements, Bool.false_eq_true, reduceIte] <;>
-    refine refinementsEquiv_iff.mpr ⟨fun x hx => ?_, fun x hx => ?_⟩ <;>
-    simp only [List.mem_append, List.mem_filter, List.contains_iff_mem] at hx ⊢ <;>
-    first
-    | exact hx.elim id id
-    | exact Or.inl hx
-    | exact hx.1
-    | exact ⟨hx, hx⟩
-
-theorem mergeRefinements_assoc (pol : Bool) (a b c : Option (List Predicate)) :
-    refinementsEquiv (mergeRefinements pol (mergeRefinements pol a b) c)
-      (mergeRefinements pol a (mergeRefinements pol b c)) = true := by
-  rcases a with _ | p <;> rcases b with _ | q <;> rcases c with _ | r <;>
-    first
-    | exact refinementsEquiv_refl _
-    | skip
-  cases pol <;>
-    simp only [mergeRefinements, Bool.false_eq_true, reduceIte] <;>
-    refine refinementsEquiv_iff.mpr ⟨fun x hx => ?_, fun x hx => ?_⟩ <;>
-    simp only [List.mem_append, List.mem_filter, List.contains_iff_mem] at hx ⊢ <;>
-    first
-    | exact or_assoc.mp hx
-    | exact or_assoc.mpr hx
-    | exact and_assoc.mp hx
-    | exact and_assoc.mpr hx
-
-theorem mergeRefinements_congr_left (pol : Bool) {a a' : Option (List Predicate)}
-    (b : Option (List Predicate)) (h : refinementsEquiv a a' = true) :
-    refinementsEquiv (mergeRefinements pol a b) (mergeRefinements pol a' b) = true := by
-  rcases a with _ | p <;> rcases a' with _ | p'
-  · exact refinementsEquiv_refl _
-  · exact absurd h (by simp [refinementsEquiv])
-  · exact absurd h (by simp [refinementsEquiv])
-  rcases b with _ | q
-  · exact h
-  obtain ⟨hpp, hpp'⟩ := refinementsEquiv_iff.mp h
-  cases pol <;>
-    simp only [mergeRefinements, Bool.false_eq_true, reduceIte] <;>
-    refine refinementsEquiv_iff.mpr ⟨fun x hx => ?_, fun x hx => ?_⟩ <;>
-    simp only [List.mem_append, List.mem_filter, List.contains_iff_mem] at hx ⊢
-  · exact hx.imp (hpp x) id
-  · exact hx.imp (hpp' x) id
-  · exact ⟨hpp x hx.1, hx.2⟩
-  · exact ⟨hpp' x hx.1, hx.2⟩
-
-theorem mergeSlot_comm (pol s1 s2 : Bool) (c1 c2 : Option (List Predicate)) :
-    refinementsEquiv (mergeSlot pol s1 c1 s2 c2) (mergeSlot pol s2 c2 s1 c1) = true :=
-  mergeRefinements_comm pol _ _
-
-theorem mergeSlot_idem (pol s : Bool) (c : Option (List Predicate)) :
-    refinementsEquiv (mergeSlot pol s c s c) c = true := by
+theorem mergeSlot_idem (ints pol s : Bool) (w : Option ChainRank) (c : Option (List Predicate)) :
+    refinementsEquiv ints (mergeSlot pol s w c s w c) c = true := by
   have h : contributed pol s s c = c := by cases pol <;> cases s <;> rfl
-  rw [mergeSlot, h]
-  exact mergeRefinements_idem pol c
+  refine refinementsEquiv_of_read fun a => ?_
+  rw [slotRead_mergeSlot, h, keptBy_self, map_and_true, mergeTruth_self]
 
-/-- Merging names a shape where either operand does, so a slot merged first is a side naming a
-shape exactly when one of its operands names one. Every order then drops the refinements of the
-sides naming no shape, unless no side names one. -/
-theorem mergeSlot_assoc (pol s1 s2 s3 : Bool) (c1 c2 c3 : Option (List Predicate)) :
-    refinementsEquiv (mergeSlot pol (s1 || s2) (mergeSlot pol s1 c1 s2 c2) s3 c3)
-      (mergeSlot pol s1 c1 (s2 || s3) (mergeSlot pol s2 c2 s3 c3)) = true := by
-  cases pol <;> cases s1 <;> cases s2 <;> cases s3 <;>
-    simp only [mergeSlot, contributed, Bool.and_true, Bool.and_false, Bool.not_true,
-      Bool.not_false, Bool.or_true, Bool.or_false, Bool.false_eq_true, reduceIte,
-      mergeRefinements_none_left, mergeRefinements_none_right] <;>
-    first
-    | exact refinementsEquiv_refl _
-    | exact mergeRefinements_assoc _ _ _ _
+theorem mergeSlot_congr_left {ints : Bool} (pol s1 : Bool) (w1 : Option ChainRank)
+    {c1 c1' : Option (List Predicate)} (s2 : Bool) (w2 : Option ChainRank)
+    (c2 : Option (List Predicate)) (h : refinementsEquiv ints c1 c1' = true) :
+    refinementsEquiv ints (mergeSlot pol s1 w1 c1 s2 w2 c2) (mergeSlot pol s1 w1 c1' s2 w2 c2)
+      = true :=
+  refinementsEquiv_iff.mpr fun a ha => by
+    simp only [slotRead_mergeSlot, slotRead_contributed, refinementsEquiv_iff.mp h a ha]
 
-theorem mergeSlot_congr_left (pol s1 s2 : Bool) {c1 c1' : Option (List Predicate)}
-    (c2 : Option (List Predicate)) (h : refinementsEquiv c1 c1' = true) :
-    refinementsEquiv (mergeSlot pol s1 c1 s2 c2) (mergeSlot pol s1 c1' s2 c2) = true := by
-  unfold mergeSlot contributed
-  by_cases hc : (!s1 && pol && s2) = true
-  · simp only [hc, reduceIte]
-    exact refinementsEquiv_refl _
-  · simp only [hc, Bool.false_eq_true, reduceIte]
-    exact mergeRefinements_congr_left pol _ h
+/-- Three ranked sides merged in either order keep each side toward the widest of the three. -/
+theorem mergeTruth_ranked_assoc {β : ChainRank → Bool} (hβ : ChainRank.BoundsMonotone β)
+    (r1 r2 r3 : ChainRank) (x1 x2 x3 : Option Bool) :
+    mergeTruth true
+        ((mergeTruth true (x1.map (· && r1.keepsBy β r2)) (x2.map (· && r2.keepsBy β r1))).map
+          (· && (r1.max r2).keepsBy β r3))
+        (x3.map (· && r3.keepsBy β (r1.max r2))) =
+      mergeTruth true (x1.map (· && r1.keepsBy β (r2.max r3)))
+        ((mergeTruth true (x2.map (· && r2.keepsBy β r3)) (x3.map (· && r3.keepsBy β r2))).map
+          (· && (r2.max r3).keepsBy β r1)) := by
+  -- Every side's bound reads as its keep toward the widest of the three.
+  have top : ∀ (o t t' : ChainRank), t = t' → o.keepsBy β t = o.keepsBy β t' :=
+    fun _ _ _ h => h ▸ rfl
+  have l1 : (r1.keepsBy β r2 && (r1.max r2).keepsBy β r3) =
+      r1.keepsBy β ((r1.max r2).max r3) :=
+    ChainRank.keepsBy_widen hβ r1 r2 r3
+  have l2 : (r2.keepsBy β r1 && (r1.max r2).keepsBy β r3) =
+      r2.keepsBy β ((r1.max r2).max r3) := by
+    rw [ChainRank.max_comm r1 r2, ChainRank.keepsBy_widen hβ]
+  have l3 : r3.keepsBy β (r1.max r2) = r3.keepsBy β ((r1.max r2).max r3) := by
+    rw [← ChainRank.keepsBy_max β r3 (r1.max r2), ChainRank.max_comm r3]
+  have q1 : r1.keepsBy β (r2.max r3) = r1.keepsBy β ((r1.max r2).max r3) := by
+    rw [← ChainRank.keepsBy_max β r1 (r2.max r3), ChainRank.max_assoc]
+  have q2 : (r2.keepsBy β r3 && (r2.max r3).keepsBy β r1) =
+      r2.keepsBy β ((r1.max r2).max r3) := by
+    rw [ChainRank.keepsBy_widen hβ]
+    refine top _ _ _ ?_
+    rw [ChainRank.max_comm _ r1, ChainRank.max_assoc]
+  have q3 : (r3.keepsBy β r2 && (r2.max r3).keepsBy β r1) =
+      r3.keepsBy β ((r1.max r2).max r3) := by
+    rw [ChainRank.max_comm r2 r3, ChainRank.keepsBy_widen hβ]
+    refine top _ _ _ ?_
+    rw [ChainRank.max_comm _ r1, ChainRank.max_assoc, ChainRank.max_comm r3 r2]
+  rw [← mergeTruth_map_and, map_and_map_and, map_and_map_and, l1, l2, l3,
+    ← mergeTruth_map_and, map_and_map_and, map_and_map_and, q1, q2, q3, mergeTruth_assoc]
+
+/-- At a position where no atom of the `Int` chain meets other content, the order of merges does
+not change the slot. `o1`, `o2` and `o3` say whether each operand holds content off the chain, so
+an operand names a shape exactly when it holds a chain atom or such content. A position where a
+chain atom meets other content materializes as `IncompatibleBounds` whatever its refinements hold,
+and `equiv` does not compare its slot (`CompactTy.chainBesideOther`). -/
+theorem mergeSlot_assoc (pol : Bool) (w1 w2 w3 : Option ChainRank) (o1 o2 o3 : Bool)
+    (c1 c2 c3 : Option (List Predicate))
+    (hco : ((w1.isSome || w2.isSome || w3.isSome) && (o1 || o2 || o3)) = false) :
+    refinementsEquiv (w1.isSome || w2.isSome || w3.isSome)
+      (mergeSlot pol (w1.isSome || o1 || (w2.isSome || o2)) (ChainRank.omax w1 w2)
+        (mergeSlot pol (w1.isSome || o1) w1 c1 (w2.isSome || o2) w2 c2) (w3.isSome || o3) w3 c3)
+      (mergeSlot pol (w1.isSome || o1) w1 c1 (w2.isSome || o2 || (w3.isSome || o3))
+        (ChainRank.omax w2 w3) (mergeSlot pol (w2.isSome || o2) w2 c2 (w3.isSome || o3) w3 c3))
+      = true := by
+  refine refinementsEquiv_iff.mpr fun a ha => ?_
+  simp only [slotRead_mergeSlot, slotRead_contributed]
+  rcases w1 with _ | r1 <;> rcases w2 with _ | r2 <;> rcases w3 with _ | r3 <;>
+    cases o1 <;> cases o2 <;> cases o3 <;> cases pol <;>
+    simp only [Option.isSome_none, Option.isSome_some, Bool.or_false, Bool.or_true,
+      Bool.and_true, Bool.and_false, Bool.not_true, Bool.not_false, Bool.false_eq_true, reduceIte,
+      ChainRank.omax, reduceCtorEq, keptBy, Option.map_none, mergeTruth_none_left,
+      mergeTruth_none_right, map_id_bool] at hco ha ⊢
+  -- Every operand holds an atom of the chain and nothing else, so each is ranked.
+  case some.some.some.false.false.false.true =>
+    exact mergeTruth_ranked_assoc (Compared.boundsMonotone ha) r1 r2 r3 _ _ _
+  all_goals first
+    | rfl
+    | exact mergeTruth_assoc _ _ _ _
 
 /-- The kind join at the head of `CompactFun::merge`: `unknown` is the identity
 (nothing *required* a kind on that side, so the other side's answer stands), `conflict` is
@@ -352,6 +769,32 @@ variant or a function. A position naming none stands for variables alone. -/
 def namesShape : CompactTy → Bool
   | .mk atoms recF varT fn _ _ => !atoms.isEmpty || recF.isSome || varT.isSome || fn.isSome
 
+/-- A position's widest rank in the `Int` chain, `none` where it holds no atom of the chain. -/
+def chainRank : CompactTy → Option ChainRank
+  | .mk atoms _ _ _ _ _ => widestRank atoms
+
+/-- Whether a position holds content off the `Int` chain: an atom off it, or a record, variant or
+function slot. -/
+def offChain : CompactTy → Bool
+  | .mk atoms recF varT fn _ _ =>
+    atoms.any (·.chainRank.isNone) || recF.isSome || varT.isSome || fn.isSome
+
+/-- Whether an atom of the `Int` chain meets content off the chain at a position. Coalesce
+materializes such a position as `IncompatibleBounds`, whatever its refinements hold: the chain
+leaves one atom shape (`absorbUIntRanges`), the other content adds a second, and `combine` refuses
+two. -/
+def chainBesideOther (t : CompactTy) : Bool := t.chainRank.isSome && t.offChain
+
+/-- A position names a shape exactly when it holds an atom of the `Int` chain or content off it. -/
+theorem namesShape_eq (t : CompactTy) : t.namesShape = (t.chainRank.isSome || t.offChain) := by
+  rcases t with ⟨atoms, recF, varT, fn, c, wd⟩
+  simp only [namesShape, chainRank, offChain, widestRank_isSome]
+  cases atoms with
+  | nil => simp
+  | cons x xs =>
+    simp only [List.isEmpty_cons, Bool.not_false, Bool.true_or, List.any_cons]
+    rcases x.chainRank with _ | _ <;> simp
+
 /-- `sizeOf` of a looked-up payload is below the map's. -/
 theorem lookup_sizeOf {m : List (FieldKey × CompactTy)} {k : FieldKey} {w : CompactTy}
     (h : m.lookup k = some w) : sizeOf w < sizeOf m := by
@@ -376,10 +819,13 @@ Compare modeled fields only; see `formal/design.md`, "Why the model carries `Com
 
 mutual
 
-/-- Atoms and refinements compare by membership; maps compare by lookup;
+/-- Atoms compare by membership; maps compare by lookup;
 function kind, domain and codomain compare componentwise; the tuple width, which belongs to the
-record slot, compares by equality alongside it. This is representation
-equivalence, not a subtype test or equality of full Rust solver state. -/
+record slot, compares by equality alongside it. The refinement slots compare by
+`refinementsEquiv`, as integers at a position holding an atom of the `Int` chain. The slot is not
+compared where an atom of the chain meets other content (`chainBesideOther`): coalesce refuses that
+position whatever its slot holds. This is
+representation equivalence, not a subtype test or equality of full Rust solver state. -/
 def equiv : CompactTy → CompactTy → Bool
   | .mk a1 r1 v1 f1 c1 wd1, .mk a2 r2 v2 f2 c2 wd2 =>
     a1.all (a2.contains ·) && a2.all (a1.contains ·)
@@ -399,7 +845,8 @@ def equiv : CompactTy → CompactTy → Bool
           | some (k1, d1, c1), some (k2, d2, c2) =>
             k1 == k2 && equiv d1 d2 && equiv c1 c2
           | _, _ => false)
-      && refinementsEquiv c1 c2
+      && ((CompactTy.mk a1 r1 v1 f1 c1 wd1).chainBesideOther
+        || refinementsEquiv (CompactTy.mk a1 r1 v1 f1 c1 wd1).chainRank.isSome c1 c2)
 termination_by a b => (sizeOf a + sizeOf b, 0)
 
 /-- Keyed containment over a key worklist: every key in `ks` resolves in both
@@ -436,7 +883,7 @@ domain-alternative list or domain-deduplication operation in this model.
 mutual
 
 /-- Mirror of `CompactType::merge` (concrete fragment). `pol` is the polarity:
-positive merges are joins (types union, refinements/record-keys intersect, variant
+positive merges are joins (types union, refinements join by `or`, record keys intersect, variant
 tags union), negative merges are meets (the duals). The refinement slots merge through
 `mergeSlot`, so at a positive merge a side naming no shape contributes no refinements beside one
 that names a shape. -/
@@ -458,8 +905,8 @@ def merge (pol : Bool) : CompactTy → CompactTy → CompactTy
         (match f1, f2 with
          | none, f | f, none => f
          | some s1, some s2 => some (mergeFun pol s1 s2))
-        (mergeSlot pol (CompactTy.mk a1 r1 v1 f1 c1 wd1).namesShape c1
-          (CompactTy.mk a2 r2 v2 f2 c2 wd2).namesShape c2)
+        (mergeSlot pol (CompactTy.mk a1 r1 v1 f1 c1 wd1).namesShape (widestRank a1) c1
+          (CompactTy.mk a2 r2 v2 f2 c2 wd2).namesShape (widestRank a2) c2)
         (mergeWidth pol wd1 wd2)
 termination_by a b => sizeOf a + sizeOf b
 
@@ -550,11 +997,37 @@ theorem namesShape_merge (pol : Bool) (a b : CompactTy) :
 
 theorem refinementSlot_merge (pol : Bool) (a b : CompactTy) :
     (merge pol a b).refinementSlot =
-      mergeSlot pol a.namesShape a.refinementSlot b.namesShape b.refinementSlot := by
+      mergeSlot pol a.namesShape a.chainRank a.refinementSlot b.namesShape b.chainRank
+        b.refinementSlot := by
   rcases a with ⟨a1, r1, v1, f1, c1, wd1⟩
   rcases b with ⟨a2, r2, v2, f2, c2, wd2⟩
   rw [merge.eq_def]
   rfl
+
+/-- A merge's rank in the `Int` chain is the wider of its operands'. -/
+theorem chainRank_merge (pol : Bool) (a b : CompactTy) :
+    (merge pol a b).chainRank = ChainRank.omax a.chainRank b.chainRank := by
+  rcases a with ⟨a1, r1, v1, f1, c1, wd1⟩
+  rcases b with ⟨a2, r2, v2, f2, c2, wd2⟩
+  rw [merge.eq_def]
+  exact widestRank_append a1 a2
+
+/-- A merge holds content off the `Int` chain where either operand does. -/
+theorem offChain_merge (pol : Bool) (a b : CompactTy) :
+    (merge pol a b).offChain = (a.offChain || b.offChain) := by
+  rcases a with ⟨a1, r1, v1, f1, c1, wd1⟩
+  rcases b with ⟨a2, r2, v2, f2, c2, wd2⟩
+  rw [merge.eq_def]
+  rcases r1 with _ | _ <;> rcases r2 with _ | _ <;> rcases v1 with _ | _ <;>
+    rcases v2 with _ | _ <;> rcases f1 with _ | _ <;> rcases f2 with _ | _ <;>
+    simp [offChain, List.any_append, Bool.or_comm]
+
+/-- An operand where an atom of the `Int` chain meets other content leaves the merge so too. -/
+theorem chainBesideOther_merge_left (pol : Bool) {a : CompactTy} (b : CompactTy)
+    (h : a.chainBesideOther = true) : (merge pol a b).chainBesideOther = true := by
+  simp only [chainBesideOther, Bool.and_eq_true] at h ⊢
+  rw [chainRank_merge, offChain_merge, ChainRank.omax_isSome]
+  simp [h.1, h.2]
 
 -- A position naming no shape beside one naming `Int`: a positive merge keeps `Int`'s refinements
 -- alone, in either order, and a negative merge keeps both sides'. Two positions naming no shape
@@ -562,18 +1035,36 @@ theorem refinementSlot_merge (pol : Bool) (a b : CompactTy) :
 private def shapeless (c : List Predicate) : CompactTy := .mk [] none none none (some c) none
 private def refinedInt (c : List Predicate) : CompactTy :=
   .mk [.prim .int] none none none (some c) none
-#guard refinementsEquiv
+#guard refinementsEquiv true
   (merge true (shapeless [.var "p"]) (refinedInt [.var "p", .var "q"])).refinementSlot
   (some [.var "p", .var "q"])
-#guard refinementsEquiv
+#guard refinementsEquiv true
   (merge true (refinedInt [.var "p", .var "q"]) (shapeless [.var "p"])).refinementSlot
   (some [.var "p", .var "q"])
-#guard refinementsEquiv
+#guard refinementsEquiv true
   (merge false (shapeless [.var "r"]) (refinedInt [.var "q"])).refinementSlot
   (some [.var "q", .var "r"])
-#guard refinementsEquiv
+#guard refinementsEquiv false
   (merge true (shapeless [.var "p"]) (shapeless [.var "p", .var "r"])).refinementSlot
   (some [.var "p"])
+
+-- A range merged positively with `Int` or a wider range keeps its bound beside its refinements:
+-- the join of `0..3{p}` and `Int{q}` holds at `5` only where `q` does. A negative merge adds no
+-- bound.
+private def refinedRange (n : Nat) (c : List Predicate) : CompactTy :=
+  .mk [.uintRange n] none none none (some c) none
+private def onlyP : Predicate → Bool := fun q => q == .var "p"
+#guard slotRead (Predicate.readAt onlyP 5)
+  (merge true (refinedRange 3 [.var "p"]) (refinedInt [.var "q"])).refinementSlot == some false
+#guard slotRead (Predicate.readAt onlyP 1)
+  (merge true (refinedRange 3 [.var "p"]) (refinedInt [.var "q"])).refinementSlot == some true
+#guard slotRead (Predicate.readAt onlyP 5)
+  (merge true (refinedInt [.var "q"]) (refinedRange 3 [.var "p"])).refinementSlot == some false
+#guard slotRead (Predicate.readAt onlyP 5)
+  (merge true (refinedRange 3 [.var "p"]) (refinedRange 7 [.var "q"])).refinementSlot
+    == some false
+#guard slotRead (Predicate.readAt (fun _ => true) 5)
+  (merge false (refinedRange 3 [.var "p"]) (refinedInt [.var "q"])).refinementSlot == some true
 
 /-! ## Pointwise readings
 
@@ -681,7 +1172,7 @@ theorem equiv_refl : (t : CompactTy) → equiv t t = true
           simp
           omega
         simp [equiv_refl d, equiv_refl cod]
-    · exact refinementsEquiv_refl c
+    · simp [refinementsEquiv_refl _ c]
 termination_by t => sizeOf t
 decreasing_by all_goals omega
 
@@ -727,15 +1218,61 @@ theorem mapClause_iff {m1 m2 : List (FieldKey × CompactTy)} :
       obtain ⟨v, hv⟩ := Option.isSome_iff_exists.mp ((hdom k).mpr (by simp [hw]))
       exact ⟨w, v, hw, hv, hbwd k v w hv hw⟩
 
+/-- Equivalent positions hold the same atoms and the same shape slots, so they agree on their rank
+in the `Int` chain and on content off it. -/
+theorem chain_of_equiv : (a b : CompactTy) → equiv a b = true →
+    a.chainRank = b.chainRank ∧ a.offChain = b.offChain
+  | .mk a1 r1 v1 f1 c1 wd1, .mk a2 r2 v2 f2 c2 wd2, h => by
+    rw [equiv.eq_def] at h
+    simp only [Bool.and_eq_true] at h
+    obtain ⟨⟨⟨⟨⟨h1, h2⟩, ⟨hr, -⟩⟩, hv⟩, hf⟩, -⟩ := h
+    simp only [List.all_eq_true, List.contains_iff_mem] at h1 h2
+    have hr' : r1.isSome = r2.isSome := by
+      rcases r1 with _ | _ <;> rcases r2 with _ | _ <;> simp_all
+    have hv' : v1.isSome = v2.isSome := by
+      rcases v1 with _ | _ <;> rcases v2 with _ | _ <;> simp_all
+    have hf' : f1.isSome = f2.isSome := by
+      rcases f1 with _ | _ <;> rcases f2 with _ | _ <;> simp_all
+    have ha : a1.any (·.chainRank.isNone) = a2.any (·.chainRank.isNone) := by
+      apply Bool.eq_iff_iff.mpr
+      simp only [List.any_eq_true]
+      exact ⟨fun ⟨x, hx, hn⟩ => ⟨x, h1 x hx, hn⟩, fun ⟨x, hx, hn⟩ => ⟨x, h2 x hx, hn⟩⟩
+    exact ⟨widestRank_congr h1 h2, by simp only [offChain, ha, hr', hv', hf']⟩
+
+theorem chainBesideOther_of_equiv {a b : CompactTy} (h : equiv a b = true) :
+    a.chainBesideOther = b.chainBesideOther := by
+  obtain ⟨h1, h2⟩ := chain_of_equiv a b h
+  simp only [chainBesideOther, h1, h2]
+
+/-- A slot equivalence satisfies `equiv`'s gated slot clause. -/
+theorem gated_of_slot {g i : Bool} {c d : Option (List Predicate)}
+    (h : refinementsEquiv i c d = true) : (g || refinementsEquiv i c d) = true := by
+  simp [h]
+
+theorem gated_symm {g i : Bool} {c d : Option (List Predicate)}
+    (h : (g || refinementsEquiv i c d) = true) : (g || refinementsEquiv i d c) = true := by
+  cases g
+  · exact gated_of_slot (refinementsEquiv_symm (by simpa using h))
+  · rfl
+
+theorem gated_trans {g i : Bool} {c d e : Option (List Predicate)}
+    (h1 : (g || refinementsEquiv i c d) = true) (h2 : (g || refinementsEquiv i d e) = true) :
+    (g || refinementsEquiv i c e) = true := by
+  cases g
+  · exact gated_of_slot (refinementsEquiv_trans (by simpa using h1) (by simpa using h2))
+  · rfl
+
 theorem equiv_symm : (a b : CompactTy) → equiv a b = true → equiv b a = true
   | .mk a1 r1 v1 f1 c1 wd1, .mk a2 r2 v2 f2 c2 wd2 => by
     intro h
+    have hg := chainBesideOther_of_equiv h
+    have hw := (chain_of_equiv _ _ h).1
     rw [equiv.eq_def] at h
     simp only [Bool.and_eq_true] at h
     obtain ⟨⟨⟨⟨⟨h1, h2⟩, hr⟩, hv⟩, hf⟩, hc⟩ := h
     rw [equiv.eq_def]
     simp only [Bool.and_eq_true]
-    refine ⟨⟨⟨⟨⟨h2, h1⟩, ?_⟩, ?_⟩, ?_⟩, refinementsEquiv_symm hc⟩
+    refine ⟨⟨⟨⟨⟨h2, h1⟩, ?_⟩, ?_⟩, ?_⟩, by rw [← hg, ← hw]; exact gated_symm hc⟩
     · rcases r1 with _ | m1 <;> rcases r2 with _ | m2 <;> simp_all
     · rcases v1 with _ | m1 <;> rcases v2 with _ | m2 <;> simp_all
     · rcases f1 with _ | ⟨k1, d1, cod1⟩ <;> rcases f2 with _ | ⟨k2, d2, cod2⟩
@@ -764,6 +1301,8 @@ decreasing_by all_goals omega
 theorem equiv_trans : (a b c : CompactTy) → equiv a b = true → equiv b c = true → equiv a c = true
   | .mk a1 r1 v1 f1 c1 wd1, .mk a2 r2 v2 f2 c2 wd2, .mk a3 r3 v3 f3 c3 wd3 => by
     intro hab hbc
+    have hg := chainBesideOther_of_equiv hab
+    have hw := (chain_of_equiv _ _ hab).1
     rw [equiv.eq_def] at hab hbc
     simp only [Bool.and_eq_true] at hab hbc
     obtain ⟨⟨⟨⟨⟨hab1, hab2⟩, habr⟩, habv⟩, habf⟩, habc⟩ := hab
@@ -808,7 +1347,7 @@ theorem equiv_trans : (a b c : CompactTy) → equiv a b = true → equiv b c = t
           Nat.lt_trans (lookup_sizeOf hz) hs3
         exact equiv_trans z y x hzy hyx
     refine ⟨⟨⟨⟨⟨hsub a1 a2 a3 hab1 hbc1, hsub a3 a2 a1 hbc2 hab2⟩, ?_⟩, ?_⟩, ?_⟩,
-      refinementsEquiv_trans habc hbcc⟩
+      gated_trans habc (by rw [hg, hw]; exact hbcc)⟩
     · refine ⟨?_, ?_⟩
       rotate_left
       · simp only [beq_iff_eq] at habr hbcr ⊢
@@ -973,8 +1512,9 @@ theorem merge_slots (pol : Bool) (a1 a2 : List Atom)
     (f1 f2 : Option (KindMerge × CompactTy × CompactTy)) (c1 c2 : Option (List Predicate)) :
     ∃ r v f, merge pol (.mk a1 r1 v1 f1 c1 wd1) (.mk a2 r2 v2 f2 c2 wd2)
         = .mk (a1 ++ a2) r v f
-          (mergeSlot pol (CompactTy.mk a1 r1 v1 f1 c1 wd1).namesShape c1
-            (CompactTy.mk a2 r2 v2 f2 c2 wd2).namesShape c2) (mergeWidth pol wd1 wd2) ∧
+          (mergeSlot pol (CompactTy.mk a1 r1 v1 f1 c1 wd1).namesShape (widestRank a1) c1
+            (CompactTy.mk a2 r2 v2 f2 c2 wd2).namesShape (widestRank a2) c2)
+          (mergeWidth pol wd1 wd2) ∧
       (r = none ↔ r1 = none ∧ r2 = none) ∧ (v = none ↔ v1 = none ∧ v2 = none) ∧
       (f = none ↔ f1 = none ∧ f2 = none) := by
   rw [merge.eq_def]
@@ -1147,7 +1687,7 @@ theorem merge_comm (pol : Bool) : (a b : CompactTy) → equiv (merge pol a b) (m
           omega
         simpa using funClause_of_funEquiv
           (mergeFun_comm pol (k1, d1, cod1) (k2, d2, cod2))
-    · exact mergeSlot_comm pol _ _ c1 c2
+    · exact gated_of_slot (mergeSlot_comm _ pol _ _ c1 _ _ c2)
 termination_by a b => (sizeOf a + sizeOf b, 1)
 decreasing_by all_goals
   first
@@ -1688,7 +2228,7 @@ theorem merge_idem (pol : Bool) : (a : CompactTy) → wellFormed a = true → eq
         simpa [joinKind_idem] using funClause_of_funEquiv
           (s1 := (k1, merge (!pol) d1 d1, merge pol cod1 cod1))
           (s2 := (k1, d1, cod1)) ⟨rfl, hd, hcod⟩
-    · exact mergeSlot_idem pol _ c1
+    · exact gated_of_slot (mergeSlot_idem _ pol _ _ c1)
 termination_by a => sizeOf a
 decreasing_by all_goals (simp; omega)
 
@@ -1720,6 +2260,29 @@ theorem merge_congr_left (pol : Bool) :
   | .mk a1 r1 v1 f1 c1 wd1, .mk a1' r1' v1' f1' c1' wd1', .mk b1 rb vb fb cb wdb => by
     intro h
     have hs := namesShape_of_equiv _ _ h
+    have hw := (chain_of_equiv _ _ h).1
+    -- The refinement slot, read off the merges before they unfold.
+    have hslot : ((merge pol (.mk a1 r1 v1 f1 c1 wd1) (.mk b1 rb vb fb cb wdb)).chainBesideOther
+        || refinementsEquiv
+          (merge pol (.mk a1 r1 v1 f1 c1 wd1) (.mk b1 rb vb fb cb wdb)).chainRank.isSome
+          (merge pol (.mk a1 r1 v1 f1 c1 wd1) (.mk b1 rb vb fb cb wdb)).refinementSlot
+          (merge pol (.mk a1' r1' v1' f1' c1' wd1') (.mk b1 rb vb fb cb wdb)).refinementSlot)
+        = true := by
+      cases hga : (CompactTy.mk a1 r1 v1 f1 c1 wd1).chainBesideOther
+      · have hcl : refinementsEquiv (CompactTy.mk a1 r1 v1 f1 c1 wd1).chainRank.isSome c1 c1'
+            = true := by
+          rw [equiv.eq_def] at h
+          simp only [Bool.and_eq_true] at h
+          simpa [hga] using h.2
+        rw [refinementSlot_merge, refinementSlot_merge, ← hs, ← hw]
+        refine gated_of_slot (refinementsEquiv_of_le (mergeSlot_congr_left pol _ _ _ _ cb hcl) ?_)
+        -- The merged position compares as integers whenever `a`'s does.
+        rw [chainRank_merge, ChainRank.omax_isSome]
+        intro hi
+        simp [hi]
+      · simp [chainBesideOther_merge_left pol _ hga]
+    rw [merge.eq_def, merge.eq_def] at hslot
+    dsimp only [refinementSlot] at hslot
     rw [equiv.eq_def] at h
     simp only [Bool.and_eq_true] at h
     obtain ⟨⟨⟨⟨⟨h1, h2⟩, ⟨hr, hwd⟩⟩, hv⟩, hf⟩, hcl⟩ := h
@@ -1950,8 +2513,7 @@ theorem merge_congr_left (pol : Bool) :
           have hde : FunEquiv (k1, d1, cod1) (k1', d1', cod1') := ⟨hk', hd, hcod⟩
           simpa using funClause_of_funEquiv
             (mergeFun_congr_left pol (k1, d1, cod1) (k1', d1', cod1') sb hde)
-    · rw [hs]
-      exact mergeSlot_congr_left pol _ _ cb hcl
+    · exact hslot
 termination_by a a' b => (sizeOf a + sizeOf a' + sizeOf b, 1)
 decreasing_by all_goals
   first
@@ -2102,15 +2664,28 @@ theorem merge_assoc (pol : Bool) :
              | exact equiv_refl _
              | exact equiv_symm _ _ (hassoc _ _ _ k h1 h2 h3))
     -- The refinement slot, read off the merges before they unfold.
-    have hslot : refinementsEquiv
-        (merge pol (merge pol (.mk a1 r1 v1 f1 c1 wd1) (.mk a2 r2 v2 f2 c2 wd2))
-          (.mk a3 r3 v3 f3 c3 wd3)).refinementSlot
-        (merge pol (.mk a1 r1 v1 f1 c1 wd1)
-          (merge pol (.mk a2 r2 v2 f2 c2 wd2) (.mk a3 r3 v3 f3 c3 wd3))).refinementSlot
+    have hslot : ((merge pol (merge pol (.mk a1 r1 v1 f1 c1 wd1) (.mk a2 r2 v2 f2 c2 wd2))
+          (.mk a3 r3 v3 f3 c3 wd3)).chainBesideOther
+        || refinementsEquiv
+          (merge pol (merge pol (.mk a1 r1 v1 f1 c1 wd1) (.mk a2 r2 v2 f2 c2 wd2))
+            (.mk a3 r3 v3 f3 c3 wd3)).chainRank.isSome
+          (merge pol (merge pol (.mk a1 r1 v1 f1 c1 wd1) (.mk a2 r2 v2 f2 c2 wd2))
+            (.mk a3 r3 v3 f3 c3 wd3)).refinementSlot
+          (merge pol (.mk a1 r1 v1 f1 c1 wd1)
+            (merge pol (.mk a2 r2 v2 f2 c2 wd2) (.mk a3 r3 v3 f3 c3 wd3))).refinementSlot)
         = true := by
-      rw [refinementSlot_merge, refinementSlot_merge, namesShape_merge, refinementSlot_merge,
-        refinementSlot_merge, namesShape_merge]
-      exact mergeSlot_assoc pol _ _ _ c1 c2 c3
+      cases hg : (merge pol (merge pol (.mk a1 r1 v1 f1 c1 wd1) (.mk a2 r2 v2 f2 c2 wd2))
+          (.mk a3 r3 v3 f3 c3 wd3)).chainBesideOther
+      · rw [chainBesideOther, chainRank_merge, chainRank_merge, offChain_merge, offChain_merge,
+          ChainRank.omax_isSome, ChainRank.omax_isSome] at hg
+        refine gated_of_slot ?_
+        rw [chainRank_merge, chainRank_merge, ChainRank.omax_isSome, ChainRank.omax_isSome]
+        rw [refinementSlot_merge, refinementSlot_merge, namesShape_merge, refinementSlot_merge,
+          refinementSlot_merge, namesShape_merge, chainRank_merge, chainRank_merge,
+          namesShape_eq (.mk a1 r1 v1 f1 c1 wd1), namesShape_eq (.mk a2 r2 v2 f2 c2 wd2),
+          namesShape_eq (.mk a3 r3 v3 f3 c3 wd3)]
+        exact mergeSlot_assoc pol _ _ _ _ _ _ c1 c2 c3 hg
+      · rfl
     rw [merge.eq_def, merge.eq_def, merge.eq_def, merge.eq_def] at hslot
     dsimp only [refinementSlot] at hslot
     rw [merge.eq_def, merge.eq_def, merge.eq_def, merge.eq_def, equiv.eq_def]
@@ -2275,7 +2850,9 @@ theorem merge_cempty_left (pol : Bool) (a : CompactTy) : merge pol emptyPosition
   rcases a with ⟨a1, r1, v1, f1, c1, wd1⟩
   rw [merge.eq_def]
   dsimp only [emptyPosition]
-  cases pol <;> cases (CompactTy.mk a1 r1 v1 f1 c1 wd1).namesShape <;> rfl
+  have hs : (CompactTy.mk [] none none none none none).namesShape = false := rfl
+  rw [hs, show widestRank [] = none from rfl, mergeSlot_empty_left]
+  cases pol <;> rfl
 
 theorem merge_cempty_right (pol : Bool) (a : CompactTy) : equiv (merge pol a emptyPosition) a = true
     := by

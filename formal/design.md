@@ -21,7 +21,7 @@ equivalence, rather than comparing complete inference runs.
 
 | Solver component | Model and differential coverage | Proof coverage |
 | --- | --- | --- |
-| `constrain_subtype` | `Subtyping` / `subtypeCheck`; generated pairs in the modeled concrete fragment. | Reflexivity and transitivity for well-formed types; checker soundness and completeness. |
+| `constrain_subtype` | `Subtyping` / `subtypeCheck`; generated pairs in the modeled concrete fragment. | Reflexivity and transitivity for well-formed types, in every theory; checker soundness and completeness for an `ask` that decides the theory. |
 | The Σ subtyping premise | `SigmaBelow` relates a candidate list, element types and a kind. No differential of the full Σ rule. | `sigma_below_iff_elementwise` and `swapped_premise_is_unsound` specify the kind-premise direction. Binder correspondence and sums nested in types are not modeled. |
 | `CompactType::merge` | `CompactTy.merge`, including the tuple width; each generated fold step is compared. | Commutativity, idempotence, associativity and congruence; leastness and uniqueness for the induced absorption order. |
 | `admits_resolved` | `admitsCheck`; generated concrete types and kinds. | `admitsCheck_iff_admits`: the check decides `Admits`. |
@@ -60,7 +60,8 @@ it rejects sum-bearing function kinds and function binders other than a raw name
 
 `Ty.WellFormed` requires unique record/variant keys, recursively well-formed children, and
 nonempty refinement lists over an unrefined base. Refinements are represented as lists; the
-subtype relation observes predicate membership rather than list order.
+subtype relation reads a list as the conjunction of its predicates, so it observes neither their
+order nor their repetition.
 
 A dependent reference to an enclosing function binder is `Predicate.piBound`, corresponding to
 `Name::PiBound`. Free references remain identity-bearing names. The subtype relation compares
@@ -81,6 +82,29 @@ representation is specified in
 `subtyping_of_subtypeCheck` and `subtypeCheck_of_subtyping` establish the two directions of
 agreement. Rule examples are checked by `#guard` declarations.
 
+The relation is read in a theory of the refinement predicates
+([`Theory.lean`](CclFormal/Theory.lean)). A theory has points: a value for the refined element and
+for every free name a predicate reads. At each point an atomic predicate is true or false, and `and`
+and `or` read as connectives ([`Formula.lean`](CclFormal/Formula.lean)). A refinement demand holds
+where the lhs refinements entail the rhs ones at every point of the lhs base (`Theory.Entails`),
+the question `constrain_refined` asks the solver (`smt_sub_guarded`) where the deficit leaves a
+demand unsupplied. The checker takes an `ask` that answers it, and decides `Subtyping T` for every
+`ask` that decides `T` (`subtypeCheck_iff_subtyping`).
+
+Every point assigns its atoms coherently (`Theory.atom_coherent`, `Coherent`). At most one atom
+`__elem == 𝑙` for a literal `𝑙` holds, and a bound `__elem < 𝑚` that holds makes every bound
+`__elem < 𝑛` with `𝑚 ≤ 𝑛` hold. These are the two readings beside `and` and `or` that Rust's
+structural entailment relies on (`elem_equals`, `elem_below`). At a point holding an `Int`, the
+atoms comparing the element with an integer literal read the point's integer (`atom_boundAt`):
+`lt` is `__elem < 𝑛`, `ge` is `__elem >= 𝑛`, and `gt` with the literal first is `𝑛 > __elem`. So at
+`Int` and at a range, every theory entails what holds under every coherent reading of those atoms at
+an integer (`Theory.Entails.of_bound`). At every base it entails what holds under every coherent
+assignment (`Theory.Entails.of_coherent`). The free theory (`Theory.free`) fixes nothing else and
+entails nothing more. `freeAsk` decides it: by `boundEntails` at `Int` and at a range, where a range
+contributes its own bound and `0..0` therefore entails everything, and by `coherentEntails`
+elsewhere. A derivation in the free theory is one in every theory (`Subtyping.of_free`), so a result
+proved with `freeAsk` holds in every theory.
+
 A tuple's width is part of its type
 ([Tuple width](../src/ccl/design/type-inference.md#tuple-width)). The `tuple` rule relates two
 closed tuples of equal width, `tupleOpen` a closed tuple below an open one listing at most its
@@ -90,8 +114,10 @@ one.
 A range is below every range that includes it (`uintRange`) and below `Int` (`uintRangeInt`),
 mirroring `constrain_go`'s `(UIntRange(a), UIntRange(b)) if a <= b` and `(UIntRange(_), Base(Int))`
 arms. A data domain stays invariant because the function edge relates two data domains in both
-directions. A refined `Int` or wider range below a range is decided by the solver in the Rust
-(`smt_sub_at`), and the model, which has no solver, rejects it as a refinement deficit.
+directions. A refined `Int` or wider range is below a range where its refinements put every value
+of its base in the range and entail the range's own refinements (`refinedRange`,
+`Theory.EntailsAt`), the question the Rust asks with `smt_sub_at`. The free theory proves no such
+edge: under an assignment satisfying any held set, some element of the lhs base escapes the range.
 `absorbUIntRanges` mirrors coalesce's `absorb_uint_ranges`: where `Int` and ranges meet at a
 position, a join keeps the greatest and a meet the least.
 
@@ -114,12 +140,18 @@ capture-free substitution, call-by-value stepping, a filter-blocked judgment and
 can use the refined element but not free names, enclosing Pi binders, predicate-local lambdas or
 embedded casts. `HasTy` enforces this restriction where a typing rule selects a type.
 
-[`WellTypedTermsAreSafe.lean`](CclFormal/WellTypedTermsAreSafe.lean) proves:
+`HasTy` is read in a theory, and subsumes along that theory's `Subtyping`.
+[`WellTypedTermsAreSafe.lean`](CclFormal/WellTypedTermsAreSafe.lean) proves, in every theory:
 
 - `progress`: a closed well-typed term is a value, takes a step, or is filter-blocked.
 - `preservation`: a step preserves typing when the context's types are in the term fragment.
 - `refinement_soundness`: if a closed refined term evaluates to a value, its predicates hold on
-  that value. This does not assert that evaluation terminates or that a filter never blocks.
+  that value. This does not assert that evaluation terminates or that a filter never blocks. It
+  needs a reading of the values in the theory (`Theory.ValueReading`): a point for each value, which
+  holds an atom exactly where the atom evaluates to `true` on the value. A theory without one may
+  entail what no value satisfies; one with no points entails every refinement. The free theory has
+  a reading. Evaluation reads `and` and `or` as Kleene's connectives, so it agrees with the
+  propositional reading wherever it decides a predicate (`Predicate.holds_eval`).
 
 Composition, record terms, wildcard case arms and dependent term refinements remain outside this
 calculus. `case_binder_sound` covers tagged arms, not wildcards. Extending it to wildcard payloads
@@ -159,15 +191,23 @@ identity. Its commutativity, associativity and idempotence laws are exact equali
 laws carry over with no width hypothesis. The model's `conflict` carries no payload; Rust's keeps
 the two widths that met, for its diagnostic only.
 
-`equiv` compares atoms and refinements by membership, maps by key lookup and recursive payload
-equivalence, the tuple width by equality, and function slots componentwise. `wellFormed`
-requires unique map keys, recursively well-formed children, no conflicting function kind, and a
-present refinement slot at every content-bearing position. It places no condition on the tuple
-width.
+`equiv` compares atoms by membership, maps by key lookup and recursive payload equivalence, the
+tuple width by equality, and function slots componentwise. It compares refinement sets by
+`refinementsEquiv`. At a position holding an atom of the `Int` chain, two sets are equivalent when
+they agree under every coherent reading of the comparison atoms at an integer (`boundEquiv`) and are
+empty together; elsewhere they are equivalent under every coherent assignment (`coherentEquiv`).
+Rust's join leaves out a disjunct no value satisfies and a bound another bound implies, so its
+spelling equals the model's join only up to that equivalence. The slot is not compared
+where an atom of the chain meets other content (`chainBesideOther`), because coalesce refuses that
+position whatever its slot holds. `wellFormed` requires unique map keys, recursively well-formed
+children, no conflicting function kind, and a present refinement slot at every content-bearing
+position. It places no condition on the tuple width.
 
-An absent refinement slot means no contribution and is the merge identity. A present empty
-set means a value with no predicates. At positive polarity, intersecting with that set removes
-predicates; merging with the absent slot retains the other contribution.
+An absent refinement slot means no contribution and is the merge identity. A present set is the
+conjunction of its predicates. At positive polarity two sets join by disjunction (`joinSets`), so a
+value of either side satisfies the result, and a join with the empty set, which every value
+satisfies, is empty. At negative polarity the sets unite. Merging with the absent slot retains the
+other contribution.
 The empty compact position is an identity at either polarity
 (`merge_cempty_left` and `merge_cempty_right`).
 
@@ -177,8 +217,17 @@ slots, which the model does not carry. At positive polarity, a side naming no sh
 refinements beside a side that names one (`contributed`, mirroring
 `CompactType::contributed_refinements`). Coalesce materializes such a position from the shape and
 drops the variables of the side naming none. `mergeSlot` merges the two contributions. A merged
-position names a shape exactly when an operand does (`namesShape_merge`), so `mergeSlot_assoc` gives
-the refinement slot's half of `merge_assoc`.
+position names a shape exactly when an operand does (`namesShape_merge`).
+
+At positive polarity, a side whose widest atom of the `Int` chain is a range `0..𝑛` below the other
+side's widest joins under the range's bound: its set gains `__elem >= 0` and `__elem < 𝑛`
+(`widenSlot`, mirroring `PendingJoin::mint` and `range_bound` in `compact.rs`). The merged atoms
+settle to the chain's widest, and the side's refinements describe only its own values, which the
+bound keeps apart from the rest of the wider base. A side ranks by its widest chain atom
+(`widestRank`), and ranks merge by taking the wider (`ChainRank.omax`). `mergeSlot_assoc` gives the
+refinement slot's half of `merge_assoc` wherever the merged position holds no chain atom beside
+other content. At such a position `equiv` leaves the slot uncompared, so `merge_assoc` holds with no
+premise.
 
 ### Cross-polarity laws require a semantic interpretation
 
@@ -294,13 +343,24 @@ existence of a subtype bound.
 The theorem concludes `MergeIsBoundAt`. When both operands and their merge materialize,
 the positive result is above both operand types and the negative result is below both.
 If any of the three does not materialize, that Boolean statement is true without asserting
-a subtype relation. The theorem does not prove successful materialization.
+a subtype relation. The theorem does not prove successful materialization. Its edges are decided
+with the free theory's answers, and `merge_is_a_bound_in` states the same bound in every theory.
 
 `merge_is_least_type` in `MaterializedMergeIsTheLeastBound.lean` has different hypotheses:
 concrete operands, a well-formed candidate type `u`, successful materialization of both operands
 and the merge, and the two subtype bounds involving `u`. It does not require `DataAgree`
 or a concrete merged position. It proves that `u` also bounds the materialized result.
 That conditional leastness statement alone does not assert that the result bounds its operands.
+
+`merge_is_least_type` holds in every theory, with no hypothesis on the operands. A positive merge
+keeps the wider of two leaves (`absorbUIntRanges`) and joins the refinement sets over it, a narrower
+range's set under the range's bound. `{Int | 𝑝}` and `{0..3 | 𝑞}` merge to
+`{Int | 𝑝 ∨ (𝑞 ∧ 0 ≤ __elem ∧ __elem < 3)}`. At a point holding an `Int` where the bound holds, the
+theory's comparisons put the point in the range (`Theory.below_of_rangeBound`). So every point of
+the join is a point of one operand's type, and a bound above both operands is above the join
+(`bounds_atoms`). Joined without the bound, `{0..0 | 𝑝}` and `{0..5 | 𝑞}` would merge to
+`{0..5 | 𝑝 ∨ 𝑞}`, which is not below `{0..5 | 𝑞}` although both operands are; a `#guard` checks
+that the widened merge is.
 
 The induction `bounds_merge` varies the bound's side independently of merge polarity:
 
@@ -399,12 +459,26 @@ The compared fragment is bounded by the encoders, not just by whether Rust accep
 - `gen_ty` builds no open tuple, since it stands for a value's type. The subtype and merge
   generators reopen some generated tuples (`open_some_tuples`, and the tuple arm of `gen_pair`)
   so every tuple arm of `constrain_go` and every width merge is reached.
+- `gen_ty` refines a leaf only under a Pi binder. `gen_bound` also draws refined `Int` and range
+  bounds, the operands a positive merge widens (`PendingJoin::mint`).
 - The subtype generator excludes duplicate record/variant keys, which violate
   `Ty.WellFormed`. The model's find-first field rules and Rust's equality shortcut must not be
   assumed equivalent for duplicate-keyed inputs.
 - The predicate wire carries element/free/Pi references, literals, operations, projections,
   application, predicate-local lambdas and cast-domain refinements. Expression nodes without a
   corresponding predicate constructor, such as let-bindings and aggregates, are outside it.
+- `pred_json` spells `BoolLogic(And)` and `BoolLogic(Or)` as the model's connectives `and` and
+  `or`, the two Rust's structural entailment reads (`clauses_of`). It spells `Compare(Less)`,
+  `Compare(GreaterOrEq)` and `Compare(Greater)` as `lt`, `ge` and `gt`, the comparisons the model
+  reads at an integer and builds a widened range's bound from. It spells `Compare(Equals)` as `eq`,
+  which the model reads an atom `__elem == 𝑙` from. Every other operation is an atom on both sides,
+  compared by its Rust spelling.
+- The merge driver compares the Rust's merged bound with the model's by `equiv`, and compares the
+  refinement slots `equiv` leaves uncompared by `slotsAgree` in `Main.lean`.
+- The subtype and membership drivers run Rust under `SkipSmtScope`, which refuses a refinement
+  demand the deficit leaves unsupplied, and a range demand, rather than asking the solver. The
+  model answers with `skipSmtAsk`, which refuses the same questions. The solver's own answers are
+  outside these comparisons.
 
 All five drivers panic when a generated case unexpectedly falls outside their wire schema.
 The generators target the modeled fragment; encoding failures are not omitted from comparisons.

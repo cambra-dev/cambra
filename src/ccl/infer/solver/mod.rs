@@ -208,6 +208,19 @@ pub(crate) mod test_helpers {
         Type::refined_one(base, Refinement::born(Rc::new(predicate)))
     }
 
+    /// Helper: `{base | __elem > bound}`. Of two such refinements the one with the larger bound
+    /// implies the other, and no set of them is contradictory, where two [`refined`] markers
+    /// with different values contradict each other, so the solver proves anything of both.
+    pub(crate) fn above(base: Type, bound: i64) -> Type {
+        use crate::ccl::{BinOpKind, CompareKind, Lit, Name, TypedExpr};
+        let predicate = TypedExpr::binop(
+            TypedExpr::var(Name::elem()),
+            BinOpKind::Compare(CompareKind::Greater),
+            TypedExpr::lit(Lit::int(bound)),
+        );
+        Type::refined_one(base, Refinement::born(Rc::new(predicate)))
+    }
+
     /// Helper: build a `Type::Variant({tag: payload, ...})` with named
     /// (`FieldKey::Name`) tags.
     pub(crate) fn variant<const N: usize>(tags: [(&str, Type); N]) -> Type {

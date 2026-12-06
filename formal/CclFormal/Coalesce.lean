@@ -42,12 +42,6 @@ def atomTy : Atom → Ty
   | .source s => .dataSource s
   | .txn => .txn
 
-/-- Whether a materialized atom is `Int` or a range: the atoms `0..𝑚 <: 0..𝑛 <: Int` orders. -/
-def inIntChain : Ty → Bool
-  | .base .int => true
-  | .uintRange _ => true
-  | _ => false
-
 /-- The order on the `Int` chain: `0..𝑚 <: 0..𝑛` for `𝑚 ≤ 𝑛`, and every range below `Int`. -/
 def intChainLe : Ty → Ty → Bool
   | .uintRange a, .uintRange b => decide (a ≤ b)

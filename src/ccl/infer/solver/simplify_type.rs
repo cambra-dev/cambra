@@ -531,6 +531,7 @@ fn simplify_reconstruct(
         var: new_var,
         fun: new_fun,
         refinements: ct.refinements,
+        pending_join: ct.pending_join,
         combined_refinements: ct.combined_refinements,
         history_slot: new_history_slot,
         dep_tuple: new_dep_tuple,

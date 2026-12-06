@@ -6,14 +6,18 @@ import CclFormal.Term
 The proof battery over `Term.lean`'s judgment: weakening and the substitution lemma (the de Bruijn
 payoff), `Subtyping` inversion and canonical forms modulo refinement peeling, progress (a well-typed
 closed term is a value, steps, or is filter-blocked at a cast), preservation, and the two
-corollaries — refinement soundness and case-binder soundness.
+corollaries — refinement soundness and case-binder soundness. Every result holds in every theory
+`Th` the judgment is read in, and refinement soundness in every theory with a reading of the values
+(`Theory.ValueReading`).
 
 Two structural choices keep the proofs out of transitivity's territory:
 
 - **`Subtyping` inversions are case analyses, not inductions.** Every `Subtyping`
-  constructor pins both sides' head constructors, and the `refined` arm recurses on fully-peeled
-  bases — so `subtyping_peel_inv` (peel both sides) plus one non-recursive `cases` per head is all
-  the inversion there is.
+  constructor pins both sides' head constructors. The `refined` arm recurses on fully-peeled
+  bases, and the `refinedRange` arm relates two leaves outright, its rhs a range — so
+  `subtyping_peel_inv` (peel both sides) plus one non-recursive `cases` per head is all the
+  inversion there is, and at a head other than a range `subtyping_peel_base` leaves only the
+  first.
 - **Typing inversions absorb subsumption chains with typing transport, not
   `Subtyping` composition.** Inverting a derivation that ends in `sub` would otherwise lean on
   transitivity of `Subtyping`. Instead `HasTy.lam_inv` returns implications of the form "whatever is
@@ -23,6 +27,8 @@ Two structural choices keep the proofs out of transitivity's territory:
 -/
 
 namespace CclFormal
+
+variable {Th : Theory}
 
 /-! ## Peeling -/
 
@@ -46,37 +52,16 @@ theorem Ty.TermFragment.peel_refinements : {t : Ty} → t.TermFragment →
 
 /-! ## `Subtyping` inversion: peel, then one `cases` per head -/
 
-/-- Claim containment at identity morphisms: everything the supertype
-refinements (across all its peeled layers), the subtype already claimed. -/
-theorem Subtyping.refinements_mono {S W : Ty} (h : Subtyping S W) :
-    ∀ p ∈ W.peel.2, p ∈ S.peel.2 := by
-  cases h with
-  | refined hl hr _ hdef _ =>
-      rw [hl, hr]
-      exact deficit_eq_nil_iff.mp hdef
-  | base b => simp [Ty.peel]
-  | uintRange _ => simp [Ty.peel]
-  | uintRangeInt n => simp [Ty.peel]
-  | dataSource s => simp [Ty.peel]
-  | txn => simp [Ty.peel]
-  | fnCompute h1 h2 h3 h4 => simp [Ty.peel]
-  | fnData h1 h2 h3 => simp [Ty.peel]
-  | tuple h1 h2 => simp [Ty.peel]
-  | tupleOpen h1 h2 => simp [Ty.peel]
-  | openTuple h1 h2 => simp [Ty.peel]
-  | record h1 h2 => simp [Ty.peel]
-  | variant h1 h2 => simp [Ty.peel]
-
 /-- An unrefined subtype of a function type is a function type. (The
 `refined` arm cannot apply: both sides peel trivially, starving its
 at-least-one-layer guard.) -/
 theorem Subtyping.fn_src {S : Ty} {n k d c}
-    (h : Subtyping S (.fn n k d c)) (hS : S.isRefined = false) :
+    (h : Subtyping Th S (.fn n k d c)) (hS : S.isRefined = false) :
     ∃ n' k' d' c', S = .fn n' k' d' c' := by
   cases h with
   | fnCompute _ _ _ _ => exact ⟨_, _, _, _, rfl⟩
   | fnData _ _ _ => exact ⟨_, _, _, _, rfl⟩
-  | refined hl hr hne _ _ =>
+  | refined hl hr hne _ _ | refinedRange hl hr hne _ _ =>
       rw [Ty.peel_of_not_refined hS] at hl
       simp [Ty.peel] at hl hr
       obtain ⟨-, hl2⟩ := hl
@@ -87,12 +72,12 @@ theorem Subtyping.fn_src {S : Ty} {n k d c}
 codomain edge. -/
 theorem Subtyping.fn_inv {n0 n1 : Option String} {k0 k1 : FunKind}
     {d0 d1 c0 c1 : Ty}
-    (h : Subtyping (.fn n0 k0 d0 c0) (.fn n1 k1 d1 c1)) :
-    Subtyping d1 d0 ∧ Subtyping c0 c1 := by
+    (h : Subtyping Th (.fn n0 k0 d0 c0) (.fn n1 k1 d1 c1)) :
+    Subtyping Th d1 d0 ∧ Subtyping Th c0 c1 := by
   cases h with
   | fnCompute _ _ hdom hcod => exact ⟨hdom, hcod⟩
   | fnData hd1 _ hcod => exact ⟨hd1, hcod⟩
-  | refined hl hr hne _ _ =>
+  | refined hl hr hne _ _ | refinedRange hl hr hne _ _ =>
       simp [Ty.peel] at hl hr
       obtain ⟨-, hl2⟩ := hl
       obtain ⟨-, hr2⟩ := hr
@@ -101,13 +86,13 @@ theorem Subtyping.fn_inv {n0 n1 : Option String} {k0 k1 : FunKind}
 /-- An unrefined subtype of a tuple type is a tuple type of the same width,
 elementwise below it. -/
 theorem Subtyping.tuple_inv {S : Ty} {Ts : List Ty}
-    (h : Subtyping S (.tuple Ts)) (hS : S.isRefined = false) :
+    (h : Subtyping Th S (.tuple Ts)) (hS : S.isRefined = false) :
     ∃ Ss, S = .tuple Ss ∧ Ss.length = Ts.length ∧
       ∀ (i : Nat) t0 t1, Ss[i]? = some t0 → Ts[i]? = some t1 →
-        Subtyping t0 t1 := by
+        Subtyping Th t0 t1 := by
   cases h with
   | tuple hlen helem => exact ⟨_, rfl, hlen, helem⟩
-  | refined hl hr hne _ _ =>
+  | refined hl hr hne _ _ | refinedRange hl hr hne _ _ =>
       rw [Ty.peel_of_not_refined hS] at hl
       simp [Ty.peel] at hl hr
       obtain ⟨-, hl2⟩ := hl
@@ -117,16 +102,16 @@ theorem Subtyping.tuple_inv {S : Ty} {Ts : List Ty}
 /-- An unrefined subtype of a variant type is a variant type, every tag it
 may produce accepted (find-first) with its payload below the acceptor's. -/
 theorem Subtyping.variant_inv {S : Ty} {tagsW : List (FieldKey × Ty)}
-    (h : Subtyping S (.variant tagsW)) (hS : S.isRefined = false) :
+    (h : Subtyping Th S (.variant tagsW)) (hS : S.isRefined = false) :
     ∃ tagsS, S = .variant tagsS ∧
       ∀ tg t0, (tg, t0) ∈ tagsS →
-        ∃ t1, lookupBy tagsW tg = some t1 ∧ Subtyping t0 t1 := by
+        ∃ t1, lookupBy tagsW tg = some t1 ∧ Subtyping Th t0 t1 := by
   cases h with
   | variant hcov hpay =>
       refine ⟨_, rfl, fun tg t0 hmem => ?_⟩
       obtain ⟨t1, ht1⟩ := Option.isSome_iff_exists.mp (hcov tg t0 hmem)
       exact ⟨t1, ht1, hpay tg t0 t1 hmem ht1⟩
-  | refined hl hr hne _ _ =>
+  | refined hl hr hne _ _ | refinedRange hl hr hne _ _ =>
       rw [Ty.peel_of_not_refined hS] at hl
       simp [Ty.peel] at hl hr
       obtain ⟨-, hl2⟩ := hl
@@ -138,7 +123,7 @@ theorem Subtyping.variant_inv {S : Ty} {tagsW : List (FieldKey × Ty)}
 /-- Under a fragment context, every derivable type is in the fragment: the
 free-choice premises on `lam`/`variant`/`caseE`/`sub` are exactly what
 closes the loop. -/
-theorem hasTy_fragment {Γ : List Ty} {e : Term} {T : Ty} (h : HasTy Γ e T) :
+theorem hasTy_fragment {Γ : List Ty} {e : Term} {T : Ty} (h : HasTy Th Γ e T) :
     (∀ X ∈ Γ, X.TermFragment) → T.TermFragment := by
   induction h with
   | lit l => exact fun _ => by cases l <;> exact .base _
@@ -379,9 +364,9 @@ theorem lookup_map_snd {α β γ : Type} [BEq α] {l : List (α × β)} {f : β 
 /-! ## Weakening -/
 
 /-- Inserting `U` at cut `Γ₁.length` retypes the shifted term. -/
-theorem HasTy.weaken {Γ : List Ty} {e : Term} {W : Ty} (h : HasTy Γ e W) :
+theorem HasTy.weaken {Γ : List Ty} {e : Term} {W : Ty} (h : HasTy Th Γ e W) :
     ∀ (Γ₁ Γ₂ : List Ty) (U : Ty), Γ = Γ₁ ++ Γ₂ →
-      HasTy (Γ₁ ++ U :: Γ₂) (e.shift Γ₁.length) W := by
+      HasTy Th (Γ₁ ++ U :: Γ₂) (e.shift Γ₁.length) W := by
   induction h with
   | lit l =>
       intro Γ₁ Γ₂ U hΓ
@@ -474,10 +459,10 @@ No value restriction and no fragment hypothesis: the fragment premises ride the 
 substituend only needs the type the cut assumed. -/
 
 theorem HasTy.subst_preserves {Γ : List Ty} {e : Term} {W : Ty}
-    (h : HasTy Γ e W) :
+    (h : HasTy Th Γ e W) :
     ∀ (Γ₁ Γ₂ : List Ty) (T : Ty) (v : Term), Γ = Γ₁ ++ T :: Γ₂ →
-      HasTy (Γ₁ ++ Γ₂) v T →
-      HasTy (Γ₁ ++ Γ₂) (Term.subst Γ₁.length v e) W := by
+      HasTy Th (Γ₁ ++ Γ₂) v T →
+      HasTy Th (Γ₁ ++ Γ₂) (Term.subst Γ₁.length v e) W := by
   induction h with
   | lit l =>
       intro Γ₁ Γ₂ T v hΓ hv
@@ -514,7 +499,7 @@ theorem HasTy.subst_preserves {Γ : List Ty} {e : Term} {W : Ty}
       subst hΓ
       rw [Term.subst_lam]
       refine .lam hfrag ?_
-      have hv' : HasTy (dom :: (Γ₁ ++ Γ₂)) (v.shift 0) T := by
+      have hv' : HasTy Th (dom :: (Γ₁ ++ Γ₂)) (v.shift 0) T := by
         simpa using hv.weaken [] (Γ₁ ++ Γ₂) dom rfl
       exact (by simpa using ih (dom :: Γ₁) Γ₂ T (v.shift 0) rfl hv')
   | app _ _ ihf iha =>
@@ -526,7 +511,7 @@ theorem HasTy.subst_preserves {Γ : List Ty} {e : Term} {W : Ty}
       subst hΓ
       rw [Term.subst_letE]
       refine .letE (ihb Γ₁ Γ₂ T v rfl hv) ?_
-      have hv' : HasTy (T' :: (Γ₁ ++ Γ₂)) (v.shift 0) T := by
+      have hv' : HasTy Th (T' :: (Γ₁ ++ Γ₂)) (v.shift 0) T := by
         simpa using hv.weaken [] (Γ₁ ++ Γ₂) T' rfl
       exact (by simpa using ihbody (T' :: Γ₁) Γ₂ T (v.shift 0) rfl hv')
   | @tuple Γ es Ts hlen _ ih =>
@@ -566,7 +551,7 @@ theorem HasTy.subst_preserves {Γ : List Ty} {e : Term} {W : Ty}
             rw [harms0] at harm
             simp at harm
             subst harm
-            have hv' : HasTy (T' :: (Γ₁ ++ Γ₂)) (v.shift 0) T := by
+            have hv' : HasTy Th (T' :: (Γ₁ ++ Γ₂)) (v.shift 0) T := by
               simpa using hv.weaken [] (Γ₁ ++ Γ₂) T' rfl
             have harm' := iharms tag T' body0 hlk harms0 (T' :: Γ₁) Γ₂ T
               (v.shift 0) rfl hv'
@@ -586,8 +571,8 @@ theorem HasTy.subst_preserves {Γ : List Ty} {e : Term} {W : Ty}
 /-- The working corollary: substituting a term of the binder's type under
 one binder. -/
 theorem HasTy.subst_one {Γ : List Ty} {body v : Term} {T U : Ty}
-    (hbody : HasTy (T :: Γ) body U) (hv : HasTy Γ v T) :
-    HasTy Γ (Term.subst 0 v body) U := by
+    (hbody : HasTy Th (T :: Γ) body U) (hv : HasTy Th Γ v T) :
+    HasTy Th Γ (Term.subst 0 v body) U := by
   simpa using hbody.subst_preserves [] Γ T v rfl (by simpa using hv)
 
 /-! ## Canonical forms (modulo refinement peeling)
@@ -598,7 +583,7 @@ dismisses every non-value
 rule. -/
 
 theorem HasTy.canonical_fn {Γ : List Ty} {v : Term} {W : Ty}
-    (h : HasTy Γ v W) :
+    (h : HasTy Th Γ v W) :
     v.IsVal → ∀ n k d c, W.peel.1 = .fn n k d c →
       ∃ dom body, v = .lam dom body := by
   induction h with
@@ -624,16 +609,16 @@ theorem HasTy.canonical_fn {Γ : List Ty} {v : Term} {W : Ty}
       exact ih hv n k d c hW
   | @sub Γ' e S W' _ hsub hfrag ih =>
       intro hv n k d c hW
-      have hpeel := (subtyping_peel_inv hsub).2
+      have hpeel := subtyping_peel_base hsub (by intro _ h; rw [hW] at h; cases h)
       rw [hW] at hpeel
       obtain ⟨n', k', d', c', hS⟩ := hpeel.fn_src (Ty.peel_fst_not_refined _)
       exact ih hv n' k' d' c' hS
 
 theorem HasTy.canonical_tuple {Γ : List Ty} {v : Term} {W : Ty}
-    (h : HasTy Γ v W) :
+    (h : HasTy Th Γ v W) :
     v.IsVal → ∀ Ts, W.peel.1 = .tuple Ts →
       ∃ es, v = .tuple es ∧ es.length = Ts.length ∧
-        (∀ (i : Nat) e T, es[i]? = some e → Ts[i]? = some T → HasTy Γ e T) := by
+        (∀ (i : Nat) e T, es[i]? = some e → Ts[i]? = some T → HasTy Th Γ e T) := by
   induction h with
   | lit l =>
       intro _ Ts hW
@@ -662,7 +647,7 @@ theorem HasTy.canonical_tuple {Γ : List Ty} {v : Term} {W : Ty}
       exact ih hv Ts hW
   | @sub Γ' e S W' _ hsub hfrag ih =>
       intro hv Ts hW
-      have hpeel := (subtyping_peel_inv hsub).2
+      have hpeel := subtyping_peel_base hsub (by intro _ h; rw [hW] at h; cases h)
       rw [hW] at hpeel
       obtain ⟨Ss, hS, hwidth, hsubel⟩ :=
         hpeel.tuple_inv (Ty.peel_fst_not_refined _)
@@ -679,10 +664,10 @@ theorem HasTy.canonical_tuple {Γ : List Ty} {v : Term} {W : Ty}
       exact (hty i e Ss[i] h1 hSs).sub (hsubel i Ss[i] T hSs h2) hTfrag
 
 theorem HasTy.canonical_variant {Γ : List Ty} {v : Term} {W : Ty}
-    (h : HasTy Γ v W) :
+    (h : HasTy Th Γ v W) :
     v.IsVal → ∀ tags, W.peel.1 = .variant tags →
       ∃ tag w T, v = .variant tag w ∧ lookupBy tags tag = some T ∧
-        HasTy Γ w T := by
+        HasTy Th Γ w T := by
   induction h with
   | lit l =>
       intro _ tags hW
@@ -711,7 +696,7 @@ theorem HasTy.canonical_variant {Γ : List Ty} {v : Term} {W : Ty}
       exact ih hv tags hW
   | @sub Γ' e S W' _ hsub hfrag ih =>
       intro hv tags hW
-      have hpeel := (subtyping_peel_inv hsub).2
+      have hpeel := subtyping_peel_base hsub (by intro _ h; rw [hW] at h; cases h)
       rw [hW] at hpeel
       obtain ⟨tagsS, hS, hpay⟩ :=
         hpeel.variant_inv (Ty.peel_fst_not_refined _)
@@ -728,12 +713,12 @@ theorem HasTy.canonical_variant {Γ : List Ty} {v : Term} {W : Ty}
 `Y`. The inversion's slack — reflexive without `Subtyping.refl`'s `WellFormed` side condition, and
 composable across a subsumption chain without transitivity
 of `Subtyping`. -/
-def TyImplication (X Y : Ty) : Prop := ∀ (Δ : List Ty) (a : Term), HasTy Δ a X → HasTy Δ a Y
+def TyImplication (Th : Theory) (X Y : Ty) : Prop := ∀ (Δ : List Ty) (a : Term), HasTy Th Δ a X → HasTy Th Δ a Y
 
-theorem HasTy.lam_inv {Γ : List Ty} {L : Term} {W : Ty} (h : HasTy Γ L W) :
+theorem HasTy.lam_inv {Γ : List Ty} {L : Term} {W : Ty} (h : HasTy Th Γ L W) :
     ∀ {d body}, L = .lam d body → (∀ X ∈ Γ, X.TermFragment) →
       ∀ n k dom cod, W.peel.1 = .fn n k dom cod →
-        ∃ c₀, HasTy (d :: Γ) body c₀ ∧ TyImplication dom d ∧ TyImplication c₀ cod := by
+        ∃ c₀, HasTy Th (d :: Γ) body c₀ ∧ TyImplication Th dom d ∧ TyImplication Th c₀ cod := by
   induction h with
   | lit l => intro d body hL; simp at hL
   | var _ => intro d body hL; simp at hL
@@ -759,7 +744,7 @@ theorem HasTy.lam_inv {Γ : List Ty} {L : Term} {W : Ty} (h : HasTy Γ L W) :
   | @sub Γ' e S W' hty hsub hfrag ih =>
       intro d body hL hΓ n k dom cod hW
       subst hL
-      have hpeel := (subtyping_peel_inv hsub).2
+      have hpeel := subtyping_peel_base hsub (by intro _ h; rw [hW] at h; cases h)
       rw [hW] at hpeel
       obtain ⟨n', k', d', c', hS⟩ := hpeel.fn_src (Ty.peel_fst_not_refined _)
       rw [hS] at hpeel
@@ -769,7 +754,7 @@ theorem HasTy.lam_inv {Γ : List Ty} {L : Term} {W : Ty} (h : HasTy Γ L W) :
       cases hSp with | fn hd' hc' =>
       cases hWp with | fn hdW hcW =>
       obtain ⟨hdom_sub, hcod_sub⟩ := hpeel.fn_inv
-      have hcod_id : Subtyping c' cod := hcod_sub
+      have hcod_id : Subtyping Th c' cod := hcod_sub
       obtain ⟨c₀, hbody, himp_dom, himp_cod⟩ := ih rfl hΓ n' k' d' c' hS
       refine ⟨c₀, hbody, ?_, ?_⟩
       · exact fun Δ a ha => himp_dom Δ a (ha.sub hdom_sub hd')
@@ -801,7 +786,7 @@ theorem progress_split {es : List Term}
           · exact hpre x hx
       · exact .inr ⟨[], a, t, rfl, by simp, hst⟩
 
-theorem progress_aux {Γ : List Ty} {e : Term} {T : Ty} (h : HasTy Γ e T) :
+theorem progress_aux {Γ : List Ty} {e : Term} {T : Ty} (h : HasTy Th Γ e T) :
     Γ = [] → e.IsVal ∨ (∃ e', Term.Step e e') ∨ Term.Blocked e := by
   induction h with
   | lit l => exact fun _ => .inl (.lit l)
@@ -889,14 +874,14 @@ theorem progress_aux {Γ : List Ty} {e : Term} {T : Ty} (h : HasTy Γ e T) :
 /-- **Progress**, modulo filtering: a well-typed closed term is a value,
 steps, or is filter-blocked at a cast (the scalar face of a `Restrict`
 dropping the element). -/
-theorem progress {e : Term} {T : Ty} (h : HasTy [] e T) :
+theorem progress {e : Term} {T : Ty} (h : HasTy Th [] e T) :
     e.IsVal ∨ (∃ e', Term.Step e e') ∨ Term.Blocked e :=
   progress_aux h rfl
 
 /-! ## Preservation -/
 
-theorem preservation_aux {Γ : List Ty} {e : Term} {T : Ty} (h : HasTy Γ e T) :
-    ∀ e', Term.Step e e' → (∀ X ∈ Γ, X.TermFragment) → HasTy Γ e' T := by
+theorem preservation_aux {Γ : List Ty} {e : Term} {T : Ty} (h : HasTy Th Γ e T) :
+    ∀ e', Term.Step e e' → (∀ X ∈ Γ, X.TermFragment) → HasTy Th Γ e' T := by
   induction h with
   | lit l => intro e' hs; cases hs
   | var _ => intro e' hs; cases hs
@@ -979,8 +964,8 @@ theorem preservation_aux {Γ : List Ty} {e : Term} {T : Ty} (h : HasTy Γ e T) :
 
 /-- **Preservation**: one step keeps the type, under a fragment context. -/
 theorem preservation {Γ : List Ty} {e e' : Term} {T : Ty}
-    (hΓ : ∀ X ∈ Γ, X.TermFragment) (h : HasTy Γ e T) (hs : Term.Step e e') :
-    HasTy Γ e' T :=
+    (hΓ : ∀ X ∈ Γ, X.TermFragment) (h : HasTy Th Γ e T) (hs : Term.Step e e') :
+    HasTy Th Γ e' T :=
   preservation_aux h e' hs hΓ
 
 /-! ## Multi-step evaluation and refinement soundness -/
@@ -992,52 +977,57 @@ inductive Term.Steps : Term → Term → Prop
 
 theorem preservation_star {Γ : List Ty} {e e' : Term}
     (hs : Term.Steps e e') (hΓ : ∀ X ∈ Γ, X.TermFragment) :
-    ∀ {T : Ty}, HasTy Γ e T → HasTy Γ e' T := by
+    ∀ {T : Ty}, HasTy Th Γ e T → HasTy Th Γ e' T := by
   induction hs with
   | refl _ => exact fun h => h
   | head hstep _ ih => exact fun h => ih (preservation hΓ h hstep)
 
-/-- A value's ascribed refinements all evaluate true on it: `refineV` supplies
-them checked, `sub` only ever shrinks them (`Subtyping.refinements_mono`), and no
-other rule types a value at a refined type. -/
-theorem HasTy.value_refinements {Γ : List Ty} {v : Term} {W : Ty}
-    (h : HasTy Γ v W) :
-    v.IsVal → ∀ p ∈ W.peel.2, Predicate.eval v p = some (.bool true) := by
+/-- A value is in the base it is typed at, at its point in a reading, and its ascribed refinements
+all evaluate true on it: `lit` supplies the base, `refineV` supplies refinements checked, `sub`
+entails the supertype's at the point, and no other rule types a value at a refined type. -/
+theorem HasTy.value_refinements (R : Th.ValueReading) {Γ : List Ty} {v : Term} {W : Ty}
+    (h : HasTy Th Γ v W) :
+    v.IsVal → Th.inBase (R.pt v) W.peel.1 ∧ Term.refinementsHold W.peel.2 v = true := by
   induction h with
-  | lit l => intro _ p hp; cases l <;> simp [Lit.ty, Ty.peel] at hp
-  | lam _ _ _ => intro _ p hp; simp [Ty.peel] at hp
+  | lit l =>
+      intro _
+      rw [Ty.peel_of_not_refined (by cases l <;> rfl)]
+      exact ⟨R.lit_base l, rfl⟩
+  | lam _ _ _ => intro _; exact ⟨trivial, rfl⟩
   | var _ => intro hv; cases hv
   | app _ _ _ _ => intro hv; cases hv
   | letE _ _ _ _ => intro hv; cases hv
-  | tuple _ _ _ => intro _ p hp; simp [Ty.peel] at hp
+  | tuple _ _ _ => intro _; exact ⟨trivial, rfl⟩
   | proj _ _ _ => intro hv; cases hv
-  | variant _ _ _ _ => intro _ p hp; simp [Ty.peel] at hp
+  | variant _ _ _ _ => intro _; exact ⟨trivial, rfl⟩
   | caseE _ _ _ _ _ _ => intro hv; cases hv
   | cast _ _ _ _ _ => intro hv; cases hv
   | refineV _ _ hch _ _ _ ih =>
-      intro hv p hp
-      simp only [Ty.peel, List.mem_append] at hp
-      rcases hp with hp | hp
-      · exact eq_of_beq (List.all_eq_true.mp hch p hp)
-      · exact ih hv p hp
-  | sub _ hsub _ ih =>
-      intro hv p hp
-      exact ih hv p (hsub.refinements_mono p hp)
+      intro hv
+      obtain ⟨hbase, hrest⟩ := ih hv
+      refine ⟨hbase, ?_⟩
+      simp only [Ty.peel, Term.refinementsHold, List.all_append, Bool.and_eq_true] at hch hrest ⊢
+      exact ⟨hch, hrest⟩
+  | @sub Γ' e S W' _ hsub _ ih =>
+      intro hv
+      obtain ⟨hbase, hrest⟩ := ih hv
+      rw [← R.allHold_eq hv] at hrest ⊢
+      rcases subtyping_peel_inv hsub with ⟨hent, hb⟩ | ⟨_, hent⟩
+      · exact ⟨hb.inBase_mono (Ty.peel_fst_not_refined _) (Ty.peel_fst_not_refined _) hbase,
+          hent _ hbase hrest⟩
+      · exact hent _ hbase hrest
 
-/-- **Refinement soundness**: a closed term of refined type that evaluates
-to a value satisfies every refinement — the cast is the only door, and the
-`castV` step checks exactly this set. -/
-theorem refinement_soundness {e v : Term} {T : Ty} {refinements : List Predicate}
-    (h : HasTy [] e (.refined T refinements)) (hs : Term.Steps e v)
+/-- **Refinement soundness**: in a theory that reads values, a closed term of refined type that
+evaluates to a value satisfies every refinement. The relation adds a refinement only where the
+theory entails it at the value's point, and the `castV` step checks the rest. -/
+theorem refinement_soundness (R : Th.ValueReading) {e v : Term} {T : Ty}
+    {refinements : List Predicate}
+    (h : HasTy Th [] e (.refined T refinements)) (hs : Term.Steps e v)
     (hv : v.IsVal) : Term.refinementsHold refinements v = true := by
   have hty := preservation_star hs (by simp) h
-  have hcl := hty.value_refinements hv
-  unfold Term.refinementsHold
-  rw [List.all_eq_true]
-  intro p hp
-  have := hcl p (by simp [Ty.peel]; exact .inl hp)
-  rw [this]
-  rfl
+  have hcl := (hty.value_refinements R hv).2
+  simp only [Ty.peel, Term.refinementsHold, List.all_append, Bool.and_eq_true] at hcl ⊢
+  exact hcl.1
 
 /-! ## Case-binder soundness -/
 
@@ -1049,9 +1039,9 @@ naive statement there needs that extension (recorded in `Term.lean`'s module
 docs as a later increment). -/
 theorem case_binder_sound {Γ : List Ty} {v : Term} {tag : FieldKey}
     {tags : List (FieldKey × Ty)}
-    (h : HasTy Γ (.variant tag v) (.variant tags))
+    (h : HasTy Th Γ (.variant tag v) (.variant tags))
     (hv : (Term.variant tag v).IsVal) :
-    ∃ T, lookupBy tags tag = some T ∧ HasTy Γ v T := by
+    ∃ T, lookupBy tags tag = some T ∧ HasTy Th Γ v T := by
   obtain ⟨tag', w, T, heq, hlk, hty⟩ :=
     h.canonical_variant hv tags (by simp [Ty.peel])
   injection heq with h1 h2

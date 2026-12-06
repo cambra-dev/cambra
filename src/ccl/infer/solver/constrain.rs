@@ -3224,10 +3224,26 @@ fn constrain_refined(
     // The refinements rhs requires that no transported lhs layer matches (by
     // `Refinement`'s structural `PartialEq`). The deficit keeps the *untransported* rhs
     // refinements, since the recursive constraint below carries `sr` for them.
+    //
+    // A requirement the lhs layers imply structurally is supplied too: read as a disjunction,
+    // each disjunct of the lhs layers implies one of the requirement's, the relation a join
+    // absorbs a disjunct by (`src/ccl/design/type-inference.md`, "A positive merge joins
+    // refinements by disjunction").
+    let mut held: Option<Vec<super::compact::JoinDisjunct>> = None;
     let deficit: RefinementSet = rrefs
         .iter()
         .zip(&rrefs_in_ambient)
-        .filter(|(_, forced)| !lrefs_in_ambient.contains(forced) && !guard.contains(forced))
+        .filter(|(_, forced)| {
+            if lrefs_in_ambient.contains(forced) || guard.contains(forced) {
+                return false;
+            }
+            let held = held.get_or_insert_with(|| {
+                super::compact::JoinDisjunct::of_set(
+                    &lrefs_in_ambient.iter().chain(guard).cloned().collect(),
+                )
+            });
+            !super::compact::entails_structurally(solver, held, forced)
+        })
         .map(|(r, _)| r.clone())
         .collect();
     // `0..𝑛` is the `Int`s from 0 up to and excluding `𝑛`, so a refined `Int` or wider range
@@ -4498,7 +4514,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::ccl::infer::solver::test_helpers::{record, refined, variant};
+    use crate::ccl::infer::solver::test_helpers::{above, record, refined, variant};
     use crate::ccl::infer::solver::{coalesce_compact, compact_type, fresh_var, fun, prim};
     use crate::ccl::subst::Subst;
     use crate::ccl::{
@@ -5363,15 +5379,16 @@ mod tests {
     fn a_guarded_bound_checks_each_lower_bound_under_its_guard() {
         let solver = &mut Solver::new();
         // {Int | p} <: ?a <: Int, then {?a | q} <: {Int | p}: the lower bound already carries p.
-        // A later lower bound {Int | r} carries neither, so `{Int | r, q} <: {Int | p}` fails.
-        let (p, q, r) = (1, 2, 3);
+        // A later lower bound {Int | r} carries neither, so `{Int | r, q} <: {Int | p}` fails:
+        // `_ > 1` and `_ > 2` do not imply `_ > 3`, so the solver cannot prove it either.
+        let (p, q, r) = (3, 2, 1);
         let a = fresh_var(solver, 0);
         let mut cache = ConstrainCache::new();
-        constrain_subtype(solver, &refined(prim(BaseType::Int), p), &a, &mut cache).unwrap();
-        let rhs = refined(prim(BaseType::Int), p);
-        constrain_subtype(solver, &refined(a.clone(), q), &rhs, &mut cache).unwrap();
+        constrain_subtype(solver, &above(prim(BaseType::Int), p), &a, &mut cache).unwrap();
+        let rhs = above(prim(BaseType::Int), p);
+        constrain_subtype(solver, &above(a.clone(), q), &rhs, &mut cache).unwrap();
         assert!(matches!(
-            constrain_subtype(solver, &refined(prim(BaseType::Int), r), &a, &mut cache),
+            constrain_subtype(solver, &above(prim(BaseType::Int), r), &a, &mut cache),
             Err(ConstrainError::Mismatch { .. })
         ));
     }
@@ -5380,15 +5397,15 @@ mod tests {
     fn a_guarded_bound_reaches_a_lower_bound_recorded_before_it() {
         let solver = &mut Solver::new();
         // {Int | r} <: ?a first: recording {?a | q} <: {Int | p} checks it at once.
-        let (p, q, r) = (1, 2, 3);
+        let (p, q, r) = (3, 2, 1);
         let a = fresh_var(solver, 0);
         let mut cache = ConstrainCache::new();
-        constrain_subtype(solver, &refined(prim(BaseType::Int), r), &a, &mut cache).unwrap();
+        constrain_subtype(solver, &above(prim(BaseType::Int), r), &a, &mut cache).unwrap();
         assert!(matches!(
             constrain_subtype(
                 solver,
-                &refined(a.clone(), q),
-                &refined(prim(BaseType::Int), p),
+                &above(a.clone(), q),
+                &above(prim(BaseType::Int), p),
                 &mut cache
             ),
             Err(ConstrainError::Mismatch { .. })
@@ -5400,19 +5417,19 @@ mod tests {
         let solver = &mut Solver::new();
         // ?b <: ?a, then {?a | q} <: {Int | p}: the guarded bound is recorded on ?b too, so a
         // lower bound reaching ?b is checked under the guard.
-        let (p, q, r) = (1, 2, 3);
+        let (p, q, r) = (3, 2, 1);
         let (a, b) = (fresh_var(solver, 0), fresh_var(solver, 0));
         let mut cache = ConstrainCache::new();
         constrain_subtype(solver, &b, &a, &mut cache).unwrap();
         constrain_subtype(
             solver,
-            &refined(a.clone(), q),
-            &refined(prim(BaseType::Int), p),
+            &above(a.clone(), q),
+            &above(prim(BaseType::Int), p),
             &mut cache,
         )
         .unwrap();
         assert!(matches!(
-            constrain_subtype(solver, &refined(prim(BaseType::Int), r), &b, &mut cache),
+            constrain_subtype(solver, &above(prim(BaseType::Int), r), &b, &mut cache),
             Err(ConstrainError::Mismatch { .. })
         ));
     }
