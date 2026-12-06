@@ -708,6 +708,7 @@ fn a_family_parameter_is_opaque_in_its_function() {
 /// uses an application of it as, at each value: a group of a group-by, whose domain differs by
 /// key, is a collection of `Int`. The bound may stand alone or in a group, a kind may name its
 /// value, a `forall` states the bound as a `def` does, and one `forall` may bound two families.
+/// A use's values keep their own type below the bound: a group of one literal sums as itself.
 #[rstest]
 #[case::one_call(
     indoc! {r#"
@@ -747,6 +748,13 @@ fn a_family_parameter_is_opaque_in_its_function() {
         total(groupby([1, 2, 3], \x -> x > 1)) + total(groupby([4, 5], \x -> x > 4))
     "#},
     15
+)]
+#[case::a_polymorphic_annotation_at_one_literal(
+    indoc! {r#"
+        total: forall (K, V: K => Type) FullMap(K, V) => Int requires forall (k: K) V(k) <: _ |=> Int = \g -> sum([sum(grp) for grp in g])
+        total(groupby([1], \x -> x > 1))
+    "#},
+    1
 )]
 #[case::two_families_in_one_group(
     indoc! {r#"

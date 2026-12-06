@@ -441,16 +441,18 @@ whose it is, relative to the cutoff:
 | at or below the cutoff: an enclosing definition's | itself |
 
 The clone's pin against the use's instantiation type ties each fresh variable to the use's types
-where the parameter stands in the signature. A member parameter is defined instead: once the pin
-has settled the requirement's operands, `specialize_use` equates its variable with the instance's
+where the parameter stands in the signature. A member parameter is defined instead: once the pin has
+settled the requirement's operands, `specialize_use` equates its variable with the instance's
 associated type at those operands (`InstanceTable::associated_at`), so what the definition typed
 through it reads that type in the clone. A member whose operands the pin leaves open, as in a clone
-inside a definition still generic, stays the variable the clone's reset obligations settle. A `Poly` with a body binds at its annotation, so the
-pin is one way, clone below use ([type-inference.md, "Specialization scope and
-lifecycle"](type-inference.md#specialization-scope-and-lifecycle), step 5). Where it stands only in
-a bound, as for a parameter `x <: T`, the variable takes the types flowing in through the pinned
-parameter. No per-use table is kept: cloning re-mints node identities, so a table keyed by a use's
-`NodeId` would miss the uses inside a clone.
+inside a definition still generic, stays the variable the clone's reset obligations settle. A `Poly`
+with a body binds at its annotation, so the clone is pinned one way, clone below use, and the
+clone's instance of the annotation both ways ([type-inference.md, "Specialization scope and
+lifecycle"](type-inference.md#specialization-scope-and-lifecycle), step 5): the annotation is where
+the parameters stand, and a lambda checked against it may leave them out of its own type. Where a
+parameter stands only in a bound, as for a parameter `x <: T`, the variable takes the types flowing
+in through the pinned parameter. No per-use table is kept: cloning re-mints node identities, so a
+table keyed by a use's `NodeId` would miss the uses inside a clone.
 
 Each of the binding's own parameters with a bound is below it in the clone, `𝛼 <: 𝐵[𝛼/𝑃]`, as at an
 instantiation. The definition checked alone discharges an edge through a parameter's bound without
