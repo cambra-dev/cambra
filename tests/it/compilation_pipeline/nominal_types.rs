@@ -11,7 +11,7 @@ use cambra::ccl::FieldKey;
 use cambra::interpreter::Value;
 
 use super::helpers::{
-    check_compile_error, check_program_scalar, check_scalar, make_record, make_tuple,
+    check_compile_error, check_program_scalar, check_scalar, check_sink, make_record, make_tuple,
 };
 use super::modules::{compile_errors, program, report_count};
 
@@ -686,6 +686,54 @@ fn values_of_one_nominal_type_join_to_it() {
         "#},
         ctor("rect", make_tuple(&[Value::int(2), Value::int(3)])),
     );
+}
+
+/// Two values built by one constructor join to a value known to be built by it, at the joined
+/// payload type: a `match` over the join reads that, and so does an unwrap, which takes only a
+/// value known to be `Option::some`.
+#[rstest]
+#[case::literal_payloads_matched(
+    indoc! {"
+        out = test_sink()
+        c = 1 > 0
+        o = Option::some(1) if c else Option::some(2)
+        t = match o:
+                case Option::some(v):
+                    v
+                case Option::none:
+                    0
+        out << t
+    "},
+    "[(): 1]"
+)]
+#[case::computed_payloads_matched(
+    indoc! {"
+        out = test_sink()
+        i = 2
+        o = Option::some(i) if i > 1 else Option::some(i + 10)
+        t = match o:
+                case Option::some(v):
+                    v
+                case Option::none:
+                    0
+        out << t
+    "},
+    "[(): 2]"
+)]
+#[case::literal_payloads_unwrapped(
+    indoc! {"
+        out = test_sink()
+        c = 1 > 0
+        o = Option::some(1) if c else Option::some(2)
+        out << o!
+    "},
+    "[(): 1]"
+)]
+fn a_join_of_one_constructor_is_known_to_be_built_by_it(
+    #[case] code: &str,
+    #[case] expected: &str,
+) {
+    check_sink(code, expected);
 }
 
 /// A nominal value inside a product joins component by component, in a tuple and in a

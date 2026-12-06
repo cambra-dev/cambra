@@ -119,8 +119,20 @@ pub(super) struct CoalesceCtx {
     /// Pass-scoped predicate-rewrite memo: keeps every refinement occurrence
     /// that entered the coalesce walk sharing one predicate `Rc` sharing a
     /// single coalesced `Rc` on the way out, instead of splitting into one
-    /// independently-coalesced copy per node. See [`PredMemo`].
-    pred_memo: PredMemo,
+    /// independently-coalesced copy per node. See [`PredMemo`]. A refinement's predicate is
+    /// keyed by the base it stands on, which it is typed at; a held term stands on none.
+    pred_memo: PredMemo<Option<Type>>,
+    /// The predicates this walk rebuilt whose element reads the base retyped
+    /// ([`coalesce_type_predicates_go`]). `pred_memo` keeps each one alive for the rest of the
+    /// pass, so an address here names one rebuilt predicate.
+    rebased_predicates: std::collections::HashSet<crate::ccl::PredicateId>,
+    /// Each closed predicate [`typed_at_base`] has typed, by allocation: the base it stands on,
+    /// and the refinement it is there, `None` where it types at none. The first entry keeps the
+    /// allocation alive.
+    typed_at_bases: HashMap<
+        crate::ccl::PredicateId,
+        Vec<(crate::ccl::Refinement, Type, Option<crate::ccl::Refinement>)>,
+    >,
     /// The coalesced predicates made from each origin ([`crate::ccl::ccl_utils::derivation_origin`]), the
     /// origin kept alive beside them: copies of one predicate a transport made apart coalesce
     /// apart, and one equal to a predicate already here takes its allocation instead
@@ -1507,6 +1519,8 @@ pub(super) fn coalesce_pass(
         lambda_params: Vec::new(),
         errors: Vec::new(),
         pred_memo: PredMemo::new(),
+        rebased_predicates: std::collections::HashSet::new(),
+        typed_at_bases: HashMap::new(),
         coalesced_by_origin: HashMap::new(),
         discarding: false,
         specializing: Vec::new(),
@@ -3787,16 +3801,19 @@ fn use_instance_function(expr: &mut Expr, instance: &TraitInstance, ctx: &mut Co
 /// which is possible because the memo is a handle, so reaching it needs only
 /// `&ctx` and the callback can re-enter it through `coalesce_node`'s own recursion.
 ///
-/// **Why `C = ()`** (see [`PredMemo`]'s note on what `C` is). `coalesce_node` is
-/// level- and scope-dependent, so declaring no context means: for two occurrences
-/// of one shared `Rc` reached under different scopes, whichever the walk reaches
-/// first wins. That is sound here
+/// **Why the context is the base alone** (see [`PredMemo`]'s note on what `C` is).
+/// `coalesce_node` is level- and scope-dependent, so leaving those out of the context
+/// means: for two occurrences of one shared `Rc` reached under different scopes,
+/// whichever the walk reaches first wins. That is sound here
 /// because sharing means *literally the same term with the same inference
 /// variables*: resolution reads those variables out of the one live constraint
 /// graph, so both occurrences would resolve identically and the first result is
 /// the only result. It is the converse that must not happen — two refinements
 /// that should resolve differently must not share an `Rc` — which holds because a
 /// shared `Rc` is only ever created by copying one occurrence of one refinement.
+/// The base is not read from the graph: two occurrences of one predicate can stand on two
+/// bases, and the predicate is typed at each (`src/ccl/design/type-inference.md`, "A
+/// predicate is typed at its base").
 ///
 /// Contrast constraint *emission*, where the same reasoning fails: it is
 /// parameterized by a domain minted per occurrence, so it must run at each one and
@@ -3919,11 +3936,18 @@ fn coalesce_type_predicates_go(
             // which re-enters this same memo through `coalesce_node` →
             // `coalesce_type_predicates`.
             let memo = ctx.pred_memo.clone();
-            let base = inner.clone();
+            let base = (**inner).clone();
+            let at = Some(base.clone());
+            // Stands in for each refinement dropped below, which the set then leaves out.
+            let dropped = Rc::new(Expr::throwaway(TypedExprNode::Lit(crate::ccl::Lit::Bool(
+                true,
+            ))));
+            let mut dropping = false;
             refinements.rewrite_each(|_, r| {
                 let entered = Rc::clone(&r.predicate);
                 let this = r.clone();
-                memo.rebuild(r, &(), |pred| {
+                let mut rebased = false;
+                memo.rebuild(r, &at, |pred| {
                     let input = std::cell::OnceCell::new();
                     let repeats = ctx.predicates_in_progress.iter().any(|prior| {
                         *prior == this
@@ -3940,13 +3964,45 @@ fn coalesce_type_predicates_go(
                     coalesce_node(solver, pred, level, ctx);
                     ctx.in_held -= 1;
                     ctx.predicates_in_progress.pop();
-                    crate::ccl::ccl_utils::type_element_reads_from_base(pred, &base);
+                    rebased = crate::ccl::ccl_utils::type_element_reads_from_base(pred, &base);
                     true
                 });
+                if rebased {
+                    ctx.rebased_predicates.insert(Rc::as_ptr(&r.predicate));
+                }
+                let rebased = ctx.rebased_predicates.contains(&Rc::as_ptr(&r.predicate));
                 crate::ccl::ccl_utils::record_derivation(solver, &entered, &r.predicate);
                 *r = scope.close(solver, r);
+                // **A predicate is typed at its base**, once the stamp pass has resolved it.
+                // Where the base types the element's reads as they were, inference typed the
+                // predicate there. Where it does not, the rest of the predicate was typed at
+                // another element type: it is typed at this one, or the refinement is dropped
+                // (`src/ccl/design/type-inference.md`, "A predicate is typed at its base"). A
+                // discarded definition's types are dropped with it, so it keeps its predicates,
+                // and so does a run that failed to resolve one, which reports that failure.
+                if rebased
+                    && ctx.pass == Pass::Stamp
+                    && !ctx.discarding
+                    && resolved_whole(&r.predicate)
+                {
+                    match typed_at_base(solver, ctx, r, &base) {
+                        Some(typed) => *r = typed,
+                        None => {
+                            *r = crate::ccl::Refinement::sharing(&dropped);
+                            dropping = true;
+                            return;
+                        }
+                    }
+                }
                 share_with_its_origin(solver, ctx, r);
             });
+            if dropping {
+                refinements.retain(|r| !Rc::ptr_eq(&r.predicate, &dropped));
+                if refinements.is_empty() {
+                    let bare = std::mem::replace(&mut **inner, Type::Hole);
+                    *ty = bare;
+                }
+            }
         }
         Type::Fun {
             fun_kind,
@@ -4007,7 +4063,7 @@ fn coalesce_type_predicates_go(
         Type::FamilyApp(app) => {
             let memo = ctx.pred_memo.clone();
             for arg in &mut app.args {
-                memo.rebuild(arg, &(), |term| {
+                memo.rebuild(arg, &None, |term| {
                     ctx.in_held += 1;
                     coalesce_node(solver, term, level, ctx);
                     ctx.in_held -= 1;
@@ -4031,7 +4087,7 @@ fn coalesce_type_predicates_go(
         // and it leaves closed against the functions entered.
         Type::WitnessProjection(p) => {
             let memo = ctx.pred_memo.clone();
-            memo.rebuild(p, &(), |term| {
+            memo.rebuild(p, &None, |term| {
                 ctx.in_held += 1;
                 coalesce_node(solver, term, level, ctx);
                 ctx.in_held -= 1;
@@ -4069,6 +4125,54 @@ fn coalesce_type_predicates_go(
             .types_mut()
             .for_each(|t| coalesce_type_predicates_go(solver, t, level, ctx, scope)),
     }
+}
+
+/// Whether coalescing resolved `e` whole: no slot holds an inference variable and every
+/// instance is chosen. A run that succeeds resolves every predicate whole, as its post-inference
+/// check requires (`check_fully_typed`), so a predicate that is not belongs to a run that failed.
+fn resolved_whole(e: &Expr) -> bool {
+    let mut whole = !matches!(
+        e.node,
+        TypedExprNode::TraitFn { .. } | TypedExprNode::Method { .. }
+    );
+    e.walk_type_slots(|ty| whole = whole && !crate::ccl::subst::type_contains_infer(ty));
+    whole && !e.any_child(|c| !resolved_whole(c))
+}
+
+/// `r`, a closed refinement, typed at `base`: itself where it types there by Check's rule for a
+/// slot's predicate, a copy typed by a run of its own where it does not, and `None` where neither
+/// types it (`src/ccl/design/type-inference.md`, "A predicate is typed at its base"). One answer
+/// per allocation and base.
+fn typed_at_base(
+    solver: &mut Solver,
+    ctx: &mut CoalesceCtx,
+    r: &crate::ccl::Refinement,
+    base: &Type,
+) -> Option<crate::ccl::Refinement> {
+    let at = ctx.typed_at_bases.entry(r.predicate_id()).or_default();
+    if let Some((_, _, typed)) = at.iter().find(|(_, b, _)| b == base) {
+        return typed.clone();
+    }
+    let typed = if super::check::predicate_types_at(base, &r.predicate, &ctx.instances) {
+        Some(r.clone())
+    } else {
+        let _g = crate::ccl::provenance::enter(
+            r.predicate.node_id(),
+            "predicate.at_base",
+            crate::ccl::provenance::Nature::Machinery,
+        );
+        let mut copy = r.predicate.duplicate();
+        super::retype_predicate(&mut copy, base, &ctx.instances).then(|| {
+            let copy = Rc::new(copy);
+            crate::ccl::ccl_utils::record_derivation(solver, &r.predicate, &copy);
+            crate::ccl::Refinement::sharing(&copy)
+        })
+    };
+    ctx.typed_at_bases
+        .entry(r.predicate_id())
+        .or_default()
+        .push((r.clone(), base.clone(), typed.clone()));
+    typed
 }
 
 /// Point `r` at a coalesced predicate made from its origin that equals it and reads the same

@@ -8036,6 +8036,11 @@ impl RefinementSet {
         self.0.contains(r)
     }
 
+    /// Keep the refinements `keep` holds of, in their order.
+    pub fn retain(&mut self, keep: impl FnMut(&Refinement) -> bool) {
+        self.0.retain(keep)
+    }
+
     pub fn as_slice(&self) -> &[Refinement] {
         &self.0
     }

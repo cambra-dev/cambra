@@ -3449,20 +3449,24 @@ pub fn free_witnesses(expr: &Expr) -> BTreeSet<crate::ccl::ty::WitnessId> {
 /// the base carries refinements, and what a read has narrowing it is its own business — a
 /// nested filter's inner predicate sees the outer refinement and the base does not carry it
 /// yet. So only the part that says *which index* is taken from the base.
-pub(crate) fn type_element_reads_from_base(pred: &mut Expr, base: &Type) {
+///
+/// Whether an element read's type changed: the predicate's other slots were typed with the
+/// element at the type its reads had (`crate::ccl::infer::solve`, a refinement's predicate
+/// typed at its base). A projection's types follow its read's.
+pub(crate) fn type_element_reads_from_base(pred: &mut Expr, base: &Type) -> bool {
     /// `expr`'s own path if it reads the element, retyping every read at or below it.
-    fn go(expr: &mut Expr, base: &Type) -> Option<Vec<ProjKey>> {
+    fn go(expr: &mut Expr, base: &Type, changed: &mut bool) -> Option<Vec<ProjKey>> {
         match &mut expr.node {
             TypedExprNode::Var(n) if n.is_elem() => {
                 if let Some(t) = base_at(base, &[]) {
-                    take_index_from(&mut expr.ty, t);
+                    *changed |= take_index_from(&mut expr.ty, t);
                 }
                 return Some(Vec::new());
             }
             TypedExprNode::Apply { function, argument }
                 if matches!(&function.node, TypedExprNode::Proj(_)) =>
             {
-                let mut path = go(argument, base)?;
+                let mut path = go(argument, base, changed)?;
                 let TypedExprNode::Proj(key) = &function.node else {
                     unreachable!("guarded by the match arm")
                 };
@@ -3492,19 +3496,24 @@ pub(crate) fn type_element_reads_from_base(pred: &mut Expr, base: &Type) {
                 shadowed = names.iter().any(|n| n.is_elem());
             }
             crate::ccl::scope::ScopedItemMut::Child(child) if !shadowed => {
-                go(child, base);
+                go(child, base, changed);
             }
             _ => {}
         });
         None
     }
-    go(pred, base);
+    let mut changed = false;
+    go(pred, base, &mut changed);
+    changed
 }
 
-/// Re-base `slot` on `from`'s shape, keeping `slot`'s own refinements.
-fn take_index_from(slot: &mut Type, from: &Type) {
+/// Re-base `slot` on `from`'s shape, keeping `slot`'s own refinements. Whether `slot` changed.
+fn take_index_from(slot: &mut Type, from: &Type) -> bool {
     let refinements = slot.refinements().iter().cloned().collect();
-    *slot = Type::refined(from.peel_refinements().clone(), refinements);
+    let rebased = Type::refined(from.peel_refinements().clone(), refinements);
+    let changed = *slot != rebased;
+    *slot = rebased;
+    changed
 }
 
 /// The base at a projection path — the type a read of the element at that path has.

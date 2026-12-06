@@ -1780,7 +1780,7 @@ relevant distinction can reuse the wrong result.
 | --- | --- | --- |
 | `simplify` | `()` | The rewrite depends on the term |
 | `uniquify` | `()` | Shared occurrences preserve the same binding interpretation; copied subtrees are uniquified before copying |
-| `coalesce` | `()` | Shared occurrences are resolved under the walk's common graph and scope assumptions |
+| `coalesce` | `Option<Type>` | Shared occurrences are resolved under the walk's common graph and scope assumptions; a refinement's predicate is typed at its base, its context, and a held term has none |
 | `inline` | `()` | The substitution is fixed for the sweep; shadowed subtrees are skipped |
 | `subst` | `Subst` | Different substitutions must not share a result merely because the origin matches |
 | Planning | `Type` | Predicate compilation depends on the refinement's base type |
@@ -4249,13 +4249,57 @@ it is not treated as a concrete demand that selects one candidate.
 Refinement predicates also contain type slots. After resolving a predicate,
 `type_element_reads_from_base` types its element reads from the refined base, following
 projection paths through products. Updating only the element binder's occurrence would
-leave projection slots with stale witness names.
+leave projection slots with stale witness names. Where a read's type changes, the rest of the
+predicate is typed again at the base ([A predicate is typed at its
+base](#a-predicate-is-typed-at-its-base)).
 
 A proven lookup `xs[i]!` on a sum emits the same application constraint as any other proven
 lookup: `type(xs) <: (type(i) ⇒ ?r)`, with a funkind variable on the demand. The codomain receives
 one covariant constraint. The index type and witness reference constrain the domain; any
 unresolved domain comparison must remain valid when the bounds materialize. See
 [Apply is one-way](#apply-is-one-way) and [Data domains are invariant](#data-domains-are-invariant).
+
+#### A predicate is typed at its base
+
+Inference types a refinement's predicate where the refinement is made, with the element bound
+at the element type it is made at. Coalescing can carry the refinement to a wider base. A join
+keeps a predicate that both arms carry, and the joined base is wider than either arm's. The
+predicate still holds of every value either arm produces, but its slots were typed at one
+arm's element. `Option::some(1) if c else Option::some(2)` joins at `Option(Int)`, and the
+predicate kept from the first arm applies `ctor_is(Option::some)`, typed
+`Option(Int@1) ⇒ Bool`, to an element of `Option(Int)`.
+
+So a predicate is typed at the base it stands on. Coalescing first types the predicate's
+element reads from the base. If every read keeps its type, inference already typed the
+predicate at this base. If a read's type changes, the stamp pass types the predicate again,
+once it has resolved and closed it, so that the predicate and the base spell the enclosing
+functions' binders the same way:
+
+1. It checks the predicate at the base, by the rule the post-inference check applies to a
+   predicate in a type slot.
+2. If the check fails, coalescing types the predicate in a run of its own, as the function
+   `λ 𝑒 : base → predicate[__elem ↦ 𝑒]`. Each name the predicate reads is a parameter of the
+   run, bound at the type its occurrences record. The run instantiates every operator scheme
+   again, at the base, and keeps the types of the names the predicate reads, as the check
+   trusts every leaf.
+3. If the run fails as well, coalescing drops the refinement. The type without it is wider,
+   so it still holds of every value either arm produces.
+
+A name the predicate reads at two types, or only inside a type, has no single type to bind in
+the run. A reference to an outer refinement's element, or to an enclosing function's parameter,
+has nothing to bind it either. In these cases the run does not start, and the refinement is
+dropped.
+
+Two walks keep their predicates as they are. The walk of a discarded generalized definition
+([Checking a definition alone](#checking-a-definition-alone)) drops its resolved types with
+the definition, and its slots can still hold quantified variables and unchosen instances. A
+run that fails to resolve a predicate reports that failure where resolution raises it. A run
+that succeeds resolves every predicate whole, as its post-inference check requires.
+
+The outcome depends on the base, and one predicate can stand on two bases. The predicate memo
+keys a refinement's predicate by its base
+([Predicate memo contexts](#predicate-memo-contexts)), and each closed predicate is typed once
+per base.
 
 #### One rule for the solve and the check
 
