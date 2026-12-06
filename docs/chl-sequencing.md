@@ -1,0 +1,1213 @@
+# Proposed CHL rules for sequencing, time and termination
+
+This document proposes rules for three questions. When does an effect happen? In what order do
+effects happen? Which computations may not end? Nothing in this document is implemented.
+
+The status markers have the meanings in
+[How to read this document](chl-spec.md#how-to-read-this-document-status-markers).
+[Changes to other documents](#changes-to-other-documents) lists the sections that these rules
+replace.
+
+Each topic states its model first and its consequences after it. The model is the set of rules that
+define the constructs. A consequence is behavior that follows from those rules. Each consequence
+names the rules that it follows from.
+
+## The problem
+
+```python
+for order in shop::orders:
+    financial_client::authorize(order)
+    fulfill(order)
+    financial_client::charge(order)
+```
+
+Under [8.5 Ordering and concurrency](chl-spec.md#85-ordering-and-concurrency), these three calls are
+unordered, because no data passes between them. `charge` depends on `authorize`, but only at the
+bank. No data dependency in the program carries that dependency.
+
+Three other rules make order hard to see in the program text:
+
+- **Constructs that the program text does not mark can order a loop.** A write to a `Mut` declared
+  outside a loop orders the loop. An exception that leaves the body also orders the loop, even when
+  it is raised three calls down. The loop's text shows neither. See
+  [Ordered loops](chl-spec.md#ordered-loops).
+- **A top-level external call runs an unknown number of times.** Program start is an event, so a
+  call at a module's top level runs. Nothing says whether it runs once per process, once per
+  deployed version or once per restart.
+- **A loop can wait forever without saying so.** Suppose a first loop writes a `Mut` and iterates a
+  source that never ends. A second loop that continues the same `Mut` never starts.
+
+## Overview
+
+The proposal adds five mechanisms:
+
+- **Temporality anchors data and computation in time.** A computation is anchored when it waits,
+  directly or through other computations, for an event from outside the program. Data is anchored
+  when the computation that made it is anchored. The arrival of an element at a source is such an
+  event, and so is the end of a source's stream. Every event **happens before** the data and
+  computation that it anchors. All anchored data and computation **eventually happens**. A
+  computation can be anchored by zero or more events. A function that must run anchored requires the
+  capability `Temporal`. Anchored data implements the `Temporal` trait [Open]. Temporality
+  propagates from anchored data to every computation that uses it. Every element of a source's
+  stream is anchored. So a computation that uses such an element runs in a temporal context. A
+  computation that observes the world, affects the world or runs a transaction runs only in a
+  temporal context. See [Temporal positions](#temporal-positions).
+- **The context decides how statements compose.** Every context holds a `Concurrency` capability.
+  Its value is `sequential` or `concurrent`. Two statements written one after another run in written
+  order where the value is `sequential`. They run concurrently where the value is `concurrent`. See
+  [Sequential and concurrent contexts](#sequential-and-concurrent-contexts).
+- **`InOrder` marks a function whose calls its callers must order.** A function requires `InOrder`
+  when the order of its calls matters to its callers. `with concurrency::sequential():` creates an
+  `InOrder`. `with concurrency::unlimited():` removes it. A concurrent context holds no `InOrder`.
+  See [Which functions require `InOrder`](#which-functions-require-inorder).
+- **`await` marks where a program can wait forever.** In a sequential context, a statement waits for
+  the statement before it. In every context, a computation waits for the values that it uses. Where
+  the statement or value may never end, for example because it iterates a source that never ends,
+  the program text shows the wait with `await`. A deadline ends a block that may not end. See
+  [Termination](#termination).
+- **An external transaction runs a block of external calls to its end.** The block runs to its end
+  across crashes and reloads. It acquires the locks that its calls require. The design is deferred
+  to the next reload redesign. See [External transactions](#external-transactions).
+
+`with txn::begin():` is the new spelling of `with begin():`. With it, every `with` names the module
+that sets up its context. A transaction keeps its meaning. It also sets `sequential` for its body
+and requires `Temporal`. See [Transactions](#transactions).
+
+A `with` block changes only the context of its body. It sets `Concurrency`, and it supplies and
+removes capabilities. The order of the statements in the body follows from that context. No `with`
+block supplies `Temporal`. Using an anchored element supplies `Temporal`, because the element's
+temporality propagates to the computation that uses it. For example, each iteration of a `for` loop
+over a source's stream uses one element. See [Temporality propagates](#temporality-propagates).
+
+Ordering and `Temporal` are independent:
+
+| Operation | Context it needs | Requires `InOrder` | Requires `Temporal` |
+| --- | --- | --- | --- |
+| Writing a `Mut` | Sequential | No | No |
+| Observing the world | Either | No | Yes |
+| Affecting the world | Either | Depends on the API | Yes |
+
+## Sequential and concurrent contexts
+
+### The context model
+
+#### Juxtaposition
+
+**[Decided]**
+
+- **Every context holds a `Concurrency` capability.** Its value is `sequential` or `concurrent`. A
+  context is **sequential** where the value is `sequential`. A context is **concurrent** where the
+  value is `concurrent`.
+- **Statements written one after another in a block are juxtaposed.** The iterations of a loop are
+  juxtaposed in the same way, one for each position of the source. The elements of a comprehension
+  are juxtaposed in the same way too.
+- **In a sequential context, juxtaposed statements run in written order.** The program behaves as if
+  `𝑠₁` ended before `𝑠₂` started. This document writes that composition `𝑠₁ ; 𝑠₂`. The table below
+  says when each kind of statement ends.
+- **In a sequential context, a loop's iterations run in the position order of its source.**
+  [Ordered loops](chl-spec.md#ordered-loops) defines that order for each kind of source. A list uses
+  ascending index. A set or a map uses the order of its key type. A source uses arrival order. A
+  comprehension's elements use the same order.
+- **In a concurrent context, juxtaposed statements are unordered.** `𝑠₁` and `𝑠₂` run in either
+  order, interleaved or in parallel. This document writes that composition `𝑠₁ | 𝑠₂`.
+- **Data dependencies order effects in both contexts.** An effect whose inputs depend on the outputs
+  of another effect runs after that effect.
+- **`sequential` and `concurrent` define semantics.** The compiler need not keep them at run time.
+- **The run chooses parallelism in either context.** A parallel run must give a result that the
+  context allows. In a sequential context, the run executes statements in parallel only where it
+  proves that the result is the same as in written order.
+
+| Statement | Ends when |
+| --- | --- |
+| An external call that returns a reply | its reply has been saved ([durability.md](durability.md#a-call-made-outside-the-program)); without a timeout, the reply may never arrive ([Termination](#termination)) |
+| A call to a sink that sends no reply | the sink has released all of its input |
+| A `with txn::begin():` block | it has committed; its body must end ([Which waits are errors](#which-waits-are-errors)) |
+| A call to a function | every effect that it causes has ended |
+| A loop | every iteration has ended; a loop over an unbounded source may not end ([Termination](#termination)) |
+
+**[Tentative]** **Only a source whose positions are orderable has a position order.** A
+concatenation `a ++ b` has no position order. A map whose key type is not `Orderable` has none
+either. In a sequential context, a loop over such a source is an error if its body writes a `Mut`
+declared outside the loop. It is also an error if its body calls the world. Nothing fixes the order
+of those effects. If the body does neither, every order gives the same result, and the loop needs no
+order. To run one iteration at a time in any order, write the loop inside
+`with concurrency::limit(1):`. [Ordered loops](chl-spec.md#ordered-loops) already requires
+`Orderable` where the body writes a `Mut` declared outside the loop. This rule adds calls to the
+world.
+
+#### Where `Concurrency` comes from
+
+**[Decided]**
+
+- **`cambra run` gives a module's top level `concurrent`.**
+- **A function body starts with `sequential`, unless the function requires `Concurrency`.**
+- **A function that requires `Concurrency` takes its caller's value.** The requirement is always
+  written. It is never inferred. A trait requirement on a type parameter follows the same rule. See
+  [Writing requirements and effects](chl-spec.md#writing-requirements-and-effects).
+- **A `with` block sets `Concurrency` for its body.** It also supplies and removes capabilities. It
+  changes nothing else in the context.
+
+| Block | `Concurrency` in its body | Supplies to its body | Removes from its body |
+| --- | --- | --- | --- |
+| `with concurrency::sequential():` | `sequential` | a new `InOrder` | nothing |
+| `with concurrency::unlimited():` | `concurrent` | nothing | `InOrder`, `WriteLock(*)`, and writes to `Mut`s declared outside it |
+| `with txn::begin():` | `sequential` | `Transaction` and a new `InOrder` | `RunTransaction` |
+| `with external::begin():` | `sequential` | a new `InOrder`, and the locks its body requires | nothing |
+
+- **Every other block takes the `Concurrency` of the block around it.** Loop bodies take it. The
+  branches of an `if` or a `match` take it too.
+
+**[Tentative]** **A module whose top level requires `InOrder` is a script.** Where an `InOrder`
+holds, `Concurrency` is `sequential`. So a script's top level is `sequential`. The module states the
+requirement. The compiler does not infer it, because it changes the `Concurrency` of the top level.
+`requires Concurrency` is always written for the same reason. A command that runs a script once,
+such as `cambra exec` (a placeholder), gives the top level `sequential`, a new `InOrder` and
+`Temporal`. See [Anchors](#anchors). `cambra exec` refuses a module that does not require `InOrder`.
+`cambra run` gives a module's top level `concurrent` and no `InOrder`, so it refuses a script.
+
+#### Which functions require `InOrder`
+
+**[Decided]**
+
+- **`InOrder` is a capability.** `with concurrency::sequential():` supplies a new `InOrder` to its
+  body. `with txn::begin():` and `with external::begin():` also supply a new `InOrder` to their
+  bodies. `with concurrency::unlimited():` removes `InOrder` from its body. `cambra run` supplies no
+  `InOrder` to a module's top level.
+- **`requires InOrder` marks a function as meant to be called from a sequential context.** It is
+  part of the function's contract. The function's author chooses it. Neither `AffectWorld` nor
+  `ObserveWorld` implies it.
+- **`InOrder` is inferred like every requirement.** A function that calls a function that requires
+  `InOrder` also requires `InOrder`. The exception is a call inside a block that supplies an
+  `InOrder`.
+
+**[Open]** — which std APIs require `InOrder`. A proposed policy:
+
+| API | `InOrder` | `Temporal` | Reason |
+| --- | --- | --- | --- |
+| A write to a file at a path | Yes | Yes | The file's content depends on the order of writes. |
+| A sink that writes a feed to a file | No | Through the feed | The feed's positions order its elements. |
+| Append to an unordered log | No | Yes | Its lines need no order. |
+| A clock reading | No | Yes | It observes the world and affects nothing. |
+| A random value from the world | No | Yes | Its entropy comes from outside the program. |
+| A pseudo-random value from a seed | No | No | It is a function of its seed and does not require `ObserveWorld`. |
+| A cell read or write | No; it requires `Transaction` | Through the transaction | A transaction's body is sequential. |
+| A feed contribution | No | No | Contributions commute. |
+
+#### `Mut`s in a concurrent context
+
+**[Decided]**
+
+- **A concurrent context cannot declare or write a `Mut`.** A sequential block nested in a
+  concurrent block is still inside the concurrent block. So it cannot write a `Mut` declared outside
+  the concurrent block.
+- **A `Mut` parameter requires nothing.** Passing `&x` writes `x` at the call. So the rule above
+  applies at the call. See
+  [Discharging requirements and effects](chl-spec.md#discharging-requirements-and-effects).
+- **`Read(x)` and `Write(x)` stay in signatures.** They say which `Mut`s a function reads and
+  writes. Order does not depend on them.
+
+#### Transactions
+
+**[Decided]**
+
+- **`with txn::begin():` is the new spelling of `with begin():`.** `txn` names the module that
+  supplies `Transaction`. In the same way, `concurrency` names the module that sets `Concurrency`.
+- **A transaction's body starts with `sequential`.** In the body, the cells that the transaction
+  reads and writes behave as `Mut`s.
+- **A transaction requires `Temporal`.** A cell never supplies `Temporal`.
+- **A transaction supplies a new `InOrder` to its body.** The body runs its steps in written order.
+  A transaction is atomic, and it has no side effects. Its commit position places it among the other
+  transactions. So the steps in its body need no order from the context around it.
+
+#### Limits on a concurrent context
+
+**[Tentative]** `with concurrency::limit(𝑛):` works like `with concurrency::unlimited():`, with one
+difference. It allows at most `𝑛` statements, loop iterations and comprehension elements in progress
+at once. The `Concurrency` capability holds the limit, so a function that requires `Concurrency` can
+use it. The limit is a concurrency limit, and an external API can observe it. A limit on worker
+threads would be a parallelism limit. The run chooses parallelism.
+
+```python
+for req in server::requests:
+    with concurrency::sequential():
+        urls = parse_urls(http::get(req.index_url))
+        with concurrency::limit(8):
+            pages = [http::get(u) for u in urls]   # at most 8 gets at once
+        archive::store(pages)                      # after every get has ended
+```
+
+`with concurrency::limit(1):` is not `with concurrency::sequential():`. It runs one statement at a
+time, in any order. It holds no `InOrder`. It refuses writes to `Mut`s declared outside it.
+
+**[Open]** — whether a concurrent context nested in another one draws from the enclosing limit. A
+limit on calls to an external API needs it to. The slots can run out: every slot can be held by a
+statement that waits for a statement in a nested concurrent context. To prevent that, a waiting
+statement would lend its slot. A limit on the calls to one API counts those calls, not the
+statements that wait for them. So that limit may belong on the API, as a counted lock beside
+`ReadLock(𝑙)` and `WriteLock(𝑙)`.
+
+**[Open]** — a reading of the available parallelism. It is parallelism, not concurrency. A program
+needs it only to choose a concurrency limit. It changes when a deployment scales or reloads, so a
+value computed from it differs between runs. Like a clock reading, it would require `ObserveWorld`
+and `Temporal`.
+
+#### Two effects in one statement
+
+**[Tentative]** In a sequential context, a statement contains at most one sub-expression of these
+kinds: a write to a `Mut`, a call to a function that causes `AffectWorld`, and a call to a function
+that requires `ObserveWorld`. Suppose `f` and `g` both write `&total`, or both call out. Then
+`h(f(x), g(x))` is an error. Write the two calls as separate statements.
+
+Within a statement, three constructs order sub-expressions that have effects: short-circuit `and`,
+short-circuit `or` and conditional expressions. No other construct orders them. In
+`k in m.keys() and m[k]! > 0`, the guard makes the lookup valid.
+
+**[Open]** — whether a statement may hold two calls that can raise and cause nothing else.
+[Exceptions](chl-spec.md#exceptions) lets the first one written escape.
+
+### Consequences of the context model
+
+#### A sequential context
+
+**[Decided]** These follow from `;` and from the places that give `sequential`. See
+[The context model](#the-context-model).
+
+- **Pure statements can be reordered where no one can observe it.** The compiler can use dataflow
+  analysis to prove that a reordering does not change the result. It can then apply that reordering.
+- **Calls to the world run in written order.** In a sequential context, a call that causes
+  `AffectWorld` or requires `ObserveWorld` starts after the statement before it ends. This holds
+  whether or not the function requires `InOrder`. The compiler cannot prove that another order
+  leaves the world in the same state.
+- **A function's meaning does not depend on its caller, unless the function requires
+  `Concurrency`.** Its body starts with `sequential` wherever it is called.
+
+The opening example orders its calls with a block in the loop body:
+
+```python
+for order in shop::orders:
+    with concurrency::sequential():
+        financial_client::authorize(order)
+        fulfill(order)
+        financial_client::charge(order)
+```
+
+The loop is at the top level, so orders run concurrently. The block runs each order's three calls in
+written order. The block also makes each order a sequence of its own. See
+[Steps and jobs](#steps-and-jobs). Without the block, the loop body takes `concurrent` from the top
+level. Then, if `authorize` and `charge` require `InOrder`, the loop is an error, because a
+concurrent context holds no `InOrder`. If they do not require `InOrder`, the three calls run
+concurrently. A loop body that calls one function, such as `handle(order)`, needs no block, because
+a function body starts with `sequential`.
+
+#### A concurrent context
+
+**[Decided]** These follow from `|`, from the places that give `concurrent`, and from what
+`with concurrency::unlimited():` removes. See [The context model](#the-context-model).
+
+- **A concurrent context holds no `InOrder`.** `cambra run` supplies none to a module's top level.
+  `with concurrency::unlimited():` removes it from its body.
+- **`with concurrency::unlimited():` keeps every capability that it does not remove.**
+  `Transaction`, `Temporal` and `ReadLock(𝑙)` are examples.
+- **A call to a function is one statement, whatever its body holds.** The body has a context of its
+  own.
+- **In a concurrent context, nested loops all run their iterations concurrently.** A loop body takes
+  the `Concurrency` of the block around it.
+- **A concurrent block can read a `Mut` in scope.** The whole block runs at one point in the
+  enclosing sequence. So the `Mut` has one value throughout the block.
+- **A `with concurrency::sequential():` inside a concurrent block starts a new sequence.** Its steps
+  are ordered with each other. They are not ordered with any step outside the block. The block does
+  not restore what `with concurrency::unlimited():` removed.
+
+#### What `InOrder` guarantees
+
+**[Decided]** These follow from the places that supply and remove `InOrder`. See
+[Which functions require `InOrder`](#which-functions-require-inorder).
+
+- **A call to a function that requires `InOrder` is ordered with every other call that holds the
+  same `InOrder`.** Take a `with concurrency::sequential():` that creates an `InOrder`, and a call
+  that holds that `InOrder`. Every context between them is sequential, because a concurrent context
+  holds no `InOrder`. So each juxtaposition between them runs as `;`. Nesting inside some
+  `with concurrency::sequential():` is not enough. A `with concurrency::unlimited():` in between
+  removes the `InOrder`.
+- **A requirement for `InOrder` that reaches a concurrent context is an error.**
+- **Where an `InOrder` holds, `Concurrency` is `sequential`.** Three places give `concurrent`: the
+  top level under `cambra run`, `with concurrency::unlimited():` and `with concurrency::limit(𝑛):`.
+  None of them leaves an `InOrder` in its body. So `requires Concurrency, InOrder` means the same as
+  `requires InOrder`, and an author has no reason to write both. The pair appears when a call sets a
+  clause variable. Take a function that requires `Concurrency` and calls a parameter
+  `f: (𝐴 => 𝐵 requires 𝑅)`. The function requires `Concurrency, 𝑅`. A call that passes a step for
+  `f` sets `𝑅` to `InOrder`. That call runs where `Concurrency` is `sequential`. So the function
+  calls the step in order.
+- **`InOrder` does not set the order of statements.** A function body is sequential whether or not
+  the function requires `InOrder`. An inferred `InOrder` can cause an error at a concurrent context.
+  It changes nothing else.
+
+#### Steps and jobs
+
+**[Decided]** These follow from
+[Which functions require `InOrder`](#which-functions-require-inorder). A function's signature
+records whether its callers must order its calls:
+
+- **A step requires `InOrder`.** Its caller calls it where an `InOrder` holds. The call is ordered
+  with the other calls that hold the same `InOrder`.
+- **A job does not require `InOrder`.** A job calls its steps inside
+  `with concurrency::sequential():` or inside a transaction. Each of them creates a new `InOrder`
+  for the steps. The job's author declares that callers need not order the job against their other
+  effects.
+
+```python
+def pay(o: Order):             # a step: requires InOrder, inferred from bank::debit
+    bank::authorize(o)
+    bank::debit(o)
+
+def purchase(o: Order):        # a job
+    with concurrency::sequential():
+        pay(o)
+        ship(o)
+```
+
+Both bodies run in written order. The `with concurrency::sequential():` block decides the contract.
+It does not decide the order.
+
+In a sequential context, every call to the world is ordered, including a call to a job. In a
+concurrent context, calls to jobs run concurrently. Take two jobs that interact only through the
+world, such as `purchase` and a `send_receipt` written the same way. They are ordered only where a
+sequential context juxtaposes them.
+
+#### Loops
+
+**[Decided]** These follow from the juxtaposition of a loop's iterations. See
+[Juxtaposition](#juxtaposition).
+
+- **In a sequential context, a loop's iterations run in the position order of its source.** In a
+  concurrent context, they run concurrently. A comprehension evaluates its elements in the same way.
+- **In a concurrent context, a loop writes no `Mut` declared outside it, and its body does not
+  require `InOrder`.** The loop body takes `concurrent`. The body also lets no exception escape. See
+  [Exceptions and loop order](#exceptions-and-loop-order).
+- **A sequential context does not change a loop's result.** The compiler can run the iterations of
+  `total += x` in parallel where it proves that the result is the same.
+- **No loop needs a header that sets its order.** `with concurrency::unlimited():` around a loop
+  asserts that its iterations need no order. The compiler checks the assertion, because a concurrent
+  context refuses writes to `Mut`s declared outside it. A sequential context runs a loop's
+  iterations in order.
+- **A std function can order its calls like a loop.** Take a std function that requires
+  `Concurrency` and applies a function to each element of a collection. Where its caller is
+  sequential, the function orders its calls.
+
+**[Tentative]** A group-by gives order within each group of equal keys. It gives no order across
+groups:
+
+```python
+for sku -> reqs in groupby(requests, \r -> r.sku):   # SKUs run concurrently
+    with concurrency::sequential():
+        for r in reqs:                                 # in order within one SKU
+            reserve(r)
+```
+
+#### Transactions in sequential and concurrent contexts
+
+**[Decided]** These follow from the rules under [Transactions](#transactions).
+
+- **In a sequential context, two juxtaposed transactions commit in written order.** In a concurrent
+  context, two juxtaposed transactions stay unordered.
+- **A step called inside a transaction holds the transaction's `InOrder`.** A transaction body has
+  no side effects. An output inside it is sent only if the transaction commits. See
+  [Output outside the program](chl-spec.md#output-outside-the-program). So a transaction in a
+  concurrent context can call a step, and the step is ordered with the other steps in the body.
+- **A concurrent context inside a transaction writes no cell.** The transaction's cells behave as
+  `Mut`s. Concurrent writers of shared state each run their own transaction inside a concurrent
+  context.
+- **A configuration lookup reads a cell inside a transaction that an event triggered.** A cell never
+  supplies `Temporal`.
+
+#### Moving code into and out of functions
+
+**[Decided]** These follow from the places that give `sequential` and `concurrent`. See
+[Where `Concurrency` comes from](#where-concurrency-comes-from).
+
+- **Moving statements from a concurrent context into a function body orders them.** The body starts
+  with `sequential`. So the juxtaposition changes from `𝑠₁ | 𝑠₂` to `𝑠₁ ; 𝑠₂`. Every run of
+  `𝑠₁ ; 𝑠₂` in which `𝑠₁` ends is also a run that `𝑠₁ | 𝑠₂` allows. The move removes concurrency.
+  After the move, the program cannot produce a result that it could not produce before.
+- **Where `𝑠₁` may not end, the program text shows it.** In `𝑠₁ ; 𝑠₂`, `𝑠₂` waits for `𝑠₁`. In
+  `𝑠₁ | 𝑠₂`, `𝑠₂` does not wait for `𝑠₁`. So the move can create a wait on a loop, call or
+  membership test that may not end. That wait is written with `await`. See
+  [Marking what may not end](#marking-what-may-not-end). A loop moved from a module's top level into
+  a function body can need an `await` that it did not need before. The compiler reports the missing
+  `await`.
+- **A function that requires `Concurrency` keeps the meaning of the statements moved into it.** Its
+  body takes its caller's `Concurrency`. So statements moved out of a concurrent context stay
+  concurrent.
+- **A concurrent context shows the change.** Statements moved from a block in a concurrent context
+  into one function become one call. That call is one statement of the block. See
+  [A concurrent context](#a-concurrent-context).
+- **Moving statements from a function body into a concurrent context removes their order.** A call
+  to a step is then an error, because a concurrent context holds no `InOrder`. Calls to jobs run
+  concurrently, and the jobs' contracts allow that. See [Steps and jobs](#steps-and-jobs).
+
+**[Decided]** The language server has an action that extracts selected statements into a function.
+When the statements are in a concurrent context, the action writes `requires Concurrency` on the new
+function.
+
+## Exceptions
+
+### The exception model
+
+#### Marking a call that can raise
+
+**[Decided]** A call to a function that can raise is written with `try`, as in Swift:
+
+```python
+if enabled and try validate(req):
+    accept(req)
+```
+
+- **A call that can raise and is written without `try` is an error.** The rule covers a call through
+  a callback.
+- **`try` is required even where the compiler could infer it.** The marker shows the reader where
+  control can leave. `&` is required at a borrow in the same way.
+
+**[Tentative]** The `try` marker coexists with the `try:` handler block. See
+[Exceptions](chl-spec.md#exceptions). The token after `try` tells them apart. A `:` opens the block,
+and no expression starts with `:`. Inside the block, a call that can raise is still written with
+`try`. A call in Swift's `do` block works the same way.
+
+#### Exceptions and loop order
+
+**[Decided]** A loop whose body lets an exception escape runs only in a sequential context. In a
+concurrent context, such a loop is an error. A loop that writes a `Mut` declared outside it is an
+error there in the same way. A comprehension whose element lets an exception escape follows the same
+rule. The rule does not apply to an exception that the body catches.
+
+### Consequences of the exception model
+
+**[Decided]** These follow from the rules under [The exception model](#the-exception-model).
+
+- **In `enabled and try validate(req)`, `validate` can raise only where `enabled` is true.** The
+  exception propagates to the nearest enclosing `except` that matches it.
+- **A handler around a loop sees every iteration before the one that raised, and none after it.**
+
+Some programs need every iteration to run and every failure to be kept. Such a program calls a std
+function instead. This document calls it `try_each`, a placeholder. `try_each` applies a function
+that can raise to each element. It returns a collection over the same positions. Each position holds
+its element's result or exception:
+
+```python
+outcomes = try_each(orders, charge)    # one result or exception per order
+```
+
+Each failure is held at its element's position. Over an unbounded source, the collection is live.
+
+## Waits
+
+### The wait model
+
+#### What a computation waits for
+
+**[Tentative]** A computation **waits** for another computation when it cannot run before the other
+one ends. A computation can also wait for an event, such as the arrival of an element at a source.
+[Anchors](#anchors) defines events. A computation waits in only two ways:
+
+- **In `𝑠₁ ; 𝑠₂`, `𝑠₂` waits for `𝑠₁`.** This is juxtaposition in a sequential context. In a
+  sequential context, each iteration of a loop waits for the iteration before it in the same way.
+- **A computation that uses a value waits for the computation that makes the value.** This is data
+  dependence. It holds in both contexts.
+
+`𝑠₁ | 𝑠₂` adds no wait. In a concurrent context, only data dependence makes a computation wait.
+[Temporal positions](#temporal-positions) and [Termination](#termination) are both defined on this
+relation.
+
+#### What a computation uses
+
+**[Tentative]**
+
+- **Use is defined on the program after inlining, and before optimization.** So a call does not wait
+  for a pure argument that the function's body does not use. An optimization that removes a use,
+  such as rewriting `x - x` to `0`, does not remove the wait.
+- **A computation waits only for what it uses on the path that it takes.** A branch that is not
+  taken adds no wait.
+- **An element of a collection is made by the computation that stored it.** A computation that uses
+  an element waits for that computation. It does not wait for the other elements.
+- **A computation that uses the final value of a collection or a variable waits for its end.**
+
+These computations wait as follows:
+
+| Computation | Waits for |
+| --- | --- |
+| An iteration of a `for` loop or a comprehension, including everything in its body | The element that it iterates, whether or not the body uses the element |
+| An `if`, `match`, `and` or `or` | The condition, matched value or operands that select the path |
+| A call | Each argument that causes an effect, whether or not the body uses it |
+| A call through a function value that inlining does not resolve | The function value, as a `match` waits for the value that it matches |
+| The body of a closure | Each captured value that the body uses. The body runs at the position of the call |
+| A read of a `Mut` or a cell | The writes that it reads |
+| An aggregate such as `sum` or `len` | The end of its input |
+| A membership test that is false | The end of every position that could hold a match |
+| `await_final(x)` ([8.6 `await_final`](chl-spec.md#86-await_final)) | The end of every writer of `x` |
+
+A call's body runs only where each argument that causes an effect has ended without raising. So the
+call waits for that argument. [Exceptions](chl-spec.md#exceptions) orders the arguments that cause
+something in the same way.
+
+## Temporal positions
+
+### The temporal model
+
+#### Anchors
+
+**[Decided]**
+
+- **An event anchors the computations that it triggers.** A request that reaches a source is an
+  event. A startup event is also an event. An event happens before every computation that it
+  anchors. A computation is anchored by zero or more events.
+- **An external call, a reading and a transaction require `Temporal`.** `Temporal` holds where at
+  least one event anchors the computation.
+- **Iterating a collection whose keys are anchored discharges `Temporal`.** A source's stream is
+  such a collection. A `for` loop over it discharges `Temporal` for the loop body. A comprehension
+  over it discharges `Temporal` for the element. [Temporality propagates](#temporality-propagates)
+  extends this rule to every use of an element.
+- **`Temporal` is separate from `AffectWorld` and from `InOrder`.** No construct discharges
+  `AffectWorld`. See [Output outside the program](chl-spec.md#output-outside-the-program).
+- **"A collection's keys are anchored" and "a function requires `Temporal`" are two properties.**
+  [The `Temporal` trait and capability](#the-temporal-trait-and-capability) gives the mechanism for
+  each.
+- **No event anchors the top level.** std provides sources of startup events. `sys::started()` gives
+  an event for each start of the run. `sys::version_started()` gives an event for each deployed
+  version. Both names are placeholders.
+
+**[Tentative]** A module may require `Temporal` at its top level. The command that runs the module
+must then supply `Temporal`. A command that runs a script once, such as `cambra exec` (a
+placeholder), supplies it. `cambra run` starts a program that keeps running. It does not supply
+`Temporal`.
+
+#### Temporality propagates
+
+**[Tentative]**
+
+- **An event anchors every computation that waits for it, directly or through other computations.**
+  [Waits](#waits) defines what a computation waits for. So a computation runs after every event that
+  anchors it.
+- **A value is anchored by the events that anchor the computation that made it.** So temporality
+  propagates from a computation to the values that it makes, and from those values to every
+  computation that uses them.
+- **The end of a source's stream is an event.** An aggregate over the stream waits for the end. So
+  the end anchors the aggregate, even where the stream is empty.
+
+A function body waits for a parameter only where it uses the parameter:
+
+```python
+def notify(user, msg):
+    http::post(user.url, msg)    # anchored by the call's position, or by user
+
+def ping(user):
+    http::post("/ping", "")      # anchored only by the call's position
+```
+
+**[Tentative]** The checker proves `Temporal` for each effect on every path on which the effect
+runs. It tracks temporality in at least two ways:
+
+1. **Through domains.** Each iteration over a collection whose domain is temporal is anchored, as
+   under [The `Temporal` trait and capability](#the-temporal-trait-and-capability).
+2. **Within a body.** The checker follows the waits in a function body, and records whether each
+   value and statement is anchored on every path. Where branches merge, a value is anchored where
+   the condition is anchored, or where the value of every branch is anchored. A function's signature
+   records which parameters its result and each of its effects wait for. The checker infers these
+   parameters, as it infers a `causes` clause.
+
+**[Open]** — how a signature names the parameters that a function waits for. `Temporal` asks only
+whether at least one event anchors a computation, so a type need not say which events. Scheduling
+needs the events themselves, and the compiler derives them from the waits. A function's result and
+effects can wait for some of its parameters. Where such a parameter is anchored, it anchors them.
+One option names the parameters in the capability, as in `{x: X, y: Y} => Z causes Temporal(y)`.
+Without such a form, a signature that states a contract cannot say that an argument anchors the
+function's effects or its result.
+
+#### Positions are domains
+
+**[Tentative]** [Inputs from outside the program](chl-spec.md#inputs-from-outside-the-program)
+defines the position of an evaluation. At the top level, the position is the run's start. Each loop
+around the evaluation extends the position by one iteration.
+[3.7 Feed operator `<<`](chl-spec.md#37-feed-operator-) holds each contribution of a feed at its
+position. So a feed's keys are positions. This document treats a position as a domain. The top
+level's position is `()`. Each loop extends the enclosing position with the domain of the collection
+that it iterates.
+
+Two operations convert between control and data:
+
+- **Iteration turns data into control.** `for x in c` extends the position with a key of the domain
+  of `c`.
+- **`<<` and comprehension results turn control into data.** They store a value at the current
+  position. That position becomes a key of the collection's domain.
+
+#### The `Temporal` trait and capability
+
+**[Tentative]**
+
+```python
+trait Temporal(D)    # at least one event anchors every key of D
+```
+
+- **A collection `D |=> V` provides time where `Temporal(D)` holds.**
+- **The capability `Temporal` is `Temporal` of the current position.** `requires Temporal`, with no
+  argument, says that the caller's position must be temporal.
+
+Signatures use forms that the spec already has. A domain is a type parameter, as in
+`def both(D, a: D |=> Int, b: D |=> Int)`. See
+[6.3 Direction: collection types](chl-spec.md#63-direction-collection-types-decided). Trait
+requirements and capabilities share one `requires` clause. Requirements are inferred. Writing a
+requirement states a contract:
+
+```python
+@Builtin
+def post(url: String, body: String) -> String requires InOrder, Temporal, ObserveWorld
+    causes AffectWorld
+
+def notify_all(D, events: D |=> Event) requires Temporal(D):
+    for e in events:           # the position is extended by D, so the body is temporal
+        with concurrency::sequential():
+            notify(e)
+```
+
+The compiler derives the instances from the structure of a domain:
+
+| Domain | `Temporal` |
+| --- | --- |
+| A source's domain | Yes: std declares the instance for each source |
+| A position extension or product `(𝑃, 𝐷)` | If either side is temporal; the events that anchor both sides anchor a key |
+| A feed's domain, a sum over its sites' positions | If every site's position is temporal |
+| A refinement `{𝐷 \| 𝑝}` | If `𝐷` is temporal |
+| A group-by's domain, the group keys present in its input | If the input's domain is temporal; the events that anchor its group's elements anchor a key |
+| `()`, a literal range, a base type such as `String` | No |
+
+**[Open]** — whether the property is a trait. Instances on literal ranges and nominal types may be
+hard to keep out. The compiler can track the property itself instead. The capability, which
+signatures show, is the same either way.
+
+#### Declaring a source or a sink
+
+**[Tentative]** Opening a source and binding a sink are allowed at the top level. Neither happens at
+a point in time:
+
+- **Opening a source declares a stream.** The event that produced each element of the stream anchors
+  that element.
+- **Binding a sink sends each element of a feed at that element's position.** Each send is anchored
+  through data, so the feed's domain must be temporal. A sink bound to a feed that is fed at the top
+  level is an error.
+
+The spec gives opening a source `ObserveWorld` and binding a sink `AffectWorld`. These are the same
+effects as a reading and a call. See [7.3 Sources](chl-spec.md#73-sources). **[Open]** — whether
+`AffectWorld` and `ObserveWorld` split into a declaration and an occurrence, or whether the
+declarations get a requirement of their own.
+
+### Consequences of the temporal model
+
+#### When an anchored effect runs
+
+**[Decided]** These follow from the rules under [Anchors](#anchors).
+
+- **An effect runs after every event that anchors it.** It runs once at each position at which it is
+  evaluated. See [Positions are domains](#positions-are-domains).
+- **Pure code need not be anchored.** It gives the same result whenever it runs. So the compiler may
+  run it early, late or more than once. Time matters only where a value reaches an effect.
+- **The top level is not temporal.** A program that acts at startup iterates a source of startup
+  events:
+
+```python
+for _ in sys::started():
+    log::info("started")
+```
+
+#### How temporality propagates
+
+**[Tentative]** Temporality propagates in two ways:
+
+- **Through control.** In `for r in server::requests:`, the event that produced `r` anchors
+  everything in the body. This includes calls whose arguments do not mention `r`.
+- **Through data.** Suppose a feed is fed in that body and iterated elsewhere. The feed's
+  temporality propagates to its consumer's body too, although the consumer has its own control flow.
+
+```python
+run std::http(port="8080", method="POST", path="/buy") as server
+out: Feed(_)
+for r in server::requests:    # anchored by the event that produced r
+    purchase(parse(r))
+    out << tag(r)             # out holds this contribution at r's position
+for x in out:                 # each key of out is anchored by the event that produced its r
+    notify(x)                 # once per x, so once per r
+```
+
+No event anchors a literal collection. A loop over one at the top level is not anchored. A loop over
+one in an anchored body multiplies the positions, but it adds no events:
+
+```python
+for r in server::requests:
+    for u in urls:
+        http::get(u)          # once per (r, u), after the event that produced r
+```
+
+#### What the `Temporal` instances give
+
+**[Tentative]** These follow from the instances under
+[The `Temporal` trait and capability](#the-temporal-trait-and-capability). The rules reject these
+calls:
+
+```python
+purchase(fixed_order)          # error: purchase requires Temporal; position () is not temporal
+for u in ["a", "b"]:           # position 0..2: not temporal
+    with concurrency::sequential():
+        http::post(u, "")      # error
+```
+
+Suppose `out` in the example under [How temporality propagates](#how-temporality-propagates) were
+also fed at the top level. Then one of its sites would have the position `()`. The feed's domain
+would not be temporal, and the error would appear at `notify`.
+
+Temporality propagates through a function that preserves its argument's domain. The function's
+signature never mentions `Temporal`:
+
+```python
+def tagged(D, xs: D |=> T) -> D |=> (T, Tag): ...
+```
+
+`tagged(server::requests)` returns a collection over the source's domain. So iterating the result is
+anchored. An aggregate waits for the end of its input. So every event that anchors an element of the
+input anchors the aggregate, and so does the end of the source's stream. A call that uses the
+aggregate runs after all of those events. See [Temporality propagates](#temporality-propagates).
+
+## Termination
+
+### The termination model
+
+#### Bounded and unbounded collections
+
+**[Tentative]**
+
+- **A collection is bounded when the compiler knows that it ends.** A collection is unbounded when
+  it may stay open for as long as the program runs.
+- **A limit on the number of elements does not make a collection bounded.** An input limited to one
+  element can stay silent forever.
+- **A membership test on an unbounded collection can be true before the collection ends.** It is
+  true at the first match. It is false only once every position that could hold a match is final.
+
+#### What may not end
+
+**[Tentative]** A computation **may not end** when the compiler cannot show that it ends:
+
+- **A loop over an unbounded collection may not end.**
+- **An aggregate over an unbounded collection may not end.** A membership test on an unbounded
+  collection may not end either.
+- **`await_final(x)` may not end where a writer of `x` may not end.**
+- **A call may not end when its function's body may not end.**
+- **An external call with no timeout may not end.** Its reply can fail to arrive. An ergonomic API
+  sets a timeout itself, so its calls end and need no `await`. An API that causes `Hang` is a
+  low-level building block that leaves the timeout to its caller.
+- **A block may not end when it holds a loop, call or membership test that may not end.** The body
+  of a loop is a block. So a loop over a bounded collection may not end for the same reason.
+- **A computation may not end when it waits for a computation that may not end.**
+
+#### Marking what may not end
+
+**[Tentative]**
+
+- **A wait on a loop, call or membership test that may not end is written with `await`.**
+  [Waits](#waits) lists the two kinds of wait. The `await` goes on the loop, call or membership
+  test. A loop is written `await for`. A call is written `await f(x)`. A membership test is written
+  `await 𝑘 in 𝑐`.
+- **A wait on a block is a wait on each computation in the block.** Where one of them may not end,
+  it is written with `await`. The block is not marked. A loop over a bounded collection is not
+  marked either. A deadline block is no exception: the deadline ends the block, and the wait inside
+  it is still marked. See [Deadlines](#deadlines).
+- **`await` marks a point where the program can wait forever.** In the same way, `try` marks a point
+  where control can leave. See [Marking a call that can raise](#marking-a-call-that-can-raise).
+- **Each wait is marked once.** A computation that uses the value of an `await` waits too. So does
+  every later statement in a sequential context. Neither is marked again.
+- **A function whose body may not end causes `Hang`.** `Hang` is an effect. The compiler infers it
+  like every effect. The body need not hold an `await`. Nothing in the body waits for its last
+  statement, so a last statement that may not end is not marked. A call to the function may not end.
+  So a wait on the call is written `await f(x)`.
+- **A service's loop over its requests needs no `await`.** The top level under `cambra run` is
+  concurrent, so no statement waits for the loop. A loop nested in it needs no `await` either,
+  unless a computation uses a value that the nested loop makes. A script's top level is sequential.
+  There, a loop that may not end needs `await` when a statement follows it.
+- **A written signature can promise that every call ends.** `causes only` and `causes nothing` bound
+  the effects that the body may add. See
+  [Writing requirements and effects](chl-spec.md#writing-requirements-and-effects). A signature
+  whose bound leaves out `Hang` promises that every call ends. A request handler can promise a reply
+  this way.
+
+```python
+def deploy(build):
+    cluster::start(build)
+    await check_ready(build)     # waits for a ready report, which may never arrive
+    traffic::shift(build)
+```
+
+`deploy`'s body may not end, so `deploy` causes `Hang`. A wait on a call to it is written
+`await deploy(build)`.
+
+A batch command can wait for the end of standard input and then print a total:
+
+```python
+def print_total():
+    total := 0
+    await for line in stdin::lines:    # standard input may not end
+        total += parse_int(line)
+    io::print(total)                   # runs after standard input ends
+```
+
+The names `stdin::lines` and `io::print` are placeholders.
+
+A body whose last statement may not end holds no `await`:
+
+```python
+def serve(requests):
+    for req in requests:    # nothing in the body waits for this loop
+        handle(req)
+```
+
+`serve` causes `Hang`. A call to it at the top level under `cambra run` needs no `await`.
+
+A wait between iterations puts the `await` inside the loop body:
+
+```python
+def drain(primary, backup):
+    for conn in [primary, backup]:
+        await for msg in conn.messages:    # the iteration for backup waits for this loop
+            handle(msg)
+```
+
+The function body is sequential. So the iteration for `backup` waits for the iteration for
+`primary`. That iteration holds a loop over an unbounded collection, so the `await` goes on the
+inner loop. The outer loop iterates a bounded list, so it is not marked.
+
+#### Deadlines
+
+**[Tentative]**
+
+- **A deadline discharges `Hang`.** `with deadline(𝑡):` runs its block until the block ends or until
+  the time `𝑡`. If the block has not ended at `𝑡`, the block stops and raises `Timeout`. The block
+  ends either way, so it does not cause `Hang`. The spelling `with deadline(𝑡):` and the name
+  `Timeout` are placeholders.
+- **`await` is still written inside a deadline.** A wait inside the block may still not end. The
+  deadline ends the block, not the wait. In the same way, a call that can raise is still written
+  with `try` inside a `try:` block. See
+  [Marking a call that can raise](#marking-a-call-that-can-raise).
+- **Without a deadline, `Hang` reaches every caller.** A call that may not end makes the body that
+  holds it one that may not end. So `Hang` passes from each function to its callers until a deadline
+  discharges it. Nothing waits for a module's top level, so `Hang` needs no deadline there.
+- **A function whose signature leaves out `Hang` puts each computation that may not end under a
+  deadline.** A request handler that promises a reply does this for each call to a low-level API.
+
+```python
+def deploy(build):
+    cluster::start(build)
+    with deadline(minutes(10)):      # raises Timeout after 10 minutes
+        await check_ready(build)     # still marked inside the deadline
+    traffic::shift(build)
+```
+
+This `deploy` gives up after 10 minutes. It does not cause `Hang`. It causes `Raise(Timeout)`, so a
+call to it is written `try deploy(build)`. The name `minutes` is a placeholder.
+
+**[Open]** — how the program text shows where `Timeout` leaves a deadline block. `try` marks a call
+that can raise, and the block is not a call. The timeout can take effect wherever the block waits
+for something that has not ended. That includes a statement that is not marked, such as a last
+statement that nothing waits for.
+
+#### Which waits are errors
+
+**[Tentative]**
+
+- **A missing `await` is an error.** Report the loop, call or membership test, why it may not end,
+  and the computation that waits for it. At `sum(deposits)` in a balance reply, report "The reply
+  uses this sum. The sum needs all deposits, and the deposit endpoint can stay open. Write `await`
+  to wait for its end."
+- **A wait that can never end is an error.** A computation that waits for itself can never end. This
+  holds even over a finite source. For example, suppose `a` is a cell and `b` is seeded with
+  `await_final(a)`. If a writer of `a` needs `b`, the write waits for itself. Report the dependency
+  from the write, through the seed, and back to the writer. Apply the check only where the value is
+  demanded. A skipped operand of `and` or `or` adds no wait.
+- **A function whose signature promises that every call ends is an error if its body may not end.**
+  Report the loop, call or membership test that may not end, and the clause.
+- **A transaction body that may not end is an error.** This holds for `with txn::begin():` and for
+  `with external::begin():`. A transaction commits at the end of its body, so a body that may not
+  end would never commit. An external transaction holds its locks until its body ends, so a body
+  that may not end would hold them forever. Report the loop, call or membership test that may not
+  end, and the `with` block. Each loop, call or membership test in the body that may not end goes
+  under a deadline inside the body. See [Deadlines](#deadlines). The transaction can still wait for
+  a value from outside its body. It waits like any computation that uses a value, and the wait is
+  marked outside the body.
+
+**[Open]** — how a generic function states that its call may not end only for some arguments.
+`sum(xs)` waits for the end of `xs`, so it may not end only where `xs` is unbounded.
+[Temporality propagates](#temporality-propagates) asks the same question about anchoring: how a
+signature names the parameters that a function waits for. One form is a requirement
+`requires Completes(xs)`. A call whose argument is bounded satisfies it. A call written with `await`
+discharges it, and so does a call that nothing waits for. The requirement could first be inferred.
+It would gain a spelling if callers need to state it in a public contract.
+
+**[Open]** — whether `await_final(x)` becomes `await final(x)`. `await_final(x)` may not end, so
+under the rules above a wait on it would be written with `await`. `final(x)` would be a call that
+may not end where a writer of `x` may not end.
+
+### Consequences of the termination model
+
+#### A result that needs the end of its own input
+
+**[Tentative]** These follow from [Waits](#waits) and
+[Marking what may not end](#marking-what-may-not-end).
+
+- **A per-request reply that reads `total` after the credit loop waits for the end of the credit
+  loop.** This holds even when the replying loop iterates the same requests. The reply uses the
+  `total` that the credit loop makes, and the credit loop iterates an unbounded source. So the
+  credit loop is written `await for`. No reply is sent before the requests end.
+- **A reply from inside the credit loop can use the running total.** It waits for nothing that may
+  not end.
+- **A transaction can read a cell's snapshot while writers of the cell are live.** The snapshot
+  waits for nothing that may not end.
+- **A consumer of a whole live collection waits for its end.** A sum in a balance reply waits for
+  every deposit. So the sum is written `await sum(deposits)`. A filtered sum can end earlier. See
+  [When a group in an unbounded collection ends](#when-a-group-in-an-unbounded-collection-ends).
+- **A transaction that stores a whole collection consumes the collection's final value.** It waits
+  for the end of the collection, like any other consumer of the final value. The wait cannot be in
+  the transaction body, because the body must end. Where the collection may not end, a computation
+  outside the body takes its final value with `await`, and the body uses that value.
+
+#### Two loops writing the same variable
+
+**[Tentative]** Suppose a first loop writes a `Mut` and iterates an unbounded source. In a
+sequential context, a second loop that continues the history of the `Mut` waits for the first loop
+to end. Every write in the first loop precedes the first write in the second loop. This holds even
+when both loops receive the same requests. So the first loop is written `await for`:
+
+```python
+with concurrency::sequential():
+    total := 0
+    await for req in requests:    # requests may not end
+        total += req.credit
+    for req in requests:          # starts after the first loop ends
+        total -= req.debit
+```
+
+At the top level under `cambra run`, the second loop needs no `await`. Nothing waits for it.
+
+Without the first `await`, report at the first loop: "This loop iterates `requests`, which can stay
+open. The loop after it waits for this loop to end. Write `await for` to wait." Add a secondary
+label at the second loop. A helper that writes `&total` creates the same wait.
+
+Three other programs avoid the wait:
+
+- **A bounded first batch can seed a live second loop.** The first loop ends, so the second loop
+  starts.
+- **Two live loops with independent accumulators can both advance.**
+- **Two loops in a concurrent context can both write a cell (`Mut(Int, Txn)`).** Each update must be
+  inside `with txn::begin():`. Each transaction reads the value at its commit position. Either loop
+  can commit while the other loop still receives requests.
+
+To require each credit to be followed by its own debit in request order, put both updates in one
+loop.
+
+#### When a group in an unbounded collection ends
+
+**[Tentative]** The compiler infers from filters which inputs can contribute to a requested group.
+This includes filters inside a helper. The inference applies the membership rule under
+[Bounded and unbounded collections](#bounded-and-unbounded-collections) to a group.
+
+Take a ledger importer. It assigns each finite batch a receipt day at intake, and it keeps that day
+on retry. The ledger accepts a posting until two days after its posting day, inclusive.
+
+```python
+def admitted(batches):
+    [p for b in batches for p in b.postings if b.received_day <= p.day + 2]
+
+def daily_total(batches, account, day):
+    sum([p.amount for p in admitted(batches) if p.account == account and p.day == day])
+```
+
+For day 4, the filter gives `b.received_day <= 6`. Batches can run in any order. So a day-6 batch
+can contribute after a day-7 batch has been processed. The sum ends once two conditions hold:
+
+1. Every importer that can supply the account has finished supplying batches through day 6.
+2. The sum includes every qualifying posting from those batches.
+
+At that point, an empty group sums to zero. Grouping by `(account, day)` gives each present group
+the same condition for its end, while new groups can still appear.
+
+An importer can leave receipt day 6 open indefinitely. So the day-4 total may not end, and
+`daily_total` causes `Hang`. A caller that uses the total writes
+`await daily_total(batches, account, 4)`. The inference does not remove the effect. It lets the
+total end before the whole collection ends. Suppose a caller's signature promises a reply, and the
+checker cannot show that the adjustments importer progresses. The checker then reports "This day-4
+total waits for adjustments to finish supplying batches through receipt day 6."
+
+## External transactions
+
+**[Decided]** The direction below is decided. Its detailed design and its implementation are
+deferred until reloads need them.
+
+### The external transaction model
+
+- **An external transaction is a block of external calls that runs to its end.** It is not retried,
+  and it is not rolled back. After a crash, the run continues the block. During a reload, the old
+  version finishes the blocks that it has started. Computations that new events anchor run on the
+  new version.
+- **An external transaction sets `sequential` for its body and supplies a new `InOrder`.**
+- **Locks are capabilities.** `WriteLock(𝑙)` gives exclusive use of the lock `𝑙`. The dedicated
+  capability `ReadLock(𝑙)` gives shared use. A function that needs exclusion requires the
+  capability. In the same way, a function that reads a transactional variable requires `ReadTxn(x)`.
+  Both lock names are placeholders.
+- **A lock is named by a path, like a transactional variable.** The tops apply as they do for cells.
+  `WriteLock(*)` covers every lock. `WriteLock(inv::*)` covers every lock of the run `inv`. See
+  [6.9 Capabilities](chl-spec.md#69-capabilities).
+- **A lock is not a parameter of `AffectWorld` or `ObserveWorld`.**
+- **`with external::begin():` acquires its locks automatically.** It infers the locks that its body
+  requires, as a transaction infers its footprint. It acquires all of them, in a fixed order, before
+  the block starts. It holds them until the block ends.
+- **Readers share, and writers exclude.** Blocks that hold `ReadLock(𝑙)` run at the same time. A
+  block that holds `WriteLock(𝑙)` excludes every other block that holds either capability for `𝑙`.
+  For this reason, `with concurrency::unlimited():` keeps `ReadLock(𝑙)` in its body and removes
+  `WriteLock(𝑙)`. See [Where `Concurrency` comes from](#where-concurrency-comes-from).
+
+The working name is external transaction. The working spelling is `with external::begin():`. This
+document avoids the name "critical section", because it means a mutex to some readers and
+uninterruptible code to others.
+
+**[Open]** — how a program declares a lock. Also, whether a resource outside the program can back a
+lock. A lock file that another tool checks is such a resource.
+
+### Consequences of the external transaction model
+
+These follow from the rules under [The external transaction model](#the-external-transaction-model).
+
+- **An external transaction is not a `with txn::begin():` transaction.** It is neither retried nor
+  rolled back.
+- **An external transaction is the unit that a reload does not split.**
+- **Acquiring its locks cannot deadlock.** The block acquires every lock first, in a fixed order.
+  This is conservative two-phase locking.
+- **A block whose body requires no lock excludes no other block.** So concurrency is unchanged. Each
+  iteration of a loop runs its own block.
+
+```python
+def update_config(req) requires WriteLock(config_lock):
+    cfg = fs::read(config_path)
+    fs::write(config_path, apply(cfg, req))
+
+for req in server::requests:
+    with external::begin():      # acquires WriteLock(config_lock) before it starts
+        update_config(req)
+    audit::record(req)           # outside the block, so it holds no lock
+```
+
+Two requests run their `fs::read` and `fs::write` of the configuration one at a time. So no update
+is lost.
+
+## Changes to other documents
+
+- [Collections are unordered](chl-spec.md#collections-are-unordered) and
+  [Ordered loops](chl-spec.md#ordered-loops): an ordered loop occurs only in a sequential context. A
+  loop whose body lets an exception escape is an error in a concurrent context. No loop has a header
+  that sets its order.
+- [Evaluation order is unspecified](chl-spec.md#evaluation-order-is-unspecified) and
+  [8.5 Ordering and concurrency](chl-spec.md#85-ordering-and-concurrency): program start is not an
+  event. In a sequential context, juxtaposed statements run in written order. In a concurrent
+  context, they run concurrently. A module's top level is concurrent. A sequential context also
+  orders effects that share no data. Within a statement, at most one sub-expression has an effect
+  that a sequential context orders.
+- [Inputs from outside the program](chl-spec.md#inputs-from-outside-the-program): a reading requires
+  `Temporal`. So the top-level `t = time::now()` example is an error.
+- [Output outside the program](chl-spec.md#output-outside-the-program) and
+  [7.3 Sources](chl-spec.md#73-sources): opening a source and binding a sink are declarations. They
+  require no `Temporal`.
+- [Exceptions](chl-spec.md#exceptions): a call that can raise is written with `try`.
+- [6.9 Capabilities](chl-spec.md#69-capabilities): the table of effects gains `Hang`, which a
+  computation that may not end causes. The grammar for `effect` gains `"Hang"`.
+  [Discharging requirements and effects](chl-spec.md#discharging-requirements-and-effects) gains
+  `with deadline(𝑡):`, which discharges `Hang`. See [Termination](#termination).
+- [8.2 Transactions](chl-spec.md#82-transactions-with-begin): `with begin():` is spelled
+  `with txn::begin():`. It sets `sequential` for its body, supplies a new `InOrder` to its body, and
+  requires `Temporal`. Its body may hold `with concurrency::sequential():` and
+  `with concurrency::unlimited():` blocks. The rule against a nested `with` does not cover them.
+  Every `with begin():` in the spec, the design docs and the programs becomes `with txn::begin():`.
+- [Surface language](../src/ccl/design/mutability.md#surface-language) in the mutability design: its
+  design commitment says that transactional mutability is unordered. Under this document, two
+  transactions juxtaposed in a sequential context commit in written order.
+- [Collections are unordered](design.md#collections-are-unordered) in the design overview: data
+  dependencies no longer order iterations.
+- [Mutability, time, and transactions](design.md#mutability-time-and-transactions) calls the model
+  of state "temporal functional mutation". A `Mut`'s domain is sequential. It is not temporal in
+  this document's sense. So the phrase needs rewording.
+
+## Open questions
+
+1. **Spelling.** The blocks keep `with`. `concurrency`, `txn` and `external` are modules. The name
+   `begin` is open.
+2. **Running a module.** How a module states `requires InOrder`. Which commands supply `Temporal`.
+   The name of the command that runs a script.
+3. **The std audit.** Which std APIs require `InOrder`. The table under
+   [Which functions require `InOrder`](#which-functions-require-inorder) is the starting point.
+4. **How signatures show temporality and waits.** Whether `Temporal` is a trait on domains or a
+   property that the compiler tracks. How a signature names the parameters that a function's result
+   and effects wait for, as in `causes Temporal(y)`. The same form would state that `sum(xs)` may
+   not end only where `xs` is unbounded. See [Temporality propagates](#temporality-propagates).
+5. **The name `Temporal`.** Temporal is also the name of a durable-execution product. A reader may
+   take `requires Temporal` for an integration with it. "Time-anchored" was also proposed.
+6. **Boxed collections.** `List`, `Collection` and boxed values put their domain in a sum witness.
+   Temporality propagates through boxing a source's collection only if a witness kind can carry a
+   trait instance.
+7. **Inference of source domains.** It has not been checked whether inference keeps a source's
+   domain through derived collections. It has also not been checked whether inference tells an
+   aggregate from a result over the same domain.
+8. **Deadlines.** The spelling `with deadline(𝑡):` and the name `Timeout`. How the program text
+   shows where `Timeout` leaves a deadline block. Which std APIs set a timeout themselves, and how a
+   caller changes it. What happens to an external call whose deadline passes before its reply
+   arrives. How the run saves a timeout, so that a replay after a crash times out at the same point.
+   See [Deadlines](#deadlines).
+9. **Limits on concurrent contexts.** Whether a nested concurrent context draws from the enclosing
+   limit. Whether a program can take a reading of the available parallelism. See
+   [Limits on a concurrent context](#limits-on-a-concurrent-context).
+10. **Waits that may not end.** Whether `await_final(x)` becomes `await final(x)`. See
+    [Marking what may not end](#marking-what-may-not-end).
+
+## Prior art
+
+- **C's as-if rule.** An implementation may reorder anything except volatile accesses and I/O. A
+  sequential context applies the same rule within its block.
+- **Haskell's `IO`.** `IO` decides that an effect happens, and it also orders the effect. Here,
+  `Temporal` decides that an effect happens, and a sequential context orders it.
+- **Programmable semicolons.** Haskell's `do` notation gives juxtaposition the meaning of the monad
+  in scope. `Concurrency` gives juxtaposition the meaning that the context holds. Haxl (Marlow et
+  al., ICFP 2014) runs the independent statements of a `do` block concurrently through
+  `Applicative`.
+- **Process calculi.** CSP and CCS call `𝑃 | 𝑄` parallel composition, although it means
+  interleaving. This document keeps the notation `|` for concurrent composition.
+- **Concurrent separation logic.** Its rule for parallel composition splits the resources between
+  the two threads. `with concurrency::unlimited():` keeps only what the statements in its block can
+  share.
+- **Rust's `Sync`.** A scoped thread cannot borrow state whose type is not `Sync`. In the same way,
+  a concurrent context holds no `InOrder`.
+- **Kotlin's `CoroutineContext`.** `withContext` merges elements into the context of its block. Its
+  `limitedParallelism(n)` limits a dispatcher's threads. That is a parallelism limit.
+- **Go's `errgroup`.** `Group.SetLimit(n)` limits the goroutines active in a group. That is a
+  concurrency limit, like `concurrency::limit(𝑛)`.
+- **Haskell's `par` and `Control.Concurrent`.** `par` is deterministic parallelism. It never changes
+  a result, and neither does the run's parallelism in a sequential context. `Control.Concurrent`
+  gives concurrency, which a concurrent context sets. Marlow's *Parallel and Concurrent Programming
+  in Haskell* draws the same line.
+- **Swift's `try` and `await`.** Swift requires `try` before each call that can throw. It requires
+  `await` before each call that can suspend. So the program text marks every point where control can
+  leave a function and every point where it can wait. This document uses `await` only for a wait
+  that may not end.
+- **Trio's cancel scopes.** `with trio.fail_after(𝑡):` cancels its block at the deadline and raises
+  `TooSlowError`. Calls inside the block are still written with `await`. `with deadline(𝑡):` works
+  the same way.
+- **Koka's `div` effect.** Koka gives a function that may not terminate the effect `div` in its
+  type, and infers it. `Hang` is the same kind of effect.
+- **FRP.** reactive-banana's `reactimate` attaches effects only to an `Event`. A temporal collection
+  plays the role of an event.
+- **Clock calculus.** Lustre and Lucid Synchrone type each stream with a clock. The clock propagates
+  through data and through activation. `Temporal` propagates in the same two ways, with a yes or no
+  in place of a clock.
+- **Timely dataflow.** An operator that receives a message at time 𝑡 holds a capability for 𝑡. It
+  may emit output at 𝑡 only while it holds that capability.
+- **Lock inference.** Autolocker (McCloskey et al., POPL 2006) infers the locks that an atomic
+  section needs from the locations it touches. `with external::begin():` infers its locks in the
+  same way.
