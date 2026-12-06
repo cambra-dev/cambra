@@ -1798,9 +1798,11 @@ fn a_refinement_may_depend_on_a_read(#[case] code: &str, #[case] expected: Vec<i
 ///
 /// The binder exists for inference, so a message carrying one names something the
 /// reader cannot look up (`src/ccl/design/mutability.md`, "A read is named while
-/// inference runs"). Two messages carry one: a write the declaration's refinement
-/// refuses, whose found type is the write's own contribution, and a mismatch over a
-/// collection filtered on the variable, whose type carries the filter's predicate.
+/// inference runs"). A mismatch over a collection filtered on the variable carries one,
+/// in the filter's predicate. A write the declaration's refinement refuses carries none:
+/// the write's contribution is joined over the variable's reads, so its found type drops
+/// the refinement naming the read (`src/ccl/design/type-inference.md`, "A contribution
+/// crosses the binders after its target").
 #[rstest]
 #[case::a_write_the_declaration_refines(
     indoc! {r#"
@@ -1809,7 +1811,7 @@ fn a_refinement_may_depend_on_a_read(#[case] code: &str, #[case] expected: Vec<i
         x := x ^+ n
         x
     "#},
-    "found {Int where _ == x + n}"
+    "expected {Int where _ >= 0}, found Int"
 )]
 #[case::a_filter_on_the_variable(
     indoc! {r#"
@@ -3635,12 +3637,29 @@ z
     )
 }
 
-/// Inuctive variable `p` does not carry a useful refinement unless
-/// the list is given a refined type annotaiton, as in
-/// `reading_induct2`.
+/// An induction variable over an unrefined list carries no refinement, so a write that
+/// needs `p >= 0` is rejected. The exact annotation `Array(3, Int)` drops the elements'
+/// refinement.
 #[test]
 fn unrefined_induction_variable_write_rejected() {
     check_compile_error(
+        indoc! {r#"
+x: Mut({Int where _ >= 0}) := 0
+ps: Array(3, Int) = [1,2,3]
+for p in ps:
+    x := x ^+ p
+    x := x ^+ p
+x
+"#},
+        "Type mismatch for write to mutable variable `x`",
+    )
+}
+
+/// An induction variable over a list literal has the join of its elements' types,
+/// `{Int where _ == 1 or _ == 2 or _ == 3}`, which shows `x ^+ p >= 0`.
+#[test]
+fn an_induction_variable_over_a_list_literal_is_refined_by_its_elements() {
+    check_scalar(
         indoc! {r#"
 x: Mut({Int where _ >= 0}) := 0
 for p in [1,2,3]:
@@ -3648,7 +3667,7 @@ for p in [1,2,3]:
     x := x ^+ p
 x
 "#},
-        "Type mismatch for write to mutable variable `x`",
+        Value::int(12),
     )
 }
 
@@ -3775,7 +3794,7 @@ fn checking_writes_only_assumes_annotation_refinement() {
 x : Mut({Int where _ <= 5}) := 0;
 x := x ^+ 1
 "#},
-        "Type mismatch for write to mutable variable `x`: expected {Int where _ <= 5}, found {Int where _ == x + 1}",
+        "Type mismatch for write to mutable variable `x`: expected {Int where _ <= 5}, found Int",
     )
 }
 

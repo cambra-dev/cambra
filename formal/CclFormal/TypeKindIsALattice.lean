@@ -24,21 +24,23 @@ distinguished element, which is what an over-approximation looks like from the i
 
 namespace CclFormal
 
+variable {T : Theory}
+
 /-- `k` is a **least upper bound** of `a` and `b`: above both, and below anything above
 both. -/
-def IsKindLub (a b k : TypeKind) : Prop :=
-  ContainedIn a k ∧ ContainedIn b k ∧
-    ∀ K, ContainedIn a K → ContainedIn b K → ContainedIn k K
+def IsKindLub (T : Theory) (a b k : TypeKind) : Prop :=
+  ContainedIn T a k ∧ ContainedIn T b k ∧
+    ∀ K, ContainedIn T a K → ContainedIn T b K → ContainedIn T k K
 
 /-- `m` is a **greatest lower bound**: below both, and above anything below both. -/
-def IsKindGlb (a b m : TypeKind) : Prop :=
-  ContainedIn m a ∧ ContainedIn m b ∧
-    ∀ M, ContainedIn M a → ContainedIn M b → ContainedIn M m
+def IsKindGlb (T : Theory) (a b m : TypeKind) : Prop :=
+  ContainedIn T m a ∧ ContainedIn T m b ∧
+    ∀ M, ContainedIn T M a → ContainedIn T M b → ContainedIn T M m
 
 /-- What a bound on a candidate list says: every candidate is admitted. The inversion every
 row below starts from, since `ContainedIn` reaches a candidate list two ways. -/
 theorem admits_of_containedIn_candidates {ds : List Ty} {K : TypeKind}
-    (h : ContainedIn (.candidates ds) K) : ∀ d ∈ ds, Admits K d := by
+    (h : ContainedIn T (.candidates ds) K) : ∀ d ∈ ds, Admits T K d := by
   cases h with
   | everyType => intro _ _; exact .everyType
   | candidates hall => exact hall
@@ -46,8 +48,8 @@ theorem admits_of_containedIn_candidates {ds : List Ty} {K : TypeKind}
 /-- What a bound on a `subtypesOf` says: it is the universe, or a `subtypesOf` whose
 parameter is above. -/
 theorem containedIn_subtypesOf_cases {k : Ty} {K : TypeKind}
-    (h : ContainedIn (.subtypesOf k) K) :
-    K = .everyType ∨ ∃ b, K = .subtypesOf b ∧ Subtyping k b := by
+    (h : ContainedIn T (.subtypesOf k) K) :
+    K = .everyType ∨ ∃ b, K = .subtypesOf b ∧ Subtyping T k b := by
   cases h with
   | everyType => exact Or.inl rfl
   | subtypesOf hkb => exact Or.inr ⟨_, rfl, hkb⟩
@@ -55,7 +57,7 @@ theorem containedIn_subtypesOf_cases {k : Ty} {K : TypeKind}
 /-- What a bound on `uintRanges` says: it is the universe or `uintRanges` itself — nothing
 lies between them. -/
 theorem containedIn_uintRanges_cases {K : TypeKind}
-    (h : ContainedIn .uintRanges K) : K = .everyType ∨ K = .uintRanges := by
+    (h : ContainedIn T .uintRanges K) : K = .everyType ∨ K = .uintRanges := by
   cases h with
   | everyType => exact Or.inl rfl
   | uintRanges => exact Or.inr rfl
@@ -63,15 +65,15 @@ theorem containedIn_uintRanges_cases {K : TypeKind}
 /-! ## Least upper bounds -/
 
 /-- The universe is the top. -/
-theorem lub_everyType (a : TypeKind) : IsKindLub a .everyType .everyType :=
+theorem lub_everyType (a : TypeKind) : IsKindLub T a .everyType .everyType :=
   ⟨.everyType, .everyType, fun _ _ hb => hb⟩
 
-theorem lub_everyType_left (b : TypeKind) : IsKindLub .everyType b .everyType :=
+theorem lub_everyType_left (b : TypeKind) : IsKindLub T .everyType b .everyType :=
   ⟨.everyType, .everyType, fun _ ha _ => ha⟩
 
 /-- Candidates join by taking both lists: the members of either. -/
 theorem lub_candidates_candidates (xs ys : List Ty) :
-    IsKindLub (.candidates xs) (.candidates ys) (.candidates (xs ++ ys)) := by
+    IsKindLub T (.candidates xs) (.candidates ys) (.candidates (xs ++ ys)) := by
   refine ⟨.candidates fun d hd => .candidates (List.mem_append_left _ hd),
     .candidates fun d hd => .candidates (List.mem_append_right _ hd),
     fun K hx hy => .candidates fun d hd => ?_⟩
@@ -79,21 +81,21 @@ theorem lub_candidates_candidates (xs ys : List Ty) :
   · exact admits_of_containedIn_candidates hx d hd
   · exact admits_of_containedIn_candidates hy d hd
 
-theorem lub_uintRanges : IsKindLub .uintRanges .uintRanges .uintRanges :=
+theorem lub_uintRanges : IsKindLub T .uintRanges .uintRanges .uintRanges :=
   ⟨.uintRanges, .uintRanges, fun _ ha _ => ha⟩
 
 /-- Candidates that are all ranges join with `uintRanges` to `uintRanges`. -/
 theorem lub_candidates_uintRanges_of_all {xs : List Ty}
-    (h : ∀ x ∈ xs, Admits .uintRanges x) :
-    IsKindLub (.candidates xs) .uintRanges .uintRanges :=
+    (h : ∀ x ∈ xs, Admits T .uintRanges x) :
+    IsKindLub T (.candidates xs) .uintRanges .uintRanges :=
   ⟨.candidates h, .uintRanges, fun _ _ hb => hb⟩
 
 /-- **A candidate that is no range forces the top, and that is the least answer, not a
 fudge.** Anything above `uintRanges` is `uintRanges` or the universe, and the candidate list
 is not below `uintRanges`, so the universe is the only upper bound there is. -/
 theorem lub_candidates_uintRanges_of_not_all {xs : List Ty} {x : Ty}
-    (hx : x ∈ xs) (hnr : ¬ Admits .uintRanges x) :
-    IsKindLub (.candidates xs) .uintRanges .everyType := by
+    (hx : x ∈ xs) (hnr : ¬ Admits T .uintRanges x) :
+    IsKindLub T (.candidates xs) .uintRanges .everyType := by
   refine ⟨.everyType, .everyType, fun K hc hu => ?_⟩
   rcases containedIn_uintRanges_cases hu with rfl | rfl
   · exact .everyType
@@ -108,7 +110,7 @@ Not "no kind spells every range below a type": where the parameter is itself a r
 `uintRange` subtyping is equality and the ranges below it look spellable. The refinements are
 what rule it out. -/
 theorem lub_subtypesOf_uintRanges (k : Ty) :
-    IsKindLub (.subtypesOf k) .uintRanges .everyType := by
+    IsKindLub T (.subtypesOf k) .uintRanges .everyType := by
   refine ⟨.everyType, .everyType, fun K hs hu => ?_⟩
   rcases containedIn_uintRanges_cases hu with rfl | rfl
   · exact .everyType
@@ -116,9 +118,9 @@ theorem lub_subtypesOf_uintRanges (k : Ty) :
 
 /-- Two bounds join by joining their parameters. -/
 theorem lub_subtypesOf_subtypesOf {a b j : Ty}
-    (haj : Subtyping a j) (hbj : Subtyping b j)
-    (hleast : ∀ c, Subtyping a c → Subtyping b c → Subtyping j c) :
-    IsKindLub (.subtypesOf a) (.subtypesOf b) (.subtypesOf j) := by
+    (haj : Subtyping T a j) (hbj : Subtyping T b j)
+    (hleast : ∀ c, Subtyping T a c → Subtyping T b c → Subtyping T j c) :
+    IsKindLub T (.subtypesOf a) (.subtypesOf b) (.subtypesOf j) := by
   refine ⟨.subtypesOf haj, .subtypesOf hbj, fun K ha hb => ?_⟩
   rcases containedIn_subtypesOf_cases ha with rfl | ⟨c, rfl, hac⟩
   · exact .everyType
@@ -138,9 +140,9 @@ Note what the hypothesis does *not* ask: nothing decides whether a candidate is 
 The join of the candidates with `k` dominates them all whatever their relation to `k` is, so
 this row needs joins only, unlike its meet. -/
 theorem lub_candidates_subtypesOf {xs : List Ty} {k j : Ty}
-    (hkj : Subtyping k j) (hxj : ∀ x ∈ xs, Subtyping x j)
-    (hleast : ∀ c, Subtyping k c → (∀ x ∈ xs, Subtyping x c) → Subtyping j c) :
-    IsKindLub (.candidates xs) (.subtypesOf k) (.subtypesOf j) := by
+    (hkj : Subtyping T k j) (hxj : ∀ x ∈ xs, Subtyping T x j)
+    (hleast : ∀ c, Subtyping T k c → (∀ x ∈ xs, Subtyping T x c) → Subtyping T j c) :
+    IsKindLub T (.candidates xs) (.subtypesOf k) (.subtypesOf j) := by
   refine ⟨.candidates fun d hd => .subtypesOf (hxj d hd), .subtypesOf hkj, fun K hc hs => ?_⟩
   rcases containedIn_subtypesOf_cases hs with rfl | ⟨b, rfl, hkb⟩
   · exact .everyType
@@ -160,7 +162,7 @@ which candidates lie below the parameter, where `candidates ⊔ subtypesOf` does
 /-- What is **below** a candidate list: only another candidate list, whose members are
 among its. Nothing else is ever below named candidates. -/
 theorem containedIn_candidates_right {ds : List Ty} {M : TypeKind}
-    (h : ContainedIn M (.candidates ds)) :
+    (h : ContainedIn T M (.candidates ds)) :
     ∃ es, M = .candidates es ∧ ∀ e ∈ es, e ∈ ds := by
   cases h with
   | candidates hall =>
@@ -171,9 +173,9 @@ theorem containedIn_candidates_right {ds : List Ty} {M : TypeKind}
 /-- What is **below** a bound: a candidate list all of whose members are below the parameter,
 or another bound whose parameter is. -/
 theorem containedIn_subtypesOf_right {k : Ty} {M : TypeKind}
-    (h : ContainedIn M (.subtypesOf k)) :
-    (∃ ds, M = .candidates ds ∧ ∀ d ∈ ds, Subtyping d k) ∨
-      (∃ a, M = .subtypesOf a ∧ Subtyping a k) := by
+    (h : ContainedIn T M (.subtypesOf k)) :
+    (∃ ds, M = .candidates ds ∧ ∀ d ∈ ds, Subtyping T d k) ∨
+      (∃ a, M = .subtypesOf a ∧ Subtyping T a k) := by
   cases h with
   | candidates hall =>
       refine Or.inl ⟨_, rfl, fun d hd => ?_⟩
@@ -183,23 +185,23 @@ theorem containedIn_subtypesOf_right {k : Ty} {M : TypeKind}
 
 /-- What is **below** `uintRanges`: a candidate list of ranges, or `uintRanges`. -/
 theorem containedIn_uintRanges_right {M : TypeKind}
-    (h : ContainedIn M .uintRanges) :
-    (∃ ds, M = .candidates ds ∧ ∀ d ∈ ds, Admits .uintRanges d) ∨ M = .uintRanges := by
+    (h : ContainedIn T M .uintRanges) :
+    (∃ ds, M = .candidates ds ∧ ∀ d ∈ ds, Admits T .uintRanges d) ∨ M = .uintRanges := by
   cases h with
   | candidates hall => exact Or.inl ⟨_, rfl, hall⟩
   | uintRanges => exact Or.inr rfl
 
 /-- The universe is the meet identity. -/
-theorem glb_everyType {a : TypeKind} (hw : a.WellFormed) : IsKindGlb a .everyType a :=
+theorem glb_everyType {a : TypeKind} (hw : a.WellFormed) : IsKindGlb T a .everyType a :=
   ⟨ContainedIn.refl a hw, .everyType, fun _ hM _ => hM⟩
 
-theorem glb_uintRanges : IsKindGlb .uintRanges .uintRanges .uintRanges :=
+theorem glb_uintRanges : IsKindGlb T .uintRanges .uintRanges .uintRanges :=
   ⟨.uintRanges, .uintRanges, fun _ hM _ => hM⟩
 
 /-- Candidates meet by intersecting. -/
 theorem glb_candidates_candidates {xs ys es : List Ty}
     (hes : ∀ e, e ∈ es ↔ (e ∈ xs ∧ e ∈ ys)) :
-    IsKindGlb (.candidates xs) (.candidates ys) (.candidates es) := by
+    IsKindGlb T (.candidates xs) (.candidates ys) (.candidates es) := by
   refine ⟨.candidates fun e he => .candidates ((hes e).mp he).1,
     .candidates fun e he => .candidates ((hes e).mp he).2, fun M hx hy => ?_⟩
   obtain ⟨ds, rfl, hdx⟩ := containedIn_candidates_right hx
@@ -209,8 +211,8 @@ theorem glb_candidates_candidates {xs ys es : List Ty}
 
 /-- Candidates meet `uintRanges` by keeping the ones that are ranges. -/
 theorem glb_candidates_uintRanges {xs es : List Ty}
-    (hes : ∀ e, e ∈ es ↔ (e ∈ xs ∧ Admits .uintRanges e)) :
-    IsKindGlb (.candidates xs) .uintRanges (.candidates es) := by
+    (hes : ∀ e, e ∈ es ↔ (e ∈ xs ∧ Admits T .uintRanges e)) :
+    IsKindGlb T (.candidates xs) .uintRanges (.candidates es) := by
   refine ⟨.candidates fun e he => .candidates ((hes e).mp he).1,
     .candidates fun e he => ((hes e).mp he).2, fun M hx hu => ?_⟩
   obtain ⟨ds, rfl, hdx⟩ := containedIn_candidates_right hx
@@ -223,8 +225,8 @@ theorem glb_candidates_uintRanges {xs es : List Ty}
 those are is a subtyping question. The join's counterpart needs no such question, which is
 why one row of the merge can be computed where the other must be deferred. -/
 theorem glb_candidates_subtypesOf {xs es : List Ty} {k : Ty}
-    (hes : ∀ e, e ∈ es ↔ (e ∈ xs ∧ Subtyping e k)) :
-    IsKindGlb (.candidates xs) (.subtypesOf k) (.candidates es) := by
+    (hes : ∀ e, e ∈ es ↔ (e ∈ xs ∧ Subtyping T e k)) :
+    IsKindGlb T (.candidates xs) (.subtypesOf k) (.candidates es) := by
   refine ⟨.candidates fun e he => .candidates ((hes e).mp he).1,
     .candidates fun e he => .subtypesOf ((hes e).mp he).2, fun M hx hs => ?_⟩
   obtain ⟨ds, rfl, hdx⟩ := containedIn_candidates_right hx
@@ -236,8 +238,8 @@ theorem glb_candidates_subtypesOf {xs es : List Ty} {k : Ty}
 /-- A bound meets `uintRanges` at the ranges below its parameter — a candidate list, not
 either operand, which is the meet's half of "nothing spells every range below a type". -/
 theorem glb_subtypesOf_uintRanges {k : Ty} {es : List Ty}
-    (hes : ∀ e, e ∈ es ↔ (Admits .uintRanges e ∧ Subtyping e k)) :
-    IsKindGlb (.subtypesOf k) .uintRanges (.candidates es) := by
+    (hes : ∀ e, e ∈ es ↔ (Admits T .uintRanges e ∧ Subtyping T e k)) :
+    IsKindGlb T (.subtypesOf k) .uintRanges (.candidates es) := by
   refine ⟨.candidates fun e he => .subtypesOf ((hes e).mp he).2,
     .candidates fun e he => ((hes e).mp he).1, fun M hs hu => ?_⟩
   rcases containedIn_uintRanges_right hu with ⟨ds, rfl, hdr⟩ | hu'
@@ -250,9 +252,9 @@ theorem glb_subtypesOf_uintRanges {k : Ty} {es : List Ty}
 
 /-- Two bounds meet by meeting their parameters. -/
 theorem glb_subtypesOf_subtypesOf {a b m : Ty}
-    (hma : Subtyping m a) (hmb : Subtyping m b)
-    (hgreatest : ∀ c, Subtyping c a → Subtyping c b → Subtyping c m) :
-    IsKindGlb (.subtypesOf a) (.subtypesOf b) (.subtypesOf m) := by
+    (hma : Subtyping T m a) (hmb : Subtyping T m b)
+    (hgreatest : ∀ c, Subtyping T c a → Subtyping T c b → Subtyping T c m) :
+    IsKindGlb T (.subtypesOf a) (.subtypesOf b) (.subtypesOf m) := by
   refine ⟨.subtypesOf hma, .subtypesOf hmb, fun M ha hb => ?_⟩
   rcases containedIn_subtypesOf_right ha with ⟨ds, rfl, hda⟩ | ⟨c, rfl, hca⟩
   · rcases containedIn_subtypesOf_right hb with ⟨ds', hds', hdb⟩ | ⟨_, h, _⟩
@@ -281,9 +283,9 @@ because `isBelow` is incomplete where this order's membership is subtyping.
 theorem kind_glb_assoc {a b c m₁ m₂ l r : TypeKind}
     (hwa : a.WellFormed) (hwb : b.WellFormed) (hwc : c.WellFormed)
     (hw1 : m₁.WellFormed) (hw2 : m₂.WellFormed) (hwl : l.WellFormed) (hwr : r.WellFormed)
-    (h1 : IsKindGlb a b m₁) (hl : IsKindGlb m₁ c l)
-    (h2 : IsKindGlb b c m₂) (hr : IsKindGlb a m₂ r) :
-    ContainedIn l r ∧ ContainedIn r l :=
+    (h1 : IsKindGlb T a b m₁) (hl : IsKindGlb T m₁ c l)
+    (h2 : IsKindGlb T b c m₂) (hr : IsKindGlb T a m₂ r) :
+    ContainedIn T l r ∧ ContainedIn T r l :=
   ⟨hr.2.2 l (ContainedIn.trans hwl hw1 hwa hl.1 h1.1)
       (h2.2.2 l (ContainedIn.trans hwl hw1 hwb hl.1 h1.2.1) hl.2.1),
    hl.2.2 r (h1.2.2 r hr.1 (ContainedIn.trans hwr hw2 hwb hr.2.1 h2.1))
@@ -293,9 +295,9 @@ theorem kind_glb_assoc {a b c m₁ m₂ l r : TypeKind}
 theorem kind_lub_assoc {a b c j₁ j₂ l r : TypeKind}
     (hwa : a.WellFormed) (hwb : b.WellFormed) (hwc : c.WellFormed)
     (hw1 : j₁.WellFormed) (hw2 : j₂.WellFormed) (hwl : l.WellFormed) (hwr : r.WellFormed)
-    (h1 : IsKindLub a b j₁) (hl : IsKindLub j₁ c l)
-    (h2 : IsKindLub b c j₂) (hr : IsKindLub a j₂ r) :
-    ContainedIn l r ∧ ContainedIn r l :=
+    (h1 : IsKindLub T a b j₁) (hl : IsKindLub T j₁ c l)
+    (h2 : IsKindLub T b c j₂) (hr : IsKindLub T a j₂ r) :
+    ContainedIn T l r ∧ ContainedIn T r l :=
   ⟨hl.2.2 r (h1.2.2 r hr.1 (ContainedIn.trans hwb hw2 hwr h2.1 hr.2.1))
       (ContainedIn.trans hwc hw2 hwr h2.2.1 hr.2.1),
    hr.2.2 l (ContainedIn.trans hwa hw1 hwl h1.1 hl.1)

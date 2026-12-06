@@ -15,13 +15,16 @@ use std::rc::Rc;
 
 use crate::ccl::subst::{JoinSite, RefinementScope, Subst};
 
+use crate::ccl::provenance::NodeId;
 use crate::ccl::{
-    BaseType, HistoryKind, InferVarId, Name, Openness, RefinementSet, Type, fresh_infer_var_id,
+    BaseType, BinOpKind, CompareKind, Duplicate, HistoryKind, InferVarId, Lit, LogicKind, Name,
+    Openness, Refinement, RefinementSet, Type, TypedExpr, TypedExprNode, fresh_infer_var_id,
 };
 
 use crate::ccl::FieldKey;
 use crate::ccl::FunBinder;
 pub use crate::ccl::ty::KindPin;
+use crate::int::Int;
 
 // ---------------------------------------------------------------------------
 // CompactType + compact_type: bound-graph flattening
@@ -307,6 +310,21 @@ impl CompactTypeKind {
         Self::merge(solver, pol, a, b)
     }
 
+    /// `self` with each join a fold left pending in its positions built
+    /// ([`CompactType::with_joins_built`]).
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn with_joins_built(self, solver: &mut Solver) -> CompactTypeKind {
+        match self {
+            CompactTypeKind::Enumerated(xs) => CompactTypeKind::Enumerated(
+                xs.into_iter().map(|x| x.with_joins_built(solver)).collect(),
+            ),
+            CompactTypeKind::SubtypesOf(k) => {
+                CompactTypeKind::SubtypesOf(Box::new(k.with_joins_built(solver)))
+            }
+            kind => kind,
+        }
+    }
+
     /// Merge binder kinds at the enclosing function's polarity. A sum binder constrains the
     /// function, so its kind is covariant even though the function's domain is contravariant.
     /// `Enumerated` names members, `SubtypesOf` gives a type bound, `UIntRanges` admits dense
@@ -414,10 +432,7 @@ impl CompactTypeKind {
             // since a kind is covariant with the function it kinds, the second is the
             // supertype. A consumer demanding a `Map` accepts the first and rejects the second.
             (Enumerated(xs), SubtypesOf(k)) | (SubtypesOf(k), Enumerated(xs)) if pol => {
-                SubtypesOf(Box::new(
-                    xs.into_iter()
-                        .fold(*k, |acc, x| CompactType::merge(solver, true, acc, x)),
-                ))
+                SubtypesOf(Box::new(CompactType::merge_all(solver, true, *k, xs)))
             }
             // **A bound and `UIntRanges` have only the universe above them.** Anything above
             // `UIntRanges` is `UIntRanges` or the universe, so the question is whether a bound
@@ -794,6 +809,860 @@ impl PartialEq for CombinedRefinements {
     }
 }
 
+/// One conjunct of a join's disjunct: a term that is no `and` or `or`, with the predicate it is
+/// read from and its position among the conjuncts read from that predicate (`None` where it is
+/// the whole predicate).
+#[derive(Debug, Clone)]
+pub(super) struct Conjunct {
+    refinement: Refinement,
+    source: (Rc<TypedExpr>, Option<usize>),
+}
+
+impl Conjunct {
+    /// The conjunct as a member of a refinement set: the predicate itself where the conjunct is
+    /// a whole predicate, and a copy of its term otherwise.
+    fn member(&self) -> Refinement {
+        match self.source.1 {
+            None => self.refinement.clone(),
+            Some(_) => Refinement::born(Rc::new(self.refinement.predicate.duplicate())),
+        }
+    }
+}
+
+/// One disjunct of a refinement join, the conjunction of `conjuncts`
+/// (`src/ccl/design/type-inference.md`, "A positive merge joins refinements by disjunction").
+/// Implication between two disjuncts compares `exact` by `Refinement` equality and `below` by
+/// the order of integers.
+#[derive(Debug, Clone)]
+pub(super) struct JoinDisjunct {
+    conjuncts: Vec<Conjunct>,
+    /// Every conjunct but the bounds `__elem < 𝑛`.
+    exact: Vec<Refinement>,
+    /// The least `𝑛` of a conjunct `__elem < 𝑛`.
+    below: Option<Lit>,
+}
+
+impl JoinDisjunct {
+    fn new(conjuncts: impl IntoIterator<Item = Conjunct>) -> Self {
+        let mut kept: Vec<Conjunct> = Vec::new();
+        for c in conjuncts {
+            if !kept.iter().any(|k| k.refinement == c.refinement) {
+                kept.push(c);
+            }
+        }
+        let mut exact = Vec::new();
+        let mut below: Option<Lit> = None;
+        for c in &kept {
+            match elem_below(&c.refinement.predicate) {
+                Some(n) => {
+                    if below.as_ref().is_none_or(|m| n < m) {
+                        below = Some(n.clone());
+                    }
+                }
+                None => exact.push(c.refinement.clone()),
+            }
+        }
+        JoinDisjunct {
+            conjuncts: kept,
+            exact,
+            below,
+        }
+    }
+
+    /// Whether `self` holds of every value `other` holds of: each conjunct of `self` is one of
+    /// `other`'s, or a bound `__elem < 𝑛` where `other` holds a bound `__elem < 𝑚` with `𝑚 ≤ 𝑛`.
+    pub(super) fn implied_by(&self, other: &JoinDisjunct) -> bool {
+        self.below_implied_by(other) && self.exact.iter().all(|c| other.exact.contains(c))
+    }
+
+    /// Whether `other` holds a bound `__elem < 𝑚` at most each of `self`'s.
+    fn below_implied_by(&self, other: &JoinDisjunct) -> bool {
+        self.below
+            .as_ref()
+            .is_none_or(|n| other.below.as_ref().is_some_and(|m| m <= n))
+    }
+
+    fn is_unconditional(&self) -> bool {
+        self.conjuncts.is_empty()
+    }
+
+    /// `set` read as a disjunction: the product of its members' disjunctive normal forms
+    /// ([`clauses_of`]), one disjunct per clause.
+    pub(super) fn of_set(set: &RefinementSet) -> Vec<JoinDisjunct> {
+        crate::ccl::ty::dependency_order(set.as_slice())
+            .into_iter()
+            .fold(vec![Vec::new()], |acc, r| {
+                product(acc, clauses_of(&r.predicate))
+            })
+            .into_iter()
+            .map(JoinDisjunct::new)
+            .collect()
+    }
+
+    /// `set` as one disjunct, the conjunction of its members. Each member is read through its
+    /// `and`s, and every other term, an `or` included, is one conjunct.
+    fn conjunction_of(set: &RefinementSet) -> JoinDisjunct {
+        fn go(term: &TypedExpr, whole: &Rc<TypedExpr>, at: &mut usize, out: &mut Vec<Conjunct>) {
+            if let TypedExprNode::BinOp {
+                left, op, right, ..
+            } = &term.node
+                && op.unrefined() == BinOpKind::BoolLogic(LogicKind::And)
+            {
+                go(left, whole, at, out);
+                go(right, whole, at, out);
+                return;
+            }
+            out.push(conjunct(term, whole, at));
+        }
+        let mut conjuncts = Vec::new();
+        for r in set.iter() {
+            go(&r.predicate, &r.predicate, &mut 0, &mut conjuncts);
+        }
+        JoinDisjunct::new(conjuncts)
+    }
+
+    /// Whether `self` and `shared` together require `__elem` to equal two different literals.
+    fn contradicts(&self, shared: &JoinDisjunct) -> bool {
+        let mut pins = self
+            .conjuncts
+            .iter()
+            .chain(&shared.conjuncts)
+            .filter_map(|c| elem_equals(&c.refinement.predicate));
+        pins.next()
+            .is_some_and(|first| pins.any(|other| other != first))
+    }
+
+    /// This disjunct without the conjuncts `shared` implies, and without each bound
+    /// `__elem < 𝑛` but the least.
+    fn without_implied_by(self, shared: &JoinDisjunct) -> JoinDisjunct {
+        let least = self.below.clone();
+        JoinDisjunct::new(self.conjuncts.into_iter().filter(|c| {
+            match elem_below(&c.refinement.predicate) {
+                Some(n) => {
+                    Some(n) == least.as_ref() && !shared.below.as_ref().is_some_and(|m| m <= n)
+                }
+                None => !shared.exact.contains(&c.refinement),
+            }
+        }))
+    }
+
+    /// This disjunct without the conjuncts in `factored`.
+    fn without(self, factored: &[Refinement]) -> JoinDisjunct {
+        JoinDisjunct::new(
+            self.conjuncts
+                .into_iter()
+                .filter(|c| !factored.contains(&c.refinement)),
+        )
+    }
+
+    /// The conjuncts in `dependency_order`, the order the disjunct's `and` lists them in.
+    fn ordered(&self) -> Vec<&Conjunct> {
+        let refinements: Vec<Refinement> = self
+            .conjuncts
+            .iter()
+            .map(|c| c.refinement.clone())
+            .collect();
+        crate::ccl::ty::dependency_order(&refinements)
+            .into_iter()
+            .map(|r| {
+                let at = refinements
+                    .iter()
+                    .position(|x| std::ptr::eq(x, r))
+                    .expect("`dependency_order` answers members of its slice");
+                &self.conjuncts[at]
+            })
+            .collect()
+    }
+}
+
+/// Whether two present refinement sets hold of the same values: `refinementsEquiv` in
+/// `formal/CclFormal/Merge.lean`. `ints` says whether the position holds an atom of the `Int`
+/// chain ([`chain_widest`]). There the element is an integer, and the bounds [`elem_bound`] reads
+/// hold or fail by its value ([`bound_entails`]). That reading satisfies some non-empty sets at
+/// every integer, such as `__elem < 5 or __elem >= 5`, while coalesce reads a non-empty set as a
+/// refinement, so the two sets must also be empty together. Off the chain each conjunct is a
+/// proposition of its own, and two sets are equivalent where each implies the other
+/// ([`coherent_entails`]).
+fn refinements_equiv(ints: bool, a: &RefinementSet, b: &RefinementSet) -> bool {
+    if a == b {
+        return true;
+    }
+    let (a_ways, b_ways) = (JoinDisjunct::of_set(a), JoinDisjunct::of_set(b));
+    if ints {
+        a.is_empty() == b.is_empty()
+            && bound_entails(&a_ways, &b_ways)
+            && bound_entails(&b_ways, &a_ways)
+    } else {
+        coherent_entails(&a_ways, &b_ways) && coherent_entails(&b_ways, &a_ways)
+    }
+}
+
+/// Whether a set read as `held` ([`JoinDisjunct::of_set`]) implies one read as `required`: each
+/// disjunct of `held` implies one of `required`'s (`coherentEntails` in
+/// `formal/CclFormal/Formula.lean`).
+fn coherent_entails(held: &[JoinDisjunct], required: &[JoinDisjunct]) -> bool {
+    held.iter()
+        .all(|h| required.iter().any(|d| d.implied_by(h)))
+}
+
+/// [`coherent_entails`] with each bound [`elem_bound`] reads holding or failing by the integer
+/// the element is (`boundEntails` in `formal/CclFormal/Formula.lean`). The bounds compare the
+/// element with finitely many thresholds, and every integer falls among them as one of `0`, a
+/// threshold `𝑡` or `𝑡 - 1` does, so entailment at those integers is entailment at every one.
+fn bound_entails(held: &[JoinDisjunct], required: &[JoinDisjunct]) -> bool {
+    let mut elements = BTreeSet::from([Int::from(0)]);
+    for c in held.iter().chain(required).flat_map(|d| &d.conjuncts) {
+        if let Some((_, t)) = elem_bound(&c.refinement.predicate) {
+            elements.insert(t - &Int::from(1));
+            elements.insert(t.clone());
+        }
+    }
+    elements.iter().all(|m| entails_at(m, held, required))
+}
+
+/// Entailment where the element is `m` (`entailsAt` in `formal/CclFormal/Formula.lean`): each
+/// disjunct of `held` whose bounds hold of `m` holds every other conjunct of a disjunct of
+/// `required` whose bounds hold of `m`.
+fn entails_at(m: &Int, held: &[JoinDisjunct], required: &[JoinDisjunct]) -> bool {
+    let at = |c: &Conjunct| {
+        elem_bound(&c.refinement.predicate).map(|(below, n)| if below { m < n } else { n <= m })
+    };
+    held.iter().all(|h| {
+        !h.conjuncts.iter().all(|c| at(c).unwrap_or(true))
+            || required.iter().any(|d| {
+                d.conjuncts.iter().all(|c| {
+                    at(c)
+                        .unwrap_or_else(|| h.conjuncts.iter().any(|x| x.refinement == c.refinement))
+                })
+            })
+    })
+}
+
+/// `(true, 𝑛)` where `term` is `__elem < 𝑛` or `𝑛 > __elem`, and `(false, 𝑛)` where it is
+/// `__elem >= 𝑛`, for an integer literal `𝑛`: the bounds whose truth an integer element decides
+/// (`Predicate.boundAt` in `formal/CclFormal/Formula.lean`).
+fn elem_bound(term: &TypedExpr) -> Option<(bool, &Int)> {
+    if let Some(Lit::Int(n)) = elem_below(term) {
+        return Some((true, n));
+    }
+    let TypedExprNode::BinOp {
+        left, op, right, ..
+    } = &term.node
+    else {
+        return None;
+    };
+    if op.unrefined() != BinOpKind::Compare(CompareKind::GreaterOrEq) {
+        return None;
+    }
+    match (&left.node, &right.node) {
+        (TypedExprNode::Var(name), TypedExprNode::Lit(Lit::Int(n))) if *name == Name::elem() => {
+            Some((false, n))
+        }
+        _ => None,
+    }
+}
+
+/// The conjunct `term`, read from `whole` as the next conjunct `at` counts.
+fn conjunct(term: &TypedExpr, whole: &Rc<TypedExpr>, at: &mut usize) -> Conjunct {
+    let position = *at;
+    *at += 1;
+    let (predicate, position) = if std::ptr::eq(term, &**whole) {
+        (Rc::clone(whole), None)
+    } else {
+        (Rc::new(term.clone_preserving_ids()), Some(position))
+    };
+    Conjunct {
+        refinement: Refinement::born(predicate),
+        source: (Rc::clone(whole), position),
+    }
+}
+
+/// `𝑛` where `term` is `__elem < 𝑛` or `𝑛 > __elem` for an integer literal `𝑛`.
+fn elem_below(term: &TypedExpr) -> Option<&Lit> {
+    let TypedExprNode::BinOp {
+        left, op, right, ..
+    } = &term.node
+    else {
+        return None;
+    };
+    let (elem, limit) = match op.unrefined() {
+        BinOpKind::Compare(CompareKind::Less) => (left, right),
+        BinOpKind::Compare(CompareKind::Greater) => (right, left),
+        _ => return None,
+    };
+    match (&elem.node, &limit.node) {
+        (TypedExprNode::Var(name), TypedExprNode::Lit(limit @ Lit::Int(_)))
+            if *name == Name::elem() =>
+        {
+            Some(limit)
+        }
+        _ => None,
+    }
+}
+
+/// `𝑘` where `term` is `__elem == 𝑘` or `𝑘 == __elem` for a literal `𝑘`.
+fn elem_equals(term: &TypedExpr) -> Option<&Lit> {
+    let TypedExprNode::BinOp {
+        left, op, right, ..
+    } = &term.node
+    else {
+        return None;
+    };
+    if op.unrefined() != BinOpKind::Compare(CompareKind::Equals) {
+        return None;
+    }
+    match (&left.node, &right.node) {
+        (TypedExprNode::Var(name), TypedExprNode::Lit(value))
+        | (TypedExprNode::Lit(value), TypedExprNode::Var(name))
+            if *name == Name::elem() =>
+        {
+            Some(value)
+        }
+        _ => None,
+    }
+}
+
+/// The literal `clause` requires `__elem` to equal, if any.
+fn pinned(clause: &[Conjunct]) -> Option<&Lit> {
+    clause
+        .iter()
+        .find_map(|c| elem_equals(&c.refinement.predicate))
+}
+
+/// The ways `predicate` holds, read through its `and`s and `or`s: one clause per disjunct of its
+/// disjunctive normal form, each listing its conjuncts left to right. A clause requiring
+/// `__elem` to equal two different literals holds of no value and is left out.
+fn clauses_of(predicate: &Rc<TypedExpr>) -> Vec<Vec<Conjunct>> {
+    fn go(term: &TypedExpr, whole: &Rc<TypedExpr>, at: &mut usize) -> Vec<Vec<Conjunct>> {
+        if let TypedExprNode::BinOp {
+            left, op, right, ..
+        } = &term.node
+            && let BinOpKind::BoolLogic(logic @ (LogicKind::And | LogicKind::Or)) = op.unrefined()
+        {
+            let mut lhs = go(left, whole, at);
+            let rhs = go(right, whole, at);
+            return if logic == LogicKind::Or {
+                lhs.extend(rhs);
+                lhs
+            } else {
+                product(lhs, rhs)
+            };
+        }
+        vec![vec![conjunct(term, whole, at)]]
+    }
+    go(predicate, predicate, &mut 0)
+}
+
+/// Each clause of `lhs` conjoined with each clause of `rhs`, leaving out a pair that requires
+/// `__elem` to equal two different literals. Pairs are found through the literal each clause
+/// requires, so two joins of 𝑛 literals meet in 𝑛 pairs rather than 𝑛².
+fn product(lhs: Vec<Vec<Conjunct>>, rhs: Vec<Vec<Conjunct>>) -> Vec<Vec<Conjunct>> {
+    let mut by_value: HashMap<&Lit, Vec<usize>> = HashMap::new();
+    let mut unpinned = Vec::new();
+    for (i, clause) in rhs.iter().enumerate() {
+        match pinned(clause) {
+            Some(value) => by_value.entry(value).or_default().push(i),
+            None => unpinned.push(i),
+        }
+    }
+    let mut out = Vec::new();
+    for l in &lhs {
+        let mut partners: Vec<usize> = match pinned(l) {
+            Some(value) => by_value
+                .get(value)
+                .into_iter()
+                .flatten()
+                .chain(&unpinned)
+                .copied()
+                .collect(),
+            None => (0..rhs.len()).collect(),
+        };
+        partners.sort_unstable();
+        for i in partners {
+            let mut clause = l.clone();
+            clause.extend(rhs[i].iter().cloned());
+            out.push(clause);
+        }
+    }
+    out
+}
+
+/// Whether `held`, read as a disjunction ([`JoinDisjunct::of_set`]), implies `required`
+/// structurally: each disjunct of `held` implies one of `required`'s. `required` is read once
+/// per predicate into an indexed disjunction, so checking many values against one join costs
+/// one lookup each.
+pub(super) fn entails_structurally(
+    solver: &mut Solver,
+    held: &[JoinDisjunct],
+    required: &Refinement,
+) -> bool {
+    let key = Rc::as_ptr(&required.predicate);
+    let index = match solver.disjunctions_read.get(&key) {
+        Some((_, index)) => Rc::clone(index),
+        None => {
+            let index: Rc<RefinementJoin> = Rc::new(
+                JoinDisjunct::of_set(&RefinementSet::one(required.clone()))
+                    .into_iter()
+                    .collect(),
+            );
+            solver
+                .disjunctions_read
+                .insert(key, (Rc::clone(&required.predicate), Rc::clone(&index)));
+            index
+        }
+    };
+    held.iter().all(|e| index.absorbs(e))
+}
+
+/// Each required predicate [`entails_structurally`] has read, keyed by its address, with the
+/// predicate and the indexed disjunction it reads as. The entry holds the predicate, so no other
+/// term takes its address while it is a key.
+pub(crate) type DisjunctionsRead = HashMap<*const TypedExpr, (Rc<TypedExpr>, Rc<RefinementJoin>)>;
+
+/// A disjunction none of whose disjuncts implies another, indexed for the implication checks
+/// that keep it so.
+#[derive(Debug, Clone, Default)]
+pub struct RefinementJoin {
+    /// In the order added. `None` where a later disjunct implied by it took its place.
+    disjuncts: Vec<Option<JoinDisjunct>>,
+    /// Each conjunct a disjunct compares by equality, with the positions of the disjuncts holding
+    /// it. A position whose disjunct is gone stays listed and is skipped.
+    by_conjunct: HashMap<Refinement, Vec<usize>>,
+    /// The positions of the disjuncts with no conjunct compared by equality: one with no
+    /// conjunct, which every disjunct implies, and those holding bounds `__elem < 𝑛` alone.
+    bounds_alone: Vec<usize>,
+}
+
+impl Extend<JoinDisjunct> for RefinementJoin {
+    fn extend<I: IntoIterator<Item = JoinDisjunct>>(&mut self, disjuncts: I) {
+        for d in disjuncts {
+            self.push(d);
+        }
+    }
+}
+
+impl FromIterator<JoinDisjunct> for RefinementJoin {
+    fn from_iter<I: IntoIterator<Item = JoinDisjunct>>(disjuncts: I) -> Self {
+        let mut join = RefinementJoin::default();
+        join.extend(disjuncts);
+        join
+    }
+}
+
+impl RefinementJoin {
+    fn into_disjuncts(self) -> impl Iterator<Item = JoinDisjunct> {
+        self.disjuncts.into_iter().flatten()
+    }
+
+    /// Whether some disjunct is implied by `d`, so that `d` adds nothing to the join.
+    fn absorbs(&self, d: &JoinDisjunct) -> bool {
+        if self
+            .bounds_alone
+            .iter()
+            .any(|&at| self.disjuncts[at].as_ref().is_some_and(|e| e.implied_by(d)))
+        {
+            return true;
+        }
+        // A disjunct `d` implies compares only conjuncts of `d` by equality: count, for each
+        // disjunct holding one of them, how many it holds.
+        let mut held: HashMap<usize, usize> = HashMap::new();
+        for c in &d.exact {
+            for &at in self.by_conjunct.get(c).into_iter().flatten() {
+                if let Some(e) = &self.disjuncts[at] {
+                    let n = held.entry(at).or_default();
+                    *n += 1;
+                    if *n == e.exact.len() && e.below_implied_by(d) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Add `d` last and answer `true`, unless a disjunct already present is implied by it. The
+    /// disjuncts `d` is implied by leave: `d` holds of every value they hold of.
+    fn push(&mut self, d: JoinDisjunct) -> bool {
+        if self.absorbs(&d) {
+            return false;
+        }
+        // A disjunct implying `d` holds every conjunct `d` compares by equality, so the rarest
+        // one's list holds them all.
+        let implying: Vec<usize> = match d
+            .exact
+            .iter()
+            .min_by_key(|c| self.by_conjunct.get(*c).map_or(0, Vec::len))
+        {
+            None => (0..self.disjuncts.len()).collect(),
+            Some(rarest) => self
+                .by_conjunct
+                .get(rarest)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect(),
+        };
+        for at in implying {
+            if self.disjuncts[at].as_ref().is_some_and(|e| d.implied_by(e)) {
+                self.disjuncts[at] = None;
+            }
+        }
+        let at = self.disjuncts.len();
+        for c in &d.exact {
+            self.by_conjunct.entry(c.clone()).or_default().push(at);
+        }
+        if d.exact.is_empty() {
+            self.bounds_alone.push(at);
+        }
+        self.disjuncts.push(Some(d));
+        true
+    }
+}
+
+/// One bound's refinements at a position, as a fold joins them: the bound's set and the widest
+/// atom of the `Int` chain it holds ([`chain_widest`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct JoinBound {
+    set: RefinementSet,
+    widest: Option<u128>,
+}
+
+/// The bounds a fold ([`CompactType::merge_all`]) joins at a position, each once. The fold builds
+/// their join when it ends ([`mint`](Self::mint)), from the bounds alone, so the join does not
+/// depend on the order in which they arrived.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PendingJoin {
+    bounds: HashSet<JoinBound>,
+}
+
+impl PendingJoin {
+    fn of(set: RefinementSet, widest: Option<u128>) -> Self {
+        PendingJoin {
+            bounds: HashSet::from([JoinBound { set, widest }]),
+        }
+    }
+
+    fn extend(&mut self, other: PendingJoin) {
+        self.bounds.extend(other.bounds);
+    }
+
+    /// The set of the one bound, where the join holds one.
+    fn into_only(self: Box<Self>) -> Result<RefinementSet, Box<Self>> {
+        if self.bounds.len() == 1 {
+            let only = self
+                .bounds
+                .into_iter()
+                .next()
+                .expect("the join holds one bound");
+            Ok(only.set)
+        } else {
+            Err(self)
+        }
+    }
+
+    /// The bounds' join, a refinement set that holds of a value of any bound
+    /// (`src/ccl/design/type-inference.md`, "A positive merge joins refinements by
+    /// disjunction"). Each step reads the bounds in one order, fixed by their content.
+    ///
+    /// Every compaction reading the same bounds joins them again, so a join from the same
+    /// conjuncts' copies is recorded as derived from the first, and coalesce shares the two.
+    pub(super) fn mint(self, solver: &mut Solver) -> RefinementSet {
+        let JoinParts { anchor, held, rest } =
+            self.parts(|n, anchor| range_bound(solver, n, anchor));
+        let Some((factored, disjuncts)) = rest else {
+            return held;
+        };
+        let _f = crate::ccl::provenance::enter(
+            anchor.expect("a join that keeps two bounds holds a refinement"),
+            "infer.join_refinements",
+            crate::ccl::provenance::Nature::Machinery,
+        );
+        let mut out = held;
+        out.extend(factored.iter().map(Conjunct::member));
+        if disjuncts.is_empty() {
+            // Each disjunct required `__elem` to equal two different literals.
+            out.insert(Refinement::born(Rc::new(
+                TypedExpr::lit(Lit::Bool(false)).with_ty(Type::Base(BaseType::Bool)),
+            )));
+        } else if !disjuncts.iter().any(JoinDisjunct::is_unconditional) {
+            out.insert(Self::either(solver, disjuncts));
+        }
+        out
+    }
+
+    /// The set [`mint`](Self::mint) builds, for a comparison: the result reaches no tree, so it
+    /// mints no id and records nothing. Its `or` and its range bounds are throwaway nodes, and
+    /// the conjuncts it copies keep their origins' ids.
+    pub(super) fn built_to_compare(&self) -> RefinementSet {
+        let JoinParts { held, rest, .. } = self.clone().parts(|n, _| range_bound_to_compare(n));
+        let Some((factored, mut disjuncts)) = rest else {
+            return held;
+        };
+        let mut out = held;
+        out.extend(factored.iter().map(|c| c.refinement.clone()));
+        if disjuncts.is_empty() {
+            out.insert(Refinement::born(Rc::new(
+                TypedExpr::throwaway(TypedExprNode::Lit(Lit::Bool(false)))
+                    .with_ty(Type::Base(BaseType::Bool)),
+            )));
+        } else if !disjuncts.iter().any(JoinDisjunct::is_unconditional) {
+            let ordered = Self::ordered(&mut disjuncts);
+            out.insert(Refinement::born(Rc::new(Self::or_of(
+                &ordered,
+                TypedExpr::throwaway,
+                Duplicate::clone_preserving_ids,
+            ))));
+        }
+        out
+    }
+
+    /// The join of the bounds as [`mint`](Self::mint) decides it, before it builds the join's
+    /// terms. `range` gives the bound of a range `0..𝑛`, named after the predicate it is passed.
+    fn parts(self, mut range: impl FnMut(u64, NodeId) -> [Refinement; 2]) -> JoinParts {
+        let mut bounds: Vec<JoinBound> = self.bounds.into_iter().collect();
+        bounds.sort_by_cached_key(|b| {
+            let mut members = b.set.as_slice().to_vec();
+            members.sort();
+            (members, b.widest)
+        });
+        let anchor = bounds
+            .iter()
+            .flat_map(|b| b.set.iter())
+            .next()
+            .map(|r| r.predicate.node_id());
+        // The position settles to the widest atom of the `Int` chain, and a bound's refinements
+        // hold of its own values only, so a narrower bound keeps its values apart by its range.
+        let widest = bounds.iter().filter_map(|b| b.widest).max();
+        if let (Some(widest), Some(anchor)) = (widest, anchor) {
+            for b in &mut bounds {
+                if let Some(own) = b.widest
+                    && own < widest
+                {
+                    let n = u64::try_from(own).expect("a range's bound is a `u64`");
+                    b.set.extend(range(n, anchor));
+                }
+            }
+        }
+        // A bound that implies another adds nothing to the join.
+        let mut as_conjunctions = RefinementJoin::default();
+        let mut bound_at = Vec::new();
+        for (i, b) in bounds.iter().enumerate() {
+            if as_conjunctions.push(JoinDisjunct::conjunction_of(&b.set)) {
+                bound_at.push(i);
+            }
+        }
+        let kept: Vec<&JoinBound> = as_conjunctions
+            .disjuncts
+            .iter()
+            .zip(&bound_at)
+            .filter(|(d, _)| d.is_some())
+            .map(|(_, &i)| &bounds[i])
+            .collect();
+        let (first, others) = kept
+            .split_first()
+            .expect("a join of bounds keeps one of them");
+        if others.is_empty() {
+            return JoinParts {
+                anchor,
+                held: first.set.clone(),
+                rest: None,
+            };
+        }
+        let shared = others
+            .iter()
+            .fold(first.set.clone(), |acc, b| acc.intersect(&b.set));
+        let shared_conjuncts = JoinDisjunct::conjunction_of(&shared);
+        let mut join = RefinementJoin::default();
+        for b in &kept {
+            let mut rest = b.set.clone();
+            rest.retain(|r| !shared.contains(r));
+            for d in JoinDisjunct::of_set(&rest) {
+                if !d.contradicts(&shared_conjuncts) {
+                    join.push(d.without_implied_by(&shared_conjuncts));
+                }
+            }
+        }
+        let disjuncts: Vec<JoinDisjunct> = join.into_disjuncts().collect();
+        // A conjunct every disjunct holds is a member of the join rather than of each disjunct.
+        let factored: Vec<Conjunct> = match disjuncts.split_first() {
+            None => Vec::new(),
+            Some((first, others)) => first
+                .conjuncts
+                .iter()
+                .filter(|c| {
+                    others
+                        .iter()
+                        .all(|d| d.conjuncts.iter().any(|o| o.refinement == c.refinement))
+                })
+                .cloned()
+                .collect(),
+        };
+        let factored_refinements: Vec<Refinement> =
+            factored.iter().map(|c| c.refinement.clone()).collect();
+        let disjuncts: Vec<JoinDisjunct> = disjuncts
+            .into_iter()
+            .map(|d| d.without(&factored_refinements))
+            .collect();
+        JoinParts {
+            anchor,
+            held: shared,
+            rest: Some((factored, disjuncts)),
+        }
+    }
+
+    /// The `or` of `disjuncts`, each the `and` of its conjuncts ([`or_of`](Self::or_of)).
+    fn either(solver: &mut Solver, mut disjuncts: Vec<JoinDisjunct>) -> Refinement {
+        let ordered = Self::ordered(&mut disjuncts);
+        let either = Rc::new(Self::or_of(&ordered, TypedExpr::new, Duplicate::duplicate));
+        let mut origins = Vec::new();
+        let key = ordered
+            .iter()
+            .map(|d| {
+                d.iter()
+                    .map(|c| {
+                        let (source, position) = &c.source;
+                        let origin = crate::ccl::ccl_utils::derivation_origin(solver, source);
+                        let at = Rc::as_ptr(&origin);
+                        origins.push(origin);
+                        (at, *position)
+                    })
+                    .collect()
+            })
+            .collect();
+        match solver.joined_by_origins.get(&key) {
+            Some((first, _)) => {
+                let first = Rc::clone(first);
+                crate::ccl::ccl_utils::record_derivation(solver, &first, &either);
+            }
+            None => {
+                solver
+                    .joined_by_origins
+                    .insert(key, (Rc::clone(&either), origins));
+            }
+        }
+        Refinement::born(either)
+    }
+
+    /// `disjuncts` sorted by their conjuncts' structural order, each with its conjuncts in
+    /// dependency order ([`JoinDisjunct::ordered`]).
+    fn ordered(disjuncts: &mut [JoinDisjunct]) -> Vec<Vec<&Conjunct>> {
+        disjuncts.sort_by_cached_key(|d| {
+            let mut conjuncts: Vec<Refinement> =
+                d.conjuncts.iter().map(|c| c.refinement.clone()).collect();
+            conjuncts.sort();
+            conjuncts
+        });
+        disjuncts.iter().map(JoinDisjunct::ordered).collect()
+    }
+
+    /// The `or` of `ordered`, each the `and` of its conjuncts. Each node is built by `node`, and
+    /// each conjunct's term is copied by `copy`.
+    fn or_of(
+        ordered: &[Vec<&Conjunct>],
+        node: fn(TypedExprNode) -> TypedExpr,
+        copy: fn(&TypedExpr) -> TypedExpr,
+    ) -> TypedExpr {
+        let bool_ty = Type::Base(BaseType::Bool);
+        let fold = |terms: Vec<TypedExpr>, op: LogicKind| {
+            terms
+                .into_iter()
+                .reduce(|a, b| {
+                    node(TypedExprNode::BinOp {
+                        left: Box::new(a),
+                        op: BinOpKind::BoolLogic(op),
+                        right: Box::new(b),
+                        obligation: Default::default(),
+                    })
+                    .with_ty(bool_ty.clone())
+                })
+                .expect("a disjunct has a conjunct, and a join two disjuncts")
+        };
+        fold(
+            ordered
+                .iter()
+                .map(|d| {
+                    fold(
+                        d.iter().map(|c| copy(&c.refinement.predicate)).collect(),
+                        LogicKind::And,
+                    )
+                })
+                .collect(),
+            LogicKind::Or,
+        )
+    }
+}
+
+/// A join of bounds as [`PendingJoin::mint`] decides it, before it builds the join's terms.
+struct JoinParts {
+    /// The first of the bounds' predicates, which the join's built terms are named after.
+    anchor: Option<NodeId>,
+    /// The join's set where it keeps one bound, and otherwise the refinements every kept bound
+    /// holds.
+    held: RefinementSet,
+    /// Where the join keeps two bounds or more, the conjuncts every disjunct holds and the
+    /// disjuncts beside them.
+    rest: Option<(Vec<Conjunct>, Vec<JoinDisjunct>)>,
+}
+
+/// The widest atom of the `Int` chain in `atoms`, `Int` itself as `u128::MAX`.
+/// `absorb_uint_ranges` ranks the chain the same way: `0..𝑚 <: 0..𝑛 <: Int` for `𝑚 ≤ 𝑛`.
+#[allow(clippy::mutable_key_type)]
+// `AtomKey::Witness` holds a `RefCell` kind; ordering reads its `uid` alone.
+fn chain_widest(atoms: &BTreeSet<AtomKey>) -> Option<u128> {
+    atoms
+        .iter()
+        .filter_map(|a| match a {
+            AtomKey::UIntRange(n) => Some(u128::from(*n)),
+            AtomKey::Prim(BaseType::Int) => Some(u128::MAX),
+            _ => None,
+        })
+        .max()
+}
+
+/// The bound of the range `0..𝑛` on an `Int`, as the refinements `__elem >= 0` and
+/// `__elem < 𝑛`. Built once per `𝑛`, named after `anchor`, the predicate of the first join that
+/// widens the range, so that every join of the same parts reads the same bound and shares its
+/// origins ([`PendingJoin::mint`]).
+pub(super) fn range_bound(solver: &mut Solver, n: u64, anchor: NodeId) -> [Refinement; 2] {
+    if let Some(bound) = solver.range_bounds.get(&n) {
+        return bound.clone();
+    }
+    let _f = crate::ccl::provenance::enter(
+        anchor,
+        "infer.range_bound",
+        crate::ccl::provenance::Nature::Machinery,
+    );
+    let bound = range_bound_built(n, TypedExpr::new);
+    solver.range_bounds.insert(n, bound.clone());
+    bound
+}
+
+/// [`range_bound`] for a comparison or a solver query, whose result reaches no tree: its nodes
+/// are throwaway, and it stays out of the solver's table, whose bounds reach trees.
+pub(super) fn range_bound_to_compare(n: u64) -> [Refinement; 2] {
+    range_bound_built(n, TypedExpr::throwaway)
+}
+
+/// The bound of `0..𝑛`, each node built by `node`.
+fn range_bound_built(n: u64, node: fn(TypedExprNode) -> TypedExpr) -> [Refinement; 2] {
+    let int = Type::Base(BaseType::Int);
+    let compare = |kind, limit: u64| {
+        Refinement::born_normal(Rc::new(
+            node(TypedExprNode::BinOp {
+                left: Box::new(node(TypedExprNode::Var(Name::elem())).with_ty(int.clone())),
+                op: BinOpKind::Compare(kind),
+                right: Box::new(node(TypedExprNode::Lit(Lit::int(limit))).with_ty(int.clone())),
+                obligation: Default::default(),
+            })
+            .with_ty(Type::Base(BaseType::Bool)),
+        ))
+    };
+    [
+        compare(CompareKind::GreaterOrEq, 0),
+        compare(CompareKind::Less, n),
+    ]
+}
+
 /// The two domains a merge had to combine — an **unordered** pair.
 ///
 /// Unordered because `CompactFun` derives `PartialEq` and a merged slot's identity must not
@@ -860,6 +1729,7 @@ impl CompactType {
             var,
             fun,
             refinements,
+            pending_join,
             history_slot,
             dep_tuple,
             family,
@@ -874,6 +1744,7 @@ impl CompactType {
             others: rec.is_some()
                 || var.is_some()
                 || refinements.as_ref().is_some_and(|r| !r.is_empty())
+                || pending_join.is_some()
                 || history_slot.is_some()
                 || dep_tuple.is_some()
                 || family.is_some()
@@ -1164,7 +2035,7 @@ pub struct ContributionOrigins {
 /// in a polymorphic type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BornAt {
-    Node(crate::ccl::provenance::NodeId),
+    Node(NodeId),
     Written(chl_parser::source_map::FileId, usize, usize),
 }
 
@@ -1234,6 +2105,11 @@ impl ContributionOrigins {
     }
 }
 
+/// A position's refinement slot as a merge reads it: the
+/// [`refinements`](CompactType::refinements) and the join a fold left pending beside them
+/// ([`pending_join`](CompactType::pending_join)).
+type RefinementSlot = (Option<RefinementSet>, Option<Box<PendingJoin>>);
+
 /// Flat per-position representation of a type.
 ///
 /// At positive position, this conceptually represents a *union* of the
@@ -1292,8 +2168,8 @@ pub struct CompactType {
     /// carries, so flattening and coalescing agree on what a refinement set *is*
     /// rather than each keeping its own bag. A refinement set is width-subtyped
     /// exactly like `rec`: more refinements ⇒ subtype (`{T | p, q} <: {T | p}`), so
-    /// at positive polarity the sets are *intersected* and at negative
-    /// *unioned* (see [`CompactType::merge`]). At positive polarity a side naming
+    /// at negative polarity the sets are unioned, and at positive polarity they join by
+    /// disjunction (see [`CompactType::merge_refinements`]). At positive polarity a side naming
     /// no shape contributes none beside a side that names one
     /// ([`CompactType::contributed_refinements`]).
     ///
@@ -1302,12 +2178,16 @@ pub struct CompactType {
     /// contribution here" and is the merge identity: a hole imposes nothing, and
     /// a bare variable's content is its identity alone
     /// ([`CompactType::from_var`]). `Some(empty)` is a *value* that guarantees
-    /// nothing, which is absorbing under the positive intersect — `Int` joined
+    /// nothing, which is absorbing under the positive join — `Int` joined
     /// with `{Int | p}` really is `Int`. Collapsing the two makes a bare
     /// variable erase the refinements a sibling bound established, so every
     /// value-shaped contribution is built from [`CompactType::value`] and only
     /// the two non-values keep the `None`.
     pub refinements: Option<RefinementSet>,
+    /// The bounds whose join of refinements a fold left pending here. Present only inside
+    /// [`merge_all`](Self::merge_all), and only beside a present `refinements`, which holds the
+    /// refinements every bound so far holds; the fold builds the join when it ends.
+    pub pending_join: Option<Box<PendingJoin>>,
     /// The first two different refinement sets a merge combined here, as their contributions
     /// wrote them. What either polarity forms from two sets, a negative merge's union or a
     /// positive merge's join, is neither of them, so a domain conflict reported at this
@@ -1718,6 +2598,29 @@ impl CompactType {
         Self::merge(solver, pol, lhs, rhs)
     }
 
+    /// `f`, run as a compaction fold ([`merge_all`](Self::merge_all)) runs its merges: each
+    /// positive merge leaves the join it builds pending ([`PendingJoin`]). The joins stay pending
+    /// in what `f` returns, and [`with_joins_built`](Self::with_joins_built) builds them.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn in_a_fold<T>(solver: &mut Solver, f: impl FnOnce(&mut Solver) -> T) -> T {
+        let outermost = solver.pending_joins.is_none();
+        if outermost {
+            solver.pending_joins = Some(false);
+        }
+        let out = f(solver);
+        if outermost {
+            solver.pending_joins = None;
+        }
+        out
+    }
+
+    /// `self` with each join a fold left pending built, as the fold builds them when it ends.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn with_joins_built(mut self, solver: &mut Solver) -> CompactType {
+        self.mint_pending_joins(solver);
+        self
+    }
+
     /// How many **shapes** this position names: an atom, a record, a variant, a function, a
     /// history.
     ///
@@ -1745,6 +2648,7 @@ impl CompactType {
             var,
             fun,
             refinements: _,
+            pending_join: _,
             history_slot,
             dep_tuple,
             family,
@@ -1833,8 +2737,9 @@ impl CompactType {
     /// Are these two `Enumerated` candidates one domain? They are where they materialize as
     /// one type: [`equiv`](Self::equiv), except that a position naming no shape materializes
     /// as one of its variables, so there the variables compare too. Structural equality
-    /// would tell apart two spellings of one domain whose positions merely gathered different
-    /// variables, and a meet of two kinds would then drop the domain both name.
+    /// would tell apart two spellings of one domain, whose positions gathered different
+    /// variables or spell one refinement two ways, and a meet of two kinds would then drop the
+    /// domain both name.
     fn same_candidate(&self, other: &CompactType) -> bool {
         self.equiv_in(other, Comparison::Candidate)
     }
@@ -1879,6 +2784,38 @@ impl CompactType {
         self.equiv_in(other, Comparison::Shape)
     }
 
+    /// Whether the refinement slots hold of the same values, as `refinementsEquiv` reads them in
+    /// `formal/CclFormal/Merge.lean`'s `equiv`: two sets compare by [`refinements_equiv`], as
+    /// integers where the position holds an atom of the `Int` chain. Where the chain meets another
+    /// shape, coalesce refuses the position whatever the slot holds, and the slot is not compared.
+    ///
+    /// A slot holding a fold's pending join reads as the set the fold builds from it when the
+    /// fold ends ([`PendingJoin::built_to_compare`]).
+    fn refinement_slot_equiv(&self, other: &CompactType) -> bool {
+        let chain = self
+            .atoms
+            .iter()
+            .filter(|a| matches!(a, AtomKey::UIntRange(_) | AtomKey::Prim(BaseType::Int)))
+            .count();
+        if chain > 0 && self.shapes() > chain {
+            return true;
+        }
+        match (self.slot_to_compare(), other.slot_to_compare()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => refinements_equiv(chain > 0, &a, &b),
+            _ => false,
+        }
+    }
+
+    /// The refinement slot's set, with a fold's pending join read as the set it builds
+    /// ([`PendingJoin::built_to_compare`]).
+    fn slot_to_compare(&self) -> Option<std::borrow::Cow<'_, RefinementSet>> {
+        match &self.pending_join {
+            Some(join) => Some(std::borrow::Cow::Owned(join.built_to_compare())),
+            None => self.refinements.as_ref().map(std::borrow::Cow::Borrowed),
+        }
+    }
+
     fn equiv_in(&self, other: &CompactType, comparison: Comparison) -> bool {
         if comparison == Comparison::DataDomain {
             let names_only = |ct: &CompactType| {
@@ -1906,7 +2843,8 @@ impl CompactType {
             width,
             var,
             fun,
-            refinements,
+            refinements: _,
+            pending_join: _,
             history_slot,
             dep_tuple,
             family,
@@ -1915,10 +2853,9 @@ impl CompactType {
             combined_refinements: _,
             origins: _,
         } = self;
-        // `atoms` and `refinements` hold no position, so structural equality on those is
-        // already denotational — the first is a `BTreeSet` and the second a set of terms.
-        // Every slot that *does* hold one recurses, or the excluded `vars` would come back
-        // one level down.
+        // `atoms` holds no position, and equality of a `BTreeSet` is set equality. The
+        // refinement slot compares by what its sets hold ([`refinement_slot_equiv`]). Every slot
+        // that holds a position recurses, or the excluded `vars` would come back one level down.
         let keyed = |x: &BTreeMap<FieldKey, CompactType>, y: &BTreeMap<FieldKey, CompactType>| {
             x.len() == y.len()
                 && x.iter()
@@ -1938,7 +2875,7 @@ impl CompactType {
             _ => None,
         };
         atoms == &other.atoms
-            && refinements == &other.refinements
+            && self.refinement_slot_equiv(other)
             && tuples.unwrap_or_else(|| {
                 width == &other.width
                     && match (dep_tuple, &other.dep_tuple) {
@@ -2028,7 +2965,7 @@ impl CompactType {
     /// - `fun`: recursively merge each side, flipping polarity on the
     ///   domain.
     ///
-    /// - `refinements`: `None` is the identity; two present sets intersect at
+    /// - `refinements`: `None` is the identity; two present sets join by disjunction at
     ///   positive polarity and union at negative
     ///   ([`merge_refinements`](Self::merge_refinements)). At positive polarity a side
     ///   naming no shape contributes no refinements beside one that names a shape
@@ -2050,11 +2987,12 @@ impl CompactType {
         // See `src/ccl/design/type-inference.md`, "How a sum flows through the solver".
         let refinements = Self::contributed_refinements(
             pol,
-            (lhs.shapes() > 0, lhs.refinements),
-            (rhs.shapes() > 0, rhs.refinements),
+            (lhs.shapes() > 0, (lhs.refinements, lhs.pending_join)),
+            (rhs.shapes() > 0, (rhs.refinements, rhs.pending_join)),
         );
         let vars = union_into_larger(lhs.vars, rhs.vars);
         let (lhs_origins, rhs_origins) = (lhs.origins, rhs.origins);
+        let widest = (chain_widest(&lhs.atoms), chain_widest(&rhs.atoms));
         #[allow(clippy::mutable_key_type)]
         // `AtomKey::Witness` holds a `RefCell` kind; ordering reads its `uid` alone.
         let mut atoms = lhs.atoms;
@@ -2141,15 +3079,19 @@ impl CompactType {
             .combined_refinements
             .or(rhs.combined_refinements)
             .or_else(|| match &refinements {
-                (Some(a), Some(b)) if a != b => {
+                ((Some(a), _), (Some(b), _)) if a != b => {
                     Some(CombinedRefinements(Box::new((a.clone(), b.clone()))))
                 }
                 _ => None,
             });
-        let refinements = match refinements {
+        let (refinements, pending_join) = match refinements {
             // `None` is the identity, exactly as for the shape slots above.
-            (None, r) | (r, None) => r,
-            (Some(a), Some(b)) => Some(Self::merge_refinements(pol, a, b)),
+            ((None, _), side) | (side, (None, _)) => side,
+            ((Some(a), aj), (Some(b), bj)) => {
+                let (set, join) =
+                    Self::merge_refinements(solver, pol, (a, aj, widest.0), (b, bj, widest.1));
+                (Some(set), join)
+            }
         };
         // Conjunction at both polarities: the position must satisfy every kinding
         // constraint of every variable that determines it. Deduplicated so a variable
@@ -2243,6 +3185,7 @@ impl CompactType {
             var,
             fun,
             refinements,
+            pending_join,
             history_slot,
             dep_tuple,
             family,
@@ -2250,6 +3193,52 @@ impl CompactType {
             nominal_conflict,
             combined_refinements,
             origins: lhs_origins.union(rhs_origins),
+        }
+    }
+
+    /// Fold `items` into `init` at polarity `pol`, each step a [`merge`](Self::merge). The
+    /// fold collects each join's bounds ([`PendingJoin`]) and builds the join when it ends. A
+    /// fold inside another one's merge leaves its joins to the outer fold.
+    pub(super) fn merge_all(
+        solver: &mut Solver,
+        pol: bool,
+        init: CompactType,
+        items: impl IntoIterator<Item = CompactType>,
+    ) -> CompactType {
+        let outermost = solver.pending_joins.is_none();
+        if outermost {
+            solver.pending_joins = Some(false);
+        }
+        let mut acc = init;
+        for item in items {
+            acc = Self::merge(solver, pol, acc, item);
+        }
+        if outermost && solver.pending_joins.take() == Some(true) {
+            acc.mint_pending_joins(solver);
+        }
+        acc
+    }
+
+    /// Build the predicate of every pending join at this position and under it.
+    fn mint_pending_joins(&mut self, solver: &mut Solver) {
+        if let Some(join) = self.pending_join.take() {
+            assert!(
+                self.refinements.is_some(),
+                "a pending join stands beside a present refinement set"
+            );
+            self.refinements = Some(join.mint(solver));
+        }
+        for_each_child(self, true, &mut |child, _| {
+            child.mint_pending_joins(solver);
+            Some(())
+        });
+        if let Some(CombinedDomains(pair)) = self.fun.as_mut().and_then(|f| f.combined.as_mut()) {
+            pair.0.mint_pending_joins(solver);
+            pair.1.mint_pending_joins(solver);
+        }
+        if let Some((_, a, b)) = &mut self.nominal_conflict {
+            a.mint_pending_joins(solver);
+            b.mint_pending_joins(solver);
         }
     }
 
@@ -2273,6 +3262,7 @@ impl CompactType {
             var,
             fun,
             refinements,
+            pending_join: _,
             history_slot,
             dep_tuple,
             family,
@@ -2302,7 +3292,8 @@ impl CompactType {
         self
     }
 
-    /// The refinements each side contributes to a merge, given whether it names a shape
+    /// The refinements each side contributes to a merge, with the join a fold left pending on
+    /// them ([`pending_join`](Self::pending_join)), given whether the side names a shape
     /// ([`shapes`](Self::shapes)).
     ///
     /// At a positive position, a side that names no shape contributes none beside a side that
@@ -2317,23 +3308,51 @@ impl CompactType {
     /// refinements are demands every value of the position meets, so both sides contribute.
     fn contributed_refinements(
         pol: bool,
-        (lhs_shaped, lhs): (bool, Option<RefinementSet>),
-        (rhs_shaped, rhs): (bool, Option<RefinementSet>),
-    ) -> (Option<RefinementSet>, Option<RefinementSet>) {
+        (lhs_shaped, lhs): (bool, RefinementSlot),
+        (rhs_shaped, rhs): (bool, RefinementSlot),
+    ) -> (RefinementSlot, RefinementSlot) {
         match (pol, lhs_shaped, rhs_shaped) {
-            (true, false, true) => (None, rhs),
-            (true, true, false) => (lhs, None),
+            (true, false, true) => ((None, None), rhs),
+            (true, true, false) => (lhs, (None, None)),
             _ => (lhs, rhs),
         }
     }
 
-    fn merge_refinements(pol: bool, lhs: RefinementSet, rhs: RefinementSet) -> RefinementSet {
-        if pol {
-            // The types are being unioned, so the refinements should be intersected.
-            lhs.intersect(&rhs)
-        } else {
+    /// The refinement slot's merge of two present sets, each with the widest atom of the `Int`
+    /// chain its side holds and the join a fold left pending on it
+    /// ([`pending_join`](Self::pending_join)).
+    ///
+    /// At negative polarity the types are intersected, so the refinements union. At positive
+    /// polarity the result holds of a value of either side, the join of the two sides' bounds
+    /// ([`PendingJoin::mint`]). Inside a fold ([`merge_all`](Self::merge_all)) the bounds stay
+    /// pending beside the refinements they all hold, and the fold builds their join when it ends;
+    /// elsewhere the join is built here.
+    fn merge_refinements(
+        solver: &mut Solver,
+        pol: bool,
+        (a, aj, a_widest): (RefinementSet, Option<Box<PendingJoin>>, Option<u128>),
+        (b, bj, b_widest): (RefinementSet, Option<Box<PendingJoin>>, Option<u128>),
+    ) -> (RefinementSet, Option<Box<PendingJoin>>) {
+        if !pol {
             // The types are being intersected, so the refinements should be unioned.
-            lhs.union(&rhs)
+            let a = aj.map_or(a, |j| j.mint(solver));
+            let b = bj.map_or(b, |j| j.mint(solver));
+            return (a.union(&b), None);
+        }
+        let held_by_both = a.intersect(&b);
+        let mut join = aj.unwrap_or_else(|| Box::new(PendingJoin::of(a, a_widest)));
+        join.extend(bj.map_or_else(|| PendingJoin::of(b, b_widest), |j| *j));
+        // One bound is its own join, with nothing left to build.
+        let join = match join.into_only() {
+            Ok(set) => return (set, None),
+            Err(join) => join,
+        };
+        match &mut solver.pending_joins {
+            Some(pending) => {
+                *pending = true;
+                (held_by_both, Some(join))
+            }
+            None => (join.mint(solver), None),
         }
     }
 
@@ -2470,7 +3489,7 @@ pub struct JoinViolation {
     /// The joined binders the refinement names.
     pub binders: Vec<Name>,
     /// The refinement, as written.
-    pub refinement: crate::ccl::Refinement,
+    pub refinement: Refinement,
     /// Where the refinement stands.
     pub position: JoinedPosition,
     /// The construct whose values the join is of ([`Subst::join_site`]).
@@ -3492,12 +4511,19 @@ fn join_barrier_lowers(
     // As [`expand_variable`] reads a variable, in its scope.
     let subst_acc = &*subst_acc.binders_in(&barrier.telescope);
     let lowers = barrier.bounds(solver).lower().to_vec();
-    let mut joined = CompactType::empty();
+    let mut contributions = Vec::new();
     for b in &lowers {
         let inner_acc = b.reading_subst(solver, subst_acc);
-        let bc = compact_bound(solver, &b.ty, true, &inner_acc, Position::default(), st);
-        joined = CompactType::merge(solver, true, joined, bc);
+        contributions.push(compact_bound(
+            solver,
+            &b.ty,
+            true,
+            &inner_acc,
+            Position::default(),
+            st,
+        ));
     }
+    let mut joined = CompactType::merge_all(solver, true, CompactType::empty(), contributions);
     let mut escaped = Vec::new();
     let opaque = barrier
         .opaque()
@@ -3746,7 +4772,7 @@ fn eliminated_acc(
     solver: &mut Solver,
     fun_kind: &crate::ccl::ty::FunKind,
     rest: &Subst,
-    term: &Rc<crate::ccl::TypedExpr>,
+    term: &Rc<TypedExpr>,
 ) -> Subst {
     use crate::ccl::ty::FunKind;
     match fun_kind {
@@ -4728,7 +5754,7 @@ fn expand_variable(
         uid,
         prev: pos.parents,
     };
-    let mut bound = CompactType::from_var(uid);
+    let mut contributions = Vec::new();
     let primary_own = st.own_bound_flags(solver, uid, pol, &primary_bounds, renders_as_own);
     for (index, b) in primary_bounds.iter().enumerate() {
         if !primary_own[index] {
@@ -4743,7 +5769,7 @@ fn expand_variable(
         if st.origins && !stands_for_a_variable(&b.ty) {
             bc.origins = ContributionOrigins::born_at(b.origin, &b.ty);
         }
-        bound = CompactType::merge(solver, pol, bound, bc);
+        contributions.push(bc);
     }
     // **An edge between two variables is a fact about both.** Inference holds
     // `𝑢 <: 𝑣` on one end, whichever the levels pick, so a rendering, which names a
@@ -4772,17 +5798,17 @@ fn expand_variable(
             );
         }
         for u in partners {
-            let bc = compact_go(
+            contributions.push(compact_go(
                 solver,
                 &Type::Infer(u),
                 pol,
                 subst_acc,
                 pos.under(&new_parents),
                 st,
-            );
-            bound = CompactType::merge(solver, pol, bound, bc);
+            ));
         }
     }
+    let mut bound = CompactType::merge_all(solver, pol, CompactType::from_var(uid), contributions);
     // Whether the *shape* collapse fires: the primary walk produced no
     // concrete (atom / shape) contribution. Without it a variable whose only
     // concrete information lives on the opposite polarity coalesces to
@@ -4810,6 +5836,7 @@ fn expand_variable(
             // below, rather than deciding whether it fires.
             vars: _,
             refinements: _,
+            pending_join: _,
             kinds: _,
             nominal_conflict: _,
             combined_refinements: _,
@@ -4867,6 +5894,7 @@ fn expand_variable(
     let read_opposite = collapse || merge;
     let mut recovered: Option<CompactType> = None;
     if read_opposite {
+        let mut opposite = Vec::new();
         let opposite_own = st.own_bound_flags(solver, uid, !pol, &opposite_bounds, renders_as_own);
         for (index, b) in opposite_bounds.iter().enumerate() {
             if !opposite_own[index] {
@@ -4879,11 +5907,12 @@ fn expand_variable(
             if st.origins && !stands_for_a_variable(&b.ty) {
                 bc.origins = ContributionOrigins::born_at(b.origin, &b.ty);
             }
-            recovered = Some(match recovered {
-                None => bc,
-                Some(acc) => CompactType::merge(solver, !pol, acc, bc),
-            });
+            opposite.push(bc);
         }
+        let mut opposite = opposite.into_iter();
+        recovered = opposite
+            .next()
+            .map(|first| CompactType::merge_all(solver, !pol, first, opposite));
     }
     match (recovered, no_concrete) {
         (Some(mut recovered), true) => {
@@ -6631,8 +7660,8 @@ mod tests {
     /// under the positive intersect, so the same refinement is erased.
     #[test]
     fn a_bare_variable_is_refinement_neutral_and_an_unrefined_value_is_not() {
-        use crate::ccl::Refinement;
         use crate::ccl::infer::solver::test_helpers::dep_pred;
+        use Refinement;
         let solver = &mut Solver::new();
 
         let refinement = Refinement::born(dep_pred("x"));
@@ -6897,7 +7926,7 @@ mod refinement_slot_tests {
                 .iter()
                 .flatten()
                 .map(|r| match &r.predicate.node {
-                    crate::ccl::TypedExprNode::Var(name) => name.to_string(),
+                    TypedExprNode::Var(name) => name.to_string(),
                     other => unreachable!("the test's predicates are names, got {other:?}"),
                 })
                 .collect::<Vec<_>>();
@@ -6987,5 +8016,246 @@ mod instance_bound_tests {
         v.bounds_mut(solver).lower_mut().push(bound);
         let resolved = resolve(solver, &v);
         assert!(resolved.contains("__elem =="), "{resolved}");
+    }
+}
+
+#[cfg(test)]
+mod range_bound_tests {
+    use super::*;
+
+    /// A value at `atom` refined by `__elem == 𝑘`.
+    fn equal_to(atom: AtomKey, k: i64) -> CompactType {
+        let int = Type::Base(BaseType::Int);
+        let predicate = TypedExpr::binop(
+            TypedExpr::var(Name::elem()).with_ty(int.clone()),
+            BinOpKind::Compare(CompareKind::Equals),
+            TypedExpr::lit(Lit::int(k)).with_ty(int),
+        )
+        .with_ty(Type::Base(BaseType::Bool));
+        CompactType {
+            refinements: Some(RefinementSet::one(Refinement::born(Rc::new(predicate)))),
+            ..CompactType::from_atom(atom)
+        }
+    }
+
+    /// The merged position's refinements, written on `Int`.
+    fn refinements(merged: &CompactType) -> String {
+        let set = merged
+            .refinements
+            .clone()
+            .expect("a merge of two values holds a refinement set");
+        Type::Refinement(Box::new(Type::Base(BaseType::Int)), set).to_string()
+    }
+
+    /// A positive merge widening a refined range keeps the range's values apart by its bound,
+    /// into `Int` and into a wider range alike.
+    #[test]
+    fn a_join_widening_a_range_keeps_its_bound() {
+        for wider in [AtomKey::Prim(BaseType::Int), AtomKey::UIntRange(5)] {
+            let solver = &mut Solver::new();
+            let merged = CompactType::merge(
+                solver,
+                true,
+                equal_to(AtomKey::UIntRange(3), 1),
+                equal_to(wider, 7),
+            );
+            assert_eq!(
+                refinements(&merged),
+                "{Int | __elem == 1 and __elem < 3 and __elem >= 0 or __elem == 7}"
+            );
+        }
+    }
+
+    /// Against a wider side with no refinements the join holds nothing, bound or not, and a
+    /// negative merge keeps the narrower range, whose values need no bound.
+    #[test]
+    fn a_range_gains_no_bound_where_the_join_holds_nothing_or_the_merge_meets() {
+        let solver = &mut Solver::new();
+        let unrefined = CompactType::merge(
+            solver,
+            true,
+            equal_to(AtomKey::UIntRange(3), 1),
+            CompactType::from_atom(AtomKey::Prim(BaseType::Int)),
+        );
+        assert_eq!(unrefined.refinements, Some(RefinementSet::default()));
+        let met = CompactType::merge(
+            solver,
+            false,
+            equal_to(AtomKey::UIntRange(3), 1),
+            equal_to(AtomKey::Prim(BaseType::Int), 7),
+        );
+        assert_eq!(refinements(&met), "{Int | __elem == 1, __elem == 7}");
+    }
+}
+
+#[cfg(test)]
+mod structural_entailment_tests {
+    use super::*;
+
+    fn compare(kind: CompareKind, k: i64) -> TypedExpr {
+        let int = Type::Base(BaseType::Int);
+        TypedExpr::binop(
+            TypedExpr::var(Name::elem()).with_ty(int.clone()),
+            BinOpKind::Compare(kind),
+            TypedExpr::lit(Lit::int(k)).with_ty(int),
+        )
+        .with_ty(Type::Base(BaseType::Bool))
+    }
+
+    fn logic(lhs: TypedExpr, kind: LogicKind, rhs: TypedExpr) -> TypedExpr {
+        TypedExpr::binop(lhs, BinOpKind::BoolLogic(kind), rhs).with_ty(Type::Base(BaseType::Bool))
+    }
+
+    fn equal(k: i64) -> TypedExpr {
+        compare(CompareKind::Equals, k)
+    }
+
+    fn below(k: i64) -> TypedExpr {
+        compare(CompareKind::Less, k)
+    }
+
+    /// Whether the set of `held` predicates implies `required` with no SMT query.
+    fn entails(held: &[TypedExpr], required: TypedExpr) -> bool {
+        let solver = &mut Solver::new();
+        let held: RefinementSet = held
+            .iter()
+            .map(|term| Refinement::born(Rc::new(term.duplicate())))
+            .collect();
+        entails_structurally(
+            solver,
+            &JoinDisjunct::of_set(&held),
+            &Refinement::born(Rc::new(required)),
+        )
+    }
+
+    /// `__elem < 𝑚` implies `__elem < 𝑛` for `𝑚 ≤ 𝑛`, and no narrower bound.
+    #[test]
+    fn a_bound_implies_each_wider_bound() {
+        assert!(entails(&[below(3)], below(4)));
+        assert!(!entails(&[below(4)], below(3)));
+    }
+
+    /// An `or` inside a held `and` splits the held set into alternatives, and each alternative
+    /// implies one of the required predicate's.
+    #[test]
+    fn an_or_under_an_and_is_read_as_alternatives() {
+        let unequal = || compare(CompareKind::NotEquals, 5);
+        let held = logic(
+            logic(equal(1), LogicKind::Or, equal(2)),
+            LogicKind::And,
+            unequal(),
+        );
+        let required = logic(
+            logic(equal(1), LogicKind::And, unequal()),
+            LogicKind::Or,
+            logic(equal(2), LogicKind::And, unequal()),
+        );
+        assert!(entails(std::slice::from_ref(&held), required));
+        assert!(!entails(&[held], equal(1)));
+    }
+
+    /// An alternative requiring `__elem` to equal two different literals holds of no value:
+    /// `(__elem == 1 or __elem == 2) and (__elem == 2 or __elem == 3)` holds of `2` alone.
+    #[test]
+    fn an_alternative_pinning_two_literals_is_left_out() {
+        let either = |a, b| logic(equal(a), LogicKind::Or, equal(b));
+        assert!(entails(&[either(1, 2), either(2, 3)], equal(2)));
+        let unpinned = logic(equal(2), LogicKind::Or, compare(CompareKind::NotEquals, 9));
+        assert!(!entails(&[either(1, 2), unpinned], equal(2)));
+    }
+
+    /// `{Int | terms}`.
+    fn int_refined(terms: &[TypedExpr]) -> CompactType {
+        CompactType {
+            refinements: Some(
+                terms
+                    .iter()
+                    .map(|term| Refinement::born(Rc::new(term.duplicate())))
+                    .collect(),
+            ),
+            ..CompactType::from_atom(AtomKey::Prim(BaseType::Int))
+        }
+    }
+
+    /// A meet of two candidate lists keeps a candidate the other list spells differently, and
+    /// drops one the other list holds only a wider bound of.
+    #[test]
+    fn a_kind_meet_keeps_a_candidate_spelled_two_ways() {
+        use CompactTypeKind::Enumerated;
+        let solver = &mut Solver::new();
+        let nonzero = || compare(CompareKind::NotEquals, 0);
+        let spelled = logic(
+            nonzero(),
+            LogicKind::And,
+            logic(nonzero(), LogicKind::Or, nonzero()),
+        );
+        let met = CompactTypeKind::merge(
+            solver,
+            false,
+            Enumerated(vec![int_refined(&[spelled])]),
+            Enumerated(vec![int_refined(&[nonzero()])]),
+        );
+        assert!(matches!(&met, Enumerated(xs) if xs.len() == 1), "{met:?}");
+        let met = CompactTypeKind::merge(
+            solver,
+            false,
+            Enumerated(vec![int_refined(&[below(4)])]),
+            Enumerated(vec![int_refined(&[below(5)])]),
+        );
+        assert!(matches!(&met, Enumerated(xs) if xs.is_empty()), "{met:?}");
+    }
+
+    /// At an `Int` a bound holds or fails by the element's value, so two sets that every integer
+    /// satisfies are one candidate. Neither is the empty set, which coalesce reads as no
+    /// refinement.
+    #[test]
+    fn integer_bounds_compare_by_the_integers_they_admit() {
+        let at_least = |k| compare(CompareKind::GreaterOrEq, k);
+        let every = int_refined(&[logic(below(5), LogicKind::Or, at_least(5))]);
+        let also_every = int_refined(&[logic(at_least(0), LogicKind::Or, below(0))]);
+        assert!(every.same_candidate(&also_every));
+        assert!(!every.same_candidate(&int_refined(&[])));
+        let either = int_refined(&[logic(below(3), LogicKind::Or, below(5))]);
+        assert!(either.same_candidate(&int_refined(&[below(5)])));
+        assert!(!int_refined(&[below(3)]).same_candidate(&int_refined(&[below(5)])));
+    }
+
+    /// Inside a fold a positive merge leaves its join pending, and a comparison reads the join as
+    /// the set the fold builds from it. `{Int | __elem < 3, __elem < 5}` is below
+    /// `{Int | __elem < 5}` there as it is outside a fold, and `{Int | __elem < 5}` is not below
+    /// `{Int | __elem < 3}`.
+    #[test]
+    fn a_pending_join_compares_as_the_set_the_fold_builds() {
+        let solver = &mut Solver::new();
+        let narrower = int_refined(&[below(3), below(5)]);
+        let wider = int_refined(&[below(5)]);
+        let narrow = int_refined(&[below(3)]);
+        let inside = CompactType::in_a_fold(solver, |solver| {
+            [
+                narrower.is_below(solver, &wider),
+                wider.is_below(solver, &narrow),
+            ]
+        });
+        assert_eq!(inside, [true, false]);
+        assert!(narrower.is_below(solver, &wider));
+        assert!(!wider.is_below(solver, &narrow));
+    }
+
+    /// A fold's accumulator whose join is pending is one data domain with a collection's domain
+    /// holding the set the join builds, spelled differently.
+    #[test]
+    fn a_fold_accumulator_is_one_domain_with_the_set_its_join_builds() {
+        let solver = &mut Solver::new();
+        let acc = CompactType::in_a_fold(solver, |solver| {
+            CompactType::merge(
+                solver,
+                true,
+                int_refined(&[below(3)]),
+                int_refined(&[below(3), below(5)]),
+            )
+        });
+        assert!(acc.pending_join.is_some(), "a fold leaves the join pending");
+        assert!(!data_domains_disagree(&acc, &int_refined(&[below(3)])));
+        assert!(data_domains_disagree(&acc, &int_refined(&[below(4)])));
     }
 }

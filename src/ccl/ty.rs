@@ -6456,6 +6456,20 @@ impl Refinement {
         }
     }
 
+    /// [`born`](Self::born) at a predicate that is already a normal form the same in
+    /// every run ([`Self::normal_in_every_run`]). A normal form holds no redex, so it is its
+    /// own normal form, and the refinement starts with that answer rather than reducing the
+    /// predicate again at its first comparison.
+    pub(crate) fn born_normal(normal: Rc<TypedExpr>) -> Self {
+        let r = Refinement::born(normal);
+        *r.normal.0.borrow_mut() = Some(CachedNormal {
+            of: Rc::clone(&r.predicate),
+            normal: Rc::clone(&r.predicate),
+            in_every_run: true,
+        });
+        r
+    }
+
     /// Construct a refinement **deliberately sharing** an existing predicate
     /// term: a second occurrence of *the same* refinement, in another type slot.
     /// This is what lowering does when one filtered domain rides a source, a map,
@@ -8166,7 +8180,7 @@ pub fn application_order<'a>(
 /// copied. Closing this needs the predicate to read a *different* collection — the
 /// unfiltered source — rather than the same one at a wider type, and for a nested
 /// comprehension that form is inside the inner one's lowering rather than at this site.
-fn dependency_order(refinements: &[Refinement]) -> Vec<&Refinement> {
+pub(crate) fn dependency_order(refinements: &[Refinement]) -> Vec<&Refinement> {
     let mut remaining: Vec<&Refinement> = refinements.iter().collect();
     // **Ties break on content, never on where the set happens to hold them.** A set's
     // physical order carries no meaning, so letting it decide between two *independent*

@@ -18,12 +18,11 @@ use cambra::ccl::infer::solver::coalesce::coalesce_position;
 use cambra::ccl::infer::solver::compact::{
     AtomKey, CompactType, CompactTypeKind, KindPin, TupleWidth, compact_type,
 };
-use cambra::ccl::infer::solver::constrain::admits_resolved;
-use cambra::ccl::infer::solver::smt::NoScope;
+use cambra::ccl::infer::solver::constrain::{SkipSmtScope, admits_resolved};
 use cambra::ccl::infer::solver::{CoalesceError, ConstrainCache, Solver, constrain_subtype};
 use cambra::ccl::{
-    BaseType, BinOpKind, CompareKind, FieldKey, FunKind, Lit, Name, Openness, ProjKey, Refinement,
-    Type, TypeKind, TypedExpr, TypedExprNode, ccl_utils,
+    BaseType, BinOpKind, CompareKind, FieldKey, FunKind, Lit, LogicKind, Name, Openness, ProjKey,
+    Refinement, Type, TypeKind, TypedExpr, TypedExprNode, ccl_utils,
 };
 use type_gen::{Fragment, Rng, edit, env_or, gen_leaf, gen_pred, gen_ty, maybe_kind_var};
 
@@ -276,13 +275,32 @@ fn pred_json(e: &TypedExpr, scope: &mut Vec<Name>) -> Option<String> {
         TypedExprNode::Lit(Lit::Bool(b)) => Some(format!(r#"{{"k":"litBool","b":{b}}}"#)),
         TypedExprNode::Lit(Lit::String(s)) => Some(format!(r#"{{"k":"litStr","s":"{s}"}}"#)),
         TypedExprNode::Lit(Lit::Unit) => Some(r#"{"k":"litUnit"}"#.to_string()),
+        // `and` and `or` are the two connectives the model reads (`Predicate.holds`), spelled as
+        // it spells them; they are the two the join's structural entailment reads
+        // (`clauses_of`). `<`, `>=` and `>` are spelled `lt`, `ge` and `gt`, the names the model
+        // reads as comparisons of the element with an integer (`Predicate.boundAt`) and builds a
+        // widened range's bound from (`rangeBound`, mirroring `range_bound`). `==` is spelled
+        // `eq`, which the model reads `__elem == 𝑙` from (`Predicate.elemEquals`, mirroring
+        // `elem_equals`). Every other operation is an atom on both sides, compared by its
+        // spelling.
         TypedExprNode::BinOp {
             left, op, right, ..
-        } => Some(format!(
-            r#"{{"k":"binop","op":"{op:?}","a":{},"b":{}}}"#,
-            pred_json(left, scope)?,
-            pred_json(right, scope)?
-        )),
+        } => {
+            let op = match op {
+                BinOpKind::BoolLogic(LogicKind::And) => "and".to_string(),
+                BinOpKind::BoolLogic(LogicKind::Or) => "or".to_string(),
+                BinOpKind::Compare(CompareKind::Equals) => "eq".to_string(),
+                BinOpKind::Compare(CompareKind::Less) => "lt".to_string(),
+                BinOpKind::Compare(CompareKind::Greater) => "gt".to_string(),
+                BinOpKind::Compare(CompareKind::GreaterOrEq) => "ge".to_string(),
+                op => format!("{op:?}"),
+            };
+            Some(format!(
+                r#"{{"k":"binop","op":"{op}","a":{},"b":{}}}"#,
+                pred_json(left, scope)?,
+                pred_json(right, scope)?
+            ))
+        }
         TypedExprNode::UnaryOp(op, inner, _) => Some(format!(
             r#"{{"k":"unop","op":"{op:?}","a":{}}}"#,
             pred_json(inner, scope)?
@@ -646,9 +664,12 @@ fn width_json(w: &TupleWidth) -> String {
 }
 
 /// One merge operand: a bound as `compact_go` builds it, the empty contribution a
-/// `Hole` compacts to (the merge identity), or a refined variable that no bound
-/// reaches. The last names no shape and carries refinements, the operand whose
-/// refinements a positive merge drops beside one naming a shape. A generated
+/// `Hole` compacts to (the merge identity), a refined variable that no bound
+/// reaches, or a refined `Int` or range. The refined variable names no shape and
+/// carries refinements, the operand whose refinements a positive merge drops beside
+/// one naming a shape. The refined `Int` or range is what a positive merge widens
+/// into `Int` or a wider range (`PendingJoin::mint`); `gen_ty` refines a leaf only under
+/// a Pi binder, which reaches that merge in a handful of steps per run. A generated
 /// function sometimes carries a kind *variable*, which is the only way to reach
 /// `KindMerge::Unknown`.
 fn gen_bound(solver: &mut Solver, rng: &mut Rng) -> CompactType {
@@ -658,6 +679,15 @@ fn gen_bound(solver: &mut Solver, rng: &mut Rng) -> CompactType {
     if rng.chance(1, 10) {
         let var = cambra::ccl::infer::solver::fresh_var(solver, 0);
         let refined = Type::refined_one(var, Refinement::born(gen_pred(rng)));
+        return compact_type(solver, &refined).term;
+    }
+    if rng.chance(1, 8) {
+        let leaf = if rng.chance(1, 3) {
+            Type::Base(BaseType::Int)
+        } else {
+            Type::UIntRange(2 + rng.below(3))
+        };
+        let refined = Type::refined_one(leaf, Refinement::born(gen_pred(rng)));
         return compact_type(solver, &refined).term;
     }
     let ty = gen_ty(rng, 3, Fragment::Modelled);
@@ -910,7 +940,10 @@ fn admits_cases(seed: u64, n: usize) -> (Vec<String>, usize) {
                 cases.len()
             );
         };
-        let got = admits_resolved(solver, &ty, &kind, &[], &NoScope);
+        // Under `SkipSmtScope`, as `constrain_subtype` runs the subtyping differential: a
+        // refinement demand the structure leaves unsupplied is refused, which is what the
+        // model's refusing `ask` answers (`formal/Main.lean`).
+        let got = admits_resolved(solver, &ty, &kind, &[], &SkipSmtScope);
         admitted += usize::from(got);
         cases.push(format!(
             r#"{{"op":"admits","kind":{k},"ty":{t},"got":{got}}}"#
@@ -1000,6 +1033,10 @@ fn gen_kind(solver: &mut Solver, rng: &mut Rng) -> CompactTypeKind {
     }
 }
 
+/// Each generated fold runs twice: merge by merge, as the model folds, and as one compaction fold
+/// (`CompactType::in_a_fold`), whose merges leave their joins pending and so compare positions
+/// holding joins not yet built. A fold's step is checked with the joins built, so the model reads
+/// the sets the fold builds.
 fn type_kind_merge_cases(seed: u64, n: usize) -> Vec<String> {
     let solver = &mut Solver::new();
     let mut rng = Rng::new(seed);
@@ -1009,10 +1046,23 @@ fn type_kind_merge_cases(seed: u64, n: usize) -> Vec<String> {
         let kinds: Vec<CompactTypeKind> = (0..2 + rng.below(3))
             .map(|_| gen_kind(solver, &mut rng))
             .collect();
-        let mut acc = kinds[0].clone();
-        for k in &kinds[1..] {
-            let merged = CompactTypeKind::merge_kinds(solver, pol, acc.clone(), k.clone());
-            let (Some(l), Some(r), Some(g)) = (ctk_json(&acc), ctk_json(k), ctk_json(&merged))
+        let mut steps = fold_steps(solver, &kinds, |solver, acc, k| {
+            CompactTypeKind::merge_kinds(solver, pol, acc, k)
+        });
+        let folded = CompactType::in_a_fold(solver, |solver| {
+            fold_steps(solver, &kinds, |solver, acc, k| {
+                CompactTypeKind::merge_kinds(solver, pol, acc, k)
+            })
+        });
+        steps.extend(folded.into_iter().map(|(acc, k, merged)| {
+            (
+                acc.with_joins_built(solver),
+                k,
+                merged.with_joins_built(solver),
+            )
+        }));
+        for (acc, k, merged) in steps {
+            let (Some(l), Some(r), Some(g)) = (ctk_json(&acc), ctk_json(&k), ctk_json(&merged))
             else {
                 panic!(
                     "generator produced a kind merge outside the wire schema \
@@ -1023,10 +1073,25 @@ fn type_kind_merge_cases(seed: u64, n: usize) -> Vec<String> {
             cases.push(format!(
                 r#"{{"op":"mergeKind","pol":{pol},"lhs":{l},"rhs":{r},"got":{g}}}"#
             ));
-            acc = merged;
         }
     }
     cases
+}
+
+/// Each step of folding `items` by `merge`: its accumulator, its item, and their merge.
+fn fold_steps<T: Clone>(
+    solver: &mut Solver,
+    items: &[T],
+    mut merge: impl FnMut(&mut Solver, T, T) -> T,
+) -> Vec<(T, T, T)> {
+    let mut acc = items[0].clone();
+    let mut steps = Vec::new();
+    for item in &items[1..] {
+        let merged = merge(solver, acc.clone(), item.clone());
+        steps.push((acc, item.clone(), merged.clone()));
+        acc = merged;
+    }
+    steps
 }
 
 /// The kind merge, folded, against the model's `mergeTypeKind`.
@@ -1077,7 +1142,9 @@ fn differential_type_kind_merge_vs_lean_model() {
 /// `compact_go` folds a variable's bounds, and check every step against the
 /// model's `merge`. Each step's `lhs` is the previous step's result, so the
 /// conflicted and multi-alternative states only merging produces are operands
-/// too — which is where a pairwise rule and an associative one diverge.
+/// too — which is where a pairwise rule and an associative one diverge. Each fold
+/// also runs as one compaction fold, as `type_kind_merge_cases` runs it, and the
+/// oracle judges those steps as `"foldMerge"` cases.
 #[test]
 fn differential_polar_merge_vs_lean_model() {
     let Some(oracle) = oracle_or_skip("differential_polar_merge_vs_lean_model") else {
@@ -1094,17 +1161,34 @@ fn differential_polar_merge_vs_lean_model() {
         let bounds: Vec<CompactType> = (0..2 + rng.below(3))
             .map(|_| gen_bound(solver, &mut rng))
             .collect();
-        let mut acc = bounds[0].clone();
-        for b in &bounds[1..] {
-            let merged = CompactType::merge_bounds(solver, pol, acc.clone(), b.clone());
-            let (Some(l), Some(r), Some(g)) = (cty_json(&acc), cty_json(b), cty_json(&merged))
+        let stepwise = fold_steps(solver, &bounds, |solver, acc, b| {
+            CompactType::merge_bounds(solver, pol, acc, b)
+        });
+        let folded = CompactType::in_a_fold(solver, |solver| {
+            fold_steps(solver, &bounds, |solver, acc, b| {
+                CompactType::merge_bounds(solver, pol, acc, b)
+            })
+        });
+        let folded: Vec<_> = folded
+            .into_iter()
+            .map(|(acc, b, merged)| {
+                (
+                    acc.with_joins_built(solver),
+                    b,
+                    merged.with_joins_built(solver),
+                )
+            })
+            .collect();
+        let steps = (stepwise.into_iter().map(|step| ("merge", step)))
+            .chain(folded.into_iter().map(|step| ("foldMerge", step)));
+        for (op, (acc, b, merged)) in steps {
+            let (Some(l), Some(r), Some(g)) = (cty_json(&acc), cty_json(&b), cty_json(&merged))
             else {
                 panic!("generator produced a bound outside the wire schema: {acc:?} / {b:?}");
             };
             cases.push(format!(
-                r#"{{"op":"merge","pol":{pol},"lhs":{l},"rhs":{r},"got":{g}}}"#
+                r#"{{"op":"{op}","pol":{pol},"lhs":{l},"rhs":{r},"got":{g}}}"#
             ));
-            acc = merged;
         }
     }
 
@@ -1249,8 +1333,8 @@ fn harness_admits_generator_stays_in_wire_fragment() {
 fn harness_kind_merge_generator_stays_in_wire_fragment() {
     for seed in [0x5EED, 1, 0xC0A1] {
         let cases = type_kind_merge_cases(seed, 4000);
-        // The final fold runs to completion and can add at most two extra steps.
-        assert!((4000..=4002).contains(&cases.len()));
+        // The final fold runs to completion both ways, so it can add at most five extra steps.
+        assert!((4000..=4005).contains(&cases.len()));
     }
 }
 

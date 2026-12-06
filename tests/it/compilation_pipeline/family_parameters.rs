@@ -323,7 +323,8 @@ fn an_annotation_mismatch_writes_the_inferred_family() {
                     {then}"#
             ),
             "inferred as Groups({Bool where _ in [1 > 1, 2 > 1, 3 > 1]}, \\k: {Bool where _ in \
-             [1 > 1, 2 > 1, 3 > 1]} -> {Int where _ >= 0 and _ < 3 and ([1, 2, 3][_]! > 1) == k} |=> Int)",
+             [1 > 1, 2 > 1, 3 > 1]} -> {Int where _ >= 0 and _ < 3 and ([1, 2, 3][_]! > 1) == k} |=> \
+             {Int where _ == 1 or _ == 2 or _ == 3})",
         );
     }
 }

@@ -600,7 +600,10 @@ fn a_checked_module_prints_a_re_keyed_collection_as_written() {
     let interface = check_program(&mut GlobalContext::default(), &program)
         .unwrap_or_else(|errors| panic!("{errors:?}"));
     assert!(
-        interface.contains("pub m: {{Int, Int} where _ in [(1, 2), (3, 4)]} |=> Int"),
+        interface.contains(
+            "pub m: {{{Int where _ == 1 or _ == 3}, {Int where _ == 2 or _ == 4}} \
+             where _ in [(1, 2), (3, 4)]} |=> {Int where _ == 10 or _ == 20}"
+        ),
         "{interface}"
     );
 }

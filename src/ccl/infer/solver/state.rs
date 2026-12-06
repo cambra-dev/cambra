@@ -298,6 +298,21 @@ pub struct Solver {
     /// The predicate each predicate the run derived was derived from
     /// ([`crate::ccl::ccl_utils::record_derivation`]).
     pub(crate) derivations: crate::ccl::ccl_utils::Derivations,
+    /// The first predicate a positive merge's join built from each list of disjuncts,
+    /// keyed by the origin and position of every conjunct
+    /// ([`crate::ccl::ccl_utils::JoinedByOrigins`]).
+    pub(crate) joined_by_origins: crate::ccl::ccl_utils::JoinedByOrigins,
+    /// The bound of each range `0..𝑛` a positive merge widened, as the two refinements
+    /// `__elem >= 0` and `__elem < 𝑛` ([`crate::ccl::infer::solver::compact::range_bound`]).
+    pub(crate) range_bounds: HashMap<u64, [crate::ccl::Refinement; 2]>,
+    /// Inside a fold of bounds ([`crate::ccl::infer::solver::compact::CompactType::merge_all`]),
+    /// whether one of its merges left a join pending
+    /// ([`crate::ccl::infer::solver::compact::PendingJoin`]), so that the fold builds the
+    /// joins under its result when it ends. `None` outside a fold, where a merge builds its join.
+    pub(crate) pending_joins: Option<bool>,
+    /// Each required predicate structural entailment has read, as the indexed disjunction it
+    /// reads it as ([`crate::ccl::infer::solver::compact::DisjunctionsRead`]).
+    pub(crate) disjunctions_read: crate::ccl::infer::solver::compact::DisjunctionsRead,
     /// One list per materialization in progress, innermost last
     /// ([`crate::ccl::infer::solver::coalesce::collecting_memberships`]).
     pub(crate) pending_memberships:
@@ -517,6 +532,10 @@ impl Solver {
             revisions: Revisions::default(),
             suspended_memberships: SuspendedMemberships::default(),
             derivations: Default::default(),
+            joined_by_origins: Default::default(),
+            range_bounds: HashMap::new(),
+            pending_joins: None,
+            disjunctions_read: Default::default(),
             pending_memberships: Vec::new(),
             reading_sums: Default::default(),
             closed_atoms: HashMap::new(),

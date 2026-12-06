@@ -327,6 +327,11 @@ pub(super) struct InferCtx {
     /// never removed: a uniquified name denotes one binding, so the fact it
     /// records stays true.
     opaque_binders: HashMap<Name, Type>,
+    /// Each opaque binder whose definiens is a read of a variable, with that variable:
+    /// the read binders `mut_read` mints, and the reads A-normalization named
+    /// (`src/ccl/design/mutability.md`, "A read is named while inference runs"). A contribution
+    /// to the variable joins over its reads ([`Self::require_contribution`]).
+    read_binders: HashMap<Name, Name>,
     /// The facts in scope at the current emission position ([`Typing::assuming`]).
     facts: Vec<Expr>,
     /// The names whose reads are narrowed at the current emission position, each with the
@@ -962,6 +967,7 @@ impl InferCtx {
             }],
             telescope,
             opaque_binders: HashMap::new(),
+            read_binders: HashMap::new(),
             facts: Vec::new(),
             narrowed: Vec::new(),
             bound_at_annotation: HashSet::new(),
@@ -2457,6 +2463,9 @@ impl InferCtx {
         // it is bound at, recorded here.
         let exit = if binding.transparency == BindingTransparency::Opaque {
             self.opaque_binders.insert(name.clone(), bound_ty.clone());
+            if let Some(TypedExprNode::Var(read)) = definition.map(|d| &d.node) {
+                self.read_binders.insert(name.clone(), read.clone());
+            }
             ScopeExit::Keep
         } else {
             match definition {
@@ -3415,8 +3424,26 @@ impl InferCtx {
         let Some((target_scope, crossed)) = self.contribution_crossing(target, history) else {
             return self.require_sub(contribution, history, at);
         };
-        self.note_varying_binders(&crossed);
-        let exits = self.exits(&crossed, &[]);
+        // A read of `target` has the history's own value type, so a contribution naming one
+        // would put in `history` a refinement whose type slots hold `history`. The contribution
+        // is joined over the target's reads, as over a loop's binder
+        // (`src/ccl/design/type-inference.md`, "A contribution crosses the binders after its
+        // target").
+        let reads: HashSet<Name> = crossed
+            .iter()
+            .filter(|n| self.read_binders.get(*n) == Some(target))
+            .cloned()
+            .collect();
+        let joined = joined_in_crossing(&self.scope_exits, &crossed, &|n| reads.contains(n));
+        self.note_varying_binders(&crossed, &joined);
+        let exits = exits_but(
+            &mut self.solver,
+            &self.scope_exits,
+            &crossed,
+            &joined,
+            &[],
+            &|_| false,
+        );
         if exits.is_id() {
             return self.require_sub(contribution, history, at);
         }
@@ -3428,7 +3455,6 @@ impl InferCtx {
         // A binder the exits keep stays in the contribution's type, erased before any consumer
         // of it runs ([`ScopeExit::Keep`]), so the variable's scope holds it, as a feed's row
         // does ([`Self::feed_row`]).
-        let joined = self.joined_in_crossing(&crossed);
         let mut scope = target_scope;
         for (name, joined) in crossed.iter().zip(joined).rev() {
             if !joined && matches!(self.exit_of(name), ScopeExit::Keep) {
@@ -3476,11 +3502,18 @@ impl InferCtx {
         let loops = &self.loop_sources;
         let is_loop =
             |n: &Name| loops.contains_key(n) || loops.values().any(|l| l.position_binder == *n);
-        let exits = exits_but(&mut self.solver, &self.scope_exits, &crossed, &[], &is_loop);
+        let joined = joined_in_crossing(&self.scope_exits, &crossed, &|_| false);
+        let exits = exits_but(
+            &mut self.solver,
+            &self.scope_exits,
+            &crossed,
+            &joined,
+            &[],
+            &is_loop,
+        );
         if exits.is_id() {
             return value.clone();
         }
-        let joined = self.joined_in_crossing(&crossed);
         let left: HashSet<&Name> = crossed
             .iter()
             .zip(&joined)
@@ -3594,7 +3627,8 @@ impl InferCtx {
             .collect();
         // Each loop variable as its source read at its position in a key named `through`, and a
         // dependent source's binder as that position.
-        self.note_varying_binders(&crossed);
+        let joined = joined_in_crossing(&self.scope_exits, &crossed, &|_| false);
+        self.note_varying_binders(&crossed, &joined);
         let loop_sources = &self.loop_sources;
         let reads_at = |solver: &mut Solver, through: &Name| -> Vec<(Name, Expr)> {
             let key_var = Expr::var(through).with_ty(key_domain.clone());
@@ -3638,7 +3672,7 @@ impl InferCtx {
         let scope_exits = &self.scope_exits;
         let exits_at = |solver: &mut Solver, through: &Name| {
             let reads = reads_at(solver, through);
-            exits_but(solver, scope_exits, &crossed, &reads, &|_| false)
+            exits_but(solver, scope_exits, &crossed, &joined, &reads, &|_| false)
         };
         let exits = exits_at(&mut self.solver, &key);
         // A position type names which keys exist, so a crossed binder in it is discharged to its
@@ -3698,38 +3732,16 @@ impl InferCtx {
         }
     }
 
-    /// The exit of each binder in `crossed`, innermost first, composed into one
-    /// substitution ([`ScopeExit`]): a transparent `let` is discharged, and a binder taking
-    /// several values is joined over, with its term at the key where `at_key` gives one
-    /// (`src/ccl/design/type-inference.md`, "A contribution crosses the binders after its
-    /// target"). A kept binder inside a joined one of the crossing is joined too: it holds one
-    /// value per value of the binder around it ([`Self::joined_in_crossing`]).
-    fn exits(&mut self, crossed: &[Name], at_key: &[(Name, Expr)]) -> Subst {
-        exits_but(
-            &mut self.solver,
-            &self.scope_exits,
-            crossed,
-            at_key,
-            &|_| false,
-        )
-    }
-
     /// The exit recorded for the innermost binder `name` in scope.
     fn exit_of(&self, name: &Name) -> &ScopeExit {
         exit_of(&self.scope_exits, name)
     }
 
-    /// Whether each binder of `crossed`, innermost first, is joined over in the crossing
-    /// ([`joined_in_crossing`]).
-    fn joined_in_crossing(&self, crossed: &[Name]) -> Vec<bool> {
-        joined_in_crossing(&self.scope_exits, crossed)
-    }
-
     /// Record the joined binders each `let` of `crossed`, innermost first, varies with
     /// ([`Self::name_varying_binders`]): a joined binder varies with itself, and a discharged
-    /// `let` with those of the binders its definition reads.
-    fn note_varying_binders(&mut self, crossed: &[Name]) {
-        let joined = self.joined_in_crossing(crossed);
+    /// `let` with those of the binders its definition reads. `joined` says which binders of
+    /// `crossed` are joined over ([`joined_in_crossing`]).
+    fn note_varying_binders(&mut self, crossed: &[Name], joined: &[bool]) {
         let mut varying: HashMap<&Name, Vec<Name>> = HashMap::new();
         let mut lets = Vec::new();
         for (i, name) in crossed.iter().enumerate().rev() {
@@ -3807,15 +3819,16 @@ fn name_function_binders(ty: &mut Type) {
 
 /// The substitution for leaving the binders of `crossed`, innermost first, by their recorded
 /// exits, without the exit of each binder `stays` names, which stays in scope. Such a binder
-/// still joins the kept binders inside it.
+/// still joins the kept binders inside it. `joined` says which binders of `crossed` are joined
+/// over ([`joined_in_crossing`]).
 fn exits_but(
     solver: &mut Solver,
     scope_exits: &HashMap<Name, Vec<ScopeExit>>,
     crossed: &[Name],
+    joined: &[bool],
     at_key: &[(Name, Expr)],
     stays: &dyn Fn(&Name) -> bool,
 ) -> Subst {
-    let joined = joined_in_crossing(scope_exits, crossed);
     // Composed from the outermost exit inward: `𝑒₀ ; (𝑒₁ ; (… ; 𝑒ₙ))`, which is the same
     // substitution as composing innermost first, since composition is associative. This
     // order applies each exit's term only to the finished exits outside it. Composing
@@ -3856,19 +3869,26 @@ fn exit_of<'a>(scope_exits: &'a HashMap<Name, Vec<ScopeExit>>, name: &Name) -> &
 }
 
 /// Whether each binder of `crossed`, innermost first, is joined over in the crossing: a
-/// joined binder, and a kept one inside a joined one.
-fn joined_in_crossing(scope_exits: &HashMap<Name, Vec<ScopeExit>>, crossed: &[Name]) -> Vec<bool> {
+/// joined binder, a kept one `joined_too` names, and a kept one inside either.
+fn joined_in_crossing(
+    scope_exits: &HashMap<Name, Vec<ScopeExit>>,
+    crossed: &[Name],
+    joined_too: &dyn Fn(&Name) -> bool,
+) -> Vec<bool> {
+    let joins = |name: &Name| match exit_of(scope_exits, name) {
+        ScopeExit::Discharge(_) => false,
+        ScopeExit::Keep => joined_too(name),
+        ScopeExit::Join => true,
+    };
     // `crossed` is innermost first, so a binder is inside the outermost joined one when
     // that one comes later in it.
-    let outermost_join = crossed
-        .iter()
-        .rposition(|name| matches!(exit_of(scope_exits, name), ScopeExit::Join));
+    let outermost_join = crossed.iter().rposition(&joins);
     crossed
         .iter()
         .enumerate()
         .map(|(i, name)| match exit_of(scope_exits, name) {
             ScopeExit::Discharge(_) => false,
-            ScopeExit::Keep => outermost_join.is_some_and(|j| j > i),
+            ScopeExit::Keep => joins(name) || outermost_join.is_some_and(|j| j > i),
             ScopeExit::Join => true,
         })
         .collect()

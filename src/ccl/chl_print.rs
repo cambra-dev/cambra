@@ -499,9 +499,15 @@ impl Printer<'_, '_> {
                 }
             }
             Type::Refinement(base, refinements) => {
+                // A range's predicates are joined by `and`. Any other base gives each its own
+                // `where`, whose predicate extends to the closing `}`.
+                let prec = match base.as_ref() {
+                    Type::UIntRange(_) => Prec::And,
+                    _ => Prec::Lowest,
+                };
                 let mut preds: Vec<String> = refinements
                     .iter()
-                    .map(|r| self.expr(&r.predicate, Prec::And, &Vec::new()))
+                    .map(|r| self.expr(&r.predicate, prec, &Vec::new()))
                     .collect();
                 preds.sort();
                 match base.as_ref() {

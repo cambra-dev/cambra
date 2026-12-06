@@ -68,9 +68,12 @@ of equal width only. An open tuple is above every tuple listing at least its pos
 | `admits` | `admits_resolved` versus `admitsCheck` | `ok` or a mismatch with the model verdict |
 | `coalesce` | Materialization versus `CompactTy.coalesce` | `ok` or a mismatch with the model outcome |
 
-Merge comparisons use `equiv` or `equivTypeKind` rather than bytewise JSON equality.
+Merge comparisons use `equiv` or `equivTypeKind` rather than bytewise JSON equality. The merge
+oracle also compares the refinement slots `equiv` leaves uncompared (`slotsAgree`).
 Coalescing compares successful types, unresolved results and error kinds. The kind-merge oracle
-is separate because the compact-type wire has no Σ binder slot.
+is separate because the compact-type wire has no Σ binder slot. Subtype and membership comparisons
+run Rust under `SkipSmtScope` and the model with `skipSmtAsk`: both refuse a refinement demand the
+structure leaves unsupplied, so the solver's own answers are outside these comparisons.
 
 Coverage is limited by both the generators and encoders.
 [The design reference](design.md#the-differential-oracles) owns these exclusions. All five drivers
@@ -133,6 +136,7 @@ definition/proof family relevant to the operation being changed.
 | Files under `CclFormal/` | Purpose |
 | --- | --- |
 | `Ty.lean` | Type/predicate grammar, equality and well-formedness. |
+| `Formula.lean`, `Theory.lean` | Propositional reading of predicates, and the theories a refinement demand is decided in. |
 | `Subtyping.lean`, `SubtypingIsReflexive.lean` | Relation and reflexivity for well-formed types. |
 | `SubtypeChecker.lean`, `SubtypeCheckDecidesSubtyping.lean` | Executable checker and its equivalence to the relation. |
 | `SubtypingIsTransitive.lean` | Transitivity assuming well-formed input types. |

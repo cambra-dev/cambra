@@ -2760,9 +2760,10 @@ nothing more.
 | a mutable variable (§8.1) | every value written to it |
 | a feed (§3.7) | every `<<` statement's contribution, each typed at its loop position |
 
-The join keeps what every value establishes and drops the rest, so a refinement
-survives only where all of them carry it: `1 if c else 2` is `Int`, `5 if c else 5` is
-`Int@5` (§3.1), and `[5, 5]` has element type `Int@5` where `[5, 6]` has `Int`.
+A refinement that every value's type carries survives as it is. The others survive as
+one disjunction, which holds of each joined value: `5 if c else 5` is `Int@5` (§3.1),
+`1 if c else 2` is `{Int where _ == 1 or _ == 2}`, and `[5, 6]` has element type
+`{Int where _ == 5 or _ == 6}`.
 
 **Where the values establish nothing in common there is no join, and the construct is
 a compile-time error.** `1 if c else "x"` is rejected rather than given some

@@ -1118,17 +1118,18 @@ fn a_call_in_the_body_leaves_the_result_unrefined() {
 }
 
 // ---------------------------------------------------------------------------
-// Aggregates carry no refinement
+// Aggregates carry no filter
 //
-// TODO(refined-aggregate): `max` over a filtered comprehension types as a bare
-// `Int`. A refinement-propagating aggregate would carry the comprehension's own
-// domain filter into the result; each case below says what it would then decide.
+// TODO(refined-aggregate): `max` over a filtered comprehension types as the
+// join of the source's elements, `{Int where _ == 10 or _ == 20}` below, without
+// the comprehension's domain filter. A filter-propagating aggregate would carry
+// the filter into the result; each case below says what it would then decide.
 // ---------------------------------------------------------------------------
 
 /// The filter is on a record field, so the bound the aggregate would carry comes
 /// from the projected domain rather than from the elements.
 #[test]
-fn an_aggregate_over_a_record_collection_carries_no_refinement() {
+fn an_aggregate_over_a_record_collection_carries_no_filter() {
     check_compile_error(
         indoc! {r#"
             def f(u: Int) => {Int where _ <= 15}:
@@ -1140,12 +1141,12 @@ fn an_aggregate_over_a_record_collection_carries_no_refinement() {
 
             f(0)
         "#},
-        "but inferred as Int",
+        "but inferred as {Int where _ == 10 or _ == 20}",
     )
 }
 
 /// `_ <= 15` restates the comprehension's own filter, so the weakest
-/// refinement-propagating `max` accepts it. This case flips on that fix.
+/// filter-propagating `max` accepts it. This case flips on that fix.
 #[test]
 fn an_aggregate_bound_following_from_the_filter_alone() {
     check_compile_error(
@@ -1156,14 +1157,14 @@ fn an_aggregate_bound_following_from_the_filter_alone() {
 
             f(0)
         "#},
-        "Annotation mismatch: annotated as {Int where _ <= 15}, but inferred as Int",
+        "Annotation mismatch: annotated as {Int where _ <= 15}, but inferred as {Int where _ == 10 or _ == 20}",
     )
 }
 
-/// `_ <= 10` is true of this collection — `max` is `10` — but it does not follow
-/// from the filter, which permits `15`. Deciding it needs the elements' own
-/// singletons, so this case stays rejected under the fix above and flips only
-/// under a stronger one.
+/// `_ <= 10` is true of this collection — `max` is `10` — but it follows neither
+/// from the filter, which permits `15`, nor from the elements' join alone, which
+/// permits `20`. A filter-propagating `max` carries both, so this case flips on
+/// that fix too.
 #[test]
 fn an_aggregate_bound_needing_the_elements() {
     check_compile_error(
@@ -1174,7 +1175,7 @@ fn an_aggregate_bound_needing_the_elements() {
 
             f(0)
         "#},
-        "Annotation mismatch: annotated as {Int where _ <= 10}, but inferred as Int",
+        "Annotation mismatch: annotated as {Int where _ <= 10}, but inferred as {Int where _ == 10 or _ == 20}",
     )
 }
 
@@ -1191,7 +1192,7 @@ fn an_aggregate_bound_the_elements_refute() {
 
             f(0)
         "#},
-        "Annotation mismatch: annotated as {Int where _ <= 5}, but inferred as Int",
+        "Annotation mismatch: annotated as {Int where _ <= 5}, but inferred as {Int where _ == 10 or _ == 20}",
     )
 }
 
@@ -1272,38 +1273,26 @@ fn a_record_equality_in_a_refinement_predicate_is_not_discharged() {
     )
 }
 
-/// A refinement in a `Map` key type that no key satisfies, reported by the plain annotation and
-/// by the `Mut` form.
-///
-/// Neither program is well-typed today: a literal key carries `__elem == "a"`, and a
-/// refinement is discharged by matching the predicate rather than by proving it, so
-/// `__elem != ""` is not satisfied. The plain annotation is an `Annotation mismatch`
-/// against the whole `Σ`, which names the annotation the program wrote. The mutable one
-/// boxes the map, so the key domain is a candidate of the box's binder, and the report is
-/// that candidate's membership in the annotated kind, decided where the position
-/// materializes.
-#[test]
-fn a_refined_map_key_no_key_satisfies() {
-    check_compile_error(
-        indoc::indoc! {r#"
-
-            m: Map({String where _ != ""}, Int) = map([("a", 1), ("z", 2)])
-            m
-            "#},
-        r#"Annotation mismatch: annotated as Map({String where _ != ""}, Int), but inferred as {String where _ in ["a", "z"]} |=> Int"#,
-    )
+/// A `Map` annotation, plain or `Mut`, is met when every key satisfies its key refinement. The
+/// keys' type is the join of the literals, `_ == "a" or _ == "z"`. Where the position
+/// materializes, the membership of the boxed map's key domain in the annotated kind proves
+/// `_ != ""` of that join.
+#[rstest]
+#[case::plain(r#"m: Map({String where _ != ""}, Int) = box(map([("a", 1), ("z", 2)]))"#)]
+#[case::mutable(r#"m: Mut(Map({String where _ != ""}, Int)) := box(map([("a", 1), ("z", 2)]))"#)]
+fn a_refined_map_key_in_an_annotation_is_proven(#[case] decl: &str) {
+    check_scalar(&format!("{decl}\nsum([v for v in m])"), Value::int(3));
 }
 
-#[test]
-fn a_refined_map_key_in_a_mut_annotation_is_reported() {
+/// A key outside the refinement fails that membership.
+#[rstest]
+#[case::plain(r#"m: Map({String where _ != ""}, Int) = box(map([("a", 1), ("", 2)]))"#)]
+#[case::mutable(r#"m: Mut(Map({String where _ != ""}, Int)) := box(map([("a", 1), ("", 2)]))"#)]
+fn a_map_key_outside_its_annotated_refinement_is_rejected(#[case] decl: &str) {
     check_compile_error(
-        indoc::indoc! {r#"
-
-            m: Mut(Map({String where _ != ""}, Int)) := box(map([("a", 1), ("z", 2)]))
-            m
-            "#},
-        r#"Type mismatch for collection annotation: expected Map({String where _ != ""}, _), found {String where _ in ["a", "z"]}"#,
-    )
+        &format!("{decl}\nm"),
+        r#"Type mismatch for collection annotation: expected Map({String where _ != ""}, _), found {{String where _ == "" or _ == "a"} where _ in ["a", ""]}"#,
+    );
 }
 
 /// This and the following two tests exclude a bug in which captured
@@ -1917,17 +1906,16 @@ fn a_use_meets_a_codomain_refinement_naming_an_enclosing_binder() {
     );
 }
 
-/// TODO: false rejection. The pin now discharges `Int@1 <: {Int | __elem > 0}` at
-/// `f`'s domain, but the clone's `f(1)` reaches the post-inference check with its
-/// argument typed `Int`, which the refined domain does not admit structurally.
+/// The pin discharges `Int@1 <: {Int | __elem > 0}` at `f`'s domain, and the clone's
+/// `f(1)` reaches the post-inference check with its argument typed `Int@1`.
 #[test]
 fn a_use_meets_a_refined_domain_of_a_function_parameter() {
-    check_compile_error(
+    check_scalar(
         indoc! {r#"
             g: ({Int where _ > 0} => Int) => Int = \f -> f(1)
             g(\y -> y + 1)
         "#},
-        "post-inference produced an invalid tree: [Type mismatch for this call: expected {Int where _ > 0}, found Int]",
+        Value::int(2),
     );
 }
 
@@ -2739,7 +2727,7 @@ fn a_written_domain_admits_a_plain_collection(#[case] code: &str, #[case] expect
     indoc::indoc! {r#"
         xs: Int |=> Int = box([1, 2])
         sum(xs)"#},
-    "annotated as Int |=> Int, but inferred as Box(Array(2, Int))"
+    "annotated as Int |=> Int, but inferred as Box(Array(2, {Int where _ == 1 or _ == 2}))"
 )]
 #[case::a_type_parameter(
     indoc! {"

@@ -6253,8 +6253,8 @@ mod tests {
     /// Composition is associative across the mappings a contribution's exits mix: a `let`
     /// discharged, a loop joined at the key, a `let` whose definition reads the loop, and a
     /// binder joined with no term. Inference composes the exits outermost first
-    /// (`InferCtx::exits`) and relies on this to mean the same substitution as innermost
-    /// first.
+    /// (`exits_but` in `infer/context.rs`) and relies on this to mean the same substitution as
+    /// innermost first.
     #[test]
     fn exits_compose_the_same_from_either_end() {
         let solver = &mut Solver::new();
