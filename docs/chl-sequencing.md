@@ -1,8 +1,7 @@
-# Proposed CHL rules for sequencing, time and completion
+# Proposed CHL rules for sequencing, time and termination
 
 This document proposes rules for three questions. When does an effect happen? In what order do
-effects happen? When is a result that depends on a collection available? Nothing in this document is
-implemented.
+effects happen? Which computations may not end? Nothing in this document is implemented.
 
 The status markers have the meanings in
 [How to read this document](chl-spec.md#how-to-read-this-document-status-markers).
@@ -42,16 +41,17 @@ Three other rules make order hard to see in the program text:
 
 The proposal adds five mechanisms:
 
-- **Temporality anchors data and computation in time.** Data or a computation is anchored when it
-  depends transitively on an event from outside the program. The arrival of an element at a source
-  is such an event. Every event **happens before** the data and computation that it anchors. All
-  anchored data and computation **eventually happens**. A computation can be anchored by zero or
-  more events. A function that must run anchored requires the capability `Temporal`. Anchored data
-  implements the `Temporal` trait [Open]. Temporality propagates from anchored data to every
-  computation that depends on it, directly or through other computations. Every element of a
-  source's stream is anchored. So a computation that uses such an element runs in a temporal
-  context. A computation that observes the world, affects the world or runs a transaction runs only
-  in a temporal context. See [Temporal positions](#temporal-positions).
+- **Temporality anchors data and computation in time.** A computation is anchored when it waits,
+  directly or through other computations, for an event from outside the program. Data is anchored
+  when the computation that made it is anchored. The arrival of an element at a source is such an
+  event, and so is the end of a source's stream. Every event **happens before** the data and
+  computation that it anchors. All anchored data and computation **eventually happens**. A
+  computation can be anchored by zero or more events. A function that must run anchored requires the
+  capability `Temporal`. Anchored data implements the `Temporal` trait [Open]. Temporality
+  propagates from anchored data to every computation that uses it. Every element of a source's
+  stream is anchored. So a computation that uses such an element runs in a temporal context. A
+  computation that observes the world, affects the world or runs a transaction runs only in a
+  temporal context. See [Temporal positions](#temporal-positions).
 - **The context decides how statements compose.** Every context holds a `Concurrency` capability.
   Its value is `sequential` or `concurrent`. Two statements written one after another run in written
   order where the value is `sequential`. They run concurrently where the value is `concurrent`. See
@@ -64,7 +64,7 @@ The proposal adds five mechanisms:
   the statement before it. In every context, a computation waits for the values that it uses. Where
   the statement or value may never end, for example because it iterates a source that never ends,
   the program text shows the wait with `await`. A deadline ends a block that may not end. See
-  [Completion](#completion).
+  [Termination](#termination).
 - **An external transaction runs a block of external calls to its end.** The block runs to its end
   across crashes and reloads. It acquires the locks that its calls require. The design is deferred
   to the next reload redesign. See [External transactions](#external-transactions).
@@ -119,11 +119,11 @@ Ordering and `Temporal` are independent:
 
 | Statement | Ends when |
 | --- | --- |
-| An external call that returns a reply | its reply has been saved ([durability.md](durability.md#a-call-made-outside-the-program)); without a timeout, the reply may never arrive ([Completion](#completion)) |
+| An external call that returns a reply | its reply has been saved ([durability.md](durability.md#a-call-made-outside-the-program)); without a timeout, the reply may never arrive ([Termination](#termination)) |
 | A call to a sink that sends no reply | the sink has released all of its input |
 | A `with txn::begin():` block | it has committed; its body must end ([Which waits are errors](#which-waits-are-errors)) |
 | A call to a function | every effect that it causes has ended |
-| A loop | every iteration has ended; a loop over an unbounded source may not end ([Completion](#completion)) |
+| A loop | every iteration has ended; a loop over an unbounded source may not end ([Termination](#termination)) |
 
 **[Tentative]** **Only a source whose positions are orderable has a position order.** A
 concatenation `a ++ b` has no position order. A map whose key type is not `Orderable` has none
@@ -498,6 +498,56 @@ outcomes = try_each(orders, charge)    # one result or exception per order
 
 Each failure is held at its element's position. Over an unbounded source, the collection is live.
 
+## Waits
+
+### The wait model
+
+#### What a computation waits for
+
+**[Tentative]** A computation **waits** for another computation when it cannot run before the other
+one ends. A computation can also wait for an event, such as the arrival of an element at a source.
+[Anchors](#anchors) defines events. A computation waits in only two ways:
+
+- **In `𝑠₁ ; 𝑠₂`, `𝑠₂` waits for `𝑠₁`.** This is juxtaposition in a sequential context. In a
+  sequential context, each iteration of a loop waits for the iteration before it in the same way.
+- **A computation that uses a value waits for the computation that makes the value.** This is data
+  dependence. It holds in both contexts.
+
+`𝑠₁ | 𝑠₂` adds no wait. In a concurrent context, only data dependence makes a computation wait.
+[Temporal positions](#temporal-positions) and [Termination](#termination) are both defined on this
+relation.
+
+#### What a computation uses
+
+**[Tentative]**
+
+- **Use is defined on the program after inlining, and before optimization.** So a call does not wait
+  for a pure argument that the function's body does not use. An optimization that removes a use,
+  such as rewriting `x - x` to `0`, does not remove the wait.
+- **A computation waits only for what it uses on the path that it takes.** A branch that is not
+  taken adds no wait.
+- **An element of a collection is made by the computation that stored it.** A computation that uses
+  an element waits for that computation. It does not wait for the other elements.
+- **A computation that uses the final value of a collection or a variable waits for its end.**
+
+These computations wait as follows:
+
+| Computation | Waits for |
+| --- | --- |
+| An iteration of a `for` loop or a comprehension, including everything in its body | The element that it iterates, whether or not the body uses the element |
+| An `if`, `match`, `and` or `or` | The condition, matched value or operands that select the path |
+| A call | Each argument that causes an effect, whether or not the body uses it |
+| A call through a function value that inlining does not resolve | The function value, as a `match` waits for the value that it matches |
+| The body of a closure | Each captured value that the body uses. The body runs at the position of the call |
+| A read of a `Mut` or a cell | The writes that it reads |
+| An aggregate such as `sum` or `len` | The end of its input |
+| A membership test that is false | The end of every position that could hold a match |
+| `await_final(x)` ([8.6 `await_final`](chl-spec.md#86-await_final)) | The end of every writer of `x` |
+
+A call's body runs only where each argument that causes an effect has ended without raising. So the
+call waits for that argument. [Exceptions](chl-spec.md#exceptions) orders the arguments that cause
+something in the same way.
+
 ## Temporal positions
 
 ### The temporal model
@@ -533,37 +583,16 @@ placeholder), supplies it. `cambra run` starts a program that keeps running. It 
 
 **[Tentative]**
 
-- **Temporality propagates along dependencies.** A computation is anchored by every event that it
-  depends on, directly or through other computations. It runs after every one of those events.
-- **Dependence is defined on the program after inlining, and before optimization.** So a pure
-  argument that a function's body does not use adds no dependence. An optimization that removes a
-  use, such as rewriting `x - x` to `0`, does not remove the dependence.
-- **A computation depends only on what it uses on the path that it takes.** A branch that is not
-  taken adds no dependence. So a value can be anchored on one path and not on another.
+- **An event anchors every computation that waits for it, directly or through other computations.**
+  [Waits](#waits) defines what a computation waits for. So a computation runs after every event that
+  anchors it.
 - **A value is anchored by the events that anchor the computation that made it.** So temporality
   propagates from a computation to the values that it makes, and from those values to every
-  computation that uses them. An element of a collection is made by the computation that stored it.
+  computation that uses them.
+- **The end of a source's stream is an event.** An aggregate over the stream waits for the end. So
+  the end anchors the aggregate, even where the stream is empty.
 
-A computation depends on the following:
-
-| Computation | Depends on |
-| --- | --- |
-| Any computation | The keys of its position |
-| A statement in a sequential context | The statements before it, including the earlier iterations of its loop |
-| An expression | Each operand and argument that it uses |
-| An `if`, `match`, `and` or `or` | The condition, matched value or operands that select the path |
-| A call | Each argument that causes an effect, whether or not the body uses it |
-| A call through a function value that inlining does not resolve | The function value, as a `match` depends on the value that it matches |
-| The body of a closure | Each captured value that the body uses. The body runs at the position of the call |
-| A collection | Each of its elements |
-| An iteration of a `for` loop or a comprehension, or a lookup `𝑐[𝑘]` | The one element that it uses |
-| An aggregate such as `len(𝑐)` | Every element of its input |
-| A read of a `Mut` or a cell | The writes that it reads |
-
-Effects are strict. A call's body runs only where each argument that causes an effect has ended
-without raising, so the call depends on that argument. [Exceptions](chl-spec.md#exceptions) orders
-the arguments that cause something in the same way. A pure argument is not strict. A function body
-depends on a parameter only where it uses the parameter:
+A function body waits for a parameter only where it uses the parameter:
 
 ```python
 def notify(user, msg):
@@ -574,26 +603,23 @@ def ping(user):
 ```
 
 **[Tentative]** The checker proves `Temporal` for each effect on every path on which the effect
-runs. The rules under [Anchors](#anchors) define `Temporal`. It tracks temporality in at least two
-ways:
+runs. It tracks temporality in at least two ways:
 
 1. **Through domains.** Each iteration over a collection whose domain is temporal is anchored, as
    under [The `Temporal` trait and capability](#the-temporal-trait-and-capability).
-2. **Within a body.** The checker records whether each value in a function body is anchored on every
-   path. An element of a collection whose domain is temporal is anchored. An expression's value is
-   anchored where one of the operands that it uses is anchored. A value that leaves an `if` or a
-   `match` is anchored where the condition is anchored, or where the value of every branch is
-   anchored. In a sequential context, each statement after an anchored statement is anchored. A
-   call's result and the callee's effects are anchored where the call's position is temporal, where
-   an argument that causes an effect is anchored, or where an anchored argument reaches them. The
-   checker infers which parameters reach a function's result and each of its effects, as it infers a
-   `causes` clause.
+2. **Within a body.** The checker follows the waits in a function body, and records whether each
+   value and statement is anchored on every path. Where branches merge, a value is anchored where
+   the condition is anchored, or where the value of every branch is anchored. A function's signature
+   records which parameters its result and each of its effects wait for. The checker infers these
+   parameters, as it infers a `causes` clause.
 
-**[Open]** — whether and how types show temporality. `Temporal` asks only whether at least one event
-anchors a computation, so a type need not say which events. Scheduling needs the events themselves,
-and the compiler derives them from dataflow. One option names the parameters that anchor a function
-in its capability, as in `{x: X, y: Y} => Z causes Temporal(y)`. Without such a form, a signature
-that states a contract cannot say that an argument anchors the function's effects or its result.
+**[Open]** — how a signature names the parameters that a function waits for. `Temporal` asks only
+whether at least one event anchors a computation, so a type need not say which events. Scheduling
+needs the events themselves, and the compiler derives them from the waits. A function's result and
+effects can wait for some of its parameters. Where such a parameter is anchored, it anchors them.
+One option names the parameters in the capability, as in `{x: X, y: Y} => Z causes Temporal(y)`.
+Without such a form, a signature that states a contract cannot say that an argument anchors the
+function's effects or its result.
 
 #### Positions are domains
 
@@ -743,13 +769,13 @@ def tagged(D, xs: D |=> T) -> D |=> (T, Tag): ...
 ```
 
 `tagged(server::requests)` returns a collection over the source's domain. So iterating the result is
-anchored. An aggregate uses every element of its input. So the temporality of all of them propagates
-to its result, and a call that uses the result runs after every event that anchors them. See
-[Temporality propagates](#temporality-propagates).
+anchored. An aggregate waits for the end of its input. So every event that anchors an element of the
+input anchors the aggregate, and so does the end of the source's stream. A call that uses the
+aggregate runs after all of those events. See [Temporality propagates](#temporality-propagates).
 
-## Completion
+## Termination
 
-### The completion model
+### The termination model
 
 #### Bounded and unbounded collections
 
@@ -762,28 +788,9 @@ to its result, and a call that uses the result runs after every event that ancho
 - **A membership test on an unbounded collection can be true before the collection ends.** It is
   true at the first match. It is false only once every position that could hold a match is final.
 
-#### Waits
+#### What may not end
 
-**[Tentative]** A computation **waits** for another computation when it cannot run before the other
-one ends. A computation waits in only two ways:
-
-- **In `𝑠₁ ; 𝑠₂`, `𝑠₂` waits for `𝑠₁`.** This is juxtaposition in a sequential context. In a
-  sequential context, each iteration of a loop waits for the iteration before it in the same way.
-- **A computation that uses a value waits for the computation that makes the value.** This is data
-  dependence. It holds in both contexts.
-
-`𝑠₁ | 𝑠₂` adds no wait. In a concurrent context, only data dependence makes a computation wait.
-
-Some computations use the final value of a collection or a variable. That is data dependence on the
-final value, so they wait for the end of the collection or variable:
-
-| Computation | Waits for |
-| --- | --- |
-| An aggregate such as `sum` or `len` | the end of its input |
-| A membership test that is false | the end of every position that could hold a match |
-| `await_final(x)` ([8.6 `await_final`](chl-spec.md#86-await_final)) | the end of every writer of `x` |
-
-A computation **may not end** when the compiler cannot show that it ends:
+**[Tentative]** A computation **may not end** when the compiler cannot show that it ends:
 
 - **A loop over an unbounded collection may not end.**
 - **An aggregate over an unbounded collection may not end.** A membership test on an unbounded
@@ -795,6 +802,7 @@ A computation **may not end** when the compiler cannot show that it ends:
   low-level building block that leaves the timeout to its caller.
 - **A block may not end when it holds a loop, call or membership test that may not end.** The body
   of a loop is a block. So a loop over a bounded collection may not end for the same reason.
+- **A computation may not end when it waits for a computation that may not end.**
 
 #### Marking what may not end
 
@@ -930,7 +938,9 @@ statement that nothing waits for.
   marked outside the body.
 
 **[Open]** — how a generic function states that its call may not end only for some arguments.
-`sum(xs)` may not end only where `xs` is unbounded. One form is a requirement
+`sum(xs)` waits for the end of `xs`, so it may not end only where `xs` is unbounded.
+[Temporality propagates](#temporality-propagates) asks the same question about anchoring: how a
+signature names the parameters that a function waits for. One form is a requirement
 `requires Completes(xs)`. A call whose argument is bounded satisfies it. A call written with `await`
 discharges it, and so does a call that nothing waits for. The requirement could first be inferred.
 It would gain a spelling if callers need to state it in a public contract.
@@ -939,7 +949,7 @@ It would gain a spelling if callers need to state it in a public contract.
 under the rules above a wait on it would be written with `await`. `final(x)` would be a call that
 may not end where a writer of `x` may not end.
 
-### Consequences of the completion model
+### Consequences of the termination model
 
 #### A result that needs the end of its own input
 
@@ -955,8 +965,8 @@ may not end where a writer of `x` may not end.
 - **A transaction can read a cell's snapshot while writers of the cell are live.** The snapshot
   waits for nothing that may not end.
 - **A consumer of a whole live collection waits for its end.** A sum in a balance reply waits for
-  every deposit. So the sum is written `await sum(deposits)`. A filtered sum can settle earlier. See
-  [Completing a group in an unbounded collection](#completing-a-group-in-an-unbounded-collection).
+  every deposit. So the sum is written `await sum(deposits)`. A filtered sum can end earlier. See
+  [When a group in an unbounded collection ends](#when-a-group-in-an-unbounded-collection-ends).
 - **A transaction that stores a whole collection consumes the collection's final value.** It waits
   for the end of the collection, like any other consumer of the final value. The wait cannot be in
   the transaction body, because the body must end. Where the collection may not end, a computation
@@ -996,7 +1006,7 @@ Three other programs avoid the wait:
 To require each credit to be followed by its own debit in request order, put both updates in one
 loop.
 
-#### Completing a group in an unbounded collection
+#### When a group in an unbounded collection ends
 
 **[Tentative]** The compiler infers from filters which inputs can contribute to a requested group.
 This includes filters inside a helper. The inference applies the membership rule under
@@ -1014,20 +1024,20 @@ def daily_total(batches, account, day):
 ```
 
 For day 4, the filter gives `b.received_day <= 6`. Batches can run in any order. So a day-6 batch
-can contribute after a day-7 batch has been processed. The sum settles once two conditions hold:
+can contribute after a day-7 batch has been processed. The sum ends once two conditions hold:
 
 1. Every importer that can supply the account has finished supplying batches through day 6.
 2. The sum includes every qualifying posting from those batches.
 
 At that point, an empty group sums to zero. Grouping by `(account, day)` gives each present group
-the same completion condition, while new groups can still appear.
+the same condition for its end, while new groups can still appear.
 
 An importer can leave receipt day 6 open indefinitely. So the day-4 total may not end, and
 `daily_total` causes `Hang`. A caller that uses the total writes
 `await daily_total(batches, account, 4)`. The inference does not remove the effect. It lets the
-total settle before the whole collection ends. Suppose a caller's signature promises a reply, and
-the checker cannot show that the adjustments importer progresses. The checker then reports "This
-day-4 total waits for adjustments to finish supplying batches through receipt day 6."
+total end before the whole collection ends. Suppose a caller's signature promises a reply, and the
+checker cannot show that the adjustments importer progresses. The checker then reports "This day-4
+total waits for adjustments to finish supplying batches through receipt day 6."
 
 ## External transactions
 
@@ -1111,7 +1121,7 @@ is lost.
 - [6.9 Capabilities](chl-spec.md#69-capabilities): the table of effects gains `Hang`, which a
   computation that may not end causes. The grammar for `effect` gains `"Hang"`.
   [Discharging requirements and effects](chl-spec.md#discharging-requirements-and-effects) gains
-  `with deadline(𝑡):`, which discharges `Hang`. See [Completion](#completion).
+  `with deadline(𝑡):`, which discharges `Hang`. See [Termination](#termination).
 - [8.2 Transactions](chl-spec.md#82-transactions-with-begin): `with begin():` is spelled
   `with txn::begin():`. It sets `sequential` for its body, supplies a new `InOrder` to its body, and
   requires `Temporal`. Its body may hold `with concurrency::sequential():` and
@@ -1134,9 +1144,10 @@ is lost.
    The name of the command that runs a script.
 3. **The std audit.** Which std APIs require `InOrder`. The table under
    [Which functions require `InOrder`](#which-functions-require-inorder) is the starting point.
-4. **How types show temporality.** Whether `Temporal` is a trait on domains or a property that the
-   compiler tracks. Whether a function type names the parameters that anchor its effects and its
-   result, as in `causes Temporal(y)`. See [Temporality propagates](#temporality-propagates).
+4. **How signatures show temporality and waits.** Whether `Temporal` is a trait on domains or a
+   property that the compiler tracks. How a signature names the parameters that a function's result
+   and effects wait for, as in `causes Temporal(y)`. The same form would state that `sum(xs)` may
+   not end only where `xs` is unbounded. See [Temporality propagates](#temporality-propagates).
 5. **The name `Temporal`.** Temporal is also the name of a durable-execution product. A reader may
    take `requires Temporal` for an integration with it. "Time-anchored" was also proposed.
 6. **Boxed collections.** `List`, `Collection` and boxed values put their domain in a sum witness.
@@ -1153,8 +1164,7 @@ is lost.
 9. **Limits on concurrent contexts.** Whether a nested concurrent context draws from the enclosing
    limit. Whether a program can take a reading of the available parallelism. See
    [Limits on a concurrent context](#limits-on-a-concurrent-context).
-10. **Waits that may not end.** How a generic function such as `sum` states that its call may not
-    end only for some arguments. Whether `await_final(x)` becomes `await final(x)`. See
+10. **Waits that may not end.** Whether `await_final(x)` becomes `await final(x)`. See
     [Marking what may not end](#marking-what-may-not-end).
 
 ## Prior art
