@@ -784,20 +784,20 @@ fn coalesce_compact_go(
                 // candidates are the conflicting domains and say it directly.
                 let domains = match &cf.combined {
                     Some(combined) => {
-                        // An operand that is itself a negative merge of two filters names the
-                        // two the program wrote rather than their union
-                        // ([`CompactType::met_refinements`]).
+                        // An operand that is itself a merge of two filters names the two the
+                        // program wrote rather than the set the merge formed
+                        // ([`CompactType::combined_refinements`]).
                         let (a, b) = combined.pair();
                         let mut domains: Vec<Type> = Vec::new();
                         for operand in [a, b] {
-                            let written: Vec<CompactType> = match &operand.met_refinements {
-                                Some(met) => {
-                                    let (x, y) = met.pair();
+                            let written: Vec<CompactType> = match &operand.combined_refinements {
+                                Some(sets) => {
+                                    let (x, y) = sets.pair();
                                     [x, y]
                                         .into_iter()
                                         .map(|set| CompactType {
                                             refinements: Some(set.clone()),
-                                            met_refinements: None,
+                                            combined_refinements: None,
                                             ..operand.clone()
                                         })
                                         .collect()

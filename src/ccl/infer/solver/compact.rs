@@ -774,20 +774,20 @@ pub struct CompactFun {
     pub codomain: Box<CompactType>,
 }
 
-/// The two different refinement sets a negative merge unioned at one position
-/// ([`CompactType::met_refinements`]) — an **unordered** pair, for the reason
+/// The two different refinement sets a merge combined at one position
+/// ([`CompactType::combined_refinements`]) — an **unordered** pair, for the reason
 /// [`CombinedDomains`] is one.
 #[derive(Debug, Clone)]
-pub struct MetRefinements(Box<(RefinementSet, RefinementSet)>);
+pub struct CombinedRefinements(Box<(RefinementSet, RefinementSet)>);
 
-impl MetRefinements {
-    /// The two sets, in the order they were met — a rendering order, never an identity.
+impl CombinedRefinements {
+    /// The two sets, in the order they were combined — a rendering order, never an identity.
     pub(super) fn pair(&self) -> (&RefinementSet, &RefinementSet) {
         (&self.0.0, &self.0.1)
     }
 }
 
-impl PartialEq for MetRefinements {
+impl PartialEq for CombinedRefinements {
     fn eq(&self, other: &Self) -> bool {
         let ((a, b), (c, d)) = (self.pair(), other.pair());
         (a == c && b == d) || (a == d && b == c)
@@ -865,7 +865,7 @@ impl CompactType {
             family,
             nominal,
             nominal_conflict: _,
-            met_refinements: _,
+            combined_refinements: _,
             origins: _,
         } = self;
         Occupied {
@@ -1306,11 +1306,12 @@ pub struct CompactType {
     /// value-shaped contribution is built from [`CompactType::value`] and only
     /// the two non-values keep the `None`.
     pub refinements: Option<RefinementSet>,
-    /// The first two different refinement sets a negative merge unioned here, as their
-    /// contributions wrote them. The union is neither set, so a domain conflict reported at
-    /// this position names these rather than the union
+    /// The first two different refinement sets a merge combined here, as their contributions
+    /// wrote them. What either polarity forms from two sets, a negative merge's union or a
+    /// positive merge's join, is neither of them, so a domain conflict reported at this
+    /// position names these rather than the merged set
     /// ([`super::coalesce::CoalesceError::DomainJoinConflict`]).
-    pub met_refinements: Option<MetRefinements>,
+    pub combined_refinements: Option<CombinedRefinements>,
     /// Place type `(value, domain, kind)`, if a [`Type::History`]
     /// contributed here — a mutable variable (`kind: Overwrite`) or a feed channel
     /// (`kind: Feed`).
@@ -1747,7 +1748,7 @@ impl CompactType {
             family,
             nominal,
             nominal_conflict: _,
-            met_refinements: _,
+            combined_refinements: _,
             origins: _,
         } = self;
         let is_witness = |a: &&AtomKey| matches!(a, AtomKey::Witness(_));
@@ -1909,7 +1910,7 @@ impl CompactType {
             family,
             nominal,
             nominal_conflict: _,
-            met_refinements: _,
+            combined_refinements: _,
             origins: _,
         } = self;
         // `atoms` and `refinements` hold no position, so structural equality on those is
@@ -2123,16 +2124,19 @@ impl CompactType {
                 })
             }
         };
-        // The union a negative merge forms is neither set it unions, so the first two
-        // different sets are kept beside it for a conflict to name.
-        let met_refinements = lhs.met_refinements.or(rhs.met_refinements).or_else(|| {
-            match (&lhs.refinements, &rhs.refinements) {
-                (Some(a), Some(b)) if !pol && a != b => {
-                    Some(MetRefinements(Box::new((a.clone(), b.clone()))))
+        // The set a merge forms from two different sets is neither of them, at either
+        // polarity: a domain variable read at a data domain merges its bounds positively, so the
+        // two filters two arms wrote reach a conflict as their join. The first two different
+        // sets are kept beside it for a conflict to name.
+        let combined_refinements = lhs
+            .combined_refinements
+            .or(rhs.combined_refinements)
+            .or_else(|| match (&lhs.refinements, &rhs.refinements) {
+                (Some(a), Some(b)) if a != b => {
+                    Some(CombinedRefinements(Box::new((a.clone(), b.clone()))))
                 }
                 _ => None,
-            }
-        });
+            });
         let refinements = match (lhs.refinements, rhs.refinements) {
             // `None` is the identity, exactly as for the shape slots above.
             (None, r) | (r, None) => r,
@@ -2235,7 +2239,7 @@ impl CompactType {
             family,
             nominal,
             nominal_conflict,
-            met_refinements,
+            combined_refinements,
             origins: lhs_origins.union(rhs_origins),
         }
     }
@@ -2266,7 +2270,7 @@ impl CompactType {
             kinds,
             nominal,
             nominal_conflict: _,
-            met_refinements: _,
+            combined_refinements: _,
             origins: _,
         } = self;
         atoms.is_empty()
@@ -4773,7 +4777,7 @@ fn expand_variable(
             refinements: _,
             kinds: _,
             nominal_conflict: _,
-            met_refinements: _,
+            combined_refinements: _,
             origins: _,
         } = &bound;
         // A variant shape counts as concrete only at a **positive**

@@ -92,7 +92,7 @@ impl Rewrite<'_> {
         e.walk_type_slots_mut(|t| self.ty(t));
         e.walk_children_mut(|c| self.expr(c));
         if is_loop(e) {
-            index_loop(e);
+            index_loop(e, self.holes);
         }
         if comprehension {
             self.depth -= 1;
@@ -169,9 +169,37 @@ fn is_loop(e: &Expr) -> bool {
 /// it, a group of a group-by, is typed under its binder (`src/ccl/design/ir.md`, "Every
 /// stored type is well-scoped"). The rewritten loop keeps the loop's id and annotation, and
 /// the position's read and the step are recorded against it.
-fn index_loop(e: &mut Expr) {
+///
+/// The loop is over exactly `𝑠`'s domain, as an unfiltered comprehension is over its
+/// source's, and the `▷` records only `𝑟 <: dom(𝑠)`. One shared hole states the equality on
+/// the two domains, `𝑠`'s and the loop's ([`encode`] says why).
+fn index_loop(e: &mut Expr, holes: &mut SharedHoleMint) {
     let id = e.node_id();
-    let annotation = e.user_annotation.take();
+    let domain = holes.fresh();
+    let annotation = match e.user_annotation.take() {
+        Some(Type::Fun {
+            binder,
+            fun_kind,
+            domain: loop_domain,
+            codomain,
+            capabilities,
+        }) => {
+            assert!(
+                matches!(*loop_domain, Type::Hole),
+                "a loop's annotation leaves its domain to inference, found {loop_domain}"
+            );
+            Type::Fun {
+                binder,
+                fun_kind,
+                domain: Box::new(domain.clone()),
+                codomain,
+                capabilities,
+            }
+        }
+        other => {
+            panic!("lowering stamps every loop with a data function annotation, found {other:?}")
+        }
+    };
     let TypedExprNode::Compose(mut elts) = std::mem::replace(&mut e.node, TypedExprNode::Defer)
     else {
         unreachable!("is_loop matched a Compose")
@@ -179,6 +207,18 @@ fn index_loop(e: &mut Expr) {
     let (Some(body), Some(source)) = (elts.pop(), elts.pop()) else {
         unreachable!("is_loop matched two elements")
     };
+    assert!(
+        source.user_annotation.is_none(),
+        "a loop's source carries no annotation of its own, found {}",
+        crate::ccl::symbolic::symbolic(&source)
+    );
+    let source = source.with_user_annotation(Type::Fun {
+        binder: crate::ccl::FunBinder::Whole(Name::fresh("__src_k")),
+        fun_kind: FunKind::Data(None),
+        domain: Box::new(domain),
+        codomain: Box::new(Type::Hole),
+        capabilities: crate::ccl::capabilities::Capabilities::none(),
+    });
     let _g = provenance::enter(id, "comprehension.loop_position", Nature::Machinery);
     let position = Name::iter_record();
     let read = Expr::apply(Expr::var(position.clone()), source);
@@ -189,7 +229,7 @@ fn index_loop(e: &mut Expr) {
         unreachable!("Expr::lambda builds a Lambda")
     };
     *e = Expr::preserve(id, TypedExprNode::Lambda { params, body });
-    e.user_annotation = annotation;
+    e.user_annotation = Some(annotation);
 }
 
 /// Does this comprehension encode to a bare `Lambda` — an atomic term?
@@ -274,20 +314,20 @@ fn encode(
     // the predicate-side refinements against the body-side ones.
     let pred_source = pred_op.as_ref().map(|_| source.duplicate());
 
-    // An **unfiltered** comprehension iterates exactly the domain of the collection its
-    // generator walks, and nothing in the encoded shape says so: the `▷` records only
+    // A comprehension's lambda iterates exactly the domain of the collection its generator
+    // walks, and nothing in the encoded shape says so: the `▷` records only
     // `__iter_record <: dom(source)`, the direction an argument flows. One `SharedHole` states
-    // the equality, on the two positions the claim is about: the comprehension's own
-    // `data_fun` domain and the walked collection's. The variable it normalizes to names one
-    // domain, so every edge relating it to a domain is an equation
-    // (`src/ccl/design/type-inference.md`, "A shared hole naming a domain states an
-    // equation"). A filtered comprehension's domain is `{D | pred}`, a strict subset of its
-    // source's, so it keeps its `Hole`.
+    // the equality, on the two positions the claim is about: the lambda's own `data_fun`
+    // domain and the walked collection's. The variable it normalizes to names one domain, so
+    // every edge relating it to a domain is an equation (`src/ccl/design/type-inference.md`,
+    // "A shared hole naming a domain states an equation"). A filtered comprehension's lambda
+    // shares it too; the cast over that lambda re-views it at `{D | pred}`, a strict subset of
+    // the source's domain, so the cast target keeps its `Hole`.
     //
     // The position shared is the source read, `unbox(source)`, not the source: a sum's own
     // domain is its binder, and the read's is the witness the value carries, so a name the
     // source's annotation carries is not the read's.
-    let iter_dom = pred_op.is_none().then(|| holes.fresh());
+    let iter_dom = holes.fresh();
     // The source is read through `unbox`, whose result is plain data, so the result is.
     let result_kind = FunKind::Data(None);
     let unbox = |source: Expr| Expr::apply(source, Expr::builtin(crate::ccl::Builtin::Unbox));
@@ -313,16 +353,13 @@ fn encode(
         // Named, so a source whose element reads its key (a group-by's group) keeps that
         // dependence under a binder: the annotation's codomain is minted where the key is in
         // scope.
-        let read = match &iter_dom {
-            Some(shared) => read.with_user_annotation(Type::Fun {
-                binder: crate::ccl::FunBinder::Whole(Name::fresh("__src_k")),
-                fun_kind: FunKind::Data(None),
-                domain: Box::new(shared.clone()),
-                codomain: Box::new(Type::Hole),
-                capabilities: crate::ccl::capabilities::Capabilities::none(),
-            }),
-            None => read,
-        };
+        let read = read.with_user_annotation(Type::Fun {
+            binder: crate::ccl::FunBinder::Whole(Name::fresh("__src_k")),
+            fun_kind: FunKind::Data(None),
+            domain: Box::new(iter_dom.clone()),
+            codomain: Box::new(Type::Hole),
+            capabilities: crate::ccl::capabilities::Capabilities::none(),
+        });
         let indexed_source = Expr::apply(position, read);
         // The lambda is the generator's binder, moved: it keeps the generator's occurrence.
         let occurrence = Occurrence::preserve(binding.occurrence.id());
@@ -363,7 +400,7 @@ fn encode(
                     .with_user_annotation(Type::Fun {
                         binder: crate::ccl::FunBinder::None,
                         fun_kind: result_kind.clone(),
-                        domain: Box::new(Type::Hole),
+                        domain: Box::new(iter_dom.clone()),
                         codomain: Box::new(Type::Hole),
                         capabilities: crate::ccl::capabilities::Capabilities::none(),
                     });
@@ -377,7 +414,7 @@ fn encode(
             .with_user_annotation(Type::Fun {
                 binder: crate::ccl::FunBinder::None,
                 fun_kind: result_kind,
-                domain: Box::new(iter_dom.unwrap_or(Type::Hole)),
+                domain: Box::new(iter_dom),
                 codomain: Box::new(Type::Hole),
                 capabilities: crate::ccl::capabilities::Capabilities::none(),
             }),
