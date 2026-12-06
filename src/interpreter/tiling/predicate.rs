@@ -1089,7 +1089,8 @@ impl Predicate {
     }
 
     /// This predicate, over the paths reaching level `level`, restated after components
-    /// `at` and `at + 1` (`at < level`) merge into one pair record `{fields.0: …, fields.1: …}`.
+    /// `at` and `at + 1` merge into one pair record. A path ending at `at` covers every
+    /// inner key paired with its last component.
     ///
     /// What an operator owes the values beneath two levels it merges into one keyed by
     /// pairs: a statement naming the outer and inner keys separately now names the pair.
@@ -1104,18 +1105,26 @@ impl Predicate {
                 .iter()
                 .map(|arm| arm.with_levels_paired(level, at, fields))
                 .collect(),
+            _ if at == level => Predicate::qualified(self.clone(), Predicate::True)
+                .with_levels_paired(level + 1, at, fields),
             _ if at + 1 == level => {
                 // The last two components merge: this level's keys pair with the level
                 // above's, which is the enclosing statement's last component.
                 let (enclosing, here) = self.split_qualification();
-                let (above, outer) = enclosing.split_qualification();
-                Predicate::qualified(
-                    above.clone(),
-                    Predicate::normalized_record(HashMap::from([
-                        (SmolStr::from(fields.0), outer.clone()),
-                        (SmolStr::from(fields.1), here.clone()),
-                    ])),
-                )
+                let pair = |path: &Predicate| {
+                    let (above, outer) = path.split_qualification();
+                    Predicate::qualified(
+                        above.clone(),
+                        Predicate::normalized_record(HashMap::from([
+                            (SmolStr::from(fields.0), outer.clone()),
+                            (SmolStr::from(fields.1), here.clone()),
+                        ])),
+                    )
+                };
+                match enclosing {
+                    Predicate::Or(paths) => paths.iter().map(pair).collect(),
+                    path => pair(path),
+                }
             }
             Predicate::Qualified { enclosing, here } => Predicate::qualified(
                 enclosing.with_levels_paired(level - 1, at, fields),
@@ -2188,6 +2197,23 @@ mod tests {
         assert_eq!(only(1).with_component_restated(0, 0, &bump), only(5));
         // An unqualified statement of a deeper level names no key of the component.
         assert_eq!(only(0).with_component_restated(1, 0, &bump), only(0));
+    }
+
+    #[test]
+    fn pairing_under_alternative_parents_keeps_each_customer_with_its_parent() {
+        let parents = Predicate::exactly(&under(1, 42)).union(&Predicate::exactly(&under(2, 43)));
+        let released =
+            Predicate::qualified(parents.clone(), only(7)).with_levels_paired(2, 1, ("_0", "_1"));
+        let all_orders = parents.with_levels_paired(1, 1, ("_0", "_1"));
+        for (parent, customer, belongs) in
+            [(1, 42, true), (2, 43, true), (1, 43, false), (2, 42, false)]
+        {
+            for order in [7, 8] {
+                let path = [u(parent), pair(customer, order)];
+                assert_eq!(released.contains_path(&path), belongs && order == 7);
+                assert_eq!(all_orders.contains_path(&path), belongs);
+            }
+        }
     }
 
     #[test]

@@ -33,6 +33,12 @@ impl TileProducer for BreakerReader {
     fn get_impl(&self, guard: TileGuard) -> Tile {
         self.handle.get(guard)
     }
+    fn obsolete_guard(&self) -> TileGuard {
+        self.handle.obsolete_guard()
+    }
+    fn release(&self, guard: TileGuard) {
+        self.release_impl(guard);
+    }
     fn release_impl(&self, guard: TileGuard) {
         self.handle.release(guard);
     }
@@ -51,7 +57,7 @@ impl TileProducer for BreakerReader {
 mod tests {
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::{
-        ConsumeInPipeline, TestTileProducer, two_levels_of_ints,
+        ConsumeInPipeline, TestTileProducer, keys_between, two_levels_of_ints,
     };
 
     #[cfg(debug_assertions)]
@@ -105,7 +111,12 @@ mod tests {
         let weak = Arc::downgrade(&handle);
         handle.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
         assert_eq!(reader.get(tiling.universal_guard()), tile);
+        // The plan can release the subscription directly. Its reader sees that release too.
+        let first = keys_between(0, 0);
+        handle.release(first.clone());
+        assert_eq!(reader.obsolete_guard(), first);
         reader.release(tiling.universal_guard());
+        assert!(handle.obsolete_guard().is_universal());
         assert!(handle.final_guard().is_empty());
         drop(reader);
         assert!(
