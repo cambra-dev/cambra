@@ -1006,7 +1006,7 @@ pub struct ProducerBase {
     /// Obsolete region of the tiling
     // shared-state-ok: this producer's own release state, which `release` changes through `&self`
     // on any worker thread; no other operator holds it.
-    pub obsolete_guard: RwLock<TileGuard>,
+    local_release: OnceLock<Box<RwLock<TileGuard>>>,
     #[cfg(test)]
     pub(crate) reads: Arc<std::sync::atomic::AtomicU64>,
     /// Completed facts remain binding until an ordered answer covers them or a release
@@ -1029,6 +1029,36 @@ pub struct ProducerBase {
 }
 
 impl ProducerBase {
+    /// Only a subscriber that owns releases allocates their guard and lock.
+    fn release_record(&self) -> &RwLock<TileGuard> {
+        self.local_release
+            .get_or_init(|| Box::new(RwLock::new(self.tiling.empty_guard())))
+    }
+
+    fn recorded_release(&self) -> TileGuard {
+        self.local_release.get().map_or_else(
+            || self.tiling.empty_guard(),
+            |guard| guard.read().unwrap_or_else(PoisonError::into_inner).clone(),
+        )
+    }
+
+    /// Recomputed values can still contain parts that only this operator released.
+    fn remove_locally_released(&self, tile: &mut Tile) {
+        if let Some(record) = self.local_release.get() {
+            let released = record
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            tile.remove_guarded(released);
+        }
+    }
+
+    pub(crate) fn inherit_release(&mut self, seed: TileGuard) {
+        if !seed.is_empty() {
+            self.local_release = OnceLock::from(Box::new(RwLock::new(seed)));
+        }
+    }
+
     /// Initialize a producer for `owner`'s operator.
     pub(crate) fn new(
         id: usize,
@@ -1041,7 +1071,7 @@ impl ProducerBase {
             node_id: owner.operator_id(),
             probes: cx.probes().clone(),
             tiling: tiling.clone(),
-            obsolete_guard: RwLock::new(tiling.empty_guard()),
+            local_release: OnceLock::new(),
 
             #[cfg(test)]
             reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1085,7 +1115,7 @@ impl ProducerBase {
             node_id: None,
             probes: ProbeSlot::default(),
             tiling: tiling.clone(),
-            obsolete_guard: RwLock::new(tiling.empty_guard()),
+            local_release: OnceLock::new(),
 
             #[cfg(test)]
             reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -2017,7 +2047,7 @@ pub(crate) fn accumulate_release<P: TileProducer + ?Sized>(producer: &P, guard: 
     let guard = TileGuard::flatten_or(vec![guard]);
     let mut obsolete = producer
         .base()
-        .obsolete_guard
+        .release_record()
         .write()
         .unwrap_or_else(PoisonError::into_inner);
     let accumulated = obsolete.union(&guard);
@@ -2029,6 +2059,45 @@ pub(crate) fn accumulate_release<P: TileProducer + ?Sized>(producer: &P, guard: 
     };
     drop(obsolete);
     producer.release_impl(released);
+}
+
+/// A transform that preserves position keys can forward a release above its
+/// output value. Only a release inside a computed value needs a local record.
+fn release_over_keys(p: &dyn TileProducer, guard: TileGuard, levels: usize) {
+    assert!(
+        guard.check_from(p.tiling()),
+        "{guard:?} vs {:?}",
+        p.tiling()
+    );
+    let guard = TileGuard::flatten_or(vec![guard]);
+    if crate::interpreter::tiling::through_shared_levels(guard.clone(), levels, p.tiling()) == guard
+    {
+        p.release_impl(guard);
+    } else {
+        accumulate_release(p, guard);
+    }
+}
+
+fn including_local_release(p: &dyn TileProducer, keys: TileGuard) -> TileGuard {
+    match p.base().local_release.get() {
+        Some(local) => keys
+            .union(&local.read().unwrap_or_else(PoisonError::into_inner))
+            .closed_over(p.tiling()),
+        None => keys.closed_over(p.tiling()),
+    }
+}
+
+fn released_over_keys(
+    p: &dyn TileProducer,
+    positions: &dyn TileProducer,
+    levels: usize,
+) -> TileGuard {
+    let keys = crate::interpreter::tiling::through_shared_levels(
+        positions.obsolete_guard(),
+        levels,
+        p.tiling(),
+    );
+    including_local_release(p, keys)
 }
 
 /// Input rows omitted from an answer, retained until its consumer delivers a release.
@@ -2137,11 +2206,7 @@ pub trait TileProducer: Send + Sync {
     /// Returns the current obsolete guard for this producer. The producer will
     /// never return any more data in the guarded region via `get`.
     fn obsolete_guard(&self) -> TileGuard {
-        self.base()
-            .obsolete_guard
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.base().recorded_release()
     }
 
     /// The region [`get`](Self::get) answers nothing in: the
@@ -2220,10 +2285,16 @@ pub trait TileProducer: Send + Sync {
                 .load(std::sync::atomic::Ordering::SeqCst)
         });
         let mut result = read(projection_guard);
-        // Released record fields are removed while their enclosing rows remain open;
-        // see `src/interpreter/design-operators.md`, "The release contract".
-        if let Some(cells) = self.obsolete_guard().released_fields(self.tiling()) {
-            result.remove_guarded(cells);
+        // A forwarded release is already reflected in the input tile. Only local
+        // releases can require removing fields from a newly assembled record here.
+        if let Some(record) = self.base().local_release.get() {
+            let released = record
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(cells) = released.released_fields(self.tiling()) {
+                result.remove_guarded(cells);
+            }
         }
         // A duplicate scalar delivery can append cells without identifying the repeated
         // positions. Check every released region here, not just universal releases.
@@ -2327,13 +2398,15 @@ pub trait TileProducer: Send + Sync {
         // producer's inputs, whose own `get` borrows the same probe table, and a
         // read held across that call overlaps the inner one.
         let base = self.base();
-        base.probes.observe_named(
-            base.node_id,
-            base.id,
-            || self.name(),
-            &result,
-            &self.obsolete_guard(),
-        );
+        if base.probes.is_enabled() {
+            base.probes.observe_named(
+                base.node_id,
+                base.id,
+                || self.name(),
+                &result,
+                &self.obsolete_guard(),
+            );
+        }
 
         result
     }
@@ -2376,7 +2449,8 @@ pub trait TileProducer: Send + Sync {
     /// otherwise. Native release callbacks must be idempotent. See
     /// `src/interpreter/design-operators.md`, "The release contract".
     ///
-    /// A producer that overrides this calls [`accumulate_release`], which is this body.
+    /// A producer with its own release record uses [`accumulate_release`]. Forwarding producers
+    /// can instead report the release of their input in output coordinates.
     fn release(&self, guard: TileGuard) {
         accumulate_release(self, guard);
     }

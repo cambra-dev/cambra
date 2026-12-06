@@ -845,8 +845,9 @@ impl TileProducer for MapResultProducer {
         // Part of an output value released names no part of the input, so the input keeps
         // the row and the value is recomputed on the next pull (`release_impl`); what the
         // consumer let go is taken back out here.
-        if !self.obsolete_guard().is_empty() {
-            out.remove_guarded(self.obsolete_guard());
+        let released = self.obsolete_guard();
+        if !released.is_empty() {
+            out.remove_guarded(released);
         }
         // Mapping keeps the input's keys, so the input already answered the projection; the
         // cut states it for an input that answered more.

@@ -197,7 +197,7 @@ pub struct Reading {
     /// (`True` once the store is terminal). An aggregation reports whether it
     /// is terminal. `None` for a shape carrying no such region.
     pub completeness: Option<String>,
-    /// The producer's obsolete guard when the call returned, in its `Debug`
+    /// The producer's obsolete guard at the read wrapper's field cleanup, in its `Debug`
     /// form: the region its consumer has released, which the producer never
     /// returns again. `completeness` says how much of the output is final; this
     /// says how much of it the consumer is done with.

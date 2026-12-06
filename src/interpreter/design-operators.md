@@ -808,10 +808,36 @@ An operator must also forward the releases permitted by its input
 usage. `FanOut` forwards the intersection of its slots' releases; a slot that retains a
 region prevents the shared input from reclaiming it.
 
-`release_impl` must honor or reject the incoming guard. The wrapper accumulates it before
-calling the implementation, so ignoring it does not cancel the promise. Operators that only
+`release_impl` must honor or reject the incoming guard. A subscription that owns a release
+allocates its local record on first use. A forwarding operator reports the input’s release
+in output coordinates. Its ordinary read can use the tile that the input already filtered.
+Debug contract checks and active probes can still ask for the reported release. Operators that only
 support whole-value release use `TileGuard::expect_universal_or_empty` to reject partial guards
 at release time, even if no subsequent pull would exercise the `get` postcondition.
+
+`VariantIs` forwards released keys to its input. For a bare union, releasing the Boolean
+releases the entire union. In both cases the input owns the release record. A pull overlapping
+forwarding can still see the data until the input records the release. A pull started after
+the release returns omits it.
+
+`Uncurry` forwards a released pair `(customer, order)` to the input as that order under that
+customer. It reports the input's released region in pair coordinates. A read of the whole
+customer therefore omits the released pair, and the same order key under another customer
+remains available.
+
+`Filter` reports its data input's release. A collection-valued predicate keeps the mask for
+a row until the data releases the row whole. `RecordWrap` reports the same enclosing keys as
+its input and wraps releases beneath those keys in its one field.
+
+A key-preserving transform can forward an entire position even when it computes that
+position’s value. A release inside the computed value belongs to the transform if the
+input still needs the original key or accumulator. A store reader likewise retains a
+partial value release and forwards reclamation only for complete store positions.
+
+A projected union arm can forward a release in its payload’s coordinates when the
+input has the same layout. For a keyed union the upstream guard must also be expressible
+as a projection. Otherwise the projection remembers the partial release when rebuilding
+its output. A flat union reports a key released once every input subscription has released it.
 
 A scalar, finished accumulator, or closed store field can be released at its enclosing row
 while sibling fields are still live. `Tile::to_guard` names each ready field, and

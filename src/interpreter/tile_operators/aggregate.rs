@@ -718,11 +718,19 @@ impl TileProducer for MapExtractAggregateProducer {
                 self.tiling(),
             );
         }
+        self.base.remove_locally_released(&mut output);
         output
     }
 
     /// Restates releases through the unchanged collection levels. Releasing part of an
     /// extracted value does not release its input aggregation.
+    fn obsolete_guard(&self) -> TileGuard {
+        released_over_keys(self, &*self.input, self.input.tiling().levels())
+    }
+    fn release(&self, guard: TileGuard) {
+        release_over_keys(self, guard, self.input.tiling().levels());
+    }
+
     fn release_impl(&self, obsolete_guard: TileGuard) {
         self.input.release(match obsolete_guard {
             g if g.is_universal() => self.input.tiling().universal_guard(),
