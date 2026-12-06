@@ -378,6 +378,10 @@ pub struct Solver {
     /// The state the run's SMT queries share (`smt::with_smt`): `None` until the run's first
     /// query. Boxed because its s-expression context is about 1KB.
     pub(crate) smt: Option<Box<crate::ccl::infer::solver::smt::Smt>>,
+    /// While a differential driver records them ([`Self::record_entailments`]), each entailment
+    /// question a refined edge put to the SMT solver, with the answer the edge acted on.
+    #[cfg(any(test, feature = "test-helpers"))]
+    entailments_asked: Option<Vec<crate::ccl::infer::solver::constrain::EntailmentAsked>>,
 }
 
 /// The only code that makes a detached solver, so a rendering is the only reader of one: no
@@ -572,6 +576,39 @@ impl Solver {
             #[cfg(debug_assertions)]
             reading_saved_slots: HashSet::new(),
             smt: None,
+            #[cfg(any(test, feature = "test-helpers"))]
+            entailments_asked: None,
+        }
+    }
+
+    /// Record from now on each entailment question a refined edge puts to the SMT solver
+    /// ([`EntailmentAsked`](crate::ccl::infer::solver::constrain::EntailmentAsked)), for the
+    /// differential oracle, which hands the answers to the formal model as its theory's.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn record_entailments(&mut self) {
+        self.entailments_asked = Some(Vec::new());
+    }
+
+    /// The questions recorded since recording began or since the last call, in the order
+    /// asked. Recording goes on.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn take_entailments(
+        &mut self,
+    ) -> Vec<crate::ccl::infer::solver::constrain::EntailmentAsked> {
+        self.entailments_asked
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Record the question `asked` builds, while recording.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub(crate) fn note_entailment(
+        &mut self,
+        asked: impl FnOnce() -> crate::ccl::infer::solver::constrain::EntailmentAsked,
+    ) {
+        if let Some(record) = &mut self.entailments_asked {
+            record.push(asked());
         }
     }
 

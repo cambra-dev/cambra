@@ -12,6 +12,7 @@ import CclFormal.SubtypingIsTransitive
 -- Terms and typing, an independent limb over the same grammar.
 import CclFormal.Term
 import CclFormal.WellTypedTermsAreSafe
+import CclFormal.EvaluationTheory
 -- What a Σ's witness ranges over, and the order the kind premise draws on it.
 import CclFormal.TypeKind
 import CclFormal.TypeKindIsALattice

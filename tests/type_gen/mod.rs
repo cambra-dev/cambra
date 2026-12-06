@@ -13,8 +13,8 @@ use std::rc::Rc;
 use cambra::ccl::Duplicate;
 use cambra::ccl::infer::solver::Solver;
 use cambra::ccl::{
-    BaseType, BinOpKind, CompareKind, FieldKey, FunKind, FunKindVar, Lit, Name, Openness,
-    Refinement, Type, TypeKind, TypedExpr, UnaryOpKind, ccl_utils,
+    BaseType, BinOpKind, CompareKind, FieldKey, FunKind, FunKindVar, Lit, LogicKind, Name,
+    Openness, Refinement, Type, TypeKind, TypedExpr, UnaryOpKind, ccl_utils,
 };
 
 /// A seed or case count from the environment, or `default`. Every harness here
@@ -77,7 +77,7 @@ fn gen_pred_at(rng: &mut Rng, depth: u32) -> Rc<TypedExpr> {
     if depth == 0 {
         return Rc::new(TypedExpr::var(Name::elem()));
     }
-    match rng.below(12) {
+    match rng.below(14) {
         0 => Rc::new(TypedExpr::var(Name::elem())),
         1 => Rc::new(TypedExpr::lit(Lit::Bool(true))),
         2 => Rc::new(TypedExpr::lit(Lit::int(rng.below(3) as i64))),
@@ -148,6 +148,20 @@ fn gen_pred_at(rng: &mut Rng, depth: u32) -> Rc<TypedExpr> {
                 ccl_utils::make_cast((*gen_pred_at(rng, depth - 1)).duplicate(), target)
                     .with_ty(Type::Base(BaseType::Int)),
             )
+        }
+        // The two connectives the join's structural entailment reads (`logic_operands`) and the
+        // join builds (one disjunction of the refinements not every value carries).
+        12 | 13 => {
+            let op = if rng.chance(1, 2) {
+                LogicKind::And
+            } else {
+                LogicKind::Or
+            };
+            Rc::new(TypedExpr::binop(
+                (*gen_pred_at(rng, depth - 1)).duplicate(),
+                BinOpKind::BoolLogic(op),
+                (*gen_pred_at(rng, depth - 1)).duplicate(),
+            ))
         }
         _ => {
             let x = binder(rng);

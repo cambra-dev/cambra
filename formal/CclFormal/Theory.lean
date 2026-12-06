@@ -4,10 +4,10 @@ import CclFormal.Formula
 # Theories: what a refinement predicate means
 
 The subtype relation decides a refinement demand by entailment in a theory of the predicates. In
-the Rust the theory is the SMT solver's: `constrain_refined` asks `smt_sub_guarded` whether the
-held refinements entail the demanded ones, and `smt_sub_at` whether they also put the value in a
-range target. The model leaves the theory a parameter, so the relation and its metatheory hold for
-every theory, and the differential oracle supplies the answers the Rust's solver gave.
+the Rust the theory is the SMT solver's: `constrain_refined` asks `smt_sub` whether the held
+refinements entail the demanded ones and the bounds of the ranges a wider leaf meets. The model
+leaves the theory a parameter, so the relation and its metatheory hold for every theory, and the
+differential oracle supplies the answers the Rust's solver gave.
 
 A theory reads a value through its paths: the tuple positions and record fields reached from the
 root (`Path`, `Formula.lean`). A point gives a value at every path, to every binder of the context,
@@ -846,6 +846,85 @@ abbrev Ask := List Binder → Ty → List Predicate → List Predicate → Bool
 def Theory.Decides (T : Theory) (ask : Ask) : Prop :=
   ∀ Δ t H D, ask Δ t H D = true ↔ T.Entails Δ t H D
 
+/-- `ask` answers `true` only where `T` entails: the half of `Decides` a check's acceptance rests
+on. -/
+def Theory.Answers (T : Theory) (ask : Ask) : Prop :=
+  ∀ Δ t H D, ask Δ t H D = true → T.Entails Δ t H D
+
+theorem Theory.Decides.answers {T : Theory} {ask : Ask} (h : T.Decides ask) : T.Answers ask :=
+  fun Δ t H D => (h Δ t H D).mp
+
+/-! ## What every theory's answers share
+
+Two facts hold of any theory's answers, so a table of answers that breaks one is no theory's: an
+entailment survives a narrower type, a stronger held set and a weaker demanded set
+(`Theory.Entails.mono`), and every theory entails what the free theory does
+(`Theory.entails_of_freeAsk`, below it). -/
+
+/-- Whether the theory reads anything of the leaf `l`: a primitive base or a range. -/
+def Ty.isReadLeaf : Ty → Bool
+  | .base _ | .uintRange _ => true
+  | _ => false
+
+theorem Theory.inLeaf_of_not_read {T : Theory} {l : Ty} (h : l.isReadLeaf = false) (p : T.Point)
+    (π : Path) : T.inLeaf p π l := by
+  cases l <;> simp_all [Ty.isReadLeaf, Theory.inLeaf]
+
+/-- Every value of the leaf `l'` at a path is one of the leaf `l` there, in every theory: the two
+are one base, or `l'` is a range inside a wider range or `Int`. -/
+def leafWithin : Ty → Ty → Bool
+  | .uintRange m, .uintRange n => decide (m ≤ n)
+  | .uintRange _, .base .int => true
+  | l', l => l' == l
+
+theorem leafWithin_sound {T : Theory} {l' l : Ty} (h : leafWithin l' l = true) (p : T.Point)
+    (π : Path) (hp : T.inLeaf p π l') : T.inLeaf p π l := by
+  unfold leafWithin at h
+  split at h
+  · exact T.below_mono hp (of_decide_eq_true h)
+  · exact T.below_int hp
+  · rwa [← (Ty.beq_iff _ _).mp h]
+
+/-- Every point in `b'` is one in `b`, in every theory: a leaf of `b'` is the empty range, which
+holds no point, or each leaf of `b` the theory reads has a leaf of `b'` at its path within it
+(`leafWithin`). -/
+def baseWithin (b' b : Ty) : Bool :=
+  (b'.leaves []).any (·.2 == .uintRange 0) ||
+    (b.leaves []).all fun e =>
+      !e.2.isReadLeaf || (b'.leaves []).any fun e' => e'.1 == e.1 && leafWithin e'.2 e.2
+
+theorem baseWithin_sound {T : Theory} {b' b : Ty} (h : baseWithin b' b = true) (p : T.Point)
+    (hp : T.inBase p b') : T.inBase p b := by
+  simp only [baseWithin, Bool.or_eq_true, List.any_eq_true, List.all_eq_true] at h
+  rcases h with ⟨e, he, h0⟩ | h
+  · have hl := hp e he
+    rw [(Ty.beq_iff _ _).mp h0] at hl
+    exact absurd hl (T.below_zero p e.1)
+  · intro e he
+    have he' := h e he
+    simp only [Bool.not_eq_true', Bool.and_eq_true, beq_iff_eq] at he'
+    rcases he' with hr | ⟨e', he', hpath, hw⟩
+    · exact Theory.inLeaf_of_not_read hr p e.1
+    · have hl := hp e' he'
+      rw [hpath] at hl
+      exact leafWithin_sound hw p e.1 hl
+
+namespace Theory
+
+variable {T : Theory}
+
+/-- An entailment survives a narrower type, a stronger held set and a weaker demanded set. -/
+theorem Entails.mono {Δ : List Binder} {t t' : Ty} {H H' D D' : List Predicate}
+    (h : T.Entails Δ t H D) (ht : ∀ p, T.inBase p t' → T.inBase p t) (hH : PropEntails H' H)
+    (hD : PropEntails D D') : T.Entails Δ t' H' D' := by
+  intro p hΔ hp hH'
+  rw [Predicate.allHold_relocate] at hH' ⊢
+  have hd := h p hΔ (ht p hp) (by rw [Predicate.allHold_relocate]; exact hH _ hH')
+  rw [Predicate.allHold_relocate] at hd
+  exact hD _ hd
+
+end Theory
+
 /-! ## The free theory -/
 
 /-- A point of the free theory: an assignment of truth to the atoms, an optional integer at each
@@ -1301,5 +1380,10 @@ theorem Theory.Within.of_free {T : Theory} {Δ : List Binder} {x y : Ty}
   obtain ⟨hy, hyr⟩ := h _ ((T.free_inBinders_freePoint Δ p).mpr hΔ)
     ((T.free_inBase_freePoint p x).mpr hp) hx
   exact ⟨(T.free_inBase_freePoint p y).mp hy, hyr⟩
+
+/-- Every theory entails what the free theory does (`Theory.Entails.of_free`). -/
+theorem Theory.entails_of_freeAsk {T : Theory} {Δ : List Binder} {t : Ty} {H D : List Predicate}
+    (h : freeAsk Δ t H D = true) : T.Entails Δ t H D :=
+  Theory.Entails.of_free ((freeAsk_decides Δ t H D).mp h)
 
 end CclFormal

@@ -92,22 +92,10 @@ impl LoweringContext {
                 .expect("a sink receives a data function");
             let mut solver = solver::Solver::new();
             let mut cache = solver::ConstrainCache::new();
-            let agrees = solver::constrain_subtype_in(
-                &mut solver,
-                &actual,
-                &required,
-                &mut cache,
-                &solver::smt::NoScope,
-            )
-            .and_then(|()| {
-                solver::constrain_subtype_in(
-                    &mut solver,
-                    &required,
-                    &actual,
-                    &mut cache,
-                    &solver::smt::NoScope,
-                )
-            });
+            let agrees = solver::constrain_subtype(&mut solver, &actual, &required, &mut cache)
+                .and_then(|()| {
+                    solver::constrain_subtype(&mut solver, &required, &actual, &mut cache)
+                });
             if agrees.is_err() {
                 return Err(Located::new(
                     format!(
