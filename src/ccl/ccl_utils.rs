@@ -2794,8 +2794,11 @@ pub fn make_restrict(predicate: Expr, upstream: Expr) -> Expr {
 /// [`make_restrict`] applying `predicate` while the refinement states `stated`.
 ///
 /// Planning applies a predicate it has planned and states it as compiled
-/// (`src/ccl/design/optimization.md`, "Planning a lifted term"). The two denote one function,
-/// so `stated` also supplies the domain.
+/// (`src/ccl/design/optimization.md`, "Planning a lifted term"). The two denote one function.
+///
+/// The refinement stands on `upstream`'s domain. `stated`'s domain matches it only up to
+/// refinements: a predicate typed at its bare base carries none of the refinements on
+/// `upstream`'s domain, such as the keys' membership in the map they index.
 pub fn make_restrict_stating(
     vars: &mut dyn Vars,
     stated: Expr,
@@ -2840,7 +2843,7 @@ pub fn make_restrict_stating(
     // refinement is the site's business, not this constructor's.
     //
     let refined_dom = Type::refined_one(
-        domain.clone(),
+        upstream_dom.clone(),
         Refinement::born(Rc::new(bare_predicate_of_fn(&domain, stated))),
     );
     let refined_collection = Type::fun_like_in(vars, &upstream_ty, refined_dom, value_ty);
