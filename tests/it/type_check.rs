@@ -3632,8 +3632,8 @@ fn consumed_arms_with_different_filters_have_no_join(#[case] code: &str) {
 }
 
 /// Arms that reach the conditional as a definition's parameters meet at one domain variable,
-/// whose merge unions their filters. The report names the two domains the program wrote, not
-/// that union.
+/// whose merge combines their filters into a set that is neither. The report names the two
+/// domains the program wrote, not that set.
 #[test]
 fn arms_passed_as_parameters_are_reported_with_their_own_domains() {
     let rendered = format!(

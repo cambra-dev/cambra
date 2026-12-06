@@ -1165,13 +1165,26 @@ impl Renamer<'_> {
 
     /// Retarget a held term's references by `slots`, and freshen what it binds: the rebuilt
     /// term is a copy of the held one.
+    ///
+    /// A binder of the held term that `slots` renames takes the new name before the freshening.
+    /// Each name is bound at one site, so such a binder is a copy of the binder `slots` renames
+    /// (`src/ccl/design/type-inference.md`, "Every binder is bound in one place"). An
+    /// instantiation renames a copied function type's binder before this rename reaches the
+    /// names its codomain reads, so the codomain can still read the parameter by its old name.
+    /// A node's type slots resolve that name both to the node's own binder and to the scope
+    /// around the node ([`Renamer::term`]). Renaming the binder as the scope does gives both
+    /// readings one name.
     fn retarget_held(&mut self, term: &mut TypedExpr, slots: &SlotScope<'_>) -> bool {
         let reads = crate::ccl::free_names::names(term, crate::ccl::free_names::EVERY_READ);
         let scoped: Renames = reads
             .iter()
             .filter_map(|n| slots.get(n).map(|to| (n.clone(), to.clone())))
             .collect();
-        let changed = rename(term, None, scoped, &Renames::new(), self.ids);
+        let mut fresh = Renames::new();
+        collect_bound_names_by(term, &mut fresh, &|n| {
+            slots.get(n).cloned().unwrap_or_else(|| n.clone())
+        });
+        let changed = rename(term, Some(&fresh), scoped, &Renames::new(), self.ids);
         if changed {
             freshen_bound_names(term, self.ids);
         }
@@ -1305,6 +1318,63 @@ mod tests {
         };
         let mut e = TypedExpr::tuple(vec![lambda(), lambda()]);
         freshen_bound_names(&mut e, crate::ccl::Ids::Fresh);
+    }
+
+    /// A held function whose type's binder an instantiation renamed, and whose codomain still
+    /// reads the parameter by its old name, takes the new name at its parameter. Its parameter,
+    /// its type's binder and the codomain's read then name one binder.
+    #[test]
+    fn a_held_binder_the_rename_maps_takes_the_new_name() {
+        use crate::ccl::ty::{FunBinder, FunKind};
+        use crate::ccl::{BaseType, BinOpKind, CompareKind, Refinement};
+        let (k, renamed) = (Name::fresh("k"), Name::fresh("k"));
+        let int = || Type::Base(BaseType::Int);
+        let equal_to = |read: TypedExpr| {
+            let predicate = TypedExpr::binop(
+                TypedExpr::var(Name::elem()),
+                BinOpKind::Compare(CompareKind::Equals),
+                read,
+            );
+            Type::refined_one(int(), Refinement::sharing(&Rc::new(predicate)))
+        };
+        // `λ k → k : (renamed: Int) ⇒ {Int | __elem == k}`, held in `{Int | __elem == …}`.
+        let held = TypedExpr::lambda(
+            k.clone(),
+            Occurrence::mint(),
+            int(),
+            TypedExpr::var(k.clone()),
+        )
+        .with_ty(Type::Fun {
+            binder: FunBinder::Whole(renamed.clone()),
+            fun_kind: FunKind::Compute,
+            domain: Box::new(int()),
+            codomain: Box::new(equal_to(TypedExpr::var(k.clone()))),
+            capabilities: crate::ccl::capabilities::Capabilities::none(),
+        });
+        let mut ty = equal_to(held);
+        let renames = Renames::from([(k.clone(), renamed)]);
+        assert!(rename_names_in_type(
+            &mut ty,
+            &renames,
+            crate::ccl::Ids::Fresh
+        ));
+        let predicate = &ty.refinements()[0].predicate;
+        let N::BinOp { right: lambda, .. } = &predicate.node else {
+            panic!("the predicate stays a comparison: {predicate:?}");
+        };
+        let N::Lambda { params, .. } = &lambda.node else {
+            panic!("the held term stays a lambda: {lambda:?}");
+        };
+        let Type::Fun {
+            binder: FunBinder::Whole(binder),
+            ..
+        } = &lambda.ty
+        else {
+            panic!("the held term's type stays a function: {}", lambda.ty);
+        };
+        assert_eq!(&params[0].name, binder);
+        assert_ne!(binder, &k);
+        assert!(crate::ccl::free_names::names_in_type(&lambda.ty).is_empty());
     }
 
     use super::*;
