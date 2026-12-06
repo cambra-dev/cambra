@@ -1268,6 +1268,23 @@ fn a_filter_over_refined_keys_keeps_their_refinement() {
     );
 }
 
+/// A product component over refined keys keeps both their refinement and their membership.
+/// The keys of `c` carry the parameters' `_ > 0` and their membership in `c`, and `c`'s 1 and 2
+/// are summed once per key of `d`.
+#[test]
+fn a_product_over_refined_keys_keeps_their_refinement() {
+    check_scalar(
+        indoc! {r#"
+            d = map([("x", 1), ("y", 3)])
+            def total(a: {Int where _ > 0}, b: {Int where _ > 0}) => Int:
+                c = map([(a, 1), (b, 2)])
+                sum([v for v in c for w in d])
+            total(1, 2)
+        "#},
+        Value::int(6),
+    );
+}
+
 /// A filtered collection standing as one component of a product keeps its filter there.
 /// `xs` keeps 2 and 3 of [1, 2, 3], at positions 1 and 2.
 #[rstest]
