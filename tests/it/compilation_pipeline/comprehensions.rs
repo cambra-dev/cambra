@@ -8,7 +8,7 @@ use bit_set::BitSet;
 use cambra::interpreter::{
     ColumnValue, Predicate, Tile, Value, sort_function_by_domain, tuple_field,
 };
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 use rstest_log::rstest;
 
 use super::helpers::*;
@@ -1250,6 +1250,26 @@ fn a_product_enumerates_a_keyed_component_s_present_keys(
             comprehension
         ),
         Value::int(total),
+    );
+}
+
+/// A filtered comprehension, a loop and a group-by's groups are each over exactly the domain of
+/// the collection they walk. The keys of `c` carry both the parameters' `_ > 0` and their
+/// membership in `c`, and each walk keeps them: the feed a loop writes is keyed by the loop's
+/// positions, and a group-by's key domain is a loop over `c`. The filter keeps the entry 2 alone.
+#[rstest]
+#[case::filtered_comprehension("    sum([v for v in c if v > 1])", 2)]
+#[case::loop_into_a_feed("    out: Feed(_)\n    for v in c:\n        out << v\n    sum(out)", 3)]
+#[case::group_by(r"    sum([sum(g) for g in groupby(c, \v -> v > 1)])", 3)]
+fn a_walk_over_refined_keys_keeps_their_refinement(#[case] walk: &str, #[case] expected: i64) {
+    check_scalar(
+        &formatdoc! {"
+            def total(a: {{Int where _ > 0}}, b: {{Int where _ > 0}}) => Int:
+                c = map([(a, 1), (b, 2)])
+            {walk}
+            total(1, 2)
+        "},
+        Value::int(expected),
     );
 }
 
