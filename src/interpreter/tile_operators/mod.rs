@@ -2220,9 +2220,12 @@ pub trait TileProducer: Send + Sync {
                 .load(std::sync::atomic::Ordering::SeqCst)
         });
         let mut result = read(projection_guard);
+        let obsolete = self.obsolete_guard();
         // Released record fields are removed while their enclosing rows remain open;
         // see `src/interpreter/design-operators.md`, "The release contract".
-        if let Some(cells) = self.obsolete_guard().released_fields(self.tiling()) {
+        if !obsolete.is_empty()
+            && let Some(cells) = obsolete.released_fields(self.tiling())
+        {
             result.remove_guarded(cells);
         }
         // A duplicate scalar delivery can append cells without identifying the repeated
@@ -2327,13 +2330,8 @@ pub trait TileProducer: Send + Sync {
         // producer's inputs, whose own `get` borrows the same probe table, and a
         // read held across that call overlaps the inner one.
         let base = self.base();
-        base.probes.observe_named(
-            base.node_id,
-            base.id,
-            || self.name(),
-            &result,
-            &self.obsolete_guard(),
-        );
+        base.probes
+            .observe_named(base.node_id, base.id, || self.name(), &result, &obsolete);
 
         result
     }
@@ -2376,7 +2374,8 @@ pub trait TileProducer: Send + Sync {
     /// otherwise. Native release callbacks must be idempotent. See
     /// `src/interpreter/design-operators.md`, "The release contract".
     ///
-    /// A producer that overrides this calls [`accumulate_release`], which is this body.
+    /// A producer with its own release record uses [`accumulate_release`]. Forwarding producers
+    /// can instead report the release of their input in output coordinates.
     fn release(&self, guard: TileGuard) {
         accumulate_release(self, guard);
     }

@@ -813,6 +813,20 @@ calling the implementation, so ignoring it does not cancel the promise. Operator
 support whole-value release use `TileGuard::expect_universal_or_empty` to reject partial guards
 at release time, even if no subsequent pull would exercise the `get` postcondition.
 
+`VariantIs` forwards released keys to its input. For a bare union, releasing the Boolean
+releases the entire union. In both cases the input owns the release record. A pull overlapping
+forwarding can still see the data until the input records the release. A pull started after
+the release returns omits it.
+
+`Uncurry` forwards a released pair `(customer, order)` to the input as that order under that
+customer. It reports the input's released region in pair coordinates. A read of the whole
+customer therefore omits the released pair, and the same order key under another customer
+remains available.
+
+`Filter` reports its data input's release. A collection-valued predicate keeps the mask for
+a row until the data releases the row whole. `RecordWrap` reports the same enclosing keys as
+its input and wraps releases beneath those keys in its one field.
+
 A scalar, finished accumulator, or closed store field can be released at its enclosing row
 while sibling fields are still live. `Tile::to_guard` names each ready field, and
 `Tile::Record::absent` records its absence

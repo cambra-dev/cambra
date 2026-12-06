@@ -253,20 +253,36 @@ impl TileProducer for RecordWrapProducer {
         tile
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
-        let guard = match &obsolete_guard {
-            g if g.is_universal() => self.input.tiling().universal_guard(),
-            g if g.is_empty() => self.input.tiling().empty_guard(),
-            // The standing levels name the same keys of the input; at `level` the input is the
-            // one field of the record and takes that field's part.
-            g => crate::interpreter::tiling::onto_record_field(
-                g.clone(),
+    fn obsolete_guard(&self) -> TileGuard {
+        match self.input.obsolete_guard() {
+            // The outer keys stand above the field and the input has already normalized them.
+            keys @ TileGuard::Function(FunctionGuard::Domain(_)) => keys,
+            released => crate::interpreter::tiling::through_standing_levels(
+                released,
+                self.level.index(),
+                self.tiling(),
+                &mut |field| TileGuard::Record(HashMap::from([(self.name.clone(), field)])),
+            ),
+        }
+    }
+
+    fn release(&self, guard: TileGuard) {
+        assert!(
+            guard.check_from(self.tiling()),
+            "{guard:?} vs {:?}",
+            self.tiling()
+        );
+        self.release_impl(guard);
+    }
+
+    fn release_impl(&self, guard: TileGuard) {
+        self.input
+            .release(crate::interpreter::tiling::onto_record_field(
+                guard,
                 self.level.index(),
                 &self.name,
                 self.input.tiling(),
-            ),
-        };
-        self.input.release(guard);
+            ));
     }
 }
 
@@ -1384,27 +1400,42 @@ impl TileProducer for MakeRecordProducer {
         Tile::record(fields)
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
-        // A record guard names one guard per field, and each goes to that field's operand.
-        // A later pull re-reads every operand, and each withholds what it was told.
-        match &obsolete_guard {
-            g if g.is_empty() => {}
-            TileGuard::Record(fields) => {
-                for (name, input) in self.names.iter().zip(self.inputs.iter()) {
-                    if let Some(field) = fields.get(name) {
-                        input.release(field.clone());
-                    }
-                }
+    fn obsolete_guard(&self) -> TileGuard {
+        TileGuard::Record(
+            self.names
+                .iter()
+                .cloned()
+                .zip(self.inputs.iter().map(|input| input.obsolete_guard()))
+                .collect(),
+        )
+    }
+
+    fn release(&self, guard: TileGuard) {
+        assert!(
+            guard.check_from(self.tiling()),
+            "{guard:?} vs {:?}",
+            self.tiling()
+        );
+        self.release_impl(TileGuard::flatten_or(vec![guard]));
+    }
+
+    fn release_impl(&self, guard: TileGuard) {
+        // A release after retirement still reaches the operands so they can finish
+        // reclamation on a repeated delivery, including an empty one.
+        let guard = if guard.is_empty() {
+            let released = self.obsolete_guard();
+            if !released.is_universal() {
+                return;
             }
-            g if g.is_universal() => {
-                for input in self.inputs.iter() {
-                    input.release(input.tiling().universal_guard());
-                }
-            }
-            other => panic!(
-                "{} cannot honor the release guard {other:?}, which does not name its fields",
-                self.name()
-            ),
+            released
+        } else {
+            guard
+        };
+        let TileGuard::Record(fields) = guard else {
+            unreachable!("a normalized release of a product value names its fields")
+        };
+        for (name, input) in self.names.iter().zip(&self.inputs) {
+            input.release(fields[name].clone());
         }
     }
 }
@@ -1929,6 +1960,135 @@ mod tests {
         assert_eq!(values.len(), 2);
     }
 
+    /// Wrap the records that pass a collection-valued filter. Rows 42 and 43 pass and
+    /// row 44 is rejected; each has two independently releasable scalar fields.
+    fn wrapped_filtered_records() -> Box<dyn TileProducer> {
+        let uint = Extent::Base(BaseType::UInt);
+        let field = Tiling::cells(uint.clone());
+        let data = Tile::record(
+            [
+                ("qty".into(), Tile::from_uints(vec![1, 2, 3])),
+                ("price".into(), Tile::from_uints(vec![10, 20, 30])),
+            ]
+            .into(),
+        );
+        let keyed = |tile, values| {
+            Arc::new(Constant::collection(
+                Tile::data_function(
+                    Tile::from_uints(vec![42, 43, 44]),
+                    Box::new(tile),
+                    Predicate::True,
+                    BitSet::new(),
+                ),
+                Tiling::data_function(uint.clone(), values),
+            ))
+        };
+        let filter = Filter::new_at(
+            keyed(
+                data,
+                Tiling::Record([("qty".into(), field.clone()), ("price".into(), field)].into()),
+            ),
+            keyed(
+                Tile::Scalar(ColumnValue::Bools(vec![true, true, false])),
+                Tiling::cells(Extent::Base(BaseType::Bool)),
+            ),
+            CurryLevel::OUTERMOST,
+        );
+        let wrap = Arc::new(RecordWrap::new_at(
+            "item".into(),
+            Arc::new(filter),
+            CurryLevel::new(1),
+        ));
+        let whole = wrap.tiling().universal_guard();
+        wrap.subscribe(whole, Box::new(|| {}), &mut SubscribeContext::new())
+    }
+
+    fn at_row_42(part: Projection) -> Projection {
+        Projection::within(
+            CurryLevel::OUTERMOST,
+            Predicate::point(Value::UInt(42)),
+            part,
+        )
+    }
+
+    #[test]
+    fn filter_and_record_wrap_derive_an_existing_data_release() {
+        let wrap = wrapped_filtered_records();
+        let qty = Projection::of_field("qty", Projection::Everything);
+        // Model a subscription which already carries a release. Neither wrapper has
+        // received release(), so a separate local release record would still be empty.
+        wrap.visit_input_producers(&mut |_, filter| {
+            let released = at_row_42(qty.clone()).guard(filter.tiling());
+            filter.visit_input_producers(&mut |role, input| {
+                if role == "input" {
+                    input.release(released.clone());
+                }
+            });
+            assert_eq!(
+                filter.obsolete_guard(),
+                TileGuard::flatten_or(vec![released])
+            );
+        });
+        let reported = at_row_42(Projection::of_field("item", qty)).guard(wrap.tiling());
+        assert_eq!(wrap.obsolete_guard(), TileGuard::flatten_or(vec![reported]));
+    }
+
+    #[test]
+    fn wrapped_filter_releases_rows_and_keeps_the_mask_for_a_partly_released_record() {
+        let wrap = wrapped_filtered_records();
+        let part = |name| {
+            at_row_42(Projection::of_field(
+                "item",
+                Projection::of_field(name, Projection::Everything),
+            ))
+            .guard(wrap.tiling())
+        };
+        let row_43 = Projection::admitting(Predicate::point(Value::UInt(43))).guard(wrap.tiling());
+        wrap.release(row_43);
+        wrap.release(part("qty"));
+        let mask_released = |row| {
+            let mut answer = None;
+            wrap.visit_input_producers(&mut |_, filter| {
+                filter.visit_input_producers(&mut |role, input| {
+                    if role == "predicate" {
+                        answer = Some(input.obsolete_guard().covers_path(&[Value::UInt(row)]));
+                    }
+                });
+            });
+            answer.expect("a collection mask")
+        };
+        assert!(mask_released(43));
+        assert!(!mask_released(42));
+        let read = || {
+            crate::interpreter::dispatcher::in_a_run(|| {
+                let mut answer = wrap.get(wrap.tiling().universal_guard());
+                answer.compact();
+                answer
+            })
+        };
+        let answer = read();
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = answer
+        else {
+            panic!("wrapped collection")
+        };
+        assert_eq!(*domain, Tile::from_uints(vec![42]));
+        let Tile::Record { fields, .. } = *codomain else {
+            panic!("wrapper record")
+        };
+        let Tile::Record { fields, absent } = &fields["item"] else {
+            panic!("item record")
+        };
+        assert!(absent["qty"].contains(0));
+        assert!(fields["qty"].is_empty());
+        assert_eq!(fields["price"], Tile::from_uints(vec![10]));
+        wrap.release(part("price"));
+        assert!(mask_released(42));
+        assert!(wrap.obsolete_guard().covers_path(&[Value::UInt(42)]));
+        assert!(read().is_empty());
+    }
+
     /// The universal release of the record reaches the input whole.
     #[test]
     fn record_wrap_forwards_a_release_to_its_input() {
@@ -2010,12 +2170,11 @@ mod tests {
         };
 
         producer.release(out_tiling.universal_guard());
+        producer.release(out_tiling.empty_guard());
         for (i, log) in logs.iter().enumerate() {
             let seen = log.read().unwrap_or_else(PoisonError::into_inner);
-            assert!(
-                seen.iter().any(|g| g.is_universal()),
-                "operand {i} should have been released universally, saw {seen:?}"
-            );
+            assert_eq!(seen.len(), 2, "operand {i} receives the repeat release");
+            assert!(seen.iter().all(TileGuard::is_universal));
         }
     }
 
@@ -2094,6 +2253,42 @@ mod tests {
             "the other operand is not, got {:?}",
             logs[1].read().unwrap_or_else(PoisonError::into_inner),
         );
+    }
+
+    #[test]
+    fn make_record_reads_a_sibling_after_field_release_and_reports_its_inputs() {
+        let int = Extent::Base(BaseType::Int);
+        let field = |value| {
+            Arc::new(Constant::new(Value::Int(value), int.clone())) as Arc<dyn TileOperator>
+        };
+        let op = Arc::new(MakeRecord::new_named(vec![
+            ("qty".into(), field(3)),
+            ("price".into(), field(50)),
+        ]));
+        let whole = op.tiling().universal_guard();
+        let reader = op.subscribe(whole.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        let qty = Projection::of_field("qty", Projection::Everything).guard(reader.tiling());
+        reader.release(qty.clone());
+        assert_eq!(reader.obsolete_guard(), qty);
+        let read = || crate::interpreter::dispatcher::in_a_run(|| reader.get(whole.clone()));
+        let Tile::Record { fields, .. } = read() else {
+            panic!("expected a record")
+        };
+        assert!(fields["qty"].is_empty());
+        assert_eq!(fields["price"], Tile::from_ints(vec![50]));
+
+        // The second operand records its own release. A separate local record would
+        // still describe price as live until MakeRecord itself received another release.
+        reader.visit_input_producers(&mut |role, input| {
+            if role == "1" {
+                input.release(input.tiling().universal_guard());
+            }
+        });
+        assert!(reader.obsolete_guard().is_universal());
+        let Tile::Record { fields, .. } = read() else {
+            panic!("expected a record")
+        };
+        assert!(fields.values().all(Tile::is_empty));
     }
 
     /// `UInt ⤇ {a: Int, xs: UInt ⤇ Int}`: a record holding a collection, under a level.
