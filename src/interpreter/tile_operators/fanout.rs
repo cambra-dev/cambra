@@ -1197,7 +1197,7 @@ impl TileOperator for FanOutSlot {
             self.clone(),
             cx,
         );
-        base.obsolete_guard = RwLock::new(seed);
+        base.inherit_release(seed);
         Box::new(FanOutProducer {
             base,
             // The producer a subscription hands out holds the fan-out the same
@@ -3600,7 +3600,7 @@ mod projection_tests {
         // before release_impl can acquire the shared fan-out and reclaim the rows.
         *first
             .base()
-            .obsolete_guard
+            .release_record()
             .write()
             .unwrap_or_else(PoisonError::into_inner) = released.clone();
         let mut own = first.read_in_pipeline(ints().universal_guard());
