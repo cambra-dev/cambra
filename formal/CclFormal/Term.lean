@@ -231,15 +231,15 @@ element, and `vs[𝑘 + 1]` is the value of the binder `piBound 𝑘`. -/
 def Term.litIn (vs : List Term) (l : Loc) : Option Lit :=
   vs[l.1]?.bind fun v => v.litAt l.2
 
-/-- Evaluate a predicate against the values `vs` bound to `__elem` and to the enclosing binders, as
-`Term.litIn` places them. Returns the literal result, or `none` where the fragment does not
-interpret. -/
-def Predicate.evalIn (vs : List Term) : Predicate → Option Lit
-  | .elem => Term.litIn vs (0, [])
-  | .piBound k => Term.litIn vs (k + 1, [])
-  -- A free name denotes a value no frame here binds: the discharge that supplies it happens before
-  -- a predicate is evaluated.
-  | .var _ => none
+/-- Values for the free names a predicate mentions (`.var`). -/
+abbrev Env := String → Option Lit
+
+/-- Evaluate a predicate, reading the literal at each location in `read` and each free name in
+`env`. Returns the literal result, or `none` where the fragment does not interpret. -/
+def Predicate.evalRead (env : Env) (read : Loc → Option Lit) : Predicate → Option Lit
+  | .elem => read (0, [])
+  | .piBound k => read (k + 1, [])
+  | .var x => env x
   | .litInt n => some (.int n)
   | .litBool b => some (.bool b)
   | .litStr s => some (.str s)
@@ -247,12 +247,12 @@ def Predicate.evalIn (vs : List Term) : Predicate → Option Lit
   -- `not` is two-valued: it holds wherever its operand does not evaluate to `true`, as a theory
   -- reads it (`Theory.atom_not`).
   | .unop op a =>
-      match op, Predicate.evalIn vs a with
+      match op, Predicate.evalRead env read a with
       | "not", r => some (.bool !(r == some (.bool true)))
       | "neg", some (.int n) => some (.int (-n))
       | _, _ => none
   | .binop op a b =>
-      match op, Predicate.evalIn vs a, Predicate.evalIn vs b with
+      match op, Predicate.evalRead env read a, Predicate.evalRead env read b with
       | "eq", some x, some y => some (.bool (x = y))
       | "ne", some x, some y => some (.bool (x ≠ y))
       | "lt", some (.int x), some (.int y) => some (.bool (x < y))
@@ -264,7 +264,7 @@ def Predicate.evalIn (vs : List Term) : Predicate → Option Lit
       | "mul", some (.int x), some (.int y) => some (.int (x * y))
       -- `and` and `or` are Kleene's: an operand that decides the result decides it whatever the
       -- other evaluates to, so evaluation agrees with the propositional reading the relation
-      -- entails by (`Predicate.holds_eval`).
+      -- entails by (`Predicate.holds_evalRead`).
       | "and", some (.bool false), _ => some (.bool false)
       | "and", _, some (.bool false) => some (.bool false)
       | "and", some (.bool true), some (.bool true) => some (.bool true)
@@ -276,16 +276,22 @@ def Predicate.evalIn (vs : List Term) : Predicate → Option Lit
   -- projection reads a field of a literal result, which has none.
   | .proj a k =>
       match (Predicate.proj a k).asLoc with
-      | some l => Term.litIn vs l
+      | some l => read l
       | none => none
   | .app _ _ => none
-  -- A predicate's own binder and a reference to it: evaluation supplies the element and the
+  -- A predicate's own binder and a reference to it: evaluation reads the element and the
   -- enclosing binders, and no value for a binder the predicate introduces.
   | .lam _ => none
   | .boundVar _ => none
   -- A cast is the refinement *introduction* the term calculus models as `Term.cast`;
   -- inside a predicate it stands for an embedded collection, which evaluation has no value for.
   | .cast _ _ => none
+
+/-- Evaluate a predicate against the values `vs` bound to `__elem` and to the enclosing binders, as
+`Term.litIn` places them. A free name evaluates to `none`: it denotes a value no frame here binds,
+and the discharge that supplies it happens before a predicate is evaluated. -/
+def Predicate.evalIn (vs : List Term) : Predicate → Option Lit :=
+  Predicate.evalRead (fun _ => none) (Term.litIn vs)
 
 /-- Evaluate a predicate against the value bound to `__elem`, with no enclosing binder's value: a
 reference to a binder evaluates to `none`. -/
@@ -295,34 +301,57 @@ def Predicate.eval (v : Term) : Predicate → Option Lit := Predicate.evalIn [v]
 def Term.refinementsHold (refinements : List Predicate) (v : Term) : Bool :=
   refinements.all fun p => Predicate.eval v p == some (.bool true)
 
+/-- A predicate reading a location reads the literal there. -/
+theorem Predicate.evalRead_of_asLoc {env : Env} {read : Loc → Option Lit} :
+    {q : Predicate} → {l : Loc} → q.asLoc = some l → Predicate.evalRead env read q = read l
+  | .elem, l, h | .piBound _, l, h => by
+      simp only [Predicate.asLoc, Option.some.injEq] at h
+      subst h
+      rfl
+  | .proj a k, l, h => by
+      simp only [Predicate.evalRead]
+      rw [h]
+  | .var _, _, h | .litInt _, _, h | .litBool _, _, h | .litStr _, _, h
+  | .litUnit, _, h | .unop _ _, _, h | .binop _ _ _, _, h | .app _ _, _, h | .lam _, _, h
+  | .boundVar _, _, h | .cast _ _, _, h => by simp [Predicate.asLoc] at h
+
+theorem Predicate.evalIn_of_asLoc {vs : List Term} {q : Predicate} {l : Loc} (h : q.asLoc = some l) :
+    Predicate.evalIn vs q = Term.litIn vs l :=
+  Predicate.evalRead_of_asLoc h
+
 /-- Evaluation is the propositional reading under the assignment that evaluation gives the atoms:
 a predicate evaluates to `true` exactly when it holds there. -/
-theorem Predicate.holds_evalIn {vs : List Term} {f : Predicate → Bool}
-    (hf : ∀ q, f q = (Predicate.evalIn vs q == some (.bool true))) :
-    (q : Predicate) → q.holds f = (Predicate.evalIn vs q == some (.bool true))
+theorem Predicate.holds_evalRead {env : Env} {read : Loc → Option Lit} {f : Predicate → Bool}
+    (hf : ∀ q, f q = (Predicate.evalRead env read q == some (.bool true))) :
+    (q : Predicate) → q.holds f = (Predicate.evalRead env read q == some (.bool true))
   | .binop op a b => by
-      have ha := Predicate.holds_evalIn hf a
-      have hb := Predicate.holds_evalIn hf b
+      have ha := Predicate.holds_evalRead hf a
+      have hb := Predicate.holds_evalRead hf b
       unfold Predicate.holds
       by_cases hand : op = "and"
       · subst hand
         rw [if_pos rfl, ha, hb]
-        simp only [Predicate.evalIn]
-        generalize Predicate.evalIn vs a = x
-        generalize Predicate.evalIn vs b = y
+        simp only [Predicate.evalRead]
+        generalize Predicate.evalRead env read a = x
+        generalize Predicate.evalRead env read b = y
         rcases x with _ | ⟨_ | ⟨_ | _⟩ | _ | _⟩ <;> rcases y with _ | ⟨_ | ⟨_ | _⟩ | _ | _⟩ <;> rfl
       · rw [if_neg hand]
         by_cases hor : op = "or"
         · subst hor
           rw [if_pos rfl, ha, hb]
-          simp only [Predicate.evalIn]
-          generalize Predicate.evalIn vs a = x
-          generalize Predicate.evalIn vs b = y
+          simp only [Predicate.evalRead]
+          generalize Predicate.evalRead env read a = x
+          generalize Predicate.evalRead env read b = y
           rcases x with _ | ⟨_ | ⟨_ | _⟩ | _ | _⟩ <;> rcases y with _ | ⟨_ | ⟨_ | _⟩ | _ | _⟩ <;> rfl
         · rw [if_neg hor]
           exact hf _
   | .elem | .var _ | .piBound _ | .litInt _ | .litBool _ | .litStr _ | .litUnit | .unop _ _
   | .proj _ _ | .app _ _ | .lam _ | .boundVar _ | .cast _ _ => hf _
+
+theorem Predicate.holds_evalIn {vs : List Term} {f : Predicate → Bool}
+    (hf : ∀ q, f q = (Predicate.evalIn vs q == some (.bool true))) :
+    (q : Predicate) → q.holds f = (Predicate.evalIn vs q == some (.bool true)) :=
+  Predicate.holds_evalRead hf
 
 theorem Predicate.holds_eval {v : Term} {f : Predicate → Bool}
     (hf : ∀ q, f q = (Predicate.eval v q == some (.bool true))) :
@@ -330,39 +359,57 @@ theorem Predicate.holds_eval {v : Term} {f : Predicate → Bool}
   Predicate.holds_evalIn hf
 
 /-- Evaluation reads the values only through their literals at locations. -/
-theorem Predicate.evalIn_congr {vs ws : List Term} (h : ∀ l, Term.litIn vs l = Term.litIn ws l) :
-    (q : Predicate) → Predicate.evalIn vs q = Predicate.evalIn ws q
-  | .elem | .piBound _ => h _
+theorem Predicate.evalIn_congr {vs ws : List Term} (h : ∀ l, Term.litIn vs l = Term.litIn ws l)
+    (q : Predicate) : Predicate.evalIn vs q = Predicate.evalIn ws q := by
+  unfold Predicate.evalIn
+  rw [funext h]
+
+/-- A predicate read at a binder reads every location one binder further out. -/
+theorem Predicate.evalRead_atBinder (env : Env) (read : Loc → Option Lit) :
+    (q : Predicate) →
+      Predicate.evalRead env read q.atBinder = Predicate.evalRead env (read ∘ Loc.outer) q
+  | .elem | .piBound _ => rfl
   | .unop op a => by
-      have ha := Predicate.evalIn_congr h a
-      simp only [Predicate.evalIn]
-      rw [ha]
+      simp only [Predicate.atBinder, Predicate.evalRead, Predicate.evalRead_atBinder env read a]
   | .binop op a b => by
-      have ha := Predicate.evalIn_congr h a
-      have hb := Predicate.evalIn_congr h b
-      simp only [Predicate.evalIn]
-      rw [ha, hb]
+      simp only [Predicate.atBinder, Predicate.evalRead, Predicate.evalRead_atBinder env read a,
+        Predicate.evalRead_atBinder env read b]
   | .proj a k => by
-      simp only [Predicate.evalIn]
+      show Predicate.evalRead env read (Predicate.proj a.atBinder k) = _
+      simp only [Predicate.evalRead]
+      rw [show (Predicate.proj a.atBinder k).asLoc = (Predicate.proj a k).atBinder.asLoc from rfl,
+        Predicate.asLoc_atBinder]
       cases (Predicate.proj a k).asLoc with
       | none => rfl
-      | some l => exact h l
+      | some l => rfl
   | .app _ _ | .lam _ | .cast _ _ | .var _ | .litInt _ | .litBool _ | .litStr _ | .litUnit
   | .boundVar _ => rfl
 
 /-- A predicate read at a binder evaluates against the values one binder further out. -/
-theorem Predicate.evalIn_atBinder (v : Term) (vs : List Term) :
-    (q : Predicate) → Predicate.evalIn (v :: vs) q.atBinder = Predicate.evalIn vs q
-  | .elem | .piBound _ => rfl
-  | .unop op a => by simp only [Predicate.atBinder, Predicate.evalIn, Predicate.evalIn_atBinder v vs a]
+theorem Predicate.evalIn_atBinder (v : Term) (vs : List Term) (q : Predicate) :
+    Predicate.evalIn (v :: vs) q.atBinder = Predicate.evalIn vs q :=
+  Predicate.evalRead_atBinder _ _ q
+
+/-- A relocated predicate reads each location where the relocation sends it. -/
+theorem Predicate.evalRead_relocate (env : Env) (read : Loc → Option Lit) (ρ : Nat → Loc) :
+    (q : Predicate) →
+      Predicate.evalRead env read (q.relocate ρ) =
+        Predicate.evalRead env (fun l => read (l.relocate ρ)) q
+  | .elem => rfl
+  | .piBound j => by
+      show Predicate.evalRead env read (Predicate.atLoc (ρ j)) = _
+      rw [Predicate.evalRead_of_asLoc (Predicate.asLoc_atLoc (ρ j))]
+      simp only [Predicate.evalRead, Loc.relocate, List.append_nil]
+  | .unop op a => by
+      simp only [Predicate.relocate, Predicate.evalRead, Predicate.evalRead_relocate env read ρ a]
   | .binop op a b => by
-      simp only [Predicate.atBinder, Predicate.evalIn, Predicate.evalIn_atBinder v vs a,
-        Predicate.evalIn_atBinder v vs b]
+      simp only [Predicate.relocate, Predicate.evalRead, Predicate.evalRead_relocate env read ρ a,
+        Predicate.evalRead_relocate env read ρ b]
   | .proj a k => by
-      show Predicate.evalIn (v :: vs) (Predicate.proj a.atBinder k) = _
-      simp only [Predicate.evalIn]
-      rw [show (Predicate.proj a.atBinder k).asLoc = (Predicate.proj a k).atBinder.asLoc from rfl,
-        Predicate.asLoc_atBinder]
+      show Predicate.evalRead env read (Predicate.proj (a.relocate ρ) k) = _
+      simp only [Predicate.evalRead]
+      rw [show (Predicate.proj (a.relocate ρ) k).asLoc = ((Predicate.proj a k).relocate ρ).asLoc
+        from rfl, Predicate.asLoc_relocate]
       cases (Predicate.proj a k).asLoc with
       | none => rfl
       | some l => rfl
@@ -491,39 +538,41 @@ theorem Predicate.elemOnly_lift (π : Path) :
   | .var _, h | .piBound _, h | .lam _, h | .boundVar _, h | .cast _ _, h => by
       simp [Predicate.elemOnly] at h
 
-/-- A predicate over the element alone evaluates against the element whatever the binders' values
-are. -/
-theorem Predicate.evalIn_cons_of_elemOnly {v : Term} {vs ws : List Term} :
-    (q : Predicate) → q.elemOnly = true → Predicate.evalIn (v :: vs) q = Predicate.evalIn (v :: ws) q
-  | .elem, _ => rfl
-  | .unop op a, h => by
-      simp only [Predicate.elemOnly] at h
-      have ha : Predicate.evalIn (v :: vs) a = Predicate.evalIn (v :: ws) a :=
-        Predicate.evalIn_cons_of_elemOnly a h
-      simp only [Predicate.evalIn]
-      rw [ha]
-  | .binop op a b, h => by
-      simp only [Predicate.elemOnly, Bool.and_eq_true] at h
-      have ha : Predicate.evalIn (v :: vs) a = Predicate.evalIn (v :: ws) a :=
-        Predicate.evalIn_cons_of_elemOnly a h.1
-      have hb : Predicate.evalIn (v :: vs) b = Predicate.evalIn (v :: ws) b :=
-        Predicate.evalIn_cons_of_elemOnly b h.2
-      simp only [Predicate.evalIn]
-      rw [ha, hb]
-  | .proj a k, h => by
-      simp only [Predicate.elemOnly] at h
-      simp only [Predicate.evalIn]
+/-- A predicate over the element alone reads only the element's locations: it evaluates alike
+wherever those agree, whatever the binders' values and the free names' are. -/
+theorem Predicate.evalRead_of_elemOnly {env env' : Env} {read read' : Loc → Option Lit}
+    (h : ∀ π, read (0, π) = read' (0, π)) :
+    (q : Predicate) → q.elemOnly = true →
+      Predicate.evalRead env read q = Predicate.evalRead env' read' q
+  | .elem, _ => h []
+  | .unop op a, hq => by
+      simp only [Predicate.elemOnly] at hq
+      simp only [Predicate.evalRead]
+      rw [Predicate.evalRead_of_elemOnly h a hq]
+  | .binop op a b, hq => by
+      simp only [Predicate.elemOnly, Bool.and_eq_true] at hq
+      simp only [Predicate.evalRead]
+      rw [Predicate.evalRead_of_elemOnly h a hq.1, Predicate.evalRead_of_elemOnly h b hq.2]
+  | .proj a k, hq => by
+      simp only [Predicate.evalRead]
       cases hl : (Predicate.proj a k).asLoc with
       | none => rfl
       | some l =>
           obtain ⟨r, π⟩ := l
-          have hr : r = 0 := Predicate.asLoc_root_of_elemOnly (q := .proj a k)
-            (by simpa [Predicate.elemOnly] using h) hl
+          have hr : r = 0 := Predicate.asLoc_root_of_elemOnly (q := .proj a k) hq hl
           subst hr
-          rfl
+          exact h π
   | .app _ _, _ | .litInt _, _ | .litBool _, _ | .litStr _, _ | .litUnit, _ => rfl
-  | .var _, h | .piBound _, h | .lam _, h | .boundVar _, h | .cast _ _, h => by
-      simp [Predicate.elemOnly] at h
+  | .var _, hq | .piBound _, hq | .lam _, hq | .boundVar _, hq | .cast _ _, hq => by
+      simp [Predicate.elemOnly] at hq
+
+/-- A predicate over the element alone evaluates against the element whatever the binders' values
+are. -/
+theorem Predicate.evalIn_cons_of_elemOnly {v : Term} {vs ws : List Term} (q : Predicate)
+    (hq : q.elemOnly = true) : Predicate.evalIn (v :: vs) q = Predicate.evalIn (v :: ws) q := by
+  unfold Predicate.evalIn
+  exact Predicate.evalRead_of_elemOnly (read := Term.litIn (v :: vs)) (read' := Term.litIn (v :: ws))
+    (fun _ => rfl) q hq
 
 
 /-- The types the term fragment covers, hereditarily: **every refinement
@@ -693,20 +742,6 @@ theorem HasTy.subNil {Th : Theory} {Γ : List Ty} {e : Term} {T U : Ty}
 
 /-! ## Reading values in a theory -/
 
-/-- A predicate reading a location reads the literal there. -/
-theorem Predicate.evalIn_of_asLoc {vs : List Term} : {q : Predicate} → {l : Loc} →
-    q.asLoc = some l → Predicate.evalIn vs q = Term.litIn vs l
-  | .elem, l, h | .piBound _, l, h => by
-      simp only [Predicate.asLoc, Option.some.injEq] at h
-      subst h
-      rfl
-  | .proj a k, l, h => by
-      simp only [Predicate.evalIn]
-      rw [h]
-  | .var _, _, h | .litInt _, _, h | .litBool _, _, h | .litStr _, _, h
-  | .litUnit, _, h | .unop _ _, _, h | .binop _ _ _, _, h | .app _ _, _, h | .lam _, _, h
-  | .boundVar _, _, h | .cast _ _, _, h => by simp [Predicate.asLoc] at h
-
 /-- A predicate reading the element at a path reads it at that path's location. -/
 theorem Predicate.asLoc_of_asPath : {q : Predicate} → {π : Path} → q.asPath = some π →
     q.asLoc = some (0, π)
@@ -765,17 +800,19 @@ theorem Predicate.asLoc_lift (π : Path) : (q : Predicate) →
   | .binop _ _ _ | .app _ _ | .lam _ | .boundVar _ | .cast _ _ => by
       simp [Predicate.lift, Predicate.asLoc]
 
-/-- A predicate lifted to `π` evaluates as it does with the element's component there in place of
-the element. -/
-theorem Predicate.evalIn_lift {v w : Term} {vs : List Term} {π : Path}
-    (hw : v.valueAt π = some w) :
-    (q : Predicate) → Predicate.evalIn (v :: vs) (q.lift π) = Predicate.evalIn (w :: vs) q
+/-- A predicate lifted to `π` reads each of the element's locations below `π`, and each binder's
+location as it is. -/
+theorem Predicate.evalRead_lift {env : Env} {read : Loc → Option Lit} (π : Path) :
+    (q : Predicate) →
+      Predicate.evalRead env read (q.lift π) =
+        Predicate.evalRead env (fun l => if l.1 = 0 then read (0, π ++ l.2) else read l) q
   | .elem => by
-      rw [Predicate.lift, Predicate.evalIn_of_asLoc (Predicate.asLoc_atPath π)]
-      simpa [Term.litIn, Predicate.evalIn] using Term.litAt_append hw []
+      rw [Predicate.lift, Predicate.evalRead_of_asLoc (Predicate.asLoc_atPath π)]
+      show read (0, π) = if (0 : Nat) = 0 then read (0, π ++ []) else read (0, [])
+      rw [if_pos rfl, List.append_nil]
   | .proj a k => by
-      show Predicate.evalIn (v :: vs) (.proj (a.lift π) k) = _
-      simp only [Predicate.evalIn]
+      show Predicate.evalRead env read (.proj (a.lift π) k) = _
+      simp only [Predicate.evalRead]
       rw [show (Predicate.proj (a.lift π) k).asLoc = ((Predicate.proj a k).lift π).asLoc from rfl,
         Predicate.asLoc_lift]
       cases (Predicate.proj a k).asLoc with
@@ -783,20 +820,58 @@ theorem Predicate.evalIn_lift {v w : Term} {vs : List Term} {π : Path}
       | some l =>
           obtain ⟨r, σ⟩ := l
           cases r with
-          | zero => simpa [Term.litIn] using Term.litAt_append hw σ
-          | succ r => simp [Term.litIn]
+          | zero => rfl
+          | succ r => rfl
   | .unop op a => by
-      have ha := Predicate.evalIn_lift (vs := vs) hw a
-      simp only [Predicate.lift, Predicate.evalIn]
-      rw [ha]
+      simp only [Predicate.lift, Predicate.evalRead, Predicate.evalRead_lift π a]
   | .binop op a b => by
-      have ha := Predicate.evalIn_lift (vs := vs) hw a
-      have hb := Predicate.evalIn_lift (vs := vs) hw b
-      simp only [Predicate.lift, Predicate.evalIn]
-      rw [ha, hb]
-  | .piBound _ => by simp [Predicate.lift, Predicate.evalIn, Term.litIn]
+      simp only [Predicate.lift, Predicate.evalRead, Predicate.evalRead_lift π a,
+        Predicate.evalRead_lift π b]
+  | .piBound _ => rfl
   | .var _ | .litInt _ | .litBool _ | .litStr _ | .litUnit | .app _ _ | .lam _
-  | .boundVar _ | .cast _ _ => by simp [Predicate.lift, Predicate.evalIn]
+  | .boundVar _ | .cast _ _ => rfl
+
+/-- A predicate lifted to `π` evaluates as it does with the element's component there in place of
+the element. -/
+theorem Predicate.evalIn_lift {v w : Term} {vs : List Term} {π : Path}
+    (hw : v.valueAt π = some w) (q : Predicate) :
+    Predicate.evalIn (v :: vs) (q.lift π) = Predicate.evalIn (w :: vs) q := by
+  unfold Predicate.evalIn
+  rw [Predicate.evalRead_lift]
+  congr 1
+  funext l
+  obtain ⟨r, σ⟩ := l
+  cases r with
+  | zero => exact Term.litAt_append hw σ
+  | succ r => rfl
+
+/-- Where the element reads the integer `k`, an atom `Predicate.boundAt` reads evaluates to its
+reading. -/
+theorem Predicate.evalRead_of_boundAt {env : Env} {read : Loc → Option Lit} {k : Int} {b : Bool}
+    (hk : read (0, []) = some (.int k)) :
+    (q : Predicate) → q.boundAt k = some b → Predicate.evalRead env read q = some (.bool b)
+  | .binop op .elem (.litInt n), h => by
+      unfold Predicate.boundAt at h
+      by_cases hl : op = "lt"
+      · subst hl
+        simp only [if_true, Option.some.injEq] at h
+        subst h
+        simp [Predicate.evalRead, hk]
+      · by_cases hg : op = "ge"
+        · subst hg
+          simp only [hl, if_false, if_true, Option.some.injEq] at h
+          subst h
+          simp [Predicate.evalRead, hk]
+        · simp [hl, hg] at h
+  | .binop op (.litInt n) .elem, h => by
+      unfold Predicate.boundAt at h
+      by_cases hg : op = "gt"
+      · subst hg
+        simp only [if_true, Option.some.injEq] at h
+        subst h
+        simp [Predicate.evalRead, hk]
+      · simp [hg] at h
+
 /-- A predicate lifted to `π` evaluates on a value as it does on the value's component there. -/
 theorem Predicate.eval_lift {v w : Term} {π : Path} (hw : v.valueAt π = some w) (q : Predicate) :
     Predicate.eval v (q.lift π) = Predicate.eval w q :=
@@ -832,83 +907,133 @@ theorem Theory.ValueReading.allHold_eq {Th : Theory} (R : Th.ValueReading) {v : 
   exact Predicate.holds_eval (R.atom_eval [v] (by simpa using hv)) q
 
 /-- An `==` that evaluates to `true` evaluates its operands alike. -/
-theorem Predicate.evalIn_eq_true {vs : List Term} {x y : Predicate}
-    (h : (Predicate.evalIn vs (.binop "eq" x y) == some (.bool true)) = true) :
-    ∃ z, Predicate.evalIn vs x = some z ∧ Predicate.evalIn vs y = some z := by
-  cases hx : Predicate.evalIn vs x with
-  | none => simp [Predicate.evalIn, hx] at h
+theorem Predicate.evalRead_eq_true {env : Env} {read : Loc → Option Lit} {x y : Predicate}
+    (h : (Predicate.evalRead env read (.binop "eq" x y) == some (.bool true)) = true) :
+    ∃ z, Predicate.evalRead env read x = some z ∧ Predicate.evalRead env read y = some z := by
+  cases hx : Predicate.evalRead env read x with
+  | none =>
+      cases hy : Predicate.evalRead env read y <;>
+        simp only [Predicate.evalRead, hx, hy] at h <;> exact nomatch h
   | some zx =>
-    cases hy : Predicate.evalIn vs y with
-    | none => simp [Predicate.evalIn, hx, hy] at h
+    cases hy : Predicate.evalRead env read y with
+    | none =>
+        simp only [Predicate.evalRead, hx, hy] at h
+        exact nomatch h
     | some zy =>
-      simp [Predicate.evalIn, hx, hy] at h
-      exact ⟨zx, rfl, by simp [h]⟩
+      simp only [Predicate.evalRead, hx, hy] at h
+      have h1 := eq_of_beq h
+      injection h1 with h1
+      injection h1 with h1
+      exact ⟨zx, rfl, by rw [of_decide_eq_true h1]⟩
 
 /-- An atom `__elem == 𝑙` read at `loc` that evaluates to `true` evaluates its literal to the
 literal at `loc`. -/
-theorem Predicate.evalIn_of_elemEquals {vs : List Term} {a l : Predicate}
+theorem Predicate.evalRead_of_elemEquals {env : Env} {read : Loc → Option Lit} {a l : Predicate}
     (hl : a.elemEquals = some l) (loc : Loc)
-    (ha : (Predicate.evalIn vs (a.liftLoc loc) == some (.bool true)) = true) :
-    l.isLit = true ∧ Predicate.evalIn vs l = Term.litIn vs loc := by
-  have hat := Predicate.evalIn_of_asLoc (vs := vs) (Predicate.asLoc_atLoc loc)
+    (ha : (Predicate.evalRead env read (a.liftLoc loc) == some (.bool true)) = true) :
+    l.isLit = true ∧ Predicate.evalRead env read l = read loc := by
+  have hat := Predicate.evalRead_of_asLoc (env := env) (read := read) (Predicate.asLoc_atLoc loc)
   obtain ⟨hlit, ha' | ha'⟩ := Predicate.elemEquals_cases hl <;> subst ha' <;>
     rw [Predicate.liftLoc_binop, Predicate.liftLoc_elem, Predicate.liftLoc_of_isLit hlit] at ha <;>
-    obtain ⟨z, hx, hy⟩ := Predicate.evalIn_eq_true ha
+    obtain ⟨z, hx, hy⟩ := Predicate.evalRead_eq_true ha
   · rw [hat] at hx
     exact ⟨hlit, hy.trans hx.symm⟩
   · rw [hat] at hy
     exact ⟨hlit, hx.trans hy.symm⟩
 
 /-- Two literals that evaluate alike are one literal. -/
-theorem Predicate.eq_of_evalIn_lit {vs : List Term} {l l' : Predicate} (hl : l.isLit = true)
-    (hl' : l'.isLit = true) (h : Predicate.evalIn vs l = Predicate.evalIn vs l') : l = l' := by
-  cases l <;> cases l' <;> simp_all [Predicate.isLit, Predicate.evalIn]
+theorem Predicate.eq_of_evalRead_lit {env : Env} {read : Loc → Option Lit} {l l' : Predicate}
+    (hl : l.isLit = true) (hl' : l'.isLit = true)
+    (h : Predicate.evalRead env read l = Predicate.evalRead env read l') : l = l' := by
+  cases l <;> cases l' <;> simp_all [Predicate.isLit, Predicate.evalRead]
+
+/-- `𝑒 < 𝑛` evaluates to `true` exactly where `𝑒` evaluates to an integer below `𝑛`. -/
+theorem Predicate.evalRead_lt_true {env : Env} {read : Loc → Option Lit} (e : Predicate)
+    (n : Int) :
+    (Predicate.evalRead env read (.binop "lt" e (.litInt n)) == some (.bool true)) = true ↔
+      ∃ k, Predicate.evalRead env read e = some (.int k) ∧ k < n := by
+  cases he : Predicate.evalRead env read e with
+  | none =>
+      simp only [Predicate.evalRead, he]
+      exact ⟨fun h => (nomatch h), fun ⟨_, hk, _⟩ => (nomatch hk)⟩
+  | some z =>
+      cases z with
+      | int m =>
+          simp only [Predicate.evalRead, he]
+          refine ⟨fun h => ⟨m, rfl, ?_⟩, fun ⟨k, hk, hkn⟩ => ?_⟩
+          · have h1 := eq_of_beq h
+            injection h1 with h1
+            injection h1 with h1
+            exact of_decide_eq_true h1
+          · injection hk with hk
+            injection hk with hk
+            subst hk
+            rw [decide_eq_true hkn]
+            rfl
+      | _ =>
+          simp only [Predicate.evalRead, he]
+          exact ⟨fun h => (nomatch h), fun ⟨_, hk, _⟩ => (nomatch hk)⟩
+
+/-- `𝑛 > 𝑒` evaluates to `true` exactly where `𝑒` evaluates to an integer below `𝑛`. -/
+theorem Predicate.evalRead_gt_true {env : Env} {read : Loc → Option Lit} (e : Predicate)
+    (n : Int) :
+    (Predicate.evalRead env read (.binop "gt" (.litInt n) e) == some (.bool true)) = true ↔
+      ∃ k, Predicate.evalRead env read e = some (.int k) ∧ k < n := by
+  cases he : Predicate.evalRead env read e with
+  | none =>
+      simp only [Predicate.evalRead, he]
+      exact ⟨fun h => (nomatch h), fun ⟨_, hk, _⟩ => (nomatch hk)⟩
+  | some z =>
+      cases z with
+      | int m =>
+          simp only [Predicate.evalRead, he]
+          refine ⟨fun h => ⟨m, rfl, ?_⟩, fun ⟨k, hk, hkn⟩ => ?_⟩
+          · have h1 := eq_of_beq h
+            injection h1 with h1
+            injection h1 with h1
+            exact of_decide_eq_true h1
+          · injection hk with hk
+            injection hk with hk
+            subst hk
+            rw [decide_eq_true hkn]
+            rfl
+      | _ =>
+          simp only [Predicate.evalRead, he]
+          exact ⟨fun h => (nomatch h), fun ⟨_, hk, _⟩ => (nomatch hk)⟩
 
 /-- A bound `__elem < 𝑛` read at `loc` evaluates to `true` exactly where the value at `loc` is an
 integer below `𝑛`. -/
-theorem Predicate.evalIn_of_elemBelow {vs : List Term} {a : Predicate} {n : Int}
-    (h : a.elemBelow = some n) (loc : Loc) :
-    (Predicate.evalIn vs (a.liftLoc loc) == some (.bool true)) = true ↔
-      ∃ k, Term.litIn vs loc = some (.int k) ∧ k < n := by
-  have hat := Predicate.evalIn_of_asLoc (vs := vs) (Predicate.asLoc_atLoc loc)
+theorem Predicate.evalRead_of_elemBelow {env : Env} {read : Loc → Option Lit} {a : Predicate}
+    {n : Int} (h : a.elemBelow = some n) (loc : Loc) :
+    (Predicate.evalRead env read (a.liftLoc loc) == some (.bool true)) = true ↔
+      ∃ k, read loc = some (.int k) ∧ k < n := by
+  have hat := Predicate.evalRead_of_asLoc (env := env) (read := read) (Predicate.asLoc_atLoc loc)
   rcases Predicate.elemBelow_cases h with rfl | rfl <;>
     rw [Predicate.liftLoc_binop, Predicate.liftLoc_elem,
-      Predicate.liftLoc_of_isLit (l := .litInt n) rfl] <;>
-    simp only [Predicate.evalIn, hat] <;>
-    constructor
-  · intro he
-    cases hve : Term.litIn vs loc with
-    | none => simp [hve] at he
-    | some z => cases z <;> simp_all
-  · rintro ⟨k, hk, hkn⟩
-    simp [hk, hkn]
-  · intro he
-    cases hve : Term.litIn vs loc with
-    | none => simp [hve] at he
-    | some z => cases z <;> simp_all
-  · rintro ⟨k, hk, hkn⟩
-    simp [hk, hkn]
+      Predicate.liftLoc_of_isLit (l := .litInt n) rfl]
+  · rw [Predicate.evalRead_lt_true, hat]
+  · rw [Predicate.evalRead_gt_true, hat]
 
 /-- Reading each atom by its evaluation is coherent at every location: the value at a location
 equals at most one literal, and an integer below `𝑚` is below every `𝑛 ≥ 𝑚`. -/
-theorem Predicate.locCoherent_evalIn (vs : List Term) :
-    LocCoherent fun q => Predicate.evalIn vs q == some (.bool true) := fun loc =>
+theorem Predicate.locCoherent_evalRead (env : Env) (read : Loc → Option Lit) :
+    LocCoherent fun q => Predicate.evalRead env read q == some (.bool true) := fun loc =>
   { equals := fun hl hl' ha hb => by
-      obtain ⟨hlit, he⟩ := Predicate.evalIn_of_elemEquals hl loc ha
-      obtain ⟨hlit', he'⟩ := Predicate.evalIn_of_elemEquals hl' loc hb
-      exact Predicate.eq_of_evalIn_lit hlit hlit' (he.trans he'.symm)
+      obtain ⟨hlit, he⟩ := Predicate.evalRead_of_elemEquals hl loc ha
+      obtain ⟨hlit', he'⟩ := Predicate.evalRead_of_elemEquals hl' loc hb
+      exact Predicate.eq_of_evalRead_lit hlit hlit' (he.trans he'.symm)
     below := fun hm hn hmn ha => by
-      obtain ⟨k, hk, hkm⟩ := (Predicate.evalIn_of_elemBelow hm loc).mp ha
-      exact (Predicate.evalIn_of_elemBelow hn loc).mpr ⟨k, hk, Int.lt_of_lt_of_le hkm hmn⟩ }
+      obtain ⟨k, hk, hkm⟩ := (Predicate.evalRead_of_elemBelow hm loc).mp ha
+      exact (Predicate.evalRead_of_elemBelow hn loc).mpr ⟨k, hk, Int.lt_of_lt_of_le hkm hmn⟩ }
 
 /-- The free reading's assignment before `not`: each comparison atom at the integers the values
 hold, and every other atom by its evaluation. -/
-theorem Predicate.readIn_evalIn (vs : List Term) (q : Predicate) :
-    Predicate.readIn (fun q => Predicate.evalIn vs q == some (.bool true))
-      (fun (l : Loc) => (Term.litIn vs l).bind Lit.intValue) q =
-      (Predicate.evalIn vs q == some (.bool true)) := by
+theorem Predicate.readIn_evalRead (env : Env) (read : Loc → Option Lit) (q : Predicate) :
+    Predicate.readIn (fun q => Predicate.evalRead env read q == some (.bool true))
+      (fun (l : Loc) => (read l).bind Lit.intValue) q =
+      (Predicate.evalRead env read q == some (.bool true)) := by
   unfold Predicate.readIn
-  cases hb : q.boundIn (fun (l : Loc) => (Term.litIn vs l).bind Lit.intValue) with
+  cases hb : q.boundIn (fun (l : Loc) => (read l).bind Lit.intValue) with
   | none => rfl
   | some b =>
       simp only [Option.getD_some]
@@ -918,11 +1043,11 @@ theorem Predicate.readIn_evalIn (vs : List Term) (q : Predicate) :
       | some ln =>
           obtain ⟨l, n⟩ := ln
           rw [hp] at hb
-          cases hm : (Term.litIn vs l).bind Lit.intValue with
+          cases hm : (read l).bind Lit.intValue with
           | none => simp [hm] at hb
           | some m =>
-              have hl : Term.litIn vs l = some (.int m) := by
-                cases hl' : Term.litIn vs l with
+              have hl : read l = some (.int m) := by
+                cases hl' : read l with
                 | none => simp [hl'] at hm
                 | some x => cases x <;> simp_all [Lit.intValue]
               simp only [hm, Option.map_some, Option.some.injEq] at hb
@@ -939,13 +1064,13 @@ theorem Predicate.readIn_evalIn (vs : List Term) (q : Predicate) :
                 | some σ =>
                     simp only [he, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hp
                     obtain ⟨rfl, rfl⟩ := hp
-                    have hev := Predicate.evalIn_of_asLoc (vs := vs) he
+                    have hev := Predicate.evalRead_of_asLoc (env := env) (read := read) he
                     rcases hlg with rfl | rfl
-                    · simp only [Predicate.isLt, Predicate.evalIn, hev, hl, decide_true,
+                    · simp only [Predicate.isLt, Predicate.evalRead, hev, hl, decide_true,
                         Bool.true_or, if_true]
                       generalize decide (m < k) = d
                       cases d <;> rfl
-                    · simp only [Predicate.isLt, Predicate.evalIn, hev, hl]
+                    · simp only [Predicate.isLt, Predicate.evalRead, hev, hl]
                       simp only [show ("ge" = "lt") = False from by decide,
                         show ("ge" = "gt") = False from by decide, decide_false,
                         Bool.false_or, Bool.false_eq_true, if_false]
@@ -962,8 +1087,8 @@ theorem Predicate.readIn_evalIn (vs : List Term) (q : Predicate) :
                   | some σ =>
                       simp only [he, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hp
                       obtain ⟨rfl, rfl⟩ := hp
-                      have hev := Predicate.evalIn_of_asLoc (vs := vs) he
-                      simp only [Predicate.isLt, Predicate.evalIn, hev, hl, decide_true,
+                      have hev := Predicate.evalRead_of_asLoc (env := env) (read := read) he
+                      simp only [Predicate.isLt, Predicate.evalRead, hev, hl, decide_true,
                         Bool.or_true, if_true, gt_iff_lt]
                       generalize decide (m < k) = d
                       cases d <;> rfl
@@ -972,36 +1097,36 @@ theorem Predicate.readIn_evalIn (vs : List Term) (q : Predicate) :
 
 /-- Where an assignment gives each atom its evaluation, `truth` is evaluation: `and` and `or`
 evaluate as Kleene's, and `not` as two-valued. -/
-theorem Predicate.truth_evalIn {vs : List Term} {w : Predicate → Bool}
-    (hw : ∀ q, w q = (Predicate.evalIn vs q == some (.bool true))) :
-    (q : Predicate) → q.truth w = (Predicate.evalIn vs q == some (.bool true))
+theorem Predicate.truth_evalRead {env : Env} {read : Loc → Option Lit} {w : Predicate → Bool}
+    (hw : ∀ q, w q = (Predicate.evalRead env read q == some (.bool true))) :
+    (q : Predicate) → q.truth w = (Predicate.evalRead env read q == some (.bool true))
   | .binop op a b => by
-      have ha := Predicate.truth_evalIn hw a
-      have hb := Predicate.truth_evalIn hw b
+      have ha := Predicate.truth_evalRead hw a
+      have hb := Predicate.truth_evalRead hw b
       unfold Predicate.truth
       by_cases hand : op = "and"
       · subst hand
         rw [if_pos rfl, ha, hb]
-        simp only [Predicate.evalIn]
-        generalize Predicate.evalIn vs a = x
-        generalize Predicate.evalIn vs b = y
+        simp only [Predicate.evalRead]
+        generalize Predicate.evalRead env read a = x
+        generalize Predicate.evalRead env read b = y
         rcases x with _ | ⟨_ | ⟨_ | _⟩ | _ | _⟩ <;> rcases y with _ | ⟨_ | ⟨_ | _⟩ | _ | _⟩ <;> rfl
       · rw [if_neg hand]
         by_cases hor : op = "or"
         · subst hor
           rw [if_pos rfl, ha, hb]
-          simp only [Predicate.evalIn]
-          generalize Predicate.evalIn vs a = x
-          generalize Predicate.evalIn vs b = y
+          simp only [Predicate.evalRead]
+          generalize Predicate.evalRead env read a = x
+          generalize Predicate.evalRead env read b = y
           rcases x with _ | ⟨_ | ⟨_ | _⟩ | _ | _⟩ <;> rcases y with _ | ⟨_ | ⟨_ | _⟩ | _ | _⟩ <;> rfl
         · rw [if_neg hor]
           exact hw _
   | .unop op a => by
-      have ha := Predicate.truth_evalIn hw a
+      have ha := Predicate.truth_evalRead hw a
       by_cases hop : op = "not"
       · subst hop
-        simp only [Predicate.truth, if_true, ha, Predicate.evalIn]
-        generalize Predicate.evalIn vs a = x
+        simp only [Predicate.truth, if_true, ha, Predicate.evalRead]
+        generalize Predicate.evalRead env read a = x
         rcases x with _ | ⟨_ | ⟨_ | _⟩ | _ | _⟩ <;> rfl
       · simp only [Predicate.truth, if_neg hop]
         exact hw _
@@ -1015,17 +1140,19 @@ def Theory.free.valueReading : Theory.free.ValueReading where
   pt vs := ⟨(fun q => Predicate.evalIn vs q == some (.bool true),
     fun (l : Loc) => (Term.litIn vs l).bind Lit.intValue,
     fun (l : Loc) b => (Term.litIn vs l).any fun x => x.base == b), by
-      show LocCoherent (Predicate.readIn (fun q => Predicate.evalIn vs q == some (.bool true))
+      show LocCoherent (Predicate.readIn
+        (fun q => Predicate.evalRead (fun _ => none) (Term.litIn vs) q == some (.bool true))
         fun (l : Loc) => (Term.litIn vs l).bind Lit.intValue)
-      rw [funext (Predicate.readIn_evalIn vs)]
-      exact Predicate.locCoherent_evalIn vs⟩
+      rw [funext (Predicate.readIn_evalRead (fun _ => none) (Term.litIn vs))]
+      exact Predicate.locCoherent_evalRead _ _⟩
   atom_eval vs _ q := by
-    have hr := Predicate.readIn_evalIn vs
+    have hr := Predicate.readIn_evalRead (fun _ => none) (Term.litIn vs)
     show Predicate.classical _ q = _
     by_cases hn : ∃ a, q = .unop "not" a
     · obtain ⟨a, rfl⟩ := hn
-      simp only [Predicate.classical, if_true, Predicate.truth_evalIn hr a, Predicate.evalIn]
-      generalize Predicate.evalIn vs a = x
+      simp only [Predicate.classical, if_true, Predicate.truth_evalRead hr a, Predicate.evalIn,
+        Predicate.evalRead]
+      generalize Predicate.evalRead (fun _ => none) (Term.litIn vs) a = x
       rcases x with _ | ⟨_ | ⟨_ | _⟩ | _ | _⟩ <;> rfl
     · rw [Predicate.classical_eq _ fun a ha => hn ⟨a, ha⟩]
       exact hr q

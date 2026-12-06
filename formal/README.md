@@ -71,9 +71,14 @@ of equal width only. An open tuple is above every tuple listing at least its pos
 Merge comparisons use `equiv` or `equivTypeKind` rather than bytewise JSON equality. The merge
 oracle also compares the refinement slots `equiv` leaves uncompared (`slotsAgree`).
 Coalescing compares successful types, unresolved results and error kinds. The kind-merge oracle
-is separate because the compact-type wire has no Σ binder slot. Subtype and membership comparisons
-run Rust under `SkipSmtScope` and the model with `skipSmtAsk`: both refuse a refinement demand the
-structure leaves unsupplied, so the solver's own answers are outside these comparisons.
+is separate because the compact-type wire has no Σ binder slot. A subtype or membership case
+carries the entailment questions Rust asked the SMT solver, each with its context and answer, and
+the model's checker asks its theory through them. A verdict that turns on a question the solver
+was not asked answers `error: unasked: …`. The run's answers are also checked together, before
+each verdict: a refusal of what every theory entails with the binders the question reads answers
+`error: refused-entailment: …`, a proof beside a refusal of a question that asks at most as much
+`error: incoherent: …`, and a proof that a point of the theory of evaluation refutes
+`error: refuted: …`.
 
 Coverage is limited by both the generators and encoders.
 [The design reference](design.md#the-differential-oracles) owns these exclusions. All five drivers
@@ -123,7 +128,8 @@ echo '{"op":"sub","lhs":{"k":"base","base":"Int"},"rhs":{"k":"base","base":"Bool
   | formal/.lake/build/bin/subverdict
 ```
 
-`CAMBRA_DIFF_DUMP=<path>` appends the subtype driver's generated JSONL cases only.
+`CAMBRA_DIFF_DUMP=<path>` appends the subtype driver's JSONL cases only, each with the solver's
+answers, as sent to the oracle.
 Opening or writing the dump fails the test with a diagnostic naming the path.
 Keep the failing seed and source revision for replay. Unknown operation tags and malformed JSON
 produce error verdicts rather than a subtype answer.
@@ -141,6 +147,7 @@ definition/proof family relevant to the operation being changed.
 | `SubtypeChecker.lean`, `SubtypeCheckDecidesSubtyping.lean` | Executable checker and its equivalence to the relation. |
 | `SubtypingIsTransitive.lean` | Transitivity assuming well-formed input types. |
 | `Term.lean`, `WellTypedTermsAreSafe.lean` | Pure-core typing, evaluation and safety. |
+| `EvaluationTheory.lean` | The theory that reads predicates by evaluation, and the search for a point refuting an entailment. |
 | `Merge.lean` | Compact representation, polar merge, absorption order and algebraic laws. |
 | `Coalesce.lean` | Total computation of a type, unresolved outcome or error. |
 | `MaterializedMergeIsABound.lean`, `MaterializedMergeIsTheLeastBound.lean`, `MergeIsExact.lean` | Materialized bound and leastness statements with their hypotheses, and where the merge is exact. |

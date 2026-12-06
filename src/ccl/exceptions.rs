@@ -397,12 +397,11 @@ type Arms = [(Label, Type)];
 /// Whether an exception of type `raised` is caught by a clause catching `catches`, decided as
 /// inference decides it (`InferCtx::settle_catches`).
 fn caught(raised: &Type, catches: &Type) -> bool {
-    crate::ccl::infer::solver::constrain::constrain_subtype_in(
+    crate::ccl::infer::solver::constrain::constrain_subtype(
         &mut Solver::new(),
         raised,
         catches,
         &mut crate::ccl::infer::solver::constrain::ConstrainCache::new().without_capabilities(),
-        &crate::ccl::infer::solver::smt::NoScope,
     )
     .is_ok()
 }

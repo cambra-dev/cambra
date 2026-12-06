@@ -2207,8 +2207,9 @@ takes one of these paths:
 2. If the producer base is an inference variable, constrain it against the consumer base, and
    record the edge as written, a guarded bound checked against each of the variable's lower
    bounds; see [A variable base takes a guarded bound](#a-variable-base-takes-a-guarded-bound).
-3. For a concrete producer with a deficit, use the caller's SMT policy. A structural-only caller
-   rejects; an SMT-enabled caller can establish entailment as described below.
+3. For a concrete producer with a deficit or a range's bound to meet, ask whether the producer's
+   predicates entail the deficit and the bound, as described below. A demand the producer's
+   predicates supply (`supplied`) is left out of the query.
 
 An unrefined concrete type does not acquire an arbitrary predicate through subtyping. A successful
 semantic proof can establish a required predicate already implied by its type. `Cast` is instead
@@ -2361,16 +2362,16 @@ one fact: `({Int | __elem == 1}, Int)` and `{(Int, Int) | __elem.0 == 1}` are ea
 2. The demands are the consumer's refinements at the parts the walk passed over, and the bound of
    each range leaf whose producer leaf is wider, each read at the root (`rows::lift`). The
    producer's refinements at every part, read the same way, and a guarded bound's guard supply
-   them by the rule `constrain_refined` uses (`supplied`). The unsupplied demands are a mismatch
-   under `SkipSmtScope`. Otherwise one `smt_sub` query decides them, over the producer's type with
-   its refinements stripped and with the supply as its antecedent.
+   them by the rule `constrain_refined` uses (`supplied`). One `smt_sub` query decides the
+   unsupplied demands, over the producer's type with its refinements stripped and with the supply
+   as its antecedent.
 
 A function's domain and codomain, a variant's payloads and a nominal type's arguments are edges of
 their own as well. The root reads no refinement inside them.
 
-The shapes are related before any refinement, so unrelated shapes ask no query. With nothing
-supplied, a range demand is a mismatch without a query: `Int` holds `-1`, and a range wider than
-`0..𝑛` holds `𝑛`. Where every unsupplied demand comes from one part, the mismatch names that part;
+The shapes are related before any refinement, so unrelated shapes ask no query. A range demand
+with nothing supplied is still a query: another leaf of the product may be `0..0`, which leaves the
+product no value. Where every unsupplied demand comes from one part, the mismatch names that part;
 otherwise it names the products.
 
 The Lean model's `subtypeCheck` (`formal/CclFormal/SubtypeChecker.lean`) states the same rule:
@@ -2433,12 +2434,12 @@ literal holding a character past U+2FFFF, the last character of SMT-LIB's string
 encoding either. Other function applications, nonlinear multiplication, floor division, and
 exponentiation are outside this fragment.
 
-A refined `Int`, or a refined range `0..𝑚` with `𝑚 > 𝑛`, against a `0..𝑛` base asks
-`smt_sub_at` instead, which declares the subject at the producer's base and adds its membership in
-the consumer's base, `0 ≤ __elem < 𝑛`, to the goal. `{Int | __elem == 1} <: 0..3` holds and the
-same type at `3` or `-1` does not. When the entailment holds the edge holds: the two bases are
-leaves, and `0..𝑚 <: 0..𝑛` for `𝑚 ≤ 𝑛` and `0..𝑛 <: Int` are structural rules of
-`constrain_go`.
+A refined `Int`, or a refined range `0..𝑚` with `𝑚 > 𝑛`, against a `0..𝑛` base demands the
+range's bound, `0 ≤ __elem < 𝑛`, beside the consumer's refinements. `{Int | __elem == 1} <: 0..3`
+holds and the same type at `3` or `-1` does not. When the entailment holds the edge holds: the two
+bases are leaves of the `Int` chain. The subject of a range base is declared at the range's sort,
+so `0 ≤ __elem < 𝑚` is assumed. A product base declares each of its range leaves, read or not
+(`Encode::declare_range_leaves`), so a `0..0` leaf leaves the query no model.
 
 An unsupported predicate makes the query `Unreadable`. The subtype deficit rule treats that
 outcome as a mismatch: failure to encode is not evidence of entailment. A guarded bound's guard is
@@ -2541,8 +2542,7 @@ this prevents an unrelated contradictory binder from proving an otherwise unsupp
 | Post-inference checks | `CheckCtx` supplies lexical and opaque binder types from the tree through `constrain_subtype_in` and `constrain_subtype_under_in`. Recorded `Var` types are trusted; a missing scope entry contributes no assumption rather than a name-resolution error. |
 | Inlining's discharge check | `BinderScope` supplies the `let` and lambda binders enclosing the call, the opaque binders met so far, and the facts of the `match` arms enclosing the call ([Arm facts](#arm-facts)). A loop target or pattern binder contributes no type. An argument that is a path is assumed equal to the parameter's value (`smt::equal_to`), which links the arm facts about the path to the query. |
 | Coalescing | `ResolvingScope` supplies the binders the walk has entered, resolved, and the facts of the `match` arms enclosing the position. A specialization decides both of its pin edges under it. |
-| `NoScope` | Supplies no binder types. Used by probes without a program scope. The query can prove less than one with lexical assumptions. |
-| `SkipSmtScope` | Suppresses the query. `constrain_subtype` uses this structural-only policy. |
+| `NoScope` | Supplies no binder types. Used by `constrain_subtype`, the barrier variables' check, and probes without a program scope. The query can prove less than one with lexical assumptions. |
 
 `ScopeEnv::facts` supplies the scope's facts: `Bool` terms over names the scope binds, each of
 which holds wherever the query runs. A `match` arm's facts are the case
@@ -2553,20 +2553,26 @@ unsupported type provides no usable sort. An unresolved one provides an uninterp
 ([An unsolved variable is an uninterpreted sort](#an-unsolved-variable-is-an-uninterpreted-sort)),
 which carries none of the facts its bounds hold.
 
-An antecedent outside the fragment weakens the query rather than defeating it. Each atom of an lhs
-refinement, of a scope assumption or of a fact that has no encoding becomes a fresh `Bool` constant
-(`Encode::claim`). The constant is universally quantified like every other constant, so an
-entailment proven for every truth value of the atom holds for its actual one. The connectives
-around the atom are still encoded. An unencodable rhs predicate makes the comparison undecidable by
-the encoder, and the comparison falls back to structural rejection.
+An atom outside the fragment weakens the query rather than defeating it. Each atom of an lhs
+refinement, of a scope assumption, of a fact or of an rhs refinement that has no encoding becomes a
+`Bool` constant (`Encode::claim`), one per term about one subject. The constant is universally
+quantified like every other constant, so an entailment proven for every truth value of the atom
+holds for its actual one. The connectives around the atom are still encoded. A model of a query
+whose rhs holds such a constant is no counterexample, so that query is `Unreadable`,
+and the comparison falls back to structural rejection.
 
 ##### A codomain is judged under its binder
 
 A function edge compares the two codomains at every input the right side accepts: a query raised
 between them assumes the binder holds a value of the right side's domain `𝐷₁`, read under the right
-side's substitution (`CodomainScope` in `solver/constrain.rs`). The scope binds the binder by the
-right side's names, by each left-side name the edge aligns with no right-side name, and as
-`PiBound` 0. `PiBound` 0 reads `𝐷₁` with its dependent tuples' components read through it
+side's substitution (`CodomainScope` in `solver/constrain.rs`). The scope binds the binder as
+`PiBound` 0, and by a name only where a codomain reads the input by that name. A right-side name is
+bound where the right codomain reads it, or where the left codomain reads the left-side name the
+edge aligns with it. A left-side name the edge aligns with no right-side name is bound where the
+left codomain reads it. A closed codomain reads its binder as `PiBound` 0, so in
+`(𝑥: Int) ⇒ {Int | __elem == #0}` against `Int ⇒ {Int | __elem == 𝑥}` the right side's `𝑥` is a
+free name, and the left side's binder does not capture it. `PiBound` 0 reads `𝐷₁` with its
+dependent tuples' components read through it
 (`bound_view`), and a parameter is its position there. Every other name for the input or a
 parameter, the binder's names and the `PiBound` reference to one parameter included, is tied to
 `PiBound` 0 at its path (`tied_to`), so it carries every fact `𝐷₁` states there. A `PiBound`
@@ -4040,7 +4046,7 @@ So the edge relates the bases, `𝑏 <: 𝑇`, and is kept as written: a **guard
 the guard `𝑞` beside it, which reads in the holder's frame, under the holder-side morphism. Each
 lower bound `𝐿` of `𝑏`, already recorded or arriving later, is checked as `{𝐿 | 𝑞} <: {𝑇 | 𝑝}`,
 the two views of `𝑏` bridged as an ordinary bound's are (`close_guarded`). A concrete `𝐿` meets
-the deficit rule for a concrete base: structural matching, then the caller's SMT policy. A
+the deficit rule for a concrete base: structural matching, then the entailment query. A
 variable `𝐿` takes the same guarded bound. A guarded bound already recorded on a variable is not
 recorded again, which ends the walk on a cyclic bound graph.
 

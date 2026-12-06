@@ -8,9 +8,10 @@ half of the subtype differential oracle (`subtypeCheck` vs `constrain_subtype` o
 `structCheck` mirrors `constrain_go`'s concrete control flow. `withinCheck` asks one question per
 frame: whether the lhs's lifted refinements entail what the deficit leaves of the rhs's lifted
 refinements and range demands, at the lhs's leaves. `ask` answers it (`Ask`), as the solver answers
-it for the Rust. Soundness and completeness against `Subtyping T`, for an `ask` that decides `T`,
-are proved in `CclFormal/SubtypeCheckDecidesSubtyping.lean`, so the relation is decidable in every
-theory a check can ask. The `#guard`s below ask the free theory (`freeAsk`), so each is a fact about
+it for the Rust. Soundness against `Subtyping T`, for an `ask` that answers `true` only where `T`
+entails, and completeness, for one that decides `T`, are proved in
+`CclFormal/SubtypeCheckDecidesSubtyping.lean`, so the relation is decidable in every theory a check
+can ask. The `#guard`s below ask the free theory (`freeAsk`), so each is a fact about
 `Subtyping Theory.free`.
 -/
 

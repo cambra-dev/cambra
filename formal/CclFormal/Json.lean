@@ -174,6 +174,19 @@ end
 instance : ToJson Ty := ⟨Ty.toJson⟩
 instance : FromJson Ty := ⟨Ty.fromJson?⟩
 
+/-- An entry of the context an entailment question is asked in (`Binder`). -/
+def Binder.toJson : Binder → Json
+  | .dom d => Json.mkObj [("k", "dom"), ("ty", d.toJson)]
+  | .root x => Json.mkObj [("k", "root"), ("ty", x.toJson)]
+  | .alias σ => Json.mkObj [("k", "alias"), ("path", Lean.toJson σ)]
+
+def Binder.fromJson? (j : Json) : Except String Binder := do
+  match (← j.getObjVal? "k").getStr? with
+  | .ok "dom" => return .dom (← Ty.fromJson? (← j.getObjVal? "ty"))
+  | .ok "root" => return .root (← Ty.fromJson? (← j.getObjVal? "ty"))
+  | .ok "alias" => return .alias (← Lean.fromJson? (← j.getObjVal? "path"))
+  | _ => throw s!"unknown Binder: {j.compress}"
+
 /-! ## The compact type
 
 `CompactTy` is the merge model's mirror of `CompactType` (`CclFormal/Merge.lean`), and this codec is
@@ -373,6 +386,16 @@ private def roundTrips (t : Ty) : Bool :=
 #guard roundTrips (.record [("a", .base .bool), ("b", .tuple [.txn, .dataSource "s"])])
 #guard roundTrips (.openTuple [.base .int, .tuple [.txn]])
 #guard roundTrips (.variant [(.idx 0, .base .unit), (.name "tag", .base .string)])
+
+/-- The same smoke check for a context entry, compared by its wire form. -/
+private def bRoundTrips (b : Binder) : Bool :=
+  match Binder.fromJson? (Binder.toJson b) with
+  | .ok b' => Binder.toJson b' == Binder.toJson b
+  | .error _ => false
+
+#guard bRoundTrips (.dom (.refined (.base .int) [.binop "ge" .elem (.litInt 0)]))
+#guard bRoundTrips (.root (.tuple [.base .int, .uintRange 2]))
+#guard bRoundTrips (.alias [.idx 0, .name "a"])
 
 /-- The same smoke check for the compact type. -/
 private def cRoundTrips (t : CompactTy) : Bool :=

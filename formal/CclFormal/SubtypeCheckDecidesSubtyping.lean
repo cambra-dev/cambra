@@ -215,21 +215,27 @@ theorem subtypeTags_iff (b : List (FieldKey × Ty)) :
 
 /-! ## The semantic part -/
 
+/-- An accepting `withinCheck` is the entailment it asks, for an `ask` that answers `true` only where
+`T` entails: the deficit's demands are entailed, and `ask` proves the rest. -/
+theorem withinCheck_sound (hask : T.Answers ask) {x y : Ty} (h : withinCheck ask Δ x y = true) :
+    T.Entails Δ x (x.liftedRefinements []) (y.liftedRefinements [] ++ rangeDemandsAt [] x y) := by
+  unfold withinCheck at h
+  simp only [Bool.or_eq_true, List.isEmpty_iff] at h
+  rcases h with hd | ha
+  · refine Theory.entails_deficit_iff.mp fun p _ _ _ => ?_
+    rw [hd]
+    rfl
+  · exact Theory.entails_deficit_iff.mp (hask _ _ _ _ ha)
+
 /-- `withinCheck` decides the entailment it asks: the deficit's demands are entailed, and `ask`
 decides the rest. -/
 theorem withinCheck_iff (hask : T.Decides ask) (x y : Ty) :
     withinCheck ask Δ x y = true ↔
       T.Entails Δ x (x.liftedRefinements []) (y.liftedRefinements [] ++ rangeDemandsAt [] x y) := by
+  refine ⟨withinCheck_sound hask.answers, fun h => ?_⟩
   unfold withinCheck
   simp only [Bool.or_eq_true, List.isEmpty_iff]
-  constructor
-  · rintro (hd | ha)
-    · refine Theory.entails_deficit_iff.mp fun p _ _ _ => ?_
-      rw [hd]
-      rfl
-    · exact Theory.entails_deficit_iff.mp ((hask _ _ _ _).mp ha)
-  · intro h
-    exact .inr ((hask _ _ _ _).mpr (Theory.entails_deficit_iff.mpr h))
+  exact .inr ((hask _ _ _ _).mpr (Theory.entails_deficit_iff.mpr h))
 
 /-- Where `x` is structurally below `y` at the path `π`, a point in `x`'s leaves there is in `y`'s
 exactly where it satisfies the range demands of `y` on `x`. -/
@@ -401,18 +407,21 @@ theorem subtypeCheck_eq (x y : Ty) :
     subtypeCheck ask Δ x y = (structCheck ask Δ none x y && withinCheck ask Δ x y) := by
   rw [subtypeCheck.eq_def]
 
-/-- An edge from its structural derivation and an accepting semantic check. -/
-theorem subtyping_of_parts (hask : T.Decides ask) {x y : Ty}
+/-- An edge from its structural derivation and an accepting semantic check, for an `ask` that answers
+`true` only where `T` entails. -/
+theorem subtyping_of_parts (hask : T.Answers ask) {x y : Ty}
     (hs : StructurallyBelow T Δ none x y) (hw : withinCheck ask Δ x y = true) :
     Subtyping T Δ x y :=
-  ⟨hs, hs.within_iff_entails.mpr ((withinCheck_iff hask x y).mp hw)⟩
+  ⟨hs, hs.within_iff_entails.mpr (withinCheck_sound hask hw)⟩
 
 theorem withinCheck_of_subtyping (hask : T.Decides ask) {x y : Ty} (h : Subtyping T Δ x y) :
     withinCheck ask Δ x y = true :=
   (withinCheck_iff hask x y).mpr (h.1.within_iff_entails.mp h.2)
 
-/-- **Soundness** of the structural walk: an accepting run is a derivation. -/
-theorem structurallyBelow_of_structCheck (hask : T.Decides ask) :
+/-- **Soundness** of the structural walk: an accepting run is a derivation. It needs only that each
+`true` the checker is told is an entailment of the theory (`Theory.Answers`): a refusal never makes
+the checker accept. -/
+theorem structurallyBelow_of_structCheck (hask : T.Answers ask) :
     ∀ (Δ : List Binder) (m : Option Path) (lhs rhs : Ty), structCheck ask Δ m lhs rhs = true →
       StructurallyBelow T Δ m lhs rhs
   | Δ, m, lhs, rhs, h => by
@@ -605,19 +614,21 @@ theorem structCheck_of_structurallyBelow (hask : T.Decides ask) {lhs rhs : Ty}
 
 theorem structCheck_iff (hask : T.Decides ask) (lhs rhs : Ty) :
     structCheck ask Δ m lhs rhs = true ↔ StructurallyBelow T Δ m lhs rhs :=
-  ⟨structurallyBelow_of_structCheck hask Δ m lhs rhs, structCheck_of_structurallyBelow hask⟩
+  ⟨structurallyBelow_of_structCheck hask.answers Δ m lhs rhs, structCheck_of_structurallyBelow hask⟩
 
 /-- The checker decides exactly the relation. -/
 theorem subtypeCheck_iff_subtyping (hask : T.Decides ask) (lhs rhs : Ty) :
     subtypeCheck ask Δ lhs rhs = true ↔ Subtyping T Δ lhs rhs := by
   rw [subtypeCheck_eq, Bool.and_eq_true, structCheck_iff hask]
-  exact ⟨fun h => subtyping_of_parts hask h.1 h.2,
+  exact ⟨fun h => subtyping_of_parts hask.answers h.1 h.2,
     fun h => ⟨h.1, withinCheck_of_subtyping hask h⟩⟩
 
-/-- **Soundness**: an accepting run of the checker is a derivation. -/
-theorem subtyping_of_subtypeCheck (hask : T.Decides ask) (lhs rhs : Ty)
-    (h : subtypeCheck ask Δ lhs rhs = true) : Subtyping T Δ lhs rhs :=
-  (subtypeCheck_iff_subtyping hask lhs rhs).mp h
+/-- **Soundness**: an accepting run of the checker is a derivation, for an `ask` that answers `true`
+only where `T` entails (`Theory.Answers`). -/
+theorem subtyping_of_subtypeCheck (hask : T.Answers ask) (lhs rhs : Ty)
+    (h : subtypeCheck ask Δ lhs rhs = true) : Subtyping T Δ lhs rhs := by
+  rw [subtypeCheck_eq, Bool.and_eq_true] at h
+  exact subtyping_of_parts hask (structurallyBelow_of_structCheck hask Δ none lhs rhs h.1) h.2
 
 /-- **Completeness**: a derivation makes the checker accept. -/
 theorem subtypeCheck_of_subtyping (hask : T.Decides ask) {lhs rhs : Ty}
