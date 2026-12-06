@@ -1332,6 +1332,43 @@ impl Execution {
             .with_body(|body| body.close_after_reads());
     }
 
+    /// Start the source pipeline `pipeline` with its whole input less `released`. A scope's
+    /// pipeline, a loop's or a transaction writer's, stays open until no position waits for
+    /// inputs, and its scope then closes it
+    /// ([`Body::queue_offered`](loop_scope::Body::queue_offered)): both bodies park waiting
+    /// positions the same way ([`Body::set_waiting`](loop_scope::Body::set_waiting)), and a wake
+    /// queues their retry on that pipeline. Every other source closes at once
+    /// ([`Dispatcher::start_source`]).
+    pub(super) fn start_whole(
+        &self,
+        dispatcher: &Dispatcher,
+        pipeline: PipelineId,
+        input: &Tiling,
+        released: &TileGuard,
+    ) {
+        match self.handlers.get(pipeline.0) {
+            Some(Handler::Request(_)) => {
+                dispatcher.queue_whole(pipeline, input, released);
+                self.close_requests(pipeline);
+            }
+            _ => dispatcher.start_source(pipeline, input, released),
+        }
+    }
+
+    /// The pipeline ids of the loops whose positions wait for inputs (`Offered::retry`).
+    fn waiting_loops(&self) -> Vec<usize> {
+        self.handlers
+            .iter()
+            .enumerate()
+            .filter_map(|(at, handler)| match handler {
+                Handler::Request(scope) if matches!(**scope, Scope::Loop { .. }) => scope
+                    .with_body(|body| body.waits_for_inputs())
+                    .then_some(at),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Close the scope's pipeline `pipeline` once its scope has queued every request offered to
     /// it. Whether `pipeline` is a scope's.
     pub(super) fn close_requests(&self, pipeline: PipelineId) -> bool {
@@ -1350,15 +1387,23 @@ impl Execution {
                     input = Some(breaker.input_tiling(at))
                 });
                 let input = input.expect("a planned source has a breaker input");
-                dispatcher.start_source(PipelineId(pipeline), &input, &input.empty_guard());
+                self.start_whole(
+                    dispatcher,
+                    PipelineId(pipeline),
+                    &input,
+                    &input.empty_guard(),
+                );
             }
         }
         workers.start_scopes(dispatcher);
         match self.claim_until_quiescent(dispatcher, reach, workers) {
             Claimed::Done | Claimed::Failed => {}
-            Claimed::Quiescent => {
-                panic!("an acyclic run with no pending loop has a pipeline that may finish")
-            }
+            Claimed::Quiescent => panic!(
+                "an acyclic run with no pending loop has a pipeline that may finish; the \
+                 pipelines of loops whose positions wait for inputs, which a run with no live \
+                 source never wakes: {:?}",
+                self.waiting_loops()
+            ),
         }
     }
 
@@ -3513,7 +3558,7 @@ fn drive_live(
                 input = Some((breaker.input_tiling(at), breaker.input_released(at)));
             });
             let (input, released) = input.expect("a reach calls the breaker it reaches");
-            dispatcher.start_source(PipelineId(pipeline), &input, &released);
+            execution.start_whole(dispatcher, PipelineId(pipeline), &input, &released);
         }
     }
     let mut starting = true;
