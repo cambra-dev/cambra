@@ -718,31 +718,75 @@ impl TileProducer for MapExtractAggregateProducer {
                 self.tiling(),
             );
         }
-        self.base.remove_locally_released(&mut output);
         output
     }
 
-    /// Restates releases through the unchanged collection levels. Releasing part of an
-    /// extracted value does not release its input aggregation.
     fn obsolete_guard(&self) -> TileGuard {
         released_over_keys(self, &*self.input, self.input.tiling().levels())
     }
+
     fn release(&self, guard: TileGuard) {
-        release_over_keys(self, guard, self.input.tiling().levels());
+        self.release_impl(guard);
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
-        self.input.release(match obsolete_guard {
-            g if g.is_universal() => self.input.tiling().universal_guard(),
-            g if g.is_empty() => self.input.tiling().empty_guard(),
-            // What sits under the innermost level is the extract, not the input's
-            // aggregation, so only a release of all of it reaches the input's values.
-            g @ (TileGuard::Function(_) | TileGuard::Or(_)) => {
-                let input = self.input.tiling();
-                crate::interpreter::tiling::through_shared_levels(g, input.levels(), input)
+    fn release_impl(&self, guard: TileGuard) {
+        // Compiled map() can release a scalar field of the extracted (key, value)
+        // pair while its collection value is live. The shared read wrapper omits
+        // released scalar fields. It cannot retire items inside that collection.
+        fn fields_only(guard: &TileGuard) -> bool {
+            match guard {
+                TileGuard::Record(fields) => fields.values().all(fields_only),
+                TileGuard::Union(arms) => arms.values().all(fields_only),
+                TileGuard::Or(arms) => arms.iter().all(fields_only),
+                TileGuard::Function(_) => guard.is_empty(),
+                TileGuard::Scalar(_) | TileGuard::Aggregation(_) => true,
             }
-            g => unreachable!("MapExtractAggregate's tiling is a collection, released by {g:?}"),
-        });
+        }
+
+        assert!(
+            guard.check_from(self.tiling()),
+            "{guard:?} vs {:?}",
+            self.tiling()
+        );
+        if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
+            self.input.release(guard);
+            return;
+        }
+
+        let input = self.input.tiling();
+        let levels = input.levels();
+        let value = input.values_at(CurryLevel::new(levels));
+        let mut has_fields = false;
+        let positions = crate::interpreter::tiling::through_standing_levels(
+            guard.clone(),
+            levels,
+            input,
+            &mut |part| {
+                assert!(
+                    fields_only(&part),
+                    "cannot release items inside an extracted group: {part:?}"
+                );
+                has_fields |= !part.is_empty();
+                value.empty_guard()
+            },
+        );
+        let positions = if has_fields {
+            // Complementary field releases can retire a whole group. Send its
+            // position to the input before the next read extracts it again.
+            let recorded = {
+                let mut local = self
+                    .base
+                    .release_record()
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *local = local.union(&guard).closed_over(self.tiling());
+                local.clone()
+            };
+            crate::interpreter::tiling::through_shared_levels(recorded, levels, input)
+        } else {
+            positions
+        };
+        self.input.release(positions);
     }
 }
 
@@ -3190,9 +3234,7 @@ mod map_extract_aggregate_projection_tests {
 
     const GROUPS: u64 = 4;
 
-    fn extracted_collections() -> MapExtractAggregateProducer {
-        let int = Tiling::cells(Extent::Base(BaseType::Int));
-        let element = Tiling::data_function(Extent::uint_range(2), int);
+    fn extracted_pair_of_groups(element: Tiling, values: Tile) -> MapExtractAggregateProducer {
         let input_tiling = Tiling::data_function(
             Extent::uint_range(2),
             Tiling::Aggregation {
@@ -3201,16 +3243,10 @@ mod map_extract_aggregate_projection_tests {
             },
         );
         let source = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::from_uints(vec![0, 1]),
             Box::new(Tile::Aggregation {
                 kind: AggregateKind::Sole,
-                accumulator: Box::new(Tile::grouped(
-                    vec![0, 2],
-                    Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4]))),
-                    Predicate::True,
-                    BitSet::new(),
-                )),
+                accumulator: Box::new(values),
                 terminal: vec![true, true],
             }),
             Predicate::True,
@@ -3227,17 +3263,104 @@ mod map_extract_aggregate_projection_tests {
         }
     }
 
+    fn extracted_collections() -> MapExtractAggregateProducer {
+        extracted_pair_of_groups(
+            Tiling::data_function(
+                Extent::uint_range(2),
+                Tiling::cells(Extent::Base(BaseType::Int)),
+            ),
+            Tile::grouped(
+                vec![0, 2],
+                Tile::from_uints(vec![0, 1, 0, 1]),
+                Box::new(Tile::from_ints(vec![1, 2, 3, 4])),
+                Predicate::True,
+                BitSet::new(),
+            ),
+        )
+    }
+
     #[test]
-    fn releasing_one_extracted_item_keeps_its_sibling_and_the_other_group() {
-        let mut extract = extracted_collections();
-        let path = |group, item| vec![Value::UInt(group), Value::UInt(item)];
-        extract.release(Projection::of_path(&path(0, 0)).guard(extract.tiling()));
+    fn releasing_both_fields_of_an_extracted_record_retires_its_group() {
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let mut extract = extracted_pair_of_groups(
+            Tiling::Record([("a".into(), int.clone()), ("b".into(), int)].into()),
+            Tile::record(
+                [
+                    ("a".into(), Tile::from_ints(vec![1, 3])),
+                    ("b".into(), Tile::from_ints(vec![2, 4])),
+                ]
+                .into(),
+            ),
+        );
+        let field = |name| {
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+                ["a", "b"]
+                    .into_iter()
+                    .map(|field| {
+                        (
+                            field.into(),
+                            TileGuard::Scalar(if field == name {
+                                Predicate::qualified(
+                                    Predicate::point(Value::UInt(0)),
+                                    Predicate::True,
+                                )
+                            } else {
+                                Predicate::False
+                            }),
+                        )
+                    })
+                    .collect(),
+            ))))
+        };
+        let a = field("a");
+        extract.release(a.clone());
         assert!(extract.input.obsolete_guard().is_empty());
+        let all = extract.tiling().universal_guard();
+        let tile = extract.read_in_pipeline(all.clone());
+        assert!(!tile.contains_guarded(&a));
+        assert!(tile.contains_guarded(&field("b")));
+        extract.release(field("b"));
+        assert!(
+            extract
+                .input
+                .obsolete_guard()
+                .covers_path(&[Value::UInt(0)])
+        );
+        let mut rest = extract.read_in_pipeline(all);
+        rest.compact();
+        assert_eq!(rest.paths_at(CurryLevel::OUTERMOST), [vec![Value::UInt(1)]]);
+    }
+
+    #[test]
+    fn extracted_collections_require_whole_group_releases() {
+        let mut extract = extracted_collections();
+        let group = keys_between(0, 0);
+        let item = Projection::of_path(&[Value::UInt(1), Value::UInt(0)]).guard(extract.tiling());
+        for invalid in [item.clone(), group.union(&item)] {
+            let error =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract.release(invalid)))
+                    .expect_err("an item inside the extracted collection has no input position");
+            assert!(
+                error
+                    .downcast_ref::<String>()
+                    .unwrap()
+                    .contains("cannot release items inside an extracted group")
+            );
+            assert!(extract.input.obsolete_guard().is_empty());
+            assert!(extract.base.local_release.get().is_none());
+        }
+
+        extract.release(group.clone());
+        assert_eq!(extract.input.obsolete_guard(), group);
+        assert!(extract.base.local_release.get().is_none());
         let mut answer = extract.read_in_pipeline(extract.tiling().universal_guard());
         answer.compact();
         assert_eq!(
             answer.paths_at(CurryLevel::new(1)),
-            [path(0, 1), path(1, 0), path(1, 1)]
+            [
+                vec![Value::UInt(1), Value::UInt(0)],
+                vec![Value::UInt(1), Value::UInt(1)]
+            ]
         );
     }
 

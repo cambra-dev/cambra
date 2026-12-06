@@ -800,6 +800,10 @@ Dropping a producer detaches its probe. The rendered frame is specified by
 positions at any shared collection level. Both operators forward these releases to their input.
 A release of a field inside the copied value fails before any part of the release reaches the input.
 
+`MapExtractAggregate` forwards releases of whole groups. A consumer can also release a
+scalar field of an extracted record. The shared read wrapper omits that field on subsequent
+reads. An attempt to release an item inside an extracted collection fails at the extractor.
+
 After `release(𝑅)`, the consumer must not request data in 𝑅 again and the producer must not
 return it. Subsequent pulls remain valid outside the accumulated obsolete region. After a
 universal release, every subsequent result must be empty.
