@@ -1442,6 +1442,29 @@ impl<'a> Encode<'a> {
             }
             match &e.node {
                 TypedExprNode::Lit(Lit::Int(n)) => Ok(self.numeral(n)),
+                // An SMT-LIB string literal: `"` is doubled, and a character outside printable
+                // ASCII, or `\`, which would start an escape, is a `\u{…}` escape. SMT-LIB's
+                // characters end at U+2FFFF, so a literal holding a later one has no encoding.
+                TypedExprNode::Lit(Lit::String(text)) => {
+                    let mut lit = String::from("\"");
+                    for c in text.chars() {
+                        match c {
+                            '"' => lit.push_str("\"\""),
+                            ' '..='~' if c != '\\' => lit.push(c),
+                            _ if u32::from(c) <= 0x2FFFF => {
+                                lit.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "{} holds {c:?}, past SMT-LIB's last character U+2FFFF",
+                                    symbolic(e)
+                                ));
+                            }
+                        }
+                    }
+                    lit.push('"');
+                    Ok(self.ctx.atom(lit))
+                }
                 TypedExprNode::Lit(Lit::Bool(b)) => Ok(if *b {
                     self.ctx.true_()
                 } else {
@@ -1510,8 +1533,8 @@ impl<'a> Encode<'a> {
                     left, op, right, ..
                 } => {
                     let (l, r) = (self.expr(solver, left)?, self.expr(solver, right)?);
-                    // Equality is the one operation an uninterpreted sort has; the cross-sort
-                    // check below rejects comparing it with any other sort.
+                    // Equality is the one operation an uninterpreted sort or a `String` has; the
+                    // cross-sort check below rejects comparing either with any other sort.
                     if !matches!(
                         op.unrefined(),
                         BinOpKind::Compare(CompareKind::Equals | CompareKind::NotEquals)
@@ -1647,8 +1670,9 @@ impl<'a> Encode<'a> {
         Ok(self.ctx.and_many(conjuncts))
     }
 
-    /// `Err` when `operand`, encoded as `encoded`, is a value of an unsolved variable's
-    /// uninterpreted sort, which `term` orders, computes with or reads as a proposition.
+    /// `Err` when `term` orders `operand`, encoded as `encoded`, computes with it or reads it as
+    /// a proposition, and `operand` is a value of a sort the encoding gives equality alone: an
+    /// unsolved variable's uninterpreted sort, or `String`.
     fn settled_operand(
         &self,
         term: &TypedExpr,
@@ -1658,6 +1682,11 @@ impl<'a> Encode<'a> {
         match self.smt_sort_of(operand, encoded) {
             Some(SmtSort::Uninterpreted(_)) => Err(format!(
                 "{} reads {}, whose type is unsolved, as more than a value with equality",
+                symbolic(term),
+                symbolic(operand)
+            )),
+            Some(SmtSort::Named(sort)) => Err(format!(
+                "{} reads {}, an SMT {sort}, as more than a value with equality",
                 symbolic(term),
                 symbolic(operand)
             )),
@@ -1706,6 +1735,7 @@ impl<'a> Encode<'a> {
         match &e.node {
             TypedExprNode::Lit(Lit::Int(_)) => Some(SmtSort::Int),
             TypedExprNode::Lit(Lit::Bool(_)) => Some(SmtSort::Bool),
+            TypedExprNode::Lit(Lit::String(_)) => Some(SmtSort::Named("String".to_string())),
             TypedExprNode::UnaryOp(op, _, _) => Some(match op.unrefined() {
                 UnaryOpKind::Neg => SmtSort::Int,
                 _ => SmtSort::Bool,
@@ -1755,8 +1785,8 @@ impl<'a> Encode<'a> {
             // SMT-LIB's `div` is Euclidean rather than floor division, so `//`
             // would encode as something else at a negative divisor. `**` is a
             // repeated product, nonlinear for the reason `*` is, and SMT-LIB has
-            // no integer exponentiation to state it with. `++` is on strings,
-            // which have no sort here.
+            // no integer exponentiation to state it with. `++` concatenates
+            // strings, which have equality alone here.
             BinOpKind::Arithmetic(
                 ArithmeticKind::Mul | ArithmeticKind::FloorDiv | ArithmeticKind::Pow,
             )
@@ -2145,6 +2175,66 @@ mod tests {
         );
     }
 
+    /// `__elem <op> text` as a refinement over `String`.
+    fn str_cmp(op: CompareKind, text: &str) -> Refinement {
+        let string = Type::Base(BaseType::String);
+        Refinement::born(Rc::new(
+            TypedExpr::binop(
+                TypedExpr::var(Name::elem()).with_ty(string.clone()),
+                BinOpKind::Compare(op),
+                TypedExpr::lit(Lit::String(text.into())).with_ty(string),
+            )
+            .with_ty(Type::Base(BaseType::Bool)),
+        ))
+    }
+
+    /// A string literal encodes as itself, so equality between strings is decided. A quote, a
+    /// backslash and a character outside ASCII each stand for themselves: `"\\u{62}"` is six
+    /// characters, not `"b"`.
+    #[test]
+    fn a_string_literal_decides_equality() {
+        let solver = &mut Solver::new();
+        let string = Type::Base(BaseType::String);
+        let entails = |solver: &mut Solver, lhs: Refinement, rhs: Refinement| {
+            try_sub(solver, &string, &[lhs], &[rhs], &NoScope).unwrap()
+        };
+        for text in ["a", "\"", "\\u{62}", "é", "😀"] {
+            let equals = str_cmp(CompareKind::Equals, text);
+            assert!(
+                entails(solver, equals.clone(), str_cmp(CompareKind::NotEquals, "")),
+                "{text:?} is not empty"
+            );
+            assert!(
+                !entails(solver, equals, str_cmp(CompareKind::Equals, "b")),
+                "{text:?} is not \"b\""
+            );
+        }
+    }
+
+    /// A `String` has equality alone: a term ordering one has no encoding, and neither does a
+    /// literal holding a character past U+2FFFF.
+    #[test]
+    fn a_string_has_equality_alone() {
+        let solver = &mut Solver::new();
+        let string = Type::Base(BaseType::String);
+        let unencodable = |solver: &mut Solver, r: Refinement| {
+            let err = try_sub(
+                solver,
+                &string,
+                std::slice::from_ref(&r),
+                std::slice::from_ref(&r),
+                &NoScope,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&err, SmtError::Encoding { .. }),
+                "expected an encoding error, got: {err:?}"
+            );
+        };
+        unencodable(solver, str_cmp(CompareKind::Less, "b"));
+        unencodable(solver, str_cmp(CompareKind::Equals, "\u{e0001}"));
+    }
+
     /// `__elem ⊙ x`, both at the unsolved variable `var`.
     fn unsolved_cmp(var: &Type, op: CompareKind) -> Refinement {
         Refinement::born(Rc::new(
@@ -2331,7 +2421,11 @@ mod tests {
         ));
         let err = try_sub(solver, &string, &[], &[subject], &NoScope).unwrap_err();
         assert!(
-            matches!(&err, SmtError::Encoding { message, .. } if message.contains("not a proposition")),
+            matches!(
+                &err,
+                SmtError::Encoding { message, .. }
+                    if message.contains("an SMT String, as more than a value with equality")
+            ),
             "{err}"
         );
     }
