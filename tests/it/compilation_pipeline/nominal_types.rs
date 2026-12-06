@@ -11,7 +11,7 @@ use cambra::ccl::FieldKey;
 use cambra::interpreter::Value;
 
 use super::helpers::{
-    check_compile_error, check_program_scalar, check_scalar, make_record, make_tuple,
+    check_compile_error, check_program_scalar, check_scalar, check_sink, make_record, make_tuple,
 };
 use super::modules::{compile_errors, program, report_count};
 
@@ -686,6 +686,107 @@ fn values_of_one_nominal_type_join_to_it() {
         "#},
         ctor("rect", make_tuple(&[Value::int(2), Value::int(3)])),
     );
+}
+
+/// Two values built by one constructor join to a value known to be built by it, at the joined
+/// payload type: a `match` over the join reads that, and so does an unwrap, which takes only a
+/// value known to be `Option::some`. The joined payload type may read a name the constructor's
+/// predicate does not: here `x`'s type reads the parameter `n`.
+#[rstest]
+#[case::literal_payloads_matched(
+    indoc! {"
+        out = test_sink()
+        c = 1 > 0
+        o = Option::some(1) if c else Option::some(2)
+        t = match o:
+                case Option::some(v):
+                    v
+                case Option::none:
+                    0
+        out << t
+    "},
+    "[(): 1]"
+)]
+#[case::computed_payloads_matched(
+    indoc! {"
+        out = test_sink()
+        i = 2
+        o = Option::some(i) if i > 1 else Option::some(i + 10)
+        t = match o:
+                case Option::some(v):
+                    v
+                case Option::none:
+                    0
+        out << t
+    "},
+    "[(): 2]"
+)]
+#[case::literal_payloads_unwrapped(
+    indoc! {"
+        out = test_sink()
+        c = 1 > 0
+        o = Option::some(1) if c else Option::some(2)
+        out << o!
+    "},
+    "[(): 1]"
+)]
+#[case::payload_type_reading_a_parameter_matched(
+    indoc! {"
+        out = test_sink()
+        def f(n: Int, x: {Int where _ > n}) => Int:
+            o = Option::some((x, 1)) if n > 0 else Option::some((x, 2))
+            match o:
+                case Option::some(p):
+                    p.1
+                case Option::none:
+                    0
+        out << f(1, 5)
+    "},
+    "[(): 1]"
+)]
+#[case::payload_type_reading_a_parameter_unwrapped(
+    indoc! {"
+        out = test_sink()
+        def f(n: Int, x: {Int where _ > n}) => Int:
+            o = Option::some((x, 1)) if n > 0 else Option::some((x, 2))
+            o!.1
+        out << f(1, 5)
+    "},
+    "[(): 1]"
+)]
+fn a_join_of_one_constructor_is_known_to_be_built_by_it(
+    #[case] code: &str,
+    #[case] expected: &str,
+) {
+    check_sink(code, expected);
+}
+
+/// BUG: a call to a function whose result joins two values built by one constructor, where the
+/// payload type reads the function's parameter, fails to compile. The refinement recording the
+/// constructor reads the parameter through the function's binder. The run that types the
+/// predicate at the joined base has no parameter for that reference, so coalescing drops the
+/// refinement from the function's type (`src/ccl/design/type-inference.md`, "A predicate is typed
+/// at its base"). The call's type still carries it, and the post-inference check refuses the
+/// call. The expected result is `1`. Remove `should_panic` when fixed; the assertion then checks
+/// the language result.
+#[rstest]
+#[case::matched(indoc! {"
+    t = match f(1, 5):
+            case Option::some(p):
+                p.1
+            case Option::none:
+                0
+    out << t
+"})]
+#[case::unwrapped("out << f(1, 5)!.1")]
+#[should_panic(expected = "post-inference produced an invalid tree")]
+fn bug_a_returned_join_whose_payload_reads_a_parameter(#[case] call: &str) {
+    let program = indoc! {"
+        out = test_sink()
+        def f(n: Int, x: {Int where _ > n}):
+            Option::some((x, 1)) if n > 0 else Option::some((x, 2))
+    "};
+    check_sink(&format!("{program}{call}"), "[(): 1]");
 }
 
 /// A nominal value inside a product joins component by component, in a tuple and in a
