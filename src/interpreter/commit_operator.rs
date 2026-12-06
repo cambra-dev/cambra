@@ -4225,8 +4225,7 @@ impl TileOperator for StoreValueStream {
             self.clone(),
             cx,
         );
-        base.obsolete_guard =
-            std::sync::RwLock::new(inherited_release(&*store_producer, self.tiling()));
+        base.inherit_release(inherited_release(&*store_producer, self.tiling()));
         Box::new(StoreValueStreamProducer {
             base,
             store_producer,
@@ -4326,7 +4325,8 @@ impl TileProducer for StoreValueStreamProducer {
         // merges what it reads (`Memo`, the reply-tap path) releases it, and the next pull is
         // the rest. The release is exact, so a tick below a released one that the consumer
         // has not taken stays.
-        let released = self.obsolete_guard().whole_keys();
+        let obsolete = self.obsolete_guard();
+        let released = obsolete.whole_keys();
         for (tick, v) in all_ticks.iter().zip(folded) {
             if released.contains(tick.value()) {
                 continue;
@@ -4342,6 +4342,9 @@ impl TileProducer for StoreValueStreamProducer {
             &self.value_extent,
             domain_predicate.clone(),
         );
+        if !matches!(obsolete, TileGuard::Function(FunctionGuard::Domain(_))) {
+            out.remove_guarded(obsolete);
+        }
         out.restrict_to(&projection_guard.projection_for(self), self.tiling());
         out
     }
@@ -4718,8 +4721,7 @@ impl TileOperator for StoreDenseRead {
             self.clone(),
             cx,
         );
-        base.obsolete_guard =
-            std::sync::RwLock::new(inherited_release(&*store_producer, self.tiling()));
+        base.inherit_release(inherited_release(&*store_producer, self.tiling()));
         Box::new(StoreDenseReadProducer {
             base,
             store_producer,
@@ -4958,7 +4960,8 @@ impl TileProducer for StoreDenseReadProducer {
         // exact, so a position below a released one that the consumer has not taken stays.
         // A pull at a region of positions is answered there, less what the read released,
         // as every pull is (`Tile::within`).
-        let released = self.obsolete_guard().whole_keys();
+        let obsolete = self.obsolete_guard();
+        let released = obsolete.whole_keys();
         let pulled = match Projection::of(&projection_guard) {
             Ok(Projection::Keys { level, keys }) if level == CurryLevel::OUTERMOST => Some(keys),
             _ => None,
@@ -4997,6 +5000,9 @@ impl TileProducer for StoreDenseReadProducer {
             None => domain_predicate,
         };
         let mut out = read_tile(positions, values, &self.value_extent, domain_predicate);
+        if !matches!(obsolete, TileGuard::Function(FunctionGuard::Domain(_))) {
+            out.remove_guarded(obsolete);
+        }
         out.restrict_to(&projection, self.tiling());
         out
     }
@@ -5008,18 +5014,24 @@ impl TileProducer for StoreDenseReadProducer {
         // source is not this read's to reclaim: the drive consumes it and releases it as
         // it folds each position in.
         //
-        // Both read modes forward it whole, and so does either shape. A **tap** read
-        // (`carry_forward: false`) reads only each position's own delta, so a released
-        // position is dead outright. A **carry** read (`carry_forward: true`) reads the
-        // latest write at or below each position, and the store keeps that: a live
-        // position's carry source survives the reclaim by
-        // [`CommitEngine::gc_released_prefix`]'s own rule, so the reader has no bound of
-        // its own to compute. Under rows the guard names rows, which the induction store has too
-        // — a row released whole leaves its engine tree and its render together
-        // ([`Engines::remove_covered`]), so the arm means there what it means here.
-        // The released positions come off the render through the accumulated release
-        // ([`TileGuard::whole_keys`]); under rows `remove_guarded` takes the whole region at once.
-        self.store_producer.release(obsolete_guard);
+        // A store may reclaim complete positions. A release inside the rendered value
+        // belongs only to this reader, which reapplies it to each fresh rendering.
+        // A domain guard already names exactly the positions the store can reclaim.
+        if matches!(
+            obsolete_guard,
+            TileGuard::Function(FunctionGuard::Domain(_))
+        ) {
+            self.store_producer.release(obsolete_guard);
+            return;
+        }
+        let store = self.store_producer.tiling();
+        let positions = crate::interpreter::tiling::through_standing_levels(
+            obsolete_guard,
+            store.levels(),
+            store,
+            &mut |value| TileGuard::Function(FunctionGuard::Domain(value.whole_keys())),
+        );
+        self.store_producer.release(positions);
     }
 }
 
@@ -9803,6 +9815,45 @@ mod tests {
                 "position {p} must still read {v} after releasing position 0; got {after:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_dense_reader_reclaims_whole_positions_in_a_mixed_field_release() {
+        let value = Extent::Record(
+            [
+                ("sku".into(), value_extent()),
+                ("qty".into(), value_extent()),
+            ]
+            .into(),
+        );
+        let store = full_store_tiling(
+            commit_clock_domain(),
+            [("acc".into(), Tiling::cells(value.clone()))].into(),
+        );
+        let (input, _, releases) =
+            crate::interpreter::tile_operators::test_helpers::ProjectionSpyOp::new(
+                store.empty_tile(),
+                store,
+            );
+        let op = Arc::new(StoreDenseRead::new(
+            Arc::new(input),
+            acct("acc"),
+            value,
+            true,
+        ));
+        let whole = op.tiling().universal_guard();
+        let reader = op.subscribe(whole, Box::new(|| {}), &mut SubscribeContext::new());
+        let pos = TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(2))));
+        let sku = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+            [
+                ("sku".into(), TileGuard::Scalar(Predicate::True)),
+                ("qty".into(), TileGuard::Scalar(Predicate::False)),
+            ]
+            .into(),
+        ))));
+        reader.release(pos.union(&sku));
+        assert!(reader.obsolete_guard().subsumes(&sku));
+        assert_eq!(releases.read().unwrap().as_slice(), [pos]);
     }
 
     /// A dense reader's release is exact: releasing position 2 alone leaves positions 0, 1 and

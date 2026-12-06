@@ -718,11 +718,19 @@ impl TileProducer for MapExtractAggregateProducer {
                 self.tiling(),
             );
         }
+        self.base.remove_locally_released(&mut output);
         output
     }
 
     /// Restates releases through the unchanged collection levels. Releasing part of an
     /// extracted value does not release its input aggregation.
+    fn obsolete_guard(&self) -> TileGuard {
+        released_over_keys(self, &*self.input, self.input.tiling().levels())
+    }
+    fn release(&self, guard: TileGuard) {
+        release_over_keys(self, guard, self.input.tiling().levels());
+    }
+
     fn release_impl(&self, obsolete_guard: TileGuard) {
         self.input.release(match obsolete_guard {
             g if g.is_universal() => self.input.tiling().universal_guard(),
@@ -3182,8 +3190,7 @@ mod map_extract_aggregate_projection_tests {
 
     const GROUPS: u64 = 4;
 
-    #[test]
-    fn small_morsels_bound_a_collections_extracted_completeness() {
+    fn extracted_collections() -> MapExtractAggregateProducer {
         let int = Tiling::cells(Extent::Base(BaseType::Int));
         let element = Tiling::data_function(Extent::uint_range(2), int);
         let input_tiling = Tiling::data_function(
@@ -3210,14 +3217,33 @@ mod map_extract_aggregate_projection_tests {
             BitSet::new(),
         );
         let (input, _, _) = ProjectionSpy::new(source, input_tiling.clone());
-        let mut extract = MapExtractAggregateProducer {
+        MapExtractAggregateProducer {
             base: ProducerBase::unowned(
                 MapExtractAggregateProducer::alloc_id(),
                 &extract_innermost(&input_tiling),
             ),
             input: Box::new(input),
             kind: AggregateKind::Sole,
-        };
+        }
+    }
+
+    #[test]
+    fn releasing_one_extracted_item_keeps_its_sibling_and_the_other_group() {
+        let mut extract = extracted_collections();
+        let path = |group, item| vec![Value::UInt(group), Value::UInt(item)];
+        extract.release(Projection::of_path(&path(0, 0)).guard(extract.tiling()));
+        assert!(extract.input.obsolete_guard().is_empty());
+        let mut answer = extract.read_in_pipeline(extract.tiling().universal_guard());
+        answer.compact();
+        assert_eq!(
+            answer.paths_at(CurryLevel::new(1)),
+            [path(0, 1), path(1, 0), path(1, 1)]
+        );
+    }
+
+    #[test]
+    fn small_morsels_bound_a_collections_extracted_completeness() {
+        let mut extract = extracted_collections();
         for key in 0..2 {
             let guard = keys_between(key, key);
             let actual = extract.read_in_pipeline(guard.clone());
