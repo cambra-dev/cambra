@@ -1184,6 +1184,13 @@ of the same name. A frame retains the original definition until its body's walk 
    `\x -> 5` meets `Int => {Int where _ > 0}` at each use. The use-below-clone edge re-delivers
    the use's own bounds into the clone, and a deficit decided there without the solver would land
    on the clone's type parameter instead of being proven of the call.
+   The clone's instance of the annotation (`SpecializeFrame::annotation`) is pinned to the use
+   both ways: the use's type is that instance, so the pin identifies the clone's copies of the
+   binding's own parameters with the use's instantiation of them. A parameter only the
+   annotation names reaches the use's types through this pin and no other. `\g -> …` checked
+   against `FullMap(K, V) => Int` puts the annotation's domain below `g`, so the argument reaches
+   `g`, and without this pin it never reaches `V`, whose values the clone would read as their
+   bound.
 6. Coalesce the clone in the definition site's scope, then restore the use site's scope. If the
    pin succeeded, the errors the clone's walk raises are held on the frame
    ([Checking a definition alone](#checking-a-definition-alone)).
