@@ -1384,6 +1384,164 @@ mod tests {
         }
     }
 
+    /// A root reading a memo over a memo of two rows of three ints, neither of which has
+    /// consumed anything.
+    fn two_memos_root() -> ProducerSlot {
+        let (tile, tiling) = two_levels_of_ints();
+        let memo = |input| share_breaker(MemoProducer::over(input, &tiling));
+        let inner = memo(Box::new(TestTileProducer::new(tile, tiling.clone())));
+        Arc::new(RwLock::new(Some(memo(inner))))
+    }
+
+    /// Each breaker's parts beneath `root`, in walk order: its unkeyed part and its keyed parts.
+    fn parts_of(
+        root: &ProducerSlot,
+    ) -> Vec<(Vec<u8>, crate::interpreter::tile_operators::KeyedParts)> {
+        let mut parts = Vec::new();
+        assert!(super::walk_roots(
+            std::slice::from_ref(root),
+            &mut |breaker| {
+                parts.push((breaker.encode_unkeyed(), breaker.keyed_parts()));
+            }
+        ));
+        parts
+    }
+
+    /// A record that does not decode or does not fit refuses the start with
+    /// [`super::CheckpointError::Mismatch`] before any breaker's parts are installed: a truncated
+    /// part, two parts swapped between their keys, and released guards one more or one fewer than
+    /// the breaker's inputs. The damaged
+    /// breaker is the second in walk order, so the first one's record fits.
+    #[test]
+    fn a_start_over_a_part_that_does_not_decode_installs_no_breaker() {
+        let committer = Arc::new(CheckpointCommitter::in_memory());
+        let written = two_memos_root();
+        let durable_run = DurableRun::start(committer.clone(), 0, std::slice::from_ref(&written))
+            .expect("a committer over empty storage opens");
+        // The inner memo, second in walk order, consumes first, so the outer one reads its rows.
+        // Each consume is an operation on its breaker, whose end writes the breaker's record.
+        for at in [1, 0] {
+            let mut seen = 0;
+            assert!(super::walk_roots(
+                std::slice::from_ref(&written),
+                &mut |breaker| {
+                    if seen == at {
+                        let guard = breaker.tiling().universal_guard();
+                        crate::interpreter::dispatcher::in_pipeline_for_test(|| {
+                            breaker.consume_held(InputId::ONLY, guard, None)
+                        });
+                    }
+                    seen += 1;
+                }
+            ));
+        }
+        committer.flush();
+        drop(durable_run);
+        let records = committer
+            .crashed()
+            .open(0)
+            .expect("the storage opens again");
+        let first_key = records
+            .keys()
+            .find_map(|key| match key {
+                super::CheckpointKey::Part {
+                    breaker: 1,
+                    part: super::Part::Key(key),
+                } => Some(key.clone()),
+                _ => None,
+            })
+            .expect("the second memo records a part per key");
+        assert!(
+            records.contains_key(&super::CheckpointKey::Part {
+                breaker: 0,
+                part: super::Part::Key(first_key.clone()),
+            }),
+            "the first memo records the same keys"
+        );
+
+        let truncated = |mut records: std::collections::HashMap<super::CheckpointKey, Vec<u8>>| {
+            let part = records
+                .get_mut(&super::CheckpointKey::Part {
+                    breaker: 1,
+                    part: super::Part::Key(first_key.clone()),
+                })
+                .expect("the part");
+            part.truncate(part.len() / 2);
+            records
+        };
+        // One more released guard than the second memo has inputs.
+        let extra_guard =
+            |mut records: std::collections::HashMap<super::CheckpointKey, Vec<u8>>| {
+                let (_, tiling) = two_levels_of_ints();
+                records.insert(
+                    super::CheckpointKey::Released(1),
+                    crate::interpreter::tile_operators::checkpoint::encode(
+                        "a test",
+                        &vec![tiling.empty_guard(), tiling.empty_guard()],
+                    ),
+                );
+                records
+            };
+        // No released guard for the second memo's one input.
+        let no_guard = |mut records: std::collections::HashMap<super::CheckpointKey, Vec<u8>>| {
+            records.insert(
+                super::CheckpointKey::Released(1),
+                crate::interpreter::tile_operators::checkpoint::encode(
+                    "a test",
+                    &Vec::<TileGuard>::new(),
+                ),
+            );
+            records
+        };
+        // The second memo's two parts swapped, so each holds another key than its record names.
+        let swapped = |mut records: std::collections::HashMap<super::CheckpointKey, Vec<u8>>| {
+            let keys: Vec<super::CheckpointKey> = records
+                .keys()
+                .filter(|key| {
+                    matches!(
+                        key,
+                        super::CheckpointKey::Part {
+                            breaker: 1,
+                            part: super::Part::Key(_),
+                        }
+                    )
+                })
+                .cloned()
+                .collect();
+            assert_eq!(keys.len(), 2, "the second memo holds a part per row");
+            let first = records.remove(&keys[0]).expect("the part");
+            let second = records.remove(&keys[1]).expect("the part");
+            records.insert(keys[0].clone(), second);
+            records.insert(keys[1].clone(), first);
+            records
+        };
+        let damages: [(&str, &dyn Fn(_) -> _); 4] = [
+            ("a truncated part", &truncated),
+            ("swapped parts", &swapped),
+            ("an extra released guard", &extra_guard),
+            ("a missing released guard", &no_guard),
+        ];
+        for (damage, damaged) in damages {
+            let records: std::collections::HashMap<_, _> = damaged(records.clone());
+            let root = two_memos_root();
+            let before = parts_of(&root);
+            let refused = DurableRun::start(
+                holding_records(records.into_iter().collect()),
+                0,
+                std::slice::from_ref(&root),
+            )
+            .err();
+            assert!(
+                matches!(refused, Some(super::CheckpointError::Mismatch(_))),
+                "{damage}: {refused:?}"
+            );
+            assert!(
+                parts_of(&root) == before,
+                "{damage}: the refused start leaves every breaker as compiled"
+            );
+        }
+    }
+
     /// The compiled `main` output of `source`, in a root's slot, with the context that compiled
     /// it.
     fn compiled_root(source: &str) -> (crate::ccl::context::GlobalContext, ProducerSlot) {
