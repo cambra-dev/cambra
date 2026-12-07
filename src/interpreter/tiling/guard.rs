@@ -955,20 +955,36 @@ impl TileGuard {
     /// tags they are the keys under no tag of the union. A guard every arm of
     /// which is dropped is the empty guard. Any other guard is answered as it is.
     pub fn closed_over(self, tiling: &Tiling) -> TileGuard {
-        self.closed_over_tags(tiling).closed_over_levels(tiling)
+        self.closed_over_tags(tiling)
+            .closed_over_levels(tiling, false)
+    }
+
+    /// Close a notification over the receiver's keys while preserving positional row ends.
+    /// Each arm can land independently, including a field update beside a row end.
+    pub(crate) fn closed_keeping_row_ends(self, tiling: &Tiling) -> TileGuard {
+        match self {
+            TileGuard::Or(arms) => TileGuard::flatten_or(
+                arms.into_iter()
+                    .map(|arm| arm.closed_keeping_row_ends(tiling))
+                    .collect(),
+            ),
+            arm => arm
+                .closed_over_tags(tiling)
+                .closed_over_levels(tiling, true),
+        }
     }
 
     /// The arms of this guard that name a key of their level's extent, where the extent is a
     /// finite range of positions beneath the outermost collection
     /// ([`closed_over`](Self::closed_over)).
-    fn closed_over_levels(self, tiling: &Tiling) -> TileGuard {
+    fn closed_over_levels(self, tiling: &Tiling, keep_row_ends: bool) -> TileGuard {
         let arms = match &self {
             TileGuard::Or(arms) => arms.as_slice(),
             single => std::slice::from_ref(single),
         };
         let kept: Vec<TileGuard> = arms
             .iter()
-            .filter(|arm| !names_no_key_of_its_level(arm, tiling, 0))
+            .filter(|arm| !names_no_key_of_its_level(arm, tiling, 0, keep_row_ends))
             .cloned()
             .collect();
         match (kept.len() == arms.len(), kept.is_empty()) {
@@ -1137,14 +1153,21 @@ impl TileGuard {
 /// Whether `arm`, a guard `depth` levels beneath the outermost collection of `tiling`, is a domain
 /// guard beneath it that names no key of its level's extent: no position of a finite range of
 /// positions, or no tag of a union's tags.
-fn names_no_key_of_its_level(arm: &TileGuard, tiling: &Tiling, depth: usize) -> bool {
+fn names_no_key_of_its_level(
+    arm: &TileGuard,
+    tiling: &Tiling,
+    depth: usize,
+    keep_row_ends: bool,
+) -> bool {
     match arm {
-        TileGuard::Function(FunctionGuard::Codomain(inner)) => tiling
-            .codomain()
-            .is_some_and(|codomain| names_no_key_of_its_level(inner, &codomain, depth + 1)),
+        TileGuard::Function(FunctionGuard::Codomain(inner)) => {
+            tiling.codomain().is_some_and(|codomain| {
+                names_no_key_of_its_level(inner, &codomain, depth + 1, keep_row_ends)
+            })
+        }
         TileGuard::Function(FunctionGuard::Domain(keys)) if depth > 0 => {
             match tiling.domain_extent() {
-                Some(Extent::UIntRange(positions)) => keys
+                Some(Extent::UIntRange(positions)) if !keep_row_ends => keys
                     .intersect(&Predicate::intervals(IntervalSet::from_iter(
                         positions.intervals().iter().map(|positions| {
                             let first = positions.lval().copied().unwrap_or(0);

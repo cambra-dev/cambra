@@ -4,6 +4,7 @@
 //! and are used by [`crate::ccl::context`] to wire compiled sink operators into
 //! dispatcher runs.
 
+use crate::interpreter::tile_operators::SinkOutput;
 use crate::interpreter::{FunctionGuard, Projection, TileGuard};
 use std::sync::PoisonError;
 use std::sync::RwLock;
@@ -85,7 +86,7 @@ pub struct SinkConsumer {
     /// The compiled responses producer, filled in after subscribe returns.
     producer: ProducerSlot,
     /// The sink that receives completed packages and the final terminal tile.
-    sink: Arc<dyn DataSink>,
+    sink: SinkOutput,
     done: DoneNotifier,
     /// Whether [`complete`](Self::complete) has run, which signals `done` at most once.
     completed: AtomicBool,
@@ -103,7 +104,7 @@ impl SinkConsumer {
         (
             Self {
                 producer: producer.clone(),
-                sink,
+                sink: SinkOutput::new(sink),
                 done,
                 completed: AtomicBool::new(false),
                 placed: RwLock::new(None),
@@ -119,10 +120,10 @@ impl SinkConsumer {
         }
         let slot = self.producer.read().unwrap_or_else(PoisonError::into_inner);
         let producer = slot.as_ref().expect("a compiled sink holds its producer");
-        let tile = terminal_at_finish(&**producer);
-        let release = sink_release(self.sink.as_ref(), &tile);
+        let tile = terminal_at_finish(&**producer, &self.sink);
+        let release = sink_release(self.sink.target.as_ref(), &tile);
         let tile = live_rows(tile);
-        self.sink.process(&tile);
+        self.sink.target.process(&tile);
         producer.release(release);
         assert!(
             tile.is_terminal(),
@@ -137,7 +138,7 @@ impl SinkConsumer {
     }
 
     /// The sink this consumer hands its producer's answers to.
-    pub(crate) fn sink(&self) -> Arc<dyn DataSink> {
+    pub(crate) fn sink(&self) -> SinkOutput {
         self.sink.clone()
     }
 
@@ -166,7 +167,7 @@ impl Consumer for SinkConsumer {
     fn notify(&self, region: &Projection, landing: &mut Landing<'_>) {
         let queued = match &*self.placed.read().unwrap_or_else(PoisonError::into_inner) {
             Some((pipeline, input)) => pushed_guard(region, input).map(|guard| {
-                let guard = if self.sink.consumes_whole_rows() {
+                let guard = if self.sink.target.consumes_whole_rows() {
                     TileGuard::Function(FunctionGuard::Domain(guard.touched_keys()))
                 } else {
                     guard
@@ -208,7 +209,7 @@ pub(crate) fn live_rows(mut tile: Tile) -> Tile {
 
 /// The empty tile that closes collection levels after every sink package has been consumed.
 /// A scalar main already received its value in a package, so this tile adds nothing to it.
-pub(crate) fn terminal_at_finish(producer: &dyn TileProducer) -> Tile {
+pub(crate) fn terminal_at_finish(producer: &dyn TileProducer, _output: &SinkOutput) -> Tile {
     let tiling = producer.tiling();
     #[cfg(debug_assertions)]
     {
@@ -217,7 +218,7 @@ pub(crate) fn terminal_at_finish(producer: &dyn TileProducer) -> Tile {
         if !remaining.is_false() {
             let rest = producer.get(Projection::admitting(remaining).guard(tiling));
             debug_assert!(
-                rest.is_empty(),
+                _output.already_delivered(&rest),
                 "{} has undelivered collection rows at finish: {rest:?}; released keys: {released:?}",
                 producer.name()
             );

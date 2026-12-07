@@ -17,6 +17,7 @@ use super::*;
 use crate::ccl::context::CompiledProgram;
 use crate::interpreter::CurryLevel;
 use crate::interpreter::sinks::ProducerSlot;
+use crate::interpreter::tile_operators::SinkOutput;
 use crate::interpreter::tile_operators::StoreCell;
 use crate::interpreter::tiling::Tile;
 use crate::interpreter::{BaseType, DataSink, DataSourceDomainExtentImpl, Extent};
@@ -201,7 +202,11 @@ fn run_into(
                 .expect("a `main` output keeps the placement of the entry before its consumer");
             let slot: ProducerSlot = Arc::new(RwLock::new(Some(producer)));
             taken = Some((at, slot.clone()));
-            targets.push((slot, main.clone(), TargetEntry::Main(placement)));
+            targets.push((
+                slot,
+                SinkOutput::new(main.clone()),
+                TargetEntry::Main(placement),
+            ));
         }
     }
     let returned = MainGivenBackOnUnwind {
@@ -331,7 +336,8 @@ impl Targets {
             .main()
             .and_then(|output| output.main_entry.clone())
             .expect("a `main` output keeps the placement of the entry before its consumer");
-        self.0.push((slot, sink, TargetEntry::Main(placement)));
+        self.0
+            .push((slot, SinkOutput::new(sink), TargetEntry::Main(placement)));
     }
 
     /// Run the pipelines under every root until `observer` breaks or every live source yields
@@ -1762,7 +1768,7 @@ type SinkTarget = Arc<crate::interpreter::sinks::SinkConsumer>;
 
 /// A root of the run: the slot of the producer its sink breaker pulls, the `DataSink` the breaker
 /// hands each answer to, and what the planner places in the root's pipeline.
-type RunTarget = (ProducerSlot, Arc<dyn DataSink>, TargetEntry);
+type RunTarget = (ProducerSlot, SinkOutput, TargetEntry);
 
 /// What the planner places in a root's pipeline, so a push that climbs to the root queues there.
 enum TargetEntry {
@@ -3595,7 +3601,7 @@ mod tests {
         let sink = Arc::new(Collected::default());
         let target: RunTarget = (
             Arc::new(RwLock::new(Some(producer))),
-            sink.clone(),
+            sink.clone().into(),
             TargetEntry::Main(placement),
         );
         assert!(matches!(

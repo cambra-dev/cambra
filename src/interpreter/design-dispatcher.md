@@ -348,7 +348,9 @@ rows whose collection field grows would answer no row complete.
 
 Collection rows reach a sink or `main` output in its packages. After the pipelines finish,
 `terminal_at_finish` supplies an empty tile that closes every collection level. In debug builds
-it checks the outer keys the reader still holds for undelivered rows.
+it checks the outer keys the reader still holds against the paths delivered in packages. A
+previously delivered group may remain empty after its members are released. An unseen group or
+remaining payload means a package was missed.
 
 A breaker that folds or extracts what it is handed, or steps until its guard is released, reads
 its input once, after every source yields everything. An aggregate, an extract and a store are
