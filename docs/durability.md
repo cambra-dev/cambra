@@ -1241,9 +1241,7 @@ store keeps each key's carry source. A row an input deleted is stated complete o
 input's answer, so a consumer's release names it (`compact_answer`). A non-breaker's release from
 state it built on a pull has no record: a `Converse` group by value. A recovered holder can
 therefore keep a region its gate passed on before the crash, until a later release covers it. A
-`Converse` releases such a region again at its first release after a pull that reads it. The
-module documentation of `src/interpreter/durability/mod.rs` names a run where no breaker's or
-root's release covers a `Converse` release.
+`Converse` releases such a region again at its first release after a pull that reads it.
 
 A breaker's record can be older than its reader's, since each breaker's record is copied on its own.
 A `RekeySorted` recovered from such a record reads a row again under a key that its reader's
