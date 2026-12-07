@@ -258,7 +258,8 @@ fn complete_sinks(targets: &[RunTarget]) {
 
 /// What a run's driver is told at a run's boundaries, on the run's thread, inside the run
 /// (`dispatcher::in_a_run`): a pass of a run over live sources polls them, then runs until nothing
-/// is claimable. A run with no live source has no boundary.
+/// is claimable. A run with no live source is told of each step and never drains
+/// (`Execution::drive`).
 pub trait RunObserver {
     /// A test configures its dispatcher before the first claim, including in finite runs.
     #[cfg(test)]
@@ -269,6 +270,16 @@ pub trait RunObserver {
     /// No package or finish is claimed and incomplete, and none is claimable. `changed` says
     /// whether the pass notified a pipeline or closed one. `Break` ends the run here.
     fn drained(&mut self, changed: bool) -> ControlFlow<()>;
+    /// The coordinator has released the operator after running a package or finish. Workers may
+    /// still hold operators. A crash test can interrupt the run here.
+    fn stepped(&mut self) {}
+    /// Whether the run, quiescent with no work the dispatcher hands out, may still be given some:
+    /// a durable run's commit thread can pass a release on that wakes a pipeline
+    /// (`DurableRun::settling`). The run then waits instead of reporting a pipeline that may
+    /// finish.
+    fn settling(&mut self) -> bool {
+        false
+    }
 }
 
 /// [`run_program_into`]'s observer: it calls `on_idle` after a pass that changed nothing and
@@ -346,6 +357,10 @@ impl Targets {
     }
 
     /// [`run`](Self::run) with `workers` workers instead of [`default_workers`].
+    ///
+    /// # Errors
+    ///
+    /// As [`run_program`].
     pub(crate) fn run_with_workers(
         &self,
         morsel_rows: usize,
@@ -641,6 +656,7 @@ fn claim_until_quiescent(
     dispatcher: &Dispatcher,
     reach: &mut Reach<'_>,
     workers: &WorkerPool,
+    stepped: &mut dyn FnMut(),
 ) -> Claimed {
     loop {
         let (next, (mut reserved, _activity)) = workers.next(dispatcher, None, &|_| true);
@@ -659,6 +675,7 @@ fn claim_until_quiescent(
                 } else {
                     consume_with(dispatcher, &mut claim_reach, package);
                 }
+                stepped();
             }
             Next::Finish { pipeline } => {
                 if workers.admits(pipeline) {
@@ -667,6 +684,7 @@ fn claim_until_quiescent(
                     workers.finishing(pipeline, &mut claim_reach);
                     finish_with(dispatcher, &mut claim_reach, pipeline);
                 }
+                stepped();
             }
             Next::Wait(generation) => {
                 if workers.drained(dispatcher, &generation) {
@@ -1528,11 +1546,12 @@ fn drive(
     mut changed: bool,
 ) -> bool {
     loop {
-        match claim_until_quiescent(dispatcher, reach, workers) {
+        let settling = observer.settling();
+        match claim_until_quiescent(dispatcher, reach, workers, &mut || observer.stepped()) {
             Claimed::Done => return true,
             Claimed::Failed => return false,
             Claimed::Quiescent => assert!(
-                !leaves.is_empty(),
+                !leaves.is_empty() || settling || observer.settling(),
                 "a run whose live pipelines have all closed has a pipeline that may finish"
             ),
         }
@@ -2102,6 +2121,118 @@ mod tests {
         };
         assert_eq!(pipeline, seed);
         assert!(store.try_write().is_err());
+    }
+
+    #[test]
+    fn a_ready_store_package_survives_a_foreign_borrow() {
+        for threads in [1, 4] {
+            let store = two_writer_fan().store().unwrap();
+            let dispatcher = Dispatcher::new(vec![vec![]], 1);
+            let workers = WorkerPool::new(
+                threads,
+                vec![Some(WorkerPipeline::Store(store.clone(), InputId::ONLY))],
+            );
+            let pipeline = PipelineId(0);
+            let guard = store
+                .read()
+                .as_breaking()
+                .unwrap()
+                .input_tiling(InputId::ONLY)
+                .universal_guard();
+            dispatcher.queue_for(pipeline, &guard);
+            let foreign = store.write();
+            let next = || workers.next(&dispatcher, None, &|_| true);
+            let (Next::Wait(generation), (None, None)) = next() else {
+                panic!("a claimant waits while the store is borrowed");
+            };
+            assert!(
+                !workers.drained(&dispatcher, &generation),
+                "a queued store package keeps the run active"
+            );
+            drop(foreign);
+            assert!(
+                dispatcher.changed_since(&generation),
+                "the foreign unlock wakes the claimant"
+            );
+            let (Next::Package(package), (Some(claim), _activity)) = next() else {
+                panic!("the queued store package can be claimed after the unlock");
+            };
+            assert_eq!(package.pipeline, pipeline);
+            drop(claim);
+            dispatcher.acknowledge(package);
+        }
+    }
+
+    #[test]
+    fn a_foreign_store_unwind_wakes_the_waiting_claimant() {
+        for write in [false, true] {
+            let store = two_writer_fan().store().unwrap();
+            let dispatcher = Dispatcher::new(vec![vec![]], 1);
+            let workers = WorkerPool::new(
+                1,
+                vec![Some(WorkerPipeline::Store(store.clone(), InputId::ONLY))],
+            );
+            let guard = store
+                .read()
+                .as_breaking()
+                .unwrap()
+                .input_tiling(InputId::ONLY)
+                .universal_guard();
+            dispatcher.queue_for(PipelineId(0), &guard);
+            thread::scope(|scope| {
+                let (ready, held) = std::sync::mpsc::sync_channel(0);
+                let (go, unwind) = std::sync::mpsc::sync_channel(0);
+                let foreign = scope.spawn(move || {
+                    let _write = write.then(|| store.write());
+                    let _read = (!write).then(|| store.read());
+                    ready.send(()).unwrap();
+                    unwind.recv().unwrap();
+                    panic!("injected checkpoint thread failure");
+                });
+                held.recv().unwrap();
+                let (Next::Wait(generation), _) = workers.next(&dispatcher, None, &|_| true) else {
+                    panic!("a claimant waits for a borrowed store");
+                };
+                go.send(()).unwrap();
+                assert!(foreign.join().is_err(), "the foreign borrow unwound");
+                assert!(
+                    dispatcher.changed_since(&generation),
+                    "a foreign unwind wakes the dispatcher after unlocking the store"
+                );
+            });
+        }
+    }
+
+    /// A claimant that finds a seed's finish ready and its store borrowed waits, and is not
+    /// drained: the finish may still run. A borrow outside every claim, such as a durable run's
+    /// after-commit pass on the commit thread, ends with no acknowledgement or finish to advance
+    /// the generation, so the store's unlock advances it.
+    #[test]
+    fn a_seed_finish_refused_for_a_busy_store_is_claimable_once_the_store_frees() {
+        let store = two_writer_fan().store().unwrap();
+        let dispatcher = Dispatcher::new(vec![vec![]], 1);
+        let workers = WorkerPool::new(
+            2,
+            vec![Some(WorkerPipeline::Store(store.clone(), InputId::ONLY))],
+        );
+        let seed = PipelineId(0);
+        dispatcher.close(seed);
+
+        let foreign = store.write();
+        let (Next::Wait(generation), (None, None)) =
+            workers.next(&dispatcher, None, &|p| workers.admits(p))
+        else {
+            panic!("a busy seed finish stays in the dispatcher");
+        };
+        assert!(
+            !workers.drained(&dispatcher, &generation),
+            "a seed finish that is ready keeps the run from draining"
+        );
+        drop(foreign);
+        assert!(
+            dispatcher.changed_since(&generation),
+            "the store's unlock wakes a claimant that its borrow turned away"
+        );
     }
 
     #[test]

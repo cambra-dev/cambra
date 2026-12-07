@@ -57,6 +57,7 @@ impl<'a> Inspection<'a> {
         }
     }
 
+    #[cfg(any(debug_assertions, test))]
     pub(crate) fn diagnostic(options: &'a VizOptions) -> Self {
         Self {
             diagnostic: true,
