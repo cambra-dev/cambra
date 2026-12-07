@@ -2036,12 +2036,13 @@ pub trait Breaker {
     /// what a source pipeline's first packages cut.
     fn input_tiling(&self, input: InputId) -> Tiling;
 
-    /// The guard this breaker has released of input `input`. Before the breaker's
-    /// [`finish`](Self::finish), a debug build checks that it covers the union of the guards of
-    /// every package the pipeline acknowledged, closed over the input's positions
-    /// (`crate::interpreter::dispatcher::finish_pipeline`). A breaker releases what its input
-    /// stated complete, so a region acknowledged and not released holds cells that never arrived,
-    /// and a finish would push what rests on them.
+    /// The guard this breaker has released of input `input`. For a sink it includes what the sink
+    /// holds until it is durably sent, which the sink's releases to its producer lag
+    /// (`SinkBreaker`). Before the breaker's [`finish`](Self::finish), a debug build checks that it
+    /// covers the union of the guards of every package the pipeline acknowledged, closed over the
+    /// input's positions (`crate::interpreter::dispatcher::finish_pipeline`). A breaker releases
+    /// what its input stated complete, so a region acknowledged and not released holds cells that
+    /// never arrived, and a finish would push what rests on them.
     fn input_released(&self, input: InputId) -> TileGuard;
 
     /// The part of a request its input still owes. Both kinds of scope keep this region

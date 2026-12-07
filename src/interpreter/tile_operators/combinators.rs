@@ -5361,7 +5361,7 @@ mod uncurry_projection_tests {
         #[derive(Default)]
         struct Deliveries(Mutex<Vec<Vec<Value>>>);
         impl DataSink for Deliveries {
-            fn process(&self, tile: &Tile) {
+            fn process(&self, tile: &Tile) -> Result<(), crate::interpreter::SinkError> {
                 let Tile::DataFunction { domain, .. } = tile else {
                     panic!("expected a collection of pairs")
                 };
@@ -5369,6 +5369,7 @@ mod uncurry_projection_tests {
                     .lock()
                     .unwrap()
                     .push((0..domain.len()).map(|i| domain.index_at(i)).collect());
+                Ok(())
             }
         }
         let uint = Extent::Base(BaseType::UInt);
