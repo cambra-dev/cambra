@@ -539,8 +539,9 @@ mod tests {
         };
         struct Sink(mpsc::Sender<Tile>);
         impl DataSink for Sink {
-            fn process(&self, tile: &Tile) {
+            fn process(&self, tile: &Tile) -> Result<(), crate::interpreter::SinkError> {
                 self.0.send(tile.clone()).unwrap();
+                Ok(())
             }
         }
 
@@ -1479,8 +1480,9 @@ mod tests {
         }
         struct Output(mpsc::Sender<Tile>);
         impl DataSink for Output {
-            fn process(&self, tile: &Tile) {
+            fn process(&self, tile: &Tile) -> Result<(), crate::interpreter::SinkError> {
                 self.0.send(tile.clone()).unwrap();
+                Ok(())
             }
         }
 
@@ -1537,7 +1539,11 @@ mod tests {
                 consume(sink, ready_field.clone());
             });
             let first = tiles.recv_timeout(timeout);
-            worker_b.join().unwrap();
+            // The sink releases what it was handed once its hand returns, so the release is read
+            // once the ready package's consume has ended.
+            if first.is_ok() {
+                worker_b.join().unwrap();
+            }
             let released = chain.obsolete_guard();
             resume.send(()).unwrap();
             worker_a.join().unwrap();
