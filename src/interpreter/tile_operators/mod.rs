@@ -51,6 +51,7 @@ mod aggregate;
 mod breaker_reader;
 pub(crate) mod checkpoint;
 pub(crate) use breaker_reader::share_breaker;
+pub(crate) use checkpoint::{Changes, KeyFilter, KeyedParts, Part};
 mod combinators;
 mod cycle_slot;
 #[cfg(test)]
@@ -2191,27 +2192,53 @@ pub trait BreakingProducer: TileProducer + Breaker + Checkpointed {
     }
 }
 
-/// A breaker's state as a durable run copies it out and installs it again. A durable run
-/// (`crate::interpreter::durability`) is the only caller.
+/// A breaker's state as a durable run copies it out and installs it again: a map from [`Part`] to
+/// bytes ([`checkpoint::encode`]). A durable run (`crate::interpreter::durability`) is the only
+/// caller, and holds the breaker exclusively for every call.
+///
+/// The parts hold what a recovered breaker needs to answer every region its readers have not
+/// released, and nothing a run rebuilds. They can be taken where a loop's or a transaction's
+/// request is open. They hold no handle on an operator or a data source, so they carry nothing of
+/// the graph they came from into another. Each reads only state reached through the breaker
+/// itself: a durable run skips the copy of a breaker that no call has reached since its last copy,
+/// and this restriction makes the skip sound (`crate::interpreter::durability::Capture::touch`).
 pub trait Checkpointed: TileProducer {
-    /// The breaker's state encoded as bytes ([`checkpoint::encode`]): what a recovered breaker
-    /// needs to answer every region its readers have not released, and nothing a run rebuilds.
-    /// It can be taken where a loop's or a transaction's request is open. It holds no handle on
-    /// an operator or a data source, so it carries nothing of the graph it came from into another
-    /// (`crate::interpreter::durability`).
-    ///
-    /// It reads only state reached through the breaker itself. A durable run skips the copy of a
-    /// breaker that no call has reached since its last copy, and this restriction makes the skip
-    /// sound (`crate::interpreter::durability::Capture::touch`).
-    fn checkpoint(&self) -> Vec<u8>;
+    /// What changed since this method last answered ([`Changes`]), with the part of each key it
+    /// changed encoded. The answer covers every change since the previous call, and the call starts
+    /// the next interval: the breaker clears what it gathered. A keyed breaker records each change
+    /// under the lock that guards the state it changes, and takes its changes and encodes their
+    /// parts under that same lock, so the parts a copy writes are the state as of the changes it
+    /// takes. The default answers a change of the unkeyed part, as a whole-state breaker does at
+    /// every copy.
+    fn take_changes(&self) -> Changes {
+        Changes::unkeyed()
+    }
 
-    /// Install `state`, which [`checkpoint`](Self::checkpoint) copied out of the breaker at the
-    /// same position of a graph compiled from the same text, into this breaker, which has run
-    /// nothing. It releases none of its inputs: recovery releases them once every breaker holds
-    /// its state. A store publishes its rendering through its cyclic fan-out, as a step does,
-    /// and the release that publication sends the store waits until the store is no longer
-    /// borrowed.
-    fn restore(&self, state: &[u8]);
+    /// Every [`Part::Key`] the breaker holds now, each with its part encoded. A durable run writes
+    /// all of them where it has no record of the breaker to change. The default answers none, as a
+    /// whole-state breaker holds none.
+    fn keyed_parts(&self) -> KeyedParts {
+        Vec::new()
+    }
+
+    /// The breaker's [`Part::Unkeyed`], encoded.
+    fn encode_unkeyed(&self) -> Vec<u8>;
+
+    /// Install `unkeyed`, the breaker's [`Part::Unkeyed`], and `keyed`, every keyed part, which
+    /// [`encode_unkeyed`](Self::encode_unkeyed) and [`keyed_parts`](Self::keyed_parts) copied out of
+    /// of the breaker at the same position of a graph compiled from the same text, into this
+    /// breaker, which has run nothing. It releases none of its inputs: recovery releases them once
+    /// every breaker holds its state. A store publishes its rendering through its cyclic fan-out,
+    /// as a step does, and the release that publication sends the store waits until the store is no
+    /// longer borrowed.
+    fn restore_parts(&self, unkeyed: &[u8], keyed: KeyedParts);
+
+    /// Whether `a` and `b`, two encodings of the part `part`, decode to one value. A debug build
+    /// compares each part a durable run recorded with a fresh encoding. The default compares the
+    /// bytes.
+    fn same_part(&self, _part: &Part, a: &[u8], b: &[u8]) -> bool {
+        a == b
+    }
 
     /// Called on each breaker once recovery has installed every breaker's state and replayed every
     /// breaker's recorded releases, before it replays the roots' releases. A transaction writer
@@ -2903,6 +2930,7 @@ pub enum TilePathStep {
 #[cfg(test)]
 pub(crate) mod test_helpers {
     use std::sync::PoisonError;
+
     #[derive(Default)]
     pub(crate) struct SharedCounter<T>(std::sync::RwLock<T>);
     impl<T: Copy> SharedCounter<T> {
@@ -2946,6 +2974,30 @@ pub(crate) mod test_helpers {
         }
     }
     impl<P: super::Breaker + ?Sized> ConsumeInPipeline for P {}
+
+    /// Recover `into`, a breaker of `from`'s shape that has run nothing, from `from` as a durable
+    /// run does: install every part of `from`, then release each input of `into` at the guard
+    /// `from` released of the same input. A restore releases no input itself
+    /// ([`Checkpointed::restore_parts`](super::Checkpointed::restore_parts)), so without the
+    /// replay `into` would read again what `from` had already folded.
+    pub(crate) fn recover(from: &dyn super::BreakingProducer, into: &dyn super::BreakingProducer) {
+        into.restore_parts(&from.encode_unkeyed(), from.keyed_parts());
+        let mut released = Vec::new();
+        from.visit_input_producers(&mut |_, input| released.push(input.obsolete_guard()));
+        let mut released = released.into_iter();
+        into.visit_input_producers(&mut |role, input| {
+            let guard = released
+                .next()
+                .unwrap_or_else(|| panic!("{role} is an input of the breaker recovered from"));
+            if !guard.is_empty() {
+                input.release(guard);
+            }
+        });
+        assert!(
+            released.next().is_none(),
+            "the recovered breaker visits as many inputs as the one it recovers from"
+        );
+    }
 
     /// The first shared breaker on the chain under `producer`, `producer` included. The walk
     /// stops at it, so it never follows a cycle back through the breaker.

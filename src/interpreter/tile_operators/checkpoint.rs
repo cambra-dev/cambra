@@ -1,15 +1,18 @@
-//! The encoding of a breaker's checkpoint: [`encode`] writes what
-//! [`Checkpointed::checkpoint`](super::Checkpointed::checkpoint) copies out as bytes, and
-//! [`decode`] reads it back for
-//! [`Checkpointed::restore`](super::Checkpointed::restore). The durable run writes them
-//! to its store (`crate::interpreter::durability`).
+//! The encoding of a breaker's checkpoint: [`encode`] writes each part a breaker copies out
+//! ([`Checkpointed`](super::Checkpointed)) as bytes, and [`decode`] reads it back for
+//! [`Checkpointed::restore_parts`](super::Checkpointed::restore_parts). The durable run writes the
+//! parts to its committer (`crate::interpreter::durability`).
+
+use std::collections::HashSet;
+use std::hash::Hash;
+use std::sync::Arc;
 
 use serde::{Serialize, de::DeserializeOwned};
 
 /// The version of the encoding [`encode`] writes, its first byte. A change to a checkpointed
 /// type's serialized shape changes it, and [`decode`] refuses any other. Its high bit marks a
 /// build with debug assertions, whose checkpoints hold fields a release build's do not.
-const FORMAT: u8 = 1 | if cfg!(debug_assertions) { 0x80 } else { 0 };
+pub(crate) const FORMAT: u8 = 1 | if cfg!(debug_assertions) { 0x80 } else { 0 };
 
 /// Encode `state`, which the breaker `breaker` copies out, as its checkpoint's bytes: the
 /// [`FORMAT`] byte, then `state` in postcard.
@@ -46,9 +49,176 @@ pub(crate) fn try_decode<T: DeserializeOwned>(breaker: &str, bytes: &[u8]) -> Re
         .map_err(|error| format!("{breaker} restores the state it encoded: {error}"))
 }
 
+/// A part of a breaker's state: the unit a checkpoint record holds and a copy writes or deletes
+/// (`docs/durability.md`, "Parts"). Every breaker's state is a map from part to bytes. A
+/// whole-state breaker holds only [`Part::Unkeyed`]. A keyed breaker holds one [`Part::Key`] per
+/// key of its state, and the state that no key holds, such as what its input stated, under
+/// [`Part::Unkeyed`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Part {
+    /// The state no key holds.
+    Unkeyed,
+    /// The state under one key, the key encoded by [`encode_key`].
+    Key(Vec<u8>),
+}
+
+/// A breaker's keyed parts: each key, as [`Part::Key`] holds it, with its encoded part.
+pub type KeyedParts = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Encode a part's key as [`Part::Key`] holds it: postcard, with no [`FORMAT`] byte, since the
+/// record the key names carries one.
+///
+/// # Panics
+///
+/// Where `key` holds a value with no encoding.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no breaker in the library holds keyed parts yet")
+)]
+pub(crate) fn encode_key<T: Serialize + ?Sized>(key: &T) -> Vec<u8> {
+    postcard::to_allocvec(key).unwrap_or_else(|error| panic!("a part's key encodes: {error}"))
+}
+
+/// Decode a key [`encode_key`] wrote.
+///
+/// # Panics
+///
+/// Where `bytes` does not hold a `T`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no breaker in the library holds keyed parts yet")
+)]
+pub(crate) fn decode_key<T: DeserializeOwned>(bytes: &[u8]) -> T {
+    postcard::from_bytes(bytes).unwrap_or_else(|error| panic!("a part's key decodes: {error}"))
+}
+
+/// Which keys of a breaker's parts a removal names, by the key as [`Part::Key`] holds it. A
+/// durable run's commit thread calls it on every keyed record it holds of the breaker
+/// (`docs/durability.md`, "Parts"), so it holds no handle on the breaker.
+pub(crate) type KeyFilter = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
+/// What changed in a breaker since its previous copy
+/// ([`Checkpointed::take_changes`](super::Checkpointed::take_changes)).
+pub enum Changes {
+    /// The breaker gathered nothing, so any part may have changed: a keyed breaker answers it
+    /// until a copy first asks. A copy writes every part.
+    Every,
+    /// The parts that changed. A copy removes the keys the filters name before it writes
+    /// `changed`. The two key sets are disjoint, every key in `changed` is one the breaker holds,
+    /// and no key in `removed` or named by a filter is, unless `changed` holds it.
+    Since {
+        /// The keys whose parts the breaker added or replaced, each with its part encoded.
+        changed: KeyedParts,
+        /// The keys whose parts the breaker dropped.
+        removed: Vec<Vec<u8>>,
+        /// Filters that name more keys the breaker dropped.
+        removed_where: Vec<KeyFilter>,
+        /// Whether the unkeyed part changed.
+        unkeyed: bool,
+    },
+}
+
+impl Changes {
+    /// A change of the unkeyed part alone, which a whole-state breaker answers for every copy.
+    pub(crate) fn unkeyed() -> Self {
+        Self::Since {
+            changed: Vec::new(),
+            removed: Vec::new(),
+            removed_where: Vec::new(),
+            unkeyed: true,
+        }
+    }
+}
+
+/// The keys a keyed breaker changed and removed since a durable run's latest copy took them,
+/// and whether its unkeyed part changed. A breaker keeps it as an `Option`, `None` until the first
+/// copy asks ([`take`](Self::take)), so a run that copies nothing gathers nothing.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no breaker in the library holds keyed parts yet")
+)]
+pub(crate) struct KeyChanges<K> {
+    changed: HashSet<K>,
+    removed: HashSet<K>,
+    removed_where: Vec<KeyFilter>,
+    unkeyed: bool,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no breaker in the library holds keyed parts yet")
+)]
+impl<K: Hash + Eq + Serialize> KeyChanges<K> {
+    /// Record that the part under `key` was added or replaced.
+    pub(crate) fn change(&mut self, key: K) {
+        self.removed.remove(&key);
+        self.changed.insert(key);
+    }
+
+    /// Record that the part under `key` was dropped.
+    pub(crate) fn remove(&mut self, key: K) {
+        self.changed.remove(&key);
+        self.removed.insert(key);
+    }
+
+    /// Record that the breaker dropped the part under every key `covers` names, a region it read
+    /// off a release rather than a list of keys. A change recorded earlier of a key it names is
+    /// dropped: the copy removes the key, and a later change writes it again after the removal.
+    pub(crate) fn remove_where(&mut self, covers: KeyFilter) {
+        self.changed.retain(|key| !covers(&encode_key(key)));
+        self.removed_where.push(covers);
+    }
+
+    /// Record that the unkeyed part changed.
+    pub(crate) fn change_unkeyed(&mut self) {
+        self.unkeyed = true;
+    }
+
+    /// Answer what `changes` gathered, each changed key with its part as `encode` encodes it, and
+    /// start gathering again. A first call answers [`Changes::Every`], since nothing gathered
+    /// before it. The breaker records a change of a key after it adds or replaces the key's part,
+    /// and a removal after it drops the part, so the latest record of a key says whether the
+    /// breaker holds it. The caller holds the lock that guards the breaker's state and `changes`
+    /// ([`Checkpointed::take_changes`](super::Checkpointed::take_changes)).
+    pub(crate) fn take(
+        changes: &mut Option<Self>,
+        mut encode: impl FnMut(&K) -> Vec<u8>,
+    ) -> Changes {
+        let Some(taken) = changes.replace(Self {
+            changed: HashSet::new(),
+            removed: HashSet::new(),
+            removed_where: Vec::new(),
+            unkeyed: false,
+        }) else {
+            return Changes::Every;
+        };
+        Changes::Since {
+            changed: taken
+                .changed
+                .iter()
+                .map(|key| (encode_key(key), encode(key)))
+                .collect(),
+            removed: taken.removed.iter().map(encode_key).collect(),
+            removed_where: taken.removed_where,
+            unkeyed: taken.unkeyed,
+        }
+    }
+}
+
+/// Whether `a` and `b`, two encodings of a `T` that the breaker `breaker` wrote, decode to equal
+/// values: [`Checkpointed::same_part`](super::Checkpointed::same_part) of a part that holds a map,
+/// which encodes in its iteration order.
+pub(crate) fn same_decoded<T: DeserializeOwned + PartialEq>(
+    breaker: &str,
+    a: &[u8],
+    b: &[u8],
+) -> bool {
+    decode::<T>(breaker, a) == decode::<T>(breaker, b)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::fmt::Debug;
 
     use bit_set::BitSet;
@@ -63,6 +233,9 @@ mod tests {
     const PINNED: [u8; 22] = [
         8, 1, 4, 115, 111, 109, 101, 0, 0, 5, 3, 0, 2, 1, 1, 1, 1, 1, 1, 1, 1, 4,
     ];
+
+    /// [`the_encoding_is_pinned`]'s collection tile, encoded.
+    const PINNED_TILE: [u8; 17] = [3, 1, 0, 0, 2, 2, 2, 5, 0, 1, 2, 1, 6, 1, 0, 0, 2];
 
     fn decodes_to_itself<T: Serialize + DeserializeOwned + PartialEq + Debug>(state: T) {
         assert_eq!(decode::<T>("a test", &encode("a test", &state)), state);
@@ -186,6 +359,17 @@ mod tests {
             PINNED,
             "the encoding after the format byte"
         );
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![2, 5]),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![-1, 3]))),
+            Predicate::False,
+            BitSet::new(),
+        );
+        assert_eq!(
+            encode("a test", &tile)[1..],
+            PINNED_TILE,
+            "a collection tile's encoding after the format byte"
+        );
     }
 
     #[test]
@@ -194,5 +378,58 @@ mod tests {
         let mut bytes = encode("a test", &Value::UInt(1));
         bytes[0] = 0;
         decode::<Value>("a test", &bytes);
+    }
+
+    /// A first take answers every part. Later takes answer what was gathered since the one
+    /// before, and a key's latest record says whether it is changed or removed.
+    #[test]
+    fn key_changes_answer_what_changed_since_the_previous_take() {
+        let mut changes: Option<super::KeyChanges<u64>> = None;
+        let part = |key: &u64| vec![u8::try_from(*key).expect("a small key")];
+        assert!(matches!(
+            super::KeyChanges::take(&mut changes, part),
+            super::Changes::Every
+        ));
+        let gathered = changes.as_mut().expect("a take starts gathering");
+        gathered.change(1);
+        gathered.change(2);
+        gathered.remove(2);
+        gathered.remove(3);
+        gathered.change(3);
+        let taken = super::KeyChanges::take(&mut changes, part);
+        let keys = |keys: &[Vec<u8>]| -> HashSet<u64> {
+            keys.iter().map(|key| super::decode_key(key)).collect()
+        };
+        let super::Changes::Since {
+            changed,
+            removed,
+            unkeyed: false,
+            ..
+        } = taken
+        else {
+            panic!("a take after the first answers what changed, and the unkeyed part did not");
+        };
+        assert_eq!(
+            changed.iter().cloned().collect::<HashSet<_>>(),
+            HashSet::from([
+                (super::encode_key(&1_u64), vec![1]),
+                (super::encode_key(&3_u64), vec![3])
+            ]),
+            "each changed key with its part"
+        );
+        assert_eq!(keys(&removed), HashSet::from([2]));
+        changes
+            .as_mut()
+            .expect("a take starts gathering")
+            .change_unkeyed();
+        let taken = super::KeyChanges::take(&mut changes, part);
+        assert!(
+            matches!(
+                taken,
+                super::Changes::Since { changed, removed, unkeyed: true, .. }
+                    if changed.is_empty() && removed.is_empty()
+            ),
+            "a change of the unkeyed part alone"
+        );
     }
 }

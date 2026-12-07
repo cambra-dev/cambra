@@ -372,7 +372,7 @@ impl BreakingProducer for AggregateProducer {
 impl Checkpointed for AggregateProducer {
     /// The accumulator, final or partial: a partial one is the fold of the input already
     /// released, which nothing upstream holds any more.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_unkeyed(&self) -> Vec<u8> {
         checkpoint::encode(
             &self.name(),
             &*self
@@ -382,7 +382,12 @@ impl Checkpointed for AggregateProducer {
         )
     }
 
-    fn restore(&self, state: &[u8]) {
+    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) {
+        assert!(
+            keyed.is_empty(),
+            "{} holds its whole state as one part",
+            self.name()
+        );
         let accumulator = checkpoint::decode::<Tile>(&self.name(), state);
         *self
             .accumulator
@@ -594,12 +599,17 @@ impl BreakingProducer for ExtractAggregateProducer {
 
 impl Checkpointed for ExtractAggregateProducer {
     /// The extracted value and whether it is complete, which outlives the value's reclamation.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_unkeyed(&self) -> Vec<u8> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         checkpoint::encode(&self.name(), &(&state.extracted, state.complete))
     }
 
-    fn restore(&self, state: &[u8]) {
+    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) {
+        assert!(
+            keyed.is_empty(),
+            "{} holds its whole state as one part",
+            self.name()
+        );
         let (extracted, complete) = checkpoint::decode::<(Tile, bool)>(&self.name(), state);
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = ExtractedAggregate {
             extracted,
@@ -1274,7 +1284,7 @@ impl MapAggregateState {
 }
 
 /// A [`MapAggregateProducer`]'s state as a checkpoint copies it out.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 struct MapAggregateCheckpoint {
     accumulators: HashMap<Vec<Value>, GroupAccumulator>,
     keys_with_nothing_beneath: HashSet<Vec<Value>>,
@@ -1284,7 +1294,7 @@ struct MapAggregateCheckpoint {
 /// What the answers of a map aggregate's input state about completeness: the outermost keys
 /// that are complete, each level's, the folded level's, and the groups that are, over whole
 /// paths.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Stated {
     /// Each enclosing collection level, outermost first.
     levels: Vec<StatedLevel>,
@@ -1294,7 +1304,7 @@ struct Stated {
 }
 
 /// An enclosing level's explicit completion and the evidence used to merge its follow flag.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct StatedLevel {
     predicate: Predicate,
     follows: FollowEvidence,
@@ -1606,7 +1616,7 @@ impl BreakingProducer for MapAggregateProducer {
 impl Checkpointed for MapAggregateProducer {
     /// Every group's accumulator, the keys with nothing beneath, and what the answers stated.
     /// The kind is the compiled program's.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_unkeyed(&self) -> Vec<u8> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         checkpoint::encode(
             &self.name(),
@@ -1618,12 +1628,22 @@ impl Checkpointed for MapAggregateProducer {
         )
     }
 
-    fn restore(&self, state: &[u8]) {
+    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) {
+        assert!(
+            keyed.is_empty(),
+            "{} holds its whole state as one part",
+            self.name()
+        );
         let saved = checkpoint::decode::<MapAggregateCheckpoint>(&self.name(), state);
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         state.accumulators = saved.accumulators;
         state.keys_with_nothing_beneath = saved.keys_with_nothing_beneath;
         state.stated = saved.stated;
+    }
+
+    /// The state holds maps, which encode in their iteration order.
+    fn same_part(&self, _part: &Part, a: &[u8], b: &[u8]) -> bool {
+        checkpoint::same_decoded::<MapAggregateCheckpoint>(&self.name(), a, b)
     }
 }
 
@@ -3730,6 +3750,56 @@ mod aggregate_consuming_tests {
         assert!(aggregate.get(sum_tiling().universal_guard()).is_empty());
     }
 
+    /// A sum recovered from a partial accumulator holds it, and folds the rest of its input once,
+    /// as the sum it was recovered from does: the replayed release keeps the rows already folded
+    /// out of the next consume.
+    #[test]
+    fn a_sum_recovered_mid_run_folds_the_rest_once() {
+        use crate::interpreter::tile_operators::test_helpers::recover;
+        let aggregate = sum_over(&source(0..10));
+        aggregate.begin_run();
+        aggregate.consume_in_pipeline(InputId::ONLY, keys_between(2, 5));
+        let recovered = sum_over(&source(0..10));
+        recover(&aggregate, &recovered);
+        recovered.begin_run();
+        assert_eq!(recovered.encode_unkeyed(), aggregate.encode_unkeyed());
+        assert!(recovered.keyed_parts().is_empty(), "a sum holds one part");
+        assert_eq!(held(&recovered), (sum_of(2..=5), false));
+        for sum in [&aggregate, &recovered] {
+            sum.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
+        }
+        assert_eq!(held(&recovered), (sum_of(0..10), true));
+        assert_eq!(recovered.final_guard(), aggregate.final_guard());
+    }
+
+    /// A sum recovered from a terminal accumulator offers its value and holds it final, and reads
+    /// nothing of its input to do so.
+    #[test]
+    fn a_sum_recovered_once_terminal_offers_its_value() {
+        use crate::interpreter::tile_operators::test_helpers::recover;
+        let aggregate = sum_over(&source(0..10));
+        aggregate.begin_run();
+        aggregate.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
+        let fresh = source(0..10);
+        let recovered = sum_over(&fresh);
+        recover(&aggregate, &recovered);
+        assert_eq!(recovered.encode_unkeyed(), aggregate.encode_unkeyed());
+        assert_eq!(recovered.final_guard(), sum_tiling().universal_guard());
+        assert_eq!(recovered.complete(), aggregate.complete());
+        assert_eq!(
+            recovered.get(sum_tiling().universal_guard()),
+            aggregate.get(sum_tiling().universal_guard())
+        );
+        assert!(
+            fresh
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pulled
+                .is_empty(),
+            "the recovered sum answers from its accumulator"
+        );
+    }
+
     /// An input released in part by the finish leaves a partial accumulator that no later consume
     /// completes, so the finish panics rather than push nothing.
     #[test]
@@ -4206,6 +4276,36 @@ mod aggregate_consuming_tests {
         let pulls = reads(&sum);
         extract.consume_in_pipeline(InputId::ONLY, sum_tiling().universal_guard());
         assert_eq!(reads(&sum), pulls);
+    }
+
+    /// An extraction recovered after it extracted holds the value complete, and a consume of it
+    /// reads nothing of the sum, which it holds released.
+    #[test]
+    fn an_extraction_recovered_once_complete_holds_its_value() {
+        use crate::interpreter::tile_operators::test_helpers::recover;
+        let (mut extract, sum) = extract_over(&source(0..4));
+        extract.begin_run();
+        consume_sum_then_extract(&mut extract, &sum);
+        let (recovered, recovered_sum) = extract_over(&source(0..4));
+        recover(&extract, &recovered);
+        recovered.begin_run();
+        assert_eq!(recovered.encode_unkeyed(), extract.encode_unkeyed());
+        assert!(
+            recovered.keyed_parts().is_empty(),
+            "an extraction holds one part"
+        );
+        assert_eq!(recovered.complete(), scalar_tiling().universal_guard());
+        assert_eq!(recovered.final_guard(), extract.final_guard());
+        assert_eq!(
+            scalar_of(&recovered.get(scalar_tiling().universal_guard())),
+            Some(sum_of(0..4))
+        );
+        recovered.consume_in_pipeline(InputId::ONLY, sum_tiling().universal_guard());
+        assert_eq!(
+            reads(&recovered_sum),
+            0,
+            "the extraction reads nothing again"
+        );
     }
 
     #[test]
@@ -4979,7 +5079,7 @@ mod map_aggregate_consuming_tests {
 }
 
 /// One group's accumulator in a map aggregate.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 enum GroupAccumulator {
     /// The group's elements folded by the aggregate's law ([`AggregateKind::accumulate`]).
     Fold(Tile),

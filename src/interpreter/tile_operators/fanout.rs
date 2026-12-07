@@ -2188,7 +2188,7 @@ impl BreakingProducer for MemoProducer {
 impl Checkpointed for MemoProducer {
     /// The cache. A memo releases everything it merges, so nothing upstream holds what the cache
     /// holds.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_unkeyed(&self) -> Vec<u8> {
         checkpoint::encode(
             &self.name(),
             &*self
@@ -2198,12 +2198,22 @@ impl Checkpointed for MemoProducer {
         )
     }
 
-    fn restore(&self, state: &[u8]) {
+    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) {
+        assert!(
+            keyed.is_empty(),
+            "{} holds its whole state as one part",
+            self.name()
+        );
         let cached = checkpoint::decode::<Tile>(&self.name(), state);
         *self
             .cached_tile
             .write()
             .unwrap_or_else(PoisonError::into_inner) = cached;
+    }
+
+    /// The cache is a tile, whose records encode their fields in map order.
+    fn same_part(&self, _part: &Part, a: &[u8], b: &[u8]) -> bool {
+        checkpoint::same_decoded::<Tile>(&self.name(), a, b)
     }
 }
 

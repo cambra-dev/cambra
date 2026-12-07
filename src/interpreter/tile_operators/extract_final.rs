@@ -495,7 +495,7 @@ impl BreakingProducer for ExtractFinalProducer {
 impl Checkpointed for ExtractFinalProducer {
     /// The final value once there is one, whether it is complete, and the row at the greatest key
     /// merged so far.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_unkeyed(&self) -> Vec<u8> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         checkpoint::encode(
             &self.name(),
@@ -503,7 +503,12 @@ impl Checkpointed for ExtractFinalProducer {
         )
     }
 
-    fn restore(&self, state: &[u8]) {
+    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) {
+        assert!(
+            keyed.is_empty(),
+            "{} holds its whole state as one part",
+            self.name()
+        );
         let (final_tile, complete, merged) =
             checkpoint::decode::<(Option<Tile>, bool, Tile)>(&self.name(), state);
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = FinalValueState {
@@ -1242,6 +1247,53 @@ mod consuming_tests {
                 .pulled
                 .len(),
             2
+        );
+    }
+
+    /// An extraction recovered mid-run holds the row at the greatest key it merged, and extracts
+    /// that row once the rest of its input is consumed, as the one it was recovered from does.
+    #[test]
+    fn an_extraction_recovered_mid_run_keeps_its_greatest_key() {
+        use crate::interpreter::tile_operators::test_helpers::recover;
+        let extract = final_over(&source(0..12), None);
+        extract.begin_run();
+        extract.consume_in_pipeline(InputId::ONLY, keys_between(8, 11));
+        let mut recovered = final_over(&source(0..12), None);
+        recover(&extract, &recovered);
+        recovered.begin_run();
+        assert_eq!(recovered.encode_unkeyed(), extract.encode_unkeyed());
+        assert!(
+            recovered.keyed_parts().is_empty(),
+            "an extraction holds one part"
+        );
+        assert_eq!(offer(&mut recovered), None);
+        for extract in [&extract, &recovered] {
+            extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
+        }
+        assert_eq!(offer(&mut recovered), Some(value(11)));
+        assert_eq!(recovered.complete(), extract.complete());
+    }
+
+    /// An extraction recovered once complete holds its value complete without reading its input.
+    #[test]
+    fn an_extraction_recovered_once_complete_offers_its_value() {
+        use crate::interpreter::tile_operators::test_helpers::recover;
+        let mut extract = final_over(&source(0..12), default_of(-1));
+        extract.begin_run();
+        extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
+        let fresh = source(0..12);
+        let mut recovered = final_over(&fresh, default_of(-1));
+        recover(&extract, &recovered);
+        assert_eq!(recovered.encode_unkeyed(), extract.encode_unkeyed());
+        assert_eq!(recovered.complete(), int().universal_guard());
+        assert_eq!(offer(&mut recovered), offer(&mut extract));
+        assert!(
+            fresh
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pulled
+                .is_empty(),
+            "the recovered extraction answers from its state"
         );
     }
 

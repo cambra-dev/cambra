@@ -80,14 +80,18 @@
 //! finished, so the reader reads the row again. A gate there would delay the drive's next item until
 //! the next pass, a commit or a retry later, and the drive would stall in between.
 //!
-//! A checkpoint record holds, per breaker, the state [`Checkpointed::checkpoint`] encodes and
-//! the guard it released to each input it visits, and, per root, the guard its sink released
-//! and whether the run sent the output its terminal answer. A sink's breaker releases only the
-//! tiles the sink has made durable (`SinkBreaker`, `docs/durability.md`, "Sinks persist their
-//! release"), so a sink's record covers no row that is not durable. Nothing else crosses. The first
-//! run's plan rebuilds the dispatcher and every queue. The releases the start issues rebuild every
-//! other producer's `obsolete_guard`, every fan-out's slot guards and the releases each source
-//! records per reader.
+//! A checkpoint record holds, per breaker, its identity, the guard it released to each input it
+//! visits, or a part of its state ([`Checkpointed::encode_unkeyed`],
+//! [`Checkpointed::keyed_parts`]), each under its own key. Per root it holds the guard its sink
+//! released and whether the run sent the output its terminal answer. A sink's breaker releases only
+//! the tiles the sink has made durable (`SinkBreaker`, `docs/durability.md`, "Sinks persist their
+//! release"), so a sink's record covers no row that is not durable. Nothing else crosses. A copy
+//! writes the parts a breaker changed and deletes the parts it dropped
+//! ([`Checkpointed::take_changes`]), so the storage holds one record per part the breaker holds
+//! (`docs/durability.md`, "Parts"). Recovery installs every part of a breaker
+//! ([`Checkpointed::restore_parts`]). The first run's plan rebuilds the dispatcher and every queue.
+//! The releases the start issues rebuild every other producer's `obsolete_guard`, every fan-out's
+//! slot guards and the releases each source records per reader.
 //!
 //! A breaker recovered from an older checkpoint may have emitted output after it that its readers
 //! took and released. Recovery replays those releases. A breaker whose output is a function of its
@@ -134,10 +138,24 @@
 //! - A store's drop copies its group without waiting for a member's operations. Where one is in
 //!   flight at that moment, the tokens waiting on the group stay unresolved, and a gate holding a
 //!   release that rests on one holds it for good.
-//! - The end of a store's borrow encodes each group member that something touched since its last
-//!   copy, and each member that another producer owns, to compare it with its latest record
-//!   ([`Capture::touch`]). A touch does not mean a change: every operation's begin touches its
-//!   breaker, and any use of the store's borrow touches the store.
+//! - A whole-state breaker rewrites its one part at every copy after something touched it, and a
+//!   group member that another producer owns is copied at every copy of its group. A touch does not
+//!   mean a change: every operation's begin touches its breaker, and any use of the store's borrow
+//!   touches the store. A memo over a record, a variant, a store, a scalar or an aggregation holds
+//!   its state as one part, so such a copy grows with its state. A store's unkeyed part, which
+//!   every copy of it rewrites, holds per writer its progress, or for an induction store what the
+//!   body stated complete.
+//! - A memo's release that reaches beneath its outermost keys reads the cache's keys to find the
+//!   ones it reaches, and an append whose answer restates rows under deleted keys reads them to
+//!   keep the ones the cache holds. A rekey's release beneath its keys marks every key it holds changed.
+//! - A removal by a filter reads every keyed record of its breaker on the commit thread. The keys
+//!   are postcard, whose byte order is not the order of the values they encode, so a filter's
+//!   region is not a range of the storage.
+//! - A keyed breaker writes every part at its first copy: one without a record, and one recovery
+//!   restored, which has gathered no changes yet.
+//! - A writer's step that commits waits until the commit thread commits the store's record, so
+//!   the worker runs nothing else meanwhile, and with one worker the run pauses at each such step.
+//!   Several writers' records still share one commit of the storage where their steps overlap.
 //! - An output can depend on a reading the run cannot repeat: a clock's, or the reply to a call
 //!   outside the program. No observation log records such a reading, and nothing holds the output
 //!   until one does.
@@ -179,7 +197,7 @@ use crate::interpreter::sinks::ProducerSlot;
 use crate::interpreter::tile_operators::Checkpointed;
 use crate::interpreter::tile_operators::checkpoint::try_decode;
 use crate::interpreter::tile_operators::{
-    BreakingProducer, Holding, ProducerBase, StoreCell, TileProducer,
+    BreakingProducer, Holding, KeyedParts, Part, ProducerBase, StoreCell, TileProducer,
 };
 
 /// What tells a breaker from another at the same position of [`walk`]: its name without the
@@ -203,16 +221,17 @@ fn identity_of(producer: &dyn BreakingProducer) -> Identity {
     }
 }
 
-/// A breaker's checkpoint record.
-#[derive(Serialize, Deserialize)]
-struct BreakerRecord {
-    identity: Identity,
-    /// What [`Checkpointed::checkpoint`] encoded.
-    state: Vec<u8>,
+/// What recovery reads of a breaker that has a record.
+struct Restored {
+    unkeyed: Vec<u8>,
+    keyed: KeyedParts,
     /// The guard the breaker released to each input it visits, in visit order: a store's seeds as
     /// well as its body.
     released: Vec<TileGuard>,
 }
+
+/// What recovery read of a breaker's record: the guards it released.
+pub(super) type Recovered = Vec<TileGuard>;
 
 /// A sink's checkpoint record: what it released of the root it pulls.
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -331,20 +350,52 @@ impl DurableRun {
             "a graph that has not run borrows no store"
         );
         let mismatch = |why: String| CheckpointError::Mismatch(why.into());
-        let mut breakers: Vec<Option<BreakerRecord>> = Vec::new();
+        let mut parts = parts_by_breaker(&mut records);
+        let mut breakers: Vec<Option<Restored>> = Vec::new();
         for (at, identity) in identities.iter().enumerate() {
-            let Some(bytes) = records.remove(&CheckpointKey::Breaker(at)) else {
+            let keyed = parts.remove(&at).unwrap_or_default();
+            let Some(bytes) = records.remove(&CheckpointKey::Identity(at)) else {
+                if !keyed.is_empty()
+                    || records.contains_key(&CheckpointKey::unkeyed(at))
+                    || records.contains_key(&CheckpointKey::Released(at))
+                {
+                    return Err(mismatch(format!(
+                        "the breaker at {at} has a record of its state and none of its identity"
+                    )));
+                }
                 breakers.push(None);
                 continue;
             };
-            let record: BreakerRecord = try_decode("a breaker record", &bytes).map_err(mismatch)?;
-            if record.identity != *identity {
+            let recorded: Identity = try_decode("a breaker identity", &bytes).map_err(mismatch)?;
+            if recorded != *identity {
                 return Err(mismatch(format!(
-                    "the record at {at} is of {:?}, and the graph holds {identity:?} there",
-                    record.identity
+                    "the record at {at} is of {recorded:?}, and the graph holds {identity:?} there"
                 )));
             }
-            breakers.push(Some(record));
+            let mut take = |key: CheckpointKey, what: &str| {
+                records.remove(&key).ok_or_else(|| {
+                    mismatch(format!(
+                        "the breaker at {at} has a record of its identity and none of {what}"
+                    ))
+                })
+            };
+            let unkeyed = take(CheckpointKey::unkeyed(at), "its unkeyed part")?;
+            let released = try_decode(
+                "a breaker's released guards",
+                &take(CheckpointKey::Released(at), "its released guards")?,
+            )
+            .map_err(mismatch)?;
+            breakers.push(Some(Restored {
+                unkeyed,
+                keyed,
+                released,
+            }));
+        }
+        if !parts.is_empty() {
+            return Err(mismatch(format!(
+                "no breaker of the graph claims the parts of the breakers at {:?}",
+                parts.keys().collect::<Vec<_>>()
+            )));
         }
         let mut roots_written: Vec<Option<SinkRecord>> = Vec::new();
         for at in 0..roots.len() {
@@ -363,26 +414,27 @@ impl DurableRun {
         // record's index names one breaker throughout. A graph that has not run borrows no store,
         // so each walk reaches every breaker.
         let complete = "a graph that has not run borrows no store";
-        let mut at = 0;
+        let mut recovered: Vec<Option<Recovered>> = Vec::new();
         assert!(
             walk_roots(roots, &mut |breaker| {
-                if let Some(record) = &breakers[at] {
-                    breaker.restore(&record.state);
-                }
-                at += 1;
+                let record = breakers[recovered.len()].take().map(|restored| {
+                    breaker.restore_parts(&restored.unkeyed, restored.keyed);
+                    restored.released
+                });
+                recovered.push(record);
             }),
             "{complete}"
         );
         assert_eq!(
-            at,
+            recovered.len(),
             identities.len(),
             "the restore visits every breaker the start counted"
         );
         let mut at = 0;
         let replayed = walk_roots(roots, &mut |breaker| {
-            if let Some(record) = &breakers[at] {
+            if let Some(released) = &recovered[at] {
                 let name = breaker.name();
-                let mut released = record.released.iter();
+                let mut released = released.iter();
                 breaker.visit_input_producers(&mut |role, input| {
                     let guard = released
                         .next()
@@ -426,11 +478,13 @@ impl DurableRun {
         let mut heads: Vec<(usize, Arc<Capture>)> = Vec::new();
         let grouped = walk_roots_grouped(roots, &mut |breaker, group| {
             let at = captures.len();
-            let (released, state) = match breakers[at].as_ref() {
-                Some(record) => (record.released.clone(), record.state.clone()),
-                None => (inputs_of(breaker), breaker.checkpoint()),
-            };
-            let capture = Capture::breaker(&recorder, at, identities[at].clone(), released, state);
+            let capture = Capture::breaker(
+                &recorder,
+                at,
+                identities[at].clone(),
+                breaker,
+                recovered[at].take(),
+            );
             match group {
                 Group::None => {}
                 Group::Head(store) => {
@@ -553,6 +607,36 @@ impl DurableRun {
     }
 }
 
+/// Take every keyed part out of `records`, by breaker.
+fn parts_by_breaker(records: &mut HashMap<CheckpointKey, Vec<u8>>) -> HashMap<usize, KeyedParts> {
+    let keys: Vec<CheckpointKey> = records
+        .keys()
+        .filter(|key| {
+            matches!(
+                key,
+                CheckpointKey::Part {
+                    part: Part::Key(_),
+                    ..
+                }
+            )
+        })
+        .cloned()
+        .collect();
+    let mut parts: HashMap<usize, KeyedParts> = HashMap::new();
+    for key in keys {
+        let bytes = records.remove(&key).expect("a key just listed");
+        let CheckpointKey::Part {
+            breaker,
+            part: Part::Key(part),
+        } = key
+        else {
+            unreachable!("the keys listed are keyed parts")
+        };
+        parts.entry(breaker).or_default().push((part, bytes));
+    }
+    parts
+}
+
 /// Mark that the record of the producer whose base is `base` may have changed, where a durable
 /// run captures it ([`Capture::touch`]). An operation's begin touches its breaker, and a use of a
 /// store's borrow touches the store. The walks take the store without touching it ([`walk`]), so a
@@ -654,6 +738,8 @@ fn forward(
     as_issued(vec![recorder.covered_token()], || {
         producer.release_past_gate(released);
     });
+    // The walk took the holder without touching it, and the release changed it.
+    touch(producer.base());
     // A captured holder is a breaker, or a root's producer that holds data itself, as a source
     // read with no reader in front of it does.
     if let Some(operation) = operation {
@@ -1004,7 +1090,7 @@ mod tests {
                 .open(0)
                 .expect("a committer over empty storage opens");
             committer
-                .write(vec![(key, bytes)])
+                .write(super::records::Batch::of(vec![(key, Some(bytes))]))
                 .expect("the open's fence writes");
             committer.flush();
             Arc::new(committer.crashed())
@@ -1021,20 +1107,15 @@ mod tests {
             kind: "Other".to_owned(),
             ..identity.expect("the graph holds a breaker")
         };
-        let record = super::BreakerRecord {
-            identity: other,
-            state: Vec::new(),
-            released: Vec::new(),
-        };
         let another = written(
-            super::CheckpointKey::Breaker(0),
-            crate::interpreter::tile_operators::checkpoint::encode("a test", &record),
+            super::CheckpointKey::Identity(0),
+            crate::interpreter::tile_operators::checkpoint::encode("a test", &other),
         );
         assert!(matches!(
             DurableRun::start(another, 0, std::slice::from_ref(&root)),
             Err(super::CheckpointError::Mismatch(_))
         ));
-        let unclaimed = written(super::CheckpointKey::Breaker(7), vec![1]);
+        let unclaimed = written(super::CheckpointKey::Sink(7), vec![1]);
         assert!(matches!(
             DurableRun::start(unclaimed, 0, std::slice::from_ref(&root)),
             Err(super::CheckpointError::Mismatch(_))
@@ -1078,17 +1159,23 @@ mod tests {
         committer
             .open(0)
             .expect("a committer over empty storage opens");
-        committer.write(records).expect("the open's fence writes");
+        let records = records
+            .into_iter()
+            .map(|(key, bytes)| (key, Some(bytes)))
+            .collect();
+        committer
+            .write(super::records::Batch::of(records))
+            .expect("the open's fence writes");
         committer.flush();
         Arc::new(committer.crashed())
     }
 
-    /// A record that does not decode refuses the start: a breaker's, or a sink's.
+    /// A record that does not decode refuses the start: a breaker's identity, or a sink's record.
     #[test]
     fn a_start_over_a_record_that_does_not_decode_is_refused() {
         let root = memo_root();
         for key in [
-            super::CheckpointKey::Breaker(0),
+            super::CheckpointKey::Identity(0),
             super::CheckpointKey::Sink(0),
         ] {
             let damaged = holding_records(vec![(key.clone(), vec![0xff, 0xff, 0xff])]);
@@ -1098,6 +1185,83 @@ mod tests {
                     Err(super::CheckpointError::Mismatch(_))
                 ),
                 "{key:?}"
+            );
+        }
+    }
+
+    /// A breaker's record that lacks one of its parts or its identity refuses the start, as do
+    /// parts no breaker claims and released guards that do not decode. Each names what is wrong.
+    #[test]
+    fn a_start_over_a_breakers_record_in_part_is_refused() {
+        use crate::interpreter::tile_operators::checkpoint::{FORMAT, encode};
+        let root = memo_root();
+        let mut identity = None;
+        assert!(super::walk_roots(
+            std::slice::from_ref(&root),
+            &mut |breaker| {
+                identity = Some(super::identity_of(breaker));
+            }
+        ));
+        let identity = identity.expect("the graph holds a breaker");
+        let identity_record = (
+            super::CheckpointKey::Identity(0),
+            encode("a test", &identity),
+        );
+        let released = (
+            super::CheckpointKey::Released(0),
+            encode("a test", &vec![first_row(); identity.roles.len()]),
+        );
+        let unkeyed = (super::CheckpointKey::unkeyed(0), vec![FORMAT]);
+        let part = |breaker| {
+            (
+                super::CheckpointKey::Part {
+                    breaker,
+                    part: super::Part::Key(vec![1]),
+                },
+                vec![FORMAT],
+            )
+        };
+        let cases = [
+            (vec![unkeyed.clone()], "none of its identity"),
+            (vec![released.clone()], "none of its identity"),
+            (vec![part(0)], "none of its identity"),
+            (
+                vec![identity_record.clone(), released.clone()],
+                "none of its unkeyed part",
+            ),
+            (
+                vec![identity_record.clone(), unkeyed.clone()],
+                "none of its released guards",
+            ),
+            (
+                vec![
+                    identity_record.clone(),
+                    released.clone(),
+                    unkeyed.clone(),
+                    part(7),
+                ],
+                "claims the parts",
+            ),
+            (
+                vec![
+                    identity_record.clone(),
+                    (super::CheckpointKey::Released(0), vec![0xff, 0xff, 0xff]),
+                    unkeyed.clone(),
+                ],
+                "released guards",
+            ),
+        ];
+        for (records, why) in cases {
+            let keys: Vec<super::CheckpointKey> =
+                records.iter().map(|(key, _)| key.clone()).collect();
+            let refused =
+                DurableRun::start(holding_records(records), 0, std::slice::from_ref(&root)).err();
+            assert!(
+                matches!(
+                    &refused,
+                    Some(super::CheckpointError::Mismatch(refusal)) if refusal.contains(why)
+                ),
+                "{keys:?}: {refused:?}"
             );
         }
     }
