@@ -11,7 +11,11 @@ large-error-threshold = 152
 #
 # `SolverVar` hashes and compares on its `uid` alone. Its telescope holds the scope's opaque set in
 # a `RefCell`, which no hash or comparison reads.
+#
+# A record trie dictionary compares only its coordinates and values. Caching their domain
+# coverage after construction cannot change the identity of a key containing the dictionary.
 ignore-interior-mutability = [
+    "cambra::interpreter::tiling::predicate::record_trie::Dictionary",
     "cambra::ccl::ty::WitnessId",
     "cambra::ccl::nominal::NominalDecl",
     "cambra::ccl::infer::solver::var::SolverVar",

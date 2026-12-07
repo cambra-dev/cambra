@@ -4,7 +4,7 @@
 use super::*;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind {
@@ -325,22 +325,34 @@ impl Coordinate {
 /// A dense, tile-local coordinate for a field without scalar interval cuts.
 /// The original column keeps the distinction between tagged tiles and boxed variants
 /// when a consumer asks for an ordinary predicate.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq)]
 struct Dictionary {
     indices: HashMap<Value, u64>,
     values: Tile,
-    /// Whether the occupied keys exhaust the original field domain.
-    universal: bool,
+    // shared-state-ok: caches only whether this immutable dictionary covers its field domain.
+    universal: OnceLock<bool>,
+}
+
+// A coverage query must leave the identity of the dictionary unchanged.
+impl PartialEq for Dictionary {
+    fn eq(&self, other: &Self) -> bool {
+        self.indices == other.indices && self.values == other.values
+    }
 }
 
 impl Dictionary {
     fn new(indices: HashMap<Value, u64>, values: Tile) -> Self {
-        let universal = Predicate::from_column_value(&values).is_true();
         Self {
             indices,
             values,
-            universal,
+            universal: OnceLock::new(),
         }
+    }
+
+    fn is_universal(&self) -> bool {
+        *self
+            .universal
+            .get_or_init(|| Predicate::from_column_value(&self.values).is_true())
     }
 
     /// Selection retains empty union arms for typed columns. A key dictionary
@@ -798,7 +810,7 @@ impl RecordTrie {
                 Some(dict) => {
                     edge.lo == Cut::UInt(0)
                         && edge.end == Cut::UInt(dict.indices.len() as u64)
-                        && dict.universal
+                        && dict.is_universal()
                 }
                 None => {
                     let (lo, end) = field.kind.bounds();
@@ -1150,6 +1162,43 @@ mod tests {
             .map(|id| Predicate::from_column_value(&keys(vec![id])))
             .collect();
         assert_eq!(Predicate::union_all(arms), expected);
+    }
+
+    #[test]
+    fn coverage_is_lazy_shared_and_independent_of_dictionary_equality() {
+        for (flags, expected) in [(vec![true, false], true), (vec![true], false)] {
+            let keys = Tile::record(HashMap::from([(
+                "nested".into(),
+                Tile::record(HashMap::from([(
+                    "flag".into(),
+                    Tile::Scalar(ColumnValue::Bools(flags)),
+                )])),
+            )]));
+            let queried = Predicate::from_column_value(&keys);
+            let fresh = Predicate::from_column_value(&keys);
+            let dictionary = |p: &Predicate| {
+                let Predicate::Record(RecordPredicate::Indexed(t)) = p else {
+                    panic!("expected indexed keys")
+                };
+                t.fields[0].dictionary.as_ref().unwrap().clone()
+            };
+            let dict = dictionary(&queried);
+            assert!(!queried.is_false());
+            assert!(dict.universal.get().is_none());
+
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        start.wait();
+                        assert_eq!(queried.is_true(), expected);
+                    });
+                }
+            });
+            assert_eq!(dict.universal.get(), Some(&expected));
+            assert_eq!(fresh, queried);
+            assert!(dictionary(&fresh).universal.get().is_none());
+        }
     }
 
     #[test]
