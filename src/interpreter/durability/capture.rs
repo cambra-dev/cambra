@@ -39,12 +39,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use super::CheckpointCommitter;
-use super::records::{Batch, CheckpointError, CheckpointKey, Lsn};
-use super::{BreakerRecord, Identity, SinkRecord, inputs_of};
+use super::records::{Batch, CheckpointError, CheckpointKey, Lsn, Removal};
+use super::{Identity, SinkRecord, inputs_of};
 use crate::interpreter::TileGuard;
+use crate::interpreter::tile_operators::Changes;
 use crate::interpreter::tile_operators::StoreCell;
 use crate::interpreter::tile_operators::checkpoint::encode;
-use crate::interpreter::tile_operators::{BreakingProducer, TileProducer};
+use crate::interpreter::tile_operators::{
+    BreakingProducer, KeyFilter, KeyedParts, Part, TileProducer,
+};
 
 /// What every capture of one durable run writes through, and where an operation's token resolves.
 pub(crate) struct Recorder {
@@ -206,6 +209,10 @@ pub(crate) struct Capture {
     // shared-state-ok: the durable run's count of operations on this breaker, which begins and
     // ends reach on any thread; no operator reads it.
     operations: Mutex<usize>,
+    /// How many copies and skips of the breaker have reached the point where a debug build may
+    /// check its parts ([`check_due`](Self::check_due)).
+    #[cfg(debug_assertions)]
+    checks: AtomicU64,
 }
 
 /// A store's group: the store and the breakers beneath it down to the next store, whose records
@@ -242,30 +249,66 @@ struct Last {
     copying: bool,
 }
 
-#[derive(PartialEq)]
 enum Recorded {
-    Breaker {
-        released: Vec<TileGuard>,
-        state: Vec<u8>,
-    },
+    Breaker(BreakerLast),
     Sink(SinkRecord),
 }
 
+/// What the storage holds of a breaker, as of its latest record.
+struct BreakerLast {
+    released: Vec<TileGuard>,
+    /// Whether the next copy writes every part: the storage holds no record of the breaker, or a
+    /// discarded copy took the breaker's changes.
+    rewrite: bool,
+    /// Every part as the latest record holds it, which a debug build compares with a fresh
+    /// encoding at some copies and skips ([`Capture::check_due`]).
+    #[cfg(debug_assertions)]
+    parts: HashMap<Part, Vec<u8>>,
+}
+
+/// A copy of a breaker, taken while it is held exclusively ([`copy`]).
+enum Copied {
+    /// The latest record still holds every part of the breaker and its released guards.
+    Unchanged,
+    /// What the batch writes: the identity on a copy of every part, the released guards where
+    /// they moved, the unkeyed part where it changed, the keyed parts that changed, and the keys of
+    /// the parts the breaker dropped, listed or named by the filters in `removals`, which the batch
+    /// applies before its writes.
+    Parts {
+        identity: bool,
+        released: Vec<TileGuard>,
+        released_moved: bool,
+        unkeyed: Option<Vec<u8>>,
+        put: KeyedParts,
+        delete: Vec<Vec<u8>>,
+        removals: Vec<KeyFilter>,
+    },
+}
+
 impl Capture {
-    /// The capture of the breaker at `key`, whose latest record holds `released` and `state`.
+    /// The capture of the breaker at `key`. With `recovered`, the storage holds a record of the
+    /// breaker, which released the guards `recovered` holds. Without, the next copy writes every
+    /// part.
     pub(super) fn breaker(
         recorder: &Arc<Recorder>,
         key: usize,
         identity: Identity,
-        released: Vec<TileGuard>,
-        state: Vec<u8>,
+        breaker: &dyn BreakingProducer,
+        recovered: Option<super::Recovered>,
     ) -> Arc<Self> {
+        let rewrite = recovered.is_none();
+        let released = recovered.unwrap_or_else(|| inputs_of(breaker));
         Arc::new(Self {
             recorder: recorder.clone(),
             key,
             of: Of::Breaker { identity },
             last: Mutex::new(Last {
-                record: Recorded::Breaker { released, state },
+                record: Recorded::Breaker(BreakerLast {
+                    released,
+                    rewrite,
+                    #[cfg(debug_assertions)]
+                    parts: encode_all(breaker),
+                }),
                 lsn: None,
                 deferred: Vec::new(),
                 copying: false,
@@ -273,6 +316,8 @@ impl Capture {
             group: OnceLock::new(),
             touched: AtomicBool::new(true),
             operations: Mutex::new(0),
+            #[cfg(debug_assertions)]
+            checks: AtomicU64::new(0),
         })
     }
 
@@ -293,6 +338,8 @@ impl Capture {
             group: OnceLock::new(),
             touched: AtomicBool::new(true),
             operations: Mutex::new(0),
+            #[cfg(debug_assertions)]
+            checks: AtomicU64::new(0),
         })
     }
 
@@ -437,17 +484,13 @@ impl Capture {
 
     /// Write the `copies` that differ from their breakers' latest records as one batch, and
     /// resolve `tokens` to the batch's LSN, or to an unchanged breaker's latest LSN. A copy
-    /// of `None` is a group member that [`copy_group`] found unchanged without copying it. With
-    /// [`Drain::Deferred`], resolve every deferred token of those breakers too: the caller holds
-    /// the one copied breaker exclusively from its copy through this call, so a token deferred on
-    /// it before this call rests on a change the copy holds. A group's copy releases each member
-    /// as it copies it, so it names its tokens instead ([`Operation::end_group`]).
-    fn write_copies(
-        &self,
-        copies: Vec<(Arc<Capture>, Option<Recorded>)>,
-        tokens: Vec<u64>,
-        drain: Drain,
-    ) {
+    /// of [`Copied::Unchanged`] writes nothing, and neither does a base equal to the latest
+    /// record. With [`Drain::Deferred`], resolve every deferred token of those breakers too: the
+    /// caller holds the one copied breaker exclusively from its copy through this call, so a
+    /// token deferred on it before this call rests on a change the copy holds. A group's copy
+    /// releases each member as it copies it, so it names its tokens instead
+    /// ([`Operation::end_group`]).
+    fn write_copies(&self, copies: Vec<(Arc<Capture>, Copied)>, tokens: Vec<u64>, drain: Drain) {
         let captures: Vec<Arc<Capture>> =
             copies.iter().map(|(capture, _)| capture.clone()).collect();
         debug_assert!(
@@ -461,39 +504,114 @@ impl Capture {
         );
         let mut lasts: Vec<MutexGuard<'_, Last>> =
             captures.iter().map(|capture| capture.last()).collect();
-        let mut batch = Vec::new();
+        let mut batch = Batch::default();
         let mut changed = Vec::new();
+        #[cfg(debug_assertions)]
+        let mut new_parts = Vec::new();
         let mut covering = None;
-        for (at, (capture, record)) in copies.into_iter().enumerate() {
-            let Some(record) = record.filter(|record| lasts[at].record != *record) else {
-                covering = covering.max(lasts[at].lsn);
-                continue;
-            };
-            let (Of::Breaker { identity, .. }, Recorded::Breaker { released, state }) =
-                (&capture.of, &record)
-            else {
+        for (at, (capture, copy)) in copies.into_iter().enumerate() {
+            let Of::Breaker { identity, .. } = &capture.of else {
                 unreachable!("a breaker's capture copies a breaker")
             };
-            batch.push((
-                CheckpointKey::Breaker(capture.key),
-                encode(
-                    "a breaker record",
-                    &BreakerRecord {
-                        identity: identity.clone(),
-                        state: state.clone(),
-                        released: released.clone(),
-                    },
-                ),
+            let (write_identity, released, released_moved, unkeyed, put, delete, removals) =
+                match copy {
+                    Copied::Unchanged => {
+                        covering = covering.max(lasts[at].lsn);
+                        continue;
+                    }
+                    Copied::Parts {
+                        identity,
+                        released,
+                        released_moved,
+                        unkeyed,
+                        put,
+                        delete,
+                        removals,
+                    } => (
+                        identity,
+                        released,
+                        released_moved,
+                        unkeyed,
+                        put,
+                        delete,
+                        removals,
+                    ),
+                };
+            #[cfg(debug_assertions)]
+            new_parts.push((
+                at,
+                removals.clone(),
+                unkeyed.clone(),
+                put.clone(),
+                delete.clone(),
             ));
-            changed.push((at, record));
+            batch
+                .removals
+                .extend(removals.into_iter().map(|covers| Removal {
+                    breaker: capture.key,
+                    covers,
+                }));
+            if write_identity {
+                batch.writes.push((
+                    CheckpointKey::Identity(capture.key),
+                    Some(encode("a breaker identity", identity)),
+                ));
+            }
+            if released_moved {
+                batch.writes.push((
+                    CheckpointKey::Released(capture.key),
+                    Some(encode("a breaker's released guards", &released)),
+                ));
+            }
+            if let Some(unkeyed) = unkeyed {
+                batch
+                    .writes
+                    .push((CheckpointKey::unkeyed(capture.key), Some(unkeyed)));
+            }
+            for (key, bytes) in put {
+                batch.writes.push((
+                    CheckpointKey::Part {
+                        breaker: capture.key,
+                        part: Part::Key(key),
+                    },
+                    Some(bytes),
+                ));
+            }
+            for key in delete {
+                batch.writes.push((
+                    CheckpointKey::Part {
+                        breaker: capture.key,
+                        part: Part::Key(key),
+                    },
+                    None,
+                ));
+            }
+            changed.push((at, released));
         }
         if !batch.is_empty() {
             let Some(lsn) = self.recorder.write(batch) else {
+                // Each refused copy took its breaker's changes, which the record its capture holds
+                // does not have, so the breaker's next copy writes every part.
+                for (at, _) in changed {
+                    if let Recorded::Breaker(last) = &mut lasts[at].record {
+                        last.rewrite = true;
+                    }
+                }
                 return;
             };
-            for (at, record) in changed {
-                lasts[at].record = record;
+            for (at, released) in changed {
+                let Recorded::Breaker(last) = &mut lasts[at].record else {
+                    unreachable!("a breaker's capture records a breaker")
+                };
+                last.released = released;
+                last.rewrite = false;
                 lasts[at].lsn = Some(lsn);
+            }
+            #[cfg(debug_assertions)]
+            for (at, removals, unkeyed, put, delete) in new_parts {
+                if let Recorded::Breaker(last) = &mut lasts[at].record {
+                    apply_copy(&mut last.parts, &removals, unkeyed.as_ref(), &put, &delete);
+                }
             }
             covering = covering.max(Some(lsn));
         }
@@ -508,6 +626,24 @@ impl Capture {
             self.recorder.resolve(token, covering);
         }
     }
+
+    /// Whether a debug build checks the breaker's recorded parts against a fresh encoding at this
+    /// copy or skip ([`check_parts`]): at the first, the second, the fourth, and so on. A check
+    /// encodes every part, so checking at every copy would cost a copy the whole state. A recorded
+    /// part that a missed change left stale stays stale until a later change rewrites it, so a
+    /// later check finds it unless such a change comes first.
+    #[cfg(debug_assertions)]
+    fn check_due(&self) -> bool {
+        (self.checks.fetch_add(1, Ordering::Relaxed) + 1).is_power_of_two()
+    }
+
+    /// Have the next copy write every part: a copy that took the breaker's changes was
+    /// discarded.
+    fn rebase(&self) {
+        if let Recorded::Breaker(last) = &mut self.last().record {
+            last.rewrite = true;
+        }
+    }
 }
 
 /// Which tokens [`Capture::write_copies`] resolves besides the ones it is given.
@@ -519,12 +655,146 @@ enum Drain {
     Given,
 }
 
-/// `breaker`'s issued releases and then its state. A breaker releases a region only once its
-/// state holds what it needs of it, so a state copied after the releases covers them.
-fn copy(breaker: &dyn BreakingProducer) -> Recorded {
+/// `breaker`'s issued releases and then the parts that changed since the latest record of
+/// `capture` ([`Checkpointed::take_changes`]), or every part where the storage holds no record to
+/// change. A breaker releases a region only once its state holds what it needs of it, so parts
+/// copied after the releases cover them. The caller holds `breaker` exclusively.
+///
+/// # Panics
+///
+/// In a debug build, at a copy that checks ([`Capture::check_due`]), where the parts the latest
+/// record holds, with this copy's applied, differ from a fresh encoding of every part
+/// ([`check_parts`]).
+fn copy(capture: &Capture, breaker: &dyn BreakingProducer) -> Copied {
     let released = inputs_of(breaker);
-    let state = breaker.checkpoint();
-    Recorded::Breaker { released, state }
+    let changes = breaker.take_changes();
+    let last = capture.last();
+    let Recorded::Breaker(recorded) = &last.record else {
+        unreachable!("a breaker's capture records a breaker")
+    };
+    let every = recorded.rewrite || matches!(changes, Changes::Every);
+    // A copy of every part removes every keyed record the storage holds of the breaker first, so a
+    // part the breaker dropped since does not stay.
+    let (put, delete, removals, unkeyed_changed) = match changes {
+        Changes::Since {
+            changed,
+            removed,
+            removed_where,
+            unkeyed,
+        } if !every => (changed, removed, removed_where, unkeyed),
+        _ => {
+            let every_key: KeyFilter = Arc::new(|_: &[u8]| true);
+            (breaker.keyed_parts(), Vec::new(), vec![every_key], true)
+        }
+    };
+    let released_moved = every || released != recorded.released;
+    if put.is_empty()
+        && delete.is_empty()
+        && removals.is_empty()
+        && !unkeyed_changed
+        && !released_moved
+    {
+        #[cfg(debug_assertions)]
+        if capture.check_due() {
+            check_parts(breaker, &recorded.parts);
+        }
+        return Copied::Unchanged;
+    }
+    #[cfg(debug_assertions)]
+    let mut checked = capture.check_due().then(|| recorded.parts.clone());
+    drop(last);
+    let unkeyed = unkeyed_changed.then(|| breaker.encode_unkeyed());
+    #[cfg(debug_assertions)]
+    if let Some(parts) = &mut checked {
+        apply_copy(parts, &removals, unkeyed.as_ref(), &put, &delete);
+        check_parts(breaker, parts);
+    }
+    Copied::Parts {
+        identity: every,
+        released,
+        released_moved,
+        unkeyed,
+        put,
+        delete,
+        removals,
+    }
+}
+
+/// Apply to `parts`, a debug build's copy of a breaker's latest record, a copy's writes in the
+/// order its batch applies them: the removals, the unkeyed part, the keyed parts, and the deletes.
+#[cfg(debug_assertions)]
+fn apply_copy(
+    parts: &mut HashMap<Part, Vec<u8>>,
+    removals: &[KeyFilter],
+    unkeyed: Option<&Vec<u8>>,
+    put: &KeyedParts,
+    delete: &[Vec<u8>],
+) {
+    parts.retain(|part, _| match part {
+        Part::Unkeyed => true,
+        Part::Key(key) => !removals.iter().any(|covers| covers(key)),
+    });
+    if let Some(unkeyed) = unkeyed {
+        parts.insert(Part::Unkeyed, unkeyed.clone());
+    }
+    for (key, bytes) in put {
+        parts.insert(Part::Key(key.clone()), bytes.clone());
+    }
+    for key in delete {
+        parts.remove(&Part::Key(key.clone()));
+    }
+}
+
+/// Every part of `breaker`, encoded.
+#[cfg(debug_assertions)]
+fn encode_all(breaker: &dyn BreakingProducer) -> HashMap<Part, Vec<u8>> {
+    breaker
+        .keyed_parts()
+        .into_iter()
+        .map(|(key, bytes)| (Part::Key(key), bytes))
+        .chain([(Part::Unkeyed, breaker.encode_unkeyed())])
+        .collect()
+}
+
+/// In a debug build, check that `parts` holds every part of `breaker` as a fresh encoding does,
+/// part by part ([`Checkpointed::same_part`]).
+///
+/// # Panics
+///
+/// Where a part differs, or `parts` holds a key the breaker does not or lacks one it does.
+#[cfg(debug_assertions)]
+fn check_parts(breaker: &dyn BreakingProducer, parts: &HashMap<Part, Vec<u8>>) {
+    let fresh = encode_all(breaker);
+    let differ: Vec<&Part> = fresh
+        .keys()
+        .chain(parts.keys())
+        .filter(|part| match (fresh.get(*part), parts.get(*part)) {
+            (Some(fresh), Some(recorded)) => !breaker.same_part(part, recorded, fresh),
+            _ => true,
+        })
+        .collect();
+    assert!(
+        differ.is_empty(),
+        "{}'s recorded parts are a fresh encoding of its state: {} recorded, {} fresh, differing \
+         {differ:?}",
+        breaker.name(),
+        parts.len(),
+        fresh.len()
+    );
+}
+
+/// [`copy`] where something touched `breaker` since its latest copy ([`Capture::touch`]), and
+/// [`Copied::Unchanged`] otherwise. The flag is cleared while no operation on the breaker is in
+/// flight and none can begin: a change made before it is in the copy, and one made after it
+/// touches the breaker again.
+fn copy_touched(capture: &Capture, breaker: &dyn BreakingProducer) -> Copied {
+    if capture.touched.swap(false, Ordering::SeqCst) {
+        copy(capture, breaker)
+    } else {
+        #[cfg(debug_assertions)]
+        verify_untouched(capture, breaker);
+        Copied::Unchanged
+    }
 }
 
 /// An entry of the operations running on a thread ([`OPERATIONS`]).
@@ -670,19 +940,21 @@ impl Operation {
     }
 
     /// End the operation on `breaker`. Where it was the last operation on the breaker in flight,
-    /// copy the breaker while holding the count's lock, and resolve every token left on it. Where
-    /// others are in flight, leave the token on the breaker for the copy the last of them takes.
-    /// A member of a store's group leaves its token with the store instead.
+    /// copy the breaker while holding the count's lock, and resolve every token left on it. The
+    /// copy is skipped where nothing touched the breaker since its latest copy ([`copy_touched`]);
+    /// every operation's begin touches its breaker. Where others are in flight, leave the token on
+    /// the breaker for the copy the last of them takes. A member of a store's group leaves its
+    /// token with the store instead.
     pub(crate) fn end(mut self, breaker: &dyn BreakingProducer) {
         let token = self.token;
         let capture = self.capture.clone();
         let operations = self.pop();
-        capture.touch();
         if Self::defer_to_group(&capture, token) {
-            // No other thread holds the member during the store's copy only once the count is
-            // zero, which the group's copy checks without waiting. A gate holds a release resting
-            // on the token until then, and a transaction drive's superseded rows wait behind
-            // such gates.
+            // The group's copy skips an untouched member reached through a shared handle, and
+            // finds no operation in flight on a member only once the count is zero, which it
+            // checks without waiting. A gate holds a release resting on the token until then, and
+            // a transaction drive's superseded rows wait behind such gates.
+            capture.touch();
             drop(operations);
             if let Some(store) = capture.group.get().and_then(|group| group.store.upgrade()) {
                 drop(store.try_write());
@@ -695,7 +967,7 @@ impl Operation {
         }
         // The count's lock stays held through the copy, so no operation begins during it.
         capture.write_copies(
-            vec![(capture.clone(), Some(copy(breaker)))],
+            vec![(capture.clone(), copy_touched(&capture, breaker))],
             vec![token],
             Drain::Deferred,
         );
@@ -729,11 +1001,13 @@ impl Operation {
             self.capture.write_copies(group, tokens, Drain::Given);
         } else {
             // The copies are discarded. An entry with a copy may be one whose flag this copy
-            // cleared, so its flag is set again. An entry without a copy kept its record, which
-            // its clear flag still describes.
-            for (capture, record) in &group {
-                if record.is_some() {
+            // cleared, so its flag is set again, and one whose changes this copy took, so its next
+            // copy is a base. An entry without a copy kept its record, which its clear flag still
+            // describes.
+            for (capture, copy) in &group {
+                if !matches!(copy, Copied::Unchanged) {
                     capture.touch();
+                    capture.rebase();
                 }
             }
             self.capture.last().deferred.extend(tokens);
@@ -753,24 +1027,23 @@ impl Operation {
             "a root's operations end with a copy, never deferring it"
         );
         let record = self.capture.sink_record(producer);
-        let recorded = Recorded::Sink(record);
-        if last.record != recorded {
-            let (Recorded::Sink(record), Recorded::Sink(before)) = (&recorded, &last.record) else {
-                unreachable!("a root's capture records a root")
-            };
+        let Recorded::Sink(before) = &last.record else {
+            unreachable!("a root's capture records a root")
+        };
+        if *before != record {
             debug_assert!(
                 record.released.subsumes(&before.released),
                 "a root's release only grows: {:?} after {:?}",
                 record.released,
                 before.released
             );
-            let Some(lsn) = self.capture.recorder.write(vec![(
+            let Some(lsn) = self.capture.recorder.write(Batch::of(vec![(
                 CheckpointKey::Sink(self.capture.key),
-                encode("a sink record", record),
-            )]) else {
+                Some(encode("a sink record", &record)),
+            )])) else {
                 return;
             };
-            last.record = recorded;
+            last.record = Recorded::Sink(record);
             last.lsn = Some(lsn);
         }
         self.capture.recorder.resolve(self.token, last.lsn);
@@ -794,13 +1067,13 @@ impl Drop for Operation {
 ///
 /// `shared` says whether `producer` is reached through a handle of its own: the store's borrow, or
 /// a shared breaker's handle, whose every call is an operation. A member reached that way whose
-/// [`Capture::touched`] flag is clear is entered as `None`, unchanged, without a copy. A member
+/// [`Capture::touched`] flag is clear is entered as [`Copied::Unchanged`] without a copy. A member
 /// that some other producer owns is copied every time: that owner's operations and the pulls
 /// through a fan-out above it reach it with no operation of its own.
 fn copy_group(
     producer: &dyn TileProducer,
     head: &Arc<Capture>,
-    group: &mut Vec<(Arc<Capture>, Option<Recorded>)>,
+    group: &mut Vec<(Arc<Capture>, Copied)>,
     shared: bool,
 ) -> bool {
     if producer.recurrence_of().is_some() || producer.store_read().is_some() {
@@ -822,18 +1095,12 @@ fn copy_group(
         if *operations > 0 {
             return false;
         }
-        // Cleared while no operation on the breaker is in flight and none can begin: a change
-        // made before it is in the copy, and one made after it touches the breaker again.
-        let touched = capture.touched.swap(false, Ordering::SeqCst);
-        let record = if touched || !shared {
-            Some(copy(breaker))
-        } else {
-            #[cfg(debug_assertions)]
-            verify_untouched(&capture, breaker);
-            None
-        };
+        if !shared {
+            capture.touch();
+        }
+        let copy = copy_touched(&capture, breaker);
         drop(operations);
-        group.push((capture, record));
+        group.push((capture, copy));
     }
     let mut complete = true;
     complete &= producer.try_visit_input_producers(&mut |_, input| {
@@ -842,35 +1109,48 @@ fn copy_group(
     complete
 }
 
-/// In a debug build, check that a fresh copy of each member the group's copy skips equals its
-/// latest record. A change that reaches a member without touching it fails here, at the end of the
-/// next borrow of the member's store.
+/// In a debug build, check that a fresh copy of each breaker a copy skips equals its latest
+/// record. A change that reaches a breaker without touching it fails here, at the breaker's next
+/// copy.
 #[cfg(debug_assertions)]
 fn verify_untouched(capture: &Capture, breaker: &dyn BreakingProducer) {
-    let fresh = Recorded::Breaker {
-        released: inputs_of(breaker),
-        state: breaker.checkpoint(),
+    // A refused write leaves the latest record behind the breaker, and the run ends at the
+    // refusal.
+    if capture.recorder.failure().is_some() {
+        return;
+    }
+    let last = capture.last();
+    let Recorded::Breaker(recorded) = &last.record else {
+        unreachable!("a breaker's capture records a breaker")
     };
     assert!(
-        capture.last().record == fresh,
-        "an untouched member's copy is its latest record: {}",
+        recorded.released == inputs_of(breaker),
+        "an untouched breaker's released guards are its latest record's: {}",
         breaker.name()
     );
+    if capture.check_due() {
+        check_parts(breaker, &recorded.parts);
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{Capture, Recorded, Recorder, as_issued, current};
+    use super::{Capture, Recorder, as_issued, current};
     use crate::interpreter::dispatcher::BreakerHandle;
+    use crate::interpreter::durability::gate::ReleaseGate;
     use crate::interpreter::durability::{CheckpointCommitter, Forwarder, Passed, identity_of};
+    use crate::interpreter::tile_operators::checkpoint::KeyChanges;
+    use crate::interpreter::tile_operators::checkpoint::{decode, decode_key, encode, encode_key};
     use crate::interpreter::tile_operators::test_helpers::two_levels_of_ints;
     use crate::interpreter::tile_operators::{
         Breaker, BreakingProducer, Checkpointed, InputId, ProducerBase, Store, StoreCell,
         TileProducer, impl_producer_base, share_breaker,
     };
+    use crate::interpreter::tile_operators::{Changes, KeyedParts, Part};
     use crate::interpreter::{Tile, TileGuard, Tiling};
 
     /// A breaker whose state is one number, which the test changes while it holds the breaker,
@@ -939,11 +1219,19 @@ mod tests {
     }
 
     impl Checkpointed for Counter {
-        fn checkpoint(&self) -> Vec<u8> {
+        fn encode_unkeyed(&self) -> Vec<u8> {
             self.value.load(Ordering::SeqCst).to_le_bytes().to_vec()
         }
 
-        fn restore(&self, _state: &[u8]) {
+        fn decode_parts(
+            &self,
+            _: &[u8],
+            _: KeyedParts,
+        ) -> Result<crate::interpreter::tile_operators::DecodedParts, String> {
+            unreachable!("no durable run restores a test breaker")
+        }
+
+        fn install_parts(&self, _: crate::interpreter::tile_operators::DecodedParts) {
             unreachable!("no durable run restores a test breaker")
         }
     }
@@ -1030,22 +1318,20 @@ mod tests {
         key: usize,
         breaker: &dyn BreakingProducer,
     ) -> Arc<Capture> {
-        Capture::breaker(
-            recorder,
-            key,
-            identity_of(breaker),
-            super::inputs_of(breaker),
-            breaker.checkpoint(),
-        )
+        Capture::breaker(recorder, key, identity_of(breaker), breaker, None)
     }
 
     /// The state member `at`'s latest record holds.
     fn recorded(group: &Group, at: usize) -> u64 {
-        let capture = group.member(at);
-        let Recorded::Breaker { state, .. } = &capture.last().record else {
-            unreachable!("a member's record is a breaker's")
-        };
-        u64::from_le_bytes(state.as_slice().try_into().unwrap())
+        recorded_value(&group.committer, at + 1)
+    }
+
+    /// The state the latest record of the counter at `key` holds.
+    fn recorded_value(committer: &CheckpointCommitter, key: usize) -> u64 {
+        let unkeyed = committer
+            .latest(&super::CheckpointKey::unkeyed(key))
+            .expect("the counter has a record");
+        u64::from_le_bytes(unkeyed.as_slice().try_into().unwrap())
     }
 
     fn recorder() -> (Arc<CheckpointCommitter>, Recorder) {
@@ -1060,7 +1346,10 @@ mod tests {
     fn a_covered_token_waits_for_its_lsn_to_be_durable() {
         let (committer, recorder) = recorder();
         let lsn = recorder
-            .write(vec![(super::CheckpointKey::Sink(0), vec![0])])
+            .write(super::Batch::of(vec![(
+                super::CheckpointKey::Sink(0),
+                Some(vec![0]),
+            )]))
             .expect("the committer takes the write");
         let token = recorder.token();
         assert_eq!(recorder.covered(token), None, "an unresolved token");
@@ -1732,10 +2021,463 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "an untouched member's copy is its latest record")]
+    #[should_panic(expected = "recorded parts are a fresh encoding of its state")]
     fn a_change_that_touches_nothing_fails_the_debug_check() {
         let group = Group::of(1);
         group.values[0].fetch_add(1, Ordering::SeqCst);
         group.idle_borrow();
+    }
+
+    /// The handle of the breaker `reader` reads.
+    fn handle_of(reader: &dyn TileProducer) -> BreakerHandle {
+        reader
+            .shared_breaker()
+            .cloned()
+            .expect("the reader shares its breaker")
+    }
+
+    /// A counter behind a shared handle, captured at key 0 of a durable run over `recorder`.
+    fn captured_counter(recorder: &Arc<Recorder>) -> (BreakerHandle, Arc<Capture>, Arc<AtomicU64>) {
+        let counter = Counter::over(Vec::new());
+        let value = counter.value.clone();
+        let handle = handle_of(&*share_breaker(counter));
+        let capture = capture(recorder, 0, &*handle);
+        assert!(handle.base().capture.set(capture.clone()).is_ok());
+        (handle, capture, value)
+    }
+
+    /// A gate over a counter's tiling holding a release that rests on the innermost operation.
+    fn gate_on_current() -> (ReleaseGate, TileGuard) {
+        let (_, tiling) = two_levels_of_ints();
+        let gate = ReleaseGate::new(tiling.empty_guard());
+        gate.issue(&tiling.universal_guard(), &tiling, current());
+        (gate, tiling.universal_guard())
+    }
+
+    /// An operation that ends while another on its breaker is in flight leaves its token on the
+    /// breaker. The last operation to end copies the breaker, so the token resolves to a record
+    /// that holds its change, and a gate passes on the release that rests on the token.
+    #[test]
+    fn the_last_operation_to_end_resolves_the_tokens_left_on_its_breaker() {
+        let (committer, recorder) = recorder();
+        let recorder = Arc::new(recorder);
+        let (handle, capture, value) = captured_counter(&recorder);
+        let outer = super::begin(&*handle).expect("the run captures the breaker");
+        let inner = super::begin(&*handle).expect("the run captures the breaker");
+        value.fetch_add(1, Ordering::SeqCst);
+        let (gate, released) = gate_on_current();
+        super::end(Some(inner), Some(&*handle));
+        assert!(
+            capture.deferred(),
+            "the outer operation keeps the copy waiting"
+        );
+        super::end(Some(outer), Some(&*handle));
+        assert!(!capture.deferred(), "the last end copies the breaker");
+        committer.flush();
+        assert_eq!(
+            gate.durable(|token| recorder.covered(token)),
+            Some(released),
+            "the token left on the breaker resolves to a durable record"
+        );
+        assert_eq!(
+            recorded_value(&committer, 0),
+            1,
+            "the record holds the change"
+        );
+    }
+
+    /// A wait returns once the latest record is durable. While an operation's copy is deferred,
+    /// the latest record misses that operation's change, so the wait declines at once.
+    #[test]
+    fn a_wait_for_durability_covers_the_latest_record_and_declines_while_a_copy_is_deferred() {
+        let (committer, recorder) = recorder();
+        let recorder = Arc::new(recorder);
+        let (handle, capture, value) = captured_counter(&recorder);
+        let outer = super::begin(&*handle).expect("the run captures the breaker");
+        let inner = super::begin(&*handle).expect("the run captures the breaker");
+        value.fetch_add(1, Ordering::SeqCst);
+        super::end(Some(inner), Some(&*handle));
+        assert!(
+            matches!(capture.wait_durable(), Ok(false)),
+            "a deferred copy declines the wait"
+        );
+        super::end(Some(outer), Some(&*handle));
+        assert!(!capture.deferred(), "the last end takes the copy");
+        assert!(committer.uncommitted() > 0, "the record is not durable yet");
+        assert!(matches!(capture.wait_durable(), Ok(true)));
+        assert_eq!(
+            committer.uncommitted(),
+            0,
+            "the wait returns once the record is durable"
+        );
+        assert_eq!(
+            recorded_value(&committer, 0),
+            1,
+            "the record holds the change"
+        );
+    }
+
+    /// An operation on a store's member leaves its token with the store, and the group's copy
+    /// finds another operation on the member in flight. That operation is cut short, and the run
+    /// drops the store. The drop copies the group, so the token resolves.
+    #[test]
+    fn dropping_a_store_once_its_members_operations_end_resolves_the_tokens_deferred_on_its_group()
+    {
+        let Group {
+            committer,
+            recorder,
+            cell,
+            handles,
+            values,
+        } = Group::of(1);
+        let head = cell.read().base().capture.get().cloned().unwrap();
+        let cut_short = super::begin(&*handles[0]).expect("the run captures the member");
+        let operation = super::begin(&*handles[0]).expect("the run captures the member");
+        values[0].fetch_add(1, Ordering::SeqCst);
+        let (gate, released) = gate_on_current();
+        super::end(Some(operation), Some(&*handles[0]));
+        assert!(
+            head.deferred(),
+            "the member's operation in flight keeps the group's copy waiting"
+        );
+        drop(cut_short);
+        drop(handles);
+        drop(cell);
+        head.retry();
+        committer.flush();
+        assert_eq!(
+            gate.durable(|token| recorder.covered(token)),
+            Some(released),
+            "the dropped group's token resolves to a durable record"
+        );
+        assert_eq!(
+            recorded_value(&committer, 1),
+            1,
+            "the record holds the change"
+        );
+    }
+
+    /// A group copy that finds a member busy discards the copy of a keyed member it took first,
+    /// whose changes that copy took. The member's next copy writes every part, so the change the
+    /// discarded copy took is written all the same.
+    #[test]
+    fn a_discarded_copy_of_a_keyed_member_writes_every_part_at_the_next_copy() {
+        let (committer, recorder) = recorder();
+        let recorder = Arc::new(recorder);
+        let keyed = Arc::new(Keyed::new(None));
+        keyed
+            .state
+            .lock()
+            .unwrap()
+            .0
+            .extend((0..10).map(|at| (at, at)));
+        let keyed_handle: BreakerHandle = keyed.clone();
+        let (busy_reader, busy, _) = shared_counter();
+        let cell = Store::cell(Box::new(Counter::over(vec![
+            Edge::boxed(EdgeKind::Reads(keyed_handle)),
+            busy_reader,
+        ])));
+        let head = {
+            let borrow = cell.read();
+            let store = borrow.untouched();
+            let head = capture(&recorder, 1, store.as_breaking().unwrap());
+            head.join(&cell, None);
+            assert!(store.base().capture.set(head.clone()).is_ok());
+            head
+        };
+        for (key, member) in [(0, &*keyed as &dyn BreakingProducer), (2, &*busy)] {
+            let capture = capture(&recorder, key, member);
+            capture.join(&cell, Some(head.clone()));
+            assert!(member.base().capture.set(capture).is_ok());
+        }
+        drop(cell.write());
+        committer.flush();
+        keyed.set(1, Some(77));
+        keyed.base().capture.get().unwrap().touch();
+        let operation = super::begin(&*busy);
+        drop(cell.write());
+        assert!(head.deferred(), "the copy found the busy member");
+        super::end(operation, Some(&*busy));
+        assert!(!head.deferred(), "the busy member's end copies the group");
+        committer.flush();
+        assert_eq!(recovered(&committer), keyed.map());
+        assert_eq!(recovered(&committer)[&1], 77);
+    }
+
+    /// A breaker whose state is a map from keys to counts over a collection of ints, one part per
+    /// key, and whose changes name the keys it set. `forget` names a key whose change it leaves
+    /// out.
+    struct Keyed {
+        base: ProducerBase,
+        // shared-state-ok: the test breaker's own state.
+        state: std::sync::Mutex<KeyedState>,
+        forget: Option<u64>,
+    }
+
+    /// A [`Keyed`]'s map and the changes it gathers.
+    type KeyedState = (BTreeMap<u64, u64>, Option<KeyChanges<u64>>);
+
+    fn one_level() -> Tiling {
+        use crate::interpreter::{BaseType, Extent};
+        Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::Scalar(Extent::Base(BaseType::Int)),
+        )
+    }
+
+    impl Keyed {
+        fn new(forget: Option<u64>) -> Self {
+            Self {
+                base: ProducerBase::unowned(Keyed::alloc_id(), &one_level()),
+                state: std::sync::Mutex::default(),
+                forget,
+            }
+        }
+
+        /// Set `at` to `value`, or remove it where `value` is `None`.
+        fn set(&self, at: u64, value: Option<u64>) {
+            let mut state = self.state.lock().unwrap();
+            let (map, changes) = &mut *state;
+            match value {
+                Some(value) => map.insert(at, value),
+                None => map.remove(&at),
+            };
+            if let Some(changes) = changes
+                && self.forget != Some(at)
+            {
+                match value {
+                    Some(_) => changes.change(at),
+                    None => changes.remove(at),
+                }
+            }
+        }
+
+        /// Remove every key below `bound`, recording the region rather than the keys.
+        fn drop_below(&self, bound: u64) {
+            let mut state = self.state.lock().unwrap();
+            let (map, changes) = &mut *state;
+            map.retain(|at, _| *at >= bound);
+            if let Some(changes) = changes {
+                changes.remove_where(Arc::new(move |key: &[u8]| decode_key::<u64>(key) < bound));
+            }
+        }
+
+        fn map(&self) -> BTreeMap<u64, u64> {
+            self.state.lock().unwrap().0.clone()
+        }
+    }
+
+    impl TileProducer for Keyed {
+        impl_producer_base!();
+
+        fn get_impl(&self, _: TileGuard) -> Tile {
+            self.tiling().empty_tile()
+        }
+
+        fn release_impl(&self, _: TileGuard) {}
+
+        fn visit_input_producers(&self, _: &mut dyn FnMut(&str, &dyn TileProducer)) {}
+
+        fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
+            Some(self)
+        }
+    }
+
+    impl Breaker for Keyed {
+        fn consume_impl(&self, _: InputId, _: TileGuard) {}
+
+        fn input_tiling(&self, _: InputId) -> Tiling {
+            self.tiling().clone()
+        }
+
+        fn input_released(&self, _: InputId) -> TileGuard {
+            self.tiling().empty_guard()
+        }
+
+        fn as_producer(&self) -> Option<&dyn BreakingProducer> {
+            Some(self)
+        }
+    }
+
+    impl BreakingProducer for Keyed {
+        fn complete(&self) -> TileGuard {
+            self.tiling().empty_guard()
+        }
+    }
+
+    impl Checkpointed for Keyed {
+        fn take_changes(&self) -> Changes {
+            let (values, changes) = &mut *self.state.lock().unwrap();
+            KeyChanges::take(changes, |at| encode("a test", &values[at]))
+        }
+
+        fn keyed_parts(&self) -> KeyedParts {
+            let state = self.state.lock().unwrap();
+            state
+                .0
+                .iter()
+                .map(|(at, value)| (encode_key(at), encode("a test", value)))
+                .collect()
+        }
+
+        fn encode_unkeyed(&self) -> Vec<u8> {
+            encode("a test", &())
+        }
+
+        fn decode_parts(
+            &self,
+            _: &[u8],
+            _: KeyedParts,
+        ) -> Result<crate::interpreter::tile_operators::DecodedParts, String> {
+            unreachable!("no durable run restores a test breaker")
+        }
+
+        fn install_parts(&self, _: crate::interpreter::tile_operators::DecodedParts) {
+            unreachable!("no durable run restores a test breaker")
+        }
+    }
+
+    /// A keyed breaker over keys `0..keys`, captured at key 0 of a durable run, with its first
+    /// record, of every part, durable.
+    fn keyed(keys: u64, forget: Option<u64>) -> (Arc<CheckpointCommitter>, Arc<Capture>, Keyed) {
+        let (committer, recorder) = recorder();
+        let breaker = Keyed::new(forget);
+        breaker
+            .state
+            .lock()
+            .unwrap()
+            .0
+            .extend((0..keys).map(|at| (at, at)));
+        let capture = capture(&Arc::new(recorder), 0, &breaker);
+        record(&capture, &breaker);
+        committer.flush();
+        (committer, capture, breaker)
+    }
+
+    /// Copy `breaker` as an operation's end does, whether or not something touched it.
+    fn record(capture: &Arc<Capture>, breaker: &Keyed) {
+        capture.touch();
+        capture.write_copies(
+            vec![(capture.clone(), super::copy_touched(capture, breaker))],
+            Vec::new(),
+            super::Drain::Given,
+        );
+    }
+
+    /// The map a recovery reads back from `committer`'s durable records of breaker 0.
+    fn recovered(committer: &CheckpointCommitter) -> BTreeMap<u64, u64> {
+        let records = committer.crashed().open(0).expect("the same program opens");
+        assert!(records.contains_key(&super::CheckpointKey::unkeyed(0)));
+        records
+            .into_iter()
+            .filter_map(|(key, bytes)| match key {
+                super::CheckpointKey::Part {
+                    breaker: 0,
+                    part: Part::Key(key),
+                } => Some((decode_key(&key), decode("a test", &bytes))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_parts_a_breaker_changed_recover_its_state() {
+        let (committer, capture, breaker) = keyed(1000, None);
+        for at in 0..10 {
+            breaker.set(at % 4, Some(at + 100));
+            if at % 3 == 0 {
+                breaker.set(at + 10, None);
+            }
+            record(&capture, &breaker);
+        }
+        committer.flush();
+        assert_eq!(recovered(&committer), breaker.map());
+    }
+
+    #[test]
+    fn a_copy_of_no_change_writes_nothing() {
+        let (committer, capture, breaker) = keyed(100, None);
+        breaker.set(1, Some(7));
+        record(&capture, &breaker);
+        committer.flush();
+        record(&capture, &breaker);
+        assert_eq!(
+            committer.uncommitted(),
+            0,
+            "an empty change set writes nothing"
+        );
+    }
+
+    /// A copy of a touched breaker that names no change writes nothing, and a copy after a change
+    /// of one key writes that key's part alone: neither the identity, which the first copy wrote,
+    /// nor the released guards, which have not moved.
+    #[test]
+    fn a_copy_encodes_the_changed_parts_alone() {
+        let (committer, capture, breaker) = keyed(100, None);
+        assert!(
+            committer
+                .latest(&super::CheckpointKey::Identity(0))
+                .is_some()
+                && committer
+                    .latest(&super::CheckpointKey::Released(0))
+                    .is_some(),
+            "the first copy writes the identity and the released guards"
+        );
+        let written = committer.written();
+        for _ in 0..5 {
+            record(&capture, &breaker);
+        }
+        assert_eq!(committer.written(), written);
+        assert_eq!(committer.uncommitted(), 0);
+        breaker.set(1, Some(7));
+        record(&capture, &breaker);
+        assert_eq!(
+            committer.written(),
+            written + encode("a test", &7u64).len(),
+            "the copy writes key 1's part alone"
+        );
+    }
+
+    /// A copy deletes the part of a key the breaker dropped, and a crash before that copy is
+    /// durable keeps the part.
+    #[test]
+    fn a_dropped_key_is_deleted_from_the_storage() {
+        let (committer, capture, breaker) = keyed(10, None);
+        breaker.set(5, None);
+        record(&capture, &breaker);
+        assert!(
+            recovered(&committer).contains_key(&5),
+            "the deletion is not durable"
+        );
+        committer.flush();
+        assert_eq!(recovered(&committer), breaker.map());
+        assert!(!recovered(&committer).contains_key(&5));
+    }
+
+    /// A region the breaker dropped is removed by its filter, a change of a key in it made before
+    /// the drop goes with it, and a key set again after the drop is written after the removal.
+    #[test]
+    fn a_dropped_region_is_removed_by_its_filter() {
+        let (committer, capture, breaker) = keyed(10, None);
+        breaker.set(2, Some(50));
+        breaker.drop_below(5);
+        breaker.set(3, Some(30));
+        record(&capture, &breaker);
+        committer.flush();
+        assert_eq!(
+            recovered(&committer),
+            BTreeMap::from([(3, 30), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9)])
+        );
+        assert_eq!(recovered(&committer), breaker.map());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "recorded parts are a fresh encoding of its state")]
+    fn a_change_left_out_of_the_change_set_fails_the_debug_check() {
+        let (_committer, capture, breaker) = keyed(10, Some(3));
+        breaker.set(1, Some(10));
+        breaker.set(3, Some(30));
+        record(&capture, &breaker);
     }
 }
