@@ -798,11 +798,9 @@ impl DataSink for HttpServerSharedState {
     /// lock, then releases the lock and sends each response outside of it so that
     /// HTTP I/O does not block other threads waiting on the pending map.
     fn process(&self, tile: &Tile) {
+        debug_assert!(!tile.holds_deleted_rows(), "a sink receives only live rows");
         let Tile::DataFunction {
-            domain,
-            codomain,
-            deleted,
-            ..
+            domain, codomain, ..
         } = tile
         else {
             debug!("HttpServerSharedState::process: expected a collection, got {tile:?}");
@@ -816,10 +814,7 @@ impl DataSink for HttpServerSharedState {
         let ready: Vec<usize> = indices
             .iter()
             .enumerate()
-            .filter_map(|(row, key)| {
-                (!deleted.contains(row) && complete.contains_path(&[Value::UInt(*key)]))
-                    .then_some(row)
-            })
+            .filter_map(|(row, key)| complete.contains_path(&[Value::UInt(*key)]).then_some(row))
             .collect();
         let responses = materialize_collections(codomain.select_rows(&ready));
         assert_eq!(
