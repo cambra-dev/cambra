@@ -1318,6 +1318,23 @@ impl TileOperator for MakeRecord {
         self.subscribe_record(RecordRead::Fields, consumer, cx)
     }
 
+    fn pending_record_fields(&self) -> Option<PendingRecordFields> {
+        let mut pending = HashSet::new();
+        for (name, input) in self.names.iter().zip(&self.inputs) {
+            if let Some(fields) = input.pending_record_fields() {
+                pending.extend(
+                    fields
+                        .0
+                        .into_iter()
+                        .map(|path| std::iter::once(name.clone()).chain(path).collect()),
+                );
+            } else if input.keys_arrive_by_push() {
+                pending.insert(vec![name.clone()]);
+            }
+        }
+        Some(PendingRecordFields(pending))
+    }
+
     fn subscribe_record(
         self: Arc<Self>,
         read: RecordRead,

@@ -5,6 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::ccl::FieldKey;
 use crate::interpreter::CurryLevel;
+use crate::interpreter::tile_operators::PendingRecordFields;
 use crate::interpreter::{Consumer, DataSourceDomainExtentImpl, Projection, dispatcher::Landing};
 
 // The shared consumers this thread is notifying, by address, which `notify_shared` checks a
@@ -892,19 +893,16 @@ pub(crate) fn whole_once_complete(
     fields: Vec<(smol_str::SmolStr, bool)>,
     consumer: Box<dyn Consumer>,
 ) -> Box<dyn Consumer> {
-    let delivered = fields.iter().map(|(_, arrives)| !arrives).collect();
     Box::new(WholeOnceComplete {
-        names: fields.into_iter().map(|(name, _)| name).collect(),
-        delivered: Mutex::new(delivered),
+        pending: Mutex::new(PendingRecordFields::from_pushed_fields(fields)),
         consumer,
     })
 }
 
 struct WholeOnceComplete {
-    names: Vec<smol_str::SmolStr>,
-    // shared-state-ok: which of the record's fields have delivered, set by each field's
-    // notification on any worker thread; what crosses it is one flag per field, never a tile.
-    delivered: Mutex<Vec<bool>>,
+    // shared-state-ok: independent input workers remove delivered field paths;
+    // this records notifications only and holds no tile.
+    pending: Mutex<PendingRecordFields>,
     consumer: Box<dyn Consumer>,
 }
 
@@ -915,14 +913,9 @@ impl Consumer for WholeOnceComplete {
             return;
         }
         let complete = {
-            let mut delivered = self
-                .delivered
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for (name, field) in self.names.iter().zip(delivered.iter_mut()) {
-                *field |= region.field(name) != Projection::Nothing;
-            }
-            delivered.iter().all(|field| *field)
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            pending.observe(region);
+            pending.is_ready()
         };
         if complete {
             self.consumer.notify(region, landing);

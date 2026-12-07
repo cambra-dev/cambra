@@ -141,9 +141,8 @@ EXPECTED_EXCEPTIONS = [
     # predicates, never a tile.
     ("src/interpreter/notifications.rs", "shared cell of `Delivered`"),
     ("src/interpreter/notifications.rs", "shared cell of `AlignedDelivered`"),
-    # `WholeOnceComplete::delivered`: which of a record's fields have delivered, set by each
-    # field's notification. What crosses it is one flag per field, never a tile.
-    ("src/interpreter/notifications.rs", "cell of `Vec<bool>`"),
+    # Whole-record notification handlers remember only outstanding field paths.
+    ("src/interpreter/notifications.rs", "cell of `PendingRecordFields`"),
     # `MemoProducer::reading_input`: held shared by each consume while it reads the input and
     # exclusively by a release of the input, so a release waits for the consumes in flight. It
     # guards no data.
