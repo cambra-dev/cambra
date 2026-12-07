@@ -631,7 +631,7 @@ impl TileOperator for MapExtractAggregate {
             self.input
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), consumer, cx);
-        Box::new(MapExtractAggregateProducer {
+        forwarding_subscription(MapExtractAggregateProducer {
             base: ProducerBase::new(
                 MapExtractAggregateProducer::alloc_id(),
                 self.tiling(),
@@ -725,7 +725,7 @@ impl TileProducer for MapExtractAggregateProducer {
         released_over_keys(self, &*self.input, self.input.tiling().levels())
     }
 
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         self.release_impl(guard);
     }
 

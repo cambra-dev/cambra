@@ -72,7 +72,7 @@ impl TileOperator for PermuteRecordDomain {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        Box::new(PermuteRecordDomainProducer {
+        forwarding_subscription(PermuteRecordDomainProducer {
             base: ProducerBase::new(
                 PermuteRecordDomainProducer::alloc_id(),
                 self.tiling(),
@@ -193,7 +193,7 @@ impl TileProducer for PermuteRecordDomainProducer {
         )
     }
 
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         assert!(
             guard.check_from(self.tiling()),
             "{guard:?} vs {:?}",
@@ -570,7 +570,7 @@ impl TileOperator for FlattenTupleDomain {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        Box::new(FlattenTupleDomainProducer {
+        forwarding_subscription(FlattenTupleDomainProducer {
             base: ProducerBase::new(
                 FlattenTupleDomainProducer::alloc_id(),
                 self.tiling(),
@@ -667,7 +667,7 @@ impl TileProducer for FlattenTupleDomainProducer {
         })
     }
 
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         assert!(
             guard.check_from(self.tiling()),
             "{guard:?} vs {:?}",
@@ -1841,6 +1841,8 @@ mod projection_tests {
             permutation: vec![1, 2, 0],
         };
         rotated.input.release(field_is(2, 9, 3));
+        // This fixture injects the input release directly, before the reader subscribes.
+        let rotated = forwarding_subscription(rotated);
         assert_eq!(rotated.obsolete_guard(), field_is(1, 9, 3));
         rotated.release(field_is(0, 1, 3));
         assert_eq!(

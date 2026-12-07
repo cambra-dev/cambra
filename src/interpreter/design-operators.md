@@ -819,7 +819,10 @@ region prevents the shared input from reclaiming it.
 `release_impl` must honor or reject the incoming guard. A subscription that owns a release
 allocates its local record on first use. A forwarding operator reports the input’s release
 in output coordinates. Its ordinary read can use the tile that the input already filtered.
-Debug contract checks and active probes can still ask for the reported release. Operators that only
+In debug builds a subscription checks its reported release against the cumulative output releases,
+including the release inherited on subscription and permanently deleted output keys. It records
+a request before forwarding and samples the reported guard before checking the authorization.
+Active probes can also ask for the reported release. Operators that only
 support whole-value release use `TileGuard::expect_universal_or_empty` to reject partial guards
 at release time, even if no subsequent pull would exercise the `get` postcondition.
 
@@ -2638,8 +2641,8 @@ Dropped input-row guards, Converse correlations, zip presence and nested source-
 remain on their canonical operators. Reads record newly discovered rows without releasing inputs.
 Consumption and native release callbacks reclaim retained state. Repeated and empty release
 deliveries also run native reclamation, because a later read can discover additional rows belonging
-to a region already released. Fan-out intersections suppress unchanged upstream releases at shared
-and cyclic boundaries.
+to a region already released. An ordinary fan-out forwards one empty callback after a new input pull if the shared
+release stays unchanged. A cyclic fan-out stops an unchanged release at the recurrence.
 
 ## Concurrent native consumption
 

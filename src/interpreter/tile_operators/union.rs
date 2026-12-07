@@ -593,7 +593,7 @@ impl TileOperator for UnionOperator {
                 }
             })
             .collect();
-        Box::new(UnionProducer {
+        forwarding_subscription(UnionProducer {
             base: ProducerBase::new(UnionProducer::alloc_id(), self.tiling(), self.clone(), cx),
             inputs: input_producers,
             tags: self.tags.clone(),
@@ -1009,7 +1009,7 @@ impl TileProducer for UnionProducer {
         released.closed_over(self.tiling())
     }
 
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         if self.flat {
             release_over_keys(self, guard, self.tiling().levels());
         } else {

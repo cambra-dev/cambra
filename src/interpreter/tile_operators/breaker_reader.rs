@@ -5,7 +5,7 @@ use crate::interpreter::dispatcher::BreakerHandle;
 pub(crate) fn share_breaker(producer: impl BreakingProducer + 'static) -> Box<dyn TileProducer> {
     let tiling = producer.tiling().clone();
     let handle: BreakerHandle = Arc::new(producer);
-    Box::new(BreakerReader {
+    forwarding_subscription(BreakerReader {
         base: ProducerBase::unowned(BreakerReader::alloc_id(), &tiling),
         handle,
     })
@@ -36,7 +36,7 @@ impl TileProducer for BreakerReader {
     fn obsolete_guard(&self) -> TileGuard {
         self.handle.obsolete_guard()
     }
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         self.release_impl(guard);
     }
     fn release_impl(&self, guard: TileGuard) {

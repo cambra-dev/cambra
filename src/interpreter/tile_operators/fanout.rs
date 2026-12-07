@@ -77,6 +77,9 @@ pub(crate) struct FanOutShared {
     /// hold the intersection back at a frontier no one is waiting on. Within one version every
     /// subscription is made before any data flows, so this is the empty guard then.
     released: TileGuard,
+    /// An ordinary input pull may discover more rows inside a previously released group.
+    // shared-state-ok: set by the slot completing a shared input pull, cleared by its release callback.
+    read_since_release: std::sync::atomic::AtomicBool,
     /// The slots a version handover found dead, with the readers they served, so that a
     /// subscriber replacing one starts at that reader's release
     /// ([`FanOutSlot::subscribe`]). They hold the reclamation intersection back until the
@@ -640,6 +643,7 @@ impl FanOut {
             producer: None,
             slots: Vec::new(),
             released: tiling.empty_guard(),
+            read_since_release: false.into(),
             retired: None,
             reentrancy,
 
@@ -1235,6 +1239,22 @@ struct FanOutProducer {
 }
 
 impl FanOutProducer {
+    fn slot_withheld(&self, after_input_pull: bool) -> TileGuard {
+        let obsolete = self.obsolete_guard();
+        let shared = self.shared();
+        let shared = shared.read().unwrap_or_else(PoisonError::into_inner);
+        if after_input_pull && !shared.released.is_empty() {
+            shared
+                .read_since_release
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let index = self.index();
+        match shared.slots[index].current_values {
+            true => obsolete.union(&shared.slots[index].release),
+            false => obsolete,
+        }
+    }
+
     /// This producer's current slot number.
     fn index(&self) -> usize {
         self.slot.load(std::sync::atomic::Ordering::Relaxed)
@@ -1250,7 +1270,7 @@ impl TileProducer for FanOutProducer {
 
     /// Record the release as the reader gave it. The release delivered to `release_impl`
     /// can already include the keys this reader inherited.
-    fn release(&self, obsolete_guard: TileGuard) {
+    fn forward_release(&self, obsolete_guard: TileGuard) {
         if !self.named {
             accumulate_release(self, obsolete_guard);
             return;
@@ -1430,14 +1450,7 @@ impl TileProducer for FanOutProducer {
     /// [`get_impl`](Self::get_impl) removes from every answer. Any other slot's release guard is
     /// its obsolete guard.
     fn withheld_guard(&self) -> TileGuard {
-        let obsolete = self.obsolete_guard();
-        let shared = self.shared();
-        let shared = shared.read().unwrap_or_else(PoisonError::into_inner);
-        let index = self.index();
-        match shared.slots[index].current_values {
-            true => obsolete.union(&shared.slots[index].release),
-            false => obsolete,
-        }
+        self.slot_withheld(false)
     }
 
     /// A cyclic fan-out reads its input whole ([`get_impl`](Self::get_impl)); any other pulls
@@ -1473,7 +1486,7 @@ impl TileProducer for FanOutProducer {
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
                     .get(projection.guard(self.tiling()));
-                answer.remove_guarded(self.withheld_guard());
+                answer.remove_guarded(self.slot_withheld(true));
                 answer.restrict_to(&projection, self.tiling());
                 return answer;
             }
@@ -1591,20 +1604,30 @@ fn release_shared(shared_rc: &Arc<RwLock<FanOutShared>>) {
         return;
     };
     let intersection = guards.fold(first.clone(), |guard, other| guard.intersect(other));
-    if intersection == shared.released {
-        return;
-    }
-    shared.released = intersection.clone();
+    let read = *shared.read_since_release.get_mut();
+    *shared.read_since_release.get_mut() = false;
+    let release = if intersection == shared.released {
+        // An ordinary input may have discovered more members of a released group.
+        // An empty callback reclaims them without widening the shared release.
+        // At a recurrence an unchanged guard must stop the release cycle.
+        if !read || shared.reentrancy.is_some() {
+            return;
+        }
+        None
+    } else {
+        shared.released = intersection.clone();
+        Some(intersection)
+    };
     let input = shared.producer.clone();
     drop(shared);
     match input {
         Some(Inner::Owned(producer)) => {
-            producer
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .release(intersection);
+            let producer = producer.write().unwrap_or_else(PoisonError::into_inner);
+            producer.release(release.unwrap_or_else(|| producer.tiling().empty_guard()));
         }
-        Some(Inner::Store(cell)) => cell.release(intersection),
+        Some(Inner::Store(cell)) => {
+            cell.release(release.expect("an unchanged cyclic release stops at the store"))
+        }
         None => {}
     }
 }

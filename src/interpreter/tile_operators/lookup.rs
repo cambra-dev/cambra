@@ -224,7 +224,7 @@ impl TileOperator for CheckedLookup {
                 cx,
             )),
         };
-        Box::new(CheckedLookupProducer {
+        forwarding_subscription(CheckedLookupProducer {
             dropped_rows: Default::default(),
             base: ProducerBase::new(
                 CheckedLookupProducer::alloc_id(),
@@ -474,7 +474,7 @@ impl TileProducer for CheckedLookupProducer {
         released_over_keys(self, &**positions, self.tiling().levels())
     }
 
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         release_over_keys(self, guard, self.tiling().levels());
     }
 
@@ -735,7 +735,7 @@ impl TileOperator for Lookup {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        Box::new(LookupProducer {
+        forwarding_subscription(LookupProducer {
             base: ProducerBase::new(LookupProducer::alloc_id(), self.tiling(), self.clone(), cx),
             input: self.input.clone().subscribe(
                 self.input.tiling().universal_guard(),
@@ -906,7 +906,7 @@ impl TileProducer for LookupProducer {
     fn obsolete_guard(&self) -> TileGuard {
         released_over_keys(self, &*self.input, self.level.index())
     }
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         release_over_keys(self, guard, self.level.index());
     }
 

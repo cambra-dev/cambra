@@ -309,7 +309,7 @@ impl TileOperator for VariantWrap {
             consumer_keeping_keys_if(keeps_keys, consumer),
             cx,
         );
-        Box::new(VariantWrapProducer {
+        forwarding_subscription(VariantWrapProducer {
             base: ProducerBase::new(
                 VariantWrapProducer::alloc_id(),
                 self.tiling(),
@@ -371,7 +371,7 @@ impl TileProducer for VariantWrapProducer {
             let held = crate::interpreter::TileRows::new(payload)
                 .whole_value_selection(Tile::has_materializable_row);
             match self.level.enclosing() {
-                None if !tile.is_terminal() || self.obsolete_guard().is_universal() => {
+                None if !tile.is_terminal() || self.input.obsolete_guard().is_universal() => {
                     return self.tiling().empty_tile();
                 }
                 None => {
@@ -407,7 +407,7 @@ impl TileProducer for VariantWrapProducer {
         // so, as a released collection's statement does.
         if self.level == CurryLevel::OUTERMOST
             && matches!(self.tiling(), Tiling::Union(_))
-            && self.obsolete_guard().is_universal()
+            && self.input.obsolete_guard().is_universal()
         {
             let mut released = self.tiling().empty_tile();
             released.map_level_predicates(&mut |_, _| Predicate::True);
@@ -430,6 +430,14 @@ impl TileProducer for VariantWrapProducer {
         tile
     }
 
+    fn accepts_arm_release(&self, tag: &FieldKey, payload: &TileGuard) -> bool {
+        tag == &self.tag
+            && (payload.is_universal()
+                || payload.is_empty()
+                || matches!(payload, TileGuard::Function(FunctionGuard::Domain(_)))
+                    && self.input.tiling().is_data_function())
+    }
+
     fn obsolete_guard(&self) -> TileGuard {
         including_local_release(
             self,
@@ -442,7 +450,7 @@ impl TileProducer for VariantWrapProducer {
         )
     }
 
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         assert!(guard.check_from(self.tiling()));
         let guard = TileGuard::flatten_or(vec![guard]);
         let payload = onto_wrapped_arm(
@@ -568,7 +576,7 @@ fn in_union_arm(guard: TileGuard, level: usize, tag: &FieldKey, union: &Tiling) 
     let Tiling::Union(arms) = union.values_at(CurryLevel::new(level)) else {
         unreachable!()
     };
-    crate::interpreter::tiling::through_standing_levels(guard, level, union, &mut |payload| {
+    let mut embed = |payload: TileGuard| {
         TileGuard::Union(arms.map(|name, layout| {
             if name == tag {
                 payload.clone()
@@ -576,7 +584,11 @@ fn in_union_arm(guard: TileGuard, level: usize, tag: &FieldKey, union: &Tiling) 
                 layout.empty_guard()
             }
         }))
-    })
+    };
+    if level == 0 {
+        return embed(guard);
+    }
+    crate::interpreter::tiling::through_standing_levels(guard, level, union, &mut embed)
 }
 
 /// The read-dual of [`VariantWrap`]: projects one arm out of a tagged-union
@@ -733,7 +745,7 @@ impl TileOperator for VariantProject {
             consumer_keeping_keys_if(keeps_keys, consumer),
             cx,
         );
-        Box::new(VariantProjectProducer {
+        forwarding_subscription(VariantProjectProducer {
             base: ProducerBase::new(
                 VariantProjectProducer::alloc_id(),
                 self.tiling(),
@@ -862,19 +874,25 @@ impl TileProducer for VariantProjectProducer {
         including_local_release(self, inherited)
     }
 
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         let input = self.input.tiling();
         if self.has_matching_arm_layout() {
             assert!(guard.check_from(self.tiling()));
             let upstream = in_union_arm(guard.clone(), input.levels(), &self.tag, input);
             // A breaker's retained keys minus a field inside one tagged payload can
             // leave part of a keyed row, which its dispatcher projection cannot name.
-            if !input.is_data_function() || Projection::of(&upstream).is_ok() {
+            if (input.is_data_function() && Projection::of(&upstream).is_ok())
+                || self.input.accepts_arm_release(&self.tag, &guard)
+            {
                 self.input.release(upstream);
                 return;
             }
         }
-        release_over_keys(self, guard, input.levels());
+        if input.is_data_function() {
+            release_over_keys(self, guard, input.levels());
+        } else {
+            accumulate_release(self, guard);
+        }
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
@@ -1083,7 +1101,7 @@ impl TileOperator for VariantIs {
             consumer_keeping_keys_if(keeps_keys, consumer),
             cx,
         );
-        Box::new(VariantIsProducer {
+        forwarding_subscription(VariantIsProducer {
             base: ProducerBase::new(
                 VariantIsProducer::alloc_id(),
                 &self.base.tiling,
@@ -1161,7 +1179,7 @@ impl TileProducer for VariantIsProducer {
         tile
     }
 
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         assert!(
             guard.check_from(self.tiling()),
             "{guard:?} vs {:?}",
@@ -1846,6 +1864,64 @@ mod tests {
             [vec![Value::UInt(1)]]
         );
         assert_eq!(remaining.deepest_values(), &Tile::from_ints(vec![11]));
+    }
+
+    #[test]
+    fn a_partial_release_of_a_bare_constant_arm_leaves_the_other_item() {
+        let some = FieldKey::Name("some".into());
+        let arms = some_of_a_collection();
+        let extent = arms.get(&some).unwrap().clone();
+        let collection = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::from_ints(vec![10, 11])),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let layout = arms.map(|_, extent| Tiling::from_extent(extent));
+        let constant = Constant::collection(
+            wrap_variant_tile(collection, &some, &layout),
+            Tiling::Union(layout),
+        );
+        let project = Arc::new(VariantProject::new(Arc::new(constant), some, extent));
+        let all = project.tiling().universal_guard();
+        let reader = project.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        reader.release(TileGuard::Function(FunctionGuard::Domain(
+            Predicate::point(Value::UInt(0)),
+        )));
+        let mut rest = reader.get(all);
+        rest.compact();
+        assert_eq!(rest.paths_at(CurryLevel::OUTERMOST), [vec![Value::UInt(1)]]);
+        assert_eq!(rest.deepest_values(), &Tile::from_ints(vec![11]));
+    }
+
+    #[test]
+    fn retiring_a_bare_wrapped_payload_retires_only_its_active_tag() {
+        let some = FieldKey::Name("some".into());
+        let arms = some_of_a_collection();
+        let payload =
+            Constant::from_bindings(Value::Function(vec![]), arms.get(&some).unwrap().clone());
+        let wrap = Arc::new(VariantWrap::new_at(
+            Arc::new(payload),
+            some.clone(),
+            arms,
+            CurryLevel::OUTERMOST,
+        ));
+        let all = wrap.tiling().universal_guard();
+        let Tiling::Union(arms) = wrap.tiling() else {
+            unreachable!()
+        };
+        let active = TileGuard::Union(arms.map(|tag, layout| {
+            if tag == &some {
+                layout.universal_guard()
+            } else {
+                layout.empty_guard()
+            }
+        }));
+        let reader = wrap.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        assert!(reader.get(all.clone()).union_arm_at(0).is_some());
+        reader.release(active.clone());
+        assert_eq!(reader.obsolete_guard(), active);
+        assert!(reader.get(all).union_arm_at(0).is_none());
     }
 
     /// `VariantWrap` is domain-preserving, so output position `d` is payload
@@ -2604,7 +2680,7 @@ mod variant_projection_tests {
         fn get_impl(&self, guard: TileGuard) -> Tile {
             self.input.get_impl(guard)
         }
-        fn release(&self, guard: TileGuard) {
+        fn forward_release(&self, guard: TileGuard) {
             if guard == self.guard {
                 self.entered.send(()).unwrap();
                 self.resume

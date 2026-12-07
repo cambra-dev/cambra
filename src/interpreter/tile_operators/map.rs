@@ -352,7 +352,7 @@ impl TileOperator for MapResult {
             self.input
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), input_consumer, cx);
-        Box::new(MapResultProducer {
+        forwarding_subscription(MapResultProducer {
             dropped_rows: Default::default(),
             base: ProducerBase::new(
                 MapResultProducer::alloc_id(),
@@ -478,6 +478,13 @@ impl MapResultProducer {
         let dropped = input_tile.deleted_keys_guard();
         input_tile.compact();
         if let Some(dropped) = dropped {
+            #[cfg(debug_assertions)]
+            self.base
+                .authorize_release(&crate::interpreter::tiling::through_shared_levels(
+                    dropped.clone(),
+                    self.level.index(),
+                    self.tiling(),
+                ));
             self.dropped_rows.remember(dropped);
         }
         // The function's deleted keys are keys it does not hold: `Restrict` marks the keys its
@@ -864,7 +871,7 @@ impl TileProducer for MapResultProducer {
         released_over_keys(self, &*self.input, self.level.index())
     }
 
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         if self.level == CurryLevel::OUTERMOST {
             accumulate_release(self, guard);
         } else {

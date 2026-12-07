@@ -1354,7 +1354,13 @@ fn subsumes_at(guard: Option<&TileGuard>, other: &TileGuard, above: &[Predicate]
         None => parts.domain.clone(),
     };
     match other {
-        TileGuard::Function(FunctionGuard::Domain(keys)) => whole.subsumes(&beyond(keys, above)),
+        TileGuard::Function(FunctionGuard::Domain(keys)) => {
+            let needed = beyond(keys, above);
+            whole.subsumes(&needed)
+                || matches!(parts.codomain.as_ref(),
+                Some(TileGuard::Function(FunctionGuard::Domain(children)))
+                if children.subsumes(&needed.minus(&whole).descend(1)))
+        }
         TileGuard::Function(FunctionGuard::Codomain(inner)) => {
             let mut deeper = above.to_vec();
             deeper.push(whole);
@@ -1710,6 +1716,19 @@ mod tests {
         fn under(path: &[u64], here: Predicate) -> Predicate {
             let path: Vec<Value> = path.iter().map(|&k| Value::UInt(k)).collect();
             Predicate::qualified(Predicate::exactly(&path), here)
+        }
+
+        #[test]
+        fn complementary_child_ranges_can_cover_a_parent_across_qualified_arms() {
+            let low = Predicate::at_or_below(Value::UInt(2));
+            let high = Predicate::True.minus(&low);
+            let ranges = Predicate::qualified(keys(&[1, 2]), low)
+                .union(&Predicate::qualified(keys(&[1]), high));
+            let guard = TileGuard::Function(FunctionGuard::Codomain(Box::new(
+                TileGuard::Function(FunctionGuard::Domain(ranges)),
+            )));
+            assert!(guard.subsumes(&domain(keys(&[1]))));
+            assert!(!guard.subsumes(&domain(keys(&[2]))));
         }
 
         /// Two domain guards compare as their predicates.

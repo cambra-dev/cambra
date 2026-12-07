@@ -594,7 +594,7 @@ impl TileOperator for MapDomain {
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         // Every level's keys stand.
-        Box::new(MapDomainProducer {
+        forwarding_subscription(MapDomainProducer {
             base: ProducerBase::new(
                 MapDomainProducer::alloc_id(),
                 self.tiling(),
@@ -664,7 +664,7 @@ impl TileProducer for MapDomainProducer {
         )
     }
 
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         self.release_impl(guard);
     }
 
@@ -795,7 +795,7 @@ impl TileOperator for Uncurry {
             Box::new(move |region| paired(region, level)),
             consumer,
         );
-        Box::new(UncurryProducer {
+        forwarding_subscription(UncurryProducer {
             base: ProducerBase::new(UncurryProducer::alloc_id(), self.tiling(), self.clone(), cx),
             input: self
                 .input
@@ -898,7 +898,7 @@ impl TileProducer for UncurryProducer {
         result
     }
 
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         assert!(
             guard.check_from(self.tiling()),
             "{guard:?} vs {:?}",
@@ -1175,7 +1175,7 @@ impl TileOperator for Filter {
         };
         let input_producer = side(0, &self.input, cx);
         let predicate_producer = side(1, &self.predicate, cx);
-        Box::new(FilterProducer {
+        forwarding_subscription(FilterProducer {
             base: ProducerBase::new(FilterProducer::alloc_id(), self.tiling(), self.clone(), cx),
             input: input_producer,
             predicate: predicate_producer,
@@ -1246,7 +1246,7 @@ impl TileProducer for FilterProducer {
         self.input.obsolete_guard()
     }
 
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         // Our tiling is the data input's, so its release checks and records this guard.
         self.release_impl(guard);
     }
@@ -1497,7 +1497,7 @@ impl TileOperator for Restrict {
             consumer,
             cx,
         );
-        Box::new(RestrictProducer {
+        forwarding_subscription(RestrictProducer {
             base: ProducerBase::new(
                 RestrictProducer::alloc_id(),
                 self.tiling(),
@@ -1573,7 +1573,7 @@ impl TileProducer for RestrictProducer {
         )
     }
 
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         self.release_impl(guard);
     }
 
@@ -6085,6 +6085,52 @@ mod converse_pull_tests {
         converse.get(keys_one_level_in(1, 1));
         converse.release(group(0));
         assert_eq!(released_keys(&source), BTreeSet::from([0]));
+    }
+
+    #[test]
+    fn two_slots_reclaim_a_late_member_without_growing_the_shared_release() {
+        use crate::interpreter::tile_operators::test_helpers::ScriptedOp;
+        let feed = |keys: Vec<u64>| {
+            let values = keys.iter().map(|&key| group_of(key)).collect();
+            Tile::data_function(
+                Tile::from_uints(keys),
+                Box::new(Tile::from_ints(values)),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let (source, cell) = ScriptedOp::new(
+            feed(vec![0, 1]),
+            Tiling::data_function(
+                Extent::uint_range(KEYS),
+                Tiling::cells(Extent::Base(BaseType::Int)),
+            ),
+        );
+        let fan = FanOut::new(Arc::new(Converse::new(Arc::new(source))));
+        let mut cx = SubscribeContext::new();
+        let mut slot = || {
+            let op = fan.slot();
+            op.clone()
+                .subscribe(op.tiling().universal_guard(), Box::new(|| {}), &mut cx)
+        };
+        let (left, right) = (slot(), slot());
+        left.get(group(1));
+        left.release(group(1));
+        right.release(group(1));
+        *cell.write().unwrap() = feed(vec![0, 1, 4]);
+        left.get(group(0));
+        left.release(left.tiling().empty_guard());
+        let mut checked = false;
+        left.visit_input_producers(&mut |_, converse| {
+            assert_eq!(converse.obsolete_guard(), group(1));
+            converse.visit_input_producers(&mut |_, source| {
+                let late =
+                    TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(4))));
+                assert!(source.obsolete_guard().subsumes(&late));
+                checked = true;
+            });
+        });
+        assert!(checked);
     }
 
     /// The groups' keys follow the input keys beneath them: answers of pulls one level in each

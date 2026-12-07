@@ -202,7 +202,7 @@ impl TileOperator for RecordWrap {
             self.input
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), consumer, cx);
-        Box::new(RecordWrapProducer {
+        forwarding_subscription(RecordWrapProducer {
             base: ProducerBase::new(
                 RecordWrapProducer::alloc_id(),
                 self.tiling(),
@@ -266,7 +266,7 @@ impl TileProducer for RecordWrapProducer {
         }
     }
 
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         assert!(
             guard.check_from(self.tiling()),
             "{guard:?} vs {:?}",
@@ -1326,7 +1326,7 @@ impl TileOperator for MakeRecord {
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         let shared = shared_consumer(consumer);
-        Box::new(MakeRecordProducer {
+        forwarding_subscription(MakeRecordProducer {
             base: ProducerBase::new(
                 MakeRecordProducer::alloc_id(),
                 self.tiling(),
@@ -1410,7 +1410,7 @@ impl TileProducer for MakeRecordProducer {
         )
     }
 
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         assert!(
             guard.check_from(self.tiling()),
             "{guard:?} vs {:?}",
@@ -1576,7 +1576,7 @@ impl TileOperator for SelectField {
             self.input
                 .clone()
                 .subscribe(input_tiling.universal_guard(), consumer, cx);
-        Box::new(SelectFieldProducer {
+        forwarding_subscription(SelectFieldProducer {
             dropped_rows: Default::default(),
             base: ProducerBase::new(
                 SelectFieldProducer::alloc_id(),
@@ -1692,6 +1692,8 @@ impl TileProducer for SelectFieldProducer {
         let dropped = tile.deleted_keys_guard();
         tile.compact();
         if let Some(dropped) = dropped {
+            #[cfg(debug_assertions)]
+            self.base.authorize_release(&dropped);
             let at_field = self.at_field(dropped);
             self.dropped_rows.remember(at_field);
         }
@@ -1712,7 +1714,7 @@ impl TileProducer for SelectFieldProducer {
         )
     }
 
-    fn release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: TileGuard) {
         assert!(guard.check_from(self.tiling()));
         self.release_impl(guard);
     }
