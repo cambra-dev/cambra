@@ -6708,7 +6708,7 @@ mod variant_ctor_tests {
     };
     use crate::interpreter::tiling::{Predicate, TileGuard};
     use crate::interpreter::{ColumnValue, Consumer, SubscribeContext, Value};
-    use crate::pretty_graph::VizOptions;
+    use crate::pretty_graph::Inspection;
     use crate::pretty_tree::InspectNode;
     use bit_set::BitSet;
 
@@ -6901,7 +6901,11 @@ mod variant_ctor_tests {
 
     impl TileProducer for FixedStreamProducer {
         impl_producer_base!();
-        fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+        fn add_inspect_children(
+            &self,
+            node: InspectNode,
+            _walk: &mut Inspection<'_>,
+        ) -> InspectNode {
             node
         }
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {

@@ -14,7 +14,7 @@ use crate::{
         BaseType, ColumnValue, Consumer, Extent, FunctionDef, Predicate, Projection,
         SubscribeContext, Value,
     },
-    pretty_graph::VizOptions,
+    pretty_graph::Inspection,
     pretty_tree::InspectNode,
 };
 
@@ -156,7 +156,7 @@ impl TileProducer for ConstantProducer {
 
     impl_producer_base!();
 
-    fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+    fn add_inspect_children(&self, node: InspectNode, _walk: &mut Inspection<'_>) -> InspectNode {
         node.annotate(format!("{}", self.tiling()))
     }
 

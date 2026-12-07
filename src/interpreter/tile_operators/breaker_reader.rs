@@ -48,8 +48,8 @@ impl TileProducer for BreakerReader {
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("breaker", &*self.handle);
     }
-    fn inspect(&self, opts: &VizOptions) -> InspectNode {
-        self.handle.inspect(opts)
+    fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
+        self.handle.inspect_in(walk)
     }
 }
 

@@ -7,7 +7,7 @@ use crate::interpreter::operator_graph::value;
 use crate::interpreter::tile_operators::test_helpers::Announce as _;
 use crate::{
     interpreter::{Consumer, Projection, SubscribeContext, Value},
-    pretty_graph::VizOptions,
+    pretty_graph::Inspection,
     pretty_tree::InspectNode,
 };
 #[cfg(test)]
@@ -293,10 +293,10 @@ impl TileProducer for ExtractFinalProducer {
         Some(self)
     }
 
-    fn add_inspect_children(&self, node: InspectNode, opts: &VizOptions) -> InspectNode {
-        let node = node.child("source", self.source.inspect(opts));
+    fn add_inspect_children(&self, node: InspectNode, walk: &mut Inspection<'_>) -> InspectNode {
+        let node = node.child("source", self.source.inspect_in(walk));
         match &self.default {
-            Some(d) => node.child("default", d.inspect(opts)),
+            Some(d) => node.child("default", d.inspect_in(walk)),
             None => node.annotate("total (no default)".to_string()),
         }
     }

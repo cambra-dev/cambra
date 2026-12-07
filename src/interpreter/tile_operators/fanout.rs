@@ -23,7 +23,7 @@ use crate::{
         Consumer, Position, Projection, StoreInterest, SubscribeContext,
         notifications::shared_consumer,
     },
-    pretty_graph::VizOptions,
+    pretty_graph::Inspection,
     pretty_tree::InspectNode,
 };
 
@@ -219,6 +219,12 @@ struct RetiredSlot {
 }
 
 impl FanOutShared {
+    fn cached_values(&self) -> usize {
+        self.reentrancy
+            .as_ref()
+            .map_or(0, |re| re.cached_tile.cell_count())
+    }
+
     /// The effective release and reader history a replacement inherits.
     fn release_of(&self, reader: SlotReader) -> Option<(&TileGuard, &ReaderHistory)> {
         self.slots
@@ -667,11 +673,6 @@ pub struct FanOut {
     /// All mutable shared state.  Created eagerly so that slots produced by
     /// [`FanOut::slot`] always share the same object.
     shared: Arc<RwLock<FanOutShared>>,
-    /// Whether any slots have been created yet.
-    // shared-state-ok: construction-time bookkeeping of the `FanOut` itself, not a
-    // channel between operators — it records that `slot` has been called, and no
-    // value ever passes through it.
-    used: RwLock<bool>,
 }
 
 impl FanOut {
@@ -725,7 +726,6 @@ impl FanOut {
             input,
             tiling,
             shared,
-            used: RwLock::new(false),
         }
     }
 
@@ -788,16 +788,11 @@ impl FanOut {
         hold: FanHold,
         reader: Option<(Named, Option<SlotReader>)>,
     ) -> Arc<dyn TileOperator> {
-        let result = FanOutSlot {
+        Arc::new(FanOutSlot {
             hold,
             base: OperatorBase::new(self.tiling.clone()),
-            primary: !std::mem::replace(
-                &mut *self.used.write().unwrap_or_else(PoisonError::into_inner),
-                true,
-            ),
             reader,
-        };
-        Arc::new(result)
+        })
     }
 
     pub fn tiling(&self) -> &Tiling {
@@ -986,14 +981,11 @@ impl FanOut {
     /// Reopen this fan-out for a fresh set of slots, keeping the inner
     /// producer and everything it has accumulated.
     ///
-    /// For carrying one operator across a program reload. The
-    /// [`inspect`](TileOperator::inspect) bookkeeping resets: which slot renders the input subtree
-    /// and which renders a back-reference. The dead slots retire, and the handover stays open until
+    /// Across a program reload the dead slots retire, and the handover stays open until
     /// [`settle_handover`](Self::settle_handover): until then every slot that served a reader holds
     /// the reclamation intersection back, dead or alive, so a replacement starts at a guard nothing
     /// has reclaimed past. A subscriber the reload carried forward keeps its guard.
     pub fn reopen(&self) {
-        *self.used.write().unwrap_or_else(PoisonError::into_inner) = false;
         let mut shared = self.shared.write().unwrap_or_else(PoisonError::into_inner);
         shared.retired.get_or_insert_default();
         shared.compact();
@@ -1078,9 +1070,6 @@ struct FanOutSlot {
     hold: FanHold,
     /// The tiling is the fan-out's, forwarded to every slot of it.
     base: OperatorBase,
-    /// True for the first handle returned by [`FanOut::slot`], false for subsequent ones.
-    /// The primary renders its input subtree in inspect; copies emit a back-reference.
-    primary: bool,
     /// The reader this slot serves, named by the version that minted it, and the one it
     /// replaces ([`FanOut::slot_read_by`]).
     reader: Option<(Named, Option<SlotReader>)>,
@@ -1104,16 +1093,16 @@ impl TileOperator for FanOutSlot {
         self.hold.with_input(|op| visit(share(op)));
     }
 
-    fn inspect(&self, opts: &VizOptions) -> InspectNode {
+    fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
         let id = self
             .shared()
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .id;
-        if self.primary {
+        if walk.first_fanout(id) {
             InspectNode::new(format!("FanOut#{id}"))
                 .with_tiling(self.tiling().to_string())
-                .child("input", self.hold.with_input(|op| op.inspect(opts)))
+                .child("input", self.hold.with_input(|op| op.inspect_in(walk)))
         } else {
             InspectNode::leaf(format!("→ FanOut#{id}"))
         }
@@ -1478,7 +1467,7 @@ impl TileProducer for FanOutProducer {
 
     /// No children: a fan-out's input is one producer however many slots read it, so a
     /// slot does not list it.
-    fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+    fn add_inspect_children(&self, node: InspectNode, _walk: &mut Inspection<'_>) -> InspectNode {
         node
     }
 
@@ -1489,36 +1478,35 @@ impl TileProducer for FanOutProducer {
         }
         let shared = self.shared();
         let shared = shared.read().unwrap_or_else(PoisonError::into_inner);
-        ProducerStateInfo::holding(
-            shared
-                .reentrancy
-                .as_ref()
-                .map_or(0, |re| re.cached_tile.cell_count()),
-        )
+        ProducerStateInfo::holding(shared.cached_values())
     }
 
-    fn inspect(&self, opts: &VizOptions) -> InspectNode {
-        if self.index() == 0 {
+    fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
+        if walk.first_fanout(self.producer_id()) {
+            let (held, input) = {
+                let shared = self.shared();
+                let shared = shared.read().unwrap_or_else(PoisonError::into_inner);
+                (
+                    shared.cached_values(),
+                    shared
+                        .producer
+                        .clone()
+                        .expect("an inspected slot is subscribed"),
+                )
+            };
             let node = InspectNode::new(self.name()).with_tiling(self.tiling().to_string());
-            let node = match self.state_info().values {
+            let node = match held {
                 0 => node,
                 held => node.with_held_values(held),
             };
-            let input = self
-                .shared()
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .producer
-                .clone()
-                .expect("an inspected slot is subscribed");
             let input = match input {
                 Inner::Owned(input) => input
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .inspect(opts),
+                    .inspect_in(walk),
                 // A store stepping itself has its cell borrowed, and is drawn as a leaf then.
                 Inner::Store(cell) => match cell.try_read() {
-                    Ok(store) => store.inspect(opts),
+                    Ok(store) => store.inspect_in(walk),
                     Err(_) => InspectNode::leaf("store, stepping".to_string()),
                 },
             };
@@ -2670,6 +2658,37 @@ mod tests {
     }
 
     #[test]
+    fn inspection_expands_the_first_slot_reached_from_its_root() {
+        let extent = Extent::Base(BaseType::Int);
+        let fan = FanOut::new(Arc::new(Constant::new(Value::Int(7), extent)));
+        let first = fan.slot();
+        let second = fan.slot();
+        let third = fan.slot();
+        let options = VizOptions::default();
+        let mut cx = SubscribeContext::new();
+        let _first_reader =
+            first.subscribe(fan.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+        let root = Arc::new(MakeRecord::new_named(vec![
+            ("a".into(), second),
+            ("b".into(), third),
+        ]));
+        let producer =
+            root.clone()
+                .subscribe(root.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+        for _ in 0..2 {
+            for tree in [root.inspect(&options), producer.inspect(&options)] {
+                assert_eq!(tree.children.len(), 2);
+                let expanded = &tree.children[0].1;
+                let reference = &tree.children[1].1;
+                assert_eq!(expanded.children.len(), 1);
+                assert_eq!(expanded.children[0].0, "input");
+                assert_eq!(reference.label, format!("→ {}", expanded.label));
+                assert!(reference.children.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn reopening_a_fan_out_drops_dead_slots_and_renumbers_the_rest() {
         let extent = Extent::Base(BaseType::Int);
         let fan = FanOut::new(std::sync::Arc::new(Constant::new(
@@ -3780,7 +3799,11 @@ mod tests {
     impl TileProducer for ScriptedProducer {
         impl_producer_base!();
 
-        fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+        fn add_inspect_children(
+            &self,
+            node: InspectNode,
+            _walk: &mut Inspection<'_>,
+        ) -> InspectNode {
             node
         }
 

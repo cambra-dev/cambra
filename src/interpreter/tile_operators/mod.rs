@@ -43,7 +43,7 @@ use crate::{
         Consumer, Extent, Projection, SharedConsumer, SubscribeContext, Value, forwarding_consumer,
         forwarding_consumer_keeping_keys, validate_tile, widening,
     },
-    pretty_graph::VizOptions,
+    pretty_graph::{Inspection, VizOptions},
     pretty_tree::InspectNode,
 };
 
@@ -236,13 +236,15 @@ pub trait TileOperator: Send + Sync {
 
     /// Render this operator and what it holds as an [`InspectNode`].
     ///
-    /// The children are [`visit_inputs`](Self::visit_inputs)' `Value` edges, so
-    /// an operator states what it holds once and this reads the same answer the
-    /// graph walk does. `Share` edges are left out: a fan slot's edge to its
-    /// fan input would draw the shared subtree once per branch, and following
-    /// only `Value` edges is what makes this terminate without a cycle guard —
-    /// they are acyclic, which `assert_graph_invariants` pins.
+    /// The default follows the value edges reported by [`visit_inputs`](Self::visit_inputs).
+    /// Fan-out slots also follow their shared input once per inspection. Later visits
+    /// draw a back-reference, including a recurrence leading back to the same fan-out.
     fn inspect(&self, opts: &VizOptions) -> InspectNode {
+        self.inspect_in(&mut Inspection::new(opts))
+    }
+
+    /// Build this subtree using the current inspection's shared-input history.
+    fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
         let mut node = InspectNode::new(self.kind()).with_tiling(self.tiling().to_string());
         if let Some(annotation) = self.inspect_annotation() {
             node = node.annotate(annotation);
@@ -250,7 +252,7 @@ pub trait TileOperator: Send + Sync {
         let mut children = Vec::new();
         self.visit_inputs(&mut |spec| {
             if let EdgeKind::Value { .. } = spec.kind {
-                children.push((spec.role.to_string(), spec.target.inspect(opts)));
+                children.push((spec.role.to_string(), spec.target.inspect_in(walk)));
             }
         });
         children
@@ -2538,12 +2540,17 @@ pub trait TileProducer: Send + Sync {
     /// Always includes name and tiling, and impls can add children with `add_inspect_children`.
     /// A producer holding state records its [`state_info`](Self::state_info) on the node.
     fn inspect(&self, opts: &VizOptions) -> InspectNode {
+        self.inspect_in(&mut Inspection::new(opts))
+    }
+
+    /// Build this subtree using the current inspection's shared-input history.
+    fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
         let node = InspectNode::new(self.name()).with_tiling(self.tiling().to_string());
         let node = match self.state_info().values {
             0 => node,
             held => node.with_held_values(held),
         };
-        self.add_inspect_children(node, opts)
+        self.add_inspect_children(node, walk)
     }
 
     /// Hand `visit` each producer this one pulls, with the role it plays. It is what
@@ -2645,10 +2652,10 @@ pub trait TileProducer: Send + Sync {
 
     /// Hook for adding any children to the InspectNode: by default, each producer
     /// [`visit_input_producers`](Self::visit_input_producers) visits, under its role.
-    fn add_inspect_children(&self, node: InspectNode, opts: &VizOptions) -> InspectNode {
+    fn add_inspect_children(&self, node: InspectNode, walk: &mut Inspection<'_>) -> InspectNode {
         let mut children = Vec::new();
         self.visit_input_producers(&mut |role, input| {
-            children.push((role.to_string(), input.inspect(opts)));
+            children.push((role.to_string(), input.inspect_in(walk)));
         });
         children
             .into_iter()
@@ -2780,7 +2787,7 @@ pub(crate) mod test_helpers {
     impl<C: super::Consumer + ?Sized> Announce for C {}
 
     use super::{
-        InspectNode, ProducerBase, Tile, TileGuard, TileOperator, TileProducer, Tiling, VizOptions,
+        InspectNode, Inspection, ProducerBase, Tile, TileGuard, TileOperator, TileProducer, Tiling,
     };
     use crate::interpreter::{ColumnValue, FunctionGuard, Predicate, Projection, Value};
     use bit_set::BitSet;
@@ -3029,7 +3036,11 @@ pub(crate) mod test_helpers {
     impl TileProducer for ProjectionSpy {
         impl_producer_base!();
 
-        fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+        fn add_inspect_children(
+            &self,
+            node: InspectNode,
+            _walk: &mut Inspection<'_>,
+        ) -> InspectNode {
             node
         }
 
@@ -3171,7 +3182,11 @@ pub(crate) mod test_helpers {
     impl TileProducer for ScriptedProducer {
         impl_producer_base!();
 
-        fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+        fn add_inspect_children(
+            &self,
+            node: InspectNode,
+            _walk: &mut Inspection<'_>,
+        ) -> InspectNode {
             node
         }
 
@@ -3652,7 +3667,11 @@ pub(crate) mod test_helpers {
     impl TileProducer for ReleaseSpy {
         impl_producer_base!();
 
-        fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+        fn add_inspect_children(
+            &self,
+            node: InspectNode,
+            _walk: &mut Inspection<'_>,
+        ) -> InspectNode {
             node
         }
 
@@ -3671,7 +3690,11 @@ pub(crate) mod test_helpers {
     impl TileProducer for TestTileProducer {
         impl_producer_base!();
 
-        fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+        fn add_inspect_children(
+            &self,
+            node: InspectNode,
+            _walk: &mut Inspection<'_>,
+        ) -> InspectNode {
             node
         }
 
@@ -3716,7 +3739,11 @@ pub(crate) mod test_helpers {
     impl TileProducer for QuietSpy {
         impl_producer_base!();
 
-        fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+        fn add_inspect_children(
+            &self,
+            node: InspectNode,
+            _walk: &mut Inspection<'_>,
+        ) -> InspectNode {
             node
         }
 

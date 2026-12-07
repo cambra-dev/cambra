@@ -1479,7 +1479,11 @@ mod tests {
         }
         impl TileProducer for SenderProducer {
             impl_producer_base!();
-            fn add_inspect_children(&self, node: InspectNode, _: &VizOptions) -> InspectNode {
+            fn add_inspect_children(
+                &self,
+                node: InspectNode,
+                _: &mut Inspection<'_>,
+            ) -> InspectNode {
                 node
             }
             fn get_impl(&self, _: TileGuard) -> Tile {

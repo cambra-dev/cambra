@@ -157,10 +157,6 @@ EXPECTED_EXCEPTIONS = [
     # one at a time. What crosses it is guards of the scope's input, never a tile.
     ("src/interpreter/dispatcher/scope.rs", "cell of `LoopSchedule`"),
     ("src/interpreter/dispatcher/scope.rs", "cell of `WriterPhase`"),
-    # The dispatcher tests' typed handle on a breaker they also pass to the driver. The file is
-    # a `#[cfg(test)] mod` declared in `tile_operators/mod.rs`, which `_blank_test_items` does
-    # not see.
-    ("src/interpreter/tile_operators/fanout.rs", "cell of `bool`"),
     # The ordinary fan-out releases its slot lock before accessing the shared input producer.
     ("src/interpreter/tile_operators/fanout.rs", "shared cell of `Box<dyn TileProducer>`"),
     # A cyclic fan-out's store (`Store`, shared as `StoreCell`): its producer, held in a cell apart
