@@ -38,6 +38,8 @@ use crate::interpreter::{
 pub(crate) mod loop_scope;
 pub use loop_scope::{Offered, Offers};
 mod plan;
+#[cfg(test)]
+pub(crate) use plan::startup_push;
 mod scope;
 pub(crate) mod transaction_scope;
 mod workers;

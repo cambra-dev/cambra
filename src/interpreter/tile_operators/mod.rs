@@ -2254,9 +2254,9 @@ pub trait TileProducer: Send + Sync {
         format!("{}#{}", base, self.producer_id())
     }
 
-    /// Retained readiness to replay to this reader at plan startup: inherited
-    /// completed keys or a whole record ready before this reader subscribed.
-    fn inherited_completion(&self) -> Option<(SharedConsumer, Projection)> {
+    /// The consumer registered by this reader and any completion it inherited from
+    /// its slot. The planner also checks for initial pushes recorded for this consumer.
+    fn startup_reader(&self) -> Option<(SharedConsumer, Projection)> {
         None
     }
 

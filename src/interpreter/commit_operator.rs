@@ -58,12 +58,12 @@ use std::ops::Bound::{Excluded, Unbounded};
 use crate::ccl::{F_WRITES, Label};
 use crate::interpreter::{
     BaseType, ColumnValue, Consumer, CurryLevel, Extent, FunctionGuard, Path, Position, Predicate,
-    Projection, Restates, SharedConsumer, SubscribeContext, Tile, TileGuard, Tiling, Value,
-    forwarding_consumer_keeping_keys, shared_consumer,
+    Projection, Restates, SharedConsumer, StoreInterest, SubscribeContext, Tile, TileGuard, Tiling,
+    Value, forwarding_consumer_keeping_keys, shared_consumer,
     tile_operators::{
-        Breaker, BreakingProducer, ClosureDelta, Cycle, CycleSlot, Memo, ProducerBase,
-        TileOperator, TileProducer, guard_minus, materialize_collections, materialized_row,
-        subscribe_forwarding, subscribe_forwarding_keeping_keys,
+        Breaker, BreakingProducer, Cycle, CycleSlot, Memo, ProducerBase, TileOperator,
+        TileProducer, guard_minus, materialize_collections, materialized_row, subscribe_forwarding,
+        subscribe_forwarding_keeping_keys,
     },
     tuple_field, uint_of_row,
 };
@@ -4244,6 +4244,87 @@ fn inherited_release(store_producer: &dyn TileProducer, output: &Tiling) -> Tile
     inherited.clone()
 }
 
+/// A live transition produced by the store while deciding its writers or loop rows.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) enum ClosureDelta {
+    Keys(Vec<Value>),
+    /// A terminal store wakes readers of keys that had still been open.
+    Store {
+        previously_closed: std::sync::Arc<[Value]>,
+    },
+    Rows(Projection),
+}
+
+impl ClosureDelta {
+    pub(super) fn for_reader(
+        &self,
+        interest: StoreInterest<'_>,
+        tail: Option<&Projection>,
+    ) -> Option<Projection> {
+        match (self, interest) {
+            (Self::Rows(rows), StoreInterest::Final(_)) => Some(rows.clone()),
+            (Self::Store { previously_closed }, StoreInterest::Final(key))
+                if !previously_closed.contains(key) =>
+            {
+                Some(Projection::Everything)
+            }
+            (Self::Keys(closed), StoreInterest::Final(key)) if closed.contains(key) => {
+                Some(Projection::Everything)
+            }
+            (Self::Keys(closed), StoreInterest::Changes(key)) if closed.contains(key) => {
+                tail.cloned()
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn closed_clock_tail(tile: &Tile) -> Projection {
+    let Tile::Store { frontier, .. } = tile else {
+        unreachable!("only a flat transaction store closes individual keys");
+    };
+    Projection::admitting(Predicate::True.minus(&running_frontier(frontier)))
+}
+
+/// A reader joining after publication gets its initial completion from the installed snapshot.
+pub(super) fn register_store_startup(
+    cx: &mut SubscribeContext,
+    reader: &SharedConsumer,
+    snapshot: &Tile,
+    levels: usize,
+) {
+    if let Some(interest) = reader.as_ref().store_interest()
+        && let Some(region) = initial_store_push(snapshot, levels, interest)
+    {
+        cx.startup.record(reader, region);
+    }
+}
+
+fn initial_store_push(
+    tile: &Tile,
+    levels: usize,
+    interest: StoreInterest<'_>,
+) -> Option<Projection> {
+    if let Tile::Store { closures, .. } = tile {
+        let end = closures.at(0);
+        return match interest {
+            StoreInterest::Final(key) if end.terminal || end.closed_keys.contains(key) => {
+                Some(Projection::Everything)
+            }
+            StoreInterest::Changes(key) if !end.terminal && end.closed_keys.contains(key) => {
+                Some(closed_clock_tail(tile))
+            }
+            _ => None,
+        };
+    }
+    let StoreInterest::Final(_) = interest else {
+        return None;
+    };
+    let rows = CurryLevel::new(levels.checked_sub(1)?);
+    let complete = tile.completion_at(rows);
+    (!complete.is_false()).then(|| Projection::keys_at(rows, complete))
+}
+
 /// A direct subscription to a store whose output also becomes complete when this key closes.
 struct KeyCompletion {
     key: Value,
@@ -4252,8 +4333,7 @@ struct KeyCompletion {
 }
 
 impl Consumer for KeyCompletion {
-    fn store_interest(&self) -> Option<crate::interpreter::StoreInterest<'_>> {
-        use crate::interpreter::StoreInterest;
+    fn store_interest(&self) -> Option<StoreInterest<'_>> {
         Some(if self.final_value {
             StoreInterest::Final(&self.key)
         } else {

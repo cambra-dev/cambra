@@ -1,6 +1,58 @@
 //! What a `TileOperator::subscribe` records about the producers it builds.
 
-use super::{SourceRegistry, value_probe::ProbeSlot};
+use super::{Consumer, Projection, SharedConsumer, SourceRegistry, value_probe::ProbeSlot};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+};
+
+#[derive(Clone)]
+struct InitialPush {
+    reader: Weak<dyn Consumer>,
+    region: Projection,
+}
+
+/// Initial pushes handed to the planner during subscription. Compiled versions share
+/// the table until a later subscription adds work. A weak key cannot keep a reader
+/// alive or have its address reused while it remains in the table.
+#[derive(Clone, Default)]
+pub(crate) struct StartupPushes(Arc<HashMap<usize, InitialPush>>);
+
+impl StartupPushes {
+    pub(crate) fn record(&mut self, reader: &SharedConsumer, region: Projection) {
+        let key = Arc::as_ptr(reader) as *const () as usize;
+        let old = Arc::make_mut(&mut self.0).insert(
+            key,
+            InitialPush {
+                reader: Arc::downgrade(reader),
+                region,
+            },
+        );
+        debug_assert!(
+            old.is_none(),
+            "a subscription registers its initial push once"
+        );
+    }
+
+    pub(crate) fn for_reader(&self, reader: &SharedConsumer) -> Option<&Projection> {
+        self.0
+            .get(&(Arc::as_ptr(reader) as *const () as usize))
+            .map(|push| &push.region)
+    }
+
+    pub(crate) fn include(&self, tables: &mut Vec<Self>) {
+        if !self.0.is_empty() && !tables.iter().any(|other| Arc::ptr_eq(&other.0, &self.0)) {
+            tables.push(self.clone());
+        }
+    }
+
+    pub(crate) fn snapshot(&mut self) -> Self {
+        if self.0.values().any(|push| push.reader.strong_count() == 0) {
+            Arc::make_mut(&mut self.0).retain(|_, push| push.reader.strong_count() != 0);
+        }
+        self.clone()
+    }
+}
 
 /// What a `subscribe` records about the producers it builds: the probe slot each takes, and the
 /// source producers each compilation and fan-out registered. A `GlobalContext` owns one as long
@@ -8,6 +60,7 @@ use super::{SourceRegistry, value_probe::ProbeSlot};
 #[derive(Default)]
 pub struct SubscribeContext {
     pub(crate) probes: ProbeSlot,
+    pub(crate) startup: StartupPushes,
     /// The source producers registered under each subscription still in progress, innermost last
     /// ([`begin_source_producers`](Self::begin_source_producers)).
     producer_frames: Vec<Vec<String>>,

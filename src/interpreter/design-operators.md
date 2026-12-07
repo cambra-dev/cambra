@@ -2510,7 +2510,8 @@ A loop publishes newly covered enclosing paths as its completion predicates grow
 send the closure delta alongside the snapshot.
 The store captures the subscribed readers under the same fan-out lock that installs the snapshot.
 The dispatcher lands those notifications after the store releases its borrow. A subscription
-registered after that capture replays the already closed region at plan startup. Ordinary
+registered after that capture hands its initial closure to the compiled program. At startup the
+planner queues the portion still held by each reachable reader. Ordinary
 clock progress still reaches history readers.
 
 A flat store's final reader subscribes through an ordinary FanOut slot and declares

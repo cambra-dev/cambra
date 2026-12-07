@@ -1456,6 +1456,8 @@ pub struct CompiledProgram {
     /// the compilation that built it; the producers under a kept operator are
     /// read off its fan-out instead ([`OperatorMap::source_producers`]).
     pub source_producers: HashSet<String>,
+    /// Registration-time pushes available to plans that reach these readers.
+    pub(crate) startup: crate::interpreter::StartupPushes,
 }
 
 impl CompiledProgram {
@@ -3994,6 +3996,7 @@ fn compile_version(
         post_lambda_elim_ir,
         provenance_table,
         operator_graph,
+        startup: ctx.subscribe_context().startup.snapshot(),
         loaded: program.clone(),
         routes,
         source_producers,
