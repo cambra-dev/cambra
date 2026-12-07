@@ -120,15 +120,22 @@ impl SinkConsumer {
         }
         let slot = self.producer.read().unwrap_or_else(PoisonError::into_inner);
         let producer = slot.as_ref().expect("a compiled sink holds its producer");
+        let operation = crate::interpreter::durability::begin(&**producer);
         let tile = terminal_at_finish(&**producer, &self.sink);
         let release = sink_release(self.sink.target.as_ref(), &tile);
         let tile = live_rows(tile);
         self.sink.target.process(&tile);
-        producer.release(release);
+        producer.release(
+            &crate::interpreter::durability::Issued::for_operation(operation.as_ref()),
+            release,
+        );
         assert!(
             tile.is_terminal(),
             "a finished sink reconciles a terminal tile"
         );
+        if let Some(operation) = operation {
+            operation.end_root(&**producer);
+        }
         self.done.signal();
     }
 

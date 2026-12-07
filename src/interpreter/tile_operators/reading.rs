@@ -427,7 +427,7 @@ impl TileProducer for ReadingsProducer {
 
     fn get_impl(&self, projection_guard: TileGuard) -> Tile {
         let Some(input) = &self.input else {
-            if self.obsolete_guard().is_universal() {
+            if self.reclaimed_guard().is_universal() {
                 return self.tiling().empty_tile();
             }
             let reading = self
@@ -436,7 +436,7 @@ impl TileProducer for ReadingsProducer {
                 .unwrap_or_else(PoisonError::into_inner)
                 .at(self.reader, Vec::new(), &[]);
             let mut output = Tile::Scalar(ColumnValue::Ints(vec![reading]));
-            output.remove_guarded(self.obsolete_guard().clone());
+            output.remove_guarded(self.reclaimed_guard().clone());
             return output;
         };
         let input_guard = match projection_guard {
@@ -480,25 +480,25 @@ impl TileProducer for ReadingsProducer {
             "each value of the input stands at one position"
         );
         *slot = Tile::Scalar(ColumnValue::Ints(readings));
-        output.remove_guarded(self.obsolete_guard().clone());
+        output.remove_guarded(self.reclaimed_guard().clone());
         output
     }
 
     /// The output is rebuilt from the input's keys on every pull, so only a release naming a
     /// whole value at `level` reaches the input, as for [`MapResultToConst`]. The source drops
     /// every position all its readers have released.
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, issued: &Issued, obsolete_guard: TileGuard) {
         self.source
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .release(self.reader, self.obsolete_guard());
+            .release(self.reader, self.reclaimed_guard());
         if let Some(input) = &self.input {
             let upstream = crate::interpreter::tiling::through_shared_levels(
                 obsolete_guard,
                 self.level.index(),
                 input.tiling(),
             );
-            input.release(upstream);
+            input.release(issued, upstream);
         }
     }
 }

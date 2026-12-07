@@ -61,7 +61,11 @@ fn extract_final_keeps_the_highest_live_position() {
                 .as_breaking()
                 .expect("the reader's input is the extraction");
             let whole = extract.input_tiling(InputId::ONLY).universal_guard();
-            extract.consume_impl(InputId::ONLY, whole);
+            extract.consume_impl(
+                &cambra::interpreter::tile_operators::Issued::test(),
+                InputId::ONLY,
+                whole,
+            );
         });
     };
     consume_whole();
@@ -97,7 +101,10 @@ fn converse_holds_no_deleted_row() {
     let guard = producer.tiling().universal_guard();
     cambra::interpreter::dispatcher::read_for_test(&*producer, guard);
     let value_two = Predicate::from_column_value(&Tile::from_uints(vec![2]));
-    producer.release(TileGuard::Function(FunctionGuard::Domain(value_two)));
+    producer.release(
+        &cambra::interpreter::tile_operators::Issued::test(),
+        TileGuard::Function(FunctionGuard::Domain(value_two)),
+    );
     assert_eq!(
         src.read()
             .unwrap_or_else(PoisonError::into_inner)

@@ -405,7 +405,7 @@ mod tests {
             Extent::DataSourceDomain(b.runtime()),
         );
         assert_eq!(rows(&mut *p), 1);
-        p.release(product(prefix(0), prefix(0)));
+        p.release(&Issued::test(), product(prefix(0), prefix(0)));
         assert!(
             a.read()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -421,7 +421,7 @@ mod tests {
         add(&a, &[1], prefix(1));
         add(&b, &[1], prefix(1));
         assert_eq!(rows(&mut *p), 3);
-        p.release(p.tiling().universal_guard());
+        p.release(&Issued::test(), p.tiling().universal_guard());
         assert!(
             a.read()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -442,7 +442,7 @@ mod tests {
         add(&a, &[0], prefix(0));
         let mut p = head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(2));
         assert_eq!(rows(&mut *p), 2);
-        p.release(product(prefix(0), Predicate::True));
+        p.release(&Issued::test(), product(prefix(0), Predicate::True));
         assert!(
             a.read()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -462,7 +462,7 @@ mod tests {
             Extent::DataSourceDomain(a.runtime()),
         );
         assert_eq!(rows(&mut *p), 4);
-        p.release(product(prefix(0), Predicate::True));
+        p.release(&Issued::test(), product(prefix(0), Predicate::True));
         assert!(
             !a.read()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -544,7 +544,7 @@ mod tests {
             read(&mut *p, guard.clone()),
             [(0, 0), (0, 2), (1, 1), (1, 3)]
         );
-        p.release(guard.clone());
+        p.release(&Issued::test(), guard.clone());
         assert!(read(&mut *p, guard).is_empty());
         assert_eq!(read(&mut *p, all), [(0, 1), (0, 3), (1, 0), (1, 2)]);
     }
@@ -565,7 +565,7 @@ mod tests {
         for row in 0..domain.len() {
             assert!(guard.covers_path(&[domain.index_at(row)]));
         }
-        p.release(guard);
+        p.release(&Issued::test(), guard);
         assert_eq!(rows(&mut *p), 6);
     }
 
@@ -586,13 +586,14 @@ mod tests {
             &mut SubscribeContext::new(),
         );
         assert_eq!(rows(&mut *p), 8);
-        p.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::record(HashMap::from([
+        p.release(
+            &Issued::test(),
+            TileGuard::Function(FunctionGuard::Domain(Predicate::record(HashMap::from([
                 ("a".into(), prefix(0)),
                 ("b".into(), Predicate::True),
                 ("c".into(), Predicate::True),
-            ])),
-        )));
+            ])))),
+        );
         assert!(
             a.read()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -625,16 +626,19 @@ mod tests {
         ]));
         let mut p = head(nested, Extent::uint_range(2));
         assert_eq!(rows(&mut *p), 8);
-        p.release(product(
-            Predicate::record(HashMap::from([
-                ("x".into(), prefix(0)),
-                ("y".into(), Predicate::True),
-            ])),
-            Predicate::True,
-        ));
+        p.release(
+            &Issued::test(),
+            product(
+                Predicate::record(HashMap::from([
+                    ("x".into(), prefix(0)),
+                    ("y".into(), Predicate::True),
+                ])),
+                Predicate::True,
+            ),
+        );
         add(&a, &[2], prefix(2));
         assert_eq!(rows(&mut *p), 8);
-        p.release(p.tiling().universal_guard());
+        p.release(&Issued::test(), p.tiling().universal_guard());
         assert!(
             a.read()
                 .unwrap_or_else(PoisonError::into_inner)

@@ -365,7 +365,7 @@ impl TileProducer for IterateExtentProducer {
     fn get_impl(&self, projection_guard: TileGuard) -> Tile {
         if matches!(&self.iteration, Iteration::Cartesian(_)) {
             let tiling = self.tiling().clone();
-            let obsolete = self.obsolete_guard().clone();
+            let obsolete = self.reclaimed_guard().clone();
             let Iteration::Cartesian(cartesian) = &self.iteration else {
                 unreachable!()
             };
@@ -406,11 +406,13 @@ impl TileProducer for IterateExtentProducer {
         tile
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, _: &Issued, obsolete_guard: TileGuard) {
         let name = self.name();
         match &self.iteration {
             Iteration::Cartesian(cartesian) => {
-                let obsolete = self.obsolete_guard();
+                // What a release gate still holds stays in the source until a durable checkpoint
+                // covers its release (`crate::interpreter::durability`).
+                let obsolete = self.reclaimed_guard();
                 cartesian
                     .write()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -765,7 +767,7 @@ mod projection_tests {
             );
             seen.extend(positions(&morsel));
             // The next morsel is pulled after this one is released.
-            head.release(keys_between(first, last));
+            head.release(&Issued::test(), keys_between(first, last));
         }
         assert_eq!(seen, (0..10).collect::<Vec<_>>());
     }
@@ -784,7 +786,7 @@ mod projection_tests {
     fn a_released_morsel_is_not_answered_again() {
         let mut head = head(Extent::uint_range(10));
         head.read_in_pipeline(keys_between(0, 3));
-        head.release(keys_between(0, 3));
+        head.release(&Issued::test(), keys_between(0, 3));
         let rest = head.read_in_pipeline(head.tiling().universal_guard());
         assert_eq!(positions(&rest), (4..10).collect::<Vec<_>>());
     }
@@ -859,7 +861,7 @@ mod projection_tests {
         let inside = head.read_in_pipeline(keys_between(1, 2));
         assert_eq!(positions(&inside), [1, 2]);
         assert_eq!(completeness(&inside), between(1, 2));
-        head.release(keys_between(1, 2));
+        head.release(&Issued::test(), keys_between(1, 2));
 
         // Positions 5 to 9 have not arrived, so the morsel is complete over 3 and 4 only.
         let straddling = head.read_in_pipeline(keys_between(3, 9));

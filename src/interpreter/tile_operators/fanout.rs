@@ -155,6 +155,9 @@ fn serves(names: &[Named], reader: SlotReader) -> bool {
 struct Subscription {
     consumer: SharedConsumer,
     release: TileGuard,
+    /// What [`release`](Self::release) rests on in a durable run. A release upstream rests on
+    /// every counted subscription's.
+    tokens: SlotTokens,
     current_values: bool,
     /// The producer owns the strong token. Compaction writes its new index through this handle.
     subscriber: Weak<std::sync::atomic::AtomicUsize>,
@@ -164,6 +167,26 @@ struct Subscription {
 impl Subscription {
     fn live(&self) -> bool {
         self.subscriber.strong_count() > 0
+    }
+}
+
+/// The tokens of the durable run's operations a slot's release guard rests on
+/// ([`Issued`]), by the two ways the guard
+/// grows. Each way's latest operation covers that way's earlier ones, and neither covers the
+/// other: a reader's record holds what it released, and a store's record holds the frontier its
+/// restore publishes again.
+#[derive(Clone, Default)]
+struct SlotTokens {
+    /// The operation of the reader's latest release through the slot.
+    released: Vec<u64>,
+    /// The operation of the store's latest publication that released the slot's current values
+    /// before its frontier ([`Cycle::publish`]).
+    published: Vec<u64>,
+}
+
+impl SlotTokens {
+    fn all(&self) -> impl Iterator<Item = &u64> {
+        self.released.iter().chain(&self.published)
     }
 }
 
@@ -198,6 +221,8 @@ impl ReaderHistory {
 struct RetiredSlot {
     /// Includes rows reclaimed after this reader died.
     guard: TileGuard,
+    /// The slot's [`Subscription::tokens`].
+    tokens: SlotTokens,
     history: Box<ReaderHistory>,
 }
 
@@ -208,18 +233,19 @@ impl FanOutShared {
             .map_or(0, |re| re.cached_tile.cell_count())
     }
 
-    /// The effective release and reader history a replacement inherits.
-    fn release_of(&self, reader: SlotReader) -> Option<(&TileGuard, &ReaderHistory)> {
+    /// The effective release, the tokens it rests on, and the reader history a replacement
+    /// inherits.
+    fn release_of(&self, reader: SlotReader) -> Option<(&TileGuard, &SlotTokens, &ReaderHistory)> {
         self.slots
             .iter()
-            .filter_map(|slot| Some((&slot.release, slot.history.as_deref()?)))
+            .filter_map(|slot| Some((&slot.release, &slot.tokens, slot.history.as_deref()?)))
             .chain(
                 self.retired
                     .iter()
                     .flatten()
-                    .map(|slot| (&slot.guard, slot.history.as_ref())),
+                    .map(|slot| (&slot.guard, &slot.tokens, slot.history.as_ref())),
             )
-            .find(|(_, history)| serves(&history.names, reader))
+            .find(|(_, _, history)| serves(&history.names, reader))
     }
 
     fn histories_mut(&mut self) -> impl Iterator<Item = &mut ReaderHistory> {
@@ -265,6 +291,7 @@ impl FanOutShared {
             {
                 retired.push(RetiredSlot {
                     guard: slot.release.union(&self.released),
+                    tokens: std::mem::take(&mut slot.tokens),
                     history,
                 });
             }
@@ -299,7 +326,9 @@ pub(crate) type StoreCell = Arc<Store>;
 
 #[derive(Default)]
 struct PendingStore {
-    release: Option<TileGuard>,
+    /// Releases queued during a borrow retain their original dependencies in issue order.
+    release: Vec<(TileGuard, Issued)>,
+    waiters: Vec<std::task::Waker>,
 }
 
 /// A cyclic store and releases waiting for its current mutable operation to end.
@@ -308,19 +337,53 @@ pub(crate) struct Store {
     producer: RwLock<Box<dyn TileProducer>>,
     // shared-state-ok: deferred input releases while a store borrow is active.
     pending: RwLock<PendingStore>,
+    /// Whether a durable run's commit thread reads this store
+    /// ([`join_durable_run`](Self::join_durable_run)).
+    durable: std::sync::atomic::AtomicBool,
 }
 
 impl Store {
+    /// A cell holding `producer` as a store, for a test that builds a store's group by hand.
+    #[cfg(test)]
+    pub(crate) fn cell(producer: Box<dyn TileProducer>) -> StoreCell {
+        Arc::new(Self::new(producer))
+    }
+
     fn new(producer: Box<dyn TileProducer>) -> Self {
         Self {
             producer: RwLock::new(producer),
             pending: RwLock::default(),
+            durable: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
+    /// Read the store. Planning reads stores while a durable run's commit thread can hold one
+    /// briefly: the borrow that settles a store's pending releases as a pass's read of it ends
+    /// (`crate::interpreter::durability`). So a store a durable run serves waits out a borrow in
+    /// flight.
+    ///
+    /// # Panics
+    ///
+    /// Where the store is borrowed and no durable run serves it.
     pub(crate) fn read(&self) -> StoreRef<'_> {
-        self.try_read()
-            .expect("a store is not mutably borrowed while read")
+        if let Ok(store) = self.try_read() {
+            return store;
+        }
+        assert!(
+            self.durable.load(std::sync::atomic::Ordering::Acquire),
+            "a store is not mutably borrowed while read"
+        );
+        StoreRef {
+            producer: Some(self.producer.read().unwrap_or_else(PoisonError::into_inner)),
+            store: self,
+        }
+    }
+
+    /// Mark the store as one a durable run serves: its commit thread borrows it briefly
+    /// ([`read`](Self::read)).
+    pub(crate) fn join_durable_run(&self) {
+        self.durable
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     fn inspect_diagnostic(&self, walk: &mut Inspection<'_>) -> InspectNode {
@@ -339,32 +402,104 @@ impl Store {
     }
 
     pub(crate) fn write(&self) -> StoreBorrow<'_> {
-        StoreBorrow {
-            producer: Some(
-                self.producer
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner),
-            ),
-            pending: &self.pending,
-        }
+        StoreBorrow::new(
+            self.producer
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+            &self.pending,
+        )
     }
 
     pub(crate) fn try_write(&self) -> Result<StoreBorrow<'_>, ()> {
-        Ok(StoreBorrow {
-            producer: Some(try_unpoison(self.producer.try_write())?),
-            pending: &self.pending,
+        Ok(StoreBorrow::new(
+            try_unpoison(self.producer.try_write())?,
+            &self.pending,
+        ))
+    }
+
+    /// Recheck under the same lock used to release the last borrow. Either this
+    /// visit gets the store or the unlock that makes it available queues a successor.
+    pub(crate) fn try_write_or_wake(
+        &self,
+        wake: impl FnOnce() -> std::task::Waker,
+    ) -> Result<StoreBorrow<'_>, ()> {
+        if let Ok(store) = self.try_write() {
+            return Ok(store);
+        }
+        let mut pending = self.pending.write().unwrap_or_else(PoisonError::into_inner);
+        self.try_write().inspect_err(|()| {
+            let wake = wake();
+            if !pending.waiters.iter().any(|w| w.will_wake(&wake)) {
+                pending.waiters.push(wake);
+            }
         })
     }
 
-    fn release(&self, guard: TileGuard) {
+    fn release(&self, issued: &Issued, guard: TileGuard) {
         let mut pending = self.pending.write().unwrap_or_else(PoisonError::into_inner);
-        pending.release = Some(match pending.release.take() {
-            Some(before) => before.union(&guard),
-            None => guard,
-        });
+        match pending.release.last_mut() {
+            Some((before, earlier)) if earlier == issued => *before = before.union(&guard),
+            _ => pending.release.push((guard, issued.clone())),
+        }
         drop(pending);
         // An available store settles now; a borrowed store settles when its operation ends.
         drop(self.try_write());
+    }
+}
+
+/// A durable run's store holds its group members' deferred tokens until a borrow's end copies the
+/// group (`crate::interpreter::durability::Operation::end_group`). A store the run drops ends one
+/// last borrow where tokens wait, since no later step can borrow it. That copy takes every member
+/// lock without waiting. A store drops only after every thread of its run has stopped
+/// (`docs/durability.md`, "Groups"). So no operation on a member is in flight, no other thread
+/// holds a member or an input beneath the store, and the copy covers every waiting token. The drop
+/// asserts it. An unwind skips the borrow, as it skips a borrow's end.
+impl Drop for Store {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let producer = self
+            .producer
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(capture) = producer
+            .base()
+            .capture
+            .get()
+            .filter(|capture| capture.deferred())
+            .cloned()
+        else {
+            return;
+        };
+        drop(self.try_write());
+        assert!(
+            !capture.deferred(),
+            "a store drops only after every thread of its run has stopped, so no operation on a \
+             member of its group is in flight and no other thread holds a member or an input \
+             beneath the store; its last borrow copies the group and covers every token deferred \
+             on it"
+        );
+    }
+}
+
+/// Wake claimants after the producer lock is released, including when a group copy unwinds.
+struct WakeOnUnwind<'a>(&'a RwLock<PendingStore>);
+
+impl Drop for WakeOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let waiters = std::mem::take(
+                &mut self
+                    .0
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .waiters,
+            );
+            for waiter in waiters {
+                waiter.wake();
+            }
+        }
     }
 }
 
@@ -374,15 +509,32 @@ pub(crate) struct StoreRef<'a> {
     store: &'a Store,
 }
 
+/// A use of a borrow of the store touches it, since any use may change its record
+/// (`crate::interpreter::durability::Capture::touch`). A borrow that ends unused leaves the flag as
+/// it was, so its group's copy skips the store where nothing else touched it.
 impl std::ops::Deref for StoreRef<'_> {
     type Target = Box<dyn TileProducer>;
     fn deref(&self) -> &Self::Target {
-        self.producer.as_deref().expect("the store is borrowed")
+        let producer = self.producer.as_deref().expect("the store is borrowed");
+        crate::interpreter::durability::touch(producer.base());
+        producer
+    }
+}
+
+impl StoreRef<'_> {
+    /// The store, without touching it as [`Deref`](std::ops::Deref) does: a durable run's walk,
+    /// whose visits touch what they change (`crate::interpreter::durability`).
+    pub(crate) fn untouched(&self) -> &dyn TileProducer {
+        self.producer
+            .as_deref()
+            .expect("the store is borrowed")
+            .as_ref()
     }
 }
 
 impl Drop for StoreRef<'_> {
     fn drop(&mut self) {
+        let _wake = WakeOnUnwind(&self.store.pending);
         drop(self.producer.take());
         if !std::thread::panicking() {
             drop(self.store.try_write());
@@ -393,25 +545,53 @@ impl Drop for StoreRef<'_> {
 /// A mutable store operation: the releases deferred while it ran settle when it ends.
 pub(crate) struct StoreBorrow<'a> {
     producer: Option<std::sync::RwLockWriteGuard<'a, Box<dyn TileProducer>>>,
-    pending: &'a RwLock<PendingStore>,
+    // Fields drop in order on unwind. Claimants must observe the unlocked producer.
+    pending: WakeOnUnwind<'a>,
+    /// The borrow as an operation on the store, which a durable run ends by copying the store and
+    /// the breakers beneath it as one record batch (`crate::interpreter::durability`).
+    operation: Option<crate::interpreter::durability::Operation>,
+}
+
+impl<'a> StoreBorrow<'a> {
+    #[cfg(test)]
+    pub(crate) fn issued(&self) -> Issued {
+        Issued::for_operation(self.operation.as_ref())
+    }
+    fn new(
+        producer: std::sync::RwLockWriteGuard<'a, Box<dyn TileProducer>>,
+        pending: &'a RwLock<PendingStore>,
+    ) -> Self {
+        let operation = crate::interpreter::durability::begin(&**producer);
+        Self {
+            producer: Some(producer),
+            pending: WakeOnUnwind(pending),
+            operation,
+        }
+    }
 }
 
 impl std::ops::Deref for StoreBorrow<'_> {
     type Target = dyn TileProducer;
     fn deref(&self) -> &Self::Target {
-        self.producer
+        let producer = self
+            .producer
             .as_deref()
             .expect("the store is borrowed")
-            .as_ref()
+            .as_ref();
+        crate::interpreter::durability::touch(producer.base());
+        producer
     }
 }
 
 impl std::ops::DerefMut for StoreBorrow<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.producer
+        let producer = self
+            .producer
             .as_deref_mut()
             .expect("the store is borrowed")
-            .as_mut()
+            .as_mut();
+        crate::interpreter::durability::touch(producer.base());
+        producer
     }
 }
 
@@ -425,15 +605,39 @@ impl Drop for StoreBorrow<'_> {
             return;
         }
         loop {
-            let mut pending = self.pending.write().unwrap_or_else(PoisonError::into_inner);
-            let Some(guard) = pending.release.take() else {
+            let mut pending = self
+                .pending
+                .0
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if pending.release.is_empty() {
+                // The operation ends outside the pending lock, since its copy reads locks a
+                // releasing thread may hold while it waits for the pending lock. A release queued
+                // meanwhile is drained by the next round, as an operation of its own.
+                if let Some(operation) = self.operation.take() {
+                    drop(pending);
+                    operation.end_group(&***self.producer.as_ref().expect("the store is borrowed"));
+                    continue;
+                }
                 // Hand off atomically: a new release either joins this drain or
                 // observes an unlocked producer and starts its own drain.
                 drop(self.producer.take());
+                let waiters = std::mem::take(&mut pending.waiters);
+                drop(pending);
+                for waiter in waiters {
+                    waiter.wake();
+                }
                 return;
-            };
+            }
+            let (guard, issued) = pending.release.remove(0);
             drop(pending);
-            self.producer.as_deref_mut().unwrap().release(guard);
+            let producer = self.producer.as_deref_mut().unwrap();
+            crate::interpreter::durability::touch(producer.base());
+            // A release drained after the borrow's operation ended is an operation of its own.
+            if self.operation.is_none() {
+                self.operation = crate::interpreter::durability::begin(&**producer);
+            }
+            producer.release(&issued, guard);
         }
     }
 }
@@ -461,7 +665,7 @@ impl Cycle {
     /// Make `tile` the snapshot a re-entrant pull of the fan-out is answered from, as a
     /// completed pull of the store does, and widen the release of every current-value slot by the
     /// history its reader no longer needs (`commit_operator::current_values_release`).
-    pub(crate) fn publish(&self, tile: &Tile) {
+    pub(crate) fn publish(&self, issued: &Issued, tile: &Tile) {
         let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
         {
             let mut state = shared.write().unwrap_or_else(PoisonError::into_inner);
@@ -470,23 +674,44 @@ impl Cycle {
                 .as_mut()
                 .expect("a store's fan-out is cyclic")
                 .cached_tile = Arc::new(tile.clone());
-            if state
+            let mut readers = state
                 .slots
-                .iter()
-                .any(|slot| slot.live() && slot.current_values)
-                && let Some(prefix) =
-                    crate::interpreter::commit_operator::current_values_release(tile, &self.tiling)
-            {
-                for slot in state
-                    .slots
-                    .iter_mut()
-                    .filter(|slot| slot.live() && slot.current_values)
-                {
-                    slot.release = slot.release.union(&prefix);
+                .iter_mut()
+                .filter(|slot| slot.live() && slot.current_values)
+                .peekable();
+            if readers.peek().is_some() {
+                let prefix =
+                    crate::interpreter::commit_operator::current_values_release(tile, &self.tiling);
+                let tokens = issued.tokens();
+                for slot in readers {
+                    // A reader can release whole rows between publications. Those rows
+                    // can leave the store. Check the remaining prefixes before union
+                    // with the old release could hide a retreat.
+                    #[cfg(debug_assertions)]
+                    {
+                        let rows = crate::interpreter::tiling::through_shared_levels(
+                            slot.release.clone(),
+                            self.tiling.levels(),
+                            &self.tiling,
+                        );
+                        let next = match &prefix {
+                            Some(prefix) => rows.union(prefix),
+                            None => rows,
+                        };
+                        debug_assert!(
+                            next.subsumes(&slot.release),
+                            "a current-value publication covers the previous release on every retained row: previous {:?}, next {next:?}",
+                            slot.release
+                        );
+                    }
+                    if let Some(prefix) = &prefix {
+                        slot.release = slot.release.union(prefix);
+                        slot.tokens.published = tokens.to_vec();
+                    }
                 }
             }
         }
-        release_shared(&shared);
+        release_shared(issued, &shared);
     }
 }
 
@@ -825,7 +1050,7 @@ impl FanOut {
         let shared = self.shared.read().unwrap_or_else(PoisonError::into_inner);
         shared
             .release_of(reader)
-            .and_then(|(_, history)| history.position.clone())
+            .and_then(|(_, _, history)| history.position.clone())
     }
 
     #[cfg(test)]
@@ -866,7 +1091,7 @@ impl FanOut {
     /// slot served it.
     pub fn released_by(&self, reader: SlotReader) -> Option<TileGuard> {
         let shared = self.shared.read().unwrap_or_else(PoisonError::into_inner);
-        shared.release_of(reader).map(|(guard, _)| guard.clone())
+        shared.release_of(reader).map(|(guard, _, _)| guard.clone())
     }
 
     /// Record that the readers this fan-out's slots served under the nodes `renamed` maps from
@@ -1062,7 +1287,10 @@ impl TileOperator for FanOutSlot {
                 .reader
                 .as_ref()
                 .and_then(|(_, predecessor)| predecessor.and_then(|p| shared.release_of(p)));
-            let inherited = previous.map(|(guard, _)| guard.clone());
+            let inherited = previous.map(|(guard, _, _)| guard.clone());
+            // A slot that starts at its predecessor's release rests on what that release rests
+            // on. One that starts at what the fan-out reclaimed releases nothing past it.
+            let tokens = previous.map_or_else(SlotTokens::default, |(_, tokens, _)| tokens.clone());
             let seed = inherited.as_ref().unwrap_or(&shared.released).clone();
             debug_assert!(
                 seed.subsumes(&shared.released),
@@ -1081,15 +1309,17 @@ impl TileOperator for FanOutSlot {
                 );
                 Box::new(ReaderHistory {
                     names: vec![name.clone()],
-                    predecessors: previous.map(|(_, history)| history.for_successor(self.tiling())),
+                    predecessors: previous
+                        .map(|(_, _, history)| history.for_successor(self.tiling())),
                     acknowledged: self.tiling().empty_guard(),
-                    position: previous.and_then(|(_, history)| history.position.clone()),
+                    position: previous.and_then(|(_, _, history)| history.position.clone()),
                 })
             });
             shared.slots.push(Subscription {
                 subscriber: Arc::downgrade(&slot),
                 consumer: Arc::from(consumer),
                 release: seed.clone(),
+                tokens,
                 history,
                 current_values: self.current_values,
             });
@@ -1242,12 +1472,12 @@ impl TileProducer for FanOutProducer {
 
     /// Record the release as the reader gave it. The release delivered to `release_impl`
     /// can already include the keys this reader inherited.
-    fn forward_release(&self, obsolete_guard: TileGuard) {
+    fn forward_release(&self, issued: &Issued, obsolete_guard: TileGuard) {
         if !self.named {
-            accumulate_release(self, obsolete_guard);
+            accumulate_release(issued, self, obsolete_guard);
             return;
         }
-        accumulate_release(self, obsolete_guard.clone());
+        accumulate_release(issued, self, obsolete_guard.clone());
         let shared_rc = self.shared();
         let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
         let index = self.index();
@@ -1273,6 +1503,27 @@ impl TileProducer for FanOutProducer {
             "a slot announces only inherited keys that it answers with no rows"
         );
         Some((slot.consumer.clone(), pending))
+    }
+
+    /// A report to a slot reaches the producer its fan-out reads, which every slot reads. A store's
+    /// cyclic fan-out forwards no release ([`ReaderEvent::Released`]).
+    fn reader_event(&self, event: ReaderEvent<'_>) {
+        if matches!(event, ReaderEvent::Released(_)) && !matches!(self.hold, FanHold::Reader { .. })
+        {
+            return;
+        }
+        let input = self
+            .shared()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .producer
+            .clone();
+        if let Some(Inner::Owned(producer)) = input {
+            producer
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reader_event(event);
+        }
     }
 
     fn inherited_release(&self) -> Option<&TileGuard> {
@@ -1334,6 +1585,29 @@ impl TileProducer for FanOutProducer {
                 }
             }
             None => {}
+        }
+    }
+
+    /// A store input is not visited: a store's group ends at a store read
+    /// ([`store_read`](TileProducer::store_read)).
+    fn try_visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) -> bool {
+        let FanHold::Reader { shared, .. } = &self.hold else {
+            return true;
+        };
+        let Ok(shared) = try_unpoison(shared.try_read()) else {
+            return false;
+        };
+        let input = shared.producer.clone();
+        drop(shared);
+        match input {
+            Some(Inner::Owned(input)) => {
+                let Ok(input) = try_unpoison(input.try_read()) else {
+                    return false;
+                };
+                visit("input", &**input);
+                true
+            }
+            Some(Inner::Store(_)) | None => true,
         }
     }
 
@@ -1452,7 +1726,8 @@ impl TileProducer for FanOutProducer {
             .expect("a pulled slot is subscribed");
         // A cyclic store pulls the whole input so its snapshot can answer any sibling. A
         // busy cell may belong to this thread re-entering through the recurrence, the store's
-        // own step, or another slot. In all three cases the reader uses the last snapshot.
+        // own step, another slot, or a durable run's pass, which reads the graph to pass releases
+        // on (`crate::interpreter::durability`). In each case the reader uses the last snapshot.
         let cell = match input {
             Inner::Store(cell) => cell,
             Inner::Owned(input) => {
@@ -1495,7 +1770,7 @@ impl TileProducer for FanOutProducer {
         snapshot.restricted_after_release(&projection, self.tiling(), self.withheld_guard())
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, issued: &Issued, obsolete_guard: TileGuard) {
         let shared_rc = self.shared();
         let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
         let index = self.index();
@@ -1540,8 +1815,16 @@ impl TileProducer for FanOutProducer {
             history.position = history.position.clone().max(position);
         }
         slot.release = accumulated;
+        slot.tokens.released = issued.tokens().to_vec();
+        let input = shared.producer.clone();
         drop(shared);
-        release_shared(&shared_rc);
+        if let Some(Inner::Owned(producer)) = input {
+            producer
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reader_event(ReaderEvent::Released(&obsolete_guard));
+        }
+        release_shared(issued, &shared_rc);
     }
 }
 
@@ -1564,7 +1847,7 @@ fn last_position_of_range(extent: &Extent) -> Option<Position> {
 
 /// Release upstream what every live slot, and every slot an open handover holds, has released
 /// ([`FanOutShared::released`]).
-fn release_shared(shared_rc: &Arc<RwLock<FanOutShared>>) {
+fn release_shared(issued: &Issued, shared_rc: &Arc<RwLock<FanOutShared>>) {
     let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
     // Live subscribers and the slots an open handover holds constrain the release: the ones it
     // retired and the ones that died since. Outside a handover a subscriber whose producer has
@@ -1593,15 +1876,24 @@ fn release_shared(shared_rc: &Arc<RwLock<FanOutShared>>) {
         Some(intersection)
     };
     let input = shared.producer.clone();
+    // The release rests on every counted subscriber's, so on the operations each one's latest
+    // release rests on.
+    let live = shared.counted_slots().flat_map(|slot| slot.tokens.all());
+    let retired = shared.retired.iter().flatten().flat_map(|r| r.tokens.all());
+    let issued = &issued.combined(live.chain(retired).copied());
     drop(shared);
     match input {
         Some(Inner::Owned(producer)) => {
             let producer = producer.write().unwrap_or_else(PoisonError::into_inner);
-            producer.release(release.unwrap_or_else(|| producer.tiling().empty_guard()));
+            producer.release(
+                issued,
+                release.unwrap_or_else(|| producer.tiling().empty_guard()),
+            );
         }
-        Some(Inner::Store(cell)) => {
-            cell.release(release.expect("an unchanged cyclic release stops at the store"))
-        }
+        Some(Inner::Store(cell)) => cell.release(
+            issued,
+            release.expect("an unchanged cyclic release stops at the store"),
+        ),
         None => {}
     }
 }
@@ -1717,7 +2009,7 @@ enum MemoCut {
 
 impl MemoProducer {
     /// Append the input answer and release it before the dispatcher can land this claim's pushes.
-    fn consume_input(&self, guard: TileGuard, pushes: Option<&mut Pushes<'_>>) {
+    fn consume_input(&self, issued: &Issued, guard: TileGuard, pushes: Option<&mut Pushes<'_>>) {
         assert!(guard.check_from(self.input.tiling()));
         let projection = guard.projection_for(self);
         // On either path, the memo skips a morsel its input has released only where `complete()`
@@ -1786,9 +2078,9 @@ impl MemoProducer {
         // A field reader must trim under the same lock as reclamation. A whole-value
         // reader holds reading_input and can trim before taking the cache write lock.
         let locked = partial.then(write_cache);
-        let obsolete = self.obsolete_guard();
-        if !obsolete.is_empty() {
-            input.remove_guarded(obsolete);
+        let reclaimed = self.reclaimed_guard();
+        if !reclaimed.is_empty() {
+            input.remove_guarded(reclaimed);
             input.compact();
             if partial {
                 input.restrict_to(&projection, self.tiling());
@@ -1803,7 +2095,7 @@ impl MemoProducer {
                 released.union(&Projection::keys_at(*level, complete).guard(self.input.tiling()));
         }
         drop(cache);
-        self.input.release(released);
+        self.input.release(issued, released);
         let Some(pushes) = pushes else { return };
         let obsolete = self.obsolete_guard();
         let remaining = if partial {
@@ -1864,15 +2156,21 @@ impl Breaker for MemoProducer {
     /// complete. It wakes no consumer: a consuming memo's only reader is the pipeline the
     /// dispatcher pushes to, and what the consume merged reaches it through the morsels pushed
     /// after the consume.
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
-        self.consume_input(guard, None);
+    fn consume_impl(&self, issued: &Issued, _: InputId, guard: TileGuard) {
+        self.consume_input(issued, guard, None);
     }
 
-    fn consume_for_dispatch(&self, _: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
-        self.consume_input(guard, Some(pushes));
+    fn consume_for_dispatch(
+        &self,
+        issued: &Issued,
+        _: InputId,
+        guard: TileGuard,
+        pushes: &mut Pushes<'_>,
+    ) {
+        self.consume_input(issued, guard, Some(pushes));
     }
 
-    fn finish(&self, _: InputId, pushes: &mut Pushes<'_>) {
+    fn finish_impl(&self, _: InputId, pushes: &mut Pushes<'_>) {
         // Every input pipeline is closed and every claim is integrated, so the input adds no key
         // and no reader asks for more of a value than the cache took: the cache holds every key
         // complete. A reader of one field of a record leaves the others unconsumed, so the
@@ -1891,8 +2189,9 @@ impl Breaker for MemoProducer {
         pushes.push_final(self);
     }
 
-    fn finish_parallel_input(&self) {
-        self.input.release(self.input.tiling().universal_guard());
+    fn finish_parallel_input_impl(&self, issued: &Issued) {
+        self.input
+            .release(issued, self.input.tiling().universal_guard());
     }
     fn input_tiling(&self, _: InputId) -> Tiling {
         self.input.tiling().clone()
@@ -1920,7 +2219,7 @@ impl BreakingProducer for MemoProducer {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .to_guard();
-        let released = self.obsolete_guard();
+        let released = self.reclaimed_guard();
         if released.is_empty() {
             return stated;
         }
@@ -2003,7 +2302,7 @@ impl TileProducer for MemoProducer {
         self.answer(&guard.projection_for(self))
     }
 
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, issued: &Issued, guard: TileGuard) {
         let _no_reads = self
             .reading_input
             .write()
@@ -2017,11 +2316,11 @@ impl TileProducer for MemoProducer {
         if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
             cache.remove_guarded(guard.clone());
         } else {
-            cache.remove_guarded(self.obsolete_guard());
+            cache.remove_guarded(self.reclaimed_guard());
         }
         cache.compact();
         drop(cache);
-        self.input.release(guard);
+        self.input.release(issued, guard);
     }
 }
 
@@ -2130,7 +2429,12 @@ mod nested_projection_tests {
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
         let consume = |claim: Projection, expected: Projection| {
             let mut pushes = dispatcher.pushes(PipelineId(0));
-            memo.consume_for_dispatch(InputId::ONLY, claim.guard(&tiling), &mut pushes);
+            memo.consume_for_dispatch(
+                &Issued::test(),
+                InputId::ONLY,
+                claim.guard(&tiling),
+                &mut pushes,
+            );
             dispatcher.land(pushes);
             let mut emitted = Projection::Nothing;
             while let Next::Morsel(morsel) = dispatcher.try_claim(Some(PipelineId(1))) {
@@ -2177,7 +2481,12 @@ mod nested_projection_tests {
         push_to(&mut memo, &[1]);
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 4);
         let mut pushes = dispatcher.pushes(PipelineId(0));
-        memo.consume_for_dispatch(InputId::ONLY, tiling.universal_guard(), &mut pushes);
+        memo.consume_for_dispatch(
+            &Issued::test(),
+            InputId::ONLY,
+            tiling.universal_guard(),
+            &mut pushes,
+        );
         dispatcher.land(pushes);
         assert!(guard_covers(
             &memo.input.obsolete_guard(),
@@ -2367,7 +2676,7 @@ mod tests {
 
         // Distinguish the survivor's guard from the empty one the dead slot holds.
         let mine = TileGuard::Scalar(Predicate::True);
-        second.release(mine.clone());
+        second.release(&Issued::test(), mine.clone());
         drop(first);
 
         fan.reopen();
@@ -2457,8 +2766,8 @@ mod tests {
         let (fast, lagging) = (a_reader(), a_reader());
         let fast_read = read_by(&fan, fast, None, &mut sched);
         let lagging_read = read_by(&fan, lagging, None, &mut sched);
-        fast_read.release(released_through(9));
-        lagging_read.release(released_through(4));
+        fast_read.release(&Issued::test(), released_through(9));
+        lagging_read.release(&Issued::test(), released_through(4));
         drop(fast_read);
         fan.reopen();
 
@@ -2488,8 +2797,8 @@ mod tests {
         let (fast, slow) = (a_reader(), a_reader());
         let fast_read = read_by(&fan, fast, None, &mut sched);
         let slow_read = read_by(&fan, slow, None, &mut sched);
-        fast_read.release(released_through(9));
-        slow_read.release(released_through(4));
+        fast_read.release(&Issued::test(), released_through(9));
+        slow_read.release(&Issued::test(), released_through(4));
         drop((fast_read, slow_read));
         fan.reopen();
 
@@ -2509,7 +2818,7 @@ mod tests {
         let mut sched = SubscribeContext::new();
         let first = a_reader();
         let read = read_by(&fan, first, None, &mut sched);
-        read.release(released_points(&[0, 2]));
+        read.release(&Issued::test(), released_points(&[0, 2]));
         drop(read);
         fan.reopen();
 
@@ -2525,7 +2834,7 @@ mod tests {
         let fan = keyed_fan();
         let mut sched = SubscribeContext::new();
         let read = read_by(&fan, a_reader(), None, &mut sched);
-        read.release(released_through(3));
+        read.release(&Issued::test(), released_through(3));
         drop(read);
         fan.reopen();
         fan.settle_handover();
@@ -2543,11 +2852,11 @@ mod tests {
         let mut sched = SubscribeContext::new();
         let retiring = read_by(&fan, a_reader(), None, &mut sched);
         let live = read_by(&fan, a_reader(), None, &mut sched);
-        retiring.release(released_through(4));
+        retiring.release(&Issued::test(), released_through(4));
         drop(retiring);
         fan.reopen();
 
-        live.release(released_through(9));
+        live.release(&Issued::test(), released_through(9));
         assert_eq!(
             fan.shared
                 .read()
@@ -2556,7 +2865,7 @@ mod tests {
             released_through(4)
         );
         fan.settle_handover();
-        live.release(released_through(10));
+        live.release(&Issued::test(), released_through(10));
         assert_eq!(
             fan.shared
                 .read()
@@ -2582,8 +2891,8 @@ mod tests {
         let (ahead, behind) = (a_reader(), a_reader());
         let ahead_read = read_by(&fan, ahead, None, &mut sched);
         let behind_read = read_by(&fan, behind, None, &mut sched);
-        ahead_read.release(released_through(9));
-        behind_read.release(released_through(4));
+        ahead_read.release(&Issued::test(), released_through(9));
+        behind_read.release(&Issued::test(), released_through(4));
         fan.reopen();
         drop(behind_read);
         let ahead_read = if rebuild_sibling {
@@ -2592,7 +2901,7 @@ mod tests {
         } else {
             ahead_read
         };
-        ahead_read.release(released_through(10));
+        ahead_read.release(&Issued::test(), released_through(10));
         assert_eq!(
             fan.shared
                 .read()
@@ -2604,7 +2913,7 @@ mod tests {
         let behind_read_again = read_by(&fan, behind_again, Some(behind), &mut sched);
         assert_eq!(fan.released_by(behind_again), Some(released_through(4)));
         fan.settle_handover();
-        behind_read_again.release(released_through(10));
+        behind_read_again.release(&Issued::test(), released_through(10));
         assert_eq!(
             fan.shared
                 .read()
@@ -2622,7 +2931,7 @@ mod tests {
         let old = a_reader();
         let predecessor = read_by(&fan, old, None, &mut cx);
         let first = released_through(4);
-        predecessor.release(first.clone());
+        predecessor.release(&Issued::test(), first.clone());
         drop(predecessor);
         fan.reopen();
 
@@ -2655,7 +2964,7 @@ mod tests {
         assert_eq!(arrivals.len(), 1);
         let guard = arrivals.pop().unwrap().guard;
         assert_eq!(guard, first);
-        reader.release(guard);
+        reader.release(&Issued::test(), guard);
         assert!(reader.inherited_completion().is_none());
     }
 
@@ -2723,8 +3032,8 @@ mod tests {
         let (first, second) = (a_reader(), a_reader());
         let first_read = read_by(&fan, first, None, &mut sched);
         let second_read = read_by(&fan, second, None, &mut sched);
-        first_read.release(released_through(4));
-        second_read.release(released_points(&[9]));
+        first_read.release(&Issued::test(), released_through(4));
+        second_read.release(&Issued::test(), released_points(&[9]));
         drop((first_read, second_read));
         fan.reopen();
 
@@ -2785,7 +3094,7 @@ mod tests {
         let mut cx = SubscribeContext::new();
         let old = a_reader();
         let (first, _) = read_recorded(&fan, &tiling, old, None, &Arrivals::new(), &mut cx);
-        first.release(guard.clone());
+        first.release(&Issued::test(), guard.clone());
         fan.reopen();
         drop(first);
         let arrivals = Arrivals::new();
@@ -2798,7 +3107,7 @@ mod tests {
         assert_eq!(pending, want);
         crate::interpreter::dispatcher::notify_for_test(&*consumer, &pending);
         assert_eq!(arrivals.take(), want);
-        replacement.release(guard);
+        replacement.release(&Issued::test(), guard);
         assert!(replacement.inherited_completion().is_none());
     }
 
@@ -2812,9 +3121,9 @@ mod tests {
         let dead = a_reader();
         let dead_read = read_by(&fan, dead, None, &mut sched);
         let live = read_by(&fan, a_reader(), None, &mut sched);
-        dead_read.release(released_through(4));
+        dead_read.release(&Issued::test(), released_through(4));
         drop(dead_read);
-        live.release(released_through(9));
+        live.release(&Issued::test(), released_through(9));
         assert_eq!(
             fan.shared
                 .read()
@@ -2875,7 +3184,7 @@ mod tests {
         let first = a_reader();
         let arrivals = Arrivals::new();
         let (first_read, _) = read_recorded(&fan, &tiling, first, None, &arrivals, &mut sched);
-        first_read.release(keys(0).union(&cells("_0", 1)));
+        first_read.release(&Issued::test(), keys(0).union(&cells("_0", 1)));
         drop(first_read);
         fan.reopen();
 
@@ -2892,13 +3201,13 @@ mod tests {
             key(0),
             "the cells at key 1 are not announced"
         );
-        read.release(cells("_1", 0).union(&keys(5)));
+        read.release(&Issued::test(), cells("_1", 0).union(&keys(5)));
         assert_eq!(
             inherited_at_start(&*read, &consumer, &arrivals, &key(6)),
             key(0),
             "a release of cells at key 0 leaves key 0 announced"
         );
-        read.release(keys(0));
+        read.release(&Issued::test(), keys(0));
         assert_eq!(
             inherited_at_start(&*read, &consumer, &arrivals, &key(6)),
             Projection::Nothing
@@ -2916,9 +3225,9 @@ mod tests {
         let dead = a_reader();
         let dead_read = read_by(&fan, dead, None, &mut sched);
         let live = read_by(&fan, a_reader(), None, &mut sched);
-        dead_read.release(released_through(4));
+        dead_read.release(&Issued::test(), released_through(4));
         drop(dead_read);
-        live.release(released_through(9));
+        live.release(&Issued::test(), released_through(9));
         fan.reopen();
 
         let arrivals = Arrivals::new();
@@ -2936,7 +3245,7 @@ mod tests {
             inherited_at_start(&*rebuilt_read, &consumer, &arrivals, &key(12)),
             keys_through(4)
         );
-        rebuilt_read.release(released_points(&[12]));
+        rebuilt_read.release(&Issued::test(), released_points(&[12]));
 
         fan.reopen();
         drop(rebuilt_read);
@@ -2994,16 +3303,16 @@ mod tests {
         let dead = a_reader();
         let (dead_read, _) = read_recorded(&fan, &tiling, dead, None, &arrivals, &mut sched);
         let (live, _) = read_recorded(&fan, &tiling, a_reader(), None, &arrivals, &mut sched);
-        dead_read.release(released(&["a"]));
+        dead_read.release(&Issued::test(), released(&["a"]));
         drop(dead_read);
-        live.release(released(&["a", "b"]));
+        live.release(&Issued::test(), released(&["a", "b"]));
         fan.reopen();
 
         let rebuilt = a_reader();
         let (rebuilt_read, _) =
             read_recorded(&fan, &tiling, rebuilt, Some(dead), &arrivals, &mut sched);
         fan.settle_handover();
-        rebuilt_read.release(released(&["a", "c"]));
+        rebuilt_read.release(&Issued::test(), released(&["a", "c"]));
         assert!(
             rebuilt_read.obsolete_guard().is_universal(),
             "the inherited release and the reader's close over the union"
@@ -3023,7 +3332,7 @@ mod tests {
 
         // Once this reader explicitly releases b, the lineage covers all three tags.
         // Its own quiet restart still has to announce a and c.
-        read.release(released(&["b"]));
+        read.release(&Issued::test(), released(&["b"]));
         assert_eq!(
             inherited_at_start(&*read, &consumer, &arrivals, &Projection::Nothing),
             Projection::admitting(at(&["a", "c"]))
@@ -3057,7 +3366,7 @@ mod tests {
         let mut sched = SubscribeContext::new();
         let first = a_reader();
         let first_read = read_by(&fan, first, None, &mut sched);
-        first_read.release(released_through(4));
+        first_read.release(&Issued::test(), released_through(4));
         drop(first_read);
         fan.reopen();
         let read = read_by(&fan, a_reader(), Some(first), &mut sched);
@@ -3084,7 +3393,7 @@ mod tests {
         let mut sched = SubscribeContext::new();
         let first = a_reader();
         let first_read = read_by(&fan, first, None, &mut sched);
-        first_read.release(released_through(4));
+        first_read.release(&Issued::test(), released_through(4));
         drop(first_read);
         fan.reopen();
 
@@ -3098,17 +3407,17 @@ mod tests {
             &mut sched,
         );
         fan.settle_handover();
-        read.release(released_through(1));
+        read.release(&Issued::test(), released_through(1));
         assert_eq!(
             inherited_at_start(&*read, &consumer, &arrivals, &key(6)),
             keys_through(4).minus(&keys_through(1))
         );
-        read.release(released_points(&[2, 3]));
+        read.release(&Issued::test(), released_points(&[2, 3]));
         assert_eq!(
             inherited_at_start(&*read, &consumer, &arrivals, &key(6)),
             key(4)
         );
-        read.release(released_points(&[4]));
+        read.release(&Issued::test(), released_points(&[4]));
         assert_eq!(
             inherited_at_start(&*read, &consumer, &arrivals, &key(6)),
             Projection::Nothing
@@ -3125,17 +3434,17 @@ mod tests {
         let reader = a_reader();
         let read = read_by(&fan, reader, None, &mut sched);
         let at = |fan: &FanOut| fan.released_position_of(reader).map(|p| p.into_value());
-        read.release(released_points(&[5]));
+        read.release(&Issued::test(), released_points(&[5]));
         assert_eq!(at(&fan), None, "a point above an empty start is no prefix");
-        read.release(released_through(3));
+        read.release(&Issued::test(), released_through(3));
         assert_eq!(at(&fan), Some(Value::UInt(3)));
-        read.release(released_points(&[9]));
+        read.release(&Issued::test(), released_points(&[9]));
         assert_eq!(
             at(&fan),
             Some(Value::UInt(3)),
             "the holes at 4 and 6 to 8 are no prefix"
         );
-        read.release(positions().universal_guard());
+        read.release(&Issued::test(), positions().universal_guard());
         assert_eq!(
             at(&fan),
             Some(Value::UInt(3)),
@@ -3175,8 +3484,11 @@ mod tests {
                 &mut cx,
             )
         });
-        slot.release(TileGuard::Function(FunctionGuard::Domain(first)));
-        slot.release(tiling.universal_guard());
+        slot.release(
+            &Issued::test(),
+            TileGuard::Function(FunctionGuard::Domain(first)),
+        );
+        slot.release(&Issued::test(), tiling.universal_guard());
         assert!(fan.released_in_full());
         assert_eq!(
             fan.released_position_of(reader),
@@ -3192,7 +3504,7 @@ mod tests {
         let mut sched = SubscribeContext::new();
         let reader = a_reader();
         let read = read_by(&fan, reader, None, &mut sched);
-        read.release(released_through(2));
+        read.release(&Issued::test(), released_through(2));
         let renamed = NodeId::fresh();
         HELD.with(|version| fan.alias_readers(&HashMap::from([(reader.node, renamed)]), version));
         assert_eq!(
@@ -3214,7 +3526,7 @@ mod tests {
         let (v1, v2, v3) = (Version::default(), Version::default(), Version::default());
         let first = a_reader();
         let read = read_in(&fan, first, None, &v1, &mut sched);
-        read.release(released_through(2));
+        read.release(&Issued::test(), released_through(2));
         let (second, third) = (NodeId::fresh(), NodeId::fresh());
         fan.alias_readers(&HashMap::from([(first.node, second)]), &v2);
         fan.alias_readers(&HashMap::from([(second, third)]), &v3);
@@ -3261,9 +3573,9 @@ mod tests {
         let early = a_reader();
         let early_read = read_by(&fan, early, None, &mut cx);
         let live = read_by(&fan, a_reader(), None, &mut cx);
-        early_read.release(released_through(2));
+        early_read.release(&Issued::test(), released_through(2));
         drop(early_read);
-        live.release(released_through(9));
+        live.release(&Issued::test(), released_through(9));
         assert_eq!(
             fan.shared
                 .read()
@@ -3273,7 +3585,7 @@ mod tests {
         );
         fan.reopen();
 
-        live.release(released_through(10));
+        live.release(&Issued::test(), released_through(10));
         assert_eq!(
             fan.shared
                 .read()
@@ -3326,7 +3638,7 @@ mod tests {
             !fan.released_in_full(),
             "nothing has released, so the fan-out still has its value to give"
         );
-        first.release(TileGuard::Scalar(Predicate::True));
+        first.release(&Issued::test(), TileGuard::Scalar(Predicate::True));
         drop(first);
         fan.reopen();
 
@@ -3487,7 +3799,7 @@ mod tests {
             }
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, _: &Issued, _obsolete_guard: TileGuard) {}
     }
 
     /// An open tiling whose cached answer remains partial between notifications.
@@ -3612,7 +3924,7 @@ mod projection_tests {
                 ints_by_position(&[11], true)
             }
 
-            fn release_impl(&self, _guard: TileGuard) {
+            fn release_impl(&self, _: &Issued, _guard: TileGuard) {
                 assert!(self.fan.upgrade().unwrap().shared.try_write().is_ok());
             }
         }
@@ -3634,7 +3946,7 @@ mod projection_tests {
 
         let all = ints().universal_guard();
         assert_eq!(int_entries(&slot.read_in_pipeline(all.clone())), [(0, 11)]);
-        slot.release(all);
+        slot.release(&Issued::test(), all);
         assert!(input.read().unwrap().obsolete_guard().is_universal());
     }
 
@@ -3679,7 +3991,7 @@ mod projection_tests {
             int_entries(&second.read_in_pipeline(released.clone())),
             [(1, 1), (2, 2)]
         );
-        first.release_impl(released);
+        first.release_impl(&Issued::test(), released);
     }
 
     /// `xs ▷ map(c)` fans a stream into two consumers that each read their own morsels. Each
@@ -3767,7 +4079,7 @@ mod projection_tests {
             released.read().unwrap_or_else(PoisonError::into_inner)[0],
             keys_between(0, 3)
         );
-        memo.release(keys_between(0, 3));
+        memo.release(&Issued::test(), keys_between(0, 3));
 
         memo.consume_in_pipeline(InputId::ONLY, keys_between(4, 7));
         let second = memo.get(keys_between(4, 7));
@@ -3784,7 +4096,7 @@ mod projection_tests {
     fn a_memo_answers_a_read_region_from_its_cache_and_reads_a_new_one() {
         let (memo, pulled, _) = memo_over_stream();
         memo.consume_in_pipeline(InputId::ONLY, keys_between(0, 3));
-        memo.release(keys_between(0, 1));
+        memo.release(&Issued::test(), keys_between(0, 1));
 
         let kept = memo.get(keys_between(2, 3));
         assert_eq!(int_entries(&kept), vec![(2, 2), (3, 3)]);
@@ -3952,7 +4264,10 @@ mod projection_tests {
             InputId::ONLY,
             TileGuard::Function(FunctionGuard::Domain(row(0))),
         );
-        memo.release(TileGuard::Function(FunctionGuard::Domain(row(0))));
+        memo.release(
+            &Issued::test(),
+            TileGuard::Function(FunctionGuard::Domain(row(0))),
+        );
         let field_a = Projection::within(
             CurryLevel::OUTERMOST,
             row(0),
@@ -3998,7 +4313,7 @@ mod projection_tests {
         let (first, _, _) = memo_over_stream();
         let (second, pulled, released) = memo_over_stream();
         first.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
-        first.release(keys_between(0, 3));
+        first.release(&Issued::test(), keys_between(0, 3));
         let handed = first.final_guard();
         assert_ne!(
             handed,
@@ -4319,7 +4634,7 @@ mod consuming_tests {
         let source = source(0..10);
         let memo = memo_over(&source);
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 3).guard());
-        memo.release(Keys(0, 3).guard());
+        memo.release(&Issued::test(), Keys(0, 3).guard());
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 3).guard());
         assert!(entries(&memo.cached_tile.read().unwrap()).is_empty());
         assert!(entries(&memo.get(Keys(0, 3).guard())).is_empty());
@@ -4331,12 +4646,12 @@ mod consuming_tests {
     fn final_guard_after_releasing_everything_or_every_key_is_exact() {
         let memo = memo_over(&source(0..10));
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
-        memo.release(All.guard());
+        memo.release(&Issued::test(), All.guard());
         assert_eq!(memo.final_guard(), ints().empty_guard());
 
         let memo = memo_over(&source(0..10));
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
-        memo.release(Keys(0, KEYS - 1).guard());
+        memo.release(&Issued::test(), Keys(0, KEYS - 1).guard());
         assert!(same_region(
             &predicate(&memo.final_guard()),
             &Predicate::True.minus(&keys_predicate(0, KEYS - 1))
@@ -4352,7 +4667,7 @@ mod consuming_tests {
             entries(&memo.cached_tile.read().unwrap()),
             memo.final_guard(),
         );
-        memo.release(ints().empty_guard());
+        memo.release(&Issued::test(), ints().empty_guard());
         assert_eq!(
             (
                 entries(&memo.cached_tile.read().unwrap()),
@@ -4381,7 +4696,7 @@ mod consuming_tests {
         let source = source(0..10);
         let memo = memo_over(&source);
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
-        memo.release(keys_between(2, 3));
+        memo.release(&Issued::test(), keys_between(2, 3));
         let guard = memo.final_guard();
         assert!(same_region(
             &predicate(&guard),
@@ -4400,7 +4715,7 @@ mod consuming_tests {
         let source = source(0..6);
         let memo = memo_over(&source);
         memo.consume_in_pipeline(InputId::ONLY, keys_between(0, 5));
-        memo.release(keys_between(2, 3));
+        memo.release(&Issued::test(), keys_between(2, 3));
 
         source
             .write()
@@ -4449,7 +4764,7 @@ mod consuming_tests {
         let memo = MemoProducer::over(Box::new(NestedInput::over(&source(0..4))), &nested_tiling());
         memo.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
         let released = TileGuard::Function(FunctionGuard::Codomain(Box::new(Keys(0, 1).guard())));
-        memo.release(released.clone());
+        memo.release(&Issued::test(), released.clone());
         let before = Projection::of(&memo.complete()).expect("a region of keys");
         let held = Projection::of(&memo.final_guard()).expect("a region of paths");
         let released = Projection::of(&released).expect("a region of paths");
@@ -4472,9 +4787,10 @@ mod consuming_tests {
             MemoProducer::over(Box::new(NestedInput::over(&source(0..4))), &nested_tiling());
         push_to(&mut memo, &[1]);
         memo.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
-        memo.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-            Keys(0, 1).guard(),
-        ))));
+        memo.release(
+            &Issued::test(),
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(Keys(0, 1).guard()))),
+        );
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| pushes.push_final(&memo));
         let crate::interpreter::dispatcher::Next::Morsel(morsel) =
@@ -4522,12 +4838,15 @@ mod consuming_tests {
         );
         memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
         for last in 0..2 {
-            memo.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-                TileGuard::Function(FunctionGuard::Domain(Predicate::qualified(
-                    Predicate::point(Value::UInt(0)),
-                    Predicate::at_or_below(Value::UInt(last)),
-                ))),
-            ))));
+            memo.release(
+                &Issued::test(),
+                TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
+                    FunctionGuard::Domain(Predicate::qualified(
+                        Predicate::point(Value::UInt(0)),
+                        Predicate::at_or_below(Value::UInt(last)),
+                    )),
+                )))),
+            );
         }
         let row_0 = |here: Predicate| {
             TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
@@ -4583,10 +4902,13 @@ mod consuming_tests {
                 ("_1".into(), TileGuard::Scalar(Predicate::False)),
             ])),
         )));
-        memo.release(TileGuard::Or(vec![
-            TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(0)))),
-            first_field,
-        ]));
+        memo.release(
+            &Issued::test(),
+            TileGuard::Or(vec![
+                TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(0)))),
+                first_field,
+            ]),
+        );
         let held = Projection::of(&memo.final_guard()).expect("a region of keys");
         let key = |k| Projection::admitting(Predicate::point(Value::UInt(k)));
         assert_eq!(
@@ -4756,7 +5078,7 @@ mod consuming_tests {
                     }
                 }
                 Release(region) => {
-                    self.consuming.release(region.guard());
+                    self.consuming.release(&Issued::test(), region.guard());
                     if !self.memo_released.covers(region) {
                         let keys = region.keys();
                         self.cache.retain(|key| !keys.contains(key));
@@ -5013,7 +5335,7 @@ mod cycle_tests {
             self.answer.clone()
         }
 
-        fn release_impl(&self, _guard: TileGuard) {
+        fn release_impl(&self, issued: &Issued, _guard: TileGuard) {
             if self
                 .wiring
                 .read()
@@ -5021,7 +5343,7 @@ mod cycle_tests {
                 .release_recurrence
             {
                 self.recurrence
-                    .release(self.recurrence.tiling().universal_guard());
+                    .release(issued, self.recurrence.tiling().universal_guard());
             }
         }
 
@@ -5072,9 +5394,9 @@ mod cycle_tests {
             .clone()
             .clone()
             .subscribe(whole.clone(), Box::new(|| {}), &mut cx);
-        cycle_of(&wiring).publish(&int(1));
+        cycle_of(&wiring).publish(&Issued::test(), &int(1));
         if reentrant_last {
-            reader.release(whole.clone());
+            reader.release(&Issued::test(), whole.clone());
         }
         wiring
             .write()
@@ -5083,9 +5405,9 @@ mod cycle_tests {
         let store = fan.store().unwrap();
         // A release of the store, even of nothing, releases its recurrence slot under the
         // store's borrow.
-        store.write().release(ints().empty_guard());
+        store.write().release(&Issued::test(), ints().empty_guard());
         // Repeating a release after the borrow ends cannot repair a lost forward.
-        reader.release(whole);
+        reader.release(&Issued::test(), whole);
         assert!(
             fan.shared
                 .read()
@@ -5109,7 +5431,7 @@ mod cycle_tests {
             .clone()
             .clone()
             .subscribe(whole.clone(), Box::new(|| {}), &mut cx);
-        reader.release(whole.clone());
+        reader.release(&Issued::test(), whole.clone());
         wiring
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -5118,10 +5440,40 @@ mod cycle_tests {
         let borrow = store.write();
         // A release of the store, even of nothing, releases its recurrence slot under the
         // store's borrow.
-        borrow.release(ints().empty_guard());
+        borrow.release(&Issued::test(), ints().empty_guard());
         assert!(!borrow.obsolete_guard().is_universal());
         drop(borrow);
         assert!(store.read().obsolete_guard().is_universal());
+    }
+
+    #[test]
+    fn queued_releases_keep_their_distinct_issuers() {
+        use super::growing::{Input, source};
+        use super::test_helpers::keys_between;
+        use crate::interpreter::durability::ReleaseGate;
+
+        let source = source(0..10);
+        let input = Input::over(&source);
+        let gate = Arc::new(ReleaseGate::new(input.tiling().empty_guard()));
+        assert!(input.base().release_gate.set(gate.clone()).is_ok());
+        let store = Store::new(Box::new(input));
+        let held = store.write();
+        let first = keys_between(1, 2);
+        let second = keys_between(5, 6);
+        store.release(&Issued::test().with(1), first.clone());
+        store.release(&Issued::test().with(2), second.clone());
+        assert!(!gate.holds(), "a borrowed store queues both releases");
+        drop(held);
+        assert_eq!(
+            gate.durable(|t| t == 1),
+            Some(first.clone()),
+            "the first issuer covers only the first region"
+        );
+        assert_eq!(
+            gate.durable(|t| t == 1 || t == 2),
+            Some(first.union(&second)),
+            "the second issuer completes the union"
+        );
     }
 
     #[test]
@@ -5133,8 +5485,8 @@ mod cycle_tests {
         let store = Store::new(Box::new(Input::over(&source)));
         let first = store.read();
         let last = store.read();
-        store.release(keys_between(1, 2));
-        store.release(keys_between(5, 6));
+        store.release(&Issued::test(), keys_between(1, 2));
+        store.release(&Issued::test(), keys_between(5, 6));
         assert!(
             source
                 .read()
@@ -5169,7 +5521,7 @@ mod cycle_tests {
             fan.slot()
                 .clone()
                 .subscribe(ints().universal_guard(), Box::new(|| {}), &mut cx);
-        cycle_of(&wiring).publish(&int(1));
+        cycle_of(&wiring).publish(&Issued::test(), &int(1));
         assert_eq!(reader.read_in_pipeline(ints().universal_guard()), int(2));
         assert_eq!(
             wiring.read().unwrap_or_else(PoisonError::into_inner).read,

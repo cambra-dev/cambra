@@ -1057,11 +1057,15 @@ differs from the breaker's latest record, the end writes it as a batch that carr
 the copy is unchanged, the token waits on the breaker's latest batch, and is covered at once where
 that batch is durable or the breaker has none (`CheckpointCommitter::cover`).
 
-A gate tags each release with the tokens of the operations it rests on: the operation that issued
-it, and for a fan-out's release upstream, the latest release through every slot and the store's
-latest publication that released a slot. Each pass passes on to each holder the releases whose
+The `Issued` argument of a release names the operations whose records justify it. An operator
+that forwards a release passes the argument on. A nested checkpoint operation uses its own token
+for the releases it issues. A store that queues a release during a borrow keeps the original
+argument until it applies the release.
+
+A fan-out combines the tokens of each slot's latest release and of the store's latest publication
+that released a slot. Each pass passes on to each holder the releases whose
 tokens are all covered, which is when the holder reclaims. Every release to a gated holder rests on
-at least one token: `accumulate_release` asserts that a release arrives inside an operation.
+at least one token, as `accumulate_release` checks.
 
 Operations on one breaker run beside each other, and the breaker's capture counts those in flight
 (`Capture::operations`). The operation whose end brings the count to zero copies the breaker while
@@ -1080,8 +1084,14 @@ count, and the recovered store would skip the proposal as attempted. So an opera
 member leaves its token with the store, and the end of the store's next borrow copies the store and
 every member as one batch. Where an operation on a member is in flight at that end, the copy waits
 for the next borrow or the next pass. A store the run drops while tokens wait on its group ends one
-last borrow as it drops. That copy does not wait for a member's operations, so a member with one in
-flight at the drop leaves the tokens uncovered.
+last borrow as it drops. That copy takes every member lock without waiting, so it covers the waiting
+tokens only where no member operation is in flight and no other thread holds a member or an input
+beneath the store. A store drops only after every thread of its run has stopped. The run's roots own
+every store for the whole run, so no store drops while a worker runs. Every worker operation ends
+inside the run's thread scope, so none is in flight once the run returns. A commit thread's pass
+holds the roots, so no store drops during a pass. The run stops its passes before it hands the graph
+back, so no pass holds a member's lock at the drop. `Store`'s drop asserts that the copy left no
+token waiting.
 
 Every copy skips a breaker that nothing has touched since its last copy (`Capture::touch`): an
 operation's end, the retry of a deferred copy, and the group's copy. A use of a borrow of the store
@@ -1204,10 +1214,8 @@ same step waits, publishes, and queues the final attempt again, so a run ends on
 is durable.
 
 A holder that only the commit operator's and a transaction writer's releases reach has no gate.
-Those releases acknowledge a commit and finish a position, which a gate would delay until the next
-pass. The drive holds no gate either: reclaiming a row releases nothing upstream, and a recovered
-drive emits an attempt again for every item it has not finished, so a reader whose durable record
-needs a reclaimed row reads it again.
+Those releases acknowledge a commit and finish a position. A transaction drive releases its source
+on acknowledgement. Its checkpoint retains the current attempt and its original source row.
 
 ##### Recovery
 
@@ -1216,17 +1224,32 @@ breaker's inputs at the guards its record holds, and then releases each root at 
 A breaker's only identity across compilations is its position in a walk of the graph, checked
 against its kind, tiling and input roles. A constructor's tag encodes its declaration as a
 fingerprint of the declaration's content, so a checkpoint decodes in another process that compiled
-the same text. Every breaker's record is checked before any breaker is restored: its parts decode,
-and it holds one released guard per input, over that input's tiling. A record that fails either
-check refuses the start and leaves every breaker as compiled.
+the same text. The start checks the identity of every recorded breaker before installing the first
+record. A transaction store records the latest validation outcome for each writer. The driver
+matches that outcome against its pending source position and snapshot. A commit releases the
+item. A rejection retries it at the published frontier, even while the source is offline.
+A body still waiting for input and a proposal still waiting for validation keep their snapshot.
 
-Recovery releases each holder through the replayed releases of breakers and roots alone. A
-non-breaker's release from state it built on a pull has no record: a row its input deleted, a field
-of a pair a `Zip` emitted, or a `Converse` group by value. A recovered holder can therefore keep a
-region its gate passed on before the crash, until a later release covers it. A `Converse` releases
-such a region again at its first release after a pull that reads it. The module documentation of
-`src/interpreter/durability/mod.rs` names a run where no breaker's or root's release covers a
-`Converse` release.
+**Release across recovery.** Each operator translates its readers' accumulated releases and its
+own state into a release of its inputs. When the translation is monotone in both, replaying the
+releases against state at least as advanced as the state that justified a release covers
+everything the gate passed on before the crash. Recovery replays the releases of breakers and
+roots and publishes each restored store through its usual fan-out.
+
+A store's current-value slots illustrate the rule. No record holds the slots' releases. A flat
+store releases through its frontier. Each row a nested store still holds releases strictly below
+its frontier, including after the row completes. A later frontier covers the earlier prefix. A
+row that leaves the store has already been released whole by its readers. Replaying their
+releases covers that row, and publishing the restored store covers every remaining prefix.
+The frontier stays available to the final read, and reclaim keeps each key's carry source.
+
+An input states a deleted row complete or withholds it, so a consumer's release names it
+(`compact_answer`). A non-breaker can also release a region from state it built on a pull, such
+as a `Converse` group by value. No record holds that release. A recovered holder can therefore
+keep a region its gate passed on before the crash until a later release covers it. A
+`Converse` releases such a region again at its first release after a pull that reads it. The
+module documentation of `src/interpreter/durability/mod.rs` names a run where no breaker's or
+root's release covers a `Converse` release.
 
 A breaker's record can be older than its reader's, since each breaker's record is copied on its own.
 A `RekeySorted` recovered from such a record reads a row again under a key that its reader's
@@ -1251,14 +1274,12 @@ called function's loop (`src/ccl/transact_phase.rs`).
 The recovery test (`a_run_recovered_from_a_checkpoint_answers_as_one_run` in `program_run_tests.rs`)
 runs programs over a live source through an observer that steps the run at each crash point
 (`Persisting`). A crash point is a morsel or a finish that the coordinator runs, or a drained
-boundary. The run writes through a `CheckpointCommitter` whose thread holds the queued batches
-(`CheckpointCommitter::held`). The test runs each case twice: once committing them at every crash
-point, and once at every third. A writer's step that waits for a batch commits the queue at once. A
-crash keeps what the storage has committed. The test recovers after a crash at a sample of the crash
-points that ends at a run's last step, and at every crash point with `CAMBRA_EVERY_CRASH_POINT=1`.
-It also crashes with each prefix of the queued batches committed. The storage is in memory. With
-every row in one pull, a retaining source and one worker, the test also runs each program over a
-`RedbStorage`, and the recovered process opens a copy of the file taken at the crash point.
+boundary. The in-memory committer holds its batches until the observer flushes them at each step
+or every third step. One run also holds the queue until it can crash with a batch pending. A
+crash keeps the committed batches. The test samples coordinator steps and tries each proper
+prefix of the queue seen there. With one worker the steps repeat, and
+`CAMBRA_EVERY_CRASH_POINT=1` tries every step. With four workers a rerun can reach the same
+step with a different queue or finish before that step.
 
 
 ### Sinks persist their release

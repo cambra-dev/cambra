@@ -18,6 +18,19 @@ struct BreakerReader {
     handle: BreakerHandle,
 }
 
+impl BreakerReader {
+    /// Run `f` on the breaker as an operation a durable run captures
+    /// ([`durability::begin`](crate::interpreter::durability::begin)): a pull can change what the
+    /// breaker holds, as a transaction drive emits a row.
+    fn operate<R>(&self, f: impl FnOnce(&dyn BreakingProducer, &Issued) -> R) -> R {
+        let breaker = &*self.handle;
+        let operation = crate::interpreter::durability::begin(breaker);
+        let result = f(breaker, &Issued::for_operation(operation.as_ref()));
+        crate::interpreter::durability::end(operation, Some(breaker));
+        result
+    }
+}
+
 impl TileProducer for BreakerReader {
     impl_producer_base!();
 
@@ -28,19 +41,28 @@ impl TileProducer for BreakerReader {
     fn get(&self, guard: TileGuard) -> Tile {
         #[cfg(debug_assertions)]
         pull_levels::check_input_level(pull_levels::address_of(self), || self.name(), &guard);
-        self.handle.get(guard)
+        self.operate(|breaker, _| breaker.get(guard))
     }
     fn get_impl(&self, guard: TileGuard) -> Tile {
-        self.handle.get(guard)
+        self.operate(|breaker, _| breaker.get(guard))
     }
     fn obsolete_guard(&self) -> TileGuard {
         self.handle.obsolete_guard()
     }
-    fn forward_release(&self, guard: TileGuard) {
-        self.release_impl(guard);
+    fn forward_release(&self, issued: &Issued, guard: TileGuard) {
+        self.release_impl(issued, guard);
     }
-    fn release_impl(&self, guard: TileGuard) {
-        self.handle.release(guard);
+    /// A release to a gated breaker is the issuer's, and the gate holds it. A release to a breaker
+    /// with no gate reclaims at once, and what the breaker releases in turn is its own.
+    fn release_impl(&self, issued: &Issued, guard: TileGuard) {
+        if self.handle.base().release_gate.get().is_some() {
+            self.handle.release(issued, guard);
+            return;
+        }
+        self.operate(|breaker, issued| breaker.release(issued, guard));
+    }
+    fn reader_event(&self, event: ReaderEvent<'_>) {
+        self.operate(|breaker, _| breaker.reader_event(event));
     }
     fn restates(&self) -> Restates {
         self.handle.restates()
@@ -82,7 +104,7 @@ mod tests {
                         ))),
                     )
             }
-            fn release_impl(&self, _: TileGuard) {}
+            fn release_impl(&self, _: &Issued, _: TileGuard) {}
         }
         let (tile, tiling) = two_levels_of_ints();
         let input = ProjectionSpy::new(tile, tiling.clone()).0;
@@ -113,9 +135,9 @@ mod tests {
         assert_eq!(reader.get(tiling.universal_guard()), tile);
         // The plan can release the subscription directly. Its reader sees that release too.
         let first = keys_between(0, 0);
-        handle.release(first.clone());
+        handle.release(&Issued::test(), first.clone());
         assert_eq!(reader.obsolete_guard(), first);
-        reader.release(tiling.universal_guard());
+        reader.release(&Issued::test(), tiling.universal_guard());
         assert!(handle.obsolete_guard().is_universal());
         assert!(handle.final_guard().is_empty());
         drop(reader);
