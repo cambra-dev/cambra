@@ -2505,8 +2505,10 @@ through the same seed decode and decision merge.
 
 ### Reclaiming the changelog
 
-When a store publishes a snapshot, it computes which keys or enclosing rows have just closed.
-It captures their subscribed readers under the same fan-out lock that installs the snapshot.
+When a transaction writer finishes, only keys in its write footprint can lose their last writer.
+A loop publishes newly covered enclosing paths as its completion predicates grow. Both stores
+send the closure delta alongside the snapshot.
+The store captures the subscribed readers under the same fan-out lock that installs the snapshot.
 The dispatcher lands those notifications after the store releases its borrow. A subscription
 registered after that capture replays the already closed region at plan startup. Ordinary
 clock progress still reaches history readers.
