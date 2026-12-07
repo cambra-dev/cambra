@@ -6214,10 +6214,11 @@ impl TileProducer for InductionDriverProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        let mut tile = state.rendered.clone();
-        tile.remove_guarded(self.obsolete_guard().clone());
-        tile.restrict_to(&guard.projection_for(self), self.tiling());
-        tile
+        state.rendered.restricted_after_release(
+            &guard.projection_for(self),
+            self.tiling(),
+            self.obsolete_guard(),
+        )
     }
 
     fn next_position(&self) -> Option<Option<Vec<Value>>> {
@@ -7275,8 +7276,9 @@ impl TileProducer for TransactDriverProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        let mut tile = state.rendered.clone();
-        tile.restrict_to(&guard.projection(&self.name()), self.tiling());
+        let mut tile = guard
+            .projection(&self.name())
+            .apply(&state.rendered, self.tiling());
         tile.remove_guarded(self.obsolete_guard().clone());
         tile.compact();
         tile

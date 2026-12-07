@@ -3680,7 +3680,7 @@ fn union_slots(arms: &TagMap<UnionArm>) -> Vec<(usize, usize)> {
 }
 
 /// For each row, its number among the rows `mask` keeps, or `None` where it is dropped.
-fn kept_row_numbers(mask: &[bool]) -> Vec<Option<usize>> {
+pub(super) fn kept_row_numbers(mask: &[bool]) -> Vec<Option<usize>> {
     let mut next = 0;
     mask.iter()
         .map(|&keep| {

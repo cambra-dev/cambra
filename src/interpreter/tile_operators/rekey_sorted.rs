@@ -195,9 +195,9 @@ impl TileProducer for RekeySortedProducer {
         let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        let mut tile = state.output.clone();
-        tile.restrict_to(&guard.projection_for(self), self.tiling());
-        tile
+        guard
+            .projection_for(self)
+            .apply(&state.output, self.tiling())
     }
 
     fn release_impl(&self, _obsolete_guard: TileGuard) {
