@@ -27,6 +27,27 @@ pub struct UnionArm {
     pub tile: Tile,
 }
 
+/// A collection's complete outermost keys, from [`Tile::complete_key_set`]: the keys its level
+/// states, and the held keys whose values are complete.
+pub(crate) struct CompleteKeys {
+    stated: Predicate,
+    held_whole: HashSet<Value>,
+}
+
+impl CompleteKeys {
+    /// No key: what a value that is no collection settles.
+    pub(crate) fn nothing() -> Self {
+        CompleteKeys {
+            stated: Predicate::False,
+            held_whole: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn contains(&self, key: &Value) -> bool {
+        self.held_whole.contains(key) || self.stated.contains(key)
+    }
+}
+
 /// What a collection level states about its keys through the level beneath it
 /// (`src/interpreter/design-operators.md`, "Keys that follow the level beneath").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,6 +368,16 @@ impl Tile {
                 .values()
                 .all(|arm| arm.rows.len() == arm.tile.rows() && arm.tile.is_complete_column()),
             _ => false,
+        }
+    }
+
+    /// Whether every held key has a value that the guard can name by its key alone.
+    /// A keyed accumulator or store is released as one slot. A materialized value
+    /// needs all its cells, including record fields that have yet to arrive.
+    fn whole_at_every_key(&self, keys: usize) -> bool {
+        match self {
+            Tile::Aggregation { .. } | Tile::Store { .. } => true,
+            _ => self.is_complete_column() && self.rows() == keys,
         }
     }
 
@@ -1766,18 +1797,7 @@ impl Tile {
                 if domain_predicate.is_true() {
                     return TileGuard::Function(FunctionGuard::Domain(Predicate::True));
                 }
-                if codomain.has_record_state()
-                    || (!codomain.holds_a_level() && codomain.has_absent_fields())
-                {
-                    return TileGuard::flatten_or(vec![
-                        codomain.stated_by_path(1),
-                        TileGuard::Function(FunctionGuard::Domain(complete)),
-                        TileGuard::Function(FunctionGuard::Codomain(Box::new(
-                            codomain.held_guard(&self.key_paths(row_paths)),
-                        ))),
-                    ]);
-                }
-                if !codomain.holds_a_level() {
+                if codomain.whole_at_every_key(domain.len()) {
                     // The guard is the held keys' points joined with the statement. A held key
                     // the statement already covers adds nothing, and for record keys the union
                     // compares the points pairwise, so naming every covered key is quadratic.
@@ -1803,6 +1823,15 @@ impl Tile {
                     return TileGuard::Function(FunctionGuard::Domain(
                         held.union(domain_predicate),
                     ));
+                }
+                if !codomain.holds_a_level() || codomain.has_record_state() {
+                    return TileGuard::flatten_or(vec![
+                        codomain.stated_by_path(1),
+                        TileGuard::Function(FunctionGuard::Domain(complete)),
+                        TileGuard::Function(FunctionGuard::Codomain(Box::new(
+                            codomain.held_guard(&self.key_paths(row_paths)),
+                        ))),
+                    ]);
                 }
                 // The region the statement makes releasable, where the held keys form a prefix
                 // ([`HeldPrefix`]). That is what a sequential drive delivers, and its guard does
@@ -2125,6 +2154,27 @@ impl Tile {
         };
         self.level_statement()
             .union(&Predicate::from_column_value(domain).intersect(&self.to_guard().whole_keys()))
+    }
+
+    /// [`Self::complete_keys`] as a membership test over single keys. Building that predicate
+    /// unions one point per held key and intersects two such unions, which is quadratic in the
+    /// held keys for record keys, and worse; this answers each key with a hash lookup.
+    pub(crate) fn complete_key_set(&self) -> CompleteKeys {
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = self
+        else {
+            panic!("complete_key_set reads a collection")
+        };
+        let whole =
+            (!codomain.whole_at_every_key(domain.len())).then(|| self.to_guard().whole_keys());
+        CompleteKeys {
+            stated: self.level_statement(),
+            held_whole: (0..domain.len())
+                .map(|row| domain.index_at(row))
+                .filter(|key| whole.as_ref().is_none_or(|whole| whole.contains(key)))
+                .collect(),
+        }
     }
 
     /// State that the keys of the level whose values `values_at(level)` are do not follow the
@@ -2851,14 +2901,12 @@ impl Tile {
             // that later fills it would never get to deliver. What an open key holds is
             // named one step in.
             Tile::DataFunction {
+                domain,
                 codomain,
                 domain_predicate,
                 ..
             } => {
-                if !codomain.holds_a_level()
-                    && !codomain.has_absent_fields()
-                    && !codomain.has_record_state()
-                {
+                if codomain.whole_at_every_key(domain.len()) {
                     return TileGuard::Function(FunctionGuard::Domain(
                         self.unstated_held_keys(row_paths)
                             .union(&self.stated_keys(row_paths)),
@@ -3135,6 +3183,9 @@ impl Tile {
         };
         if statement.is_true() {
             return Some(HeldPrefix::Whole);
+        }
+        if !codomain.holds_a_level() && !codomain.whole_at_every_key(domain.len()) {
+            return None;
         }
         // Every key the tile ever held counts, `deleted` included — the contract
         // [`to_guard`](Self::to_guard) reads by, a released key having been delivered and
@@ -8059,6 +8110,169 @@ mod tests {
             panic!("the payload is a level")
         };
         assert_eq!(domain.as_ref(), &Tile::from_uints(vec![0, 1]));
+    }
+
+    // ── Tile::complete_keys ───────────────────────────────────────────────────
+
+    fn uint(v: u64) -> Value {
+        Value::UInt(v)
+    }
+
+    /// Whether `key` is a complete key of `tile`, asserting that the membership test and the
+    /// predicate agree.
+    fn is_complete(tile: &Tile, key: u64) -> bool {
+        let stated = tile.complete_keys().contains(&uint(key));
+        assert_eq!(
+            tile.complete_key_set().contains(&uint(key)),
+            stated,
+            "complete_key_set and complete_keys disagree at {key}: {tile:?}"
+        );
+        stated
+    }
+
+    /// A record `{k: Int, items: …}` per row of `rows`, each `(k, items, stated)`: `items` holds
+    /// the keys `items` and states `stated` beneath the row's own path, `path` followed by the
+    /// row's index.
+    fn record_rows(path: &[Value], rows: &[(i64, Vec<u64>, Predicate)]) -> Tile {
+        let mut starts = Vec::new();
+        let mut keys = Vec::new();
+        let mut statement = Predicate::False;
+        for (row, (_, items, stated)) in rows.iter().enumerate() {
+            starts.push(keys.len());
+            keys.extend(items.iter().copied());
+            let mut at = path.to_vec();
+            at.push(uint(row as u64));
+            statement = statement.union(&Predicate::qualified(
+                Predicate::exactly(&at),
+                stated.clone(),
+            ));
+        }
+        let values = keys.iter().map(|&k| k as i64).collect();
+        Tile::record(
+            [
+                (
+                    "k".into(),
+                    Tile::Scalar(ColumnValue::Ints(rows.iter().map(|r| r.0).collect())),
+                ),
+                (
+                    "items".into(),
+                    Tile::grouped(
+                        starts,
+                        Tile::from_uints(keys),
+                        Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+                        statement,
+                        BitSet::new(),
+                    ),
+                ),
+            ]
+            .into(),
+        )
+    }
+
+    /// A held record row whose every field is complete is a complete key although its level
+    /// states nothing of it; a row whose collection is open is not; a key the level states is,
+    /// held or not.
+    #[test]
+    fn a_record_row_whole_in_parts_is_a_complete_key() {
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(record_rows(
+                &[],
+                &[
+                    (0, vec![0, 1], Predicate::True),
+                    (7, vec![0], Predicate::point(uint(0))),
+                ],
+            )),
+            Predicate::point(uint(9)),
+            BitSet::new(),
+        );
+        let complete = tile.complete_keys();
+        assert!(is_complete(&tile, 0), "row 0 is whole: {complete:?}");
+        assert!(
+            !is_complete(&tile, 1),
+            "row 1's items are open: {complete:?}"
+        );
+        assert!(
+            is_complete(&tile, 9),
+            "key 9 is stated absent: {complete:?}"
+        );
+    }
+
+    /// A statement beneath every key finishes only the rows held: it does not say that a key
+    /// which has not arrived never will.
+    #[test]
+    fn a_statement_beneath_the_keys_completes_only_held_keys() {
+        let mut values = record_rows(&[], &[(0, vec![0], Predicate::True)]);
+        let Tile::Record { fields, .. } = &mut values else {
+            unreachable!("record_rows builds a record")
+        };
+        let Some(Tile::DataFunction {
+            domain_predicate, ..
+        }) = fields.get_mut("items")
+        else {
+            unreachable!("items is a collection")
+        };
+        *domain_predicate = Predicate::True;
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(values),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let complete = tile.complete_keys();
+        assert!(is_complete(&tile, 0), "{complete:?}");
+        assert!(
+            !is_complete(&tile, 5),
+            "key 5 has not arrived: {complete:?}"
+        );
+    }
+
+    /// Beneath two collection levels, an outer key is complete once the level beneath states
+    /// the rest of its keys and its one held row is whole in parts. With the level beneath
+    /// open, it is not.
+    #[rstest::rstest]
+    fn a_record_row_beneath_two_levels_completes_its_outer_key(
+        #[values(false, true)] inner_closed: bool,
+    ) {
+        let inner_stated = match inner_closed {
+            true => Predicate::qualified(
+                Predicate::point(uint(0)),
+                Predicate::True.minus(&Predicate::point(uint(0))),
+            ),
+            false => Predicate::False,
+        };
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::from_uints(vec![0]),
+                Box::new(record_rows(&[uint(0)], &[(1, vec![0, 1], Predicate::True)])),
+                inner_stated,
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let complete = tile.complete_keys();
+        assert_eq!(is_complete(&tile, 0), inner_closed, "{complete:?}");
+    }
+
+    /// A union-valued row is a complete key once its tag's payload is complete, and a row whose
+    /// tag holds no collection once it is held.
+    #[rstest::rstest]
+    fn a_union_row_is_a_complete_key_once_its_payload_is(#[values(false, true)] whole: bool) {
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(options(&[Some(vec![1, 2]), None], whole)),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let complete = tile.complete_keys();
+        assert_eq!(is_complete(&tile, 0), whole, "{complete:?}");
+        assert!(
+            is_complete(&tile, 1),
+            "`none` holds no collection: {complete:?}"
+        );
     }
 
     // ── Tile::remove_guarded ──────────────────────────────────────────────────
