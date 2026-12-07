@@ -225,7 +225,7 @@ impl WorkerPool {
                         preferred = Some(package.pipeline);
                         #[cfg(test)]
                         self.count_claim(dispatcher, &package, worker);
-                        self.consume(dispatcher, package, &mut reach_seed);
+                        self.consume(dispatcher, package, reserved);
                         #[cfg(test)]
                         self.collect_counters();
                     }
@@ -245,6 +245,19 @@ impl WorkerPool {
     fn collect_counters(&self) {
         let mut counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
         *counters += crate::interpreter::commit_operator::RETRIES.with(|c| c.replace(0));
+    }
+
+    /// Queue inputs that releases made ready. Only the coordinator admits them, so workers
+    /// cannot claim one while the drained observer is inspecting the graph.
+    pub(super) fn admit_ready_inputs(&self, dispatcher: &Dispatcher) {
+        for (p, pipeline) in self.pipelines.iter().enumerate() {
+            if let Some(WorkerPipeline::Breaker(target)) = pipeline
+                && let Some(guard) = target.handle.take_ready_input()
+                && dispatcher.states[p].queue.append(&[guard])
+            {
+                dispatcher.wake_claimants();
+            }
+        }
     }
 
     pub(super) fn drained(&self, dispatcher: &Dispatcher, generation: &Generation) -> bool {
@@ -267,26 +280,43 @@ impl WorkerPool {
         dispatcher: &Dispatcher,
         package: WorkPackage,
         reach: &mut Reach<'_>,
+        reserved: Option<ReservedStore<'_>>,
     ) {
-        #[cfg(test)]
-        self.count_claim(dispatcher, &package, 0);
-        dispatcher.wake_claimants();
-        self.consume(dispatcher, package, reach);
+        let pipeline = package.pipeline;
+        if self.admits(pipeline) {
+            #[cfg(test)]
+            self.count_claim(dispatcher, &package, 0);
+            dispatcher.wake_claimants();
+        } else if !matches!(self.pipelines[pipeline.0], Some(WorkerPipeline::Store(..))) {
+            consume_with(dispatcher, reach, package);
+            return;
+        }
+        self.consume(dispatcher, package, reserved);
     }
 
     /// Consume the package, publish any incremental output, then acknowledge the claim.
-    fn consume(&self, dispatcher: &Dispatcher, package: WorkPackage, reach: &mut Reach<'_>) {
+    fn consume(
+        &self,
+        dispatcher: &Dispatcher,
+        package: WorkPackage,
+        reserved: Option<ReservedStore<'_>>,
+    ) {
         let pipeline = package.pipeline;
         let target = match self.pipelines[pipeline.0]
             .as_ref()
             .expect("an admitted pipeline")
         {
-            WorkerPipeline::Store(..) => {
+            WorkerPipeline::Store(store, _) => {
                 #[cfg(test)]
                 if let Some(probe) = &dispatcher.store_consume_probe {
                     probe(pipeline);
                 }
-                consume_with(dispatcher, reach, package);
+                outside::consume(
+                    store,
+                    dispatcher,
+                    reserved.expect("a store package reserves its store"),
+                    package,
+                );
                 return;
             }
             WorkerPipeline::Breaker(target) => target,
@@ -697,7 +727,7 @@ mod tests {
             let Next::Package(package) = dispatcher.try_claim(None) else {
                 panic!("expected a disjoint package");
             };
-            workers.consume(&dispatcher, package, &mut |_, _| unreachable!());
+            workers.consume(&dispatcher, package, None);
         };
         let read_key = |memo: &BreakerHandle, key: u64| {
             let Next::Package(package) = dispatcher.try_claim(Some(reader)) else {
@@ -924,7 +954,7 @@ mod tests {
         }
         let consume = || {
             let claim = dispatcher.claim_of(source_id).unwrap();
-            workers.consume(&dispatcher, claim, &mut |_, _| unreachable!());
+            workers.consume(&dispatcher, claim, None);
         };
         consume();
         let published = dispatcher.claim_of(reader_id).expect("first key published");
@@ -1499,7 +1529,7 @@ mod tests {
                 .claim_of(pipeline)
                 .expect("independent field ready");
             assert_eq!(package.guard, expected);
-            workers.consume(&dispatcher, package, &mut |_, _| unreachable!());
+            workers.consume(&dispatcher, package, None);
         };
         let timeout = Duration::from_secs(5);
         let delivered = thread::scope(|threads| {
