@@ -1107,11 +1107,12 @@ which answers pulls from that state: `BreakingProducer`, a subtrait of `TileProd
 adds `complete`, `final_guard`, `morsels`, `pushes_while_consuming` and `entry_placement`, the
 placement of the entry at an input, which a planner sets to that input's pipeline. Its supertrait
 `Checkpointed` holds the breaker's state as a map from part to bytes: `encode_unkeyed` encodes the
-unkeyed part, `keyed_parts` every keyed part, and `restore_parts` installs every part into the same
-breaker of a graph compiled again from the same text; a durable run (`src/interpreter/durability/`)
-is their only caller. Its `as_producer` answers itself, and the driver's push after each consume and
-`Breaker`'s default `finish` push through that producer. A sink's breaker is no producer, so its
-`as_producer` answers `None`: no pipeline reads it, and it holds, offers and pushes nothing.
+unkeyed part, `keyed_parts` every keyed part, `decode_parts` decodes every part, and `install_parts`
+installs the decoded parts into the same breaker of a graph compiled again from the same text; a
+durable run (`src/interpreter/durability/`) is their only caller. Its `as_producer` answers itself,
+and the driver's push after each consume and `Breaker`'s default `finish` push through that
+producer. A sink's breaker is no producer, so its `as_producer` answers `None`: no pipeline reads
+it, and it holds, offers and pushes nothing.
 
 A durable run copies only the parts a breaker changed. `take_changes` answers the keys changed, each
 with its part encoded, and the keys removed since its previous answer, and whether the unkeyed part

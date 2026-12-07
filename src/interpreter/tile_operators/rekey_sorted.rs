@@ -149,7 +149,7 @@ struct RekeySortedProducer {
     // through `&self` on any worker thread; no other operator holds it.
     state: Mutex<RekeyState>,
 }
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 struct RekeyState {
     output: Tile,
     /// Position-to-key mappings above the consumed input prefix, in position order. These
@@ -176,7 +176,7 @@ struct RekeyState {
 
 /// Whether a [`RekeyState`] was installed from a checkpoint, and what the rekey had reclaimed when
 /// its run resumed.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 enum Recovery {
     /// The state was not installed from a checkpoint.
     #[default]
@@ -526,7 +526,7 @@ impl BreakingProducer for RekeySortedProducer {
 impl Checkpointed for RekeySortedProducer {
     /// The output, the rows held above a gap, the keys called complete, and the input consumed and
     /// released.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_unkeyed(&self) -> Vec<u8> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         checkpoint::encode(
             &self.name(),
@@ -541,15 +541,28 @@ impl Checkpointed for RekeySortedProducer {
         )
     }
 
-    fn restore(&self, state: &[u8]) {
-        let mut restored = checkpoint::decode::<RekeyState>(&self.name(), state);
+    fn decode_parts(&self, state: &[u8], keyed: KeyedParts) -> Result<DecodedParts, String> {
+        checkpoint::unkeyed_only(&self.name(), &keyed)?;
+        Ok(Box::new(checkpoint::try_decode::<RekeyState>(
+            &self.name(),
+            state,
+        )?))
+    }
+
+    fn install_parts(&self, decoded: DecodedParts) {
+        let mut restored = checkpoint::decoded::<RekeyState>(&self.name(), decoded);
         restored.recovery = Recovery::Installed;
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = restored;
+    }
+
+    /// The state holds tiles, whose records encode their fields in map order.
+    fn same_part(&self, _part: &Part, a: &[u8], b: &[u8]) -> bool {
+        checkpoint::same_decoded::<RekeyState>(&self.name(), a, b)
     }
 }
 
 /// The keys a [`RekeySortedProducer`] has called complete.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Complete {
     /// Under [`KeyOrder::Rising`], every key through the highest complete one, `None` before
     /// any.
@@ -1118,10 +1131,10 @@ mod tests {
     /// stays out of `held`, and its position goes upstream with the consume.
     #[test]
     fn a_recovered_rekey_releases_a_row_under_a_key_its_reader_released_on_arrival() {
-        use crate::interpreter::tile_operators::Checkpointed;
+        use crate::interpreter::tile_operators::test_helpers::recover;
         let producer = consumed_one_at_a_time(&[1, 3, 5], &[0]);
         let recovered = consumed_one_at_a_time(&[1, 3, 5], &[]);
-        recovered.restore(&producer.checkpoint());
+        recover(&producer, &recovered);
         recovered.release(keys(Predicate::point(uint(3))));
         recovered.consume_in_pipeline(InputId::ONLY, keys(Predicate::point(uint(1))));
         assert!(

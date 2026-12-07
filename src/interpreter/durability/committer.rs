@@ -20,7 +20,7 @@ use super::records::{Batch, CheckpointError, CheckpointKey, check_batch};
 
 /// Storage that makes batches durable in the order committed: a crash keeps a prefix of the
 /// batches committed, each batch whole or not at all. Of each key it keeps the latest durable
-/// record.
+/// record, and none where the latest durable write deletes it, as [`CheckpointCommitter`] requires.
 pub(crate) trait CheckpointStorage: Send + Sync {
     /// Take the storage for one process running `program`, as [`CheckpointCommitter::open`] does.
     /// Answers [`CheckpointError::OtherProgram`] where the storage holds another program's records,
@@ -36,7 +36,7 @@ pub(crate) trait CheckpointStorage: Send + Sync {
 /// of records that become durable whole: a crash keeps every record of a batch or none of them. A
 /// write returns before its batch is durable, and the run learns which batches are from the
 /// tokens their commits cover ([`Tokens`]). The storage keeps, per key, only the latest durable
-/// record.
+/// record, and none for a key whose latest durable write deletes it.
 ///
 /// A committer opens once, and is the only committer over its storage: the caller opens no other
 /// committer over the same storage while this one runs. The redb storage's file lock holds this
@@ -191,6 +191,9 @@ struct Queue {
     /// When the thread runs the after-commit pass again with no commit, where the last pass left
     /// work.
     again_at: Option<Instant>,
+    /// The bytes of every record written, committed or not.
+    #[cfg(test)]
+    written: usize,
 }
 
 /// How long a queued batch waits for a commit that no caller asks for. A transaction writer's wait
@@ -262,6 +265,8 @@ impl CheckpointCommitter {
                 hurried: false,
                 forwarding: false,
                 again_at: None,
+                #[cfg(test)]
+                written: 0,
             }),
             queued: Condvar::new(),
             committed: Condvar::new(),
@@ -465,6 +470,35 @@ impl CheckpointCommitter {
         }
         queue
     }
+
+    /// The latest write of `key`: the last batch written that names it, committed or not, or
+    /// else the in-memory storage's record. `None` where that write deletes the record, a removal
+    /// of that batch names the key, or nothing wrote it.
+    #[cfg(test)]
+    pub(crate) fn latest(&self, key: &CheckpointKey) -> Option<Vec<u8>> {
+        let queue = self.quiet();
+        for (_, batch) in queue.batches.iter().rev() {
+            if let Some((_, record)) = batch
+                .writes
+                .iter()
+                .rev()
+                .find(|(written, _)| written == key)
+            {
+                return record.clone();
+            }
+            if batch.removals.iter().any(|removal| removal.deletes(key)) {
+                return None;
+            }
+        }
+        drop(queue);
+        self.memory().record(key)
+    }
+
+    /// How many bytes the records written so far hold.
+    #[cfg(test)]
+    pub(crate) fn written(&self) -> usize {
+        self.state.queue().written
+    }
 }
 
 /// What the commit thread leaves if a commit unwinds: the committer stopped, so that no write or
@@ -650,9 +684,10 @@ impl CheckpointCommitter {
     }
 
     /// Queue `batch` for the thread and hand out its handle, without waiting for the storage. The
-    /// commit writes each record of `batch` as its key's latest checkpoint, all of them durable
-    /// together, and then covers `tokens`. The caller passes a batch that holds at least one write
-    /// and names each key once.
+    /// commit deletes the records `batch`'s removals name, then writes each record of `batch` as
+    /// its key's latest checkpoint and deletes each record it deletes, all of them durable
+    /// together, and then covers `tokens`. The caller passes a batch that holds at least one
+    /// removal or write and names each key once in its writes.
     /// Refuses every batch once the storage has failed a commit, and once the thread has stopped.
     ///
     /// # Panics
@@ -668,6 +703,15 @@ impl CheckpointCommitter {
         assert!(queue.opened, "a committer takes writes only after its open");
         if let Some(refusal) = queue.refusal() {
             return Err(refusal);
+        }
+        #[cfg(test)]
+        {
+            queue.written += batch
+                .writes
+                .iter()
+                .flat_map(|(_, record)| record)
+                .map(Vec::len)
+                .sum::<usize>();
         }
         queue.last += 1;
         let written = Arc::new(Written {
@@ -784,6 +828,11 @@ impl MemoryStorage {
         }
     }
 
+    /// The record the storage holds of `key`.
+    pub(crate) fn record(&self, key: &CheckpointKey) -> Option<Vec<u8>> {
+        self.state().durable.get(key).cloned()
+    }
+
     /// Fail every commit from now on, as a disk that fills up does.
     pub(crate) fn fail_commits(&self) {
         self.state().failing = true;
@@ -814,8 +863,8 @@ impl CheckpointStorage for MemoryStorage {
         }
         state.commits += 1;
         state.batches += batches.len();
-        for (key, record) in batches.into_iter().flatten() {
-            state.durable.insert(key, record);
+        for batch in batches {
+            super::records::make_durable(&mut state.durable, batch);
         }
         Ok(())
     }
@@ -877,7 +926,7 @@ mod tests {
     }
 
     fn record(key: usize, value: u8) -> super::Batch {
-        vec![(CheckpointKey::Breaker(key), vec![value])]
+        super::Batch::of(vec![(CheckpointKey::unkeyed(key), Some(vec![value]))])
     }
 
     /// Wait until the commit thread has taken the queued batches into a commit.
@@ -925,8 +974,8 @@ mod tests {
         assert_eq!(
             records,
             std::collections::HashMap::from([
-                (CheckpointKey::Breaker(0), vec![3]),
-                (CheckpointKey::Breaker(1), vec![2]),
+                (CheckpointKey::unkeyed(0), vec![3]),
+                (CheckpointKey::unkeyed(1), vec![2]),
             ]),
             "each key keeps its latest record"
         );
@@ -1035,7 +1084,7 @@ mod tests {
         let records = committer.crashed().open(7).expect("the same program opens");
         assert_eq!(
             records,
-            std::collections::HashMap::from([(CheckpointKey::Breaker(0), vec![1])]),
+            std::collections::HashMap::from([(CheckpointKey::unkeyed(0), vec![1])]),
             "a crash after the halt keeps only the commits before it"
         );
     }
@@ -1052,7 +1101,7 @@ mod tests {
         }
         drop(writer);
         let records = storage.crashed().open(7).expect("the same program opens");
-        assert_eq!(records.get(&CheckpointKey::Breaker(0)), Some(&vec![4]));
+        assert_eq!(records.get(&CheckpointKey::unkeyed(0)), Some(&vec![4]));
     }
 
     #[test]
@@ -1075,7 +1124,7 @@ mod tests {
         let records = committer.crashed().open(7).expect("the same program opens");
         assert_eq!(
             records,
-            std::collections::HashMap::from([(CheckpointKey::Breaker(0), vec![1])]),
+            std::collections::HashMap::from([(CheckpointKey::unkeyed(0), vec![1])]),
             "a crash keeps the latest durable record"
         );
     }
@@ -1087,10 +1136,10 @@ mod tests {
             .open(7)
             .expect("a committer over empty storage opens");
         let batch = |value| {
-            vec![
-                (CheckpointKey::Breaker(0), vec![value]),
-                (CheckpointKey::Sink(0), vec![value]),
-            ]
+            super::Batch::of(vec![
+                (CheckpointKey::unkeyed(0), Some(vec![value])),
+                (CheckpointKey::Sink(0), Some(vec![value])),
+            ])
         };
         committer
             .write(batch(1), vec![])
@@ -1104,7 +1153,7 @@ mod tests {
         assert_eq!(
             records,
             std::collections::HashMap::from([
-                (CheckpointKey::Breaker(0), vec![1]),
+                (CheckpointKey::unkeyed(0), vec![1]),
                 (CheckpointKey::Sink(0), vec![1]),
             ]),
             "a crash keeps each record of the durable batch and none of the later one"

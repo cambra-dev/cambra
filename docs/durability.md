@@ -1108,8 +1108,10 @@ holds under `Part::Unkeyed`. The storage holds each part as its own record under
 and the guards it released to its inputs are records of their own (`CheckpointKey::Identity`,
 `CheckpointKey::Released`): a copy writes the identity only where it writes every part, and the
 released guards only where they moved. A copy writes each part it changes in place and deletes each
-part the breaker dropped, so the storage holds one record per part the breaker holds, and recovery
-installs the unkeyed part and every keyed part (`Checkpointed::restore_parts`).
+part the breaker dropped, so the storage holds one record per part the breaker holds. Recovery
+decodes the unkeyed part and every keyed part of every breaker (`Checkpointed::decode_parts`)
+before it installs any (`Checkpointed::install_parts`), so a part that does not decode refuses the
+start and leaves every breaker as compiled.
 
 A copy of a touched breaker asks it what changed (`Checkpointed::take_changes`): the keys it added
 or replaced, the keys it dropped, the filters that name more keys it dropped, and whether the
