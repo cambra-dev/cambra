@@ -178,7 +178,7 @@ impl TileProducer for ConstantProducer {
         // table is not what a later pull may return. `release` has already accumulated
         // every guard into `obsolete_guard`, and returning released rows is what `get`'s
         // post-condition forbids.
-        let obsolete = self.obsolete_guard();
+        let obsolete = self.reclaimed_guard();
         if self.tiling().is_data_function() {
             self.operator
                 .tile
@@ -897,7 +897,7 @@ impl TileProducer for VariantProjectProducer {
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
         if !self.input.tiling().is_data_function() {
-            release_bare_scrutinee(&*self.input, &self.obsolete_guard());
+            release_bare_scrutinee(&*self.input, &self.reclaimed_guard());
             return;
         }
         // A **domain** release passes straight through. This producer's output domain is the

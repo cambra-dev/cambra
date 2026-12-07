@@ -333,6 +333,12 @@ impl CheckpointCommitter {
         Self::over_memory(Arc::new(self.memory().crashed()))
     }
 
+    /// Fail every commit of the in-memory storage from now on ([`MemoryStorage::fail_commits`]).
+    #[cfg(test)]
+    pub(crate) fn fail_commits(&self) {
+        self.memory().fail_commits();
+    }
+
     /// A committer of another process over the same in-memory storage, while this one still runs.
     #[cfg(test)]
     pub(crate) fn another_process(&self) -> Self {
@@ -637,6 +643,8 @@ pub(crate) struct MemoryStorage {
 #[derive(Default, Clone)]
 struct MemoryStorageState {
     program: Option<u64>,
+    /// Whether every commit fails from now on ([`fail_commits`](MemoryStorage::fail_commits)).
+    failing: bool,
     durable: HashMap<CheckpointKey, Vec<u8>>,
     /// How many commits the storage has taken, and how many batches.
     commits: usize,
@@ -654,6 +662,11 @@ impl MemoryStorage {
         MemoryStorage {
             state: Mutex::new(self.state().clone()),
         }
+    }
+
+    /// Fail every commit from now on, as a disk that fills up does.
+    pub(crate) fn fail_commits(&self) {
+        self.state().failing = true;
     }
 
     /// How many commits the storage has taken, and how many batches they held.
@@ -676,6 +689,9 @@ impl CheckpointStorage for MemoryStorage {
 
     fn commit(&self, batches: Vec<Batch>) -> Result<(), CheckpointError> {
         let mut state = self.state();
+        if state.failing {
+            return Err(CheckpointError::Storage("the disk is full".into()));
+        }
         state.commits += 1;
         state.batches += batches.len();
         for (key, record) in batches.into_iter().flatten() {
