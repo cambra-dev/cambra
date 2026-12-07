@@ -227,11 +227,11 @@ struct MainOutput {
 }
 
 impl DataSink for MainOutput {
-    fn process(&self, tile: &Tile) {
+    fn process(&self, tile: &Tile) -> Result<(), crate::interpreter::SinkError> {
         if tile.is_terminal() {
             self.finished.store(true, Ordering::Relaxed);
         }
-        self.print.process(tile);
+        self.print.process(tile)
     }
 }
 

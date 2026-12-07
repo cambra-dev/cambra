@@ -82,10 +82,12 @@
 //!
 //! A checkpoint record holds, per breaker, the state [`Checkpointed::checkpoint`] encodes and
 //! the guard it released to each input it visits, and, per root, the guard its sink released
-//! and whether the run handed the output its terminal answer. Nothing else crosses. The first run's
-//! plan rebuilds the dispatcher and every queue. The releases the start issues rebuild every other
-//! producer's `obsolete_guard`, every fan-out's slot guards and the releases each source records
-//! per reader.
+//! and whether the run sent the output its terminal answer. A sink's breaker releases only the
+//! tiles the sink has made durable (`SinkBreaker`, `docs/durability.md`, "Sinks persist their
+//! release"), so a sink's record covers no row that is not durable. Nothing else crosses. The first
+//! run's plan rebuilds the dispatcher and every queue. The releases the start issues rebuild every
+//! other producer's `obsolete_guard`, every fan-out's slot guards and the releases each source
+//! records per reader.
 //!
 //! A breaker recovered from an older checkpoint may have emitted output after it that its readers
 //! took and released. Recovery replays those releases. A breaker whose output is a function of its
@@ -217,8 +219,8 @@ struct BreakerRecord {
 struct SinkRecord {
     /// The guard the root's sink released.
     released: TileGuard,
-    /// Whether a run handed the root's `main` output its terminal answer.
-    handed_terminal: bool,
+    /// Whether a run sent the root's output, a `main` output or a sink, its terminal answer.
+    sent_terminal: bool,
 }
 
 /// A durable run's link to its [`CheckpointCommitter`]: what its operations write through, and the
@@ -299,7 +301,9 @@ impl Drop for DurableRun {
 impl DurableRun {
     /// Open `committer` for `program`, a digest of the program's text, and install its records into
     /// the graph beneath `roots`, compiled from that text and not yet run. Then gate every data
-    /// holder a release can reach ([`visit_holders`]).
+    /// holder a release can reach ([`visit_holders`]). Each root's capture starts with whether
+    /// the sink's record says a run sent the root's output its terminal answer
+    /// ([`Capture::sent_terminal`]).
     ///
     /// The first pass installs every recorded breaker's state. The second releases each input of
     /// a recorded breaker at the guard the breaker had released to it, and the third releases each
@@ -461,7 +465,7 @@ impl DurableRun {
             root_producer(root, &mut |producer| {
                 let record = recorded.take().unwrap_or_else(|| SinkRecord {
                     released: producer.obsolete_guard(),
-                    handed_terminal: false,
+                    sent_terminal: false,
                 });
                 // A root reads its producer through a reader, never a breaker directly, so the
                 // producer holds no breaker capture to overwrite.
@@ -1094,6 +1098,209 @@ mod tests {
             memo_reclaimed(&root),
             first_row(),
             "a durable record passes the release on to the memo"
+        );
+    }
+
+    /// A sink that counts the answers it is sent.
+    #[derive(Default)]
+    struct Counting(std::sync::atomic::AtomicUsize);
+
+    impl crate::interpreter::DataSink for Counting {
+        fn process(
+            &self,
+            _: &crate::interpreter::Tile,
+        ) -> Result<(), crate::interpreter::SinkError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// A sink that fails its first write.
+    #[derive(Default)]
+    struct FailsOnce(std::sync::atomic::AtomicUsize);
+
+    impl crate::interpreter::DataSink for FailsOnce {
+        fn process(
+            &self,
+            _: &crate::interpreter::Tile,
+        ) -> Result<(), crate::interpreter::SinkError> {
+            match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => Err(crate::interpreter::SinkError(
+                    "the first write fails".to_owned(),
+                )),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    /// A completion whose terminal send fails leaves the consumer to complete again, and the
+    /// next completion sends the tile.
+    #[test]
+    fn a_completion_whose_send_fails_sends_again() {
+        use crate::interpreter::sinks::{DoneNotifier, SinkConsumer};
+        let sink = Arc::new(FailsOnce::default());
+        let (mut done, _signalled) = DoneNotifier::create(1);
+        let (consumer, slot) = SinkConsumer::new(sink.clone(), done.remove(0));
+        let producer = memo_root()
+            .write()
+            .expect("no test panics")
+            .take()
+            .expect("the root holds its producer");
+        *slot.write().expect("no test panics") = Some(producer);
+        assert!(consumer.complete().is_err(), "the first send fails");
+        consumer
+            .complete()
+            .expect("the second completion sends the tile");
+        assert_eq!(sink.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A `main` output that sends its answer at its finish records no release before the send,
+    /// so its consumes make nothing durable that would let the memo reclaim a row. The finish's
+    /// record holds the whole release with the send, and a run started from it sends nothing.
+    #[test]
+    fn a_main_output_records_its_release_with_its_send() {
+        use crate::interpreter::tile_operators::{Breaker as _, SinkBreaker};
+        let finish = |breaker: SinkBreaker| {
+            let dispatcher = crate::interpreter::dispatcher::Dispatcher::new(vec![vec![]], 1);
+            breaker.finish(
+                InputId::ONLY,
+                &mut dispatcher.pushes(crate::interpreter::dispatcher::PipelineId(0)),
+            );
+        };
+        let root = memo_root();
+        let committer = Arc::new(CheckpointCommitter::in_memory());
+        let durable_run = DurableRun::start(committer.clone(), 0, std::slice::from_ref(&root))
+            .expect("a committer over empty storage opens");
+        let sink = Arc::new(Counting::default());
+        let breaker = SinkBreaker::main(root.clone(), sink.clone());
+        breaker.consume_in_pipeline(InputId::ONLY, first_row());
+        let step = |durable_run: &DurableRun| {
+            committer.flush();
+            assert!(
+                durable_run.failure().is_none(),
+                "the committer takes every write"
+            );
+        };
+        step(&durable_run);
+        assert!(
+            memo_reclaimed(&root).is_empty(),
+            "a consume records no release of a row it has not sent"
+        );
+        let rest = {
+            let slot = root.read().expect("no test panics");
+            let tiling = slot
+                .as_ref()
+                .expect("the root holds its producer")
+                .tiling()
+                .clone();
+            crate::interpreter::tile_operators::guard_minus(&tiling.universal_guard(), &first_row())
+        };
+        breaker.consume_in_pipeline(InputId::ONLY, rest);
+        finish(breaker);
+        assert_eq!(sink.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        step(&durable_run);
+        assert!(
+            memo_reclaimed(&root).subsumes(&first_row()),
+            "the finish's record holds the release"
+        );
+        drop(durable_run);
+
+        let recovered = memo_root();
+        let _durable_run = DurableRun::start(
+            Arc::new(committer.crashed()),
+            0,
+            std::slice::from_ref(&recovered),
+        )
+        .expect("the storage opens again");
+        let sink = Arc::new(Counting::default());
+        finish(SinkBreaker::main(recovered, sink.clone()));
+        assert_eq!(
+            sink.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a run after the recorded send sends nothing"
+        );
+    }
+
+    /// A holder the start did not gate reclaims a release at once, before any record covers it.
+    /// A pass that reaches one panics.
+    #[test]
+    #[should_panic(
+        expected = "a durable run gates every data holder and transaction store at its \
+                               start, and creates none after it: Memo"
+    )]
+    fn a_pass_refuses_a_holder_the_start_did_not_gate() {
+        let root = memo_root();
+        let committer = Arc::new(CheckpointCommitter::in_memory());
+        let durable_run = DurableRun::start(committer, 0, std::slice::from_ref(&root))
+            .expect("a committer over empty storage opens");
+        let late = memo_root();
+        {
+            let slot = late.read().expect("no test panics");
+            slot.as_ref()
+                .expect("the root holds its producer")
+                .release(first_row());
+        }
+        assert_eq!(
+            memo_reclaimed(&late),
+            first_row(),
+            "a holder with no gate reclaims a release before any record covers it"
+        );
+        durable_run.pass_over(&[root, late]);
+    }
+
+    /// A sink's completion sends its terminal tile as an operation on the root, so the root's
+    /// record holds the send with the release, and a run started from it sends the sink nothing.
+    #[test]
+    fn a_sink_records_its_terminal_tile_with_its_release() {
+        use crate::interpreter::sinks::{DoneNotifier, SinkConsumer};
+        let consumer = |sink: Arc<Counting>| {
+            let (mut done, _signalled) = DoneNotifier::create(1);
+            let (consumer, slot) = SinkConsumer::new(sink, done.remove(0));
+            let producer = memo_root()
+                .write()
+                .expect("no test panics")
+                .take()
+                .expect("the root holds its producer");
+            *slot.write().expect("no test panics") = Some(producer);
+            (consumer, slot)
+        };
+        let committer = Arc::new(CheckpointCommitter::in_memory());
+        let sink = Arc::new(Counting::default());
+        let (first, root) = consumer(sink.clone());
+        let durable_run = DurableRun::start(committer.clone(), 0, std::slice::from_ref(&root))
+            .expect("a committer over empty storage opens");
+        first.complete().expect("the sink takes the terminal tile");
+        assert_eq!(sink.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        committer.flush();
+        assert!(
+            durable_run.failure().is_none(),
+            "the committer takes every write"
+        );
+        drop(durable_run);
+
+        let sink = Arc::new(Counting::default());
+        let (recovered, root) = consumer(sink.clone());
+        let _durable_run = DurableRun::start(
+            Arc::new(committer.crashed()),
+            0,
+            std::slice::from_ref(&root),
+        )
+        .expect("the storage opens again");
+        assert!(
+            root.read()
+                .expect("no test panics")
+                .as_ref()
+                .and_then(|producer| producer.base().capture.get())
+                .is_some_and(|capture| capture.sent_terminal()),
+            "the sink's record holds the send"
+        );
+        recovered
+            .complete()
+            .expect("the sink takes the terminal tile");
+        assert_eq!(
+            sink.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a run after the recorded send sends the sink nothing"
         );
     }
 

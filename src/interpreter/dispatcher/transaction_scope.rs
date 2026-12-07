@@ -150,7 +150,7 @@ impl WriterPhase {
     /// borrow read, then publish them and acknowledge them to their writers. A writer whose final
     /// attempt waits for that publication ([`WriterPhase::AwaitingPublication`]) attempts again.
     /// The step blocks its worker for the wait. Where the durable run's committer has refused a
-    /// nothing publishes, and the run reports the refusal (`DurableRun::failure`).
+    /// write, nothing publishes, and the run fails with the refusal (`Dispatcher::fail_with`).
     ///
     /// The store states the publication to its readers outside its cycle through `push`, the
     /// writer's pipeline, where the step lands no request's pushes there. A draining writer's
@@ -164,7 +164,10 @@ impl WriterPhase {
         push: Option<PipelineId>,
     ) {
         loop {
-            if store.wait_durable().is_err() {
+            // A refused wait ends the run with the committer's refusal: no later record can become
+            // durable, so the writer would wait for good.
+            if let Err(refused) = store.wait_durable() {
+                dispatcher.fail_with(format!("the checkpoint storage refuses the run: {refused}"));
                 return;
             }
             let mut transaction = transaction(store);
