@@ -58,8 +58,8 @@ use std::ops::Bound::{Excluded, Unbounded};
 use crate::ccl::{F_WRITES, Label};
 use crate::interpreter::{
     BaseType, ColumnValue, Consumer, CurryLevel, Extent, FunctionGuard, Path, Position, Predicate,
-    Projection, Restates, SharedConsumer, SubscribeContext, Tile, TileGuard, Tiling, Value,
-    forwarding_consumer_keeping_keys, shared_consumer,
+    Projection, Restates, SharedConsumer, StoreInterest, SubscribeContext, Tile, TileGuard, Tiling,
+    Value, forwarding_consumer_keeping_keys, shared_consumer,
     tile_operators::{
         Breaker, BreakingProducer, Cycle, CycleSlot, Memo, ProducerBase, TileOperator,
         TileProducer, guard_minus, materialize_collections, materialized_row, subscribe_forwarding,
@@ -802,6 +802,8 @@ struct BreakerState {
     cycle: Option<Cycle>,
     /// The store as it was last published to its cycle, which a pull answers.
     snapshot: Option<Tile>,
+    /// Targeted closures captured when the snapshot changed, landed after releasing the store.
+    closure_pushes: Vec<(SharedConsumer, Projection)>,
     /// How many of the store's inputs have finished: the store settles at the last of them
     /// ([`finish_store`]).
     last_finishes: usize,
@@ -826,11 +828,17 @@ impl BreakerState {
     ///
     /// A caller that requires a cycle asserts it, and `publish_commits` then has the operators
     /// inside the cycle read again.
-    fn publish(&mut self, tile: Tile) {
+    fn publish(&mut self, (tile, delta): (Tile, Option<ClosureDelta>)) {
         if let Some(cycle) = &self.cycle {
-            cycle.publish(&tile);
+            cycle.publish(&tile, delta, &mut self.closure_pushes);
         }
         self.snapshot = Some(tile);
+    }
+
+    fn push_closures(&mut self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
+        for (reader, region) in self.closure_pushes.drain(..) {
+            pushes.push_to(reader, region);
+        }
     }
 
     fn terminal(&self) -> bool {
@@ -860,7 +868,7 @@ trait SteppedStore: BreakingProducer {
     const STORE: &'static str;
     fn breaker(state: &Self::State) -> &BreakerState;
     fn breaker_mut(state: &mut Self::State) -> &mut BreakerState;
-    fn step_store(&self, state: &mut Self::State, input: InputId) -> Tile;
+    fn step_store(&self, state: &mut Self::State, input: InputId) -> (Tile, Option<ClosureDelta>);
     fn settle(&self, _state: &mut Self::State) {}
     fn input_released_in_state(&self, state: &mut Self::State, input: InputId) -> TileGuard;
     fn inputs_in_state(&self, state: &mut Self::State) -> usize;
@@ -917,10 +925,10 @@ fn consume_store<S: SteppedStore>(
         if guard_minus(&guard, &released).is_empty() {
             return;
         }
-        let tile = step(state);
+        let (tile, delta) = step(state);
         // The step's tile is compared with the snapshot before `publish` replaces it.
         let changed = S::breaker(state).snapshot.as_ref() != Some(&tile);
-        S::breaker_mut(state).publish(tile);
+        S::breaker_mut(state).publish((tile, delta));
         let progressed = changed || store.input_released_in_state(state, input) != released;
         // A position its input has not decided yet stops the steps: the package's rest stays
         // unreleased, and the scope keeps it waiting for inputs until a push brings what decides
@@ -970,9 +978,22 @@ impl SteppedStore for InductionStoreProducer {
     fn read_cycle_inputs(&self, state: &mut Self::State, cycle: &Cycle) {
         InductionStoreProducer::read_cycle_inputs(self, state, cycle);
     }
-    fn step_store(&self, state: &mut Self::State, input: InputId) -> Tile {
+    fn step_store(&self, state: &mut Self::State, input: InputId) -> (Tile, Option<ClosureDelta>) {
         debug_assert_eq!(input.0, 0, "an induction store has one input, its body");
-        self.step(state)
+        let terminal_before = state.flat_terminal();
+        let mut rows = Predicate::False;
+        let tile = self.step(state, &mut rows);
+        let delta = if !rows.is_false() {
+            let level = CurryLevel::new(state.complete_rows.len() - 2);
+            Some(ClosureDelta::Rows(Projection::keys_at(level, rows)))
+        } else if !terminal_before && state.flat_terminal() {
+            Some(ClosureDelta::Store {
+                previously_closed: std::sync::Arc::default(),
+            })
+        } else {
+            None
+        };
+        (tile, delta)
     }
 }
 
@@ -1077,6 +1098,14 @@ impl InductionStoreProducer {
 }
 
 impl BreakingProducer for InductionStoreProducer {
+    fn push_subscriptions(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .breaker
+            .push_closures(pushes);
+    }
+
     /// Everything once the store is terminal. Before it is terminal, the positions the store has
     /// run and decided, which its pushes name as its rounds decide them, so a feed read from the
     /// store streams: a store that resumed its predecessor's run holds none of the positions
@@ -1279,12 +1308,12 @@ impl SteppedStore for CommitProducer {
     }
     /// A seed step opens the store. A writer's attempts run as its transaction scope's pipelines,
     /// never as a step.
-    fn step_store(&self, state: &mut Self::State, input: InputId) -> Tile {
+    fn step_store(&self, state: &mut Self::State, input: InputId) -> (Tile, Option<ClosureDelta>) {
         match self.writer_of(input) {
             Some(_) => unreachable!("writer attempts are dispatcher pipelines"),
             None => {
                 self.open_store(state);
-                self.render_store(state)
+                self.publication(state, None)
             }
         }
     }
@@ -1321,11 +1350,10 @@ impl Breaker for CommitProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        state.pushed_closed.clear();
         state.breaker.last_finishes = 0;
         if state.breaker.snapshot.is_none() && state.seed_producers.is_empty() {
             assert!(self.open_store(state), "constant seeds open without input");
-            let tile = self.render_store(state);
+            let tile = self.publication(state, None);
             state.breaker.publish(tile);
         }
     }
@@ -1408,17 +1436,17 @@ impl Breaker for CommitProducer {
                 "a writer finishes with no item whose decision went stale and has not committed \
                  since: writer {writer}'s drive still holds one, which a terminal store would drop"
             );
-            state.writer_terminal[writer] = true;
+            let finished = !std::mem::replace(&mut state.writer_terminal[writer], true);
             assert!(
                 state.breaker.cycle.is_some(),
                 "a writer's finish publishes the store to its cyclic fan-out"
             );
-            let tile = self.render_store(state);
+            let tile = self.publication(state, finished.then_some(writer));
             state.breaker.publish(tile);
         }
         finish_store(self, state);
         drop(state_guard);
-        self.push_store(pushes);
+        pushes.push_final(self);
     }
 
     /// Steps the store over its seed input `input` ([`consume_store`]); a writer's requests run
@@ -1461,6 +1489,14 @@ impl CommitProducer {
 }
 
 impl BreakingProducer for CommitProducer {
+    fn push_subscriptions(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .breaker
+            .push_closures(pushes);
+    }
+
     /// The commit ticks the store has decided, through its watermark, and everything once it is
     /// terminal. A reader of the store's changelog (`StoreValueStream`) takes the ticks as they are
     /// decided, and a reader of its final value takes it once the store is terminal.
@@ -1534,45 +1570,6 @@ impl BreakingProducer for CommitProducer {
     }
 }
 impl CommitProducer {
-    /// A key can close without a commit. Its change stream gains the rest of the clock as
-    /// decided absence, while a final-value reader widens that notification to its scalar.
-    pub(crate) fn push_store(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
-        pushes.push_final(self);
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *guard;
-        let breaker = &state.breaker;
-        let Some(Tile::Store {
-            closures, frontier, ..
-        }) = &breaker.snapshot
-        else {
-            return;
-        };
-        // A flat commit store has one row. Whole-store completion reaches every reader
-        // through push_final, while an individual key closes only its own readers.
-        let end = closures.at(0);
-        let closed_keys = &end.closed_keys;
-        if end.terminal || closed_keys.len() == state.pushed_closed.len() {
-            return;
-        }
-        let tail = Projection::admitting(Predicate::True.minus(&running_frontier(frontier)));
-        let cycle = breaker
-            .cycle
-            .as_ref()
-            .expect("a publishing store has a cycle");
-        for reader in cycle.readers() {
-            if let Some(key) = reader.as_ref().completion_key()
-                && closed_keys.contains(key)
-                && !state.pushed_closed.contains(key)
-            {
-                pushes.push_to(reader, tail.clone());
-            }
-        }
-        state.pushed_closed.clone_from(closed_keys);
-    }
-
     fn complete_in_state(&self, state: &CommitState) -> TileGuard {
         if state.breaker.terminal() {
             return self.tiling().universal_guard();
@@ -2551,7 +2548,6 @@ impl TileOperator for CommitOperator {
             writer_placements: placements.clone(),
             writer_write_keys: self.writer_write_keys.clone(),
             state: std::sync::Mutex::new(CommitState {
-                pushed_closed: Vec::new(),
                 stale: vec![None; n],
                 writer_producers,
                 consumed: vec![0; n],
@@ -2560,8 +2556,6 @@ impl TileOperator for CommitOperator {
                 seed_producers,
                 engine: None,
                 breaker: BreakerState::default(),
-                #[cfg(debug_assertions)]
-                reported_closed: std::collections::HashSet::new(),
             }),
             run: None,
         })
@@ -2586,8 +2580,6 @@ pub struct CommitProducer {
     pub(crate) run: Option<crate::interpreter::dispatcher::transaction_scope::TransactionRun>,
 }
 struct CommitState {
-    /// Keys whose completion has already been pushed in this run.
-    pushed_closed: Vec<Value>,
     writer_producers: Vec<Box<dyn TileProducer>>,
     /// Per writer, the item of the last decision the store attempted for it, where that decision
     /// went stale. The writer's drive holds one item in flight until its decision commits, so a
@@ -2612,10 +2604,49 @@ struct CommitState {
     engine: Option<CommitEngine>,
     /// What the store keeps to run as a pipeline breaker.
     breaker: BreakerState,
-    /// Every key a render has reported in `closed_keys`, for the check that no commit
-    /// writes one afterwards.
-    #[cfg(debug_assertions)]
-    reported_closed: std::collections::HashSet<Value>,
+}
+
+impl CommitState {
+    fn published_closure(&self) -> Option<&crate::interpreter::StoreClosure> {
+        self.breaker.snapshot.as_ref().map(|snapshot| {
+            let Tile::Store { closures, .. } = snapshot else {
+                unreachable!("transaction store publishes a flat store");
+            };
+            closures.at(0)
+        })
+    }
+}
+
+/// Only keys in the finishing writer's footprint can have lost their last writer.
+fn writer_closure_delta(
+    footprints: &[Vec<Value>],
+    terminal: &[bool],
+    writer: usize,
+    closed: &mut std::sync::Arc<[Value]>,
+) -> Option<ClosureDelta> {
+    let mut added = Vec::new();
+    for key in &footprints[writer] {
+        if !closed.contains(key)
+            && !added.contains(key)
+            && footprints
+                .iter()
+                .zip(terminal)
+                .all(|(keys, &done)| done || !keys.contains(key))
+        {
+            added.push(key.clone());
+        }
+    }
+    let store_closed = terminal
+        .iter()
+        .all(|&done| done)
+        .then(|| ClosureDelta::Store {
+            previously_closed: std::sync::Arc::clone(closed),
+        });
+    if added.is_empty() {
+        return store_closed;
+    }
+    *closed = closed.iter().chain(&added).cloned().collect();
+    store_closed.or(Some(ClosureDelta::Keys(added)))
 }
 
 /// A proposal-stream record field, as its scalar column. The proposal codomain
@@ -2659,13 +2690,13 @@ impl CommitProducer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
-        self.publish_commits(state);
+        self.publish_commits(state, None);
     }
 
     /// Take what writer `writer`'s attempt proposed, attempt every decision taken and publish the
     /// store. Answers whether the attempt progressed: it committed a decision, changed an input's
     /// release, found a decision stale, or found a writer's proposal stream terminal for the first
-    /// time. A terminal stream can close a key and make the store terminal (`render_store`). A
+    /// time. A terminal stream can close a key and make the store terminal. A
     /// reclaim alone is not progress: it changes the store without changing what a later attempt
     /// reads, because `CommitEngine::gc_released_prefix` keeps the versions every live position
     /// reads and the frontier stays.
@@ -2689,13 +2720,14 @@ impl CommitProducer {
         let terminal_before = state.writer_terminal[writer];
         let decisions = self.take(state, writer);
         let (stale, committed) = self.commit_ready(state, writer, decisions);
-        self.publish_commits(state);
+        let finished = !terminal_before && state.writer_terminal[writer];
+        self.publish_commits(state, finished.then_some(writer));
         let after = self.input_released_in_state(state, input);
         debug_assert!(
             committed || !stale || after == before,
             "a stale decision releases nothing of its writer's source: writer {writer}'s release moved from {before:?} to {after:?}"
         );
-        stale || committed || after != before || state.writer_terminal[writer] != terminal_before
+        stale || committed || after != before || finished
     }
     /// The proposal stream has stated its end and the drive has released the whole
     /// source. A stale proposal retains its source item until its retry commits.
@@ -2986,59 +3018,54 @@ impl CommitProducer {
              {written:?}, declaring {:?}",
             self.writer_write_keys[k]
         );
+        let closed = state
+            .published_closure()
+            .map_or(&[][..], |end| end.closed_keys.as_ref());
         debug_assert!(
-            written.iter().all(|w| !state.reported_closed.contains(w)),
+            written.iter().all(|w| !closed.contains(w)),
             "no commit writes a key the store has reported closed: writer {k} wrote \
              {written:?}, closed {:?}",
-            state.reported_closed
+            closed
         );
     }
 
-    /// The store as the engine holds it, terminal once every writer is, with the keys every
-    /// writer of which is terminal closed.
-    fn render_store(&self, state: &mut CommitState) -> Tile {
-        let tiling = self.tiling().clone();
-        let mut store = self.open_engine(state).render_full_store_tile(&tiling);
-        // Signal terminality once every writer is done: the store is then fully
-        // decided (no more commits), so the watermark `at_or_below(w)` becomes
-        // `True`. A downstream `read`/output gates on this to know the cycle has
-        // converged (the harness re-pulls a non-terminal output to drive it).
-        // A store with **no** writers is trivially terminal (no commit can ever
-        // happen) — `all()` over the empty writer set is `true`, which is what we
-        // want, so there is no `is_empty()` guard.
-        if let Tile::Store { closures, .. } = &mut store {
-            let terminal = closures.terminal() || state.writer_terminal.iter().all(|&t| t);
-            // Per-key closure: a key is closed once every writer whose write set
-            // contains it is terminal, which is no later than the whole store and
-            // earlier whenever some other writer is still running. This is what lets
-            // `await_final(x)` settle while a store-mate
-            // is still committing — nothing can write `x` again, so its final
-            // value is fixed. Reported even when the store is terminal, so a
-            // consumer never has to check both axes.
-            let mut closed: Vec<Value> = Vec::new();
-            for k in self.writer_write_keys.iter().flatten() {
-                let done = self
-                    .writer_write_keys
-                    .iter()
-                    .zip(&state.writer_terminal)
-                    .all(|(keys, &t)| t || !keys.contains(k));
-                if done && !closed.contains(k) {
-                    closed.push(k.clone());
-                }
-            }
-            #[cfg(debug_assertions)]
-            state.reported_closed.extend(closed.iter().cloned());
-            *closures =
-                crate::interpreter::StoreClosures::Uniform(crate::interpreter::StoreClosure {
-                    terminal,
-                    closed_keys: closed,
-                });
-        }
-        debug_assert!(
-            store.check_from(self.tiling()),
-            "rendered store tile does not match the full-store tiling"
-        );
-        store
+    /// Publish after the decisions from a finishing writer have been applied. Other
+    /// publications carry the already known closure without examining writer footprints.
+    fn publication(
+        &self,
+        state: &mut CommitState,
+        finished: Option<usize>,
+    ) -> (Tile, Option<ClosureDelta>) {
+        let mut closed_keys = state
+            .published_closure()
+            .map(|end| std::sync::Arc::clone(&end.closed_keys))
+            .unwrap_or_default();
+        let delta = if let Some(writer) = finished {
+            writer_closure_delta(
+                &self.writer_write_keys,
+                &state.writer_terminal,
+                writer,
+                &mut closed_keys,
+            )
+        } else if state.writer_terminal.is_empty() && state.breaker.snapshot.is_none() {
+            Some(ClosureDelta::Store {
+                previously_closed: std::sync::Arc::default(),
+            })
+        } else {
+            None
+        };
+        let mut store = self
+            .open_engine(state)
+            .render_full_store_tile(self.tiling());
+        let Tile::Store { closures, .. } = &mut store else {
+            unreachable!("transaction store renders a flat store")
+        };
+        *closures = crate::interpreter::StoreClosures::Uniform(crate::interpreter::StoreClosure {
+            terminal: state.writer_terminal.iter().all(|&done| done),
+            closed_keys,
+        });
+        debug_assert!(store.check_from(self.tiling()));
+        (store, delta)
     }
 
     /// Pull writer `k` and answer each decision it brings that the store has not attempted, with
@@ -3123,13 +3150,13 @@ impl CommitProducer {
     /// pulls the store directly there after a pull that found the cell held and read the
     /// published tile. A snapshot older than that tile would hold the changelog a release has
     /// since reclaimed, and the direct pull would answer it again.
-    fn publish_commits(&self, state: &mut CommitState) {
+    fn publish_commits(&self, state: &mut CommitState, finished: Option<usize>) {
         let cycle = state
             .breaker
             .cycle
             .clone()
             .expect("a transaction store steps itself only as its cyclic fan-out's input");
-        let tile = self.render_store(state);
+        let tile = self.publication(state, finished);
         state.breaker.publish(tile);
         self.read_cycle_inputs(state, &cycle);
     }
@@ -3138,7 +3165,7 @@ impl CommitProducer {
     /// keeps it as its snapshot.
     fn settle_ready(&self, state: &mut CommitState) {
         if self.open_store(state) {
-            let tile = self.render_store(state);
+            let tile = self.publication(state, None);
             state.breaker.publish(tile);
         }
     }
@@ -3483,6 +3510,42 @@ struct InductionState {
     stepped_through: Option<Path>,
 }
 
+impl InductionState {
+    fn flat_terminal(&self) -> bool {
+        matches!(self.engines, Engines::Store(Some(_))) && self.complete_rows[0].is_true()
+    }
+}
+
+/// Add one statement from the body or a promoted child. A final reader observes the
+/// innermost enclosing row. An ancestor closing covers all descendants under that prefix,
+/// except the paths this or another level had already closed.
+fn extend_loop_completion(
+    complete: &mut [Predicate],
+    level: usize,
+    incoming: &Predicate,
+    delta: &mut Predicate,
+) {
+    if incoming.is_false() || complete[level].is_true() {
+        return;
+    }
+    let merged = complete[level].union(incoming);
+    if merged == complete[level] {
+        return;
+    }
+    if let Some(last_row) = complete.len().checked_sub(2)
+        && level <= last_row
+    {
+        let mut added = incoming.descend(last_row - level);
+        for (i, known) in complete[..=last_row].iter().enumerate() {
+            if !known.is_false() {
+                added = added.minus(&known.descend(last_row - i));
+            }
+        }
+        *delta = delta.union(&added);
+    }
+    complete[level] = merged;
+}
+
 impl InductionStoreProducer {
     /// The store at `row`, opened at `seed` if this is the pull that reaches it.
     ///
@@ -3579,7 +3642,10 @@ impl InductionStoreProducer {
         };
         self.open_at(state, &row, &seed);
         let tile = self.render_store(state);
-        state.breaker.publish(tile);
+        let closed = state.flat_terminal().then(|| ClosureDelta::Store {
+            previously_closed: std::sync::Arc::default(),
+        });
+        state.breaker.publish((tile, closed));
         true
     }
 
@@ -3650,7 +3716,7 @@ impl InductionStoreProducer {
     /// One step of the store: read the seeds and the body, open the rows and decide the
     /// positions the body has decided, release what the store has consumed, and render the
     /// store. A dispatcher consume makes as many steps as its morsel requires.
-    fn step(&self, state: &mut InductionState) -> Tile {
+    fn step(&self, state: &mut InductionState, rows_closed: &mut Predicate) -> Tile {
         // Read the seeds before the body. A store opens the moment both its row and its
         // seed are known, and for the store at the empty path, an induction store with no rows
         // above it, the row is known from the start, so it opens here. It has to: the driver reads the
@@ -3804,7 +3870,12 @@ impl InductionStoreProducer {
             else {
                 continue;
             };
-            state.complete_rows[level] = state.complete_rows[level].union(domain_predicate);
+            extend_loop_completion(
+                &mut state.complete_rows,
+                level,
+                domain_predicate,
+                rows_closed,
+            );
         }
         // A row whose keys the level beneath states complete in full is complete: the body states
         // a row's last position, and the level beneath it whole, before the level above learns
@@ -3812,7 +3883,7 @@ impl InductionStoreProducer {
         // would read that.
         for level in (0..state.complete_rows.len().saturating_sub(1)).rev() {
             let whole = state.complete_rows[level + 1].rows_whole_beneath();
-            state.complete_rows[level] = state.complete_rows[level].union(&whole);
+            extend_loop_completion(&mut state.complete_rows, level, &whole, rows_closed);
         }
         // Reading a terminal body stream as "the whole extent is decided" rests on the loop
         // above having consumed all of it. That loop stops at the first position it cannot
@@ -3925,6 +3996,7 @@ impl InductionStoreProducer {
         // A finite input's last consumed prefix closes its release to the whole extent.
         // That release settles every decision even when the last tile states only the prefix.
         if state.body_producer.obsolete_guard().is_universal() {
+            extend_loop_completion(&mut state.complete_rows, 0, &Predicate::True, rows_closed);
             state.complete_rows.fill(Predicate::True);
         }
         self.render_store(state)
@@ -4172,15 +4244,101 @@ fn inherited_release(store_producer: &dyn TileProducer, output: &Tiling) -> Tile
     inherited.clone()
 }
 
+/// A live transition produced by the store while deciding its writers or loop rows.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) enum ClosureDelta {
+    Keys(Vec<Value>),
+    /// A terminal store wakes readers of keys that had still been open.
+    Store {
+        previously_closed: std::sync::Arc<[Value]>,
+    },
+    Rows(Projection),
+}
+
+impl ClosureDelta {
+    pub(super) fn for_reader(
+        &self,
+        interest: StoreInterest<'_>,
+        tail: Option<&Projection>,
+    ) -> Option<Projection> {
+        match (self, interest) {
+            (Self::Rows(rows), StoreInterest::Final(_)) => Some(rows.clone()),
+            (Self::Store { previously_closed }, StoreInterest::Final(key))
+                if !previously_closed.contains(key) =>
+            {
+                Some(Projection::Everything)
+            }
+            (Self::Keys(closed), StoreInterest::Final(key)) if closed.contains(key) => {
+                Some(Projection::Everything)
+            }
+            (Self::Keys(closed), StoreInterest::Changes(key)) if closed.contains(key) => {
+                tail.cloned()
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn closed_clock_tail(tile: &Tile) -> Projection {
+    let Tile::Store { frontier, .. } = tile else {
+        unreachable!("only a flat transaction store closes individual keys");
+    };
+    Projection::admitting(Predicate::True.minus(&running_frontier(frontier)))
+}
+
+/// A reader joining after publication gets its initial completion from the installed snapshot.
+pub(super) fn register_store_startup(
+    cx: &mut SubscribeContext,
+    reader: &SharedConsumer,
+    snapshot: &Tile,
+    levels: usize,
+) {
+    if let Some(interest) = reader.as_ref().store_interest()
+        && let Some(region) = initial_store_push(snapshot, levels, interest)
+    {
+        cx.startup.record(reader, region);
+    }
+}
+
+fn initial_store_push(
+    tile: &Tile,
+    levels: usize,
+    interest: StoreInterest<'_>,
+) -> Option<Projection> {
+    if let Tile::Store { closures, .. } = tile {
+        let end = closures.at(0);
+        return match interest {
+            StoreInterest::Final(key) if end.terminal || end.closed_keys.contains(key) => {
+                Some(Projection::Everything)
+            }
+            StoreInterest::Changes(key) if !end.terminal && end.closed_keys.contains(key) => {
+                Some(closed_clock_tail(tile))
+            }
+            _ => None,
+        };
+    }
+    let StoreInterest::Final(_) = interest else {
+        return None;
+    };
+    let rows = CurryLevel::new(levels.checked_sub(1)?);
+    let complete = tile.completion_at(rows);
+    (!complete.is_false()).then(|| Projection::keys_at(rows, complete))
+}
+
 /// A direct subscription to a store whose output also becomes complete when this key closes.
 struct KeyCompletion {
     key: Value,
+    final_value: bool,
     downstream: Box<dyn Consumer>,
 }
 
 impl Consumer for KeyCompletion {
-    fn completion_key(&self) -> Option<&Value> {
-        Some(&self.key)
+    fn store_interest(&self) -> Option<StoreInterest<'_>> {
+        Some(if self.final_value {
+            StoreInterest::Final(&self.key)
+        } else {
+            StoreInterest::Changes(&self.key)
+        })
     }
 
     fn notify(
@@ -4212,6 +4370,7 @@ impl TileOperator for StoreValueStream {
         if !self.carry_forward {
             forward = Box::new(KeyCompletion {
                 key: self.key.clone(),
+                final_value: false,
                 downstream: forward,
             });
         }
@@ -4433,17 +4592,14 @@ impl TileOperator for StoreFinalRead {
         let consumer = shared_consumer(consumer);
 
         let forward = forwarding_consumer_keeping_keys(&consumer);
-        let forward: Box<dyn Consumer> = if self.levels_above == 0 {
-            Box::new(KeyCompletion {
-                key: self.key.clone(),
-                downstream: crate::interpreter::widening(forward),
-            })
-        } else {
-            crate::interpreter::notifications::through_values(
+        let forward = Box::new(KeyCompletion {
+            key: self.key.clone(),
+            final_value: true,
+            downstream: crate::interpreter::notifications::through_values(
                 CurryLevel::new(self.levels_above),
                 forward,
-            )
-        };
+            ),
+        });
         let store_producer =
             self.store_op
                 .clone()
@@ -9994,6 +10150,77 @@ mod tests {
         assert_eq!(dense_values(&tile), vec![14]);
     }
 
+    #[test]
+    fn closing_a_writer_only_publishes_keys_that_lost_their_last_writer() {
+        let a = Value::String("a".into());
+        let b = Value::String("b".into());
+        let c = Value::String("c".into());
+        let footprints = vec![vec![a.clone(), b.clone()], vec![b.clone()], vec![c.clone()]];
+        let mut closed = Arc::default();
+        assert_eq!(
+            writer_closure_delta(&footprints, &[true, false, false], 0, &mut closed),
+            Some(ClosureDelta::Keys(vec![a.clone()]))
+        );
+        let first_snapshot = Arc::clone(&closed);
+        assert_eq!(first_snapshot.as_ref(), std::slice::from_ref(&a));
+        assert_eq!(
+            writer_closure_delta(&footprints, &[true, true, false], 1, &mut closed),
+            Some(ClosureDelta::Keys(vec![b.clone()]))
+        );
+        assert_eq!(
+            writer_closure_delta(&footprints, &[true; 3], 2, &mut closed),
+            Some(ClosureDelta::Store {
+                previously_closed: Arc::from([a.clone(), b.clone()])
+            })
+        );
+        assert_eq!(first_snapshot.as_ref(), std::slice::from_ref(&a));
+        assert_eq!(closed.as_ref(), &[a, b, c]);
+    }
+
+    #[test]
+    fn closing_a_second_store_row_only_publishes_that_row() {
+        let mut complete = vec![Predicate::False; 2];
+        let first = Predicate::point(Value::UInt(7));
+        let second = Predicate::point(Value::UInt(8));
+        let both = first.union(&second);
+        let mut delta = Predicate::False;
+        extend_loop_completion(&mut complete, 0, &first, &mut delta);
+        assert_eq!(delta, first);
+        let mut delta = Predicate::False;
+        extend_loop_completion(&mut complete, 0, &both, &mut delta);
+        assert_eq!(delta, second);
+        let mut delta = Predicate::False;
+        extend_loop_completion(&mut complete, 0, &both, &mut delta);
+        assert!(delta.is_false());
+    }
+
+    #[test]
+    fn nested_loop_closures_publish_only_unannounced_descendants() {
+        // A final reader is keyed by (customer, day). Positions lie one level below.
+        let mut complete = vec![Predicate::False; 3];
+        let customer = Predicate::point(Value::UInt(7));
+        let day = Predicate::point(Value::UInt(2));
+        let first = Predicate::qualified(customer.clone(), day);
+        let mut delta = Predicate::False;
+        extend_loop_completion(&mut complete, 1, &first, &mut delta);
+        assert_eq!(delta, first);
+        let mut delta = Predicate::False;
+        extend_loop_completion(&mut complete, 1, &first, &mut delta);
+        assert!(delta.is_false());
+        // All of customer 7's days have now closed. A prior publication already named day 2.
+        extend_loop_completion(&mut complete, 0, &customer, &mut delta);
+        assert_eq!(delta, customer.descend(1).minus(&first));
+        let mut delta = Predicate::False;
+        extend_loop_completion(&mut complete, 1, &customer.descend(1), &mut delta);
+        assert!(
+            delta.is_false(),
+            "the later child statement was covered by its parent"
+        );
+        extend_loop_completion(&mut complete, 0, &Predicate::True, &mut delta);
+        assert!(delta.contains_path(&[Value::UInt(8), Value::UInt(2)]));
+        assert!(!delta.contains_path(&[Value::UInt(7), Value::UInt(4)]));
+    }
+
     /// Two writers touch the *same* key from the same snapshot: the first
     /// commits, the second is stale (no tick consumed) and must retry.
     #[test]
@@ -10764,6 +10991,29 @@ mod tests {
         (store, producer, whole)
     }
 
+    #[test]
+    fn publishing_an_unchanged_closed_key_set_reuses_the_snapshot_storage() {
+        let (store, _reader, _whole) = finished_counter();
+        let closed_keys = || {
+            let snapshot = store.fan.cached_tile().expect("a cyclic store");
+            let Tile::Store { closures, .. } = snapshot else {
+                panic!("a flat store")
+            };
+            Arc::clone(&closures.at(0).closed_keys)
+        };
+        let before = closed_keys();
+        assert_eq!(before.len(), 1);
+        store
+            .fan
+            .store()
+            .unwrap()
+            .write()
+            .as_transaction_store_mut()
+            .unwrap()
+            .begin_attempt();
+        assert!(Arc::ptr_eq(&before, &closed_keys()));
+    }
+
     /// An attempt whose only change to the store is a reclaim does not progress. The release
     /// reclaims a commit tick between the attempt's begin and its completion, and the attempt
     /// commits nothing, finds nothing stale and moves no release.
@@ -11200,6 +11450,34 @@ mod tests {
         "#},
             |ctx| ctx.register_source(source.clone()),
         );
+        let final_read = Arc::new(StoreFinalRead::new(
+            fixture.slot(),
+            acct("acc"),
+            value_extent(),
+        ));
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader = {
+            let wakes = wakes.clone();
+            move || {
+                wakes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let mut final_read = final_read.clone().subscribe(
+            final_read.tiling().universal_guard(),
+            Box::new(reader),
+            &mut SubscribeContext::new(),
+        );
+        let changes = Arc::new(StoreValueStream::new(
+            fixture.slot(),
+            acct("acc"),
+            value_extent(),
+            false,
+        ));
+        let changes = changes.clone().subscribe(
+            changes.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
         let history = fixture.slot();
         let mut history = history.clone().subscribe(
             history.tiling().universal_guard(),
@@ -11219,6 +11497,11 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .set_yield_predicate(Predicate::at_or_below(Value::UInt(2)));
         fixture.poll();
+        assert!(
+            wakes.load(std::sync::atomic::Ordering::Relaxed) == 0,
+            "three open clock positions leave the final reader asleep"
+        );
+
         let tile = history.read_in_pipeline(history.tiling().universal_guard());
         assert_eq!(
             tile.store_change_positions().len(),
@@ -11227,9 +11510,16 @@ mod tests {
         );
         let store = fixture.store().unwrap();
         let before = store.read().state_info().values;
-        history.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::UInt(1)),
+        let prefix = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
+            Value::UInt(1),
         )));
+        history.release(prefix.clone());
+        assert_eq!(
+            store.read().state_info().values,
+            before,
+            "the change stream still retains the prefix"
+        );
+        changes.release(prefix);
         assert!(
             store.read().state_info().values < before,
             "a history reader's release permits reclamation"
@@ -11239,6 +11529,12 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .set_yield_predicate(Predicate::True);
         fixture.run();
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            final_read.read_in_pipeline(final_read.tiling().universal_guard()),
+            Tile::from_ints(vec![6])
+        );
+
         assert_eq!(
             store_value_now(
                 &history.read_in_pipeline(history.tiling().universal_guard()),

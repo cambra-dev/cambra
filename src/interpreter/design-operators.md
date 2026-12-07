@@ -2505,8 +2505,17 @@ through the same seed decode and decision merge.
 
 ### Reclaiming the changelog
 
-The compiler subscribes a flat store's final reads through `FanOut::current_slot`. On publication,
-these slots release history through the current frontier. The release meet still includes every
+When a transaction writer finishes, only keys in its write footprint can lose their last writer.
+A loop publishes newly covered enclosing paths as its completion predicates grow. Both stores
+send the closure delta alongside the snapshot.
+The store captures the subscribed readers under the same fan-out lock that installs the snapshot.
+The dispatcher lands those notifications after the store releases its borrow. A subscription
+registered after that capture hands its initial closure to the compiled program. At startup the
+planner queues the portion still held by each reachable reader. Ordinary
+clock progress still reaches history readers.
+
+A flat store's final reader subscribes through an ordinary FanOut slot and declares
+`StoreInterest::Final`. On publication, FanOut advances that reader's release through the current frontier. The release meet still includes every
 historical reader, and the store preserves the carry values needed to read its current state.
 A final read therefore retains its eventual value without pinning every preceding change while
 its source stays open. The slot's answer leaves out the history it released this way, which its
@@ -2519,7 +2528,7 @@ meets the branches; and `InductionStoreProducer::release_impl` hands the meet to
 `CommitEngine::gc_released_prefix`, one store at a time. The meet cannot advance past a branch that
 has released nothing, so a reader holding its branch until it retires holds every version of every
 key for the length of the run. The flat trailing read therefore holds no history: `StoreFinalRead`
-reads through a current slot, records the frontier at each pull and releases it when its consumer
+records the frontier at each pull and releases it when its consumer
 releases, and `ExtractFinal` over a stream releases below the highest position it has seen.
 
 Measured over a 90-position flat loop: 4 retained changelog entries with the reads releasing, and

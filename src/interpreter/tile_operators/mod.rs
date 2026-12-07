@@ -2030,6 +2030,9 @@ pub trait Breaker {
 /// the dispatcher calls [`Breaker::finish`].
 /// A placed producer's [`get_impl`](TileProducer::get_impl) reads state without pulling its input.
 pub trait BreakingProducer: TileProducer + Breaker {
+    /// Buffer notifications addressed to individual readers alongside this publication.
+    fn push_subscriptions(&self, _pushes: &mut Pushes<'_>) {}
+
     /// The complete output region, including keys known absent and output already released.
     /// This statement comes from the breaker's state. Publication and downstream readiness
     /// derive from it; reclaiming payloads must preserve the statement.
@@ -2251,9 +2254,9 @@ pub trait TileProducer: Send + Sync {
         format!("{}#{}", base, self.producer_id())
     }
 
-    /// Retained readiness to replay to this reader at plan startup: inherited
-    /// completed keys or a whole record ready before this reader subscribed.
-    fn inherited_completion(&self) -> Option<(SharedConsumer, Projection)> {
+    /// The consumer registered by this reader and any completion it inherited from
+    /// its slot. The planner also checks for initial pushes recorded for this consumer.
+    fn startup_reader(&self) -> Option<(SharedConsumer, Projection)> {
         None
     }
 
