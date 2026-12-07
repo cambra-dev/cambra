@@ -95,6 +95,15 @@ pub use scalar::*;
 pub(crate) use sink_breaker::SinkBreaker;
 pub use union::*;
 
+/// When a reader of a record can use its fields.
+#[derive(Clone, Copy)]
+pub enum RecordRead {
+    /// Each field may wake the reader independently.
+    Fields,
+    /// The reader needs every field before its first wake.
+    Whole,
+}
+
 /// Static descriptor of a computation node in the tile dataflow graph.
 ///
 /// An operator knows its output [`Tiling`] and can instantiate a live
@@ -119,17 +128,6 @@ pub trait TileOperator: Send + Sync {
             }
         });
         arrives
-    }
-
-    /// Per field of the record this operator builds from operands of its own, the field's name
-    /// and whether its value reaches readers by a push ([`keys_arrive_by_push`]); `None` for an
-    /// operator that builds no record from operands. Such a record's fields arrive
-    /// independently, so a reader of the whole record waits for all of them
-    /// (`notifications::whole_once_complete`).
-    ///
-    /// [`keys_arrive_by_push`]: Self::keys_arrive_by_push
-    fn fields_arrive_by_push(&self) -> Option<Vec<(SmolStr, bool)>> {
-        None
     }
 
     /// Return the [`Tiling`] that describes this operator's output shape.
@@ -180,6 +178,18 @@ pub trait TileOperator: Send + Sync {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer>;
+
+    /// Subscribe to the full input, specifying when a record assembled from
+    /// independent fields may notify this reader. Other inputs deliver as usual.
+    fn subscribe_record(
+        self: Arc<Self>,
+        _read: RecordRead,
+        consumer: Box<dyn Consumer>,
+        cx: &mut SubscribeContext,
+    ) -> Box<dyn TileProducer> {
+        let all = self.tiling().universal_guard();
+        self.subscribe(all, consumer, cx)
+    }
 
     /// Render this operator and what it holds as an [`InspectNode`].
     ///

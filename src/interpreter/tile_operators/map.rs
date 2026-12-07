@@ -317,34 +317,27 @@ impl TileOperator for MapResult {
         // names every row.
         let keeps_keys =
             self.level != CurryLevel::OUTERMOST && self.input.tiling().is_data_function();
-        let input_consumer = match keeps_keys {
-            // The function computes each value anew from the input's value there, so a part of
-            // that value names the rows holding it (`whole_values_at`).
-            true => crate::interpreter::notifications::whole_values_at(aligned.consumer(
-                0,
-                InputRows::Keys,
-                forwarding_consumer_keeping_keys(&shared),
-            )),
-            false => {
-                let whole = aligned.consumer(
+        let forward = forwarding_consumer_keeping_keys(&shared);
+        let (read, input_consumer) = if keeps_keys {
+            // A change inside a keyed value names the rows holding it.
+            (
+                RecordRead::Fields,
+                crate::interpreter::notifications::whole_values_at(aligned.consumer(
                     0,
-                    InputRows::Whole,
-                    forwarding_consumer_keeping_keys(&shared),
-                );
-                // A record of values is read whole, and its fields arrive independently, so the
-                // input has delivered once every field has (`whole_once_complete`).
-                match self.input.fields_arrive_by_push() {
-                    Some(fields) => {
-                        crate::interpreter::notifications::whole_once_complete(fields, whole)
-                    }
-                    None => whole,
-                }
-            }
+                    InputRows::Keys,
+                    forward,
+                )),
+            )
+        } else {
+            (
+                RecordRead::Whole,
+                aligned.consumer(0, InputRows::Whole, forward),
+            )
         };
-        let input_producer =
-            self.input
-                .clone()
-                .subscribe(self.input.tiling().universal_guard(), input_consumer, cx);
+        let input_producer = self
+            .input
+            .clone()
+            .subscribe_record(read, input_consumer, cx);
         Box::new(MapResultProducer {
             dropped_rows: Default::default(),
             base: ProducerBase::new(
@@ -3556,6 +3549,70 @@ mod projection_tests {
         assert_eq!(
             *regions.write().unwrap_or_else(PoisonError::into_inner),
             [Projection::Everything]
+        );
+    }
+
+    #[test]
+    fn a_field_reader_wakes_while_a_whole_record_map_waits_for_the_missing_field() {
+        use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, notify_input};
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let (mut a, wake_a) = NotifyingOp::new(Tile::from_ints(vec![3]), int.clone());
+        let (mut b, wake_b, value_b, _) = NotifyingOp::scripted(int.empty_tile(), int);
+        a.pushed_keys = true;
+        b.pushed_keys = true;
+        let record = Arc::new(MakeRecord::new_named(vec![
+            ("a".into(), FanOut::new(Arc::new(a)).slot()),
+            ("b".into(), FanOut::new(Arc::new(b)).slot()),
+        ]));
+        let field = Arc::new(SelectField::new(record.clone(), "a"));
+        let field_wakes = Arrivals::new();
+        let mut cx = SubscribeContext::new();
+        let mut field = field.clone().subscribe(
+            field.tiling().universal_guard(),
+            field_wakes.consumer(Box::new(|| {})),
+            &mut cx,
+        );
+
+        // The constant sibling is present from startup. Only a complete inner
+        // record can wake a map that reads the outer record whole.
+        let outer = Arc::new(MakeRecord::new_named(vec![
+            ("payload".into(), record),
+            (
+                "id".into(),
+                Arc::new(Constant::new(Value::Int(17), Extent::Base(BaseType::Int))),
+            ),
+        ]));
+        let function = Arc::new(Constant::new(
+            Value::ComputableFunction(FunctionDef::RecordField("id".into())),
+            Extent::Function {
+                domain: Box::new(outer.extent()),
+                codomain: Box::new(Extent::Base(BaseType::Int)),
+            },
+        ));
+        let map = Arc::new(MapResult::new_at(outer, function, CurryLevel::OUTERMOST));
+        let map_wakes = Arrivals::new();
+        let mut map = map.clone().subscribe(
+            map.tiling().universal_guard(),
+            map_wakes.consumer(Box::new(|| {})),
+            &mut cx,
+        );
+
+        for _ in 0..2 {
+            notify_input(&wake_a, &Projection::Everything);
+            assert_eq!(field_wakes.take(), Projection::Everything);
+            assert_eq!(map_wakes.take(), Projection::Nothing);
+            assert_eq!(
+                field.read_in_pipeline(field.tiling().universal_guard()),
+                Tile::from_ints(vec![3])
+            );
+        }
+        *value_b.write().unwrap() = Tile::from_ints(vec![7]);
+        notify_input(&wake_b, &Projection::Everything);
+        assert_eq!(field_wakes.take(), Projection::Nothing);
+        assert_eq!(map_wakes.take(), Projection::Everything);
+        assert_eq!(
+            map.read_in_pipeline(map.tiling().universal_guard()),
+            Tile::from_ints(vec![17])
         );
     }
 

@@ -304,19 +304,14 @@ impl TileOperator for VariantWrap {
     ) -> Box<dyn TileProducer> {
         // A payload stream is pulled at the projection; a collection payload is one union column.
         let keeps_keys = self.tiling().is_data_function();
-        let mut consumer = consumer_keeping_keys_if(keeps_keys, consumer);
-        // A bare cell-layout arm reads the whole payload. Announcing the first
-        // field would let a reader consume (and release) an incomplete record.
-        if let Tiling::Union(arms) = self.tiling()
-            && arms.get(&self.tag).is_some_and(Tiling::is_cell_layout)
-            && let Some(fields) = self.input.fields_arrive_by_push()
-        {
-            consumer = crate::interpreter::notifications::whole_once_complete(fields, consumer);
-        }
-        let input =
-            self.input
-                .clone()
-                .subscribe(self.input.tiling().universal_guard(), consumer, cx);
+        let consumer = consumer_keeping_keys_if(keeps_keys, consumer);
+        let read = match self.tiling() {
+            Tiling::Union(arms) if arms.get(&self.tag).is_some_and(Tiling::is_cell_layout) => {
+                RecordRead::Whole
+            }
+            _ => RecordRead::Fields,
+        };
+        let input = self.input.clone().subscribe_record(read, consumer, cx);
         Box::new(VariantWrapProducer {
             base: ProducerBase::new(
                 VariantWrapProducer::alloc_id(),
@@ -2280,8 +2275,10 @@ mod variant_projection_tests {
             arrivals.consumer(Box::new(|| {})),
             &mut SubscribeContext::new(),
         );
-        notify_input(&wake_a, &Projection::Everything);
-        assert_eq!(arrivals.take(), Projection::Nothing);
+        for _ in 0..2 {
+            notify_input(&wake_a, &Projection::Everything);
+            assert_eq!(arrivals.take(), Projection::Nothing);
+        }
         *value_b.write().unwrap() = Tile::from_ints(vec![7]);
         notify_input(&wake_b, &Projection::Everything);
         assert_eq!(arrivals.take(), Projection::Everything);

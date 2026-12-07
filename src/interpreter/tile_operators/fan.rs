@@ -1309,22 +1309,33 @@ impl TileOperator for MakeRecord {
         }
     }
 
-    fn fields_arrive_by_push(&self) -> Option<Vec<(SmolStr, bool)>> {
-        Some(
-            self.names
-                .iter()
-                .zip(&self.inputs)
-                .map(|(name, input)| (name.clone(), input.keys_arrive_by_push()))
-                .collect(),
-        )
-    }
-
     fn subscribe(
         self: Arc<Self>,
         _intent_guard: TileGuard,
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
+        self.subscribe_record(RecordRead::Fields, consumer, cx)
+    }
+
+    fn subscribe_record(
+        self: Arc<Self>,
+        read: RecordRead,
+        consumer: Box<dyn Consumer>,
+        cx: &mut SubscribeContext,
+    ) -> Box<dyn TileProducer> {
+        let consumer = match read {
+            RecordRead::Fields => consumer,
+            RecordRead::Whole => {
+                let fields = self
+                    .names
+                    .iter()
+                    .zip(&self.inputs)
+                    .map(|(name, input)| (name.clone(), input.keys_arrive_by_push()))
+                    .collect();
+                crate::interpreter::notifications::whole_once_complete(fields, consumer)
+            }
+        };
         let shared = shared_consumer(consumer);
         Box::new(MakeRecordProducer {
             base: ProducerBase::new(
@@ -1340,8 +1351,8 @@ impl TileOperator for MakeRecord {
                 .iter()
                 .zip(&self.inputs)
                 .map(|(name, input)| {
-                    input.clone().subscribe(
-                        input.tiling().universal_guard(),
+                    input.clone().subscribe_record(
+                        read,
                         crate::interpreter::notifications::fielding(
                             name.clone(),
                             self.names.clone(),
