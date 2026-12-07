@@ -1031,6 +1031,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn releasing_a_bare_lookups_active_arm_retires_its_tag() {
+        let some = FieldKey::Name(crate::ccl::V_SOME);
+        let none = FieldKey::Name(crate::ccl::V_NONE);
+        for (key, active, inactive) in [(1, &some, &none), (9, &none, &some)] {
+            let mut lookup = lookup_over(
+                (Tile::from_ints(vec![key]), Tiling::cells(int())),
+                collection(true),
+            );
+            let all = lookup.tiling().universal_guard();
+            let arm_guard = |tag: &FieldKey| {
+                let mut guard = Tiling::cells(option_of_int()).empty_guard();
+                let TileGuard::Union(arms) = &mut guard else {
+                    unreachable!()
+                };
+                *arms.get_mut(tag).unwrap() = TileGuard::Scalar(Predicate::True);
+                guard
+            };
+            let first = lookup.read_in_pipeline(all.clone());
+            assert!(first.contains_guarded(&arm_guard(active)));
+            assert!(
+                completeness_violation(
+                    "lookup",
+                    &first,
+                    &Tiling::cells(option_of_int()).empty_tile(),
+                    &arm_guard(inactive)
+                )
+                .is_some(),
+                "an inactive arm release still binds the active tag"
+            );
+            // Releasing just the active arm leaves the inactive arm unrequested.
+            lookup.release(arm_guard(active));
+            assert!(!lookup.obsolete_guard().is_universal());
+            let next = lookup.read_in_pipeline(all);
+            assert!(next.is_empty());
+            assert!(!next.contains_guarded(&arm_guard(inactive)));
+        }
+    }
+
     /// A group of keys per row answers one option per key where its key sits, the grouping
     /// carried through: `9` and `10` are absent from a decided collection.
     #[test]
