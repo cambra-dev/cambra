@@ -240,25 +240,18 @@ pub(crate) fn live_rows(mut tile: Tile) -> Tile {
     tile
 }
 
-/// What a sink's or a `main` output's producer answers at the run's finish: its pull at the
-/// universal guard, closed over its tiling. A producer its reader released whole has sent all it
-/// holds, and the run has finished every pipeline, so where that pull does not state the producer
-/// complete the finish states it complete with an empty collection that states every key
-/// complete ([`complete_and_empty`]) (`src/interpreter/design-dispatcher.md`, "A widened
-/// push").
+/// Reconcile a sink or `main` output after every pipeline has finished. Once its reader has
+/// released the entire collection, the finish supplies the terminal empty collection directly.
+/// A durable run can still be reclaiming inputs behind that release. Every other output is
+/// pulled for its remaining values and completion statement.
 pub(crate) fn pull_at_finish(producer: &dyn TileProducer) -> Tile {
-    let tiling = producer.tiling().clone();
-    let pulled = producer.get(tiling.universal_guard()).closed_over(&tiling);
-    if pulled.is_terminal() || !producer.obsolete_guard().is_universal() {
-        return pulled;
+    let tiling = producer.tiling();
+    if producer.obsolete_guard().is_universal()
+        && let Some(empty) = complete_and_empty(tiling)
+    {
+        return empty;
     }
-    // The finish states complete only what the reads sent: a producer released whole answers
-    // no key, and a key it holds no level beneath was complete once sent.
-    debug_assert!(
-        pulled.is_empty(),
-        "a producer released whole answers no key at the finish: {pulled:?}"
-    );
-    complete_and_empty(&tiling).unwrap_or(pulled)
+    producer.get(tiling.universal_guard()).closed_over(tiling)
 }
 
 /// The tile of `tiling`, a collection, that holds nothing and states every key complete; `None`

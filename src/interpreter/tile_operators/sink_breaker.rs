@@ -1114,6 +1114,34 @@ mod tests {
         );
     }
 
+    /// Consuming the whole collection releases it even when the sink still owes a final
+    /// send. Finishing must preserve that send without evaluating the producer again.
+    #[test]
+    fn finishing_a_fully_released_collection_does_not_pull_it_again() {
+        for stream in [false, true] {
+            let tile = input(vec![1, 2], Predicate::True);
+            let tiling = Tiling::data_function(
+                Extent::Base(BaseType::Int),
+                Tiling::cells(Extent::Base(BaseType::Int)),
+            );
+            let (spy, pulls, _) = ProjectionSpy::new(tile.clone(), tiling.clone());
+            let slot: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
+            let sink = Arc::new(Recording::default());
+            let mut breaker = SinkBreaker::main(slot.clone(), sink.clone());
+            if stream {
+                breaker.send_each_package();
+            }
+            breaker.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+            assert!(obsolete(&slot).is_universal());
+            finish(&mut breaker);
+            assert_eq!(sink.0.lock().unwrap().as_slice(), &[tile]);
+            assert_eq!(
+                pulls.read().unwrap().as_slice(),
+                &[tiling.universal_guard()]
+            );
+        }
+    }
+
     /// A breaker built for a later run over the same batching sink numbers its sends on from the
     /// sink's count, so the tiles an earlier breaker made durable do not release its own sends.
     #[test]
