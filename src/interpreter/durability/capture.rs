@@ -148,12 +148,34 @@ struct Group {
 enum Of {
     /// A breaker.
     Breaker { identity: Identity },
-    /// A sink, by the root it pulls, and whether a run handed its `main` output the terminal
-    /// answer: the recorded value at the start, set by the `SinkBreaker` as it hands it.
-    Sink { handed_terminal: AtomicBool },
+    /// A sink, by the root it pulls, and whether a run sent its output, a `main` output or a
+    /// sink, the terminal answer: the recorded value at the start, set as the run sends it.
+    Sink { sent_terminal: AtomicBool },
+}
+
+/// What a root's sink has acknowledged of the releases issued to the root, which is what the
+/// root's record holds (`docs/durability.md`, "Sinks persist their release").
+///
+/// Every release of the root is acknowledged before it is issued
+/// ([`Capture::acknowledge_release`]), or withheld before it is issued and acknowledged once the
+/// sink makes the answer durable ([`Capture::withhold`], [`Capture::acknowledge`]). A withheld
+/// release rests on the send's token as well, so no holder reclaims the answer's rows before a
+/// durable record holds the release. The commit of the first root record written after the
+/// acknowledgement covers the token.
+struct Acknowledged {
+    /// The release the root's record holds. It starts as the release of the record the run starts
+    /// from, and only an acknowledgement adds to it.
+    released: TileGuard,
+    /// Each withheld send's token and the guard its answer states, in send order.
+    withheld: std::collections::VecDeque<(u64, TileGuard)>,
+    /// The tokens of the sends acknowledged since the latest record write, which the next one's
+    /// commit covers.
+    uncovered: Vec<u64>,
 }
 
 struct Last {
+    /// Only a sink has sends. Its record and the tokens it covers advance under this lock.
+    sends: Option<Box<Acknowledged>>,
     record: Recorded,
     /// The batch covering the latest change, absent for the start state or a refused write.
     latest: Option<Arc<Written>>,
@@ -174,6 +196,14 @@ enum Recorded {
     Sink(SinkRecord),
 }
 
+impl Last {
+    fn acknowledged(&mut self) -> &mut Acknowledged {
+        self.sends
+            .as_deref_mut()
+            .expect("only a root's capture records what its sink acknowledged")
+    }
+}
+
 impl Capture {
     /// The capture of the breaker at `key`, whose latest record holds `released` and `state`.
     pub(super) fn breaker(
@@ -188,6 +218,7 @@ impl Capture {
             key,
             of: Of::Breaker { identity },
             last: Mutex::new(Last {
+                sends: None,
                 record: Recorded::Breaker { released, state },
                 latest: None,
                 deferred: Vec::new(),
@@ -205,9 +236,14 @@ impl Capture {
             recorder: recorder.clone(),
             key,
             of: Of::Sink {
-                handed_terminal: AtomicBool::new(record.handed_terminal),
+                sent_terminal: AtomicBool::new(record.sent_terminal),
             },
             last: Mutex::new(Last {
+                sends: Some(Box::new(Acknowledged {
+                    released: record.released.clone(),
+                    withheld: std::collections::VecDeque::new(),
+                    uncovered: Vec::new(),
+                })),
                 record: Recorded::Sink(record),
                 latest: None,
                 deferred: Vec::new(),
@@ -324,38 +360,99 @@ impl Capture {
             .is_some_and(|group| group.store.strong_count() == 0)
     }
 
-    /// The copy of the root, from what its producer has released.
-    fn sink_record(&self, producer: &dyn TileProducer) -> SinkRecord {
+    /// The copy of the root: what its sink has acknowledged of its producer's release
+    /// ([`Acknowledged`]), and whether a run sent the output its terminal answer.
+    fn sink_record(&self, acknowledged: &Acknowledged) -> SinkRecord {
         SinkRecord {
-            released: producer.obsolete_guard(),
-            handed_terminal: self.handed_terminal(),
+            released: acknowledged.released.clone(),
+            sent_terminal: self.sent_terminal(),
         }
     }
 
-    /// Whether a run handed the root's `main` output its terminal answer, this one or the one its
-    /// record is of.
+    /// Withhold from the root's record a release of `stated`, which the caller issues next, until
+    /// the sink acknowledges the send that carried it ([`acknowledge`](Self::acknowledge)).
+    /// Answers the send's token, which the caller's release rests on.
     ///
     /// # Panics
     ///
     /// Where this is a breaker's capture.
-    pub(crate) fn handed_terminal(&self) -> bool {
-        let Of::Sink { handed_terminal } = &self.of else {
-            unreachable!("only a root's capture records a terminal answer")
-        };
-        handed_terminal.load(Ordering::SeqCst)
+    pub(crate) fn withhold(&self, stated: &TileGuard) -> u64 {
+        let token = self.recorder.token();
+        self.last()
+            .acknowledged()
+            .withheld
+            .push_back((token, stated.clone()));
+        token
     }
 
-    /// Record that the run handed the root's `main` output its terminal answer. The root's next
-    /// copy holds it.
+    /// Add to the root's record the releases of the sends whose tokens are `tokens`, which the
+    /// sink has acknowledged. The next record written covers the tokens.
+    ///
+    /// # Panics
+    ///
+    /// Where this is a breaker's capture, or a token is of no withheld send.
+    pub(crate) fn acknowledge(&self, tokens: &[u64]) {
+        if tokens.is_empty() {
+            return;
+        }
+        let mut last = self.last();
+        let acknowledged = last.acknowledged();
+        for token in tokens {
+            let (withheld, stated) = acknowledged
+                .withheld
+                .pop_front()
+                .expect("a sink acknowledges only a send it withheld");
+            assert_eq!(withheld, *token, "a sink acknowledges its sends in order");
+            acknowledged.released = acknowledged.released.union(&stated);
+            acknowledged.uncovered.push(*token);
+        }
+    }
+
+    /// Add `guard` to the root's record, a release the caller issues next, once the sink holds
+    /// what it states: a non-batching sink's send, or a flushed one.
     ///
     /// # Panics
     ///
     /// Where this is a breaker's capture.
-    pub(crate) fn hand_terminal(&self) {
-        let Of::Sink { handed_terminal } = &self.of else {
+    pub(crate) fn acknowledge_release(&self, guard: &TileGuard) {
+        let mut last = self.last();
+        let acknowledged = last.acknowledged();
+        acknowledged.released = acknowledged.released.union(guard);
+    }
+
+    /// The release the root's latest record holds, written or not yet durable.
+    #[cfg(test)]
+    pub(crate) fn recorded_release(&self) -> TileGuard {
+        let Recorded::Sink(record) = &self.last().record else {
+            unreachable!("only a root's capture records a release")
+        };
+        record.released.clone()
+    }
+
+    /// Whether a run sent the root's output its terminal answer, this one or the one its record is
+    /// of.
+    ///
+    /// # Panics
+    ///
+    /// Where this is a breaker's capture.
+    pub(crate) fn sent_terminal(&self) -> bool {
+        let Of::Sink { sent_terminal, .. } = &self.of else {
             unreachable!("only a root's capture records a terminal answer")
         };
-        handed_terminal.store(true, Ordering::SeqCst);
+        sent_terminal.load(Ordering::SeqCst)
+    }
+
+    /// Record that the run sent the root's output its terminal answer. The root's next copy holds
+    /// it.
+    ///
+    /// # Panics
+    ///
+    /// Where this is a breaker's capture.
+    pub(crate) fn send_terminal(&self) {
+        let Of::Sink { sent_terminal, .. } = &self.of else {
+            unreachable!("only a root's capture records a terminal answer")
+        };
+        sent_terminal.store(true, Ordering::SeqCst);
     }
 
     /// Write the `copies` that differ from their breakers' latest records as one batch, whose
@@ -694,7 +791,38 @@ impl Operation {
             last.deferred.is_empty(),
             "a root's operations end with a copy, never deferring it"
         );
-        let record = self.capture.sink_record(producer);
+        // The record and the acknowledged tokens it covers are taken under one lock, so a token
+        // is covered only by a record that holds its send's release.
+        let (record, mut tokens) = {
+            let acknowledged = last.acknowledged();
+            // Closed as the producer closes its own release, so a union that covers the tiling
+            // reads as universal.
+            let closed = acknowledged.released.clone().closed_over(producer.tiling());
+            acknowledged.released = closed;
+            // Every release of the root is acknowledged or withheld before it is issued, so the
+            // two together cover everything the producer has released.
+            #[cfg(debug_assertions)]
+            {
+                let accounted = acknowledged
+                    .withheld
+                    .iter()
+                    .fold(acknowledged.released.clone(), |accounted, (_, stated)| {
+                        accounted.union(stated)
+                    })
+                    .closed_over(producer.tiling());
+                debug_assert!(
+                    accounted.subsumes(&producer.obsolete_guard()),
+                    "every release of a root is acknowledged or withheld before it is issued: \
+                     {accounted:?} misses part of {:?}",
+                    producer.obsolete_guard()
+                );
+            }
+            (
+                self.capture.sink_record(acknowledged),
+                std::mem::take(&mut acknowledged.uncovered),
+            )
+        };
+        tokens.push(self.token);
         let recorded = Recorded::Sink(record);
         if last.record != recorded {
             let (Recorded::Sink(record), Recorded::Sink(before)) = (&recorded, &last.record) else {
@@ -711,7 +839,7 @@ impl Operation {
                     CheckpointKey::Sink(self.capture.key),
                     encode("a sink record", record),
                 )],
-                vec![self.token],
+                tokens,
             ) else {
                 return;
             };
@@ -719,9 +847,7 @@ impl Operation {
             last.latest = Some(written);
             return;
         }
-        self.capture
-            .recorder
-            .cover(last.latest.as_ref(), vec![self.token]);
+        self.capture.recorder.cover(last.latest.as_ref(), tokens);
     }
 }
 

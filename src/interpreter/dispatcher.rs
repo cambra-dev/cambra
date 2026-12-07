@@ -1633,6 +1633,11 @@ impl Pushes<'_> {
         self.dispatcher.claimant_waker()
     }
 
+    /// Fail the run for `why` ([`Dispatcher::fail_with`]): the pushing breaker cannot go on.
+    pub(crate) fn fail_run(&self, why: String) {
+        self.dispatcher.fail_with(why);
+    }
+
     /// Complete a breaker package. A follower can observe the body's last acknowledgement,
     /// so all pending output must land and a previous release decision must expire first.
     fn acknowledge(self, package: WorkPackage) {

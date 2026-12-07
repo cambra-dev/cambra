@@ -336,12 +336,56 @@ impl Restriction {
 /// Receives a full [`Tile`] so the implementation can apply its own
 /// domain/codomain extraction and deduplication logic.
 pub trait DataSink: Send + Sync {
-    /// Deliver the live rows of a package.
-    fn process(&self, tile: &Tile);
+    /// Deliver the live rows of a package. A sink that cannot take them answers why: the run
+    /// ends with the error, and no durable record holds the tile's release, so a recovered run
+    /// sends them again.
+    fn process(&self, tile: &Tile) -> Result<(), SinkError>;
 
     /// Read and consume complete outer rows, retaining all fields of unfinished rows.
     fn consumes_whole_rows(&self) -> bool {
         false
+    }
+
+    /// How many of the tiles sent to [`process`](Self::process) are durable, counted from the
+    /// first, for a sink that batches its writes and makes them durable later, for example at an
+    /// `fsync` or at an upload's confirmation. The count never decreases. `None` states that a
+    /// tile is durable once `process` returns, as for every sink that does not batch.
+    ///
+    /// A sink answers `Some` at every call or at none. The count covers every tile sent to the
+    /// sink, across the breakers of successive runs. While a breaker runs, it is the only caller
+    /// of `process`.
+    ///
+    /// Outside a durable run, the sink breaker (`SinkBreaker`) holds the release of a tile's guard
+    /// until the count reaches the tile. In a durable run, it releases the guard as it sends
+    /// the tile, and the gates hold the reclaim of the tile's rows until a durable root record
+    /// holds the release, which the record does only once the count reaches the tile
+    /// (`docs/durability.md`, "A sink that batches its writes"). The breaker numbers its tiles in
+    /// the order it calls `process`, on from the count it reads at its first call.
+    fn durable_through(&self) -> Option<u64> {
+        None
+    }
+
+    /// Identity of the counter returned by [`durable_through`](Self::durable_through).
+    /// A wrapper that forwards the count forwards this identity too.
+    fn batch_identity(&self) -> usize {
+        std::ptr::from_ref(self).cast::<()>().addr()
+    }
+
+    /// Block until every tile sent to [`process`](Self::process) so far is durable. A write
+    /// that cannot be made durable answers why: the run ends with the error, and no durable
+    /// record holds the tiles' release, so a recovered run sends them again.
+    fn flush(&self) -> Result<(), SinkError> {
+        Ok(())
+    }
+}
+
+/// Why a sink could not take or keep what it was sent, as the message says ([`DataSink`]).
+#[derive(Clone, Debug)]
+pub struct SinkError(pub String);
+
+impl std::fmt::Display for SinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the sink failed: {}", self.0)
     }
 }
 
