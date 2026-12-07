@@ -38,7 +38,7 @@ impl std::fmt::Display for SinkReadError {
 
 /// A [`DataSink`] that accumulates what is written to it.
 ///
-/// [`crate::interpreter::sinks::SinkConsumer`] releases each tile after handing it over, so
+/// [`crate::interpreter::sinks::SinkConsumer`] releases each tile after sending it over, so
 /// successive tiles carry disjoint parts of one value and this accumulates them with
 /// [`Tile::merge`], the tiling's own combining operation. `merge` validates its result only
 /// in a debug build, so [`Self::value`] validates the accumulated tile before reading it.
@@ -52,7 +52,7 @@ pub struct TestSink {
     // shared-state-ok: the I/O boundary, not the operator graph. A sink is a
     // terminal consumer — nothing reads this back into the graph, so no value crosses it
     // between operators — and `DataSink::process` takes `&self`, so a cell is what lets a
-    // sink hold what it was handed. Same category as the HTTP sink's pending map.
+    // sink hold what it was sent. Same category as the HTTP sink's pending map.
     accumulated: Mutex<Option<Tile>>,
 }
 
@@ -83,17 +83,18 @@ impl TestSink {
 }
 
 impl DataSink for TestSink {
-    fn process(&self, tile: &Tile) {
+    fn process(&self, tile: &Tile) -> Result<(), crate::interpreter::SinkError> {
         debug_assert!(
             !tile.holds_deleted_rows(),
-            "a sink is handed only live rows (`sinks::live_rows`), so no level of a tile it is \
-             handed marks a row deleted: {tile:?}"
+            "a sink is sent only live rows (`sinks::live_rows`), so no level of a tile it is \
+             sent marks a row deleted: {tile:?}"
         );
         let mut slot = self.accumulated.lock().unwrap();
         match slot.as_mut() {
             None => *slot = Some(tile.clone()),
             Some(acc) => acc.merge(tile.clone()),
         }
+        Ok(())
     }
 }
 
@@ -212,7 +213,7 @@ mod tests {
 
     fn read(tile: Tile) -> Result<Value, SinkReadError> {
         let sink = TestSink::default();
-        sink.process(&tile);
+        sink.process(&tile).expect("a test sink takes every tile");
         sink.value()
     }
 
@@ -243,11 +244,11 @@ mod tests {
         );
     }
 
-    /// A tile handed to the sink without passing `sinks::live_rows` fails at the hand-off in a
+    /// A tile sent to the sink without passing `sinks::live_rows` fails at the send in a
     /// debug build, before any read.
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "a sink is handed only live rows")]
+    #[should_panic(expected = "a sink is sent only live rows")]
     fn a_deleted_key_reaching_the_sink_panics() {
         let mut deleted = BitSet::new();
         deleted.insert(1);
@@ -257,7 +258,9 @@ mod tests {
             Predicate::True,
             deleted,
         );
-        TestSink::default().process(&tile);
+        TestSink::default()
+            .process(&tile)
+            .expect("a test sink takes every tile");
     }
 
     /// A column that has not arrived is incomplete, at the top level and beneath keys that

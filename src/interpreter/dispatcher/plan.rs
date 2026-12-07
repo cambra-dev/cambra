@@ -149,7 +149,7 @@ fn collect_run(
     })
 }
 
-/// [`run_program_polling`] handing `main` the answers of the `main` output (`SinkBreaker::main`):
+/// [`run_program_polling`] sending `main` the answers of the `main` output (`SinkBreaker::main`):
 /// with no live source, one answer at the output pipeline's finish, its packages' answers merged
 /// with what the producer states complete; over a live
 /// source, each package's answer as it is consumed, and at the finish the answer that states the
@@ -232,7 +232,7 @@ fn run_into(
         program.outputs[*at].producer = producer;
     }
     let planned = result?;
-    complete_sinks(&targets);
+    complete_sinks(&targets)?;
     Ok(planned)
 }
 
@@ -260,13 +260,17 @@ impl Drop for MainGivenBackOnUnwind<'_> {
 }
 
 /// Reconcile terminal output after every pipeline finishes and signal each sink's completion.
-/// Producers answer from completed breakers and are released whole.
-fn complete_sinks(targets: &[RunTarget]) {
+/// Producers answer from completed breakers and are released whole. Answers the first sink's
+/// failure, where one fails ([`SinkConsumer::complete`]).
+fn complete_sinks(targets: &[RunTarget]) -> Result<(), Refused> {
     for (_, _, entry) in targets {
         if let TargetEntry::Sink(consumer) = entry {
-            consumer.complete();
+            consumer
+                .complete()
+                .map_err(|failed| Refused(failed.to_string()))?;
         }
     }
+    Ok(())
 }
 
 /// What a run's driver is told at a run's boundaries, on the run's thread, inside the run
@@ -312,7 +316,9 @@ pub enum Ended {
     /// Every live source yields everything and every pipeline has finished. The run has taken its
     /// last pull of each sink.
     Done(Vec<Planned>),
-    /// The observer broke at a drained boundary. The run left nothing placed and pulled no sink.
+    /// The observer broke at a drained boundary. The run left nothing placed and pulled no sink. A
+    /// sink that batches its writes made every send durable, and the run released what they state
+    /// (`SinkBreaker::settle_at_pause`).
     Paused(Vec<Planned>),
 }
 
@@ -334,7 +340,7 @@ impl Targets {
         }
     }
 
-    /// `program`'s `main` output, whose producer the run pulls from `slot` and hands the answers
+    /// `program`'s `main` output, whose producer the run pulls from `slot` and sends the answers
     /// to `sink` (`SinkBreaker::main`).
     ///
     /// # Panics
@@ -381,7 +387,7 @@ impl Targets {
     ) -> Result<Ended, Refused> {
         let ended = run_targets(&self.0, morsel_rows, workers, observer)?;
         if let Ended::Done(_) = ended {
-            complete_sinks(&self.0);
+            complete_sinks(&self.0)?;
         }
         Ok(ended)
     }
@@ -401,7 +407,7 @@ pub struct Run {
     pub main: Option<Tile>,
 }
 
-/// A `main` output's answers, merged as a sink merges what it is handed.
+/// A `main` output's answers, merged as a sink merges what it is sent.
 #[derive(Default)]
 struct Collected {
     // shared-state-ok: the I/O boundary at a `main` output, which nothing reads back into the
@@ -419,12 +425,13 @@ impl Collected {
 }
 
 impl DataSink for Collected {
-    fn process(&self, tile: &Tile) {
+    fn process(&self, tile: &Tile) -> Result<(), crate::interpreter::SinkError> {
         let mut slot = self.tile.lock().unwrap_or_else(PoisonError::into_inner);
         match slot.as_mut() {
             None => *slot = Some(tile.clone()),
             Some(merged) => merged.merge(tile.clone()),
         }
+        Ok(())
     }
 }
 
@@ -805,14 +812,14 @@ fn run_targets(
             at_close,
         ));
     }
-    // Over a live source a `main` output hands each package's answer as it consumes it, since
+    // Over a live source a `main` output sends each package's answer as it consumes it, since
     // the run finishes it only once every source yields everything. A run with no live source
     // finishes it once its input is whole, so it merges its packages' answers until then and
-    // hands one terminal answer.
+    // sends one terminal answer.
     if !live.is_empty() {
         for ((_, _, entry), breaker) in targets.iter().zip(&sink_breakers) {
             if let TargetEntry::Main(_) = entry {
-                breaker.hand_each_package();
+                breaker.send_each_package();
             }
         }
     }
@@ -905,11 +912,18 @@ fn run_targets(
         WorkerPool::join(threads);
         let done = coordinator.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
         assert!(
-            !dispatcher.has_failed(),
-            "a run fails only by a panic, which the coordinator or a worker resumes"
+            !dispatcher.has_failed() || dispatcher.failure().is_some(),
+            "a run fails only by a panic, which the coordinator or a worker resumes, or by an \
+             operator's failure (`Dispatcher::fail_with`)"
         );
         done
     });
+    if let Some(failed) = dispatcher.failure() {
+        // The graph outlives the run, so an entry left placed would take a later delivery as a
+        // package of this stopped dispatcher instead of passing it to its inline reader.
+        unplace(&planner.placements, targets);
+        return Err(Refused(failed));
+    }
     #[cfg(test)]
     workers.hand_over_counters();
     #[cfg(test)]
@@ -934,6 +948,12 @@ fn run_targets(
         false => {
             // The next run plans the graph afresh and places what it reaches.
             unplace(&planner.placements, targets);
+            // The next run builds new sink breakers, so each releases its sends here.
+            for breaker in &sink_breakers {
+                breaker
+                    .settle_at_pause()
+                    .map_err(|failed| Refused(failed.to_string()))?;
+            }
             Ended::Paused(planned)
         }
     })
@@ -3853,8 +3873,9 @@ mod tests {
 
         struct SendTile(mpsc::Sender<Tile>);
         impl DataSink for SendTile {
-            fn process(&self, tile: &Tile) {
+            fn process(&self, tile: &Tile) -> Result<(), crate::interpreter::SinkError> {
                 self.0.send(tile.clone()).unwrap();
+                Ok(())
             }
         }
 
@@ -4425,7 +4446,9 @@ mod tests {
 
         struct Ignored;
         impl DataSink for Ignored {
-            fn process(&self, _tile: &Tile) {}
+            fn process(&self, _tile: &Tile) -> Result<(), crate::interpreter::SinkError> {
+                Ok(())
+            }
         }
 
         let mut ctx = GlobalContext::default();
@@ -4449,6 +4472,76 @@ mod tests {
         assert!(
             program.main().is_some_and(|main| main.producer.is_some()),
             "the run gave the `main` producer back"
+        );
+    }
+
+    /// A run whose sink fails ends with the sink's error rather than a panic, and gives the
+    /// `main` producer back.
+    #[test]
+    fn a_run_whose_sink_fails_answers_the_failure() {
+        use crate::ccl::context::{GlobalContext, compile_program};
+        use crate::ccl::load::LoadedProgram;
+        use crate::interpreter::{DataSink, Tile};
+
+        struct Failing;
+        impl DataSink for Failing {
+            fn process(&self, _tile: &Tile) -> Result<(), crate::interpreter::SinkError> {
+                Err(crate::interpreter::SinkError("the disk is full".to_owned()))
+            }
+        }
+
+        let mut ctx = GlobalContext::default();
+        let mut program = compile_program(
+            &mut ctx,
+            &LoadedProgram::test("[x * 2 for x in [1, 2, 3]]"),
+            Box::new(|| {}),
+        )
+        .expect("the program compiles");
+        let refused = run_program_into(&mut program, usize::MAX, Arc::new(Failing), &mut || {})
+            .expect_err("the sink fails the run");
+        assert!(
+            refused.to_string().contains("the disk is full"),
+            "the run answers the sink's failure: {refused}"
+        );
+        assert!(
+            program.main().is_some_and(|main| main.producer.is_some()),
+            "the run gave the `main` producer back"
+        );
+    }
+
+    /// A run that an operator ends with an error leaves no entry placed, as a paused run does. The
+    /// graph outlives the run, so the `main` output's entry passes a later delivery to its inline
+    /// reader (`Entry::notify`) rather than queueing it for the stopped dispatcher.
+    #[test]
+    fn a_run_an_operator_fails_leaves_nothing_placed() {
+        use crate::ccl::context::{GlobalContext, compile_program};
+        use crate::ccl::load::LoadedProgram;
+        use crate::interpreter::{DataSink, Tile};
+
+        struct Failing;
+        impl DataSink for Failing {
+            fn process(&self, _tile: &Tile) -> Result<(), crate::interpreter::SinkError> {
+                Err(crate::interpreter::SinkError("the disk is full".to_owned()))
+            }
+        }
+
+        let mut ctx = GlobalContext::default();
+        let mut program = compile_program(
+            &mut ctx,
+            &LoadedProgram::test("[x * 2 for x in [1, 2, 3]]"),
+            Box::new(|| {}),
+        )
+        .expect("the program compiles");
+        let placement = program
+            .main()
+            .and_then(|output| output.main_entry.clone())
+            .expect("a `main` output's entry");
+        run_program_into(&mut program, usize::MAX, Arc::new(Failing), &mut || {})
+            .expect_err("the sink fails the run");
+        assert_eq!(
+            placement.get(),
+            None,
+            "a failed run leaves the `main` output's entry unplaced"
         );
     }
 

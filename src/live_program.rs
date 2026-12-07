@@ -219,19 +219,42 @@ impl Drop for TakenMains<'_> {
 }
 
 /// A branch's `main` output in a dispatched run ([`LiveProgram::run`]): it hands each answer to
-/// the branch's printer and records whether one was terminal, after which no run pulls the output
-/// again.
+/// the branch's printer and records whether a terminal one is durable, after which no run pulls
+/// the output again. It answers [`DataSink::durable_through`], [`DataSink::flush`] and
+/// [`DataSink::consumes_whole_rows`] as the printer does, so the sink breaker releases an answer's
+/// rows only once the printer has made the answer durable.
 struct MainOutput {
     print: Arc<dyn DataSink>,
+    /// Whether the printer took a terminal answer. The sink breaker flushes after every terminal
+    /// send (`SinkBreaker::terminal_sent`), and the flush sets `finished`.
+    terminal: AtomicBool,
+    /// Whether the printer has made a terminal answer durable.
     finished: AtomicBool,
 }
 
 impl DataSink for MainOutput {
-    fn process(&self, tile: &Tile) {
+    fn process(&self, tile: &Tile) -> Result<(), crate::interpreter::SinkError> {
+        self.print.process(tile)?;
         if tile.is_terminal() {
+            self.terminal.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn consumes_whole_rows(&self) -> bool {
+        self.print.consumes_whole_rows()
+    }
+
+    fn durable_through(&self) -> Option<u64> {
+        self.print.durable_through()
+    }
+
+    fn flush(&self) -> Result<(), crate::interpreter::SinkError> {
+        self.print.flush()?;
+        if self.terminal.load(Ordering::Relaxed) {
             self.finished.store(true, Ordering::Relaxed);
         }
-        self.print.process(tile);
+        Ok(())
     }
 }
 
@@ -668,6 +691,7 @@ impl LiveProgram {
             }
             let output = Arc::new(MainOutput {
                 print: print(&branch.name),
+                terminal: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
             });
             // Held by `taken` from the moment it leaves its branch.
@@ -1137,5 +1161,116 @@ impl LiveProgram {
         let still_bound = self.routes_bound_except(None);
         ctx.retire_routes_absent_from(&still_bound);
         Ok(version)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use super::*;
+    use crate::interpreter::SinkError;
+
+    /// A printer that makes its answers durable only at a flush, and rejects a terminal answer or
+    /// a flush where told to.
+    #[derive(Default)]
+    struct Printer {
+        reject_terminal: bool,
+        reject_flush: bool,
+        // shared-state-ok: the test printer's own counts, which only the breaker that sends to it
+        // reaches.
+        counts: Mutex<(u64, u64)>,
+    }
+
+    impl Printer {
+        /// How many answers it was sent, and how many of them are durable.
+        fn counts(&self) -> (u64, u64) {
+            *self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    impl DataSink for Printer {
+        fn process(&self, tile: &Tile) -> Result<(), SinkError> {
+            if self.reject_terminal && tile.is_terminal() {
+                return Err(SinkError("the terminal answer is rejected".to_owned()));
+            }
+            self.counts.lock().unwrap_or_else(PoisonError::into_inner).0 += 1;
+            Ok(())
+        }
+
+        fn durable_through(&self) -> Option<u64> {
+            Some(self.counts().1)
+        }
+
+        fn flush(&self) -> Result<(), SinkError> {
+            if self.reject_flush {
+                return Err(SinkError("the flush is rejected".to_owned()));
+            }
+            let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+            counts.1 = counts.0;
+            Ok(())
+        }
+    }
+
+    /// An observer that never ends a run before it is done.
+    struct ToTheEnd;
+
+    impl RunObserver for ToTheEnd {
+        fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+
+    fn started() -> (GlobalContext, LiveProgram) {
+        let mut ctx = GlobalContext::default();
+        let live = LiveProgram::start(&mut ctx, &LoadedProgram::test("[1, 2, 3]"), &|| {
+            Box::new(|| {})
+        })
+        .unwrap_or_else(|errors| panic!("the program compiles: {errors:?}"));
+        (ctx, live)
+    }
+
+    /// A `main` output counts its printer's durable answers and flushes the printer.
+    #[test]
+    fn a_main_output_answers_durability_as_its_printer_does() {
+        let print = Arc::new(Printer::default());
+        let output = MainOutput {
+            print: print.clone(),
+            terminal: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+        };
+        let tile = Tile::Scalar(crate::interpreter::ColumnValue::Ints(vec![1]));
+        output.process(&tile).expect("the printer takes the answer");
+        assert_eq!(output.durable_through(), Some(0), "sent, not yet durable");
+        output.flush().expect("the printer flushes");
+        assert_eq!(output.durable_through(), Some(1), "durable after the flush");
+    }
+
+    /// A run whose printer takes the terminal answer and makes it durable finishes the branch.
+    #[test]
+    fn a_durable_terminal_answer_finishes_the_branch() {
+        let (_ctx, mut live) = started();
+        let print = Arc::new(Printer::default());
+        let ended = live
+            .run(1, &|_| print.clone(), &mut ToTheEnd)
+            .unwrap_or_else(|refused| panic!("{refused}"));
+        assert!(matches!(ended, Ended::Done(_)));
+        assert_eq!(print.counts(), (1, 1), "one answer, made durable");
+        assert!(live.poll_finished());
+    }
+
+    /// A run whose printer rejects the terminal answer, or rejects the flush that makes it
+    /// durable, fails and leaves the branch unfinished.
+    #[rstest::rstest]
+    #[case::a_rejected_send(Printer { reject_terminal: true, ..Printer::default() })]
+    #[case::a_failed_flush(Printer { reject_flush: true, ..Printer::default() })]
+    fn a_failed_terminal_answer_leaves_the_branch_unfinished(#[case] print: Printer) {
+        let (_ctx, mut live) = started();
+        let print = Arc::new(print);
+        assert!(
+            live.run(1, &|_| print.clone(), &mut ToTheEnd).is_err(),
+            "the run fails with the printer"
+        );
+        assert!(!live.poll_finished(), "the branch has no durable answer");
     }
 }
