@@ -2035,6 +2035,14 @@ pub(crate) fn accumulate_release<P: TileProducer + ?Sized>(producer: &P, guard: 
 #[derive(Default)]
 pub(crate) struct DroppedRows(RwLock<Option<TileGuard>>);
 impl DroppedRows {
+    /// Compact an input with deleted rows and keep their guard for release.
+    pub(crate) fn compact_recording(&self, tile: &mut Tile) {
+        if let Some(guard) = tile.deleted_keys_guard() {
+            tile.compact();
+            self.remember(guard);
+        }
+    }
+
     pub(crate) fn remember(&self, guard: TileGuard) {
         let mut retained = self.0.write().unwrap_or_else(PoisonError::into_inner);
         *retained = Some(match retained.take() {

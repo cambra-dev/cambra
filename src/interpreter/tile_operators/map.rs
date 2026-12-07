@@ -486,11 +486,7 @@ impl MapResultProducer {
         // tile. `Restrict` upstream produces the same shape. Mapping a filtered row
         // could evaluate the partial expression the filter guards, so the rows are
         // dropped rather than carried; retain their guard for native release handling.
-        let dropped = input_tile.deleted_keys_guard();
-        input_tile.compact();
-        if let Some(dropped) = dropped {
-            self.dropped_rows.remember(dropped);
-        }
+        self.dropped_rows.compact_recording(&mut input_tile);
         // The function's deleted keys are keys it does not hold: `Restrict` marks the keys its
         // predicate rejects deleted rather than dropping them, and an argument at one of them
         // finds nothing. Every path below indexes the function's domain whole, so they go
