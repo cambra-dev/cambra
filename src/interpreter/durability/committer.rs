@@ -2,11 +2,12 @@
 //! makes them durable, several batches to one commit (`docs/durability.md`, "Checkpoints").
 //!
 //! [`CheckpointCommitter`] writes over a [`CheckpointStorage`]. Its `write` queues the batch, hands
-//! out its LSN, and returns, so no step of a run waits for the storage. The thread takes every
-//! batch queued since its last commit and commits them to the storage in one commit, under the
-//! fence its open answered. Then it advances
-//! [`durable_through`](CheckpointCommitter::durable_through) to the last of them, and runs the
-//! durable run's pass, which passes on what the durable records cover
+//! out its LSN, and returns, so no step of a run waits for the storage. The thread commits when a
+//! caller waits for a batch, when a quiescent run asks for the queued batches, or once the oldest
+//! queued batch has waited [`COMMIT_INTERVAL`]. It then takes every batch queued since its last
+//! commit and commits them to the storage in one commit, under the fence its open answered. Then it
+//! advances [`durable_through`](CheckpointCommitter::durable_through) to the last of them, and runs
+//! the durable run's pass, which passes on what the durable records cover
 //! ([`CheckpointCommitter::after_commit`]). LSNs are a `CheckpointCommitter`'s own: a new one over
 //! the same storage starts again at the first.
 
@@ -103,9 +104,17 @@ struct Queue {
     /// nothing after it, and every write and wait after it is refused with it.
     failed: Option<CheckpointError>,
     /// Whether the thread leaves the queued batches for a test to commit
-    /// ([`CheckpointCommitter::flush_first`]).
+    /// ([`CheckpointCommitter::flush_first`]), except while a caller waits for one
+    /// ([`CheckpointCommitter::wait_durable`]).
     #[cfg(test)]
     held: bool,
+    /// How many callers wait for a batch to become durable.
+    waiting: usize,
+    /// When the oldest batch in `batches` was queued, `None` while it is empty.
+    oldest: Option<Instant>,
+    /// Whether a quiescent run asked for the queued batches now
+    /// ([`CheckpointCommitter::settling`]). The thread clears it as it takes them.
+    hurried: bool,
     /// Whether an after-commit pass is due or running. A commit's end sets it under the lock that
     /// clears `committing`, and the pass's end clears it.
     forwarding: bool,
@@ -113,6 +122,11 @@ struct Queue {
     /// work.
     again_at: Option<Instant>,
 }
+
+/// How long a queued batch waits for a commit that no caller asks for. A transaction writer's wait
+/// commits at once, so the batches its step wrote before it go out in the wait's commit rather
+/// than in one of their own; any other batch becomes durable within this interval.
+pub(crate) const COMMIT_INTERVAL: Duration = Duration::from_millis(10);
 
 impl Queue {
     /// Why a write is refused, where it is.
@@ -126,6 +140,17 @@ impl Queue {
         self.fenced.then_some(CheckpointError::Fenced)
     }
 
+    /// Whether the thread commits the queued batches at `now`: a caller waits for one, a quiescent
+    /// run asked for them, the oldest has waited [`COMMIT_INTERVAL`], or the committer is closing.
+    fn demanded(&self, now: Instant) -> bool {
+        self.waiting > 0
+            || self.hurried
+            || self.closed
+            || self
+                .oldest
+                .is_some_and(|oldest| now.duration_since(oldest) >= COMMIT_INTERVAL)
+    }
+
     /// Whether a commit or an after-commit pass can still pass a release on: a batch the thread
     /// will commit, a commit in flight, or a pass due, running or scheduled again.
     fn settling(&self) -> bool {
@@ -135,11 +160,12 @@ impl Queue {
             || (!self.batches.is_empty() && !self.held_back() && self.refusal().is_none())
     }
 
-    /// Whether the thread leaves the queued batches where they are: a test holds them.
+    /// Whether the thread leaves the queued batches where they are: a test holds them and no caller
+    /// waits for one.
     fn held_back(&self) -> bool {
         #[cfg(test)]
         {
-            self.held
+            self.held && self.waiting == 0
         }
         #[cfg(not(test))]
         {
@@ -164,6 +190,9 @@ impl CheckpointCommitter {
                 failed: None,
                 #[cfg(test)]
                 held: false,
+                waiting: 0,
+                oldest: None,
+                hurried: false,
                 forwarding: false,
                 again_at: None,
             }),
@@ -202,9 +231,15 @@ impl CheckpointCommitter {
     }
 
     /// Whether a commit or an after-commit pass can still pass a release on (`Queue::settling`):
-    /// a run that is otherwise quiescent waits for it.
+    /// a run that is otherwise quiescent waits for it. The run has nothing to do until then, so
+    /// the thread commits the queued batches at once rather than after [`COMMIT_INTERVAL`].
     pub(crate) fn settling(&self) -> bool {
-        self.state.queue().settling()
+        let mut queue = self.state.queue();
+        if !queue.batches.is_empty() && !queue.hurried {
+            queue.hurried = true;
+            self.state.queued.notify_all();
+        }
+        queue.settling()
     }
 
     /// Wait until the storage has committed or refused every batch written so far. Answers
@@ -213,6 +248,8 @@ impl CheckpointCommitter {
     /// durable.
     pub(crate) fn wait_until_committed(&self) -> Result<(), CheckpointError> {
         let mut queue = self.state.queue();
+        queue.waiting += 1;
+        self.state.queued.notify_all();
         while !queue.stopped
             && !queue.fenced
             && queue.failed.is_none()
@@ -224,6 +261,7 @@ impl CheckpointCommitter {
                 .wait(queue)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+        queue.waiting -= 1;
         if queue.stopped {
             return Err(CheckpointError::Stopped);
         }
@@ -242,7 +280,8 @@ impl CheckpointCommitter {
     }
 
     /// A committer over `storage` whose thread commits nothing until the test commits it
-    /// ([`flush_first`](Self::flush_first)).
+    /// ([`flush_first`](Self::flush_first)) or a caller waits for a batch
+    /// ([`CheckpointCommitter::wait_durable`]).
     #[cfg(test)]
     pub(crate) fn held(storage: Arc<dyn CheckpointStorage>) -> Self {
         let committer = Self::new(storage);
@@ -352,6 +391,7 @@ impl Drop for StopOnUnwind<'_> {
             queue.stopped = true;
             queue.committing = false;
             queue.batches.clear();
+            queue.oldest = None;
             drop(queue);
             self.0.committed.notify_all();
         }
@@ -372,10 +412,15 @@ impl CheckpointCommitterState {
                 let mut queue = self.queue();
                 // A test's `flush_first` commits on its own thread; this thread takes no batch
                 // while that commit is in flight, so the commits follow LSN order.
-                while (queue.batches.is_empty() || queue.held_back() || queue.committing)
-                    && !queue.closed
-                {
+                loop {
                     let now = Instant::now();
+                    let ready = !queue.batches.is_empty()
+                        && !queue.held_back()
+                        && !queue.committing
+                        && queue.demanded(now);
+                    if ready || queue.closed {
+                        break;
+                    }
                     if queue.again_at.is_some_and(|again| now >= again) {
                         queue.again_at = None;
                         queue.forwarding = true;
@@ -384,10 +429,22 @@ impl CheckpointCommitterState {
                         queue = self.queue();
                         continue;
                     }
-                    queue = match queue.again_at {
-                        Some(again) => {
+                    // A queued batch nobody waits for is due once the oldest has waited the
+                    // interval, and a pass that left work once its retry is due; the thread sleeps
+                    // until the first of them, or until a write or a wait wakes it.
+                    let commit_due = queue
+                        .oldest
+                        .filter(|_| !queue.held_back() && !queue.committing)
+                        .map(|oldest| oldest + COMMIT_INTERVAL);
+                    let due = [commit_due, queue.again_at]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                        .map(|at| at.saturating_duration_since(now));
+                    queue = match due {
+                        Some(due) => {
                             self.queued
-                                .wait_timeout(queue, again.saturating_duration_since(now))
+                                .wait_timeout(queue, due)
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .0
                         }
@@ -401,6 +458,8 @@ impl CheckpointCommitterState {
                     return;
                 }
                 queue.committing = true;
+                queue.oldest = None;
+                queue.hurried = false;
                 let fence = queue
                     .fence
                     .expect("a committer takes writes only after its open");
@@ -439,11 +498,15 @@ impl CheckpointCommitterState {
             Ok(false) => {
                 queue.fenced = true;
                 queue.batches.clear();
+                queue.oldest = None;
+                queue.hurried = false;
                 false
             }
             Err(failed) => {
                 queue.failed = Some(failed);
                 queue.batches.clear();
+                queue.oldest = None;
+                queue.hurried = false;
                 true
             }
         };
@@ -530,6 +593,9 @@ impl CheckpointCommitter {
         }
         queue.last += 1;
         let lsn = Lsn(queue.last);
+        if queue.batches.is_empty() {
+            queue.oldest = Some(Instant::now());
+        }
         queue.batches.push((lsn, batch));
         drop(queue);
         self.state.queued.notify_one();
@@ -542,6 +608,31 @@ impl CheckpointCommitter {
             0 => None,
             durable => Some(Lsn(durable)),
         }
+    }
+
+    /// Wait until the batch of `lsn` is durable. Answers the committer's refusal where it refuses
+    /// the batch, or has refused a write before ([`failure`](Self::failure)) and the batch is not
+    /// durable.
+    pub(crate) fn wait_durable(&self, lsn: Lsn) -> Result<(), CheckpointError> {
+        let mut queue = self.state.queue();
+        queue.waiting += 1;
+        self.state.queued.notify_all();
+        let waited = loop {
+            // A batch durable before a refusal stays durable, so the durable LSN answers first.
+            if self.durable_through().is_some_and(|durable| lsn <= durable) {
+                break Ok(());
+            }
+            if let Some(refused) = queue.refusal() {
+                break Err(refused);
+            }
+            queue = self
+                .state
+                .committed
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+        };
+        queue.waiting -= 1;
+        waited
     }
 
     /// Why the committer refuses every write from now on, where it does: a later open fenced it
@@ -641,8 +732,9 @@ impl CheckpointStorage for MemoryStorage {
 mod tests {
     use std::sync::Arc;
 
-    use super::{CheckpointCommitter, CheckpointStorage, MemoryStorage};
+    use super::{COMMIT_INTERVAL, CheckpointCommitter, CheckpointStorage, MemoryStorage};
     use crate::interpreter::durability::records::{CheckpointError, CheckpointKey, Fence};
+    use std::time::Instant;
 
     /// Storage whose commits wait until the test lets them through, so batches queue behind a
     /// commit in flight.
@@ -759,9 +851,9 @@ mod tests {
 
     /// Wait until `done` holds, failing the test after a bound loose enough for a loaded machine.
     fn eventually(what: &str, done: impl Fn() -> bool) {
-        let deadline = std::time::Instant::now() + 1000 * super::PASS_AGAIN;
+        let deadline = Instant::now() + 1000 * super::PASS_AGAIN;
         while !done() {
-            assert!(std::time::Instant::now() < deadline, "{what}");
+            assert!(Instant::now() < deadline, "{what}");
             std::thread::sleep(super::PASS_AGAIN / 10);
         }
     }
@@ -945,6 +1037,29 @@ mod tests {
     }
 
     #[test]
+    fn a_held_committer_commits_while_a_caller_waits() {
+        let committer = Arc::new(CheckpointCommitter::in_memory());
+        let _ = committer
+            .open(7)
+            .expect("a committer over empty storage opens");
+        let lsn = committer
+            .write(record(0, 1))
+            .expect("the open's fence writes");
+        committer
+            .wait_durable(lsn)
+            .expect("the wait lets the commit through");
+        assert!(committer.durable_through() == Some(lsn));
+        committer
+            .write(record(0, 2))
+            .expect("the open's fence writes");
+        assert_eq!(
+            committer.uncommitted(),
+            1,
+            "with no waiter the committer holds again"
+        );
+    }
+
+    #[test]
     fn a_committer_refuses_another_program() {
         let committer = CheckpointCommitter::in_memory();
         committer
@@ -962,7 +1077,7 @@ mod tests {
         let _ = committer
             .open(7)
             .expect("a committer over empty storage opens");
-        committer
+        let lsn = committer
             .write(record(0, 1))
             .expect("the open's fence writes");
         let other = committer.another_process();
@@ -973,11 +1088,34 @@ mod tests {
             "the refused batch is never durable"
         );
         assert!(matches!(
+            committer.wait_durable(lsn),
+            Err(CheckpointError::Fenced)
+        ));
+        assert!(matches!(
             committer.write(record(0, 2)),
             Err(CheckpointError::Fenced)
         ));
         let records = committer.crashed().open(7).expect("the same program opens");
         assert!(records.is_empty(), "the refused batch left no record");
+    }
+
+    /// A batch that no caller waits for becomes durable once it has waited the commit interval,
+    /// with no step or wait to ask for it.
+    #[test]
+    fn a_batch_nobody_waits_for_is_durable_within_the_interval() {
+        let writer = CheckpointCommitter::new(Arc::new(MemoryStorage::default()));
+        let _ = writer.open(7).expect("empty storage opens");
+        let lsn = writer.write(record(0, 1)).expect("the fence writes");
+        // The claim is that the batch becomes durable with no waiter; the bound only keeps a
+        // broken thread from hanging the test, and is loose for a loaded machine.
+        let deadline = Instant::now() + 1000 * COMMIT_INTERVAL;
+        while writer.durable_through() != Some(lsn) {
+            assert!(
+                Instant::now() < deadline,
+                "the batch becomes durable with no waiter"
+            );
+            std::thread::sleep(COMMIT_INTERVAL / 10);
+        }
     }
 
     #[test]
