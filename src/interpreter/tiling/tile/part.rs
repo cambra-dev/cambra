@@ -115,8 +115,36 @@ impl Tile {
         rows_alone(select_keys(self, &[at]))
     }
 
+    /// The rows of this collection under the outermost key `key`, each level beneath stating only
+    /// the paths under `key`, and the root level stating nothing: a key's part for a breaker that
+    /// keeps no statement beneath its root elsewhere, and whose statements under a key change only
+    /// with that key's rows.
+    pub(crate) fn row_stated_under(&self, key: Value) -> Tile {
+        stated_beneath(
+            self.select_part(&TileGuard::Function(FunctionGuard::Domain(
+                Predicate::point(key.clone()),
+            ))),
+            key,
+        )
+    }
+
+    /// [`row_stated_under`](Self::row_stated_under) the key `key` at index `at` of this root
+    /// collection's domain, a live key. It reads that index alone, where `row_stated_under` scans
+    /// the domain for the key.
+    ///
+    /// # Panics
+    ///
+    /// Where this value is no root collection, or `at` is no index of its domain.
+    pub(crate) fn row_stated_at(&self, at: usize, key: Value) -> Tile {
+        debug_assert!(
+            live_key_at(self, at).is_some_and(|live| live == key),
+            "{at} indexes the live key {key:?} of {self:?}"
+        );
+        stated_beneath(select_keys(self, &[at]), key)
+    }
+
     /// The index of each live outermost key of this root collection, for reading the rows of
-    /// several keys by index ([`row_at`](Self::row_at)) after one scan of the domain.
+    /// several keys by index ([`row_stated_at`](Self::row_stated_at)) after one scan of the domain.
     pub(crate) fn live_key_indices(&self) -> HashMap<Value, usize> {
         self.live_keys()
             .into_iter()
@@ -311,6 +339,28 @@ fn live_key_at(collection: &Tile, at: usize) -> Option<Value> {
     };
     let domain = root_domain(collection);
     (at < domain.len() && !deleted.contains(at)).then(|| domain.index_at(at))
+}
+
+/// `row`, the part under the outermost key `key`, compacted, with each level beneath stating only
+/// the paths under `key` and the root level stating nothing
+/// ([`Tile::row_stated_under`]).
+fn stated_beneath(mut row: Tile, key: Value) -> Tile {
+    row.compact();
+    if let Tile::DataFunction {
+        domain_predicate,
+        keys_follow_beneath,
+        codomain,
+        ..
+    } = &mut row
+    {
+        *domain_predicate = Predicate::False;
+        *keys_follow_beneath = KeysFollow::Unstated;
+        let path = [key];
+        codomain.map_level_predicates(&mut |depth, statement| {
+            statement.within(&path, depth).beneath(&path, depth)
+        });
+    }
+    row
 }
 
 #[cfg(test)]
