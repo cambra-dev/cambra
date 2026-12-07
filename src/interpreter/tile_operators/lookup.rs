@@ -821,10 +821,7 @@ impl TileProducer for LookupProducer {
             };
             let keys = key_tile;
             let Tile::DataFunction {
-                domain,
-                codomain,
-                deleted,
-                ..
+                domain, codomain, ..
             } = collection
             else {
                 panic!("Lookup: each row's collection is a level beneath it; got {collection:?}")
@@ -838,7 +835,7 @@ impl TileProducer for LookupProducer {
                 .map(|row| {
                     let key = keys.index_at(row);
                     let (from, to) = collection.row_run(row);
-                    (from..to).find(|&i| !deleted.contains(i) && domain.index_at(i) == key)
+                    (from..to).find(|&i| domain.index_at(i) == key)
                 })
                 .collect();
             // A key its collection states complete settles its row.
