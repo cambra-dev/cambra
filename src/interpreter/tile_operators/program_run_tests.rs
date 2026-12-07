@@ -3653,6 +3653,25 @@ impl crate::interpreter::dispatcher::RunObserver for PauseAtOnce {
             total += x * y
     total
 "}, "45")]
+#[case::a_loop_over_a_list_reading_a_live_sum(indoc! {"
+    total := 0
+    for x in [1, 2]:
+        total += x * sum(source1())
+    total
+"}, "45")]
+#[case::a_loop_over_a_filtered_list_reading_a_live_sum(indoc! {"
+    total := 0
+    for x in [y for y in [1, 2, 3] if y != 2]:
+        total += x * sum(source1())
+    total
+"}, "60")]
+#[case::a_nested_loop_over_lists_reading_a_live_sum(indoc! {"
+    total := 0
+    for x in [1, 2]:
+        for y in [1, 2]:
+            total += x * y * sum(source1())
+    total
+"}, "135")]
 #[case::an_equality_join(
     "[x for x in source1() for y in [2, 4] if x == y]",
     "[(_0: u1, _1: u0): 2, (_0: u3, _1: u1): 4]"

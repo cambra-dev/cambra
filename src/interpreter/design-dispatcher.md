@@ -116,15 +116,15 @@ final answer at completion. A live main output emits package answers as they arr
 completion when its sources close. Main-output packages are not ordered. Returning several tiles
 does not change the collection's value or imply an order among its elements.
 
-A sink and a main output are handed only live rows (`sinks::live_rows`). The breaker releases the
+A sink and a main output are sent only live rows (`sinks::live_rows`). The breaker releases the
 producer at the answer's `to_guard` first, which names every key the answer marks and states
 complete, and then removes the marked keys (`Tile::compact`). Removing the keys leaves whether the
 answer is terminal unchanged, because an operator that marks a key it rejects also states that key
 complete (`Tile::reject_keys`). `sinks::live_rows` checks this in a debug build.
 
-Every sink reads each row it is handed. `Collected`, which `Run.main` reads, and the binary's
+Every sink reads each row it is sent. `Collected`, which `Run.main` reads, and the binary's
 `PrintedMain` would therefore print a marked key. `TestSink` and the HTTP sink check in a debug
-build, as each tile is handed to them, that it marks no row.
+build, as each tile is sent to them, that it marks no row.
 
 The binary runs every program through the dispatcher, including under `--inspect` and `--control`.
 `CAMBRA_MORSEL_ROWS` selects a positive morsel size, defaulting to 65,536. Compilation builds the
@@ -222,7 +222,10 @@ Between two claims the serial driver may retain a loop or transaction scope's op
 A loop request's state is the scope's `LoopSchedule`, which the plan's `Scope` holds and drops with
 the plan. A pause between claims would have to keep it with the store and re-key its package, which
 names a queue index in the old plan, to a region of the store's input. This is a conjecture;
-nothing implements a pause between claims.
+nothing implements a pause between claims. A run recovered from breaker copies taken between claims
+rebuilds the open request instead of keeping it: the store's pipeline queues what the store has not
+released, and the loop's next round first runs the position its drive emitted past the store's
+decided path (`Drive::emitted_undecided`).
 
 ### A run that unwinds
 
@@ -278,7 +281,14 @@ Its intake queues the ready retry alone or with the delivered rows, and never cl
 (`Body::queue_offered`). The loop around it settles its body between requests too
 ([A loop in rounds](#a-loop-in-rounds)).
 
-Waiting positions are scope state, which a pause or reload does not keep.
+Waiting positions and the round to rerun are scope state, which a pause or a reload drops with the
+plan. The drive's and the store's input releases survive it
+([What a pause and a reload keep](#what-a-pause-and-a-reload-keep)). The drive emits no position
+twice, and only a round at a position notifies the body's sources there. A run's first request
+therefore takes as waiting the positions that the drive has emitted or read past and the store has
+not decided (`InductionStoreProducer::emitted_undecided`). It steps the store over them first, as a
+woken retry does, and runs their round again (`a_loop_over_a_list_reading_a_live_sum` in
+`a_run_paused_at_every_boundary_answers_each_arrival_once`).
 
 ## Morsels of a live source
 
@@ -345,7 +355,7 @@ there, so a read can release a row whole. A field selector states complete each 
 the field it selects is plain and its cells have arrived (`Tile::state_held_values_complete`). Its
 input states a row complete only once all its fields are, so without it `[p.0 for p in xs]` over
 rows whose collection field grows would answer no row complete. A sink's or a `main` output's
-producer that its reader released whole has handed all it holds, so where its pull at the run's
+producer that its reader released whole has sent all it holds, so where its pull at the run's
 finish does not state it complete, the finish states it complete (`pull_at_finish`, for
 `SinkConsumer::complete` and `SinkBreaker::finish`).
 
@@ -371,10 +381,11 @@ Four records are authoritative:
 - **Queue history.** A queue holds its ready packages and those in flight, and counts the packages
   reserved and acknowledged. It keeps no region history and refuses no package as a repeat. In a
   debug build it also records the union of the acknowledged guards for the finish check.
-- **Release.** `Breaker::input_released` names what the breaker has released of its input. A
-  breaker releases what its input stated complete. In a debug build, a pipeline's finish fails
-  unless that release covers every guard the pipeline acknowledged (`finish_pipeline`): a region
-  acknowledged and not released holds cells that never arrived.
+- **Release.** `Breaker::input_released` names what the breaker has released of its input. For a
+  sink it includes what the sink holds until it is durably sent, which the sink's releases to its
+  producer lag (`SinkBreaker`). A breaker releases what its input stated complete. In a debug
+  build, a pipeline's finish fails unless that release covers every guard the pipeline acknowledged
+  (`finish_pipeline`): a region acknowledged and not released holds cells that never arrived.
 
 The dispatcher keeps no completion per dependency and no region of work waiting for inputs. A
 position that cannot be decided yet waits in its scope ([Waiting for input
@@ -466,9 +477,9 @@ Transaction control retains no dispatcher handle and constructs no additional pr
 
 An induction store owns its accumulator, published snapshot and optional run-local body
 (`InductionRun`). The loop's `Scope` owns its request and round state (`LoopSchedule`): an active
-round holds its request, and a loop between rounds can retain one emitted position to retry. The request, body and
-store-step pipelines share the program's dispatcher. The run's handlers hold the store cell, and
-the store holds no handle to its own cell.
+round holds its request, and a loop between rounds can retain the emitted positions it left
+undecided to retry. The request, body and store-step pipelines share the program's dispatcher. The
+run's handlers hold the store cell, and the store holds no handle to its own cell.
 
 A request remains unacknowledged until all its positions and any closing round have stepped. Each
 position first runs the body, publishes held output, and then steps the store. The next position
@@ -530,6 +541,23 @@ A scope's pipeline that reads pipelines and no live source closes once those rea
 and the scope has queued what was offered (`Execution::close_on_reads`). Each read's finish counts
 down after its final pushes have landed, and the finish then asks its reading scopes to admit what
 was offered. An admission that misses the last count finds it on a later one (`Body::intake`).
+A scope's pipeline that reads no pipeline and no live source, a loop's or a transaction writer's,
+starts with its whole input and stays open (`Execution::start_whole`). Its scope closes it once no
+position waits, as it closes a live loop's pipeline. Other sources close when they start
+(`Dispatcher::start_source`).
+
+A loop begins its finish only between requests, with no round left undecided
+(`LoopSchedule::BetweenRounds` with no `rerun`) and no position waiting for inputs
+(`Offered::retry`). `InductionStoreProducer::begin_shared_finish` asserts it. A root loop's
+pipeline closes through its scope whether it reads pipelines (`Execution::close_on_reads`), reads
+nothing (`Execution::start_whole`) or reads a live source. In each case the scope closes it only
+while no position waits (`Body::queue_offered`), so the pipeline is still open when a wake queues
+the waiting positions' retry.
+
+A nested loop's pipeline reads pipelines of the loop around it and closes when they finish, in that
+loop's drain, whatever its own positions wait for. A row the nested loop leaves waiting leaves the
+outer round's position undecided, so the outer loop's position waits too, and the outer loop does
+not begin its finish.
 
 The finish of a loop's pipeline closes its body's sources and its step's arrivals. The step reads
 every inner pipeline, so its queue closes after their final pushes have landed. The step's finish

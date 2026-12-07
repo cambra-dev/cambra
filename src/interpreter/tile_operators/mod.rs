@@ -866,9 +866,18 @@ fn completeness_violation(
     }
     // A root value is released by a release naming it whole, through the record fields that
     // reach it; a path beneath the root by one naming it.
-    let is_released = |label: &Vec<LabelStep>, path: &Vec<Value>| match path.len() {
-        0 => released_whole(released, label),
-        n => released_at(released, label, n - 1).contains_path(path),
+    let is_released = |label: &Vec<LabelStep>, path: &[Value], value: &EntryValue| {
+        if !path.is_empty() {
+            return released_at(released, label, path.len() - 1).contains_path(path);
+        }
+        // A bare union's tag belongs to its active arm. It may disappear
+        // once that entire payload is released, even if other arms stay open.
+        if let EntryValue::Tag(tag) = value {
+            let mut arm = label.clone();
+            arm.push(LabelStep::Arm(tag.clone()));
+            return released_whole(released, &arm);
+        }
+        released_whole(released, label)
     };
     // A release lets a region leave the output, and nothing more: what a producer still
     // holds beneath a complete path, or adds beneath one, is checked whether or not a
@@ -880,7 +889,7 @@ fn completeness_violation(
         }
         match result_entries.get(&(label.clone(), path.clone())) {
             Some(now) if now.value == entry.value => {}
-            None if is_released(label, path) => {}
+            None if is_released(label, path, &entry.value) => {}
             now => {
                 return Some(format!(
                     "{name} changed {label:?} at {path:?}, which it had called complete: {:?} \
