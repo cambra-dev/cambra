@@ -94,6 +94,32 @@ impl Tile {
         row
     }
 
+    /// The rows of this collection under the outermost key `key`, each level beneath stating only
+    /// the paths under `key`, and the root level stating nothing: a key's part for a breaker that
+    /// keeps no statement beneath its root elsewhere, and whose statements under a key change only
+    /// with that key's rows.
+    pub(crate) fn row_stated_under(&self, key: Value) -> Tile {
+        let mut row = self.select_part(&TileGuard::Function(FunctionGuard::Domain(
+            Predicate::point(key.clone()),
+        )));
+        row.compact();
+        if let Tile::DataFunction {
+            domain_predicate,
+            keys_follow_beneath,
+            codomain,
+            ..
+        } = &mut row
+        {
+            *domain_predicate = Predicate::False;
+            *keys_follow_beneath = KeysFollow::Unstated;
+            let path = [key];
+            codomain.map_level_predicates(&mut |depth, statement| {
+                statement.within(&path, depth).beneath(&path, depth)
+            });
+        }
+        row
+    }
+
     /// This root collection with no key: every level's statement and what its keys follow.
     ///
     /// # Panics
