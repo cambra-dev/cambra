@@ -4761,7 +4761,7 @@ impl StoreDenseReadProducer {
         // stores are one collection whose groups belong to different enclosing positions, and
         // folding across a group boundary would carry one row's last write into the
         // next — so each group is read on its own and the level put back together
-        // (`group_at` / `regroup_beneath`).
+        // by the shared group traversal.
         let level = self
             .level
             .unwrap_or_else(|| unreachable!("a per-row read has the store's own rows"));
@@ -4782,12 +4782,8 @@ impl StoreDenseReadProducer {
         {
             *empty_pred = stored.clone();
         }
-        let read = |group: &Tile| self.read_one_level(group);
-        let mut out = store.regroup_beneath(level, empty_level, &mut |row| {
-            let group = store
-                .group_at(level, row)
-                .expect("regroup_beneath enumerates the rows group_at has");
-            read(&group)
+        let mut out = store.map_groups(level, empty_level, &mut |_, group| {
+            self.read_one_level(&group)
         });
         // The read is re-derived from the store on every pull, so what a consumer has
         // released has to come back off each time: the store keeps a position until every
