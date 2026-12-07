@@ -344,10 +344,11 @@ A sink's release follows the release contract: a plain value held under a key is
 there, so a read can release a row whole. A field selector states complete each row it holds where
 the field it selects is plain and its cells have arrived (`Tile::state_held_values_complete`). Its
 input states a row complete only once all its fields are, so without it `[p.0 for p in xs]` over
-rows whose collection field grows would answer no row complete. A sink's or a `main` output's
-producer that its reader released whole has handed all it holds, so where its pull at the run's
-finish does not state it complete, the finish states it complete (`pull_at_finish`, for
-`SinkConsumer::complete` and `SinkBreaker::finish`).
+rows whose collection field grows would answer no row complete.
+
+Collection rows reach a sink or `main` output in its packages. After the pipelines finish,
+`terminal_at_finish` supplies an empty tile that closes every collection level. In debug builds
+it checks the outer keys the reader still holds for undelivered rows.
 
 A breaker that folds or extracts what it is handed, or steps until its guard is released, reads
 its input once, after every source yields everything. An aggregate, an extract and a store are

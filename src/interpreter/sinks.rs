@@ -119,9 +119,7 @@ impl SinkConsumer {
         }
         let slot = self.producer.read().unwrap_or_else(PoisonError::into_inner);
         let producer = slot.as_ref().expect("a compiled sink holds its producer");
-        // A producer released whole answers nothing more, and the run's finish states what it
-        // handed complete ([`pull_at_finish`]).
-        let tile = pull_at_finish(&**producer);
+        let tile = terminal_at_finish(&**producer);
         let release = sink_release(self.sink.as_ref(), &tile);
         let tile = live_rows(tile);
         self.sink.process(&tile);
@@ -208,46 +206,25 @@ pub(crate) fn live_rows(mut tile: Tile) -> Tile {
     tile
 }
 
-/// What a sink's or a `main` output's producer answers at the run's finish: its pull at the
-/// universal guard, closed over its tiling. A producer its reader released whole has handed all it
-/// holds, and the run has finished every pipeline, so where that pull does not state the producer
-/// complete the finish states it complete with an empty collection that states every key
-/// complete ([`complete_and_empty`]) (`src/interpreter/design-dispatcher.md`, "A widened
-/// push").
-pub(crate) fn pull_at_finish(producer: &dyn TileProducer) -> Tile {
-    let tiling = producer.tiling().clone();
-    let pulled = producer.get(tiling.universal_guard()).closed_over(&tiling);
-    if pulled.is_terminal() || !producer.obsolete_guard().is_universal() {
-        return pulled;
+/// The empty tile that closes collection levels after every sink package has been consumed.
+/// A scalar main already received its value in a package, so this tile adds nothing to it.
+pub(crate) fn terminal_at_finish(producer: &dyn TileProducer) -> Tile {
+    let tiling = producer.tiling();
+    #[cfg(debug_assertions)]
+    {
+        let released = producer.obsolete_guard().whole_keys();
+        let remaining = Predicate::True.minus(&released);
+        if !remaining.is_false() {
+            let rest = producer.get(Projection::admitting(remaining).guard(tiling));
+            debug_assert!(
+                rest.is_empty(),
+                "{} has undelivered collection rows at finish: {rest:?}; released keys: {released:?}",
+                producer.name()
+            );
+        }
     }
-    // The finish states complete only what the reads handed: a producer released whole answers
-    // no key, and a key it holds no level beneath was complete once handed.
-    debug_assert!(
-        pulled.is_empty(),
-        "a producer released whole answers no key at the finish: {pulled:?}"
-    );
-    complete_and_empty(&tiling).unwrap_or(pulled)
-}
 
-/// The tile of `tiling`, a collection, that holds nothing and states every key complete; `None`
-/// where `tiling` is no collection.
-fn complete_and_empty(tiling: &Tiling) -> Option<Tile> {
-    match tiling.empty_tile() {
-        Tile::DataFunction {
-            row_starts,
-            domain,
-            codomain,
-            deleted,
-            keys_follow_beneath,
-            ..
-        } => Some(Tile::DataFunction {
-            row_starts,
-            domain,
-            codomain,
-            domain_predicate: Predicate::True,
-            deleted,
-            keys_follow_beneath,
-        }),
-        _ => None,
-    }
+    let mut tile = tiling.empty_tile();
+    tile.map_level_predicates(&mut |_, _| Predicate::True);
+    tile
 }

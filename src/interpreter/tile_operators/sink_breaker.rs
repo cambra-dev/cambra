@@ -33,8 +33,8 @@ pub(crate) struct SinkBreaker {
 enum Hands {
     /// Each package's answer, as the package is consumed: a sink output's breaker.
     EachPackage,
-    /// A `main` output's breaker, whose driver prints each answer. At its finish it pulls the
-    /// producer at the universal guard, which states what the producer states complete.
+    /// A `main` output's breaker, whose driver prints each answer. At finish it hands the
+    /// driver the terminal answer.
     Main {
         /// Whether it hands each package's answer as it consumes it, and at its finish the answer
         /// that states it complete where no answer before was terminal
@@ -47,9 +47,6 @@ enum Hands {
         answer: Option<Box<Tile>>,
         /// Whether an answer handed so far was terminal.
         handed_terminal: bool,
-        /// Whether the output reads a loop's scope, directly or through other pipelines
-        /// ([`SinkBreaker::reads_a_loop`]).
-        loop_beneath: bool,
     },
 }
 
@@ -101,7 +98,6 @@ impl SinkBreaker {
                 each_package: false,
                 answer: None,
                 handed_terminal: false,
-                loop_beneath: false,
             }),
         }
     }
@@ -114,17 +110,6 @@ impl SinkBreaker {
             &mut *self.hands.lock().unwrap_or_else(PoisonError::into_inner)
         {
             *each_package = true;
-        }
-    }
-
-    /// Record that this `main` output reads a loop's scope: the pull at its finish reads, through
-    /// that scope's store, rows the loop's rounds have written. Each is final as it
-    /// is written, and the producer states it complete.
-    pub(crate) fn reads_a_loop(&self) {
-        if let Hands::Main { loop_beneath, .. } =
-            &mut *self.hands.lock().unwrap_or_else(PoisonError::into_inner)
-        {
-            *loop_beneath = true;
         }
     }
 
@@ -158,26 +143,15 @@ impl Breaker for SinkBreaker {
             each_package,
             answer,
             handed_terminal,
-            loop_beneath,
         } = &mut *self.hands.lock().unwrap_or_else(PoisonError::into_inner)
         else {
             return;
         };
         let slot = Self::reading(&self.producer);
         let producer = slot.as_ref().expect("a sink has subscribed its producer");
-        let rest = crate::interpreter::sinks::pull_at_finish(&**producer);
+        let rest = crate::interpreter::sinks::terminal_at_finish(&**producer);
         producer.release(rest.to_guard());
         let rest = live_rows(rest);
-        // The packages consumed all the producer holds, so the pull adds no key, except the rows
-        // of a loop's rounds where the output reads a loop's scope (`reads_a_loop`).
-        debug_assert!(
-            rest.is_empty()
-                || *loop_beneath
-                    && matches!(&rest, Tile::DataFunction { domain_predicate, .. }
-                        if rest.within(&Projection::admitting(domain_predicate.clone())).is_ok()),
-            "the pull at the finish of a `main` output adds no key, unless it reads a loop's \
-             scope, and then only keys the producer states complete: {rest:?}"
-        );
         let merged = answer.take().map(|mut answer| {
             answer.merge(rest.clone());
             *answer
@@ -460,5 +434,139 @@ mod tests {
                 (vec![], true)
             ]
         );
+    }
+
+    fn obsolete(producer: &ProducerSlot) -> TileGuard {
+        producer
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .expect("the producer stays subscribed")
+            .obsolete_guard()
+    }
+
+    fn finish(breaker: &SinkBreaker) {
+        let dispatcher = crate::interpreter::dispatcher::Dispatcher::new(vec![vec![]], 1);
+        breaker.finish(
+            InputId::ONLY,
+            &mut dispatcher.pushes(crate::interpreter::dispatcher::PipelineId(0)),
+        );
+    }
+
+    /// Consuming the whole collection releases it even when the sink still owes a final
+    /// send. Finishing must preserve that send without evaluating the producer again.
+    #[test]
+    fn finishing_a_fully_released_collection_does_not_pull_it_again() {
+        for stream in [false, true] {
+            let tile = input(vec![1, 2], Predicate::True);
+            let tiling = Tiling::data_function(
+                Extent::Base(BaseType::Int),
+                Tiling::cells(Extent::Base(BaseType::Int)),
+            );
+            let (spy, pulls, _) = ProjectionSpy::new(tile.clone(), tiling.clone());
+            let slot: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
+            let sink = Arc::new(Recording::default());
+            let breaker = SinkBreaker::main(slot.clone(), sink.clone());
+            if stream {
+                breaker.hand_each_package();
+            }
+            breaker.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+            assert!(obsolete(&slot).is_universal());
+            finish(&breaker);
+            assert_eq!(sink.0.lock().unwrap().as_slice(), &[tile]);
+            assert_eq!(
+                pulls.read().unwrap().as_slice(),
+                &[tiling.universal_guard()]
+            );
+        }
+    }
+
+    #[test]
+    fn finishing_a_scalar_main_sends_the_value_from_its_package() {
+        let tiling = Tiling::cells(Extent::Base(BaseType::Int));
+        let value = Tile::Scalar(ColumnValue::Ints(vec![42]));
+        let (spy, pulls, _) = ProjectionSpy::new(value.clone(), tiling.clone());
+        let slot: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
+        let sink = Arc::new(Recording::default());
+        let breaker = SinkBreaker::main(slot, sink.clone());
+
+        breaker.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        finish(&breaker);
+        assert_eq!(*sink.0.lock().unwrap(), [value]);
+        assert_eq!(*pulls.read().unwrap(), [tiling.universal_guard()]);
+    }
+
+    #[test]
+    fn finishing_one_of_two_readers_does_not_repeat_a_lookup() {
+        use crate::interpreter::sinks::{DoneNotifier, SinkConsumer};
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpyOp;
+
+        let int = Extent::Base(BaseType::Int);
+        let tiling = Tiling::data_function(int.clone(), Tiling::cells(int));
+        let arguments = Constant::collection(input(vec![1, 2], Predicate::True), tiling.clone());
+        // Keys 1 and 2 call the function at 10 and 20. Its log sees the actual arguments,
+        // before the fan-out can hide a repeated lookup from the sink.
+        let (function, lookups, _) =
+            ProjectionSpyOp::new(input(vec![10, 20], Predicate::True), tiling.clone());
+        let mapped = MapResult::new_at(Arc::new(arguments), Arc::new(function), CurryLevel::new(1));
+        let fan = FanOut::new(Arc::new(mapped));
+        let mut cx = SubscribeContext::new();
+        let mut reader = || {
+            fan.slot()
+                .subscribe(tiling.empty_guard(), Box::new(|| {}), &mut cx)
+        };
+        let sink = Arc::new(Recording::default());
+        let (mut done, _) = DoneNotifier::create(1);
+        let (consumer, slot) = SinkConsumer::new(sink.clone(), done.pop().unwrap());
+        *slot.write().unwrap() = Some(reader());
+        let other = reader();
+
+        let breaker = SinkBreaker::new(slot.clone(), sink.clone());
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![1]));
+        assert_eq!(obsolete(&slot), keys(vec![1]));
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![2]));
+        assert_eq!(*lookups.read().unwrap(), [keys(vec![10]), keys(vec![20])]);
+        consumer.complete();
+
+        // The debug check can ask the map about the remaining (absent) keys. A release
+        // build performs no lookup at all, even an empty one.
+        let pulls = lookups.read().unwrap();
+        if cfg!(debug_assertions) {
+            assert!(pulls[2..].iter().all(TileGuard::is_empty));
+        } else {
+            assert_eq!(pulls.len(), 2);
+        }
+        drop(pulls);
+        let sent = sink.0.lock().unwrap();
+        let [first, second, last] = sent.as_slice() else {
+            panic!("expected two packages and a terminal send: {sent:?}")
+        };
+        for (package, key) in [(first, 1), (second, 2)] {
+            assert!(!package.is_terminal());
+            let Tile::DataFunction {
+                domain, codomain, ..
+            } = package
+            else {
+                panic!("expected a collection: {package:?}")
+            };
+            assert_eq!(**domain, Tile::Scalar(ColumnValue::Ints(vec![key])));
+            assert_eq!(**codomain, Tile::Scalar(ColumnValue::Ints(vec![100 * key])));
+        }
+        assert!(last.is_terminal() && last.is_empty());
+        assert!(
+            !other.get(keys(vec![1])).is_empty(),
+            "the other reader still holds key 1"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "undelivered collection rows at finish")]
+    fn finishing_a_sink_detects_a_missing_package() {
+        let int = Extent::Base(BaseType::Int);
+        let tiling = Tiling::data_function(int.clone(), Tiling::cells(int));
+        let (producer, _, _) = ProjectionSpy::new(input(vec![1, 2], Predicate::True), tiling);
+        producer.release(keys(vec![1]));
+        crate::interpreter::sinks::terminal_at_finish(&producer);
     }
 }
