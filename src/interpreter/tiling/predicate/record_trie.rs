@@ -4,7 +4,7 @@
 use super::*;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind {
@@ -325,34 +325,35 @@ impl Coordinate {
 /// A dense, tile-local coordinate for a field without scalar interval cuts.
 /// The original column keeps the distinction between tagged tiles and boxed variants
 /// when a consumer asks for an ordinary predicate.
-#[derive(Clone, Debug, Eq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Dictionary {
     indices: HashMap<Value, u64>,
     values: Tile,
-    // shared-state-ok: caches only whether this immutable dictionary covers its field domain.
-    universal: OnceLock<bool>,
-}
-
-// A coverage query must leave the identity of the dictionary unchanged.
-impl PartialEq for Dictionary {
-    fn eq(&self, other: &Self) -> bool {
-        self.indices == other.indices && self.values == other.values
-    }
 }
 
 impl Dictionary {
-    fn new(indices: HashMap<Value, u64>, values: Tile) -> Self {
-        Self {
-            indices,
-            values,
-            universal: OnceLock::new(),
-        }
-    }
-
+    /// Each row is a distinct whole key. A product of Unit and Bool fields is covered
+    /// exactly when its cardinality equals the row count, including all correlations.
     fn is_universal(&self) -> bool {
-        *self
-            .universal
-            .get_or_init(|| Predicate::from_column_value(&self.values).is_true())
+        // Divide out each field's size so even very wide products cannot overflow.
+        fn remaining(rows: usize, shape: &Tile) -> Option<usize> {
+            match shape {
+                Tile::Record { fields, .. } => fields.values().try_fold(rows, remaining),
+                Tile::Scalar(ColumnValue::Units(_)) => Some(rows),
+                Tile::Scalar(ColumnValue::Bools(_)) if rows.is_multiple_of(2) => Some(rows / 2),
+                // Boxed columns use point intervals. Only Bools can span their domain.
+                Tile::Scalar(ColumnValue::Variants(values))
+                    if rows.is_multiple_of(2)
+                        && values.iter().all(|v| matches!(v, Value::Bool(_))) =>
+                {
+                    Some(rows / 2)
+                }
+                // Numeric and text domains exceed a materialized dictionary. A tagged
+                // column names only occupied tags and rejects every unmentioned tag.
+                _ => None,
+            }
+        }
+        remaining(self.indices.len(), &self.values) == Some(1)
     }
 
     /// Selection retains empty union arms for typed columns. A key dictionary
@@ -396,7 +397,7 @@ impl Dictionary {
             .map(|(id, (_, value, _))| (value, id as u64))
             .collect();
         let ids = (0..n).map(|row| indices[&column.index_at(row)]).collect();
-        Some((Self::new(indices, values), Tile::from_uints(ids)))
+        Some((Self { indices, values }, Tile::from_uints(ids)))
     }
 
     fn extend(&mut self, other: &Self) {
@@ -780,7 +781,7 @@ impl RecordTrie {
                         let indices = (0..values.len())
                             .map(|i| (values.index_at(i), i as u64))
                             .collect();
-                        field.dictionary = Some(Arc::new(Dictionary::new(indices, values)));
+                        field.dictionary = Some(Arc::new(Dictionary { indices, values }));
                     }
                 }
                 let mut compact = Self {
@@ -1165,39 +1166,69 @@ mod tests {
     }
 
     #[test]
-    fn coverage_is_lazy_shared_and_independent_of_dictionary_equality() {
-        for (flags, expected) in [(vec![true, false], true), (vec![true], false)] {
-            let keys = Tile::record(HashMap::from([(
-                "nested".into(),
-                Tile::record(HashMap::from([(
-                    "flag".into(),
-                    Tile::Scalar(ColumnValue::Bools(flags)),
-                )])),
-            )]));
-            let queried = Predicate::from_column_value(&keys);
-            let fresh = Predicate::from_column_value(&keys);
-            let dictionary = |p: &Predicate| {
-                let Predicate::Record(RecordPredicate::Indexed(t)) = p else {
-                    panic!("expected indexed keys")
-                };
-                t.fields[0].dictionary.as_ref().unwrap().clone()
-            };
-            let dict = dictionary(&queried);
-            assert!(!queried.is_false());
-            assert!(dict.universal.get().is_none());
+    fn dictionary_coverage_requires_every_boolean_pair() {
+        let pairs = [(false, false), (false, true), (true, false), (true, true)];
+        for mask in 1u8..16 {
+            // Duplicate each pair. The dictionary must count distinct whole records.
+            let rows: Vec<_> = (0..4)
+                .filter(|i| mask & (1 << i) != 0)
+                .flat_map(|i| [pairs[i]; 2])
+                .collect();
+            let inner = Tile::record(HashMap::from([
+                (
+                    "a".into(),
+                    Tile::Scalar(ColumnValue::Bools(rows.iter().map(|p| p.0).collect())),
+                ),
+                (
+                    "b".into(),
+                    Tile::Scalar(ColumnValue::Bools(rows.iter().map(|p| p.1).collect())),
+                ),
+                ("unit".into(), Tile::Scalar(ColumnValue::Units(rows.len()))),
+            ]));
+            let keys = Tile::record(HashMap::from([("pair".into(), inner)]));
+            assert_eq!(Predicate::from_column_value(&keys).is_true(), mask == 15);
+        }
+    }
 
-            let start = std::sync::Barrier::new(4);
-            std::thread::scope(|scope| {
-                for _ in 0..4 {
-                    scope.spawn(|| {
-                        start.wait();
-                        assert_eq!(queried.is_true(), expected);
-                    });
-                }
-            });
-            assert_eq!(dict.universal.get(), Some(&expected));
-            assert_eq!(fresh, queried);
-            assert!(dictionary(&fresh).universal.get().is_none());
+    #[test]
+    fn dictionary_coverage_preserves_unseen_tags() {
+        let tagged_key = |tag: usize| {
+            Value::Record(HashMap::from([(
+                "tagged".into(),
+                Value::Union {
+                    tag: FieldKey::Index(tag),
+                    inner: Box::new(Value::Unit),
+                },
+            )]))
+        };
+        // The second declared arm has no rows. The third tag never appears in the column.
+        let tags = Tile::positional_union(
+            &[0],
+            vec![
+                Tile::Scalar(ColumnValue::Units(1)),
+                Tile::Scalar(ColumnValue::Units(0)),
+            ],
+        );
+        let keys = Tile::record(HashMap::from([("tagged".into(), tags)]));
+        let p = Predicate::from_column_value(&keys);
+        assert!(p.contains(&tagged_key(0)));
+        assert!(!p.contains(&tagged_key(1)));
+        assert!(!p.contains(&tagged_key(2)));
+        assert!(!p.is_true());
+    }
+
+    #[test]
+    fn boxed_scalar_dictionary_coverage_agrees_with_its_point_intervals() {
+        for values in [
+            vec![Value::Bool(true), Value::Bool(false)],
+            vec![Value::Bool(false)],
+            vec![Value::Unit],
+            vec![Value::UInt(0)],
+        ] {
+            let boxed = Tile::Scalar(ColumnValue::Variants(values));
+            let expected = Predicate::from_column_value(&boxed).is_true();
+            let keys = Tile::record(HashMap::from([("boxed".into(), boxed)]));
+            assert_eq!(Predicate::from_column_value(&keys).is_true(), expected);
         }
     }
 

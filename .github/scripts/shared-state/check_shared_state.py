@@ -80,7 +80,6 @@ JUSTIFICATION = re.compile(r"//\s*shared-state-ok:\s*\S")
 # Duplicate entries are meaningful — two sites in one file with the same shape are
 # two exceptions. Test code is not listed: `_blank_test_items` skips it entirely.
 EXPECTED_EXCEPTIONS = [
-    ("src/interpreter/tiling/predicate/record_trie.rs", "cell of `bool`"),
     ("src/interpreter/http_server.rs", "cell of `HashMap<u64, tiny_http::Request>`"),
     ("src/interpreter/http_server.rs", "shared cell of `RouteTable`"),
     # A sink consumer's placement, which the planner writes before a run and `notify` reads. What
