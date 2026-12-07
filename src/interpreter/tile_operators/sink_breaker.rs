@@ -1120,6 +1120,21 @@ mod tests {
     }
 
     #[test]
+    fn finishing_a_scalar_main_sends_the_value_from_its_package() {
+        let tiling = Tiling::cells(Extent::Base(BaseType::Int));
+        let value = Tile::Scalar(ColumnValue::Ints(vec![42]));
+        let (spy, pulls, _) = ProjectionSpy::new(value.clone(), tiling.clone());
+        let slot: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
+        let sink = Arc::new(Recording::default());
+        let mut breaker = SinkBreaker::main(slot, sink.clone());
+
+        breaker.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        finish(&mut breaker);
+        assert_eq!(*sink.0.lock().unwrap(), [value]);
+        assert_eq!(*pulls.read().unwrap(), [tiling.universal_guard()]);
+    }
+
+    #[test]
     fn finishing_one_of_two_readers_does_not_repeat_a_lookup() {
         use crate::interpreter::sinks::{DoneNotifier, SinkConsumer};
         use crate::interpreter::tile_operators::test_helpers::ProjectionSpyOp;

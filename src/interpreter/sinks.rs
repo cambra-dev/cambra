@@ -238,20 +238,16 @@ pub(crate) fn live_rows(mut tile: Tile) -> Tile {
     tile
 }
 
-/// The final answer after every sink package has been consumed. Collection rows travel in
-/// packages. Finish closes every collection level, including those inside record fields.
+/// The empty tile that closes collection levels after every sink package has been consumed.
+/// A scalar main already received its value in a package, so this tile adds nothing to it.
 pub(crate) fn terminal_at_finish(producer: &dyn TileProducer) -> Tile {
     let tiling = producer.tiling();
-    if !tiling.is_data_function() {
-        return producer.get(tiling.universal_guard()).closed_over(tiling);
-    }
-
     #[cfg(debug_assertions)]
     {
         let released = producer.obsolete_guard().whole_keys();
         let remaining = Predicate::True.minus(&released);
         if !remaining.is_false() {
-            let rest = producer.get(TileGuard::Function(FunctionGuard::Domain(remaining)));
+            let rest = producer.get(Projection::admitting(remaining).guard(tiling));
             debug_assert!(
                 rest.is_empty(),
                 "{} has undelivered collection rows at finish: {rest:?}; released keys: {released:?}",
