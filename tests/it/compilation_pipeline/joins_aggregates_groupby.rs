@@ -467,7 +467,7 @@ fn a_bare_groupby_tail_is_driven() {
     Tile::data_function(Tile::record(HashMap::from([
             ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 0, 1, 1, 2, 2]))),
             ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1]))),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![11, 21, 12, 22, 13, 23]))), Predicate::Record(HashMap::from([
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![11, 21, 12, 22, 13, 23]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -481,7 +481,7 @@ fn a_bare_groupby_tail_is_driven() {
         ])), Box::new( Tile::record(HashMap::from([
             ("_1".into(), Tile::Scalar(ColumnValue::Ints(vec![10, 20, 10, 20, 10, 20]))),
             ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 1, 2, 2, 3, 3]))),
-        ]))), Predicate::Record(HashMap::from([
+        ]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -492,7 +492,7 @@ fn a_bare_groupby_tail_is_driven() {
     Tile::data_function(Tile::record(HashMap::from([
             ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 0, 1, 1, 2, 2]))),
             ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1]))),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 1, 2, 2, 3, 3]))), Predicate::Record(HashMap::from([
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 1, 2, 2, 3, 3]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -503,7 +503,7 @@ fn a_bare_groupby_tail_is_driven() {
     Tile::data_function(Tile::record(HashMap::from([
             ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![1]))),
             ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![12]))), Predicate::Record(HashMap::from([
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![12]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -554,7 +554,7 @@ fn a_bare_groupby_tail_is_driven() {
     Tile::data_function(Tile::record(HashMap::from([
             ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 0, 0, 1, 1, 1]))),
             ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 0, 1, 2]))),
-        ])), Box::new(Tile::strings(&["ac", "ad", "ae", "bc", "bd", "be"])), Predicate::Record(HashMap::from([
+        ])), Box::new(Tile::strings(&["ac", "ad", "ae", "bc", "bd", "be"])), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -585,7 +585,7 @@ fn a_bare_groupby_tail_is_driven() {
     Tile::data_function(Tile::record(HashMap::from([
             ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![1, 2]))),
             ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 1]))),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 6]))), Predicate::Record(HashMap::from([
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 6]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -596,7 +596,7 @@ fn a_bare_groupby_tail_is_driven() {
     Tile::data_function(Tile::record(HashMap::from([
             ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![1, 2]))),
             ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 1]))),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 6]))), Predicate::Record(HashMap::from([
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 6]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -607,7 +607,7 @@ fn a_bare_groupby_tail_is_driven() {
     Tile::data_function(Tile::record(HashMap::from([
             ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
             ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![3]))),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))), Predicate::Record(HashMap::from([
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -619,7 +619,7 @@ fn a_bare_groupby_tail_is_driven() {
             ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
             ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
             ("_2".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))), Predicate::Record(HashMap::from([
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
             ("_2".into(), Predicate::True),
@@ -634,7 +634,7 @@ fn a_bare_groupby_tail_is_driven() {
             ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
             ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
             ("_2".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))), Predicate::Record(HashMap::from([
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
             ("_2".into(), Predicate::True),
@@ -651,7 +651,7 @@ fn a_bare_groupby_tail_is_driven() {
                 ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
                 ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
             ]))),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4]))), Predicate::Record(HashMap::from([
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -663,7 +663,7 @@ fn a_bare_groupby_tail_is_driven() {
             ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![]))),
             ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![]))),
             ("_2".into(), Tile::Scalar(ColumnValue::UInts(vec![]))),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))), Predicate::Record(HashMap::from([
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
             ("_2".into(), Predicate::True),
@@ -676,7 +676,7 @@ fn a_bare_groupby_tail_is_driven() {
             ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
             ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
             ("_2".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))), Predicate::Record(HashMap::from([
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
             ("_2".into(), Predicate::True),
@@ -689,7 +689,7 @@ fn a_bare_groupby_tail_is_driven() {
             ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
             ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
             ("_2".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))), Predicate::Record(HashMap::from([
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
             ("_2".into(), Predicate::True),
@@ -710,7 +710,7 @@ fn a_bare_groupby_tail_is_driven() {
         ])), Box::new(Tile::record(HashMap::from([
             ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
             ("_1".into(), Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
-        ]))), Predicate::Record(HashMap::from([
+        ]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
             ("_2".into(), Predicate::True),

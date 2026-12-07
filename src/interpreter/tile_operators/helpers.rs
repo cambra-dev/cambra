@@ -7,6 +7,7 @@
 //! because it is part of the crate-public surface re-exported from
 //! `tile_operators`.
 
+use crate::interpreter::RecordPredicate;
 use smol_str::SmolStr;
 use std::collections::HashMap;
 
@@ -487,10 +488,19 @@ pub(crate) fn process_tile_result(
     }
 }
 pub(crate) fn extract_predicate(pred: &Predicate, path: &[TilePathStep]) -> Predicate {
-    if path.is_empty() || pred.as_bool().is_some() {
+    if path.is_empty() {
         return pred.clone();
-    };
+    }
+    if let Some(all) = pred.as_bool() {
+        return if all {
+            Predicate::True
+        } else {
+            Predicate::False
+        };
+    }
 
+    let expanded = pred.expanded_record();
+    let pred = expanded.as_ref();
     if let Predicate::Or(arms) = pred {
         return Predicate::flatten_or(
             arms.iter()
@@ -501,7 +511,7 @@ pub(crate) fn extract_predicate(pred: &Predicate, path: &[TilePathStep]) -> Pred
 
     match &path[0] {
         TilePathStep::Record(f) => {
-            if let Predicate::Record(fields) = pred {
+            if let Predicate::Record(RecordPredicate::Factorized(fields)) = pred {
                 // If we see a Record predicate with our field where all other fields are false, then
                 // return our field.  Correlated predicates don't give us any information about the
                 // requested field in isolation, so return false.

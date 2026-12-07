@@ -585,7 +585,7 @@ use super::helpers::*;
             ("_1".into(), Tile::from_uints(vec![0, 1, 0, 1])),
         ])),
         Box::new(Tile::Scalar(ColumnValue::Ints(vec![11, 32, 44, 66]))),
-        Predicate::Record(HashMap::from([
+        Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])),
