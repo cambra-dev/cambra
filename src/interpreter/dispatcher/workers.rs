@@ -156,12 +156,19 @@ impl WorkerPool {
     }
 
     /// Reserve a seed's store only after its package or finish is ready. A busy
-    /// store leaves the work available and the claimant continues scanning.
-    fn reserve_seed(&self, id: PipelineId) -> Result<Option<ReservedSeed<'_>>, ()> {
+    /// store leaves the work available and the claimant continues scanning. The store's unlock
+    /// advances the dispatcher's generation, so a claimant that then waits wakes: the borrow may be
+    /// one outside every claim, such as a durable run's after-commit pass, whose end advances
+    /// nothing else.
+    fn reserve_seed(
+        &self,
+        dispatcher: &Dispatcher,
+        id: PipelineId,
+    ) -> Result<Option<ReservedSeed<'_>>, ()> {
         match &self.pipelines[id.0] {
             Some(WorkerPipeline::Scope(ScopePipeline::Seed(store, input))) => {
                 Ok(Some(ReservedSeed {
-                    store: store.try_write()?,
+                    store: store.try_write_or_wake(|| dispatcher.claimant_waker())?,
                     input: *input,
                 }))
             }
@@ -182,7 +189,7 @@ impl WorkerPool {
         dispatcher.try_claim_with(
             preferred,
             admits,
-            &|p| Some((self.reserve_seed(p).ok()?, activity())),
+            &|p| Some((self.reserve_seed(dispatcher, p).ok()?, activity())),
             || {
                 self.scope_steps
                     .claim_visit(dispatcher)
@@ -352,7 +359,9 @@ impl WorkerPool {
             call(&*target.handle, InputId::ONLY)
         };
         if target.concurrent {
-            reach(pipeline, &mut |breaker, _| breaker.finish_parallel_input());
+            reach(pipeline, &mut |breaker, _| {
+                breaker.finish_parallel_input();
+            });
         }
         // No follower hold, unlike a consume: the finish lands everything the breaker completed,
         // and a hold taken once the scope's body is inactive is never released.
@@ -389,7 +398,9 @@ impl WorkerPool {
     pub(super) fn finishing(&self, p: PipelineId, reach: &mut Reach<'_>) {
         if matches!(&self.pipelines[p.0], Some(WorkerPipeline::Breaker(target)) if target.concurrent)
         {
-            reach(p, &mut |breaker, _| breaker.finish_parallel_input());
+            reach(p, &mut |breaker, _| {
+                breaker.finish_parallel_input();
+            });
         }
     }
 
