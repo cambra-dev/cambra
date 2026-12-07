@@ -153,6 +153,14 @@ impl<K: Hash + Eq + Serialize> KeyChanges<K> {
         self.removed_where.push(covers);
     }
 
+    /// [`remove_where`](Self::remove_where) for a filter that names every key the filters recorded
+    /// before it named, such as one over a breaker's cumulative released guard: it replaces them,
+    /// so a copy applies one filter however many releases came between copies.
+    pub(crate) fn remove_where_superseding(&mut self, covers: KeyFilter) {
+        self.removed_where.clear();
+        self.remove_where(covers);
+    }
+
     /// Record that the unkeyed part changed.
     pub(crate) fn change_unkeyed(&mut self) {
         self.unkeyed = true;
