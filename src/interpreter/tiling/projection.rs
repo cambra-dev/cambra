@@ -73,10 +73,9 @@ pub enum Projection {
 fn tagged_at(keys: &Predicate, depth: usize, tag: &FieldKey) -> Predicate {
     match keys {
         _ if keys.is_false() => Predicate::False,
-        Predicate::Or(arms) if depth > 0 => arms
-            .iter()
-            .map(|arm| tagged_at(arm, depth, tag))
-            .fold(Predicate::False, |all, arm| all.union(&arm)),
+        Predicate::Or(arms) if depth > 0 => {
+            arms.iter().map(|arm| tagged_at(arm, depth, tag)).collect()
+        }
         Predicate::Qualified { enclosing, here } if depth > 0 => {
             Predicate::qualified(tagged_at(enclosing, depth - 1, tag), (**here).clone())
         }
@@ -1082,7 +1081,7 @@ pub(crate) fn beneath_keys(paths: &Predicate, keys: &Predicate, relative: usize)
         Predicate::Or(arms) => arms
             .iter()
             .map(|arm| beneath_keys(arm, keys, relative))
-            .fold(Predicate::False, |all, arm| all.union(&arm)),
+            .collect(),
         _ if relative == 0 => Predicate::qualified(keys.clone(), paths.clone()),
         Predicate::Qualified { enclosing, here } => Predicate::qualified(
             beneath_keys(enclosing, keys, relative - 1),
@@ -1299,7 +1298,7 @@ fn every_key_beneath(keys: &Predicate) -> Option<Predicate> {
             }
             _ => None,
         })
-        .try_fold(Predicate::False, |all, arm| Some(all.union(&arm?)))
+        .collect()
 }
 
 /// The guard naming the keys of `level` that `keys` admits, in the spelling
@@ -1323,7 +1322,7 @@ fn through_at(keys: &Predicate, from: CurryLevel, to: CurryLevel) -> Predicate {
             _ => arms_of(keys)
                 .iter()
                 .map(|arm| up(arm.split_qualification().0, levels - 1))
-                .fold(Predicate::False, |all, arm| all.union(&arm)),
+                .collect(),
         }
     }
     up(keys, from.index() - to.index())
@@ -1368,7 +1367,7 @@ fn within_paths(stated: &Predicate, keys: &Predicate, level: usize, depth: usize
         Predicate::Or(arms) => arms
             .iter()
             .map(|arm| within_paths(arm, keys, level, depth))
-            .fold(Predicate::False, |all, arm| all.union(&arm)),
+            .collect(),
         at_level if depth == level => {
             assert!(
                 depth > 0 || !at_level.qualifies(),

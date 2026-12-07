@@ -1158,9 +1158,7 @@ fn whole_pair_rows(guard: TileGuard, depth: usize, level: usize, empty: &TileGua
 /// The keys `guard`, in canonical form, names at `depth` codomain steps.
 fn keys_at(guard: &TileGuard, depth: usize) -> Predicate {
     match guard {
-        TileGuard::Or(arms) => arms
-            .iter()
-            .fold(Predicate::False, |acc, arm| acc.union(&keys_at(arm, depth))),
+        TileGuard::Or(arms) => arms.iter().map(|arm| keys_at(arm, depth)).collect(),
         TileGuard::Function(FunctionGuard::Codomain(inner)) if depth > 0 => {
             keys_at(inner, depth - 1)
         }

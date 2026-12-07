@@ -281,6 +281,12 @@ pub enum Prefix {
     All,
 }
 
+impl FromIterator<Predicate> for Predicate {
+    fn from_iter<I: IntoIterator<Item = Predicate>>(values: I) -> Self {
+        Self::union_all(values.into_iter().collect())
+    }
+}
+
 impl Predicate {
     /// This region as a prefix of the domain `extent`, or `None` where it is not one: where a
     /// position it does not hold lies below one it holds.
@@ -366,6 +372,13 @@ impl Predicate {
                 Self::normalize_changes(t.products().into_iter().map(|p| (p, true))),
             ),
             _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
+
+    fn arms_or_self(&self) -> &[Self] {
+        match self {
+            Self::Or(arms) => arms,
+            one => std::slice::from_ref(one),
         }
     }
 
@@ -977,7 +990,7 @@ impl Predicate {
             Predicate::Or(arms) => arms
                 .iter()
                 .map(|arm| arm.qualified_by(rows, depth))
-                .fold(Predicate::False, |all, one| all.union(&one)),
+                .collect(),
             Predicate::Qualified { enclosing, here } => {
                 assert!(
                     depth > 0,
@@ -1012,7 +1025,7 @@ impl Predicate {
             Predicate::Or(arms) => arms
                 .iter()
                 .map(|arm| arm.with_component_restated(level, at, restate))
-                .fold(Predicate::False, |all, one| all.union(&one)),
+                .collect(),
             _ if at == level => {
                 let (enclosing, here) = self.split_qualification();
                 Predicate::qualified(enclosing.clone(), restate(here))
@@ -1037,7 +1050,7 @@ impl Predicate {
             Predicate::Or(arms) => arms
                 .iter()
                 .map(|arm| arm.with_level_inserted(level, at))
-                .fold(Predicate::False, |all, one| all.union(&one)),
+                .collect(),
             Predicate::Qualified { enclosing, here } => {
                 let enclosing = match at == level {
                     true => Predicate::qualified((**enclosing).clone(), Predicate::True),
@@ -1054,9 +1067,10 @@ impl Predicate {
     /// arm admits anything there. `None` where an arm names particular values at `at`.
     pub(crate) fn without_open_level(&self, level: usize, at: usize) -> Option<Predicate> {
         match self {
-            Predicate::Or(arms) => arms.iter().try_fold(Predicate::False, |all, arm| {
-                Some(all.union(&arm.without_open_level(level, at)?))
-            }),
+            Predicate::Or(arms) => arms
+                .iter()
+                .map(|arm| arm.without_open_level(level, at))
+                .collect(),
             Predicate::Qualified { enclosing, here } => {
                 let enclosing = match level - 1 == at {
                     true => match &**enclosing {
@@ -1089,7 +1103,7 @@ impl Predicate {
             Predicate::Or(arms) => arms
                 .iter()
                 .map(|arm| arm.with_levels_paired(level, at, fields))
-                .fold(Predicate::False, |all, one| all.union(&one)),
+                .collect(),
             _ if at + 1 == level => {
                 // The last two components merge: this level's keys pair with the level
                 // above's, which is the enclosing statement's last component.
@@ -1128,7 +1142,7 @@ impl Predicate {
             Predicate::Or(arms) => arms
                 .iter()
                 .map(|arm| arm.with_levels_unpaired(level, at, fields))
-                .fold(Predicate::False, |all, one| all.union(&one)),
+                .collect(),
             _ if at == level => {
                 // The last component is the pair: its outer half extends the enclosing path, and
                 // its inner half is the component that now comes last. A union of componentwise
@@ -1151,7 +1165,7 @@ impl Predicate {
                             split.remove(fields.1).unwrap(),
                         )
                     })
-                    .fold(Predicate::False, |all, one| all.union(&one))
+                    .collect()
             }
             Predicate::Qualified { enclosing, here } => Predicate::qualified(
                 enclosing.with_levels_unpaired(level - 1, at, fields),
@@ -1207,18 +1221,15 @@ impl Predicate {
         if covered.is_false() {
             return None;
         }
-        let arms: Vec<&Predicate> = match self {
-            Predicate::Or(arms) => arms.iter().collect(),
-            one => vec![one],
-        };
-        let kept: Vec<Predicate> = arms
+        let kept: Vec<Predicate> = self
+            .arms_or_self()
             .iter()
             .map(|arm| match arm {
                 Predicate::Qualified { enclosing, here } => {
                     Predicate::qualified(enclosing.minus(&covered), (**here).clone())
                 }
                 _ if covered.subsumes(&Predicate::True) => Predicate::False,
-                unqualified => (*unqualified).clone(),
+                unqualified => unqualified.clone(),
             })
             .filter(|arm| !arm.is_false())
             .collect();
@@ -1238,7 +1249,7 @@ impl Predicate {
             .iter()
             .enumerate()
             .map(|(level, whole)| whole.descend(depth - 1 - level))
-            .fold(Predicate::False, |all, region| all.union(&region))
+            .collect()
     }
 
     /// The predicate admitting exactly `set`, in canonical form.
@@ -1280,16 +1291,13 @@ impl Predicate {
     /// united. A whole child domain closes its enclosing row, so a reader uniting statements made
     /// at the level beneath reads them there.
     pub(crate) fn rows_whole_beneath(&self) -> Predicate {
-        let arms: Vec<&Predicate> = match self {
-            Predicate::Or(arms) => arms.iter().collect(),
-            one => vec![one],
-        };
         // Unqualified child keys count toward the completion of every row.
         let shared_keys = self.unqualified_arms();
         if shared_keys.is_true() {
             return Predicate::True;
         }
-        let qualified: Vec<(&Predicate, &Predicate)> = arms
+        let qualified: Vec<(&Predicate, &Predicate)> = self
+            .arms_or_self()
             .iter()
             .filter_map(|arm| match arm {
                 Predicate::Qualified { enclosing, here } => Some((&**enclosing, &**here)),
@@ -2180,6 +2188,29 @@ mod tests {
         assert_eq!(only(1).with_component_restated(0, 0, &bump), only(5));
         // An unqualified statement of a deeper level names no key of the component.
         assert_eq!(only(0).with_component_restated(1, 0, &bump), only(0));
+    }
+
+    #[test]
+    fn releasing_the_same_paired_paths_twice_keeps_the_same_region() {
+        let fields = ("_0", "_1");
+        let paths = Predicate::union_all(vec![
+            Predicate::exactly(&under(7, 2)),
+            Predicate::exactly(&under(7, 4)),
+            Predicate::exactly(&under(9, 4)),
+        ]);
+        let paired = paths.with_levels_paired(1, 0, fields);
+        assert!(paired.contains(&pair(7, 2)));
+        assert!(paired.contains(&pair(7, 4)));
+        assert!(paired.contains(&pair(9, 4)));
+        assert!(!paired.contains(&pair(9, 2)));
+        let released = paired.with_levels_unpaired(0, 0, fields);
+        assert!(same_region(&released, &paths));
+        let replay = released.with_levels_paired(1, 0, fields);
+        assert_eq!(paired.union(&replay), paired);
+        assert_eq!(
+            released.union(&replay.with_levels_unpaired(0, 0, fields)),
+            released
+        );
     }
 
     /// `beneath` and `within` are inverse, at the group's own level and deeper.

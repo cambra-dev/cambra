@@ -812,9 +812,7 @@ fn rows_reached(region: &Projection, at: CurryLevel) -> Option<crate::interprete
         Projection::Everything => Some(Predicate::True),
         Projection::Nothing => Some(Predicate::False),
         Projection::Fields { .. } | Projection::Arms(_) => None,
-        Projection::Or(arms) => arms.iter().try_fold(Predicate::False, |rows, arm| {
-            Some(rows.union(&rows_reached(arm, at)?))
-        }),
+        Projection::Or(arms) => arms.iter().map(|arm| rows_reached(arm, at)).collect(),
         Projection::Keys { level, keys } | Projection::Within { level, keys, .. } => {
             match *level > at {
                 true => rows_reached(
@@ -1150,10 +1148,7 @@ fn outermost_keys(
     use crate::interpreter::Predicate;
     match keys {
         _ if levels == 0 => keys.clone(),
-        Predicate::Or(arms) => arms
-            .iter()
-            .map(|arm| outermost_keys(arm, levels))
-            .fold(Predicate::False, |all, arm| all.union(&arm)),
+        Predicate::Or(arms) => arms.iter().map(|arm| outermost_keys(arm, levels)).collect(),
         Predicate::Qualified { enclosing, .. } => outermost_keys(enclosing, levels - 1),
         _ => Predicate::True,
     }
@@ -1186,9 +1181,7 @@ fn paths_at(region: &Projection, to: CurryLevel) -> Option<crate::interpreter::P
         }
         Projection::Within { .. } => return None,
         Projection::Or(arms) => {
-            return arms.iter().try_fold(Predicate::False, |paths, arm| {
-                Some(paths.union(&paths_at(arm, to)?))
-            });
+            return arms.iter().map(|arm| paths_at(arm, to)).collect();
         }
         Projection::Everything => return Some(Predicate::True),
         Projection::Nothing => return Some(Predicate::False),

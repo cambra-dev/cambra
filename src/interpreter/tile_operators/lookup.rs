@@ -945,12 +945,8 @@ fn moved_beneath_rows(pred: &Predicate, depth: usize, reads: &[ValueRead]) -> Pr
     };
     let (qualified, everywhere): (Vec<&Predicate>, Vec<&Predicate>) =
         arms.into_iter().partition(|arm| arm.qualifies());
-    let everywhere = everywhere
-        .into_iter()
-        .fold(Predicate::False, |all, arm| all.union(arm));
-    let qualified = qualified
-        .iter()
-        .fold(Predicate::False, |all, arm| all.union(arm));
+    let everywhere = everywhere.into_iter().cloned().collect::<Predicate>();
+    let qualified = qualified.into_iter().cloned().collect::<Predicate>();
     restate_value_reads(&qualified, depth, reads, everywhere)
 }
 

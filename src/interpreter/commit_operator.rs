@@ -699,7 +699,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             .map(|(row, engine)| {
                 Predicate::qualified(Predicate::exactly(row), engine.frontier_predicate(&domain))
             })
-            .fold(Predicate::False, |all, one| all.union(&one)),
+            .collect::<Predicate>(),
     };
     let mut seed_fields = HashMap::with_capacity(logs.len());
     let state = logs
@@ -4856,15 +4856,16 @@ impl StoreDenseReadProducer {
             by_frontier
                 .into_iter()
                 .map(|(frontier, keys)| {
-                    let rows = keys.into_iter().fold(Predicate::False, |all, key| {
-                        all.union(&Predicate::point(key))
-                    });
+                    let rows = keys
+                        .into_iter()
+                        .map(Predicate::point)
+                        .collect::<Predicate>();
                     Predicate::qualified(
                         rows,
                         Predicate::at_or_below_in(frontier.value().clone(), &self.domain),
                     )
                 })
-                .fold(Predicate::False, |all, one| all.union(&one)),
+                .collect::<Predicate>(),
             BitSet::new(),
         );
         let mut tile = Tile::data_function(
@@ -6495,7 +6496,7 @@ impl InductionDriverProducer {
         // statement read at the paths beneath it, completeness being downward-closed.
         let settled = (0..=levels_above)
             .map(|level| source_complete_at(CurryLevel::new(level)).descend(levels_above - level))
-            .fold(Predicate::False, |all, level| all.union(&level));
+            .collect::<Predicate>();
         // A position is emitted only inside the region `asked` names, keys of the positions' own
         // level read on the position's path. An inline query asks for everything; a loop run in rounds
         // asks for one position per round, and a round at a row of a nested loop emits none.
@@ -7012,9 +7013,8 @@ impl TransactDriverProducer {
                 .source
                 .items
                 .keys()
-                .fold(Predicate::False, |pending, path| {
-                    pending.union(&Predicate::point(path[0].clone()))
-                });
+                .map(|path| Predicate::point(path[0].clone()))
+                .collect::<Predicate>();
             // A terminal tile decides the entire key universe. Until this drive is exhausted,
             // release only its held absent keys: releasing the complement of pending items would
             // become universal on the last ack, before a pull observes exhaustion. Registration
@@ -7024,9 +7024,8 @@ impl TransactDriverProducer {
                     .source
                     .held
                     .iter()
-                    .fold(Predicate::False, |held, path| {
-                        held.union(&Predicate::point(path[0].clone()))
-                    })
+                    .map(|path| Predicate::point(path[0].clone()))
+                    .collect::<Predicate>()
             } else {
                 source_complete
             };
