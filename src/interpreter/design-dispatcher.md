@@ -151,7 +151,8 @@ its emitted cursor and window. Each store retains its seeds, decisions and front
 driver can resume waiting for its last emitted position to be decided.
 
 To reconstruct runnable work, retained breakers publish what they still hold and sources announce
-what they have yielded. Each breaker filters input announcements by its own releases. Dispatcher
+what they have yielded. A recovered finite run publishes retained output before its first claim too.
+Each breaker filters input announcements by its own releases. Dispatcher
 queue history is not transferred between versions. Compilation and state inheritance decide which
 producers survive a reload; source retention alone does not guarantee that a rebuilt reader can
 reconstruct an already reclaimed prefix. Those rules belong to
