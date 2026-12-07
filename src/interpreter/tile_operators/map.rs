@@ -1126,7 +1126,9 @@ impl MapResultToConstProducer {
             };
             *out_stated = stated.clone();
         }
-        self.open_live_rows(&Self::live_paths(input, self.level), &mut out);
+        if !input.is_empty() {
+            self.open_live_rows(&Self::live_paths(input, self.level), &mut out);
+        }
         out
     }
 
