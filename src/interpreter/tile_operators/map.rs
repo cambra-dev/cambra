@@ -1288,22 +1288,18 @@ impl MapResultToConstProducer {
         // A collection constant repeated down a column states each copy's completeness without
         // knowing which row holds it, so it is qualified by the rows that do
         // (`src/interpreter/design-operators.md`, "The completeness contract").
-        let held = self
-            .level
-            .enclosing()
-            .map(|rows| input_tile.paths_predicate(rows));
         // Stated over tiles rather than columns: `Replace` never reads the values, and the
         // two `Zip` modes pair with them whatever they carry — a level included, which a
         // column has nowhere to put.
         let mut output = input_tile;
         output.unfollow_values_at(self.level);
-        let slot = output.values_at_mut(self.level);
-        let values = std::mem::replace(slot, Tile::Scalar(ColumnValue::Units(0)));
+        let values = output.values_at_mut(self.level).take();
         let mut const_tile = repeat_tile(constant_tile, values.rows());
-        if let Some(held) = &held {
-            const_tile.map_level_predicates(&mut |depth, pred| pred.qualified_by(held, depth));
+        if let Some(level) = self.level.enclosing() {
+            const_tile
+                .qualify_under_rows(&std::cell::LazyCell::new(|| output.paths_predicate(level)));
         }
-        *slot = match mode {
+        *output.values_at_mut(self.level) = match mode {
             MapResultToConstMode::Replace => const_tile,
             MapResultToConstMode::ZipLeft => Tile::tuple(vec![const_tile, values]),
             MapResultToConstMode::ZipRight => Tile::tuple(vec![values, const_tile]),
@@ -1741,24 +1737,22 @@ impl TileProducer for MapResultWithSourceProducer {
                 .unwrap()
                 .reclaim(&self.obsolete_guard(), &Predicate::False);
         }
-        let fields = &self.fields;
         let values_at = CurryLevel::values_of(self.input.tiling());
-        let rows = values_at.enclosing().map(|level| {
-            input_tile
-                .paths_at(level)
-                .iter()
-                .fold(Predicate::False, |rows, path| {
-                    rows.union(&Predicate::exactly(path))
-                })
-        });
-        let mut tile = process_tile_result(self.tiling(), input_tile, move |codomain| {
-            source.get_fields(codomain, fields)
-        });
-        if let Some(rows) = rows {
-            tile.values_at_mut(values_at)
-                .map_level_predicates(&mut |depth, pred| pred.qualified_by(&rows, depth));
+        let keys = std::mem::replace(
+            input_tile.values_at_mut(values_at),
+            Tile::Scalar(ColumnValue::Units(0)),
+        );
+        let mut values = column_value_to_tile(
+            source.get_fields(keys, &self.fields),
+            self.tiling().values_at(values_at),
+        );
+        if let Some(level) = values_at.enclosing() {
+            values.qualify_under_rows(&std::cell::LazyCell::new(|| {
+                input_tile.paths_predicate(level)
+            }));
         }
-        tile
+        *input_tile.values_at_mut(values_at) = values;
+        input_tile
     }
 
     fn release_impl(&self, _obsolete_guard: TileGuard) {
@@ -4309,6 +4303,62 @@ mod source_projection_tests {
             },
             pulled,
         )
+    }
+
+    #[test]
+    fn an_empty_source_collection_closes_only_beneath_the_fetched_parent() {
+        use crate::ccl::Type;
+        let uint = Extent::Base(BaseType::UInt);
+        let ty = Type::Base(BaseType::UInt);
+        let orders = Extent::Function {
+            domain: Box::new(uint.clone()),
+            codomain: Box::new(uint.clone()),
+        };
+        let source =
+            TestDataSource::new("orders", Type::data_fun(ty.clone(), ty), orders.clone()).runtime();
+        source
+            .write()
+            .unwrap()
+            .add_data(&[(Value::UInt(0), Value::Function(vec![]))]);
+
+        // Both parents refer to source row 0. Only customer 7 is in this read.
+        let positions = Tile::data_function(
+            Tile::from_uints(vec![7, 9]),
+            Box::new(Tile::from_uints(vec![0, 0])),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let (input, _, _) = ProjectionSpy::new(
+            positions,
+            Tiling::data_function(uint.clone(), Tiling::cells(uint.clone())),
+        );
+        let out = Tiling::data_function(uint, Tiling::from_extent(&orders));
+        let mut read = MapResultWithSourceProducer::new(
+            ProducerBase::unowned(MapResultWithSourceProducer::alloc_id(), &out),
+            Box::new(input),
+            source,
+            vec![],
+            None,
+        );
+        let answer = read.read_in_pipeline(keys_between(7, 7));
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = answer
+        else {
+            panic!("expected customer rows")
+        };
+        assert_eq!(*domain, Tile::from_uints(vec![7]));
+        let Tile::DataFunction {
+            domain,
+            domain_predicate,
+            ..
+        } = *codomain
+        else {
+            panic!("expected orders")
+        };
+        assert!(domain.is_empty());
+        assert!(domain_predicate.within(&[Value::UInt(7)], 0).is_true());
+        assert!(domain_predicate.within(&[Value::UInt(9)], 0).is_false());
     }
 
     #[test]
