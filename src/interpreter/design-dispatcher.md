@@ -114,15 +114,15 @@ final answer at completion. A live main output emits package answers as they arr
 completion when its sources close. Main-output packages are not ordered. Returning several tiles
 does not change the collection's value or imply an order among its elements.
 
-A sink and a main output are handed only live rows (`sinks::live_rows`). The breaker releases the
+A sink and a main output are sent only live rows (`sinks::live_rows`). The breaker releases the
 producer at the answer's `to_guard` first, which names every key the answer marks and states
 complete, and then removes the marked keys (`Tile::compact`). Removing the keys leaves whether the
 answer is terminal unchanged, because an operator that marks a key it rejects also states that key
 complete (`Tile::reject_keys`). `sinks::live_rows` checks this in a debug build.
 
-Every sink reads each row it is handed. `Collected`, which `Run.main` reads, and the binary's
+Every sink reads each row it is sent. `Collected`, which `Run.main` reads, and the binary's
 `PrintedMain` would therefore print a marked key. `TestSink` and the HTTP sink check in a debug
-build, as each tile is handed to them, that it marks no row.
+build, as each tile is sent to them, that it marks no row.
 
 The binary runs every program through the dispatcher, including under `--inspect` and `--control`.
 `CAMBRA_MORSEL_ROWS` selects a positive morsel size, defaulting to 65,536. Compilation builds the
@@ -300,10 +300,11 @@ Four records are authoritative:
 - **Queue history.** A queue holds its ready packages and those in flight, and counts the packages
   reserved and acknowledged. It keeps no region history and refuses no package as a repeat. In a
   debug build it also records the union of the acknowledged guards for the finish check.
-- **Release.** `Breaker::input_released` names what the breaker has released of its input. A
-  breaker releases what its input stated complete. In a debug build, a pipeline's finish fails
-  unless that release covers every guard the pipeline acknowledged (`finish_pipeline`): a region
-  acknowledged and not released holds cells that never arrived.
+- **Release.** `Breaker::input_released` names what the breaker has released of its input. For a
+  sink it includes what the sink holds until it is durably sent, which the sink's releases to its
+  producer lag (`SinkBreaker`). A breaker releases what its input stated complete. In a debug
+  build, a pipeline's finish fails unless that release covers every guard the pipeline acknowledged
+  (`finish_pipeline`): a region acknowledged and not released holds cells that never arrived.
 
 Transaction writers retain pending attempts. An induction driver advances its own cursor on input
 notifications. A delayed body input wakes the pipeline that reads it.
