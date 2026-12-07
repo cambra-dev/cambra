@@ -2263,8 +2263,7 @@ pub(crate) fn startup_push(
 ) -> Option<(SharedConsumer, Projection)> {
     let (reader, mut pending) = producer.startup_reader()?;
     if let Some(region) = tables.iter().find_map(|table| table.for_reader(&reader)) {
-        let released = Projection::keys_named_whole(&producer.obsolete_guard(), producer.tiling());
-        pending = pending.union(&region.minus(&released));
+        pending = pending.union(&region.held(&producer.obsolete_guard(), producer.tiling()));
     }
     (pending != Projection::Nothing).then_some((reader, pending))
 }

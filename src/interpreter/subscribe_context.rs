@@ -1,6 +1,8 @@
 //! What a `TileOperator::subscribe` records about the producers it builds.
 
-use super::{Consumer, Projection, SharedConsumer, SourceRegistry, value_probe::ProbeSlot};
+use super::{
+    Consumer, Projection, SharedConsumer, SourceRegistry, TileGuard, Tiling, value_probe::ProbeSlot,
+};
 use std::{
     collections::HashMap,
     sync::{Arc, Weak},
@@ -9,7 +11,30 @@ use std::{
 #[derive(Clone)]
 struct InitialPush {
     reader: Weak<dyn Consumer>,
-    region: Projection,
+    region: StartupRegion,
+}
+
+/// A whole-record reader can use its initial wake only while every field remains held.
+#[derive(Clone)]
+pub(crate) enum StartupRegion {
+    Keys(Projection),
+    WholeRecord,
+}
+
+impl From<Projection> for StartupRegion {
+    fn from(region: Projection) -> Self {
+        Self::Keys(region)
+    }
+}
+
+impl StartupRegion {
+    pub(crate) fn held(&self, released: &TileGuard, tiling: &Tiling) -> Projection {
+        match self {
+            Self::Keys(region) => region.minus(&Projection::keys_named_whole(released, tiling)),
+            Self::WholeRecord if released.is_empty() => Projection::Everything,
+            Self::WholeRecord => Projection::Nothing,
+        }
+    }
 }
 
 /// Initial pushes handed to the planner during subscription. Compiled versions share
@@ -19,13 +44,13 @@ struct InitialPush {
 pub(crate) struct StartupPushes(Arc<HashMap<usize, InitialPush>>);
 
 impl StartupPushes {
-    pub(crate) fn record(&mut self, reader: &SharedConsumer, region: Projection) {
+    pub(crate) fn record(&mut self, reader: &SharedConsumer, region: impl Into<StartupRegion>) {
         let key = Arc::as_ptr(reader) as *const () as usize;
         let old = Arc::make_mut(&mut self.0).insert(
             key,
             InitialPush {
                 reader: Arc::downgrade(reader),
-                region,
+                region: region.into(),
             },
         );
         debug_assert!(
@@ -34,7 +59,7 @@ impl StartupPushes {
         );
     }
 
-    pub(crate) fn for_reader(&self, reader: &SharedConsumer) -> Option<&Projection> {
+    pub(crate) fn for_reader(&self, reader: &SharedConsumer) -> Option<&StartupRegion> {
         self.0
             .get(&(Arc::as_ptr(reader) as *const () as usize))
             .map(|push| &push.region)

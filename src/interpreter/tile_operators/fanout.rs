@@ -163,14 +163,12 @@ struct Subscription {
     history: Option<Box<ReaderHistory>>,
 }
 
-/// How this reader receives pushes. A whole reader that joins a ready record
-/// also has a startup delivery, until it releases the record.
+/// Which live input deliveries can wake this reader.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Delivery {
     PullOnly,
     Fields,
     Whole,
-    InheritWhole,
 }
 
 impl Subscription {
@@ -625,7 +623,7 @@ impl FanOutShared {
                     && match s.delivery {
                         Delivery::PullOnly => false,
                         Delivery::Fields => true,
-                        Delivery::Whole | Delivery::InheritWhole => whole_ready,
+                        Delivery::Whole => whole_ready,
                     }
                     && !(delivery && self.reentrancy.is_some() && s.reads_final_value())
             })
@@ -1172,7 +1170,13 @@ impl FanOutSlot {
         // Register the consumer and reserve its release-guard slot. The slot
         // number lives in the cell the producer holds, so `compact` can renumber.
         let slot = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (seed, inherited, should_subscribe, startup) = {
+        let delivery = match (&self.hold, read) {
+            (FanHold::Recurrence { .. }, _) => Delivery::PullOnly,
+            (_, RecordRead::Fields) => Delivery::Fields,
+            (_, RecordRead::Whole) => Delivery::Whole,
+        };
+        let consumer: SharedConsumer = Arc::from(consumer);
+        let (seed, inherited, should_subscribe, startup, mut whole_ready) = {
             let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
             slot.store(shared.slots.len(), std::sync::atomic::Ordering::Relaxed);
             let previous = self
@@ -1203,27 +1207,21 @@ impl FanOutSlot {
                     position: previous.and_then(|(_, history)| history.position.clone()),
                 })
             });
-            let ready = shared
-                .pending_fields
-                .as_ref()
-                .is_some_and(PendingRecordFields::is_ready);
-            let delivery = match (&self.hold, read) {
-                (FanHold::Recurrence { .. }, _) => Delivery::PullOnly,
-                (_, RecordRead::Fields) => Delivery::Fields,
-                (_, RecordRead::Whole) if ready => Delivery::InheritWhole,
-                (_, RecordRead::Whole) => Delivery::Whole,
-            };
-            let consumer: SharedConsumer = Arc::from(consumer);
+            let whole_ready = delivery == Delivery::Whole
+                && shared
+                    .pending_fields
+                    .as_ref()
+                    .is_some_and(PendingRecordFields::is_ready);
             // The snapshot and membership must agree. Interpret the immutable snapshot
             // after unlocking, including for a nested store with many closed rows.
             let startup = shared
                 .reentrancy
                 .as_ref()
-                .map(|store| (consumer.clone(), Arc::clone(&store.cached_tile)));
+                .map(|store| Arc::clone(&store.cached_tile));
             shared.slots.push(Subscription {
                 delivery,
                 subscriber: Arc::downgrade(&slot),
-                consumer,
+                consumer: consumer.clone(),
                 release: seed.clone(),
                 history,
             });
@@ -1233,13 +1231,13 @@ impl FanOutSlot {
                     .reentrancy
                     .as_mut()
                     .is_none_or(|re| !std::mem::replace(&mut re.subscribing_inner, true));
-            (seed, inherited, attach, startup)
+            (seed, inherited, attach, startup, whole_ready)
         };
 
-        if let Some((reader, snapshot)) = startup {
+        if let Some(snapshot) = startup {
             crate::interpreter::commit_operator::register_store_startup(
                 cx,
-                &reader,
+                &consumer,
                 &snapshot,
                 self.tiling().levels(),
             );
@@ -1273,13 +1271,7 @@ impl FanOutSlot {
             let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
             if let (Some(pending), Some(after)) = (&mut shared.pending_fields, after) {
                 pending.0.retain(|path| after.0.contains(path));
-                if pending.is_ready() {
-                    let subscriber =
-                        &mut shared.slots[slot.load(std::sync::atomic::Ordering::Relaxed)];
-                    if subscriber.delivery == Delivery::Whole {
-                        subscriber.delivery = Delivery::InheritWhole;
-                    }
-                }
+                whole_ready |= delivery == Delivery::Whole && pending.is_ready();
             }
             let (held, cell) = match shared.reentrancy.is_some() {
                 true => {
@@ -1301,6 +1293,11 @@ impl FanOutSlot {
                 });
             }
             // `_guard` drops here, resetting `subscribing_inner`.
+        }
+
+        if whole_ready {
+            cx.startup
+                .record(&consumer, crate::interpreter::StartupRegion::WholeRecord);
         }
 
         // The fan-out's own id rather than a fresh one, so every slot's
@@ -1383,9 +1380,6 @@ impl TileProducer for FanOutProducer {
         let shared = self.shared();
         let shared = shared.read().unwrap_or_else(PoisonError::into_inner);
         let slot = &shared.slots[self.index()];
-        if slot.delivery == Delivery::InheritWhole && slot.release.is_empty() {
-            return Some((slot.consumer.clone(), Projection::Everything));
-        }
         let inherited = slot
             .history
             .as_ref()
@@ -2425,8 +2419,20 @@ mod tests {
         );
         let (mut first, first_wakes) = subscribe_whole(&mut cx);
         let (mut second, second_wakes) = subscribe_whole(&mut cx);
-        assert!(inherited_completion(first.as_ref()).is_none());
-        assert!(inherited_completion(second.as_ref()).is_none());
+        assert!(
+            crate::interpreter::dispatcher::startup_push(
+                first.as_ref(),
+                std::slice::from_ref(&cx.startup)
+            )
+            .is_none()
+        );
+        assert!(
+            crate::interpreter::dispatcher::startup_push(
+                second.as_ref(),
+                std::slice::from_ref(&cx.startup)
+            )
+            .is_none()
+        );
         // Planning may walk b's route before b actually delivers.
         test_helpers::subscribed(&wake_b).notify(&Projection::Everything, &mut Landing::route());
         notify_input(&wake_a, &Projection::Everything);
@@ -2450,7 +2456,13 @@ mod tests {
         let all = fan.tiling().universal_guard();
         for reader in [&mut first, &mut second] {
             assert_eq!(reader.read_in_pipeline(all.clone()), expected);
-            assert!(inherited_completion(reader.as_ref()).is_none());
+            assert!(
+                crate::interpreter::dispatcher::startup_push(
+                    reader.as_ref(),
+                    std::slice::from_ref(&cx.startup)
+                )
+                .is_none()
+            );
         }
         let pipeline = PipelineId(0);
         let mut late = fan.slot().subscribe_record(
@@ -2459,9 +2471,12 @@ mod tests {
             &mut cx,
         );
         let plan = Dispatcher::new(vec![vec![]], 1);
-        let pending = inherited_completion(late.as_ref())
-            .into_iter()
-            .collect::<Vec<_>>();
+        let pending = crate::interpreter::dispatcher::startup_push(
+            late.as_ref(),
+            std::slice::from_ref(&cx.startup),
+        )
+        .into_iter()
+        .collect::<Vec<_>>();
         let starts = Landing::inherited_arrivals(&plan, &pending);
         assert_eq!(starts.len(), 1);
         assert_eq!(starts[0].pipeline, pipeline);
@@ -2469,8 +2484,23 @@ mod tests {
         assert_eq!(late.read_in_pipeline(starts[0].guard.clone()), expected);
         assert_eq!(first_wakes.take(), Projection::Nothing);
         assert_eq!(second_wakes.take(), Projection::Nothing);
+        late.release(Projection::of_field("a", Projection::Everything).guard(fan.tiling()));
+        assert!(
+            crate::interpreter::dispatcher::startup_push(
+                late.as_ref(),
+                std::slice::from_ref(&cx.startup)
+            )
+            .is_none(),
+            "a partial record cannot wake a whole reader"
+        );
         late.release(all);
-        assert!(inherited_completion(late.as_ref()).is_none());
+        assert!(
+            crate::interpreter::dispatcher::startup_push(
+                late.as_ref(),
+                std::slice::from_ref(&cx.startup)
+            )
+            .is_none()
+        );
     }
 
     /// Registration overlaps publication: the store already selected its recipients, but none
@@ -2601,7 +2631,12 @@ mod tests {
                 .slot()
                 .subscribe_record(RecordRead::Whole, Box::new(|| {}), &mut cx);
         assert_eq!(
-            inherited_completion(late.as_ref()).unwrap().1,
+            crate::interpreter::dispatcher::startup_push(
+                late.as_ref(),
+                std::slice::from_ref(&cx.startup)
+            )
+            .unwrap()
+            .1,
             Projection::Everything
         );
         assert!(
