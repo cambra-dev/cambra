@@ -1233,9 +1233,7 @@ An input states a deleted row complete or withholds it, so a consumer's release 
 (`compact_answer`). A non-breaker can also release a region from state it built on a pull, such
 as a `Converse` group by value. No record holds that release. A recovered holder can therefore
 keep a region its gate passed on before the crash until a later release covers it. A
-`Converse` releases such a region again at its first release after a pull that reads it. The
-module documentation of `src/interpreter/durability/mod.rs` names a run where no breaker's or
-root's release covers a `Converse` release.
+`Converse` releases such a region again at its first release after a pull that reads it.
 
 A breaker's record can be older than its reader's, since each breaker's record is copied on its own.
 A `RekeySorted` recovered from such a record reads a row again under a key that its reader's
