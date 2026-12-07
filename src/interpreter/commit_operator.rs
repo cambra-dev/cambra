@@ -54,6 +54,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound::{Excluded, Unbounded};
 
 use crate::ccl::{F_WRITES, Label};
+use crate::interpreter::tile_operators::checkpoint;
+use crate::interpreter::tile_operators::{DecodedParts, KeyedParts, Part};
 use crate::interpreter::{
     BaseType, ColumnValue, Consumer, CurryLevel, Extent, FunctionGuard, Path, Position, Predicate,
     Projection, Restates, SharedConsumer, SubscribeContext, Tile, TileGuard, Tiling, Value,
@@ -128,7 +130,7 @@ pub enum CommitOutcome {
 /// **Allocate-on-validate**: a tick is consumed only by a valid proposal, whatever it
 /// writes, so the timestamp domain is dense and a stale proposal leaves no trace. Validates
 /// the read set with backward validation against each key's changelog.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CommitEngine {
     /// The store's value before any change: every key's initial value. Held beside
     /// the changelog rather than at a position of it, because a position-keyed
@@ -1012,12 +1014,12 @@ impl Checkpointed for InductionStoreProducer {
     /// The engines, what the body stated complete, the position a predecessor reached, and whether
     /// a step has rendered the store. The rendered store is not copied: restore renders it again
     /// from the engines.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_unkeyed(&self) -> Vec<u8> {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
+        checkpoint::encode(
             &self.name(),
             &InductionStoreCheckpoint {
                 resumed_after: self.resumed_after.clone(),
@@ -1034,10 +1036,15 @@ impl Checkpointed for InductionStoreProducer {
     /// Installs the engines and, for a store a step had opened, renders it and publishes the
     /// rendering through its cyclic fan-out, as a step does, so the operators in its cycle read
     /// what the store held.
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
-            InductionStoreCheckpoint,
-        >(&self.name(), state);
+    fn decode_parts(&self, state: &[u8], keyed: KeyedParts) -> Result<DecodedParts, String> {
+        checkpoint::unkeyed_only(&self.name(), &keyed)?;
+        Ok(Box::new(
+            checkpoint::try_decode::<InductionStoreCheckpoint>(&self.name(), state)?,
+        ))
+    }
+
+    fn install_parts(&self, decoded: DecodedParts) {
+        let saved: InductionStoreCheckpoint = checkpoint::decoded(&self.name(), decoded);
         // Set at construction from the compiled program, so the recompiled store holds it already.
         assert_eq!(
             self.resumed_after,
@@ -1066,6 +1073,11 @@ impl Checkpointed for InductionStoreProducer {
             );
             state.breaker.publish(&Issued::initial(), tile);
         }
+    }
+
+    /// The engines hold maps, which encode in their iteration order.
+    fn same_part(&self, _part: &Part, a: &[u8], b: &[u8]) -> bool {
+        checkpoint::same_decoded::<InductionStoreCheckpoint>(&self.name(), a, b)
     }
 }
 
@@ -1290,12 +1302,12 @@ impl BreakingProducer for CommitProducer {
 
 impl Checkpointed for CommitProducer {
     /// The engine, any pending seed, and each writer’s consumed cursor and terminal flag.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_unkeyed(&self) -> Vec<u8> {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
+        checkpoint::encode(
             &self.name(),
             &CommitCheckpoint {
                 attempts: state.attempts.clone(),
@@ -1313,11 +1325,16 @@ impl Checkpointed for CommitProducer {
 
     /// Installs the store and, for a store a step had opened, renders it and publishes the
     /// rendering through its cyclic fan-out, as a step does.
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<CommitCheckpoint>(
+    fn decode_parts(&self, state: &[u8], keyed: KeyedParts) -> Result<DecodedParts, String> {
+        checkpoint::unkeyed_only(&self.name(), &keyed)?;
+        Ok(Box::new(checkpoint::try_decode::<CommitCheckpoint>(
             &self.name(),
             state,
-        );
+        )?))
+    }
+
+    fn install_parts(&self, decoded: DecodedParts) {
+        let saved: CommitCheckpoint = checkpoint::decoded(&self.name(), decoded);
         let mut guard = self
             .state
             .lock()
@@ -1342,6 +1359,9 @@ impl Checkpointed for CommitProducer {
             );
             state.breaker.publish(&Issued::initial(), tile);
         }
+    }
+    fn same_part(&self, _part: &Part, a: &[u8], b: &[u8]) -> bool {
+        checkpoint::same_decoded::<CommitCheckpoint>(&self.name(), a, b)
     }
 }
 impl CommitProducer {
@@ -1403,7 +1423,7 @@ impl CommitProducer {
 /// **Positions are a store's own.** A composite `(enclosing, inner)` position exists only
 /// to tell a flat map which nest a position belongs to; the nesting says it instead, and a
 /// path is the row values down to a store plus a position inside it.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Engines {
     /// One store's state, `None` until its seed arrives.
     ///
@@ -2459,7 +2479,7 @@ impl TileOperator for CommitOperator {
 }
 
 /// A [`CommitProducer`]'s state as a checkpoint copies it out.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 struct CommitCheckpoint {
     attempts: Vec<Option<crate::interpreter::StoreAttempt>>,
     consumed: Vec<u64>,
@@ -3301,7 +3321,7 @@ impl TileOperator for InductionStore {
 }
 
 /// An [`InductionStoreProducer`]'s state as a checkpoint copies it out.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 struct InductionStoreCheckpoint {
     resumed_after: Option<Position>,
     complete_rows: Vec<Predicate>,
@@ -6179,12 +6199,12 @@ impl Checkpointed for InductionDriverProducer {
     /// and absent, and the last rendering. The decoded source is a cache of input the drive has
     /// not released. A drive compiled again reads its source whole at its first step, since
     /// its source subscription starts with the whole input pending.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_unkeyed(&self) -> Vec<u8> {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
+        checkpoint::encode(
             &self.name(),
             &InductionDriverCheckpoint {
                 first_position: state.first_position,
@@ -6201,10 +6221,15 @@ impl Checkpointed for InductionDriverProducer {
         )
     }
 
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
-            InductionDriverCheckpoint,
-        >(&self.name(), state);
+    fn decode_parts(&self, state: &[u8], keyed: KeyedParts) -> Result<DecodedParts, String> {
+        checkpoint::unkeyed_only(&self.name(), &keyed)?;
+        Ok(Box::new(
+            checkpoint::try_decode::<InductionDriverCheckpoint>(&self.name(), state)?,
+        ))
+    }
+
+    fn install_parts(&self, decoded: DecodedParts) {
+        let saved: InductionDriverCheckpoint = checkpoint::decoded(&self.name(), decoded);
         let mut state = self
             .state
             .lock()
@@ -7110,12 +7135,12 @@ impl BreakingProducer for TransactDriverProducer {
 impl Checkpointed for TransactDriverProducer {
     /// The pending item and snapshot survive validation even after the writer releases the
     /// attempt. The source supplies all other unreleased items on the next subscription.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_unkeyed(&self) -> Vec<u8> {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
+        checkpoint::encode(
             &self.name(),
             &TransactDriverCheckpoint {
                 pending_item: state
@@ -7130,10 +7155,15 @@ impl Checkpointed for TransactDriverProducer {
         )
     }
 
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
-            TransactDriverCheckpoint,
-        >(&self.name(), state);
+    fn decode_parts(&self, state: &[u8], keyed: KeyedParts) -> Result<DecodedParts, String> {
+        checkpoint::unkeyed_only(&self.name(), &keyed)?;
+        Ok(Box::new(
+            checkpoint::try_decode::<TransactDriverCheckpoint>(&self.name(), state)?,
+        ))
+    }
+
+    fn install_parts(&self, decoded: DecodedParts) {
+        let saved: TransactDriverCheckpoint = checkpoint::decoded(&self.name(), decoded);
         let mut state = self
             .state
             .lock()
@@ -8307,12 +8337,12 @@ impl BreakingProducer for TransactWriterProducer {
 impl Checkpointed for TransactWriterProducer {
     /// The proposals the store has not released, where the stream's live window starts, the last
     /// decision acted on, and whether the drive has closed.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_unkeyed(&self) -> Vec<u8> {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
+        checkpoint::encode(
             &self.name(),
             &TransactWriterCheckpoint {
                 last_decided_pos: state.last_decided_pos.clone(),
@@ -8323,10 +8353,15 @@ impl Checkpointed for TransactWriterProducer {
         )
     }
 
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
-            TransactWriterCheckpoint,
-        >(&self.name(), state);
+    fn decode_parts(&self, state: &[u8], keyed: KeyedParts) -> Result<DecodedParts, String> {
+        checkpoint::unkeyed_only(&self.name(), &keyed)?;
+        Ok(Box::new(
+            checkpoint::try_decode::<TransactWriterCheckpoint>(&self.name(), state)?,
+        ))
+    }
+
+    fn install_parts(&self, decoded: DecodedParts) {
+        let saved: TransactWriterCheckpoint = checkpoint::decoded(&self.name(), decoded);
         let mut state = self
             .state
             .lock()
@@ -11259,7 +11294,8 @@ mod tests {
         for (_, drive) in writers {
             announce_source(&**drive);
             consume_one(&**drive);
-            let state: TransactDriverCheckpoint = checkpoint::decode("drive", &drive.checkpoint());
+            let state: TransactDriverCheckpoint =
+                checkpoint::decode("drive", &drive.encode_unkeyed());
             assert_eq!(
                 newest_body_position(&state.rendered),
                 Some(pos(0)),
@@ -11312,8 +11348,10 @@ mod tests {
             .input_tiling(InputId::ONLY)
             .universal_guard();
         consume_input(&fixture, 0, whole);
-        let before: CommitCheckpoint =
-            checkpoint::decode("store", &store.read().as_breaking().unwrap().checkpoint());
+        let before: CommitCheckpoint = checkpoint::decode(
+            "store",
+            &store.read().as_breaking().unwrap().encode_unkeyed(),
+        );
         assert_eq!(
             before.attempts[1].as_ref().map(|attempt| attempt.committed),
             Some(false),
@@ -11342,7 +11380,7 @@ mod tests {
             .run_with_workers(1, workers, &mut Pause(&run))
             .unwrap_or_else(|error| panic!("{error}"));
         let after: TransactDriverCheckpoint =
-            checkpoint::decode("driver", &writers[1].1.checkpoint());
+            checkpoint::decode("driver", &writers[1].1.encode_unkeyed());
         assert_eq!(
             after.window.attempts, 2,
             "the opening store publication triggers exactly one retry"
@@ -11403,15 +11441,17 @@ mod tests {
         if validated {
             validate(1);
         }
-        let before: CommitCheckpoint =
-            checkpoint::decode("store", &cell.read().as_breaking().unwrap().checkpoint());
+        let before: CommitCheckpoint = checkpoint::decode(
+            "store",
+            &cell.read().as_breaking().unwrap().encode_unkeyed(),
+        );
         assert_eq!(
             before.consumed,
             [u64::from(!committed), u64::from(validated)],
             "the store cursor distinguishes an attempted proposal"
         );
         let writer: TransactWriterCheckpoint =
-            checkpoint::decode("writer", &writers[1].0.checkpoint());
+            checkpoint::decode("writer", &writers[1].0.encode_unkeyed());
         assert_eq!(
             writer.emitted.len(),
             usize::from(proposed && !validated),
@@ -11432,7 +11472,7 @@ mod tests {
         let rejected = validated && !committed;
         let drive = &writers[1].1;
         consume_one(&**drive);
-        let after: TransactDriverCheckpoint = checkpoint::decode("drive", &drive.checkpoint());
+        let after: TransactDriverCheckpoint = checkpoint::decode("drive", &drive.encode_unkeyed());
         assert_eq!(
             after.window.attempts,
             1 + u64::from(rejected),
@@ -11460,7 +11500,8 @@ mod tests {
         if validated {
             publish(&fixture, &recovered);
             consume_one(&**drive);
-            let saved: TransactDriverCheckpoint = checkpoint::decode("drive", &drive.checkpoint());
+            let saved: TransactDriverCheckpoint =
+                checkpoint::decode("drive", &drive.encode_unkeyed());
             assert!(
                 saved.source_released.contains(&Value::UInt(7)),
                 "the retried commit releases the offline source item by its original key"
@@ -11473,7 +11514,7 @@ mod tests {
                     .read()
                     .as_breaking()
                     .unwrap()
-                    .checkpoint(),
+                    .encode_unkeyed(),
             );
             assert_eq!(
                 saved.engine.unwrap().decided,
@@ -11481,6 +11522,221 @@ mod tests {
                 "recovery commits each source item once while the source is offline"
             );
         }
+    }
+
+    /// A drive copied after reading the commit outcome and before the body's release
+    /// reclaimed the item's row, holds that row. Recovery replays a reader's release past every
+    /// attempt the copy emitted: the drive reclaims the finished row, skips the released attempts
+    /// and emits the next item.
+    #[test]
+    fn a_drive_copied_with_a_finished_row_skips_past_a_replayed_release() {
+        use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
+        let tiling = store_tiling(&["pool"]);
+        let engine = CommitEngine::new(balances(&[("pool", 100)]));
+        let drive = |items: &[i64]| {
+            let (store, _, published, _) =
+                NotifyingOp::scripted(engine.render_full_store_tile(&tiling), tiling.clone());
+            let mut source = ItemSource::new(items);
+            if let Tile::DataFunction {
+                domain_predicate, ..
+            } = &mut source.tile
+            {
+                *domain_predicate =
+                    Predicate::at_or_below(Value::UInt(uint_of_row(items.len() - 1)));
+            }
+            let driver = Arc::new(TransactDriver::new(
+                Arc::new(store),
+                0,
+                Arc::new(source),
+                vec![acct("pool")],
+                vec![value_extent()],
+                value_extent(),
+                None,
+            ));
+            let reader = driver.clone().subscribe(
+                driver.tiling().universal_guard(),
+                Box::new(|| {}),
+                &mut SubscribeContext::new(),
+            );
+            (reader, published)
+        };
+        let through = |attempt| {
+            TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
+                attempt,
+            ))))
+        };
+        let (mut first, published) = drive(&[-1]);
+        assert_eq!(
+            newest_body_position(&advance_drive(&mut first)),
+            Some(pos(0))
+        );
+        set_test_outcome(&mut published.write().unwrap(), 0, 0, true);
+        advance_drive(&mut first);
+        let mut copy = None;
+        first.visit_input_producers(&mut |_, producer| {
+            copy = Some(producer.as_breaking().expect("the drive").encode_unkeyed());
+        });
+        let copy = copy.expect("the drive has a breaker");
+        let (mut recovered, _) = drive(&[-1, -2]);
+        recovered.visit_input_producers(&mut |_, producer| {
+            let breaker = producer.as_breaking().expect("the drive");
+            breaker
+                .restore_parts(&copy, Vec::new())
+                .expect("the parts decode");
+            breaker.reader_event(ReaderEvent::Released(&through(1)));
+        });
+        assert_eq!(
+            newest_body_position(&advance_drive(&mut recovered)),
+            Some(pos(2)),
+            "the recovered drive emits the next item past the released attempts"
+        );
+    }
+
+    /// An induction loop summing `items` into `acc`, wired as its compiled form is, and a
+    /// subscription of its store.
+    fn summing_loop(items: &[i64]) -> (Arc<FanOut>, Box<dyn TileProducer>) {
+        let acc = acct("acc");
+        let extent = Extent::uint_range(uint_of_row(items.len()));
+        let seed: Arc<dyn TileOperator> = Arc::new(Constant::new(int(0), value_extent()));
+        let store = InductionStore::new(
+            vec![(acc.clone(), seed.clone())],
+            vec![acc.clone()],
+            Vec::new(),
+            full_store_tiling(extent.clone(), store_values(&["acc"])),
+            None,
+        );
+        let set_body = store.body_input_setter();
+        let fan = Arc::new(FanOut::new_cyclic(Arc::new(store)));
+        let driver = InductionDriver::new(
+            fan.slot(),
+            Arc::new(ItemSource::new(items)),
+            None,
+            vec![seed],
+            vec![acc.clone()],
+            vec![value_extent()],
+            value_extent(),
+            extent,
+            None,
+        );
+        set_body(Arc::new(AddIfBody::new(Arc::new(driver), i64::MIN, "acc")));
+        let op = fan.slot();
+        let producer = op.clone().subscribe(
+            op.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        (fan, producer)
+    }
+
+    /// An induction drive restored from a copy holds the window, the cursors over its source and
+    /// the rendering the copy holds: before its first position, partway through the loop, and at
+    /// its end.
+    #[rstest]
+    fn an_induction_drive_restored_from_its_copy_holds_its_state(#[values(0, 3, 6)] stepped: u64) {
+        let items = [1, 2, 3, 4, 5, 6];
+        let (fan, _producer) = summing_loop(&items);
+        step_induction(&fan, 0..stepped);
+        let drive = drive_of(&fan);
+        let (restored_fan, _restored_producer) = summing_loop(&items);
+        let restored = drive_of(&restored_fan);
+        restored
+            .restore_parts(&drive.encode_unkeyed(), drive.keyed_parts())
+            .expect("the parts decode");
+        assert!(restored.keyed_parts().is_empty(), "a drive holds one part");
+        assert!(
+            split_rendering(&restored.encode_unkeyed()) == split_rendering(&drive.encode_unkeyed())
+        );
+        assert_eq!(restored.complete(), drive.complete());
+    }
+
+    /// An induction drive's copy as its rendering and the encoding of the rest. A rendering's
+    /// records hold their fields in a map, which encodes in its iteration order, so two copies of
+    /// one rendering compare as tiles rather than as bytes.
+    fn split_rendering(copy: &[u8]) -> (Tile, Vec<u8>) {
+        let mut copy: InductionDriverCheckpoint = checkpoint::decode("a drive", copy);
+        let rendered =
+            std::mem::replace(&mut copy.rendered, Tile::Scalar(ColumnValue::Ints(vec![])));
+        (rendered, checkpoint::encode("a drive", &copy))
+    }
+
+    /// A transaction writer over the drive of one item that adds to `pool`, wired as
+    /// [`a_commit_ack_reaches_the_drive_through_the_writers_body`] wires it, and a subscription
+    /// of it.
+    fn writer_of_one_item(engine: &CommitEngine) -> Box<dyn TileProducer> {
+        use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
+        let tiling = store_tiling(&["pool"]);
+        let (store, _, _, _) =
+            NotifyingOp::scripted(engine.render_full_store_tile(&tiling), tiling.clone());
+        let store: Arc<dyn TileOperator> = Arc::new(store);
+        let driver = Arc::new(TransactDriver::new(
+            store.clone(),
+            0,
+            Arc::new(ItemSource::new(&[-1])),
+            vec![acct("pool")],
+            vec![value_extent()],
+            value_extent(),
+            None,
+        ));
+        let fan = Arc::new(FanOut::new(driver));
+        let writer = Arc::new(TransactWriter::new(
+            store,
+            Arc::new(AddIfBody::new(fan.slot(), i64::MIN, "pool")),
+            fan.slot(),
+            vec![acct("pool")],
+            vec![acct("pool")],
+            Vec::new(),
+            Extent::Base(BaseType::Unit),
+            value_extent(),
+            Extent::Base(BaseType::UInt),
+        ));
+        writer.clone().subscribe(
+            writer.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        )
+    }
+
+    /// The writer breaker a subscription `writer` of [`writer_of_one_item`] reads.
+    fn writer_breaker(writer: &dyn TileProducer, at: &mut dyn FnMut(&dyn BreakingProducer)) {
+        writer.visit_chain_inputs(&mut |_, breaker| {
+            at(breaker.as_breaking().expect("the writer is a breaker"));
+        });
+    }
+
+    /// A writer restored from a copy holds the proposals and the window the copy holds, and
+    /// answers the proposals the copied writer answers: before it decides, and once it has
+    /// decided the drive's first attempt.
+    #[rstest]
+    fn a_writer_restored_from_its_copy_answers_its_proposals(#[values(false, true)] decided: bool) {
+        let engine = CommitEngine::new(balances(&[("pool", 100)]));
+        let mut writer = writer_of_one_item(&engine);
+        drive_under_writer(&mut writer, &mut |drive| {
+            advance_drive_in_place(drive);
+        });
+        if decided {
+            writer_breaker(&*writer, &mut |breaker| {
+                let whole = breaker.input_tiling(InputId::ONLY).universal_guard();
+                breaker.consume_in_pipeline(InputId::ONLY, whole);
+            });
+        }
+        let mut copy = (Vec::new(), Vec::new());
+        writer_breaker(&*writer, &mut |breaker| {
+            copy = (breaker.encode_unkeyed(), breaker.keyed_parts());
+        });
+        let mut restored = writer_of_one_item(&engine);
+        writer_breaker(&*restored, &mut |breaker| {
+            breaker
+                .restore_parts(&copy.0, copy.1.clone())
+                .expect("the parts decode");
+            assert!(breaker.keyed_parts().is_empty(), "a writer holds one part");
+            assert_eq!(breaker.encode_unkeyed(), copy.0);
+        });
+        let proposals = writer.read_in_pipeline(writer.tiling().universal_guard());
+        assert_eq!(domain_positions(&proposals).len(), usize::from(decided));
+        assert_eq!(
+            restored.read_in_pipeline(restored.tiling().universal_guard()),
+            proposals
+        );
     }
 
     /// The driver retries an item at each new frontier after a rejection. Releasing superseded
