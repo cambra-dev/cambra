@@ -2194,14 +2194,20 @@ pub trait Checkpointed: TileProducer {
     /// The breaker's [`Part::Unkeyed`], encoded.
     fn encode_unkeyed(&self) -> Vec<u8>;
 
-    /// Install `whole`, the breaker's [`Part::Unkeyed`], and `keyed`, every keyed part, which
-    /// [`encode_unkeyed`](Self::encode_unkeyed) and [`keyed_parts`](Self::keyed_parts) copied out of
+    /// Install `unkeyed`, the breaker's [`Part::Unkeyed`], and `keyed`, every keyed part, which
+    /// [`encode_unkeyed`](Self::encode_unkeyed) and [`keyed_parts`](Self::keyed_parts) copied out
     /// of the breaker at the same position of a graph compiled from the same text, into this
     /// breaker, which has run nothing. It releases none of its inputs: recovery releases them once
     /// every breaker holds its state. A store publishes its rendering through its cyclic fan-out,
     /// as a step does, and the release that publication sends the store waits until the store is no
     /// longer borrowed.
-    fn restore_parts(&self, whole: &[u8], keyed: KeyedParts);
+    ///
+    /// # Errors
+    ///
+    /// Where a part or a key holds nothing this breaker encodes, or `keyed` holds a part this
+    /// breaker does not divide its state into: the storage is damaged. The breaker's state is then
+    /// undefined, and the run that restores it is refused.
+    fn restore_parts(&self, unkeyed: &[u8], keyed: KeyedParts) -> Result<(), String>;
 
     /// Whether `a` and `b`, two encodings of the part `part`, decode to one value. A debug build
     /// compares each part a durable run recorded with a fresh encoding. The default compares the
@@ -2988,7 +2994,8 @@ pub(crate) mod test_helpers {
     }
 
     /// Whether `CAMBRA_EVERY_CRASH_POINT=1` asks a crash test to try every crash point and every
-    /// configuration rather than a sample: the in-process recovery test (`program_run_tests.rs`).
+    /// configuration rather than a sample: the in-process recovery test (`program_run_tests.rs`)
+    /// and the command line's (`tests/it/durable_cli.rs`).
     pub(crate) fn every_crash_point() -> bool {
         std::env::var("CAMBRA_EVERY_CRASH_POINT").is_ok_and(|value| value == "1")
     }

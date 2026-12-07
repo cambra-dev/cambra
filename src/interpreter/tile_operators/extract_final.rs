@@ -505,19 +505,16 @@ impl Checkpointed for ExtractFinalProducer {
         )
     }
 
-    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) {
-        assert!(
-            keyed.is_empty(),
-            "{} holds its whole state as one part",
-            self.name()
-        );
+    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) -> Result<(), String> {
+        checkpoint::unkeyed_only(&self.name(), &keyed)?;
         let (final_tile, complete, merged) =
-            checkpoint::decode::<(Option<Tile>, bool, Tile)>(&self.name(), state);
+            checkpoint::try_decode::<(Option<Tile>, bool, Tile)>(&self.name(), state)?;
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = FinalValueState {
             final_tile,
             complete,
             merged,
         };
+        Ok(())
     }
 }
 

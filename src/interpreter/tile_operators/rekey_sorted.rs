@@ -644,14 +644,16 @@ impl Checkpointed for RekeySortedProducer {
         }
     }
 
-    fn restore_parts(&self, unkeyed: &[u8], keyed: KeyedParts) {
+    fn restore_parts(&self, unkeyed: &[u8], keyed: KeyedParts) -> Result<(), String> {
         let name = self.name();
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *guard;
         for (_, row) in keyed {
-            state.output.merge(checkpoint::decode::<Tile>(&name, &row));
+            state
+                .output
+                .merge(checkpoint::try_decode::<Tile>(&name, &row)?);
         }
-        let unkeyed = checkpoint::decode::<RekeyUnkeyed>(&name, unkeyed);
+        let unkeyed = checkpoint::try_decode::<RekeyUnkeyed>(&name, unkeyed)?;
         let Tile::DataFunction {
             domain_predicate,
             keys_follow_beneath,
@@ -666,6 +668,7 @@ impl Checkpointed for RekeySortedProducer {
         state.complete = unkeyed.complete;
         state.released_through = unkeyed.released_through;
         state.consumed = unkeyed.consumed;
+        Ok(())
     }
 }
 
@@ -1292,7 +1295,9 @@ mod tests {
         producer.release(keys(Predicate::point(uint(3))));
         let (unkeyed, keyed) = parts_of(&producer);
         let mut restored = consumed_one_at_a_time_in(&[5, 3, 7, 1], &[], KeyOrder::Any);
-        restored.restore_parts(&unkeyed, keyed);
+        restored
+            .restore_parts(&unkeyed, keyed)
+            .expect("the parts decode");
         let state = |producer: &mut RekeySortedProducer| {
             let state = producer.state.get_mut().unwrap();
             let mut output = state.output.clone();

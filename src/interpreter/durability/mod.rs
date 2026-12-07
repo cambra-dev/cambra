@@ -53,10 +53,21 @@
 //! it through non-breakers that have read nothing. A non-breaker can also release a region from
 //! state it built on a pull, which recovery does not rebuild: the rows its input deleted
 //! (`DroppedRows`), a field of a pair a `Zip` emitted, or a `Converse` group by value. No record
-//! holds such a release. In every case of the recovery test, a breaker's or a root's release covers
-//! it, and the test checks that each recovered holder has released what its gate had passed on.
-//! Conjecture: a consumer releases ranges of keys, which cover the rows a non-breaker released on
-//! its own.
+//! holds such a release, so a recovered holder can keep a region its gate passed on before the
+//! crash. `sum([1 for g in groupby(source1(), \x -> x // 2)])`, crashed after its second step
+//! over a committer that makes each step's batch durable, is such a run: the holder beneath the
+//! `Converse` passed on source positions 0 through 2, and the recovered holder has released none
+//! of them. Each release of a `Converse` releases every held input row under a group its consumer
+//! has released, so the recovered `Converse` releases the region again at its first release after
+//! a pull that reads it. Conjecture, from one run outside the test suite: that run answers as one
+//! run and releases every source position. For `DroppedRows` and `Zip`, no argument shows that a
+//! breaker's or a root's release covers the region. In each of their cases in the recovery test one
+//! does, and the test checks that each recovered holder has released what its gate had passed on.
+//!
+//! The start gates every data holder [`visit_holders`] reaches and every transaction store, and
+//! nothing gates one later. A run subscribes each producer while its program compiles, and a
+//! durable run refuses a reload, so a durable run creates no producer after its start. The step
+//! asserts that every holder and store it reaches has a gate (`assert_gated_at_start`).
 //!
 //! A holder that only the releases of acknowledging breakers reach has no gate
 //! ([`BreakingProducer::releases_acknowledge`]). Such a breaker's inputs need the release within
@@ -95,8 +106,9 @@
 //!
 //! The replay rebuilds a reader's position on a fan-out from the slot's whole release, which can
 //! name a lower position than the run reached (`FanOutShared::recovered`). Only a reload's handover
-//! reads that position, and a durable run never reloads: only tests start one, and none of them
-//! reloads. A build with debug assertions checks that nothing reads a position the replay rebuilt.
+//! reads that position, and a durable run never reloads: `dispatcher::run_program_durably` runs one
+//! compiled program with no control port, and `cambra --durable` refuses `--control`. A build with
+//! debug assertions checks that nothing reads a position the replay rebuilt.
 //!
 //! A breaker recovered from an older checkpoint may have emitted output after it that its readers
 //! took and released. Recovery replays those releases. A breaker whose output is a function of its
@@ -141,7 +153,11 @@
 //! transactions over a held committer ([`CheckpointCommitter::held`]), which commits only at the
 //! crash points the test names and while a writer waits, and with each prefix of the batches not
 //! yet durable kept
-//! (`program_run_tests::a_run_recovered_from_a_checkpoint_answers_as_one_run`).
+//! (`program_run_tests::a_run_recovered_from_a_checkpoint_answers_as_one_run`). That test runs
+//! only programs over a live source, and crashes only where the coordinator steps the run. The
+//! command-line test (`tests/it/durable_cli.rs`) aborts a `cambra --durable` process at any abort
+//! point (`abort_point`, in a build with debug assertions), including inside a loop over a literal
+//! list, and recovers it in a new process.
 //!
 //! A copy runs while no operation on the breaker is in flight and holds the count of them, so no
 //! operation runs between the copy of its releases and of its state ([`Capture`]). A group's copy
@@ -159,7 +175,7 @@
 //!   batches durable slowly grows what each holder keeps instead of slowing the source.
 //! - No record holds a release that a non-breaker decides from state it built on a pull. Where no
 //!   breaker's or root's release covers it, a recovered holder keeps the region until a later
-//!   release does.
+//!   release does: for a `Converse`, its first release after a pull that reads the region.
 //! - A store's drop copies its group without waiting for a member's operations. Where one is in
 //!   flight at that moment, the tokens waiting on the group stay unresolved, and a gate holding a
 //!   release that rests on one holds it for good.
@@ -185,15 +201,9 @@
 //!   outside the program. No observation log records such a reading, and nothing holds the output
 //!   until one does.
 
-// Only tests start a durable run: no command line or server opens a store yet.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "only tests start a durable run until the runtime opens a store"
-    )
-)]
-
+// The abort hook ships only in builds with debug assertions: a release binary carries none.
+#[cfg(debug_assertions)]
+pub(crate) mod abort_point;
 mod capture;
 mod committer;
 mod gate;
@@ -213,8 +223,9 @@ pub(crate) use capture::{Capture, Operation, Recovery, as_issued, begin, current
 pub(crate) use committer::CheckpointCommitter;
 pub(crate) use gate::ReleaseGate;
 pub(crate) use records::{CheckpointError, CheckpointKey};
+pub(crate) use redb_storage::RedbStorage;
 #[cfg(test)]
-pub(crate) use redb_storage::{RedbStorage, TempFile};
+pub(crate) use redb_storage::TempFile;
 
 use crate::interpreter::TileGuard;
 use crate::interpreter::sinks::ProducerSlot;
@@ -365,9 +376,10 @@ impl DurableRun {
     ///
     /// # Errors
     ///
-    /// The store's refusal of the open, and [`CheckpointError::Mismatch`] where the records do not fit
+    /// The committer's refusal of the open, and [`CheckpointError::Mismatch`] where the records do
     /// not fit the graph: a record of another breaker than the graph holds at that position in walk
-    /// order, a record no breaker or root claims, or a record that does not decode.
+    /// order, a record no breaker or root claims, or a record or part that does not decode
+    /// ([`Checkpointed::restore_parts`]).
     pub(crate) fn start(
         committer: Arc<CheckpointCommitter>,
         program: u64,
@@ -410,11 +422,19 @@ impl DurableRun {
                 })
             };
             let unkeyed = take(CheckpointKey::unkeyed(at), "its unkeyed part")?;
-            let released = try_decode(
+            let released: Vec<TileGuard> = try_decode(
                 "a breaker's released guards",
                 &take(CheckpointKey::Released(at), "its released guards")?,
             )
             .map_err(mismatch)?;
+            // The replay releases one guard to each input the breaker visits, in visit order.
+            if released.len() != identity.roles.len() {
+                return Err(mismatch(format!(
+                    "the breaker at {at} records {} released guards and visits {} inputs",
+                    released.len(),
+                    identity.roles.len()
+                )));
+            }
             breakers.push(Some(Restored {
                 unkeyed,
                 keyed,
@@ -440,6 +460,13 @@ impl DurableRun {
                 records.keys().collect::<Vec<_>>()
             )));
         }
+        log::info!(
+            "durable run starts from {} of {} breaker records and {} of {} sink records",
+            breakers.iter().flatten().count(),
+            breakers.len(),
+            roots_written.iter().flatten().count(),
+            roots_written.len()
+        );
         // A fan-out a replayed release reaches marks itself recovered (`FanOutShared::recovered`).
         let recovery = Recovery::enter();
         // Every walk below visits the breakers in the order of the identity walk above, so a
@@ -447,16 +474,23 @@ impl DurableRun {
         // so each walk reaches every breaker.
         let complete = "a graph that has not run borrows no store";
         let mut recovered: Vec<Option<Recovered>> = Vec::new();
+        // The first part a breaker cannot install refuses the run, whose graph is then discarded.
+        let mut damaged = None;
         assert!(
             walk_roots(roots, &mut |breaker| {
                 let record = breakers[recovered.len()].take().map(|restored| {
-                    breaker.restore_parts(&restored.unkeyed, restored.keyed);
+                    if let Err(why) = breaker.restore_parts(&restored.unkeyed, restored.keyed) {
+                        damaged.get_or_insert(why);
+                    }
                     restored.released
                 });
                 recovered.push(record);
             }),
             "{complete}"
         );
+        if let Some(why) = damaged {
+            return Err(mismatch(why));
+        }
         assert_eq!(
             recovered.len(),
             identities.len(),
@@ -492,10 +526,20 @@ impl DurableRun {
             walk_roots(roots, &mut |breaker| breaker.recovered()),
             "{complete}"
         );
-        for (root, record) in roots.iter().zip(&roots_written) {
+        for (root_at, (root, record)) in roots.iter().zip(&roots_written).enumerate() {
             let Some(record) = record else {
                 continue;
             };
+            // `tests/it/durable_cli.rs` matches "an earlier run already sent its answer" in this
+            // line to tell a recovered run that prints nothing from one that drops the answer.
+            log::info!(
+                "durable run recovers root {root_at}, whose output {}",
+                if record.sent_terminal {
+                    "an earlier run already sent its answer"
+                } else {
+                    "no earlier run sent its answer"
+                }
+            );
             if !record.released.is_empty() {
                 root_producer(root, &mut |producer| {
                     producer.release(record.released.clone())
@@ -1114,20 +1158,25 @@ mod tests {
     }
 
     /// Storage whose records do not fit the compiled graph refuses the start: a record of another
-    /// breaker at a position, or a record no breaker or root claims.
+    /// breaker at a position, a record no breaker or root claims, or a part that does not decode.
     #[test]
     fn a_start_over_records_of_another_graph_is_refused() {
-        let written = |key: super::CheckpointKey, bytes: Vec<u8>| {
+        let written_all = |records: Vec<(super::CheckpointKey, Vec<u8>)>| {
             let committer = Arc::new(CheckpointCommitter::in_memory());
             committer
                 .open(0)
                 .expect("a committer over empty storage opens");
+            let records = records
+                .into_iter()
+                .map(|(key, bytes)| (key, Some(bytes)))
+                .collect();
             committer
-                .write(super::records::Batch::of(vec![(key, Some(bytes))]))
+                .write(super::records::Batch::of(records))
                 .expect("the open's fence writes");
             committer.flush();
             Arc::new(committer.crashed())
         };
+        let written = |key, bytes| written_all(vec![(key, bytes)]);
         let root = memo_root();
         let mut identity = None;
         assert!(super::walk_roots(
@@ -1136,9 +1185,13 @@ mod tests {
                 identity = Some(super::identity_of(breaker));
             }
         ));
+        let identity = identity.expect("the graph holds a breaker");
+        let identity_roles = identity.roles.len();
+        let encoded_identity =
+            crate::interpreter::tile_operators::checkpoint::encode("a test", &identity);
         let other = super::Identity {
             kind: "Other".to_owned(),
-            ..identity.expect("the graph holds a breaker")
+            ..identity
         };
         let another = written(
             super::CheckpointKey::Identity(0),
@@ -1153,6 +1206,42 @@ mod tests {
             DurableRun::start(unclaimed, 0, std::slice::from_ref(&root)),
             Err(super::CheckpointError::Mismatch(_))
         ));
+        let format = crate::interpreter::tile_operators::checkpoint::FORMAT;
+        let damaged = written_all(vec![
+            (super::CheckpointKey::Identity(0), encoded_identity.clone()),
+            (
+                super::CheckpointKey::Released(0),
+                crate::interpreter::tile_operators::checkpoint::encode(
+                    "a test",
+                    &vec![first_row(); identity_roles],
+                ),
+            ),
+            (
+                super::CheckpointKey::unkeyed(0),
+                vec![format, 0xff, 0xff, 0xff],
+            ),
+        ]);
+        let too_many = written_all(vec![
+            (super::CheckpointKey::Identity(0), encoded_identity.clone()),
+            (
+                super::CheckpointKey::Released(0),
+                crate::interpreter::tile_operators::checkpoint::encode(
+                    "a test",
+                    &vec![first_row(); identity_roles + 1],
+                ),
+            ),
+            (super::CheckpointKey::unkeyed(0), vec![format]),
+        ]);
+        assert!(matches!(
+            DurableRun::start(too_many, 0, std::slice::from_ref(&root)),
+            Err(super::CheckpointError::Mismatch(_))
+        ));
+        let refused = DurableRun::start(damaged, 0, std::slice::from_ref(&root)).err();
+        let undecodable = |why: &str| why.contains("restores the state it encoded");
+        assert!(
+            matches!(&refused, Some(super::CheckpointError::Mismatch(why)) if undecodable(why)),
+            "a part that does not decode refuses the start: {refused:?}"
+        );
     }
 
     #[test]
@@ -1227,6 +1316,72 @@ mod tests {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    /// Storage whose every commit fails.
+    struct Refuses;
+
+    impl super::committer::CheckpointStorage for Refuses {
+        fn open(
+            &self,
+            _: u64,
+        ) -> Result<
+            (
+                super::records::Fence,
+                std::collections::HashMap<super::CheckpointKey, Vec<u8>>,
+            ),
+            super::CheckpointError,
+        > {
+            Ok((super::records::Fence(1), std::collections::HashMap::new()))
+        }
+
+        fn commit(
+            &self,
+            _: super::records::Fence,
+            _: Vec<super::records::Batch>,
+        ) -> Result<(), super::CheckpointError> {
+            Err(super::CheckpointError::Storage("the disk is full".into()))
+        }
+    }
+
+    /// Storage that refuses its commits ends a run with no live source with the refusal: a loop,
+    /// whose run goes on with every release held, and a transaction, whose writer waits on a
+    /// commit that never becomes durable.
+    #[rstest::rstest]
+    #[case::a_loop(indoc::indoc! {"
+        total := 0
+        for x in [1, 2, 3]:
+            total += x
+        total
+    "})]
+    #[case::a_transaction(indoc::indoc! {"
+        pool: Mut(Int, Txn) := 100
+        for x in [1, 2, 3]:
+            with begin():
+                pool := pool - x
+        await_final(pool)
+    "})]
+    fn a_refused_commit_ends_a_run_with_no_live_source(#[case] source: &str) {
+        let mut ctx = crate::ccl::context::GlobalContext::default();
+        let loaded = crate::ccl::load::LoadedProgram::test(source);
+        let mut program = crate::ccl::context::compile_program(&mut ctx, &loaded, Box::new(|| {}))
+            .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
+        let committer = Arc::new(CheckpointCommitter::new(Arc::new(Refuses)));
+        let ran = crate::interpreter::dispatcher::run_program_durably(
+            &mut program,
+            64,
+            Arc::new(Counting::default()),
+            committer,
+            0,
+            &mut || {},
+        );
+        let Err(refused) = ran else {
+            panic!("a run whose storage refuses its commits ends with an error: {source}");
+        };
+        assert!(
+            refused.to_string().contains("the disk is full"),
+            "the error names the refusal: {refused}"
+        );
     }
 
     /// A sink that fails its first write.

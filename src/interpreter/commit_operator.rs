@@ -1293,11 +1293,11 @@ impl Checkpointed for InductionStoreProducer {
     /// Installs the engines and, for a store a step had opened, renders it and publishes the
     /// rendering through its cyclic fan-out, as a step does, so the operators in its cycle read
     /// what the store held.
-    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) {
-        let saved = checkpoint::decode::<InductionStoreCheckpoint>(&self.name(), state);
+    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) -> Result<(), String> {
+        let saved = checkpoint::try_decode::<InductionStoreCheckpoint>(&self.name(), state)?;
         let mut engines = Engines::unopened(self.tiling());
         // `engines_from_parts` answers the rows ascending, the order a level's rows open in.
-        for (row, engine) in engines_from_parts(&self.name(), keyed) {
+        for (row, engine) in engines_from_parts(&self.name(), keyed)? {
             let mut engine = Some(engine);
             engines.store_at(&row, &mut || {
                 engine
@@ -1334,6 +1334,7 @@ impl Checkpointed for InductionStoreProducer {
                 .publish(&tile);
             state.breaker.snapshot = Some(tile);
         }
+        Ok(())
     }
 }
 impl InductionStoreProducer {
@@ -1827,14 +1828,15 @@ impl Checkpointed for CommitProducer {
 
     /// Installs the store and, for a store a step had opened, renders it and publishes the
     /// rendering through its cyclic fan-out, as a step does.
-    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) {
-        let saved = checkpoint::decode::<CommitCheckpoint>(&self.name(), state);
-        let mut engines = engines_from_parts(&self.name(), keyed);
-        assert!(
-            engines.len() <= 1 && engines.iter().all(|(row, _)| row.is_empty()),
-            "{} holds one store, at the empty path",
-            self.name()
-        );
+    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) -> Result<(), String> {
+        let saved = checkpoint::try_decode::<CommitCheckpoint>(&self.name(), state)?;
+        let mut engines = engines_from_parts(&self.name(), keyed)?;
+        if engines.len() > 1 || engines.iter().any(|(row, _)| !row.is_empty()) {
+            return Err(format!(
+                "{} holds one store, at the empty path",
+                self.name()
+            ));
+        }
         let engine = engines.pop().map(|(_, engine)| engine);
         let mut guard = self
             .state
@@ -1871,6 +1873,7 @@ impl Checkpointed for CommitProducer {
                 .publish(&tile);
             state.breaker.snapshot = Some(tile);
         }
+        Ok(())
     }
 }
 impl CommitProducer {
@@ -2313,12 +2316,15 @@ fn encode_engine_part<'a>(
 }
 
 /// The stores that `keyed` holds, by row path, ascending.
-fn engines_from_parts(breaker: &str, keyed: KeyedParts) -> Vec<(Path, CommitEngine)> {
+fn engines_from_parts(
+    breaker: &str,
+    keyed: KeyedParts,
+) -> Result<Vec<(Path, CommitEngine)>, String> {
     let mut opened: BTreeMap<Path, EnginePart> = BTreeMap::new();
     let mut held: HashMap<Path, Vec<(Position, EnginePart)>> = HashMap::new();
     for (key, bytes) in keyed {
-        let part: EnginePart = checkpoint::decode(breaker, &bytes);
-        match checkpoint::decode_key::<EngineKey>(&key) {
+        let part: EnginePart = checkpoint::try_decode(breaker, &bytes)?;
+        match checkpoint::try_decode_key::<EngineKey>(&key)? {
             EngineKey::Opened(row) => {
                 opened.insert(row, part);
             }
@@ -2333,12 +2339,13 @@ fn engines_from_parts(breaker: &str, keyed: KeyedParts) -> Vec<(Path, CommitEngi
             (row, engine)
         })
         .collect();
-    assert!(
-        held.is_empty(),
-        "{breaker} holds the opened part of every row it holds a position of: {:?}",
-        held.keys().collect::<Vec<_>>()
-    );
-    engines
+    if !held.is_empty() {
+        return Err(format!(
+            "{breaker} holds the opened part of every row it holds a position of: {:?}",
+            held.keys().collect::<Vec<_>>()
+        ));
+    }
+    Ok(engines)
 }
 
 /// The commit clock's least position — the state after no transaction, which is
@@ -7364,13 +7371,9 @@ impl Checkpointed for InductionDriverProducer {
         )
     }
 
-    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) {
-        assert!(
-            keyed.is_empty(),
-            "{} holds its whole state as one part",
-            self.name()
-        );
-        let saved = checkpoint::decode::<InductionDriverCheckpoint>(&self.name(), state);
+    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) -> Result<(), String> {
+        checkpoint::unkeyed_only(&self.name(), &keyed)?;
+        let saved = checkpoint::try_decode::<InductionDriverCheckpoint>(&self.name(), state)?;
         let mut state = self
             .state
             .lock()
@@ -7384,6 +7387,7 @@ impl Checkpointed for InductionDriverProducer {
         state.source_absent = saved.source_absent;
         state.reseeded = saved.reseeded;
         state.rendered = saved.rendered;
+        Ok(())
     }
 }
 
@@ -8338,13 +8342,9 @@ impl Checkpointed for TransactDriverProducer {
         )
     }
 
-    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) {
-        assert!(
-            keyed.is_empty(),
-            "{} holds its whole state as one part",
-            self.name()
-        );
-        let saved = checkpoint::decode::<TransactDriverCheckpoint>(&self.name(), state);
+    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) -> Result<(), String> {
+        checkpoint::unkeyed_only(&self.name(), &keyed)?;
+        let saved = checkpoint::try_decode::<TransactDriverCheckpoint>(&self.name(), state)?;
         let mut state = self
             .state
             .lock()
@@ -8355,6 +8355,7 @@ impl Checkpointed for TransactDriverProducer {
         state.latest_emit = saved.latest_emit;
         state.source_released = saved.source_released;
         state.restored_unemitted = true;
+        Ok(())
     }
 }
 impl crate::interpreter::tile_operators::Drive for TransactDriverProducer {
@@ -9694,13 +9695,9 @@ impl Checkpointed for TransactWriterProducer {
         )
     }
 
-    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) {
-        assert!(
-            keyed.is_empty(),
-            "{} holds its whole state as one part",
-            self.name()
-        );
-        let saved = checkpoint::decode::<TransactWriterCheckpoint>(&self.name(), state);
+    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) -> Result<(), String> {
+        checkpoint::unkeyed_only(&self.name(), &keyed)?;
+        let saved = checkpoint::try_decode::<TransactWriterCheckpoint>(&self.name(), state)?;
         let mut state = self
             .state
             .lock()
@@ -9711,6 +9708,7 @@ impl Checkpointed for TransactWriterProducer {
         state.emitted = saved.emitted;
         state.pending_commit = saved.pending_commit;
         state.newest_row = saved.newest_row;
+        Ok(())
     }
 
     /// The drive learns from the replayed releases which attempts its readers released, and
@@ -11406,7 +11404,9 @@ mod tests {
             }
         }
         let mut restored = Engines::Rows(Vec::new());
-        for (row, engine) in engines_from_parts("store", parts_of_engines(&engines)) {
+        for (row, engine) in
+            engines_from_parts("store", parts_of_engines(&engines)).expect("the parts decode")
+        {
             let mut engine = Some(engine);
             restored.store_at(&row, &mut || engine.take().expect("each row opens once"));
         }
@@ -12736,7 +12736,9 @@ mod tests {
         let mut recovered = drive();
         recovered.visit_input_producers(&mut |_, producer| {
             let breaker = producer.as_breaking().expect("the drive");
-            breaker.restore_parts(&copy, Vec::new());
+            breaker
+                .restore_parts(&copy, Vec::new())
+                .expect("the parts decode");
             breaker.reader_event(crate::interpreter::tile_operators::ReaderEvent::Released(
                 &through(1),
             ));
