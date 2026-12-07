@@ -977,7 +977,7 @@ impl TileProducer for ZipProducer {
                 // key, which is what a path is read against.
                 (!input.tiling().values_at(self.level).holds_a_level()).then(|| {
                     TileGuard::flatten_or(vec![crate::interpreter::tiling::onto_record_field(
-                        self.obsolete_guard().clone(),
+                        self.reclaimed_guard().clone(),
                         self.level.index(),
                         name,
                         input.tiling(),
@@ -1028,7 +1028,7 @@ impl TileProducer for ZipProducer {
             if let Some(keys) = emitted {
                 state.emitted = state.emitted.union(keys);
             }
-            self.obsolete_guard()
+            self.reclaimed_guard()
         };
         let (mut out, obsolete) = if aligned || flat_match.is_some() {
             let (flat_rows, given_back) = match flat_match {
@@ -1099,7 +1099,7 @@ impl TileProducer for ZipProducer {
         // The released fields of the rest are taken out of the pair instead. Beneath standing
         // levels only whole pairs are passed on.
         let whole = TileGuard::flatten_or(vec![whole_pair_rows(
-            self.obsolete_guard(),
+            self.reclaimed_guard(),
             0,
             level,
             &pair,
