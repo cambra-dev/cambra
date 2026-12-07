@@ -423,15 +423,6 @@ impl CheckedLookupProducer {
     }
 }
 
-/// Compact `tile` and retain its dropped-row guard for the next native release.
-fn compact_recording(tile: &mut Tile, retained: &DroppedRows) {
-    let dropped = tile.deleted_keys_guard();
-    tile.compact();
-    if let Some(dropped) = dropped {
-        retained.remember(dropped);
-    }
-}
-
 impl TileProducer for CheckedLookupProducer {
     impl_producer_base!();
 
@@ -532,9 +523,9 @@ impl CheckedLookupProducer {
         match &self.source {
             ProducerSource::Split { collection, keys } => {
                 let mut key_tile = keys.get(projection.guard(keys.tiling()));
-                compact_recording(&mut key_tile, &self.dropped_rows[1]);
+                self.dropped_rows[1].compact_recording(&mut key_tile);
                 let mut coll = collection.get(collection.tiling().universal_guard());
-                compact_recording(&mut coll, &self.dropped_rows[0]);
+                self.dropped_rows[0].compact_recording(&mut coll);
                 match key_tile {
                     // One key: the scalar form `m[k]`, the key pivoted to one column where
                     // it is a product. An empty column is a key that has not arrived, so
@@ -558,7 +549,7 @@ impl CheckedLookupProducer {
             // An assembled stream of `(collection, key)` rows.
             ProducerSource::Paired(pairs) => {
                 let mut tile = pairs.get(projection.guard(pairs.tiling()));
-                compact_recording(&mut tile, &self.dropped_rows[0]);
+                self.dropped_rows[0].compact_recording(&mut tile);
                 // Not a shape error: a stream that has produced nothing yet answers with an
                 // empty tile, and this operator does the same until its rows arrive.
                 let Tile::DataFunction {
