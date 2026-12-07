@@ -1932,8 +1932,16 @@ impl BreakingProducer for MemoProducer {
             .cached_tile
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let keys = cache.live_keys().into_iter().flatten();
-        cut_at_keys(guard, keys.map(|(_, key)| key), rows, self.tiling())
+        let Tile::DataFunction {
+            domain, deleted, ..
+        } = &*cache
+        else {
+            return vec![guard.clone()];
+        };
+        // consume_input appends compact tiles, and release_impl compacts under the write lock.
+        debug_assert!(deleted.is_empty());
+        let keys = (0..domain.len()).map(|row| domain.index_at(row));
+        cut_at_keys(guard, keys, rows, self.tiling())
     }
 }
 
