@@ -6,7 +6,9 @@ use crate::ccl::BaseType;
 use crate::interpreter::{ColumnValue, Extent, Tile, Tiling};
 
 /// Types of aggregations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum AggregateKind {
     Sum,
     Max,

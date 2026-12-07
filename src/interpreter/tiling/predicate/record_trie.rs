@@ -5,7 +5,7 @@ use super::*;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Kind {
     Bool,
     Int,
@@ -15,7 +15,9 @@ enum Kind {
 
 /// A boundary between admitted and excluded values. A string point has a
 /// distinct before and after cut, so no lexicographic successor is required.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(
+    Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
 enum Cut {
     Bool(bool),
     Int(i64),
@@ -366,10 +368,98 @@ impl Field {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(into = "TrieEncoding", from = "TrieEncoding")]
 pub struct RecordTrie {
     fields: Arc<[Field]>,
     root: Node,
+}
+
+/// A [`RecordTrie`] as a checkpoint encodes it: each field's name, kind and dictionary values, and
+/// the nodes. A branch's digest and a dictionary's index are computed again from them, so equal
+/// tries encode to equal bytes where their dictionaries' values do.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TrieEncoding {
+    fields: Vec<(SmolStr, Kind, Option<Tile>)>,
+    root: NodeEncoding,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum NodeEncoding {
+    Accept,
+    Branch(Vec<(Cut, Cut, NodeEncoding)>),
+}
+
+impl From<&Node> for NodeEncoding {
+    fn from(node: &Node) -> Self {
+        match node {
+            Node::Accept => Self::Accept,
+            Node::Branch(branch) => Self::Branch(
+                branch
+                    .iter()
+                    .map(|edge| (edge.lo.clone(), edge.end.clone(), (&edge.child).into()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+impl From<NodeEncoding> for Node {
+    fn from(node: NodeEncoding) -> Self {
+        match node {
+            NodeEncoding::Accept => Self::Accept,
+            NodeEncoding::Branch(edges) => Self::Branch(
+                edges
+                    .into_iter()
+                    .map(|(lo, end, child)| Edge {
+                        lo,
+                        end,
+                        child: child.into(),
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        }
+    }
+}
+
+impl From<RecordTrie> for TrieEncoding {
+    fn from(trie: RecordTrie) -> Self {
+        Self {
+            fields: trie
+                .fields
+                .iter()
+                .map(|field| {
+                    let values = field.dictionary.as_ref().map(|d| d.values.clone());
+                    (field.name.clone(), field.kind, values)
+                })
+                .collect(),
+            root: (&trie.root).into(),
+        }
+    }
+}
+
+impl From<TrieEncoding> for RecordTrie {
+    fn from(encoding: TrieEncoding) -> Self {
+        let fields = encoding
+            .fields
+            .into_iter()
+            .map(|(name, kind, values)| Field {
+                name,
+                kind,
+                dictionary: values.map(|values| {
+                    let indices = (0..values.len())
+                        .map(|at| (values.index_at(at), at as u64))
+                        .collect();
+                    Arc::new(Dictionary { indices, values })
+                }),
+            })
+            .collect();
+        Self {
+            fields,
+            root: encoding.root.into(),
+        }
+    }
 }
 
 impl RecordTrie {
@@ -915,6 +1005,35 @@ impl RecordTrie {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A trie of one box over a field it leaves unrestricted names that field's kind nowhere in
+    /// its region, and its encoding keeps it.
+    #[test]
+    fn a_trie_of_one_box_decodes_to_itself() {
+        let field = |name: &str| Field {
+            name: name.into(),
+            kind: Kind::UInt,
+            dictionary: None,
+        };
+        let edge = |lo, end, child| Edge { lo, end, child };
+        let trie = RecordTrie {
+            fields: vec![field("a"), field("b")].into(),
+            root: Node::Branch(
+                vec![edge(
+                    Cut::UInt(0),
+                    Cut::UInt(3),
+                    Node::Branch(vec![edge(Cut::UInt(0), Cut::End, Node::Accept)].into()),
+                )]
+                .into(),
+            ),
+        };
+        let predicate = Predicate::Record(RecordPredicate::Indexed(trie));
+        let bytes = postcard::to_stdvec(&predicate).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<Predicate>(&bytes).unwrap(),
+            predicate
+        );
+    }
     fn rect(lo: u64, hi: u64, a: u64, b: u64) -> Predicate {
         let span = |x, y| {
             Predicate::intervals(IntervalSet::new(vec![Interval::closed(

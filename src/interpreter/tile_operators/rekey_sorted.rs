@@ -148,6 +148,7 @@ struct RekeySortedProducer {
     // through `&self` on any worker thread; no other operator holds it.
     state: Mutex<RekeyState>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct RekeyState {
     output: Tile,
     /// Position-to-key mappings above the consumed input prefix, in position order. These
@@ -489,7 +490,31 @@ impl BreakingProducer for RekeySortedProducer {
     }
 }
 
+impl Checkpointed for RekeySortedProducer {
+    /// The output, the rows held above a gap, the keys called complete, and the input consumed and
+    /// released.
+    fn checkpoint(&self) -> Vec<u8> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        checkpoint::encode(
+            &self.name(),
+            &RekeyState {
+                output: state.output.clone(),
+                held: state.held.clone(),
+                complete: state.complete.clone(),
+                released_through: state.released_through.clone(),
+                consumed: state.consumed.clone(),
+            },
+        )
+    }
+
+    fn restore(&self, state: &[u8]) {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) =
+            checkpoint::decode::<RekeyState>(&self.name(), state);
+    }
+}
+
 /// The keys a [`RekeySortedProducer`] has called complete.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum Complete {
     /// Under [`KeyOrder::Rising`], every key through the highest complete one, `None` before
     /// any.
