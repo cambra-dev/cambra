@@ -218,7 +218,8 @@ mod tests {
     use serde::{Serialize, de::DeserializeOwned};
 
     use super::{decode, encode};
-    use crate::ccl::{FieldKey, Label, TagMap};
+    use crate::ccl::nominal::{NominalCtor, NominalDecl};
+    use crate::ccl::{BaseType, FieldKey, Label, TagMap, Type};
     use crate::interpreter::tile_operators::test_helpers::two_levels_of_ints;
     use crate::interpreter::{ColumnValue, FunctionDef, Predicate, Tile, Value};
 
@@ -322,6 +323,108 @@ mod tests {
             PINNED_TILE,
             "a collection tile's encoding after the format byte"
         );
+    }
+
+    /// The declaration `lights::Light` with the constructors `red(Int)` and `green(Int)`. Each
+    /// call builds it anew, and every build has one [`DeclId`](crate::ccl::nominal::DeclId).
+    fn light() -> std::rc::Rc<NominalDecl> {
+        declaration("Light", &["red", "green"])
+    }
+
+    fn declaration(name: &str, ctors: &[&str]) -> std::rc::Rc<NominalDecl> {
+        let span = chl_parser::ast::Span::new(chl_parser::FileId::ROOT, 0, 0);
+        let decl =
+            NominalDecl::declared_in(vec!["lights".into()], name.into(), Vec::new(), span, false);
+        decl.define(
+            ctors
+                .iter()
+                .map(|c| {
+                    NominalCtor::unwritten(
+                        (*c).into(),
+                        span,
+                        vec![(None, Type::Base(BaseType::Int))],
+                    )
+                })
+                .collect(),
+        )
+        .expect("no parameters to use");
+        decl
+    }
+
+    #[test]
+    fn a_constructor_tag_decodes_to_its_declaration() {
+        // A fingerprint decodes to the first declaration of its content this process built, so
+        // the test builds a declaration no other test shares.
+        let tag = declaration("Signal", &["stop", "go"]).tag("stop");
+        let decoded: Label = decode("a test", &encode("a test", &tag));
+        assert_eq!(decoded, tag);
+        assert_eq!(decoded.decl(), tag.decl());
+    }
+
+    /// The environment variable that carries [`a_record_decodes_in_a_new_process`]'s bytes to
+    /// [`the_new_process_decodes_the_record`], as comma-separated decimals.
+    const RECORD_BYTES: &str = "CAMBRA_CHECKPOINT_RECORD_BYTES";
+
+    /// A record encoded in this process decodes in another, whose declaration table this
+    /// process's ids do not reach.
+    #[test]
+    fn a_record_decodes_in_a_new_process() {
+        let record = Value::Union {
+            tag: FieldKey::Name(light().tag("green")),
+            inner: Box::new(Value::Int(3)),
+        };
+        let bytes = encode("a test", &record);
+        let bytes: Vec<String> = bytes.iter().map(u8::to_string).collect();
+        let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--exact",
+                "interpreter::tile_operators::checkpoint::tests::the_new_process_decodes_the_record",
+                "--include-ignored",
+                "--test-threads=1",
+            ])
+            .env(RECORD_BYTES, bytes.join(","))
+            .output()
+            .expect("the test binary runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "the new process decodes the record:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "a_record_decodes_in_a_new_process runs it in a new process"]
+    fn the_new_process_decodes_the_record() {
+        let bytes: Vec<u8> = std::env::var(RECORD_BYTES)
+            .expect("the bytes to decode")
+            .split(',')
+            .map(|b| b.parse().expect("a byte"))
+            .collect();
+        // Declarations seen before `Light` give it another `DeclId` here than the encoding
+        // process gave it.
+        for name in ["Signal", "Lamp", "Beam"] {
+            declaration(name, &["on"]).tag("on");
+        }
+        let green = light().tag("green");
+        let decoded: Value = decode("a test", &bytes);
+        let Value::Union {
+            tag: FieldKey::Name(tag),
+            inner,
+        } = decoded
+        else {
+            panic!("the record is a constructor's value, not {decoded:?}");
+        };
+        assert_eq!(tag, green);
+        assert_eq!(tag.decl(), green.decl());
+        assert_eq!(*inner, Value::Int(3));
+    }
+
+    /// A fingerprint no declaration of this process has fails the decode instead of panicking.
+    #[test]
+    fn an_unknown_fingerprint_fails_the_decode() {
+        let bytes = postcard::to_allocvec(&("red", Some(0_u64))).expect("a pair encodes");
+        assert!(postcard::from_bytes::<Label>(&bytes).is_err());
     }
 
     #[test]
