@@ -849,7 +849,11 @@ partial value release and forwards reclamation only for complete store positions
 A projected union arm can forward a release in its payload’s coordinates when the
 input has the same layout. For a keyed union the upstream guard must also be expressible
 as a projection. Otherwise the projection remembers the partial release when rebuilding
-its output. A flat union reports a key released once every input subscription has released it.
+its output. A flat union forwards a whole position only to inputs whose key types admit it. A narrower
+arm still receives an empty callback for reclamation. After every callback for that release
+returns, the union removes the forwarded positions from its partial-field guard. Positions from
+another callback still in flight stay there until its own handoff finishes. An explicit release
+query combines the input reports for the arms that can hold each path.
 
 A scalar, finished accumulator, or closed store field can be released at its enclosing row
 while sibling fields are still live. `Tile::to_guard` names each ready field, and
