@@ -1,7 +1,6 @@
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
-#[cfg(test)]
 use std::sync::PoisonError;
 
 use super::*;
@@ -972,7 +971,9 @@ impl TileProducer for UnionProducer {
             })
             .collect();
         let mut merged = self.combine(tiles);
-        self.base.remove_locally_released(&mut merged);
+        if self.flat {
+            self.base.remove_locally_released(&mut merged);
+        }
         merged.restrict_to(&projection, self.tiling());
         merged
     }
@@ -1010,12 +1011,8 @@ impl TileProducer for UnionProducer {
     }
 
     fn forward_release(&self, guard: TileGuard) {
-        if self.flat {
-            release_over_keys(self, guard, self.tiling().levels());
-        } else {
-            assert!(guard.check_from(self.tiling()));
-            self.release_impl(TileGuard::flatten_or(vec![guard]));
-        }
+        assert!(guard.check_from(self.tiling()));
+        self.release_impl(TileGuard::flatten_or(vec![guard]));
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
@@ -1035,28 +1032,40 @@ impl TileProducer for UnionProducer {
                     );
                 }
             }
-            // A **flat** union has one flat domain (not per-variant tags), so a released
-            // region over it forwards to every arm — each arm holds a disjoint subset of
-            // it and ignores the rest. The release names every key the consumer held,
-            // including keys outside what an arm has decided, which is sound only because
-            // the arms are disjoint: an arm that later delivered a key a sibling held would
-            // lose it to this release, as released data. That holds whatever shape the region takes: a
-            // prefix of the positions, the `Codomain` half of a nested release, or the
-            // `Or` of the two that `to_guard` emits for a collection of collections.
-            // The arms share the flat domain's keys and may hold their values in different
-            // representations, so a release reaches each arm's values only whole.
-            g if self.flat => {
-                let levels = self.tiling().levels();
+            // Flat arms partition the same positions. Even with the same tiling, an
+            // arm can compute its record from an indivisible key (MapDomain).
+            g => {
+                let whole_positions = |g| {
+                    crate::interpreter::tiling::through_shared_levels(
+                        g,
+                        self.tiling().levels(),
+                        self.tiling(),
+                    )
+                };
+                let positions = if matches!(g, TileGuard::Function(FunctionGuard::Domain(_))) {
+                    g
+                } else {
+                    let whole = whole_positions(g.clone());
+                    if g == whole {
+                        whole
+                    } else {
+                        // Sibling field releases together can retire the position.
+                        let accumulated = {
+                            let mut local = self
+                                .base
+                                .release_record()
+                                .write()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            *local = local.union(&g).closed_over(self.tiling());
+                            local.clone()
+                        };
+                        whole_positions(accumulated)
+                    }
+                };
                 for input in &self.inputs {
-                    let guard = crate::interpreter::tiling::through_shared_levels(
-                        g.clone(),
-                        levels,
-                        input.tiling(),
-                    );
-                    input.release(guard);
+                    input.release(positions.clone());
                 }
             }
-            other => panic!("UnionProducer::release_impl: unexpected guard {other:?}"),
         }
     }
 }
@@ -2299,6 +2308,101 @@ mod tests {
         };
         assert!(domain_predicate.contains_path(&[outer.clone(), Value::UInt(8)]));
         assert!(!domain_predicate.contains_path(&[outer, Value::UInt(9)]));
+    }
+
+    #[rstest::rstest]
+    fn complementary_field_releases_retire_a_flat_union_row_on_each_arm(
+        #[values(false, true)] copied_key: bool,
+    ) {
+        let uint = Extent::Base(BaseType::UInt);
+        let record = Extent::Record([("a".into(), uint.clone()), ("b".into(), uint)].into());
+        let keys = |a, b| {
+            Tile::record(
+                [
+                    ("a".into(), Tile::from_uints(vec![a])),
+                    ("b".into(), Tile::from_uints(vec![b])),
+                ]
+                .into(),
+            )
+        };
+        let arm = |a, b| -> Arc<dyn TileOperator> {
+            if !copied_key {
+                return Arc::new(Constant::collection(
+                    Tile::data_function(
+                        Tile::from_uints(vec![a]),
+                        Box::new(keys(a, b)),
+                        Predicate::True,
+                        BitSet::new(),
+                    ),
+                    Tiling::data_function(
+                        Extent::Base(BaseType::UInt),
+                        Tiling::cells(record.clone()),
+                    ),
+                ));
+            }
+            // MapDomain copies the key. Its output has the union's layout,
+            // but releasing one of that key's fields upstream is invalid.
+            Arc::new(MapDomain::new(Arc::new(Constant::collection(
+                Tile::data_function(
+                    keys(a, b),
+                    Box::new(Tile::from_ints(vec![1])),
+                    Predicate::True,
+                    BitSet::new(),
+                ),
+                Tiling::data_function(record.clone(), Tiling::cells(Extent::Base(BaseType::Int))),
+            ))))
+        };
+        let union = Arc::new(UnionOperator::new_flat(vec![arm(7, 3), arm(9, 4)], record));
+        let all = union.tiling().universal_guard();
+        let mut reader =
+            union.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        let key = |a, b| {
+            if copied_key {
+                keys(a, b).index_at(0)
+            } else {
+                Value::UInt(a)
+            }
+        };
+        let first = key(7, 3);
+        let second = key(9, 4);
+        let field = |name| {
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+                ["a", "b"]
+                    .into_iter()
+                    .map(|n| {
+                        (
+                            n.into(),
+                            TileGuard::Scalar(if n == name {
+                                Predicate::qualified(
+                                    Predicate::point(first.clone()),
+                                    Predicate::True,
+                                )
+                            } else {
+                                Predicate::False
+                            }),
+                        )
+                    })
+                    .collect(),
+            ))))
+        };
+        reader.release(field("a"));
+        let answer = reader.read_in_pipeline(all.clone());
+        assert!(!answer.contains_guarded(&field("a")));
+        assert!(answer.contains_guarded(&field("b")));
+        reader.release(field("b"));
+        reader.visit_input_producers(&mut |_, arm| {
+            assert!(
+                arm.obsolete_guard()
+                    .covers_path(std::slice::from_ref(&first))
+            );
+            assert!(
+                !arm.obsolete_guard()
+                    .covers_path(std::slice::from_ref(&second))
+            );
+        });
+        let mut answer = reader.read_in_pipeline(all);
+        answer.compact();
+        assert_eq!(answer.paths_at(CurryLevel::OUTERMOST), [vec![second]]);
     }
 
     #[test]
