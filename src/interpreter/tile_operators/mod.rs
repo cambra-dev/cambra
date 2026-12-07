@@ -104,6 +104,43 @@ pub enum RecordRead {
     Whole,
 }
 
+/// Paths through independently delivered record fields that have yet to arrive.
+#[derive(Clone, Default)]
+pub struct PendingRecordFields(std::collections::HashSet<Vec<SmolStr>>);
+
+impl PendingRecordFields {
+    pub(crate) fn from_pushed_fields(fields: Vec<(SmolStr, bool)>) -> Self {
+        Self(
+            fields
+                .into_iter()
+                .filter(|(_, pushed)| *pushed)
+                .map(|(name, _)| vec![name])
+                .collect(),
+        )
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn observe(&mut self, region: &Projection) {
+        self.0.retain(|path| {
+            let mut part = region;
+            for name in path {
+                match part {
+                    Projection::Everything => return false,
+                    Projection::Nothing => return true,
+                    Projection::Fields { fields, rest } => {
+                        part = fields.get(name).unwrap_or(rest);
+                    }
+                    _ => unreachable!("a record delivery names fields: {region:?}"),
+                }
+            }
+            *part == Projection::Nothing
+        });
+    }
+}
+
 /// Static descriptor of a computation node in the tile dataflow graph.
 ///
 /// An operator knows its output [`Tiling`] and can instantiate a live
@@ -178,6 +215,12 @@ pub trait TileOperator: Send + Sync {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer>;
+
+    /// The outstanding field deliveries of an independently assembled record.
+    /// A fan-out uses this to follow one input before any whole reader attaches.
+    fn pending_record_fields(&self) -> Option<PendingRecordFields> {
+        None
+    }
 
     /// Subscribe to the full input, specifying when a record assembled from
     /// independent fields may notify this reader. Other inputs deliver as usual.
@@ -2208,8 +2251,8 @@ pub trait TileProducer: Send + Sync {
         format!("{}#{}", base, self.producer_id())
     }
 
-    /// Whole keys this subscription inherits as complete, with the reader to announce them to
-    /// at plan startup. A later plan can retry until the reader releases them.
+    /// Retained readiness to replay to this reader at plan startup: inherited
+    /// completed keys or a whole record ready before this reader subscribed.
     fn inherited_completion(&self) -> Option<(SharedConsumer, Projection)> {
         None
     }
