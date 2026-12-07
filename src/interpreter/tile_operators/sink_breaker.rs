@@ -110,7 +110,7 @@ impl<T: DataSink + 'static> From<Arc<T>> for SinkOutput {
 /// to the sink ([`Hands`]). No
 /// pipeline reads it, so it is no producer: it offers nothing and pushes nothing.
 ///
-/// A package's answer states only its own region complete, so it is terminal only where the
+/// A package's answer states only its own region complete, so it is terminal only where the package
 /// package is the producer's whole input. The sink is done once its producer is released whole
 /// ([`input_released`]), however many packages that took.
 ///
