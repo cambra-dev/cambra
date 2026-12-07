@@ -367,6 +367,16 @@ impl Predicate {
         }
     }
 
+    /// Normalize without rebuilding the same index when algebra requires structural domains.
+    fn structural_region(&self) -> std::borrow::Cow<'_, Self> {
+        match self {
+            Self::Record(RecordPredicate::Indexed(t)) => std::borrow::Cow::Owned(
+                Self::normalize_changes(t.products().into_iter().map(|p| (p, true))),
+            ),
+            _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
+
     /// The union of `arms`: `False` for none, and one [`flatten_or`](Self::flatten_or) over
     /// all of them otherwise. Folding [`union`](Self::union) instead re-runs the join and
     /// subsumption pass on every step, which is quadratic in the arms each time.
@@ -640,7 +650,12 @@ impl Predicate {
 
     // Returns whether `self` is equivalent to Predicate::False
     pub fn is_false(&self) -> bool {
-        !self.as_bool().unwrap_or(true)
+        // An empty trie result is represented by False. Inspecting its dictionary
+        // is only needed to decide whether a nonempty index covers its whole domain.
+        match self {
+            Self::Record(RecordPredicate::Indexed(_)) => false,
+            _ => self.as_bool() == Some(false),
+        }
     }
 
     pub fn split_record<V>(&self, fields: &HashMap<SmolStr, V>) -> HashMap<SmolStr, Predicate> {

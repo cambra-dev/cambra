@@ -61,6 +61,18 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_products_are_normalized_before_structural_algebra() {
+        let p = Predicate::from_column_value(&Tile::record(HashMap::from([
+            ("x".into(), Tile::from_uints(vec![1, 2, 3])),
+            ("y".into(), Tile::from_uints(vec![7, 9, 7])),
+        ])));
+        assert_eq!(p.alternatives().unwrap().len(), 3);
+        let explicit = p.structural_region();
+        assert_eq!(explicit.alternatives().unwrap().len(), 2);
+        assert!(super::super::same_region(&p, &explicit));
+    }
+
+    #[test]
     fn filling_the_missing_corner_keeps_the_index_and_allows_a_field_split() {
         let keys = |customers, orders| {
             Predicate::from_column_value(&Tile::record(HashMap::from([
