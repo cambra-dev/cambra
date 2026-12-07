@@ -4394,7 +4394,7 @@ fn keys_released_at(released: &TileGuard, depth: usize) -> Predicate {
         TileGuard::Or(arms) => arms
             .iter()
             .map(|arm| keys_released_at(arm, depth))
-            .fold(Predicate::False, |all, one| all.union(&one)),
+            .collect(),
         TileGuard::Function(FunctionGuard::Codomain(inner)) if depth > 0 => {
             keys_released_at(inner, depth - 1)
         }

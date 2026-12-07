@@ -2937,12 +2937,14 @@ impl Tile {
                 let complete = (0..key_paths.len())
                     .map(|key| domain_predicate.contains_path(&key_paths[key]))
                     .collect::<Vec<bool>>();
-                let whole = key_paths
+                let complete_keys = key_paths
                     .iter()
                     .enumerate()
                     .filter(|(key, _)| complete[*key])
-                    .map(|(_, path)| Predicate::exactly(path))
-                    .fold(self.stated_keys(row_paths), |all, one| all.union(&one));
+                    .map(|(_, path)| Predicate::exactly(path));
+                let whole = std::iter::once(self.stated_keys(row_paths))
+                    .chain(complete_keys)
+                    .collect();
                 let mut open_values = (**codomain).clone();
                 open_values.retain_rows(
                     &(0..key_paths.len())
