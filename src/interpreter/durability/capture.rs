@@ -1194,6 +1194,32 @@ mod tests {
         );
     }
 
+    /// A storage failure refuses the write that follows it.
+    #[test]
+    fn a_write_after_a_storage_failure_leaves_its_token_uncovered() {
+        let committer = Arc::new(CheckpointCommitter::held(Arc::new(
+            super::super::tests::FailsCommits,
+        )));
+        committer.open(0).expect("the storage opens");
+        let recorder = Arc::new(Recorder::new(committer.clone()));
+        let (counter, _capture) = lone_counter(&recorder);
+        let first = super::begin(&counter).expect("the run captures the breaker");
+        let failed_at_commit = first.token;
+        counter.value.fetch_add(1, Ordering::SeqCst);
+        super::end(Some(first), Some(&counter));
+        committer.flush();
+        assert!(matches!(
+            recorder.failure(),
+            Some(super::CheckpointError::Storage(_))
+        ));
+        assert!(!recorder.covered(failed_at_commit));
+        let second = super::begin(&counter).expect("the run captures the breaker");
+        let refused_at_write = second.token;
+        counter.value.fetch_add(1, Ordering::SeqCst);
+        super::end(Some(second), Some(&counter));
+        assert!(!recorder.covered(refused_at_write));
+    }
+
     /// A shared counter: its reader, its handle and its state.
     fn shared_counter() -> (Box<dyn TileProducer>, BreakerHandle, Arc<AtomicU64>) {
         let counter = Counter::over(Vec::new());

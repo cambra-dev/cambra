@@ -4116,11 +4116,34 @@ fn recovers_at_crash_points(run: &Run<'_>, every: bool) {
             "a run crashes with a batch uncommitted: {source}"
         );
     }
+    // Storage in a redb file runs only with every row in one pull, a retaining source and one
+    // worker, since each of its commits waits for the disk.
+    if rows == usize::MAX && retains && workers == 1 {
+        let crashed = at_crash_points(every, |step| {
+            recovers(
+                run,
+                Durable {
+                    lag: LAG,
+                    storage: StorageKind::Redb,
+                },
+                Some(Crash::after(step)),
+            )
+            .is_some()
+        });
+        assert!(
+            crashed > 0,
+            "a run over redb storage takes a step: {source}"
+        );
+    }
 }
 
-/// A durable run with no live source takes steps, and ends with the answer one run gives.
+/// A durable run with no live source takes steps, and ends with the answer one run gives, over a
+/// storage in memory and over a redb file.
 #[rstest_log::rstest]
-fn a_durable_run_with_no_live_source_answers_as_one_run(#[values(1, 4)] workers: usize) {
+fn a_durable_run_with_no_live_source_answers_as_one_run(
+    #[values(false, true)] through_redb: bool,
+    #[values(1, 4)] workers: usize,
+) {
     let source = indoc! {"
         pool: Mut(Int, Txn) := 100
         for x in [1, 2, 3]:
@@ -4136,7 +4159,13 @@ fn a_durable_run_with_no_live_source_answers_as_one_run(#[values(1, 4)] workers:
         });
     let (_ctx, _feed, slot, targets) =
         compiled_over_source1(source, &[], crate::interpreter::Predicate::True, &recipient);
-    let durable = Durable::memory(LAG);
+    let durable = match through_redb {
+        false => Durable::memory(LAG),
+        true => Durable {
+            lag: LAG,
+            storage: StorageKind::Redb,
+        },
+    };
     let mut observer = Persisting::start(source, vec![slot], TestCommitter::new(durable), None);
     assert!(
         matches!(
@@ -4311,32 +4340,71 @@ struct Crashed;
 
 /// How a recovery test's committer makes batches durable: a held commit thread
 /// ([`CheckpointCommitter::held`](crate::interpreter::durability::CheckpointCommitter::held)) over
-/// storage in memory, which the test lets commit after every `lag`-th crash point ([`TestCommitter`]).
+/// `storage`, which the test lets commit after every `lag`-th crash point ([`TestCommitter`]).
 #[derive(Clone, Copy)]
 struct Durable {
     lag: usize,
+    storage: StorageKind,
 }
 
 impl Durable {
     /// In memory, committed after every `lag`-th crash point.
     fn memory(lag: usize) -> Self {
-        Self { lag }
+        Self {
+            lag,
+            storage: StorageKind::Memory,
+        }
     }
+}
+
+/// Which storage a commit thread commits to.
+#[derive(Clone, Copy)]
+enum StorageKind {
+    /// Storage in memory (`CheckpointCommitter::in_memory`).
+    Memory,
+    /// A [`RedbStorage`](crate::interpreter::durability::RedbStorage) in a temporary file. A crash
+    /// leaves a copy of the file, taken while no commit is in flight, and the recovered process
+    /// opens the copy.
+    Redb,
 }
 
 /// A recovery test's committer, and what a crash leaves of it.
 struct TestCommitter {
     committer: std::sync::Arc<crate::interpreter::durability::CheckpointCommitter>,
+    /// The file of redb storage, `None` for storage in memory. The durable run holds the committer
+    /// too, so the file's drop can remove the file while the redb storage is open. The storage then
+    /// writes to the removed file until the committer drops.
+    file: Option<crate::interpreter::durability::TempFile>,
     lag: usize,
 }
 
 impl TestCommitter {
     fn new(durable: Durable) -> Self {
+        match durable.storage {
+            StorageKind::Memory => Self {
+                committer: std::sync::Arc::new(
+                    crate::interpreter::durability::CheckpointCommitter::in_memory(),
+                ),
+                file: None,
+                lag: durable.lag,
+            },
+            StorageKind::Redb => {
+                Self::over_file(crate::interpreter::durability::TempFile::new(), durable.lag)
+            }
+        }
+    }
+
+    fn over_file(file: crate::interpreter::durability::TempFile, lag: usize) -> Self {
+        let storage = crate::interpreter::durability::RedbStorage::create(&file.0)
+            .unwrap_or_else(|refused| panic!("the checkpoint file opens: {refused}"));
         Self {
             committer: std::sync::Arc::new(
-                crate::interpreter::durability::CheckpointCommitter::in_memory(),
+                crate::interpreter::durability::CheckpointCommitter::held(std::sync::Arc::new(
+                    storage,
+                )),
             ),
-            lag: durable.lag,
+            file: Some(file),
+            lag,
         }
     }
 
@@ -4373,9 +4441,20 @@ impl TestCommitter {
     /// The committer a crash leaves now, for a process recovered over it: a committer over what the
     /// storage has committed, with a lag of 1.
     fn crashed(&self) -> Self {
-        Self {
-            committer: std::sync::Arc::new(self.committer.crashed()),
-            lag: 1,
+        match &self.file {
+            None => Self {
+                committer: std::sync::Arc::new(self.committer.crashed()),
+                file: None,
+                lag: 1,
+            },
+            Some(file) => {
+                let copy = crate::interpreter::durability::TempFile::new();
+                self.committer.while_quiet(|| {
+                    std::fs::copy(&file.0, &copy.0)
+                        .unwrap_or_else(|refused| panic!("the checkpoint file copies: {refused}"))
+                });
+                Self::over_file(copy, 1)
+            }
         }
     }
 }
