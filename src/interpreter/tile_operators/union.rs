@@ -459,17 +459,13 @@ fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling
         };
         domain_predicate = domain_predicate.intersect(&dp);
         let pairs_before = pairs.len();
-        let live: Vec<usize> = live_keys(&domain, &deleted).map(|(row, _)| row).collect();
-        for &row in &live {
-            pairs.push((domain.index_at(row), offset + row));
-        }
+        pairs.extend(live_keys(&domain, &deleted).map(|(row, key)| (key, offset + row)));
         // An arm contributing no row is skipped rather than concatenated: it carries an
         // empty column whose kind is whatever its producer happened to build, and
         // concatenating that against a sibling's is a mismatch over nothing.
         if pairs.len() == pairs_before {
             continue;
         }
-        offset += domain.len();
         // Arms disagree on whether a compound value rides materialized (`Scalar(Records)`)
         // or as a struct-of-arrays `Record`, so each arm is restated in the declared shape
         // before being concatenated ([`restated_in`]). An arm carrying a level keeps it, with
@@ -480,13 +476,15 @@ fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling
             // What an arm states beneath a key is the arm's to say only for the keys it holds
             // live: a key it deleted or never held is a sibling's, whose own statement is the
             // one that counts there.
+            let live = &pairs[pairs_before..];
             let held = Predicate::from_column_value(
-                &domain.select_indices(live.iter().copied(), live.len()),
+                &domain.select_indices(live.iter().map(|(_, row)| row - offset), live.len()),
             );
             codomain.map_level_predicates(&mut |depth, stated| {
                 stated.intersect(&Predicate::True.qualified_by(&held, depth))
             });
         }
+        offset += domain.len();
         match &mut codomains {
             Some(acc) => acc.merge_rows(codomain),
             None => codomains = Some(codomain),

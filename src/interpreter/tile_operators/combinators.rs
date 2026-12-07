@@ -971,34 +971,18 @@ fn pair_two_levels(tile: Tile) -> Tile {
     // Everything beneath the inner level named its paths by outer and inner key apart, and
     // the pair level names them together.
     codomain.map_level_predicates(&mut |depth, pred| pred.with_levels_paired(depth + 2, 0, fields));
-    let offsets_vec = &row_starts;
-
+    let pairs = domain2.len();
+    let group =
+        |outer: usize| row_starts[outer]..row_starts.get(outer + 1).copied().unwrap_or(pairs);
     // One copy of a group's key per key inside it, so the pair column lines up with the
     // flattened codomain.
-    let mut expansion_indices = Vec::new();
-    for i in 0..domain1.len() {
-        let group_start = offsets_vec[i];
-        let group_end = if i + 1 < offsets_vec.len() {
-            offsets_vec[i + 1]
-        } else {
-            domain2.len()
-        };
-        for _ in group_start..group_end {
-            expansion_indices.push(i);
-        }
-    }
-    let total_rows = expansion_indices.len();
+    let expansion_indices =
+        (0..domain1.len()).flat_map(|outer| repeat_n(outer, group(outer).len()));
+    let expanded_domain1 = domain1.select_indices(expansion_indices, pairs);
     // A pair is deleted where its inner key is, or where its outer key is: a `Restrict`
     // deletes keys rather than removing them, and a deleted key's group is deleted with it.
     let mut deleted = inner_deleted;
-    deleted.extend(
-        expansion_indices
-            .iter()
-            .enumerate()
-            .filter(|&(_, outer)| outer_deleted.contains(*outer))
-            .map(|(pair, _)| pair),
-    );
-    let expanded_domain1 = domain1.select_indices(expansion_indices.into_iter(), total_rows);
+    deleted.extend(outer_deleted.iter().flat_map(group));
 
     let pair_domain = Tile::record(HashMap::from([
         (tuple_field(0), expanded_domain1),
