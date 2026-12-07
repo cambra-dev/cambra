@@ -61,16 +61,19 @@
 //!
 //! A holder that only the releases of acknowledging breakers reach has no gate
 //! ([`BreakingProducer::releases_acknowledge`]). Such a breaker's inputs need the release within
-//! the step that issues it, and a gate passes a release on at a later step. A commit, the writer's
-//! acknowledgement of the attempt it decided and the drive's finish of the attempt's item are
-//! operations of the store's group ([`capture`]), whose copy writes their records in one batch, so
-//! a crash keeps all of them or none. The drive's finish does not wait for the body's release of
-//! the attempt's row. `docs/durability.md` has the commit operator acknowledge a commit once the
-//! decision's entry in the observation log is durable. A run keeps no observation log, so the
-//! group's batch takes the entry's place: it holds the store's record of the commit.
+//! the step that issues it, and a gate passes a release on only in a later pass. A durable run
+//! gates each transaction store's publication instead ([`BreakingProducer::gate_publication`]). The
+//! store publishes a commit, and acknowledges it to its writer, only once the store's record of the
+//! commit is durable. `docs/durability.md` has the commit operator acknowledge a commit once the
+//! decision's entry in the observation log is durable. A run keeps no observation log, so the batch
+//! that holds the store's record of the commit takes the entry's place. The store's record holds
+//! each commit it has not acknowledged, so a recovered store acknowledges a commit whose
+//! acknowledgement a crash cut off. The drive's finish does not wait for the body's release of the
+//! attempt's row. The store package keeps its claim until that record is durable, then publishes
+//! the commit and acknowledges the writer. Other validations wait for the same serial pipeline.
 //!
 //! A transaction drive releases its source when the writer acknowledges the item. The store's
-//! group records that acknowledgement with the commit. The drive retains the current attempt
+//! group records the pending acknowledgement with the commit. The drive retains the current attempt
 //! in its checkpoint. On recovery it retries a retained proposal the store rejected. The writer
 //! identifies that proposal from the store's consumed cursor and the steps the store released.
 //!
@@ -98,7 +101,8 @@
 //! drive reclaims an emitted row, and releases its source, only once a durable checkpoint of the
 //! store holds the decision that row fed. The recovery test crashes loops, nested loops and
 //! transactions over a held committer ([`CheckpointCommitter::held`]), which commits only at the
-//! crash points the test names, and with each prefix of the batches not yet durable kept
+//! crash points the test names and while a writer waits, and with each prefix of the batches not
+//! yet durable kept
 //! (`program_run_tests::a_run_recovered_from_a_checkpoint_answers_as_one_run`).
 //!
 //! A copy runs while no operation on the breaker is in flight and holds the count of them, so no
@@ -156,6 +160,8 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) use capture::{Capture, Operation, as_issued, begin, current, end};
 pub(crate) use committer::CheckpointCommitter;
+#[cfg(test)]
+pub(crate) use committer::tests::blocked_storage;
 pub(crate) use gate::ReleaseGate;
 pub(crate) use records::{CheckpointError, CheckpointKey};
 #[cfg(test)]
@@ -250,7 +256,7 @@ impl Forwarder {
     ///
     /// # Panics
     ///
-    /// Where the pass reaches a data holder that the start did not gate
+    /// Where the pass reaches a data holder or a transaction store that the start did not gate
     /// (`assert_gated_at_start`).
     fn pass(&self) -> bool {
         self.pass_beneath(None)
@@ -291,9 +297,12 @@ impl Forwarder {
                 capture.retry();
             }
         }
+        let mut complete = walk_roots(roots, &mut |breaker| {
+            assert_gated_at_start(!breaker.publishes_ungated(), || breaker.name());
+        });
         let recorder = self.recorder.clone();
         let covered = move |token: u64| recorder.covered(token);
-        let complete = visit_holders(roots, &mut |holder| {
+        complete &= visit_holders(roots, &mut |holder| {
             assert_gated_at_start(holder.base().release_gate.get().is_some(), || holder.name());
             forward(holder, &self.recorder, &covered);
         });
@@ -505,6 +514,7 @@ impl DurableRun {
                 );
             });
         }
+        walk_roots(roots, &mut |breaker| gate_publication(breaker));
         let mut installed = Vec::new();
         assert!(
             visit_holders(roots, &mut |holder| { installed.push(gate(holder)) }),
@@ -588,13 +598,37 @@ pub(crate) fn touch(base: &ProducerBase) {
     }
 }
 
-/// Check that a data holder a step reaches has a gate (`gated`). Only [`DurableRun::start`]
-/// installs one, so a holder with no gate is one the run created after its start. `name` names it
-/// in the panic.
+/// Gate `breaker`'s publication where it is a transaction store with no gate yet
+/// ([`BreakingProducer::gate_publication`]), and touch it where this installs a gate.
+fn gate_publication(breaker: &dyn BreakingProducer) {
+    let ungated = breaker.publishes_ungated();
+    let gated = breaker.gate_publication();
+    // The step's check of a store reads `publishes_ungated`, so it agrees with what
+    // `gate_publication` installs.
+    debug_assert_eq!(
+        ungated,
+        gated,
+        "a breaker publishes ungated exactly where it installs a publication gate: {}",
+        breaker.name()
+    );
+    debug_assert!(
+        !breaker.publishes_ungated(),
+        "a gated breaker publishes through its gate: {}",
+        breaker.name()
+    );
+    if gated {
+        touch(breaker.base());
+    }
+}
+
+/// Check that a data holder or a transaction store a step reaches has a gate (`gated`). Only
+/// [`DurableRun::start`] installs one, so a holder or store with no gate is one the run created
+/// after its start. `name` names it in the panic.
 ///
 /// A durable run creates every producer before its start: each `TileOperator::subscribe` runs
 /// while the program compiles, and a durable run refuses a reload. A release to a holder with no
-/// gate reclaims before a durable batch covers the breaker that issued it.
+/// gate reclaims before a durable batch covers the breaker that issued it. A store with no gate
+/// publishes a commit before a durable batch covers the commit.
 ///
 /// # Panics
 ///
@@ -602,8 +636,8 @@ pub(crate) fn touch(base: &ProducerBase) {
 fn assert_gated_at_start(gated: bool, name: impl FnOnce() -> String) {
     if !gated {
         panic!(
-            "a durable run gates every data holder at its start, and creates none after it: {} \
-             has no gate",
+            "a durable run gates every data holder and transaction store at its start, and creates \
+             none after it: {} has no gate",
             name()
         );
     }
@@ -970,6 +1004,129 @@ mod tests {
     };
     use crate::interpreter::tile_operators::{InputId, MemoProducer, share_breaker};
     use crate::interpreter::{FunctionGuard, Predicate, TileGuard, Value};
+
+    /// A gated lookup holds the first attempt past its commit. Its later release admits the
+    /// second item while the source stays open and makes no further delivery.
+    #[rstest::rstest]
+    #[case(1)]
+    #[case(4)]
+    fn releasing_the_last_attempt_wakes_the_driver_for_an_already_delivered_item(
+        #[case] workers: usize,
+    ) {
+        use crate::ccl::{
+            Type,
+            context::{GlobalContext, compile_program},
+            load::LoadedProgram,
+        };
+        use crate::interpreter::dispatcher::{Ended, RunObserver, Targets};
+        use crate::interpreter::{BaseType, Extent, TestDataSource, TestSink};
+        use std::ops::ControlFlow;
+
+        struct OnDrain<F>(F);
+        impl<F: FnMut() -> ControlFlow<()>> RunObserver for OnDrain<F> {
+            fn drained(&mut self, _: bool) -> ControlFlow<()> {
+                (self.0)()
+            }
+        }
+
+        let mut ctx = GlobalContext::default();
+        let lookup = TestDataSource::new(
+            "lookup",
+            Type::Base(BaseType::Int),
+            Extent::Base(BaseType::Int),
+        );
+        let feed = TestDataSource::new(
+            "source1",
+            Type::DataSource("lookup".into()),
+            Extent::DataSourceDomain(lookup.runtime()),
+        );
+        lookup.write().unwrap().add_data(&[
+            (Value::UInt(0), Value::Int(7)),
+            (Value::UInt(1), Value::Int(8)),
+        ]);
+        lookup.write().unwrap().set_yield_predicate(Predicate::True);
+        feed.write().unwrap().add_data(&[
+            (Value::UInt(0), Value::UInt(0)),
+            (Value::UInt(1), Value::UInt(1)),
+        ]);
+        feed.write()
+            .unwrap()
+            .set_yield_predicate(Predicate::at_or_below(Value::UInt(1)));
+        ctx.register_source(lookup);
+        ctx.register_source(feed);
+        let source = indoc::indoc! {"
+            pool: Cell(Int) := 0
+            for x in source1():
+                with begin():
+                    y = lookup()(x)
+                    pool := y + y
+            await_final(pool)
+        "};
+        let mut program =
+            compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+        let root = Arc::new(RwLock::new(program.main_mut().unwrap().producer.take()));
+        let mut targets = Targets::default();
+        targets.add_main(&program, root.clone(), Arc::new(TestSink::default()));
+        let roots = [root];
+        let committer = Arc::new(CheckpointCommitter::in_memory());
+        let run = DurableRun::start(committer.clone(), 1, &roots).unwrap();
+        let mut paused = run.forwarder.graph.lock().unwrap().take();
+        let driver = || {
+            let mut observed = None;
+            assert!(
+                super::walk_roots(&roots, &mut |breaker| {
+                    if breaker.name().starts_with("TransactDriver") {
+                        observed = Some((
+                            breaker.state_info().values,
+                            breaker.input_released(InputId::ONLY).whole_keys(),
+                        ));
+                    }
+                }),
+                "the drained graph is available"
+            );
+            observed.expect("the transaction has a driver")
+        };
+        let mut resumed = false;
+        let mut observer = OnDrain(|| {
+            let (held, released) = driver();
+            if let Some(graph) = paused.take() {
+                assert!(
+                    held > 0
+                        && released.contains(&Value::UInt(0))
+                        && !released.contains(&Value::UInt(1)),
+                    "the first item committed while its attempt row was still held"
+                );
+                committer.flush();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        *run.forwarder.graph.lock().unwrap() = Some(graph);
+                        for _ in 0..=run.gates().len() {
+                            run.pass_over(&roots);
+                            committer.flush();
+                        }
+                        run.stop_passes();
+                    });
+                });
+                let (held, released) = driver();
+                assert!(
+                    held == 0 && !released.contains(&Value::UInt(1)),
+                    "the release empties the window while the drained observer still holds the graph"
+                );
+                return ControlFlow::Continue(());
+            }
+            assert!(
+                released.contains(&Value::UInt(1)),
+                "the release alone wakes the pending second item"
+            );
+            resumed = true;
+            ControlFlow::Break(())
+        });
+        assert!(matches!(
+            targets.run_with_workers(1, workers, &mut observer).unwrap(),
+            Ended::Paused(_)
+        ));
+        assert!(resumed, "the same dispatcher processes both items");
+    }
 
     /// A root reading a memo that has consumed two rows of three ints.
     fn memo_root() -> ProducerSlot {
