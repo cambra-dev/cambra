@@ -2505,6 +2505,14 @@ through the same seed decode and decision merge.
 
 ### Reclaiming the changelog
 
+When a transaction writer finishes, only keys in its write footprint can lose their last writer.
+A loop publishes newly covered enclosing paths as its completion predicates grow. Both stores
+send the closure delta alongside the snapshot.
+The store captures the subscribed readers under the same fan-out lock that installs the snapshot.
+The dispatcher lands those notifications after the store releases its borrow. A subscription
+registered after that capture replays the already closed region at plan startup. Ordinary
+clock progress still reaches history readers.
+
 The compiler subscribes a flat store's final reads through `FanOut::current_slot`. On publication,
 these slots release history through the current frontier. The release meet still includes every
 historical reader, and the store preserves the carry values needed to read its current state.
