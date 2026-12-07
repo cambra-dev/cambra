@@ -229,17 +229,18 @@ impl LiveFeed {
 struct Emitted(std::sync::Mutex<Vec<String>>);
 
 impl cambra::interpreter::DataSink for Emitted {
-    fn process(&self, tile: &Tile) {
+    fn process(&self, tile: &Tile) -> Result<(), crate::interpreter::SinkError> {
         let Tile::DataFunction { codomain, .. } = tile else {
-            return;
+            return Ok(());
         };
         let Tile::Scalar(ColumnValue::Strings(values)) = codomain.as_ref() else {
-            return;
+            return Ok(());
         };
         self.0
             .lock()
             .unwrap()
             .extend(values.iter().map(|v| v.to_string()));
+        Ok(())
     }
 }
 
