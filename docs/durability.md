@@ -1174,8 +1174,10 @@ stores:
   writes its seed part, so a decision does not copy the seed again. A reclaim changes the part at
   each reclaimed position that still holds a carry source and drops the rest. A row the release names
   whole drops every part of its store. The unkeyed part holds the rest of the store's state, which
-  changes at nearly every step, so every copy rewrites it. That rest grows with the writers and the
-  levels. Each writer contributes its latest validation outcome, consumed cursor and terminal
+  changes at nearly every step, so every copy rewrites it. When a release removes the last child
+  of an enclosing row but leaves the row itself, the unkeyed part records its path. Recovery
+  opens these empty rows in path order alongside the stores. A row with children already appears
+  in their paths. Each writer records its latest validation outcome, consumed cursor and terminal
   flag. The store holds its pending seed and a statement per level. A debug build adds the keys it
   reported closed, which grow with the keys.
 
