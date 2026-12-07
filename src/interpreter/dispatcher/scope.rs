@@ -669,6 +669,17 @@ impl LocalSteps {
         };
         let admitted = self.scope.admit(dispatcher, &mut store);
         let body = self.scope.body_in(&mut store);
+        let redelivered = body.take_ready_redelivered(dispatcher);
+        if !redelivered.is_empty() {
+            // Queue outside the store borrow. `with_schedule` holds the scope's schedule or phase
+            // lock through this batch, so the step cannot be admitted between taking the regions
+            // and queuing them.
+            drop(store);
+            for (reader, row) in redelivered {
+                dispatcher.queue_for(reader, &row);
+            }
+            return true;
+        }
         if !publishing || dispatcher.outstanding(self.step) != 0 {
             return admitted;
         }

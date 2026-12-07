@@ -744,6 +744,9 @@ enum Entry {
     /// The tokens of every operation a release rests on, while [`as_issued`] applies it: none
     /// for an issuer outside every operation.
     Issued(Vec<u64>),
+    /// [`DurableRun::start`](super::DurableRun::start)'s replay of the recorded releases, while a
+    /// [`Recovery`] lives. It rests on no token, as a release outside every operation does.
+    Recovery,
 }
 
 impl Entry {
@@ -751,6 +754,7 @@ impl Entry {
         match self {
             Entry::Operation(token) => vec![*token],
             Entry::Issued(tokens) => tokens.clone(),
+            Entry::Recovery => Vec::new(),
         }
     }
 }
@@ -762,6 +766,41 @@ thread_local! {
     // shared-state-ok: the stack itself, for the reason on the macro above.
     /// The operations running on this thread, innermost last.
     static OPERATIONS: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The replay of a durable run's recorded releases on this thread, from [`Recovery::enter`] to its
+/// drop.
+pub(crate) struct Recovery(());
+
+impl Recovery {
+    pub(crate) fn enter() -> Self {
+        OPERATIONS.with(|operations| operations.borrow_mut().push(Entry::Recovery));
+        Self(())
+    }
+}
+
+impl Drop for Recovery {
+    fn drop(&mut self) {
+        OPERATIONS.with(|operations| {
+            let popped = operations.borrow_mut().pop();
+            debug_assert!(
+                matches!(popped, Some(Entry::Recovery)),
+                "the recovery's entry is innermost when the replay ends"
+            );
+        });
+    }
+}
+
+/// Whether this thread is replaying a durable run's recorded releases ([`Recovery`]). Only a
+/// build with debug assertions asks, to check that nothing reads a position the replay rebuilt.
+#[cfg(debug_assertions)]
+pub(crate) fn recovering() -> bool {
+    OPERATIONS.with(|operations| {
+        operations
+            .borrow()
+            .iter()
+            .any(|entry| matches!(entry, Entry::Recovery))
+    })
 }
 
 /// The tokens a release a gate holds now rests on: those of the innermost entry on this thread.
@@ -1358,6 +1397,22 @@ mod tests {
         let unwound = std::panic::catch_unwind(|| as_issued(vec![6], || panic!("cut short")));
         assert!(unwound.is_err());
         assert!(current().is_empty(), "an unwind pops the entry");
+    }
+
+    /// The replay of recorded releases rests on no operation's token, even where it runs inside
+    /// one, and the operation's tokens apply again once the replay ends.
+    #[test]
+    fn a_release_during_recovery_rests_on_no_token() {
+        as_issued(vec![3], || {
+            let recovery = super::Recovery::enter();
+            assert!(current().is_empty(), "a replayed release rests on no token");
+            #[cfg(debug_assertions)]
+            assert!(super::recovering());
+            drop(recovery);
+            assert_eq!(current(), vec![3]);
+        });
+        #[cfg(debug_assertions)]
+        assert!(!super::recovering(), "the replay has ended");
     }
 
     #[test]
