@@ -352,7 +352,7 @@ impl TileOperator for MapResult {
             self.input
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), input_consumer, cx);
-        Box::new(MapResultProducer {
+        forwarding_subscription(MapResultProducer {
             dropped_rows: Default::default(),
             base: ProducerBase::new(
                 MapResultProducer::alloc_id(),
@@ -478,6 +478,13 @@ impl MapResultProducer {
         let dropped = input_tile.deleted_keys_guard();
         input_tile.compact();
         if let Some(dropped) = dropped {
+            #[cfg(debug_assertions)]
+            self.base
+                .authorize_release(&crate::interpreter::tiling::through_shared_levels(
+                    dropped.clone(),
+                    self.level.index(),
+                    self.tiling(),
+                ));
             self.dropped_rows.remember(dropped);
         }
         // The function's deleted keys are keys it does not hold: `Restrict` marks the keys its
@@ -850,13 +857,26 @@ impl TileProducer for MapResultProducer {
         // Part of an output value released names no part of the input, so the input keeps
         // the row and the value is recomputed on the next pull (`release_impl`); what the
         // consumer let go is taken back out here.
-        if !self.obsolete_guard().is_empty() {
-            out.remove_guarded(self.obsolete_guard());
-        }
+        self.base.remove_locally_released(&mut out);
         // Mapping keeps the input's keys, so the input already answered the projection; the
         // cut states it for an input that answered more.
         out.restrict_to(&projection, self.tiling());
         out
+    }
+
+    fn obsolete_guard(&self) -> TileGuard {
+        if self.level == CurryLevel::OUTERMOST {
+            return self.base.recorded_release();
+        }
+        released_over_keys(self, &*self.input, self.level.index())
+    }
+
+    fn forward_release(&self, guard: TileGuard) {
+        if self.level == CurryLevel::OUTERMOST {
+            accumulate_release(self, guard);
+        } else {
+            release_over_keys(self, guard, self.level.index());
+        }
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
@@ -868,11 +888,16 @@ impl TileProducer for MapResultProducer {
         // region of the input's; beneath them the output holds the function's values, not the
         // input's arguments. The levels above the arguments are the ones the two sides share.
         let input = self.input.tiling();
-        let upstream_guard = crate::interpreter::tiling::through_shared_levels(
-            obsolete_guard,
-            self.level.index(),
-            input,
-        );
+        let upstream_guard = match obsolete_guard {
+            keys @ TileGuard::Function(FunctionGuard::Domain(_))
+                if self.level != CurryLevel::OUTERMOST =>
+            {
+                keys
+            }
+            other => {
+                crate::interpreter::tiling::through_shared_levels(other, self.level.index(), input)
+            }
+        };
         let done = upstream_guard.is_universal();
         // Where a projection reached the function, the keys a released data region named are
         // the keys it was looked up at, and are looked up no more.
@@ -892,7 +917,12 @@ impl TileProducer for MapResultProducer {
         // pull mapping over an emptied function; never releasing it strands whatever
         // produces it, and a function operand is not always a small `Constant` (a
         // UDF's materialized table lives here too).
-        if done {
+        let retired =
+            done || (self.level != CurryLevel::OUTERMOST && self.obsolete_guard().is_universal());
+        if retired {
+            if !done && self.base.local_release.get().is_some() {
+                self.input.release(input.universal_guard());
+            }
             self.function
                 .release(self.function.tiling().universal_guard());
         }
@@ -2298,6 +2328,74 @@ mod tests {
             level: CurryLevel::new(1),
         };
         (producer, released, in_tiling)
+    }
+
+    #[test]
+    fn map_result_forwards_rows_but_remembers_items_inside_a_computed_group() {
+        let uint = Extent::Base(BaseType::UInt);
+        let collection = |values| Tiling::data_function(uint.clone(), values);
+        let values = Tiling::cells(uint.clone());
+        // All three argument rows look up the same group at key 3.
+        let arguments = Arc::new(Constant::collection(
+            Tile::data_function(
+                Tile::from_uints(vec![7, 9, 11]),
+                Box::new(Tile::from_uints(vec![3, 3, 3])),
+                Predicate::True,
+                BitSet::new(),
+            ),
+            collection(values.clone()),
+        ));
+        let group = Tile::data_function(
+            Tile::from_uints(vec![2, 4]),
+            Box::new(Tile::from_uints(vec![20, 40])),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let function = Arc::new(Constant::collection(
+            Tile::data_function(
+                Tile::from_uints(vec![3]),
+                Box::new(group),
+                Predicate::True,
+                BitSet::new(),
+            ),
+            collection(collection(values)),
+        ));
+        let map = Arc::new(MapResult::new_at(arguments, function, CurryLevel::new(1)));
+        let whole = map.tiling().universal_guard();
+        let mut reader =
+            map.subscribe(whole.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        let row = TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(11))));
+        reader.release(row.clone());
+        assert!(reader.base().local_release.get().is_none());
+        assert!(reader.obsolete_guard().subsumes(&row));
+
+        let item = Projection::of_path(&[Value::UInt(7), Value::UInt(2)]).guard(reader.tiling());
+        reader.release(item);
+        let mut answer = reader.read_in_pipeline(whole);
+        answer.compact();
+        let path = |parent, child| vec![Value::UInt(parent), Value::UInt(child)];
+        assert_eq!(
+            answer.paths_at(CurryLevel::new(1)),
+            [path(7, 4), path(9, 2), path(9, 4)]
+        );
+    }
+
+    #[test]
+    fn map_result_releases_a_shared_function_after_complementary_position_releases() {
+        let (producer, released, _) = map_result_with_function_spy();
+        let first = Predicate::point(Value::UInt(0));
+        for keys in [first.clone(), Predicate::True.minus(&first)] {
+            producer.release(TileGuard::Function(FunctionGuard::Domain(keys)));
+        }
+        assert!(producer.base.local_release.get().is_none());
+        assert!(producer.obsolete_guard().is_universal());
+        assert!(
+            released
+                .read()
+                .unwrap()
+                .last()
+                .is_some_and(TileGuard::is_universal)
+        );
     }
 
     /// The function operand is re-read on **every** pull, so it can only be

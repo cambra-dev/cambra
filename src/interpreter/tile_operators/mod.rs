@@ -239,6 +239,14 @@ pub trait TileOperator: Send + Sync {
 // describes the whole dataflow.
 static PRODUCER_COUNTERS: OnceLock<Mutex<HashMap<&'static str, usize>>> = OnceLock::new();
 
+/// Capture what a newly built forwarding subscription inherits, in its own coordinates,
+/// before its consumer can deliver its first release.
+fn forwarding_subscription<P: TileProducer + 'static>(p: P) -> Box<dyn TileProducer> {
+    #[cfg(debug_assertions)]
+    p.base().authorize_release(&p.obsolete_guard());
+    Box::new(p)
+}
+
 /// Subscribe `op` at its universal guard with a consumer that forwards to `shared`, the
 /// consumer every input of one operator wakes
 /// ([`shared_consumer`](crate::interpreter::shared_consumer)).
@@ -866,9 +874,18 @@ fn completeness_violation(
     }
     // A root value is released by a release naming it whole, through the record fields that
     // reach it; a path beneath the root by one naming it.
-    let is_released = |label: &Vec<LabelStep>, path: &Vec<Value>| match path.len() {
-        0 => released_whole(released, label),
-        n => released_at(released, label, n - 1).contains_path(path),
+    let is_released = |label: &Vec<LabelStep>, path: &[Value], value: &EntryValue| {
+        if !path.is_empty() {
+            return released_at(released, label, path.len() - 1).contains_path(path);
+        }
+        // A bare union's tag belongs to its active arm. It may disappear
+        // once that entire payload is released, even if other arms stay open.
+        if let EntryValue::Tag(tag) = value {
+            let mut arm = label.clone();
+            arm.push(LabelStep::Arm(tag.clone()));
+            return released_whole(released, &arm);
+        }
+        released_whole(released, label)
     };
     // A release lets a region leave the output, and nothing more: what a producer still
     // holds beneath a complete path, or adds beneath one, is checked whether or not a
@@ -880,7 +897,7 @@ fn completeness_violation(
         }
         match result_entries.get(&(label.clone(), path.clone())) {
             Some(now) if now.value == entry.value => {}
-            None if is_released(label, path) => {}
+            None if is_released(label, path, &entry.value) => {}
             now => {
                 return Some(format!(
                     "{name} changed {label:?} at {path:?}, which it had called complete: {:?} \
@@ -1006,7 +1023,10 @@ pub struct ProducerBase {
     /// Obsolete region of the tiling
     // shared-state-ok: this producer's own release state, which `release` changes through `&self`
     // on any worker thread; no other operator holds it.
-    pub obsolete_guard: RwLock<TileGuard>,
+    local_release: OnceLock<Box<RwLock<TileGuard>>>,
+    #[cfg(debug_assertions)]
+    // shared-state-ok: output-boundary authorization for this subscription's debug release check.
+    authorized_release: RwLock<TileGuard>,
     #[cfg(test)]
     pub(crate) reads: Arc<std::sync::atomic::AtomicU64>,
     /// Completed facts remain binding until an ordered answer covers them or a release
@@ -1029,6 +1049,50 @@ pub struct ProducerBase {
 }
 
 impl ProducerBase {
+    /// Only a subscriber that owns releases allocates their guard and lock.
+    fn release_record(&self) -> &RwLock<TileGuard> {
+        self.local_release
+            .get_or_init(|| Box::new(RwLock::new(self.tiling.empty_guard())))
+    }
+
+    fn recorded_release(&self) -> TileGuard {
+        self.local_release.get().map_or_else(
+            || self.tiling.empty_guard(),
+            |guard| guard.read().unwrap_or_else(PoisonError::into_inner).clone(),
+        )
+    }
+
+    /// Recomputed values can still contain parts that only this operator released.
+    fn remove_locally_released(&self, tile: &mut Tile) {
+        if let Some(record) = self.local_release.get() {
+            let released = record
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            tile.remove_guarded(released);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn authorize_release(&self, guard: &TileGuard) {
+        if guard.is_empty() {
+            return;
+        }
+        let mut allowed = self
+            .authorized_release
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *allowed = allowed.union(guard).closed_over(&self.tiling);
+    }
+
+    pub(crate) fn inherit_release(&mut self, seed: TileGuard) {
+        if !seed.is_empty() {
+            #[cfg(debug_assertions)]
+            self.authorize_release(&seed);
+            self.local_release = OnceLock::from(Box::new(RwLock::new(seed)));
+        }
+    }
+
     /// Initialize a producer for `owner`'s operator.
     pub(crate) fn new(
         id: usize,
@@ -1041,7 +1105,9 @@ impl ProducerBase {
             node_id: owner.operator_id(),
             probes: cx.probes().clone(),
             tiling: tiling.clone(),
-            obsolete_guard: RwLock::new(tiling.empty_guard()),
+            local_release: OnceLock::new(),
+            #[cfg(debug_assertions)]
+            authorized_release: RwLock::new(tiling.empty_guard()),
 
             #[cfg(test)]
             reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1085,7 +1151,9 @@ impl ProducerBase {
             node_id: None,
             probes: ProbeSlot::default(),
             tiling: tiling.clone(),
-            obsolete_guard: RwLock::new(tiling.empty_guard()),
+            local_release: OnceLock::new(),
+            #[cfg(debug_assertions)]
+            authorized_release: RwLock::new(tiling.empty_guard()),
 
             #[cfg(test)]
             reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -2017,7 +2085,7 @@ pub(crate) fn accumulate_release<P: TileProducer + ?Sized>(producer: &P, guard: 
     let guard = TileGuard::flatten_or(vec![guard]);
     let mut obsolete = producer
         .base()
-        .obsolete_guard
+        .release_record()
         .write()
         .unwrap_or_else(PoisonError::into_inner);
     let accumulated = obsolete.union(&guard);
@@ -2029,6 +2097,45 @@ pub(crate) fn accumulate_release<P: TileProducer + ?Sized>(producer: &P, guard: 
     };
     drop(obsolete);
     producer.release_impl(released);
+}
+
+/// A transform that preserves position keys can forward a release above its
+/// output value. Only a release inside a computed value needs a local record.
+fn release_over_keys(p: &dyn TileProducer, guard: TileGuard, levels: usize) {
+    assert!(
+        guard.check_from(p.tiling()),
+        "{guard:?} vs {:?}",
+        p.tiling()
+    );
+    let guard = TileGuard::flatten_or(vec![guard]);
+    if crate::interpreter::tiling::through_shared_levels(guard.clone(), levels, p.tiling()) == guard
+    {
+        p.release_impl(guard);
+    } else {
+        accumulate_release(p, guard);
+    }
+}
+
+fn including_local_release(p: &dyn TileProducer, keys: TileGuard) -> TileGuard {
+    match p.base().local_release.get() {
+        Some(local) => keys
+            .union(&local.read().unwrap_or_else(PoisonError::into_inner))
+            .closed_over(p.tiling()),
+        None => keys.closed_over(p.tiling()),
+    }
+}
+
+fn released_over_keys(
+    p: &dyn TileProducer,
+    positions: &dyn TileProducer,
+    levels: usize,
+) -> TileGuard {
+    let keys = crate::interpreter::tiling::through_shared_levels(
+        positions.obsolete_guard(),
+        levels,
+        p.tiling(),
+    );
+    including_local_release(p, keys)
 }
 
 /// Input rows omitted from an answer, retained until its consumer delivers a release.
@@ -2063,6 +2170,11 @@ pub trait TileProducer: Send + Sync {
     /// pushes in its own keys. Unplaced inputs remain read by pull.
     fn input_entry(&self, _input: &str) -> Option<crate::interpreter::dispatcher::Placement> {
         None
+    }
+
+    /// Whether a bare union subscription can retire this region inside one payload.
+    fn accepts_arm_release(&self, _tag: &crate::ccl::FieldKey, _payload: &TileGuard) -> bool {
+        false
     }
 
     /// Return the shared identity/tiling state for this producer.
@@ -2137,11 +2249,7 @@ pub trait TileProducer: Send + Sync {
     /// Returns the current obsolete guard for this producer. The producer will
     /// never return any more data in the guarded region via `get`.
     fn obsolete_guard(&self) -> TileGuard {
-        self.base()
-            .obsolete_guard
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.base().recorded_release()
     }
 
     /// The region [`get`](Self::get) answers nothing in: the
@@ -2220,10 +2328,16 @@ pub trait TileProducer: Send + Sync {
                 .load(std::sync::atomic::Ordering::SeqCst)
         });
         let mut result = read(projection_guard);
-        // Released record fields are removed while their enclosing rows remain open;
-        // see `src/interpreter/design-operators.md`, "The release contract".
-        if let Some(cells) = self.obsolete_guard().released_fields(self.tiling()) {
-            result.remove_guarded(cells);
+        // A forwarded release is already reflected in the input tile. Only local
+        // releases can require removing fields from a newly assembled record here.
+        if let Some(record) = self.base().local_release.get() {
+            let released = record
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(cells) = released.released_fields(self.tiling()) {
+                result.remove_guarded(cells);
+            }
         }
         // A duplicate scalar delivery can append cells without identifying the repeated
         // positions. Check every released region here, not just universal releases.
@@ -2327,13 +2441,15 @@ pub trait TileProducer: Send + Sync {
         // producer's inputs, whose own `get` borrows the same probe table, and a
         // read held across that call overlaps the inner one.
         let base = self.base();
-        base.probes.observe_named(
-            base.node_id,
-            base.id,
-            || self.name(),
-            &result,
-            &self.obsolete_guard(),
-        );
+        if base.probes.is_enabled() {
+            base.probes.observe_named(
+                base.node_id,
+                base.id,
+                || self.name(),
+                &result,
+                &self.obsolete_guard(),
+            );
+        }
 
         result
     }
@@ -2376,8 +2492,33 @@ pub trait TileProducer: Send + Sync {
     /// otherwise. Native release callbacks must be idempotent. See
     /// `src/interpreter/design-operators.md`, "The release contract".
     ///
-    /// A producer that overrides this calls [`accumulate_release`], which is this body.
+    /// A producer with its own release record uses [`accumulate_release`]. Forwarding producers
+    /// can instead report the release of their input in output coordinates.
     fn release(&self, guard: TileGuard) {
+        #[cfg(debug_assertions)]
+        if !self.answers_from_state() {
+            self.base().authorize_release(&guard);
+        }
+        self.forward_release(guard);
+        #[cfg(debug_assertions)]
+        if !self.answers_from_state() {
+            // Another worker can authorize a release while this one is forwarding.
+            let reported = self.obsolete_guard();
+            let allowed = self
+                .base()
+                .authorized_release
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert!(
+                allowed.subsumes(&reported),
+                "{} reported {reported:?} beyond authorized {allowed:?}",
+                self.name()
+            );
+        }
+    }
+
+    /// Deliver an authorized release in this subscription's coordinates.
+    fn forward_release(&self, guard: TileGuard) {
         accumulate_release(self, guard);
     }
 
@@ -3609,6 +3750,32 @@ mod tests {
 
     fn int_tiling() -> Tiling {
         Tiling::cells(Extent::Base(BaseType::Int))
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "beyond authorized")]
+    fn a_forwarding_override_may_not_report_a_release_its_reader_never_made() {
+        struct Overreport {
+            base: ProducerBase,
+        }
+        impl TileProducer for Overreport {
+            impl_producer_base!();
+            fn get_impl(&self, _: TileGuard) -> Tile {
+                unreachable!()
+            }
+            fn forward_release(&self, _: TileGuard) {}
+            fn obsolete_guard(&self) -> TileGuard {
+                self.tiling().universal_guard()
+            }
+            fn release_impl(&self, _: TileGuard) {
+                unreachable!()
+            }
+        }
+        let reader = Overreport {
+            base: ProducerBase::unowned(0, &int_tiling()),
+        };
+        reader.release(reader.tiling().empty_guard());
     }
 
     #[test]

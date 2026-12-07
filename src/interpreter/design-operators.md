@@ -796,6 +796,15 @@ Dropping a producer detaches its probe. The rendered frame is specified by
 
 ## The release contract
 
+`Restrict` and `MapDomain` copy a position key into the output value. Callers release whole
+positions at any shared collection level. Both operators forward these releases to their input.
+A field selector forwards a finished position unchanged for any record input.
+A release of a field inside the copied value fails before any part of the release reaches the input.
+
+`MapExtractAggregate` forwards releases of whole groups. A consumer can also release a
+scalar field of an extracted record. The shared read wrapper omits that field on subsequent
+reads. An attempt to release an item inside an extracted collection fails at the extractor.
+
 After `release(𝑅)`, the consumer must not request data in 𝑅 again and the producer must not
 return it. Subsequent pulls remain valid outside the accumulated obsolete region. After a
 universal release, every subsequent result must be empty.
@@ -808,10 +817,39 @@ An operator must also forward the releases permitted by its input
 usage. `FanOut` forwards the intersection of its slots' releases; a slot that retains a
 region prevents the shared input from reclaiming it.
 
-`release_impl` must honor or reject the incoming guard. The wrapper accumulates it before
-calling the implementation, so ignoring it does not cancel the promise. Operators that only
+`release_impl` must honor or reject the incoming guard. A subscription that owns a release
+allocates its local record on first use. A forwarding operator reports the input’s release
+in output coordinates. Its ordinary read can use the tile that the input already filtered.
+In debug builds a subscription checks its reported release against the cumulative output releases,
+including the release inherited on subscription and permanently deleted output keys. It records
+a request before forwarding and samples the reported guard before checking the authorization.
+Active probes can also ask for the reported release. Operators that only
 support whole-value release use `TileGuard::expect_universal_or_empty` to reject partial guards
 at release time, even if no subsequent pull would exercise the `get` postcondition.
+
+`VariantIs` forwards released keys to its input. For a bare union, releasing the Boolean
+releases the entire union. In both cases the input owns the release record. A pull overlapping
+forwarding can still see the data until the input records the release. A pull started after
+the release returns omits it.
+
+`Uncurry` forwards a released pair `(customer, order)` to the input as that order under that
+customer. It reports the input's released region in pair coordinates. A read of the whole
+customer therefore omits the released pair, and the same order key under another customer
+remains available.
+
+`Filter` reports its data input's release. A collection-valued predicate keeps the mask for
+a row until the data releases the row whole. `RecordWrap` reports the same enclosing keys as
+its input and wraps releases beneath those keys in its one field.
+
+A key-preserving transform can forward an entire position even when it computes that
+position’s value. A release inside the computed value belongs to the transform if the
+input still needs the original key or accumulator. A store reader likewise retains a
+partial value release and forwards reclamation only for complete store positions.
+
+A projected union arm can forward a release in its payload’s coordinates when the
+input has the same layout. For a keyed union the upstream guard must also be expressible
+as a projection. Otherwise the projection remembers the partial release when rebuilding
+its output. A flat union reports a key released once every input subscription has released it.
 
 A scalar, finished accumulator, or closed store field can be released at its enclosing row
 while sibling fields are still live. `Tile::to_guard` names each ready field, and
@@ -1428,7 +1466,7 @@ recorded by the producer and do not discard fields another consumer still needs.
 | `MapResultToConst` | `DataFunction(extent → *)` | `DataFunction(extent → C)`, `C` the constant's tiling | Replaces each value of a function input at the level op-conversion states with the same constant (or zips it in, per its mode), preserving the levels above it. A value at that level may itself be a collection, which the constant replaces or pairs with whole. A scalar constant must be present (terminal) before it can be broadcast: a still-absent one (e.g. a scalar read from a sibling induction loop that has not yet converged) yields an empty, non-terminal output rather than fabricating a value for the unknown positions. A collection constant streams: each row holds what has arrived of it and is left open until it is complete, and the constant is released once everything is. |
 | `Readings` | `DataFunction(extent → *)`, or none | `DataFunction(extent → Int)`, or `Int` | Replaces each value of a function input at the level op-conversion states with the reading at that value's position, the key path above it; with no input, the reading at the one position with no keys. Every `Readings` of one call path reads one `ReadingSource`, boundary state like a data source's arrival state, which holds the value taken the first time any of them asks for a position and returns it to each after, so copies of one call agree and a position's value never changes (`docs/chl-spec.md`, "Inputs from outside the program"). The source drops a position once every reader has released it, a reader whose producer is gone counting as having released everything, and a row the input marks deleted takes no reading. The input's values are not read. |
 | `RecordWrap` | `DataFunction(… → T)` | `DataFunction(… → Record(name: T))` | The values of the input at one level as a one-field record, keeping the input's keys: `Zip` with one arm. `zip_arms_named_at` builds it for a record literal with one field over a collection; a lone scalar field is a `MakeRecord`. Forwards a release to the input, naming the field's part at its level. |
-| `SelectField` | `Record{name: T, …}` | `T` | Hands back one field's tile, the eliminator for `MakeRecord`. Pulls the product at its field's part, and releases what its consumer released of the field it selects and every other field whole (`guard_at_field`). |
+| `SelectField` | `Record{name: T, …}` | `T` | Hands back one field's tile, the eliminator for `MakeRecord`. Pulls the product at its field's part, and forwards releases of enclosing positions unchanged. Within a bare record it releases the selected region and the unused fields (`guard_at_field`). |
 | `Converse` | `DataFunction(domain → Scalar(codomain))` | `DataFunction(codomain → domain)` | Inverts a function operator: each codomain value maps to the list of domain values that produced it. |
 | `Uncurry` | `A ⤇ B ⤇ C` | `{_0: A, _1: B} ⤇ C` | Flattens a collection of collections into one keyed by pairs: the two key extents pack into a record key and the values stand as they were. |
 | `MapDomain` | `DataFunction(A → *)` | `DataFunction(A → Scalar(A))` | Replaces the codomain of a function with a copy of the domain values (identity codomain), producing an identity mapping from domain to itself. |
@@ -2604,8 +2642,8 @@ Dropped input-row guards, Converse correlations, zip presence and nested source-
 remain on their canonical operators. Reads record newly discovered rows without releasing inputs.
 Consumption and native release callbacks reclaim retained state. Repeated and empty release
 deliveries also run native reclamation, because a later read can discover additional rows belonging
-to a region already released. Fan-out intersections suppress unchanged upstream releases at shared
-and cyclic boundaries.
+to a region already released. An ordinary fan-out forwards one empty callback after a new input pull if the shared
+release stays unchanged. A cyclic fan-out stops an unchanged release at the recurrence.
 
 ## Concurrent native consumption
 

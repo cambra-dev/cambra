@@ -593,7 +593,7 @@ impl TileOperator for UnionOperator {
                 }
             })
             .collect();
-        Box::new(UnionProducer {
+        forwarding_subscription(UnionProducer {
             base: ProducerBase::new(UnionProducer::alloc_id(), self.tiling(), self.clone(), cx),
             inputs: input_producers,
             tags: self.tags.clone(),
@@ -972,8 +972,50 @@ impl TileProducer for UnionProducer {
             })
             .collect();
         let mut merged = self.combine(tiles);
+        self.base.remove_locally_released(&mut merged);
         merged.restrict_to(&projection, self.tiling());
         merged
+    }
+
+    fn obsolete_guard(&self) -> TileGuard {
+        if self.flat {
+            // A flat domain is shared: a key can still arrive from any one of the inputs.
+            let common = self
+                .inputs
+                .iter()
+                .map(|input| {
+                    crate::interpreter::tiling::through_shared_levels(
+                        input.obsolete_guard(),
+                        self.tiling().levels(),
+                        self.tiling(),
+                    )
+                })
+                .reduce(|a, b| a.intersect(&b))
+                .unwrap_or_else(|| self.tiling().empty_guard());
+            return including_local_release(self, common);
+        }
+        let mut released = self.tiling().empty_guard();
+        for (tag, input) in self.tags.iter().zip(&self.inputs) {
+            let at_tag =
+                |keys| Predicate::tagged(TagMap::from_arms(vec![(tag.clone(), keys)]), false);
+            let tagged = input
+                .obsolete_guard()
+                .map_level_predicates(&mut |depth, keys| {
+                    keys.with_component_restated(depth, 0, &|outer| at_tag(outer.clone()))
+                        .intersect(&at_tag(Predicate::True).descend(depth))
+                });
+            released = released.union(&tagged);
+        }
+        released.closed_over(self.tiling())
+    }
+
+    fn forward_release(&self, guard: TileGuard) {
+        if self.flat {
+            release_over_keys(self, guard, self.tiling().levels());
+        } else {
+            assert!(guard.check_from(self.tiling()));
+            self.release_impl(TileGuard::flatten_or(vec![guard]));
+        }
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
@@ -2131,6 +2173,7 @@ mod tests {
             for guard in &order {
                 let answered = producer.read_in_pipeline(guard.clone()).to_guard();
                 producer.release(answered);
+                assert!(producer.base().local_release.get().is_none());
             }
             assert!(
                 producer.obsolete_guard().is_universal(),

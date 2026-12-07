@@ -224,7 +224,7 @@ impl TileOperator for CheckedLookup {
                 cx,
             )),
         };
-        Box::new(CheckedLookupProducer {
+        forwarding_subscription(CheckedLookupProducer {
             dropped_rows: Default::default(),
             base: ProducerBase::new(
                 CheckedLookupProducer::alloc_id(),
@@ -461,7 +461,21 @@ impl TileProducer for CheckedLookupProducer {
             self.name()
         );
 
-        self.lookup(&projection)
+        let mut result = self.lookup(&projection);
+        self.base.remove_locally_released(&mut result);
+        result
+    }
+
+    fn obsolete_guard(&self) -> TileGuard {
+        let positions = match &self.source {
+            ProducerSource::Split { keys, .. } => keys,
+            ProducerSource::Paired(pairs) => pairs,
+        };
+        released_over_keys(self, &**positions, self.tiling().levels())
+    }
+
+    fn forward_release(&self, guard: TileGuard) {
+        release_over_keys(self, guard, self.tiling().levels());
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
@@ -473,35 +487,26 @@ impl TileProducer for CheckedLookupProducer {
             ProducerSource::Paired(pairs) => self.dropped_rows[0].release_to(&**pairs),
         }
 
-        // A **domain** release names positions of the answer, and the answer is one option per
-        // key at the key's own domain position — so it names key positions and passes through
-        // to whatever supplies them. The **collection** is not positional: every key is
-        // answered against the whole of it, so no key being finished releases any part of it.
-        // That asymmetry is why the two legs are released separately rather than together.
-        if let TileGuard::Function(FunctionGuard::Domain(_)) = &obsolete_guard {
-            match &self.source {
-                ProducerSource::Split { keys, .. } => keys.release(obsolete_guard),
-                ProducerSource::Paired(pairs) => pairs.release(obsolete_guard),
-            }
-            return;
-        }
-        // A split answer holds the keys' levels path for path, one answer per key, so any
-        // region of it — a group's keys under a row still growing among them — is the same
-        // region of the keys.
-        if !obsolete_guard.is_universal()
-            && !obsolete_guard.is_empty()
-            && let ProducerSource::Split { keys, .. } = &self.source
-        {
-            keys.release(obsolete_guard);
-            return;
-        }
-        if obsolete_guard.expect_universal_or_empty(&self.name()) {
-            match &self.source {
-                ProducerSource::Split { collection, keys } => {
+        let levels = self.tiling().levels();
+        match &self.source {
+            ProducerSource::Split { collection, keys } => {
+                let key_release = crate::interpreter::tiling::through_shared_levels(
+                    obsolete_guard,
+                    levels,
+                    keys.tiling(),
+                );
+                keys.release(key_release);
+                // All lookups share the collection. Complementary key releases can finish it.
+                if keys.obsolete_guard().is_universal() {
                     collection.release(collection.tiling().universal_guard());
-                    keys.release(keys.tiling().universal_guard());
                 }
-                ProducerSource::Paired(pairs) => pairs.release(pairs.tiling().universal_guard()),
+            }
+            ProducerSource::Paired(pairs) => {
+                pairs.release(crate::interpreter::tiling::through_shared_levels(
+                    obsolete_guard,
+                    levels,
+                    pairs.tiling(),
+                ))
             }
         }
     }
@@ -521,9 +526,6 @@ impl CheckedLookupProducer {
         // What an answer with nothing in it tiles as: an empty column where one key is
         // answered, an empty collection where a stream of them is.
         let empty = self.tiling().empty_tile();
-        if self.obsolete_guard().is_universal() {
-            return empty;
-        }
         // Every leg is searched by position, and a release marks rows deleted rather than
         // removing them (`Tile::mark_deleted`), so a tile still carrying deletions answers a
         // released or filtered-out key as present. Compacting drops those rows and clears the
@@ -733,7 +735,7 @@ impl TileOperator for Lookup {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        Box::new(LookupProducer {
+        forwarding_subscription(LookupProducer {
             base: ProducerBase::new(LookupProducer::alloc_id(), self.tiling(), self.clone(), cx),
             input: self.input.clone().subscribe(
                 self.input.tiling().universal_guard(),
@@ -899,6 +901,13 @@ impl TileProducer for LookupProducer {
         *tile.values_at_mut(self.level) = value;
         tile.restrict_to(&projection, self.tiling());
         tile
+    }
+
+    fn obsolete_guard(&self) -> TileGuard {
+        released_over_keys(self, &*self.input, self.level.index())
+    }
+    fn forward_release(&self, guard: TileGuard) {
+        release_over_keys(self, guard, self.level.index());
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
@@ -1124,6 +1133,7 @@ mod tests {
             "the rows are open, so what they hold is named beneath them: {taken:?}"
         );
         lookup.release(taken.clone());
+        assert!(lookup.base().local_release.get().is_none());
         assert_eq!(
             *released.read().unwrap_or_else(PoisonError::into_inner),
             vec![taken]

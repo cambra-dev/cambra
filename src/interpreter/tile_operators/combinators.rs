@@ -113,7 +113,7 @@ impl TileOperator for Converse {
 
 /// Producer for [`Converse`]: inverts a collection into a collection of collections.
 ///
-/// The groups released are `base.obsolete_guard`, a region of output paths named by value. A
+/// The groups released are the subscription’s obsolete guard, a region of output paths named by value. A
 /// release names that region exactly and is forwarded upstream in two parts: the held input rows
 /// it covers at once (`release_impl`), and each later row of a released group on the next
 /// release after a read first holds it. An input guard names rows by key, so it cannot name a
@@ -444,8 +444,8 @@ impl TileProducer for ConverseProducer {
         // row arriving later with a released value would put the group back into a region the
         // consumer has let go; it is released upstream on the pull that first holds it, since
         // the release reached `release_impl` before the row arrived.
-        if !self.obsolete_guard().is_empty() {
-            let released = self.obsolete_guard();
+        let released = self.obsolete_guard();
+        if !released.is_empty() {
             out.remove_guarded(released);
         }
         out.restrict_to(&projection, self.tiling());
@@ -594,7 +594,7 @@ impl TileOperator for MapDomain {
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         // Every level's keys stand.
-        Box::new(MapDomainProducer {
+        forwarding_subscription(MapDomainProducer {
             base: ProducerBase::new(
                 MapDomainProducer::alloc_id(),
                 self.tiling(),
@@ -653,26 +653,63 @@ impl TileProducer for MapDomainProducer {
             panic!("MapDomain expected a collection at {}", self.level)
         };
         **codomain = *domain.clone();
-        // Part of a value released releases nothing upstream (`release_impl`), so the input
-        // hands it out again and it is taken back out here.
-        let released = self.obsolete_guard();
-        if !released.is_empty() {
-            tile.remove_guarded(released);
-        }
         tile
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
-        // The keys at 𝐿 stand as well as the levels above it: only the values beneath them
-        // are replaced. A value released whole releases the input's; part of one names no
-        // part of the input's value, which is kept until the whole of it is released.
-        let input_guard = crate::interpreter::tiling::through_shared_levels(
-            obsolete_guard,
+    fn obsolete_guard(&self) -> TileGuard {
+        crate::interpreter::tiling::through_shared_levels(
+            self.input.obsolete_guard(),
             self.level.index() + 1,
-            self.input.tiling(),
-        );
-        self.input.release(input_guard);
+            self.tiling(),
+        )
     }
+
+    fn forward_release(&self, guard: TileGuard) {
+        self.release_impl(guard);
+    }
+
+    fn release_impl(&self, guard: TileGuard) {
+        release_key_positions(guard, self.tiling(), self.level.index() + 1, &*self.input);
+    }
+}
+
+/// A value copied from a key can be retired at the position that supplied it.
+/// Validate the entire release before forwarding any arm to the input.
+fn release_key_positions(
+    guard: TileGuard,
+    output: &Tiling,
+    levels: usize,
+    input: &dyn TileProducer,
+) {
+    fn names_positions(guard: &TileGuard, levels: usize) -> bool {
+        match guard {
+            TileGuard::Function(FunctionGuard::Domain(_)) => levels > 0,
+            TileGuard::Function(FunctionGuard::Codomain(inner)) if levels > 1 => {
+                names_positions(inner, levels - 1)
+            }
+            TileGuard::Or(arms) => arms.iter().all(|arm| names_positions(arm, levels)),
+            _ => false,
+        }
+    }
+
+    assert!(guard.check_from(output), "{guard:?} vs {output:?}");
+    if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
+        input.release(guard);
+        return;
+    }
+    let guard = TileGuard::flatten_or(vec![guard]);
+    let positions = if guard.is_empty() {
+        input.tiling().empty_guard()
+    } else if guard.is_universal() {
+        input.tiling().universal_guard()
+    } else {
+        assert!(
+            names_positions(&guard, levels),
+            "copied keys require whole-position releases: {guard:?}"
+        );
+        guard
+    };
+    input.release(positions);
 }
 
 /// Flattens a collection of collections into one collection keyed by pairs.
@@ -758,7 +795,7 @@ impl TileOperator for Uncurry {
             Box::new(move |region| paired(region, level)),
             consumer,
         );
-        Box::new(UncurryProducer {
+        forwarding_subscription(UncurryProducer {
             base: ProducerBase::new(UncurryProducer::alloc_id(), self.tiling(), self.clone(), cx),
             input: self
                 .input
@@ -775,62 +812,21 @@ impl TileOperator for Uncurry {
 /// are, an outer key at `pairs` heads every pair whose first field it is, an inner key beneath it
 /// is the pair of the two, and each key deeper stands one level higher, under its pair.
 fn paired(region: &Projection, pairs: CurryLevel) -> Projection {
-    fn record(outer: Predicate, inner: Predicate) -> Predicate {
-        Predicate::record(HashMap::from([
-            (tuple_field(0), outer),
-            (tuple_field(1), inner),
-        ]))
-    }
-    // The pair at `pairs` heading the path `admitted` admits, whose last key stands at `depth`.
-    fn join(admitted: &Predicate, depth: usize, pairs: usize) -> Predicate {
-        match admitted {
-            Predicate::Or(arms) => {
-                Predicate::union_all(arms.iter().map(|arm| join(arm, depth, pairs)).collect())
-            }
-            Predicate::Qualified { enclosing, here } if depth > pairs + 1 => {
-                Predicate::qualified(join(enclosing, depth - 1, pairs), (**here).clone())
-            }
-            unqualified if depth > pairs + 1 => unqualified.clone(),
-            Predicate::Qualified { enclosing, here } if depth == pairs + 1 => match &**enclosing {
-                Predicate::Or(outers) => Predicate::union_all(
-                    outers
-                        .iter()
-                        .map(|outer| {
-                            join(
-                                &Predicate::qualified(outer.clone(), (**here).clone()),
-                                depth,
-                                pairs,
-                            )
-                        })
-                        .collect(),
-                ),
-                Predicate::Qualified {
-                    enclosing: above,
-                    here: outer,
-                } => Predicate::qualified(
-                    (**above).clone(),
-                    record((**outer).clone(), (**here).clone()),
-                ),
-                outer => record(outer.clone(), (**here).clone()),
-            },
-            inner if depth == pairs + 1 => record(Predicate::True, inner.clone()),
-            Predicate::Qualified { enclosing, here } => Predicate::qualified(
-                (**enclosing).clone(),
-                record((**here).clone(), Predicate::True),
-            ),
-            outer => record(outer.clone(), Predicate::True),
-        }
-    }
     match region {
         Projection::Keys { level, keys } if level.index() >= pairs.index() => {
             let at = level.index().saturating_sub(1).max(pairs.index());
             Projection::Keys {
                 level: CurryLevel::new(at),
-                keys: join(keys, level.index(), pairs.index()),
+                keys: paired_keys(keys, level.index(), pairs.index()),
             }
         }
         standing_or_whole => standing_or_whole.clone(),
     }
+}
+
+/// The pair keys at the merged level, qualified by any enclosing path.
+fn paired_keys(admitted: &Predicate, depth: usize, pairs: usize) -> Predicate {
+    admitted.with_levels_paired(depth, pairs, (&tuple_field(0), &tuple_field(1)))
 }
 
 /// Producer for [`Uncurry`]: flattens a two-level tile into a one-level tile with pair domain.
@@ -898,9 +894,36 @@ impl TileProducer for UncurryProducer {
             input_tile.map_groups(self.level, self.empty_pair.clone(), &mut |_, group| {
                 pair_two_levels(group.into_owned())
             });
-        result.remove_guarded(self.obsolete_guard());
         result.restrict_to(&projection, self.tiling());
         result
+    }
+
+    fn forward_release(&self, guard: TileGuard) {
+        assert!(
+            guard.check_from(self.tiling()),
+            "{guard:?} vs {:?}",
+            self.tiling()
+        );
+        self.release_impl(guard);
+    }
+
+    fn obsolete_guard(&self) -> TileGuard {
+        let at = self.level.index();
+        crate::interpreter::tiling::through_standing_levels(
+            self.input.obsolete_guard(),
+            at,
+            self.tiling(),
+            &mut |guard| match guard {
+                // A released outer key covers every pair headed by it.
+                TileGuard::Function(FunctionGuard::Domain(outer)) => {
+                    TileGuard::Function(FunctionGuard::Domain(paired_keys(&outer, at, at)))
+                }
+                // The inner key and everything below it move up one level.
+                TileGuard::Function(FunctionGuard::Codomain(inner)) => inner
+                    .map_level_predicates(&mut |depth, keys| paired_keys(keys, at + 1 + depth, at)),
+                other => unreachable!("a collection release at the paired level: {other:?}"),
+            },
+        )
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
@@ -1152,7 +1175,7 @@ impl TileOperator for Filter {
         };
         let input_producer = side(0, &self.input, cx);
         let predicate_producer = side(1, &self.predicate, cx);
-        Box::new(FilterProducer {
+        forwarding_subscription(FilterProducer {
             base: ProducerBase::new(FilterProducer::alloc_id(), self.tiling(), self.clone(), cx),
             input: input_producer,
             predicate: predicate_producer,
@@ -1219,16 +1242,33 @@ impl TileProducer for FilterProducer {
         self.filtered(&projection)
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
-        if self.predicate_is_a_collection() {
-            // Both predicate and input share the same underlying domain source, so both
-            // must be released together; releasing only one leaves the other's upstream
-            // FanOutProducer release-guard stale, causing it to re-deliver already-consumed
-            // data while the other side returns nothing on the next get().
-            let keys = predicate_release(obsolete_guard.clone(), self.predicate.tiling());
-            self.predicate.release(keys);
+    fn obsolete_guard(&self) -> TileGuard {
+        self.input.obsolete_guard()
+    }
+
+    fn forward_release(&self, guard: TileGuard) {
+        // Our tiling is the data input's, so its release checks and records this guard.
+        self.release_impl(guard);
+    }
+
+    fn release_impl(&self, guard: TileGuard) {
+        if !self.predicate_is_a_collection() {
+            self.input.release(guard);
+            return;
         }
-        self.input.release(obsolete_guard);
+        // A whole outer key has the same meaning on both inputs. Send just the increment.
+        if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
+            self.input.release(guard.clone());
+            self.predicate.release(guard);
+            return;
+        }
+        // Complementary field releases can finish a row. Its mask is needed until the
+        // data input's accumulated release covers that row, regardless of delivery order.
+        self.input.release(guard);
+        self.predicate.release(predicate_release(
+            self.input.obsolete_guard(),
+            self.predicate.tiling(),
+        ));
     }
 }
 
@@ -1457,7 +1497,7 @@ impl TileOperator for Restrict {
             consumer,
             cx,
         );
-        Box::new(RestrictProducer {
+        forwarding_subscription(RestrictProducer {
             base: ProducerBase::new(
                 RestrictProducer::alloc_id(),
                 self.tiling(),
@@ -1525,8 +1565,20 @@ impl TileProducer for RestrictProducer {
         }
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
-        self.predicate.release(obsolete_guard);
+    fn obsolete_guard(&self) -> TileGuard {
+        crate::interpreter::tiling::through_shared_levels(
+            self.predicate.obsolete_guard(),
+            1,
+            self.tiling(),
+        )
+    }
+
+    fn forward_release(&self, guard: TileGuard) {
+        self.release_impl(guard);
+    }
+
+    fn release_impl(&self, guard: TileGuard) {
+        release_key_positions(guard, self.tiling(), 1, &*self.predicate);
     }
 }
 
@@ -2372,9 +2424,12 @@ mod tests {
                 Predicate::at_or_below(Value::UInt(0)),
             )))),
         ]);
-        assert_eq!(
-            TileGuard::flatten_or(vec![uncurry.split_pair_guard(released)]),
-            expected
+        uncurry.release(released.clone());
+        assert_eq!(uncurry.input.obsolete_guard(), expected);
+        let reported = uncurry.obsolete_guard();
+        assert!(
+            reported.subsumes(&released) && released.subsumes(&reported),
+            "{reported:?} vs {released:?}"
         );
     }
 
@@ -2444,6 +2499,123 @@ mod tests {
             level: CurryLevel::new(1),
         };
         filter.read_in_pipeline(filter.tiling().universal_guard())
+    }
+
+    #[test]
+    fn selecting_customer_from_a_copied_key_releases_only_the_finished_order() {
+        let uint = Extent::Base(BaseType::UInt);
+        let key_extent =
+            Extent::Record([("customer".into(), uint.clone()), ("order".into(), uint)].into());
+        let keys = Tile::record(
+            [
+                ("customer".into(), Tile::from_uints(vec![9, 9])),
+                ("order".into(), Tile::from_uints(vec![4, 5])),
+            ]
+            .into(),
+        );
+        let layout = Tiling::data_function(key_extent, Tiling::cells(Extent::Base(BaseType::Bool)));
+        let table = Tile::data_function(
+            keys.clone(),
+            Box::new(Tile::Scalar(ColumnValue::Bools(vec![true, true]))),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let source = Arc::new(Constant::collection(table, layout));
+        let map = Arc::new(MapDomain::new(source));
+        let select = Arc::new(SelectField::new(map, "customer"));
+        let all = select.tiling().universal_guard();
+        let mut reader =
+            select.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        let before = reader.read_in_pipeline(all.clone());
+        assert_eq!(before.deepest_values(), &Tile::from_uints(vec![9, 9]));
+        let first = TileGuard::Function(FunctionGuard::Domain(Predicate::point(keys.index_at(0))));
+        reader.release(first.clone());
+        let mut after = reader.read_in_pipeline(all);
+        after.compact();
+        assert_eq!(
+            after.paths_at(CurryLevel::OUTERMOST),
+            [vec![keys.index_at(1)]]
+        );
+        assert_eq!(after.deepest_values(), &Tile::from_uints(vec![9]));
+        reader.visit_input_producers(&mut |_, map| {
+            map.visit_input_producers(&mut |_, source| {
+                assert_eq!(source.obsolete_guard(), first);
+            })
+        });
+    }
+
+    #[test]
+    fn copied_keys_forward_whole_positions_and_reject_partial_releases_atomically() {
+        let uint = Extent::Base(BaseType::UInt);
+        let extent =
+            Extent::Record([("customer".into(), uint.clone()), ("order".into(), uint)].into());
+        let keys = Tile::record(
+            [
+                ("customer".into(), Tile::from_uints(vec![7, 9])),
+                ("order".into(), Tile::from_uints(vec![3, 4])),
+            ]
+            .into(),
+        );
+        let source = Arc::new(Constant::collection(
+            Tile::data_function(
+                keys.clone(),
+                Box::new(Tile::Scalar(ColumnValue::Bools(vec![true, true]))),
+                Predicate::True,
+                BitSet::new(),
+            ),
+            Tiling::data_function(extent, Tiling::cells(Extent::Base(BaseType::Bool))),
+        ));
+        let operators: [Arc<dyn TileOperator>; 2] = [
+            Arc::new(Restrict::new(source.clone())),
+            Arc::new(MapDomain::new(source)),
+        ];
+        let first = TileGuard::Function(FunctionGuard::Domain(Predicate::point(keys.index_at(0))));
+        let second_order =
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+                [
+                    ("customer".into(), TileGuard::Scalar(Predicate::False)),
+                    (
+                        "order".into(),
+                        TileGuard::Scalar(Predicate::qualified(
+                            Predicate::point(keys.index_at(1)),
+                            Predicate::True,
+                        )),
+                    ),
+                ]
+                .into(),
+            ))));
+        for op in operators {
+            let all = op.tiling().universal_guard();
+            let mut reader =
+                op.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+            for invalid in [second_order.clone(), first.union(&second_order)] {
+                let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    reader.release(invalid)
+                }))
+                .expect_err("field-only release must fail");
+                assert!(
+                    error
+                        .downcast_ref::<String>()
+                        .unwrap()
+                        .contains("copied keys require whole-position releases")
+                );
+                assert!(reader.obsolete_guard().is_empty());
+                assert!(reader.base().local_release.get().is_none());
+            }
+            reader.release(first.clone());
+            assert_eq!(reader.obsolete_guard(), first);
+            assert!(reader.base().local_release.get().is_none());
+            let mut answer = reader.read_in_pipeline(all);
+            answer.compact();
+            let Tile::DataFunction {
+                domain, codomain, ..
+            } = answer
+            else {
+                unreachable!()
+            };
+            assert_eq!(*domain, keys.select_rows(&[1]));
+            assert_eq!(domain, codomain);
+        }
     }
 
     /// `Restrict` marks each key its predicate rejects deleted and states it complete.
@@ -3330,6 +3502,7 @@ mod tests {
             TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::Int(0)))),
         ))));
         let upstream = map.input.obsolete_guard();
+        assert!(map.base().local_release.get().is_none());
         assert!(
             upstream.covers_path(&[Value::Int(1), Value::Int(0)]),
             "{upstream:?}"
@@ -5151,6 +5324,113 @@ mod uncurry_projection_tests {
         );
     }
 
+    #[test]
+    fn uncurry_reports_a_partial_field_release_under_the_original_pair() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let value = Tiling::Record(
+            [
+                ("qty".into(), Tiling::cells(uint())),
+                ("price".into(), Tiling::cells(uint())),
+            ]
+            .into(),
+        );
+        let input = Tiling::data_function(uint(), Tiling::data_function(uint(), value));
+        let op = Arc::new(Uncurry::new(Arc::new(Constant::collection(
+            input.empty_tile(),
+            input,
+        ))));
+        let whole = op.tiling().universal_guard();
+        let reader = op.subscribe(whole, Box::new(|| {}), &mut SubscribeContext::new());
+        let qty = Projection::of_field("qty", Projection::Everything);
+        let pair = Predicate::record(
+            [
+                (tuple_field(0), Predicate::point(Value::UInt(42))),
+                (tuple_field(1), Predicate::point(Value::UInt(7))),
+            ]
+            .into(),
+        );
+        let release = Projection::within(CurryLevel::OUTERMOST, pair, qty).guard(reader.tiling());
+        reader.release(release.clone());
+        let reported = reader.obsolete_guard();
+        assert!(
+            reported.subsumes(&release) && release.subsumes(&reported),
+            "{reported:?} vs {release:?}"
+        );
+    }
+
+    #[test]
+    fn releasing_one_order_then_rereading_its_customer_delivers_each_pair_once() {
+        use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline;
+        use crate::interpreter::{DataSink, sinks::ProducerSlot};
+
+        #[derive(Default)]
+        struct Deliveries(Mutex<Vec<Vec<Value>>>);
+        impl DataSink for Deliveries {
+            fn process(&self, tile: &Tile) {
+                let Tile::DataFunction { domain, .. } = tile else {
+                    panic!("expected a collection of pairs")
+                };
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((0..domain.len()).map(|i| domain.index_at(i)).collect());
+            }
+        }
+        let uint = Extent::Base(BaseType::UInt);
+        let tiling = Tiling::data_function(
+            uint.clone(),
+            Tiling::data_function(uint.clone(), Tiling::cells(uint)),
+        );
+        let customers = Tile::data_function(
+            Tile::from_uints(vec![42, 43]),
+            Box::new(Tile::grouped(
+                vec![0, 2],
+                Tile::from_uints(vec![7, 8, 7]),
+                Box::new(Tile::from_uints(vec![4207, 4208, 4307])),
+                Predicate::True,
+                BitSet::new(),
+            )),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let op = Arc::new(Uncurry::new(Arc::new(Constant::collection(
+            customers, tiling,
+        ))));
+        let whole = op.tiling().universal_guard();
+        let reader = op.subscribe(whole.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        let slot: ProducerSlot = Arc::new(RwLock::new(Some(reader)));
+        let deliveries = Arc::new(Deliveries::default());
+        let sink = SinkBreaker::new(slot, deliveries.clone());
+        let point = |n| Predicate::point(Value::UInt(n));
+        let pair = |c, o| {
+            Value::Record(
+                [
+                    (tuple_field(0), Value::UInt(c)),
+                    (tuple_field(1), Value::UInt(o)),
+                ]
+                .into(),
+            )
+        };
+        // Each consume releases its answer back through Uncurry to the nested collection.
+        sink.consume_in_pipeline(InputId::ONLY, pairs(point(42), point(7)));
+        let released = sink.input_released(InputId::ONLY);
+        assert!(released.covers_path(&[pair(42, 7)]));
+        assert!(!released.covers_path(&[pair(42, 8)]));
+        assert!(!released.covers_path(&[pair(43, 7)]));
+        sink.consume_in_pipeline(InputId::ONLY, pairs(point(42), Predicate::True));
+        sink.consume_in_pipeline(InputId::ONLY, pairs(point(43), Predicate::True));
+        sink.consume_in_pipeline(InputId::ONLY, whole);
+        assert_eq!(
+            *deliveries.0.lock().unwrap(),
+            [
+                vec![pair(42, 7)],
+                vec![pair(42, 8)],
+                vec![pair(43, 7)],
+                vec![]
+            ]
+        );
+    }
+
     /// Beneath a standing level, a region of the input's inner keys climbs as the pairs they
     /// make with their outer key, and one of the outer keys as every pair they head: inner key 0
     /// under row 1's outer key 2 is the pair `(2, 0)` under row 1.
@@ -5848,6 +6128,52 @@ mod converse_pull_tests {
         converse.get(keys_one_level_in(1, 1));
         converse.release(group(0));
         assert_eq!(released_keys(&source), BTreeSet::from([0]));
+    }
+
+    #[test]
+    fn two_slots_reclaim_a_late_member_without_growing_the_shared_release() {
+        use crate::interpreter::tile_operators::test_helpers::ScriptedOp;
+        let feed = |keys: Vec<u64>| {
+            let values = keys.iter().map(|&key| group_of(key)).collect();
+            Tile::data_function(
+                Tile::from_uints(keys),
+                Box::new(Tile::from_ints(values)),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let (source, cell) = ScriptedOp::new(
+            feed(vec![0, 1]),
+            Tiling::data_function(
+                Extent::uint_range(KEYS),
+                Tiling::cells(Extent::Base(BaseType::Int)),
+            ),
+        );
+        let fan = FanOut::new(Arc::new(Converse::new(Arc::new(source))));
+        let mut cx = SubscribeContext::new();
+        let mut slot = || {
+            let op = fan.slot();
+            op.clone()
+                .subscribe(op.tiling().universal_guard(), Box::new(|| {}), &mut cx)
+        };
+        let (left, right) = (slot(), slot());
+        left.get(group(1));
+        left.release(group(1));
+        right.release(group(1));
+        *cell.write().unwrap() = feed(vec![0, 1, 4]);
+        left.get(group(0));
+        left.release(left.tiling().empty_guard());
+        let mut checked = false;
+        left.visit_input_producers(&mut |_, converse| {
+            assert_eq!(converse.obsolete_guard(), group(1));
+            converse.visit_input_producers(&mut |_, source| {
+                let late =
+                    TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(4))));
+                assert!(source.obsolete_guard().subsumes(&late));
+                checked = true;
+            });
+        });
+        assert!(checked);
     }
 
     /// The groups' keys follow the input keys beneath them: answers of pulls one level in each

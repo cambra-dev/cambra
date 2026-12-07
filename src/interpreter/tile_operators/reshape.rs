@@ -72,7 +72,7 @@ impl TileOperator for PermuteRecordDomain {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        Box::new(PermuteRecordDomainProducer {
+        forwarding_subscription(PermuteRecordDomainProducer {
             base: ProducerBase::new(
                 PermuteRecordDomainProducer::alloc_id(),
                 self.tiling(),
@@ -185,22 +185,54 @@ impl TileProducer for PermuteRecordDomainProducer {
         permuted
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
-        let upstream_guard = match obsolete_guard {
-            g if g.is_universal() => self.input.tiling().universal_guard(),
-            g if g.is_empty() => self.input.tiling().empty_guard(),
-            // A release names output keys, whose field `at` is input field `permutation[at]`, so
-            // it reaches the input through the inverse permutation.
-            TileGuard::Function(FunctionGuard::Domain(pred)) => {
-                TileGuard::Function(FunctionGuard::Domain(permute_componentwise(
-                    &pred,
-                    &inverse_permutation(&self.permutation),
-                )))
-            }
-            g => unreachable!("PermuteRecordDomain cannot honor the release guard {g:?}"),
-        };
-        self.input.release(upstream_guard);
+    fn obsolete_guard(&self) -> TileGuard {
+        restate_tuple_guard(
+            self.input.obsolete_guard(),
+            CurryLevel::OUTERMOST,
+            &|keys| permute_componentwise(keys, &self.permutation),
+        )
     }
+
+    fn forward_release(&self, guard: TileGuard) {
+        assert!(
+            guard.check_from(self.tiling()),
+            "{guard:?} vs {:?}",
+            self.tiling()
+        );
+        self.release_impl(TileGuard::flatten_or(vec![guard]));
+    }
+
+    fn release_impl(&self, guard: TileGuard) {
+        let inverse = inverse_permutation(&self.permutation);
+        self.input
+            .release(restate_tuple_guard(guard, CurryLevel::OUTERMOST, &|keys| {
+                permute_componentwise(keys, &inverse)
+            }));
+    }
+}
+
+/// Rename the tuple component in each path. Keys above that level stand unchanged.
+fn restate_tuple_guard(
+    guard: TileGuard,
+    at: CurryLevel,
+    rename: &dyn Fn(&Predicate) -> Predicate,
+) -> TileGuard {
+    if let TileGuard::Function(FunctionGuard::Domain(keys)) = &guard {
+        if at != CurryLevel::OUTERMOST {
+            return guard;
+        }
+        // A universal index can still carry the old tuple's field layout.
+        if let Some(all) = keys.as_bool() {
+            return TileGuard::Function(FunctionGuard::Domain(TileGuard::leaf(all)));
+        }
+    }
+    guard.map_level_predicates(&mut |depth, keys| {
+        if depth < at.index() {
+            keys.clone()
+        } else {
+            keys.with_component_restated(depth, at.index(), rename)
+        }
+    })
 }
 
 /// The permutation that undoes `permutation`: field `permutation[at]` of its input goes back to
@@ -538,7 +570,7 @@ impl TileOperator for FlattenTupleDomain {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        Box::new(FlattenTupleDomainProducer {
+        forwarding_subscription(FlattenTupleDomainProducer {
             base: ProducerBase::new(
                 FlattenTupleDomainProducer::alloc_id(),
                 self.tiling(),
@@ -629,9 +661,26 @@ impl TileProducer for FlattenTupleDomainProducer {
         flat
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
-        let upstream_guard = self.unflatten_guard(obsolete_guard);
-        self.input.release(upstream_guard);
+    fn obsolete_guard(&self) -> TileGuard {
+        restate_tuple_guard(self.input.obsolete_guard(), self.level, &|keys| {
+            flatten_predicate(keys, &self.field_map)
+        })
+    }
+
+    fn forward_release(&self, guard: TileGuard) {
+        assert!(
+            guard.check_from(self.tiling()),
+            "{guard:?} vs {:?}",
+            self.tiling()
+        );
+        self.release_impl(TileGuard::flatten_or(vec![guard]));
+    }
+
+    fn release_impl(&self, guard: TileGuard) {
+        self.input
+            .release(restate_tuple_guard(guard, self.level, &|keys| {
+                unflatten_predicate(keys, &self.field_map)
+            }));
     }
 }
 
@@ -689,69 +738,6 @@ fn flatten_level(tile: Tile, field_map: &[(SmolStr, Option<SmolStr>)]) -> Tile {
     });
 
     Tile::grouped(row_starts, flat_domain, codomain, flat_pred, deleted)
-}
-
-impl FlattenTupleDomainProducer {
-    /// The input guard naming what `guard` names over the flat keys: the region of keys
-    /// restated over the nested keys, and what it names beneath them restated alike, as
-    /// [`get_impl`](TileProducer::get_impl) restated the levels beneath on the way out.
-    fn unflatten_guard(&self, guard: TileGuard) -> TileGuard {
-        if self.level != CurryLevel::OUTERMOST {
-            let at = self.level.index();
-            return crate::interpreter::tiling::through_standing_levels(
-                guard,
-                at,
-                self.input.tiling(),
-                &mut |arm| self.unflatten_beneath(arm, at),
-            );
-        }
-        let field_map = &self.field_map;
-        match guard {
-            g if g.is_universal() => self.input.tiling().universal_guard(),
-            g if g.is_empty() => self.input.tiling().empty_guard(),
-            TileGuard::Function(FunctionGuard::Domain(pred)) => {
-                TileGuard::Function(FunctionGuard::Domain(unflatten_predicate(&pred, field_map)))
-            }
-            TileGuard::Function(FunctionGuard::Codomain(inner)) => {
-                TileGuard::Function(FunctionGuard::Codomain(Box::new(
-                    inner.map_level_predicates(&mut |depth, pred| {
-                        pred.with_component_restated(depth + 1, 0, &|keys| {
-                            unflatten_predicate(keys, field_map)
-                        })
-                    }),
-                )))
-            }
-            // Each arm names its own region, so each is restated on its own.
-            TileGuard::Or(arms) => arms
-                .into_iter()
-                .fold(self.input.tiling().empty_guard(), |all, arm| {
-                    all.union(&self.unflatten_guard(arm))
-                }),
-            g => unreachable!("FlattenTupleDomain's tiling is a collection, released by {g:?}"),
-        }
-    }
-
-    /// One arm of a guard released at the flattened level `at`, beneath the standing levels,
-    /// restated over the nested keys. Paths there name every level from the outermost, so the
-    /// restated component is `at`.
-    fn unflatten_beneath(&self, arm: TileGuard, at: usize) -> TileGuard {
-        let field_map = &self.field_map;
-        let unflatten = |keys: &Predicate| unflatten_predicate(keys, field_map);
-        match arm {
-            TileGuard::Function(FunctionGuard::Domain(pred)) => TileGuard::Function(
-                FunctionGuard::Domain(pred.with_component_restated(at, at, &unflatten)),
-            ),
-            TileGuard::Function(FunctionGuard::Codomain(inner)) => TileGuard::Function(
-                FunctionGuard::Codomain(Box::new(inner.map_level_predicates(
-                    &mut |depth, pred| pred.with_component_restated(at + 1 + depth, at, &unflatten),
-                ))),
-            ),
-            g => unreachable!(
-                "FlattenTupleDomain's tiling is a collection at {}, released by {g:?}",
-                self.level
-            ),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1256,9 +1242,14 @@ mod tests {
                 FunctionGuard::Domain(Predicate::qualified(Predicate::point(Value::UInt(0)), keys)),
             ))))
         };
+        producer.release(under_row(flat.clone()));
         assert_eq!(
-            producer.unflatten_guard(under_row(flat)),
+            producer.input.obsolete_guard(),
             TileGuard::flatten_or(vec![under_row(nested)])
+        );
+        assert_eq!(
+            producer.obsolete_guard(),
+            TileGuard::flatten_or(vec![under_row(flat)])
         );
     }
 
@@ -1849,10 +1840,14 @@ mod projection_tests {
             input: Box::new(input),
             permutation: vec![1, 2, 0],
         };
+        rotated.input.release(field_is(2, 9, 3));
+        // This fixture injects the input release directly, before the reader subscribes.
+        let rotated = forwarding_subscription(rotated);
+        assert_eq!(rotated.obsolete_guard(), field_is(1, 9, 3));
         rotated.release(field_is(0, 1, 3));
         assert_eq!(
             *released.read().unwrap_or_else(PoisonError::into_inner),
-            [field_is(1, 1, 3)]
+            [field_is(2, 9, 3), field_is(1, 1, 3)]
         );
     }
 
@@ -1907,6 +1902,25 @@ mod projection_tests {
             },
             pulled,
         )
+    }
+
+    #[test]
+    fn releasing_one_component_through_both_reshapes_keeps_the_other_rows() {
+        let (flat, _) = flattened_triples();
+        let rotated = PermuteRecordDomainProducer {
+            base: ProducerBase::unowned(PermuteRecordDomainProducer::alloc_id(), flat.tiling()),
+            input: Box::new(flat),
+            permutation: vec![1, 2, 0],
+        };
+        // ((a,b),(c)) becomes (b,c,a). Release b=1 without naming a or c.
+        rotated.release(field_is(0, 1, 3));
+        let mut answer = rotated.get(rotated.tiling().universal_guard());
+        answer.compact();
+        assert_eq!(
+            keyed_rows(&answer),
+            (vec![vec![0, 0], vec![0, 0], vec![0, 1]], vec![10, 12])
+        );
+        assert_eq!(rotated.obsolete_guard(), field_is(0, 1, 3));
     }
 
     #[test]

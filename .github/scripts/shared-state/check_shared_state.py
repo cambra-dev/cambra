@@ -190,6 +190,7 @@ EXPECTED_EXCEPTIONS = [
     ("src/interpreter/tile_operators/map.rs", "cell of `Option<HeldBeneathKeys>`"),
     # Every producer's release state and its debug record of its last output (`ProducerBase`),
     # which `release` and `get` change through `&self`; no other operator holds them.
+    ("src/interpreter/tile_operators/mod.rs", "cell of `Box<RwLock<TileGuard>>`"),
     ("src/interpreter/tile_operators/mod.rs", "cell of `TileGuard`"),
     ("src/interpreter/tile_operators/mod.rs", "cell of `Vec<RecordedAnswer>`"),
     # A sink breaker's own state at the I/O boundary, which each consume changes through `&self`;

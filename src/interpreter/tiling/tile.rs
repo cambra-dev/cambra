@@ -1723,7 +1723,15 @@ impl Tile {
     pub fn contains_guarded(&self, guard: &TileGuard) -> bool {
         let mut probe = self.clone();
         probe.remove_guarded(guard.clone());
-        probe != *self
+        if probe == *self {
+            return false;
+        }
+        // Marking a child beneath a deleted parent changes the physical tile, but
+        // the parent already hides that entire group from the reader.
+        let mut live = self.clone();
+        live.compact();
+        probe.compact();
+        probe != live
     }
 
     /// Creates a TileGuard representing the contents of this Tile.
@@ -8498,6 +8506,26 @@ mod tests {
         assert!(!deleted.contains(0));
         assert!(deleted.contains(1));
         assert!(!deleted.contains(2));
+    }
+
+    #[test]
+    fn a_released_parent_hides_its_child_but_keeps_the_same_key_in_a_sibling() {
+        let mut tile = two_level_uint_int(
+            vec![0, 1],
+            vec![0, 1],
+            vec![7, 7],
+            vec![70, 71],
+            Predicate::False,
+        );
+        let child = |parent| {
+            inner_release_guard(Predicate::exactly(&[Value::UInt(parent), Value::UInt(7)]))
+        };
+        assert!(tile.contains_guarded(&child(0)));
+        tile.remove_guarded(TileGuard::Function(FunctionGuard::Domain(
+            Predicate::point(Value::UInt(0)),
+        )));
+        assert!(!tile.contains_guarded(&child(0)));
+        assert!(tile.contains_guarded(&child(1)));
     }
 
     #[test]
