@@ -31,6 +31,7 @@
   --syn-literal: #00707f;
   --syn-special: #b0247a;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --ui: system-ui, -apple-system, "Segoe UI", sans-serif;
   /* The header's height, which it is held to, and the height of a screen under
      it: what a region of panes is tall. */
   --header-height: 36px;
@@ -484,25 +485,39 @@ body.resizing-column * {
   position: absolute;
   display: flex;
   flex-direction: column;
-  padding: 2px 5px 2px 9px;
+  padding: 5px 9px;
   background: var(--bg);
   border: 1px solid var(--border);
-  border-radius: 4px;
+  border-radius: 6px;
+  box-shadow: 0 1px 2px rgba(19, 32, 43, 0.06);
   white-space: pre;
   overflow: hidden;
   font-size: 11px;
   cursor: default;
 }
+/* The operator's name in the UI face, and its id at the right edge. The gap and
+   the id's padding are `box.ts`'s `HEAD_GAP`. */
 .graph-head {
-  flex: 0 0 15px;
-  line-height: 15px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 18px;
+  line-height: 18px;
+}
+.graph-head .node-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font: 600 12px var(--ui);
 }
 .graph-head .node-id {
-  margin-left: 1ch;
+  margin-left: auto;
+  padding-left: 8px;
+  font-size: 10px;
 }
 .graph-line {
-  flex: 0 0 13px;
-  line-height: 13px;
+  flex: 0 0 14px;
+  line-height: 14px;
   font-size: 10px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -547,17 +562,6 @@ body.resizing-column * {
    border of its own. */
 .graph-node[data-role="sink"] {
   border-color: var(--caret);
-}
-.graph-strip {
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 3px;
-  background: var(--border);
-}
-.graph-node[data-role="sink"] .graph-strip {
-  background: var(--caret);
 }
 /* A constant drawn inside the operator that reads it, as a line of its own:
    the input it fills, then its type, which is the only thing its own node

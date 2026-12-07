@@ -1,7 +1,7 @@
 // What one drawn box holds, line by line, and the size those lines take.
 //
 // A box is at most `BOX_WIDTH` wide and as tall as its lines. The first line is
-// the operator's kind and id. The tiling follows, wrapped and never cut. Each
+// the operator's kind, in the UI face, and its id. The tiling follows, wrapped and never cut. Each
 // constant drawn inside the box takes one line of its own, prefixed with the
 // input it fills, and is cut to the box's width. Selecting the constant shows
 // its whole type in the detail panel.
@@ -15,17 +15,16 @@ import type { DrawNode } from "./model";
 /** A box's widest, in px. The header may exceed it: a kind's name is never cut. */
 export const BOX_WIDTH = 180;
 const MIN_WIDTH = 66;
-/**
- * Both borders, and the padding either side of the text; the left padding holds
- * the 3px strip. `.graph-node` in `style.css` draws these.
- */
-const PAD_X = 1 + 9 + 5 + 1;
+/** Both borders, and the padding either side of the text: `.graph-node` in `style.css`. */
+const PAD_X = 1 + 9 + 9 + 1;
 /** A border and the padding, above the first line and below the last. */
-const PAD_Y = 1 + 2;
-/** Height of the header line, at the box's 11px font. */
-const HEAD_LINE = 15;
+const PAD_Y = 1 + 5;
+/** Height of the header line, which holds the 12px name. */
+const HEAD_LINE = 18;
 /** Height of every other line, at 10px. */
-export const LINE = 13;
+export const LINE = 14;
+/** The header's space between the name and the id: `.graph-head`'s gap and the id's padding. */
+const HEAD_GAP = 6 + 8;
 /** How far a wrapped tiling's continuation lines are indented, in px. */
 export const INDENT = 8;
 /** The font size of every line after the header, against the 11px a measure is taken at. */
@@ -50,14 +49,19 @@ export interface Box {
  * The box for `node`.
  *
  * `measure` is a text's width at the box's 11px monospace font. Every line
- * after the header is set at 10px of the same face, so its width is scaled.
+ * after the header is set at 10px of the same face, so its width is scaled, and
+ * so is the id. `measureName` is the operator's name, in the UI face.
  */
-export function boxOf(node: DrawNode, measure: (text: string) => number): Box {
+export function boxOf(
+  node: DrawNode,
+  measure: (text: string) => number,
+  measureName: (text: string) => number,
+): Box {
   const small = (text: string) => measure(text) * SMALL;
   const inner = BOX_WIDTH - PAD_X;
   const tiling = node.tiling === null ? [] : wrapText(node.tiling, inner, INDENT, small);
   const chips = node.chips.map((c) => ({ id: c.id, role: c.role, text: c.text }));
-  const header = measure(node.label) + measure(" ") + measure(`#${node.id}`);
+  const header = measureName(node.label) + HEAD_GAP + small(`#${node.id}`);
   const content = Math.max(
     0,
     ...tiling.map((line, i) => small(line) + (i > 0 ? INDENT : 0)),

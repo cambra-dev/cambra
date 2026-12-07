@@ -60,25 +60,30 @@ const BOW = 26;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 /**
- * Width of a label at the pane's font.
+ * Width of a text in `font`.
  *
- * Canvas measurement where there is one, and a per-character estimate where
- * there is not. jsdom has no 2D context, and a layout that could not run under
- * it could not be asserted on.
+ * Canvas measurement where there is one, and `perChar` a character where there
+ * is not. jsdom has no 2D context, and a layout that could not run under it
+ * could not be asserted on.
  */
-const measure: (text: string) => number = (() => {
+function measurer(font: string, perChar: number): (text: string) => number {
   let ctx: CanvasRenderingContext2D | null = null;
   try {
     ctx = document.createElement("canvas").getContext("2d");
   } catch {
-    // jsdom implements no 2D context and says so on stderr. The estimate below
-    // is what makes the layout assertable there.
+    // jsdom implements no 2D context and says so on stderr. The estimate is
+    // what makes the layout assertable there.
     ctx = null;
   }
-  if (!ctx) return (text: string) => text.length * 6.6;
-  ctx.font = '500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  if (!ctx) return (text: string) => text.length * perChar;
+  ctx.font = font;
   return (text: string) => ctx.measureText(text).width;
-})();
+}
+
+/** The pane's font: a box's lines and the role labels. */
+const measure = measurer("500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", 6.6);
+/** An operator's name, which a box's header sets in the UI face: `.graph-head .node-label`. */
+const measureName = measurer('600 12px system-ui, -apple-system, "Segoe UI", sans-serif', 7);
 
 /** A box's first line: the operator's kind and its id. */
 function headLine(label: string, id: number): HTMLElement {
@@ -208,7 +213,6 @@ export class OperatorView {
         const row = el("div", "graph-node selectable");
         row.dataset.nodeId = String(id);
         row.dataset.role = "suppressed";
-        row.appendChild(el("span", "graph-strip"));
         row.appendChild(headLine(`on the ${edge.kind} edge #${edge.from} → #${edge.to}`, id));
         this.canvas.appendChild(row);
         this.handles.set(id, { element: row, order: tail });
@@ -321,11 +325,10 @@ export class OperatorView {
    */
   private nodeElement(node: DrawNode, order: number): HTMLElement {
     // The lines the layout sized the box for, so the drawn box is the placed one.
-    const box = boxOf(node, measure);
+    const box = boxOf(node, measure, measureName);
     const div = el("div", "graph-node selectable");
     div.dataset.nodeId = String(node.id);
     div.dataset.role = node.role;
-    div.appendChild(el("span", "graph-strip"));
     div.appendChild(headLine(node.label, node.id));
     box.tiling.forEach((line, i) => {
       const cls = i === 0 ? "graph-line node-type" : "graph-line node-type graph-cont";
@@ -527,7 +530,7 @@ function backEdge(edge: DrawEdge, at: Map<string, PlacedNode>): Point[] | undefi
  */
 export function layoutRequestOf(graph: DrawGraph, labelled: Set<string>): LayoutRequest {
   const nodes = graph.nodes.map((n) => {
-    const { width, height } = boxOf(n, measure);
+    const { width, height } = boxOf(n, measure, measureName);
     return { id: String(n.id), width, height };
   });
   const ports = new Map<number, number>();
