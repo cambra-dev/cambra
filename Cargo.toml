@@ -59,7 +59,7 @@ indoc = "1.0"
 log = "0.4.29"
 env_logger = "0.11.9"
 tiny_http = { package = "teeny-http", version = "0.12.1" }
-bit-set = "0.8.0"
+bit-set = { version = "0.8.0", features = ["serde"] }
 # Decides refinement-entailment queries in process (`src/ccl/infer/solver/smt.rs`) with Z3
 # built from source and linked statically (`vendored`: cmake and a C++ compiler at build time,
 # no network). Pinned exactly: its answers decide what the type checker accepts, so a new
@@ -88,6 +88,9 @@ stacker = "0.1"
 # in wall-clock, while the gate cost a standing clippy configuration.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Encodes breaker checkpoints (`src/interpreter/tile_operators/checkpoint.rs`): a compact binary
+# serde format that, unlike JSON, takes maps keyed by any value.
+postcard = { version = "1", features = ["use-std"] }
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 # Full Unicode case folding for `std::string::casefold` (`src/primitive.rs`).
 unicase = "2.10"

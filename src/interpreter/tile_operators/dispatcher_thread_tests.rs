@@ -443,6 +443,16 @@ impl BreakingProducer for ScriptBreaker {
     }
 }
 
+impl Checkpointed for ScriptBreaker {
+    fn checkpoint(&self) -> Vec<u8> {
+        unreachable!("no durable run copies a test breaker")
+    }
+
+    fn restore(&self, _state: &[u8]) {
+        unreachable!("no durable run restores a test breaker")
+    }
+}
+
 /// What a run did: per pipeline, the guards it consumed, and the guard it held when it
 /// finished.
 struct Outcome {
@@ -1504,6 +1514,16 @@ impl BreakingProducer for SharedHeld {
 
     fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
         cut(guard, rows)
+    }
+}
+
+impl Checkpointed for SharedHeld {
+    fn checkpoint(&self) -> Vec<u8> {
+        unreachable!("no durable run copies a test breaker")
+    }
+
+    fn restore(&self, _state: &[u8]) {
+        unreachable!("no durable run restores a test breaker")
     }
 }
 
