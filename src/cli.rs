@@ -112,10 +112,11 @@ fn morsel_rows() -> usize {
 struct PrintedMain;
 
 impl DataSink for PrintedMain {
-    fn process(&self, tile: &Tile) {
+    fn process(&self, tile: &Tile) -> Result<(), crate::interpreter::SinkError> {
         if !tile_is_empty(tile) || tile.is_terminal() {
             println!("Got value: {tile:#?}");
         }
+        Ok(())
     }
 }
 
@@ -123,10 +124,11 @@ impl DataSink for PrintedMain {
 struct PrintedBranch(String);
 
 impl DataSink for PrintedBranch {
-    fn process(&self, tile: &Tile) {
+    fn process(&self, tile: &Tile) -> Result<(), crate::interpreter::SinkError> {
         if !tile_is_empty(tile) || tile.is_terminal() {
             println!("Got value from {}: {tile:#?}", self.0);
         }
+        Ok(())
     }
 }
 
