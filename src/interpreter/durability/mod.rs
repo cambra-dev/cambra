@@ -159,8 +159,6 @@
 //! - An output can depend on a reading the run cannot repeat: a clock's, or the reply to a call
 //!   outside the program. No observation log records such a reading, and nothing holds the output
 //!   until one does.
-//! - A constructor's tag encodes its declaration as this process's `DeclId`, so a record decodes
-//!   only in the process that wrote it.
 
 // Only tests start a durable run: no command line or server opens a store yet.
 #![cfg_attr(
@@ -362,6 +360,11 @@ impl DurableRun {
     /// holder a release can reach ([`visit_holders`]). Each root's capture starts with whether
     /// the sink's record says a run sent the root's output its terminal answer
     /// ([`Capture::sent_terminal`]).
+    ///
+    /// A record names a constructor's declaration by its fingerprint, and decoding it finds the
+    /// declaration among those this process has compiled (`crate::ccl::nominal::by_fingerprint`).
+    /// Compiling the program that built `roots` registers every declaration its records name, so
+    /// the compile comes before the start.
     ///
     /// Every recorded breaker's parts decode before any is installed
     /// ([`Checkpointed::decode_parts`]), so a start that refuses a part leaves every breaker as it
@@ -1409,8 +1412,9 @@ mod tests {
 
     /// A record that does not decode or does not fit refuses the start with
     /// [`super::CheckpointError::Mismatch`] before any breaker's parts are installed: a truncated
-    /// part, two parts swapped between their keys, and released guards one more or one fewer than
-    /// the breaker's inputs. The damaged
+    /// part, a key naming a constructor whose declaration fingerprint this process has not
+    /// compiled, two parts swapped between their keys, and released guards one more or one fewer
+    /// than the breaker's inputs. The damaged
     /// breaker is the second in walk order, so the first one's record fits.
     #[test]
     fn a_start_over_a_part_that_does_not_decode_installs_no_breaker() {
@@ -1469,6 +1473,35 @@ mod tests {
             part.truncate(part.len() / 2);
             records
         };
+        // A constructor's label encodes its spelling and then its declaration's fingerprint,
+        // `None` for a label of no declaration. The fingerprint 0 names no declaration.
+        let unknown_constructor =
+            |mut records: std::collections::HashMap<super::CheckpointKey, Vec<u8>>| {
+                let part = records
+                    .remove(&super::CheckpointKey::Part {
+                        breaker: 1,
+                        part: super::Part::Key(first_key.clone()),
+                    })
+                    .expect("the part");
+                let key =
+                    crate::interpreter::tile_operators::checkpoint::encode_key(&Value::Union {
+                        tag: crate::ccl::FieldKey::Name(crate::ccl::Label::new("red")),
+                        inner: Box::new(Value::Int(3)),
+                    });
+                let at = key
+                    .windows(5)
+                    .position(|window| window == b"\x03red\x00")
+                    .expect("the label's spelling and no fingerprint");
+                let key = [&key[..at + 4], &[1, 0], &key[at + 5..]].concat();
+                records.insert(
+                    super::CheckpointKey::Part {
+                        breaker: 1,
+                        part: super::Part::Key(key),
+                    },
+                    part,
+                );
+                records
+            };
         // One more released guard than the second memo has inputs.
         let extra_guard =
             |mut records: std::collections::HashMap<super::CheckpointKey, Vec<u8>>| {
@@ -1515,8 +1548,9 @@ mod tests {
             records.insert(keys[1].clone(), first);
             records
         };
-        let damages: [(&str, &dyn Fn(_) -> _); 4] = [
+        let damages: [(&str, &dyn Fn(_) -> _); 5] = [
             ("a truncated part", &truncated),
+            ("an unknown constructor", &unknown_constructor),
             ("swapped parts", &swapped),
             ("an extra released guard", &extra_guard),
             ("a missing released guard", &no_guard),
