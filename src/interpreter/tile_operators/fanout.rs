@@ -67,6 +67,8 @@ pub(crate) struct FanOutShared {
     producer: Option<Inner>,
     /// Subscriptions in delivery order. Each producer learns its slot's new index on compaction.
     slots: Vec<Subscription>,
+    /// Field arrivals still needed for a whole read of the shared input.
+    record: Option<PendingRecordFields>,
     /// What every slot [`counted_slots`](Self::counted_slots) names, and every retired slot,
     /// had agreed to release the last time one released, and so what this fan-out has already
     /// passed upstream.
@@ -150,6 +152,7 @@ fn serves(names: &[Named], reader: SlotReader) -> bool {
 
 /// A subscription's delivery and reclamation state. Only a named reader can have a successor.
 struct Subscription {
+    read: RecordRead,
     consumer: SharedConsumer,
     release: TileGuard,
     recurrence: bool,
@@ -475,7 +478,12 @@ pub struct Cycle {
 impl Cycle {
     /// The consumers of the fan-out's live reader slots, which the store's pushes reach.
     pub(crate) fn readers(&self) -> Vec<SharedConsumer> {
-        reader_consumers(&self.shared)
+        self.shared.upgrade().map_or_else(Vec::new, |shared| {
+            shared
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reader_consumers(true)
+        })
     }
 
     /// The id of the fan-out, which its recurrence slots answer ([`TileProducer::recurrence_of`]).
@@ -536,25 +544,41 @@ impl Consumer for FanOutInput {
         region: &Projection,
         landing: &mut crate::interpreter::dispatcher::Landing<'_>,
     ) {
-        for c in &reader_consumers(&self.shared) {
-            crate::interpreter::notifications::notify_shared(c, region, landing);
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        // Most fan-outs have no pending fields. Only actual arrivals on an
+        // incomplete record need the write lock; route walks visit every reader.
+        let state = shared.read().unwrap_or_else(PoisonError::into_inner);
+        let consumers =
+            if landing.is_delivery() && state.record.as_ref().is_some_and(|r| !r.is_ready()) {
+                drop(state);
+                let mut state = shared.write().unwrap_or_else(PoisonError::into_inner);
+                let record = state.record.as_mut().expect("a record fan-out");
+                record.observe(region);
+                let ready = record.is_ready();
+                state.reader_consumers(ready)
+            } else {
+                state.reader_consumers(true)
+            };
+        for consumer in consumers {
+            crate::interpreter::notifications::notify_shared(&consumer, region, landing);
         }
     }
 }
 
-/// The consumers of the live reader slots, which a push reaches, and none of a recurrence slot. A
-/// clone of each handle, so no read of the fan-out is held while a push climbs past.
-fn reader_consumers(fan: &Weak<RwLock<FanOutShared>>) -> Vec<SharedConsumer> {
-    let Some(shared_rc) = fan.upgrade() else {
-        return Vec::new();
-    };
-    let shared = shared_rc.read().unwrap_or_else(PoisonError::into_inner);
-    shared
-        .slots
-        .iter()
-        .filter(|slot| slot.live() && !slot.recurrence)
-        .map(|slot| slot.consumer.clone())
-        .collect()
+impl FanOutShared {
+    /// Snapshot recipients under the same lock as the arrival and registration.
+    /// Downstream notifications may re-enter this fan-out.
+    fn reader_consumers(&self, whole_ready: bool) -> Vec<SharedConsumer> {
+        self.slots
+            .iter()
+            .filter(|s| {
+                s.live() && !s.recurrence && (whole_ready || matches!(s.read, RecordRead::Fields))
+            })
+            .map(|s| s.consumer.clone())
+            .collect()
+    }
 }
 
 /// RAII guard for the cyclic `FanOut` `subscribing_inner` flag.  Created
@@ -639,6 +663,7 @@ impl FanOut {
             id: FanOutProducer::alloc_id(),
             producer: None,
             slots: Vec::new(),
+            record: None,
             released: tiling.empty_guard(),
             retired: None,
             reentrancy,
@@ -1065,8 +1090,47 @@ impl TileOperator for FanOutSlot {
         }
     }
 
+    fn pending_record_fields(&self) -> Option<PendingRecordFields> {
+        if !matches!(self.tiling(), Tiling::Record(_)) {
+            return None;
+        }
+        let shared = self.shared();
+        let state = shared.read().unwrap_or_else(PoisonError::into_inner);
+        if state.producer.is_some() || state.record.is_some() {
+            return state.record.clone();
+        }
+        drop(state);
+        self.hold.with_input(|input| input.pending_record_fields())
+    }
+
     fn subscribe(
         self: Arc<Self>,
+        intent_guard: TileGuard,
+        consumer: Box<dyn Consumer>,
+        cx: &mut SubscribeContext,
+    ) -> Box<dyn TileProducer> {
+        self.register(RecordRead::Fields, intent_guard, consumer, cx)
+    }
+
+    fn subscribe_record(
+        self: Arc<Self>,
+        read: RecordRead,
+        consumer: Box<dyn Consumer>,
+        cx: &mut SubscribeContext,
+    ) -> Box<dyn TileProducer> {
+        let all = self.tiling().universal_guard();
+        self.register(read, all, consumer, cx)
+    }
+
+    fn result_correlation(&self) -> Option<Vec<TilePathStep>> {
+        self.hold.with_input(|op| op.result_correlation())
+    }
+}
+
+impl FanOutSlot {
+    fn register(
+        self: Arc<Self>,
+        read: RecordRead,
         intent_guard: TileGuard,
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
@@ -1075,7 +1139,7 @@ impl TileOperator for FanOutSlot {
         // Register the consumer and reserve its release-guard slot. The slot
         // number lives in the cell the producer holds, so `compact` can renumber.
         let slot = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (seed, inherited) = {
+        let (seed, inherited, mut ready_at_registration) = {
             let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
             slot.store(shared.slots.len(), std::sync::atomic::Ordering::Relaxed);
             let previous = self
@@ -1106,7 +1170,14 @@ impl TileOperator for FanOutSlot {
                     position: previous.and_then(|(_, history)| history.position.clone()),
                 })
             });
+            let ready_at_registration = matches!(read, RecordRead::Whole)
+                && shared.producer.is_some()
+                && shared
+                    .record
+                    .as_ref()
+                    .is_some_and(PendingRecordFields::is_ready);
             shared.slots.push(Subscription {
+                read,
                 subscriber: Arc::downgrade(&slot),
                 consumer: Arc::from(consumer),
                 release: seed.clone(),
@@ -1114,7 +1185,7 @@ impl TileOperator for FanOutSlot {
                 recurrence: matches!(self.hold, FanHold::Recurrence { .. }),
                 current_values: self.current_values,
             });
-            (seed, inherited)
+            (seed, inherited, ready_at_registration)
         }; // the lock is released here before we might call input.subscribe
 
         // Decide whether *this* call should drive the inner subscribe.
@@ -1152,6 +1223,16 @@ impl TileOperator for FanOutSlot {
             // on this fan-out.
             let _guard = SubscribingInnerGuard { shared: &shared_rc };
             let shared_weak = Arc::downgrade(&shared_rc);
+            // Sample a live upstream fan-out when attaching, since it may have
+            // received fields since this graph was constructed.
+            let record = self.hold.with_input(|input| input.pending_record_fields());
+            let tracks_record = record.is_some();
+            if tracks_record {
+                shared_rc
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .record = record;
+            }
             cx.begin_source_producers();
             let inner = self.hold.subscribe_input(
                 intent_guard,
@@ -1161,7 +1242,17 @@ impl TileOperator for FanOutSlot {
                 cx,
             );
             let producers = cx.end_source_producers();
+            // The input can progress before our consumer is installed. Once it
+            // is installed, every later delivery reaches FanOutInput. Keep the
+            // fields still outstanding in both observations.
+            let after = tracks_record
+                .then(|| self.hold.with_input(|input| input.pending_record_fields()))
+                .flatten();
             let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
+            if let (Some(pending), Some(after)) = (&mut shared.record, after) {
+                pending.0.retain(|path| after.0.contains(path));
+                ready_at_registration |= matches!(read, RecordRead::Whole) && pending.is_ready();
+            }
             let (held, cell) = match shared.reentrancy.is_some() {
                 true => {
                     let cell = Arc::new(Store::new(inner));
@@ -1205,13 +1296,10 @@ impl TileOperator for FanOutSlot {
             // either.
             hold: self.hold.clone(),
             named: self.reader.is_some(),
+            ready_at_registration,
             slot,
             inherited,
         })
-    }
-
-    fn result_correlation(&self) -> Option<Vec<TilePathStep>> {
-        self.hold.with_input(|op| op.result_correlation())
     }
 }
 
@@ -1221,6 +1309,9 @@ struct FanOutProducer {
     hold: FanHold,
     /// Anonymous producers can release without locking the slots again to record reload history.
     named: bool,
+    /// This reader joined after the shared record was ready. Plan startup can
+    /// replay that fact without a new field delivery.
+    ready_at_registration: bool,
     /// Index rewritten at compaction. Its strong token keeps the subscription live.
     // shared-state-ok: which slot this subscription owns — bookkeeping between a
     // producer and the fan-out it subscribed to, not a back channel for data. No
@@ -1271,10 +1362,15 @@ impl TileProducer for FanOutProducer {
     }
 
     fn inherited_completion(&self) -> Option<(SharedConsumer, Projection)> {
-        self.inherited.as_ref()?;
+        if !self.ready_at_registration && self.inherited.is_none() {
+            return None;
+        }
         let shared = self.shared();
         let shared = shared.read().unwrap_or_else(PoisonError::into_inner);
         let slot = &shared.slots[self.index()];
+        if self.ready_at_registration && slot.release.is_empty() {
+            return Some((slot.consumer.clone(), Projection::Everything));
+        }
         let pending = slot.history.as_ref()?.pending_completion(self.tiling())?;
         debug_assert!(
             slot.release.subsumes(&pending.guard(self.tiling())),
@@ -2263,6 +2359,134 @@ mod tests {
     use crate::interpreter::tile_operators::test_helpers::QuietSpy;
     use crate::interpreter::tile_operators::{Constant, SubscribeContext};
     use crate::interpreter::{BaseType, ColumnValue, Extent, Value};
+
+    #[test]
+    fn a_fan_out_shares_record_readiness_with_current_and_late_whole_readers() {
+        use crate::interpreter::dispatcher::{Dispatcher, Entry, Landing, PipelineId};
+        use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, notify_input};
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let (mut a, wake_a) = NotifyingOp::new(Tile::from_ints(vec![3]), int.clone());
+        let (mut b, wake_b, value_b, _) = NotifyingOp::scripted(int.empty_tile(), int);
+        a.pushed_keys = true;
+        b.pushed_keys = true;
+        let fan = FanOut::new(Arc::new(MakeRecord::new_named(vec![
+            ("a".into(), Arc::new(a)),
+            ("b".into(), Arc::new(b)),
+        ])));
+        let mut cx = SubscribeContext::new();
+        let subscribe_whole = |cx: &mut SubscribeContext| {
+            let arrivals = Arrivals::new();
+            let reader = fan.slot().subscribe_record(
+                RecordRead::Whole,
+                arrivals.consumer(Box::new(|| {})),
+                cx,
+            );
+            (reader, arrivals)
+        };
+        let field = Arc::new(SelectField::new(fan.slot(), "a"));
+        let field_wakes = Arrivals::new();
+        let mut field = field.clone().subscribe(
+            field.tiling().universal_guard(),
+            field_wakes.consumer(Box::new(|| {})),
+            &mut cx,
+        );
+
+        // A arrives before either whole reader subscribes.
+        notify_input(&wake_a, &Projection::Everything);
+        assert_eq!(field_wakes.take(), Projection::Everything);
+        assert_eq!(
+            field.read_in_pipeline(field.tiling().universal_guard()),
+            Tile::from_ints(vec![3])
+        );
+        let (mut first, first_wakes) = subscribe_whole(&mut cx);
+        let (mut second, second_wakes) = subscribe_whole(&mut cx);
+        assert!(first.inherited_completion().is_none());
+        assert!(second.inherited_completion().is_none());
+        // Planning may walk b's route before b actually delivers.
+        test_helpers::subscribed(&wake_b).notify(&Projection::Everything, &mut Landing::route());
+        notify_input(&wake_a, &Projection::Everything);
+        assert_eq!(field_wakes.take(), Projection::Everything);
+        assert_eq!(first_wakes.take(), Projection::Nothing);
+        assert_eq!(second_wakes.take(), Projection::Nothing);
+
+        *value_b.write().unwrap() = Tile::from_ints(vec![7]);
+        notify_input(&wake_b, &Projection::Everything);
+        assert_eq!(field_wakes.take(), Projection::Nothing);
+        let b = Projection::of_field("b", Projection::Everything);
+        assert_eq!(first_wakes.take(), b);
+        assert_eq!(second_wakes.take(), b);
+        let expected = Tile::record(
+            [
+                ("a".into(), Tile::from_ints(vec![3])),
+                ("b".into(), Tile::from_ints(vec![7])),
+            ]
+            .into(),
+        );
+        let all = fan.tiling().universal_guard();
+        for reader in [&mut first, &mut second] {
+            assert_eq!(reader.read_in_pipeline(all.clone()), expected);
+            assert!(reader.inherited_completion().is_none());
+        }
+        let pipeline = PipelineId(0);
+        let mut late = fan.slot().subscribe_record(
+            RecordRead::Whole,
+            Box::new(Entry::new(pipeline, fan.tiling().clone())),
+            &mut cx,
+        );
+        let plan = Dispatcher::new(vec![vec![]], 1);
+        let pending = late.inherited_completion().into_iter().collect::<Vec<_>>();
+        let starts = Landing::inherited_arrivals(&plan, &pending);
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].pipeline, pipeline);
+        assert_eq!(starts[0].guard, all);
+        assert_eq!(late.read_in_pipeline(starts[0].guard.clone()), expected);
+        assert_eq!(first_wakes.take(), Projection::Nothing);
+        assert_eq!(second_wakes.take(), Projection::Nothing);
+        late.release(all);
+        assert!(late.inherited_completion().is_none());
+    }
+
+    #[test]
+    fn attaching_to_a_nested_record_uses_fields_the_upstream_fan_has_already_seen() {
+        use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, notify_input};
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let (mut a, wake_a) = NotifyingOp::new(Tile::from_ints(vec![3]), int.clone());
+        let (mut b, wake_b) = NotifyingOp::new(Tile::from_ints(vec![7]), int);
+        a.pushed_keys = true;
+        b.pushed_keys = true;
+        let inner = FanOut::new(Arc::new(MakeRecord::new_named(vec![
+            ("a".into(), Arc::new(a)),
+            ("b".into(), Arc::new(b)),
+        ])));
+        let outer = FanOut::new(Arc::new(MakeRecord::new_named(vec![
+            ("payload".into(), inner.slot()),
+            (
+                "id".into(),
+                Arc::new(Constant::new(Value::Int(17), Extent::Base(BaseType::Int))),
+            ),
+        ])));
+        let mut cx = SubscribeContext::new();
+        let _keep_inner =
+            inner
+                .slot()
+                .subscribe(inner.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+        notify_input(&wake_a, &Projection::Everything);
+        let wakes = Arrivals::new();
+        let mut whole = outer.slot().subscribe_record(
+            RecordRead::Whole,
+            wakes.consumer(Box::new(|| {})),
+            &mut cx,
+        );
+        notify_input(&wake_a, &Projection::Everything);
+        assert_eq!(wakes.take(), Projection::Nothing);
+        notify_input(&wake_b, &Projection::Everything);
+        assert!(wakes.pending());
+        assert!(
+            whole
+                .read_in_pipeline(outer.tiling().universal_guard())
+                .is_terminal()
+        );
+    }
 
     #[test]
     fn reopening_a_fan_out_drops_dead_slots_and_renumbers_the_rest() {
