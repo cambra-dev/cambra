@@ -702,12 +702,11 @@ impl ZipProducer {
                             Some(Predicate::from_column_value(domain).minus(&presence))
                         }
                     };
-                    if let Some(to_remove) = to_remove {
-                        if to_remove.as_bool() != Some(false) {
-                            filtered.remove_guarded(TileGuard::Function(FunctionGuard::Domain(
-                                to_remove,
-                            )));
-                        }
+                    if let Some(to_remove) = to_remove
+                        && !to_remove.is_false()
+                    {
+                        filtered
+                            .remove_guarded(TileGuard::Function(FunctionGuard::Domain(to_remove)));
                         filtered.compact();
                     }
                     filtered_tiles.push(filtered);
