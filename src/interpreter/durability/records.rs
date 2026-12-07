@@ -41,9 +41,7 @@ pub(crate) enum CheckpointError {
     /// The committer has stopped: its storage panicked in a commit
     /// ([`CheckpointCommitter`](super::CheckpointCommitter)).
     Stopped,
-    /// The storage failed, as the message says. The writer commits nothing after
-    /// it.
-    #[expect(dead_code, reason = "no storage fails until a storage on disk exists")]
+    /// The storage failed, as the message says. The committer commits nothing after it.
     Storage(std::sync::Arc<str>),
 }
 

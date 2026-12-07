@@ -4,7 +4,9 @@
 //!
 //! A [`CheckpointCommitter`] writes to a [`committer::CheckpointStorage`] through a thread of its
 //! own: a write queues its batch and returns, and the thread commits the batches queued since its
-//! last commit in one commit, under the fence the committer's open answered.
+//! last commit in one commit, under the fence the committer's open answered. The storage on disk is
+//! a [`redb_storage::RedbStorage`], which keeps the latest record of each key in a redb file and
+//! makes each commit one durable write transaction.
 //!
 //! A run is durable when it starts through [`DurableRun::start`]. The start restores the graph from
 //! the storage's records and installs a [`ReleaseGate`] on each data holder ([`visit_holders`]).
@@ -148,6 +150,7 @@ mod capture;
 mod committer;
 mod gate;
 mod records;
+mod redb_storage;
 
 #[cfg(doc)]
 use crate::interpreter::tile_operators::{Drive, ReaderEvent};
@@ -160,6 +163,8 @@ pub(crate) use capture::{Capture, Operation, as_issued, begin, current, end};
 pub(crate) use committer::CheckpointCommitter;
 pub(crate) use gate::ReleaseGate;
 pub(crate) use records::{CheckpointError, CheckpointKey};
+#[cfg(test)]
+pub(crate) use redb_storage::{RedbStorage, TempFile};
 
 use crate::interpreter::TileGuard;
 use crate::interpreter::sinks::ProducerSlot;
@@ -1243,6 +1248,56 @@ mod tests {
             "a pass after a refusal leaves no work"
         );
         drop(borrow);
+    }
+
+    /// Storage whose every commit fails.
+    pub(super) struct FailsCommits;
+
+    impl super::committer::CheckpointStorage for FailsCommits {
+        fn open(
+            &self,
+            _: u64,
+        ) -> Result<
+            (
+                super::records::Fence,
+                std::collections::HashMap<super::CheckpointKey, Vec<u8>>,
+            ),
+            super::CheckpointError,
+        > {
+            Ok((super::records::Fence(1), std::collections::HashMap::new()))
+        }
+
+        fn commit(
+            &self,
+            _: super::records::Fence,
+            _: Vec<super::records::Batch>,
+        ) -> Result<(), super::CheckpointError> {
+            Err(super::CheckpointError::Storage("the disk is full".into()))
+        }
+    }
+
+    /// A run whose storage fails a commit reports the failure, and its gates hold the release the
+    /// failed batch would have covered.
+    #[test]
+    fn a_run_whose_storage_fails_reports_the_failure_and_holds_its_releases() {
+        let root = memo_root();
+        let committer = Arc::new(CheckpointCommitter::held(Arc::new(FailsCommits)));
+        let durable_run = DurableRun::start(committer.clone(), 0, std::slice::from_ref(&root))
+            .expect("the storage opens");
+        release_root(&root, first_row());
+        committer.flush();
+        assert!(matches!(
+            durable_run.failure(),
+            Some(super::CheckpointError::Storage(_))
+        ));
+        assert!(
+            memo_reclaimed(&root).is_empty(),
+            "the gate holds the release the failed batch would have covered"
+        );
+        assert!(
+            !durable_run.forwarder.pass(),
+            "a pass after the failure leaves no work"
+        );
     }
 
     /// A pass after the run stops, or after the run is dropped, passes nothing on.
