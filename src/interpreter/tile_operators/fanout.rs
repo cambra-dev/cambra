@@ -152,6 +152,9 @@ fn serves(names: &[Named], reader: SlotReader) -> bool {
 struct Subscription {
     consumer: SharedConsumer,
     release: TileGuard,
+    /// What [`release`](Self::release) rests on in a durable run. A release upstream rests on
+    /// every counted subscription's.
+    tokens: SlotTokens,
     recurrence: bool,
     current_values: bool,
     /// The producer owns the strong token. Compaction writes its new index through this handle.
@@ -162,6 +165,26 @@ struct Subscription {
 impl Subscription {
     fn live(&self) -> bool {
         self.subscriber.strong_count() > 0
+    }
+}
+
+/// The tokens of the durable run's operations a slot's release guard rests on
+/// ([`durability::current`](crate::interpreter::durability::current)), by the two ways the guard
+/// grows. Each way's latest operation covers that way's earlier ones, and neither covers the
+/// other: a reader's record holds what it released, and a store's record holds the frontier its
+/// restore publishes again.
+#[derive(Clone, Default)]
+struct SlotTokens {
+    /// The operation of the reader's latest release through the slot.
+    released: Vec<u64>,
+    /// The operation of the store's latest publication that released the slot's current values
+    /// before its frontier ([`StoreCell::publish`]).
+    published: Vec<u64>,
+}
+
+impl SlotTokens {
+    fn all(&self) -> impl Iterator<Item = &u64> {
+        self.released.iter().chain(&self.published)
     }
 }
 
@@ -196,22 +219,25 @@ impl ReaderHistory {
 struct RetiredSlot {
     /// Includes rows reclaimed after this reader died.
     guard: TileGuard,
+    /// The slot's [`Subscription::tokens`].
+    tokens: SlotTokens,
     history: Box<ReaderHistory>,
 }
 
 impl FanOutShared {
-    /// The effective release and reader history a replacement inherits.
-    fn release_of(&self, reader: SlotReader) -> Option<(&TileGuard, &ReaderHistory)> {
+    /// The effective release, the tokens it rests on, and the reader history a replacement
+    /// inherits.
+    fn release_of(&self, reader: SlotReader) -> Option<(&TileGuard, &SlotTokens, &ReaderHistory)> {
         self.slots
             .iter()
-            .filter_map(|slot| Some((&slot.release, slot.history.as_deref()?)))
+            .filter_map(|slot| Some((&slot.release, &slot.tokens, slot.history.as_deref()?)))
             .chain(
                 self.retired
                     .iter()
                     .flatten()
-                    .map(|slot| (&slot.guard, slot.history.as_ref())),
+                    .map(|slot| (&slot.guard, &slot.tokens, slot.history.as_ref())),
             )
-            .find(|(_, history)| serves(&history.names, reader))
+            .find(|(_, _, history)| serves(&history.names, reader))
     }
 
     fn histories_mut(&mut self) -> impl Iterator<Item = &mut ReaderHistory> {
@@ -257,6 +283,7 @@ impl FanOutShared {
             {
                 retired.push(RetiredSlot {
                     guard: slot.release.union(&self.released),
+                    tokens: std::mem::take(&mut slot.tokens),
                     history,
                 });
             }
@@ -299,7 +326,10 @@ pub(crate) type StoreCell = Arc<Store>;
 
 #[derive(Default)]
 struct PendingStore {
-    release: Option<TileGuard>,
+    /// The releases issued while the store was borrowed, in the order issued, each with the
+    /// token of the durable run's operation that issued it
+    /// ([`durability::current`](crate::interpreter::durability::current)).
+    release: Vec<(TileGuard, Vec<u64>)>,
     waiters: Vec<std::task::Waker>,
 }
 
@@ -309,19 +339,53 @@ pub(crate) struct Store {
     producer: RwLock<Box<dyn TileProducer>>,
     // shared-state-ok: deferred input release and wake handles for scope checks waiting for this store.
     pending: RwLock<PendingStore>,
+    /// Whether a durable run's commit thread reads this store
+    /// ([`join_durable_run`](Self::join_durable_run)).
+    durable: std::sync::atomic::AtomicBool,
 }
 
 impl Store {
+    /// A cell holding `producer` as a store, for a test that builds a store's group by hand.
+    #[cfg(test)]
+    pub(crate) fn cell(producer: Box<dyn TileProducer>) -> StoreCell {
+        Arc::new(Self::new(producer))
+    }
+
     fn new(producer: Box<dyn TileProducer>) -> Self {
         Self {
             producer: RwLock::new(producer),
             pending: RwLock::default(),
+            durable: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
+    /// Read the store. Planning reads stores while a durable run's commit thread can hold one
+    /// briefly: the borrow that settles a store's pending releases as a pass's read of it ends
+    /// (`crate::interpreter::durability`). So a store a durable run serves waits out a borrow in
+    /// flight.
+    ///
+    /// # Panics
+    ///
+    /// Where the store is borrowed and no durable run serves it.
     pub(crate) fn read(&self) -> StoreRef<'_> {
-        self.try_read()
-            .expect("a store is not mutably borrowed while read")
+        if let Ok(store) = self.try_read() {
+            return store;
+        }
+        assert!(
+            self.durable.load(std::sync::atomic::Ordering::Acquire),
+            "a store is not mutably borrowed while read"
+        );
+        StoreRef {
+            producer: Some(self.producer.read().unwrap_or_else(PoisonError::into_inner)),
+            store: self,
+        }
+    }
+
+    /// Mark the store as one a durable run serves: its commit thread borrows it briefly
+    /// ([`read`](Self::read)).
+    pub(crate) fn join_durable_run(&self) {
+        self.durable
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn try_read(&self) -> Result<StoreRef<'_>, ()> {
@@ -332,21 +396,19 @@ impl Store {
     }
 
     pub(crate) fn write(&self) -> StoreBorrow<'_> {
-        StoreBorrow {
-            producer: Some(
-                self.producer
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner),
-            ),
-            pending: &self.pending,
-        }
+        StoreBorrow::new(
+            self.producer
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+            &self.pending,
+        )
     }
 
     pub(crate) fn try_write(&self) -> Result<StoreBorrow<'_>, ()> {
-        Ok(StoreBorrow {
-            producer: Some(try_unpoison(self.producer.try_write())?),
-            pending: &self.pending,
-        })
+        Ok(StoreBorrow::new(
+            try_unpoison(self.producer.try_write())?,
+            &self.pending,
+        ))
     }
 
     /// Recheck under the same lock used to release the last borrow. Either this
@@ -368,14 +430,40 @@ impl Store {
     }
 
     fn release(&self, guard: TileGuard) {
+        let token = crate::interpreter::durability::current();
         let mut pending = self.pending.write().unwrap_or_else(PoisonError::into_inner);
-        pending.release = Some(match pending.release.take() {
-            Some(before) => before.union(&guard),
-            None => guard,
-        });
+        match pending.release.last_mut() {
+            Some((before, issued)) if *issued == token => *before = before.union(&guard),
+            _ => pending.release.push((guard, token)),
+        }
         drop(pending);
         // An available store settles now; a borrowed store settles when its operation ends.
         drop(self.try_write());
+    }
+}
+
+/// A durable run's store holds its group members' deferred tokens until a borrow's end copies the
+/// group (`crate::interpreter::durability::Operation::end_group`). A store the run drops ends one
+/// last borrow where tokens wait, since no later step can borrow it. That copy waits for no member
+/// lock, so a member whose lock is held at the drop leaves the tokens unresolved (the gaps in the
+/// `durability` module docs). An unwind skips the borrow, as it skips a borrow's end.
+impl Drop for Store {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let producer = self
+            .producer
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if producer
+            .base()
+            .capture
+            .get()
+            .is_some_and(|capture| capture.deferred())
+        {
+            drop(self.try_write());
+        }
     }
 }
 
@@ -385,10 +473,26 @@ pub(crate) struct StoreRef<'a> {
     store: &'a Store,
 }
 
+/// A use of a borrow of the store touches it, since any use may change its record
+/// (`crate::interpreter::durability::Capture::touch`). A borrow that ends unused leaves the flag as
+/// it was, so its group's copy skips the store where nothing else touched it.
 impl std::ops::Deref for StoreRef<'_> {
     type Target = Box<dyn TileProducer>;
     fn deref(&self) -> &Self::Target {
-        self.producer.as_deref().expect("the store is borrowed")
+        let producer = self.producer.as_deref().expect("the store is borrowed");
+        crate::interpreter::durability::touch(producer.base());
+        producer
+    }
+}
+
+impl StoreRef<'_> {
+    /// The store, without touching it as [`Deref`](std::ops::Deref) does: a durable run's walk,
+    /// whose visits touch what they change (`crate::interpreter::durability`).
+    pub(crate) fn untouched(&self) -> &dyn TileProducer {
+        self.producer
+            .as_deref()
+            .expect("the store is borrowed")
+            .as_ref()
     }
 }
 
@@ -405,24 +509,47 @@ impl Drop for StoreRef<'_> {
 pub(crate) struct StoreBorrow<'a> {
     producer: Option<std::sync::RwLockWriteGuard<'a, Box<dyn TileProducer>>>,
     pending: &'a RwLock<PendingStore>,
+    /// The borrow as an operation on the store, which a durable run ends by copying the store and
+    /// the breakers beneath it as one record batch (`crate::interpreter::durability`).
+    operation: Option<crate::interpreter::durability::Operation>,
+}
+
+impl<'a> StoreBorrow<'a> {
+    fn new(
+        producer: std::sync::RwLockWriteGuard<'a, Box<dyn TileProducer>>,
+        pending: &'a RwLock<PendingStore>,
+    ) -> Self {
+        let operation = crate::interpreter::durability::begin(&**producer);
+        Self {
+            producer: Some(producer),
+            pending,
+            operation,
+        }
+    }
 }
 
 impl std::ops::Deref for StoreBorrow<'_> {
     type Target = dyn TileProducer;
     fn deref(&self) -> &Self::Target {
-        self.producer
+        let producer = self
+            .producer
             .as_deref()
             .expect("the store is borrowed")
-            .as_ref()
+            .as_ref();
+        crate::interpreter::durability::touch(producer.base());
+        producer
     }
 }
 
 impl std::ops::DerefMut for StoreBorrow<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.producer
+        let producer = self
+            .producer
             .as_deref_mut()
             .expect("the store is borrowed")
-            .as_mut()
+            .as_mut();
+        crate::interpreter::durability::touch(producer.base());
+        producer
     }
 }
 
@@ -437,7 +564,15 @@ impl Drop for StoreBorrow<'_> {
         }
         loop {
             let mut pending = self.pending.write().unwrap_or_else(PoisonError::into_inner);
-            let Some(guard) = pending.release.take() else {
+            if pending.release.is_empty() {
+                // The operation ends outside the pending lock, since its copy reads locks a
+                // releasing thread may hold while it waits for the pending lock. A release queued
+                // meanwhile is drained by the next round, as an operation of its own.
+                if let Some(operation) = self.operation.take() {
+                    drop(pending);
+                    operation.end_group(&***self.producer.as_ref().expect("the store is borrowed"));
+                    continue;
+                }
                 // Hand off atomically: a new release either joins this drain or
                 // observes an unlocked producer and starts its own drain.
                 drop(self.producer.take());
@@ -447,9 +582,16 @@ impl Drop for StoreBorrow<'_> {
                     waiter.wake();
                 }
                 return;
-            };
+            }
+            let (guard, token) = pending.release.remove(0);
             drop(pending);
-            self.producer.as_deref_mut().unwrap().release(guard);
+            let producer = self.producer.as_deref_mut().unwrap();
+            crate::interpreter::durability::touch(producer.base());
+            // A release drained after the borrow's operation ended is an operation of its own.
+            if self.operation.is_none() {
+                self.operation = crate::interpreter::durability::begin(&**producer);
+            }
+            crate::interpreter::durability::as_issued(token, || producer.release(guard));
         }
     }
 }
@@ -509,12 +651,14 @@ impl Cycle {
                     vec![frontier.into_value()],
                     std::slice::from_ref(self.domain.as_ref().expect("a flat store has a domain")),
                 );
+                let tokens = crate::interpreter::durability::current();
                 for slot in state
                     .slots
                     .iter_mut()
                     .filter(|slot| slot.live() && slot.current_values)
                 {
                     slot.release = slot.release.union(&prefix);
+                    slot.tokens.published = tokens.clone();
                 }
             }
         }
@@ -839,7 +983,7 @@ impl FanOut {
         let shared = self.shared.read().unwrap_or_else(PoisonError::into_inner);
         shared
             .release_of(reader)
-            .and_then(|(_, history)| history.position.clone())
+            .and_then(|(_, _, history)| history.position.clone())
     }
 
     #[cfg(test)]
@@ -880,7 +1024,7 @@ impl FanOut {
     /// slot served it.
     pub fn released_by(&self, reader: SlotReader) -> Option<TileGuard> {
         let shared = self.shared.read().unwrap_or_else(PoisonError::into_inner);
-        shared.release_of(reader).map(|(guard, _)| guard.clone())
+        shared.release_of(reader).map(|(guard, _, _)| guard.clone())
     }
 
     /// Record that the readers this fan-out's slots served under the nodes `renamed` maps from
@@ -1082,7 +1226,10 @@ impl TileOperator for FanOutSlot {
                 .reader
                 .as_ref()
                 .and_then(|(_, predecessor)| predecessor.and_then(|p| shared.release_of(p)));
-            let inherited = previous.map(|(guard, _)| guard.clone());
+            let inherited = previous.map(|(guard, _, _)| guard.clone());
+            // A slot that starts at its predecessor's release rests on what that release rests
+            // on. One that starts at what the fan-out reclaimed releases nothing past it.
+            let tokens = previous.map_or_else(SlotTokens::default, |(_, tokens, _)| tokens.clone());
             let seed = inherited.as_ref().unwrap_or(&shared.released).clone();
             debug_assert!(
                 seed.subsumes(&shared.released),
@@ -1101,15 +1248,17 @@ impl TileOperator for FanOutSlot {
                 );
                 Box::new(ReaderHistory {
                     names: vec![name.clone()],
-                    predecessors: previous.map(|(_, history)| history.for_successor(self.tiling())),
+                    predecessors: previous
+                        .map(|(_, _, history)| history.for_successor(self.tiling())),
                     acknowledged: self.tiling().empty_guard(),
-                    position: previous.and_then(|(_, history)| history.position.clone()),
+                    position: previous.and_then(|(_, _, history)| history.position.clone()),
                 })
             });
             shared.slots.push(Subscription {
                 subscriber: Arc::downgrade(&slot),
                 consumer: Arc::from(consumer),
                 release: seed.clone(),
+                tokens,
                 history,
                 recurrence: matches!(self.hold, FanHold::Recurrence { .. }),
                 current_values: self.current_values,
@@ -1283,6 +1432,27 @@ impl TileProducer for FanOutProducer {
         Some((slot.consumer.clone(), pending))
     }
 
+    /// A report to a slot reaches the producer its fan-out reads, which every slot reads. A store's
+    /// cyclic fan-out forwards no release ([`ReaderEvent::Released`]).
+    fn reader_event(&self, event: ReaderEvent<'_>) {
+        if matches!(event, ReaderEvent::Released(_)) && !matches!(self.hold, FanHold::Reader { .. })
+        {
+            return;
+        }
+        let input = self
+            .shared()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .producer
+            .clone();
+        if let Some(Inner::Owned(producer)) = input {
+            producer
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reader_event(event);
+        }
+    }
+
     fn inherited_release(&self) -> Option<&TileGuard> {
         self.inherited.as_ref()
     }
@@ -1342,6 +1512,29 @@ impl TileProducer for FanOutProducer {
                 }
             }
             None => {}
+        }
+    }
+
+    /// A store input is not visited: a store's group ends at a store read
+    /// ([`store_read`](TileProducer::store_read)).
+    fn try_visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) -> bool {
+        let FanHold::Reader { shared, .. } = &self.hold else {
+            return true;
+        };
+        let Ok(shared) = try_unpoison(shared.try_read()) else {
+            return false;
+        };
+        let input = shared.producer.clone();
+        drop(shared);
+        match input {
+            Some(Inner::Owned(input)) => {
+                let Ok(input) = try_unpoison(input.try_read()) else {
+                    return false;
+                };
+                visit("input", &**input);
+                true
+            }
+            Some(Inner::Store(_)) | None => true,
         }
     }
 
@@ -1465,7 +1658,8 @@ impl TileProducer for FanOutProducer {
             .expect("a pulled slot is subscribed");
         // A cyclic store pulls the whole input so its snapshot can answer any sibling. A
         // busy cell may belong to this thread re-entering through the recurrence, the store's
-        // own step, or another slot. In all three cases the reader uses the last snapshot.
+        // own step, another slot, or a durable run's pass, which reads the graph to pass releases
+        // on (`crate::interpreter::durability`). In each case the reader uses the last snapshot.
         let mut result = match input {
             Inner::Store(cell) => match cell.try_write() {
                 Ok(producer) => {
@@ -1553,7 +1747,15 @@ impl TileProducer for FanOutProducer {
             history.position = history.position.clone().max(position);
         }
         slot.release = accumulated;
+        slot.tokens.released = crate::interpreter::durability::current();
+        let input = shared.producer.clone();
         drop(shared);
+        if let Some(Inner::Owned(producer)) = input {
+            producer
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reader_event(ReaderEvent::Released(&obsolete_guard));
+        }
         release_shared(&shared_rc);
     }
 }
@@ -1596,8 +1798,19 @@ fn release_shared(shared_rc: &Arc<RwLock<FanOutShared>>) {
     }
     shared.released = intersection.clone();
     let input = shared.producer.clone();
+    // The release rests on every counted subscriber's, so on the operations each one's latest
+    // release rests on.
+    let mut tokens = crate::interpreter::durability::current();
+    for slot in shared.counted_slots() {
+        tokens.extend(slot.tokens.all());
+    }
+    for retired in shared.retired.iter().flatten() {
+        tokens.extend(retired.tokens.all());
+    }
+    tokens.sort_unstable();
+    tokens.dedup();
     drop(shared);
-    match input {
+    crate::interpreter::durability::as_issued(tokens, || match input {
         Some(Inner::Owned(producer)) => {
             producer
                 .write()
@@ -1606,7 +1819,7 @@ fn release_shared(shared_rc: &Arc<RwLock<FanOutShared>>) {
         }
         Some(Inner::Store(cell)) => cell.release(intersection),
         None => {}
-    }
+    });
 }
 
 /// An operator that logically forwards data from its input to its
@@ -1776,9 +1989,9 @@ impl MemoProducer {
         // A field reader must trim under the same lock as reclamation. A whole-value
         // reader holds reading_input and can trim before taking the cache write lock.
         let locked = partial.then(write_cache);
-        let obsolete = self.obsolete_guard();
-        if !obsolete.is_empty() {
-            input.remove_guarded(obsolete);
+        let reclaimed = self.reclaimed_guard();
+        if !reclaimed.is_empty() {
+            input.remove_guarded(reclaimed);
             input.compact();
             if partial {
                 input.restrict_to(&projection, self.tiling());
@@ -1864,7 +2077,7 @@ impl Breaker for MemoProducer {
         self.consume_input(guard, Some(pushes));
     }
 
-    fn finish(&self, _: InputId, pushes: &mut Pushes<'_>) {
+    fn finish_impl(&self, _: InputId, pushes: &mut Pushes<'_>) {
         // Every input pipeline is closed and every claim is integrated, so the input adds no key
         // and no reader asks for more of a value than the cache took: the cache holds every key
         // complete. A reader of one field of a record leaves the others unconsumed, so the
@@ -1883,7 +2096,7 @@ impl Breaker for MemoProducer {
         pushes.push_final(self);
     }
 
-    fn finish_parallel_input(&self) {
+    fn finish_parallel_input_impl(&self) {
         self.input.release(self.input.tiling().universal_guard());
     }
     fn input_tiling(&self, _: InputId) -> Tiling {
@@ -1912,7 +2125,7 @@ impl BreakingProducer for MemoProducer {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .to_guard();
-        let released = self.obsolete_guard();
+        let released = self.reclaimed_guard();
         if released.is_empty() {
             return stated;
         }
@@ -2009,7 +2222,7 @@ impl TileProducer for MemoProducer {
         if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
             cache.remove_guarded(guard.clone());
         } else {
-            cache.remove_guarded(self.obsolete_guard());
+            cache.remove_guarded(self.reclaimed_guard());
         }
         cache.compact();
         drop(cache);

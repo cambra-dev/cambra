@@ -245,7 +245,7 @@ impl TileProducer for AggregateProducer {
         if projection == Projection::Nothing {
             return self.tiling().empty_tile();
         }
-        if self.obsolete_guard().is_universal() {
+        if self.reclaimed_guard().is_universal() {
             return self.tiling().empty_tile();
         }
         self.answer()
@@ -281,7 +281,7 @@ impl AggregateProducer {
     /// accumulator, and releases the input at what the answer stated.
     fn consume_input(&self, guard: TileGuard) -> bool {
         assert!(guard.check_from(self.input.tiling()));
-        if self.obsolete_guard().is_universal() || guard.is_empty() {
+        if self.reclaimed_guard().is_universal() || guard.is_empty() {
             return false;
         }
         let released = self.fold_input(guard);
@@ -301,7 +301,7 @@ impl Breaker for AggregateProducer {
         }
     }
 
-    fn finish_parallel_input(&self) {
+    fn finish_parallel_input_impl(&self) {
         self.input.release(self.input.tiling().universal_guard());
         self.mark_terminal();
     }
@@ -321,13 +321,13 @@ impl Breaker for AggregateProducer {
     /// Where the output is not released and the input has not been released whole. A dispatcher
     /// issues no `consume_impl` after the finish, so the accumulator would stay partial and the
     /// reader would get no value.
-    fn finish(&self, _input: InputId, pushes: &mut Pushes<'_>) {
+    fn finish_impl(&self, _input: InputId, pushes: &mut Pushes<'_>) {
         assert!(
-            self.obsolete_guard().is_universal() || self.input.obsolete_guard().is_universal(),
+            self.reclaimed_guard().is_universal() || self.input.obsolete_guard().is_universal(),
             "{} finishes after its input was released whole",
             self.name()
         );
-        if !self.obsolete_guard().is_universal() {
+        if !self.reclaimed_guard().is_universal() {
             let Tile::Aggregation { accumulator, .. } = &*self
                 .accumulator
                 .read()
@@ -565,7 +565,7 @@ impl Breaker for ExtractAggregateProducer {
             self.name()
         );
         if !state.extracted.is_empty()
-            || self.obsolete_guard().is_universal()
+            || self.reclaimed_guard().is_universal()
             || guard.projection(&self.input.name()) == Projection::Nothing
         {
             return;
@@ -1408,7 +1408,7 @@ impl TileProducer for MapAggregateProducer {
     fn release_impl(&self, guard: TileGuard) {
         // In canonical form, so a release of every group beneath a key releases the key
         // ([`TileGuard::flatten_or`]).
-        let obsolete = TileGuard::flatten_or(vec![self.obsolete_guard()]);
+        let obsolete = TileGuard::flatten_or(vec![self.reclaimed_guard()]);
         self.state
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1437,7 +1437,7 @@ impl MapAggregateProducer {
         let released = tile.to_guard();
         tile.compact();
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let stated = state.fold(&tile, self.tiling(), &self.obsolete_guard());
+        let stated = state.fold(&tile, self.tiling(), &self.reclaimed_guard());
         let before = state.stated.take();
         let after = match &before {
             Some(before) => before.union(&stated).settled(state.accumulators.keys()),
@@ -1470,7 +1470,7 @@ impl Breaker for MapAggregateProducer {
         self.consume_input(guard, Some(pushes));
     }
 
-    fn finish_parallel_input(&self) {
+    fn finish_parallel_input_impl(&self) {
         self.input.release(self.input.tiling().universal_guard());
     }
 
@@ -1478,7 +1478,7 @@ impl Breaker for MapAggregateProducer {
     /// group any more: every group is complete, whatever the answers stated of it. An answer
     /// beneath the groups' keys states only the members it reached, so without this a group
     /// whose last statement was partial would stay open, held back as undecided above.
-    fn finish(&self, _: InputId, pushes: &mut Pushes<'_>) {
+    fn finish_impl(&self, _: InputId, pushes: &mut Pushes<'_>) {
         debug_assert!(
             self.obsolete_guard().is_universal() || self.input.obsolete_guard().is_universal(),
             "{} states every group complete only after its input was released whole",
