@@ -35,6 +35,7 @@ import type { Resolved, Store } from "./store";
 import type { OperatorEdge, OperatorNode, OperatorPane } from "./types";
 import { isChildEdge, roleLabel, walkStarts } from "./types";
 import { el, scrollWithin } from "./dom";
+import { browserStorage } from "./paneVisibility";
 
 const INDENT = "    ";
 // An edge curves in the gap between two layers, so the gap is wider than a
@@ -124,6 +125,8 @@ export class OperatorView {
   private readonly scroller: HTMLElement;
   /** The selected operator's details, beside or under the graph. */
   readonly detail: OperatorDetailView;
+  /** What the drawing's lines, marks and highlights mean, under the graph. */
+  private readonly key: HTMLElement;
   private readonly handles = new Map<number, Handle>();
   /** The edges drawn with their role beside them: every edge into a consumer drawing two or more. */
   private readonly labelled: Set<string>;
@@ -153,10 +156,14 @@ export class OperatorView {
     // The graph scrolls on its own above the detail panel, so the panel stays
     // in view however far the reader has scrolled the graph.
     parent.classList.add("graph-body");
+    const view = el("div", "graph-view");
     this.scroller = el("div", "graph-scroll");
-    parent.appendChild(this.scroller);
+    view.appendChild(this.scroller);
+    parent.appendChild(view);
     this.canvas = el("div", "graph-canvas");
     this.scroller.appendChild(this.canvas);
+    this.key = graphKey(this.graph, this.labelled, this.paneId);
+    view.appendChild(this.key);
     this.detail = new OperatorDetailView(parent, store, pane, live);
     // On the canvas, which outlives every drawing: a listener bound per draw
     // accumulates one handler per paint.
@@ -195,6 +202,8 @@ export class OperatorView {
     console.error("The operator pane could not lay its graph out", error);
     this.canvas.textContent = "";
     this.handles.clear();
+    // The list draws no edges, so there is nothing to key.
+    this.key.hidden = true;
     this.canvas.classList.add("graph-listed");
     this.canvas.style.width = "";
     this.canvas.style.height = "";
@@ -590,4 +599,96 @@ function arrowheads(paneId: string): SVGElement {
     defs.appendChild(marker);
   }
   return defs;
+}
+
+/** Whether the key is folded to its title, `"open"` or `"closed"`. */
+export const GRAPH_KEY_OPEN_KEY = "cambra-inspector:graph-key-open:v1";
+
+/**
+ * The graph's key: the kinds of edge `graph` draws, the marks on them, and the
+ * two highlights. An item appears only where the graph draws what it stands
+ * for.
+ *
+ * Each sample is styled by the rule that styles what it stands for, listed
+ * beside it in `style.css`, so the key cannot disagree with the drawing. The
+ * samples carry class names of their own, so a query for the drawing's edges
+ * or boxes never finds the key's.
+ */
+function graphKey(graph: DrawGraph, labelled: Set<string>, paneId: string): HTMLElement {
+  const storage = browserStorage();
+  const key = el("div", "graph-key");
+  key.setAttribute("aria-label", "Key to the operator graph");
+  const toggle = el("button", "graph-key-toggle", "Key") as HTMLButtonElement;
+  toggle.type = "button";
+  const body = el("div", "graph-key-body");
+  const show = (open: boolean) => {
+    body.hidden = !open;
+    toggle.setAttribute("aria-expanded", String(open));
+  };
+  show(storage?.getItem(GRAPH_KEY_OPEN_KEY) !== "closed");
+  toggle.addEventListener("click", () => {
+    show(body.hidden);
+    storage?.setItem(GRAPH_KEY_OPEN_KEY, body.hidden ? "closed" : "open");
+  });
+  // The samples' arrowheads. A marker id is document-global, so the key's
+  // differ from the drawing's.
+  const markers = `${paneId}-key`;
+  const defs = svg("svg", { width: "0", height: "0", "aria-hidden": "true" });
+  defs.style.position = "absolute";
+  defs.appendChild(arrowheads(markers));
+  key.append(defs, toggle, body);
+
+  const group = (title: string): HTMLElement => {
+    const g = el("div", "graph-key-group");
+    g.appendChild(el("div", "graph-key-title", title));
+    body.appendChild(g);
+    return g;
+  };
+  const item = (g: HTMLElement, sample: Element[], text: string) => {
+    const row = el("div", "graph-key-item");
+    const cell = el("span", "graph-key-sample");
+    cell.append(...sample);
+    row.append(cell, el("span", "graph-key-text", text));
+    g.appendChild(row);
+  };
+  const edge = (kind: string): Element => {
+    const sheet = svg("svg", { width: "30", height: "10" });
+    sheet.appendChild(
+      svg("path", {
+        d: "M1 5 L28 5",
+        class: "graph-key-edge",
+        "data-kind": kind,
+        "marker-end": `url(#${arrowId(markers, kind)})`,
+      }),
+    );
+    return sheet;
+  };
+  /** Drop a group that drew no items: its only child is its title. */
+  const keepIfAny = (g: HTMLElement) => {
+    if (g.childElementCount === 1) g.remove();
+  };
+
+  const operators = group("Operators");
+  if (graph.nodes.some((n) => n.chips.length > 0)) {
+    item(operators, [el("span", "graph-key-chip", "fn: T")], "constant read at fn");
+  }
+  keepIfAny(operators);
+
+  const forward = graph.edges.filter((e) => !isBackEdge(e));
+  const edges = group("Edges");
+  if (forward.some((e) => e.kind !== "share")) item(edges, [edge("value")], "owned input");
+  if (forward.some((e) => e.kind === "share")) item(edges, [edge("share")], "shared input");
+  if (graph.edges.some(isBackEdge)) {
+    item(edges, [edge("back")], "wired late, closing a cycle");
+  }
+  if (graph.edges.some((e) => e.suppressed.length > 0)) {
+    item(edges, [edge("value"), el("span", "graph-key-glyph")], "FanOutSlot");
+  }
+  if (labelled.size > 0) item(edges, [el("span", "graph-key-role", "fn")], "input the edge fills");
+  keepIfAny(edges);
+
+  const highlights = group("Highlights");
+  item(highlights, [el("span", "graph-key-node selected")], "selected");
+  item(highlights, [el("span", "graph-key-node linked")], "reached by a pane link");
+  return key;
 }

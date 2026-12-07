@@ -474,20 +474,26 @@ body.resizing-column * {
 }
 /* Every edge in one ink, its kind told by the dash: solid for `value`, dashed
    for `share`, dotted for a back edge. A dash needs no hue to read, so the
-   kinds stay apart in greyscale and for a reader who cannot separate hues. */
+   kinds stay apart in greyscale and for a reader who cannot separate hues. The
+   key's samples (`.graph-key-edge`) take the same rules, so the key cannot
+   disagree with the drawing. */
 .graph-edge-value,
 .graph-edge-share,
-.graph-edge-back {
+.graph-edge-back,
+.graph-key-edge {
+  fill: none;
   stroke: var(--graph-ink);
   stroke-width: 1.3;
 }
-.graph-edge-share {
+.graph-edge-share,
+.graph-key-edge[data-kind="share"] {
   stroke-dasharray: 5 4;
 }
 /* A back edge closes a cycle — an edge a `CycleSlot` filled. It is bowed out
    below the graph as well as dotted, so the return reads from the shape, and
    it overrides the `value` or `share` styling it also carries. */
-.graph-edge-back {
+.graph-edge-back,
+.graph-key-edge[data-kind="back"] {
   stroke-width: 1.5;
   stroke-dasharray: 1.5 3.5;
 }
@@ -590,7 +596,8 @@ body.resizing-column * {
 }
 /* An operator suppressed from the drawing, on the edge that replaced it. The
    edge is a two-pixel target; this is one a reader can hit. */
-.graph-glyph {
+.graph-glyph,
+.graph-key-glyph {
   position: absolute;
   width: 7px;
   height: 7px;
@@ -607,12 +614,14 @@ body.resizing-column * {
    The tint goes over the box's own background, which would otherwise let the
    pane's show through. The selected box also takes a ring, which finds it in a
    large graph. */
-.graph-node.selected {
+.graph-node.selected,
+.graph-key-node.selected {
   border-color: var(--sel-here-line);
   background: linear-gradient(var(--sel-here), var(--sel-here)), var(--bg);
   box-shadow: 0 0 0 3px var(--sel-here);
 }
-.graph-node.linked {
+.graph-node.linked,
+.graph-key-node.linked {
   border-color: var(--sel-elsewhere-line);
   background: linear-gradient(var(--sel-elsewhere), var(--sel-elsewhere)), var(--bg);
 }
@@ -1230,6 +1239,14 @@ button.live-group-head:hover {
   flex-direction: column;
   overflow: hidden;
 }
+/* The graph and its key, one column beside or above the detail panel. */
+.graph-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
 .graph-scroll {
   flex: 1 1 auto;
   min-width: 0;
@@ -1343,4 +1360,97 @@ button.live-group-head:hover {
 .detail-values .live-producer,
 .detail-values .live-row {
   padding-left: 0;
+}
+
+/* ---------------------------------------------------------------------------
+   The graph's key, a strip under the graph rather than over it, so it covers
+   none of the drawing. It folds to its title. */
+.graph-key[hidden] {
+  display: none;
+}
+.graph-key {
+  display: flex;
+  align-items: baseline;
+  gap: 3px 16px;
+  flex: 0 0 auto;
+  max-height: 40%;
+  overflow: auto;
+  padding: 4px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+  font: 11px/17px var(--ui);
+  color: var(--fg-muted);
+}
+.graph-key-toggle {
+  flex: 0 0 auto;
+  padding: 0;
+  border: none;
+  background: none;
+  font: 600 11px/17px var(--ui);
+  color: var(--fg);
+  cursor: pointer;
+}
+.graph-key-toggle::after {
+  content: " ▾";
+  color: var(--fg-faint);
+}
+.graph-key-toggle[aria-expanded="false"]::after {
+  content: " ▸";
+}
+.graph-key-body,
+.graph-key-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+}
+.graph-key-body {
+  gap: 3px 22px;
+}
+.graph-key-body[hidden] {
+  display: none;
+}
+.graph-key-group {
+  gap: 3px 12px;
+}
+.graph-key-title {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fg-faint);
+}
+.graph-key-item {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.graph-key-sample {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 14px;
+}
+.graph-key-sample svg {
+  overflow: visible;
+}
+.graph-key-glyph {
+  left: 50%;
+  top: 50%;
+}
+.graph-key-node {
+  width: 22px;
+  height: 12px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+}
+.graph-key-role {
+  font: 9.5px var(--mono);
+  color: var(--role);
+}
+.graph-key-chip {
+  font: 10px var(--mono);
+  color: var(--type);
 }

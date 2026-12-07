@@ -12,9 +12,10 @@
 // here would assert the engine rather than the pane; what matters is that every
 // node it returns is drawn and every id stays addressable.
 
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  GRAPH_KEY_OPEN_KEY,
   OperatorView,
   curveMidpoint,
   curvePath,
@@ -452,6 +453,8 @@ describe("a layout that fails", () => {
     reported.mockRestore();
 
     expect(body.querySelector(".graph-failed")?.textContent).toContain("Layout failed");
+    // The list draws no edges, so the key would describe nothing on screen.
+    expect(body.querySelector<HTMLElement>(".graph-key")?.hidden).toBe(true);
     // Every id the drawing would have carried is still a selection target.
     const drawn = new Set(idsOf(body, "[data-node-id]"));
     for (const node of pane.nodes) {
@@ -600,6 +603,68 @@ describe("a back edge and a late one", () => {
     );
     expect(reach.length).toBeGreaterThan(0);
     expect(Math.max(...reach)).toBeLessThanOrEqual(reserved);
+  });
+});
+
+describe("the graph's key", () => {
+  let entries: Map<string, string>;
+  beforeEach(() => {
+    entries = new Map();
+    Object.defineProperty(window, "localStorage", {
+      value: {
+        getItem: (key: string) => entries.get(key) ?? null,
+        setItem: (key: string, value: string) => void entries.set(key, value),
+      },
+      configurable: true,
+    });
+  });
+  afterEach(() => {
+    Reflect.deleteProperty(window, "localStorage");
+  });
+
+  const keyTexts = (body: HTMLElement): string[] =>
+    [...body.querySelectorAll(".graph-key-text")].map((t) => t.textContent ?? "");
+
+  // Each item against the drawing's own elements: an item for something the
+  // graph does not draw explains nothing, and a missing one leaves a mark
+  // unexplained.
+  it.each(withOperators)("%s: keys exactly what the graph draws", async (_, snap) => {
+    const { body } = await mountGraph(snap, "post-conversion");
+    const drawn = (selector: string) => body.querySelector(`.graph-canvas ${selector}`) !== null;
+    const keyed = keyTexts(body);
+    expect(keyed.includes("owned input")).toBe(drawn(".graph-edge-value:not(.graph-edge-back)"));
+    expect(keyed.includes("shared input")).toBe(drawn(".graph-edge-share:not(.graph-edge-back)"));
+    expect(keyed.includes("wired late, closing a cycle")).toBe(drawn(".graph-edge-back"));
+    expect(keyed.includes("FanOutSlot")).toBe(drawn(".graph-glyph"));
+    expect(keyed.includes("constant read at fn")).toBe(drawn(".graph-chip"));
+    expect(keyed.includes("input the edge fills")).toBe(drawn(".graph-role"));
+    expect(keyed).toContain("selected");
+    expect(keyed).toContain("reached by a pane link");
+  });
+
+  // The samples share the drawing's styling rules but not its class names, so
+  // a query for the drawing's elements counts the drawing only.
+  it("holds nothing a query for the drawing would find", async () => {
+    const { body } = await mountGraph(polymorphic, "post-conversion");
+    const key = body.querySelector(".graph-key")!;
+    const drawing = ".graph-node, .graph-edge, .graph-glyph, [data-node-id]";
+    expect(key.querySelectorAll(drawing).length).toBe(0);
+  });
+
+  it("folds to its title, and stays folded across a reload", async () => {
+    const first = await mountGraph(polymorphic, "post-conversion");
+    const toggle = first.body.querySelector<HTMLButtonElement>(".graph-key-toggle")!;
+    const keyBody = () => first.body.querySelector<HTMLElement>(".graph-key-body")!;
+    expect(keyBody().hidden).toBe(false);
+    toggle.click();
+    expect(keyBody().hidden).toBe(true);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(entries.get(GRAPH_KEY_OPEN_KEY)).toBe("closed");
+
+    const second = await mountGraph(polymorphic, "post-conversion");
+    expect(second.body.querySelector<HTMLElement>(".graph-key-body")!.hidden).toBe(true);
+    second.body.querySelector<HTMLButtonElement>(".graph-key-toggle")!.click();
+    expect(entries.get(GRAPH_KEY_OPEN_KEY)).toBe("open");
   });
 });
 

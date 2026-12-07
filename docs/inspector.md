@@ -31,7 +31,8 @@ serves.
   holds the operator's kind and id, its tiling wrapped to the box's width, and a line per constant
   it reads, named by the input the constant fills. An edge enters its consumer at a port of its own,
   in the order the consumer holds its inputs, and carries its role (`input`, `fn`, `0`) where the
-  consumer has two or more. Selecting an operator opens a panel beside the graph, or under it in the
+  consumer has two or more. A key under the graph explains its edges, marks and highlights, and
+  folds to its title. Selecting an operator opens a panel beside the graph, or under it in the
   row of panes, with its full tiling, the source it came from, its inputs and consumers, and, under
   `--inspect`, the rows it last produced. Probing runs only while a page is connected, so a program
   that finishes before the page loads shows no rows.
