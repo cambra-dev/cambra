@@ -14,7 +14,7 @@ use crate::{
         ColumnValue, Consumer, DataSourceDomainExtentImpl, Extent, Projection, SubscribeContext,
         Value, shared_consumer,
     },
-    pretty_graph::VizOptions,
+    pretty_graph::Inspection,
     pretty_tree::InspectNode,
 };
 
@@ -1693,7 +1693,7 @@ impl TileProducer for MapResultWithSourceProducer {
         visit("input", &*self.input);
     }
 
-    fn inspect(&self, opts: &VizOptions) -> InspectNode {
+    fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
         InspectNode::new(self.name())
             .annotate(
                 self.source
@@ -1703,7 +1703,7 @@ impl TileProducer for MapResultWithSourceProducer {
                     .to_string(),
             )
             .with_tiling(self.tiling().to_string())
-            .child("input", self.input.inspect(opts))
+            .child("input", self.input.inspect_in(walk))
     }
 
     /// The input and output share keys through the input's value level. Fields opened from
