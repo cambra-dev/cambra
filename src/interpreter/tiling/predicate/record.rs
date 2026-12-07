@@ -61,6 +61,36 @@ mod tests {
     }
 
     #[test]
+    fn expanding_an_index_produces_disjoint_arms_and_reuses_an_explicit_union() {
+        let tile = Tile::record(HashMap::from([
+            ("customer".into(), Tile::from_uints(vec![7, 9])),
+            ("order".into(), Tile::from_uints(vec![3, 4])),
+        ]));
+        let indexed = Predicate::from_column_value(&tile);
+        let std::borrow::Cow::Owned(products) = indexed.alternatives().unwrap() else {
+            panic!("index owns its products");
+        };
+        let explicit = indexed.structural_region();
+        let std::borrow::Cow::Borrowed(arms) = explicit.alternatives().unwrap() else {
+            panic!("Or borrows its arms");
+        };
+        assert_eq!(arms.len(), products.len());
+        for customer in [7, 9] {
+            for order in [3, 4] {
+                let key = Value::Record(HashMap::from([
+                    ("customer".into(), Value::UInt(customer)),
+                    ("order".into(), Value::UInt(order)),
+                ]));
+                let present = matches!((customer, order), (7, 3) | (9, 4));
+                assert_eq!(
+                    arms.iter().filter(|arm| arm.contains(&key)).count(),
+                    usize::from(present)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn disjoint_products_are_normalized_before_structural_algebra() {
         let p = Predicate::from_column_value(&Tile::record(HashMap::from([
             ("x".into(), Tile::from_uints(vec![1, 2, 3])),

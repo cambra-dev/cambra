@@ -20,13 +20,13 @@ struct SourceHold {
 
 /// A correlated record region can contain indexed products at any union arm.
 fn visit_products(region: &Predicate, visit: &mut impl FnMut(&Predicate)) {
-    match region.expanded_record().as_ref() {
-        Predicate::Or(arms) => {
-            for arm in arms {
+    match region.alternatives() {
+        Some(arms) => {
+            for arm in arms.iter() {
                 visit_products(arm, visit);
             }
         }
-        product => visit(product),
+        None => visit(region),
     }
 }
 
