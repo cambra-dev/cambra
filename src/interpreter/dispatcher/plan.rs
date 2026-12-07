@@ -741,19 +741,6 @@ fn run_targets(
         &mut reach,
         &mut end_of,
     );
-    // A `main` output merges its packages' answers under its own lock, so its pipeline consumes
-    // them in any order.
-    for ((_, _, entry), (pipeline, breaker)) in targets
-        .iter()
-        .zip(sink_pipelines.iter().zip(&sink_breakers))
-    {
-        if let TargetEntry::Main(_) = entry {
-            let local = planner.local[*pipeline];
-            if reads_a_scope(&members.located, &members.reads, local) {
-                breaker.reads_a_loop();
-            }
-        }
-    }
     let mut live = Vec::new();
     for (pipeline, (own, inherited)) in members.live.iter().zip(&inherited).enumerate() {
         let inherits = own.is_empty() && !inherited.is_empty();
@@ -1623,22 +1610,6 @@ enum Claimed {
     Failed,
     /// Nothing is claimable and nothing has changed since the last claim.
     Quiescent,
-}
-
-/// Whether `pipeline` reads a loop's scope, directly or through the pipelines it reads.
-fn reads_a_scope(located: &[&Located], reads: &[Vec<usize>], pipeline: usize) -> bool {
-    let mut seen = vec![false; reads.len()];
-    let mut stack = vec![pipeline];
-    while let Some(at) = stack.pop() {
-        if std::mem::replace(&mut seen[at], true) {
-            continue;
-        }
-        if matches!(located[at], Located::Scope { .. }) {
-            return true;
-        }
-        stack.extend(reads[at].iter().copied());
-    }
-    false
 }
 
 /// The sink consumers of a run's `targets`, which it unplaces when the run unwinds, as

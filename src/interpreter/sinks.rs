@@ -131,9 +131,7 @@ impl SinkConsumer {
         let slot = self.producer.read().unwrap_or_else(PoisonError::into_inner);
         let producer = slot.as_ref().expect("a compiled sink holds its producer");
         let operation = crate::interpreter::durability::begin(&**producer);
-        // A producer released whole answers nothing more, and the run's finish states what it
-        // sent complete ([`pull_at_finish`]).
-        let tile = pull_at_finish(&**producer);
+        let tile = terminal_at_finish(&**producer);
         let release = sink_release(self.sink.as_ref(), &tile);
         // In a durable run, the root's record says whether a run sent the terminal tile, this one
         // or the one the record is of. A recovered run whose record holds it sends nothing more.
@@ -240,26 +238,29 @@ pub(crate) fn live_rows(mut tile: Tile) -> Tile {
     tile
 }
 
-/// Reconcile a sink or `main` output after every pipeline has finished. The reader already
-/// accounted for the outer keys it released whole. Ask for the remaining keys and combine
-/// their completion statement with the released keys. A partially released row stays in
-/// the projection because its remaining values still belong to the sink.
-pub(crate) fn pull_at_finish(producer: &dyn TileProducer) -> Tile {
+/// The final answer after every sink package has been consumed. Collection rows travel in
+/// packages. Finish closes every collection level, including those inside record fields.
+pub(crate) fn terminal_at_finish(producer: &dyn TileProducer) -> Tile {
     let tiling = producer.tiling();
     if !tiling.is_data_function() {
         return producer.get(tiling.universal_guard()).closed_over(tiling);
     }
 
-    let released = producer.obsolete_guard().whole_keys();
-    let remaining = Predicate::True.minus(&released);
-    let mut tile = if remaining.is_false() {
-        tiling.empty_tile()
-    } else {
-        producer.get(TileGuard::Function(FunctionGuard::Domain(remaining)))
-    };
-    // A whole key completes every path beneath it, including collections inside record fields.
-    if !released.is_false() {
-        tile.map_level_predicates(&mut |depth, stated| stated.union(&released.descend(depth)));
+    #[cfg(debug_assertions)]
+    {
+        let released = producer.obsolete_guard().whole_keys();
+        let remaining = Predicate::True.minus(&released);
+        if !remaining.is_false() {
+            let rest = producer.get(TileGuard::Function(FunctionGuard::Domain(remaining)));
+            debug_assert!(
+                rest.is_empty(),
+                "{} has undelivered collection rows at finish: {rest:?}; released keys: {released:?}",
+                producer.name()
+            );
+        }
     }
-    tile.closed_over(tiling)
+
+    let mut tile = tiling.empty_tile();
+    tile.map_level_predicates(&mut |_, _| Predicate::True);
+    tile
 }

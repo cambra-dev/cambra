@@ -1384,15 +1384,18 @@ mod tests {
         );
     }
 
-    /// A sink that fails its first write.
+    /// A sink that accepts the rows and fails its first empty terminal send.
     #[derive(Default)]
     struct FailsOnce(std::sync::atomic::AtomicUsize);
 
     impl crate::interpreter::DataSink for FailsOnce {
         fn process(
             &self,
-            _: &crate::interpreter::Tile,
+            tile: &crate::interpreter::Tile,
         ) -> Result<(), crate::interpreter::SinkError> {
+            if !tile.is_terminal() {
+                return Ok(());
+            }
             match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
                 0 => Err(crate::interpreter::SinkError(
                     "the first write fails".to_owned(),
@@ -1400,6 +1403,17 @@ mod tests {
                 _ => Ok(()),
             }
         }
+    }
+
+    /// Deliver the memo's rows as a sink package before exercising the separate terminal send.
+    fn deliver_memo_rows(slot: ProducerSlot, sink: Arc<dyn crate::interpreter::DataSink>) {
+        let breaker = crate::interpreter::tile_operators::SinkBreaker::new(slot, sink);
+        breaker.consume_in_pipeline(
+            InputId::ONLY,
+            TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
+                1,
+            )))),
+        );
     }
 
     /// A completion whose terminal send fails leaves the consumer to complete again, and the
@@ -1416,7 +1430,11 @@ mod tests {
             .take()
             .expect("the root holds its producer");
         *slot.write().expect("no test panics") = Some(producer);
-        assert!(consumer.complete().is_err(), "the first send fails");
+        deliver_memo_rows(slot, sink.clone());
+        assert!(
+            consumer.complete().is_err(),
+            "the first terminal send fails"
+        );
         consumer
             .complete()
             .expect("the second completion sends the tile");
@@ -1538,8 +1556,18 @@ mod tests {
         let (first, root) = consumer(sink.clone());
         let durable_run = DurableRun::start(committer.clone(), 0, std::slice::from_ref(&root))
             .expect("a committer over empty storage opens");
+        deliver_memo_rows(root.clone(), sink.clone());
+        assert!(
+            !root
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .obsolete_guard()
+                .is_universal()
+        );
         first.complete().expect("the sink takes the terminal tile");
-        assert_eq!(sink.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(sink.0.load(std::sync::atomic::Ordering::SeqCst), 2);
         committer.flush();
         assert!(
             durable_run.failure().is_none(),
