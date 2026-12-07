@@ -3891,6 +3891,22 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
                 pool := pool + y
     await_final(pool)
 "}, "85")]
+#[case::two_writers_replying_on_one_store(indoc! {"
+    out: Feed(_)
+    pool: Mut(Int, Txn) := 100
+    for x in source1():
+        with begin():
+            pool := pool - x
+            out << pool
+    for y in source1():
+        with begin():
+            pool := pool + 10 * y
+            out << pool
+    out
+"}, Answer::SomeSerialOrder {
+    start: 100,
+    writers: &[("`out<<", &[-1, -2, -3, -4, -5]), ("`out<<#1", &[10, 20, 30, 40, 50])],
+})]
 #[case::a_memo_read_twice(indoc! {"
     xs = source1()
     [x + sum(xs) for x in xs]
@@ -4059,10 +4075,12 @@ fn recovers_at_crash_points(run: &Run<'_>, every: bool) {
     }
 }
 
-/// A durable run with no live source takes steps, and ends with the answer one run gives, over a
-/// storage in memory and over a redb file.
+/// A durable run with no live source ends in one pass with the answer one run gives, over a storage
+/// in memory and over a redb file, while each writer's step waits for the durable record of its
+/// commit (`WriterPhase::publish_durable`). At one worker it takes steps. At four, the workers can
+/// claim every package, and the coordinator then steps nowhere.
 #[rstest_log::rstest]
-fn a_durable_run_with_no_live_source_answers_as_one_run(
+fn a_durable_run_with_no_live_source_publishes_its_commits(
     #[values(false, true)] through_redb: bool,
     #[values(1, 4)] workers: usize,
 ) {
@@ -4096,7 +4114,7 @@ fn a_durable_run_with_no_live_source_answers_as_one_run(
                 .unwrap_or_else(|refused| panic!("{refused}")),
             crate::interpreter::dispatcher::Ended::Done(_)
         ),
-        "a run with no live source ends: {source}"
+        "a run with no live source ends without pausing: {source}"
     );
     assert!(
         workers > 1 || observer.steps > 0,
@@ -4237,6 +4255,10 @@ fn serial_replies(rendered: &str, start: i64, writers: &[(&str, &[i64])]) -> boo
     false
 }
 
+/// How many times [`recovers`] runs a process again after the last delivery before it calls the
+/// run stuck. Each run pauses at its first drained boundary.
+const RUNS_TO_END: usize = 64;
+
 /// How many crash points the committer of [`a_run_recovered_from_a_checkpoint_answers_as_one_run`]
 /// lets pass before it makes their batches durable ([`Durable`]).
 const LAG: usize = 3;
@@ -4262,7 +4284,8 @@ struct Crashed;
 
 /// How a recovery test's committer makes batches durable: a held commit thread
 /// ([`CheckpointCommitter::held`](crate::interpreter::durability::CheckpointCommitter::held)) over
-/// `storage`, which the test lets commit after every `lag`-th crash point ([`TestCommitter`]).
+/// `storage`, which the test lets commit after every `lag`-th crash point ([`TestCommitter`]). A
+/// writer's step that waits for a batch lets its commit through at once.
 #[derive(Clone, Copy)]
 struct Durable {
     lag: usize,
@@ -4402,6 +4425,8 @@ struct Persisting {
     pending_at_crash: Option<usize>,
     /// The committer the crash left, taken at the crash point.
     crashed: Option<TestCommitter>,
+    /// Set at the crash point, which cuts off the sends of this process ([`UntilCrash`]).
+    sends_end: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Persisting {
@@ -4431,6 +4456,7 @@ impl Persisting {
             crash,
             pending_at_crash: None,
             crashed: None,
+            sends_end: std::sync::Arc::default(),
         }
     }
 
@@ -4480,8 +4506,15 @@ impl crate::interpreter::dispatcher::RunObserver for Persisting {
             None => self.committer.at_crash_point(self.steps),
         }
         if crash.is_some() {
-            // A crash stops every thread at one instant: no pass of the commit thread runs
-            // between the committer the crash leaves and the gates the test reads.
+            // A real crash stops every thread at one instant. Here only the coordinator unwinds,
+            // and the process's workers and commit thread run on, so the test cuts off what they
+            // can still do: no pass of the commit thread runs between the committer the crash
+            // leaves and the gates the test reads, and no send after this point reaches the
+            // recipient, which outlives the process. Without the cut, a writer that waits makes
+            // the committer commit, and a store then publishes what the committer the crash leaves
+            // does not hold.
+            self.sends_end
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             self.durable_run.stop_passes();
             self.crashed = Some(self.committer.crashed());
             std::panic::resume_unwind(Box::new(Crashed));
@@ -4490,6 +4523,25 @@ impl crate::interpreter::dispatcher::RunObserver for Persisting {
 
     fn settling(&mut self) -> bool {
         self.durable_run.settling()
+    }
+}
+
+/// One process's sink in front of a recipient that outlives the process: it passes each send on
+/// until the process crashes ([`Persisting::sends_end`]), and drops every send after.
+struct UntilCrash {
+    recipient: std::sync::Arc<dyn crate::interpreter::DataSink>,
+    crashed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::interpreter::DataSink for UntilCrash {
+    fn process(&self, tile: &crate::interpreter::Tile) {
+        if !self.crashed.load(std::sync::atomic::Ordering::SeqCst) {
+            self.recipient.process(tile);
+        }
+    }
+
+    fn consumes_whole_rows(&self) -> bool {
+        self.recipient.consumes_whole_rows()
     }
 }
 
@@ -4633,10 +4685,17 @@ fn recovers(run: &Run<'_>, durable: Durable, crash: Option<Crash>) -> Option<usi
     let batches = two_batches();
     let delivered = std::cell::Cell::new(1);
     let (committer, released, old_source, pending, passed_on) = {
+        let sends_end = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+        let first: std::sync::Arc<dyn crate::interpreter::DataSink> =
+            std::sync::Arc::new(UntilCrash {
+                recipient: recipient.clone(),
+                crashed: sends_end.clone(),
+            });
         let (_ctx, feed, slot, targets) =
-            compiled_over_source1(source, &batches[0].0, batches[0].1.clone(), &recipient);
+            compiled_over_source1(source, &batches[0].0, batches[0].1.clone(), &first);
         let mut observer =
             Persisting::start(source, vec![slot], TestCommitter::new(durable), crash);
+        observer.sends_end = sends_end;
         let run = |observer: &mut Persisting| match targets
             .run_with_workers(rows, workers, observer)
             .unwrap_or_else(|refused| panic!("{refused}"))
@@ -4657,10 +4716,15 @@ fn recovers(run: &Run<'_>, durable: Durable, crash: Option<Crash>) -> Option<usi
             written.set_yield_predicate(batches[1].1.clone());
             drop(written);
             delivered.set(2);
-            assert!(
-                !run(&mut observer),
-                "the last delivery's run ends: {source}"
-            );
+            // The run pauses at each drained boundary, so it runs again until it ends.
+            let mut pauses = 0;
+            while run(&mut observer) {
+                pauses += 1;
+                assert!(
+                    pauses < RUNS_TO_END,
+                    "the last delivery's run ends: {source}"
+                );
+            }
         }));
         match (crashed, crash) {
             (Ok(()), None) => observer.committer.flush(),
@@ -4738,10 +4802,14 @@ fn recovers(run: &Run<'_>, durable: Durable, crash: Option<Crash>) -> Option<usi
         written.set_yield_predicate(batches[1].1.clone());
         drop(written);
     }
-    assert!(
-        matches!(run(), Ended::Done(_)),
-        "the recovered run ends after the last delivery: {source}, crash after {crash:?}"
-    );
+    let mut pauses = 0;
+    while !matches!(run(), Ended::Done(_)) {
+        pauses += 1;
+        assert!(
+            pauses < RUNS_TO_END,
+            "the recovered run ends after the last delivery: {source}, crash after {crash:?}"
+        );
+    }
     observer.settle();
     let holding = observer.durable_run.holding();
     assert_eq!(
