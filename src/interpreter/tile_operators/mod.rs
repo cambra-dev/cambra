@@ -51,7 +51,7 @@ mod aggregate;
 mod breaker_reader;
 pub(crate) mod checkpoint;
 pub(crate) use breaker_reader::share_breaker;
-pub(crate) use checkpoint::{Changes, KeyFilter, KeyedParts, Part};
+pub(crate) use checkpoint::{Changes, KeyChanges, KeyFilter, KeyedParts, Part};
 mod combinators;
 mod cycle_slot;
 #[cfg(test)]
@@ -2931,6 +2931,7 @@ pub enum TilePathStep {
 pub(crate) mod test_helpers {
     use std::sync::PoisonError;
 
+    use super::{Changes, Checkpointed, KeyedParts};
     #[derive(Default)]
     pub(crate) struct SharedCounter<T>(std::sync::RwLock<T>);
     impl<T: Copy> SharedCounter<T> {
@@ -3117,6 +3118,46 @@ pub(crate) mod test_helpers {
                 point + point.div_ceil(2)
             })
         })
+    }
+
+    /// The parts `changes` names as changed, the keys it names as removed, and whether the
+    /// unkeyed part changed.
+    ///
+    /// # Panics
+    ///
+    /// Where `changes` is [`Changes::Every`].
+    pub(crate) fn since(changes: &Changes) -> (&KeyedParts, &[Vec<u8>], bool) {
+        let Changes::Since {
+            changed,
+            removed,
+            unkeyed,
+            ..
+        } = changes
+        else {
+            panic!("a copy after the first answers what changed, not every part");
+        };
+        (changed, removed, *unkeyed)
+    }
+
+    /// The keys `changes` names as changed and as removed, decoded.
+    pub(crate) fn changed_keys<K: serde::de::DeserializeOwned + std::hash::Hash + Eq>(
+        changes: &Changes,
+    ) -> (std::collections::HashSet<K>, std::collections::HashSet<K>) {
+        let decoded = |keys: &[Vec<u8>]| {
+            keys.iter()
+                .map(|key| super::checkpoint::decode_key(key))
+                .collect()
+        };
+        let (changed, removed, _) = since(changes);
+        let changed: Vec<Vec<u8>> = changed.iter().map(|(key, _)| key.clone()).collect();
+        (decoded(&changed), decoded(removed))
+    }
+
+    /// Every part of `breaker`: its unkeyed part, and each keyed part in the order of their keys.
+    pub(crate) fn parts_of(breaker: &dyn Checkpointed) -> (Vec<u8>, KeyedParts) {
+        let mut keyed = breaker.keyed_parts();
+        keyed.sort();
+        (breaker.encode_unkeyed(), keyed)
     }
 
     /// The projection guard naming the keys `[first, last]` of the outermost collection.
