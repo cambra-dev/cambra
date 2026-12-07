@@ -270,13 +270,27 @@ fn hash_type<'a>(
                 hash_rel(&a.term, env, wenv, free).hash(state);
             }
         }
-        // A declaration is identified by its module's path and its name, the same in
-        // every compilation. Two versions of a program may declare one name differently,
+        // A declaration is identified by its module's path, its name, and an instance's
+        // implicit arguments, the same in every compilation. The arguments fold by content:
+        // each type argument by these rules and each constant by its spelling, since
+        // `NominalDecl`'s own `Hash` folds the per-compilation ids of the types and
+        // constants they name. Two versions of a program may declare one name differently,
         // and the hash is what compares them, so it folds the declaration's body too: each
         // constructor's name and parameter types, in declaration order. A declaration
         // reaches no other declaration that reaches it back, so the fold ends.
         T::Nominal(decl, args) => {
-            decl.hash(state);
+            decl.module.hash(state);
+            decl.name.hash(state);
+            let implicit = decl.implicit_args();
+            implicit.len().hash(state);
+            for t in &implicit {
+                hash_type(t, &mut Vec::new(), &mut Vec::new(), free, state);
+            }
+            let consts = decl.const_args();
+            consts.len().hash(state);
+            for c in &consts {
+                c.to_string().hash(state);
+            }
             let ctors = &decl.body().ctors;
             ctors.len().hash(state);
             for ctor in ctors {
@@ -865,6 +879,26 @@ mod tests {
             h(&light(&["red", "green"])),
             h(&light(&["red", "green", "blue"]))
         );
+    }
+
+    /// A declaration's implicit type parameter is a fresh [`TypeParam`](crate::ccl::TypeParam)
+    /// in every compilation, so two builds of one declaration hash alike only where the hash folds
+    /// the parameter by its spelling. A checkpoint names a declaration by this hash
+    /// ([`DeclFingerprint`](crate::ccl::nominal::DeclFingerprint)).
+    #[test]
+    fn a_nominal_type_hashes_its_implicit_parameters_by_spelling() {
+        use crate::ccl::TypeParam;
+        use crate::ccl::nominal::{NominalCtor, NominalDecl};
+        let span = chl_parser::ast::Span::new(chl_parser::FileId::ROOT, 0, 0);
+        let lamp = |param: &str| {
+            let decl = NominalDecl::declared("Lamp".into(), Vec::new(), span, false);
+            decl.set_implicit(vec![TypeParam::declared(param)]);
+            decl.define(vec![NominalCtor::unwritten("on".into(), span, Vec::new())])
+                .expect("no parameters to use");
+            type_content_hash(&Type::Nominal(decl, Vec::new()))
+        };
+        assert_eq!(lamp("T"), lamp("T"));
+        assert_ne!(lamp("T"), lamp("U"));
     }
 
     /// Element references at different indices read different elements, so they hash apart.
