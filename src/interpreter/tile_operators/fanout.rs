@@ -558,7 +558,7 @@ pub(crate) enum ClosureDelta {
     Keys(Vec<Value>),
     /// A terminal store wakes readers of keys that had still been open.
     Store {
-        previously_closed: Vec<Value>,
+        previously_closed: Arc<[Value]>,
     },
     Rows(Projection),
 }
@@ -2586,7 +2586,7 @@ mod tests {
         };
         *closures = crate::interpreter::StoreClosures::Uniform(crate::interpreter::StoreClosure {
             terminal: false,
-            closed_keys: vec![key.clone()],
+            closed_keys: Arc::from([key.clone()]),
         });
         let (input, _) = NotifyingOp::new(open.clone(), tiling);
         let fan = FanOut::new_cyclic(Arc::new(input));

@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use bit_set::BitSet;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use super::curry_level::CurryLevel;
 use super::guard::domain_prefix;
@@ -57,7 +58,7 @@ pub struct StoreClosure {
     /// Keys that will receive no further write, read as a set in no order. A key closes once
     /// every writer whose write set contains it has finished, which is never later than the
     /// store's domain closes. Only a per-key change stream may reduce on this.
-    pub(crate) closed_keys: Vec<Value>,
+    pub(crate) closed_keys: Arc<[Value]>,
 }
 
 /// Store producers usually close every row together. Projected rows from different deliveries
@@ -72,7 +73,7 @@ impl StoreClosures {
     pub(crate) fn uniform(terminal: bool) -> Self {
         Self::Uniform(StoreClosure {
             terminal,
-            closed_keys: Vec::new(),
+            closed_keys: Arc::default(),
         })
     }
 
@@ -128,9 +129,17 @@ impl StoreClosures {
             let mut end = self.at(0).clone();
             let right = other.at(0);
             end.terminal |= right.terminal;
-            for key in &right.closed_keys {
-                if !end.closed_keys.contains(key) {
-                    end.closed_keys.push(key.clone());
+            if end.closed_keys.is_empty() {
+                end.closed_keys = Arc::clone(&right.closed_keys);
+            } else if !Arc::ptr_eq(&end.closed_keys, &right.closed_keys) {
+                let mut keys = Cow::Borrowed(end.closed_keys.as_ref());
+                for key in right.closed_keys.iter() {
+                    if !keys.contains(key) {
+                        keys.to_mut().push(key.clone());
+                    }
+                }
+                if let Cow::Owned(keys) = keys {
+                    end.closed_keys = keys.into();
                 }
             }
             *self = Self::Uniform(end);

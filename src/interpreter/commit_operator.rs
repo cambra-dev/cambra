@@ -988,7 +988,7 @@ impl SteppedStore for InductionStoreProducer {
             Some(ClosureDelta::Rows(Projection::keys_at(level, rows)))
         } else if !terminal_before && state.flat_terminal() {
             Some(ClosureDelta::Store {
-                previously_closed: Vec::new(),
+                previously_closed: std::sync::Arc::default(),
             })
         } else {
             None
@@ -2556,7 +2556,6 @@ impl TileOperator for CommitOperator {
                 seed_producers,
                 engine: None,
                 breaker: BreakerState::default(),
-                closed_keys: Vec::new(),
             }),
             run: None,
         })
@@ -2605,8 +2604,17 @@ struct CommitState {
     engine: Option<CommitEngine>,
     /// What the store keeps to run as a pipeline breaker.
     breaker: BreakerState,
-    /// Keys whose last possible writer has finished. Also used for snapshot replay.
-    closed_keys: Vec<Value>,
+}
+
+impl CommitState {
+    fn published_closure(&self) -> Option<&crate::interpreter::StoreClosure> {
+        self.breaker.snapshot.as_ref().map(|snapshot| {
+            let Tile::Store { closures, .. } = snapshot else {
+                unreachable!("transaction store publishes a flat store");
+            };
+            closures.at(0)
+        })
+    }
 }
 
 /// Only keys in the finishing writer's footprint can have lost their last writer.
@@ -2614,28 +2622,31 @@ fn writer_closure_delta(
     footprints: &[Vec<Value>],
     terminal: &[bool],
     writer: usize,
-    closed: &mut Vec<Value>,
+    closed: &mut std::sync::Arc<[Value]>,
 ) -> Option<ClosureDelta> {
-    let before = closed.len();
+    let mut added = Vec::new();
     for key in &footprints[writer] {
         if !closed.contains(key)
+            && !added.contains(key)
             && footprints
                 .iter()
                 .zip(terminal)
                 .all(|(keys, &done)| done || !keys.contains(key))
         {
-            closed.push(key.clone());
+            added.push(key.clone());
         }
     }
-    if terminal.iter().all(|&done| done) {
-        Some(ClosureDelta::Store {
-            previously_closed: closed[..before].to_vec(),
-        })
-    } else if closed.len() > before {
-        Some(ClosureDelta::Keys(closed[before..].to_vec()))
-    } else {
-        None
+    let store_closed = terminal
+        .iter()
+        .all(|&done| done)
+        .then(|| ClosureDelta::Store {
+            previously_closed: std::sync::Arc::clone(closed),
+        });
+    if added.is_empty() {
+        return store_closed;
     }
+    *closed = closed.iter().chain(&added).cloned().collect();
+    store_closed.or(Some(ClosureDelta::Keys(added)))
 }
 
 /// A proposal-stream record field, as its scalar column. The proposal codomain
@@ -3007,11 +3018,14 @@ impl CommitProducer {
              {written:?}, declaring {:?}",
             self.writer_write_keys[k]
         );
+        let closed = state
+            .published_closure()
+            .map_or(&[][..], |end| end.closed_keys.as_ref());
         debug_assert!(
-            written.iter().all(|w| !state.closed_keys.contains(w)),
+            written.iter().all(|w| !closed.contains(w)),
             "no commit writes a key the store has reported closed: writer {k} wrote \
              {written:?}, closed {:?}",
-            state.closed_keys
+            closed
         );
     }
 
@@ -3022,16 +3036,20 @@ impl CommitProducer {
         state: &mut CommitState,
         finished: Option<usize>,
     ) -> (Tile, Option<ClosureDelta>) {
+        let mut closed_keys = state
+            .published_closure()
+            .map(|end| std::sync::Arc::clone(&end.closed_keys))
+            .unwrap_or_default();
         let delta = if let Some(writer) = finished {
             writer_closure_delta(
                 &self.writer_write_keys,
                 &state.writer_terminal,
                 writer,
-                &mut state.closed_keys,
+                &mut closed_keys,
             )
         } else if state.writer_terminal.is_empty() && state.breaker.snapshot.is_none() {
             Some(ClosureDelta::Store {
-                previously_closed: Vec::new(),
+                previously_closed: std::sync::Arc::default(),
             })
         } else {
             None
@@ -3044,7 +3062,7 @@ impl CommitProducer {
         };
         *closures = crate::interpreter::StoreClosures::Uniform(crate::interpreter::StoreClosure {
             terminal: state.writer_terminal.iter().all(|&done| done),
-            closed_keys: state.closed_keys.clone(),
+            closed_keys,
         });
         debug_assert!(store.check_from(self.tiling()));
         (store, delta)
@@ -3625,7 +3643,7 @@ impl InductionStoreProducer {
         self.open_at(state, &row, &seed);
         let tile = self.render_store(state);
         let closed = state.flat_terminal().then(|| ClosureDelta::Store {
-            previously_closed: Vec::new(),
+            previously_closed: std::sync::Arc::default(),
         });
         state.breaker.publish((tile, closed));
         true
@@ -10058,12 +10076,13 @@ mod tests {
         let b = Value::String("b".into());
         let c = Value::String("c".into());
         let footprints = vec![vec![a.clone(), b.clone()], vec![b.clone()], vec![c.clone()]];
-        let mut closed = Vec::new();
+        let mut closed = Arc::default();
         assert_eq!(
             writer_closure_delta(&footprints, &[true, false, false], 0, &mut closed),
             Some(ClosureDelta::Keys(vec![a.clone()]))
         );
-        assert_eq!(closed, vec![a.clone()]);
+        let first_snapshot = Arc::clone(&closed);
+        assert_eq!(first_snapshot.as_ref(), std::slice::from_ref(&a));
         assert_eq!(
             writer_closure_delta(&footprints, &[true, true, false], 1, &mut closed),
             Some(ClosureDelta::Keys(vec![b.clone()]))
@@ -10071,10 +10090,11 @@ mod tests {
         assert_eq!(
             writer_closure_delta(&footprints, &[true; 3], 2, &mut closed),
             Some(ClosureDelta::Store {
-                previously_closed: vec![a.clone(), b.clone()]
+                previously_closed: Arc::from([a.clone(), b.clone()])
             })
         );
-        assert_eq!(closed, vec![a, b, c]);
+        assert_eq!(first_snapshot.as_ref(), std::slice::from_ref(&a));
+        assert_eq!(closed.as_ref(), &[a, b, c]);
     }
 
     #[test]
@@ -10889,6 +10909,29 @@ mod tests {
             reader.subscribe(whole.clone(), Box::new(|| {}), &mut SubscribeContext::new());
         store.run();
         (store, producer, whole)
+    }
+
+    #[test]
+    fn publishing_an_unchanged_closed_key_set_reuses_the_snapshot_storage() {
+        let (store, _reader, _whole) = finished_counter();
+        let closed_keys = || {
+            let snapshot = store.fan.cached_tile().expect("a cyclic store");
+            let Tile::Store { closures, .. } = snapshot else {
+                panic!("a flat store")
+            };
+            Arc::clone(&closures.at(0).closed_keys)
+        };
+        let before = closed_keys();
+        assert_eq!(before.len(), 1);
+        store
+            .fan
+            .store()
+            .unwrap()
+            .write()
+            .as_transaction_store_mut()
+            .unwrap()
+            .begin_attempt();
+        assert!(Arc::ptr_eq(&before, &closed_keys()));
     }
 
     /// An attempt whose only change to the store is a reclaim does not progress. The release
