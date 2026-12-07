@@ -72,8 +72,13 @@ for c in charges:
 ```
 
 - **A key is a name in the realm.** Any module may call `config::key` at its top level. Two modules
-  that name the same key read the same value, as two modules calling one endpoint do. Each module's
-  reader type is checked on its own.
+  that name the same key read the same value, as two modules calling one endpoint do.
+- **One version's reader types for a key share a value.** Two reader types share a value when some
+  stored value decodes at both. A version whose reader types for one key share no value fails to
+  compile, and the error names each `config::key` call. A field that a reader type does not name is
+  ignored, so `{a: Int}` and `{b: String}` share a value, and `{a: Int}` and `{a: String}` do not.
+  The refinement checker decides whether two refinements share a value, as it decides refinement
+  subtyping.
 - **The name is a constant.** The engine therefore knows every key a version reads, and the reader
   type of each read, when it compiles the version.
 - **A library run more than once with different configuration takes the key name as a constant.**
@@ -84,7 +89,8 @@ for c in charges:
   `config::Config` and returns the value as plain data. Code inside a transaction takes the value as
   a parameter.
 - **A configuration change never reruns a use.** A request handled before a change keeps the value
-  it read.
+  it read. A transaction that read the old value can commit after the `config set` is acknowledged
+  ([Open questions](#open-questions)).
 - **Dataflow code reads `history(k)`**, a feed of the key's committed values ([mutability-model.md,
   "history and await_final"](../src/ccl/design/mutability-model.md#history-and-await_final)). A
   program that joins configuration with its own data declares a deferred materialized view of the
@@ -107,10 +113,19 @@ commits in another realm, at another point.
 
 ### Program code never writes configuration
 
-A write to a key, a cell declared in `config::Config`, and `Ref::new` inside a transaction of
-`config::Config` are compile errors in program code. The config realm is shared by every branch
-([Branches](#branches)), so a write from one branch would change the value every branch reads. A
-program that changes its own settings at run time keeps them in cells of its own realm.
+Program code puts no state into the config realm. Each of these is a compile error in program code:
+
+- a write to a key
+- a cell declared in `config::Config`
+- `Ref::new` inside a transaction of `config::Config`
+- a deferred materialized view declared with `@materialize(realm=config::Config, …)`
+- an in-transaction materialized view whose `requires` clause names `config::Config`, which would
+  add its maintenance writes to every `config set` transaction
+
+The config realm is shared by every branch ([Branches](#branches)), so state that one version puts
+there would change what every branch reads. A deferred materialized view of a key in the program's
+own realm is allowed ([Reading configuration](#reading-configuration)). A program that changes its
+own settings at run time keeps them in cells of its own realm.
 
 ### The `std::config` interface
 
@@ -152,6 +167,13 @@ A value is written as JSON and decoded at the reader type:
   that holds a field it does not know.
 - **A refinement is checked at decoding.** A value that fails `{Int where _ > 0}` does not decode at
   it.
+- **A reader type requires no transaction.** A reader type mentions no version-indexed type
+  ([mutability-model.md, "Types that require a
+  transaction"](../src/ccl/design/mutability-model.md#types-that-require-a-transaction)), so no
+  refinement in it reads a cell. `config::key` with `T=UserKey`, `T=List(UserKey)` or
+  `T=Map(UserKey, Int)` is a compile error. Whether a stored value decodes therefore depends on the
+  value alone, and no commit in the program's realm changes it. A program that needs a `UserKey`
+  reads the key at `Int` and checks membership inside its own transaction.
 - **Each position marked `Secret(X)` decodes at `X` and is wrapped.** `{base_url: String, key:
   Secret(String)}` is a reader type with one secret position. An optional secret is
   `Option(Secret(X))` rather than `Secret(Option(X))`: whether a secret is configured is not secret,
@@ -172,6 +194,10 @@ Starting a program, reloading a branch, and creating a branch by branch-and-relo
 version. The install is refused when a key the version reads does not decode at the version's reader
 type. An absent key does not decode at a required reader type. A refused request changes nothing,
 as a refused reload does today.
+
+The control port services the config verbs and every verb that installs a version one at a time,
+so no config write commits between an install check and the install it admits. The main loop
+services control requests one at a time today (`src/control_port.rs`).
 
 The check reads the stored values, so it covers a key the version reads for the first time. A value
 set before the code that reads it is checked when that code installs.
@@ -343,8 +369,9 @@ call reveals, not what many calls reveal: a low-entropy secret, such as a PIN, i
 
 ## Where configuration comes from
 
-A value reaches the config realm through the control port, or from a local file the engine reads
-([Local files [Open]](#local-files-open)). CI is one client of the control port, and a proxy or
+A value reaches the config realm through the control port, through the `--config` flag at a start
+([The first start](#the-first-start)), or from a local file the engine reads ([Local files
+[Open]](#local-files-open)). CI is one client of the control port, and a proxy or
 other deploy-time service may be another. A program also fetches credentials from a remote keystore
 into cells of its own realm ([Remote keystores](#remote-keystores)).
 
@@ -374,6 +401,14 @@ placeholders:
 - **The config verbs change what runs**, so they require `POST`, as `/reload` does.
 
 A `/config/set` request's body is the JSON object the CLI reads.
+
+### The first start
+
+A program's first start finds the config realm empty, and only a running engine serves the control
+port (`--control`). `cambra --config FILE` writes the realm before the start installs a version. It
+commits the JSON object in `FILE` as one `config set` transaction, after the write check. The write
+check covers the running versions that the start recovers. The first start recovers none, so the
+write check accepts every key. The install check then reads the values the flag wrote.
 
 ### Remote keystores
 
@@ -495,6 +530,24 @@ expired key, is the application's to detect.
   strategies](https://docs.aws.amazon.com/secretsmanager/latest/userguide/rotation-strategy.html)).
   The first implementation cuts over: a new value replaces the old at one commit, and a request
   built before it carries the old key.
+- **An acknowledged `config set` does not fence later commits.** A config read is its own
+  transaction, so a transaction in the program's realm can commit after a `config set` with the
+  value it read before it. An operator who sets `read_only = true` and receives the acknowledgement
+  can still see a write commit from a request that read `false`. The same holds for kill switches,
+  limits and migration flags. The first implementation accepts this. Two later designs would close
+  it:
+  - **Cross-realm reads of read-only realms.** A transaction in the program's realm reads
+    `config::Config` directly, and its commit checks that the config version it read is still the
+    latest. Realms that programs write stay independent. Each `config set` then makes every
+    in-flight transaction that read config retry at once, and the retries add load that can cause
+    more retries. Spanner gives a schema change a commit time in the future and reads at a
+    timestamp, so a transaction reads the schema of its own commit time and nothing retries
+    ([Spanner](https://www.usenix.org/conference/osdi12/technical-sessions/presentation/corbett),
+    section 4.2.3). Sequencers order Cambra's realms, not clocks, so this needs a time base that the
+    realms share.
+  - **General cross-realm reads.** Any transaction reads any realm, and its commit checks those
+    reads. This gives up the independence of realms that programs write, which is what lets the
+    engine split a realm.
 - **Where secret values live at rest** ([Secret values at rest
   [Open]](#secret-values-at-rest-open)).
 - **Local files** ([Local files [Open]](#local-files-open)).
@@ -523,7 +576,8 @@ expired key, is the application's to detect.
   a branch on a labeled value labels every effect inside the branch.
 - **Names.** Every name in this document's examples is a placeholder until the design settles:
   `std::config` and its members, `Secret`, `secret`, `reveal`, the combinators, the verifiers,
-  `http::plain` and `http::hidden`, the control port's config verbs, and the CLI's commands.
+  `http::plain` and `http::hidden`, the control port's config verbs, and the CLI's commands and its
+  `--config` flag.
 
 ## Out of scope
 
@@ -553,17 +607,23 @@ These belong to a security design that comes later:
   root"](chl-spec.md#916-the-std-root)).
 - `config::key`, a `@Builtin` that returns `Ref(T, config::Config)` at the reader type `T`. The type
   checker does not prove that the key's value is a `T`. The install check and the write check
-  guarantee it.
+  guarantee it. `T` requires no transaction, and the compiler refuses a version whose reader types
+  for one key share no value.
 - A realm that program code reads and never writes. Program code causes no `WriteCell` in it,
-  declares no cell in it, and calls no `Ref::new` in its transactions, while the control port
-  commits transactions to it. This is a new rule for [mutability-model.md,
-  "Realms"](../src/ccl/design/mutability-model.md#realms).
+  declares no cell or materialized view in it, calls no `Ref::new` in its transactions, and
+  maintains no in-transaction materialized view inside its transactions. The control port commits
+  transactions to it. This is a new rule for [mutability-model.md,
+  "Realms"](../src/ccl/design/mutability-model.md#realms), and it covers both kinds of
+  materialized view ([mutability-model.md, "Two kinds of materialized
+  view"](../src/ccl/design/mutability-model.md#two-kinds-of-materialized-view)).
 - A config realm outside the branch table: branch-and-reload neither copies it nor pairs it, and
   every branch's versions read one copy ([program-evolution.md, "A branch is created by
 branch-and-reload"](../src/ccl/design/program-evolution.md#a-branch-is-created-by-branch-and-reload)).
-- The control port's config verbs, with the install check on every verb that installs a version
-  ([program-evolution.md, "The control
+- The control port's config verbs, with the install check on every verb that installs a version,
+  and those verbs serviced one at a time with the config verbs ([program-evolution.md, "The control
   port"](../src/ccl/design/program-evolution.md#the-control-port)).
+- A `--config FILE` flag on the `cambra` CLI, which commits one `config set` before a start
+  installs a version ([The first start](#the-first-start)).
 - Cells, transactions, `history` and per-path footprints as
   [mutability-model.md](../src/ccl/design/mutability-model.md) proposes them, including
   `ReadCell(*)` for the bound on a combinator's function.
