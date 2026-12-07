@@ -1937,6 +1937,28 @@ impl BreakingProducer for MemoProducer {
     }
 }
 
+impl Checkpointed for MemoProducer {
+    /// The cache. A memo releases everything it merges, so nothing upstream holds what the cache
+    /// holds.
+    fn checkpoint(&self) -> Vec<u8> {
+        checkpoint::encode(
+            &self.name(),
+            &*self
+                .cached_tile
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    fn restore(&self, state: &[u8]) {
+        let cached = checkpoint::decode::<Tile>(&self.name(), state);
+        *self
+            .cached_tile
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = cached;
+    }
+}
+
 impl TileProducer for MemoProducer {
     fn state_info(&self) -> ProducerStateInfo {
         ProducerStateInfo::holding(
