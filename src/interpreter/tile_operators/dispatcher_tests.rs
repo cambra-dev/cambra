@@ -169,11 +169,15 @@ impl BreakingProducer for Scripted {
 }
 
 impl Checkpointed for Scripted {
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_unkeyed(&self) -> Vec<u8> {
         unreachable!("no durable run copies a test breaker")
     }
 
-    fn restore(&self, _state: &[u8]) {
+    fn decode_parts(&self, _: &[u8], _: KeyedParts) -> Result<DecodedParts, String> {
+        unreachable!("no durable run restores a test breaker")
+    }
+
+    fn install_parts(&self, _: DecodedParts) {
         unreachable!("no durable run restores a test breaker")
     }
 }
