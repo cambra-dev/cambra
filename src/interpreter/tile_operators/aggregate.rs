@@ -1042,7 +1042,47 @@ impl MapAggregateState {
             stated: None,
         }
     }
-    fn fold(&mut self, input_tile: &Tile, tiling: &Tiling, obsolete: &TileGuard) -> Stated {
+    /// Advance the accumulators and their completion together. Return the regions made
+    /// final by this fold for publication after the input has been released.
+    fn fold(
+        &mut self,
+        tile: &Tile,
+        tiling: &Tiling,
+        obsolete: &TileGuard,
+        publish: bool,
+    ) -> Vec<TileGuard> {
+        let stated = self.fold_groups(tile, tiling, obsolete);
+        let mut regions = Vec::new();
+        let mut advance = |depth: usize, old: &Predicate, new: &Predicate| {
+            if !publish || old == new {
+                return;
+            }
+            let level = CurryLevel::new(depth);
+            let guard = |keys: &Predicate| {
+                Projection::keys_at(level, keys.clone())
+                    .collection_guard()
+                    .closed_over_tags(tiling)
+            };
+            let added = guard_minus(&guard(new), &guard(old));
+            if !added.is_empty() {
+                regions.push(added);
+            }
+        };
+        self.stated = Some(match self.stated.take() {
+            Some(before) => before
+                .union(&stated, &mut advance)
+                .settled(self.accumulators.keys(), &mut advance),
+            None => {
+                for (depth, level) in stated.levels.iter().enumerate() {
+                    advance(depth, &Predicate::False, &level.predicate);
+                }
+                stated
+            }
+        });
+        regions
+    }
+
+    fn fold_groups(&mut self, input_tile: &Tile, tiling: &Tiling, obsolete: &TileGuard) -> Stated {
         let Tile::DataFunction { .. } = input_tile else {
             panic!("MapAggregate requires a collection tile, got {input_tile:?}")
         };
@@ -1139,7 +1179,7 @@ impl MapAggregateState {
             elements,
             complete,
         }
-        .settled(self.accumulators.keys())
+        .settled(self.accumulators.keys(), &mut |_, _, _| {})
     }
 
     pub(crate) fn release(&mut self, obsolete: &TileGuard) {
@@ -1263,17 +1303,13 @@ impl StatedLevel {
 }
 
 impl Stated {
-    /// Final keys at each enclosing level, including absent keys and completed groups. An
-    /// accumulator with more elements to fold has no final key until its group closes.
-    fn final_region(&self, tiling: &Tiling) -> TileGuard {
-        let levels = self.levels.iter().enumerate().map(|(level, stated)| {
-            Projection::keys_at(CurryLevel::new(level), stated.predicate.clone()).collection_guard()
-        });
-        closed_keeping_row_ends(TileGuard::flatten_or(levels.collect()), tiling)
-    }
-
-    /// What two answers state together.
-    fn union(&self, other: &Stated) -> Stated {
+    /// Combine the completion evidence from two answers. Report advances at the level
+    /// that owns them, including a follow flag that becomes explicit on merge.
+    fn union(
+        &self,
+        other: &Stated,
+        advance: &mut impl FnMut(usize, &Predicate, &Predicate),
+    ) -> Stated {
         debug_assert_eq!(
             self.levels.len(),
             other.levels.len(),
@@ -1282,7 +1318,7 @@ impl Stated {
         let mut levels = Vec::with_capacity(self.levels.len());
         let mut left_whole = self.elements.is_true();
         let mut right_whole = other.elements.is_true();
-        for (left, right) in self.levels.iter().zip(&other.levels).rev() {
+        for (depth, (left, right)) in self.levels.iter().zip(&other.levels).enumerate().rev() {
             let left_statement = left.statement(left_whole);
             let right_statement = right.statement(right_whole);
             left_whole = left_statement.is_true();
@@ -1295,6 +1331,7 @@ impl Stated {
             } else {
                 left_statement.union(right_statement)
             };
+            advance(depth, &left.predicate, &predicate);
             levels.push(StatedLevel { predicate, follows });
         }
         levels.reverse();
@@ -1311,35 +1348,49 @@ impl Stated {
     /// a group's elements can be stated complete in parts across answers, and a group that will
     /// gain no element is complete at its level, as the input would state it of an answer
     /// naming the whole group.
-    fn settled<'a>(mut self, groups: impl Iterator<Item = &'a Vec<Value>>) -> Stated {
+    fn settled<'a>(
+        mut self,
+        groups: impl Iterator<Item = &'a Vec<Value>>,
+        advance: &mut impl FnMut(usize, &Predicate, &Predicate),
+    ) -> Stated {
         let depth = self.levels.len();
         // A level whose keys follow the level beneath is complete once the answers together
         // state the level beneath complete under every path, and every group beneath it is then
         // complete. Answers of pulls beneath its keys each state part of the level beneath.
         let mut beneath_whole = self.elements.is_true();
-        for level in self.levels.iter_mut().rev() {
+        for (depth, level) in self.levels.iter_mut().enumerate().rev() {
             if level.follows == FollowEvidence::Follows && beneath_whole {
+                advance(depth, &level.predicate, &Predicate::True);
                 level.predicate = Predicate::True;
                 self.complete = Predicate::True;
             }
             beneath_whole = level.predicate.is_true();
         }
-        let whole = Predicate::union_all(
-            groups
+        // A single qualified statement describes the same set of elements beneath
+        // each admitted parent. Its whole groups, including absent ones, are symbolic.
+        // Overlapping qualified alternatives can jointly cover one held group's members
+        // without covering an entire enclosing arm. Check the actual paths in that case.
+        let mut whole = self.elements.rows_whole_beneath();
+        if !self.complete.is_true()
+            && !whole.is_true()
+            && matches!(&self.elements, Predicate::Or(_))
+            && self.elements.qualifies()
+        {
+            let extra = groups
                 .filter(|path| {
                     debug_assert_eq!(
                         path.len(),
                         depth,
                         "a group's path names a key at every level above the folded one"
                     );
-                    !self.complete.contains_path(path) && self.elements.within(path, 0).is_true()
+                    !self.complete.contains_path(path)
+                        && !whole.contains_path(path)
+                        && self.elements.within(path, 0).is_true()
                 })
                 .map(|path| Predicate::exactly(path))
-                .collect(),
-        )
-        // A group holding no element, as a row past the last of a finite range of rows, is
-        // complete once the elements' statement covers every element under it too.
-        .union(&self.elements.rows_whole_beneath());
+                .collect();
+            whole = whole.union(&Predicate::union_all(extra));
+        }
         if whole.is_false() {
             return self;
         }
@@ -1348,7 +1399,9 @@ impl Stated {
             .levels
             .last_mut()
             .expect("a map aggregate folds beneath at least one level");
-        at_groups.predicate = at_groups.predicate.union(&whole);
+        let settled = at_groups.predicate.union(&whole);
+        advance(depth - 1, &at_groups.predicate, &settled);
+        at_groups.predicate = settled;
         self
     }
 }
@@ -1428,25 +1481,21 @@ impl MapAggregateProducer {
         let mut tile = self.input.get(guard);
         let released = tile.to_guard();
         tile.compact();
-        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let stated = state.fold(&tile, self.tiling(), &self.obsolete_guard());
-        let before = state.stated.take();
-        let after = match &before {
-            Some(before) => before.union(&stated).settled(state.accumulators.keys()),
-            None => stated,
+        let pushes = pushes.filter(|p| p.has_readers());
+        let regions = {
+            let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+            state.fold(
+                &tile,
+                self.tiling(),
+                &self.obsolete_guard(),
+                pushes.is_some(),
+            )
         };
-        let publication = pushes.filter(|p| p.has_readers()).map(|pushes| {
-            let region = after.final_region(self.tiling());
-            let delta = match &before {
-                Some(before) => guard_minus(&region, &before.final_region(self.tiling())),
-                None => region,
-            };
-            (pushes, delta)
-        });
-        state.stated = Some(after);
-        drop(state);
         self.input.release(released);
-        if let Some((pushes, delta)) = publication {
+        if let Some(pushes) = pushes
+            && !regions.is_empty()
+        {
+            let delta = closed_keeping_row_ends(TileGuard::flatten_or(regions), self.tiling());
             let held = held_after_release(delta, &self.obsolete_guard(), self.tiling());
             pushes.push_region(self, &held, |new, rows| self.morsels(new, rows));
         }
@@ -1568,6 +1617,59 @@ mod tests {
             Predicate::True,
             BitSet::new(),
         )
+    }
+
+    #[test]
+    fn closing_an_absent_group_emits_its_key_without_visiting_held_groups() {
+        let row = Predicate::point(Value::UInt(7));
+        let state = Stated {
+            levels: vec![StatedLevel {
+                predicate: Predicate::False,
+                follows: FollowEvidence::DoesNot,
+            }],
+            elements: Predicate::qualified(row.clone(), Predicate::True),
+            complete: Predicate::False,
+        };
+        let held =
+            || std::iter::once_with(|| panic!("a whole-group statement needs no accumulator"));
+        let mut deltas = Vec::new();
+        let mut advance = |level, old: &Predicate, new: &Predicate| {
+            let added = new.minus(old);
+            if !added.is_false() {
+                deltas.push((level, added));
+            }
+        };
+        let state = state.settled(held(), &mut advance);
+        let state = state.settled(held(), &mut advance);
+        assert!(state.complete.contains(&Value::UInt(7)));
+        assert_eq!(deltas, vec![(0, row)]);
+    }
+
+    #[test]
+    fn complementary_element_statements_close_only_their_overlapping_group() {
+        let point = |k| Predicate::point(Value::UInt(k));
+        let left = point(6).union(&point(7));
+        let right = point(7).union(&point(8));
+        let first = Predicate::at_or_below(Value::UInt(2));
+        let elements = Predicate::qualified(left, first.clone())
+            .union(&Predicate::qualified(right, Predicate::True.minus(&first)));
+        let state = Stated {
+            levels: vec![StatedLevel {
+                predicate: Predicate::False,
+                follows: FollowEvidence::DoesNot,
+            }],
+            elements,
+            complete: Predicate::False,
+        };
+        let held = [
+            vec![Value::UInt(6)],
+            vec![Value::UInt(7)],
+            vec![Value::UInt(8)],
+        ];
+        let mut deltas = Vec::new();
+        let state = state.settled(held.iter(), &mut |_, old, new| deltas.push(new.minus(old)));
+        assert_eq!(deltas, vec![point(7)]);
+        assert_eq!(state.complete, point(7));
     }
 
     /// A map aggregate keeps what its input's answers state across consumes, so a group whose
@@ -2094,8 +2196,14 @@ mod tests {
             complete: Predicate::False,
         };
         let united = |a: (KeysFollow, usize), b: (KeysFollow, usize)| {
-            let one = answer(a.0, a.1).union(&answer(b.0, b.1)).levels[0].follows;
-            let other = answer(b.0, b.1).union(&answer(a.0, a.1)).levels[0].follows;
+            let one = answer(a.0, a.1)
+                .union(&answer(b.0, b.1), &mut |_, _, _| {})
+                .levels[0]
+                .follows;
+            let other = answer(b.0, b.1)
+                .union(&answer(a.0, a.1), &mut |_, _, _| {})
+                .levels[0]
+                .follows;
             assert_eq!(one, other, "{a:?} and {b:?} unite in either order");
             one
         };
@@ -2136,7 +2244,10 @@ mod tests {
             elements: Predicate::True,
             complete: Predicate::False,
         };
-        for united in [withheld.union(&whole), whole.union(&withheld)] {
+        for united in [
+            withheld.union(&whole, &mut |_, _, _| {}),
+            whole.union(&withheld, &mut |_, _, _| {}),
+        ] {
             assert_eq!(united.levels[0].follows, FollowEvidence::DoesNot);
             assert!(united.levels[0].predicate.is_true());
         }
@@ -2941,12 +3052,12 @@ mod map_aggregate_projection_tests {
         };
         let mut state = MapAggregateState::new(AggregateKind::Sole);
         let release = output.empty_guard();
-        state.fold(
+        state.fold_groups(
             &delivery(record(vec![0], vec![10], vec![]), Predicate::False),
             &output,
             &release,
         );
-        let stated = state.fold(
+        let stated = state.fold_groups(
             &delivery(record(vec![1], vec![20], vec![42]), Predicate::True),
             &output,
             &release,
@@ -2994,7 +3105,7 @@ mod map_aggregate_projection_tests {
             let obsolete = output.empty_guard();
             let mut state = MapAggregateState::new(AggregateKind::Drain);
             let count = allocations(|| {
-                state.fold(&groups, &output, &obsolete);
+                state.fold_groups(&groups, &output, &obsolete);
             });
             assert_eq!(state.accumulators.len(), 2);
             count
@@ -3028,7 +3139,7 @@ mod map_aggregate_projection_tests {
             BitSet::new(),
         );
         let mut state = MapAggregateState::new(AggregateKind::Sole);
-        let stated = state.fold(&groups, &output, &output.empty_guard());
+        let stated = state.fold_groups(&groups, &output, &output.empty_guard());
         let answer = state.build(&stated, &Projection::Everything, &output);
         assert_eq!(
             answer.paths_at(CurryLevel::OUTERMOST),
