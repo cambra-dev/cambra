@@ -61,8 +61,7 @@ impl ReleaseGate {
     /// accumulates it as a producer's `obsolete_guard` does, closed over `tiling`, so a region
     /// covering everything reads as universal.
     ///
-    /// `tokens` are those of the operations it rests on
-    /// (`capture::current`).
+    /// `tokens` names the operations the release rests on (`capture::Issued`).
     pub(crate) fn issue(&self, guard: &TileGuard, tiling: &Tiling, tokens: Vec<u64>) {
         let mut state = self.write();
         let issued = state.issued().union(guard).closed_over(tiling);

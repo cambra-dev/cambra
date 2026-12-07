@@ -820,6 +820,8 @@ fn released_cells_at(guard: &TileGuard, label: &[LabelStep]) -> Predicate {
 /// A statement covers every path at its level, including paths under rows that have not
 /// arrived, so the second rule applies to them too: a key appearing under a row called
 /// complete before it arrived breaks it.
+// Called only by the pull-history check of a debug build, and by tests.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 fn completeness_violation(
     name: &str,
     last: &Tile,
@@ -912,6 +914,8 @@ fn completeness_violation(
 
 /// Overlapping reads can observe different amounts of progress. Final facts common
 /// to their answers must agree, in either completion order.
+// Called only by the pull-history check of a debug build, and by tests.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 fn overlapping_violation(
     name: &str,
     (a, a_released): (&Tile, &TileGuard),
@@ -987,6 +991,7 @@ fn collection_of<'a>(
 }
 
 /// One observation that has yet to be superseded across its requested region.
+#[cfg(debug_assertions)]
 pub(crate) struct RecordedAnswer {
     sequence: u64,
     released: TileGuard,
@@ -1016,7 +1021,9 @@ pub struct ProducerBase {
     #[cfg(test)]
     pub(crate) reads: Arc<std::sync::atomic::AtomicU64>,
     /// Completed facts remain binding until an ordered answer covers them or a release
-    /// discharges them. Concurrent observations have no order.
+    /// discharges them. Concurrent observations have no order. Only a debug build checks a pull
+    /// against them.
+    #[cfg(debug_assertions)]
     // shared-state-ok: this producer's debug record of its last output, which `get` changes
     // through `&self` on any worker thread; no other operator holds it.
     pub(crate) last_output: RwLock<Vec<RecordedAnswer>>,
@@ -1024,6 +1031,7 @@ pub struct ProducerBase {
     /// to distinguish earlier observations from answers recorded while it was running.
     // shared-state-ok: part of this producer's debug record of its last output; no other operator
     // holds it.
+    #[cfg(debug_assertions)]
     pub(crate) answers_recorded: std::sync::atomic::AtomicU64,
     /// The subscription through which a breaker, constant or range announces its output.
     /// Other producers forward notifications from their inputs.
@@ -1031,29 +1039,56 @@ pub struct ProducerBase {
     /// For a pipeline breaker, the pipeline the [`Entry`](crate::interpreter::dispatcher::Entry)
     /// at its input queues for, which a planner sets. `None` for every other producer.
     pub(crate) placement: Option<crate::interpreter::dispatcher::Placement>,
+    /// In a durable run, the gate that holds what this producer's consumer releases until a
+    /// checkpoint covering it is durable
+    /// ([`ReleaseGate`](crate::interpreter::durability::ReleaseGate)), set once at the run's
+    /// start. Unset outside a durable run, on a producer no breaker or sink reads directly, and on
+    /// an input of a breaker whose releases acknowledge (`BreakingProducer::releases_acknowledge`).
+    // shared-state-ok: the gate is the durable run's record of this producer's pending release,
+    // which its consumer's release and the commit thread's pass reach; no operator reads it.
+    pub(crate) release_gate: OnceLock<Arc<crate::interpreter::durability::ReleaseGate>>,
+    /// In a durable run, this breaker's or root's link to the run, which each operation on it ends
+    /// through ([`Capture`](crate::interpreter::durability::Capture)), set once at the run's start.
+    /// Unset outside a durable run and on a producer that is neither a breaker nor a root.
+    // shared-state-ok: the durable run's record of what this producer's latest checkpoint holds;
+    // no operator reads it.
+    pub(crate) capture: OnceLock<Arc<crate::interpreter::durability::Capture>>,
 }
 
 impl ProducerBase {
     /// Only a subscriber that owns releases allocates their guard and lock.
     fn release_record(&self) -> &RwLock<TileGuard> {
+        debug_assert!(
+            self.release_gate.get().is_none(),
+            "a gated holder's reclaimed region is its gate's passed-on release, not a record of its \
+             own"
+        );
         self.local_release
             .get_or_init(|| Box::new(RwLock::new(self.tiling.empty_guard())))
     }
 
     fn recorded_release(&self) -> TileGuard {
-        self.local_release.get().map_or_else(
-            || self.tiling.empty_guard(),
-            |guard| guard.read().unwrap_or_else(PoisonError::into_inner).clone(),
-        )
+        self.applied_release()
+            .unwrap_or_else(|| self.tiling.empty_guard())
+    }
+
+    /// The region this producer has reclaimed of what its consumer released, `None` where it
+    /// records none. A producer with a release gate has reclaimed what the gate has passed on
+    /// ([`ReleaseGate::forwarded`](crate::interpreter::durability::ReleaseGate::forwarded)),
+    /// which the gate records alone. Any other producer records its own in `local_release`.
+    fn applied_release(&self) -> Option<TileGuard> {
+        match self.release_gate.get() {
+            Some(gate) => Some(gate.forwarded()),
+            None => self
+                .local_release
+                .get()
+                .map(|guard| guard.read().unwrap_or_else(PoisonError::into_inner).clone()),
+        }
     }
 
     /// Recomputed values can still contain parts that only this operator released.
     fn remove_locally_released(&self, tile: &mut Tile) {
-        if let Some(record) = self.local_release.get() {
-            let released = record
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
+        if let Some(released) = self.applied_release() {
             tile.remove_guarded(released);
         }
     }
@@ -1096,10 +1131,14 @@ impl ProducerBase {
 
             #[cfg(test)]
             reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(debug_assertions)]
             last_output: RwLock::new(Vec::new()),
+            #[cfg(debug_assertions)]
             answers_recorded: std::sync::atomic::AtomicU64::new(0),
             downstream: None,
             placement: None,
+            release_gate: OnceLock::new(),
+            capture: OnceLock::new(),
         }
     }
 
@@ -1141,10 +1180,14 @@ impl ProducerBase {
 
             #[cfg(test)]
             reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(debug_assertions)]
             last_output: RwLock::new(Vec::new()),
+            #[cfg(debug_assertions)]
             answers_recorded: std::sync::atomic::AtomicU64::new(0),
             downstream: None,
             placement: Some(crate::interpreter::dispatcher::Placement::default()),
+            release_gate: OnceLock::new(),
+            capture: OnceLock::new(),
         }
     }
 }
@@ -1817,6 +1860,38 @@ impl InputId {
     pub const ONLY: InputId = InputId(0);
 }
 
+/// How a durable run treats a producer's releases ([`TileProducer::holding`]). A data holder keeps
+/// a region its readers release until the checkpoints that cover the release are durable, through
+/// a gate (`crate::interpreter::durability`). A producer that holds no data passes a release on to
+/// its inputs.
+#[derive(PartialEq)]
+pub enum Holding {
+    /// As the producer's shape says: a breaker and a producer with no input are gated data
+    /// holders, and any other producer passes a release on.
+    ByShape,
+    /// A gated data holder although it has inputs: it releases a data source itself, beside
+    /// passing releases on to its inputs, as a reader of a source's values does.
+    ReleasesASource,
+    /// Its readers' releases pass through immediately. A transaction drive releases its source
+    /// on acknowledgement and retains the current attempt in its checkpoint.
+    Ungated,
+}
+
+/// A message from one reader behind a fan-out to the producer the fan-out reads
+/// ([`TileProducer::reader_event`]).
+pub enum ReaderEvent<'a> {
+    /// What one reader has just released, where [`TileProducer::release`] receives only what
+    /// every reader released. A producer whose rendering of a position depends on when it renders
+    /// uses it to render no released position again. The transaction drive is the one producer
+    /// that does: it emits its next attempt past the highest attempt released.
+    ///
+    /// Each release from an ordinary fan-out slot reaches its producer, including a release that
+    /// leaves the slots' intersection unchanged.
+    Released(&'a TileGuard),
+}
+
+pub use crate::interpreter::durability::Issued;
+
 /// The end of a pipeline, as the dispatcher drives it: it consumes the pipeline's work packages.
 /// [`consume_impl`] pulls the breaker's input at a guard, merges the answer, and releases the
 /// input at what the answer stated once it has taken delivery of it, so the driver handles no
@@ -1837,18 +1912,56 @@ pub trait Breaker {
 
     /// Read the existing input, integrate into synchronized native state, and release
     /// consumed input after dropping the output-state lock.
-    fn consume_impl(&self, input: InputId, guard: TileGuard);
+    fn consume_impl(&self, issued: &Issued, input: InputId, guard: TileGuard);
 
     /// Consume one package and buffer its incremental publications before acknowledgement.
     /// A breaker with concurrent, incremental output records completion in its native state.
-    fn consume_for_dispatch(&self, input: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
-        self.consume_impl(input, guard);
+    fn consume_for_dispatch(
+        &self,
+        issued: &Issued,
+        input: InputId,
+        guard: TileGuard,
+        pushes: &mut Pushes<'_>,
+    ) {
+        self.consume_impl(issued, input, guard);
         if let Some(producer) = self.as_producer().filter(|p| p.pushes_while_consuming()) {
             producer.push_output(pushes);
         }
     }
 
-    fn finish_parallel_input(&self) {}
+    /// Consume `guard` of input `input` as one operation a durable run captures
+    /// ([`durability::begin`]). With `pushes`, consume as a dispatched package does
+    /// ([`consume_for_dispatch`](Self::consume_for_dispatch)); without, only
+    /// [`consume_impl`](Self::consume_impl) runs. Consumes of one breaker may run beside each
+    /// other: the last operation on the breaker to end copies it
+    /// ([`Operation::end`](crate::interpreter::durability::Operation::end)).
+    ///
+    /// [`durability::begin`]: crate::interpreter::durability::begin
+    fn consume_held(&self, input: InputId, guard: TileGuard, pushes: Option<&mut Pushes<'_>>) {
+        let operation = self
+            .as_producer()
+            .and_then(|producer| crate::interpreter::durability::begin(producer));
+        let issued = &Issued::for_operation(operation.as_ref());
+        match pushes {
+            Some(pushes) => self.consume_for_dispatch(issued, input, guard, pushes),
+            None => self.consume_impl(issued, input, guard),
+        }
+        crate::interpreter::durability::end(operation, self.as_producer());
+    }
+
+    /// Release the input whole before the pipeline finishes, where its packages ran beside each
+    /// other ([`consumes_concurrently`](Self::consumes_concurrently)), as one operation a durable
+    /// run captures.
+    fn finish_parallel_input(&self) {
+        let operation = self
+            .as_producer()
+            .and_then(|producer| crate::interpreter::durability::begin(producer));
+        self.finish_parallel_input_impl(&Issued::for_operation(operation.as_ref()));
+        crate::interpreter::durability::end(operation, self.as_producer());
+    }
+
+    /// [`finish_parallel_input`](Self::finish_parallel_input) without the operation around it.
+    fn finish_parallel_input_impl(&self, _: &Issued) {}
 
     fn requires_ordered_input(&self) -> bool {
         false
@@ -1880,10 +1993,19 @@ pub trait Breaker {
     /// # Panics
     ///
     /// As [`BreakingProducer::final_guard`].
-    fn finish(&self, _input: InputId, pushes: &mut Pushes<'_>) {
+    fn finish_impl(&self, _input: InputId, pushes: &mut Pushes<'_>) {
         if let Some(producer) = self.as_producer() {
             producer.push_output(pushes);
         }
+    }
+
+    /// [`finish_impl`](Self::finish_impl) as one operation a durable run captures.
+    fn finish(&self, input: InputId, pushes: &mut Pushes<'_>) {
+        let operation = self
+            .as_producer()
+            .and_then(|producer| crate::interpreter::durability::begin(producer));
+        self.finish_impl(input, pushes);
+        crate::interpreter::durability::end(operation, self.as_producer());
     }
 }
 
@@ -1958,53 +2080,91 @@ pub trait BreakingProducer: TileProducer + Breaker + Checkpointed {
     fn entry_placements(&self, input: InputId) -> Vec<crate::interpreter::dispatcher::Placement> {
         self.entry_placement(input).into_iter().collect()
     }
+
+    /// Whether an input needs this breaker's release to proceed within the step. The store
+    /// releases a validated proposal and the writer releases the attempt row. A durable run
+    /// leaves holders reached only by such releases ungated (`docs/durability.md`, "Checkpoints").
+    fn releases_acknowledge(&self) -> bool {
+        false
+    }
 }
 
-/// A breaker's state as bytes that a breaker of a graph compiled again from the same text installs.
+/// A breaker's state as a durable run copies it out and installs it again. A durable run
+/// (`crate::interpreter::durability`) is the only caller.
 pub trait Checkpointed: TileProducer {
     /// The breaker's state encoded as bytes ([`checkpoint::encode`]): what a recovered breaker
     /// needs to answer every region its readers have not released, and nothing a run rebuilds.
     /// It can be taken where a loop's or a transaction's request is open. It holds no handle on
-    /// an operator or a data source, so it carries nothing of the graph it came from into another.
+    /// an operator or a data source, so it carries nothing of the graph it came from into another
+    /// (`crate::interpreter::durability`).
+    ///
+    /// It reads only state reached through the breaker itself. A durable run skips the copy of a
+    /// breaker that no call has reached since its last copy, and this restriction makes the skip
+    /// sound (`crate::interpreter::durability::Capture::touch`).
     fn checkpoint(&self) -> Vec<u8>;
 
     /// Install `state`, which [`checkpoint`](Self::checkpoint) copied out of the breaker at the
     /// same position of a graph compiled from the same text, into this breaker, which has run
-    /// nothing. It releases none of its inputs. A store publishes its rendering through its cyclic
-    /// fan-out, as a step does, and the release that publication sends the store waits until the
-    /// store is no longer borrowed.
+    /// nothing. It releases none of its inputs: recovery releases them once every breaker holds
+    /// its state. A store publishes its rendering through its cyclic fan-out, as a step does,
+    /// and the release that publication sends the store waits until the store is no longer
+    /// borrowed.
     fn restore(&self, state: &[u8]);
+
+    /// Called on each breaker once recovery has installed every breaker's state and replayed every
+    /// breaker's recorded releases, before it replays the roots' releases. A transaction writer
+    /// reports to its drive the attempts it has decided, which no replayed release names.
+    fn recovered(&self) {}
 }
 
-/// [`TileProducer::release`]'s body: check `guard`'s shape, normalize it, accumulate it
-/// in the producer's obsolete guard, and call [`TileProducer::release_impl`], with the universal
-/// guard where accumulation makes the stored guard universal.
-pub(crate) fn accumulate_release<P: TileProducer + ?Sized>(producer: &P, guard: TileGuard) {
+/// [`TileProducer::release`]'s body: check `guard`'s shape, normalize it, and hand it to the
+/// producer's release gate, or to [`TileProducer::release_past_gate`] for a producer without one.
+pub(crate) fn accumulate_release<P: TileProducer + ?Sized>(
+    issued: &Issued,
+    producer: &P,
+    guard: TileGuard,
+) {
     assert!(
         guard.check_from(producer.tiling()),
         "{guard:?} vs {:?}",
         producer.tiling()
     );
     let guard = TileGuard::flatten_or(vec![guard]);
-    let mut obsolete = producer
-        .base()
-        .release_record()
-        .write()
-        .unwrap_or_else(PoisonError::into_inner);
-    let accumulated = obsolete.union(&guard);
-    *obsolete = accumulated.closed_over(producer.tiling());
-    let released = if obsolete.is_universal() {
-        producer.tiling().universal_guard()
-    } else {
-        guard
-    };
-    drop(obsolete);
-    producer.release_impl(released);
+    match producer.base().release_gate.get() {
+        Some(gate) => {
+            let tokens = issued.tokens();
+            assert!(
+                !tokens.is_empty(),
+                "{} is issued a release outside every operation a durable run captures",
+                producer.name()
+            );
+            gate.issue(&guard, producer.tiling(), tokens.to_vec());
+        }
+        None => producer.release_past_gate(issued, guard),
+    }
+}
+
+/// The region the release gate of the producer with base `base` holds: released for the consumer
+/// and not yet reclaimed, so the producer can still answer it. `None` for a producer with no gate.
+pub(crate) fn held_by_gate(base: &ProducerBase) -> Option<TileGuard> {
+    base.release_gate.get().map(|gate| gate.issued())
+}
+
+/// Remove from `answer`, a pull's answer, `held`, the region the producer's release gate held as
+/// the pull began ([`held_by_gate`]). Its keys leave the answer, deleted ones included, as a
+/// producer that had reclaimed them would answer, so a consumer merging the answer gets no key
+/// twice. A key the producer answered deleted outside the region stays deleted, for the consumer
+/// to release. The region is taken before the pull: a pass on the commit thread can pass part of
+/// it on during the pull, and the producer then reclaims what the answer may already hold.
+pub(crate) fn cut_held(held: Option<TileGuard>, answer: &mut Tile) {
+    if let Some(held) = held.filter(|held| !held.is_empty()) {
+        answer.drop_guarded(held);
+    }
 }
 
 /// A transform that preserves position keys can forward a release above its
 /// output value. Only a release inside a computed value needs a local record.
-fn release_over_keys(p: &dyn TileProducer, guard: TileGuard, levels: usize) {
+fn release_over_keys(issued: &Issued, p: &dyn TileProducer, guard: TileGuard, levels: usize) {
     assert!(
         guard.check_from(p.tiling()),
         "{guard:?} vs {:?}",
@@ -2013,17 +2173,15 @@ fn release_over_keys(p: &dyn TileProducer, guard: TileGuard, levels: usize) {
     let guard = TileGuard::flatten_or(vec![guard]);
     if crate::interpreter::tiling::through_shared_levels(guard.clone(), levels, p.tiling()) == guard
     {
-        p.release_impl(guard);
+        p.release_impl(issued, guard);
     } else {
-        accumulate_release(p, guard);
+        accumulate_release(issued, p, guard);
     }
 }
 
 fn including_local_release(p: &dyn TileProducer, keys: TileGuard) -> TileGuard {
-    match p.base().local_release.get() {
-        Some(local) => keys
-            .union(&local.read().unwrap_or_else(PoisonError::into_inner))
-            .closed_over(p.tiling()),
+    match p.base().applied_release() {
+        Some(local) => keys.union(&local).closed_over(p.tiling()),
         None => keys.closed_over(p.tiling()),
     }
 }
@@ -2188,10 +2346,33 @@ pub trait TileProducer: Send + Sync {
         None
     }
 
-    /// Returns the current obsolete guard for this producer. The producer will
-    /// never return any more data in the guarded region via `get`.
+    /// The region this producer's consumer has released. The producer never returns any more
+    /// data in it via `get`. Where a release gate holds part of it, the producer has not yet
+    /// reclaimed that part ([`reclaimed_guard`](Self::reclaimed_guard)).
+    ///
+    /// The default moves only through [`release`](Self::release) on this producer. A forwarding
+    /// producer that overrides it reads it off the subscription it forwards releases into, which
+    /// only its consumer's releases move. A breaker's durable record holds each input's obsolete
+    /// guard, so the record changes only through a call on the breaker
+    /// (`crate::interpreter::durability::Capture::touch`).
     fn obsolete_guard(&self) -> TileGuard {
-        self.base().recorded_release()
+        match self.base().release_gate.get() {
+            Some(gate) => gate.issued(),
+            None => self.base().recorded_release(),
+        }
+    }
+
+    /// The region this producer has reclaimed: [`obsolete_guard`](Self::obsolete_guard) less what
+    /// a release gate holds. A producer reads its own released region through this one, and a
+    /// consumer reads its input's through `obsolete_guard`, so no producer passes a held region on
+    /// to its input; the `get` wrapper cuts a held region from the answer. A producer with no gate
+    /// has reclaimed all of its `obsolete_guard`, including a forwarding producer's report of its
+    /// input's release.
+    fn reclaimed_guard(&self) -> TileGuard {
+        match self.base().release_gate.get() {
+            Some(_) => self.base().recorded_release(),
+            None => self.obsolete_guard(),
+        }
     }
 
     /// The region [`get`](Self::get) answers nothing in: the
@@ -2264,29 +2445,36 @@ pub trait TileProducer: Send + Sync {
         // can predate it.
         let released_before = cfg!(debug_assertions).then(|| self.withheld_guard());
         // Read only where the history check runs, which a release build skips.
-        let recorded_before = cfg!(debug_assertions).then(|| {
-            self.base()
-                .answers_recorded
-                .load(std::sync::atomic::Ordering::SeqCst)
-        });
+        #[cfg(debug_assertions)]
+        let recorded_before = self
+            .base()
+            .answers_recorded
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let held = held_by_gate(self.base());
         let mut result = read(projection_guard);
+        // A held region can release record fields while their rows stay open; those fields
+        // leave the answer as fields the producer has reclaimed do.
+        let held_fields = held
+            .as_ref()
+            .and_then(|held| held.released_fields(self.tiling()));
+        cut_held(held, &mut result);
+        if let Some(cells) = held_fields {
+            result.remove_guarded(cells);
+        }
         // A forwarded release is already reflected in the input tile. Only local
         // releases can require removing fields from a newly assembled record here.
-        if let Some(record) = self.base().local_release.get() {
-            let released = record
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            if let Some(cells) = released.released_fields(self.tiling()) {
-                result.remove_guarded(cells);
-            }
+        if let Some(released) = self.base().applied_release()
+            && let Some(cells) = released.released_fields(self.tiling())
+        {
+            result.remove_guarded(cells);
         }
         // A duplicate scalar delivery can append cells without identifying the repeated
         // positions. Check every released region here, not just universal releases.
         // See `src/interpreter/design-operators.md`, "The release contract".
         // Computed only in a debug build, where the checks read it: a current-value slot's
         // withheld guard locks the fan-out's shared state.
-        let withheld = cfg!(debug_assertions).then(|| self.withheld_guard());
+        #[cfg(debug_assertions)]
+        let withheld = self.withheld_guard();
         if let Some(released_before) = &released_before {
             assert!(
                 !result.contains_guarded(released_before),
@@ -2317,7 +2505,8 @@ pub trait TileProducer: Send + Sync {
                 );
             }
         }
-        if let Some(withheld) = withheld {
+        #[cfg(debug_assertions)]
+        {
             // A pull states completeness only for the region it returns, so the last output
             // is compared inside that region: a producer asked for one region after another
             // withdraws nothing it said of the first.
@@ -2330,7 +2519,7 @@ pub trait TileProducer: Send + Sync {
                 .last_output
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            let before = recorded_before.expect("debug history enabled");
+            let before = recorded_before;
             for previous in history.iter() {
                 let both = previous.region.intersect(&region);
                 if both == Projection::Nothing {
@@ -2439,12 +2628,16 @@ pub trait TileProducer: Send + Sync {
     ///
     /// A producer with its own release record uses [`accumulate_release`]. Forwarding producers
     /// can instead report the release of their input in output coordinates.
-    fn release(&self, guard: TileGuard) {
+    ///
+    /// A producer with a release gate holds the region in the gate instead, and the durable run
+    /// passes it on through [`release_past_gate`](Self::release_past_gate) once a checkpoint
+    /// covering it is durable.
+    fn release(&self, issued: &Issued, guard: TileGuard) {
         #[cfg(debug_assertions)]
         if !self.answers_from_state() {
             self.base().authorize_release(&guard);
         }
-        self.forward_release(guard);
+        self.forward_release(issued, guard);
         #[cfg(debug_assertions)]
         if !self.answers_from_state() {
             // Another worker can authorize a release while this one is forwarding.
@@ -2463,14 +2656,46 @@ pub trait TileProducer: Send + Sync {
     }
 
     /// Deliver an authorized release in this subscription's coordinates.
-    fn forward_release(&self, guard: TileGuard) {
-        accumulate_release(self, guard);
+    fn forward_release(&self, issued: &Issued, guard: TileGuard) {
+        accumulate_release(issued, self, guard);
+    }
+
+    /// [`release`](Self::release) without the release gate: what a durable run passes on once a
+    /// checkpoint covering `guard` is durable, and what every release is outside a durable run.
+    ///
+    /// A producer with a gate has recorded `guard` already: the gate's passed-on release is
+    /// everything it has reclaimed, which the durable run advanced to `guard` before this call
+    /// ([`applied_release`](ProducerBase::applied_release)).
+    fn release_past_gate(&self, issued: &Issued, guard: TileGuard) {
+        if self.base().release_gate.get().is_some() {
+            let released = if guard.is_universal() {
+                self.tiling().universal_guard()
+            } else {
+                guard
+            };
+            self.release_impl(issued, released);
+            return;
+        }
+        let mut obsolete = self
+            .base()
+            .release_record()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let accumulated = obsolete.union(&guard);
+        *obsolete = accumulated.closed_over(self.tiling());
+        let released = if obsolete.is_universal() {
+            self.tiling().universal_guard()
+        } else {
+            guard
+        };
+        drop(obsolete);
+        self.release_impl(issued, released);
     }
 
     /// Honor or reject the normalized release argument, already included in the obsolete guard.
     /// Reclaim local state and forward releases according to this operator's input usage.
     /// Ignoring an unsupported guard does not cancel the wrapper's accumulated promise.
-    fn release_impl(&self, obsolete_guard: TileGuard);
+    fn release_impl(&self, issued: &Issued, obsolete_guard: TileGuard);
 
     /// What this producer keeps of its own between pulls ([`ProducerStateInfo`]).
     ///
@@ -2541,6 +2766,17 @@ pub trait TileProducer: Send + Sync {
         None
     }
 
+    /// Visit the inputs as [`visit_input_producers`](Self::visit_input_producers) does, where
+    /// every lock it takes can be taken at once. Answers `false` where one cannot, having visited
+    /// none of the inputs behind it. A durable run's copy of a store's group visits through it,
+    /// since the copy runs inside operations that hold other locks. The default visits through
+    /// `visit_input_producers`, which takes no lock another thread holds in a producer that owns
+    /// its inputs; a producer that shares an input overrides it.
+    fn try_visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) -> bool {
+        self.visit_input_producers(visit);
+        true
+    }
+
     /// The cyclic fan-out this producer reads through a reader slot, where it is one: a reader
     /// of that fan-out's store.
     fn store_read(&self) -> Option<StoreRead> {
@@ -2555,6 +2791,17 @@ pub trait TileProducer: Send + Sync {
         &self,
     ) -> Option<&crate::interpreter::commit_operator::InductionStoreProducer> {
         None
+    }
+
+    /// A message from a reader behind this producer's fan-out ([`ReaderEvent`]). A producer that
+    /// takes none of them ignores it. A fan-out forwards each event from a slot to the producer it
+    /// reads, and a `BreakerReader` forwards it to its breaker. A producer read
+    /// without a fan-out receives none.
+    fn reader_event(&self, _event: ReaderEvent<'_>) {}
+
+    /// How a durable run treats this producer's releases ([`Holding`]).
+    fn holding(&self) -> Holding {
+        Holding::ByShape
     }
 
     /// Take `cycle`, the handle on the cyclic fan-out whose input this producer is. A store
@@ -2670,7 +2917,7 @@ pub(crate) mod test_helpers {
                 placement.set(Some(crate::interpreter::dispatcher::PipelineId(0)));
             }
             crate::interpreter::dispatcher::in_pipeline_for_test(|| {
-                self.consume_impl(input, guard)
+                self.consume_held(input, guard, None)
             });
         }
     }
@@ -2772,6 +3019,28 @@ pub(crate) mod test_helpers {
                 crate::interpreter::Consumer::notify(entry, region, landing);
             }
         }
+    }
+
+    /// Whether `CAMBRA_EVERY_CRASH_POINT=1` asks a crash test to try every crash point and every
+    /// configuration rather than a sample: the in-process recovery test (`program_run_tests.rs`).
+    pub(crate) fn every_crash_point() -> bool {
+        std::env::var("CAMBRA_EVERY_CRASH_POINT").is_ok_and(|value| value == "1")
+    }
+
+    /// The last crash point through which [`crash_sample`] names every point.
+    pub(crate) const EVERY_CRASH_POINT_THROUGH: usize = 8;
+
+    /// The crash points a crash test tries, rising from 1 without end: every point through
+    /// [`EVERY_CRASH_POINT_THROUGH`], then each point half again past the one before, or every
+    /// point where `every` is set.
+    pub(crate) fn crash_sample(every: bool) -> impl Iterator<Item = usize> {
+        std::iter::successors(Some(1), move |&point: &usize| {
+            Some(if every || point < EVERY_CRASH_POINT_THROUGH {
+                point + 1
+            } else {
+                point + point.div_ceil(2)
+            })
+        })
     }
 
     /// The projection guard naming the keys `[first, last]` of the outermost collection.
@@ -3020,7 +3289,11 @@ pub(crate) mod test_helpers {
             tile
         }
 
-        fn release_impl(&self, obsolete_guard: TileGuard) {
+        fn release_impl(
+            &self,
+            _: &crate::interpreter::durability::Issued,
+            obsolete_guard: TileGuard,
+        ) {
             self.released
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -3151,7 +3424,12 @@ pub(crate) mod test_helpers {
             tile
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(
+            &self,
+            _: &crate::interpreter::durability::Issued,
+            _obsolete_guard: TileGuard,
+        ) {
+        }
     }
 
     /// An operator whose producer is a [`ScriptedProducer`] over a cell the test keeps, so a
@@ -3606,7 +3884,7 @@ pub(crate) mod test_helpers {
                 }
                 tile
             }
-            fn release_impl(&self, guard: TileGuard) {
+            fn release_impl(&self, _: &crate::interpreter::durability::Issued, guard: TileGuard) {
                 let mut tile = self.tile.write().unwrap();
                 tile.remove_guarded(guard);
                 tile.compact();
@@ -3634,7 +3912,10 @@ pub(crate) mod test_helpers {
             let reader = scope.spawn(|| producer.get(first));
             started.recv_timeout(Duration::from_secs(10)).unwrap();
             let reclaimer = scope.spawn(|| {
-                producer.release(second.clone());
+                producer.release(
+                    &crate::interpreter::durability::Issued::test(),
+                    second.clone(),
+                );
                 finished.send(()).unwrap();
             });
             reclaimer.join().unwrap();
@@ -3665,9 +3946,15 @@ pub(crate) mod test_helpers {
         let (mut read, read_logs) = make();
         let answer = read.read_in_pipeline(read.tiling().universal_guard());
         let guard = answer.to_guard();
-        read.release(guard.clone());
+        read.release(
+            &crate::interpreter::durability::Issued::test(),
+            guard.clone(),
+        );
         let (fresh, fresh_logs) = make();
-        fresh.release(guard.clone());
+        fresh.release(
+            &crate::interpreter::durability::Issued::test(),
+            guard.clone(),
+        );
         let read_released = logged(&read_logs);
         assert_eq!(
             read_released,
@@ -3717,7 +4004,11 @@ pub(crate) mod test_helpers {
             self.tile.clone()
         }
 
-        fn release_impl(&self, obsolete_guard: TileGuard) {
+        fn release_impl(
+            &self,
+            _: &crate::interpreter::durability::Issued,
+            obsolete_guard: TileGuard,
+        ) {
             self.released
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -3740,7 +4031,12 @@ pub(crate) mod test_helpers {
             self.tile.clone()
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(
+            &self,
+            _: &crate::interpreter::durability::Issued,
+            _obsolete_guard: TileGuard,
+        ) {
+        }
     }
 
     /// A [`TileProducer`] that **honors** the release contract: it answers with a
@@ -3792,7 +4088,11 @@ pub(crate) mod test_helpers {
             tile
         }
 
-        fn release_impl(&self, obsolete_guard: TileGuard) {
+        fn release_impl(
+            &self,
+            _: &crate::interpreter::durability::Issued,
+            obsolete_guard: TileGuard,
+        ) {
             self.released
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -3845,18 +4145,21 @@ mod tests {
             fn get_impl(&self, _: TileGuard) -> Tile {
                 unreachable!()
             }
-            fn forward_release(&self, _: TileGuard) {}
+            fn forward_release(&self, _: &crate::interpreter::durability::Issued, _: TileGuard) {}
             fn obsolete_guard(&self) -> TileGuard {
                 self.tiling().universal_guard()
             }
-            fn release_impl(&self, _: TileGuard) {
+            fn release_impl(&self, _: &crate::interpreter::durability::Issued, _: TileGuard) {
                 unreachable!()
             }
         }
         let reader = Overreport {
             base: ProducerBase::unowned(0, &int_tiling()),
         };
-        reader.release(reader.tiling().empty_guard());
+        reader.release(
+            &crate::interpreter::durability::Issued::test(),
+            reader.tiling().empty_guard(),
+        );
     }
 
     #[test]
@@ -3952,7 +4255,7 @@ mod tests {
                     value
                 }
             }
-            fn release_impl(&self, _: TileGuard) {}
+            fn release_impl(&self, _: &crate::interpreter::durability::Issued, _: TileGuard) {}
         }
         let (tiling, projection) = if nested {
             let keyed = |v| Tiling::data_function(Extent::uint_range(16), v);
@@ -4043,7 +4346,7 @@ mod tests {
                         .collect(),
                 ))
             }
-            fn release_impl(&self, _: TileGuard) {}
+            fn release_impl(&self, _: &crate::interpreter::durability::Issued, _: TileGuard) {}
         }
         let tiling = Tiling::Union(crate::ccl::TagMap::from_positional(vec![
             int_tiling(),
@@ -4114,7 +4417,7 @@ mod tests {
                 snapshot
             }
 
-            fn release_impl(&self, _: TileGuard) {}
+            fn release_impl(&self, _: &crate::interpreter::durability::Issued, _: TileGuard) {}
         }
 
         let tiling = Tiling::data_function(Extent::uint_range(2), int_tiling());
@@ -4130,7 +4433,10 @@ mod tests {
         std::thread::scope(|s| {
             let first = s.spawn(pull);
             reader.captured.wait();
-            reader.release(tiling.universal_guard());
+            reader.release(
+                &crate::interpreter::durability::Issued::test(),
+                tiling.universal_guard(),
+            );
             let second = pull();
             reader.record.wait();
             assert!(second.paths_at(CurryLevel::OUTERMOST).is_empty());
@@ -4168,7 +4474,7 @@ mod tests {
                     _ => super::test_helpers::int_column(vec![], Predicate::True),
                 }
             }
-            fn release_impl(&self, _: TileGuard) {}
+            fn release_impl(&self, _: &crate::interpreter::durability::Issued, _: TileGuard) {}
         }
         let tiling = Tiling::data_function(Extent::uint_range(2), int_tiling());
         let producer = Delayed {
@@ -4227,7 +4533,12 @@ mod tests {
                 ))))
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(
+            &self,
+            _: &crate::interpreter::durability::Issued,
+            _obsolete_guard: TileGuard,
+        ) {
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -4299,7 +4610,12 @@ mod tests {
             self.input.get(projection_guard)
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(
+            &self,
+            _: &crate::interpreter::durability::Issued,
+            _obsolete_guard: TileGuard,
+        ) {
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -4371,7 +4687,12 @@ mod tests {
             self.input.get(projection_guard)
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(
+            &self,
+            _: &crate::interpreter::durability::Issued,
+            _obsolete_guard: TileGuard,
+        ) {
+        }
     }
 
     /// An answer from state that unwinds inside another pull leaves that pull's record in place,
@@ -4408,7 +4729,12 @@ mod tests {
             Tile::Scalar(ColumnValue::Ints(vec![7]))
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(
+            &self,
+            _: &crate::interpreter::durability::Issued,
+            _obsolete_guard: TileGuard,
+        ) {
+        }
     }
 
     struct Leaf {

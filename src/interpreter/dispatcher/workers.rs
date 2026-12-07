@@ -165,11 +165,18 @@ impl WorkerPool {
     }
 
     /// Reserve a seed's store only after its package or finish is ready. A busy
-    /// store leaves the work available and the claimant continues scanning.
-    fn reserve_store(&self, id: PipelineId) -> Result<Option<ReservedStore<'_>>, ()> {
+    /// store leaves the work available and the claimant continues scanning. The store's unlock
+    /// advances the dispatcher's generation, so a claimant that then waits wakes: the borrow may be
+    /// one outside every claim, such as a durable run's after-commit pass, whose end advances
+    /// nothing else.
+    fn reserve_store(
+        &self,
+        dispatcher: &Dispatcher,
+        id: PipelineId,
+    ) -> Result<Option<ReservedStore<'_>>, ()> {
         match &self.pipelines[id.0] {
             Some(WorkerPipeline::Store(store, input)) => Ok(Some(ReservedStore {
-                store: store.try_write()?,
+                store: store.try_write_or_wake(|| dispatcher.claimant_waker())?,
                 input: *input,
             })),
             _ => Ok(None),
@@ -184,7 +191,7 @@ impl WorkerPool {
     ) -> (Next, (Option<ReservedStore<'a>>, Option<ActiveClaim<'a>>)) {
         let activity = || self.threaded().then(|| self.active_claim(dispatcher));
         dispatcher.try_claim_with(preferred, admits, &|p| {
-            Some((self.reserve_store(p).ok()?, activity()))
+            Some((self.reserve_store(dispatcher, p).ok()?, activity()))
         })
     }
 
@@ -321,7 +328,9 @@ impl WorkerPool {
             call(&*target.handle, InputId::ONLY)
         };
         if target.concurrent {
-            reach(pipeline, &mut |breaker, _| breaker.finish_parallel_input());
+            reach(pipeline, &mut |breaker, _| {
+                breaker.finish_parallel_input();
+            });
         }
         // No follower hold, unlike a consume: the finish lands everything the breaker completed,
         // and a hold taken once the scope's body is inactive is never released.
@@ -344,19 +353,21 @@ impl WorkerPool {
     /// Whether a worker holds or can claim a package: the coordinator waits for the workers rather
     /// than deciding the run is stalled.
     fn may_progress(&self, dispatcher: &Dispatcher) -> bool {
-        self.threaded()
-            && !self.unstarted.load(Ordering::SeqCst)
-            && (dispatcher.may_claim_where(&|pipeline| {
-                matches!(self.pipelines[pipeline.0], Some(WorkerPipeline::Breaker(_)))
-            }) || dispatcher.may_finish_where(&|pipeline| self.admits(pipeline))
-                || self.busy.load(Ordering::SeqCst) > 0)
+        let eligible = |id: PipelineId| {
+            self.admits(id) || matches!(self.pipelines[id.0], Some(WorkerPipeline::Store(..)))
+        };
+        dispatcher.may_claim_where(&eligible)
+            || dispatcher.may_finish_where(&eligible)
+            || self.busy.load(Ordering::SeqCst) > 0
     }
 
     /// Before the coordinator finishes an admitted pipeline, release its input whole.
     pub(super) fn finishing(&self, p: PipelineId, reach: &mut Reach<'_>) {
         if matches!(&self.pipelines[p.0], Some(WorkerPipeline::Breaker(target)) if target.concurrent)
         {
-            reach(p, &mut |breaker, _| breaker.finish_parallel_input());
+            reach(p, &mut |breaker, _| {
+                breaker.finish_parallel_input();
+            });
         }
     }
 
@@ -440,9 +451,9 @@ mod tests {
             self.pause(&guard, false);
             self.inner.get_impl(guard)
         }
-        fn release_impl(&self, guard: TileGuard) {
+        fn release_impl(&self, issued: &crate::interpreter::durability::Issued, guard: TileGuard) {
             self.pause(&guard, true);
-            self.inner.release_impl(guard);
+            self.inner.release_impl(issued, guard);
         }
     }
 
@@ -740,7 +751,13 @@ mod tests {
             let sink = aggregate_sink.as_ref().unwrap();
             let package = dispatcher.claim_of(reader).expect("final group queued");
             assert_eq!(package.guard, claim(key));
-            in_a_run(|| sink.consume_impl(InputId::ONLY, package.guard.clone()));
+            in_a_run(|| {
+                sink.consume_impl(
+                    &crate::interpreter::durability::Issued::test(),
+                    InputId::ONLY,
+                    package.guard.clone(),
+                )
+            });
             dispatcher.acknowledge(package);
             let tile = tiles.try_recv().expect("the sink received the group");
             let Tile::DataFunction {
@@ -786,7 +803,12 @@ mod tests {
             let waiting = matches!(dispatcher.try_claim(None), Next::Wait(_));
             if discard_output {
                 let memo = memo.as_ref().unwrap();
-                threads.spawn(|| memo.release(record_tiling.universal_guard()));
+                threads.spawn(|| {
+                    memo.release(
+                        &crate::interpreter::durability::Issued::test(),
+                        record_tiling.universal_guard(),
+                    )
+                });
                 // The reader can abandon its subscription while the writer releases its
                 // input. Its release promise is recorded before physical reclamation waits.
                 let deadline = std::time::Instant::now() + timeout;
@@ -1420,9 +1442,13 @@ mod tests {
             fn get_impl(&self, _: TileGuard) -> Tile {
                 unreachable!()
             }
-            fn release_impl(&self, guard: TileGuard) {
+            fn release_impl(
+                &self,
+                issued: &crate::interpreter::durability::Issued,
+                guard: TileGuard,
+            ) {
                 self.pause(&guard, true);
-                self.input.release_impl(guard);
+                self.input.release_impl(issued, guard);
             }
         }
         struct Output(mpsc::Sender<Tile>);
@@ -1526,7 +1552,12 @@ mod tests {
         let requested = keys_between(0, 5);
         let consume = |guard| {
             let mut pushes = dispatcher.pushes(PipelineId(0));
-            memo.consume_for_dispatch(InputId::ONLY, guard, &mut pushes);
+            memo.consume_for_dispatch(
+                &crate::interpreter::durability::Issued::test(),
+                InputId::ONLY,
+                guard,
+                &mut pushes,
+            );
             dispatcher.land(pushes);
             let mut received = Vec::new();
             while let Next::Package(package) = dispatcher.try_claim(Some(PipelineId(1))) {
