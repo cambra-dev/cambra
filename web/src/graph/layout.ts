@@ -64,6 +64,10 @@ export interface PlacedLabel extends Point {
 /** A routed edge: producer end first, consumer end last. */
 export interface PlacedEdge {
   id: string;
+  /**
+   * A chain of cubic Bézier curves: the producer end, then three points per
+   * curve, which are its two control points and its end.
+   */
   points: Point[];
   /** Where its label went, when it was given one. */
   label?: PlacedLabel;

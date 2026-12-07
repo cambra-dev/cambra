@@ -37,8 +37,10 @@ import { isChildEdge, roleLabel, walkStarts } from "./types";
 import { el, scrollWithin } from "./dom";
 
 const INDENT = "    ";
-const NODE_GAP = 14;
-const LAYER_GAP = 36;
+// An edge curves in the gap between two layers, so the gap is wider than a
+// right-angled route would need.
+const NODE_GAP = 20;
+const LAYER_GAP = 56;
 const PAD = 12;
 /** Height of a role label, in px. */
 const LABEL_HEIGHT = 12;
@@ -296,7 +298,7 @@ export class OperatorView {
     for (const edge of this.graph.edges) {
       const points = route.get(edge.id);
       if (!points || !edge.suppressed.length) continue;
-      const mid = midpoint(points);
+      const mid = isBackEdge(edge) ? midpoint(points) : curveMidpoint(points);
       edge.suppressed.forEach((id, i) => {
         const g = el("div", "graph-glyph selectable");
         g.dataset.nodeId = String(id);
@@ -344,10 +346,8 @@ export class OperatorView {
   }
 
   private wire(edge: DrawEdge, points: Point[]): SVGElement {
-    const d = points
-      .map((p, i) => `${i === 0 ? "M" : "L"}${p.x + PAD} ${p.y + PAD}`)
-      .join(" ");
     const back = isBackEdge(edge);
+    const d = back ? bowPath(points) : curvePath(points);
     const cls = `graph-edge graph-edge-${edge.kind}${back ? " graph-edge-back" : ""}`;
     const head = back ? "back" : edge.kind === "share" ? "share" : "value";
     const path = svg("path", { d, class: cls, "marker-end": `url(#${arrowId(this.paneId, head)})` });
@@ -434,6 +434,54 @@ export function serializeOperatorGraph(pane: OperatorPane): string {
   };
   for (const start of walkStarts(pane.nodes)) walk(start, null, 0);
   return lines.join("\n");
+}
+
+/** A point in path syntax, moved by the sheet's padding. */
+const xy = (p: Point) => `${p.x + PAD} ${p.y + PAD}`;
+
+/**
+ * A routed edge as a path: the chain of cubic curves the layout answers
+ * (`./graph/layout`, `PlacedEdge`), or a polyline through the points of a route
+ * that is not one.
+ */
+export function curvePath(points: Point[]): string {
+  if ((points.length - 1) % 3 !== 0) {
+    return points.map((p, i) => `${i === 0 ? "M" : "L"}${xy(p)}`).join(" ");
+  }
+  let d = `M${xy(points[0])}`;
+  for (let i = 1; i < points.length; i += 3) {
+    d += ` C${xy(points[i])} ${xy(points[i + 1])} ${xy(points[i + 2])}`;
+  }
+  return d;
+}
+
+/** The largest radius of a back edge's two corners, in px. */
+const CORNER = 12;
+
+/** A back edge's bow (`backEdge`), with its two corners rounded. */
+function bowPath([a, b, c, e]: Point[]): string {
+  const r = Math.min(CORNER, Math.abs(b.y - a.y) / 2, Math.abs(c.x - b.x) / 2);
+  const dx = Math.sign(c.x - b.x) || 1;
+  return (
+    `M${xy(a)} L${xy({ x: b.x, y: b.y - r })} Q${xy(b)} ${xy({ x: b.x + dx * r, y: b.y })} ` +
+    `L${xy({ x: c.x - dx * r, y: c.y })} Q${xy(c)} ${xy({ x: c.x, y: c.y - r })} L${xy(e)}`
+  );
+}
+
+/**
+ * Where a glyph sits on a chain of cubic curves: the join between the two
+ * middle curves, or the middle curve's own midpoint where the count is odd.
+ */
+export function curveMidpoint(points: Point[]): Point {
+  const curves = (points.length - 1) / 3;
+  if (!Number.isInteger(curves) || curves === 0) return midpoint(points);
+  if (curves % 2 === 0) return points[3 * (curves / 2)];
+  const first = 3 * ((curves - 1) / 2);
+  const [p0, p1, p2, p3] = points.slice(first, first + 4);
+  return {
+    x: (p0.x + 3 * p1.x + 3 * p2.x + p3.x) / 8,
+    y: (p0.y + 3 * p1.y + 3 * p2.y + p3.y) / 8,
+  };
 }
 
 function midpoint(points: Point[]): Point {

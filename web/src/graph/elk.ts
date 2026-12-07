@@ -32,7 +32,11 @@ import type { GraphLayout, LayoutEdge, LayoutRequest, Placed, PlacedLabel } from
 const OPTIONS = {
   "elk.algorithm": "layered",
   "elk.direction": "RIGHT",
-  "elk.edgeRouting": "ORTHOGONAL",
+  // Curves rather than right angles, which run neighbouring edges down one
+  // shared vertical channel. `CONSERVATIVE` runs an edge straight past the
+  // layers it crosses and curves it in the gaps between them.
+  "elk.edgeRouting": "SPLINES",
+  "elk.layered.edgeRouting.splines.mode": "CONSERVATIVE",
   // The reader follows one edge at a time, so crossings cost more than area.
   "elk.layered.thoroughness": "10",
   "elk.layered.nodePlacement.strategy": "BRANDES_KOEPF",

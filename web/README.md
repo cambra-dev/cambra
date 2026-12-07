@@ -200,9 +200,11 @@ The frontend is vanilla TypeScript (no framework), split into small modules:
 - `operatorView.ts` — the operator pane, drawing the subscription graph left to
   right. Nodes are boxes of the lines `graph/box.ts` decides, edges run producer
   to consumer, and the feedback edges are withheld from the layout and bowed out
-  below as back edges. An edge enters
-  its consumer at a port of its own, in the order the consumer holds its
-  inputs, and carries its role where the consumer draws two or more inputs.
+  below as back edges. An edge enters its consumer at a port of its own, in the
+  order the consumer holds its inputs, and carries its role where the consumer
+  draws two or more inputs. Edges curve between layers in one ink and differ by
+  dash: solid for an owned input (`value`), dashed for one several consumers may
+  reach (`share`), dotted for a back edge.
 - `operatorDetail.ts` — the panel at the operator graph's right end, or under it
   when the graph is in the row of panes, for the operator
   selected in that pane: its full tiling, its source line, its inputs and

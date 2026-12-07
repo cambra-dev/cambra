@@ -38,6 +38,11 @@ describe("ElkLayout", () => {
     }
   });
 
+  it.each(requests)("%s: routes every edge as a chain of cubic curves", async (_, request) => {
+    const placed = await new ElkLayout().run(request);
+    for (const e of request.edges) expect((routeOf(placed, e.id).length - 1) % 3).toBe(0);
+  });
+
   it.each(requests)("%s: enters each consumer in port order, top first", async (_, request) => {
     const placed = await new ElkLayout().run(request);
     for (const edges of byTarget(request).values()) {

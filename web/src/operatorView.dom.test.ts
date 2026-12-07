@@ -16,6 +16,8 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   OperatorView,
+  curveMidpoint,
+  curvePath,
   labelledEdges,
   layoutRequestOf,
   serializeOperatorGraph,
@@ -591,13 +593,37 @@ describe("a back edge and a late one", () => {
     const reserved = Number.parseFloat(canvas.style.height);
     const reach = [...body.querySelectorAll<SVGPathElement>(".graph-edge-back")].flatMap((path) =>
       (path.getAttribute("d") ?? "")
-        .split(/[ ,LM]+/)
+        .split(/[\s,A-Z]+/)
         .filter((n) => n !== "")
         .map(Number)
         .filter((_, i) => i % 2 === 1),
     );
     expect(reach.length).toBeGreaterThan(0);
     expect(Math.max(...reach)).toBeLessThanOrEqual(reserved);
+  });
+});
+
+describe("an edge's path", () => {
+  const p = (x: number, y: number) => ({ x, y });
+  const PAD = 12;
+
+  it("draws one cubic curve per three points after the first", () => {
+    expect(curvePath([p(0, 0), p(10, 0), p(10, 20), p(20, 20)])).toBe(
+      `M${PAD} ${PAD} C${10 + PAD} ${PAD} ${10 + PAD} ${20 + PAD} ${20 + PAD} ${20 + PAD}`,
+    );
+  });
+
+  it("falls back to a polyline for a route that is no chain of curves", () => {
+    expect(curvePath([p(0, 0), p(20, 20)])).toBe(`M${PAD} ${PAD} L${20 + PAD} ${20 + PAD}`);
+  });
+
+  it("puts a glyph at the join of the two middle curves", () => {
+    const chain = [p(0, 0), p(1, 0), p(2, 0), p(3, 3), p(4, 6), p(5, 6), p(6, 6)];
+    expect(curveMidpoint(chain)).toEqual(p(3, 3));
+  });
+
+  it("puts a glyph on the middle curve where the count is odd", () => {
+    expect(curveMidpoint([p(0, 0), p(0, 8), p(8, 8), p(8, 16)])).toEqual(p(4, 8));
   });
 });
 
