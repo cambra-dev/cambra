@@ -157,7 +157,6 @@ struct Subscription {
     delivery: Delivery,
     consumer: SharedConsumer,
     release: TileGuard,
-    current_values: bool,
     /// The producer owns the strong token. Compaction writes its new index through this handle.
     subscriber: Weak<std::sync::atomic::AtomicUsize>,
     history: Option<Box<ReaderHistory>>,
@@ -174,6 +173,13 @@ enum Delivery {
 }
 
 impl Subscription {
+    fn reads_final_value(&self) -> bool {
+        matches!(
+            self.consumer.as_ref().store_interest(),
+            Some(StoreInterest::Final(_))
+        )
+    }
+
     fn live(&self) -> bool {
         self.subscriber.strong_count() > 0
     }
@@ -543,21 +549,22 @@ impl Cycle {
                 .as_mut()
                 .expect("a store's fan-out is cyclic")
                 .cached_tile = Arc::new(tile.clone());
-            if state
+            // A flat final reader samples the surviving value. Change streams and
+            // nested final readers still need the positions or rows they have yet to read.
+            let mut final_readers = state
                 .slots
-                .iter()
-                .any(|slot| slot.live() && slot.current_values)
+                .iter_mut()
+                .filter(|s| s.live() && s.reads_final_value())
+                .peekable();
+            if let Some(domain) = &self.domain
+                && final_readers.peek().is_some()
                 && let Some(frontier) = crate::interpreter::commit_operator::store_frontier(tile)
             {
                 let prefix = crate::interpreter::tiling::domain_prefix_over(
                     vec![frontier.into_value()],
-                    std::slice::from_ref(self.domain.as_ref().expect("a flat store has a domain")),
+                    std::slice::from_ref(domain),
                 );
-                for slot in state
-                    .slots
-                    .iter_mut()
-                    .filter(|slot| slot.live() && slot.current_values)
-                {
+                for slot in final_readers {
                     slot.release = slot.release.union(&prefix);
                 }
             }
@@ -688,12 +695,7 @@ impl FanOutShared {
                         Delivery::Fields => true,
                         Delivery::Whole | Delivery::InheritWhole => whole_ready,
                     }
-                    && !(delivery
-                        && self.reentrancy.is_some()
-                        && matches!(
-                            s.consumer.as_ref().store_interest(),
-                            Some(StoreInterest::Final(_))
-                        ))
+                    && !(delivery && self.reentrancy.is_some() && s.reads_final_value())
             })
             .map(|s| s.consumer.clone())
             .collect()
@@ -811,7 +813,6 @@ impl FanOut {
                 shared: self.shared.clone(), // shares the Arc — always connected
                 input: self.input.clone(),
             },
-            false,
             None,
         )
     }
@@ -833,7 +834,6 @@ impl FanOut {
                 shared: self.shared.clone(),
                 input: self.input.clone(),
             },
-            false,
             Some((Named::new(reader, version), predecessor)),
         )
     }
@@ -849,23 +849,6 @@ impl FanOut {
                 shared: Arc::downgrade(&self.shared),
                 input: Arc::downgrade(&self.input),
             },
-            false,
-            None,
-        )
-    }
-
-    /// A flat store read that retains each key's current value without retaining its history.
-    pub(crate) fn current_slot(&self) -> Arc<dyn TileOperator> {
-        assert!(
-            matches!(self.tiling, Tiling::Store { .. }),
-            "current-value retention reads a flat store"
-        );
-        self.slot_holding(
-            FanHold::Reader {
-                shared: self.shared.clone(),
-                input: self.input.clone(),
-            },
-            true,
             None,
         )
     }
@@ -873,12 +856,10 @@ impl FanOut {
     fn slot_holding(
         &self,
         hold: FanHold,
-        current_values: bool,
         reader: Option<(Named, Option<SlotReader>)>,
     ) -> Arc<dyn TileOperator> {
         let result = FanOutSlot {
             hold,
-            current_values,
             base: OperatorBase::new(self.tiling.clone()),
             primary: !std::mem::replace(
                 &mut *self.used.write().unwrap_or_else(PoisonError::into_inner),
@@ -1173,7 +1154,6 @@ struct FanOutSlot {
     /// The reader this slot serves, named by the version that minted it, and the one it
     /// replaces ([`FanOut::slot_read_by`]).
     reader: Option<(Named, Option<SlotReader>)>,
-    current_values: bool,
 }
 
 impl FanOutSlot {
@@ -1312,7 +1292,6 @@ impl FanOutSlot {
                 consumer,
                 release: seed.clone(),
                 history,
-                current_values: self.current_values,
             });
             // A recurrence can subscribe a sibling while the first reader is attaching the input.
             let attach = shared.producer.is_none()
@@ -1633,12 +1612,16 @@ impl TileProducer for FanOutProducer {
     /// its obsolete guard.
     fn withheld_guard(&self) -> TileGuard {
         let obsolete = self.obsolete_guard();
+        if !matches!(self.tiling(), Tiling::Store { .. }) {
+            return obsolete;
+        }
         let shared = self.shared();
         let shared = shared.read().unwrap_or_else(PoisonError::into_inner);
-        let index = self.index();
-        match shared.slots[index].current_values {
-            true => obsolete.union(&shared.slots[index].release),
-            false => obsolete,
+        let slot = &shared.slots[self.index()];
+        if slot.reads_final_value() {
+            obsolete.union(&slot.release)
+        } else {
+            obsolete
         }
     }
 
@@ -2581,11 +2564,7 @@ mod tests {
             domain: Some(commit_clock_domain()),
         };
         let subscribe = || {
-            let op = Arc::new(StoreFinalRead::new(
-                fan.current_slot(),
-                key.clone(),
-                extent.clone(),
-            ));
+            let op = Arc::new(StoreFinalRead::new(fan.slot(), key.clone(), extent.clone()));
             let (consumer, log) = RegionLog::new();
             let producer = op.clone().subscribe(
                 op.tiling().universal_guard(),

@@ -5700,7 +5700,7 @@ fn convert_store_settled_read(
         // each version, so its slot replaces no reader; a read per row reads the rows its
         // predecessor left.
         match levels_above {
-            0 => fan.current_slot(),
+            0 => fan.slot(),
             _ => ctx.slot_read_by(&fan, reader),
         },
         runtime_key,

@@ -11371,7 +11371,7 @@ mod tests {
             |ctx| ctx.register_source(source.clone()),
         );
         let final_read = Arc::new(StoreFinalRead::new(
-            fixture.current_slot(),
+            fixture.slot(),
             acct("acc"),
             value_extent(),
         ));
@@ -11385,6 +11385,17 @@ mod tests {
         let mut final_read = final_read.clone().subscribe(
             final_read.tiling().universal_guard(),
             Box::new(reader),
+            &mut SubscribeContext::new(),
+        );
+        let changes = Arc::new(StoreValueStream::new(
+            fixture.slot(),
+            acct("acc"),
+            value_extent(),
+            false,
+        ));
+        let changes = changes.clone().subscribe(
+            changes.tiling().universal_guard(),
+            Box::new(|| {}),
             &mut SubscribeContext::new(),
         );
         let history = fixture.slot();
@@ -11419,9 +11430,16 @@ mod tests {
         );
         let store = fixture.store().unwrap();
         let before = store.read().state_info().values;
-        history.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::UInt(1)),
+        let prefix = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
+            Value::UInt(1),
         )));
+        history.release(prefix.clone());
+        assert_eq!(
+            store.read().state_info().values,
+            before,
+            "the change stream still retains the prefix"
+        );
+        changes.release(prefix);
         assert!(
             store.read().state_info().values < before,
             "a history reader's release permits reclamation"
