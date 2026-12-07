@@ -61,15 +61,22 @@ pub struct WorkPackage {
 }
 
 impl WorkPackage {
+    /// Consume this package on `breaker` as one operation a durable run captures
+    /// ([`Breaker::consume_held`]).
     fn consume(&self, breaker: &dyn Breaker, input: InputId, pushes: &mut Pushes<'_>) {
+        self.check_guard(breaker, input);
+        breaker.consume_held(input, self.guard.clone(), Some(pushes));
+        pushes.dispatcher.states[self.pipeline.0].retire_if_complete(breaker);
+    }
+
+    /// In a debug build, check that the package's guard is of the tiling `breaker`'s input answers.
+    fn check_guard(&self, breaker: &dyn Breaker, input: InputId) {
         debug_assert!(
             self.guard.check_from(&breaker.input_tiling(input)),
             "pipeline {} consumes a guard of the tiling its breaker's input answers: {:?}",
             self.pipeline.0,
             self.guard
         );
-        breaker.consume_for_dispatch(input, self.guard.clone(), pushes);
-        pushes.dispatcher.states[self.pipeline.0].retire_if_complete(breaker);
     }
 }
 
@@ -449,6 +456,16 @@ struct DispatchSignal {
     sleep: Mutex<()>,
     /// Signalled, under `sleep`, whenever the generation advances while a thread sleeps.
     wake: Condvar,
+}
+
+/// A waker that advances the generation ([`Dispatcher::claimant_waker`]).
+impl std::task::Wake for DispatchSignal {
+    fn wake(self: Arc<Self>) {
+        self.advance();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.advance();
+    }
 }
 
 impl DispatchSignal {
@@ -1172,6 +1189,12 @@ impl Dispatcher {
     /// does: a claimant that waited for a package in flight learns that it was acknowledged.
     pub(crate) fn wake_claimants(&self) {
         self.advance();
+    }
+
+    /// A waker that wakes every claimant as [`wake_claimants`](Self::wake_claimants) does, for a
+    /// claim turned away by a lock whose holder can be outside every claim.
+    pub(crate) fn claimant_waker(&self) -> std::task::Waker {
+        std::task::Waker::from(self.signal.clone())
     }
 
     fn run_state(&self) -> RunState {
@@ -2044,6 +2067,7 @@ pub(crate) fn in_a_run<R>(run: impl FnOnce() -> R) -> R {
 }
 
 /// Whether this thread is inside a compiled program's dispatched run ([`in_a_run`]).
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn is_in_a_run() -> bool {
     IN_A_RUN.with(Cell::get)
 }
