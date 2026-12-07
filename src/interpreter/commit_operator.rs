@@ -167,6 +167,38 @@ pub struct CommitEngine {
 }
 
 impl CommitEngine {
+    /// This engine as it stood once it had decided through `tick`: the changes and decided
+    /// positions at or below it, with `tick` the frontier where it decided past it. The
+    /// reference for [`render_store_tile_through`](Self::render_store_tile_through), which cuts
+    /// while it renders instead of copying.
+    #[cfg(test)]
+    pub fn through(&self, tick: &Position) -> CommitEngine {
+        CommitEngine {
+            seed: self.seed.clone(),
+            changes: self
+                .changes
+                .iter()
+                .map(|(key, log)| {
+                    let kept = log
+                        .range(..=tick.clone())
+                        .map(|(at, value)| (at.clone(), value.clone()))
+                        .collect();
+                    (key.clone(), kept)
+                })
+                .collect(),
+            decided: self
+                .decided
+                .clone()
+                .map(|decided| decided.min(tick.clone())),
+            decided_positions: self
+                .decided_positions
+                .iter()
+                .filter(|at| *at <= tick)
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// The values this engine holds: each key's seed, every change it keeps, and the
     /// positions it decided.
     pub fn held_values(&self) -> usize {
@@ -489,15 +521,30 @@ impl CommitEngine {
     /// engine has never written is present with an empty changelog. That is what a fold
     /// needs to distinguish "written nothing yet" from "not a key of this store".
     pub fn render_full_store_tile(&self, tiling: &Tiling) -> Tile {
-        store_tile(&[(Vec::new(), self)], tiling, false)
+        store_tile(&[(Vec::new(), self)], tiling, false, None)
+    }
+
+    /// [`render_full_store_tile`](Self::render_full_store_tile) of this engine as it stood once
+    /// it had decided through `tick`: only the changes and decided positions at or below `tick`,
+    /// with the frontier at most `tick`.
+    pub fn render_store_tile_through(&self, tiling: &Tiling, tick: &Position) -> Tile {
+        store_tile(&[(Vec::new(), self)], tiling, false, Some(tick))
+    }
+
+    /// The watermark, cut at `through` where given.
+    fn decided_through<'a>(&'a self, through: Option<&'a Position>) -> Option<&'a Position> {
+        match (self.decided.as_ref(), through) {
+            (Some(decided), Some(through)) => Some(decided.min(through)),
+            (decided, _) => decided,
+        }
     }
 
     /// The decided frontier as a predicate: the watermark, or `False` for an induction
     /// engine that has not stepped yet. It is `at_or_below(w)` even when the latest
     /// position(s) carried no write, so a trailing run of carries stays decided — a
     /// changelog is sparse but the frontier is not.
-    fn frontier_predicate(&self, domain: &Extent) -> Predicate {
-        match self.decided_watermark() {
+    fn frontier_predicate(&self, domain: &Extent, through: Option<&Position>) -> Predicate {
+        match self.decided_through(through) {
             Some(w) => Predicate::at_or_below_in(w.value().clone(), domain),
             None => Predicate::False,
         }
@@ -571,6 +618,7 @@ fn render_engines_level(
             &[(above.to_vec(), engine.as_ref().unwrap_or(&unopened))],
             tiling,
             terminal && engine.is_some(),
+            None,
         );
     };
     let Engines::Rows(rows) = engines else {
@@ -646,7 +694,7 @@ fn render_engines_level(
         .collect();
     Tile::data_function(
         Tile::from_values(rows.iter().map(|(row, _)| row.clone()).collect(), enclosing),
-        Box::new(store_tile(&per_row, store_tiling, terminal)),
+        Box::new(store_tile(&per_row, store_tiling, terminal, None)),
         level_complete.clone(),
         BitSet::new(),
     )
@@ -669,7 +717,12 @@ fn render_engines_level(
 /// The key space comes from `tiling` rather than from the commits, so a key no engine has
 /// written is present with an empty changelog. That is what a fold needs to distinguish
 /// "written nothing yet" from "not a key of this store".
-fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal: bool) -> Tile {
+fn store_tile(
+    engines: &[(Vec<Value>, &CommitEngine)],
+    tiling: &Tiling,
+    terminal: bool,
+    through: Option<&Position>,
+) -> Tile {
     let Tiling::Record(logs) = tiling.store_state() else {
         unreachable!("a store's state tiling is a record of per-key changelogs")
     };
@@ -695,7 +748,10 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
         false => engines
             .iter()
             .map(|(row, engine)| {
-                Predicate::qualified(Predicate::exactly(row), engine.frontier_predicate(&domain))
+                Predicate::qualified(
+                    Predicate::exactly(row),
+                    engine.frontier_predicate(&domain, through),
+                )
             })
             .collect::<Predicate>(),
     };
@@ -712,7 +768,16 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             let mut written: Vec<Value> = Vec::new();
             for (_, engine) in engines {
                 starts.push(positions.len());
-                for (pos, v) in engine.changes.get(&runtime).into_iter().flatten() {
+                for (pos, v) in
+                    engine
+                        .changes
+                        .get(&runtime)
+                        .into_iter()
+                        .flat_map(|log| match through {
+                            Some(through) => log.range(..=through.clone()),
+                            None => log.range(..),
+                        })
+                {
                     positions.push(pos.value().clone());
                     written.push(v.clone());
                 }
@@ -748,7 +813,17 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
         .collect();
     let decided: Vec<Vec<Position>> = engines
         .iter()
-        .map(|(_, engine)| engine.decided_positions.clone())
+        .map(|(_, engine)| {
+            let positions = &engine.decided_positions;
+            match through {
+                Some(through) => positions
+                    .iter()
+                    .filter(|at| *at <= through)
+                    .cloned()
+                    .collect(),
+                None => positions.clone(),
+            }
+        })
         .collect();
     Tile::Store {
         state: Box::new(Tile::record(state)),
@@ -757,7 +832,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
         frontier: Box::new(store_frontier_rows(
             engines
                 .iter()
-                .map(|(_, engine)| engine.decided.as_ref().map(|w| w.value().clone())),
+                .map(|(_, engine)| engine.decided_through(through).map(|w| w.value().clone())),
             &domain,
             match terminal {
                 true => Predicate::True,
@@ -1100,6 +1175,38 @@ impl BreakingProducer for CommitProducer {
         true
     }
 
+    fn publishes_ungated(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .published_through
+            .is_none()
+    }
+
+    /// Every commit the store holds at the start is durable: a recovered store's engine is its
+    /// record's, and a new store's holds only the seed.
+    ///
+    /// # Panics
+    ///
+    /// Where the store is gated already: only `DurableRun::start` gates a store, once.
+    fn gate_publication(&self) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            state.published_through.is_none(),
+            "a transaction store is gated once, by the durable run's start"
+        );
+        let durable = state
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.decided_watermark().cloned())
+            .unwrap_or_else(commit_clock_start);
+        state.published_through = Some(durable);
+        true
+    }
+
     /// The commit ticks the store has decided, through its watermark, and everything once it is
     /// terminal. A reader of the store's changelog (`StoreValueStream`) takes the ticks as they are
     /// decided, and a reader of its final value takes it once the store is terminal.
@@ -1156,6 +1263,7 @@ impl Checkpointed for CommitProducer {
         crate::interpreter::tile_operators::checkpoint::encode(
             &self.name(),
             &CommitCheckpoint {
+                unacknowledged: state.unacknowledged.clone(),
                 consumed: state.consumed.clone(),
                 writer_terminal: state.writer_terminal.clone(),
                 seed: state.seed.clone(),
@@ -1180,6 +1288,7 @@ impl Checkpointed for CommitProducer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *guard;
+        state.unacknowledged = saved.unacknowledged;
         state.consumed = saved.consumed;
         state.writer_terminal = saved.writer_terminal;
         state.seed = saved.seed;
@@ -1203,10 +1312,15 @@ impl Checkpointed for CommitProducer {
 
     fn recovered(&self) {
         use crate::interpreter::tile_operators::ReaderEvent;
-        let state = self
+        let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The restored record covers every commit it holds. Acknowledge these before drivers
+        // poll the restored frontier. Publishing the same tick later would send no new position.
+        for commit in std::mem::take(&mut state.unacknowledged) {
+            self.release_steps(&mut state, commit.writer, commit.step);
+        }
         for (&cursor, writer) in state.consumed.iter().zip(&state.writer_producers) {
             let Some(step) = cursor.checked_sub(1) else {
                 continue;
@@ -2388,6 +2502,8 @@ impl TileOperator for CommitOperator {
                 seed: self.seed.clone(),
                 seed_producers,
                 engine: None,
+                published_through: None,
+                unacknowledged: Vec::new(),
                 breaker: BreakerState::default(),
                 #[cfg(debug_assertions)]
                 reported_closed: std::collections::HashSet::new(),
@@ -2396,9 +2512,20 @@ impl TileOperator for CommitOperator {
     }
 }
 
+/// A commit a gated store has made and not acknowledged to its writer.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Unacknowledged {
+    /// The commit's tick, by its value.
+    tick: Value,
+    writer: usize,
+    /// The proposal step the store will release to its writer.
+    step: u64,
+}
+
 /// A [`CommitProducer`]'s state as a checkpoint copies it out.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CommitCheckpoint {
+    unacknowledged: Vec<Unacknowledged>,
     consumed: Vec<u64>,
     writer_terminal: Vec<bool>,
     seed: HashMap<Value, Value>,
@@ -2444,6 +2571,14 @@ struct CommitState {
     /// only when the whole seed is in hand — a key whose own seed settles later would
     /// otherwise stand at no value at all, and nothing asks again.
     engine: Option<CommitEngine>,
+    /// The durable tick through which a gated store publishes its engine. The engine's
+    /// decided watermark can be ahead while the store waits for the checkpoint.
+    published_through: Option<Position>,
+    /// The commits the store has not acknowledged to their writers, in the order made. A gated
+    /// store acknowledges a commit only once it publishes it, so its writer's item stays in
+    /// flight until a durable batch covers the commit. A store with no gate acknowledges each
+    /// commit as it makes it and holds none here.
+    unacknowledged: Vec<Unacknowledged>,
     /// What the store keeps to run as a pipeline breaker.
     breaker: BreakerState,
     /// Every key a render has reported in `closed_keys`, for the check that no commit
@@ -2468,6 +2603,46 @@ fn record_field<'a>(fields: &'a HashMap<SmolStr, Tile>, name: &str) -> &'a Tile 
 }
 
 impl CommitProducer {
+    /// The tick through which the store has decided, where a durable run gates its publication
+    /// and it holds a commit it has not published or not acknowledged. A durable record of the
+    /// store taken after this answer holds every commit through the tick.
+    pub(crate) fn unpublished_through(&self) -> Option<Position> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let published = state.published_through.as_ref()?;
+        let decided = state.engine.as_ref()?.decided_watermark()?;
+        (decided != published || !state.unacknowledged.is_empty()).then(|| decided.clone())
+    }
+
+    /// Publish through `through`, a tick a durable record of the store holds, and acknowledge the
+    /// commits through it to their writers. Answers whether the store published or acknowledged
+    /// more.
+    pub(crate) fn publish_through(&self, through: Position) -> bool {
+        let mut state_guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = &mut *state_guard;
+        let Some(published) = &mut state.published_through else {
+            return false;
+        };
+        if state.engine.is_none() {
+            debug_assert!(
+                through <= *published,
+                "an unopened store has no decisions to publish"
+            );
+            return false;
+        }
+        let advanced = through > *published;
+        if advanced {
+            *published = through;
+        }
+        let acknowledged = self.publish_commits(state);
+        advanced || acknowledged
+    }
+
     /// The store's state, which every path past the seed check at the head of
     /// [`get_impl`](TileProducer::get_impl) has already opened.
     fn open_engine<'a>(&self, state: &'a mut CommitState) -> &'a mut CommitEngine {
@@ -2741,7 +2916,24 @@ impl CommitProducer {
     /// writer of which is terminal closed.
     fn render_store(&self, state: &mut CommitState) -> Tile {
         let tiling = self.tiling().clone();
-        let mut store = self.open_engine(state).render_full_store_tile(&tiling);
+        let published = state.published_through.clone();
+        let engine = self.open_engine(state);
+        let unpublished = published
+            .as_ref()
+            .is_some_and(|published| engine.decided_watermark() != Some(published));
+        // A gated store renders its engine only through what it has published.
+        let mut store = match &published {
+            Some(published) => engine.render_store_tile_through(&tiling, published),
+            None => engine.render_full_store_tile(&tiling),
+        };
+        // A writer is terminal once its proposal stream is, which is once the store has
+        // acknowledged every decision it proposed. A gated store acknowledges a commit as it
+        // publishes it, so every commit of a terminal writer is published, and a key every writer
+        // of which is terminal reads its final value from the published store.
+        debug_assert!(
+            !unpublished || !state.writer_terminal.iter().all(|&t| t),
+            "a store whose writers are all terminal has published every commit"
+        );
         // Signal terminality once every writer is done: the store is then fully
         // decided (no more commits), so the watermark `at_or_below(w)` becomes
         // `True`. A downstream `read`/output gates on this to know the cycle has
@@ -2787,7 +2979,8 @@ impl CommitProducer {
     /// Pull writer `k` and answer each decision it brings that the store has not attempted, with
     /// its proposal step and its item's position, in step order. Every decision retains its read
     /// set for validation, including an empty write set. The take releases nothing: the writer's
-    /// proposal step is released once the decision commits ([`commit_ready`](Self::commit_ready)).
+    /// proposal step is released once the store acknowledges the decision
+    /// ([`commit_ready`](Self::commit_ready)).
     fn take(&self, state: &mut CommitState, k: usize) -> Vec<(u64, Position, Proposal)> {
         self.new_proposals(state, k)
             .into_iter()
@@ -2807,8 +3000,10 @@ impl CommitProducer {
 
     /// Attempt writer `k`'s `decisions` in step order, and report whether the driver must retry.
     ///
-    /// A committed decision's proposal step is released to its writer, which acknowledges the
-    /// attempt to its drive, and the drive releases the item from its source. A stale decision is
+    /// A committed decision's proposal step is released to its writer when the store acknowledges
+    /// the commit, and the writer acknowledges the attempt to its drive, which releases the item
+    /// from its source. A store acknowledges a commit at once, or, where a durable run gates it,
+    /// once it publishes the commit ([`publish_commits`](Self::publish_commits)). A stale decision is
     /// released to nobody: its item stays in the drive's window and in its source, and the drive
     /// emits it again at the frontier the store publishes next.
     fn commit_ready(
@@ -2836,10 +3031,25 @@ impl CommitProducer {
             #[cfg(debug_assertions)]
             let written: Vec<Value> = proposal.writes.keys().cloned().collect();
             match self.open_engine(state).attempt(proposal) {
-                CommitOutcome::Committed { .. } => {
+                CommitOutcome::Committed { ts } => {
                     #[cfg(debug_assertions)]
                     self.debug_assert_committed(state, k, &written);
-                    self.release_steps(state, k, step);
+                    match &state.published_through {
+                        Some(_) => {
+                            // A writer's drive keeps one item in flight until the store
+                            // acknowledges its commit, so a writer has at most one commit pending.
+                            debug_assert!(
+                                state.unacknowledged.iter().all(|commit| commit.writer != k),
+                                "writer {k} has one commit the store has not acknowledged"
+                            );
+                            state.unacknowledged.push(Unacknowledged {
+                                tick: ts.into_value(),
+                                writer: k,
+                                step,
+                            });
+                        }
+                        None => self.release_steps(state, k, step),
+                    }
                 }
                 CommitOutcome::Stale => {
                     stale = true;
@@ -2847,6 +3057,26 @@ impl CommitProducer {
             }
         }
         stale
+    }
+
+    /// Acknowledge the proposals whose commits the published tick covers, then render the store.
+    fn publish_commits(&self, state: &mut CommitState) -> bool {
+        let mut advanced = false;
+        // A published commit is durable, so the store acknowledges it to its writer now
+        // (`docs/durability.md`, "The implementation"), in the order the store made the commits.
+        if let Some(published) = &state.published_through {
+            let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut state.unacknowledged)
+                .into_iter()
+                .partition(|commit| Position::new(commit.tick.clone()) <= *published);
+            state.unacknowledged = waiting;
+            for commit in ready {
+                self.release_steps(state, commit.writer, commit.step);
+                advanced = true;
+            }
+        }
+        let tile = self.render_store(state);
+        state.breaker.publish(tile);
+        advanced
     }
 }
 
@@ -6536,6 +6766,7 @@ impl TileOperator for TransactDriver {
             retry_consumer,
             read_keys: self.read_keys.clone(),
             state: std::sync::Mutex::new(TransactionDriverState {
+                release_waker: None,
                 retry,
                 rendered: self.tiling().empty_tile(),
                 store_producer: inputs.store_producer,
@@ -6578,6 +6809,9 @@ struct TransactDriverProducer {
     state: std::sync::Mutex<TransactionDriverState>,
 }
 struct TransactionDriverState {
+    /// A consume waiting for the last row of an acknowledged item leaves this run's waker.
+    /// Once the window empties, the coordinator can take the next key from `source`.
+    release_waker: Option<std::task::Waker>,
     retry: crate::interpreter::tile_operators::Arrivals,
     rendered: Tile,
     store_producer: Box<dyn TileProducer>,
@@ -6671,7 +6905,13 @@ impl TransactDriverProducer {
 }
 
 impl TransactDriverProducer {
-    fn advance(&self, state: &mut TransactionDriverState) -> Tile {
+    fn advance(&self, pushes: Option<&crate::interpreter::dispatcher::Pushes<'_>>) {
+        let mut locked = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = &mut *locked;
+        state.release_waker = None;
         state.restored_unemitted = false;
         // Read the source after a notification or consuming delivery. Between those arrivals
         // and the drive's own releases its tile does not grow, so the last decode still answers.
@@ -6767,7 +7007,15 @@ impl TransactDriverProducer {
             {
                 Some((row.item_position.clone(), &row.item))
             }
-            Some(_) => None,
+            Some((_, row)) => {
+                if state.source_released.contains(row.item_position.value())
+                    && !state.source.items.is_empty()
+                    && let Some(pushes) = pushes
+                {
+                    state.release_waker = Some(pushes.claimant_waker());
+                }
+                None
+            }
             None => state
                 .source
                 .items
@@ -6840,11 +7088,33 @@ impl TransactDriverProducer {
         let mut tile = state.window.render(done, &[], &Predicate::False);
         tile.remove_guarded(self.reclaimed_guard().clone());
         tile.compact();
-        tile
+        state.rendered = tile;
     }
 }
 
 impl Breaker for TransactDriverProducer {
+    fn begin_run(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release_waker = None;
+    }
+
+    fn take_ready_input(&self) -> Option<TileGuard> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.window.newest().is_some() {
+            return None;
+        }
+        state.release_waker.take()?;
+        let (path, _) = state.source.items.first_key_value()?;
+        Some(TileGuard::Function(FunctionGuard::Domain(
+            Predicate::point(path[0].clone()),
+        )))
+    }
+
     fn poll_at_start(&self) -> bool {
         true
     }
@@ -6879,13 +7149,17 @@ impl Breaker for TransactDriverProducer {
     }
 
     fn consume_impl(&self, _: InputId, _: TileGuard) {
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
+        self.advance(None);
+    }
 
-        state.rendered = self.advance(state);
+    fn consume_for_dispatch(
+        &self,
+        _: InputId,
+        _: TileGuard,
+        pushes: &mut crate::interpreter::dispatcher::Pushes<'_>,
+    ) {
+        self.advance(Some(pushes));
+        pushes.push_final(self);
     }
 }
 
@@ -6947,6 +7221,7 @@ impl Checkpointed for TransactDriverProducer {
         state.window.resume(saved.window);
         state.latest_emit = saved.latest_emit;
         state.source_released = saved.source_released;
+        state.release_waker = None;
         state.restored_unemitted = true;
     }
 }
@@ -7143,7 +7418,14 @@ impl TileProducer for TransactDriverProducer {
         // The window holds rows, so it acts on the rows the release names whole. What the
         // release names of a row's values is withheld from the output (`get_impl`).
         let pred = &obsolete_guard.whole_keys();
+        let had_rows = state.window.newest().is_some();
         state.window.acknowledge(pred);
+        if had_rows
+            && state.window.newest().is_none()
+            && let Some(waker) = &state.release_waker
+        {
+            waker.wake_by_ref();
+        }
         self.debug_assert_window_invariants(state);
     }
 }
@@ -8451,6 +8733,9 @@ fn rows_without_pending_positions(level: usize, undecided: &[&Path]) -> Predicat
 }
 
 #[cfg(test)]
+pub(crate) use tests::with_two_ready_proposals;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ccl::provenance::NodeId;
@@ -9126,7 +9411,8 @@ mod tests {
             (of(&logs["acc"]), of(decided), of(frontier))
         };
 
-        let (changelog, decided, frontier) = statement(&super::store_tile(&rows, &tiling, false));
+        let (changelog, decided, frontier) =
+            statement(&super::store_tile(&rows, &tiling, false, None));
         for pred in [&changelog, &decided] {
             assert!(pred.contains_path(&[Value::UInt(0), Value::UInt(2)]));
             assert!(pred.contains_path(&[Value::UInt(1), Value::UInt(0)]));
@@ -9137,7 +9423,8 @@ mod tests {
         }
         assert_eq!(frontier, Predicate::False);
 
-        let (changelog, decided, frontier) = statement(&super::store_tile(&rows, &tiling, true));
+        let (changelog, decided, frontier) =
+            statement(&super::store_tile(&rows, &tiling, true, None));
         assert_eq!(
             (changelog, decided, frontier),
             (Predicate::True, Predicate::True, Predicate::True),
@@ -9988,6 +10275,49 @@ mod tests {
         assert_eq!(e.decided_watermark(), Some(&pos(1)));
     }
 
+    /// An engine cut at a tick holds the changes and decided positions at or below it, with the
+    /// tick as its frontier, and a cut past its frontier changes nothing. Rendering cut at a tick
+    /// renders the cut engine.
+    #[test]
+    fn an_engine_through_a_tick_holds_what_it_had_decided_there() {
+        let mut e = CommitEngine::new(balances(&[("alice", 100), ("bob", 50)]));
+        e.attempt(Proposal {
+            snapshot: pos(0),
+            reads: balances(&[("alice", 100)]),
+            writes: balances(&[("alice", 70)]),
+        });
+        e.attempt(Proposal {
+            snapshot: pos(1),
+            reads: balances(&[("bob", 50)]),
+            writes: balances(&[("bob", 80)]),
+        });
+        let ticks = |engine: &CommitEngine| {
+            let mut ticks: Vec<Position> = engine
+                .changes
+                .values()
+                .flat_map(|log| log.keys().cloned())
+                .collect();
+            ticks.sort();
+            ticks
+        };
+        let cut = e.through(&pos(1));
+        assert_eq!(cut.decided_watermark(), Some(&pos(1)));
+        assert_eq!(cut.decided_positions, vec![pos(0), pos(1)]);
+        assert_eq!(ticks(&cut), vec![pos(1)], "bob's change at 2 is cut away");
+        assert_eq!(cut.seed, e.seed);
+        let past = e.through(&pos(5));
+        assert_eq!(past.decided_watermark(), Some(&pos(2)));
+        assert_eq!(ticks(&past), vec![pos(1), pos(2)]);
+        let tiling = store_tiling(&["alice", "bob"]);
+        for tick in [pos(0), pos(1), pos(5)] {
+            assert_eq!(
+                e.render_store_tile_through(&tiling, &tick),
+                e.through(&tick).render_full_store_tile(&tiling),
+                "rendering cut at {tick:?} renders the cut engine"
+            );
+        }
+    }
+
     /// Two writers touch *disjoint* keys from the same snapshot: both commit, no
     /// conflict — concurrency for free.
     #[test]
@@ -10636,6 +10966,75 @@ mod tests {
         (store, producer, whole)
     }
 
+    /// A gated store publishes its engine only through the tick a durable record holds
+    /// ([`CommitProducer::publish_through`]), and acknowledges a commit to its writer only once it
+    /// publishes the commit. The test winds a finished counter's publication back to tick 1, with
+    /// the writer's commit at tick 3 unacknowledged, and clears the writer's terminal flag, since a
+    /// store whose writers are all terminal has published every commit.
+    #[test]
+    fn a_gated_store_publishes_and_acknowledges_only_through_its_durable_tick() {
+        let (store, _producer, _whole) = finished_counter();
+        let cell = store.fan.store().expect("the store is subscribed");
+        let last_published = || {
+            changelog_of(&store.fan.cached_tile().expect("a cyclic fan-out"), "n")
+                .last()
+                .map(|(tick, _)| *tick)
+        };
+        let held = cell.write();
+        let commit = held.as_transaction_store().expect("a transaction store");
+        let unacknowledged = |commit: &CommitProducer| {
+            commit
+                .state
+                .lock()
+                .expect("the store's state is not poisoned")
+                .unacknowledged
+                .iter()
+                .map(|commit| commit.tick.clone())
+                .collect::<Vec<_>>()
+        };
+        {
+            let mut state = commit
+                .state
+                .lock()
+                .expect("the store's state is not poisoned");
+            state.writer_terminal[0] = false;
+            state.published_through = Some(pos(1));
+            state.unacknowledged = vec![Unacknowledged {
+                tick: Value::UInt(3),
+                writer: 0,
+                step: 2,
+            }];
+        }
+        assert_eq!(commit.unpublished_through(), Some(pos(3)));
+
+        assert!(
+            !commit.publish_through(pos(1)),
+            "a durable tick the store has published advances nothing"
+        );
+        assert_eq!(
+            last_published(),
+            Some(1),
+            "the store renders through tick 1"
+        );
+
+        assert!(commit.publish_through(pos(2)));
+        assert!(
+            !commit.publish_through(pos(1)),
+            "an older wait cannot rewind publication"
+        );
+        assert_eq!(last_published(), Some(2));
+        assert_eq!(
+            unacknowledged(commit),
+            vec![Value::UInt(3)],
+            "the commit at tick 3 waits for its durable record"
+        );
+
+        assert!(commit.publish_through(pos(3)));
+        assert_eq!(last_published(), Some(3));
+        assert!(unacknowledged(commit).is_empty());
+        assert_eq!(commit.unpublished_through(), None);
+    }
+
     /// An attempt whose only change to the store is a reclaim does not progress. The release
     /// reclaims a commit tick between the attempt's begin and its completion, and the attempt
     /// commits nothing, finds nothing stale and moves no release.
@@ -10823,14 +11222,26 @@ mod tests {
     #[case::acknowledged(true)]
     #[case::not_acknowledged(false)]
     fn a_drive_finishes_an_item_on_the_acknowledgement_through_its_fan(#[case] acknowledged: bool) {
-        use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
+        use crate::interpreter::dispatcher::{Dispatcher, PipelineId, in_pipeline_for_test};
+        use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, keys_between};
         let tiling = store_tiling(&["pool"]);
         let engine = CommitEngine::new(balances(&[("pool", 100)]));
         let (store, _, _, _) =
             NotifyingOp::scripted(engine.render_full_store_tile(&tiling), tiling.clone());
         let fan = Arc::new(FanOut::new(Arc::new(TransactDriver::new(
             Arc::new(store),
-            Arc::new(ItemSource::new(&[-1, -2])),
+            Arc::new(FixedSource {
+                tiling: Tiling::data_function(
+                    Extent::Base(BaseType::UInt),
+                    Tiling::cells(value_extent()),
+                ),
+                tile: Tile::data_function(
+                    Tile::uints_from_rows([7, 17]),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![-1, -2]))),
+                    Predicate::True,
+                    BitSet::new(),
+                ),
+            }),
             vec![acct("pool")],
             vec![value_extent()],
             value_extent(),
@@ -10845,22 +11256,82 @@ mod tests {
         let mut body = subscribe();
         let mut writer = subscribe();
         let rows = advance_through(&mut writer);
-        assert_eq!(newest_item(&rows), Some(Value::UInt(0)));
+        assert_eq!(newest_item(&rows), Some(Value::UInt(7)));
         body.read_in_pipeline(body.tiling().universal_guard());
         if acknowledged {
             writer.reader_event(
                 crate::interpreter::tile_operators::ReaderEvent::Acknowledged(&through(0)),
             );
-            assert_eq!(
-                newest_item(&advance_through(&mut writer)),
-                Some(Value::UInt(0)),
-                "the drive keeps the finished item's row until the body releases it"
-            );
         }
+        let dispatcher = Dispatcher::new(vec![vec![]], 1);
+        let pipeline = PipelineId(0);
+        drive_breaker(&*writer, &mut |breaker| {
+            let mut pushes = dispatcher.pushes(pipeline);
+            in_pipeline_for_test(|| {
+                breaker.consume_held(
+                    InputId::ONLY,
+                    breaker.input_tiling(InputId::ONLY).universal_guard(),
+                    Some(&mut pushes),
+                )
+            });
+            dispatcher.land(pushes);
+        });
+        let held = writer.read_in_pipeline(writer.tiling().universal_guard());
+        assert_eq!(
+            newest_item(&held),
+            Some(Value::UInt(7)),
+            "the body still holds the first attempt"
+        );
         writer.release(through(0));
-        body.release(through(0));
+        drive_breaker(&*writer, &mut |breaker| {
+            assert!(
+                breaker.take_ready_input().is_none(),
+                "a held attempt keeps the next input pending"
+            );
+        });
+        if acknowledged {
+            use crate::interpreter::dispatcher::Next;
+            use std::time::{Duration, Instant};
+            let Next::Wait(generation) = dispatcher.try_claim(None) else {
+                panic!("the coordinator has no work before release")
+            };
+            let (resumed, wake) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    dispatcher.wait(generation);
+                    resumed.send(()).unwrap();
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while dispatcher.waiting() == 0 && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                let asleep = dispatcher.waiting() > 0;
+                body.release(through(0));
+                let woke = wake.recv_timeout(Duration::from_secs(5)).is_ok();
+                if !woke {
+                    dispatcher.stop_claims();
+                }
+                assert!(
+                    asleep && woke,
+                    "releasing the last acknowledged row wakes the sleeping coordinator"
+                );
+            });
+        } else {
+            body.release(through(0));
+        }
+        drive_breaker(&*writer, &mut |breaker| {
+            assert_eq!(
+                breaker.take_ready_input(),
+                acknowledged.then(|| keys_between(17, 17)),
+                "the last release of an acknowledged attempt makes exactly the pending source key ready"
+            );
+            assert!(
+                breaker.take_ready_input().is_none(),
+                "the coordinator takes the ready input once"
+            );
+        });
         let rows = advance_through(&mut writer);
-        let next = acknowledged.then(|| (pos(1), Value::UInt(1)));
+        let next = acknowledged.then(|| (pos(1), Value::UInt(17)));
         assert_eq!(
             newest_body_position(&rows).zip(newest_item(&rows)),
             next,
@@ -10936,16 +11407,21 @@ mod tests {
         );
     }
 
-    #[rstest]
-    #[case::body_waiting(false, false)]
-    #[case::proposal_waiting_for_validation(true, false)]
-    #[case::rejected_before_driver_consumes(true, true)]
-    fn a_recovered_driver_retries_only_the_rejected_proposal(
-        #[case] proposed: bool,
-        #[case] validated: bool,
+    type WriterAndDrive = (
+        crate::interpreter::dispatcher::BreakerHandle,
+        crate::interpreter::dispatcher::BreakerHandle,
+    );
+
+    fn transaction_fixture(
+        committer: Arc<crate::interpreter::durability::CheckpointCommitter>,
+        online: bool,
+    ) -> (
+        DispatchedStore,
+        crate::interpreter::durability::DurableRun,
+        Vec<WriterAndDrive>,
     ) {
-        use crate::interpreter::durability::{CheckpointCommitter, DurableRun};
-        use crate::interpreter::tile_operators::{checkpoint, test_helpers::first_breaker};
+        use crate::interpreter::durability::DurableRun;
+        use crate::interpreter::tile_operators::test_helpers::first_breaker;
         let source = indoc::indoc! {"
             out = test_sink()
             pool: Cell(Int) := 10
@@ -10957,50 +11433,51 @@ mod tests {
                     pool := pool + x
             out << await_final(pool)
         "};
-        let start = |committer, online| {
-            let feed = crate::interpreter::TestDataSource::new(
-                "source1",
-                crate::ccl::Type::Base(BaseType::Int),
-                Extent::Base(BaseType::Int),
-            );
-            if online {
-                let mut input = feed.write().unwrap();
-                input.add_data(&[(Value::UInt(7), Value::Int(2))]);
-                input.set_yield_predicate(Predicate::at_or_below(Value::UInt(7)));
+        let feed = crate::interpreter::TestDataSource::new(
+            "source1",
+            crate::ccl::Type::Base(BaseType::Int),
+            Extent::Base(BaseType::Int),
+        );
+        if online {
+            let mut input = feed.write().unwrap();
+            input.add_data(&[(Value::UInt(7), Value::Int(2))]);
+            input.set_yield_predicate(Predicate::at_or_below(Value::UInt(7)));
+        }
+        let fixture = DispatchedStore::with(source, |ctx| ctx.register_source(feed.clone()));
+        let root = fixture.program.outputs[0]
+            .sink_consumer
+            .as_ref()
+            .unwrap()
+            .producer_slot()
+            .clone();
+        let durable = DurableRun::start(committer, 1, &[root]).unwrap();
+        let store = fixture.store().unwrap();
+        let mut writers = Vec::new();
+        store.read().visit_input_producers(&mut |role, input| {
+            if role == "writer" {
+                let writer = first_breaker(input).expect("a proposal entry reads a writer");
+                let mut drive = None;
+                writer.visit_input_producers(&mut |role, input| {
+                    if role == "driver" {
+                        drive = first_breaker(input);
+                    }
+                });
+                writers.push((writer, drive.expect("a writer reads its drive")));
             }
-            let fixture = DispatchedStore::with(source, |ctx| ctx.register_source(feed.clone()));
-            let root = fixture.program.outputs[0]
-                .sink_consumer
-                .as_ref()
-                .unwrap()
-                .producer_slot()
-                .clone();
-            let durable = DurableRun::start(committer, 1, &[root]).unwrap();
-            let store = fixture.store().unwrap();
-            let mut writers = Vec::new();
-            store.read().visit_input_producers(&mut |role, input| {
-                if role == "writer" {
-                    let writer = first_breaker(input).expect("a proposal entry reads a writer");
-                    let mut drive = None;
-                    writer.visit_input_producers(&mut |role, input| {
-                        if role == "driver" {
-                            drive = first_breaker(input);
-                        }
-                    });
-                    writers.push((writer, drive.expect("a writer reads its drive")));
-                }
-            });
-            assert_eq!(writers.len(), 2);
-            (fixture, durable, writers)
-        };
-        let consume = |breaker: &dyn BreakingProducer| {
-            breaker.consume_in_pipeline(
-                InputId::ONLY,
-                breaker.input_tiling(InputId::ONLY).universal_guard(),
-            );
-        };
-        let committer = Arc::new(CheckpointCommitter::in_memory());
-        let (fixture, run, writers) = start(committer.clone(), true);
+        });
+        assert_eq!(writers.len(), 2);
+        (fixture, durable, writers)
+    }
+
+    fn consume_one(breaker: &dyn BreakingProducer) {
+        breaker.consume_in_pipeline(
+            InputId::ONLY,
+            breaker.input_tiling(InputId::ONLY).universal_guard(),
+        );
+    }
+
+    fn prepare_attempts(fixture: &DispatchedStore, writers: &[WriterAndDrive]) {
+        use crate::interpreter::tile_operators::checkpoint;
         let cell = fixture.store().unwrap();
         cell.write().as_breaking().unwrap().begin_run();
         let empty = cell
@@ -11009,9 +11486,9 @@ mod tests {
             .unwrap()
             .input_tiling(InputId::ONLY)
             .empty_guard();
-        consume_input(&fixture, 0, empty);
-        for (_, drive) in &writers {
-            consume(&**drive);
+        consume_input(fixture, 0, empty);
+        for (_, drive) in writers {
+            consume_one(&**drive);
             let state: TransactDriverCheckpoint = checkpoint::decode("drive", &drive.checkpoint());
             assert_eq!(
                 newest_body_position(&state.rendered),
@@ -11019,18 +11496,50 @@ mod tests {
                 "both drives emitted before either validation"
             );
         }
-        let propose = |breaker: &dyn BreakingProducer| {
-            let mut body = None;
-            breaker.visit_input_producers(&mut |role, input| {
-                if role == "body" {
-                    body = first_breaker(input);
-                }
-            });
-            if let Some(body) = body {
-                consume(&*body);
+    }
+
+    fn propose(breaker: &dyn BreakingProducer) {
+        use crate::interpreter::tile_operators::test_helpers::first_breaker;
+        let mut body = None;
+        breaker.visit_input_producers(&mut |role, input| {
+            if role == "body" {
+                body = first_breaker(input);
             }
-            consume(breaker);
-        };
+        });
+        if let Some(body) = body {
+            consume_one(&*body);
+        }
+        consume_one(breaker);
+    }
+
+    pub(crate) fn with_two_ready_proposals(
+        committer: Arc<crate::interpreter::durability::CheckpointCommitter>,
+        test: impl FnOnce(crate::interpreter::tile_operators::StoreCell),
+    ) {
+        let (fixture, _run, writers) = transaction_fixture(committer, true);
+        prepare_attempts(&fixture, &writers);
+        for (writer, _) in &writers {
+            propose(&**writer);
+        }
+        test(fixture.store().unwrap());
+    }
+
+    #[rstest]
+    #[case::body_waiting(false, false, false)]
+    #[case::proposal_waiting_for_validation(true, false, false)]
+    #[case::rejected_before_driver_consumes(true, true, false)]
+    #[case::committed_before_acknowledgement(true, true, true)]
+    fn a_recovered_driver_retries_only_the_rejected_proposal(
+        #[case] proposed: bool,
+        #[case] validated: bool,
+        #[case] committed: bool,
+    ) {
+        use crate::interpreter::durability::CheckpointCommitter;
+        use crate::interpreter::tile_operators::checkpoint;
+        let committer = Arc::new(CheckpointCommitter::in_memory());
+        let (fixture, run, writers) = transaction_fixture(committer.clone(), true);
+        prepare_attempts(&fixture, &writers);
+        let cell = fixture.store().unwrap();
         let validate = |writer| {
             consume_input(
                 &fixture,
@@ -11038,8 +11547,27 @@ mod tests {
                 TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(writer)))),
             )
         };
-        propose(&*writers[0].0);
-        validate(0);
+        let publish = |fixture: &DispatchedStore, committer: &CheckpointCommitter| {
+            let store = fixture.store().unwrap();
+            let through = store
+                .read()
+                .as_transaction_store()
+                .unwrap()
+                .unpublished_through();
+            if let Some(through) = through {
+                committer.flush();
+                store
+                    .write()
+                    .as_transaction_store()
+                    .unwrap()
+                    .publish_through(through);
+            }
+        };
+        if !committed {
+            propose(&*writers[0].0);
+            validate(0);
+            publish(&fixture, &committer);
+        }
         if proposed {
             propose(&*writers[1].0);
         }
@@ -11050,7 +11578,7 @@ mod tests {
             checkpoint::decode("store", &cell.read().as_breaking().unwrap().checkpoint());
         assert_eq!(
             before.consumed,
-            [1, u64::from(validated)],
+            [u64::from(!committed), u64::from(validated)],
             "the store cursor distinguishes an attempted proposal"
         );
         let writer: TransactWriterCheckpoint =
@@ -11064,34 +11592,44 @@ mod tests {
         assert_eq!(
             tick,
             Some(pos(1)),
-            "only the peer committed before the crash"
+            "exactly one proposal committed before the crash"
         );
         drop(cell.write());
         committer.flush();
         run.stop_passes();
         let recovered = Arc::new(committer.crashed());
         drop((writers, run, fixture));
-        let (fixture, _run, writers) = start(recovered, false);
+        let (fixture, _run, writers) = transaction_fixture(recovered.clone(), false);
+        let rejected = validated && !committed;
         let drive = &writers[1].1;
-        consume(&**drive);
+        consume_one(&**drive);
         let after: TransactDriverCheckpoint = checkpoint::decode("drive", &drive.checkpoint());
         assert_eq!(
-            newest_body_position(&after.rendered),
-            Some(pos(u64::from(validated))),
+            after.window.attempts,
+            1 + u64::from(rejected),
             "the recovered driver reissues exactly the retained proposal the store rejected"
         );
+        if committed {
+            assert!(
+                after.source_released.contains(&Value::UInt(7)),
+                "recovery acknowledged the recorded commit before any store package"
+            );
+        }
         assert_eq!(
             after.latest_emit.unwrap().1,
-            pos(u64::from(validated)),
+            pos(u64::from(rejected)),
             "a pending body or unvalidated proposal keeps the original snapshot after a peer commit"
         );
-        if validated {
+        if rejected {
             propose(&*writers[1].0);
             consume_input(
                 &fixture,
                 0,
                 TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(1)))),
             );
+        }
+        if validated {
+            publish(&fixture, &recovered);
             let saved: TransactDriverCheckpoint = checkpoint::decode("drive", &drive.checkpoint());
             assert!(
                 saved.source_released.contains(&Value::UInt(7)),
@@ -11109,8 +11647,8 @@ mod tests {
             );
             assert_eq!(
                 saved.engine.unwrap().decided,
-                Some(pos(2)),
-                "the retry committed while the source was offline"
+                Some(pos(if rejected { 2 } else { 1 })),
+                "recovery commits each source item once while the source is offline"
             );
         }
     }
