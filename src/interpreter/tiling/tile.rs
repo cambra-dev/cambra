@@ -371,6 +371,16 @@ impl Tile {
         }
     }
 
+    /// Whether every held key has a value that the guard can name by its key alone.
+    /// A keyed accumulator or store is released as one slot. A materialized value
+    /// needs all its cells, including record fields that have yet to arrive.
+    fn whole_at_every_key(&self, keys: usize) -> bool {
+        match self {
+            Tile::Aggregation { .. } | Tile::Store { .. } => true,
+            _ => self.is_complete_column() && self.rows() == keys,
+        }
+    }
+
     /// This tile with each row's keys in key order, each key's rows beneath moving with it, in
     /// every collection reached through collections, records and variant arms. Keys with no order
     /// between them keep their order, and an aggregation or a store is left as it is. A
@@ -1787,18 +1797,7 @@ impl Tile {
                 if domain_predicate.is_true() {
                     return TileGuard::Function(FunctionGuard::Domain(Predicate::True));
                 }
-                if codomain.has_record_state()
-                    || (!codomain.holds_a_level() && codomain.has_absent_fields())
-                {
-                    return TileGuard::flatten_or(vec![
-                        codomain.stated_by_path(1),
-                        TileGuard::Function(FunctionGuard::Domain(complete)),
-                        TileGuard::Function(FunctionGuard::Codomain(Box::new(
-                            codomain.held_guard(&self.key_paths(row_paths)),
-                        ))),
-                    ]);
-                }
-                if !codomain.holds_a_level() {
+                if codomain.whole_at_every_key(domain.len()) {
                     // The guard is the held keys' points joined with the statement. A held key
                     // the statement already covers adds nothing, and for record keys the union
                     // compares the points pairwise, so naming every covered key is quadratic.
@@ -1824,6 +1823,15 @@ impl Tile {
                     return TileGuard::Function(FunctionGuard::Domain(
                         held.union(domain_predicate),
                     ));
+                }
+                if !codomain.holds_a_level() || codomain.has_record_state() {
+                    return TileGuard::flatten_or(vec![
+                        codomain.stated_by_path(1),
+                        TileGuard::Function(FunctionGuard::Domain(complete)),
+                        TileGuard::Function(FunctionGuard::Codomain(Box::new(
+                            codomain.held_guard(&self.key_paths(row_paths)),
+                        ))),
+                    ]);
                 }
                 // The region the statement makes releasable, where the held keys form a prefix
                 // ([`HeldPrefix`]). That is what a sequential drive delivers, and its guard does
@@ -2158,12 +2166,8 @@ impl Tile {
         else {
             panic!("complete_key_set reads a collection")
         };
-        // `to_guard` names every held key whole where the values hold no level and no field
-        // state (`to_guard_impl`), so the guard is built only where some held key can be open.
-        let every_held_whole = !codomain.holds_a_level()
-            && !codomain.has_absent_fields()
-            && !codomain.has_record_state();
-        let whole = (!every_held_whole).then(|| self.to_guard().whole_keys());
+        let whole =
+            (!codomain.whole_at_every_key(domain.len())).then(|| self.to_guard().whole_keys());
         CompleteKeys {
             stated: self.level_statement(),
             held_whole: (0..domain.len())
@@ -2897,14 +2901,12 @@ impl Tile {
             // that later fills it would never get to deliver. What an open key holds is
             // named one step in.
             Tile::DataFunction {
+                domain,
                 codomain,
                 domain_predicate,
                 ..
             } => {
-                if !codomain.holds_a_level()
-                    && !codomain.has_absent_fields()
-                    && !codomain.has_record_state()
-                {
+                if codomain.whole_at_every_key(domain.len()) {
                     return TileGuard::Function(FunctionGuard::Domain(
                         self.unstated_held_keys(row_paths)
                             .union(&self.stated_keys(row_paths)),
@@ -3181,6 +3183,9 @@ impl Tile {
         };
         if statement.is_true() {
             return Some(HeldPrefix::Whole);
+        }
+        if !codomain.holds_a_level() && !codomain.whole_at_every_key(domain.len()) {
+            return None;
         }
         // Every key the tile ever held counts, `deleted` included — the contract
         // [`to_guard`](Self::to_guard) reads by, a released key having been delivered and

@@ -2756,6 +2756,80 @@ mod tests {
         producer.read_in_pipeline(producer.tiling().universal_guard())
     }
 
+    #[test]
+    fn a_lookup_waits_for_the_last_scalar_record_field() {
+        use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+
+        let cell = Tiling::cells(Extent::Base(BaseType::Int));
+        let record = Tiling::Record([("a".into(), cell.clone()), ("b".into(), cell)].into());
+        let keys = Extent::Base(BaseType::UInt);
+        let mapping = Tiling::data_function(keys.clone(), record);
+        let function_at = |b: Vec<i64>| {
+            Tile::data_function(
+                Tile::from_uints(vec![5]),
+                Box::new(Tile::record(
+                    [
+                        ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![10]))),
+                        ("b".into(), Tile::Scalar(ColumnValue::Ints(b))),
+                    ]
+                    .into(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let partial = function_at(vec![]);
+        let whole = function_at(vec![20]);
+        let (function, next) = ScriptedProducer::new(partial.clone(), mapping.clone());
+        let input = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::from_uints(vec![5])),
+            Predicate::point(Value::UInt(0)),
+            BitSet::new(),
+        );
+        let mut map = MapResultProducer {
+            dropped_rows: Default::default(),
+            base: ProducerBase::unowned(MapResultProducer::alloc_id(), &mapping),
+            input: Box::new(TestTileProducer::new(
+                input,
+                Tiling::data_function(keys.clone(), Tiling::cells(keys)),
+            )),
+            function: Box::new(function),
+            values_are_keys: false,
+            level: CurryLevel::new(1),
+        };
+        for (f, ready) in [(partial, false), (whole, true)] {
+            let key = Value::UInt(5);
+            assert_eq!(f.to_guard().whole_keys().contains(&key), ready);
+            assert_eq!(f.complete_keys().contains(&key), ready);
+            assert_eq!(f.complete_key_set().contains(&key), ready);
+            *next.write().unwrap_or_else(PoisonError::into_inner) = f;
+            let out = map.read_in_pipeline(mapping.universal_guard());
+            assert_eq!(out.complete_keys().contains(&Value::UInt(0)), ready);
+            let Tile::DataFunction {
+                domain, codomain, ..
+            } = out
+            else {
+                panic!("expected lookup rows")
+            };
+            if ready {
+                assert_eq!(*domain, Tile::from_uints(vec![0]));
+                assert_eq!(
+                    *codomain,
+                    Tile::record(
+                        [
+                            ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![10]))),
+                            ("b".into(), Tile::Scalar(ColumnValue::Ints(vec![20]))),
+                        ]
+                        .into()
+                    )
+                );
+            } else {
+                assert!(domain.is_empty());
+            }
+        }
+    }
+
     /// A function's held row is answered once it is whole, whether or not the function's level
     /// states its key: here `xs` is complete beneath 5 and nothing is stated at 5, as when the
     /// row arrived in two deliveries. The argument's row is gathered and stated complete.
