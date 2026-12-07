@@ -796,10 +796,11 @@ No two threads wait on each other through these rules:
 - A landing reaches consumers through `notifications::notify_shared`. A consumer releases its
   own state lock before forwarding a notification.
 - A scope handler takes its schedule lock before its store and releases the store before queuing
-  body packages. A writer validates commits under the shared store lock. A readiness check tries the
-  schedule and store and reads the body’s dispatcher queues. Any claimant can run a transaction
-  seed's package or finish. It tries to reserve the store only when that work is ready. If the
-  store is busy it tries other pipelines.
+  body packages. A loop's handler that holds its store takes a nested loop's store to read what the
+  nested loop's input has released (`round_on`, `Body::deliver_again`). A writer validates
+  commits under the shared store lock. A readiness check tries the schedule and store and reads the
+  body’s dispatcher queues. Any claimant can run a transaction seed's package or finish. It tries to
+  reserve the store only when that work is ready. If the store is busy it tries other pipelines.
   After the seed publishes, scope settlement admits pending writers and closes their request
   pipelines once their reads have finished.
 

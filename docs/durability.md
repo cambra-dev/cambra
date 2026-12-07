@@ -1248,12 +1248,18 @@ readers released (`ReaderEvent::Released`), since a row it emitted again would c
 frontier. A loop's or a transaction's open request is not written: the recovered run rebuilds it
 from the stores and drives.
 
-> **Open: a body reader behind its holder.** Each breaker's record is copied as its own operation
-> ends, and a checkpoint records no pushes. A crash inside a round can therefore leave a body
-> reader's record behind the record of the holder in front of it. The drive's re-emit reaches no
-> reader behind a holder whose record took the row, so the round waits for a row that no push
-> delivers. The recovery test crashes only where the coordinator steps
-> ([Tests](#tests)) and does not reach this state.
+Each breaker's record is copied as its own operation ends, and a checkpoint records no pushes. A
+crash inside a round or an attempt can therefore leave a body reader's record behind the record of
+the holder in front of it, and the drive's re-emit pushes nothing to that reader. The first round or
+attempt after a restore that runs a row emitted before the restore gives each such reader the region
+its holder states and its input has not released (`Body::deliver_again`). The walk starts at the
+drive and goes on through each reader whose input has released what it reads. A nested loop that
+has decided the round's whole row counts as a holder. A reader's region is queued once every
+pipeline it reads is quiescent and no other waiting region is for a pipeline upstream of it
+(`Body::take_ready_redelivered`), and the body's step waits until every region is queued. A nested
+loop's scope learns of a row from a push to the entry in front of its drive's source, so a planned
+body also offers each nested loop the rows that the holders it reads state
+(`Body::offer_stated_rows`).
 
 A transaction writer's body holds no nested loop. A nested loop is the recurrence of a mutable
 write. Lowering refuses a `for` in a `with begin():` block, and the transaction phase refuses a
