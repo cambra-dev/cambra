@@ -247,6 +247,19 @@ impl WorkerPool {
         *counters += crate::interpreter::commit_operator::RETRIES.with(|c| c.replace(0));
     }
 
+    /// Queue inputs that releases made ready. Only the coordinator admits them, so workers
+    /// cannot claim one while the drained observer is inspecting the graph.
+    pub(super) fn admit_ready_inputs(&self, dispatcher: &Dispatcher) {
+        for (p, pipeline) in self.pipelines.iter().enumerate() {
+            if let Some(WorkerPipeline::Breaker(target)) = pipeline
+                && let Some(guard) = target.handle.take_ready_input()
+                && dispatcher.states[p].queue.append(&[guard])
+            {
+                dispatcher.wake_claimants();
+            }
+        }
+    }
+
     pub(super) fn drained(&self, dispatcher: &Dispatcher, generation: &Generation) -> bool {
         !self.may_progress(dispatcher) && !dispatcher.changed_since(generation)
     }
@@ -268,9 +281,15 @@ impl WorkerPool {
         package: WorkPackage,
         reach: &mut Reach<'_>,
     ) {
-        #[cfg(test)]
-        self.count_claim(dispatcher, &package, 0);
-        dispatcher.wake_claimants();
+        let pipeline = package.pipeline;
+        if self.admits(pipeline) {
+            #[cfg(test)]
+            self.count_claim(dispatcher, &package, 0);
+            dispatcher.wake_claimants();
+        } else if !matches!(self.pipelines[pipeline.0], Some(WorkerPipeline::Store(..))) {
+            consume_with(dispatcher, reach, package);
+            return;
+        }
         self.consume(dispatcher, package, reach);
     }
 
@@ -281,12 +300,12 @@ impl WorkerPool {
             .as_ref()
             .expect("an admitted pipeline")
         {
-            WorkerPipeline::Store(..) => {
+            WorkerPipeline::Store(store, _) => {
                 #[cfg(test)]
                 if let Some(probe) = &dispatcher.store_consume_probe {
                     probe(pipeline);
                 }
-                consume_with(dispatcher, reach, package);
+                outside::consume(store, dispatcher, reach, package);
                 return;
             }
             WorkerPipeline::Breaker(target) => target,

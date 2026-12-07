@@ -199,6 +199,8 @@ EXPECTED_EXCEPTIONS = [
     # `&self` traversal that would let the publisher collect per-producer buffers instead; what
     # crosses it is a rendered row, never a tile passed between operators.
     ("src/interpreter/value_probe.rs", "cell of `Option<ProbeTable>`"),
+    # The run stores the first failure message for the caller to read when the run ends.
+    ("src/interpreter/dispatcher.rs", "cell of `Option<String>`"),
     # The tokens of the operations running on this thread, which a release issued inside one reads
     # to tag what the gate holds. The release paths take no context parameter to carry them; what
     # crosses it is operation tokens, never a tile. Listed 2 times: the `thread_local!` and the cell
