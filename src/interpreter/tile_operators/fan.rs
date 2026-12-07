@@ -1571,7 +1571,12 @@ impl TileOperator for SelectField {
         };
         // An intent may only widen on its way upstream, so the input is asked for all of
         // it. [`guard_at_field`] narrows, which is sound for a release and not here.
-        let input_tiling = self.input.tiling().clone();
+        let input_tiling = self.input.tiling();
+        let selects_from_key = input_tiling.is_data_function()
+            && self.input.result_correlation().is_some_and(|path| {
+                path.iter()
+                    .all(|step| matches!(step, TilePathStep::Record(_)))
+            });
         let input_producer =
             self.input
                 .clone()
@@ -1586,7 +1591,7 @@ impl TileOperator for SelectField {
             ),
             input: input_producer,
             name: self.name.clone(),
-            input_tiling,
+            selects_from_key,
         })
     }
 
@@ -1614,13 +1619,27 @@ struct SelectFieldProducer {
     base: ProducerBase,
     input: Box<dyn TileProducer>,
     name: SmolStr,
-    /// The product's tiling, for naming this field in a guard travelling upward.
-    input_tiling: Tiling,
+    /// The selected value is copied from a row key, whose components are indivisible upstream.
+    selects_from_key: bool,
 }
 
 impl SelectFieldProducer {
     fn at_field(&self, guard: TileGuard) -> TileGuard {
-        guard_at_field(&self.input_tiling, &self.name, guard)
+        let input = self.input.tiling();
+        if self.selects_from_key {
+            if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
+                return guard;
+            }
+            let positions = crate::interpreter::tiling::through_shared_levels(
+                guard.clone(),
+                input.levels(),
+                input,
+            );
+            if guard.is_universal() || guard.is_empty() || guard == positions {
+                return positions;
+            }
+        }
+        guard_at_field(input, &self.name, guard)
     }
 }
 
@@ -1708,7 +1727,7 @@ impl TileProducer for SelectFieldProducer {
     fn obsolete_guard(&self) -> TileGuard {
         crate::interpreter::tiling::onto_record_field(
             self.input.obsolete_guard(),
-            self.input_tiling.levels(),
+            self.input.tiling().levels(),
             &self.name,
             self.tiling(),
         )
@@ -2419,7 +2438,7 @@ mod tests {
             base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &output_tiling),
             input: Box::new(spy),
             name: "a".into(),
-            input_tiling,
+            selects_from_key: false,
         };
         let rows = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
             0,
@@ -2522,7 +2541,7 @@ mod tests {
             base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
             input: Box::new(spy),
             name: "xs".into(),
-            input_tiling,
+            selects_from_key: false,
         };
         producer.read_in_pipeline(producer.tiling().universal_guard());
         assert!(
@@ -2585,7 +2604,7 @@ mod tests {
             base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
             input: Box::new(TestTileProducer::new(input, input_tiling.clone())),
             name: "a".into(),
-            input_tiling,
+            selects_from_key: false,
         };
         let out = producer.read_in_pipeline(producer.tiling().universal_guard());
         let Tile::DataFunction {
@@ -2638,7 +2657,7 @@ mod tests {
             base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
             input: Box::new(input),
             name: "a".into(),
-            input_tiling,
+            selects_from_key: false,
         };
         let mut stated = || {
             let out = producer.read_in_pipeline(producer.tiling().universal_guard());
@@ -4216,7 +4235,7 @@ mod projection_tests {
                 base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &ints()),
                 input: Box::new(input),
                 name: SmolStr::new("amount"),
-                input_tiling: in_tiling,
+                selects_from_key: false,
             },
             pulled,
         )
@@ -4268,7 +4287,7 @@ mod projection_tests {
                     base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &ints()),
                     input: Box::new(input),
                     name: SmolStr::new("a"),
-                    input_tiling: product_tiling.clone(),
+                    selects_from_key: false,
                 },
                 pulled,
             )

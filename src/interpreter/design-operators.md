@@ -797,7 +797,8 @@ Dropping a producer detaches its probe. The rendered frame is specified by
 ## The release contract
 
 `Restrict` and `MapDomain` copy a position key into the output value. Callers release whole
-positions at any shared collection level. Both operators forward these releases to their input.
+positions at any shared collection level. Both operators forward these releases to their input. A selector of a field copied
+from the key forwards the finished position without releasing unused fields at other positions.
 A release of a field inside the copied value fails before any part of the release reaches the input.
 
 `MapExtractAggregate` forwards releases of whole groups. A consumer can also release a

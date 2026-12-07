@@ -2502,6 +2502,49 @@ mod tests {
     }
 
     #[test]
+    fn selecting_customer_from_a_copied_key_releases_only_the_finished_order() {
+        let uint = Extent::Base(BaseType::UInt);
+        let key_extent =
+            Extent::Record([("customer".into(), uint.clone()), ("order".into(), uint)].into());
+        let keys = Tile::record(
+            [
+                ("customer".into(), Tile::from_uints(vec![9, 9])),
+                ("order".into(), Tile::from_uints(vec![4, 5])),
+            ]
+            .into(),
+        );
+        let layout = Tiling::data_function(key_extent, Tiling::cells(Extent::Base(BaseType::Bool)));
+        let table = Tile::data_function(
+            keys.clone(),
+            Box::new(Tile::Scalar(ColumnValue::Bools(vec![true, true]))),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let source = Arc::new(Constant::collection(table, layout));
+        let map = Arc::new(MapDomain::new(source));
+        let select = Arc::new(SelectField::new(map, "customer"));
+        let all = select.tiling().universal_guard();
+        let mut reader =
+            select.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        let before = reader.read_in_pipeline(all.clone());
+        assert_eq!(before.deepest_values(), &Tile::from_uints(vec![9, 9]));
+        let first = TileGuard::Function(FunctionGuard::Domain(Predicate::point(keys.index_at(0))));
+        reader.release(first.clone());
+        let mut after = reader.read_in_pipeline(all);
+        after.compact();
+        assert_eq!(
+            after.paths_at(CurryLevel::OUTERMOST),
+            [vec![keys.index_at(1)]]
+        );
+        assert_eq!(after.deepest_values(), &Tile::from_uints(vec![9]));
+        reader.visit_input_producers(&mut |_, map| {
+            map.visit_input_producers(&mut |_, source| {
+                assert_eq!(source.obsolete_guard(), first);
+            })
+        });
+    }
+
+    #[test]
     fn copied_keys_forward_whole_positions_and_reject_partial_releases_atomically() {
         let uint = Extent::Base(BaseType::UInt);
         let extent =
