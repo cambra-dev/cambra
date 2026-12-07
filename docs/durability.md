@@ -964,7 +964,8 @@ The list is what `TileProducer::state_info` counts
 is an inventory of what to persist. The in-process reload already hands a successor its
 predecessor's producer states through `OperatorMap::handover`, but the handover holds live
 producers. Persisting needs each producer state as data that can be written to stable storage and
-read back, which no producer defines today.
+read back. `Checkpointed::checkpoint` encodes a breaker's state as bytes and
+`Checkpointed::restore` installs it into a graph compiled again from the same text.
 
 A producer chooses when to checkpoint. Checkpointing once the input it has taken since its last
 checkpoint passes a bound keeps what recovery recomputes for that producer below the bound, which
@@ -1008,6 +1009,286 @@ because the release never went out. A recovered producer pulls only outside the 
 checkpoint holds, so recovery never merges into a producer a region its checkpoint already
 covers.
 
+#### The implementation
+
+`src/interpreter/durability/` implements these rules for one process. A run is durable when it
+starts through `DurableRun::start`. After each commit, the thread that committed passes on to each
+gated holder what the commit made durable (`Forwarder::pass`). A pass that finds a store held or a
+group's copy still deferred runs again after an interval (`PASS_AGAIN`). A loop borrows its store
+through most of each round, so a release beneath the store can wait for that interval, and the
+loop's drive holds the rows the release covers until then. The run's observer reads the
+committer's refusal, and a quiescent run waits while a commit or a pass is pending
+(`DurableRun::settling`) instead of reporting a pipeline that may finish. The CLI runs a program
+durably with `cambra --durable=FILE`.
+
+##### The committer and the storage
+
+The run writes its records through a `CheckpointCommitter`. The committer takes records in
+batches, makes each batch durable whole, hands out a log sequence number (LSN) per batch, and
+reports the LSN through which batches are durable (`durable_through`). A batch is durable once
+`durable_through` reaches its LSN, and every batch with a lower LSN is durable with it. A committer
+opens once, and every batch it takes carries the fence its open answered. A later open of the same
+storage replaces the fence, and the committer then refuses every batch of the earlier open.
+
+The committer writes to a `CheckpointStorage`. Its `write` queues the batch and returns, so no
+operation waits for storage. The commit thread commits when a caller waits for a batch to become
+durable, or once the oldest queued batch has waited `COMMIT_INTERVAL` (10 ms). It then takes every
+batch queued since its last commit, commits them to the storage in one commit, and advances
+`durable_through`. So every batch becomes durable within the interval, whether or not the run's
+coordinator steps. The storage on disk is a `RedbStorage`: a redb file that keeps the latest record
+of each key and commits the batches of one commit in one write transaction with immediate
+durability. redb locks the file for the process that opens it, so the fence excludes only a
+`CheckpointCommitter` whose storage another `CheckpointCommitter` in the same process opened later.
+
+##### Release gates
+
+A durable run installs a release gate (`ReleaseGate`) on each data holder: each breaker, each
+producer with no inputs, and each producer that releases a data source itself. A release passes
+every other producer at once. A release to a gated holder stops at the gate. The holder's
+`obsolete_guard` includes it, so its consumer and the dispatcher read the region as released, while
+the holder keeps the region until the gate passes it on (`release_past_gate`). A producer reads its
+own released region through `reclaimed_guard`, so no producer passes a held region on to its input.
+Only a holder's reclaim waits for a gate. The one producer whose progress waits on a reclaim, a
+transaction drive, has no gate.
+
+Only the run's start installs a gate, the publication gates of its transaction stores included. A
+run subscribes each producer while its program compiles, and a durable run refuses a reload, so it
+creates no holder and no store after its start. Each pass asserts that every holder and store it
+reaches has a gate (`assert_gated_at_start` in `src/interpreter/durability/mod.rs`).
+
+##### Records and tokens
+
+Each breaker and each root writes its own record as its operations end
+(`crate::interpreter::durability::capture`). An operation is a consume, a finish, a pull, an
+acknowledgement or a release that reaches a breaker or a root, or a borrow of a store. It runs
+between `durability::begin` and an end, and carries a token from the run's counter. The end copies
+the breaker's released input guards and then its state, or the changes to its state. Where the copy
+differs from the breaker's latest record, the end writes it as a batch. The end then resolves the
+token to the LSN of the batch that holds the copy, or to the breaker's latest LSN where the copy is
+unchanged.
+
+A gate tags each release with the tokens of the operations it rests on: the operation that issued
+it, and for a fan-out's release upstream, the latest release through every slot and the store's
+latest publication that released a slot. Each pass passes on to each holder the releases whose
+tokens all resolve to durable LSNs, which is when the holder reclaims. Every release to a gated
+holder rests on at least one token: `accumulate_release` asserts that a release arrives inside an
+operation.
+
+Operations on one breaker run beside each other, and the breaker's capture counts those in flight
+(`Capture::operations`). The operation whose end brings the count to zero copies the breaker while
+it holds the count's lock, so no operation begins during the copy, and the copy resolves the tokens
+that earlier ends left on the breaker. Recovery restores a dropped breaker from its latest record
+like any other breaker of the recompiled graph.
+
+##### Groups
+
+A store and the breakers beneath it, down to the next store, form a group whose records share one
+batch. A breaker that several paths reach joins the group of the innermost store that encloses all
+of them. A breaker's state can change with no release: a transaction writer numbers its proposals as
+it decides them, and the commit operator's state counts the proposals of each writer it has
+attempted. A writer record older than the store's would number a recovered proposal below that
+count, and the recovered store would skip the proposal as attempted. So an operation on a group
+member leaves its token with the store, and the end of the store's next borrow copies the store and
+every member as one batch. Where an operation on a member is in flight at that end, the copy waits
+for the next borrow or the next pass. A store the run drops while tokens wait on its group ends one
+last borrow as it drops. That copy does not wait for a member's operations, so a member with one in
+flight at the drop leaves the tokens unresolved.
+
+Every copy skips a breaker that nothing has touched since its last copy (`Capture::touch`): an
+operation's end, the retry of a deferred copy, and the group's copy. A use of a borrow of the store
+touches the store, and an operation's begin touches its breaker. A call on a shared breaker's handle
+runs as an operation. The run's walk takes the store without touching it, and touches what it
+changes. A member that another producer owns, rather than a shared handle or the store cell, has
+calls that run as no operation of its own, so the group copies it at every end. A debug build
+compares a fresh copy of each skipped breaker with its latest record.
+
+##### Parts
+
+A breaker's state is a map from part to bytes
+(`crate::interpreter::tile_operators::checkpoint::Part`). A whole-state breaker holds one part,
+`Part::Unkeyed`. A keyed breaker holds one `Part::Key` per key of its state, and the state no key
+holds under `Part::Unkeyed`. The storage holds each part as its own record under
+`CheckpointKey::Part`, keyed by the breaker's position and the part's key. The breaker's identity
+and the guards it released to its inputs are records of their own (`CheckpointKey::Identity`,
+`CheckpointKey::Released`): a copy writes the identity only where it writes every part, and the
+released guards only where they moved. A copy writes each part it changes in place and deletes each
+part the breaker dropped, so the storage holds one record per part the breaker holds, and recovery
+installs the unkeyed part and every keyed part (`Checkpointed::restore_parts`).
+
+A copy of a touched breaker asks it what changed (`Checkpointed::take_changes`): the keys it added
+or replaced, the keys it dropped, the filters that name more keys it dropped, and whether the
+unkeyed part changed. A keyed breaker gathers them under the lock that guards each change
+(`KeyChanges`), and the call clears them. A filter (`KeyFilter`) names keys by a region the breaker
+read off a release, so the breaker does not list the keys in it. A whole-state breaker answers a
+change of its unkeyed part, so a copy rewrites the unkeyed part whenever something touched the
+breaker.
+
+A copy writes a batch (`Batch` in `durability/records.rs`). Its removals come first: one per filter
+(`Removal`), which deletes each keyed record of the breaker whose key the filter names. The commit
+thread reads the breaker's keyed records to find them, and they sort together in the storage, so the
+read stays within that breaker's records. Its writes follow: the identity where the copy writes
+every part, the released guards where they moved, the unkeyed part where it changed, each changed
+key's part, and a delete for each listed dropped key. A key a filter names and the breaker changed
+after the drop is written after the removal, so it stays. Where nothing changed and the released
+guards are as the latest record has them, the copy writes nothing. A copy writes every part, after a
+removal of every keyed record of the breaker, where the storage holds no record of the breaker yet,
+where the breaker gathered nothing before the copy, and after a group's copy that took the changes
+was discarded (`Checkpointed::keyed_parts`). A breaker encodes each changed key and its part once,
+as it takes its changes (`KeyChanges::take`). A part's key encodes to one sequence of bytes per key
+value: a record value encodes its fields in name order (`crate::interpreter::types::canonical`). A
+debug build compares every recorded part with a fresh encoding, decoding where a part holds a map
+(`Checkpointed::same_part`). It checks at a breaker's first, second, fourth, and each further
+power-of-two copy or skipped copy (`Capture::check_due`), so the checks cost a run a logarithmic
+number of whole-state encodings per breaker rather than one per copy.
+
+The keyed breakers are `MapAggregate`, `RekeySorted`, a `Memo` over a collection, and the two
+stores:
+
+- `MapAggregate`. A part per group's path holds its accumulator and whether the key has nothing
+  beneath it. A fold changes the groups it reached and the keys it left with nothing beneath, and a
+  release drops the groups and keys it covers. The unkeyed part is what its input's answers stated.
+  A `Sole` group's accumulator holds its element. Where the element is a collection, the group's
+  part grows with it, and a fold that reaches the group writes the whole element again.
+- `RekeySorted`. A part per key of its output holds the key's row, with each level beneath stating
+  only the paths under the key (`Tile::row_stated_under`). A consume changes the keys it merged, a
+  release drops the keys its reclaimed guard names by a filter of that guard, and both change the
+  unkeyed part: the rows held above a gap, the keys called complete, the input consumed, and the
+  keys the output states complete.
+- `Memo` over a collection. A part per outermost key holds the key's rows with no statement
+  (`Tile::row_under`), and the unkeyed part holds the cache's statements (`Tile::statements`). An
+  append changes the keys the answer holds rows under, and the deleted keys under which it restates
+  a row the cache holds. A release drops the keys its applied guard names whole by a filter of those
+  keys. It changes or drops each other key the guard reaches beneath, as the key still holds a row
+  or not, and finding those reads the cache's keys. Every append and release changes the unkeyed
+  part, since a statement under one key can change with an append under another. Recovery installs
+  the statements and puts each key's rows in place (`Tile::replace_part`).
+- The transaction store and the induction store (`EngineKey`, `commit_operator.rs`). Each store in
+  the engine tree, the transaction store's one store at the empty path and an induction store's
+  store per row, holds a part for its seed and decided frontier under its row path. Under its row
+  path and a position, it holds a part for each position that is in its domain or at which it keeps
+  a change: whether the position is in the domain, and the changes there. A commit or a step changes
+  the store's frontier part and the part at its position. A reclaim changes the part at each
+  reclaimed position that still holds a carry source and drops the rest. A row the release names
+  whole drops every part of its store. The unkeyed part holds the rest of the store's state, which
+  changes at nearly every step, so every copy rewrites it. That rest grows with the writers and the
+  levels, not with the keys or the positions: per writer its stale item, its last commit, how far
+  its stream was consumed and whether it is terminal, the commits not yet acknowledged, the seed not
+  yet taken, and a statement per level. A debug build adds the keys a transaction store has
+  reported closed, which grow with the keys.
+
+Every other breaker holds its state as one part: a `Memo` over a record, a variant, a store, a
+scalar or an aggregation among them. A `Sole` aggregation's value can be a collection, so its part
+grows with that collection.
+
+##### Publishing a commit
+
+A durable run gates each transaction store's publication (`BreakingProducer::gate_publication`). The
+store publishes a commit only once the store's record of the commit is durable: the frontier, the
+values, and every feed inside the transaction, which leaves as a tap on the commit record ([Outputs
+are keyed](#outputs-are-keyed)). It acknowledges the commit to its writer when it publishes it, so
+the drive finishes the item, and releases it from its source, only once the commit is durable. That
+is the order [Checkpoints](#checkpoints) sets for the commit operator's acknowledgement, with the
+store's group batch in the place of the decision's entry, since a run keeps no observation log.
+
+A proposal reads the published frontier, and the engine decides it against every commit, so it goes
+stale where an unpublished commit wrote a key it read. The store tells the writer when it commits a
+decision (`ReaderEvent::CommitPending`), and the writer decides none of the attempts the drive
+emits for that item before the acknowledgement. A decision the writer took before the notice is a
+duplicate, and the store folds it into the pending acknowledgement. The store's record holds the
+commits it has not acknowledged, so a crash between a commit and its acknowledgement keeps the
+commit, and the recovered store acknowledges it once it publishes it.
+
+A writer's step that leaves a commit unpublished waits until the store's record is durable, then
+publishes through the tick its borrow decided (`WriterPhase::publish_durable`). The wait is outside
+every borrow of the store, and blocks the step's worker until the commit thread commits the record.
+The writer's batch is queued before the wait, and the wait commits at once every batch queued since
+the last commit, so the batches the writer's step wrote before its own go out with it in one storage
+commit. The redb storage makes that commit durable with one fsync. The batches queued after the
+wait, such as the store's record of the publication, go out with the next writer's wait or once they
+have waited the commit interval.
+
+A store that publishes more wakes its writers and pushes what it states complete to its readers. A
+writer whose final attempt leaves a commit unacknowledged, or a stale item that only a commit not
+yet published can unblock, waits for the store to publish (`WriterPhase::AwaitingPublication`). The
+same step waits, publishes, and queues the final attempt again, so a run ends only once every commit
+is durable.
+
+A holder that only the commit operator's and a transaction writer's releases reach has no gate.
+Those releases acknowledge a commit and finish a position, which a gate would delay until the next
+pass. The drive holds no gate either: reclaiming a row releases nothing upstream, and a recovered
+drive emits an attempt again for every item it has not finished, so a reader whose durable record
+needs a reclaimed row reads it again.
+
+##### Recovery
+
+`DurableRun::start` opens the committer, restores each breaker from its records, releases each
+breaker's inputs at the guards its record holds, and then releases each root at its recorded guard.
+A breaker's only identity across compilations is its position in a walk of the graph, checked
+against its kind, tiling and input roles. A constructor's tag encodes its declaration as a
+fingerprint of the declaration's content, so a checkpoint decodes in another process that compiled
+the same text.
+
+Recovery releases each holder through the replayed releases of breakers and roots alone. A
+non-breaker's release from state it built on a pull has no record: a row its input deleted, a field
+of a pair a `Zip` emitted, or a `Converse` group by value. A recovered holder can therefore keep a
+region its gate passed on before the crash, until a later release covers it. A `Converse` releases
+such a region again at its first release after a pull that reads it. The module documentation of
+`src/interpreter/durability/mod.rs` names a run where no breaker's or root's release covers a
+`Converse` release.
+
+A transaction drive recovered from an older checkpoint emits its next attempt past every attempt its
+readers released (`ReaderEvent::Released`), since a row it emitted again would carry another
+frontier. A loop's or a transaction's open request is not written: the recovered run rebuilds it
+from the stores and drives.
+
+A body reader whose record took less of a row than the holder in front of it takes the row again.
+The first round or attempt after the restore gives each such reader the region its holder states,
+since the drive's re-emit reaches no reader behind a holder whose record took the row
+(`Body::deliver_again`). A reader's region is queued once every pipeline the reader reads is
+quiescent and no other waiting region is for a pipeline upstream of it (`Body::ready_redelivered`).
+A reader that also reads a pipeline the same redelivery feeds therefore reads that pipeline's whole
+region. If its region were queued with that pipeline's, the reader could consume first, read part
+of the row, and leave the position undecided. The body's step waits until every region is queued.
+A nested loop queues a row once its drive's source has delivered it. When a body is planned, each
+nested loop is offered the rows that the holders it reads state. A nested loop that has decided the round's whole row runs no request for
+it, so the redelivery gives the readers behind it the row its store states.
+
+A transaction writer's body holds no nested loop. A nested loop is the recurrence of a mutable
+write. Lowering refuses a `for` in a `with begin():` block, and the transaction phase refuses a
+write that a call in the block reaches where the block cannot order it, which includes a write in a
+called function's loop (`src/ccl/transact_phase.rs`).
+
+##### Tests
+
+The recovery test (`a_run_recovered_from_a_checkpoint_answers_as_one_run` in `program_run_tests.rs`)
+runs programs over a live source through an observer that steps the run at each crash point
+(`Persisting`). A crash point is a package or a finish that the coordinator runs, or a drained
+boundary. The run writes through a `CheckpointCommitter` whose thread holds the queued batches
+(`CheckpointCommitter::held`). The test runs each case twice: once committing them at every crash
+point, and once at every third. A writer's step that waits for a batch commits the queue at once. A
+crash keeps what the storage has committed. The test recovers after a crash at a sample of the crash
+points that ends at a run's last step, and at every crash point with `CAMBRA_EVERY_CRASH_POINT=1`.
+It also crashes with each prefix of the queued batches committed. The storage is in memory. With
+every row in one pull, a retaining source and one worker, the test also runs each program over a
+`RedbStorage`, and the recovered process opens a copy of the file taken at the crash point.
+
+The command-line test (the `it::durable_cli` test module) runs each process through
+`cambra --durable=FILE`. In a build with debug assertions, `CAMBRA_ABORT_AFTER_POINTS` aborts a run
+after that many abort points; a release build refuses the variable, since it carries no abort hook.
+An abort point is a package's acknowledgement, before the queue records it, or a pipeline's finish,
+after it, on any thread of the run (`abort_point` in `src/interpreter/durability/`), so an abort
+lands between any two of a worker's packages, including inside a loop over a literal list. For
+fifteen programs over loops, nested loops, transactions, comprehensions, `groupby` and variants, at
+one and at four workers, the test aborts a fresh checkpoint file at each of abort points 1 to 8 and
+12, and recovers it in a new process. With `CAMBRA_EVERY_CRASH_POINT=1` it aborts at every point
+from 1 to 15. A run that ends before its abort point finishes, and the test checks its answer
+instead. Five of the programs also crash two and three times in a row, each recovering process
+crashing again, before the final recovery. The processes over one checkpoint file print the answer
+at least once, and every answer they print equals the uncrashed run's: a process that crashes after
+sending the answer and before recording it makes the recovering process send it again. Since the
+count spans every thread, every abort point the default matrix tries aborts each program at one
+worker and at four. An ignored variant aborts at every abort point until a run finishes.
+
 ### Sinks persist their release
 
 A sink checkpoints the guard it releases upon each release, after sending the outputs in the
@@ -1015,6 +1296,32 @@ region and before the release reaches the sink's input. A "client-like" sink mak
 the program is a sink for its requests and an observation point for its replies, so it does not
 release a request until the reply's entry is durable
 ([A call made outside the program](#a-call-made-outside-the-program)).
+
+The sink breaker (`SinkBreaker`) releases its producer only at answers that are
+durable, and the sink's record holds that release with whether the output was sent its terminal
+answer. An answer is durable once the sink's `process` returns, unless the sink batches its writes.
+So a sink, and a `main` output that sends each package's answer, release what an answer states at
+the consume that sends it. A `main` output that sends its merged answer once, at its finish,
+releases at the finish in a durable run: its consumes record the regions they pulled and release
+nothing, and the finish pulls those regions again, sends the answer, and releases everything inside
+the operation whose record it writes after the send. Until the finish, the holders beneath keep
+every row of the output, and the breaker keeps no copy of it. Outside a durable run no record holds
+the release, so each consume releases what it merges.
+
+A sink that batches its writes makes a tile durable later than `process` returns, for example at an
+`fsync` or at an upload's confirmation. It reports how many of the tiles it was sent are durable,
+counted from the first (`DataSink::durable_through`). The count runs across the breakers of
+successive runs over the sink. The breaker numbers its tiles in the order it calls `process`, on
+from the count it reads at its first call. The numbers match the count only while one breaker at a
+time sends to the sink. It holds each tile's guard until the count reaches the
+tile. Each consume releases the guards of every tile the count has reached. A tile made durable
+after the last consume is released at the breaker's finish. The finish blocks until every tile is
+durable (`DataSink::flush`) and releases the rest. A `main` output records its terminal answer sent
+only once the sink has flushed that tile. A sink is sent its terminal tile once the run ends
+(`SinkConsumer::complete`), as an operation on the root, and records it the same way. A run whose
+sink record holds the flag sends that output nothing more. A write or a flush that fails ends the
+run with the sink's error (`SinkError`): its tiles stay unreleased, and a recovered run sends them
+again.
 
 Recovery starts each sink from its latest persisted release, which is what
 [recovery catch-up](#recovery-catch-up) compares against the sink's recovery set. Under the release
