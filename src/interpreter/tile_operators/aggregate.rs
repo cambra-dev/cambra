@@ -372,7 +372,7 @@ impl BreakingProducer for AggregateProducer {
 impl Checkpointed for AggregateProducer {
     /// The accumulator, final or partial: a partial one is the fold of the input already
     /// released, which nothing upstream holds any more.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_unkeyed(&self) -> Vec<u8> {
         checkpoint::encode(
             &self.name(),
             &*self
@@ -382,7 +382,12 @@ impl Checkpointed for AggregateProducer {
         )
     }
 
-    fn restore(&self, state: &[u8]) {
+    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) {
+        assert!(
+            keyed.is_empty(),
+            "{} holds its whole state as one part",
+            self.name()
+        );
         let accumulator = checkpoint::decode::<Tile>(&self.name(), state);
         *self
             .accumulator
@@ -596,12 +601,17 @@ impl BreakingProducer for ExtractAggregateProducer {
 
 impl Checkpointed for ExtractAggregateProducer {
     /// The extracted value and whether it is complete, which outlives the value's reclamation.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_unkeyed(&self) -> Vec<u8> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         checkpoint::encode(&self.name(), &(&state.extracted, state.complete))
     }
 
-    fn restore(&self, state: &[u8]) {
+    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) {
+        assert!(
+            keyed.is_empty(),
+            "{} holds its whole state as one part",
+            self.name()
+        );
         let (extracted, complete) = checkpoint::decode::<(Tile, bool)>(&self.name(), state);
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = ExtractedAggregate {
             extracted,
@@ -1234,7 +1244,7 @@ impl MapAggregateState {
 }
 
 /// A [`MapAggregateProducer`]'s state as a checkpoint copies it out.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 struct MapAggregateCheckpoint {
     accumulators: HashMap<Vec<Value>, GroupAccumulator>,
     keys_with_nothing_beneath: HashSet<Vec<Value>>,
@@ -1244,7 +1254,7 @@ struct MapAggregateCheckpoint {
 /// What the answers of a map aggregate's input state about completeness: the outermost keys
 /// that are complete, each level's, the folded level's, and the groups that are, over whole
 /// paths.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Stated {
     /// Each enclosing collection level, outermost first.
     levels: Vec<StatedLevel>,
@@ -1254,7 +1264,7 @@ struct Stated {
 }
 
 /// An enclosing level's explicit completion and the evidence used to merge its follow flag.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct StatedLevel {
     predicate: Predicate,
     follows: FollowEvidence,
@@ -1566,7 +1576,7 @@ impl BreakingProducer for MapAggregateProducer {
 impl Checkpointed for MapAggregateProducer {
     /// Every group's accumulator, the keys with nothing beneath, and what the answers stated.
     /// The kind is the compiled program's.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_unkeyed(&self) -> Vec<u8> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         checkpoint::encode(
             &self.name(),
@@ -1578,12 +1588,22 @@ impl Checkpointed for MapAggregateProducer {
         )
     }
 
-    fn restore(&self, state: &[u8]) {
+    fn restore_parts(&self, state: &[u8], keyed: KeyedParts) {
+        assert!(
+            keyed.is_empty(),
+            "{} holds its whole state as one part",
+            self.name()
+        );
         let saved = checkpoint::decode::<MapAggregateCheckpoint>(&self.name(), state);
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         state.accumulators = saved.accumulators;
         state.keys_with_nothing_beneath = saved.keys_with_nothing_beneath;
         state.stated = saved.stated;
+    }
+
+    /// The state holds maps, which encode in their iteration order.
+    fn same_part(&self, _part: &Part, a: &[u8], b: &[u8]) -> bool {
+        checkpoint::same_decoded::<MapAggregateCheckpoint>(&self.name(), a, b)
     }
 }
 
@@ -4842,7 +4862,7 @@ mod map_aggregate_consuming_tests {
 }
 
 /// One group's accumulator in a map aggregate.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 enum GroupAccumulator {
     /// The group's elements folded by the aggregate's law ([`AggregateKind::accumulate`]).
     Fold(Tile),
