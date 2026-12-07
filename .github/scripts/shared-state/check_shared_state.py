@@ -171,6 +171,8 @@ EXPECTED_EXCEPTIONS = [
     # never a tile passed between operators.
     ("src/interpreter/tile_operators/fanout.rs", "cell of `Box<dyn TileProducer>`"),
     ("src/interpreter/tile_operators/fanout.rs", "cell of `PendingStore`"),
+    # The final reader's store and key-close routes claim each closed output region once.
+    ("src/interpreter/tile_operators/fanout.rs", "cell of `Projection`"),
     # A breaker's own state. Several worker threads consume one breaker, so `get`,
     # `consume_impl` and `release` take `&self` and change it under the lock
     # (`src/interpreter/design-dispatcher.md`, "Shared native pipeline execution"). No other

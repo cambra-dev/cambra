@@ -1563,7 +1563,9 @@ impl CommitProducer {
             .as_ref()
             .expect("a publishing store has a cycle");
         for reader in cycle.readers() {
-            if let Some(key) = reader.as_ref().completion_key()
+            use crate::interpreter::StoreInterest;
+            if let Some(StoreInterest::Changes(key) | StoreInterest::Final { key, .. }) =
+                reader.as_ref().store_interest()
                 && closed_keys.contains(key)
                 && !state.pushed_closed.contains(key)
             {
@@ -4175,12 +4177,20 @@ fn inherited_release(store_producer: &dyn TileProducer, output: &Tiling) -> Tile
 /// A direct subscription to a store whose output also becomes complete when this key closes.
 struct KeyCompletion {
     key: Value,
+    final_levels: Option<usize>,
     downstream: Box<dyn Consumer>,
 }
 
 impl Consumer for KeyCompletion {
-    fn completion_key(&self) -> Option<&Value> {
-        Some(&self.key)
+    fn store_interest(&self) -> Option<crate::interpreter::StoreInterest<'_>> {
+        use crate::interpreter::StoreInterest;
+        Some(match self.final_levels {
+            None => StoreInterest::Changes(&self.key),
+            Some(levels_above) => StoreInterest::Final {
+                key: &self.key,
+                levels_above,
+            },
+        })
     }
 
     fn notify(
@@ -4212,6 +4222,7 @@ impl TileOperator for StoreValueStream {
         if !self.carry_forward {
             forward = Box::new(KeyCompletion {
                 key: self.key.clone(),
+                final_levels: None,
                 downstream: forward,
             });
         }
@@ -4433,17 +4444,14 @@ impl TileOperator for StoreFinalRead {
         let consumer = shared_consumer(consumer);
 
         let forward = forwarding_consumer_keeping_keys(&consumer);
-        let forward: Box<dyn Consumer> = if self.levels_above == 0 {
-            Box::new(KeyCompletion {
-                key: self.key.clone(),
-                downstream: crate::interpreter::widening(forward),
-            })
-        } else {
-            crate::interpreter::notifications::through_values(
+        let forward = Box::new(KeyCompletion {
+            key: self.key.clone(),
+            final_levels: Some(self.levels_above),
+            downstream: crate::interpreter::notifications::through_values(
                 CurryLevel::new(self.levels_above),
                 forward,
-            )
-        };
+            ),
+        });
         let store_producer =
             self.store_op
                 .clone()
@@ -11200,6 +11208,23 @@ mod tests {
         "#},
             |ctx| ctx.register_source(source.clone()),
         );
+        let final_read = Arc::new(StoreFinalRead::new(
+            fixture.current_slot(),
+            acct("acc"),
+            value_extent(),
+        ));
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader = {
+            let wakes = wakes.clone();
+            move || {
+                wakes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let mut final_read = final_read.clone().subscribe(
+            final_read.tiling().universal_guard(),
+            Box::new(reader),
+            &mut SubscribeContext::new(),
+        );
         let history = fixture.slot();
         let mut history = history.clone().subscribe(
             history.tiling().universal_guard(),
@@ -11219,6 +11244,11 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .set_yield_predicate(Predicate::at_or_below(Value::UInt(2)));
         fixture.poll();
+        assert!(
+            wakes.load(std::sync::atomic::Ordering::Relaxed) == 0,
+            "three open clock positions leave the final reader asleep"
+        );
+
         let tile = history.read_in_pipeline(history.tiling().universal_guard());
         assert_eq!(
             tile.store_change_positions().len(),
@@ -11239,6 +11269,12 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .set_yield_predicate(Predicate::True);
         fixture.run();
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            final_read.read_in_pipeline(final_read.tiling().universal_guard()),
+            Tile::from_ints(vec![6])
+        );
+
         assert_eq!(
             store_value_now(
                 &history.read_in_pipeline(history.tiling().universal_guard()),

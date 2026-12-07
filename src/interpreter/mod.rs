@@ -50,6 +50,15 @@ use std::sync::{Arc, Weak};
 // Consumer Protocol
 // ============================================================================
 
+/// Which store transitions can change the answer of a direct store reader.
+#[derive(Clone, Copy)]
+pub enum StoreInterest<'a> {
+    /// A change stream also completes when its key closes.
+    Changes(&'a Value),
+    /// A final value, scalar or one per enclosing row.
+    Final { key: &'a Value, levels_above: usize },
+}
+
 /// Receives decided regions from a producer and passes each toward its dispatcher entries.
 /// Regions carry no tile data. See `src/interpreter/design-operators.md`,
 /// "The notification contract".
@@ -60,9 +69,8 @@ use std::sync::{Arc, Weak};
 /// is not walked. A delivery that reaches a reader the walk of its pipeline did not reach fails
 /// the run (`src/interpreter/design-dispatcher.md`, "Running a compiled program").
 pub trait Consumer: Send + Sync {
-    /// The transaction store key whose closure completes this direct subscription of the store,
-    /// if any.
-    fn completion_key(&self) -> Option<&Value> {
+    /// Which store transitions this direct subscription reads, if any.
+    fn store_interest(&self) -> Option<StoreInterest<'_>> {
         None
     }
 
@@ -94,8 +102,8 @@ impl<C: Consumer + ?Sized> Consumer for Weak<C> {
 
 /// A boxed consumer is one, so it can be shared as a [`SharedConsumer`].
 impl Consumer for Box<dyn Consumer> {
-    fn completion_key(&self) -> Option<&Value> {
-        (**self).completion_key()
+    fn store_interest(&self) -> Option<StoreInterest<'_>> {
+        (**self).store_interest()
     }
 
     fn notify(&self, region: &Projection, landing: &mut dispatcher::Landing<'_>) {

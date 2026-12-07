@@ -530,6 +530,75 @@ impl Cycle {
     }
 }
 
+/// A store progress message can arrive through the fan-out or directly when a commit key
+/// closes. Both paths sample the same published snapshot. Only the newly closed output goes
+/// on to the reader; planning walks still see its route before the store opens.
+struct FinalStoreReader {
+    store: Weak<RwLock<FanOutShared>>,
+    reader: SharedConsumer,
+    // shared-state-ok: concurrent store deliveries claim disjoint closure notifications.
+    announced: Mutex<Projection>,
+}
+
+impl Consumer for FinalStoreReader {
+    fn store_interest(&self) -> Option<crate::interpreter::StoreInterest<'_>> {
+        self.reader.as_ref().store_interest()
+    }
+
+    fn notify(
+        &self,
+        region: &Projection,
+        landing: &mut crate::interpreter::dispatcher::Landing<'_>,
+    ) {
+        if !landing.is_delivery() {
+            self.reader.notify(region, landing);
+            return;
+        }
+        let Some(store) = self.store.upgrade() else {
+            return;
+        };
+        let snapshot = {
+            let state = store.read().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(
+                &state
+                    .reentrancy
+                    .as_ref()
+                    .expect("a final reader watches a cyclic store")
+                    .cached_tile,
+            )
+        };
+        let Some(crate::interpreter::StoreInterest::Final { key, levels_above }) =
+            self.store_interest()
+        else {
+            unreachable!("only a final reader subscribes to store closures")
+        };
+        let closed = if levels_above == 0 {
+            let Tile::Store { closures, .. } = &*snapshot else {
+                unreachable!("a flat read watches a store")
+            };
+            let end = closures.at(0);
+            if !end.terminal && !end.closed_keys.contains(key) {
+                return;
+            }
+            Projection::Everything
+        } else {
+            let rows = CurryLevel::new(levels_above - 1);
+            Projection::keys_at(rows, snapshot.completion_at(rows))
+        };
+        let mut announced = self
+            .announced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let new = closed.minus(&announced);
+        if new == Projection::Nothing {
+            return;
+        }
+        *announced = announced.union(&closed);
+        drop(announced);
+        self.reader.notify(&new, landing);
+    }
+}
+
 /// The consumer a fan-out installs on its input: it forwards each region to every live slot.
 struct FanOutInput {
     shared: Weak<RwLock<FanOutShared>>,
@@ -1176,10 +1245,23 @@ impl FanOutSlot {
                     .record
                     .as_ref()
                     .is_some_and(PendingRecordFields::is_ready);
+            let mut consumer: SharedConsumer = Arc::from(consumer);
+            if shared.reentrancy.is_some()
+                && matches!(
+                    consumer.as_ref().store_interest(),
+                    Some(crate::interpreter::StoreInterest::Final { .. })
+                )
+            {
+                consumer = Arc::new(FinalStoreReader {
+                    store: Arc::downgrade(&shared_rc),
+                    reader: consumer,
+                    announced: Mutex::new(Projection::Nothing),
+                });
+            }
             shared.slots.push(Subscription {
                 read,
                 subscriber: Arc::downgrade(&slot),
-                consumer: Arc::from(consumer),
+                consumer,
                 release: seed.clone(),
                 history,
                 recurrence: matches!(self.hold, FanHold::Recurrence { .. }),
