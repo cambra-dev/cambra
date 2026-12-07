@@ -1266,7 +1266,9 @@ or every third step. One run also holds the queue until it can crash with a batc
 crash keeps the committed batches. The test samples coordinator steps and tries each proper
 prefix of the queue seen there. With one worker the steps repeat, and
 `CAMBRA_EVERY_CRASH_POINT=1` tries every step. With four workers a rerun can reach the same
-step with a different queue or finish before that step.
+step with a different queue or finish before that step. With every row in one pull, a retaining
+source and one worker, the test also copies a redb file while the committer is quiet and starts
+a fresh run over the copy.
 
 
 ### Sinks persist their release
