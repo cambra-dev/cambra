@@ -159,7 +159,6 @@ impl CartesianIteration {
                 Tiling::cells(Extent::Base(BaseType::Unit)),
             );
             tile.restrict_to(&Projection::admitting(pending), &tiling);
-            tile.compact();
             side.tile.merge(tile);
             let Tile::DataFunction {
                 domain_predicate, ..
