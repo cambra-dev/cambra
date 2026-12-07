@@ -970,6 +970,19 @@ impl ScopeRuns {
     }
 
     fn install_transaction(&mut self, store: &StoreCell, writer: usize, body: Body) {
+        // A nested loop is the recurrence of a mutable write. Lowering refuses a `for` in a
+        // `with begin():` block (`src/ccl/lower/transactions.rs`), and the transaction phase
+        // refuses a write a call in the block reaches where the block cannot order it, such as in
+        // a called function's loop (`src/ccl/transact_phase.rs`). `Body::deliver_again` relies on
+        // it: an attempt names no position, so it cannot tell whether a nested loop in the
+        // writer's body has decided the attempt's row.
+        debug_assert!(
+            !body
+                .members
+                .iter()
+                .any(|member| matches!(member, Member::Scope(_))),
+            "a transaction writer's body holds no nested loop"
+        );
         let mut producer = transaction_scope::transaction(store);
         if producer.run.is_none() {
             self.transactions.push(store.clone());
@@ -1088,6 +1101,7 @@ impl Execution {
                 child.body_mut().take_rows_from_outer(input);
             }
         }
+        scope.with_body(|body| body.offer_stated_rows());
         let step = dispatcher.add_pipeline(body.clone());
         // A scope runs one request at a time, and its step one round or attempt at a time.
         dispatcher.order(pipeline);
@@ -3072,7 +3086,7 @@ impl Planner {
             }),
             "run metadata does not retain its own store cell"
         );
-        let body = Body::new(inner, members, placements, planned, drive);
+        let body = Body::new(inner, members, placements, planned, drive, reads.clone());
         let run = loop_scope::InductionRun::new(body, reads);
         runs.install(&store, run);
         store
@@ -3124,6 +3138,7 @@ impl Planner {
             pipelines.placements.clone(),
             planned,
             driver,
+            pipelines.reads.clone(),
         )
     }
 }

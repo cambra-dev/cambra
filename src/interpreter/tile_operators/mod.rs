@@ -1921,6 +1921,15 @@ pub trait Drive {
     fn emitted_undecided(&self, _decided: Option<&crate::interpreter::Path>) -> Option<Vec<Value>> {
         None
     }
+
+    /// Whether the drive was restored from a checkpoint and has not stepped since: the rows it
+    /// renders were emitted before the restore, and a reader's record may hold less of them than
+    /// the record of the holder in front of it. A transaction drive answers it. A loop's drive
+    /// answers `false`: its round learns the same from
+    /// [`emitted_undecided`](Self::emitted_undecided).
+    fn emitted_before_restore(&self) -> bool {
+        false
+    }
 }
 
 /// The end of a pipeline, as the dispatcher drives it: it consumes the pipeline's work packages.
