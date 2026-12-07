@@ -304,11 +304,19 @@ impl TileOperator for VariantWrap {
     ) -> Box<dyn TileProducer> {
         // A payload stream is pulled at the projection; a collection payload is one union column.
         let keeps_keys = self.tiling().is_data_function();
-        let input = self.input.clone().subscribe(
-            self.input.tiling().universal_guard(),
-            consumer_keeping_keys_if(keeps_keys, consumer),
-            cx,
-        );
+        let mut consumer = consumer_keeping_keys_if(keeps_keys, consumer);
+        // A bare cell-layout arm reads the whole payload. Announcing the first
+        // field would let a reader consume (and release) an incomplete record.
+        if let Tiling::Union(arms) = self.tiling()
+            && arms.get(&self.tag).is_some_and(Tiling::is_cell_layout)
+            && let Some(fields) = self.input.fields_arrive_by_push()
+        {
+            consumer = crate::interpreter::notifications::whole_once_complete(fields, consumer);
+        }
+        let input =
+            self.input
+                .clone()
+                .subscribe(self.input.tiling().universal_guard(), consumer, cx);
         Box::new(VariantWrapProducer {
             base: ProducerBase::new(
                 VariantWrapProducer::alloc_id(),
@@ -2242,6 +2250,45 @@ mod variant_projection_tests {
             arm.tile, payload,
             "both payloads retain their known elements"
         );
+    }
+
+    #[test]
+    fn a_bare_record_wrap_announces_the_selected_field_after_both_inputs_deliver() {
+        use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, notify_input};
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let (mut a, wake_a) = NotifyingOp::new(Tile::from_ints(vec![3]), int.clone());
+        let (mut b, wake_b, value_b, _) = NotifyingOp::scripted(int.empty_tile(), int);
+        a.pushed_keys = true;
+        b.pushed_keys = true;
+        let record = Arc::new(MakeRecord::new_named(vec![
+            ("a".into(), Arc::new(a)),
+            ("b".into(), Arc::new(b)),
+        ]));
+        let record_extent = record.tiling().extent();
+        let wrap = Arc::new(VariantWrap::new_at(
+            record,
+            commit(),
+            TagMap::from_arms(vec![(commit(), record_extent.clone())]),
+            CurryLevel::OUTERMOST,
+        ));
+        let project = Arc::new(VariantProject::new(wrap, commit(), record_extent));
+        let selected = Arc::new(SelectField::new(project, "b"));
+        let all = selected.tiling().universal_guard();
+        let arrivals = Arrivals::new();
+        let mut reader = selected.subscribe(
+            all.clone(),
+            arrivals.consumer(Box::new(|| {})),
+            &mut SubscribeContext::new(),
+        );
+        notify_input(&wake_a, &Projection::Everything);
+        assert_eq!(arrivals.take(), Projection::Nothing);
+        *value_b.write().unwrap() = Tile::from_ints(vec![7]);
+        notify_input(&wake_b, &Projection::Everything);
+        assert_eq!(arrivals.take(), Projection::Everything);
+        let value = reader.read_in_pipeline(all);
+        assert_eq!(value, Tile::from_ints(vec![7]));
+        reader.release(value.to_guard());
+        assert!(reader.obsolete_guard().is_universal());
     }
 
     /// A record payload is wrapped only once every field has arrived: an operand with no answer
