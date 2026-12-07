@@ -1,31 +1,44 @@
+/* One palette for every pane and the graph. Text is one cool-slate ramp, and
+   what a pane says about a node takes the same step of it everywhere: a name
+   `--fg`, a type and a role `--fg-muted`, an id `--fg-faint`. Hue is kept for
+   what is not text: the selection and its pane links, diagnostics, and the
+   source pane's syntax, which has inks of its own. */
 :root {
   color-scheme: light dark;
   --bg: #ffffff;
-  --bg-panel: #fafafa;
-  --bg-header: #f0f0f0;
-  --fg: #1a1a1a;
-  --fg-muted: #6a6a6a;
-  --border: #d8d8d8;
-  --type: #0a6b3c;
-  --node-id: #9a6a00;
-  --edge: #2a5fa5;
-  /* Every edge of the graph, told apart by dash rather than by hue. */
-  --graph-ink: #6b7a89;
-  /* The three source-highlight roles. Distinct hues, not one hue at three
-     alphas: the tiers have to be told apart at a glance, and stacked alpha of
-     one colour is what made the old two-tier split unreadable. */
-  --sel-here: rgba(42, 95, 165, 0.26);
-  --sel-elsewhere: rgba(245, 163, 55, 0.34);
+  --bg-panel: #f4f6f8;
+  --bg-header: #eceff3;
+  --fg: #13202b;
+  --fg-muted: #566676;
+  --fg-faint: #728190;
+  --border: #d3dbe2;
+  --type: var(--fg-muted);
+  --role: var(--fg-muted);
+  --node-id: var(--fg-faint);
+  /* Focus, dividers, links, and the selection's outline. */
+  --accent: #2a62b0;
+  /* The two highlight roles: blue for what the reader selected, amber for where
+     the pane links trace it. Each is a tint and an outline, in every pane and
+     in the source. The hues differ rather than one hue at two strengths, so
+     the roles are told apart at a glance. */
+  --sel-here: rgba(42, 98, 176, 0.13);
+  --sel-here-line: var(--accent);
+  --sel-elsewhere: rgba(214, 145, 40, 0.15);
+  --sel-elsewhere-line: #b87812;
+  --ok: #2c8a58;
   --caret: #d75a2e;
   --err: #c0392b;
   --warn: #b8860b;
   /* A deleted row's ink. Dimmed rather than struck through, and paired with a
      glyph and the word, so the flag carries on three channels rather than on
      colour alone. */
-  --deleted: #8a8a8a;
+  --deleted: #8a96a2;
+  /* Every edge of the graph, told apart by dash rather than by hue. */
+  --graph-ink: #6b7a89;
   /* Source syntax ink. Hues outside the bands the roles above own (red and
-     amber for errors and the caret, blue for selection, green for types), so a
-     coloured token never reads as a resolved span or a diagnostic. */
+     amber for errors and the caret, blue for selection), so a coloured token
+     never reads as a resolved span or a diagnostic. */
+  --syn-type: #0a6b3c;
   --syn-comment: #767676;
   --syn-keyword: #6f3fb3;
   --syn-literal: #00707f;
@@ -42,22 +55,24 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #1e1e1e;
-    --bg-panel: #242424;
-    --bg-header: #2c2c2c;
-    --fg: #e4e4e4;
-    --fg-muted: #9a9a9a;
-    --border: #3a3a3a;
-    --type: #6fcf97;
-    --node-id: #d8b25a;
-    --edge: #79a9e8;
-    --graph-ink: #7d8b99;
-    --sel-here: rgba(121, 169, 232, 0.30);
-    --sel-elsewhere: rgba(245, 163, 55, 0.30);
+    --bg: #1b2026;
+    --bg-panel: #161a1f;
+    --bg-header: #20262d;
+    --fg: #e3e8ed;
+    --fg-muted: #9aa7b2;
+    --fg-faint: #7f8b98;
+    --border: #313a44;
+    --accent: #6ea2e0;
+    --sel-here: rgba(110, 162, 224, 0.2);
+    --sel-elsewhere: rgba(224, 162, 74, 0.16);
+    --sel-elsewhere-line: #d99a3e;
+    --ok: #4fbf83;
     --caret: #f18b40;
     --err: #ff6b5b;
     --warn: #e0b34a;
-    --deleted: #7d7d7d;
+    --deleted: #6b7785;
+    --graph-ink: #7d8b99;
+    --syn-type: #6fcf97;
     --syn-comment: #8c8c8c;
     --syn-keyword: #c3a0f0;
     --syn-literal: #5ec8d6;
@@ -152,7 +167,7 @@ body {
   margin-right: 0.4rem;
 }
 .layout-toggle[aria-pressed="true"] {
-  border-color: var(--edge);
+  border-color: var(--accent);
   color: var(--fg);
 }
 .pane-menu-panel {
@@ -275,7 +290,7 @@ body {
   position: absolute;
   inset: 0 0 0 -2px;
   width: 3px;
-  background: var(--edge);
+  background: var(--accent);
   opacity: 0.6;
 }
 .splitter-column:hover::after,
@@ -359,8 +374,8 @@ body.resizing-column * {
   color: var(--fg);
 }
 .pane-copy[data-state="copied"] {
-  color: var(--type);
-  border-color: var(--type);
+  color: var(--ok);
+  border-color: var(--ok);
 }
 .pane-copy[data-state="failed"] {
   color: var(--err);
@@ -409,7 +424,7 @@ body.resizing-column * {
   opacity: 0.3;
 }
 .edge-label {
-  color: var(--edge);
+  color: var(--role);
   font-size: 11px;
 }
 .node-label {
@@ -438,7 +453,6 @@ body.resizing-column * {
 .node-id {
   color: var(--node-id);
   font-size: 11px;
-  opacity: 0.85;
 }
 /* The operator pane draws a graph rather than rows, so its nodes are absolutely
    positioned over one SVG sheet of edges. Positions come from the layout; the
@@ -548,7 +562,7 @@ body.resizing-column * {
 .graph-role {
   font-family: var(--mono);
   font-size: 9.5px;
-  fill: var(--fg-muted);
+  fill: var(--role);
   paint-order: stroke;
   stroke: var(--bg-panel);
   stroke-width: 3px;
@@ -572,7 +586,7 @@ body.resizing-column * {
   border-radius: 2px;
 }
 .graph-chip-role {
-  color: var(--fg-muted);
+  color: var(--role);
 }
 /* An operator suppressed from the drawing, on the edge that replaced it. The
    edge is a two-pixel target; this is one a reader can hit. */
@@ -586,19 +600,37 @@ body.resizing-column * {
   background: var(--bg-panel);
   cursor: default;
 }
-.graph-node.selected,
-.graph-glyph.selected,
+.graph-node:hover {
+  border-color: var(--fg-faint);
+}
+/* The two highlight roles as every pane paints them, a tint and an outline.
+   The tint goes over the box's own background, which would otherwise let the
+   pane's show through. The selected box also takes a ring, which finds it in a
+   large graph. */
+.graph-node.selected {
+  border-color: var(--sel-here-line);
+  background: linear-gradient(var(--sel-here), var(--sel-here)), var(--bg);
+  box-shadow: 0 0 0 3px var(--sel-here);
+}
+.graph-node.linked {
+  border-color: var(--sel-elsewhere-line);
+  background: linear-gradient(var(--sel-elsewhere), var(--sel-elsewhere)), var(--bg);
+}
 .graph-chip.selected {
   background: var(--sel-here);
-  border-color: var(--edge);
+  box-shadow: inset 0 0 0 1px var(--sel-here-line);
 }
-.graph-node.linked,
-.graph-glyph.linked,
 .graph-chip.linked {
   background: var(--sel-elsewhere);
+  box-shadow: inset 0 0 0 1px var(--sel-elsewhere-line);
 }
-.graph-node:hover {
-  background: rgba(127, 127, 127, 0.12);
+.graph-glyph.selected {
+  background: var(--sel-here-line);
+  border-color: var(--sel-here-line);
+}
+.graph-glyph.linked {
+  background: var(--sel-elsewhere-line);
+  border-color: var(--sel-elsewhere-line);
 }
 .tree-children {
   margin-left: 1.1em;
@@ -707,7 +739,7 @@ body.resizing-column * {
   background: none;
   font-family: var(--mono);
   font-size: 11px;
-  color: var(--edge);
+  color: var(--accent);
   cursor: pointer;
   text-align: left;
 }
@@ -721,7 +753,7 @@ body.resizing-column * {
   background: none;
   font-family: var(--mono);
   font-size: 11px;
-  color: var(--edge);
+  color: var(--accent);
   cursor: pointer;
   text-align: left;
 }
@@ -733,22 +765,25 @@ body.resizing-column * {
      - the caret is where the reader clicked;
      - `.cm-sel-node` is the span the click resolved to, in the pane the
        gesture happened in;
-     - `.cm-link-node` is a span some *other* pane traces the same node to,
+     - `.cm-link-node` is a span some other pane traces the same node to,
        which is a different claim and so a different colour rather than the
-       same one fainter. */
+       same one fainter.
+   Each takes its role's tint, and its role's line under the text: a span runs
+   on across lines, and an outline would box every line of it. */
 .cm-sel-node {
   background: var(--sel-here);
   border-radius: 2px;
+  box-shadow: inset 0 -1px 0 var(--sel-here-line);
 }
 .cm-link-node {
   background: var(--sel-elsewhere);
   border-radius: 2px;
-  box-shadow: inset 0 -1px 0 var(--caret);
+  box-shadow: inset 0 -1px 0 var(--sel-elsewhere-line);
 }
 
 /* Source syntax, one rule per Vim group in `editors/highlight-classes.json`
    (`cambraSyntax.ts`, `cssClasses`). Literals share one ink, and keywords
-   another. Types take `--type`, the ink the tree panes give a node's type.
+   another.
    `:=`, `<<`, `<<=` and the lambda `\` are Special: the places a program
    moves a value into a store, a feed or a function body. */
 .cm-cambra-Comment {
@@ -779,7 +814,7 @@ body.resizing-column * {
   font-weight: 600;
 }
 .cm-cambra-Type {
-  color: var(--type);
+  color: var(--syn-type);
 }
 .cm-cambra-PreProc {
   color: var(--syn-special);
@@ -826,7 +861,7 @@ body.resizing-column * {
   color: var(--fg-muted);
   padding: 2px 6px;
   margin-bottom: 2px;
-  border-left: 3px solid var(--sel-elsewhere);
+  border-left: 3px solid var(--sel-elsewhere-line);
   background: var(--bg-header);
   cursor: help;
 }
@@ -834,12 +869,16 @@ body.resizing-column * {
 /* The same two roles the source pane paints, in the same two colours: blue for
    what the reader selected, amber for where the panes trace it. The coding has
    to be one coding — a row lit for a different reason than the span that lit it
-   is the thing that made this unreadable. */
+   is the thing that made this unreadable. A row takes its role's tint and its
+   role's line down the left edge, which joins across a run of rows where an
+   outline would box each one. */
 .tree-row.selected {
   background: var(--sel-here);
+  box-shadow: inset 2px 0 0 var(--sel-here-line);
 }
 .tree-row.linked {
   background: var(--sel-elsewhere);
+  box-shadow: inset 2px 0 0 var(--sel-elsewhere-line);
 }
 .twisty.clickable {
   cursor: pointer;
@@ -997,12 +1036,12 @@ button.live-group-head:hover {
    which is what makes a hue-only ring indistinguishable under dichromacy.
 
    Hues avoid the bands the semantic tokens already own — err/caret 29-86°,
-   node-id/warn, type 155°, edge/sel-here 250-256° — so a chip never reads as an
-   error or a selection. That reserves the whole warm half, and the warm half is
-   what survives colour-vision deficiency, so lightness carries the separation
-   instead of hue. Three of the seven land on Coral Coast's cool family:
-   teal near `--color-lagoon`, ocean near `--color-deep-sea`, slate near
-   `--color-muted`.
+   warn/sel-elsewhere-line, ok/syn-type 155°, accent/sel-here 250-256° — so a
+   chip never reads as an error or a selection. That reserves the whole warm
+   half, and the warm half is what survives colour-vision deficiency, so
+   lightness carries the separation instead of hue. Three of the seven land on
+   Coral Coast's cool family: teal near `--color-lagoon`, ocean near
+   `--color-deep-sea`, slate near `--color-muted`.
 
    Every fill/ink pair clears WCAG 2.2 SC 1.4.3 at 4.5:1 (the chip's text is
    11.96px at normal weight, so the large-text 3:1 allowance does not apply);
@@ -1176,7 +1215,7 @@ button.live-group-head:hover {
   color: var(--fg);
 }
 .edit-status[data-kind="ok"] {
-  color: var(--type);
+  color: var(--ok);
 }
 .edit-status[data-kind="error"] {
   color: var(--err);
@@ -1281,7 +1320,7 @@ button.live-group-head:hover {
 }
 .detail-role {
   min-width: 5em;
-  color: var(--edge);
+  color: var(--role);
 }
 .detail-kind {
   min-width: 6em;

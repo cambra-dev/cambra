@@ -337,15 +337,18 @@ expand/collapse in a tree, and come back blank (the views react to selection
 
     `flattenHighlights` partitions the spans before they become decorations, so
     no offset carries two marks and a colour means its role rather than however
-    many spans landed there. The tree panes carry the same two roles in the
-    same two colours: blue for the nodes that *are* the selection — the anchor
-    and its images — and amber for every node the links reached. A pane can
-    hold no anchor at all (`ExprStmt` is rewritten away by channelize, so a
-    statement has no counterpart downstream) and says so with a
-    `no-anchor-notice` line rather than leaving a pane of amber to read as a
-    fault. There is no active-line highlight: CodeMirror's
-    stock one rendered its own base-theme colour next to the span mark, so two
-    similar blues marked different things.
+    many spans landed there. The tree panes carry the same two roles in the same
+    two colours: blue for the nodes that *are* the selection — the anchor and
+    its images — and amber for every node the links reached. Every pane paints a
+    role as a tint and a line of its hue (`--sel-here-line`,
+    `--sel-elsewhere-line`): under a source span, down a tree row's left edge,
+    and around a graph box or constant; a glyph fills with it. A selected box
+    also takes a ring. A pane can hold no anchor at all (`ExprStmt` is rewritten
+    away by channelize, so a statement has no counterpart downstream) and says
+    so with a `no-anchor-notice` line rather than leaving a pane of amber to
+    read as a fault. There is no active-line highlight: CodeMirror's stock one
+    rendered its own base-theme colour next to the span mark, so two similar
+    blues marked different things.
   - **range selection**: the editor's own selection is the gesture. An
     `updateListener` on `selectionSet` turns `state.selection.main` into a
     `{ kind: "source", from, to }` store selection, so a drag needs no mouse
