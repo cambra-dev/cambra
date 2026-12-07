@@ -335,7 +335,10 @@ store can validate that writer's proposals directly.
 The driver holds one source item and emits a row containing the item and its snapshot. The
 proposal records the snapshot and the versions read by the body. The store serializes validation
 and allocates a commit tick on success. It releases every validated proposal through its writer
-and publishes the latest outcome for each writer in the store snapshot.
+and publishes the latest outcome for each writer in the store snapshot. In a durable run the
+store keeps the morsel in flight until the checkpoint covers its commits. The driver releases
+a committed source item when it reads the outcome. If a body reader still retains the attempt
+row, its release wakes the driver to emit the next pending item.
 
 An outcome notification follows the driver's store subscription and can arrive without a change
 to the commit clock. The driver reads the outcome for its pending item and snapshot. A commit

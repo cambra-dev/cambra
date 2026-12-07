@@ -1171,9 +1171,8 @@ stores:
   each reclaimed position that still holds a carry source and drops the rest. A row the release names
   whole drops every part of its store. The unkeyed part holds the rest of the store's state, which
   changes at nearly every step, so every copy rewrites it. That rest grows with the writers and the
-  levels, not with the keys or the positions: per writer its stale item, its last commit, how far
-  its stream was consumed and whether it is terminal, the commits not yet acknowledged, the seed not
-  yet taken, and a statement per level. A debug build adds the keys a transaction store has
+  levels. Each writer contributes its latest validation outcome, consumed cursor and terminal
+  flag. The store holds its pending seed and a statement per level. A debug build adds the keys it
   reported closed, which grow with the keys.
 
 Every other breaker holds its state as one part: a `Memo` over a record, a variant, a store, a
@@ -1182,40 +1181,19 @@ grows with that collection.
 
 ##### Publishing a commit
 
-A durable run gates each transaction store's publication (`BreakingProducer::gate_publication`). The
-store publishes a commit only once the store's record of the commit is durable: the frontier, the
-values, and every feed inside the transaction, which leaves as a tap on the commit record ([Outputs
-are keyed](#outputs-are-keyed)). It acknowledges the commit to its writer when it publishes it, so
-the drive finishes the item, and releases it from its source, only once the commit is durable. That
-is the order [Checkpoints](#checkpoints) sets for the commit operator's acknowledgement, with the
-store's group batch in the place of the decision's entry, since a run keeps no observation log.
+A durable run gates each transaction store's publication (`BreakingProducer::gate_publication`).
+The store validates proposals against the versions the body read. Each validation releases its
+proposal to the writer, which releases the attempt row. The store records the latest outcome for
+each writer in the same checkpoint group as the writer and driver.
 
-A proposal reads the published frontier, and the engine decides it against every commit, so it goes
-stale where an unpublished commit wrote a key it read. The store tells the writer when it commits a
-decision (`ReaderEvent::CommitPending`), and the writer decides none of the attempts the drive
-emits for that item before the acknowledgement. A decision the writer took before the notice is a
-duplicate, and the store folds it into the pending acknowledgement. The store's record holds the
-commits it has not acknowledged, so a crash between a commit and its acknowledgement keeps the
-commit, and the recovered store acknowledges it once it publishes it.
+A morsel that commits a proposal holds its claim until the group's record is durable. It waits
+outside the breaker operation and the store borrow so the group can finish copying. If storage
+refuses the write, the run ends with that error. Otherwise the morsel publishes the durable tick,
+its values and the corresponding outcomes. Only then can another store morsel validate proposals.
 
-A writer's step that leaves a commit unpublished waits until the store's record is durable, then
-publishes through the tick its borrow decided (`WriterPhase::publish_durable`). The wait is outside
-every borrow of the store, and blocks the step's worker until the commit thread commits the record.
-The writer's batch is queued before the wait, and the wait commits at once every batch queued since
-the last commit, so the batches the writer's step wrote before its own go out with it in one storage
-commit. The redb storage makes that commit durable with one fsync. The batches queued after the
-wait, such as the store's record of the publication, go out with the next writer's wait or once they
-have waited the commit interval.
-
-A store that publishes more wakes its writers and pushes what it states complete to its readers. A
-writer whose final attempt leaves a commit unacknowledged, or a stale item that only a commit not
-yet published can unblock, waits for the store to publish (`WriterPhase::AwaitingPublication`). The
-same step waits, publishes, and queues the final attempt again, so a run ends only once every commit
-is durable.
-
-A holder that only the commit operator's and a transaction writer's releases reach has no gate.
-Those releases acknowledge a commit and finish a position. A transaction drive releases its source
-on acknowledgement. Its checkpoint retains the current attempt and its original source row.
+A matching commit lets the driver release its source item even if a body reader still holds
+the attempt row. That reader's release wakes the driver when the window empties and another
+item is pending. A rejected item keeps its source position and retries at the published frontier.
 
 ##### Recovery
 
@@ -1275,8 +1253,9 @@ The recovery test (`a_run_recovered_from_a_checkpoint_answers_as_one_run` in `pr
 runs programs over a live source through an observer that steps the run at each crash point
 (`Persisting`). A crash point is a morsel or a finish that the coordinator runs, or a drained
 boundary. The in-memory committer holds its batches until the observer flushes them at each step
-or every third step. One run also holds the queue until it can crash with a batch pending. A
-crash keeps the committed batches. The test samples coordinator steps and tries each proper
+or every third step. A store morsel waiting to publish a commit demands a flush as well.
+One run also holds the queue until a crash drops a pending batch. A crash keeps the committed
+batches. The test samples coordinator steps and tries each proper
 prefix of the queue seen there. With one worker the steps repeat, and
 `CAMBRA_EVERY_CRASH_POINT=1` tries every step. With four workers a rerun can reach the same
 step with a different queue or finish before that step. With every row in one pull, a retaining

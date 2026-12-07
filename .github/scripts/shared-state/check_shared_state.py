@@ -196,6 +196,8 @@ EXPECTED_EXCEPTIONS = [
     # `&self` traversal that would let the publisher collect per-producer buffers instead; what
     # crosses it is a rendered row, never a tile passed between operators.
     ("src/interpreter/value_probe.rs", "cell of `Option<ProbeTable>`"),
+    # The run stores the first failure message for the caller to read when the run ends.
+    ("src/interpreter/dispatcher.rs", "cell of `Option<String>`"),
     # Written once at the run's start and read after; what crosses it is the group's handle on its
     # members' captures, never a tile.
     ("src/interpreter/durability/capture.rs", "cell of `Group`"),

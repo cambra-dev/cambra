@@ -225,7 +225,7 @@ impl WorkerPool {
                         preferred = Some(morsel.pipeline);
                         #[cfg(test)]
                         self.count_morsel_claim(dispatcher, &morsel, worker);
-                        self.consume(dispatcher, morsel, &mut reach_seed);
+                        self.consume(dispatcher, morsel, reserved);
                         #[cfg(test)]
                         self.collect_counters();
                     }
@@ -245,6 +245,19 @@ impl WorkerPool {
     fn collect_counters(&self) {
         let mut counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
         *counters += crate::interpreter::commit_operator::RETRIES.with(|c| c.replace(0));
+    }
+
+    /// Queue inputs that releases made ready. Only the coordinator admits them, so workers
+    /// cannot claim one while the drained observer is inspecting the graph.
+    pub(super) fn admit_ready_inputs(&self, dispatcher: &Dispatcher) {
+        for (p, pipeline) in self.pipelines.iter().enumerate() {
+            if let Some(WorkerPipeline::Breaker(target)) = pipeline
+                && let Some(guard) = target.handle.take_ready_input()
+                && dispatcher.states[p].queue.append(&guard)
+            {
+                dispatcher.wake_claimants();
+            }
+        }
     }
 
     pub(super) fn drained(&self, dispatcher: &Dispatcher, generation: &Generation) -> bool {
@@ -267,26 +280,43 @@ impl WorkerPool {
         dispatcher: &Dispatcher,
         morsel: Morsel,
         reach: &mut Reach<'_>,
+        reserved: Option<ReservedStore<'_>>,
     ) {
-        #[cfg(test)]
-        self.count_morsel_claim(dispatcher, &morsel, 0);
-        dispatcher.wake_claimants();
-        self.consume(dispatcher, morsel, reach);
+        let pipeline = morsel.pipeline;
+        if self.admits(pipeline) {
+            #[cfg(test)]
+            self.count_morsel_claim(dispatcher, &morsel, 0);
+            dispatcher.wake_claimants();
+        } else if !matches!(self.pipelines[pipeline.0], Some(WorkerPipeline::Store(..))) {
+            consume_with(dispatcher, reach, morsel);
+            return;
+        }
+        self.consume(dispatcher, morsel, reserved);
     }
 
     /// Consume the morsel, publish any incremental output, then acknowledge the claim.
-    fn consume(&self, dispatcher: &Dispatcher, morsel: Morsel, reach: &mut Reach<'_>) {
+    fn consume(
+        &self,
+        dispatcher: &Dispatcher,
+        morsel: Morsel,
+        reserved: Option<ReservedStore<'_>>,
+    ) {
         let pipeline = morsel.pipeline;
         let target = match self.pipelines[pipeline.0]
             .as_ref()
             .expect("an admitted pipeline")
         {
-            WorkerPipeline::Store(..) => {
+            WorkerPipeline::Store(store, _) => {
                 #[cfg(test)]
                 if let Some(probe) = &dispatcher.store_consume_probe {
                     probe(pipeline);
                 }
-                consume_with(dispatcher, reach, morsel);
+                outside::consume(
+                    store,
+                    dispatcher,
+                    reserved.expect("a store morsel reserves its store"),
+                    morsel,
+                );
                 return;
             }
             WorkerPipeline::Breaker(target) => target,
@@ -697,7 +727,7 @@ mod tests {
             let Next::Morsel(morsel) = dispatcher.try_claim(None) else {
                 panic!("expected a disjoint morsel");
             };
-            workers.consume(&dispatcher, morsel, &mut |_, _| unreachable!());
+            workers.consume(&dispatcher, morsel, None);
         };
         let read_key = |memo: &BreakerHandle, key: u64| {
             let Next::Morsel(morsel) = dispatcher.try_claim(Some(reader)) else {
@@ -924,7 +954,7 @@ mod tests {
         }
         let consume = || {
             let claim = dispatcher.claim_morsel(source_id).unwrap();
-            workers.consume(&dispatcher, claim, &mut |_, _| unreachable!());
+            workers.consume(&dispatcher, claim, None);
         };
         consume();
         let published = dispatcher
@@ -1497,7 +1527,7 @@ mod tests {
                 .claim_morsel(pipeline)
                 .expect("independent field ready");
             assert_eq!(morsel.guard, expected);
-            workers.consume(&dispatcher, morsel, &mut |_, _| unreachable!());
+            workers.consume(&dispatcher, morsel, None);
         };
         let timeout = Duration::from_secs(5);
         let delivered = thread::scope(|threads| {

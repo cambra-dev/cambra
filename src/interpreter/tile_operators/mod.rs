@@ -1903,6 +1903,11 @@ pub use crate::interpreter::durability::Issued;
 ///
 /// [`consume_impl`]: Self::consume_impl
 pub trait Breaker {
+    /// Take an input that became ready between consumes. The coordinator asks before it waits.
+    fn take_ready_input(&self) -> Option<TileGuard> {
+        None
+    }
+
     /// Whether morsels naming disjoint regions of the input may run this breaker's consume at
     /// once. The dispatcher runs a morsel beside others only where the input is also keyed by
     /// ordered keys (`src/interpreter/design-dispatcher.md`, "Shared native pipeline execution").
@@ -2086,6 +2091,21 @@ pub trait BreakingProducer: TileProducer + Breaker + Checkpointed {
     /// releases a validated proposal and the writer releases the attempt row. A durable run
     /// leaves holders reached only by such releases ungated (`docs/durability.md`, "Checkpoints").
     fn releases_acknowledge(&self) -> bool {
+        false
+    }
+
+    /// Whether this breaker publishes commits and has no publication gate
+    /// ([`gate_publication`](Self::gate_publication)). `false` for a breaker that publishes no
+    /// commits.
+    fn publishes_ungated(&self) -> bool {
+        false
+    }
+
+    /// Gate this breaker's publication, where it publishes commits: from now on it publishes a
+    /// commit only once the store's record that holds it is durable, when the committing writer has
+    /// waited for that record (`CommitProducer::publish_through`). Answers whether it gated one: a
+    /// breaker that publishes no commits answers `false`.
+    fn gate_publication(&self) -> bool {
         false
     }
 }
