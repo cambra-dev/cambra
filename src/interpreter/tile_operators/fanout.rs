@@ -435,6 +435,34 @@ impl Store {
         })
     }
 
+    /// Wait until a durable record holds the store's group as every borrow ended before the call
+    /// left it. A store outside a durable run waits for nothing. Where a borrow's copy of the group
+    /// was deferred, this borrows the store again until a borrow's copy is not. Answers the
+    /// refusal of the durable run's committer where it has refused a write.
+    pub(crate) fn wait_durable(
+        &self,
+        _: &crate::interpreter::dispatcher::outside::OutsideOperations,
+    ) -> Result<(), crate::interpreter::durability::CheckpointError> {
+        let Some(capture) = self
+            .producer
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .base()
+            .capture
+            .get()
+            .cloned()
+        else {
+            return Ok(());
+        };
+        while !capture.wait_durable()? {
+            // A member's operation in flight deferred the copy, or another thread's copy of the
+            // group is running; either ends within its operation.
+            drop(self.write());
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+
     fn release(&self, issued: &Issued, guard: TileGuard) {
         let mut pending = self.pending.write().unwrap_or_else(PoisonError::into_inner);
         match pending.release.last_mut() {
@@ -553,7 +581,6 @@ pub(crate) struct StoreBorrow<'a> {
 }
 
 impl<'a> StoreBorrow<'a> {
-    #[cfg(test)]
     pub(crate) fn issued(&self) -> Issued {
         Issued::for_operation(self.operation.as_ref())
     }
