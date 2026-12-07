@@ -1103,8 +1103,10 @@ holds under `Part::Unkeyed`. The storage holds each part as its own record under
 and the guards it released to its inputs are records of their own (`CheckpointKey::Identity`,
 `CheckpointKey::Released`): a copy writes the identity only where it writes every part, and the
 released guards only where they moved. A copy writes each part it changes in place and deletes each
-part the breaker dropped, so the storage holds one record per part the breaker holds, and recovery
-installs the unkeyed part and every keyed part (`Checkpointed::restore_parts`).
+part the breaker dropped, so the storage holds one record per part the breaker holds. Recovery
+decodes the unkeyed part and every keyed part of every breaker (`Checkpointed::decode_parts`)
+before it installs any (`Checkpointed::install_parts`), so a part that does not decode refuses the
+start and leaves every breaker as compiled.
 
 A copy of a touched breaker asks it what changed (`Checkpointed::take_changes`): the keys it added
 or replaced, the keys it dropped, the filters that name more keys it dropped, and whether the
@@ -1208,10 +1210,12 @@ breaker's inputs at the guards its record holds, and then releases each root at 
 A breaker's only identity across compilations is its position in a walk of the graph, checked
 against its kind, tiling and input roles. A constructor's tag encodes its declaration as a
 fingerprint of the declaration's content, so a checkpoint decodes in another process that compiled
-the same text. The start checks the identity of every recorded breaker before installing the first
-record. A transaction store's consumed cursor identifies the latest proposal it validated for each
-writer. If the store has consumed the step, the writer still holds it, and the store has yet to
-release it, the driver retries the corresponding current attempt from its retained source row.
+the same text. Before installing the first record, the run checks each breaker's identity, decodes
+all its parts, and checks that every input has a released guard that fits its tiling.
+
+A transaction store's consumed cursor identifies the latest proposal it validated for each writer.
+If the store has consumed the step, the writer still holds it, and the store has yet to release
+it, the driver retries the corresponding current attempt from its retained source row.
 A body still waiting for input and a proposal still waiting for validation keep their snapshot.
 
 Recovery releases each holder through the replayed releases of breakers and roots alone, and
