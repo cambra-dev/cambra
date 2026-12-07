@@ -1472,15 +1472,7 @@ fn guard_at_field(tiling: &Tiling, name: &str, guard: TileGuard) -> TileGuard {
                         .map(|arm| at_field(tiling, name, arm, under_keys))
                         .collect(),
                 ),
-                keys @ TileGuard::Function(FunctionGuard::Domain(_)) => {
-                    let field = select_field_tiling(codomain, name).empty_guard();
-                    TileGuard::flatten_or(vec![
-                        keys,
-                        TileGuard::Function(FunctionGuard::Codomain(Box::new(at_field(
-                            codomain, name, field, true,
-                        )))),
-                    ])
-                }
+                keys @ TileGuard::Function(FunctionGuard::Domain(_)) => keys,
                 other => unreachable!("a collection's guard is a function guard, got {other:?}"),
             },
             Tiling::Record(fields) => {
@@ -1504,6 +1496,17 @@ fn guard_at_field(tiling: &Tiling, name: &str, guard: TileGuard) -> TileGuard {
             other => unreachable!("SelectField's input holds a record, got {other}"),
         }
     }
+    // A qualified field guard can also name a whole enclosing position.
+    let guard = if tiling.is_data_function()
+        && !matches!(guard, TileGuard::Function(FunctionGuard::Domain(_)))
+    {
+        if guard.is_empty() {
+            return tiling.empty_guard();
+        }
+        TileGuard::flatten_or(vec![guard])
+    } else {
+        guard
+    };
     at_field(tiling, name, guard, false)
 }
 
@@ -1572,11 +1575,6 @@ impl TileOperator for SelectField {
         // An intent may only widen on its way upstream, so the input is asked for all of
         // it. [`guard_at_field`] narrows, which is sound for a release and not here.
         let input_tiling = self.input.tiling();
-        let selects_from_key = input_tiling.is_data_function()
-            && self.input.result_correlation().is_some_and(|path| {
-                path.iter()
-                    .all(|step| matches!(step, TilePathStep::Record(_)))
-            });
         let input_producer =
             self.input
                 .clone()
@@ -1591,7 +1589,6 @@ impl TileOperator for SelectField {
             ),
             input: input_producer,
             name: self.name.clone(),
-            selects_from_key,
         })
     }
 
@@ -1619,28 +1616,6 @@ struct SelectFieldProducer {
     base: ProducerBase,
     input: Box<dyn TileProducer>,
     name: SmolStr,
-    /// The selected value is copied from a row key, whose components are indivisible upstream.
-    selects_from_key: bool,
-}
-
-impl SelectFieldProducer {
-    fn at_field(&self, guard: TileGuard) -> TileGuard {
-        let input = self.input.tiling();
-        if self.selects_from_key {
-            if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
-                return guard;
-            }
-            let positions = crate::interpreter::tiling::through_shared_levels(
-                guard.clone(),
-                input.levels(),
-                input,
-            );
-            if guard.is_universal() || guard.is_empty() || guard == positions {
-                return positions;
-            }
-        }
-        guard_at_field(input, &self.name, guard)
-    }
 }
 
 impl TileProducer for SelectFieldProducer {
@@ -1713,7 +1688,7 @@ impl TileProducer for SelectFieldProducer {
         if let Some(dropped) = dropped {
             #[cfg(debug_assertions)]
             self.base.authorize_release(&dropped);
-            let at_field = self.at_field(dropped);
+            let at_field = guard_at_field(self.input.tiling(), &self.name, dropped);
             self.dropped_rows.remember(at_field);
         }
         // A row is complete for this field once the field's value is, where the input states a
@@ -1740,7 +1715,7 @@ impl TileProducer for SelectFieldProducer {
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
         self.dropped_rows.release_to(&*self.input);
-        let released = self.at_field(obsolete_guard);
+        let released = guard_at_field(self.input.tiling(), &self.name, obsolete_guard);
         self.input.release(released);
     }
 }
@@ -2423,11 +2398,17 @@ mod tests {
         );
     }
 
-    /// Finishing one row releases that record, including its unused collection field, and
-    /// leaves the other rows available for the next morsel.
+    /// Releasing a whole row leaves all sibling fields at the remaining rows available.
     #[test]
     fn small_morsels_release_only_the_selected_records_rows() {
-        let input_tiling = record_under_a_level();
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let input_tiling = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::Record(HashMap::from([
+                ("a".into(), scalar.clone()),
+                ("b".into(), scalar),
+            ])),
+        );
         let (spy, log) = ReleaseSpy::new(
             Tile::Scalar(ColumnValue::Ints(vec![])),
             input_tiling.clone(),
@@ -2438,16 +2419,20 @@ mod tests {
             base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &output_tiling),
             input: Box::new(spy),
             name: "a".into(),
-            selects_from_key: false,
         };
         let rows = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
             0,
         ))));
         producer.release(rows.clone());
+        let same_row_at_field =
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Scalar(
+                Predicate::qualified(Predicate::at_or_below(Value::UInt(0)), Predicate::True),
+            ))));
+        producer.release(same_row_at_field);
         assert!(producer.base().local_release.get().is_none());
         assert_eq!(
             *log.read().unwrap_or_else(PoisonError::into_inner),
-            vec![rows]
+            vec![rows.clone(), rows]
         );
     }
 
@@ -2541,7 +2526,6 @@ mod tests {
             base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
             input: Box::new(spy),
             name: "xs".into(),
-            selects_from_key: false,
         };
         producer.read_in_pipeline(producer.tiling().universal_guard());
         assert!(
@@ -2604,7 +2588,6 @@ mod tests {
             base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
             input: Box::new(TestTileProducer::new(input, input_tiling.clone())),
             name: "a".into(),
-            selects_from_key: false,
         };
         let out = producer.read_in_pipeline(producer.tiling().universal_guard());
         let Tile::DataFunction {
@@ -2657,7 +2640,6 @@ mod tests {
             base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
             input: Box::new(input),
             name: "a".into(),
-            selects_from_key: false,
         };
         let mut stated = || {
             let out = producer.read_in_pipeline(producer.tiling().universal_guard());
@@ -4235,7 +4217,6 @@ mod projection_tests {
                 base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &ints()),
                 input: Box::new(input),
                 name: SmolStr::new("amount"),
-                selects_from_key: false,
             },
             pulled,
         )
@@ -4287,7 +4268,6 @@ mod projection_tests {
                     base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &ints()),
                     input: Box::new(input),
                     name: SmolStr::new("a"),
-                    selects_from_key: false,
                 },
                 pulled,
             )
