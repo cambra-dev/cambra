@@ -273,7 +273,7 @@ Tiles use predicates to state domain completeness; guards use them to select reg
 | `False` | No values. Empty predicate; annihilator under `intersect`. |
 | `Intervals(IntervalSet<Value>)` | A scalar key's admitted values, clamped to the type's range. `Predicate::at_or_below(v)` builds the prefix `≤ v`, the upper-bound streaming signal, and `Predicate::below(v)` the strict one. Never built over records. |
 | `Record(fields)` | A componentwise predicate over a record key: one predicate per field, with AND semantics. |
-| `Or(arms)` | Union of the arms' regions. `flatten_or` removes nested `Or` nodes, joins two `Intervals` arms into one, and joins pairs of componentwise arms where possible. |
+| `Or(arms)` | Union of the arms' regions. `flatten_or` removes nested `Or` nodes, joins two `Intervals` arms into one, joins compatible componentwise arms, and removes contained arms. When an operation keeps normalized arms, only new, clipped, or merged arms need checking. |
 | `Qualified { enclosing, here }` | Keys admitted by `here` under paths admitted by `enclosing`. See [Qualified predicates](#qualified-predicates). |
 | `Union { tags, rest }` | Predicate for each named tag of an `Extent::Union`; Boolean `rest` applies to every unnamed tag. |
 
@@ -406,7 +406,8 @@ transformation can attribute completeness to a different row and violate
 
 A componentwise predicate is a product of regions: a key is admitted when every component is
 admitted. `Componentwise` in `tiling/predicate.rs` implements this algebra for record fields
-in name order and for the `(enclosing, here)` components of a qualified predicate.
+by borrowing their maps, and for the `(enclosing, here)` components of a qualified predicate.
+Only the difference staircase sorts record fields by name.
 
 | Operation | Rule |
 | --- | --- |
@@ -418,7 +419,8 @@ in name order and for the `(enclosing, here)` components of a qualified predicat
 Subtracting every component independently into one product is incorrect: it would discard
 `(1, 0)` when subtracting `{1} × {1}`. The difference steps retain it.
 `flatten_or` repeatedly joins compatible pairs, which coalesces adjacent rows with the same
-remaining components. It does not find every possible product representation: three or more
+remaining components. An incremental union rechecks new, clipped, or merged arms against the
+other survivors. Unchanged arms were already normalized against each other. It does not find every possible product representation: three or more
 arms can jointly cover one product even when no pair combines.
 
 A **prefix** of a lexicographic order is a staircase of componentwise predicates: `≤ (𝑎, 𝑏)` is
