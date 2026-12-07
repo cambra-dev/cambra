@@ -1390,14 +1390,16 @@ impl Tile {
             kept += (from..to).filter(|&k| mask[k]).count();
         }
         let survivors: Vec<usize> = (0..domain.len()).filter(|&k| mask[k]).collect();
-        let mut moved = BitSet::new();
-        for (to, from) in survivors.iter().enumerate() {
-            if deleted.contains(*from) {
-                moved.insert(to);
+        if !deleted.is_empty() {
+            let mut moved = BitSet::new();
+            for (to, from) in survivors.iter().enumerate() {
+                if deleted.contains(*from) {
+                    moved.insert(to);
+                }
             }
+            *deleted = moved;
         }
         **domain = domain.select_indices(survivors.iter().copied(), survivors.len());
-        *deleted = moved;
         *row_starts = new_starts;
         codomain.retain_rows(mask);
     }
