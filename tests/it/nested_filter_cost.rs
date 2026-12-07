@@ -55,3 +55,58 @@ fn nested_filtered_comprehensions_stay_linear() {
          level's source is being copied into the types that read it"
     );
 }
+
+fn bag_chain(depth: usize, reads_twice: bool) -> String {
+    use std::fmt::Write;
+    let mut code = String::from(indoc::indoc! {"
+        type Bag = List(Int)
+        def f(k):
+            b0 = Bag::new(box([v * k for v in [1, 2]]))
+    "});
+    for i in 1..=depth {
+        let previous = i - 1;
+        let addend = if reads_twice {
+            format!("sum(b{previous}.extract())")
+        } else {
+            "1".to_string()
+        };
+        writeln!(
+            code,
+            "    b{i} = Bag::new(box([x + {addend} for x in b{previous}.extract()]))"
+        )
+        .unwrap();
+    }
+    writeln!(code, "    [z + 1 for z in b{depth}.extract()]\nsum(f(1))").unwrap();
+    code
+}
+
+fn inferred_tree_and_held_size(code: &str) -> usize {
+    fn size(expr: &Expr, seen: &mut std::collections::HashSet<*const Expr>) -> usize {
+        let mut n = 1;
+        expr.walk_children(|c| n += size(c, seen));
+        expr.walk_held_terms(&mut |term| {
+            if seen.insert(std::rc::Rc::as_ptr(term)) {
+                n += size(term, seen);
+            }
+        });
+        n
+    }
+    let loaded = cambra::ccl::load::LoadedProgram::test(code);
+    let expr = compile_to(&loaded, Phase::Infer).expect("the program infers");
+    size(&expr, &mut std::collections::HashSet::new())
+}
+
+// Substitution duplicates the definition a projected witness holds. A definition binding in
+// types must keep both reads through a binder sharing that definition.
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
+#[should_panic(expected = "Bag chain grows faster than linearly")]
+fn bag_chain_inferred_size_is_not_linear_yet(#[case] reads_twice: bool) {
+    let short = inferred_tree_and_held_size(&bag_chain(1, reads_twice));
+    let long = inferred_tree_and_held_size(&bag_chain(2, reads_twice));
+    assert!(
+        long <= 2 * short,
+        "Bag chain grows faster than linearly: {short} to {long}"
+    );
+}
