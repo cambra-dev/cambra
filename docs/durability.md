@@ -1206,10 +1206,8 @@ same step waits, publishes, and queues the final attempt again, so a run ends on
 is durable.
 
 A holder that only the commit operator's and a transaction writer's releases reach has no gate.
-Those releases acknowledge a commit and finish a position, which a gate would delay until the next
-pass. The drive holds no gate either: reclaiming a row releases nothing upstream, and a recovered
-drive emits an attempt again for every item it has not finished, so a reader whose durable record
-needs a reclaimed row reads it again.
+Those releases acknowledge a commit and finish a position. A transaction drive releases its source
+on acknowledgement. Its checkpoint retains the current attempt and its original source row.
 
 ##### Recovery
 
@@ -1218,17 +1216,27 @@ breaker's inputs at the guards its record holds, and then releases each root at 
 A breaker's only identity across compilations is its position in a walk of the graph, checked
 against its kind, tiling and input roles. A constructor's tag encodes its declaration as a
 fingerprint of the declaration's content, so a checkpoint decodes in another process that compiled
-the same text. Every breaker's record is checked before any breaker is restored: its parts decode,
-and it holds one released guard per input, over that input's tiling. A record that fails either
-check refuses the start and leaves every breaker as compiled.
+the same text. The start checks the identity of every recorded breaker before installing the first
+record. A transaction store's consumed cursor identifies the latest proposal it validated for each
+writer. If the store has consumed the step, the writer still holds it, and the store has yet to
+release it, the driver retries the corresponding current attempt from its retained source row.
+A body still waiting for input and a proposal still waiting for validation keep their snapshot.
 
-Recovery releases each holder through the replayed releases of breakers and roots alone. A
-non-breaker's release from state it built on a pull has no record: a row its input deleted, a field
-of a pair a `Zip` emitted, or a `Converse` group by value. A recovered holder can therefore keep a
-region its gate passed on before the crash, until a later release covers it. A `Converse` releases
-such a region again at its first release after a pull that reads it. The module documentation of
-`src/interpreter/durability/mod.rs` names a run where no breaker's or root's release covers a
-`Converse` release.
+Recovery releases each holder through the replayed releases of breakers and roots alone, and
+through each restored store's publication. A store's publication widens the release of its
+current-value slots, and no record holds a slot's release. The restore's publication names each
+complete row's history strictly below its restored frontier, which an ordinary publication leaves
+out (`Cycle::publish_restored`). The publications while the row ran released the history below
+their own frontiers before the crash, and the restored frontier is at least each of them, so the
+restore covers what they released. The history between those frontiers and the restored one is
+released besides, and no current-value reader reads it: the reader reads the frontier, and the
+store keeps each key's carry source. A row an input deleted is stated complete or withheld in the
+input's answer, so a consumer's release names it (`compact_answer`). A non-breaker's release from
+state it built on a pull has no record: a `Converse` group by value. A recovered holder can
+therefore keep a region its gate passed on before the crash, until a later release covers it. A
+`Converse` releases such a region again at its first release after a pull that reads it. The
+module documentation of `src/interpreter/durability/mod.rs` names a run where no breaker's or
+root's release covers a `Converse` release.
 
 A breaker's record can be older than its reader's, since each breaker's record is copied on its own.
 A `RekeySorted` recovered from such a record reads a row again under a key that its reader's

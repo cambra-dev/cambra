@@ -1293,7 +1293,7 @@ impl MapResultToConstProducer {
         }
         // Each row is rebuilt from the input and the constant on every pull, so what a
         // consumer has released beneath a row still open comes back unless it is left out.
-        output.remove_guarded(self.obsolete_guard().clone());
+        output.remove_guarded(self.reclaimed_guard().clone());
         output
     }
 }
@@ -1617,7 +1617,7 @@ impl MapResultWithSourceProducer {
         let Some(held) = &mut *held else {
             return everywhere;
         };
-        let released = &self.obsolete_guard();
+        let released = &self.reclaimed_guard();
         let freed = everywhere.union(&held.releasable(released, remainder));
         held.reclaim(released);
         freed
@@ -1625,10 +1625,12 @@ impl MapResultWithSourceProducer {
 }
 
 impl MapResultWithSourceProducer {
-    /// The accumulated release in the input's coordinates.
+    /// The accumulated release in the input's coordinates, less what a release gate still holds:
+    /// a source key is released only once a durable checkpoint covers its release
+    /// (`crate::interpreter::durability`).
     fn released_input_region(&self) -> TileGuard {
         crate::interpreter::tiling::through_shared_levels(
-            self.obsolete_guard(),
+            self.reclaimed_guard(),
             self.input.tiling().levels(),
             self.input.tiling(),
         )
@@ -1722,12 +1724,15 @@ impl TileProducer for MapResultWithSourceProducer {
         let mut input_tile = self.input.get(projection.guard(self.input.tiling()));
         // Another claim can release a source row while the input is being pulled. Read the
         // accumulated release with the source pinned, then look up only the surviving rows.
+        // The cut is the reclaimed region: a path whose release a gate still holds stays in the
+        // held paths below, so its source key is not freed before a checkpoint covers the
+        // release. The `get` wrapper cuts the held region from the answer.
         let source = self.source.read().unwrap_or_else(PoisonError::into_inner);
-        let obsolete = self.obsolete_guard();
-        if !obsolete.is_empty() {
+        let reclaimed = self.reclaimed_guard();
+        if !reclaimed.is_empty() {
             let input = self.input.tiling();
             input_tile.remove_guarded(crate::interpreter::tiling::through_shared_levels(
-                obsolete,
+                reclaimed,
                 input.levels(),
                 input,
             ));
@@ -1754,7 +1759,7 @@ impl TileProducer for MapResultWithSourceProducer {
                     true
                 }
             };
-            held.as_mut().unwrap().reclaim(&self.obsolete_guard());
+            held.as_mut().unwrap().reclaim(&self.reclaimed_guard());
         }
         let values_at = CurryLevel::values_of(self.input.tiling());
         let keys = input_tile.values_at_mut(values_at).take();
@@ -1772,10 +1777,14 @@ impl TileProducer for MapResultWithSourceProducer {
         // What the accumulated release frees grows with the keys the input settles, so a pull that
         // settles more applies the release again, as the next release would. A producer released
         // before it read anything frees its rows here.
-        if settled_grew && !self.obsolete_guard().is_empty() {
+        if settled_grew && !self.reclaimed_guard().is_empty() {
             self.release_source_rows(&self.released_input_region());
         }
         input_tile
+    }
+
+    fn holding(&self) -> Holding {
+        Holding::ReleasesASource
     }
 
     fn release_impl(&self, _obsolete_guard: TileGuard) {
@@ -3697,6 +3706,46 @@ mod tests {
         );
         producer.release(beneath_rows(both_rows(), point(20)));
         assert!(agreed().contains(&Value::UInt(20)), "{:?}", agreed());
+    }
+
+    /// A gated map keeps a source key whose release its gate holds, though the release arrived
+    /// before the first pull: the pull keeps the key's paths among the held ones, so the gate's
+    /// passing on another key's release frees that key alone.
+    #[test]
+    fn a_gated_release_before_the_first_pull_frees_no_key_the_gate_holds() {
+        use crate::interpreter::durability::{ReleaseGate, as_issued};
+        let point = |v: u64| Predicate::point(Value::UInt(v));
+        let (mut producer, agreed, _, _) =
+            map_over_source_keys(&[10, 20], Predicate::True, Predicate::False);
+        let gate = Arc::new(ReleaseGate::new(producer.tiling().empty_guard()));
+        assert!(producer.base().release_gate.set(gate.clone()).is_ok());
+        as_issued(vec![1], || {
+            producer.release(beneath_rows(both_rows(), point(20)));
+        });
+        as_issued(vec![2], || {
+            producer.release(beneath_rows(both_rows(), point(10)));
+        });
+        let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+        let freed = agreed();
+        assert!(
+            !freed.contains(&Value::UInt(10)) && !freed.contains(&Value::UInt(20)),
+            "the gate holds both releases: {freed:?}"
+        );
+        let passed = gate
+            .durable(|token| token == 1)
+            .expect("the first release is covered");
+        producer.release_past_gate(passed);
+        let freed = agreed();
+        assert!(freed.contains(&Value::UInt(20)), "{freed:?}");
+        assert!(
+            !freed.contains(&Value::UInt(10)),
+            "the gate still holds 10: {freed:?}"
+        );
+        let passed = gate
+            .durable(|_| true)
+            .expect("the second release is covered");
+        producer.release_past_gate(passed);
+        assert!(agreed().contains(&Value::UInt(10)), "{:?}", agreed());
     }
 
     /// A pull whose answer states more applies the accumulated release again: once a later
