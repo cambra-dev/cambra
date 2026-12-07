@@ -1,6 +1,7 @@
 //! Scalar values produced during interpretation: [`Value`] and the
 //! [`FunctionDef`] descriptor for built-in computable functions.
 
+use crate::interpreter::types::canonical;
 use std::{cmp::Ordering, collections::HashMap, hash::Hash};
 
 use intervalsets::Side;
@@ -377,7 +378,7 @@ pub enum Value {
     /// A function value (collection of bindings)
     Function(Vec<FuncBinding>),
     /// A record value
-    Record(HashMap<SmolStr, Value>),
+    Record(#[serde(serialize_with = "canonical::map_by_key")] HashMap<SmolStr, Value>),
     /// A compiled function, which has no encoding: a checkpoint holding one fails to encode
     /// ([`checkpoint::encode`](crate::interpreter::tile_operators::checkpoint::encode)).
     ComputableFunction(#[serde(with = "no_encoding")] FunctionDef),
