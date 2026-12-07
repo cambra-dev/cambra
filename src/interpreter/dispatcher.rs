@@ -35,6 +35,7 @@ use crate::interpreter::{
     Consumer, Extent, Predicate, Projection, SharedConsumer, TileGuard, Value,
 };
 
+pub(crate) mod outside;
 mod plan;
 mod workers;
 
@@ -427,6 +428,11 @@ pub struct Dispatcher {
     unfinished: AtomicUsize,
     /// The run's shutdown state, shared by claimants and publishers.
     run_state: AtomicU8,
+    /// Why an operator failed the run without a panic, the first reason given
+    /// ([`fail_with`](Self::fail_with)).
+    // shared-state-ok: the run's failure reason, which an operator writes once and the run reads
+    // when it ends; what crosses it is a message, never a tile.
+    failure: Mutex<Option<String>>,
     signal: Arc<DispatchSignal>,
     /// What the workers did, each event recorded before the change that lets a later event happen.
     #[cfg(test)]
@@ -554,6 +560,7 @@ impl Dispatcher {
             states,
 
             run_state: AtomicU8::new(RunState::Running as u8),
+            failure: Mutex::new(None),
             signal: Arc::default(),
             #[cfg(test)]
             events: Mutex::new(Vec::new()),
@@ -1444,6 +1451,25 @@ impl Dispatcher {
         self.run_state
             .store(RunState::Failed as u8, Ordering::SeqCst);
         self.advance();
+    }
+
+    /// End the run as [`fail`](Self::fail) does, for `why`, which the run answers as its error
+    /// ([`failure`](Self::failure)). An operator that cannot go on, such as a sink whose write
+    /// failed, fails the run here rather than by a panic. The first reason given is kept.
+    pub(crate) fn fail_with(&self, why: String) {
+        self.failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(why);
+        self.fail();
+    }
+
+    /// Why an operator failed the run ([`fail_with`](Self::fail_with)), `None` where none did.
+    pub(crate) fn failure(&self) -> Option<String> {
+        self.failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     #[cfg(test)]

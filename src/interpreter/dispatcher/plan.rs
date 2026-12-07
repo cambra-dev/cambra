@@ -272,6 +272,8 @@ pub trait RunObserver {
     fn polled(&mut self) {}
     /// No package or finish is claimed and incomplete, and none is claimable. `changed` says
     /// whether the pass notified a pipeline or closed one. `Break` ends the run here.
+    ///
+    /// A durable run's observer reads the committer's refusal here (`DurableRun::failure`).
     fn drained(&mut self, changed: bool) -> ControlFlow<()>;
     /// The coordinator has released the operator after running a package or finish. Workers may
     /// still hold operators. A crash test can interrupt the run here.
@@ -652,11 +654,15 @@ fn run_targets(
         WorkerPool::join(threads);
         let done = coordinator.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
         assert!(
-            !dispatcher.has_failed(),
-            "a run fails only by a panic, which the coordinator or a worker resumes"
+            !dispatcher.has_failed() || dispatcher.failure().is_some(),
+            "a failed run records the operator's error or resumes the panic that stopped it"
         );
         done
     });
+    if let Some(failed) = dispatcher.failure() {
+        unplace(&planner.placements, targets);
+        return Err(Refused(failed));
+    }
     #[cfg(test)]
     workers.hand_over_counters();
     #[cfg(test)]
@@ -760,12 +766,7 @@ fn claim_until_quiescent(
         };
         match next {
             Next::Package(package) => {
-                let pipeline = package.pipeline;
-                if workers.admits(pipeline) {
-                    workers.consume_on_coordinator(dispatcher, package, &mut claim_reach);
-                } else {
-                    consume_with(dispatcher, &mut claim_reach, package);
-                }
+                workers.consume_on_coordinator(dispatcher, package, &mut claim_reach);
                 stepped();
             }
             Next::Finish { pipeline } => {
@@ -828,7 +829,7 @@ fn unplace(placements: &[Vec<Placement>], targets: &[RunTarget]) {
     }
 }
 
-/// Why the planner refuses a program before any pipeline runs.
+/// Why planning refused the program or an operator stopped the run.
 #[derive(Debug)]
 pub struct Refused(String);
 

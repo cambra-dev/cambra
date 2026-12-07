@@ -1182,28 +1182,20 @@ the drive finishes the item, and releases it from its source, only once the comm
 is the order [Checkpoints](#checkpoints) sets for the commit operator's acknowledgement, with the
 store's group batch in the place of the decision's entry, since a run keeps no observation log.
 
-A proposal reads the published frontier, and the engine decides it against every commit, so it goes
-stale where an unpublished commit wrote a key it read. The store tells the writer when it commits a
-decision (`ReaderEvent::CommitPending`), and the writer decides none of the attempts the drive
-emits for that item before the acknowledgement. A decision the writer took before the notice is a
-duplicate, and the store folds it into the pending acknowledgement. The store's record holds the
-commits it has not acknowledged, so a crash between a commit and its acknowledgement keeps the
-commit, and the recovered store acknowledges it once it publishes it.
+A proposal carries the frontier the drive read when it emitted the attempt. The store validates
+one package at a time. If a later commit wrote a key that the proposal read, the store rejects
+the proposal and the drive retries the retained item against the published frontier.
 
-A writer's step that leaves a commit unpublished waits until the store's record is durable, then
-publishes through the tick its borrow decided (`WriterPhase::publish_durable`). The wait is outside
-every borrow of the store, and blocks the step's worker until the commit thread commits the record.
-The writer's batch is queued before the wait, and the wait commits at once every batch queued since
-the last commit, so the batches the writer's step wrote before its own go out with it in one storage
-commit. The redb storage makes that commit durable with one fsync. The batches queued after the
-wait, such as the store's record of the publication, go out with the next writer's wait or once they
-have waited the commit interval.
+A store package that commits a proposal records its tick and a pending acknowledgement in the
+store's group. The package keeps its claim while it waits for that record to become durable.
+The wait holds no breaker operation or store borrow, so the group can finish copying. The
+committer flushes the batches queued so far. A storage refusal ends the run with its error.
 
-A store that publishes more wakes its writers and pushes what it states complete to its readers. A
-writer whose final attempt leaves a commit unacknowledged, or a stale item that only a commit not
-yet published can unblock, waits for the store to publish (`WriterPhase::AwaitingPublication`). The
-same step waits, publishes, and queues the final attempt again, so a run ends only once every commit
-is durable.
+Once the record is durable, the package publishes through that tick, acknowledges the proposal
+to its writer, and delivers the store's progress to its readers. The next store package can then
+validate another proposal. If the run crashes after the commit is durable and before the writer
+receives the acknowledgement, recovery delivers the recorded acknowledgement to the writer
+before the drive resumes.
 
 A holder that only the commit operator's and a transaction writer's releases reach has no gate.
 Those releases acknowledge a commit and finish a position. A transaction drive releases its source
@@ -1262,8 +1254,9 @@ The recovery test (`a_run_recovered_from_a_checkpoint_answers_as_one_run` in `pr
 runs programs over a live source through an observer that steps the run at each crash point
 (`Persisting`). A crash point is a package or a finish that the coordinator runs, or a drained
 boundary. The in-memory committer holds its batches until the observer flushes them at each step
-or every third step. One run also holds the queue until it can crash with a batch pending. A
-crash keeps the committed batches. The test samples coordinator steps and tries each proper
+or every third step. A store package waiting to publish a commit demands a flush as well.
+One run also holds the queue until a crash drops a pending batch. A crash keeps the committed
+batches. The test samples coordinator steps and tries each proper
 prefix of the queue seen there. With one worker the steps repeat, and
 `CAMBRA_EVERY_CRASH_POINT=1` tries every step. With four workers a rerun can reach the same
 step with a different queue or finish before that step. With every row in one pull, a retaining

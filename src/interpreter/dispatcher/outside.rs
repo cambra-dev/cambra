@@ -1,0 +1,107 @@
+//! A store package owns its claim until its durable decisions have been published.
+
+use super::{Dispatcher, Reach, WorkPackage};
+use crate::interpreter::tile_operators::StoreCell;
+
+/// A package can wait for storage after its breaker operation and store borrow have ended.
+/// Waiting inside either would keep the checkpoint needed for publication from completing.
+pub(crate) struct OutsideOperations(());
+
+pub(super) fn consume(
+    store: &StoreCell,
+    dispatcher: &Dispatcher,
+    reach: &mut Reach<'_>,
+    package: WorkPackage,
+) {
+    let pipeline = package.pipeline;
+    let mut pushes = dispatcher.pushes(pipeline);
+    let mut through = None;
+    reach(pipeline, &mut |breaker, input| {
+        package.consume(breaker, input, &mut pushes);
+        through = breaker
+            .as_producer()
+            .and_then(|producer| producer.as_transaction_store())
+            .and_then(|transaction| transaction.unpublished_through());
+    });
+    if let Some(through) = through {
+        if let Err(refused) = store.wait_durable(&OutsideOperations(())) {
+            dispatcher.fail_with(refused.to_string());
+            return;
+        }
+        let held = store.write();
+        let transaction = held
+            .as_transaction_store()
+            .expect("only a transaction store holds unpublished commits");
+        if transaction.publish_through(through) {
+            transaction.push_store(&mut pushes);
+            dispatcher.states[pipeline.0].retire_if_complete(transaction);
+        }
+    }
+    pushes.acknowledge(package);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interpreter::dispatcher::{InputId, Next, PipelineId, in_a_run};
+    use crate::interpreter::{FunctionGuard, Predicate, TileGuard, Value};
+
+    #[test]
+    fn a_store_package_holds_its_claim_until_the_checkpoint_is_durable() {
+        let (writer, waiting, release) = crate::interpreter::durability::blocked_storage();
+        crate::interpreter::commit_operator::with_two_ready_proposals(writer, |store| {
+            let id = PipelineId(0);
+            let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
+            dispatcher.order(id);
+            for k in 0..2 {
+                dispatcher.queue_for(
+                    id,
+                    &TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(k)))),
+                );
+            }
+            let Next::Package(first) = dispatcher.try_claim(None) else {
+                panic!("the first validation is ready")
+            };
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    in_a_run(|| {
+                        consume(
+                            &store,
+                            &dispatcher,
+                            &mut |_, call| {
+                                call(store.write().as_breaking().unwrap(), InputId::ONLY);
+                            },
+                            first,
+                        )
+                    })
+                });
+                // Open the storage before the scope joins the worker, including on assertion failure.
+                let open = release;
+                waiting();
+                assert!(
+                    store.try_read().is_ok(),
+                    "the storage wait holds no store borrow"
+                );
+                assert!(
+                    matches!(dispatcher.try_claim(None), Next::Wait(_)),
+                    "a second ready validation cannot pass the waiting store package"
+                );
+                drop(open);
+                worker.join().unwrap();
+            });
+            assert!(
+                store
+                    .read()
+                    .as_transaction_store()
+                    .unwrap()
+                    .unpublished_through()
+                    .is_none(),
+                "the first claim publishes and acknowledges its durable commit"
+            );
+            assert!(
+                matches!(dispatcher.try_claim(None), Next::Package(_)),
+                "the next validation is claimable after publication"
+            );
+        });
+    }
+}

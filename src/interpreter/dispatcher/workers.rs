@@ -268,9 +268,15 @@ impl WorkerPool {
         package: WorkPackage,
         reach: &mut Reach<'_>,
     ) {
-        #[cfg(test)]
-        self.count_claim(dispatcher, &package, 0);
-        dispatcher.wake_claimants();
+        let pipeline = package.pipeline;
+        if self.admits(pipeline) {
+            #[cfg(test)]
+            self.count_claim(dispatcher, &package, 0);
+            dispatcher.wake_claimants();
+        } else if !matches!(self.pipelines[pipeline.0], Some(WorkerPipeline::Store(..))) {
+            consume_with(dispatcher, reach, package);
+            return;
+        }
         self.consume(dispatcher, package, reach);
     }
 
@@ -281,12 +287,12 @@ impl WorkerPool {
             .as_ref()
             .expect("an admitted pipeline")
         {
-            WorkerPipeline::Store(..) => {
+            WorkerPipeline::Store(store, _) => {
                 #[cfg(test)]
                 if let Some(probe) = &dispatcher.store_consume_probe {
                     probe(pipeline);
                 }
-                consume_with(dispatcher, reach, package);
+                outside::consume(store, dispatcher, reach, package);
                 return;
             }
             WorkerPipeline::Breaker(target) => target,
