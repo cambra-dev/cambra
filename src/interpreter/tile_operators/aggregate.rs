@@ -369,6 +369,28 @@ impl BreakingProducer for AggregateProducer {
     }
 }
 
+impl Checkpointed for AggregateProducer {
+    /// The accumulator, final or partial: a partial one is the fold of the input already
+    /// released, which nothing upstream holds any more.
+    fn checkpoint(&self) -> Vec<u8> {
+        checkpoint::encode(
+            &self.name(),
+            &*self
+                .accumulator
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    fn restore(&self, state: &[u8]) {
+        let accumulator = checkpoint::decode::<Tile>(&self.name(), state);
+        *self
+            .accumulator
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = accumulator;
+    }
+}
+
 /// Extracts a terminal result from an aggregation. Partial-result extraction is unsupported.
 pub struct ExtractAggregate {
     input: Arc<dyn TileOperator>,
@@ -567,6 +589,22 @@ impl BreakingProducer for ExtractAggregateProducer {
             false => self.tiling().empty_guard(),
             true => self.tiling().universal_guard(),
         }
+    }
+}
+
+impl Checkpointed for ExtractAggregateProducer {
+    /// The extracted value and whether it is complete, which outlives the value's reclamation.
+    fn checkpoint(&self) -> Vec<u8> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        checkpoint::encode(&self.name(), &(&state.extracted, state.complete))
+    }
+
+    fn restore(&self, state: &[u8]) {
+        let (extracted, complete) = checkpoint::decode::<(Tile, bool)>(&self.name(), state);
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = ExtractedAggregate {
+            extracted,
+            complete,
+        };
     }
 }
 
@@ -1235,9 +1273,18 @@ impl MapAggregateState {
     }
 }
 
+/// A [`MapAggregateProducer`]'s state as a checkpoint copies it out.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MapAggregateCheckpoint {
+    accumulators: HashMap<Vec<Value>, GroupAccumulator>,
+    keys_with_nothing_beneath: HashSet<Vec<Value>>,
+    stated: Option<Stated>,
+}
+
 /// What the answers of a map aggregate's input state about completeness: the outermost keys
 /// that are complete, each level's, the folded level's, and the groups that are, over whole
 /// paths.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Stated {
     /// Each enclosing collection level, outermost first.
     levels: Vec<StatedLevel>,
@@ -1247,6 +1294,7 @@ struct Stated {
 }
 
 /// An enclosing level's explicit completion and the evidence used to merge its follow flag.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct StatedLevel {
     predicate: Predicate,
     follows: FollowEvidence,
@@ -1552,6 +1600,30 @@ impl BreakingProducer for MapAggregateProducer {
             .map(|path| &path[0])
             .collect();
         cut_at_keys(guard, outer.into_iter().cloned(), rows, self.tiling())
+    }
+}
+
+impl Checkpointed for MapAggregateProducer {
+    /// Every group's accumulator, the keys with nothing beneath, and what the answers stated.
+    /// The kind is the compiled program's.
+    fn checkpoint(&self) -> Vec<u8> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        checkpoint::encode(
+            &self.name(),
+            &MapAggregateCheckpoint {
+                accumulators: state.accumulators.clone(),
+                keys_with_nothing_beneath: state.keys_with_nothing_beneath.clone(),
+                stated: state.stated.clone(),
+            },
+        )
+    }
+
+    fn restore(&self, state: &[u8]) {
+        let saved = checkpoint::decode::<MapAggregateCheckpoint>(&self.name(), state);
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        state.accumulators = saved.accumulators;
+        state.keys_with_nothing_beneath = saved.keys_with_nothing_beneath;
+        state.stated = saved.stated;
     }
 }
 
@@ -4907,6 +4979,7 @@ mod map_aggregate_consuming_tests {
 }
 
 /// One group's accumulator in a map aggregate.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum GroupAccumulator {
     /// The group's elements folded by the aggregate's law ([`AggregateKind::accumulate`]).
     Fold(Tile),
