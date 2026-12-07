@@ -3829,6 +3829,13 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
         total += x
     total
 "}, "15")]
+#[case::map_delta_recovery(indoc! {"
+    balances: Mut(Map(Int, Int), Txn) := box(map([(0, 99), (1, 0)]))
+    for k in source1():
+        with begin():
+            balances[k] := k * 100
+    await_final(balances)
+"}, "[0: 99, 1: 100, 2: 200, 3: 300, 4: 400, 5: 500]")]
 #[case::a_transaction(indoc! {"
     pool: Mut(Int, Txn) := 100
     for x in source1():

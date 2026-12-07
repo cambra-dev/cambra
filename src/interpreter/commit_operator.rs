@@ -129,6 +129,79 @@ pub enum CommitOutcome {
     Stale,
 }
 
+/// A complete write or ordered keyed upserts. A normal point commit has one binding.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+enum StoredWrite {
+    Whole(Value),
+    Put(Vec<crate::interpreter::FuncBinding>),
+}
+
+impl StoredWrite {
+    fn apply(&self, base: &mut Option<Value>) {
+        match self {
+            Self::Whole(value) => *base = Some(value.clone()),
+            Self::Put(edits) => {
+                let Some(Value::Function(bindings)) = base else {
+                    panic!("a map upsert must follow a map base")
+                };
+                for edit in edits {
+                    if let Some(old) = bindings.iter_mut().find(|old| old.input == edit.input) {
+                        old.output = edit.output.clone();
+                    } else {
+                        bindings.push(edit.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compact a surviving prefix without introducing bindings from its immutable seed.
+    /// The first insertion fixes a new key's position. Its last write fixes its value.
+    fn compact(log: &BTreeMap<Position, Self>, at: &Position) -> Self {
+        let mut edits = Vec::<crate::interpreter::FuncBinding>::new();
+        let mut indices = HashMap::new();
+        for (_, write) in log.range(..=at) {
+            let Self::Put(bindings) = write else {
+                // A whole assignment resets the key set and ordering.
+                return Self::Whole(
+                    value_at(None, log, at).expect("a full write supplies the base"),
+                );
+            };
+            for binding in bindings {
+                let i = *indices.entry(&binding.input).or_insert(edits.len());
+                if i == edits.len() {
+                    edits.push(binding.clone());
+                } else {
+                    edits[i].output = binding.output.clone();
+                }
+            }
+        }
+        Self::Put(edits)
+    }
+}
+
+/// Fold only as far back as the most recent independent value.
+fn value_at(
+    seed: Option<&Value>,
+    log: &BTreeMap<Position, StoredWrite>,
+    at: &Position,
+) -> Option<Value> {
+    let mut patches = vec![];
+    let mut base = seed;
+    for (_, write) in log.range(..=at).rev() {
+        if let StoredWrite::Whole(value) = write {
+            base = Some(value);
+            break;
+        }
+        patches.push(write);
+    }
+    let mut value = base.cloned();
+    for patch in patches.into_iter().rev() {
+        patch.apply(&mut value);
+    }
+    value
+}
+
 /// The pure serialization engine: no tiles, directly unit-testable.
 ///
 /// **Allocate-on-validate**: a tick is consumed only by a valid proposal, whatever it
@@ -151,7 +224,7 @@ pub struct CommitEngine {
     /// commit's staleness check, which versions a reclaim keeps — and the rendered store
     /// is one changelog per key too. A write set spanning several keys lands at one
     /// position in each of their changelogs.
-    changes: HashMap<Value, BTreeMap<Position, Value>>,
+    changes: HashMap<Value, BTreeMap<Position, StoredWrite>>,
     /// The decided frontier: every position `≤ decided` is decided. `None` before
     /// anything is decided.
     ///
@@ -312,7 +385,7 @@ impl CommitEngine {
             self.changes
                 .entry(key)
                 .or_default()
-                .insert(position.clone(), value);
+                .insert(position.clone(), StoredWrite::Whole(value));
         }
     }
 
@@ -386,6 +459,10 @@ impl CommitEngine {
     /// consumes no tick and returns [`CommitOutcome::Stale`], leaving the writer
     /// to retry.
     pub fn attempt(&mut self, p: Proposal) -> CommitOutcome {
+        self.attempt_writes(p, false)
+    }
+
+    fn attempt_writes(&mut self, p: Proposal, point: bool) -> CommitOutcome {
         debug_assert!(
             p.snapshot <= *self.watermark(),
             "proposal snapshot {} is beyond the watermark {}",
@@ -413,7 +490,29 @@ impl CommitEngine {
         let c = next_commit_tick(self.watermark());
         self.decided = Some(c.clone());
         self.decided_positions.push(c.clone());
-        self.write_at(&c, p.writes);
+        for (key, value) in p.writes {
+            let write = match (point, value) {
+                (true, Value::Record(mut pair)) => {
+                    let binding = crate::interpreter::FuncBinding {
+                        input: pair
+                            .remove(&tuple_field(0))
+                            .expect("a point write carries its key"),
+                        output: pair
+                            .remove(&tuple_field(1))
+                            .expect("a point write carries its value"),
+                    };
+                    StoredWrite::Put(vec![binding])
+                }
+                // A pre-prototype in-flight write recovered from a checkpoint still carries
+                // the entire map, even if its writer now lowers to a point decision.
+                (_, value) => StoredWrite::Whole(value),
+            };
+            log::debug!(target: "cambra::map_deltas", "commit {c} {key} {write:?}");
+            self.changes
+                .entry(key)
+                .or_default()
+                .insert(c.clone(), write);
+        }
         self.debug_check();
         CommitOutcome::Committed { ts: c }
     }
@@ -428,8 +527,7 @@ impl CommitEngine {
         }
         self.changes
             .get(key)
-            .and_then(|log| log.range(..=t).next_back())
-            .map(|(_, value)| value.clone())
+            .and_then(|log| value_at(self.seed.get(key), log, t))
             .or_else(|| self.seed.get(key).cloned())
     }
 
@@ -490,11 +588,22 @@ impl CommitEngine {
             let carry_source = reachable
                 .then(|| log.range(..=through).next_back())
                 .flatten()
-                .map(|(p, v)| (p.clone(), v.clone()));
-            log.retain(|p, _| p > through);
-            if let Some((p, v)) = carry_source {
-                log.insert(p, v);
+                .map(|(p, _)| p.clone());
+            let first_kept = carry_source.clone().or_else(|| {
+                log.range((Excluded(through), Unbounded))
+                    .next()
+                    .map(|(p, _)| p.clone())
+            });
+            // When the surviving delta loses its predecessor, rebase it on the immutable seed
+            // before dropping the chain. Later deltas still have exactly the same base.
+            if let Some(first) = first_kept
+                && matches!(log.get(&first), Some(StoredWrite::Put(_)))
+                && log.range(..&first).next_back().is_some()
+            {
+                let compacted = StoredWrite::compact(log, &first);
+                log.insert(first, compacted);
             }
+            log.retain(|p, _| p > through || Some(p) == carry_source.as_ref());
         }
         self.changes.retain(|_, log| !log.is_empty());
         self.debug_check();
@@ -775,18 +884,19 @@ fn store_tile(
             let mut written: Vec<Value> = Vec::new();
             for (_, engine) in engines {
                 starts.push(positions.len());
-                for (pos, v) in
-                    engine
-                        .changes
-                        .get(&runtime)
-                        .into_iter()
-                        .flat_map(|log| match through {
-                            Some(through) => log.range(..=through.clone()),
-                            None => log.range(..),
-                        })
-                {
-                    positions.push(pos.value().clone());
-                    written.push(v.clone());
+                if let Some(log) = engine.changes.get(&runtime) {
+                    let mut value = None;
+                    for (pos, write) in log
+                        .iter()
+                        .take_while(|(p, _)| through.is_none_or(|t| *p <= t))
+                    {
+                        if value.is_none() && matches!(write, StoredWrite::Put(_)) {
+                            value = engine.seed.get(&runtime).cloned();
+                        }
+                        write.apply(&mut value);
+                        positions.push(pos.value().clone());
+                        written.push(value.as_ref().expect("a store write has a value").clone());
+                    }
                 }
             }
             // A seed column is read **per row**, so it holds one value per row — or none
@@ -2141,14 +2251,16 @@ impl Engines {
 // ── A store's checkpoint parts ───────────────────────────────────────────────
 
 /// The key of one part of a store's engines (`docs/durability.md`, "Parts"). The store at each row
-/// path holds a part for its seed and frontier, and one per position at which it holds anything.
+/// path has separate seed and frontier parts, and one part per position it retains.
 /// A transaction store holds one store, at the empty path.
 #[derive(Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum EngineKey {
-    /// The seed and decided frontier of the store at the row path.
+    /// The immutable seed (older checkpoints also carried the frontier here).
     Opened(Path),
     /// What the store at the row path holds at one position.
     At(Path, Position),
+    /// The decided frontier, advanced without writing the seed again.
+    Frontier(Path),
 }
 
 /// One part of a store's engines, under its [`EngineKey`].
@@ -2166,6 +2278,11 @@ enum EnginePart {
         decided: bool,
         writes: HashMap<Value, Value>,
     },
+    SparseAt {
+        decided: bool,
+        writes: HashMap<Value, StoredWrite>,
+    },
+    Frontier(Option<Position>),
 }
 
 impl CommitEngine {
@@ -2182,19 +2299,20 @@ impl CommitEngine {
     fn opened_part(&self) -> EnginePart {
         EnginePart::Opened {
             seed: self.seed.clone(),
-            decided: self.decided.clone(),
+            // Older checkpoints included the frontier here. New ones keep it separately.
+            decided: None,
         }
     }
 
     /// The part at `at`, or `None` where the engine holds nothing there.
     fn part_at(&self, at: &Position) -> Option<EnginePart> {
         let decided = self.decided_positions.binary_search(at).is_ok();
-        let writes: HashMap<Value, Value> = self
+        let writes: HashMap<_, _> = self
             .changes
             .iter()
             .filter_map(|(key, log)| log.get(at).map(|value| (key.clone(), value.clone())))
             .collect();
-        (decided || !writes.is_empty()).then_some(EnginePart::At { decided, writes })
+        (decided || !writes.is_empty()).then_some(EnginePart::SparseAt { decided, writes })
     }
 
     /// The engine that `opened` and the parts `at` its positions hold.
@@ -2211,13 +2329,26 @@ impl CommitEngine {
         let mut at = at;
         at.sort_by(|(a, _), (b, _)| a.cmp(b));
         for (position, part) in at {
-            let EnginePart::At { decided, writes } = part else {
-                panic!("a store's part at position {position} holds its writes there")
+            let decided = match part {
+                EnginePart::At { decided, writes } => {
+                    engine.write_at(&position, writes);
+                    decided
+                }
+                EnginePart::SparseAt { decided, writes } => {
+                    for (key, write) in writes {
+                        engine
+                            .changes
+                            .entry(key)
+                            .or_default()
+                            .insert(position.clone(), write);
+                    }
+                    decided
+                }
+                _ => panic!("a store's part at position {position} holds its writes there"),
             };
             if decided {
-                engine.decided_positions.push(position.clone());
+                engine.decided_positions.push(position);
             }
-            engine.write_at(&position, writes);
         }
         engine.debug_check();
         engine
@@ -2229,7 +2360,12 @@ fn engine_keys<'a>(
     row: &'a Path,
     engine: &'a CommitEngine,
 ) -> impl Iterator<Item = EngineKey> + 'a {
-    std::iter::once(EngineKey::Opened(row.clone())).chain(
+    [
+        EngineKey::Opened(row.clone()),
+        EngineKey::Frontier(row.clone()),
+    ]
+    .into_iter()
+    .chain(
         engine
             .held_positions()
             .into_iter()
@@ -2249,7 +2385,7 @@ fn record_opened(changes: &mut Option<KeyChanges<EngineKey>>, row: &Path, engine
 /// Record that `engine`, the store at `row`, decided `at`.
 fn record_decided(changes: &mut Option<KeyChanges<EngineKey>>, row: &Path, at: &Position) {
     if let Some(changes) = changes {
-        changes.change(EngineKey::Opened(row.clone()));
+        changes.change(EngineKey::Frontier(row.clone()));
         changes.change(EngineKey::At(row.clone(), at.clone()));
     }
 }
@@ -2267,7 +2403,7 @@ fn reclaim(
         engine.gc_released_prefix(through);
         return;
     };
-    let reclaimed: BTreeSet<Position> = engine
+    let mut reclaimed: BTreeSet<Position> = engine
         .decided_positions
         .iter()
         .take_while(|at| *at <= through)
@@ -2279,6 +2415,15 @@ fn reclaim(
         )
         .cloned()
         .collect();
+    // A surviving delta just beyond the release may get a new base.
+    for log in engine.changes.values() {
+        if log.range(..=through).next_back().is_some()
+            && let Some((at, StoredWrite::Put(_))) =
+                log.range((Excluded(through), Unbounded)).next()
+        {
+            reclaimed.insert(at.clone());
+        }
+    }
     engine.gc_released_prefix(through);
     for at in reclaimed {
         let held = engine.part_at(&at).is_some();
@@ -2299,6 +2444,10 @@ fn encode_engine_part<'a>(
     engine: impl FnOnce(&Path) -> Option<&'a CommitEngine>,
 ) -> Vec<u8> {
     let (row, at) = match key {
+        EngineKey::Frontier(row) => {
+            let engine = engine(row).expect("a frontier belongs to an open engine");
+            return checkpoint::encode(breaker, &EnginePart::Frontier(engine.decided.clone()));
+        }
         EngineKey::Opened(row) => (row, None),
         EngineKey::At(row, at) => (row, Some(at)),
     };
@@ -2315,10 +2464,17 @@ fn encode_engine_part<'a>(
 /// The stores that `keyed` holds, by row path, ascending.
 fn engines_from_parts(breaker: &str, keyed: KeyedParts) -> Vec<(Path, CommitEngine)> {
     let mut opened: BTreeMap<Path, EnginePart> = BTreeMap::new();
+    let mut frontiers = HashMap::new();
     let mut held: HashMap<Path, Vec<(Position, EnginePart)>> = HashMap::new();
     for (key, bytes) in keyed {
         let part: EnginePart = checkpoint::decode(breaker, &bytes);
         match checkpoint::decode_key::<EngineKey>(&key) {
+            EngineKey::Frontier(row) => {
+                let EnginePart::Frontier(frontier) = part else {
+                    panic!("invalid frontier part")
+                };
+                frontiers.insert(row, frontier);
+            }
             EngineKey::Opened(row) => {
                 opened.insert(row, part);
             }
@@ -2327,7 +2483,13 @@ fn engines_from_parts(breaker: &str, keyed: KeyedParts) -> Vec<(Path, CommitEngi
     }
     let engines = opened
         .into_iter()
-        .map(|(row, part)| {
+        .map(|(row, mut part)| {
+            if let Some(frontier) = frontiers.remove(&row) {
+                let EnginePart::Opened { decided, .. } = &mut part else {
+                    panic!("invalid seed part")
+                };
+                *decided = frontier;
+            }
             let at = held.remove(&row).unwrap_or_default();
             let engine = CommitEngine::from_parts(part, at);
             (row, engine)
@@ -2919,6 +3081,7 @@ fn changelog_value(values: &Tile, i: usize) -> Value {
 /// write-set map.
 const F_SNAP: &str = "snap";
 const F_READS: &str = "reads";
+const F_PUTS: &str = "map_puts";
 /// The source position of the item a proposal is for, which a consuming store keys its take
 /// by (`src/interpreter/design-operators.md`, "Ready transaction decisions").
 const F_POS: &str = "pos";
@@ -2930,16 +3093,23 @@ pub fn proposal_stream_tiling(
     value_extent: &Extent,
     item_positions: &Extent,
 ) -> Tiling {
-    proposal_rows_tiling(key_extent, value_extent, item_positions)
+    proposal_rows_tiling(key_extent, value_extent, None, item_positions)
 }
 
 /// The rows of a writer's proposal stream: `step → {snap, reads, writes, pos}`.
 fn proposal_rows_tiling(
     key_extent: &Extent,
     value_extent: &Extent,
+    point_extent: Option<&Extent>,
     item_positions: &Extent,
 ) -> Tiling {
-    let map = map_extent(key_extent, value_extent);
+    let reads = map_extent(key_extent, value_extent);
+    let writes = map_extent(key_extent, point_extent.unwrap_or(value_extent));
+    let field = if point_extent.is_some() {
+        F_PUTS.into()
+    } else {
+        F_WRITES.runtime_key()
+    };
     Tiling::data_function(
         Extent::Base(BaseType::UInt),
         Tiling::Record(HashMap::from([
@@ -2947,8 +3117,8 @@ fn proposal_rows_tiling(
                 SmolStr::from(F_SNAP),
                 Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
-            (SmolStr::from(F_READS), Tiling::cells(map.clone())),
-            (F_WRITES.runtime_key(), Tiling::cells(map)),
+            (SmolStr::from(F_READS), Tiling::cells(reads)),
+            (field, Tiling::cells(writes)),
             (SmolStr::from(F_POS), Tiling::cells(item_positions.clone())),
         ])),
     )
@@ -3650,7 +3820,11 @@ impl CommitProducer {
 
     /// Pull writer `k`, and answer the proposals it holds that the store has neither attempted
     /// nor taken, with the step of each and the source position of its item.
-    fn new_proposals(&self, state: &mut CommitState, k: usize) -> Vec<(u64, Position, Proposal)> {
+    fn new_proposals(
+        &self,
+        state: &mut CommitState,
+        k: usize,
+    ) -> Vec<(u64, Position, Proposal, bool)> {
         let guard = state.writer_producers[k].tiling().universal_guard();
         let tile = state.writer_producers[k].get(guard);
         let Tile::DataFunction {
@@ -3679,7 +3853,13 @@ impl CommitProducer {
         crate::interpreter::tile_operators::assert_no_absent_cells(&absent);
         let snaps = record_field(&fields, F_SNAP);
         let reads = record_field(&fields, F_READS);
-        let writes = record_field(&fields, &F_WRITES.runtime_key());
+        let point = fields.contains_key(F_PUTS);
+        let write_field = if point {
+            F_PUTS.into()
+        } else {
+            F_WRITES.runtime_key()
+        };
+        let writes = record_field(&fields, &write_field);
         let positions = record_field(&fields, F_POS);
         // The proposal tile is an offset window: its domain carries the absolute step values
         // (the writer compacts its released prefix), so read the step from the domain column
@@ -3713,6 +3893,7 @@ impl CommitProducer {
                         reads: value_to_map(&reads.index_at(j)),
                         writes: value_to_map(&writes.index_at(j)),
                     },
+                    point,
                 ))
             })
             .collect()
@@ -3817,10 +3998,10 @@ impl CommitProducer {
     /// set for validation, including an empty write set. The take releases nothing: the writer's
     /// proposal step is released once the store acknowledges the decision
     /// ([`commit_ready`](Self::commit_ready)).
-    fn take(&self, state: &mut CommitState, k: usize) -> Vec<(u64, Position, Proposal)> {
+    fn take(&self, state: &mut CommitState, k: usize) -> Vec<(u64, Position, Proposal, bool)> {
         self.new_proposals(state, k)
             .into_iter()
-            .map(|(step, item, proposal)| {
+            .map(|(step, item, proposal, point)| {
                 debug_assert!(
                     self.open_engine(state)
                         .decided
@@ -3829,7 +4010,7 @@ impl CommitProducer {
                     "a dispatched proposal reads a published snapshot, never a future frontier"
                 );
                 state.consumed[k] = step + 1;
-                (step, item, proposal)
+                (step, item, proposal, point)
             })
             .collect()
     }
@@ -3849,12 +4030,12 @@ impl CommitProducer {
         &self,
         state: &mut CommitState,
         k: usize,
-        decisions: Vec<(u64, Position, Proposal)>,
+        decisions: Vec<(u64, Position, Proposal, bool)>,
     ) -> (bool, bool) {
         #[cfg(debug_assertions)]
         {
             let mut items = std::collections::HashSet::new();
-            for (_, item, _) in &decisions {
+            for (_, item, _, _) in &decisions {
                 debug_assert!(
                     items.insert(item),
                     "writer {k}'s attempt decides each item once: {item} is decided twice"
@@ -3862,7 +4043,7 @@ impl CommitProducer {
             }
         }
         let (mut stale, mut committed) = (false, false);
-        for (step, item, proposal) in decisions {
+        for (step, item, proposal, point) in decisions {
             // A decision for the item this writer last committed is a duplicate: the drive
             // emitted the item again while its commit waited for publication. The store commits
             // none. It folds the duplicate's step into the pending acknowledgement, or, with the
@@ -3889,7 +4070,7 @@ impl CommitProducer {
             );
             #[cfg(debug_assertions)]
             let written: Vec<Value> = proposal.writes.keys().cloned().collect();
-            match self.open_engine(state).attempt(proposal) {
+            match self.open_engine(state).attempt_writes(proposal, point) {
                 CommitOutcome::Committed { ts } => {
                     record_decided(&mut state.changes, &Path::default(), &ts);
                     #[cfg(debug_assertions)]
@@ -8912,8 +9093,8 @@ fn decision_at_index(
     // The write set is keyed by the variable written, so it is read back by name, in
     // `write_keys` order — the order the caller aligns with. A store key is the variable's
     // name as a tag over the data key it holds (`store_key`), so the name is the tag; the
-    // write set never keys by the data key, because a keyed write commits the whole
-    // collection at `` `reg(unit) ``. `write_keys` is carry keys ++ tap keys (the layout
+    // outer write set is keyed by variable. A point decision carries its member key
+    // inside the fired payload. `write_keys` is carry keys ++ tap keys (the layout
     // `build_induction_store_single` and `build_commit_store` both set).
     assert!(
         write_keys.len() >= tap_fields.len(),
@@ -8975,6 +9156,7 @@ fn decision_at_index(
 /// item. Retries (a fresh attempt at a new frontier) append as new positions.
 pub struct TransactWriter {
     base: OperatorBase,
+    write_field: SmolStr,
     store_op: std::sync::Arc<dyn TileOperator>,
     body_op: std::sync::Arc<dyn TileOperator>,
     /// A second slot of the [`TransactDriver`] the body reads. The writer pulls
@@ -9017,10 +9199,43 @@ impl TransactWriter {
         value_extent: Extent,
         item_positions: Extent,
     ) -> Self {
+        Self::with_point_extent(
+            store_op,
+            body_op,
+            driver_op,
+            read_keys,
+            write_keys,
+            tap_fields,
+            key_extent,
+            value_extent,
+            item_positions,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_point_extent(
+        store_op: std::sync::Arc<dyn TileOperator>,
+        body_op: std::sync::Arc<dyn TileOperator>,
+        driver_op: std::sync::Arc<dyn TileOperator>,
+        read_keys: Vec<Value>,
+        write_keys: Vec<Value>,
+        tap_fields: Vec<SmolStr>,
+        key_extent: Extent,
+        value_extent: Extent,
+        item_positions: Extent,
+        point_extent: Option<Extent>,
+    ) -> Self {
         Self {
-            base: OperatorBase::new(proposal_stream_tiling(
+            write_field: if point_extent.is_some() {
+                F_PUTS.into()
+            } else {
+                F_WRITES.runtime_key()
+            },
+            base: OperatorBase::new(proposal_rows_tiling(
                 &key_extent,
                 &value_extent,
+                point_extent.as_ref(),
                 &item_positions,
             )),
             store_op,
@@ -9080,6 +9295,7 @@ impl TileOperator for TransactWriter {
             cx,
         );
         crate::interpreter::tile_operators::share_breaker(TransactWriterProducer {
+            write_field: self.write_field.clone(),
             base: ProducerBase::new(
                 TransactWriterProducer::alloc_id(),
                 self.tiling(),
@@ -9148,6 +9364,7 @@ struct TransactWriterCheckpoint {
 }
 
 struct TransactWriterProducer {
+    write_field: SmolStr,
     base: ProducerBase,
     read_keys: Vec<Value>,
     write_keys: Vec<Value>,
@@ -9233,7 +9450,7 @@ impl TransactWriterProducer {
                     Tile::Scalar(ColumnValue::Variants(reads)),
                 ),
                 (
-                    F_WRITES.runtime_key(),
+                    self.write_field.clone(),
                     Tile::Scalar(ColumnValue::Variants(writes)),
                 ),
                 (
@@ -11391,6 +11608,164 @@ mod tests {
         parts
     }
 
+    fn map_binding(k: i64, v: i64) -> crate::interpreter::FuncBinding {
+        crate::interpreter::FuncBinding {
+            input: int(k),
+            output: int(v),
+        }
+    }
+
+    fn point_proposal(engine: &CommitEngine, at: u64, k: i64, v: i64) -> Proposal {
+        let map = acct("balances");
+        Proposal {
+            snapshot: pos(at),
+            reads: HashMap::from([(map.clone(), engine.read_as_of(&pos(at), &map).unwrap())]),
+            writes: HashMap::from([(
+                map,
+                Value::Record(HashMap::from([
+                    (tuple_field(0), int(k)),
+                    (tuple_field(1), int(v)),
+                ])),
+            )]),
+        }
+    }
+
+    #[test]
+    fn compiled_map_delta_writes_only_the_assigned_binding() {
+        let source = include_str!("../../examples/txn_map_point_update.cambra");
+        let mut fixture = DispatchedStore::new(source);
+        let reader = fixture.fan.slot();
+        let held = reader.clone().subscribe(
+            reader.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        fixture.run();
+        let store = fixture.fan.store().unwrap();
+        let parts = store.read().as_breaking().unwrap().keyed_parts();
+        let (_, engine) = engines_from_parts("demo", parts).pop().unwrap();
+        let map = acct("balances");
+        for (tick, k, v) in [(1, 2, 200), (2, 3, 300)] {
+            assert_eq!(
+                engine.changes[&map][&pos(tick)],
+                StoredWrite::Put(vec![map_binding(k, v)])
+            );
+        }
+        let tile = held.get(held.tiling().universal_guard());
+        assert_eq!(
+            store_value_at(&tile, &pos(1), &map),
+            Some(Value::Function(vec![
+                map_binding(1, 10),
+                map_binding(2, 200)
+            ]))
+        );
+        assert_eq!(
+            store_value_at(&tile, &pos(2), &map),
+            Some(Value::Function(vec![
+                map_binding(1, 10),
+                map_binding(2, 200),
+                map_binding(3, 300)
+            ]))
+        );
+    }
+
+    #[test]
+    fn map_delta_checkpoint_size_is_independent_of_seed_size() {
+        let mut baseline = None;
+        for size in [10_i64, 1_000, 100_000] {
+            let map = acct("balances");
+            let seed = Value::Function((0..size).map(|i| map_binding(i, i)).collect());
+            let mut engine = CommitEngine::new(HashMap::from([(map.clone(), seed)]));
+            let stale = point_proposal(&engine, 0, 3, 999);
+            let point = point_proposal(&engine, 0, 2, 200);
+            assert_eq!(
+                engine.attempt_writes(point, true),
+                CommitOutcome::Committed { ts: pos(1) }
+            );
+            assert_eq!(engine.attempt_writes(stale, true), CommitOutcome::Stale);
+
+            let row = Path::default();
+            let seed_bytes =
+                encode_engine_part("demo", &EngineKey::Opened(row.clone()), |_| Some(&engine))
+                    .len();
+            let mut dirty = None;
+            let _ = KeyChanges::<EngineKey>::take(&mut dirty, |_| unreachable!());
+            record_decided(&mut dirty, &row, &pos(1));
+            let Changes::Since { changed, .. } = KeyChanges::take(&mut dirty, |key| {
+                encode_engine_part("demo", key, |_| Some(&engine))
+            }) else {
+                panic!("incremental checkpoint")
+            };
+            assert_eq!(changed.len(), 2);
+            let mut sizes = (0, 0);
+            for (key, bytes) in changed {
+                match checkpoint::decode_key(&key) {
+                    EngineKey::At(_, _) => sizes.0 = key.len() + bytes.len(),
+                    EngineKey::Frontier(_) => sizes.1 = key.len() + bytes.len(),
+                    EngineKey::Opened(_) => panic!("a point commit rewrote the seed"),
+                }
+            }
+            println!(
+                "{size} bindings: seed payload {seed_bytes} B, tick {} B, frontier {} B (encoded keys + payloads)",
+                sizes.0, sizes.1
+            );
+            assert_eq!(baseline.get_or_insert(sizes), &sizes);
+        }
+    }
+
+    #[test]
+    fn map_delta_reclaim_and_restore_preserve_upserts_and_whole_replacements() {
+        let map = acct("balances");
+        let mut engine = CommitEngine::new(HashMap::from([(
+            map.clone(),
+            Value::Function(vec![map_binding(1, 10)]),
+        )]));
+        for (at, k, v) in [(0, 2, 20), (1, 1, 100), (2, 2, 200)] {
+            let p = point_proposal(&engine, at, k, v);
+            engine.attempt_writes(p, true);
+        }
+        let mut persisted: HashMap<_, _> = parts_of_engines(&Engines::Store(Some(engine.clone())))
+            .into_iter()
+            .collect();
+        let mut dirty = None;
+        let _ = KeyChanges::<EngineKey>::take(&mut dirty, |_| unreachable!());
+        reclaim(&mut dirty, &Path::default(), &mut engine, &pos(2));
+        let Changes::Since {
+            removed, changed, ..
+        } = KeyChanges::take(&mut dirty, |key| {
+            encode_engine_part("demo", key, |_| Some(&engine))
+        })
+        else {
+            panic!("incremental reclaim")
+        };
+        for key in removed {
+            persisted.remove(&key);
+        }
+        persisted.extend(changed);
+        let (_, mut restored) = engines_from_parts("demo", persisted.into_iter().collect())
+            .pop()
+            .unwrap();
+        assert_eq!(
+            restored.read_as_of(&pos(3), &map),
+            Some(Value::Function(vec![
+                map_binding(1, 100),
+                map_binding(2, 200)
+            ]))
+        );
+        restored.attempt(Proposal {
+            snapshot: pos(3),
+            reads: HashMap::new(),
+            writes: HashMap::from([(map.clone(), Value::Function(vec![]))]),
+        });
+        let p = point_proposal(&restored, 4, 3, 30);
+        restored.attempt_writes(p, true);
+        restored.gc_released_prefix(&pos(4));
+        assert_eq!(
+            restored.read_as_of(&pos(5), &map),
+            Some(Value::Function(vec![map_binding(3, 30)]))
+        );
+    }
+
     /// A reclaim through 2 takes positions 1 and 2 out of the domain. Position 1 held only
     /// `a`'s write, which the write at 3 supersedes for every live position, so its part goes.
     /// Position 2 holds `b`'s write, the carry source of every later position, so its part
@@ -11414,9 +11789,9 @@ mod tests {
         );
         assert_eq!(
             engine.part_at(&pos(2)),
-            Some(EnginePart::At {
+            Some(EnginePart::SparseAt {
                 decided: false,
-                writes: balances(&[("b", 2)]),
+                writes: HashMap::from([(acct("b"), StoredWrite::Whole(int(2)))]),
             })
         );
     }

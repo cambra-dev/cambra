@@ -3918,6 +3918,86 @@ fn build_transact_store(
     build_commit_store(keys, writers, value_tys, paths, ctx)
 }
 
+/// Recognize a single unconditional write whose outermost insert takes THIS variable's
+/// snapshot as its base. An insert into another map or an inner insert is a replacement.
+fn point_write_arguments(writer: &WriterSite) -> Option<(&Expr, &Expr)> {
+    fn zipped(expr: &Expr) -> Option<&TypedExprNode> {
+        let TypedExprNode::Apply { argument, function } = &expr.node else {
+            return None;
+        };
+        (as_builtin(function) == Some(Builtin::Zip)).then_some(&argument.node)
+    }
+    fn only_field<'a>(expr: &'a Expr, label: &Label) -> Option<&'a Expr> {
+        let TypedExprNode::Record(fields) = zipped(expr)? else {
+            return None;
+        };
+        let [field] = fields.as_slice() else {
+            return None;
+        };
+        (&field.label == label).then_some(&field.value)
+    }
+    let [target] = writer.write_keys.as_slice() else {
+        return None;
+    };
+    let slot = only_field(only_field(&writer.body, &F_WRITES)?, &target.field_key())?;
+    let TypedExprNode::Compose(steps) = &slot.node else {
+        return None;
+    };
+    let [triple, insert, fire] = steps.as_slice() else {
+        return None;
+    };
+    if as_builtin(insert) != Some(Builtin::Insert)
+        || as_builtin(fire) != Some(Builtin::VariantWrap(FieldKey::Name(crate::ccl::V_FIRED)))
+    {
+        return None;
+    }
+    let TypedExprNode::Tuple(args) = zipped(triple)? else {
+        return None;
+    };
+    let [base, key, value] = args.as_slice() else {
+        return None;
+    };
+    let TypedExprNode::Proj(ProjKey::Index(i)) = &base.node else {
+        return None;
+    };
+    (writer.read_keys.get(*i) == Some(target)).then_some((key, value))
+}
+
+/// Keep the ordinary decision and acknowledgement machinery. Only its fired payload changes
+/// from the computed map to the (key, value) pair that the store will apply on commit.
+fn point_write_body(
+    target: &Name,
+    key: &Expr,
+    value: &Expr,
+    input: Arc<dyn TileOperator>,
+    ctx: &mut OpConversionContext,
+) -> Result<(Arc<dyn TileOperator>, Extent), ConversionError> {
+    let level = CurryLevel::new(1);
+    let arms = [key, value];
+    let mut readers = ZipReaders::new(input, arms.into_iter(), ctx);
+    let mut ops = Vec::new();
+    for arm in arms {
+        let input = readers.input_for(arm, ctx);
+        ops.push(convert_at(arm, input, level, ctx)?);
+    }
+    let pair = zip_arms_at(ops, level);
+    let extent = value_extent_at(pair.tiling(), level);
+    let fired = FieldKey::Name(crate::ccl::V_FIRED);
+    let tags = TagMap::from_arms(vec![
+        (fired.clone(), extent.clone()),
+        (
+            FieldKey::Name(crate::ccl::V_IDLE),
+            Extent::Base(BaseType::Unit),
+        ),
+    ]);
+    let payload = Arc::new(VariantWrap::new_at(pair, fired, tags, level));
+    let writes = zip_arms_named_at(vec![(target.field_key().runtime_key(), payload)], level);
+    Ok((
+        zip_arms_named_at(vec![(F_WRITES.runtime_key(), writes)], level),
+        extent,
+    ))
+}
+
 /// The reply taps on a writer body's decision record `{writes, __to_<defer>*}` — every field
 /// other than `writes`, with its type. A tap is a reply (`out << e`) that channelize folded
 /// onto the writer body; for a commit store, op-conversion commits each tap as a write-only
@@ -4000,9 +4080,9 @@ fn key_value_types(transact: &Expr) -> HashMap<Label, Type> {
 
 /// The store key of mutable variable `reg`: `` `reg(unit) ``.
 ///
-/// A store holds one changelog per mutable variable, a keyed one included, since a keyed
-/// write commits the whole collection (`mut_elim::desugar_keyed_writes`). The tag names the
-/// variable, and the `unit` payload is the one key a variable occupies.
+/// A store validates and renders one changelog per mutable variable. A map upsert carries
+/// its member key in the write payload. The tag names the variable, and the `unit` payload
+/// is the one key a variable occupies.
 ///
 /// The tag is also the name a decision's write set is keyed by, which `body_decision_at`
 /// reads back — so the engine's own tests build their keys here rather than restating
@@ -4294,7 +4374,16 @@ fn build_commit_store(
         // decisions for the attempts it supersedes and for the item it finishes
         // (`TransactWriterProducer`), and the body passes the release down to this slot. The
         // body runs over the store's own domain, whatever the `Transact` sits in.
-        let body_op = convert_at(&w.body, Some(driver_fan.slot()), CurryLevel::new(1), ctx)?;
+        let (body_op, point_extent) = if let Some((key, value)) = point_write_arguments(w) {
+            let (body, extent) =
+                point_write_body(&w.write_keys[0], key, value, driver_fan.slot(), ctx)?;
+            (body, Some(extent))
+        } else {
+            (
+                convert_at(&w.body, Some(driver_fan.slot()), CurryLevel::new(1), ctx)?,
+                None,
+            )
+        };
         // A reply (`out << e`) rides this writer body as `__to_<defer>` decision
         // taps. Each commits as a write-only key (appended after the mutable variable write
         // keys), so the reply rides this transaction's commit and is read back as a
@@ -4335,7 +4424,7 @@ fn build_commit_store(
             );
             tap_fields.push(field);
         }
-        let writer = CommitWriter::new(
+        let writer = CommitWriter::with_point_extent(
             // The writer *is* this store's input, so its read of the store is a
             // recurrence. `driver_fan` is a sibling, and held as a reader.
             store_fan.recurrence_slot(),
@@ -4347,6 +4436,7 @@ fn build_commit_store(
             key_extent.clone(),
             value_extent.clone(),
             item_positions,
+            point_extent,
         );
         set_writer(Arc::new(writer));
     }

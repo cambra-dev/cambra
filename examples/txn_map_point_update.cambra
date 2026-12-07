@@ -1,0 +1,5 @@
+balances: Mut(Map(Int, Int), Txn) := box(map([(1, 10), (2, 20)]))
+for k in [2, 3]:
+    with begin():
+        balances[k] := k * 100
+await_final(balances)
