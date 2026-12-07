@@ -29,6 +29,7 @@ import type {
   Point,
 } from "./graph/layout";
 import { boxOf, chipText } from "./graph/box";
+import { FAMILIES, familyOf, kindOf } from "./graph/family";
 import { type DrawEdge, type DrawGraph, type DrawNode, drawGraphOf, isBackEdge } from "./graph/model";
 import { type LiveFeed, OperatorDetailView } from "./operatorDetail";
 import type { Resolved, Store } from "./store";
@@ -86,12 +87,20 @@ const measure = measurer("500 11px ui-monospace, SFMono-Regular, Menlo, Consolas
 /** An operator's name, which a box's header sets in the UI face: `.graph-head .node-label`. */
 const measureName = measurer('600 12px system-ui, -apple-system, "Segoe UI", sans-serif', 7);
 
-/** A box's first line: the operator's kind and its id. */
+/** A box's first line: the operator's family, its kind and its id. */
 function headLine(label: string, id: number): HTMLElement {
   const head = el("div", "graph-head");
+  head.appendChild(swatchOf(familyOf(label)));
   head.appendChild(el("span", "node-label", label));
   head.appendChild(el("span", "node-id", `#${id}`));
   return head;
+}
+
+/** A family's square: `.graph-swatch` in `style.css`. */
+function swatchOf(family: string): HTMLElement {
+  const swatch = el("span", "graph-swatch");
+  swatch.dataset.family = family;
+  return swatch;
 }
 
 function svg(tag: string, attrs: Record<string, string>): SVGElement {
@@ -605,9 +614,9 @@ function arrowheads(paneId: string): SVGElement {
 export const GRAPH_KEY_OPEN_KEY = "cambra-inspector:graph-key-open:v1";
 
 /**
- * The graph's key: the kinds of edge `graph` draws, the marks on them, and the
- * two highlights. An item appears only where the graph draws what it stands
- * for.
+ * The graph's key: the families of the operators `graph` draws, the kinds of
+ * edge, the marks on them, and the two highlights. An item appears only where
+ * the graph draws what it stands for.
  *
  * Each sample is styled by the rule that styles what it stands for, listed
  * beside it in `style.css`, so the key cannot disagree with the drawing. The
@@ -669,6 +678,19 @@ function graphKey(graph: DrawGraph, labelled: Set<string>, paneId: string): HTML
   };
 
   const operators = group("Operators");
+  // Each family's drawn kinds. `other` names its own, since the word alone
+  // says nothing about them.
+  const kinds = new Map<string, Set<string>>();
+  for (const n of graph.nodes) {
+    const family = familyOf(n.label);
+    kinds.set(family, (kinds.get(family) ?? new Set()).add(kindOf(n.label)));
+  }
+  for (const [family, meaning] of FAMILIES) {
+    const drawn = kinds.get(family);
+    if (!drawn) continue;
+    const text = family === "other" ? `${meaning} (${[...drawn].join(", ")})` : meaning;
+    item(operators, [swatchOf(family)], text);
+  }
   if (graph.nodes.some((n) => n.chips.length > 0)) {
     item(operators, [el("span", "graph-key-chip", "fn: T")], "constant read at fn");
   }

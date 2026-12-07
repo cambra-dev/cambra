@@ -24,6 +24,7 @@ import {
   serializeOperatorGraph,
 } from "./operatorView";
 import { LINE } from "./graph/box";
+import { FAMILIES, familyOf } from "./graph/family";
 import { drawGraphOf, isBackEdge } from "./graph/model";
 import { Store } from "./store";
 import { TreeView } from "./treeView";
@@ -640,6 +641,18 @@ describe("the graph's key", () => {
     expect(keyed.includes("input the edge fills")).toBe(drawn(".graph-role"));
     expect(keyed).toContain("selected");
     expect(keyed).toContain("reached by a pane link");
+    for (const [family] of FAMILIES) {
+      const swatch = `.graph-swatch[data-family="${family}"]`;
+      expect(body.querySelector(`.graph-key ${swatch}`) !== null).toBe(drawn(swatch));
+    }
+  });
+
+  it.each(withOperators)("%s: marks each box with its operator's family", async (_, snap) => {
+    const { body } = await mountGraph(snap, "post-conversion");
+    for (const box of body.querySelectorAll<HTMLElement>(".graph-canvas .graph-node")) {
+      const label = box.querySelector(".node-label")!.textContent!;
+      expect(box.querySelector<HTMLElement>(".graph-swatch")?.dataset.family).toBe(familyOf(label));
+    }
   });
 
   // The samples share the drawing's styling rules but not its class names, so

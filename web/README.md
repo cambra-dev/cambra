@@ -205,8 +205,8 @@ The frontend is vanilla TypeScript (no framework), split into small modules:
   draws two or more inputs. Edges curve between layers in one ink and differ by
   dash: solid for an owned input (`value`), dashed for one several consumers may
   reach (`share`), dotted for a back edge. A key under the graph explains each
-  kind of edge and mark the graph draws, and the two highlights; it folds to its
-  title, and the fold persists across reloads.
+  operator family, kind of edge and mark the graph draws, and the two
+  highlights; it folds to its title, and the fold persists across reloads.
 - `operatorDetail.ts` — the panel at the operator graph's right end, or under it
   when the graph is in the row of panes, for the operator
   selected in that pane: its full tiling, its source line, its inputs and
@@ -218,11 +218,15 @@ The frontend is vanilla TypeScript (no framework), split into small modules:
   the edge that replaced it and the second into the operator that reads it.
   Every suppressed id stays addressable: `viewItem` answers which element draws
   it, because a pane link may name any node on the wire.
+- `graph/family.ts` — an operator's family, the square in its box's header,
+  from a table keyed by the operator's kind. A kind the table does not list is
+  `other`, and the key names it.
 - `graph/box.ts` — what one box holds, line by line, and the size those lines
-  take: the operator's kind and id, its tiling wrapped at the 180px cap and never
-  cut, and a line per constant it reads, prefixed by the input the constant
-  fills and cut at the box's edge. The layout places boxes before any is drawn,
-  so the pane draws exactly these lines and no line may wrap in CSS.
+  take: the operator's family square, kind and id, its tiling wrapped at the
+  180px cap and never cut, and a line per constant it reads, prefixed by the
+  input the constant fills and cut at the box's edge. The layout places boxes
+  before any is drawn, so the pane draws exactly these lines and no line may
+  wrap in CSS.
 - `graph/layout.ts`, `graph/elk.ts` — the layout contract and its one
   implementation, kept apart so replacing the engine replaces one module. A
   layout that rejects leaves the pane listing its operators in wire order

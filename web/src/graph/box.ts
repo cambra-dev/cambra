@@ -1,10 +1,10 @@
 // What one drawn box holds, line by line, and the size those lines take.
 //
 // A box is at most `BOX_WIDTH` wide and as tall as its lines. The first line is
-// the operator's kind, in the UI face, and its id. The tiling follows, wrapped and never cut. Each
-// constant drawn inside the box takes one line of its own, prefixed with the
-// input it fills, and is cut to the box's width. Selecting the constant shows
-// its whole type in the detail panel.
+// the operator's family square, its kind in the UI face, and its id. The tiling
+// follows, wrapped and never cut. Each constant drawn inside the box takes one
+// line of its own, prefixed with the input it fills, and is cut to the box's
+// width. Selecting the constant shows its whole type in the detail panel.
 //
 // The lines are decided here rather than by CSS wrapping, because the layout
 // needs each box's height before anything is drawn. The pane draws exactly the
@@ -25,6 +25,8 @@ const HEAD_LINE = 18;
 export const LINE = 14;
 /** The header's space between the name and the id: `.graph-head`'s gap and the id's padding. */
 const HEAD_GAP = 6 + 8;
+/** The family's square and the gap after it: `.graph-swatch`'s width and `.graph-head`'s gap. */
+const SWATCH = 8 + 6;
 /** How far a wrapped tiling's continuation lines are indented, in px. */
 export const INDENT = 8;
 /** The font size of every line after the header, against the 11px a measure is taken at. */
@@ -61,7 +63,7 @@ export function boxOf(
   const inner = BOX_WIDTH - PAD_X;
   const tiling = node.tiling === null ? [] : wrapText(node.tiling, inner, INDENT, small);
   const chips = node.chips.map((c) => ({ id: c.id, role: c.role, text: c.text }));
-  const header = measureName(node.label) + HEAD_GAP + small(`#${node.id}`);
+  const header = SWATCH + measureName(node.label) + HEAD_GAP + small(`#${node.id}`);
   const content = Math.max(
     0,
     ...tiling.map((line, i) => small(line) + (i > 0 ? INDENT : 0)),

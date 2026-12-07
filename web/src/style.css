@@ -1,8 +1,8 @@
 /* One palette for every pane and the graph. Text is one cool-slate ramp, and
    what a pane says about a node takes the same step of it everywhere: a name
    `--fg`, a type and a role `--fg-muted`, an id `--fg-faint`. Hue is kept for
-   what is not text: the selection and its pane links, diagnostics, and the
-   source pane's syntax, which has inks of its own. */
+   what is not text: the selection and its pane links, diagnostics, the graph's
+   operator families, and the source pane's syntax, which has inks of its own. */
 :root {
   color-scheme: light dark;
   --bg: #ffffff;
@@ -35,6 +35,14 @@
   --deleted: #8a96a2;
   /* Every edge of the graph, told apart by dash rather than by hue. */
   --graph-ink: #6b7a89;
+  /* An operator's family, the square in its box's header. */
+  --family-source: #3d8b37;
+  --family-map: #8796a5;
+  --family-reshape: #7650b5;
+  --family-aggregate: #b0407a;
+  --family-store: #1a7f94;
+  --family-other: #9aa7b2;
+  --family-sink: var(--fg);
   /* Source syntax ink. Hues outside the bands the roles above own (red and
      amber for errors and the caret, blue for selection), so a coloured token
      never reads as a resolved span or a diagnostic. */
@@ -72,6 +80,12 @@
     --warn: #e0b34a;
     --deleted: #6b7785;
     --graph-ink: #7d8b99;
+    --family-source: #6cc46a;
+    --family-map: #6f7d8b;
+    --family-reshape: #a687dd;
+    --family-aggregate: #e07aa8;
+    --family-store: #4bbfd6;
+    --family-other: #5d6975;
     --syn-type: #6fcf97;
     --syn-comment: #8c8c8c;
     --syn-keyword: #c3a0f0;
@@ -515,8 +529,9 @@ body.resizing-column * {
   font-size: 11px;
   cursor: default;
 }
-/* The operator's name in the UI face, and its id at the right edge. The gap and
-   the id's padding are `box.ts`'s `HEAD_GAP`. */
+/* The family's square, the operator's name in the UI face, and its id at the
+   right edge. The square, the gap and the id's padding are `box.ts`'s `SWATCH`
+   and `HEAD_GAP`. */
 .graph-head {
   display: flex;
   align-items: center;
@@ -546,6 +561,21 @@ body.resizing-column * {
 .graph-line.graph-cont {
   padding-left: 8px;
 }
+/* An operator's family (`graph/family.ts`). The family a kind has no place
+   for is hollow. */
+.graph-swatch {
+  flex: 0 0 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  box-shadow: inset 0 0 0 1.5px var(--family-other);
+}
+.graph-swatch[data-family="source"] { background: var(--family-source); box-shadow: none; }
+.graph-swatch[data-family="map"] { background: var(--family-map); box-shadow: none; }
+.graph-swatch[data-family="reshape"] { background: var(--family-reshape); box-shadow: none; }
+.graph-swatch[data-family="aggregate"] { background: var(--family-aggregate); box-shadow: none; }
+.graph-swatch[data-family="store"] { background: var(--family-store); box-shadow: none; }
+.graph-swatch[data-family="sink"] { background: var(--family-sink); box-shadow: none; }
 /* Layout failed, so there are no coordinates to position against: the same
    boxes stack as rows and stay clickable, rather than the pane going blank. */
 .graph-canvas.graph-listed {
@@ -577,11 +607,6 @@ body.resizing-column * {
 }
 .graph-arrow path {
   fill: var(--graph-ink);
-}
-/* A sink is where the program ends, which is the one distinction worth a
-   border of its own. */
-.graph-node[data-role="sink"] {
-  border-color: var(--caret);
 }
 /* A constant drawn inside the operator that reads it, as a line of its own:
    the input it fills, then its type, which is the only thing its own node
