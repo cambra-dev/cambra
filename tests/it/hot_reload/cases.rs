@@ -1811,6 +1811,31 @@ fn an_induction_accumulator_carries_into_its_replacement() {
     assert_eq!(drive_main_int(&mut ctx, &mut live), 80000);
 }
 
+#[test]
+fn a_new_final_reader_replays_a_store_that_closed_before_reload() {
+    let source = |extra| {
+        format!(
+            "n: Mut(Int, Txn) := 0\nfor i in [1, 2]:\n    with begin():\n        n += i\nawait_final(n) + {extra}\n"
+        )
+    };
+    let mut ctx = GlobalContext::default();
+    let mut live = LiveProgram::start_text(&mut ctx, &source(0), &no_main).unwrap();
+    assert_eq!(drive_main_int(&mut ctx, &mut live), 3);
+    live.reload_text(&mut ctx, MAIN_BRANCH, &source(10), &no_main)
+        .unwrap();
+    let mut startup = Vec::new();
+    live.program(MAIN_BRANCH)
+        .unwrap()
+        .1
+        .startup
+        .include(&mut startup);
+    assert!(
+        !startup.is_empty(),
+        "the new version registered a push on the already closed store"
+    );
+    assert_eq!(drive_main_int(&mut ctx, &mut live), 13);
+}
+
 /// A `Map`-valued variable carries whole, and the version that takes it over
 /// writes on top of what it held.
 ///
