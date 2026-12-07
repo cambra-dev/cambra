@@ -218,11 +218,38 @@ EXPECTED_EXCEPTIONS = [
     # `&self` traversal that would let the publisher collect per-producer buffers instead; what
     # crosses it is a rendered row, never a tile passed between operators.
     ("src/interpreter/value_probe.rs", "cell of `Option<ProbeTable>`"),
+    # The tokens of the operations running on this thread, which a release issued inside one reads
+    # to tag what the gate holds. The release paths take no context parameter to carry them; what
+    # crosses it is operation tokens, never a tile. Listed 2 times: the `thread_local!` and the cell
+    # inside it each match.
+    ("src/interpreter/durability/capture.rs", "ambient mutable state"),
+    ("src/interpreter/durability/capture.rs", "ambient mutable state"),
+    # Written once at the run's start and read after; what crosses it is the group's handle on its
+    # members' captures, never a tile.
+    ("src/interpreter/durability/capture.rs", "cell of `Group`"),
+    # The latest record, which every copy of this breaker reads and replaces under this lock, so
+    # copies and writes of one key are in one order.
+    ("src/interpreter/durability/capture.rs", "cell of `Last`"),
+    # The run's token table, which an operation's end and a gate's pass reach on any thread; no
+    # operator reads it.
+    ("src/interpreter/durability/capture.rs", "cell of `Outstanding`"),
+    # The durable run's count of operations on this breaker, which begins and ends reach on any
+    # thread; no operator reads it.
+    ("src/interpreter/durability/capture.rs", "cell of `usize`"),
     # The committer's queue, which every write and the commit thread reach; no operator reads it.
     ("src/interpreter/durability/committer.rs", "cell of `Queue`"),
     # The gate's own record, which a release and the run's forward reach on any worker thread; no
     # operator reads it.
     ("src/interpreter/durability/gate.rs", "cell of `GateState`"),
+    # The run's own flag; no operator reads it. A pass runs under it, and `stop` sets it under it,
+    # so no pass reaches a graph the run has handed back.
+    ("src/interpreter/durability/mod.rs", "cell of `bool`"),
+    # The durable run's record of what this producer's latest checkpoint holds; no operator reads
+    # it.
+    ("src/interpreter/tile_operators/mod.rs", "cell of `Arc<crate::interpreter::durability::Capture>`"),
+    # The gate is the durable run's record of this producer's pending release, which its consumer's
+    # release and the commit thread's pass reach; no operator reads it.
+    ("src/interpreter/tile_operators/mod.rs", "cell of `Arc<crate::interpreter::durability::ReleaseGate>`"),
 ]
 
 # Inner types that are legitimate by construction. Matched against the inner

@@ -18,6 +18,19 @@ struct BreakerReader {
     handle: BreakerHandle,
 }
 
+impl BreakerReader {
+    /// Run `f` on the breaker as an operation a durable run captures
+    /// ([`durability::begin`](crate::interpreter::durability::begin)): a pull can change what the
+    /// breaker holds, as a transaction drive emits a row.
+    fn operate<R>(&self, f: impl FnOnce(&dyn BreakingProducer) -> R) -> R {
+        let breaker = &*self.handle;
+        let operation = crate::interpreter::durability::begin(breaker);
+        let result = f(breaker);
+        crate::interpreter::durability::end(operation, Some(breaker));
+        result
+    }
+}
+
 impl TileProducer for BreakerReader {
     impl_producer_base!();
 
@@ -28,10 +41,10 @@ impl TileProducer for BreakerReader {
     fn get(&self, guard: TileGuard) -> Tile {
         #[cfg(debug_assertions)]
         pull_levels::check_input_level(pull_levels::address_of(self), || self.name(), &guard);
-        self.handle.get(guard)
+        self.operate(|breaker| breaker.get(guard))
     }
     fn get_impl(&self, guard: TileGuard) -> Tile {
-        self.handle.get(guard)
+        self.operate(|breaker| breaker.get(guard))
     }
     fn obsolete_guard(&self) -> TileGuard {
         self.handle.obsolete_guard()
@@ -39,8 +52,17 @@ impl TileProducer for BreakerReader {
     fn release(&self, guard: TileGuard) {
         self.release_impl(guard);
     }
+    /// A release to a gated breaker is the issuer's, and the gate holds it. A release to a breaker
+    /// with no gate reclaims at once, and what the breaker releases in turn is its own.
     fn release_impl(&self, guard: TileGuard) {
-        self.handle.release(guard);
+        if self.handle.base().release_gate.get().is_some() {
+            self.handle.release(guard);
+            return;
+        }
+        self.operate(|breaker| breaker.release(guard));
+    }
+    fn reader_event(&self, event: ReaderEvent<'_>) {
+        self.operate(|breaker| breaker.reader_event(event));
     }
     fn restates(&self) -> Restates {
         self.handle.restates()
