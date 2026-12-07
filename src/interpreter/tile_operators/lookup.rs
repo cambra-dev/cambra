@@ -463,11 +463,11 @@ impl TileProducer for CheckedLookupProducer {
         released_over_keys(self, &**positions, self.tiling().levels())
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        release_over_keys(self, guard, self.tiling().levels());
+    fn forward_release(&self, issued: &Issued, guard: TileGuard) {
+        release_over_keys(issued, self, guard, self.tiling().levels());
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, issued: &Issued, obsolete_guard: TileGuard) {
         let levels = self.tiling().levels();
         match &self.source {
             ProducerSource::Split { collection, keys } => {
@@ -476,19 +476,20 @@ impl TileProducer for CheckedLookupProducer {
                     levels,
                     keys.tiling(),
                 );
-                keys.release(key_release);
+                keys.release(issued, key_release);
                 // All lookups share the collection. Complementary key releases can finish it.
                 if keys.obsolete_guard().is_universal() {
-                    collection.release(collection.tiling().universal_guard());
+                    collection.release(issued, collection.tiling().universal_guard());
                 }
             }
-            ProducerSource::Paired(pairs) => {
-                pairs.release(crate::interpreter::tiling::through_shared_levels(
+            ProducerSource::Paired(pairs) => pairs.release(
+                issued,
+                crate::interpreter::tiling::through_shared_levels(
                     obsolete_guard,
                     levels,
                     pairs.tiling(),
-                ))
-            }
+                ),
+            ),
         }
     }
 }
@@ -886,11 +887,11 @@ impl TileProducer for LookupProducer {
     fn obsolete_guard(&self) -> TileGuard {
         released_over_keys(self, &*self.input, self.level.index())
     }
-    fn forward_release(&self, guard: TileGuard) {
-        release_over_keys(self, guard, self.level.index());
+    fn forward_release(&self, issued: &Issued, guard: TileGuard) {
+        release_over_keys(issued, self, guard, self.level.index());
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, issued: &Issued, obsolete_guard: TileGuard) {
         // The answer keeps the input's keys at every level above the rows, and each row's
         // pair goes with its row. A region of a row's answer is the same region beneath every
         // key of that row's collection: its own key, whose value the answer holds, and the
@@ -917,7 +918,7 @@ impl TileProducer for LookupProducer {
                 ]))
             },
         );
-        self.input.release(input_guard);
+        self.input.release(issued, input_guard);
     }
 }
 
@@ -1041,7 +1042,7 @@ mod tests {
                 "an inactive arm release still binds the active tag"
             );
             // Releasing just the active arm leaves the inactive arm unrequested.
-            lookup.release(arm_guard(active));
+            lookup.release(&Issued::test(), arm_guard(active));
             assert!(!lookup.obsolete_guard().is_universal());
             let next = lookup.read_in_pipeline(all);
             assert!(next.is_empty());
@@ -1240,7 +1241,7 @@ mod tests {
             ),
             "the rows are open, so what they hold is named beneath them: {taken:?}"
         );
-        lookup.release(taken.clone());
+        lookup.release(&Issued::test(), taken.clone());
         assert!(lookup.base().local_release.get().is_none());
         assert_eq!(
             *released.read().unwrap_or_else(PoisonError::into_inner),
@@ -1370,7 +1371,7 @@ mod tests {
                 scalar_tile_to_column_value(out.deepest_values().clone()),
                 Tile::Scalar(ColumnValue::Ints(vec![value])),
             );
-            lookup.release(guard);
+            lookup.release(&Issued::test(), guard);
         }
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
@@ -1624,9 +1625,12 @@ mod tests {
                 ),
             ]))
         };
-        lookup.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-            group_part(first_of_row_0),
-        ))));
+        lookup.release(
+            &Issued::test(),
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(group_part(
+                first_of_row_0,
+            )))),
+        );
         let beneath_every_key = Predicate::qualified(
             Predicate::qualified(Predicate::exactly(&[Value::UInt(0)]), Predicate::True),
             Predicate::point(Value::UInt(0)),
@@ -1788,7 +1792,7 @@ mod projection_tests {
     fn consecutive_morsels_are_answered_in_turn() {
         let (mut lookup, key_pulls, _) = lookup_over_streams();
         lookup.read_in_pipeline(keys_between(0, 3));
-        lookup.release(keys_between(0, 3));
+        lookup.release(&Issued::test(), keys_between(0, 3));
         let next = lookup.read_in_pipeline(keys_between(4, 7));
         assert_eq!(
             answers(&next),

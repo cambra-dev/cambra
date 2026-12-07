@@ -407,11 +407,11 @@ impl TileProducer for ScriptBreaker {
         self.tiling().empty_tile()
     }
 
-    fn release_impl(&self, _guard: TileGuard) {}
+    fn release_impl(&self, _: &Issued, _guard: TileGuard) {}
 }
 
 impl Breaker for ScriptBreaker {
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
+    fn consume_impl(&self, _: &Issued, _: InputId, guard: TileGuard) {
         self.consumed
             .fetch_or(mask_of(&guard), std::sync::atomic::Ordering::Relaxed);
     }
@@ -1490,11 +1490,11 @@ impl TileProducer for SharedHeld {
         self.tiling().empty_tile()
     }
 
-    fn release_impl(&self, _guard: TileGuard) {}
+    fn release_impl(&self, _: &Issued, _guard: TileGuard) {}
 }
 
 impl Breaker for SharedHeld {
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
+    fn consume_impl(&self, _: &Issued, _: InputId, guard: TileGuard) {
         self.consumed.fetch_or(mask_of(&guard), SeqCst);
     }
 
@@ -1570,7 +1570,11 @@ fn pushed_from_several_threads(seed: u64, threads: usize) {
                 loop {
                     match dispatcher.claim(None) {
                         Next::Package(package) if package.pipeline == PipelineId(0) => {
-                            breaker.consume_impl(InputId::ONLY, package.guard.clone());
+                            breaker.consume_impl(
+                                &Issued::test(),
+                                InputId::ONLY,
+                                package.guard.clone(),
+                            );
                             jitter(&mut rng);
                             let mut pushes = dispatcher.pushes(package.pipeline);
                             pushes.push_final(&breaker);

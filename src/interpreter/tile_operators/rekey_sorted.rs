@@ -130,6 +130,7 @@ impl TileOperator for RekeySorted {
                 complete: Complete::new(self.order),
                 released_through: None,
                 consumed: Predicate::False,
+                recovery: Recovery::None,
             }),
         })
     }
@@ -158,6 +159,28 @@ struct RekeyState {
     /// a key above it.
     released_through: Option<Value>,
     consumed: Predicate,
+    /// Whether the state was installed from a checkpoint, and what the rekey had reclaimed when
+    /// its run resumed. Each breaker's record is copied on its own, so a reader's record can be
+    /// newer than the rekey's: the rekey's copy can wait for an operation still in flight while
+    /// its reader releases a key and writes its record. Recovery then replays the reader's release
+    /// of a key whose row the rekey's record had not consumed, and that row arrives again under a
+    /// key already reclaimed (`docs/durability.md`, "Recovery").
+    #[serde(skip)]
+    recovery: Recovery,
+}
+
+/// Whether a [`RekeyState`] was installed from a checkpoint, and what the rekey had reclaimed when
+/// its run resumed.
+#[derive(Default)]
+enum Recovery {
+    /// The state was not installed from a checkpoint.
+    #[default]
+    None,
+    /// The state was installed, and no read has taken the snapshot yet. Recovery replays the
+    /// releases of the rekey's readers after the install and before any read.
+    Installed,
+    /// What the rekey had reclaimed at its first read after the install.
+    Reclaimed(TileGuard),
 }
 
 impl TileProducer for RekeySortedProducer {
@@ -213,11 +236,11 @@ impl TileProducer for RekeySortedProducer {
             .apply(&state.output, self.tiling())
     }
 
-    fn release_impl(&self, _obsolete_guard: TileGuard) {
+    fn release_impl(&self, issued: &Issued, _obsolete_guard: TileGuard) {
         let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        state.output.remove_guarded(self.obsolete_guard().clone());
+        state.output.remove_guarded(self.reclaimed_guard().clone());
         if self
             .base
             .placement
@@ -226,9 +249,11 @@ impl TileProducer for RekeySortedProducer {
         {
             return;
         }
-        let released = self.obsolete_guard().clone();
+        let released = self.reclaimed_guard().clone();
         if released.is_universal() {
-            return self.input.release(self.input.tiling().universal_guard());
+            return self
+                .input
+                .release(issued, self.input.tiling().universal_guard());
         }
         // Each row whose key is released is this read's no longer, so its position goes
         // upstream exactly, above a gap as well: the input's slot then holds what this read
@@ -259,8 +284,10 @@ impl TileProducer for RekeySortedProducer {
                 .map(|(_, at)| Predicate::point(at))
                 .collect(),
         );
-        self.input
-            .release(TileGuard::Function(FunctionGuard::Domain(positions)));
+        self.input.release(
+            issued,
+            TileGuard::Function(FunctionGuard::Domain(positions)),
+        );
     }
 }
 
@@ -328,12 +355,22 @@ impl RekeySortedProducer {
             })
             .cloned()
             .collect();
-        // A released key is complete, so its row had arrived when it was released: a row
-        // seen for the first time cannot carry one.
+        if matches!(state.recovery, Recovery::Installed) {
+            state.recovery = Recovery::Reclaimed(self.reclaimed_guard());
+        }
+        // A row that a recovered rekey's readers had released before its record consumed it is
+        // finished on arrival: it stays out of `held`, its key leaves the answer with the other
+        // reclaimed keys, and `consume_impl` releases its position with the rest of the consume.
+        let mut arrived = arrived;
+        if let Recovery::Reclaimed(recovered) = &state.recovery {
+            arrived.retain(|(key, _)| !recovered.covers_path(std::slice::from_ref(key)));
+        }
+        // A released key is complete, so its row had arrived when it was released: a row seen
+        // for the first time cannot carry one, outside the recovered release above.
         debug_assert!(
-            arrived
-                .iter()
-                .all(|(key, _)| !self.obsolete_guard().covers_path(std::slice::from_ref(key))),
+            arrived.iter().all(|(key, _)| !self
+                .reclaimed_guard()
+                .covers_path(std::slice::from_ref(key))),
             "a row arrived under a key {} has already released",
             self.name()
         );
@@ -430,7 +467,7 @@ impl RekeySortedProducer {
         };
         let mut out = Tile::data_function(keys, Box::new(values), complete, deleted);
         // The rows above a gap in the released keys, which the input still holds.
-        let released = self.obsolete_guard().clone();
+        let released = self.reclaimed_guard().clone();
         if !released.is_empty() {
             out.remove_guarded(released);
         }
@@ -456,7 +493,7 @@ impl Breaker for RekeySortedProducer {
         Some(self)
     }
 
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
+    fn consume_impl(&self, issued: &Issued, _: InputId, guard: TileGuard) {
         let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *state_guard;
 
@@ -465,10 +502,10 @@ impl Breaker for RekeySortedProducer {
         // What is consumed goes upstream exactly, above a gap as well, so the input's slot holds
         // what this read has finished with. The rows above a gap stay held: their keys become
         // complete only once the gap closes.
-        self.input
-            .release(TileGuard::Function(FunctionGuard::Domain(
-                state.consumed.clone(),
-            )));
+        self.input.release(
+            issued,
+            TileGuard::Function(FunctionGuard::Domain(state.consumed.clone())),
+        );
         let prefix = self.consumed_prefix(state);
         state
             .held
@@ -494,8 +531,9 @@ impl Checkpointed for RekeySortedProducer {
     }
 
     fn restore(&self, state: &[u8]) {
-        *self.state.lock().unwrap_or_else(PoisonError::into_inner) =
-            checkpoint::decode::<RekeyState>(&self.name(), state);
+        let mut restored = checkpoint::decode::<RekeyState>(&self.name(), state);
+        restored.recovery = Recovery::Installed;
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = restored;
     }
 }
 
@@ -597,6 +635,7 @@ mod tests {
                 complete: Complete::new(order),
                 released_through: None,
                 consumed: Predicate::False,
+                recovery: Recovery::None,
             }),
         };
         producer.consume_in_pipeline(InputId::ONLY, pair_tiling().universal_guard());
@@ -621,6 +660,7 @@ mod tests {
                 complete: Complete::new(KeyOrder::Rising),
                 released_through: None,
                 consumed: Predicate::False,
+                recovery: Recovery::None,
             }),
         };
         producer.consume_in_pipeline(InputId::ONLY, pair_tiling().universal_guard());
@@ -667,6 +707,7 @@ mod tests {
                 complete: Complete::new(KeyOrder::Rising),
                 released_through: None,
                 consumed: Predicate::False,
+                recovery: Recovery::None,
             }),
         };
         producer.consume_in_pipeline(InputId::ONLY, keys(Predicate::point(uint(1))));
@@ -681,7 +722,7 @@ mod tests {
             unreachable!()
         };
         assert!(!domain_predicate.contains(&uint(0)));
-        producer.release(keys(Predicate::point(uint(1))));
+        producer.release(&Issued::test(), keys(Predicate::point(uint(1))));
         producer.consume_in_pipeline(InputId::ONLY, keys(Predicate::point(uint(0))));
         let domain = producer
             .tiling()
@@ -794,6 +835,7 @@ mod tests {
                 complete: Complete::new(KeyOrder::Rising),
                 released_through: None,
                 consumed: Predicate::False,
+                recovery: Recovery::None,
             }),
         };
         producer.consume_in_pipeline(InputId::ONLY, input_tiling.universal_guard());
@@ -827,7 +869,7 @@ mod tests {
             &[10, 20, 30],
             Predicate::False,
         ));
-        producer.release(keys(Predicate::at_or_below(uint(1))));
+        producer.release(&Issued::test(), keys(Predicate::at_or_below(uint(1))));
         assert_eq!(
             *released.read().unwrap_or_else(PoisonError::into_inner),
             vec![keys(
@@ -846,7 +888,7 @@ mod tests {
             &[10, 20, 30],
             Predicate::False,
         ));
-        producer.release(keys(Predicate::point(uint(1))));
+        producer.release(&Issued::test(), keys(Predicate::point(uint(1))));
         assert_eq!(
             *released.read().unwrap_or_else(PoisonError::into_inner),
             vec![keys(Predicate::point(uint(7)))]
@@ -857,7 +899,7 @@ mod tests {
                 .map(|k| k.map(|(_, key)| key).collect::<Vec<_>>()),
             Some(vec![uint(0), uint(2)])
         );
-        producer.release(keys(Predicate::point(uint(0))));
+        producer.release(&Issued::test(), keys(Predicate::point(uint(0))));
         assert_eq!(
             *released.read().unwrap_or_else(PoisonError::into_inner),
             vec![
@@ -873,7 +915,7 @@ mod tests {
     #[should_panic(expected = "RekeySorted's keys rise with its input's order")]
     fn keys_falling_beneath_a_released_row_fail() {
         let (mut producer, _) = consumed_unreleased(pairs(&[0], &[10], &[1], Predicate::False));
-        producer.release(keys(Predicate::point(uint(10))));
+        producer.release(&Issued::test(), keys(Predicate::point(uint(10))));
         // The input answers what arrived since, without the released position 0.
         let (grown, _) = ReleaseSpy::new(pairs(&[1], &[5], &[2], Predicate::False), pair_tiling());
         producer.input = Box::new(grown);
@@ -918,6 +960,7 @@ mod tests {
                 complete: Complete::new(KeyOrder::Rising),
                 released_through: None,
                 consumed: Predicate::False,
+                recovery: Recovery::None,
             }),
         };
         assert_eq!(producer.get(tiling.empty_guard()), tiling.empty_tile());
@@ -964,6 +1007,7 @@ mod tests {
                 complete: Complete::new(KeyOrder::Rising),
                 released_through: None,
                 consumed: Predicate::False,
+                recovery: Recovery::None,
             }),
         };
         for &at in positions {
@@ -1045,7 +1089,7 @@ mod tests {
     #[test]
     fn a_universal_release_releases_the_input() {
         let (producer, _, released) = pulled(pairs(&[3, 7], &[0, 1], &[10, 20], Predicate::True));
-        producer.release(producer.tiling().universal_guard());
+        producer.release(&Issued::test(), producer.tiling().universal_guard());
         assert!(
             released
                 .read()
@@ -1055,5 +1099,39 @@ mod tests {
             "{:?}",
             released.read().unwrap_or_else(PoisonError::into_inner)
         );
+    }
+
+    /// A rekey recovered from a record older than its reader's reads a row again under a key the
+    /// reader's replayed release has reclaimed. Its record consumed position 0, and the replay
+    /// releases key 3, whose row is at position 1. That row arrives as a row of a released key,
+    /// stays out of `held`, and its position goes upstream with the consume.
+    #[test]
+    fn a_recovered_rekey_releases_a_row_under_a_key_its_reader_released_on_arrival() {
+        use crate::interpreter::tile_operators::Checkpointed;
+        let producer = consumed_one_at_a_time(&[1, 3, 5], &[0]);
+        let recovered = consumed_one_at_a_time(&[1, 3, 5], &[]);
+        recovered.restore(&producer.checkpoint());
+        recovered.release(&Issued::test(), keys(Predicate::point(uint(3))));
+        recovered.consume_in_pipeline(InputId::ONLY, keys(Predicate::point(uint(1))));
+        assert!(
+            recovered
+                .state
+                .lock()
+                .unwrap()
+                .held
+                .iter()
+                .all(|(key, _)| *key != uint(3)),
+            "the row of a released key is not held"
+        );
+        let mut input_released = None;
+        recovered.visit_input_producers(&mut |_, input| {
+            input_released = Some(input.obsolete_guard());
+        });
+        let input_released = input_released.expect("a rekey reads one input");
+        assert!(
+            input_released.covers_path(&[uint(1)]),
+            "the row's position goes upstream: {input_released:?}"
+        );
+        recovered.consume_in_pipeline(InputId::ONLY, keys(Predicate::point(uint(2))));
     }
 }
