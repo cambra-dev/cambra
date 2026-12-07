@@ -56,7 +56,7 @@ pub enum StoreInterest<'a> {
     /// A change stream also completes when its key closes.
     Changes(&'a Value),
     /// A final value, scalar or one per enclosing row.
-    Final { key: &'a Value, levels_above: usize },
+    Final(&'a Value),
 }
 
 /// Receives decided regions from a producer and passes each toward its dispatcher entries.

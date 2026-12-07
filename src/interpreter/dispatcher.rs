@@ -1913,19 +1913,19 @@ impl Pushes<'_> {
     /// Where the guard algebra has no exact difference of the two ([`guard_minus`]); in a debug
     /// build, when the morsels do not partition what is pushed ([`partition_gap`]).
     pub fn push_final<B: BreakingProducer + ?Sized>(&mut self, breaker: &B) {
-        if !self.has_readers() {
-            return;
+        if self.has_readers() {
+            // A push names a projection of the breaker's keys, so it pushes the part of the final
+            // guard a projection spells. The rest, such as a record whose collection field is
+            // complete through some rows, is pushed once a projection spells what it has grown to, at
+            // the latest once it is whole, which a finish checks.
+            let complete = breaker.final_guard();
+            let spelled = spelled_part(&complete).unwrap_or_else(|| breaker.tiling().empty_guard());
+            self.unspelled = Projection::of(&complete).is_err() && !complete.is_empty();
+            self.push_region(breaker, &spelled, |guard, rows| {
+                breaker.morsels(guard, rows)
+            });
         }
-        // A push names a projection of the breaker's keys, so it pushes the part of the final
-        // guard a projection spells. The rest, such as a record whose collection field is
-        // complete through some rows, is pushed once a projection spells what it has grown to, at
-        // the latest once it is whole, which a finish checks.
-        let complete = breaker.final_guard();
-        let spelled = spelled_part(&complete).unwrap_or_else(|| breaker.tiling().empty_guard());
-        self.unspelled = Projection::of(&complete).is_err() && !complete.is_empty();
-        self.push_region(breaker, &spelled, |guard, rows| {
-            breaker.morsels(guard, rows)
-        });
+        breaker.push_subscriptions(self);
     }
 
     /// Record a publishable region once across all claimants, then cut only its new part.

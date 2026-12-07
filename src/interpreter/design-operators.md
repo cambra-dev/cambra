@@ -2505,10 +2505,11 @@ through the same seed decode and decision merge.
 
 ### Reclaiming the changelog
 
-A final reader's subscription checks the published store snapshot on delivery. A flat read wakes
-once its key closes or the store becomes terminal. Under enclosing rows it forwards newly closed
-row paths. Store progress and a direct key-close message share the subscription's record of what
-it has announced, so racing deliveries can wake a reader once for the same closure.
+When a store publishes a snapshot, it computes which keys or enclosing rows have just closed.
+It captures their subscribed readers under the same fan-out lock that installs the snapshot.
+The dispatcher lands those notifications after the store releases its borrow. A subscription
+registered after that capture replays the already closed region at plan startup. Ordinary
+clock progress still reaches history readers.
 
 The compiler subscribes a flat store's final reads through `FanOut::current_slot`. On publication,
 these slots release history through the current frontier. The release meet still includes every

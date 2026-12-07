@@ -802,6 +802,8 @@ struct BreakerState {
     cycle: Option<Cycle>,
     /// The store as it was last published to its cycle, which a pull answers.
     snapshot: Option<Tile>,
+    /// Targeted closures captured when the snapshot changed, landed after releasing the store.
+    closure_pushes: Vec<(SharedConsumer, Projection)>,
     /// How many of the store's inputs have finished: the store settles at the last of them
     /// ([`finish_store`]).
     last_finishes: usize,
@@ -828,9 +830,15 @@ impl BreakerState {
     /// inside the cycle read again.
     fn publish(&mut self, tile: Tile) {
         if let Some(cycle) = &self.cycle {
-            cycle.publish(&tile);
+            cycle.publish(self.snapshot.as_ref(), &tile, &mut self.closure_pushes);
         }
         self.snapshot = Some(tile);
+    }
+
+    fn push_closures(&mut self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
+        for (reader, region) in self.closure_pushes.drain(..) {
+            pushes.push_to(reader, region);
+        }
     }
 
     fn terminal(&self) -> bool {
@@ -1077,6 +1085,14 @@ impl InductionStoreProducer {
 }
 
 impl BreakingProducer for InductionStoreProducer {
+    fn push_subscriptions(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .breaker
+            .push_closures(pushes);
+    }
+
     /// Everything once the store is terminal. Before it is terminal, the positions the store has
     /// run and decided, which its pushes name as its rounds decide them, so a feed read from the
     /// store streams: a store that resumed its predecessor's run holds none of the positions
@@ -1321,7 +1337,6 @@ impl Breaker for CommitProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        state.pushed_closed.clear();
         state.breaker.last_finishes = 0;
         if state.breaker.snapshot.is_none() && state.seed_producers.is_empty() {
             assert!(self.open_store(state), "constant seeds open without input");
@@ -1418,7 +1433,7 @@ impl Breaker for CommitProducer {
         }
         finish_store(self, state);
         drop(state_guard);
-        self.push_store(pushes);
+        pushes.push_final(self);
     }
 
     /// Steps the store over its seed input `input` ([`consume_store`]); a writer's requests run
@@ -1461,6 +1476,14 @@ impl CommitProducer {
 }
 
 impl BreakingProducer for CommitProducer {
+    fn push_subscriptions(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .breaker
+            .push_closures(pushes);
+    }
+
     /// The commit ticks the store has decided, through its watermark, and everything once it is
     /// terminal. A reader of the store's changelog (`StoreValueStream`) takes the ticks as they are
     /// decided, and a reader of its final value takes it once the store is terminal.
@@ -1534,47 +1557,6 @@ impl BreakingProducer for CommitProducer {
     }
 }
 impl CommitProducer {
-    /// A key can close without a commit. Its change stream gains the rest of the clock as
-    /// decided absence, while a final-value reader widens that notification to its scalar.
-    pub(crate) fn push_store(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
-        pushes.push_final(self);
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *guard;
-        let breaker = &state.breaker;
-        let Some(Tile::Store {
-            closures, frontier, ..
-        }) = &breaker.snapshot
-        else {
-            return;
-        };
-        // A flat commit store has one row. Whole-store completion reaches every reader
-        // through push_final, while an individual key closes only its own readers.
-        let end = closures.at(0);
-        let closed_keys = &end.closed_keys;
-        if end.terminal || closed_keys.len() == state.pushed_closed.len() {
-            return;
-        }
-        let tail = Projection::admitting(Predicate::True.minus(&running_frontier(frontier)));
-        let cycle = breaker
-            .cycle
-            .as_ref()
-            .expect("a publishing store has a cycle");
-        for reader in cycle.readers() {
-            use crate::interpreter::StoreInterest;
-            if let Some(StoreInterest::Changes(key) | StoreInterest::Final { key, .. }) =
-                reader.as_ref().store_interest()
-                && closed_keys.contains(key)
-                && !state.pushed_closed.contains(key)
-            {
-                pushes.push_to(reader, tail.clone());
-            }
-        }
-        state.pushed_closed.clone_from(closed_keys);
-    }
-
     fn complete_in_state(&self, state: &CommitState) -> TileGuard {
         if state.breaker.terminal() {
             return self.tiling().universal_guard();
@@ -2553,7 +2535,6 @@ impl TileOperator for CommitOperator {
             writer_placements: placements.clone(),
             writer_write_keys: self.writer_write_keys.clone(),
             state: std::sync::Mutex::new(CommitState {
-                pushed_closed: Vec::new(),
                 stale: vec![None; n],
                 writer_producers,
                 consumed: vec![0; n],
@@ -2588,8 +2569,6 @@ pub struct CommitProducer {
     pub(crate) run: Option<crate::interpreter::dispatcher::transaction_scope::TransactionRun>,
 }
 struct CommitState {
-    /// Keys whose completion has already been pushed in this run.
-    pushed_closed: Vec<Value>,
     writer_producers: Vec<Box<dyn TileProducer>>,
     /// Per writer, the item of the last decision the store attempted for it, where that decision
     /// went stale. The writer's drive holds one item in flight until its decision commits, so a
@@ -4177,19 +4156,17 @@ fn inherited_release(store_producer: &dyn TileProducer, output: &Tiling) -> Tile
 /// A direct subscription to a store whose output also becomes complete when this key closes.
 struct KeyCompletion {
     key: Value,
-    final_levels: Option<usize>,
+    final_value: bool,
     downstream: Box<dyn Consumer>,
 }
 
 impl Consumer for KeyCompletion {
     fn store_interest(&self) -> Option<crate::interpreter::StoreInterest<'_>> {
         use crate::interpreter::StoreInterest;
-        Some(match self.final_levels {
-            None => StoreInterest::Changes(&self.key),
-            Some(levels_above) => StoreInterest::Final {
-                key: &self.key,
-                levels_above,
-            },
+        Some(if self.final_value {
+            StoreInterest::Final(&self.key)
+        } else {
+            StoreInterest::Changes(&self.key)
         })
     }
 
@@ -4222,7 +4199,7 @@ impl TileOperator for StoreValueStream {
         if !self.carry_forward {
             forward = Box::new(KeyCompletion {
                 key: self.key.clone(),
-                final_levels: None,
+                final_value: false,
                 downstream: forward,
             });
         }
@@ -4446,7 +4423,7 @@ impl TileOperator for StoreFinalRead {
         let forward = forwarding_consumer_keeping_keys(&consumer);
         let forward = Box::new(KeyCompletion {
             key: self.key.clone(),
-            final_levels: Some(self.levels_above),
+            final_value: true,
             downstream: crate::interpreter::notifications::through_values(
                 CurryLevel::new(self.levels_above),
                 forward,
