@@ -58,8 +58,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound::{Excluded, Unbounded};
 
 use crate::ccl::{F_WRITES, Label};
-use crate::interpreter::tile_operators::checkpoint;
-use crate::interpreter::tile_operators::{DecodedParts, KeyedParts, Part};
 use crate::interpreter::{
     BaseType, ColumnValue, Consumer, CurryLevel, Extent, FunctionGuard, Path, Position, Predicate,
     Projection, Restates, SharedConsumer, SubscribeContext, Tile, TileGuard, Tiling, Value,
@@ -75,6 +73,8 @@ use crate::interpreter::{
 use crate::interpreter::operator_conversion::{store_key, store_key_name};
 use crate::interpreter::operator_graph::{EdgeRole, InputEdgeSpec, value, value_keyed, value_late};
 use crate::interpreter::tile_operators::InputId;
+use crate::interpreter::tile_operators::checkpoint;
+use crate::interpreter::tile_operators::{Changes, DecodedParts, KeyChanges, KeyedParts, Part};
 use crate::interpreter::tile_operators::{
     OperatorBase, ProducerStateInfo, column_of_rows, impl_operator_base, impl_producer_base,
     read_again_toward, stored_value_tile, with_values_at,
@@ -1231,40 +1231,86 @@ impl BreakingProducer for InductionStoreProducer {
 }
 
 impl Checkpointed for InductionStoreProducer {
-    /// The engines, what the body stated complete, the position a predecessor reached, and whether
-    /// a step has rendered the store. The rendered store is not copied: restore renders it again
-    /// from the engines. The loop's run is run-local.
+    /// The engines' parts each opening, step, reclaim and dropped row changed or removed
+    /// ([`EngineKey`]). The unkeyed part changes with nearly every step, so every copy rewrites it.
+    fn take_changes(&self) -> Changes {
+        let name = self.name();
+        let InductionState {
+            engines, changes, ..
+        } = &mut *self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut changes = KeyChanges::take(changes, |key| {
+            encode_engine_part(&name, key, |row| engines.get(row))
+        });
+        if let Changes::Since { unkeyed, .. } = &mut changes {
+            *unkeyed = true;
+        }
+        changes
+    }
+
+    /// Each store's parts under their [`EngineKey`]s.
+    fn keyed_parts(&self) -> KeyedParts {
+        let name = self.name();
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut parts = Vec::new();
+        state
+            .engines
+            .walk_stores(&mut Vec::new(), &mut |row, engine| {
+                parts.extend(engine_keys(&Path::from(row.to_vec()), engine).map(|key| {
+                    let part = encode_engine_part(&name, &key, |_| Some(engine));
+                    (checkpoint::encode_key(&key), part)
+                }));
+            });
+        parts
+    }
+
+    /// What the body stated complete, the position a predecessor reached, and whether a step has
+    /// rendered the store. The rendered store is not copied: restore renders it again from the
+    /// engines. The loop's run is run-local.
     fn encode_unkeyed(&self) -> Vec<u8> {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        checkpoint::encode(
-            &self.name(),
-            &InductionStoreCheckpoint {
-                resumed_after: self.resumed_after.clone(),
-                complete_rows: state.complete_rows.clone(),
-                engines: state.engines.clone(),
-                opened: state.breaker.snapshot.is_some(),
+        checkpoint::encode(&self.name(), &self.copy(&state))
+    }
 
-                #[cfg(debug_assertions)]
-                stepped_through: state.stepped_through.clone(),
-            },
-        )
+    /// Each part holds maps of keys, which encode in their iteration order.
+    fn same_part(&self, part: &Part, a: &[u8], b: &[u8]) -> bool {
+        match part {
+            Part::Unkeyed => {
+                checkpoint::same_decoded::<InductionStoreCheckpoint>(&self.name(), a, b)
+            }
+            Part::Key(_) => checkpoint::same_decoded::<EnginePart>(&self.name(), a, b),
+        }
     }
 
     /// Installs the engines and, for a store a step had opened, renders it and publishes the
     /// rendering through its cyclic fan-out, as a step does, so the operators in its cycle read
     /// what the store held.
     fn decode_parts(&self, state: &[u8], keyed: KeyedParts) -> Result<DecodedParts, String> {
-        checkpoint::unkeyed_only(&self.name(), &keyed)?;
-        Ok(Box::new(
-            checkpoint::try_decode::<InductionStoreCheckpoint>(&self.name(), state)?,
-        ))
+        let saved = checkpoint::try_decode::<InductionStoreCheckpoint>(&self.name(), state)?;
+        Ok(Box::new((saved, engines_from_parts(&self.name(), keyed)?)))
     }
 
     fn install_parts(&self, decoded: DecodedParts) {
-        let saved: InductionStoreCheckpoint = checkpoint::decoded(&self.name(), decoded);
+        let (saved, rows): (InductionStoreCheckpoint, Vec<(Path, CommitEngine)>) =
+            checkpoint::decoded(&self.name(), decoded);
+        let mut engines = Engines::unopened(self.tiling());
+        // `engines_from_parts` answers the rows ascending, the order a level's rows open in.
+        for (row, engine) in rows {
+            let mut engine = Some(engine);
+            engines.store_at(&row, &mut || {
+                engine
+                    .take()
+                    .expect("a row's store opens once, from its parts")
+            });
+        }
         // Set at construction from the compiled program, so the recompiled store holds it already.
         assert_eq!(
             self.resumed_after,
@@ -1278,7 +1324,7 @@ impl Checkpointed for InductionStoreProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *guard;
         state.complete_rows = saved.complete_rows;
-        state.engines = saved.engines;
+        state.engines = engines;
 
         #[cfg(debug_assertions)]
         {
@@ -1294,11 +1340,6 @@ impl Checkpointed for InductionStoreProducer {
                 .publish(&tile);
             state.breaker.snapshot = Some(tile);
         }
-    }
-
-    /// The engines hold maps, which encode in their iteration order.
-    fn same_part(&self, _part: &Part, a: &[u8], b: &[u8]) -> bool {
-        checkpoint::same_decoded::<InductionStoreCheckpoint>(&self.name(), a, b)
     }
 }
 impl InductionStoreProducer {
@@ -1727,51 +1768,82 @@ impl BreakingProducer for CommitProducer {
 }
 
 impl Checkpointed for CommitProducer {
-    /// The engine, the seed it has not taken, and per writer whether its last decision went
-    /// stale, how far its stream was consumed and whether it is terminal.
+    /// The engine's parts each commit, opening and reclaim changed or dropped
+    /// ([`EngineKey`]). The unkeyed part changes with nearly every call, so every copy rewrites it.
+    fn take_changes(&self) -> Changes {
+        let name = self.name();
+        let CommitState {
+            engine, changes, ..
+        } = &mut *self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut changes = KeyChanges::take(changes, |key| {
+            encode_engine_part(&name, key, |row| {
+                debug_assert!(row.is_empty(), "a transaction store holds one store");
+                engine.as_ref()
+            })
+        });
+        if let Changes::Since { unkeyed, .. } = &mut changes {
+            *unkeyed = true;
+        }
+        changes
+    }
+
+    /// The engine's parts under their [`EngineKey`]s.
+    fn keyed_parts(&self) -> KeyedParts {
+        let name = self.name();
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = Path::default();
+        state
+            .engine
+            .iter()
+            .flat_map(|engine| {
+                engine_keys(&root, engine).map(|key| {
+                    let part = encode_engine_part(&name, &key, |_| Some(engine));
+                    (checkpoint::encode_key(&key), part)
+                })
+            })
+            .collect()
+    }
+
+    /// The seed it has not taken, and per writer whether its last decision went stale, how far
+    /// its stream was consumed and whether it is terminal.
     fn encode_unkeyed(&self) -> Vec<u8> {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        checkpoint::encode(
-            &self.name(),
-            &CommitCheckpoint {
-                stale: state
-                    .stale
-                    .iter()
-                    .map(|item| item.as_ref().map(|item| item.value().clone()))
-                    .collect(),
-                unacknowledged: state.unacknowledged.clone(),
-                last_committed: state
-                    .last_committed
-                    .iter()
-                    .map(|item| item.as_ref().map(|item| item.value().clone()))
-                    .collect(),
-                consumed: state.consumed.clone(),
-                writer_terminal: state.writer_terminal.clone(),
-                seed: state.seed.clone(),
-                engine: state.engine.clone(),
-                opened: state.breaker.snapshot.is_some(),
+        checkpoint::encode(&self.name(), &Self::copy(&state))
+    }
 
-                #[cfg(debug_assertions)]
-                reported_closed: state.reported_closed.clone(),
-            },
-        )
+    /// Each part holds maps of keys, which encode in their iteration order.
+    fn same_part(&self, part: &Part, a: &[u8], b: &[u8]) -> bool {
+        match part {
+            Part::Unkeyed => checkpoint::same_decoded::<CommitCheckpoint>(&self.name(), a, b),
+            Part::Key(_) => checkpoint::same_decoded::<EnginePart>(&self.name(), a, b),
+        }
     }
 
     /// Installs the store and, for a store a step had opened, renders it and publishes the
     /// rendering through its cyclic fan-out, as a step does.
     fn decode_parts(&self, state: &[u8], keyed: KeyedParts) -> Result<DecodedParts, String> {
-        checkpoint::unkeyed_only(&self.name(), &keyed)?;
-        Ok(Box::new(checkpoint::try_decode::<CommitCheckpoint>(
-            &self.name(),
-            state,
-        )?))
+        let saved = checkpoint::try_decode::<CommitCheckpoint>(&self.name(), state)?;
+        Ok(Box::new((saved, engines_from_parts(&self.name(), keyed)?)))
     }
 
     fn install_parts(&self, decoded: DecodedParts) {
-        let saved: CommitCheckpoint = checkpoint::decoded(&self.name(), decoded);
+        let (saved, mut engines): (CommitCheckpoint, Vec<(Path, CommitEngine)>) =
+            checkpoint::decoded(&self.name(), decoded);
+        assert!(
+            engines.len() <= 1 && engines.iter().all(|(row, _)| row.is_empty()),
+            "{} holds one store, at the empty path",
+            self.name()
+        );
+        let engine = engines.pop().map(|(_, engine)| engine);
         let mut guard = self
             .state
             .lock()
@@ -1791,7 +1863,7 @@ impl Checkpointed for CommitProducer {
         state.consumed = saved.consumed;
         state.writer_terminal = saved.writer_terminal;
         state.seed = saved.seed;
-        state.engine = saved.engine;
+        state.engine = engine;
 
         #[cfg(debug_assertions)]
         {
@@ -1807,11 +1879,6 @@ impl Checkpointed for CommitProducer {
                 .publish(&tile);
             state.breaker.snapshot = Some(tile);
         }
-    }
-
-    /// The engine holds maps, which encode in their iteration order.
-    fn same_part(&self, _part: &Part, a: &[u8], b: &[u8]) -> bool {
-        checkpoint::same_decoded::<CommitCheckpoint>(&self.name(), a, b)
     }
 }
 impl CommitProducer {
@@ -2033,21 +2100,284 @@ impl Engines {
     /// the engine still holding it. A row is named whole once every slot of the induction store's
     /// `FanOut` names it — the drive for each row it has finished, a per-row reduction for
     /// each row its consumer has taken.
-    pub fn remove_covered(&mut self, guard: &TileGuard) {
-        fn walk(at: &mut Engines, path: &mut Vec<Value>, guard: &TileGuard) {
+    ///
+    /// `dropped` sees each store a dropped row held, with its path, before the row leaves.
+    pub fn remove_covered(
+        &mut self,
+        guard: &TileGuard,
+        dropped: &mut dyn FnMut(&[Value], &CommitEngine),
+    ) {
+        fn walk(
+            at: &mut Engines,
+            path: &mut Vec<Value>,
+            guard: &TileGuard,
+            dropped: &mut dyn FnMut(&[Value], &CommitEngine),
+        ) {
             let Engines::Rows(rows) = at else { return };
             rows.retain_mut(|(row, below)| {
                 path.push(row.clone());
                 let covered = guard.covers_path(path);
-                if !covered {
-                    walk(below, path, guard);
+                if covered {
+                    below.walk_stores(path, dropped);
+                } else {
+                    walk(below, path, guard, dropped);
                 }
                 path.pop();
                 !covered
             });
         }
-        walk(self, &mut Vec::new(), guard);
+        walk(self, &mut Vec::new(), guard, dropped);
     }
+
+    /// Every open store beneath this node, with the path of rows that reaches it from the root,
+    /// `path` being this node's.
+    fn walk_stores(&self, path: &mut Vec<Value>, visit: &mut dyn FnMut(&[Value], &CommitEngine)) {
+        match self {
+            Engines::Store(Some(engine)) => visit(path, engine),
+            Engines::Store(None) => {}
+            Engines::Rows(rows) => {
+                for (row, below) in rows {
+                    path.push(row.clone());
+                    below.walk_stores(path, visit);
+                    path.pop();
+                }
+            }
+        }
+    }
+}
+
+// ── A store's checkpoint parts ───────────────────────────────────────────────
+
+/// The key of one part of a store's engines (`docs/durability.md`, "Parts"). The store at each row
+/// path holds a part for its seed, one for its frontier, and one per position at which it holds
+/// anything. A transaction store holds one store, at the empty path. The seed has a part of its
+/// own because it changes only when the store opens, so a decision rewrites the frontier and not
+/// the seed.
+#[derive(Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+enum EngineKey {
+    /// The seed of the store at the row path.
+    Seed(Path),
+    /// The decided frontier of the store at the row path.
+    Frontier(Path),
+    /// What the store at the row path holds at one position.
+    At(Path, Position),
+}
+
+/// One part of a store's engines, under its [`EngineKey`].
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+enum EnginePart {
+    /// [`CommitEngine::seed`].
+    Seed(HashMap<Value, Value>),
+    /// [`CommitEngine::decided`].
+    Frontier(Option<Position>),
+    /// Whether the position is in [`CommitEngine::decided_positions`], and the changes the engine
+    /// keeps there, by key. A reclaim keeps a key's carry source at a position that has left the
+    /// domain, so either can hold without the other.
+    At {
+        decided: bool,
+        writes: HashMap<Value, Value>,
+    },
+}
+
+impl CommitEngine {
+    /// Every position at which the engine holds a part: its domain and the positions of the
+    /// changes it keeps.
+    fn held_positions(&self) -> BTreeSet<Position> {
+        self.decided_positions
+            .iter()
+            .chain(self.changes.values().flat_map(BTreeMap::keys))
+            .cloned()
+            .collect()
+    }
+
+    fn seed_part(&self) -> EnginePart {
+        EnginePart::Seed(self.seed.clone())
+    }
+
+    fn frontier_part(&self) -> EnginePart {
+        EnginePart::Frontier(self.decided.clone())
+    }
+
+    /// The part at `at`, or `None` where the engine holds nothing there.
+    fn part_at(&self, at: &Position) -> Option<EnginePart> {
+        let decided = self.decided_positions.binary_search(at).is_ok();
+        let writes: HashMap<Value, Value> = self
+            .changes
+            .iter()
+            .filter_map(|(key, log)| log.get(at).map(|value| (key.clone(), value.clone())))
+            .collect();
+        (decided || !writes.is_empty()).then_some(EnginePart::At { decided, writes })
+    }
+
+    /// The engine whose seed and frontier are the parts `seed` and `frontier`, and whose positions
+    /// hold the parts `at`.
+    fn from_parts(
+        seed: EnginePart,
+        frontier: EnginePart,
+        at: Vec<(Position, EnginePart)>,
+    ) -> CommitEngine {
+        let EnginePart::Seed(seed) = seed else {
+            panic!("a store's seed part holds its seed, got {seed:?}")
+        };
+        let EnginePart::Frontier(decided) = frontier else {
+            panic!("a store's frontier part holds its frontier, got {frontier:?}")
+        };
+        let mut engine = CommitEngine {
+            seed,
+            changes: HashMap::new(),
+            decided,
+            decided_positions: Vec::new(),
+        };
+        let mut at = at;
+        at.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (position, part) in at {
+            let EnginePart::At { decided, writes } = part else {
+                panic!("a store's part at position {position} holds its writes there")
+            };
+            if decided {
+                engine.decided_positions.push(position.clone());
+            }
+            engine.write_at(&position, writes);
+        }
+        engine.debug_check();
+        engine
+    }
+}
+
+/// The keys of every part `engine`, the store at `row`, holds.
+fn engine_keys<'a>(
+    row: &'a Path,
+    engine: &'a CommitEngine,
+) -> impl Iterator<Item = EngineKey> + 'a {
+    [
+        EngineKey::Seed(row.clone()),
+        EngineKey::Frontier(row.clone()),
+    ]
+    .into_iter()
+    .chain(
+        engine
+            .held_positions()
+            .into_iter()
+            .map(|at| EngineKey::At(row.clone(), at)),
+    )
+}
+
+/// Record every part `engine`, the store at `row`, holds as changed.
+fn record_opened(changes: &mut Option<KeyChanges<EngineKey>>, row: &Path, engine: &CommitEngine) {
+    if let Some(changes) = changes {
+        for key in engine_keys(row, engine) {
+            changes.change(key);
+        }
+    }
+}
+
+/// Record that `engine`, the store at `row`, decided `at`.
+fn record_decided(changes: &mut Option<KeyChanges<EngineKey>>, row: &Path, at: &Position) {
+    if let Some(changes) = changes {
+        changes.change(EngineKey::Frontier(row.clone()));
+        changes.change(EngineKey::At(row.clone(), at.clone()));
+    }
+}
+
+/// [`CommitEngine::gc_released_prefix`] of `engine`, the store at `row`, recording each position
+/// at or below `through` as changed where the engine still holds a part there, and as removed
+/// where it holds none.
+fn reclaim(
+    changes: &mut Option<KeyChanges<EngineKey>>,
+    row: &Path,
+    engine: &mut CommitEngine,
+    through: &Position,
+) {
+    let Some(changes) = changes else {
+        engine.gc_released_prefix(through);
+        return;
+    };
+    let reclaimed: BTreeSet<Position> = engine
+        .decided_positions
+        .iter()
+        .take_while(|at| *at <= through)
+        .chain(
+            engine
+                .changes
+                .values()
+                .flat_map(|log| log.range(..=through.clone()).map(|(at, _)| at)),
+        )
+        .cloned()
+        .collect();
+    engine.gc_released_prefix(through);
+    for at in reclaimed {
+        let held = engine.part_at(&at).is_some();
+        let key = EngineKey::At(row.clone(), at);
+        if held {
+            changes.change(key);
+        } else {
+            changes.remove(key);
+        }
+    }
+}
+
+/// The part `key` names of the store `engine` returns for a row path, encoded for the breaker
+/// `breaker`.
+fn encode_engine_part<'a>(
+    breaker: &str,
+    key: &EngineKey,
+    engine: impl FnOnce(&Path) -> Option<&'a CommitEngine>,
+) -> Vec<u8> {
+    let (EngineKey::Seed(row) | EngineKey::Frontier(row) | EngineKey::At(row, _)) = key;
+    let engine = engine(row).unwrap_or_else(|| panic!("{breaker} holds a store at {key:?}"));
+    let part = match key {
+        EngineKey::Seed(_) => engine.seed_part(),
+        EngineKey::Frontier(_) => engine.frontier_part(),
+        EngineKey::At(_, at) => engine
+            .part_at(at)
+            .unwrap_or_else(|| panic!("{breaker} holds the part {key:?}")),
+    };
+    checkpoint::encode(breaker, &part)
+}
+
+/// The stores that `keyed` holds, by row path, ascending.
+fn engines_from_parts(
+    breaker: &str,
+    keyed: KeyedParts,
+) -> Result<Vec<(Path, CommitEngine)>, String> {
+    let mut seeds: BTreeMap<Path, EnginePart> = BTreeMap::new();
+    let mut frontiers: HashMap<Path, EnginePart> = HashMap::new();
+    let mut held: HashMap<Path, Vec<(Position, EnginePart)>> = HashMap::new();
+    for (key, bytes) in keyed {
+        let part: EnginePart = checkpoint::try_decode(breaker, &bytes)?;
+        let key = checkpoint::try_decode_key::<EngineKey>(&key)?;
+        match (key, part) {
+            (EngineKey::Seed(row), part @ EnginePart::Seed(_)) => {
+                seeds.insert(row, part);
+            }
+            (EngineKey::Frontier(row), part @ EnginePart::Frontier(_)) => {
+                frontiers.insert(row, part);
+            }
+            (EngineKey::At(row, at), part @ EnginePart::At { .. }) => {
+                held.entry(row).or_default().push((at, part));
+            }
+            (key, part) => {
+                return Err(format!("{breaker} holds the part {part:?} under {key:?}"));
+            }
+        }
+    }
+    let engines = seeds
+        .into_iter()
+        .map(|(row, seed)| {
+            let frontier = frontiers.remove(&row).ok_or_else(|| {
+                format!("{breaker} holds the seed of row {row:?} and no frontier")
+            })?;
+            let at = held.remove(&row).unwrap_or_default();
+            Ok((row, CommitEngine::from_parts(seed, frontier, at)))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    if !frontiers.is_empty() || !held.is_empty() {
+        return Err(format!(
+            "{breaker} holds no seed of the rows {:?}, which it holds a frontier or positions of",
+            frontiers.keys().chain(held.keys()).collect::<Vec<_>>()
+        ));
+    }
+    Ok(engines)
 }
 
 /// The commit clock's least position — the state after no transaction, which is
@@ -2845,6 +3175,7 @@ impl TileOperator for CommitOperator {
                 unacknowledged: Vec::new(),
                 last_committed: vec![None; n],
                 breaker: BreakerState::default(),
+                changes: None,
                 #[cfg(debug_assertions)]
                 reported_closed: std::collections::HashSet::new(),
             }),
@@ -2867,7 +3198,7 @@ struct Unacknowledged {
 }
 
 /// A [`CommitProducer`]'s state as a checkpoint copies it out.
-#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 struct CommitCheckpoint {
     /// Each writer's stale item ([`CommitState::stale`]), by its position's value.
     stale: Vec<Option<Value>>,
@@ -2878,7 +3209,6 @@ struct CommitCheckpoint {
     consumed: Vec<u64>,
     writer_terminal: Vec<bool>,
     seed: HashMap<Value, Value>,
-    engine: Option<CommitEngine>,
     /// Whether a step had rendered the store ([`BreakerState::snapshot`]).
     opened: bool,
     #[cfg(debug_assertions)]
@@ -2961,6 +3291,9 @@ struct CommitState {
     last_committed: Vec<Option<Position>>,
     /// What the store keeps to run as a pipeline breaker.
     breaker: BreakerState,
+    /// The engine's parts a durable run's copies have not taken
+    /// ([`Checkpointed::take_changes`]), `None` until the first copy asks.
+    changes: Option<KeyChanges<EngineKey>>,
     /// Every key a render has reported in `closed_keys`, for the check that no commit
     /// writes one afterwards.
     #[cfg(debug_assertions)]
@@ -2983,6 +3316,29 @@ fn record_field<'a>(fields: &'a HashMap<SmolStr, Tile>, name: &str) -> &'a Tile 
 }
 
 impl CommitProducer {
+    /// The checkpoint of `state`'s unkeyed part: everything but its engine.
+    fn copy(state: &CommitState) -> CommitCheckpoint {
+        CommitCheckpoint {
+            stale: state
+                .stale
+                .iter()
+                .map(|item| item.as_ref().map(|item| item.value().clone()))
+                .collect(),
+            unacknowledged: state.unacknowledged.clone(),
+            last_committed: state
+                .last_committed
+                .iter()
+                .map(|item| item.as_ref().map(|item| item.value().clone()))
+                .collect(),
+            consumed: state.consumed.clone(),
+            writer_terminal: state.writer_terminal.clone(),
+            seed: state.seed.clone(),
+            opened: state.breaker.snapshot.is_some(),
+            #[cfg(debug_assertions)]
+            reported_closed: state.reported_closed.clone(),
+        }
+    }
+
     /// Have the operators of writer `input`'s chain on the path to its source read again at their
     /// next pull, so a request reads what its delivery brought the source.
     pub(crate) fn begin_delivery(&mut self, input: InputId) {
@@ -3262,7 +3618,7 @@ impl TileProducer for CommitProducer {
                 .last()
                 .cloned()
         {
-            engine.gc_released_prefix(&through);
+            reclaim(&mut state.changes, &Path::default(), engine, &through);
         }
     }
 
@@ -3320,6 +3676,7 @@ impl CommitProducer {
             }
             if resolved == state.seed_producers.len() {
                 let engine = CommitEngine::new(seed);
+                record_opened(&mut state.changes, &Path::default(), &engine);
                 state.engine = Some(engine);
                 // The engine holds the seed from here, so the concrete part is not kept twice.
                 state.seed.clear();
@@ -3572,6 +3929,7 @@ impl CommitProducer {
             let written: Vec<Value> = proposal.writes.keys().cloned().collect();
             match self.open_engine(state).attempt(proposal) {
                 CommitOutcome::Committed { ts } => {
+                    record_decided(&mut state.changes, &Path::default(), &ts);
                     #[cfg(debug_assertions)]
                     self.debug_assert_committed(state, k, &written);
                     match &state.published_through {
@@ -3944,6 +4302,7 @@ impl TileOperator for InductionStore {
                 engines: Engines::unopened(self.tiling()),
                 body_producer,
                 breaker: BreakerState::default(),
+                changes: None,
                 #[cfg(debug_assertions)]
                 stepped_through: None,
             }),
@@ -3953,11 +4312,10 @@ impl TileOperator for InductionStore {
 }
 
 /// An [`InductionStoreProducer`]'s state as a checkpoint copies it out.
-#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 struct InductionStoreCheckpoint {
     resumed_after: Option<Position>,
     complete_rows: Vec<Predicate>,
-    engines: Engines,
     /// Whether a step had rendered the store ([`BreakerState::snapshot`]).
     opened: bool,
     #[cfg(debug_assertions)]
@@ -3996,6 +4354,9 @@ struct InductionState {
     body_producer: Box<dyn TileProducer>,
     /// What the store keeps to run as a pipeline breaker.
     breaker: BreakerState,
+    /// The engines' parts a durable run's copies have not taken
+    /// ([`Checkpointed::take_changes`]), `None` until the first copy asks.
+    changes: Option<KeyChanges<EngineKey>>,
     /// The highest path this induction store has stepped, for the check that rows open in
     /// ascending path order and never reopen. Survives [`Engines::remove_covered`], which
     /// moves [`decided_path`](InductionStoreProducer::decided_path) back when it drops the rows it names.
@@ -4004,6 +4365,17 @@ struct InductionState {
 }
 
 impl InductionStoreProducer {
+    /// The checkpoint of `state`'s unkeyed part: everything but its engines.
+    fn copy(&self, state: &InductionState) -> InductionStoreCheckpoint {
+        InductionStoreCheckpoint {
+            resumed_after: self.resumed_after.clone(),
+            complete_rows: state.complete_rows.clone(),
+            opened: state.breaker.snapshot.is_some(),
+            #[cfg(debug_assertions)]
+            stepped_through: state.stepped_through.clone(),
+        }
+    }
+
     /// The store at `row`, opened at `seed` if this is the pull that reaches it.
     ///
     /// Every store opens here, whatever its depth: `resumed_after` is a position of the one
@@ -4022,9 +4394,14 @@ impl InductionStoreProducer {
             self.resumed_after
         );
         let resumed_after = self.resumed_after.clone();
-        state.engines.store_at(row, &mut || {
+        let opened = state.changes.is_some() && state.engines.get(row).is_none();
+        let engine = state.engines.store_at(row, &mut || {
             CommitEngine::seeded_at(resumed_after.clone(), seed.clone())
-        })
+        });
+        if opened {
+            record_opened(&mut state.changes, row, engine);
+        }
+        engine
     }
 
     /// The region of the body's decisions this store has consumed, as the guard that
@@ -4306,6 +4683,7 @@ impl InductionStoreProducer {
                 Some(&inner),
                 "a step at position {inner} advances the row's watermark to it"
             );
+            record_decided(&mut state.changes, &row, &inner);
         }
         // Reclaim the decisions just consumed. This release travels back through
         // the body to the driver, which compacts its emitted window and releases
@@ -4609,13 +4987,27 @@ impl TileProducer for InductionStoreProducer {
                 through = Some(decided.clone());
             }
             if let Some(through) = through {
-                engine.gc_released_prefix(&through);
+                reclaim(
+                    &mut state.changes,
+                    &Path::from(rows.to_vec()),
+                    engine,
+                    &through,
+                );
             }
         });
         // A row the meet names whole is released outright, not reclaimed position by
         // position: nothing under it can be asked for again, so it leaves the tree and
         // the render together.
-        state.engines.remove_covered(&obsolete_guard);
+        let changes = &mut state.changes;
+        state
+            .engines
+            .remove_covered(&obsolete_guard, &mut |row, engine| {
+                if let Some(changes) = changes {
+                    for key in engine_keys(&Path::from(row.to_vec()), engine) {
+                        changes.remove(key);
+                    }
+                }
+            });
     }
 
     fn as_induction_store(&self) -> Option<&InductionStoreProducer> {
@@ -9602,6 +9994,7 @@ mod tests {
     use super::*;
     use crate::ccl::provenance::NodeId;
     use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
+    use crate::interpreter::tile_operators::test_helpers::changed_keys;
     use crate::interpreter::tile_operators::{SlotReader, Version};
     // The consumer helpers own shared-cell construction for the operators here; the
     // fixtures below build their own recording cells, hence the direct imports.
@@ -10983,19 +11376,130 @@ mod tests {
             engines.store_at(&[Value::UInt(row)], &mut seed);
         }
         // Rows 0 and 1 whole; row 2 only at its first position, which names part of it.
-        engines.remove_covered(&TileGuard::Or(vec![
-            TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
-                1,
-            )))),
-            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
-                FunctionGuard::Domain(Predicate::qualified(
-                    Predicate::point(Value::UInt(2)),
-                    Predicate::at_or_below(Value::UInt(0)),
-                )),
-            )))),
-        ]));
+        let mut dropped = Vec::new();
+        engines.remove_covered(
+            &TileGuard::Or(vec![
+                TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
+                    1,
+                )))),
+                TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
+                    FunctionGuard::Domain(Predicate::qualified(
+                        Predicate::point(Value::UInt(2)),
+                        Predicate::at_or_below(Value::UInt(0)),
+                    )),
+                )))),
+            ]),
+            &mut |path, _| dropped.push(path.to_vec()),
+        );
         let left: Vec<&Value> = engines.rows().iter().map(|(row, _)| row).collect();
         assert_eq!(left, vec![&Value::UInt(2)]);
+        assert_eq!(
+            dropped,
+            vec![vec![Value::UInt(0)], vec![Value::UInt(1)]],
+            "the stores of the rows the guard names whole are the ones reported dropped"
+        );
+    }
+
+    // ── Checkpoint parts ─────────────────────────────────────────────────────
+
+    /// An engine that wrote `a` at 1, `b` at 2 and `a` at 3, the store at the empty path.
+    fn three_writes() -> CommitEngine {
+        let mut engine = CommitEngine::seeded_at(None, balances(&[("a", 0), ("b", 0)]));
+        engine.step(pos(1), Some(balances(&[("a", 1)])));
+        engine.step(pos(2), Some(balances(&[("b", 2)])));
+        engine.step(pos(3), Some(balances(&[("a", 3)])));
+        engine
+    }
+
+    /// Every part `engines` holds, encoded, as a durable run's copy writes them.
+    fn parts_of_engines(engines: &Engines) -> KeyedParts {
+        let mut parts = Vec::new();
+        engines.walk_stores(&mut Vec::new(), &mut |row, engine| {
+            let row = Path::from(row.to_vec());
+            for key in engine_keys(&row, engine) {
+                let part = encode_engine_part("store", &key, |at| engines.get(at));
+                parts.push((checkpoint::encode_key(&key), part));
+            }
+        });
+        parts
+    }
+
+    /// A reclaim through 2 takes positions 1 and 2 out of the domain. Position 1 held only
+    /// `a`'s write, which the write at 3 supersedes for every live position, so its part goes.
+    /// Position 2 holds `b`'s write, the carry source of every later position, so its part
+    /// stays, changed. Position 3 is above the reclaim and unchanged.
+    #[test]
+    fn a_reclaim_records_the_positions_it_drops_and_keeps() {
+        let mut engine = three_writes();
+        let mut changes = None;
+        let _ = KeyChanges::<EngineKey>::take(&mut changes, |_| Vec::new());
+        let root = Path::default();
+        reclaim(&mut changes, &root, &mut engine, &pos(2));
+        let (changed, removed) =
+            changed_keys::<EngineKey>(&KeyChanges::take(&mut changes, |_| Vec::new()));
+        assert_eq!(
+            changed,
+            std::collections::HashSet::from([EngineKey::At(root.clone(), pos(2))])
+        );
+        assert_eq!(
+            removed,
+            std::collections::HashSet::from([EngineKey::At(root.clone(), pos(1))])
+        );
+        assert_eq!(
+            engine.part_at(&pos(2)),
+            Some(EnginePart::At {
+                decided: false,
+                writes: balances(&[("b", 2)]),
+            })
+        );
+    }
+
+    /// A decision changes the store's frontier part and the part at its position, and leaves its
+    /// seed part alone however large the seed, so a copy after the store opens rewrites no seed.
+    #[test]
+    fn a_decision_changes_the_frontier_and_not_the_seed() {
+        let keys: Vec<(String, i64)> = (0..1000).map(|at| (format!("k{at}"), 0)).collect();
+        let keys: Vec<(&str, i64)> = keys.iter().map(|(key, at)| (key.as_str(), *at)).collect();
+        let engine = CommitEngine::seeded_at(None, balances(&keys));
+        let root = Path::default();
+        let mut changes = None;
+        let _ = KeyChanges::<EngineKey>::take(&mut changes, |_| Vec::new());
+        record_opened(&mut changes, &root, &engine);
+        let (opened, _) =
+            changed_keys::<EngineKey>(&KeyChanges::take(&mut changes, |_| Vec::new()));
+        assert!(opened.contains(&EngineKey::Seed(root.clone())));
+        record_decided(&mut changes, &root, &pos(1));
+        let (changed, removed) =
+            changed_keys::<EngineKey>(&KeyChanges::take(&mut changes, |_| Vec::new()));
+        assert_eq!(
+            changed,
+            std::collections::HashSet::from([
+                EngineKey::Frontier(root.clone()),
+                EngineKey::At(root.clone(), pos(1)),
+            ])
+        );
+        assert!(removed.is_empty());
+    }
+
+    /// The parts of an engine tree rebuild the tree: two rows, one with a reclaimed prefix whose
+    /// carry source sits below the domain.
+    #[test]
+    fn engines_restored_from_their_parts_are_the_engines() {
+        let mut engines = Engines::Rows(Vec::new());
+        for row in 0..2u64 {
+            let engine = engines.store_at(&[Value::UInt(row)], &mut three_writes);
+            if row == 1 {
+                engine.gc_released_prefix(&pos(2));
+            }
+        }
+        let mut restored = Engines::Rows(Vec::new());
+        for (row, engine) in
+            engines_from_parts("store", parts_of_engines(&engines)).expect("the parts decode")
+        {
+            let mut engine = Some(engine);
+            restored.store_at(&row, &mut || engine.take().expect("each row opens once"));
+        }
+        assert!(restored == engines, "the parts rebuild every row's engine");
     }
 
     /// A released prefix does not strand the carry it holds. Over `[5, 1, 1, 9]` gated by
@@ -12399,6 +12903,121 @@ mod tests {
         let rendered =
             std::mem::replace(&mut copy.rendered, Tile::Scalar(ColumnValue::Ints(vec![])));
         (rendered, checkpoint::encode("a drive", &copy))
+    }
+
+    /// Whether `a` and `b`, two copies of every part of `breaker` ([`parts_of`]), hold the same
+    /// parts. A store's parts hold maps, which encode in their iteration order, so each part
+    /// compares as [`Checkpointed::same_part`] decodes it.
+    ///
+    /// [`parts_of`]: crate::interpreter::tile_operators::test_helpers::parts_of
+    fn same_parts(
+        breaker: &dyn BreakingProducer,
+        a: &(Vec<u8>, KeyedParts),
+        b: &(Vec<u8>, KeyedParts),
+    ) -> bool {
+        breaker.same_part(&Part::Unkeyed, &a.0, &b.0)
+            && a.1.len() == b.1.len()
+            && a.1.iter().zip(&b.1).all(|((key_a, a), (key_b, b))| {
+                key_a == key_b && breaker.same_part(&Part::Key(key_a.clone()), a, b)
+            })
+    }
+
+    /// Install every part of the breaker `from` into `into`.
+    fn restore_from(from: &dyn BreakingProducer, into: &dyn BreakingProducer) {
+        into.restore_parts(&from.encode_unkeyed(), from.keyed_parts())
+            .expect("the parts decode");
+    }
+
+    /// An induction loop whose store and drive are restored from a loop stepped partway holds
+    /// the store's parts and publishes its rendering, and steps through the rest of its positions
+    /// to the sum the loop reaches.
+    #[test]
+    fn an_induction_loop_recovered_mid_loop_sums_as_the_loop_does() {
+        use crate::interpreter::tile_operators::test_helpers::parts_of;
+        let items = [1, 2, 3, 4, 5, 6];
+        let (fan, producer) = summing_loop(&items);
+        step_induction(&fan, 0..3);
+        let (recovered_fan, recovered_producer) = summing_loop(&items);
+        let store = fan.store().expect("the store is subscribed");
+        let recovered_store = recovered_fan.store().expect("the store is subscribed");
+        {
+            let (store, recovered) = (store.read(), recovered_store.read());
+            let (store, recovered) = (
+                store.as_breaking().expect("a store is a breaker"),
+                recovered.as_breaking().expect("a store is a breaker"),
+            );
+            restore_from(store, recovered);
+            assert!(
+                !store.keyed_parts().is_empty(),
+                "the store holds its engine"
+            );
+            assert!(same_parts(store, &parts_of(recovered), &parts_of(store)));
+        }
+        assert_eq!(recovered_fan.cached_tile(), fan.cached_tile());
+        restore_from(&*drive_of(&fan), &*drive_of(&recovered_fan));
+        step_induction(&fan, 3..6);
+        step_induction(&recovered_fan, 3..6);
+        let answer = producer.get(producer.tiling().universal_guard());
+        assert!(answer.is_terminal(), "{answer:?}");
+        assert_eq!(
+            store_current(&answer, &acct("acc")).map(|(_, v)| v),
+            Some(int(21))
+        );
+        assert_eq!(
+            recovered_producer.get(recovered_producer.tiling().universal_guard()),
+            answer
+        );
+    }
+
+    /// The single-writer counter loop, compiled and with its store's reader subscribed, as
+    /// [`finished_counter`] builds it, before it runs.
+    fn counter() -> (DispatchedStore, Box<dyn TileProducer>) {
+        let store = DispatchedStore::new(indoc::indoc! {r#"
+            out = test_sink()
+            n: Mut(Int, Txn) := 0
+            for i in [1, 2, 3]:
+                with begin():
+                    n := n + 1
+            out << await_final(n)
+        "#});
+        let reader = store.fan.slot();
+        let whole = reader.tiling().universal_guard();
+        let producer = reader.subscribe(whole, Box::new(|| {}), &mut SubscribeContext::new());
+        (store, producer)
+    }
+
+    /// A transaction store restored from a counter run to its end holds the store's parts, and
+    /// publishes and answers the store's rendering: every commit, terminal.
+    #[test]
+    fn a_transaction_store_restored_from_a_finished_run_answers_its_commits() {
+        use crate::interpreter::tile_operators::test_helpers::parts_of;
+        let (mut store, producer) = counter();
+        store.run();
+        let (recovered, recovered_producer) = counter();
+        let cell = store.fan.store().expect("the store is subscribed");
+        let recovered_cell = recovered.fan.store().expect("the store is subscribed");
+        {
+            let (commit, restored) = (cell.read(), recovered_cell.read());
+            let (commit, restored) = (
+                commit.as_breaking().expect("a store is a breaker"),
+                restored.as_breaking().expect("a store is a breaker"),
+            );
+            restore_from(commit, restored);
+            assert!(
+                !commit.keyed_parts().is_empty(),
+                "the store holds its engine"
+            );
+            assert!(same_parts(commit, &parts_of(restored), &parts_of(commit)));
+            assert_eq!(restored.complete(), commit.complete());
+        }
+        assert_eq!(recovered.fan.cached_tile(), store.fan.cached_tile());
+        let answer = producer.get(producer.tiling().universal_guard());
+        assert!(answer.is_terminal(), "{answer:?}");
+        assert_eq!(changelog_of(&answer, "n").len(), 3, "{answer:?}");
+        assert_eq!(
+            recovered_producer.get(recovered_producer.tiling().universal_guard()),
+            answer
+        );
     }
 
     /// A transaction writer over the drive of one item that adds to `pool`, wired as
