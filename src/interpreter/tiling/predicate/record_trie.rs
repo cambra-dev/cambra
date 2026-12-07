@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Kind {
     Bool,
     Int,
@@ -16,7 +16,9 @@ enum Kind {
 
 /// A boundary between admitted and excluded values. A string point has a
 /// distinct before and after cut, so no lexicographic successor is required.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(
+    Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
 enum Cut {
     Bool(bool),
     Int(i64),
@@ -448,10 +450,130 @@ impl Field {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(into = "TrieEncoding", try_from = "TrieEncoding")]
 pub struct RecordTrie {
     fields: Arc<[Field]>,
     root: Node,
+}
+
+/// A [`RecordTrie`] as a checkpoint encodes it: each field's name, kind and dictionary values, and
+/// the nodes. A branch's digest and a dictionary's index are computed again from them, so equal
+/// tries encode to equal bytes where their dictionaries' values do.
+///
+/// Each distinct branch is encoded once, and an edge names its child by index into `branches`. A
+/// trie shares a suffix among many edges ([`Suffixes`]), and an encoding that copied the suffix
+/// per edge would grow exponentially with the number of fields.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TrieEncoding {
+    fields: Vec<(SmolStr, Kind, Option<Tile>)>,
+    /// Every distinct branch, each after the branches its edges lead to.
+    branches: Vec<Vec<(Cut, Cut, NodeEncoding)>>,
+    root: NodeEncoding,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum NodeEncoding {
+    Accept,
+    /// The branch at this index of [`TrieEncoding::branches`].
+    Branch(u64),
+}
+
+/// The encoding of `node`, with every branch beneath it and itself in `branches`, each once.
+/// `indices` holds the index of each branch already in `branches`.
+fn encode_node(
+    node: &Node,
+    branches: &mut Vec<Vec<(Cut, Cut, NodeEncoding)>>,
+    indices: &mut HashMap<Node, u64>,
+) -> NodeEncoding {
+    let Node::Branch(branch) = node else {
+        return NodeEncoding::Accept;
+    };
+    if let Some(&at) = indices.get(node) {
+        return NodeEncoding::Branch(at);
+    }
+    let edges = branch
+        .iter()
+        .map(|edge| {
+            let child = encode_node(&edge.child, branches, indices);
+            (edge.lo.clone(), edge.end.clone(), child)
+        })
+        .collect();
+    let at = branches.len() as u64;
+    branches.push(edges);
+    indices.insert(node.clone(), at);
+    NodeEncoding::Branch(at)
+}
+
+impl From<RecordTrie> for TrieEncoding {
+    fn from(trie: RecordTrie) -> Self {
+        let mut branches = Vec::new();
+        let root = encode_node(&trie.root, &mut branches, &mut Default::default());
+        Self {
+            fields: trie
+                .fields
+                .iter()
+                .map(|field| {
+                    let values = field.dictionary.as_ref().map(|d| d.values.clone());
+                    (field.name.clone(), field.kind, values)
+                })
+                .collect(),
+            branches,
+            root,
+        }
+    }
+}
+
+impl TryFrom<TrieEncoding> for RecordTrie {
+    type Error = String;
+
+    /// Rebuild the trie, each branch once, so every edge that names a branch shares it. An edge
+    /// may name only a branch before its own, which keeps the encoding acyclic.
+    fn try_from(encoding: TrieEncoding) -> Result<Self, String> {
+        let mut nodes: Vec<Node> = Vec::with_capacity(encoding.branches.len());
+        let node = |encoded: NodeEncoding, nodes: &[Node]| match encoded {
+            NodeEncoding::Accept => Ok(Node::Accept),
+            NodeEncoding::Branch(at) => usize::try_from(at)
+                .ok()
+                .and_then(|at| nodes.get(at))
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "a record trie's branch names branch {at}, of the {} before it",
+                        nodes.len()
+                    )
+                }),
+        };
+        for edges in encoding.branches {
+            let edges = edges
+                .into_iter()
+                .map(|(lo, end, child)| {
+                    Ok(Edge {
+                        lo,
+                        end,
+                        child: node(child, &nodes)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            nodes.push(Node::Branch(edges.into()));
+        }
+        let root = node(encoding.root, &nodes)?;
+        let fields = encoding
+            .fields
+            .into_iter()
+            .map(|(name, kind, values)| Field {
+                name,
+                kind,
+                dictionary: values.map(|values| {
+                    let indices = (0..values.len())
+                        .map(|at| (values.index_at(at), at as u64))
+                        .collect();
+                    Arc::new(Dictionary { indices, values })
+                }),
+            })
+            .collect();
+        Ok(Self { fields, root })
+    }
 }
 
 impl RecordTrie {
@@ -1016,6 +1138,110 @@ impl RecordTrie {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A trie of one box over a field it leaves unrestricted names that field's kind nowhere in
+    /// its region, and its encoding keeps it.
+    #[test]
+    fn a_trie_of_one_box_decodes_to_itself() {
+        let field = |name: &str| Field {
+            name: name.into(),
+            kind: Kind::UInt,
+            dictionary: None,
+        };
+        let edge = |lo, end, child| Edge { lo, end, child };
+        let trie = RecordTrie {
+            fields: vec![field("a"), field("b")].into(),
+            root: Node::Branch(
+                vec![edge(
+                    Cut::UInt(0),
+                    Cut::UInt(3),
+                    Node::Branch(vec![edge(Cut::UInt(0), Cut::End, Node::Accept)].into()),
+                )]
+                .into(),
+            ),
+        };
+        let predicate = Predicate::Record(RecordPredicate::Indexed(trie));
+        let bytes = postcard::to_stdvec(&predicate).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<Predicate>(&bytes).unwrap(),
+            predicate
+        );
+    }
+    /// A trie whose every branch has two edges to one shared child encodes each branch once, so
+    /// its encoding grows linearly with its depth, and decodes with the child shared again.
+    #[test]
+    fn a_deep_shared_trie_encodes_each_branch_once() {
+        let encoded = |depth: usize| {
+            let fields: Vec<Field> = (0..depth)
+                .map(|at| Field {
+                    name: format!("f{at}").into(),
+                    kind: Kind::UInt,
+                    dictionary: None,
+                })
+                .collect();
+            let root = (0..depth).fold(Node::Accept, |child, _| {
+                Node::Branch(
+                    vec![
+                        Edge {
+                            lo: Cut::UInt(0),
+                            end: Cut::UInt(1),
+                            child: child.clone(),
+                        },
+                        Edge {
+                            lo: Cut::UInt(2),
+                            end: Cut::UInt(3),
+                            child,
+                        },
+                    ]
+                    .into(),
+                )
+            });
+            let predicate = Predicate::Record(RecordPredicate::Indexed(RecordTrie {
+                fields: fields.into(),
+                root,
+            }));
+            let bytes = postcard::to_stdvec(&predicate).unwrap();
+            let decoded = postcard::from_bytes::<Predicate>(&bytes).unwrap();
+            // `==` on two tries that share nothing walks every path, 2^depth of them, so the
+            // round trip compares encodings.
+            assert_eq!(
+                postcard::to_stdvec(&decoded).unwrap(),
+                bytes,
+                "depth {depth}"
+            );
+            let Predicate::Record(RecordPredicate::Indexed(trie)) = &decoded else {
+                panic!("an indexed record predicate decodes to one")
+            };
+            let Node::Branch(root) = &trie.root else {
+                panic!("a branch at the root")
+            };
+            let (Node::Branch(first), Node::Branch(second)) = (&root[0].child, &root[1].child)
+            else {
+                panic!("a branch beneath each edge at depth {depth}")
+            };
+            assert!(
+                Arc::ptr_eq(&first.edges, &second.edges),
+                "the decoded edges share their child"
+            );
+            bytes.len()
+        };
+        // A level encodes its field and one branch of two edges, under 32 bytes. A copy of the
+        // shared child per edge would encode 2^64 branches.
+        let deep = encoded(64);
+        assert!(deep < 64 * 32, "{deep} bytes at depth 64");
+    }
+
+    /// An encoding whose edge names a branch at or after its own is refused, not decoded.
+    #[test]
+    fn an_encoding_that_names_a_later_branch_is_refused() {
+        let encoding = TrieEncoding {
+            fields: vec![("a".into(), Kind::UInt, None)],
+            branches: vec![vec![(Cut::UInt(0), Cut::End, NodeEncoding::Branch(0))]],
+            root: NodeEncoding::Branch(0),
+        };
+        assert!(RecordTrie::try_from(encoding).is_err());
+    }
+
     fn rect(lo: u64, hi: u64, a: u64, b: u64) -> Predicate {
         let span = |x, y| {
             Predicate::intervals(IntervalSet::new(vec![Interval::closed(
