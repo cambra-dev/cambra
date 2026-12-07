@@ -257,12 +257,9 @@ pub(crate) fn pull_at_finish(producer: &dyn TileProducer) -> Tile {
     } else {
         producer.get(TileGuard::Function(FunctionGuard::Domain(remaining)))
     };
-    let Tile::DataFunction {
-        domain_predicate, ..
-    } = &mut tile
-    else {
-        unreachable!("a collection producer answers with a collection");
-    };
-    *domain_predicate = domain_predicate.union(&released);
+    // A whole key completes every path beneath it, including collections inside record fields.
+    if !released.is_false() {
+        tile.map_level_predicates(&mut |depth, stated| stated.union(&released.descend(depth)));
+    }
     tile.closed_over(tiling)
 }
