@@ -2772,7 +2772,7 @@ mod variant_projection_tests {
 
         struct Deliveries(mpsc::Sender<Vec<(Value, Value)>>);
         impl DataSink for Deliveries {
-            fn process(&self, tile: &Tile) {
+            fn process(&self, tile: &Tile) -> Result<(), crate::interpreter::SinkError> {
                 let Tile::DataFunction {
                     domain, codomain, ..
                 } = tile
@@ -2786,6 +2786,7 @@ mod variant_projection_tests {
                             .collect(),
                     )
                     .unwrap();
+                Ok(())
             }
         }
         let (entered, paused) = mpsc::channel();

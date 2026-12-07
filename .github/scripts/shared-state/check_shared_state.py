@@ -174,7 +174,6 @@ EXPECTED_EXCEPTIONS = [
     ("src/interpreter/tile_operators/mod.rs", "cell of `Vec<RecordedAnswer>`"),
     # A sink breaker's own state at the I/O boundary, which each consume changes through `&self`;
     # nothing reads it back into the graph.
-    ("src/interpreter/tile_operators/sink_breaker.rs", "cell of `Hands`"),
     ("src/interpreter/tile_operators/sink_breaker.rs", "shared cell of `HashMap<EntryKey, DeliveredIdentity>`"),
     # A Cartesian iteration's state, twice: the producer's field and the field of its own leaf
     # consumer (`CartesianSource`), which ingests arrivals from data sources at the I/O boundary into
@@ -237,6 +236,14 @@ EXPECTED_EXCEPTIONS = [
     # The gate is the durable run's record of this producer's pending release, which its consumer's
     # release and the commit thread's pass reach; no operator reads it.
     ("src/interpreter/tile_operators/mod.rs", "cell of `Arc<crate::interpreter::durability::ReleaseGate>`"),
+    # As `sends`; the sink's first failure, which ends the breaker's sends.
+    ("src/interpreter/tile_operators/sink_breaker.rs", "cell of `Option<SinkError>`"),
+    # As `sends`. Locked inside `sends` where both are held, so the breaker numbers its sends in the
+    # order it calls `process`.
+    ("src/interpreter/tile_operators/sink_breaker.rs", "cell of `PendingSends`"),
+    # The sink breaker's own state at the I/O boundary, which each consume changes through `&self`;
+    # nothing reads it back into the graph.
+    ("src/interpreter/tile_operators/sink_breaker.rs", "cell of `Sending`"),
 ]
 
 # Inner types that are legitimate by construction. Matched against the inner
