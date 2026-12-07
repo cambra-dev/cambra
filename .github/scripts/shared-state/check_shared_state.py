@@ -246,6 +246,10 @@ EXPECTED_EXCEPTIONS = [
     # The run's own flag; no operator reads it. A pass runs under it, and `stop` sets it under it,
     # so no pass reaches a graph the run has handed back.
     ("src/interpreter/durability/mod.rs", "cell of `bool`"),
+    # This producer's own record of its changes; no other operator holds it. A consume or a release
+    # records a change under the cache's write lock, and a copy takes the record under the cache's
+    # read lock. Each takes the cache's lock before this one.
+    ("src/interpreter/tile_operators/fanout.rs", "cell of `Option<KeyChanges<Value>>`"),
     # The durable run's record of what this producer's latest checkpoint holds; no operator reads
     # it.
     ("src/interpreter/tile_operators/mod.rs", "cell of `Arc<crate::interpreter::durability::Capture>`"),

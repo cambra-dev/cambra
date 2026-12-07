@@ -2931,7 +2931,7 @@ pub enum TilePathStep {
 pub(crate) mod test_helpers {
     use std::sync::PoisonError;
 
-    use super::{Changes, Checkpointed, KeyedParts};
+    use super::{Changes, Checkpointed, KeyedParts, Part};
     #[derive(Default)]
     pub(crate) struct SharedCounter<T>(std::sync::RwLock<T>);
     impl<T: Copy> SharedCounter<T> {
@@ -3158,6 +3158,88 @@ pub(crate) mod test_helpers {
         let mut keyed = breaker.keyed_parts();
         keyed.sort();
         (breaker.encode_unkeyed(), keyed)
+    }
+
+    /// A breaker's parts as a durable run's records hold them, kept up to date by copies.
+    pub(crate) struct Mirror {
+        unkeyed: Vec<u8>,
+        keyed: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    }
+
+    impl Mirror {
+        /// Every part of `breaker` now.
+        pub(crate) fn of(breaker: &dyn Checkpointed) -> Self {
+            let (unkeyed, keyed) = parts_of(breaker);
+            Self {
+                unkeyed,
+                keyed: keyed.into_iter().collect(),
+            }
+        }
+
+        /// Copy `breaker` as a durable run does: take its changes and write the parts they name,
+        /// or every part where they name every one. Answers the changes, with each key of a part
+        /// the mirror held that a filter removed and the changes do not write again listed in
+        /// `removed`.
+        ///
+        /// # Panics
+        ///
+        /// Where the parts held then differ from a fresh encoding of every part.
+        pub(crate) fn copy(&mut self, breaker: &dyn Checkpointed) -> Changes {
+            let mut changes = breaker.take_changes();
+            let Changes::Since {
+                changed,
+                removed,
+                removed_where,
+                unkeyed: unkeyed_changed,
+            } = &mut changes
+            else {
+                *self = Self::of(breaker);
+                return changes;
+            };
+            let filtered: Vec<Vec<u8>> = self
+                .keyed
+                .keys()
+                .filter(|key| removed_where.iter().any(|covers| covers(key)))
+                .cloned()
+                .collect();
+            for key in filtered {
+                self.keyed.remove(&key);
+                if !changed.iter().any(|(changed, _)| *changed == key) {
+                    removed.push(key);
+                }
+            }
+            for key in removed.iter() {
+                self.keyed.remove(key);
+            }
+            for (key, bytes) in changed.iter() {
+                self.keyed.insert(key.clone(), bytes.clone());
+            }
+            if *unkeyed_changed {
+                self.unkeyed = breaker.encode_unkeyed();
+            }
+            let (unkeyed, keyed) = parts_of(breaker);
+            let fresh: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = keyed.into_iter().collect();
+            let same = |key: &Vec<u8>| match (fresh.get(key), self.keyed.get(key)) {
+                (Some(fresh), Some(held)) => {
+                    breaker.same_part(&Part::Key(key.clone()), fresh, held)
+                }
+                _ => false,
+            };
+            let differ: Vec<&Vec<u8>> = fresh
+                .keys()
+                .chain(self.keyed.keys())
+                .filter(|key| !same(key))
+                .collect();
+            let unkeyed_same = breaker.same_part(&Part::Unkeyed, &self.unkeyed, &unkeyed);
+            assert!(
+                unkeyed_same && differ.is_empty(),
+                "{}'s parts after a copy are a fresh encoding of every part: unkeyed part equal \
+                 {}, keys differing {differ:?}",
+                breaker.name(),
+                unkeyed_same
+            );
+            changes
+        }
     }
 
     /// The projection guard naming the keys `[first, last]` of the outermost collection.
