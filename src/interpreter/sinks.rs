@@ -240,39 +240,29 @@ pub(crate) fn live_rows(mut tile: Tile) -> Tile {
     tile
 }
 
-/// Reconcile a sink or `main` output after every pipeline has finished. Once its reader has
-/// released the entire collection, the finish supplies the terminal empty collection directly.
-/// A durable run can still be reclaiming inputs behind that release. Every other output is
-/// pulled for its remaining values and completion statement.
+/// Reconcile a sink or `main` output after every pipeline has finished. The reader already
+/// accounted for the outer keys it released whole. Ask for the remaining keys and combine
+/// their completion statement with the released keys. A partially released row stays in
+/// the projection because its remaining values still belong to the sink.
 pub(crate) fn pull_at_finish(producer: &dyn TileProducer) -> Tile {
     let tiling = producer.tiling();
-    if producer.obsolete_guard().is_universal()
-        && let Some(empty) = complete_and_empty(tiling)
-    {
-        return empty;
+    if !tiling.is_data_function() {
+        return producer.get(tiling.universal_guard()).closed_over(tiling);
     }
-    producer.get(tiling.universal_guard()).closed_over(tiling)
-}
 
-/// The tile of `tiling`, a collection, that holds nothing and states every key complete; `None`
-/// where `tiling` is no collection.
-fn complete_and_empty(tiling: &Tiling) -> Option<Tile> {
-    match tiling.empty_tile() {
-        Tile::DataFunction {
-            row_starts,
-            domain,
-            codomain,
-            deleted,
-            keys_follow_beneath,
-            ..
-        } => Some(Tile::DataFunction {
-            row_starts,
-            domain,
-            codomain,
-            domain_predicate: Predicate::True,
-            deleted,
-            keys_follow_beneath,
-        }),
-        _ => None,
-    }
+    let released = producer.obsolete_guard().whole_keys();
+    let remaining = Predicate::True.minus(&released);
+    let mut tile = if remaining.is_false() {
+        tiling.empty_tile()
+    } else {
+        producer.get(TileGuard::Function(FunctionGuard::Domain(remaining)))
+    };
+    let Tile::DataFunction {
+        domain_predicate, ..
+    } = &mut tile
+    else {
+        unreachable!("a collection producer answers with a collection");
+    };
+    *domain_predicate = domain_predicate.union(&released);
+    tile.closed_over(tiling)
 }

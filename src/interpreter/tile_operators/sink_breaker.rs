@@ -1142,6 +1142,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn finishing_a_partially_released_sink_only_evaluates_its_remaining_keys() {
+        use crate::interpreter::sinks::{DoneNotifier, SinkConsumer};
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpyOp;
+
+        let int = Extent::Base(BaseType::Int);
+        let tiling = Tiling::data_function(int.clone(), Tiling::cells(int));
+        let arguments = Constant::collection(input(vec![1, 2], Predicate::True), tiling.clone());
+        // Keys 1 and 2 call the function at 10 and 20. Its log sees the actual arguments,
+        // before the fan-out can hide a repeated lookup from the sink.
+        let (function, lookups, _) =
+            ProjectionSpyOp::new(input(vec![10, 20], Predicate::True), tiling.clone());
+        let mapped = MapResult::new_at(Arc::new(arguments), Arc::new(function), CurryLevel::new(1));
+        let fan = FanOut::new(Arc::new(mapped));
+        let mut cx = SubscribeContext::new();
+        let mut reader = || {
+            fan.slot()
+                .subscribe(tiling.empty_guard(), Box::new(|| {}), &mut cx)
+        };
+        let sink = Arc::new(Recording::default());
+        let (mut done, _) = DoneNotifier::create(1);
+        let (consumer, slot) = SinkConsumer::new(sink.clone(), done.pop().unwrap());
+        *slot.write().unwrap() = Some(reader());
+        let other = reader();
+
+        let breaker = SinkBreaker::new(slot.clone(), sink.clone());
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![1]));
+        assert_eq!(obsolete(&slot), keys(vec![1]));
+        consumer.complete().unwrap();
+        assert_eq!(*lookups.read().unwrap(), [keys(vec![10]), keys(vec![20])]);
+        let sent = sink.0.lock().unwrap();
+        let [first, last] = sent.as_slice() else {
+            panic!("expected two sends: {sent:?}")
+        };
+        assert!(!first.is_terminal());
+        assert!(last.is_terminal());
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = last
+        else {
+            panic!("expected a collection")
+        };
+        assert_eq!(**domain, Tile::Scalar(ColumnValue::Ints(vec![2])));
+        assert_eq!(**codomain, Tile::Scalar(ColumnValue::Ints(vec![200])));
+        assert!(
+            !other.get(keys(vec![1])).is_empty(),
+            "the other reader still holds key 1"
+        );
+    }
+
     /// A breaker built for a later run over the same batching sink numbers its sends on from the
     /// sink's count, so the tiles an earlier breaker made durable do not release its own sends.
     #[test]
