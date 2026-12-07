@@ -637,9 +637,7 @@ fn run_targets(
         Located::Sink(sink) => worker_breaker(sink_breakers[*sink].clone()),
         Located::Store { store, .. } => WorkerPipeline::Store(store.clone(), InputId::ONLY),
     });
-    if !live.is_empty() {
-        in_a_run(|| replay_retained(&dispatcher, &mut reach));
-    }
+    in_a_run(|| replay_retained(&dispatcher, &mut reach));
     let done = thread::scope(|scope| {
         let threads = workers.start(scope, &dispatcher);
         // Caught so a worker's panic, which failed the run first, is the one resumed: the
@@ -691,7 +689,7 @@ fn run_targets(
     })
 }
 
-/// Publish retained output to a live run's readers before any pipeline can claim work.
+/// Publish retained output to the new plan's readers before any pipeline can claim work.
 fn replay_retained(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
     for id in 0..dispatcher.infos.len() {
         if dispatcher.infos[id].readers.is_empty() {

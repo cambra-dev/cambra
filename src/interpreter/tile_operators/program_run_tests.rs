@@ -4147,6 +4147,12 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
             total += x * y
     total
 "}, "90")]
+#[case::a_loop_summing_a_comprehension(indoc! {"
+    total := 0
+    for x in source1():
+        total += sum([x * y for y in [1, 2]])
+    total
+"}, "45")]
 #[case::a_nested_loop_over_the_source(indoc! {"
     total := 0
     for x in source1():
@@ -4319,6 +4325,75 @@ fn recovers_at_crash_points(run: &Run<'_>, every: bool) {
             crashed > 0,
             "a run over redb storage takes a step: {source}"
         );
+    }
+}
+
+/// Crash after each coordinator claim, including between a body holder's consume and its
+/// reader's. A finite source has no next delivery to restart the round.
+#[test]
+fn a_finite_loop_recovers_its_body_after_each_claim() {
+    use crate::interpreter::dispatcher::Ended;
+    let source = indoc! {"
+        total := 0
+        for x in [1, 2, 3]:
+            total += sum([x * y for y in [1, 2]])
+        total
+    "};
+    for step in 1.. {
+        let answers = std::sync::Arc::new(MainAnswers::default());
+        let recipient: std::sync::Arc<dyn crate::interpreter::DataSink> =
+            std::sync::Arc::new(KeepsFirst {
+                answers: answers.clone(),
+                ..KeepsFirst::default()
+            });
+        let run = |committer, crash| {
+            let (_ctx, _feed, slot, targets) =
+                compiled_over_source1(source, &[], crate::interpreter::Predicate::True, &recipient);
+            let mut observer = Persisting::start(source, vec![slot], committer, crash);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert!(
+                    matches!(
+                        targets.run_with_workers(1, 1, &mut observer).unwrap(),
+                        Ended::Done(_)
+                    ),
+                    "a finite loop finishes in one pass"
+                );
+            }));
+            match result {
+                Ok(()) => None,
+                Err(payload) if payload.is::<Crashed>() => Some(
+                    observer
+                        .crashed
+                        .take()
+                        .expect("a crash leaves a checkpoint"),
+                ),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        };
+        let crashed = run(
+            TestCommitter::new(Durable::memory(1)),
+            Some(Crash::after(step)),
+        );
+        let finished = crashed.is_none();
+        if let Some(checkpoint) = crashed {
+            assert!(
+                run(checkpoint, None).is_none(),
+                "recovery finishes after claim {step}"
+            );
+        }
+        let value = answers
+            .kept
+            .value()
+            .expect("the finite loop publishes its sum");
+        assert_eq!(
+            rendered_in_key_order(&value),
+            "18",
+            "crash after claim {step}"
+        );
+        if finished {
+            assert!(step > 1, "the crash search reaches a claim");
+            break;
+        }
     }
 }
 

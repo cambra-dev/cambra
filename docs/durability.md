@@ -1241,9 +1241,12 @@ A transaction drive recovered from an older checkpoint emits its next attempt pa
 readers released (`ReaderEvent::Released`), since a row it emitted again would carry another
 frontier. The dispatcher rebuilds its queues when the run recovers.
 
-> **Open: a body reader behind its holder.** A crash can keep a holder's record after it took
-> an emitted row and its reader's record before the reader consumed the row. These are separate
-> pipeline claims even with one worker. Recovery must deliver the row to that reader.
+A crash can keep a body holder's record after it consumed a row and its reader's record before the
+reader took it. After recovery replays the recorded releases, each breaker publishes the part of its
+final guard that a projection can name. The publication reaches its ordinary subscribers before the
+first claim, including when every source is finite. A body reader can take the row even if the
+driver never emits that position again. The new plan records the publication, so a later consume or
+finish publishes only what it adds.
 
 A transaction writer's body holds no nested loop. A nested loop is the recurrence of a mutable
 write. Lowering refuses a `for` in a `with begin():` block, and the transaction phase refuses a
