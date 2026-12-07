@@ -675,7 +675,7 @@ impl UnionProducer {
             .collect();
         standing.regroup_paths(
             self.level,
-            self.tiling().values_at(self.level).empty_at_no_rows(),
+            || self.tiling().values_at(self.level).empty_at_no_rows(),
             &mut |_, path| {
                 // An arm that has not reached this row holds nothing of it, but still says
                 // whether more may come: complete where the arm calls the row complete, and not

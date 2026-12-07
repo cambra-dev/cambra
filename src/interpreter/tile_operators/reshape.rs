@@ -605,7 +605,6 @@ impl TileOperator for FlattenTupleDomain {
             ),
             field_map: self.field_map.clone(),
             level: self.level,
-            empty_level: self.tiling().values_at(self.level).empty_at_no_rows(),
         })
     }
 
@@ -629,8 +628,6 @@ struct FlattenTupleDomainProducer {
     field_map: Vec<(SmolStr, Option<SmolStr>)>,
     /// The level whose keys are flattened — see [`FlattenTupleDomain::new_at`].
     level: CurryLevel,
-    /// The flattened level to answer with where no enclosing row has been reached.
-    empty_level: Tile,
 }
 
 impl TileProducer for FlattenTupleDomainProducer {
@@ -653,9 +650,11 @@ impl TileProducer for FlattenTupleDomainProducer {
         } else {
             // Flatten beneath the standing levels, which stand unchanged: a row's group is a
             // collection in its own right, flattened as a whole tile is.
-            input_tile.map_groups(self.level, self.empty_level.clone(), &mut |_, group| {
-                flatten_level(group.into_owned(), &self.field_map)
-            })
+            input_tile.map_groups(
+                self.level,
+                || self.tiling().values_at(self.level).empty_at_no_rows(),
+                &mut |_, group| flatten_level(group.into_owned(), &self.field_map),
+            )
         };
         flat.restrict_to(&projection, self.tiling());
         flat
@@ -1090,7 +1089,6 @@ mod tests {
             input: Box::new(TestTileProducer::new(input_tile, nested_outer_tiling())),
             field_map,
             level: CurryLevel::OUTERMOST,
-            empty_level: flat_tiling.empty_at_no_rows(),
         };
         let result = producer.read_in_pipeline(producer.tiling().universal_guard());
         let Tile::DataFunction {
@@ -1170,7 +1168,6 @@ mod tests {
                 (tuple_field(1), Some(tuple_field(0))),
             ],
             level,
-            empty_level: flat_tiling.values_at(level).empty_at_no_rows(),
         }
     }
 
@@ -1306,7 +1303,6 @@ mod tests {
             input: Box::new(TestTileProducer::new(input_tile, pass_through_tiling)),
             field_map,
             level: CurryLevel::OUTERMOST,
-            empty_level: out_tiling.empty_at_no_rows(),
         };
         let result = producer.read_in_pipeline(producer.tiling().universal_guard());
         let Tile::DataFunction { domain, .. } = result else {
@@ -1901,7 +1897,6 @@ mod projection_tests {
                     (tuple_field(0), Some(tuple_field(1))),
                     (tuple_field(1), Some(tuple_field(0))),
                 ],
-                empty_level: flat.values_at(CurryLevel::OUTERMOST).empty_at_no_rows(),
                 level: CurryLevel::OUTERMOST,
             },
             pulled,

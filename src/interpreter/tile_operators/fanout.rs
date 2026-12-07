@@ -1058,11 +1058,12 @@ impl FanHold {
     ) -> Box<dyn TileProducer> {
         match self {
             FanHold::Reader { input, .. } => input.clone().subscribe(intent_guard, consumer, cx),
-            FanHold::Recurrence { input, .. } => input
-                .upgrade()
-                .expect(DEAD_RECURRENCE)
-                .clone()
-                .subscribe(intent_guard, consumer, cx),
+            FanHold::Recurrence { input, .. } => {
+                input
+                    .upgrade()
+                    .expect(DEAD_RECURRENCE)
+                    .subscribe(intent_guard, consumer, cx)
+            }
         }
     }
 }
@@ -1133,7 +1134,7 @@ impl TileOperator for FanOutSlot {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        self.register(RecordRead::Fields, intent_guard, consumer, cx)
+        self.register(RecordRead::Fields, Some(intent_guard), consumer, cx)
     }
 
     fn subscribe_record(
@@ -1142,8 +1143,7 @@ impl TileOperator for FanOutSlot {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        let all = self.tiling().universal_guard();
-        self.register(read, all, consumer, cx)
+        self.register(read, None, consumer, cx)
     }
 
     fn result_correlation(&self) -> Option<Vec<TilePathStep>> {
@@ -1155,7 +1155,7 @@ impl FanOutSlot {
     fn register(
         self: Arc<Self>,
         read: RecordRead,
-        intent_guard: TileGuard,
+        intent_guard: Option<TileGuard>,
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
@@ -1169,7 +1169,7 @@ impl FanOutSlot {
             (_, RecordRead::Whole) => Delivery::Whole,
         };
         let consumer: SharedConsumer = Arc::from(consumer);
-        let (seed, inherited, should_subscribe, startup, mut whole_ready) = {
+        let (seed, inherited, attach_input, startup, mut whole_ready) = {
             let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
             slot.store(shared.slots.len(), std::sync::atomic::Ordering::Relaxed);
             let previous = self
@@ -1224,7 +1224,13 @@ impl FanOutSlot {
                     .reentrancy
                     .as_mut()
                     .is_none_or(|re| !std::mem::replace(&mut re.subscribing_inner, true));
-            (seed, inherited, attach, startup, whole_ready)
+            let attach_input = attach.then(|| {
+                shared
+                    .pending_fields
+                    .as_ref()
+                    .is_some_and(|fields| !fields.is_ready())
+            });
+            (seed, inherited, attach_input, startup, whole_ready)
         };
 
         if let Some(snapshot) = startup {
@@ -1240,7 +1246,7 @@ impl FanOutSlot {
         // We must not hold a read of `shared` during `input.subscribe`
         // because that call may synchronously fire the notification closure,
         // which itself borrows `shared`.
-        if should_subscribe {
+        if let Some(refresh_pending_fields) = attach_input {
             // RAII: any path out of this block (success or panic) resets
             // `subscribing_inner` to `false`.  Without the guard, a panic
             // from the inner `subscribe` would leave the flag set
@@ -1250,7 +1256,7 @@ impl FanOutSlot {
             let shared_weak = Arc::downgrade(&shared_rc);
             cx.begin_source_producers();
             let inner = self.hold.subscribe_input(
-                intent_guard,
+                intent_guard.unwrap_or_else(|| self.tiling().universal_guard()),
                 Box::new(FanOutInput {
                     shared: shared_weak,
                 }),
@@ -1260,7 +1266,11 @@ impl FanOutSlot {
             // The input can progress before our consumer is installed. Once it
             // is installed, every later delivery reaches FanOutInput. Keep the
             // fields still outstanding in both observations.
-            let after = self.hold.with_input(|input| input.pending_record_fields());
+            let after = if refresh_pending_fields {
+                self.hold.with_input(|input| input.pending_record_fields())
+            } else {
+                None
+            };
             let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
             if let (Some(pending), Some(after)) = (&mut shared.pending_fields, after) {
                 pending.0.retain(|path| after.0.contains(path));

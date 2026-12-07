@@ -102,7 +102,6 @@ impl TileOperator for Converse {
             ),
             input,
             self.level,
-            self.tiling().values_at(self.level).empty_at_no_rows(),
         ))
     }
 
@@ -134,8 +133,6 @@ struct ConverseProducer {
     held: Mutex<Vec<HeldRow>>,
     /// The level inverted — see [`Converse::new_at`].
     level: CurryLevel,
-    /// The inverted level to answer with where no enclosing row has been reached.
-    empty_level: Tile,
 }
 
 /// An input row as [`ConverseProducer::held`] records it: the output path it stands at, then
@@ -143,18 +140,12 @@ struct ConverseProducer {
 type HeldRow = (Vec<Value>, Vec<Value>);
 
 impl ConverseProducer {
-    fn new(
-        base: ProducerBase,
-        input: Box<dyn TileProducer>,
-        level: CurryLevel,
-        empty_level: Tile,
-    ) -> Self {
+    fn new(base: ProducerBase, input: Box<dyn TileProducer>, level: CurryLevel) -> Self {
         Self {
             base,
             input,
             held: Mutex::new(Vec::new()),
             level,
-            empty_level,
         }
     }
 
@@ -188,17 +179,21 @@ impl ConverseProducer {
             return (out, held);
         }
         let mut held = Vec::new();
-        let out = input.map_groups(self.level, self.empty_level.clone(), &mut |path, group| {
-            let (out, rows) = converse_collection(group.into_owned());
-            held.extend(rows.into_iter().map(|(value, key)| {
-                let mut out = path.to_vec();
-                out.extend([value, key.clone()]);
-                let mut input = path.to_vec();
-                input.push(key);
-                (out, input)
-            }));
-            out
-        });
+        let out = input.map_groups(
+            self.level,
+            || self.tiling().values_at(self.level).empty_at_no_rows(),
+            &mut |path, group| {
+                let (out, rows) = converse_collection(group.into_owned());
+                held.extend(rows.into_iter().map(|(value, key)| {
+                    let mut out = path.to_vec();
+                    out.extend([value, key.clone()]);
+                    let mut input = path.to_vec();
+                    input.push(key);
+                    (out, input)
+                }));
+                out
+            },
+        );
         (out, held)
     }
 
@@ -802,7 +797,6 @@ impl TileOperator for Uncurry {
                 .clone()
                 .subscribe(self.tiling().universal_guard(), consumer, cx),
             level: self.level,
-            empty_pair: self.tiling().values_at(self.level).empty_at_no_rows(),
         })
     }
 }
@@ -836,8 +830,6 @@ struct UncurryProducer {
     input: Box<dyn TileProducer>,
     /// The level the pair is formed at — see [`Uncurry::new_at`].
     level: CurryLevel,
-    /// The paired level to answer with where no enclosing row has been reached.
-    empty_pair: Tile,
 }
 
 impl TileProducer for UncurryProducer {
@@ -890,10 +882,11 @@ impl TileProducer for UncurryProducer {
         // Pair beneath the standing levels, which stand unchanged: a row's group is a
         // curried collection in its own right, so the pairing below is the same one a
         // depth-zero `Uncurry` does to the whole tile.
-        let mut result =
-            input_tile.map_groups(self.level, self.empty_pair.clone(), &mut |_, group| {
-                pair_two_levels(group.into_owned())
-            });
+        let mut result = input_tile.map_groups(
+            self.level,
+            || self.tiling().values_at(self.level).empty_at_no_rows(),
+            &mut |_, group| pair_two_levels(group.into_owned()),
+        );
         result.restrict_to(&projection, self.tiling());
         result
     }
@@ -1888,7 +1881,6 @@ impl TileOperator for Product {
             .paired
             .enclosing()
             .unwrap_or_else(|| unreachable!("the paired level is beneath a row"));
-        let empty_level = self.tiling().values_at(level).empty_at_no_rows();
         // A pair exists once its row has reached the outer side and the pair the inner side, so
         // each side's delta is restated as the pairs it completes with what the other side has
         // delivered (`notifications::Delivered`): a row reaching the outer side names only the
@@ -1928,7 +1920,6 @@ impl TileOperator for Product {
             outer,
             inner,
             level,
-            empty_level,
             second: self.second,
         })
     }
@@ -1945,9 +1936,6 @@ struct ProductProducer {
     /// standing rather than at the top, where a key value repeats across enclosing rows and
     /// names no single row.
     level: CurryLevel,
-    /// The paired level, empty — what an enclosing row that neither side has reached
-    /// contributes to the regrouped result.
-    empty_level: Tile,
     /// What each pair holds beside the outer row's value.
     second: Paired,
 }
@@ -1996,9 +1984,11 @@ impl TileProducer for ProductProducer {
             let inner_rows = inner_tile.rows_by_path(enclosing);
             let outer_groups = outer_tile.values_at(self.level);
             let inner_groups = inner_tile.values_at(self.level);
-            outer_tile.regroup_paths(self.level, self.empty_level.clone(), &mut |row, path| {
+            let group_tiling = self.tiling().values_at(self.level);
+            let empty_group = || group_tiling.empty_at_no_rows();
+            outer_tile.regroup_paths(self.level, empty_group, &mut |row, path| {
                 let Some(&at) = inner_rows.get(path) else {
-                    return self.empty_level.clone();
+                    return empty_group();
                 };
                 let outer = outer_groups.group_under(row, path, outer_parent.contains_path(path));
                 let inner = inner_groups.group_under(at, path, inner_parent.contains_path(path));
@@ -2399,7 +2389,6 @@ mod tests {
                 input_tiling,
             )),
             level: CurryLevel::new(1),
-            empty_pair: output_tiling.empty_at_no_rows(),
         };
         let pair = Value::Record(HashMap::from([
             (tuple_field(0), Value::UInt(2)),
@@ -2916,7 +2905,6 @@ mod tests {
                 input_tiling,
             )),
             level: CurryLevel::OUTERMOST,
-            empty_pair: output_tiling.empty_at_no_rows(),
         };
         let pair = Value::Record(HashMap::from([
             (tuple_field(0), Value::UInt(0)),
@@ -2991,7 +2979,6 @@ mod tests {
             base: ProducerBase::unowned(UncurryProducer::alloc_id(), &output_tiling),
             input: Box::new(input_producer),
             level: CurryLevel::OUTERMOST,
-            empty_pair: output_tiling.empty_at_no_rows(),
         };
 
         // Get the result from UncurryProducer
@@ -3110,7 +3097,6 @@ mod tests {
             base: ProducerBase::unowned(UncurryProducer::alloc_id(), &output_tiling),
             input: Box::new(input_producer),
             level: CurryLevel::OUTERMOST,
-            empty_pair: output_tiling.empty_at_no_rows(),
         };
 
         let result = uncurry.read_in_pipeline(uncurry.tiling().universal_guard());
@@ -3195,7 +3181,6 @@ mod tests {
             base: ProducerBase::unowned(UncurryProducer::alloc_id(), &output_tiling),
             input: Box::new(input_producer),
             level: CurryLevel::OUTERMOST,
-            empty_pair: output_tiling.empty_at_no_rows(),
         };
 
         let result = uncurry.read_in_pipeline(uncurry.tiling().universal_guard());
@@ -3262,7 +3247,6 @@ mod tests {
             base: ProducerBase::unowned(UncurryProducer::alloc_id(), &output_tiling),
             input: Box::new(input_producer),
             level: CurryLevel::OUTERMOST,
-            empty_pair: output_tiling.empty_at_no_rows(),
         };
 
         let result = uncurry.read_in_pipeline(uncurry.tiling().universal_guard());
@@ -3291,7 +3275,6 @@ mod tests {
             ProducerBase::unowned(ConverseProducer::alloc_id(), &output_tiling),
             Box::new(TestTileProducer::new(input_tile, input_tiling)),
             CurryLevel::OUTERMOST,
-            output_tiling.empty_at_no_rows(),
         );
         producer.read_in_pipeline(producer.tiling().universal_guard())
     }
@@ -3328,7 +3311,6 @@ mod tests {
             ProducerBase::unowned(ConverseProducer::alloc_id(), &output_tiling),
             Box::new(input),
             CurryLevel::OUTERMOST,
-            output_tiling.empty_at_no_rows(),
         );
         let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
         producer.release(TileGuard::Function(FunctionGuard::Domain(
@@ -3392,9 +3374,6 @@ mod tests {
             ProducerBase::unowned(ConverseProducer::alloc_id(), &output_tiling),
             Box::new(TestTileProducer::new(tile, tiling)),
             CurryLevel::new(1),
-            output_tiling
-                .values_at(CurryLevel::new(1))
-                .empty_at_no_rows(),
         )
     }
 
@@ -3876,7 +3855,6 @@ mod tests {
             outer: Box::new(TestTileProducer::new(outer, outer_tiling)),
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::OUTERMOST,
-            empty_level: out_tiling.empty_at_no_rows(),
             second: Paired::Key,
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
@@ -4026,7 +4004,6 @@ mod tests {
             outer: Box::new(TestTileProducer::new(outer, outer_tiling)),
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::OUTERMOST,
-            empty_level: out_tiling.empty_at_no_rows(),
             second: Paired::Key,
         };
         let _ = producer.read_in_pipeline(out_tiling.universal_guard());
@@ -4099,7 +4076,6 @@ mod tests {
             outer: Box::new(TestTileProducer::new(outer, outer_tiling)),
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::new(2),
-            empty_level: out_tiling.values_at(CurryLevel::new(2)).empty_at_no_rows(),
             second: Paired::Key,
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
@@ -4158,7 +4134,6 @@ mod tests {
                 outer: Box::new(TestTileProducer::new(outer, input_tiling.clone())),
                 inner: Box::new(TestTileProducer::new(inner, input_tiling.clone())),
                 level,
-                empty_level: output.values_at(level).empty_at_no_rows(),
                 second: Paired::Key,
             };
             product.read_in_pipeline(output.universal_guard())
@@ -4217,7 +4192,6 @@ mod tests {
             outer: Box::new(TestTileProducer::new(outer, outer_tiling)),
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::OUTERMOST,
-            empty_level: out_tiling.empty_at_no_rows(),
             second: Paired::Key,
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
@@ -4290,7 +4264,6 @@ mod tests {
             outer: Box::new(TestTileProducer::new(outer, outer_tiling)),
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::new(1),
-            empty_level: out_tiling.empty_at_no_rows(),
             second: Paired::Key,
         };
         let row_zero = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
@@ -4343,7 +4316,6 @@ mod tests {
             outer: Box::new(TestTileProducer::new(outer, outer_tiling)),
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::OUTERMOST,
-            empty_level: out_tiling.empty_at_no_rows(),
             second: Paired::Key,
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
@@ -4994,7 +4966,6 @@ mod uncurry_projection_tests {
                 base: ProducerBase::unowned(UncurryProducer::alloc_id(), &out),
                 input: Box::new(input),
                 level: CurryLevel::OUTERMOST,
-                empty_pair: out.empty_at_no_rows(),
             },
             pulled,
         )
@@ -5059,7 +5030,6 @@ mod uncurry_projection_tests {
                 base: ProducerBase::unowned(UncurryProducer::alloc_id(), &out),
                 input: Box::new(input),
                 level: CurryLevel::OUTERMOST,
-                empty_pair: out.empty_at_no_rows(),
             },
             pulled,
         )
@@ -5138,7 +5108,6 @@ mod uncurry_projection_tests {
                 base: ProducerBase::unowned(UncurryProducer::alloc_id(), &out),
                 input: Box::new(input),
                 level: CurryLevel::new(1),
-                empty_pair: out.empty_at_no_rows(),
             };
             (uncurry, pulled)
         };
@@ -5219,7 +5188,6 @@ mod uncurry_projection_tests {
                 pulled: pulled.clone(),
             }),
             level: CurryLevel::OUTERMOST,
-            empty_pair: out.empty_at_no_rows(),
         };
         (uncurry, pulled)
     }
@@ -5628,7 +5596,6 @@ mod product_projection_tests {
                 outer: Box::new(outer),
                 inner: Box::new(inner),
                 level: CurryLevel::OUTERMOST,
-                empty_level: out_tiling.empty_at_no_rows(),
                 second: Paired::Key,
             },
             outer_pulled,
@@ -5809,7 +5776,6 @@ mod product_projection_tests {
             outer: Box::new(ProjectionSpy::new(outer, outer_tiling).0),
             inner: Box::new(ProjectionSpy::new(inner, inner_tiling).0),
             level: CurryLevel::OUTERMOST,
-            empty_level: out_tiling.empty_at_no_rows(),
             second: Paired::Key,
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
@@ -5891,9 +5857,6 @@ mod converse_projection_tests {
                 ProducerBase::unowned(ConverseProducer::alloc_id(), &groups_tiling()),
                 Box::new(keys),
                 CurryLevel::OUTERMOST,
-                groups_tiling()
-                    .values_at(CurryLevel::OUTERMOST)
-                    .empty_at_no_rows(),
             ),
             pulled,
             released,
@@ -6024,7 +5987,6 @@ mod converse_projection_tests {
                     ProducerBase::unowned(ConverseProducer::alloc_id(), &out),
                     Box::new(input),
                     CurryLevel::new(1),
-                    out.values_at(CurryLevel::new(1)).empty_at_no_rows(),
                 ),
                 pulled,
             )
@@ -6082,7 +6044,6 @@ mod converse_pull_tests {
             ProducerBase::unowned(ConverseProducer::alloc_id(), &out_tiling()),
             Box::new(Input::over(source)),
             CurryLevel::OUTERMOST,
-            out_tiling().empty_at_no_rows(),
         )
     }
 

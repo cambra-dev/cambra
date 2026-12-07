@@ -2286,7 +2286,7 @@ pub struct Entry {
     inline: Option<Box<dyn Consumer>>,
     input: Tiling,
     /// The scope an unplaced entry offers a push to ([`CompletionTarget`]).
-    completes: CompletionTarget,
+    completes: Option<CompletionTarget>,
 }
 
 /// The scope an unplaced [`Entry`] offers a push to, and the scope's input, which the entry's input
@@ -2355,7 +2355,7 @@ impl Entry {
         Entry {
             pipeline: placement,
             input,
-            completes: CompletionTarget::default(),
+            completes: None,
             inline: None,
         }
     }
@@ -2369,7 +2369,7 @@ impl Entry {
         let entry = Entry {
             pipeline: pipeline.clone(),
             input,
-            completes: CompletionTarget::default(),
+            completes: None,
             inline: None,
         };
         (entry, pipeline)
@@ -2382,8 +2382,10 @@ impl Entry {
 
     /// The scope this entry offers a push to while it is unplaced, which the holder keeps for a
     /// planner to set ([`CompletionTarget`]).
-    pub fn complete_target(&self) -> CompletionTarget {
-        self.completes.clone()
+    pub fn complete_target(&mut self) -> CompletionTarget {
+        self.completes
+            .get_or_insert_with(CompletionTarget::default)
+            .clone()
     }
 
     /// Offer the scope the entry sits in its positions waiting for inputs, for a push no pipeline
@@ -2458,10 +2460,8 @@ impl Consumer for Entry {
         }
         // In front of a drive's source, a push offers its keys to the scope the drive runs in.
         if landing.is_delivery()
-            && let Some((offers, input)) = &*self
-                .completes
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
+            && let Some(target) = &self.completes
+            && let Some((offers, input)) = &*target.read().unwrap_or_else(PoisonError::into_inner)
             && let Some(guard) = pushed_guard(region, input)
         {
             let mut offered = offers.lock().unwrap_or_else(PoisonError::into_inner);

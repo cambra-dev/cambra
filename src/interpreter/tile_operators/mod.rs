@@ -109,16 +109,6 @@ pub enum RecordRead {
 pub struct PendingRecordFields(std::collections::HashSet<Vec<SmolStr>>);
 
 impl PendingRecordFields {
-    pub(crate) fn from_pushed_fields(fields: Vec<(SmolStr, bool)>) -> Self {
-        Self(
-            fields
-                .into_iter()
-                .filter(|(_, pushed)| *pushed)
-                .map(|(name, _)| vec![name])
-                .collect(),
-        )
-    }
-
     pub(crate) fn is_ready(&self) -> bool {
         self.0.is_empty()
     }
@@ -160,8 +150,8 @@ pub trait TileOperator: Send + Sync {
     fn keys_arrive_by_push(&self) -> bool {
         let mut arrives = false;
         self.visit_inputs(&mut |edge| {
-            if !matches!(edge.kind, EdgeKind::Value { deferred: true }) {
-                arrives |= edge.target.keys_arrive_by_push();
+            if !arrives && !matches!(edge.kind, EdgeKind::Value { deferred: true }) {
+                arrives = edge.target.keys_arrive_by_push();
             }
         });
         arrives

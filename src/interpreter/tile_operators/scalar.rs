@@ -654,10 +654,6 @@ pub struct VariantProject {
     /// levels above it stand: a projection rebuilds its keys from the rows it keeps, which
     /// has no meaning across a grouping, so each enclosing row is projected on its own.
     level: Option<CurryLevel>,
-    /// The projected level, empty — what an enclosing row the scrutinee has not reached
-    /// contributes to the regrouped result. For a bare union, the payload while the union
-    /// holds none: nothing delivered yet.
-    empty_level: Option<Tile>,
     /// Output tiling — `DataFunction { <scrutinee domain> ⇒ the `tag` arm }`, or the arm
     /// itself for a bare union.
     base: OperatorBase,
@@ -709,17 +705,12 @@ impl VariantProject {
         // across a grouping, so a scrutinee under standing levels is projected one
         // enclosing row at a time ([`Tile::regroup_beneath`]).
         let level = CurryLevel::innermost_of(input.tiling());
-        let empty_level = Some(match level {
-            Some(l) => tiling.values_at(l).empty_at_no_rows(),
-            None => tiling.empty_tile(),
-        });
         Self {
             base: OperatorBase::new(tiling),
             input,
             tag,
             payload_extent,
             level,
-            empty_level,
         }
     }
 }
@@ -759,7 +750,6 @@ impl TileOperator for VariantProject {
             tag: self.tag.clone(),
             payload_extent: self.payload_extent.clone(),
             level: self.level,
-            empty_level: self.empty_level.clone(),
         })
     }
 
@@ -786,7 +776,6 @@ struct VariantProjectProducer {
     /// `Ints`) fails the like-for-like concatenation a downstream merge does.
     payload_extent: Extent,
     level: Option<CurryLevel>,
-    empty_level: Option<Tile>,
 }
 
 /// The guard a pull at `projection` reads a `match`'s scrutinee at: the projection for a union
@@ -824,12 +813,14 @@ impl VariantProjectProducer {
         let tile = self.input.get(scrutinee_guard(&*self.input, projection));
         // Under standing levels the projection runs one enclosing row at a time: its keys
         // are the rows it keeps, and which rows those are is a fact about one group.
-        if let (Some(level), Some(empty)) = (self.level, self.empty_level.as_ref())
+        if let Some(level) = self.level
             && level != CurryLevel::OUTERMOST
         {
-            return tile.map_groups(level, empty.clone(), &mut |_, group| {
-                self.project_level(group.into_owned())
-            });
+            return tile.map_groups(
+                level,
+                || self.tiling().values_at(level).empty_at_no_rows(),
+                &mut |_, group| self.project_level(group.into_owned()),
+            );
         }
         self.project_level(tile)
     }
@@ -1020,7 +1011,7 @@ impl VariantProjectProducer {
                     Predicate::True,
                     BitSet::new(),
                 ),
-                (true, _, _) => self.empty_level.clone().expect("set for every scrutinee"),
+                (true, _, _) => self.tiling().empty_tile(),
             };
         }
         let mut out = Tile::data_function(
@@ -1629,7 +1620,6 @@ mod tests {
             tag: FieldKey::Index(0),
             payload_extent: Extent::Base(BaseType::Int),
             level: CurryLevel::innermost_of(&out_tiling),
-            empty_level: None,
         };
 
         let prefix = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
@@ -2205,7 +2195,6 @@ mod variant_projection_tests {
                         tag: commit(),
                         payload_extent: int.clone(),
                         level: None,
-                        empty_level: Some(selected.empty_at_no_rows()),
                     };
                     let answer = reader.get(selected.universal_guard());
                     assert_eq!(
@@ -2485,7 +2474,6 @@ mod variant_projection_tests {
                 tag,
                 payload_extent: payload,
                 level: CurryLevel::innermost_of(&out),
-                empty_level: None,
             },
             pulled,
         )
@@ -2571,7 +2559,6 @@ mod variant_projection_tests {
                     tag: commit(),
                     payload_extent: Extent::Base(BaseType::Int),
                     level: CurryLevel::innermost_of(&out),
-                    empty_level: None,
                 },
                 pulled,
                 released,
