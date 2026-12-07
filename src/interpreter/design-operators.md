@@ -1850,6 +1850,7 @@ operator serializes them onto one monotonic commit-time clock with optimistic-co
 adapters**:
 
 - **`CommitEngine`** (tile-free, unit-tested) — the serialization logic. The store is `Position ⇀ {key: value}`, held as one changelog per key. `attempt(proposal)` allocates the next tick and commits iff no read key was overwritten after the proposal's snapshot (else `Stale`, and the writer retries at the advanced watermark). `read_as_of(t, key)` folds the key's changelog.
+  A map changelog stores one keyed upsert for a direct point proposal. For a computed map, the engine compares each fired target with its validated read or, for a blind assignment, the latest committed value. When the original keys stay in order and new keys follow them, the log stores only the changed and appended bindings. A replacement that removes or reorders keys can reuse ranges of the previous version in result order. It stores a whole value if none of those bindings survive. Reclaim rebases the first surviving delta before dropping its predecessor. These encodings affect committed history and its checkpoints. General writer bodies still evaluate map values, and validation tracks the whole variable.
 - **`CommitOperator` / `CommitProducer`** — the store's tile adapter. It owns the engine and
   publishes its history as one `Tile::Store` output. Each writer's pipeline submits proposals; ready
   proposals are validated and serialized without comparing different writers' source keys ([Ready

@@ -1304,8 +1304,8 @@ affordable by that complete compile-time knowledge.
 - **Append-only mutable collections** — an `Appendable` collection as a letrec binding, its
   commit stream being the collection's history. A keyed write overwrites; an append needs the
   domain to grow with the history.
-- **Per-key store keys for a mutable collection** — `m[k] := v` commits today by writing the
-  mutable variable's whole collection to one store key, so two transactions touching one
+- **Per-key store keys for a mutable collection** — `m[k] := v` validates the
+  mutable variable as one store key, so two transactions touching one
   map conflict whatever keys they touch. The write is recoverable per key: its decision slot is
   `` (.i, key, value) ▷ zip ≫ insert ``, whose key and value legs each compile on their own.
   Narrowing the read footprint alongside it needs `Proposal.reads` to record *absence*, since
@@ -1870,7 +1870,7 @@ value reading the payload answers on its own arm's positions only. Under the tag
 A write key joins the *read* set only where the block reads it (`transact_phase::block_keys`): a
 read-modify-write reads it through its type, a read after the block's own write reads it where a
 path left it alone, and a keyed write `m[k] := 𝑣` reads it too, since its desugared
-`m := insert(m, k, 𝑣)` commits the whole collection, whose other keys come from the snapshot,
+`m := insert(m, k, 𝑣)` computes a collection whose other keys come from the snapshot,
 though its type writes `m` and reads none of it. A key written conditionally and never read (an
 absolute `k := 𝑒` inside a `Case` arm), or written on no path at all (a write a clause declares),
 stays write-only: a path that leaves it alone writes nothing to it, so a commit to it by another

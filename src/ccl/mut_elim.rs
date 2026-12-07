@@ -1609,8 +1609,8 @@ pub(crate) fn view_at(e: &mut Expr, target: Type) {
 /// other mutable variable, so a write replaces the whole collection. Every phase below
 /// therefore sees one kind of `MutWrite` and needs no notion of a key.
 ///
-/// **The whole collection is what commits.** The mutable variable's collection goes to one store
-/// key, and the rewritten value reads `m`, so the mutable variable is in its writer's read
+/// The commit engine may store only the changed bindings. Validation uses one store key
+/// for the collection, and the rewritten value reads `m`, so the variable is in its writer's read
 /// footprint as well as its write set even where the source only wrote one key. Two
 /// transactions touching one map therefore conflict whatever keys they touch. Narrowing
 /// either footprint to the key is unbuilt and is scoped in

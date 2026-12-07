@@ -59,9 +59,9 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use crate::ccl::{F_WRITES, Label};
 use crate::interpreter::{
-    BaseType, ColumnValue, Consumer, CurryLevel, Extent, FunctionGuard, Path, Position, Predicate,
-    Projection, Restates, SharedConsumer, SubscribeContext, Tile, TileGuard, Tiling, Value,
-    forwarding_consumer_keeping_keys, shared_consumer,
+    BaseType, ColumnValue, Consumer, CurryLevel, Extent, FuncBinding, FunctionGuard, Path,
+    Position, Predicate, Projection, Restates, SharedConsumer, SubscribeContext, Tile, TileGuard,
+    Tiling, Value, forwarding_consumer_keeping_keys, shared_consumer,
     tile_operators::{
         Breaker, BreakingProducer, Checkpointed, Cycle, CycleSlot, Memo, ProducerBase,
         TileOperator, TileProducer, guard_minus, materialize_collections, materialized_row,
@@ -129,26 +129,95 @@ pub enum CommitOutcome {
     Stale,
 }
 
-/// A complete write or ordered keyed upserts. A normal point commit has one binding.
+/// The change to one store variable at a decided tick.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 enum StoredWrite {
     Whole(Value),
-    Put(Vec<crate::interpreter::FuncBinding>),
+    Put(Vec<FuncBinding>),
+    /// Reconstruct the computed map in its exact binding order.
+    MapRuns(Vec<MapRun>),
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+enum MapRun {
+    Keep(std::ops::Range<usize>),
+    Set(FuncBinding),
 }
 
 impl StoredWrite {
+    /// Encode a computed map against its immediate predecessor. Adjacent unchanged
+    /// bindings cost one range, including when a deletion shifts their positions.
+    fn between(base: Option<&Value>, value: Value) -> Self {
+        let (Some(Value::Function(old)), Value::Function(new)) = (base, &value) else {
+            return Self::Whole(value);
+        };
+        // A keyed assignment preserves each existing binding's position and appends
+        // new keys. Recover the same upserts however the body computed its result.
+        if let Some(prefix) = new.get(..old.len())
+            && old.iter().zip(prefix).all(|(a, b)| a.input == b.input)
+        {
+            let changed = prefix
+                .iter()
+                .zip(old)
+                .filter_map(|(b, a)| (b != a).then_some(b));
+            return Self::Put(changed.chain(&new[old.len()..]).cloned().collect());
+        }
+        let by_key: HashMap<_, _> = old.iter().enumerate().map(|(i, b)| (&b.input, i)).collect();
+        let mut runs = Vec::new();
+        let mut retained = false;
+        for binding in new {
+            if let Some(&at) = by_key.get(&binding.input)
+                && old[at] == *binding
+            {
+                retained = true;
+                match runs.last_mut() {
+                    Some(MapRun::Keep(range)) if range.end == at => range.end += 1,
+                    _ => runs.push(MapRun::Keep(at..at + 1)),
+                }
+            } else {
+                runs.push(MapRun::Set(binding.clone()));
+            }
+        }
+        if retained {
+            Self::MapRuns(runs)
+        } else {
+            Self::Whole(value)
+        }
+    }
+
     fn apply(&self, base: &mut Option<Value>) {
         match self {
             Self::Whole(value) => *base = Some(value.clone()),
+            Self::MapRuns(runs) => {
+                let Some(Value::Function(bindings)) = base else {
+                    panic!("a map delta must follow a map base")
+                };
+                let previous = std::mem::take(bindings);
+                for run in runs {
+                    match run {
+                        MapRun::Keep(range) => bindings.extend_from_slice(&previous[range.clone()]),
+                        MapRun::Set(binding) => bindings.push(binding.clone()),
+                    }
+                }
+            }
             Self::Put(edits) => {
                 let Some(Value::Function(bindings)) = base else {
                     panic!("a map upsert must follow a map base")
                 };
+                // Index the edits, then scan the old map once. Append a new key at
+                // its first insertion, with the last value proposed for that key.
+                let mut pending: HashMap<_, _> = edits.iter().map(|e| (&e.input, e)).collect();
+                for binding in bindings.iter_mut() {
+                    if pending.is_empty() {
+                        break;
+                    }
+                    if let Some(edit) = pending.remove(&binding.input) {
+                        binding.output = edit.output.clone();
+                    }
+                }
                 for edit in edits {
-                    if let Some(old) = bindings.iter_mut().find(|old| old.input == edit.input) {
-                        old.output = edit.output.clone();
-                    } else {
-                        bindings.push(edit.clone());
+                    if let Some(last) = pending.remove(&edit.input) {
+                        bindings.push(last.clone());
                     }
                 }
             }
@@ -157,15 +226,15 @@ impl StoredWrite {
 
     /// Compact a surviving prefix without introducing bindings from its immutable seed.
     /// The first insertion fixes a new key's position. Its last write fixes its value.
-    fn compact(log: &BTreeMap<Position, Self>, at: &Position) -> Self {
-        let mut edits = Vec::<crate::interpreter::FuncBinding>::new();
+    fn compact(seed: Option<&Value>, log: &BTreeMap<Position, Self>, at: &Position) -> Self {
+        let mut edits = Vec::<FuncBinding>::new();
         let mut indices = HashMap::new();
         for (_, write) in log.range(..=at) {
             let Self::Put(bindings) = write else {
-                // A whole assignment resets the key set and ordering.
-                return Self::Whole(
-                    value_at(None, log, at).expect("a full write supplies the base"),
-                );
+                // Positional ranges refer to the immediate predecessor. Rebase the
+                // surviving write on the immutable seed before dropping that predecessor.
+                let current = value_at(seed, log, at).expect("a committed write has a value");
+                return Self::between(seed, current);
             };
             for binding in bindings {
                 let i = *indices.entry(&binding.input).or_insert(edits.len());
@@ -488,12 +557,10 @@ impl CommitEngine {
         // Allocate-on-validate on a dense clock: the watermark is the last allocated
         // tick, so the next one follows it.
         let c = next_commit_tick(self.watermark());
-        self.decided = Some(c.clone());
-        self.decided_positions.push(c.clone());
         for (key, value) in p.writes {
             let write = match (point, value) {
                 (true, Value::Record(mut pair)) => {
-                    let binding = crate::interpreter::FuncBinding {
+                    let binding = FuncBinding {
                         input: pair
                             .remove(&tuple_field(0))
                             .expect("a point write carries its key"),
@@ -505,6 +572,19 @@ impl CommitEngine {
                 }
                 // A pre-prototype in-flight write recovered from a checkpoint still carries
                 // the entire map, even if its writer now lowers to a point decision.
+                (_, value @ Value::Function(_)) => {
+                    // After validation a read is still current. A blind assignment
+                    // can race an intervening commit, so diff it against the live head.
+                    let head;
+                    let base = match p.reads.get(&key) {
+                        Some(read) => Some(read),
+                        None => {
+                            head = self.read_as_of(self.watermark(), &key);
+                            head.as_ref()
+                        }
+                    };
+                    StoredWrite::between(base, value)
+                }
                 (_, value) => StoredWrite::Whole(value),
             };
             log::debug!(target: "cambra::map_deltas", "commit {c} {key} {write:?}");
@@ -513,6 +593,8 @@ impl CommitEngine {
                 .or_default()
                 .insert(c.clone(), write);
         }
+        self.decided = Some(c.clone());
+        self.decided_positions.push(c.clone());
         self.debug_check();
         CommitOutcome::Committed { ts: c }
     }
@@ -575,7 +657,7 @@ impl CommitEngine {
         // release leaves alone: it says a position will not be read at again, not that the
         // store never ran it.
         self.decided_positions.retain(|p| p > through);
-        for log in self.changes.values_mut() {
+        for (key, log) in &mut self.changes {
             // The latest write in the prefix is the carry source of every position below
             // the key's next write above the boundary. A write of its own supersedes it from
             // there on, and every position the store has yet to run is above that too, so
@@ -597,10 +679,10 @@ impl CommitEngine {
             // When the surviving delta loses its predecessor, rebase it on the immutable seed
             // before dropping the chain. Later deltas still have exactly the same base.
             if let Some(first) = first_kept
-                && matches!(log.get(&first), Some(StoredWrite::Put(_)))
+                && !matches!(log[&first], StoredWrite::Whole(_))
                 && log.range(..&first).next_back().is_some()
             {
-                let compacted = StoredWrite::compact(log, &first);
+                let compacted = StoredWrite::compact(self.seed.get(key), log, &first);
                 log.insert(first, compacted);
             }
             log.retain(|p, _| p > through || Some(p) == carry_source.as_ref());
@@ -890,7 +972,7 @@ fn store_tile(
                         .iter()
                         .take_while(|(p, _)| through.is_none_or(|t| *p <= t))
                     {
-                        if value.is_none() && matches!(write, StoredWrite::Put(_)) {
+                        if value.is_none() && !matches!(write, StoredWrite::Whole(_)) {
                             value = engine.seed.get(&runtime).cloned();
                         }
                         write.apply(&mut value);
@@ -2418,8 +2500,8 @@ fn reclaim(
     // A surviving delta just beyond the release may get a new base.
     for log in engine.changes.values() {
         if log.range(..=through).next_back().is_some()
-            && let Some((at, StoredWrite::Put(_))) =
-                log.range((Excluded(through), Unbounded)).next()
+            && let Some((at, write)) = log.range((Excluded(through), Unbounded)).next()
+            && !matches!(write, StoredWrite::Whole(_))
         {
             reclaimed.insert(at.clone());
         }
@@ -2795,7 +2877,7 @@ pub(crate) fn read_tile(
 pub fn map_to_value(map: &HashMap<Value, Value>) -> Value {
     Value::Function(
         map.iter()
-            .map(|(k, v)| crate::interpreter::FuncBinding {
+            .map(|(k, v)| FuncBinding {
                 input: k.clone(),
                 output: v.clone(),
             })
@@ -11608,8 +11690,8 @@ mod tests {
         parts
     }
 
-    fn map_binding(k: i64, v: i64) -> crate::interpreter::FuncBinding {
-        crate::interpreter::FuncBinding {
+    fn map_binding(k: i64, v: i64) -> FuncBinding {
+        FuncBinding {
             input: int(k),
             output: int(v),
         }
@@ -11667,6 +11749,114 @@ mod tests {
                 map_binding(3, 300)
             ]))
         );
+    }
+
+    #[test]
+    fn compiled_map_delta_mixed_transaction_writes_each_fired_target_at_one_tick() {
+        let mut fixture =
+            DispatchedStore::new(include_str!("../../examples/txn_map_multi_update.cambra"));
+        let reader = fixture.fan.slot();
+        let held = reader.clone().subscribe(
+            reader.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        fixture.run();
+        let store = fixture.fan.store().unwrap();
+        let parts = store.read().as_breaking().unwrap().keyed_parts();
+        let (_, engine) = engines_from_parts("demo", parts).pop().unwrap();
+        let balances = acct("balances");
+        let limits = acct("limits");
+        assert_eq!(
+            engine.changes[&balances][&pos(1)],
+            StoredWrite::Put(vec![map_binding(1, 101), map_binding(3, 101)])
+        );
+        assert_eq!(
+            engine.changes[&limits][&pos(1)],
+            StoredWrite::Put(vec![map_binding(1, 101)])
+        );
+        assert_eq!(
+            engine.changes[&acct("count")][&pos(1)],
+            StoredWrite::Whole(int(1))
+        );
+        assert!(!engine.changes[&limits].contains_key(&pos(2)));
+        let tile = held.get(held.tiling().universal_guard());
+        assert_eq!(
+            store_value_at(&tile, &pos(2), &balances),
+            Some(Value::Function(vec![
+                map_binding(1, 101),
+                map_binding(2, 202),
+                map_binding(3, 101),
+            ]))
+        );
+        assert_eq!(
+            engine.read_as_of(&pos(2), &limits),
+            Some(Value::Function(vec![
+                map_binding(1, 101),
+                map_binding(2, 60)
+            ]))
+        );
+        assert_eq!(engine.read_as_of(&pos(2), &acct("count")), Some(int(2)));
+    }
+
+    #[test]
+    fn map_delta_blind_replacement_uses_live_head_and_survives_reclaim() {
+        let map = acct("balances");
+        let value =
+            |keys: &[i64]| Value::Function(keys.iter().map(|&k| map_binding(k, k)).collect());
+        let mut engine = CommitEngine::new(HashMap::from([(map.clone(), value(&[1, 2, 3, 4]))]));
+        let blind = |keys: &[i64]| Proposal {
+            snapshot: pos(0),
+            reads: HashMap::new(),
+            writes: HashMap::from([(map.clone(), value(keys))]),
+        };
+        engine.attempt(blind(&[3, 1, 5, 4]));
+        let stale = Proposal {
+            snapshot: pos(0),
+            reads: HashMap::from([(map.clone(), value(&[1, 2, 3, 4]))]),
+            writes: HashMap::from([(map.clone(), value(&[9]))]),
+        };
+        assert_eq!(engine.attempt(stale), CommitOutcome::Stale);
+        engine.attempt(blind(&[4, 5, 1]));
+        assert_eq!(
+            engine.changes[&map][&pos(2)],
+            StoredWrite::MapRuns(vec![
+                MapRun::Keep(3..4),
+                MapRun::Keep(2..3),
+                MapRun::Keep(1..2)
+            ])
+        );
+        assert_eq!(engine.read_as_of(&pos(1), &map), Some(value(&[3, 1, 5, 4])));
+        engine.gc_released_prefix(&pos(1));
+        let parts = parts_of_engines(&Engines::Store(Some(engine)));
+        let (_, restored) = engines_from_parts("demo", parts).pop().unwrap();
+        assert_eq!(restored.read_as_of(&pos(2), &map), Some(value(&[4, 5, 1])));
+    }
+
+    #[test]
+    fn computed_map_delta_sparse_checkpoint_contains_one_new_binding() {
+        let mut baseline = None;
+        let map = acct("balances");
+        for size in [10_i64, 1_000, 100_000] {
+            let bindings: Vec<_> = (0..size).map(|k| map_binding(k, k)).collect();
+            let seed = Value::Function(bindings.clone());
+            let mut next = bindings;
+            next[2].output = int(-1);
+            let mut engine = CommitEngine::new(HashMap::from([(map.clone(), seed.clone())]));
+            engine.attempt(Proposal {
+                snapshot: pos(0),
+                reads: HashMap::from([(map.clone(), seed)]),
+                writes: HashMap::from([(map.clone(), Value::Function(next))]),
+            });
+            assert_eq!(
+                engine.changes[&map][&pos(1)],
+                StoredWrite::Put(vec![map_binding(2, -1)])
+            );
+            let part = encode_engine_part("demo", &EngineKey::At(Path::default(), pos(1)), |_| {
+                Some(&engine)
+            });
+            assert_eq!(baseline.get_or_insert_with(|| part.clone()), &part);
+        }
     }
 
     #[test]

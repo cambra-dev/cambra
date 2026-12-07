@@ -1,0 +1,14 @@
+balances: Mut(Map(Int, Int), Txn) := box(map([(1, 10), (2, 20), (3, 30)]))
+limits: Mut(Map(Int, Int), Txn) := box(map([(1, 50), (2, 60)]))
+count: Mut(Int, Txn) := 0
+for k in [1, 2]:
+    with begin():
+        count := count + 1
+        balances[k] := k * 100
+        balances[k] := k * 100 + count
+        if k == 1:
+            limits[k] := match balances[k]:
+                case Option::some(v): v
+                case Option::none: 0
+            balances[3] := k + 100
+(await_final(balances), await_final(limits), await_final(count))
