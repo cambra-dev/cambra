@@ -4706,6 +4706,15 @@ pub fn tuple_of_components(
         .collect()
 }
 
+/// Move references to binders around `e` by `by` crossings, as [`weaken_pi_binders`] moves a
+/// type's; a negative `by` removes crossings no reference reaches. References to binders
+/// introduced inside `e` keep their distances.
+pub fn shift_pi_binders_in_expr(vars: &mut dyn Vars, e: &TypedExpr, by: i32) -> TypedExpr {
+    let mut out = e.duplicate();
+    PiWalk::new(PiMode::Shift(by), Ids::Fresh).expr(vars, &mut out, 0);
+    out
+}
+
 /// Move references to binders around `ty` past `by` new binders. References to binders
 /// introduced inside `ty` keep their distances.
 pub fn weaken_pi_binders<'t>(vars: &mut dyn Vars, ty: &'t Type, by: u32) -> Cow<'t, Type> {

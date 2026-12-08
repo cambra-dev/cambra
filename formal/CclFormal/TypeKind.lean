@@ -102,7 +102,6 @@ Every naming scheme discharges it differently and none of them structurally: a c
 list hands over the member it already holds, a bound appeals to subtyping's transitivity,
 and a kind naming no members has nothing to hand over but the property it states. -/
 theorem Admits.mono {M N : TypeKind} {d : Ty}
-    (hM : M.WellFormed) (hN : N.WellFormed) (hd : Ty.WellFormed d)
     (h : ContainedIn T M N) (ha : Admits T M d) : Admits T N d := by
   cases h with
   | everyType => exact .everyType
@@ -111,11 +110,7 @@ theorem Admits.mono {M N : TypeKind} {d : Ty}
       | candidates hmem => exact hall d hmem
   | subtypesOf hab =>
       cases ha with
-      | subtypesOf hda =>
-          cases hM with
-          | subtypesOf hwa =>
-            cases hN with
-            | subtypesOf hwb => exact .subtypesOf (subtyping_trans hd hwa hwb hda hab)
+      | subtypesOf hda => exact .subtypesOf (subtyping_trans hda hab)
   | uintRanges => exact ha
 
 /-! ## The decision at materialization
@@ -172,26 +167,16 @@ theorem ContainedIn.refl : (k : TypeKind) → k.WellFormed → ContainedIn T k k
 /-- Containment is **transitive**, so a chain of Σ edges composes into one. The candidate
 case is where the work is, and it is [`Admits.mono`] once per member. -/
 theorem ContainedIn.trans {A B C : TypeKind}
-    (hA : A.WellFormed) (hB : B.WellFormed) (hC : C.WellFormed)
     (h1 : ContainedIn T A B) (h2 : ContainedIn T B C) : ContainedIn T A C := by
   cases h1 with
   | everyType =>
       cases h2 with
       | everyType => exact .everyType
-  | candidates hall =>
-      refine .candidates fun d hmem => ?_
-      cases hA with
-      | candidates hwds => exact Admits.mono hB hC (hwds d hmem) h2 (hall d hmem)
+  | candidates hall => exact .candidates fun d hmem => Admits.mono h2 (hall d hmem)
   | subtypesOf hab =>
       cases h2 with
       | everyType => exact .everyType
-      | subtypesOf hbc =>
-          cases hA with
-          | subtypesOf hwa =>
-            cases hB with
-            | subtypesOf hwb =>
-              cases hC with
-              | subtypesOf hwc => exact .subtypesOf (subtyping_trans hwa hwb hwc hab hbc)
+      | subtypesOf hbc => exact .subtypesOf (subtyping_trans hab hbc)
   | uintRanges =>
       cases h2 with
       | everyType => exact .everyType

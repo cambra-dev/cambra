@@ -1368,7 +1368,7 @@ impl PendingJoin {
     /// conjuncts' copies is recorded as derived from the first, and coalesce shares the two.
     pub(super) fn mint(self, solver: &mut Solver) -> RefinementSet {
         let JoinParts { anchor, held, rest } =
-            self.parts(|n, anchor| range_bound(solver, n, anchor));
+            self.parts(|n, anchor| range_bound(solver, n, Some(anchor)));
         let Some((factored, disjuncts)) = rest else {
             return held;
         };
@@ -1620,18 +1620,25 @@ fn chain_widest(atoms: &BTreeSet<AtomKey>) -> Option<u128> {
 }
 
 /// The bound of the range `0..𝑛` on an `Int`, as the refinements `__elem >= 0` and
-/// `__elem < 𝑛`. Built once per `𝑛`, named after `anchor`, the predicate of the first join that
-/// widens the range, so that every join of the same parts reads the same bound and shares its
-/// origins ([`PendingJoin::mint`]).
-pub(super) fn range_bound(solver: &mut Solver, n: u64, anchor: NodeId) -> [Refinement; 2] {
+/// `__elem < 𝑛`. Built once per `𝑛` and shared by every type the solver reads the range in, so
+/// that every join of the same parts reads the same bound and shares its origins
+/// ([`PendingJoin::mint`]).
+///
+/// The bound is named after `anchor`, the predicate of the first join that widens the range or of
+/// the first product reading the range's leaf. Without an anchor it is named after the root of
+/// the tree the solver types ([`Solver::root`]), since the solver shares it across that whole
+/// tree. A solver typing no tree builds it in the recording the caller has open.
+pub(super) fn range_bound(solver: &mut Solver, n: u64, anchor: Option<NodeId>) -> [Refinement; 2] {
     if let Some(bound) = solver.range_bounds.get(&n) {
         return bound.clone();
     }
-    let _f = crate::ccl::provenance::enter(
-        anchor,
-        "infer.range_bound",
-        crate::ccl::provenance::Nature::Machinery,
-    );
+    let _f = anchor.or(solver.root).map(|named| {
+        crate::ccl::provenance::enter(
+            named,
+            "infer.range_bound",
+            crate::ccl::provenance::Nature::Machinery,
+        )
+    });
     let bound = range_bound_built(n, TypedExpr::new);
     solver.range_bounds.insert(n, bound.clone());
     bound
@@ -2139,7 +2146,9 @@ pub struct CompactType {
     /// the *absorbing* element, not the identity. Collapsing to a bare
     /// `BTreeMap` would conflate the two, and the intersect identity (⊤)
     /// has no finite-map representation anyway.
-    pub rec: Option<BTreeMap<FieldKey, CompactType>>,
+    ///
+    /// The slot carries the product's rows beside its fields ([`CompactRecord`]).
+    pub rec: Option<CompactRecord>,
     /// The width of the tuple whose positions `rec` holds, present exactly when `rec` is
     /// index-keyed. The key sets already merge as the positions do (a negative merge's union
     /// of two prefixes is the longer prefix, a positive merge's intersection the shorter), so
@@ -2244,6 +2253,32 @@ pub struct CompactType {
     pub origins: ContributionOrigins,
 }
 
+/// A product's record slot: its positions or fields, and its rows.
+///
+/// A row is one contribution's description of the product read at its paths: the
+/// contribution's own refinements, its positions' and fields' refinements, and the bounds of its
+/// range leaves, as one conjunction. The rows read as their disjunction, so a positive merge of
+/// two products keeps which positions' values came from one contribution
+/// (`src/ccl/design/type-inference.md`, "A product records its contributions'
+/// descriptions"). A product's own refinements live in its rows and not in its refinement slot.
+/// Every row reads only paths of the product's own tree, and a product has at least one row.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CompactRecord {
+    pub fields: BTreeMap<FieldKey, CompactType>,
+    pub rows: Vec<super::rows::Row>,
+}
+
+/// A product with no refinements: one row holding nothing.
+#[cfg(test)]
+impl FromIterator<(FieldKey, CompactType)> for CompactRecord {
+    fn from_iter<I: IntoIterator<Item = (FieldKey, CompactType)>>(fields: I) -> Self {
+        CompactRecord {
+            fields: fields.into_iter().collect(),
+            rows: vec![Vec::new()],
+        }
+    }
+}
+
 /// Call `f` on every position directly under `ct`, with its polarity: fields and
 /// payloads as `ct`, a function's domain and its binders' kinds opposite, its codomain
 /// as `ct`, a history's parts as `ct` (the polarities [`super::simplify_type`] reads).
@@ -2253,7 +2288,7 @@ pub(super) fn for_each_child(
     pol: bool,
     f: &mut impl FnMut(&mut CompactType, bool) -> Option<()>,
 ) -> Option<()> {
-    for child in ct.rec.iter_mut().flat_map(|r| r.values_mut()) {
+    for child in ct.rec.iter_mut().flat_map(|r| r.fields.values_mut()) {
         f(child, pol)?;
     }
     for child in ct.var.iter_mut().flat_map(|v| v.tags.values_mut()) {
@@ -2528,10 +2563,25 @@ impl CompactType {
             }
             None => {}
         }
+        // A product's own refinements live in its rows, which hold them as the slot does.
+        if let Some(record) = &mut self.rec {
+            if position == Variance::Covariant {
+                record.rows = vec![Vec::new()];
+            } else {
+                for refinement in record.rows.iter().flatten() {
+                    let named = crate::ccl::ccl_utils::free_names(&refinement.predicate);
+                    for name in opaque {
+                        if named.contains(name) && !escaped.contains(name) {
+                            escaped.push(name.clone());
+                        }
+                    }
+                }
+            }
+        }
         let mut visit = |t: &mut CompactType, inner: Variance| {
             t.resolve_barrier_refinements(position.compose(inner), opaque, escaped)
         };
-        for t in self.rec.iter_mut().flat_map(|rec| rec.values_mut()) {
+        for t in self.rec.iter_mut().flat_map(|rec| rec.fields.values_mut()) {
             visit(t, Variance::Covariant);
         }
         for t in self.var.iter_mut().flat_map(|v| v.tags.values_mut()) {
@@ -2673,7 +2723,11 @@ impl CompactType {
     fn conflicted(&self) -> bool {
         self.shapes() > 1
             || matches!(self.width, Some(TupleWidth::Conflict(_)))
-            || self.rec.iter().flatten().any(|(_, t)| t.conflicted())
+            || self
+                .rec
+                .iter()
+                .flat_map(|rec| rec.fields.values())
+                .any(Self::conflicted)
             || self
                 .dep_tuple
                 .iter()
@@ -2747,7 +2801,7 @@ impl CompactType {
     /// Components of one closed tuple. Plain and dependent contributions that agree
     /// componentwise denote that tuple, including when both occupy this position.
     fn closed_tuple(&self, comparison: Comparison) -> Option<Vec<&CompactType>> {
-        let plain = self.rec.as_ref().filter(|rec| {
+        let plain = self.rec.as_ref().map(|rec| &rec.fields).filter(|rec| {
             self.width == Some(TupleWidth::Exactly(rec.len()))
                 && rec
                     .keys()
@@ -2876,6 +2930,10 @@ impl CompactType {
         };
         atoms == &other.atoms
             && self.refinement_slot_equiv(other)
+            && match (rec, &other.rec) {
+                (Some(x), Some(y)) => super::rows::rows_equiv(&x.rows, &y.rows),
+                _ => true,
+            }
             && tuples.unwrap_or_else(|| {
                 width == &other.width
                     && match (dep_tuple, &other.dep_tuple) {
@@ -2891,7 +2949,7 @@ impl CompactType {
                     }
                     && match (rec, &other.rec) {
                         (None, None) => true,
-                        (Some(x), Some(y)) => keyed(x, y),
+                        (Some(x), Some(y)) => keyed(&x.fields, &y.fields),
                         _ => false,
                     }
             })
@@ -2973,14 +3031,30 @@ impl CompactType {
     pub(super) fn merge(
         solver: &mut Solver,
         pol: bool,
-        lhs: CompactType,
-        rhs: CompactType,
+        mut lhs: CompactType,
+        mut rhs: CompactType,
     ) -> CompactType {
         if lhs.imposes_nothing() {
             return rhs.absorbing_vars_of(lhs);
         }
         if rhs.imposes_nothing() {
             return lhs.absorbing_vars_of(rhs);
+        }
+        // A plain tuple that meets a dependent tuple here gives its record slot up to it
+        // (below), and a dependent tuple has no rows. What each side's rows say beyond its
+        // positions' own descriptions, which the components keep, joins that side's own
+        // refinements first, so the sets merge it as that side's: by disjunction with the other
+        // side's at positive polarity.
+        if Self::absorbs_into_dep_tuple(pol, &lhs, &rhs) {
+            for side in [&mut lhs, &mut rhs] {
+                if let Some(record) = &side.rec
+                    && let Some(residual) = Self::rows_beyond_fields(solver, record)
+                {
+                    side.refinements
+                        .get_or_insert_with(RefinementSet::default)
+                        .insert(residual);
+                }
+            }
         }
         // Sums share the function slot with plain functions. Its kind merge retains
         // boxed/plain conflicts; this merge neither introduces nor dissolves a sum.
@@ -3002,7 +3076,16 @@ impl CompactType {
             // imposes nothing, so the other side passes through. A present
             // `Some(empty)` is *not* identity — see the `rec` field docs.
             (None, r) | (r, None) => r,
-            (Some(a), Some(b)) => Some(Self::merge_records(solver, pol, a, b)),
+            (Some(a), Some(b)) => {
+                let fields = Self::merge_records(solver, pol, a.fields, b.fields);
+                let rows = super::rows::merge_rows(
+                    pol,
+                    &|p| super::rows::fields_have_path(&fields, p),
+                    &a.rows,
+                    &b.rows,
+                );
+                Some(CompactRecord { fields, rows })
+            }
         };
         let width = match (lhs.width, rhs.width) {
             (None, w) | (w, None) => w,
@@ -3156,16 +3239,10 @@ impl CompactType {
         // meets a dependent tuple at the latter's closed width.
         let (rec, width, dep_tuple) = match (rec, width, dep_tuple) {
             (Some(positions), Some(width), Some(mut dep))
-                if match width {
-                    TupleWidth::Exactly(n) => n == dep.components.len(),
-                    TupleWidth::AtLeast { listed, .. } => !pol && listed <= dep.components.len(),
-                    TupleWidth::Conflict(_) => false,
-                } && positions.keys().all(|key| match key {
-                    FieldKey::Index(i) => *i < dep.components.len(),
-                    _ => false,
-                }) =>
+                if Self::absorbs(pol, &width, positions.fields.keys(), dep.components.len()) =>
             {
-                for (key, ct) in positions {
+                // Each side's rows joined its refinements before they merged.
+                for (key, ct) in positions.fields {
                     let FieldKey::Index(i) = key else {
                         unreachable!("an open tuple's positions are indices")
                     };
@@ -3194,6 +3271,78 @@ impl CompactType {
             combined_refinements,
             origins: lhs_origins.union(rhs_origins),
         }
+    }
+
+    /// Whether a merged position whose record slot holds `keys`, of tuple width `width`, gives
+    /// the slot up to a dependent tuple of `components` components: its width is the dependent
+    /// tuple's, and its keys are positions of it.
+    fn absorbs<'k>(
+        pol: bool,
+        width: &TupleWidth,
+        mut keys: impl Iterator<Item = &'k FieldKey>,
+        components: usize,
+    ) -> bool {
+        let width_agrees = match width {
+            TupleWidth::Exactly(n) => *n == components,
+            TupleWidth::AtLeast { listed, .. } => !pol && *listed <= components,
+            TupleWidth::Conflict(_) => false,
+        };
+        width_agrees && keys.all(|key| matches!(key, FieldKey::Index(i) if *i < components))
+    }
+
+    /// Whether the merge of `lhs` and `rhs` at `pol` gives its record slot up to its dependent
+    /// tuple ([`absorbs`](Self::absorbs)), read off the two sides before they merge.
+    fn absorbs_into_dep_tuple(pol: bool, lhs: &CompactType, rhs: &CompactType) -> bool {
+        let Some(dep) = lhs.dep_tuple.as_ref().or(rhs.dep_tuple.as_ref()) else {
+            return false;
+        };
+        let width = match (&lhs.width, &rhs.width) {
+            (None, None) => return false,
+            (Some(w), None) | (None, Some(w)) => w.clone(),
+            (Some(a), Some(b)) => TupleWidth::merge(pol, a.clone(), b.clone()),
+        };
+        let components = dep.components.len();
+        match (&lhs.rec, &rhs.rec) {
+            (None, None) => false,
+            (Some(r), None) | (None, Some(r)) => {
+                Self::absorbs(pol, &width, r.fields.keys(), components)
+            }
+            // A record merge keeps the keys both sides hold at positive polarity, and the keys
+            // either holds at negative polarity.
+            (Some(a), Some(b)) if pol => Self::absorbs(
+                pol,
+                &width,
+                a.fields.keys().filter(|k| b.fields.contains_key(*k)),
+                components,
+            ),
+            (Some(a), Some(b)) => Self::absorbs(
+                pol,
+                &width,
+                a.fields.keys().chain(b.fields.keys()),
+                components,
+            ),
+        }
+    }
+
+    /// What `record`'s rows say beyond its positions' and fields' own descriptions, as one
+    /// predicate: each row without the conjuncts those descriptions hold, read as a
+    /// disjunction. `None` where a row is left holding nothing.
+    fn rows_beyond_fields(solver: &mut Solver, record: &CompactRecord) -> Option<Refinement> {
+        let fields = super::rows::row_of_fields(solver, &record.fields, &|_| false, &|k| match k {
+            FieldKey::Index(i) => *i as u32,
+            FieldKey::Name(_) => 0,
+        });
+        let rows: Vec<super::rows::Row> = record
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .filter(|c| !fields.contains(c))
+                    .cloned()
+                    .collect()
+            })
+            .collect();
+        super::rows::rows_predicate(&super::rows::minimal_rows(rows))
     }
 
     /// Fold `items` into `init` at polarity `pol`, each step a [`merge`](Self::merge). The
@@ -3695,7 +3844,7 @@ fn refinement_slot_present(ct: &CompactType) -> bool {
     }
     ct.rec
         .iter()
-        .flat_map(|m| m.values())
+        .flat_map(|m| m.fields.values())
         .all(refinement_slot_present)
         && ct
             .dep_tuple
@@ -5151,6 +5300,25 @@ fn compact_go_inner(
                 // References to the walk's enclosing binders become indices
                 // before the refinement is compared or stored.
                 let r = st.scope.close(solver, &r);
+                // A product's own refinements are part of its one row: they describe the
+                // value its positions' and fields' refinements describe.
+                if let Some(record) = &mut ct.rec
+                    && matches!(
+                        inner.peel_refinements(),
+                        Type::Tuple(_) | Type::OpenTuple(_) | Type::Record(_)
+                    )
+                {
+                    let own = super::rows::within_tree(&vec![r], &record.fields);
+                    for row in &mut record.rows {
+                        for r in &own {
+                            if !row.contains(r) {
+                                row.push(r.clone());
+                            }
+                        }
+                    }
+                    ct.refinements.get_or_insert_with(RefinementSet::default);
+                    continue;
+                }
                 ct.refinements
                     .get_or_insert_with(RefinementSet::default)
                     .insert(r);
@@ -5312,8 +5480,22 @@ fn compact_go_inner(
                 st.scope.enter(FunBinder::None);
             }
             ts.iter().for_each(|_| st.scope.exit());
+            // Position `𝑘` compacted under the `𝑘` positions before it, which its row
+            // reading at the tuple undoes.
+            let row = super::rows::row_of_fields(
+                solver,
+                &compacted,
+                &|k| matches!(k, FieldKey::Index(i) if stands_for_a_variable(&ts[*i])),
+                &|k| match k {
+                    FieldKey::Index(i) => *i as u32,
+                    FieldKey::Name(_) => unreachable!("a tuple's positions are indices"),
+                },
+            );
             CompactType {
-                rec: Some(compacted),
+                rec: Some(CompactRecord {
+                    rows: vec![super::rows::within_tree(&row, &compacted)],
+                    fields: compacted,
+                }),
                 width: Some(TupleWidth::of(matches!(ty, Type::OpenTuple(_)), ts.len())),
                 ..CompactType::value()
             }
@@ -5326,8 +5508,21 @@ fn compact_go_inner(
                     compact_go(solver, v, pol, subst_acc, Position::default(), st),
                 );
             }
+            let row = super::rows::row_of_fields(
+                solver,
+                &compacted,
+                &|k| {
+                    fs.iter().any(|(n, v)| {
+                        matches!(k, FieldKey::Name(m) if m == n) && stands_for_a_variable(v)
+                    })
+                },
+                &|_| 0,
+            );
             CompactType {
-                rec: Some(compacted),
+                rec: Some(CompactRecord {
+                    rows: vec![super::rows::within_tree(&row, &compacted)],
+                    fields: compacted,
+                }),
                 ..CompactType::value()
             }
         }
@@ -6875,8 +7070,8 @@ mod tests {
         );
         let fields = wide.rec.expect("a record shape");
         assert!(
-            fields.contains_key(&FieldKey::Name("a".into()))
-                && fields.contains_key(&FieldKey::Name("b".into())),
+            fields.fields.contains_key(&FieldKey::Name("a".into()))
+                && fields.fields.contains_key(&FieldKey::Name("b".into())),
             "both the demanded field and the one only the value carries: {fields:?}"
         );
 
@@ -6897,7 +7092,9 @@ mod tests {
         );
         let produced_fields = produced_wide.rec.expect("a record shape");
         assert!(
-            produced_fields.contains_key(&FieldKey::Name("b".into())),
+            produced_fields
+                .fields
+                .contains_key(&FieldKey::Name("b".into())),
             "the field the demand omits survives: {produced_fields:?}"
         );
     }
@@ -6940,7 +7137,7 @@ mod tests {
         let field = read
             .rec
             .as_ref()
-            .and_then(|m| m.get(&FieldKey::Name("f".into())))
+            .and_then(|m| m.fields.get(&FieldKey::Name("f".into())))
             .expect("the record's field");
         let variant = field.var.as_ref().expect("a variant shape");
         assert_eq!(
@@ -7309,7 +7506,7 @@ mod tests {
         let payload = var.tags.get(&FieldKey::Name("A".into())).expect("tag A");
         let rec = payload.rec.as_ref().expect("payload rec present");
         assert!(
-            rec.is_empty(),
+            rec.fields.is_empty(),
             "positive payload merge intersects fields; got {rec:?}"
         );
     }
@@ -7329,7 +7526,7 @@ mod tests {
                 kind,
                 domains_disagree: false,
                 domain: Box::new(CompactType {
-                    rec: Some(rec),
+                    rec: Some(rec.into_iter().collect()),
                     ..CompactType::value()
                 }),
                 combined: None,
@@ -7579,7 +7776,14 @@ mod tests {
         let dependent = CompactType {
             dep_tuple: Some(CompactDepTuple {
                 names: vec![None, None],
-                components: plain.rec.as_ref().unwrap().values().cloned().collect(),
+                components: plain
+                    .rec
+                    .as_ref()
+                    .unwrap()
+                    .fields
+                    .values()
+                    .cloned()
+                    .collect(),
             }),
             ..CompactType::value()
         };
@@ -8085,6 +8289,35 @@ mod range_bound_tests {
             equal_to(AtomKey::Prim(BaseType::Int), 7),
         );
         assert_eq!(refinements(&met), "{Int | __elem == 1, __elem == 7}");
+    }
+
+    /// A tuple whose range position holds no predicate reads the range's bound with nothing to
+    /// name it after. The bound is recorded under the root of the tree the solver types, though
+    /// the caller has no recording open.
+    #[test]
+    fn a_bound_naming_no_predicate_is_recorded_under_the_solver_root() {
+        use crate::ccl::context::Phase;
+        use crate::ccl::provenance::{PhaseScope, TableSession};
+        let solver = &mut Solver::new();
+        let root = NodeId::fresh();
+        solver.root = Some(root);
+        let table = TableSession::install();
+        {
+            let _scope = PhaseScope::enter(Phase::Infer);
+            compact_type(
+                solver,
+                &Type::Tuple(vec![Type::UIntRange(3), Type::Base(BaseType::Int)]),
+            );
+        }
+        let table = table.into_table();
+        let bound = solver
+            .range_bounds
+            .get(&3)
+            .expect("the tuple's row reads the range's bound")
+            .clone();
+        for r in bound {
+            assert_eq!(table.parents(r.predicate.node_id()), [root]);
+        }
     }
 }
 

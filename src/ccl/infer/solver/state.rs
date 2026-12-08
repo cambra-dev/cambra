@@ -302,9 +302,25 @@ pub struct Solver {
     /// keyed by the origin and position of every conjunct
     /// ([`crate::ccl::ccl_utils::JoinedByOrigins`]).
     pub(crate) joined_by_origins: crate::ccl::ccl_utils::JoinedByOrigins,
-    /// The bound of each range `0..𝑛` a positive merge widened, as the two refinements
-    /// `__elem >= 0` and `__elem < 𝑛` ([`crate::ccl::infer::solver::compact::range_bound`]).
+    /// The bound of each range `0..𝑛` a positive merge widened or a product read, as the two
+    /// refinements `__elem >= 0` and `__elem < 𝑛`
+    /// ([`crate::ccl::infer::solver::compact::range_bound`]).
     pub(crate) range_bounds: HashMap<u64, [crate::ccl::Refinement; 2]>,
+    /// The root of the tree this solver types, where it types one. A range bound built with no
+    /// predicate to name is recorded under it
+    /// ([`crate::ccl::infer::solver::compact::range_bound`]).
+    pub(crate) root: Option<NodeId>,
+    /// Each refinement read at a product's root through a path, keyed by the predicate, the
+    /// path and the crossings it lost ([`crate::ccl::infer::solver::rows::lift`]). The entry
+    /// holds the predicate, so no other term takes its address while it is a key.
+    pub(crate) lifted_refinements: HashMap<
+        (
+            crate::ccl::ty::PredicateId,
+            crate::ccl::infer::solver::rows::Path,
+            u32,
+        ),
+        (Rc<crate::ccl::TypedExpr>, crate::ccl::Refinement),
+    >,
     /// Inside a fold of bounds ([`crate::ccl::infer::solver::compact::CompactType::merge_all`]),
     /// whether one of its merges left a join pending
     /// ([`crate::ccl::infer::solver::compact::PendingJoin`]), so that the fold builds the
@@ -534,6 +550,8 @@ impl Solver {
             derivations: Default::default(),
             joined_by_origins: Default::default(),
             range_bounds: HashMap::new(),
+            root: None,
+            lifted_refinements: HashMap::new(),
             pending_joins: None,
             disjunctions_read: Default::default(),
             pending_memberships: Vec::new(),

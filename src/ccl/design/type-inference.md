@@ -2143,7 +2143,11 @@ Equal terms can be rebuilt at different sites and still satisfy the same structu
 equality does not itself prove implication between different terms.
 
 `constrain_go` transports both sides' predicates into the ambient binder frame before comparison.
-It computes the consumer predicates missing from the producer, then takes one of these paths:
+An edge between two tuples or records reads the refinements of their positions and fields at the
+products' root instead; see
+[A product edge is decided at its root](#a-product-edge-is-decided-at-its-root).
+At any other edge, `constrain_go` computes the consumer predicates missing from the producer, then
+takes one of these paths:
 
 1. With no deficit, constrain the peeled base types. An `Int` producer base, or a range wider
    than the consumer's, against a `0..𝑛` consumer base skips this path: the range's bound is a
@@ -2231,9 +2235,97 @@ after coalesce
 
 Subtyping reads a set the same way. When the consumer requires a predicate the producer's set
 lacks, `constrain_refined` supplies it if each disjunct of the producer's set implies a disjunct
-of the required predicate (`entails_structurally`). The solver indexes each required predicate once
-(`Solver::disjunctions_read`). `{Int | __elem == 2} <: {Int | __elem == 1 or __elem == 2}` and
-`{Int | __elem < 3} <: {Int | __elem < 4}` hold with no SMT query.
+of the required predicate (`entails_structurally`, through `supplied`). The solver indexes each
+required predicate once (`Solver::disjunctions_read`).
+`{Int | __elem == 2} <: {Int | __elem == 1 or __elem == 2}`,
+`{Int | __elem == 1 or __elem == 2, __elem > 0} <: {Int | __elem == 1 or __elem == 2 or __elem == 3}`
+and `{Int | __elem < 3} <: {Int | __elem < 4}` hold with no SMT query.
+
+##### A product records its contributions' descriptions
+
+A compact position's record slot (`CompactRecord` in `solver/compact.rs`) holds the product's
+fields and a list of rows. A row is a list of predicates, read as a conjunction at the product's
+root; the rows are read as a disjunction. Each row is one contribution's description of the
+product's value, so a positive merge keeps which values occurred together:
+the element type of `[(0, 0), (1, 1)]` is refined by
+`__elem.0 == 0 and __elem.1 == 0 or __elem.0 == 1 and __elem.1 == 1`
+([Joining tuples and records](../../../docs/chl-spec.md#joining-tuples-and-records)).
+
+Compaction records one row per tuple or record type (`rows::row_of_fields`). The row holds the
+product's own refinements and, for each position and field, read through its path
+(`rows::lift`, which replaces `__elem` by `__elem.𝑘` or `__elem.name`):
+
+- its refinements;
+- the bound of its range leaf `0..𝑛`, `__elem >= 0` and `__elem < 𝑛`;
+- its own rows, one row as its predicates and several as one `or` (`rows::rows_predicate`).
+
+A position or field that holds an inference variable adds nothing to the row. The variable's
+bounds are compacted into the position and bring rows of their own. A tuple's position `𝑘` is
+compacted under `𝑘` binder crossings, as a dependent tuple's component is, so lifting it lowers
+its references to enclosing binders by `𝑘` (`subst::shift_pi_binders_in_expr`).
+
+A row reads only paths of its own product (`rows::within_tree`). Restricting a predicate to a set
+of paths reads it through `and` and `or`, and counts each other operand that reads a path outside
+the set as `True` (`rows::restrict`). A component refinement that reads `__elem.1` of an `Int`
+field reads a path the product lacks, so it is restricted away when the row is recorded.
+
+A positive merge of two record slots restricts each side's rows to the paths the merged fields
+keep, and keeps both sides' rows (`rows::merge_rows`). A negative merge keeps every field of both
+sides, so it restricts nothing, and its rows are each row of one side joined by `and` to each row
+of the other. Both drop a row that holds every predicate of another row (`rows::minimal_rows`).
+Two record slots are `equiv` when every row of each holds every predicate of some row of the other
+(`rows::rows_equiv`).
+
+Materialization refines the product by its rows (`rows::rows_refinements`). The materialized
+positions and fields already describe the product: their refinements and range bounds, read at the
+root. Each row is restricted to the materialized type's paths and loses the predicates that
+description holds. The product gains no refinement when a row is left empty, or when the
+description entails the rows with each predicate read as an opaque atom (`rows::prop_entails`).
+Otherwise it gains one row's predicates, or the rows' `or`. A type that went through no positive
+merge therefore materializes as its fields state it.
+
+A dependent tuple has no rows. Where a plain tuple meets one, the merge gives the plain tuple's
+record slot up to the dependent tuple (`CompactType::absorbs`), and its positions merge into the
+components one by one. Before the two sides' refinement sets merge, each side's rows, without the
+predicates its positions already state, join that side's own set as one predicate
+(`CompactType::rows_beyond_fields`). A positive merge therefore joins the plain side's rows by
+disjunction with the dependent side's set. The result is a bound of both sides but not the least
+one: it does not tie the dependent side's set to the dependent side's components, nor the plain
+side's rows to its positions.
+
+##### A product edge is decided at its root
+
+An edge between two tuples or records reads each side's refinements at the products' root. A
+refinement of a position and the same predicate on the product, read through the position, state
+one fact: `({Int | __elem == 1}, Int)` and `{(Int, Int) | __elem.0 == 1}` are each below the other.
+
+`constrain_product_root` in `solver/constrain.rs` decides the edge in two steps:
+
+1. The walk relates the two shapes position by position and field by field, and passes over every
+   refinement it meets. An `Int` or a wider range against a range leaf `0..𝑛` passes too. The walk
+   stays within the product only at a part whose value side is a tuple, a record, a primitive, a
+   range, a data source, `Txn`, a function or a variant (`read_at_product_root`). Any other part,
+   such as an inference variable, a dependent tuple, a nominal type or a witness, is an edge of its
+   own, decided where the walk draws it. A variable there takes the demand's type as a bound,
+   refinements included.
+2. The demands are the consumer's refinements at the parts the walk passed over, and the bound of
+   each range leaf whose producer leaf is wider, each read at the root (`rows::lift`). The
+   producer's refinements at every part, read the same way, and a guarded bound's guard supply
+   them by the rule `constrain_refined` uses (`supplied`). The unsupplied demands are a mismatch
+   under `SkipSmtScope`. Otherwise one `smt_sub` query decides them, over the producer's type with
+   its refinements stripped and with the supply as its antecedent.
+
+A function's domain and codomain, a variant's payloads and a nominal type's arguments are edges of
+their own as well. The root reads no refinement inside them.
+
+The shapes are related before any refinement, so unrelated shapes ask no query. With nothing
+supplied, a range demand is a mismatch without a query: `Int` holds `-1`, and a range wider than
+`0..𝑛` holds `𝑛`. Where every unsupplied demand comes from one part, the mismatch names that part;
+otherwise it names the products.
+
+The Lean model's `subtypeCheck` (`formal/CclFormal/SubtypeChecker.lean`) states the same rule:
+`structCheck` is the first step and `withinCheck` the second. The subtype differential oracle
+compares the two on concrete pairs.
 
 ##### Semantic entailment as a fallback
 
