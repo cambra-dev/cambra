@@ -1045,9 +1045,11 @@ beneath a key of its own states the key:
   merging take the same step (`Tile::append`).
 
 At a level whose values hold no level, a held key's value is complete by its own shape, and no
-statement need name it. `Tile::complete_paths_at` answers at any level: the paths `completion_at`
-states, and the held paths whose values are complete. `Tile::complete_keys` is its answer at the
-outermost level, and `Tile::complete_key_set` answers the same question there one key at a time.
+statement need name it. A consumer reads which paths are complete through
+`Tile::complete_paths_at`. Where the level's values hold a level, it answers the paths
+`completion_at` states. Elsewhere it adds the held keys whose values are complete by their shape.
+`Tile::complete_keys` is its answer at the outermost level, and `Tile::complete_key_set` answers
+there one key at a time. A producer building its own statements reads `completion_at`.
 
 ## The notification contract
 
