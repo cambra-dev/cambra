@@ -1172,8 +1172,8 @@ impl Copied for Capabilities {
         }
         // **The copy carries what the original stores, freshened**, as a type variable's copy
         // carries its bounds: each edge to the copy of the variable at its other end, or to that
-        // variable where it stays, and what was pushed into the original. Nothing is pushed
-        // again, and nothing is recorded on a variable that stays.
+        // variable where it stays, and what was pushed into the original. Edges between copies
+        // carry their recorded delivery. An edge to an enclosing target is related at both ends.
         //
         // Only a variable at the original's level or deeper pushes into it, so whatever was
         // pushed came from variables this freshening copies too: each pushed capability is
@@ -1190,16 +1190,17 @@ impl Copied for Capabilities {
                 )
             })
             .collect();
-        let out: Vec<_> = original
-            .out_edges(solver)
-            .into_iter()
-            .map(|(sink, chain)| {
-                (
-                    freshen_handle(solver, lim, &sink, target, cache),
-                    freshen_chain(solver, lim, &chain, target, cache),
-                )
-            })
-            .collect();
+        let mut out = Vec::new();
+        let mut shared_targets = Vec::new();
+        for (sink, chain) in original.out_edges(solver) {
+            let target_sink = freshen_handle(solver, lim, &sink, target, cache);
+            let chain = freshen_chain(solver, lim, &chain, target, cache);
+            if Rc::ptr_eq(&sink, &target_sink) {
+                shared_targets.push((sink, chain));
+            } else {
+                out.push((target_sink, chain));
+            }
+        }
         let mut pushed = Vec::new();
         for entry in original.pushed(solver) {
             use crate::ccl::capabilities::Pushed;
@@ -1236,6 +1237,10 @@ impl Copied for Capabilities {
             .map(|source| freshen_handle(solver, lim, &source, target, cache))
             .collect();
         copy.carry_copied(solver, incoming, out, pushed_from, pushed);
+        // A shared target does not get a copy that can register the other end.
+        for (sink, chain) in shared_targets {
+            crate::ccl::capabilities::relate(solver, copy, &sink, chain);
+        }
         // A copied input proxy follows the copied declaration. An enclosing proxy is shared
         // by the uses and must not be changed by a copy's declaration.
         for proxy in original.input_proxies(solver) {
