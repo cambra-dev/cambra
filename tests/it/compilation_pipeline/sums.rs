@@ -419,9 +419,8 @@ fn a_let_bound_row_at_a_jagged_position_is_read_in_place(#[case] code: &str) {
     check_scalar(code, Value::Int(7));
 }
 
-/// **A row read from a mutable variable does not compile at a jagged position.** The literal
-/// holding it is converted as a constant, and op-conversion takes a collection-valued element
-/// only written out as a list literal, which a read is not. Pinned on that failure.
+/// A jagged list literal requires constant rows. A read from a mutable binding supplies
+/// a runtime value.
 #[test]
 fn a_row_read_from_a_mutable_variable_at_a_jagged_position_is_unsupported() {
     check_compile_error(
@@ -430,7 +429,7 @@ fn a_row_read_from_a_mutable_variable_at_a_jagged_position_is_unsupported() {
             y = x
             sum([max(r) for r in [y, box([3, 4, 5])]])
         "},
-        "a collection-valued list element must be written out as a list literal",
+        "a list element has to be a value here",
     );
 }
 

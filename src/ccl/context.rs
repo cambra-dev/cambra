@@ -375,6 +375,7 @@ impl From<ConversionError> for CompileError {
         let message = match e {
             ConversionError::Unsupported(message) => message,
             ConversionError::TypeError(message) => format!("type error: {message}"),
+            ConversionError::DuplicateMapKey(error) => error.error,
         };
         Self::Internal {
             stage: "conversion",
@@ -3881,7 +3882,13 @@ fn compile_version(
             convert_outputs_to_operators(&join_planned, ctx.conversion_ctx())
         }
     })
-    .map_err(|e| vec![e.into()])
+    .map_err(|e| match e {
+        ConversionError::DuplicateMapKey(error) => {
+            Blame::new(&lowering_projection, program.sources())
+                .unsupported(error, Some(&join_planned))
+        }
+        other => vec![other.into()],
+    })
     .inspect_err(|_| {
         ctx.subscribe_context().end_source_producers();
     })?;

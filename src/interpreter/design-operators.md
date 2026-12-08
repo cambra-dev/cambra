@@ -555,6 +555,9 @@ instead of extending one collection.
 already materialized as a map. `open_collections` opens materialized maps recursively;
 `materialize_collections` performs the reverse conversion where a complete value is required.
 
+The constant operator for a list literal opens each complete collection element at its actual
+keys. Its tiling comes from the list's declared element extent.
+
 `Product` preserves collection-valued elements when pairing them with keys: a plain element
 and key fit in one column, but an element containing a collection requires a `Tiling::Record`
 whose `_0` field retains its levels. `Uncurry` combines two key levels into one pair-keyed level

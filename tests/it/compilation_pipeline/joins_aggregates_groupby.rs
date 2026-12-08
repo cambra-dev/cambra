@@ -317,6 +317,34 @@ fn test_map(#[case] code: &str, #[case] expected: Vec<(Value, Value)>) {
     check_map_entries(code, expected);
 }
 
+#[rstest]
+#[case::one_map("[box(map([3: 30, 1: 10]))]", vec![0])]
+#[case::with_empty_map("[box(map([3: 30, 1: 10])), box(map([]))]", vec![0, 2])]
+fn literal_list_tiles_constant_maps_at_their_keys(#[case] code: &str, #[case] starts: Vec<usize>) {
+    let Tile::DataFunction { codomain, .. } = run_pipeline(code) else {
+        panic!("list output must have a data-function tile");
+    };
+    let Tile::DataFunction {
+        row_starts,
+        domain,
+        codomain,
+        ..
+    } = *codomain
+    else {
+        panic!("the list's elements must have a nested data-function tile");
+    };
+    assert_eq!(row_starts, starts);
+    assert_eq!(*domain, Tile::from_ints(vec![1, 3]));
+    assert_eq!(*codomain, Tile::from_ints(vec![10, 30]));
+}
+
+#[test]
+fn literal_list_rejects_a_duplicate_constant_map_key() {
+    let report = compile_panic("[box(map([1: 10, 1: 20]))]");
+    assert!(report.contains("duplicate constant map key 1"), "{report}");
+    assert!(report.contains("first entry with this key"), "{report}");
+}
+
 // BUG: a repeated key gives one group two entries, which `Sole` rejects at runtime. The spec makes
 // a duplicate key in a map literal a *compile-time* error; enforcing it here is later
 // than that, because only the key values decide it and planning's constant fold stops at

@@ -457,11 +457,10 @@ fn a_tuple_holding_a_loop_computed_filter_crosses_the_loop(
     ));
 }
 
-/// The same collection inside a list crosses the loop's exit boxed where it sits, and operator
-/// conversion does not convert a list element that is a computed collection.
+/// The filter reads the loop's accumulator, so it varies with the loop position.
 #[test]
-#[should_panic(expected = "a collection-valued list element must be written out as a list literal")]
-fn a_list_holding_a_loop_computed_filter_not_compiled_yet() {
+#[should_panic(expected = "a list element has to be a value here")]
+fn a_list_rejects_a_filter_that_captures_a_loop_value() {
     agree(indoc! {r#"
         out = test_sink()
         acc := 0

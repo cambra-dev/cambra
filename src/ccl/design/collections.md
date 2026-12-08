@@ -364,14 +364,13 @@ Neither constructor inserts `box`. A sum annotation requires explicit boxing, fo
 `list(...)` is not a surface builtin; use `box` to introduce a list sum.
 Annotation-driven insertion of these constructors remains planned.
 
-Planning's constant fold does not evaluate an entire re-keying collection. Its scalar folding
-can prepare literal elements, but the group-by remains a runtime operation. A collection fold
-could construct constant keyed values and diagnose duplicate literal keys earlier; that is a
-proposal, not the current error stage.
+Planning folds scalar computations in the entries. In a list element, operator conversion
+evaluates the re-keying of constant entries to a complete map. It reports a repeated key at the
+second entry. The nested tile uses the map's actual keys and the list's declared element extent.
 
 #### A duplicate key is a process fault today
 
-`AggregateKind::accumulate` asserts that a `Sole` group has at most one element.
+`AggregateKind::accumulate` asserts that a runtime `Sole` group has at most one element.
 `map([(1, 10), (1, 20)])` therefore compiles and panics while executing the duplicate group,
 in both debug and no-assertions builds. The assertion is not a returned compile diagnostic or
 an Option-valued lookup result.
@@ -380,7 +379,7 @@ The runtime has no query-data fault channel for this operation. The CLI host doe
 panic in its scheduler loop, so a duplicate key terminates the process and fails every request it
 is serving. Replacing the assertion with an arbitrary winner would change map construction
 semantics.
-A query-local fault channel and compile-time checking of constant collections are separate work.
+A query-local fault channel is a separate change.
 
 `set([1, 1])` instead consumes the repeated group with `Drain` and produces one key.
 Explicit `map([k: v for ...])` uses the same constructor path. Implicit re-keying selected
@@ -640,8 +639,9 @@ instead compose its generator with the collection, taking the keys from its valu
 A `for` loop over a sum types its history over the source's domain; see
 [A `for` loop over a sum](#a-for-loop-over-a-sum).
 
-A row a jagged list literal reads from a mutable variable does not compile: op-conversion converts
-the literal as a constant, and takes a collection-valued element only written out as a list literal.
+A jagged list literal requires complete constant elements during operator conversion. Each element
+that holds a collection contributes its own key level. A mutable read cannot supply a constant
+element.
 
 A conditional is realized where it stands. The `Case` is replaced in place by a `Realized` node
 typed as the `Case` was, which keeps the `Case` as the term it stages. Every consumer reads the

@@ -16,7 +16,7 @@ use crate::{
         ccl_utils::{free_names, is_trivially_true_predicate},
         content_hash::{ContentHash, content_hash},
         diff::Diff,
-        provenance::NodeId,
+        provenance::{Located, NodeId},
         symbolic::symbolic,
     },
     interpreter::{
@@ -50,8 +50,8 @@ use crate::{
             MapDomain, MapExtractAggregate, MapResult, MapResultToConst, MapResultToConstMode,
             MapResultWithSource, Memo, PermuteRecordDomain, Product, ReadingSource, Readings,
             RekeySorted, Restrict, SelectField, SlotReader, TileOperator, Tiling, Uncurry,
-            UnionOperator, VariantIs, VariantProject, VariantWrap, Version, zip_arms_at,
-            zip_arms_named_at,
+            UnionOperator, VariantIs, VariantProject, VariantWrap, Version, stored_value_tile,
+            zip_arms_at, zip_arms_named_at,
         },
         tuple_field,
         uint_of_row,
@@ -288,6 +288,8 @@ pub enum ConversionError {
     Unsupported(String),
     /// A type-level inconsistency was detected.
     TypeError(String),
+    /// A constant map defines a key twice.
+    DuplicateMapKey(Located<String>),
 }
 
 // ---------------------------------------------------------------------------
@@ -3567,35 +3569,23 @@ fn expect_no_input(
     }
 }
 
-/// Compile a list literal to a [`Constant`] holding the table it denotes.
-///
-/// `elt_extent` is the element extent taken from the list's **declared type**, not
-/// re-derived from the element values. Two reasons it has to be:
-///
-/// - A value does not determine its own extent for a sum: it knows the arm it
-///   occupies, not the arm set it belongs to. A list of variants needs the whole
-///   `Extent::Union` — the merged tag set — which only the type has.
-/// - The declared element type already *is* the join inference computed over the
-///   elements, so it covers a mixed-tag list correctly by construction. Deriving from
-///   the values instead means picking one element's extent and hoping it speaks for
-///   the rest.
-///
-/// **A nested literal is a level per nesting.** An element that is itself a collection
-/// contributes its own keys as the level below, so the constant is the whole table rather
-/// than a column of materialized values an adapter would have to open. That is what lets a
-/// chain of aggregates collapse one level each.
+/// Compile a list literal using its declared element extent, including every variant arm.
+/// Re-open complete collection elements at their own keys.
 fn compile_list_fn(
     elts: &[Expr],
     elt_extent: Extent,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
-    let elts: Vec<&Expr> = elts.iter().collect();
-    let (values, values_tiling) = list_levels(&elts, &elt_extent)?;
+    let values: Vec<Value> = elts.iter().map(expr_to_value).collect::<Result<_, _>>()?;
+    let values = if elt_extent.holds_a_collection() {
+        stored_value_tile(values, &elt_extent)
+    } else {
+        Tile::from_values(values, &elt_extent)
+    };
     let domain = Extent::uint_range(uint_of_row(elts.len()));
-    let tiling = Tiling::data_function(domain.clone(), values_tiling);
+    let tiling = Tiling::data_function(domain.clone(), Tiling::from_extent(&elt_extent));
     let tile = Tile::data_function(
         Tile::from_values((0..elts.len()).map(Value::uint_from_row).collect(), &domain),
         Box::new(values),
-        // Every key a literal writes down is present, and no more are coming.
         Predicate::True,
         BitSet::new(),
     );
@@ -3620,107 +3610,86 @@ fn without_box(expr: &Expr) -> &Expr {
     }
 }
 
-/// The tile a list literal's elements denote, one row per element, and its tiling.
-///
-/// Recursion is on the element **extent**, not on the values. A collection element
-/// contributes its own keys as the level below, and a record element holding a collection
-/// contributes one sub-tile per field — which is what keeps a tuple's collection component a
-/// level, where one column would have to materialize the whole record into a cell. A record holding
-/// no collection stays a column, so an ordinary list of tuples tiles as it always has.
-///
-/// The base case is one entry per element, so `list_levels(&[], e)` is the empty tile at
-/// this extent and needs no case of its own.
-fn list_levels(elts: &[&Expr], elt_extent: &Extent) -> Result<(Tile, Tiling), ConversionError> {
-    let unboxed: Vec<&Expr> = elts.iter().map(|elt| without_box(elt)).collect();
-    let elts: &[&Expr] = &unboxed;
-    match elt_extent {
-        // A collection element: its own keys are the level below, and the elements' tables
-        // run together under one `row_starts` naming where each element's keys begin.
-        Extent::Function {
-            domain: keys,
-            codomain: values,
-        } => {
-            let mut row_starts = Vec::with_capacity(elts.len());
-            let mut level: Vec<Value> = Vec::new();
-            let mut inner: Vec<&Expr> = Vec::new();
-            for elt in elts {
-                let TypedExprNode::List(part) = &elt.node else {
-                    return Err(ConversionError::Unsupported(format!(
-                        "a collection-valued list element must be written out as a list \
-                         literal, but this one is a computation: {}",
-                        symbolic(elt)
-                    )));
-                };
-                row_starts.push(level.len());
-                level.extend((0..part.len()).map(Value::uint_from_row));
-                inner.extend(part.iter());
-            }
-            let (values_tile, values_tiling) = list_levels(&inner, values)?;
-            Ok((
-                Tile::grouped(
-                    row_starts,
-                    Tile::from_values(level, keys),
-                    Box::new(values_tile),
-                    // Every key a literal writes down is present, and no more are coming.
-                    Predicate::True,
-                    BitSet::new(),
-                ),
-                Tiling::data_function((**keys).clone(), values_tiling),
-            ))
+/// The two lists in `converse(keys ≫ .0) ≫ map(entries) ≫ sole ≫ .1`.
+/// Their positions must coincide for each key to select the corresponding entry.
+fn literal_map_sources(expr: &Expr) -> Option<(&[Expr], &[Expr])> {
+    let TypedExprNode::Compose(stages) = &expr.node else {
+        return None;
+    };
+    let [groups, entries, sole, output] = stages.as_slice() else {
+        return None;
+    };
+    if as_builtin(sole) != Some(Builtin::Sole)
+        || !matches!(output.node, TypedExprNode::Proj(ProjKey::Index(1)))
+    {
+        return None;
+    }
+    let TypedExprNode::Apply { argument, function } = &groups.node else {
+        return None;
+    };
+    if as_builtin(function) != Some(Builtin::Converse) {
+        return None;
+    }
+    let TypedExprNode::Compose(key_path) = &argument.node else {
+        return None;
+    };
+    let [keys, key] = key_path.as_slice() else {
+        return None;
+    };
+    if !matches!(key.node, TypedExprNode::Proj(ProjKey::Index(0))) {
+        return None;
+    }
+    let TypedExprNode::Apply { argument, function } = &entries.node else {
+        return None;
+    };
+    if as_builtin(function) != Some(Builtin::Map) {
+        return None;
+    }
+    match (&keys.node, &argument.node) {
+        (TypedExprNode::List(keys), TypedExprNode::List(entries))
+            if keys.len() == entries.len() =>
+        {
+            Some((keys, entries))
         }
-        // A record element holding a collection somewhere: one sub-tile per field, each
-        // over the same rows, so the collection-valued field keeps its levels.
-        Extent::Record(fields) if elt_extent.holds_a_collection() => {
-            let mut tiles = HashMap::with_capacity(fields.len());
-            let mut tilings = HashMap::with_capacity(fields.len());
-            for (name, field_extent) in fields {
-                let parts = elts
-                    .iter()
-                    .map(|elt| record_field(elt, name))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let (tile, tiling) = list_levels(&parts, field_extent)?;
-                tiles.insert(name.clone(), tile);
-                tilings.insert(name.clone(), tiling);
-            }
-            Ok((Tile::record(tiles), Tiling::Record(tilings)))
-        }
-        _ => {
-            let mut values = Vec::with_capacity(elts.len());
-            for elt in elts {
-                values.push(expr_to_value(elt)?);
-            }
-            Ok((
-                Tile::from_values(values, elt_extent),
-                Tiling::cells(elt_extent.clone()),
-            ))
-        }
+        _ => None,
     }
 }
 
-/// The sub-expression a record or tuple literal writes at `name`.
-///
-/// A record element is destructured rather than evaluated, because its collection-valued
-/// field has to reach [`list_levels`] as the list literal it is written as.
-fn record_field<'a>(elt: &'a Expr, name: &str) -> Result<&'a Expr, ConversionError> {
-    match &elt.node {
-        TypedExprNode::Tuple(parts) => parts
-            .iter()
-            .enumerate()
-            .find(|(i, _)| tuple_field(*i) == name)
-            .map(|(_, part)| part),
-        TypedExprNode::Record(parts) => parts
-            .iter()
-            .find(|RecordEntry { label: field, .. }| field.runtime_key() == name)
-            .map(|entry| &entry.value),
-        _ => None,
+/// Each key groups one position of a constant map and `sole` selects its entry.
+fn constant_map(keys: &[Expr], entries: &[Expr]) -> Result<Value, ConversionError> {
+    let project = |expr: &Expr, field| match expr_to_value(expr)? {
+        Value::Record(mut fields) => fields.remove(&tuple_field(field)).ok_or_else(|| {
+            ConversionError::TypeError(format!("a constant map entry must have field .{field}"))
+        }),
+        _ => Err(ConversionError::TypeError(
+            "a constant map entry must be a pair".into(),
+        )),
+    };
+    let bindings = keys
+        .iter()
+        .zip(entries)
+        .map(|(key, entry)| {
+            Ok(FuncBinding {
+                input: project(key, 0)?,
+                output: project(entry, 1)?,
+            })
+        })
+        .collect::<Result<Vec<_>, ConversionError>>()?;
+    // TODO: Remove this check once `map` requires unique projected keys for both literal
+    // and computed inputs.
+    let mut first = HashMap::with_capacity(bindings.len());
+    for (binding, key) in bindings.iter().zip(keys) {
+        if let Some(previous) = first.insert(&binding.input, key.node_id()) {
+            return Err(ConversionError::DuplicateMapKey(
+                Located::new(
+                    format!("duplicate constant map key {}", binding.input),
+                    key.node_id(),
+                )
+                .with_related(previous, "first entry with this key"),
+            ));
+        }
     }
-    .ok_or_else(|| {
-        ConversionError::Unsupported(format!(
-            "a list element holding a collection must be written out as a record or tuple \
-             literal with a field {name}, but this one is: {}",
-            symbolic(elt)
-        ))
-    })
+    Ok(Value::Function(bindings))
 }
 
 /// Whether two extents have the same constructor skeleton.
@@ -3817,6 +3786,9 @@ fn curried_levels(ty: &Type) -> usize {
 /// what reaches the fallback arm is what the fold declined, and a list literal's element
 /// position cannot express it.
 pub(super) fn expr_to_value(expr: &Expr) -> Result<Value, ConversionError> {
+    if let Some((keys, entries)) = literal_map_sources(expr) {
+        return constant_map(keys, entries);
+    }
     match &expr.node {
         TypedExprNode::Lit(lit) => Ok(match lit {
             Lit::Int(n) => Value::Int(*n),
