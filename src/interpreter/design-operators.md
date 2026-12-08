@@ -1071,7 +1071,7 @@ pulls.
 | `PermuteRecordDomain`, `FlattenTupleDomain` | the input | restates | The keys are the input's with their fields renamed or spliced, so a region of the input's keys is the same keys renamed or spliced. |
 | `Aggregate`, `ExtractAggregate` | the input | widens | The accumulator has no keys. |
 | `RekeySorted` | the pairs | widens at its input entry | Its pipeline consumes commit ticks, then publishes the output keys retained from those pairs. |
-| `MapAggregate`, `MapExtractAggregate` | the input | keeps | The groups keep the input's outermost keys. |
+| `MapAggregate`, `MapExtractAggregate` | the input | keeps | The groups keep the input's outermost keys. A fold by key with no enclosing level keeps none of them. |
 | Stores, recurrences and the commit operators (`commit_operator.rs`) | every input | widens | A recurrence re-keys its inputs by its own positions. |
 
 A `Memo` reads its input only in `consume_impl`, at the guard its pipeline consumes, and every
@@ -1172,7 +1172,38 @@ but a later fold still needs its empty group and completeness. Each dispatched c
 group keys and enclosing rows became final in that fold. After releasing its input, it queues the
 newly final region for its readers. An input that closes a group can publish its result even when it
 adds no element. The pipeline's finish covers the remaining output once the input closes. Releasing
-output drops the accumulators it covers and forwards the release to the input.
+output drops the accumulators it covers and forwards the release to the input. A fold by key keeps
+a group per enclosing path and key ([MapAggregate by key](#mapaggregate-by-key)).
+
+### MapAggregate by key
+
+`MapAggregate::by_key` folds a collection of rows beneath any number of enclosing levels by the key
+each row carries (`Grouping::ByKey`). Each row is a pair of a key and a contribution, and the fold
+keeps one accumulator per enclosing path and key: `𝑃₁ ⤇ … ⤇ (𝐷 ⤇ (𝐾, 𝐶))` folds to
+`𝑃₁ ⤇ … ⤇ (𝐾 ⤇ Aggregation)`. Every row makes its key a group beneath its enclosing path. With
+`filtered`, the contribution is an option, and only its `some` payloads fold, so a `none` row makes
+a group that folds nothing.
+
+A row of any key can arrive beneath an enclosing path until the input states that path's rows
+complete. A group closes when its enclosing path closes, so every group beneath the path is final at
+once, and the output holds no group of an open path. The enclosing paths take the groups' place in
+`Stated::settled`. An enclosing path that holds no group is kept as a key with nothing beneath, and
+the keyed level beneath it is stated complete once the path closes. With no enclosing level, the
+rows close once the input is released whole, as `Aggregate`'s value does: an answer's statement
+covers only the region it answers.
+
+A row's fields can arrive in separate answers, and a contribution that holds a collection can
+arrive in parts. The input releases a field once it is read, so a later answer can bring a row's
+contribution with its key field absent. The fold keeps each row's key from the answer that read it
+(`row_keys`), by the row's path, until the input releases the row whole or the row's group is
+released. A row the answer holds complete brings no further part, so its key is not kept. The key
+is read in every answer that holds the row, and the input releases it only after that. A
+contribution that arrives before its row's key panics.
+
+Only whole enclosing keys of an output release reach the input (`through_shared_levels` over the
+enclosing levels): a group's key names no input row, and a later row of a released group is
+skipped. With no enclosing level, the output keeps none of the input's keys, and its outermost keys
+are the groups'.
 
 ### Converse
 
@@ -1492,7 +1523,7 @@ recorded by the producer and do not discard fields another consumer still needs.
 | `Restrict` | Predicate: any tiling of type `A → bool` <br>Data: `DataFunction(A → *)` | Same as input | Filters a function tile by a boolean predicate: keeps only domain elements whose predicate evaluates to `true`. It marks each key it rejects deleted and states it complete (`Tile::reject_keys`). |
 | `Aggregate` | Collection with values supported by the aggregate kind | `Aggregation` | Folds the collection's values into one accumulator; see [Aggregation and extraction](#aggregation-and-extraction). |
 | `ExtractAggregate` | `Aggregation` | `Scalar` | Extracts a terminal result. Partial-result extraction is unsupported. |
-| `MapAggregate` | Collection chain of at least two levels | Enclosing levels ending in `Aggregation` | Folds the innermost collection, preserving the levels above it. |
+| `MapAggregate` | Collection chain of at least two levels; by key, a collection of `(key, contribution)` pairs beneath any number of levels | Enclosing levels ending in `Aggregation`; by key, with a keyed level above it | Folds the innermost collection, preserving the levels above it: one aggregation per enclosing path, or by key per enclosing path and key. |
 | `MapExtractAggregate` | Collection chain ending in `Aggregation` | Enclosing levels ending in the accumulator tiling | Extracts the results, every one terminal. |
 | `FanOut` | `*` | Same as input | Allows multiple operators to consume the output of the same operator. Each consumer subscribes via a `FanOut::slot()` handle; the fan-out forwards `get` requests and tracks the intersection of release guards across slots. Constructed via either `FanOut::new` (no cyclic-mode overhead — the common case) or `FanOut::new_cyclic` (for fan-outs whose slots feed back into their own input, e.g. a commit/induction store whose writer reads the store back before proposing, or a mutation-loop body whose other slot is wired to the cyclic prev-accumulator stream). Cyclic mode adds a per-pull tile-cache and a subscribe-in-progress flag so re-entrant subscribes / pulls skip redundant inner work and serve from the cached snapshot instead of re-entering the inner producer. |
 | `Memo` | `*` | Same as input | Caches input tiles and releases the regions consumed. Every pull answers its cache. See [Memo](#memo). |

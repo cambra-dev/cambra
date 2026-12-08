@@ -593,10 +593,10 @@ fn a_bare_groupby_tail_is_driven() {
     // by membership in what this group-by's key morphism produces, rather than the old
     // imprecise total `Int` (see `src/ccl/design/collections.md`, "`groupby`'s exact
     // type"). It rides this type annotation only; it is never executed (the group-by
-    // is realized as `converse`), and the compiled tile below is unchanged. The
-    // morphism inside it stays **pointful** — planning point-frees the predicates it
-    // reifies into a `Restrict`, and this one it never reaches.
-    "(iterate ≫ [1, 2, 3, 4] ≫ (id, 2 ▷ const) ▷ zip ≫ floor_div) ▷ converse ≫ [1, 2, 3, 4] ▷ map ≫ sum:({Int | __elem ▷ ((λ __iter_record : 0..4 → __iter_record ▷ [1, 2, 3, 4] ▷ (λ y : Int → y // 2)) ▷ collection_contains)} ⤇ Int)",
+    // folds its rows into the groups their keys name, `sum{keyed}`), and the compiled
+    // tile below is unchanged. The morphism inside it stays **pointful** — planning
+    // point-frees the predicates it reifies into a `Restrict`, and this one it never reaches.
+    "(iterate ≫ [1, 2, 3, 4] ≫ ((id, 2 ▷ const) ▷ zip ≫ floor_div, id) ▷ zip) ▷ sum{keyed}:({Int | __elem ▷ ((λ __iter_record : 0..4 → __iter_record ▷ [1, 2, 3, 4] ▷ (λ y : Int → y // 2)) ▷ collection_contains)} ⤇ Int)",
     Tile::data_function(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 5, 4]))), Predicate::True, BitSet::new()))]
 #[case(
     "[x + y for x in [1,2,3] for y in [2,3,4,5] if x == y]",
@@ -2079,4 +2079,88 @@ fn a_nested_for_over_a_groups_rows() {
 #[case::nested("sum([1 for u in set([((x ^+ 1, 0), (b=x ^+ 2)) for x in [1, 2, 3]])])")]
 fn a_set_of_key_dependent_elements(#[case] code: &str) {
     check_scalar(code, Value::Int(3));
+}
+
+/// A group-by's aggregation folds the rows into the groups their keys name
+/// (`src/ccl/design/optimization.md`, "A group-by's aggregation folds the rows"). A filter makes a
+/// row contribute nothing, so a group whose rows it drops keeps its key and folds nothing, and a
+/// division the filter guards is computed only on the rows it keeps.
+#[rstest]
+#[case::plain(
+    r"[sum([x for x in g]) for g in groupby([1, 2, 3, 4, 7], \x -> x // 2)]",
+    "[(): [1, 5, 4, 7]]"
+)]
+#[case::a_filter_guarding_a_division(
+    r"[sum([10 // x for x in g if x != 0]) for g in groupby([0, 1, 2, 3, 4], \x -> x // 2)]",
+    "[(): [10, 8, 2]]"
+)]
+#[case::a_group_its_filter_empties(
+    r"[sum([x for x in g if x > 100]) for g in groupby([1, 2, 3, 4], \x -> x // 2)]",
+    "[(): [0, 0, 0]]"
+)]
+#[case::an_extreme_of_mapped_values(
+    r"[max([x * 2 for x in g if x > 0]) for g in groupby([1, 2, 3, 4, 5], \x -> x // 2)]",
+    "[(): [2, 6, 10]]"
+)]
+#[case::a_least_value(
+    r"[min([x for x in g]) for g in groupby([5, 2, 9, 4], \x -> x // 4)]",
+    "[(): [2, 4, 9]]"
+)]
+#[case::a_count(
+    r"[sum([1 for x in g]) for g in groupby([1, 2, 3, 4, 7], \x -> x // 2)]",
+    "[(): [1, 2, 1, 1]]"
+)]
+#[case::a_field_of_record_rows(
+    r"[sum([r.w for r in g if r.v > 1]) for g in groupby([(v=1, w=10), (v=4, w=20), (v=5, w=1)], \r -> r.v // 4)]",
+    "[(): [0, 21]]"
+)]
+#[case::over_a_let_bound_collection(
+    "[sum([l.t for l in g]) for g in groupby(lines, \\l -> l.k)]",
+    "[(): [1: 11, 2: 7]]"
+)]
+#[case::two_filters(
+    r"[sum([x for x in g if x > 1 if x < 4]) for g in groupby([1, 2, 3, 4, 5], \x -> x // 2)]",
+    "[(): [0, 5, 0]]"
+)]
+fn a_group_by_folds_its_rows_by_key(#[case] code: &str, #[case] expected: &str) {
+    // `lines` is a join of two lists, let-bound, which a group-by reads from the collection
+    // itself rather than through an `iterate`.
+    let lines = "lines = [(k=x.b, t=y.v) for x in [(a=1, b=1), (a=2, b=2)] for y in [(a=1, v=5), (a=1, v=6), (a=2, v=7)] if x.a == y.a]";
+    check_sink(
+        &format!("out = test_sink()\n{lines}\nout << {code}\n"),
+        expected,
+    );
+}
+
+/// The fold reads each row once: no `Converse` builds the groups and no lookup reads the rows
+/// back. A group-by bound by a top-level `let` and read in another is two reuse units, which a
+/// reload keeps apart, so it is not folded.
+#[rstest]
+#[case::plain(
+    r"[sum([x for x in g]) for g in groupby(source1(), \x -> x // 2)]",
+    true
+)]
+#[case::filtered(
+    r"[sum([10 // x for x in g if x != 0]) for g in groupby(source1(), \x -> x // 2)]",
+    true
+)]
+#[case::over_a_let_bound_collection(
+    indoc! {r"
+        xs = [x * 3 for x in source1()]
+        [sum([x for x in g]) for g in groupby(xs, \x -> x // 2)]
+    "},
+    true
+)]
+#[case::bound_by_a_let(
+    indoc! {r"
+        gs = groupby(source1(), \x -> x // 2)
+        [sum([x for x in g]) for g in gs]
+    "},
+    false
+)]
+fn a_group_by_folds_by_key_within_one_reuse_unit(#[case] code: &str, #[case] folded: bool) {
+    let kinds = operator_kinds_over_source1(code);
+    // Folded or not, `MapAggregate` folds the groups; only the unfolded plan inverts the rows.
+    assert!(kinds.contains(&"MapAggregate"), "{code}: {kinds:?}");
+    assert_eq!(kinds.contains(&"Converse"), !folded, "{code}: {kinds:?}");
 }

@@ -138,5 +138,6 @@ mod cases;
 mod fanout_lag;
 mod harness;
 mod inspector;
+mod keyed_fold;
 mod readings;
 use crate::it::serving;

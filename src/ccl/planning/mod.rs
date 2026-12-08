@@ -43,6 +43,7 @@ mod correlated;
 mod groupby;
 mod iterate;
 mod join;
+mod keyed_fold;
 mod loops;
 mod per_group_filter;
 mod predicates;
@@ -235,10 +236,15 @@ pub(super) enum PlanningPhase {
     /// `Apply(_, Iterate)` or `Apply(_, Restrict)` marker, so only the cleanups and the
     /// reduction of a marker-free subtree fire here.
     Cleanup,
+    /// Fold each group-by's aggregation from the rows into the groups their keys name
+    /// ([`keyed_fold::fold_group_bys`]). It runs last, on the chain the group-by rewrite and
+    /// `simplify` leave, and reads the steps between the group-by and the aggregation as they
+    /// are spelled there.
+    FoldGroupBys,
 }
 
 impl PlanningPhase {
-    const ALL: [PlanningPhase; 10] = [
+    const ALL: [PlanningPhase; 11] = [
         PlanningPhase::RealizeConditionals,
         PlanningPhase::RecognizeGroupBy,
         PlanningPhase::EmitCorrelatedFilters,
@@ -249,6 +255,7 @@ impl PlanningPhase {
         PlanningPhase::CompilePredicates,
         PlanningPhase::InsertPerGroupFilters,
         PlanningPhase::Cleanup,
+        PlanningPhase::FoldGroupBys,
     ];
 
     /// Whether this phase's walk of the tree reaches a term it lifts into the tree. A
@@ -268,7 +275,8 @@ impl PlanningPhase {
             PlanningPhase::Simplify
             | PlanningPhase::FoldConstants
             | PlanningPhase::CompilePredicates
-            | PlanningPhase::Cleanup => unreachable!("planning's `{self:?}` lifts no term"),
+            | PlanningPhase::Cleanup
+            | PlanningPhase::FoldGroupBys => unreachable!("planning's `{self:?}` lifts no term"),
         }
     }
 }
@@ -344,6 +352,7 @@ fn run_phases(
                 per_group_filter::insert_per_group_filters(&mut term, ctx)?;
                 per_group_filter::reject_unmaterialized_narrowings(&term)?;
             }
+            PlanningPhase::FoldGroupBys => keyed_fold::fold_group_bys(&mut term),
         }
     }
     Ok(term)

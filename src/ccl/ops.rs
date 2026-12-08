@@ -413,6 +413,19 @@ impl UnaryOpKind {
     }
 }
 
+/// One aggregation: the kind that folds the contributions, and whether a filter guards them.
+///
+/// A [`Builtin::KeyedFold`] folds each row of its input, a pair of the key of the group the row
+/// belongs to and the row's contribution, into that group. With `filtered`, a contribution is an
+/// option, ``{`none | `some{𝑉}}``, and only the `some` payloads fold: a row the filter drops
+/// contributes `none`, so its group exists and folds nothing. The contribution's conditional
+/// computes `𝑉` only on the rows the filter keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Aggregation {
+    pub kind: AggregateKind,
+    pub filtered: bool,
+}
+
 /// Built-in primitive functions used by the lowered point-free CCL.
 ///
 /// These are the named combinators that earlier passes used to refer to via
@@ -659,6 +672,11 @@ pub enum Builtin {
     /// holding more (see [`AggregateKind::Sole`]). Produced only by the `map`
     /// constructor's group collapse.
     Sole,
+    /// `keyed_fold : (𝐷 ⤇ (𝐾, 𝐶)) ⇒ (𝐾 ⤇ 𝑅)` — fold each row into the group its key names,
+    /// where `𝑅` is what `kind` folds `𝑉` to ([`Aggregation`]). Planning mints it for a
+    /// group-by's aggregation; inference never sees it, so its type is stamped and checked
+    /// (`crate::ccl::infer::check`).
+    KeyedFold(Aggregation),
     /// `final_or_default : Tuple(Fun(D, T), T) → T` — extract the
     /// codomain value at the final position of an iteration stream, or
     /// fall back to the default scalar when the stream's domain is
@@ -1115,6 +1133,9 @@ impl Builtin {
             Self::Min => "min",
             Self::Drain => "drain",
             Self::Sole => "sole",
+            // The kind and flags are rendered by `symbolic`; this bare name is the fallback for
+            // other callers.
+            Self::KeyedFold(_) => "keyed_fold",
             Self::FinalOrDefault => "final_or_default",
             Self::GetPrevSeq => "get_prev_seq",
             Self::GetPrevTxn => "get_prev_txn",

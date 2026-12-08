@@ -441,6 +441,16 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
             (Precedence::Atom, format!("variant_wrap(`{tag})"))
         }
 
+        TypedExprNode::Builtin(Builtin::KeyedFold(fold)) => {
+            let kind = Builtin::for_aggregate(fold.kind).name();
+            let flags = if fold.filtered {
+                "keyed, filtered"
+            } else {
+                "keyed"
+            };
+            (Precedence::Atom, format!("{kind}{{{flags}}}"))
+        }
+
         // The binary flattening keeps the bare name; a wider one names its arity.
         TypedExprNode::Builtin(Builtin::Uncurry(n)) if *n != 2 => {
             (Precedence::Atom, format!("uncurry({n})"))

@@ -503,7 +503,9 @@ aggregate such as `sum(x) for x in groupby(xs, key_fn)`. The source describes a 
 through a key equality on its element domain. The rewrite computes keys over the source,
 groups them with `converse`, and maps the value function over each group. The group keeps
 the key-dependent refined domain, so a later aggregate sees only its members. If the
-pointful shape does not match, the site retains ordinary iteration and restriction.
+pointful shape does not match, the site retains ordinary iteration and restriction. An
+aggregation over the groups then folds the rows by key instead
+([A group-by's aggregation folds the rows](#a-group-bys-aggregation-folds-the-rows)).
 
 ### Iteration-Site Marking (`insert_iterate_markers`)
 
@@ -631,6 +633,46 @@ refuses a narrowing no per-group filter materializes, at every element of a chai
 standing alone, since operator conversion would compile the site without its filter. A
 `curry_over` site whose morphism begins with `filter_values`, a correlated filter on the pair,
 performs its narrowing.
+
+### A group-by's aggregation folds the rows
+
+`keyed_fold::fold_group_bys`, the last planning phase, folds a group-by's aggregation from the
+rows into the groups their keys name, without building the groups:
+
+```text
+(iterate ≫ C ≫ k) ▷ converse ≫ C ▷ map ≫ s1 ≫ … ≫ sn ≫ agg
+    ⟹  (iterate ≫ C ≫ (k, c) ▷ zip) ▷ agg{keyed}
+```
+
+Over a let-bound collection `𝐶`, the keys are `𝐶 ≫ 𝑘` and the rows `𝐶 ≫ (𝑘, 𝑐) ▷ zip`, with no
+`iterate`. `agg{keyed}` is `Builtin::KeyedFold`, which converts to a `MapAggregate` by key
+([design-operators.md](../../interpreter/design-operators.md#mapaggregate-by-key)). Its type is
+stamped by hand and checked by `check_keyed_fold`. The contribution `𝑐` is the steps between the
+group-by and the aggregation, read as a function of one element:
+
+| Step | Contribution |
+|---|---|
+| `𝑓 ▷ map` | `𝑓` of the element |
+| `(map_domain, 𝑣 ▷ const) ▷ curry_over` | `𝑣` |
+| `id ▷ map` | the element |
+| `(𝑞 ▷ filter_values) ▷ map` | an option, below |
+
+A filter makes the contribution an option, and the fold `agg{keyed, filtered}` folds only the `some`
+payloads. The rows a filter drops contribute `` `none ``, so a group whose rows it drops keeps its
+key and folds nothing. A filter `𝑞` followed by the steps `𝑐′` contributes
+
+```text
+(q ▷ filter_values ≫ c′ ≫ variant_wrap(`some)) ⊔ ((q ≫ not_fn) ▷ filter_values ≫ `none(unit) ▷ const)
+```
+
+The conditional fuses into one scalar program, which computes `𝑐′` only on the rows `𝑞` keeps, so
+a step that faults on a dropped row does not run there. Several filters nest in their order.
+
+The group-by and its aggregation are folded only where they are one term. A group-by bound by a
+`let` and read in another binding is not folded: each `let` is a reuse unit a reload keeps on its
+own ([program-evolution.md](program-evolution.md#reuse-is-hereditary)). The walk does not descend
+into a term a node lifts over its input (`map`, `curry_over`, `strength_over`, `curry`), into a
+lambda or into a `Transact`, so a group-by beneath an enclosing level keeps its `converse` chain.
 
 ### Projection pruning
 

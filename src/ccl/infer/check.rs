@@ -18,8 +18,8 @@ use crate::ccl::provenance;
 use crate::ccl::provenance::NodeId;
 use crate::ccl::symbolic::symbolic;
 use crate::ccl::{
-    BaseType, BindingTransparency, Builtin, Expr, FieldKey, Level, Name, Type, TypedBinding,
-    TypedExpr, TypedExprNode,
+    AggregateKind, Aggregation, BaseType, BindingTransparency, Builtin, Expr, FieldKey, Level,
+    Name, Type, TypedBinding, TypedExpr, TypedExprNode,
 };
 
 use super::emit::{
@@ -1125,6 +1125,12 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
             check_unbox(&expr.ty, &label, ctx);
             expr.ty.clone()
         }
+        // A keyed fold is minted by planning with a type stamped by hand
+        // (`crate::ccl::planning::keyed_fold`), so its rule is checked rather than trusted.
+        TypedExprNode::Builtin(Builtin::KeyedFold(fold)) => {
+            check_keyed_fold(*fold, &expr.ty, &label, ctx);
+            expr.ty.clone()
+        }
 
         // Leaves whose type carries the full load and was resolved during
         // inference — trust the recorded type (matching the old typecheck,
@@ -1668,6 +1674,63 @@ fn check_unbox(ty: &Type, label: &str, ctx: &mut CheckCtx) {
     // Both directions: the result is the sum's own body, not a sub- or supertype.
     let _ = ctx.require_sub(&expected, &recorded, &at);
     let _ = ctx.require_sub(&recorded, &expected, &at);
+}
+
+/// The rule for [`Builtin::KeyedFold`]: `(𝐷 ⤇ (𝐾, 𝐶)) ⇒ (𝐾′ ⤇ 𝑅)`. `𝐾′` is `𝐾` refined to the keys
+/// the groups have, and `𝑅` is what the fold's kind folds a value `𝑉` to: `Int` for `sum`,
+/// `Unit` for `drain`, and `𝑉` itself otherwise. The contribution `𝐶` is `𝑉`, or with `filtered`
+/// the option ``{`none | `some{𝑉}}``. Recorded into `ctx.errors`, as `require_sub` records.
+fn check_keyed_fold(fold: Aggregation, ty: &Type, label: &str, ctx: &mut CheckCtx) {
+    let parts = (|| {
+        let row = ty.domain()?.peel_refinements().codomain()?;
+        let Type::Tuple(pair) = row.peel_refinements() else {
+            return None;
+        };
+        let [key, contribution] = pair.as_slice() else {
+            return None;
+        };
+        let value = match fold.filtered {
+            false => contribution.clone(),
+            true => {
+                let Type::Variant(arms, _) = contribution.peel_refinements() else {
+                    return None;
+                };
+                let arm = |name: &FieldKey| arms.iter().find(|(tag, _)| tag == name);
+                let (_, none) = arm(&FieldKey::Name(crate::ccl::ty::V_NONE))?;
+                let (_, some) = arm(&FieldKey::Name(crate::ccl::ty::V_SOME))?;
+                if arms.len() != 2 || *none.peel_refinements() != Type::Base(BaseType::Unit) {
+                    return None;
+                }
+                some.clone()
+            }
+        };
+        let folded = match fold.kind {
+            AggregateKind::Sum => Type::Base(BaseType::Int),
+            AggregateKind::Drain => Type::Base(BaseType::Unit),
+            AggregateKind::Max | AggregateKind::Min | AggregateKind::Sole => value,
+        };
+        let output = ty.codomain()?;
+        let output = output.peel_refinements();
+        Some((key.clone(), output.domain()?, folded, output.codomain()?))
+    })();
+    let Some((key, groups, folded, recorded)) = parts else {
+        let error = ctx.raise(InferError::TypeMismatch {
+            found: Box::new(ty.clone()),
+            expected: None,
+            ctx: format!(
+                "{label}: a keyed fold takes a collection of (key, contribution) pairs to a \
+                 collection keyed by the groups"
+            ),
+        });
+        ctx.errors.push(error);
+        return;
+    };
+    let at = || format!("{label}: a keyed fold's groups are the keys its rows carry");
+    let _ = ctx.require_sub(&groups, &key, &at);
+    let at = || format!("{label}: a keyed fold yields what its kind folds a group's values to");
+    // Both directions: the result is the fold's own value, not a sub- or supertype.
+    let _ = ctx.require_sub(&folded, &recorded, &at);
+    let _ = ctx.require_sub(&recorded, &folded, &at);
 }
 
 /// Run the post-inference structural type-check over `expr`, in [`CheckMode::Full`].
