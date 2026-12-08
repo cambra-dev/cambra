@@ -4,8 +4,6 @@
 use crate::interpreter::Tile;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
-#[cfg(debug_assertions)]
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::PoisonError;
 
@@ -13,13 +11,32 @@ use super::*;
 use crate::interpreter::DataSink;
 use crate::interpreter::sinks::{ProducerSlot, live_rows};
 
+/// What a finish read can still see after a delivered group's members are released.
+#[cfg(debug_assertions)]
+#[derive(PartialEq)]
+enum DeliveredIdentity {
+    Key,
+    Tag(crate::ccl::FieldKey),
+}
+
+#[cfg(debug_assertions)]
+impl DeliveredIdentity {
+    fn from_entry(entry: EntryValue) -> Option<Self> {
+        match entry {
+            EntryValue::Key => Some(Self::Key),
+            EntryValue::Tag(tag) => Some(Self::Tag(tag)),
+            _ => None,
+        }
+    }
+}
+
 /// One sink subscription, shared by its successive runs and its finish check.
 #[derive(Clone)]
 pub(crate) struct SinkOutput {
     pub(crate) target: Arc<dyn DataSink>,
     #[cfg(debug_assertions)]
     // shared-state-ok: this sink subscription remembers delivered paths for its debug finish check.
-    delivered: Arc<Mutex<HashSet<EntryKey>>>,
+    delivered: Arc<Mutex<HashMap<EntryKey, DeliveredIdentity>>>,
 }
 
 impl SinkOutput {
@@ -33,21 +50,35 @@ impl SinkOutput {
 
     #[cfg(debug_assertions)]
     fn record(&self, tile: &Tile, release: &TileGuard) {
-        // Finish only probes outer keys that are still open. A flat package of finished
-        // rows therefore needs no history.
         let retired = release.whole_keys();
-        if retired.is_true()
-            || tile
+        // A package releasing every row it carries adds no identities. Its release can
+        // still retire history from earlier packages, even if this tile has no rows.
+        let open_rows = !retired.is_true()
+            && tile
                 .live_keys()
-                .is_some_and(|mut keys| keys.all(|(_, key)| retired.contains(&key)))
-        {
+                .is_none_or(|mut keys| keys.any(|(_, key)| !retired.contains(&key)));
+        let entries = open_rows.then(|| completion_view(tile).1);
+        let mut delivered = self
+            .delivered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if retired.is_true() {
+            delivered.clear();
             return;
         }
-        let (_, entries) = completion_view(tile);
-        self.delivered
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend(entries.into_keys().filter(|(_, path)| !path.is_empty()));
+        if !retired.is_false() {
+            delivered.retain(|(_, path), _| !retired.contains(&path[0]));
+        }
+        if let Some(entries) = entries {
+            for (key, entry) in entries {
+                if let Some(outer) = key.1.first()
+                    && !retired.contains(outer)
+                    && let Some(identity) = DeliveredIdentity::from_entry(entry.value)
+                {
+                    delivered.insert(key, identity);
+                }
+            }
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -60,9 +91,9 @@ impl SinkOutput {
             .delivered
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // Only a known row's key may remain when its contents have been released.
         entries.into_iter().all(|(path, entry)| {
-            matches!(entry.value, EntryValue::Key) && delivered.contains(&path)
+            DeliveredIdentity::from_entry(entry.value)
+                .is_some_and(|identity| delivered.get(&path) == Some(&identity))
         })
     }
 }
@@ -622,6 +653,71 @@ mod tests {
             !other.get(keys(vec![1])).is_empty(),
             "the other reader still holds key 1"
         );
+    }
+
+    #[cfg(debug_assertions)]
+    fn tagged_group(parent: i64, tag: usize, members: &[i64]) -> Tile {
+        Tile::data_function(
+            Tile::from_ints(vec![parent]),
+            Box::new(Tile::tagged_union(
+                vec![crate::ccl::FieldKey::Index(tag)],
+                &[0],
+                vec![Tile::data_function(
+                    Tile::from_ints(members.to_vec()),
+                    Box::new(Tile::from_ints(vec![42; members.len()])),
+                    Predicate::False,
+                    Default::default(),
+                )],
+            )),
+            Predicate::False,
+            Default::default(),
+        )
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn sink_history_recognizes_only_the_delivered_tag_at_its_path() {
+        let output = SinkOutput::new(Arc::new(Recording::default()));
+        let mut group = tagged_group(10, 0, &[1]);
+        let release = group.to_guard();
+        assert!(!release.whole_keys().contains(&Value::Int(10)));
+        output.record(&group, &release);
+        assert!(
+            !output.already_delivered(&group),
+            "a remaining payload is undelivered"
+        );
+        group.remove_guarded(release);
+        group.compact();
+        group.map_level_predicates(&mut |_, _| Predicate::True);
+        assert!(!group.is_empty());
+        assert!(output.already_delivered(&group));
+        assert!(!output.already_delivered(&tagged_group(10, 1, &[])));
+        assert!(!output.already_delivered(&tagged_group(11, 0, &[])));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn sink_history_retires_groups_as_their_outer_keys_are_released() {
+        let output = SinkOutput::new(Arc::new(Recording::default()));
+        let open = tagged_group(0, 0, &[1]);
+        output.record(&open, &open.to_guard());
+        for key in 1..=64 {
+            let group = tagged_group(key, 0, &[1]);
+            output.record(&group, &group.to_guard());
+            output.record(&group, &keys(vec![key]));
+            assert!(!output.already_delivered(&tagged_group(key, 0, &[])));
+            assert_eq!(
+                output.delivered.lock().unwrap().len(),
+                1,
+                "only the open group's tag remains"
+            );
+        }
+        assert!(output.already_delivered(&tagged_group(0, 0, &[])));
+        output.record(
+            &open,
+            &TileGuard::Function(FunctionGuard::Domain(Predicate::True)),
+        );
+        assert!(output.delivered.lock().unwrap().is_empty());
     }
 
     #[cfg(debug_assertions)]
