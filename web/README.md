@@ -47,8 +47,8 @@ See [Running it](../docs/inspector.md#running-it). No `cargo`? After `npm run bu
 | **Hover a squiggle** in the source | The diagnostic message. Type errors underline the offending span — and still render even when the program fails to compile, since the source panel always loads. |
 | **Open the ☰ Panes menu** in the header | A checkbox per pane. Unchecking one hides it and widens the rest; the hidden set persists across reloads. Every pane is listed, Source included — the invariant is that the layout is never empty, so the last visible pane's checkbox is disabled rather than Source being pinned. Panes cannot be reordered. |
 | **Drag the divider** between two panes | Moves width between those two panes and no other; double-click resets them, and a focused divider moves 16px per arrow key, stopping a pane at 20px rather than closing it. A pane dragged under 20px is tinted, and closes on release as if unchecked in the Panes menu; checking it again restores the width it had before the drag. Widths persist across reloads. |
-| **Toggle Graph below** in the header | Pressed (the default), the operator graph takes the full width under a row of the other panes, with its detail panel at its right end. The row and the graph are a screen tall each, and the page scrolls between them. Released, the graph goes back in the row at its own position, and the page fits the window. The choice persists across reloads. |
-| **Drag the divider** under the row of panes, with the graph below | Sets the row's height, which may be more than a screen; the page grows or shrinks and the graph keeps its screen. The row stops at 20px rather than closing. Double-click returns it to one screen, a focused divider moves 16px per arrow key, and the height persists across reloads. |
+| **Toggle Graph below** in the header | Pressed (the default), the operator graph takes the full width under a row of the other panes, with its detail panel at its right end and its key under both. The graph is as tall as its drawing and key, and at least 260px; the row takes the rest of the screen, and at least half of it. Neither is taller than a screen less a pane's title bar, and the page scrolls when the two are taller than the screen. Released, the graph goes back in the row at its own position, and the page fits the window. The choice persists across reloads. |
+| **Drag the divider** under the row of panes, with the graph below | Sets the row's height; the page grows or shrinks and the graph keeps its height. The row stops at 20px rather than closing, and at a screen less a pane's title bar. Double-click returns it to the screen the graph leaves, a focused divider moves 16px per arrow key, and the height persists across reloads. |
 | **Scroll** with the pointer on the strip down the right edge, or on the header | Scrolls the page. Over a pane, the wheel scrolls that pane until its end. The strip and the header stay put while the page moves, so a pane never slides under the pointer and takes the scroll over. A selection scrolls the panes that show it and never the page. |
 | **Click a pane's Copy button** | Copies that pane's text to the clipboard. The source pane yields the program verbatim; a tree pane yields one indented line per row; the Diagnostics pane yields each card's three lines. The button reports the outcome — a refused write says so rather than looking like it worked. |
 
@@ -251,10 +251,12 @@ The frontend is vanilla TypeScript (no framework), split into small modules:
 - `paneLayout.ts` — where the panes go: one row, or the wide panes (the operator
   graph) full width under a row of the rest. Both layouts are one DOM of a top
   and a bottom region, so switching moves the wide panels and rebuilds no view.
-  With the graph below, the page scrolls: the graph's region is a screen tall,
-  the divider under the row sets the row's height, and a gutter down the right
-  edge takes the wheel for the page. It owns the splits in each region and
-  applies `PaneVisibility` to the panels, the regions and the dividers.
+  With the graph below, the graph's region is as tall as its drawing, and the
+  row takes the screen it leaves unless the divider under the row sets the
+  row's height. The page scrolls when the two are taller than the screen, and a
+  gutter down the right edge takes the wheel for the page. It owns the splits in
+  each region and applies `PaneVisibility` to the panels, the regions and the
+  dividers.
 - `paneMenu.ts` — the header's checkbox dropdown. It reads `PaneVisibility`
   rather than caching it, so an external change reaches the boxes.
 - `reload.ts` — reloading from the source pane: whether the server takes a

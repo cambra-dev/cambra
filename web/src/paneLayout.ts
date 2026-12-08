@@ -9,9 +9,11 @@
 // wide panels between the regions and leaves every other panel where it is, so
 // no view is rebuilt.
 //
-// In the `below` layout the page scrolls. The graph's region is one screen tall,
-// and the row above it is one screen unless the divider under it sets its height
-// in pixels. A pane with more than it shows takes the wheel until its end, so a
+// In the `below` layout the page scrolls. The graph's region is as tall as the
+// graph pane draws, and the row above it takes the rest of the screen unless the
+// divider under it sets its height in pixels. Neither is taller than a screen
+// less a pane's title bar (`--region-max` in `style.css`), which also stops the
+// divider. A pane with more than it shows takes the wheel until its end, so a
 // strip down the right edge, the gutter, gives the wheel a place that always
 // scrolls the page. The gutter stays put while the page moves, so a scroll begun
 // there never slides a pane under the pointer to take the wheel over. The
@@ -28,7 +30,7 @@ export const LAYOUT_KEY = "cambra-inspector:layout:v1";
 
 export const TOP_HEIGHT_KEY = "cambra-inspector:top-height:v1";
 
-/** The stored height of the row above the graph, or null for one screen. */
+/** The stored height of the row above the graph, or null for the screen the graph leaves. */
 export function loadTopHeight(storage: Pick<Storage, "getItem"> | null): number | null {
   try {
     const px = Number(storage?.getItem(TOP_HEIGHT_KEY) ?? NaN);
@@ -75,7 +77,7 @@ export class PaneLayout {
   private rows: Split[] = [];
   private panes: readonly LaidPane[] = [];
   private mode: LayoutMode;
-  /** The row's height in the `below` layout, or null for one screen. */
+  /** The row's height in the `below` layout, or null for the screen the graph leaves. */
   private topHeight: number | null;
 
   constructor(
@@ -149,7 +151,7 @@ export class PaneLayout {
       }
       region.classList.toggle("hidden", shown.length === 0);
     }
-    // The page scrolls when both regions show: the graph's alone is one screen.
+    // The page scrolls when both regions show: either alone is one screen.
     const both = [this.top, this.bottom].every((r) => !r.classList.contains("hidden"));
     this.edge.hidden = !both;
     this.root.classList.toggle("page-scrolls", both);
@@ -199,9 +201,10 @@ export class PaneLayout {
 
   /**
    * The divider under the row of panes. Dragging it sets the row's height and
-   * lengthens or shortens the page; the graph's region keeps its one screen.
-   * The row stops at `CLOSE_BELOW` rather than closing: closing it would hide
-   * every pane in it, which is the Panes menu's to do.
+   * lengthens or shortens the page; the graph's region keeps its height. The
+   * row stops at `CLOSE_BELOW` rather than closing: closing it would hide
+   * every pane in it, which is the Panes menu's to do. A double-click gives the
+   * row back the screen the graph leaves.
    */
   private edgeDivider(): HTMLElement {
     const d = el("div", "splitter splitter-column");
@@ -240,17 +243,29 @@ export class PaneLayout {
     return d;
   }
 
+  /**
+   * The row's height, stopped at the stylesheet's `max-height` for it. Stopped
+   * here as well as in CSS, a drag past the cap holds the edge at the cap, and
+   * dragging back moves it at once.
+   */
   private setTopHeight(px: number): void {
-    this.topHeight = Math.max(CLOSE_BELOW, Math.round(px));
+    const cap = parseFloat(getComputedStyle(this.top).maxHeight);
+    const capped = Number.isFinite(cap) ? Math.min(px, cap) : px;
+    this.topHeight = Math.max(CLOSE_BELOW, Math.round(capped));
     this.applyTopHeight();
   }
 
-  /** The row's height as `--top-height`, which only the `below` layout reads. */
+  /**
+   * The row's height as `--top-height`, which only the `below` layout reads.
+   * `.fixed` holds the row at it; without one, the row takes the screen the
+   * graph leaves.
+   */
   private applyTopHeight(): void {
+    this.top.classList.toggle("fixed", this.topHeight !== null);
     if (this.topHeight === null) {
       this.top.style.removeProperty("--top-height");
       this.edge.removeAttribute("aria-valuenow");
-      this.edge.setAttribute("aria-valuetext", "one screen");
+      this.edge.setAttribute("aria-valuetext", "the screen the graph leaves");
       return;
     }
     this.top.style.setProperty("--top-height", `${this.topHeight}px`);

@@ -40,6 +40,8 @@ const graphPane = () => listMin.panes.find((p) => p.kind === "operators")!.id;
 const columnDivider = () => root.querySelector<HTMLElement>(".panes-top + .splitter")!;
 const topHeight = () =>
   root.querySelector<HTMLElement>(".panes-top")!.style.getPropertyValue("--top-height");
+/** Whether the row holds a height the divider set, not the screen the graph leaves. */
+const rowFixed = () => root.querySelector(".panes-top")!.classList.contains("fixed");
 const pageScrolls = () => root.querySelector(".panels")!.classList.contains("page-scrolls");
 const regionOf = (id: string) =>
   panelFor(id).parentElement!.classList.contains("panes-bottom") ? "bottom" : "top";
@@ -226,12 +228,14 @@ describe("the graph-below layout", () => {
   });
 
   it("sets the row's height with the divider under it, and remembers it", async () => {
-    // One screen until a drag sets it.
+    // The screen the graph leaves until a drag sets it.
     expect(topHeight()).toBe("");
+    expect(rowFixed()).toBe(false);
     await drag(columnDivider(), 300);
     expect(topHeight()).toBe(`${HEIGHT + 300}px`);
+    expect(rowFixed()).toBe(true);
     expect(window.localStorage.getItem(TOP_HEIGHT_KEY)).toBe(String(HEIGHT + 300));
-    // The graph keeps its screen: nothing else was resized.
+    // The graph keeps its height: nothing else was resized.
     expect(panelFor(graphPane()).style.getPropertyValue("--pane-weight")).toBe("1");
 
     root = document.createElement("div");
@@ -255,7 +259,18 @@ describe("the graph-below layout", () => {
     expect(topHeight()).toBe(`${HEIGHT + KEY_STEP}px`);
     columnDivider().dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
     expect(topHeight()).toBe("");
+    expect(rowFixed()).toBe(false);
     expect(window.localStorage.getItem(TOP_HEIGHT_KEY)).toBeNull();
+  });
+
+  it("stops the row at the height its stylesheet caps it to", async () => {
+    // `style.css` caps it at `--region-max`. The test loads no stylesheet, so
+    // the cap is set on the element.
+    const cap = HEIGHT + 100;
+    root.querySelector<HTMLElement>(".panes-top")!.style.maxHeight = `${cap}px`;
+    await drag(columnDivider(), 300);
+    expect(topHeight()).toBe(`${cap}px`);
+    expect(window.localStorage.getItem(TOP_HEIGHT_KEY)).toBe(String(cap));
   });
 
   it(`stops the row above at ${CLOSE_BELOW}px rather than closing it`, async () => {

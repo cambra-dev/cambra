@@ -57,6 +57,9 @@
      it: what a region of panes is tall. */
   --header-height: 36px;
   --screen: calc(100vh - var(--header-height));
+  /* The tallest a region is while the page scrolls: a screen less a pane's
+     title bar, so the next region's titles stay in view. */
+  --region-max: calc(var(--screen) - 30px);
   /* The strip down the right edge that scrolls the page (`paneLayout.ts`). */
   --gutter: 16px;
 }
@@ -229,8 +232,7 @@ body {
   flex-direction: column;
   flex: none;
 }
-/* A region is a screen tall. With the graph under it, the row of panes is as
-   tall as its divider set (`--top-height`), and the page scrolls. */
+/* A region is a screen tall, unless the page scrolls. */
 .panes-region {
   display: flex;
   flex: none;
@@ -238,8 +240,28 @@ body {
   min-width: 0;
   overflow: hidden;
 }
-.panels.page-scrolls .panes-top {
-  height: var(--top-height, var(--screen));
+/* With the graph under the row of panes, the page scrolls, and neither region
+   is taller than `--region-max`. The graph's region is as tall as the graph
+   pane draws, and at least 260px, which leaves the detail panel room. The row
+   takes the rest of the screen, and at least half of it, so a short graph
+   leaves the page one screen tall. A height set on the divider under the row
+   (`.fixed`, `--top-height`) holds the row instead. */
+.panels.page-scrolls {
+  min-height: var(--screen);
+}
+.panels.page-scrolls > .panes-region {
+  height: auto;
+  max-height: var(--region-max);
+}
+.panels.page-scrolls > .panes-top {
+  flex: 1 0 calc(var(--screen) / 2);
+}
+.panels.page-scrolls > .panes-top.fixed {
+  flex: none;
+  height: var(--top-height);
+}
+.panels.page-scrolls > .panes-bottom {
+  min-height: 260px;
 }
 /* Fixed beside the page's scrollbar, so it stays under the pointer while the
    page moves; the panes leave it the room. */
@@ -1286,13 +1308,32 @@ button.live-group-head:hover {
   overflow: auto;
 }
 /* Under the other panes the graph is wide and short, so the detail panel goes
-   at its right end rather than under it. */
+   at its right end rather than under it. The key runs under both, so opening
+   the detail panel changes neither the key's width nor the region's height.
+   The view steps aside (`display: contents`) so that its drawing and its key
+   take cells of the grid; its `--layout-*` properties still reach them. The
+   detail panel's content does not size the region (`contain: size`), so the
+   panel scrolls in the height the drawing sets. */
 .layout-below .panes-bottom .graph-body {
-  flex-direction: row;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+.layout-below .panes-bottom .graph-view {
+  display: contents;
+}
+.layout-below .panes-bottom .graph-scroll {
+  grid-area: 1 / 1;
+}
+.layout-below .panes-bottom .graph-key {
+  grid-area: 2 / 1 / 3 / 3;
+  max-height: none;
 }
 .layout-below .panes-bottom .operator-detail {
-  flex: 0 0 380px;
+  grid-area: 1 / 2;
+  width: 380px;
   max-height: none;
+  contain: size;
   border-top: none;
   border-left: 1px solid var(--border);
 }
