@@ -56,6 +56,7 @@ mod std_hash;
 mod std_http;
 mod std_math;
 mod std_string;
+mod std_time;
 mod sums;
 mod traits;
 mod transactions;

@@ -6,7 +6,6 @@ use std::{
     collections::HashMap,
     hash::BuildHasher,
     sync::Arc,
-    sync::atomic::{AtomicI64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -289,15 +288,18 @@ fn take(kind: ReadingKind) -> i64 {
     }
 }
 
-/// The later of the system wall clock and the latest reading handed out, in nanoseconds since
-/// the Unix epoch, so readings never decrease within one process (`docs/chl-spec.md`,
-/// "`time::now()`").
+/// The system wall clock, in signed nanoseconds since the Unix epoch, without correction
+/// (`docs/chl-spec.md`, "`time::now()`").
 fn clock() -> i64 {
-    static LATEST: AtomicI64 = AtomicI64::new(i64::MIN);
-    let system = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
-    LATEST.fetch_max(system, Ordering::Relaxed).max(system)
+    epoch_nanoseconds(SystemTime::now())
+}
+
+fn epoch_nanoseconds(sample: SystemTime) -> i64 {
+    let nanos = match sample.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
+    i64::try_from(nanos).expect("system clock reading is outside the Int range in nanoseconds")
 }
 
 /// A reading at each of its positions: outside every loop, the one position with no keys; in a
@@ -496,6 +498,22 @@ impl TileProducer for ReadingsProducer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_samples_are_signed_and_uncorrected() {
+        use std::time::Duration;
+        let offset = Duration::from_nanos(123);
+        assert_eq!(epoch_nanoseconds(UNIX_EPOCH + offset), 123);
+        assert_eq!(epoch_nanoseconds(UNIX_EPOCH), 0);
+        assert_eq!(epoch_nanoseconds(UNIX_EPOCH - offset), -123);
+    }
+
+    #[test]
+    #[should_panic(expected = "system clock reading is outside the Int range")]
+    fn clock_samples_outside_int_range_are_rejected() {
+        let offset = std::time::Duration::from_nanos(i64::MAX as u64 + 1);
+        epoch_nanoseconds(UNIX_EPOCH + offset);
+    }
 
     fn exactly(path: &[Value]) -> TileGuard {
         TileGuard::Function(FunctionGuard::Domain(Predicate::exactly(path)))

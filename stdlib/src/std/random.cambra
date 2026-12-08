@@ -4,16 +4,15 @@
 # (docs/chl-spec.md, "9.7 Importing asserts a shareable module"). A call is a reading, so it
 # requires `ObserveWorld`, and a module whose top level calls `next()` is run.
 #
-# Example, a token for each request, the same token wherever the iteration reads it:
+# Example, a sample for each request, the same sample wherever the iteration reads it:
 #
 #     import std::random
-#     tokens: Feed(_)
+#     samples: Feed(_)
 #     for r in requests:
-#         t = random::next()
-#         tokens << (request=r, token=t)
+#         s = random::next()
+#         samples << (request=r, sample=s)
 #
-# Status: [Decided] (docs/chl-spec.md, "Inputs from outside the program"). Embedding it in the
-# std root is [Planned] (docs/chl-spec.md, "9.16 The std root").
+# Status: implemented (docs/chl-spec.md, "Inputs from outside the program").
 
 # Returns a random `Int`: a reading, whose value the compiler supplies (docs/chl-spec.md, "9.16 The
 # std root").
@@ -21,5 +20,6 @@
 # - A call has one value at each position, the iterations of the loops around it, and call path
 #   (docs/chl-spec.md, "Inputs from outside the program"). Two calls are two readings, and one call
 #   evaluated again at its position returns its value again.
+# - Readings can have equal values. The source is not specified to be cryptographically secure.
 @Builtin
 pub def next() => Int requires ObserveWorld

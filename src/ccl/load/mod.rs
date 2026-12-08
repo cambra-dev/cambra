@@ -58,6 +58,14 @@ const STD_MODULES: &[(&str, &str)] = &[
         "std::math",
         include_str!("../../../stdlib/src/std/math.cambra"),
     ),
+    (
+        "std::random",
+        include_str!("../../../stdlib/src/std/random.cambra"),
+    ),
+    (
+        "std::time",
+        include_str!("../../../stdlib/src/std/time.cambra"),
+    ),
 ];
 
 /// The prelude's source: the `import` statements whose `use` items every module outside
