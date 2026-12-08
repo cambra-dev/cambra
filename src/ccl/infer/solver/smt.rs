@@ -2368,7 +2368,7 @@ mod tests {
     fn a_body_that_is_not_a_proposition_is_not_encoded() {
         let solver = &mut Solver::new();
         let string = Type::Base(BaseType::String);
-        let subject = Refinement::born(Rc::new(
+        let subject = Refinement::born(crate::ccl::ty::HeldTerm::new(
             TypedExpr::var(Name::elem()).with_ty(string.clone()),
         ));
         let err = try_sub(solver, &string, &[], &[subject], &NoScope).unwrap_err();
@@ -2383,7 +2383,7 @@ mod tests {
     #[test]
     fn an_operand_of_another_sort_is_not_encoded() {
         let solver = &mut Solver::new();
-        let not_zero = Refinement::born(Rc::new(
+        let not_zero = Refinement::born(crate::ccl::ty::HeldTerm::new(
             TypedExpr::new(TypedExprNode::UnaryOp(
                 UnaryOpKind::Not,
                 Box::new(lit(0)),

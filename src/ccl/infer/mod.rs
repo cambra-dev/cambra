@@ -2186,7 +2186,6 @@ mod tests {
     fn an_edge_past_the_resource_limit_is_refused_as_not_proven() {
         use crate::ccl::ty::Refinement;
         use crate::ccl::{BinOpKind, CompareKind, Lit, LogicKind, Name};
-        use std::rc::Rc;
         let int = || Type::Base(BaseType::Int);
         let bool_ = || Type::Base(BaseType::Bool);
         let fields: Vec<String> = (0..9).map(|i| format!("p{i}")).collect();
@@ -2219,7 +2218,10 @@ mod tests {
                 .collect(),
         );
         let refined = |predicate: TypedExpr| {
-            Type::refined_one(holes.clone(), Refinement::born(Rc::new(predicate)))
+            Type::refined_one(
+                holes.clone(),
+                Refinement::born(crate::ccl::ty::HeldTerm::new(predicate)),
+            )
         };
         let lhs = refined(pigeons);
         let rhs = refined(TypedExpr::lit(Lit::Bool(false)).with_ty(bool_()));

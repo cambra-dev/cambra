@@ -2862,6 +2862,10 @@ graph keeps the entries for the frame it reads in: `Subst::binders_in` at each v
 `Bound::reading_subst` at a bound on an instance. Each half of a closure bridge keeps the entries
 for its own edge's frame ([Native bound edges and closure](#native-bound-edges-and-closure)).
 
+A type `let` shadows an outer substitution's entry for its binder. The remaining substitution
+acts on the definition and the body. `Subst::under_type_let` carries this scope into the solver's
+type walks.
+
 #### Native bound edges and closure
 
 A stored `Bound` has a type and a substitution on each side of its relation:

@@ -663,8 +663,7 @@ fn key_go(
         // A type `let` stands for its body with the definition discharged, read as compaction
         // reads it.
         Type::Let(l) => {
-            let discharge = Subst::let_exit(l.name.clone(), Rc::clone(&l.definition));
-            let acc = Subst::then(solver, &discharge, subst_acc);
+            let acc = subst_acc.under_type_let(solver, l);
             key_go(solver, &l.body, pol, &acc, ctx)
         }
         // A `Hole` contributes nothing — the same "no information here" the

@@ -4533,8 +4533,7 @@ fn compact_go_inner(
         // A type `let` stands for its body with the definition discharged, so the body
         // compacts under the discharge, composed ahead of what the edges walked so far give.
         Type::Let(l) => {
-            let discharge = Subst::let_exit(l.name.clone(), Rc::clone(&l.definition));
-            let acc = Subst::then(solver, &discharge, subst_acc);
+            let acc = subst_acc.under_type_let(solver, l);
             compact_go(solver, &l.body, pol, &acc, pos, st)
         }
         // Atomic types contribute a single atom. A term substitution never

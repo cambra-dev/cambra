@@ -606,7 +606,7 @@ mod tests {
         let (mut expr, _) = site_adding(&["q1"]);
         insert_per_group_filters(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
         assert_eq!(
-            reject_unmaterialized_narrowings(&expr, &std_checker()),
+            reject_unmaterialized_narrowings(&expr, &Default::default()),
             Ok(())
         );
     }

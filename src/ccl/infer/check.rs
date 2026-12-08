@@ -150,7 +150,7 @@ pub(super) struct CheckCtx {
     /// The names some type slot in the checked tree reads. A comparison meets a transparent
     /// binder's read only where it is one of these, so only these are recorded in
     /// [`Self::scope_lets`].
-    type_read_names: std::collections::HashSet<Name>,
+    type_read_names: HashSet<Name>,
     /// The scratch lambdas [`check_slot_predicates`] checked, kept alive for the rest of the
     /// check for the reason `opened_types` is: renaming a predicate's element rebuilds the
     /// nested predicates that read it, and `checked_predicates` holds their addresses.
@@ -1949,12 +1949,8 @@ fn check_under(
 /// chain are among them: planning binds there the definitions types hold, whose terms read the
 /// binder where the types hold the definition (`planning::held::bind_reads`), so a type a term
 /// derives reads it.
-fn type_read_names(expr: &Expr) -> std::collections::HashSet<Name> {
-    fn go<'e>(
-        e: &'e Expr,
-        out: &mut std::collections::HashSet<Name>,
-        lets: &mut HashMap<Name, &'e Expr>,
-    ) {
+fn type_read_names(expr: &Expr) -> HashSet<Name> {
+    fn go<'e>(e: &'e Expr, out: &mut HashSet<Name>, lets: &mut HashMap<Name, &'e Expr>) {
         e.walk_type_slots(|t| out.extend(crate::ccl::subst::type_free_vars(t)));
         if let TypedExprNode::Let {
             binding,
@@ -1967,7 +1963,7 @@ fn type_read_names(expr: &Expr) -> std::collections::HashSet<Name> {
         }
         e.walk_children(|c| go(c, out, lets));
     }
-    let mut out = std::collections::HashSet::new();
+    let mut out = HashSet::new();
     let mut lets = HashMap::new();
     go(expr, &mut out, &mut lets);
     let mut root = expr;

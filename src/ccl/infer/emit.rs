@@ -5978,6 +5978,7 @@ mod review_tests {
     use super::*;
     use crate::ccl::capabilities::{Capabilities, CapabilitySet, Repr};
     use crate::ccl::{BinOpKind, CompareKind, Lit, TypedExpr};
+    use std::rc::Rc;
 
     #[test]
     fn an_output_barrier_preserves_a_variable_chosen_outside_its_hidden_scope() {

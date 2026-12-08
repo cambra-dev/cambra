@@ -1954,13 +1954,11 @@ fn constrain_go_impl(
         // the `let`'s exit, composed ahead of its side's morphism, as compaction reads it, so a
         // bound recorded below keeps the exit on its edge.
         (Type::Let(l), _) if !projection_under_lets(lhs) => {
-            let exit = Subst::let_exit(l.name.clone(), Rc::clone(&l.definition));
-            let sl = Subst::then(solver, &exit, sl);
+            let sl = sl.under_type_let(solver, l);
             constrain_go(solver, &l.body, rhs, &sl, sr, cache, scope)
         }
         (_, Type::Let(r)) if !projection_under_lets(rhs) => {
-            let exit = Subst::let_exit(r.name.clone(), Rc::clone(&r.definition));
-            let sr = Subst::then(solver, &exit, sr);
+            let sr = sr.under_type_let(solver, r);
             constrain_go(solver, lhs, &r.body, sl, &sr, cache, scope)
         }
         // **Two projections are one witness where their terms are one value**, a projection

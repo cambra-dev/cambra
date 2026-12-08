@@ -8363,7 +8363,7 @@ fn leaf_eq(a: &Type, b: &Type) -> bool {
         T::Base(x) => matches!(b, T::Base(y) if x == y),
         T::UIntRange(x) => matches!(b, T::UIntRange(y) if x == y),
         T::Hole => matches!(b, T::Hole),
-        T::Txn => matches!(b, T::Txn),
+        T::Txn(x) => matches!(b, T::Txn(y) if x == y),
         T::SharedHole(x) => matches!(b, T::SharedHole(y) if x == y),
         T::BarrierHole(x) => matches!(b, T::BarrierHole(y) if x == y),
         T::Infer(x) => matches!(b, T::Infer(y) if x == y),
@@ -8499,7 +8499,8 @@ fn type_hash_go<H: std::hash::Hasher>(t: &Type, hx: &mut TermHasher, state: &mut
         }
         T::Base(x) => x.hash(state),
         T::UIntRange(x) => x.hash(state),
-        T::Hole | T::Txn => {}
+        T::Txn(realm) => type_hash_go(realm, hx, state),
+        T::Hole => {}
         T::SharedHole(x) => x.hash(state),
         T::BarrierHole(x) => x.hash(state),
         T::Infer(x) => x.hash(state),
@@ -9387,7 +9388,7 @@ fn cmp_term_modulo_ty_slots_go(
         ) => s1
             .cmp(s2)
             .then_with(|| cmp_term_modulo_ty_slots_go(e1, e2, cx))
-            .then_with(|| cmp_under_binder(pairs, &bd1.name, &bd2.name, &[(b1, b2)])),
+            .then_with(|| cmp_under_binder(cx, &bd1.name, &bd2.name, &[(b1, b2)])),
         (
             N::For {
                 position: p1,
@@ -9843,6 +9844,7 @@ impl TermHasher {
             // hashes by name where `eq` matched it by position, so two terms `eq` equates
             // hash apart — the direction that breaks the `Eq`/`Hash` contract.
             TypedExprNode::MutDecl {
+                storage,
                 binding,
                 init,
                 body,
@@ -9851,6 +9853,7 @@ impl TermHasher {
                 scope.push(binding.name.clone());
                 child(self, body, scope);
                 scope.pop();
+                storage.hash(&mut state);
             }
             TypedExprNode::For {
                 position,

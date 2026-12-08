@@ -185,11 +185,9 @@ pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result
             renamed,
             in_checks,
         } = held::bind_type_let_definitions(expr)?;
-        let mut ctx = PlanningCtx::of(FragmentChecker {
-            instances: Rc::clone(instances),
-            mode,
-            held: Rc::new(in_checks),
-        });
+        let mut checks = FragmentChecker::new(Rc::clone(instances), mode);
+        checks.held = Rc::new(in_checks);
+        let mut ctx = PlanningCtx::of(checks);
         ctx.held = Rc::new(roles);
         let mut planned = run_phases(expr, Root::Program, &PlanningPhase::ALL, &mut ctx)?;
         // The terms planning built out of predicates read the type `let` binders.
