@@ -171,6 +171,15 @@ predicates; merging with the absent slot retains the other contribution.
 The empty compact position is an identity at either polarity
 (`merge_cempty_left` and `merge_cempty_right`).
 
+A position names a shape (`namesShape`) when it carries an atom or a record, variant or function
+slot. Rust's `CompactType::shapes` also counts the history, dependent-tuple, family and nominal
+slots, which the model does not carry. At positive polarity, a side naming no shape contributes no
+refinements beside a side that names one (`contributed`, mirroring
+`CompactType::contributed_refinements`). Coalesce materializes such a position from the shape and
+drops the variables of the side naming none. `mergeSlot` merges the two contributions. A merged
+position names a shape exactly when an operand does (`namesShape_merge`), so `mergeSlot_assoc` gives
+the refinement slot's half of `merge_assoc`.
+
 ### Cross-polarity laws require a semantic interpretation
 
 The module proves laws for each fixed-polarity merge. It does not prove cross-polarity absorption

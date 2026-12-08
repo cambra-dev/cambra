@@ -645,13 +645,20 @@ fn width_json(w: &TupleWidth) -> String {
     }
 }
 
-/// One merge operand: a bound as `compact_go` builds it, or the empty
-/// contribution a `Hole` compacts to (the merge identity). A generated function
-/// sometimes carries a kind *variable*, which is the only way to reach
+/// One merge operand: a bound as `compact_go` builds it, the empty contribution a
+/// `Hole` compacts to (the merge identity), or a refined variable that no bound
+/// reaches. The last names no shape and carries refinements, the operand whose
+/// refinements a positive merge drops beside one naming a shape. A generated
+/// function sometimes carries a kind *variable*, which is the only way to reach
 /// `KindMerge::Unknown`.
 fn gen_bound(solver: &mut Solver, rng: &mut Rng) -> CompactType {
     if rng.chance(1, 10) {
         return compact_type(solver, &Type::Hole).term;
+    }
+    if rng.chance(1, 10) {
+        let var = cambra::ccl::infer::solver::fresh_var(solver, 0);
+        let refined = Type::refined_one(var, Refinement::born(gen_pred(rng)));
+        return compact_type(solver, &refined).term;
     }
     let ty = gen_ty(rng, 3, Fragment::Modelled);
     let ty = open_some_tuples(rng, ty);

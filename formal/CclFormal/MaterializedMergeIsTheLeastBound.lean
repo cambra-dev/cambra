@@ -706,10 +706,16 @@ theorem refinementsBound_merge (pol above : Bool) {u : Ty} {p q : List Predicate
 
 /-! ## The merged position, slot by slot -/
 
-theorem merge_atoms_slot (pol : Bool) (as bs : List Atom) (c₁ c₂ : Option (List Predicate)) :
+theorem merge_atoms_slot (pol : Bool) (as bs : List Atom) (c₁ c₂ : Option (List Predicate))
+    (has : as ≠ []) (hbs : bs ≠ []) :
     merge pol (.mk as none none none c₁ wd₁) (.mk bs none none none c₂ wd₂)
       = .mk (as ++ bs) none none none (mergeRefinements pol c₁ c₂) (mergeWidth pol wd₁ wd₂) := by
   rw [merge.eq_def]
+  rcases as with _ | ⟨α, as⟩
+  · exact absurd rfl has
+  rcases bs with _ | ⟨β, bs⟩
+  · exact absurd rfl hbs
+  rfl
 
 theorem merge_record_slot (pol : Bool) (ma mb : List (FieldKey × CompactTy))
     (c₁ c₂ : Option (List Predicate)) :
@@ -1323,7 +1329,7 @@ theorem coalesce_atoms_ok (pol : Bool) {as : List Atom} {c : Option (List Predic
   · cases h
 
 theorem bounds_atoms (pol above : Bool) {as bs : List Atom} {p q : List Predicate}
-    {u ta tb tm : Ty} (_hane : as ≠ []) (_hbne : bs ≠ [])
+    {u ta tb tm : Ty} (hane : as ≠ []) (hbne : bs ≠ [])
     (hwu : u.WellFormed)
     (ha : coalesce pol (.mk as none none none (some p) wda) = .ok (some ta))
     (hb : coalesce pol (.mk bs none none none (some q) wdb) = .ok (some tb))
@@ -1332,7 +1338,7 @@ theorem bounds_atoms (pol above : Bool) {as bs : List Atom} {p q : List Predicat
     (hba : bounds above u ta) (hbb : bounds above u tb) : bounds above u tm := by
   obtain ⟨sa, hea, rfl, hnra, -⟩ := coalesce_atoms_ok pol ha
   obtain ⟨sb, heb, rfl, hnrb, -⟩ := coalesce_atoms_ok pol hb
-  rw [merge_atoms_slot] at hm
+  rw [merge_atoms_slot (has := hane) (hbs := hbne)] at hm
   obtain ⟨sm, hem, rfl, hnrm, -⟩ := coalesce_atoms_ok pol hm
   -- The union settles to an atom of one operand, and that operand settles to the same atom:
   -- each is related to the other in the polarity's direction, and atoms are antisymmetric.
