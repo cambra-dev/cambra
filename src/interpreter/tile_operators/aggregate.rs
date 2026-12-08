@@ -940,12 +940,9 @@ struct MapAggregateProducer {
 pub(crate) struct MapAggregateState {
     kind: AggregateKind,
     accumulators: HashMap<Vec<Value>, GroupAccumulator>,
-    /// The number of accumulators, closed or folding, beneath each enclosing key: every strict
-    /// prefix of an accumulator's path, and no other key.
-    groups_beneath: HashMap<Vec<Value>, usize>,
-    /// Keys a delivery held with nothing beneath, and the enclosing keys of a released group. The
-    /// output shows one as a key with nothing beneath while no accumulator lies beneath it
-    /// ([`MapAggregateState::keys_holding_nothing`]).
+    /// Enclosing keys with no accumulator beneath them, closed or folding. Each is a key a delivery
+    /// held with nothing beneath, or an enclosing key of a released group. The output shows each
+    /// as a key with nothing beneath.
     keys_with_nothing_beneath: HashSet<Vec<Value>>,
     stated: Option<Stated>,
 }
@@ -983,7 +980,6 @@ impl MapAggregateState {
         Self {
             kind,
             accumulators: HashMap::new(),
-            groups_beneath: HashMap::new(),
             keys_with_nothing_beneath: HashSet::new(),
             stated: None,
         }
@@ -1003,16 +999,19 @@ impl MapAggregateState {
             "MapAggregate folds a collection of collections, so the fold sits under a \
              level: {input_tile:?}"
         );
-        // An empty enclosing group has no accumulator path to preserve its key in `build`.
+        // An empty enclosing group has no accumulator path to preserve its key in `build`. A
+        // delivery can hold a key with nothing beneath where an earlier one folded groups under it.
+        let mut empty = Vec::new();
         for level in 1..depth {
             let children = input_tile.values_at(CurryLevel::new(level));
             for (row, path) in input_tile.row_paths_at(level).into_iter().enumerate() {
                 let (from, to) = children.row_run(row);
                 if from == to && !obsolete.covers_path(&path) {
-                    self.keys_with_nothing_beneath.insert(path);
+                    empty.push(path);
                 }
             }
         }
+        self.record_keys_with_nothing_beneath(empty);
         let mut levels = Vec::with_capacity(depth);
         for level in 0..depth {
             let Tile::DataFunction {
@@ -1056,7 +1055,7 @@ impl MapAggregateState {
         // folded collection's values, so the fold stays vectorized.
         let kind = &self.kind;
         let accumulators = &mut self.accumulators;
-        let groups_beneath = &mut self.groups_beneath;
+        let keys_with_nothing_beneath = &mut self.keys_with_nothing_beneath;
         for (row, path) in parent_paths.iter().enumerate() {
             if obsolete.covers_path(path) {
                 continue;
@@ -1064,7 +1063,7 @@ impl MapAggregateState {
             let (start, end) = folded.row_run(row);
             let acc = accumulators.entry(path.clone()).or_insert_with(|| {
                 for len in 1..path.len() {
-                    *groups_beneath.entry(path[..len].to_vec()).or_default() += 1;
+                    keys_with_nothing_beneath.remove(&path[..len]);
                 }
                 GroupAccumulator::new(*kind, &output_tiling, element_paths.is_some())
             });
@@ -1083,6 +1082,8 @@ impl MapAggregateState {
                 None => acc.fold(*kind, values, start, end),
             }
         }
+        #[cfg(debug_assertions)]
+        self.check_keys_with_nothing_beneath();
 
         Stated {
             levels,
@@ -1101,24 +1102,46 @@ impl MapAggregateState {
             .collect();
         self.accumulators
             .retain(|path, _| !obsolete.covers_path(path));
-        for path in removed {
-            for len in 1..path.len() {
-                let enclosing = &path[..len];
-                let count = self
-                    .groups_beneath
-                    .get_mut(enclosing)
-                    .expect("every enclosing key of a held group counts it");
-                *count -= 1;
-                if *count == 0 {
-                    self.groups_beneath.remove(enclosing);
-                }
-                if !obsolete.covers_path(enclosing) {
-                    self.keys_with_nothing_beneath.insert(enclosing.to_vec());
-                }
-            }
-        }
         self.keys_with_nothing_beneath
             .retain(|path| !obsolete.covers_path(path));
+        let enclosing: HashSet<Vec<Value>> = removed
+            .iter()
+            .flat_map(|path| (1..path.len()).map(|len| &path[..len]))
+            .filter(|key| !obsolete.covers_path(key))
+            .map(<[Value]>::to_vec)
+            .collect();
+        self.record_keys_with_nothing_beneath(enclosing);
+        #[cfg(debug_assertions)]
+        self.check_keys_with_nothing_beneath();
+    }
+
+    /// `keys_with_nothing_beneath` names no key beneath which an accumulator lies.
+    #[cfg(debug_assertions)]
+    fn check_keys_with_nothing_beneath(&self) {
+        for path in self.accumulators.keys() {
+            for len in 1..path.len() {
+                debug_assert!(
+                    !self.keys_with_nothing_beneath.contains(&path[..len]),
+                    "a key recorded with nothing beneath holds the group {path:?}"
+                );
+            }
+        }
+    }
+
+    /// Record each of `keys` beneath which no accumulator lies. One pass over the accumulators
+    /// answers every key, and an empty `keys` skips the pass.
+    fn record_keys_with_nothing_beneath(&mut self, keys: impl IntoIterator<Item = Vec<Value>>) {
+        let mut keys = keys.into_iter().peekable();
+        if keys.peek().is_none() {
+            return;
+        }
+        let held: HashSet<&[Value]> = self
+            .accumulators
+            .keys()
+            .flat_map(|path| (1..path.len()).map(move |len| &path[..len]))
+            .collect();
+        let empty: Vec<Vec<Value>> = keys.filter(|key| !held.contains(key.as_slice())).collect();
+        self.keys_with_nothing_beneath.extend(empty);
     }
 }
 
@@ -1132,16 +1155,6 @@ impl MapAggregateState {
     /// its terminal flags alone (`Tile::to_guard`).
     fn shape(&self, stated: &Stated, tiling: &Tiling) -> Tile {
         self.assemble(stated, &Projection::Everything, tiling, false)
-    }
-
-    /// The keys with nothing beneath that the output shows: the recorded keys beneath which no
-    /// accumulator lies, closed or folding. A recorded key can have a group beneath it again: a
-    /// later delivery can put one there, and a release can leave a sibling of the released group.
-    fn keys_holding_nothing(&self) -> Vec<&Vec<Value>> {
-        self.keys_with_nothing_beneath
-            .iter()
-            .filter(|key| !self.groups_beneath.contains_key(key.as_slice()))
-            .collect()
     }
 
     /// The output at `projection`. Only groups under an outermost key the projection touches are
@@ -1210,8 +1223,8 @@ impl MapAggregateState {
         };
         let mut paths: Vec<&[Value]> = entries.iter().map(|&(path, _)| path).collect();
         paths.extend(
-            self.keys_holding_nothing()
-                .into_iter()
+            self.keys_with_nothing_beneath
+                .iter()
                 .filter(|key| touched.as_ref().is_none_or(|keys| keys.contains(&key[0])))
                 .map(Vec::as_slice),
         );
@@ -1373,7 +1386,7 @@ impl TileProducer for MapAggregateProducer {
             .iter()
             .map(|(path, acc)| path.len() + acc.tile().cell_count())
             .sum();
-        ProducerStateInfo::holding(accumulators + state.keys_holding_nothing().len())
+        ProducerStateInfo::holding(accumulators + state.keys_with_nothing_beneath.len())
     }
 
     impl_producer_base!();
@@ -1550,7 +1563,7 @@ impl BreakingProducer for MapAggregateProducer {
             .filter(|(path, acc)| stated.complete.contains_path(path) && acc.has_value())
             .map(|(path, _)| path)
             .collect();
-        let empty = state.keys_holding_nothing();
+        let empty = &state.keys_with_nothing_beneath;
         if held.len() + empty.len() <= rows {
             return vec![guard.clone()];
         }
@@ -2446,6 +2459,153 @@ mod tests {
             closed.paths_at(CurryLevel::new(1)),
             vec![vec![Value::UInt(0), Value::UInt(0)]],
             "key 0 stands with its closed group: {closed:?}"
+        );
+    }
+
+    /// Outer key 0 over the groups `(0, j)` for each `j` of `groups`, each summing `[10]`, none
+    /// stated closed.
+    fn key_zero_over(groups: &[u64]) -> Tile {
+        Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::from_uints(groups.to_vec()),
+                Box::new(Tile::grouped(
+                    (0..groups.len()).collect(),
+                    Tile::from_uints(vec![0; groups.len()]),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![10; groups.len()]))),
+                    Predicate::False,
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        )
+    }
+
+    /// A key is recorded with nothing beneath only while no accumulator lies beneath it: not where
+    /// a later delivery holds nothing beneath a key with a group, and not where a release leaves a
+    /// sibling of the released group.
+    #[test]
+    fn a_key_is_recorded_with_nothing_beneath_only_while_nothing_is_beneath_it() {
+        let (_, out_tiling) = three_level_sums();
+        let none = out_tiling.empty_guard();
+        let mut state = MapAggregateState::new(AggregateKind::Sum);
+        state.fold(&key_zero_over(&[0, 1]), &out_tiling, &none);
+        state.fold(&key_zero_over(&[]), &out_tiling, &none);
+        assert!(
+            state.keys_with_nothing_beneath.is_empty(),
+            "key 0 holds groups (0, 0) and (0, 1)"
+        );
+        let group = |j: u64| {
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
+                FunctionGuard::Domain(Predicate::qualified(
+                    Predicate::point(Value::UInt(0)),
+                    Predicate::point(Value::UInt(j)),
+                )),
+            ))))
+        };
+        state.release(&group(1));
+        assert!(
+            state.keys_with_nothing_beneath.is_empty(),
+            "key 0 still holds group (0, 0)"
+        );
+        state.release(&TileGuard::flatten_or(vec![group(0), group(1)]));
+        assert_eq!(
+            state.keys_with_nothing_beneath,
+            HashSet::from([vec![Value::UInt(0)]]),
+            "key 0 holds nothing once both groups are released"
+        );
+        state.fold(&key_zero_over(&[2]), &out_tiling, &none);
+        assert!(
+            state.keys_with_nothing_beneath.is_empty(),
+            "a delivery puts group (0, 2) beneath key 0"
+        );
+    }
+
+    /// Beneath two enclosing levels, a group's every enclosing key leaves the record while it is
+    /// held, and a release records only the enclosing keys left with nothing beneath. Key 0 holds
+    /// `(0, 1)` over the groups `(0, 1, 0)` and `(0, 1, 1)`, and `(0, 2)` over `(0, 2, 0)`.
+    #[test]
+    fn every_enclosing_key_is_recorded_exactly() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let int = || Extent::Base(BaseType::Int);
+        let out_tiling = Tiling::data_function(
+            uint(),
+            Tiling::data_function(
+                uint(),
+                Tiling::data_function(
+                    uint(),
+                    Tiling::Aggregation {
+                        kind: AggregateKind::Sum,
+                        accumulator: Box::new(Tiling::cells(int())),
+                    },
+                ),
+            ),
+        );
+        // Key 0 over `j ↦ [m ↦ [10]]` for each `(j, ms)` of `levels`.
+        let key_zero = |levels: &[(u64, &[u64])]| {
+            let groups: Vec<u64> = levels
+                .iter()
+                .flat_map(|(_, ms)| ms.iter().copied())
+                .collect();
+            let starts: Vec<usize> = (0..levels.len())
+                .map(|at| levels[..at].iter().map(|(_, ms)| ms.len()).sum())
+                .collect();
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(levels.iter().map(|(j, _)| *j).collect()),
+                    Box::new(Tile::grouped(
+                        starts,
+                        Tile::from_uints(groups.clone()),
+                        Box::new(Tile::grouped(
+                            (0..groups.len()).collect(),
+                            Tile::from_uints(vec![0; groups.len()]),
+                            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10; groups.len()]))),
+                            Predicate::False,
+                            BitSet::new(),
+                        )),
+                        Predicate::False,
+                        BitSet::new(),
+                    )),
+                    Predicate::False,
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let none = out_tiling.empty_guard();
+        let mut state = MapAggregateState::new(AggregateKind::Sum);
+        state.fold(&key_zero(&[(1, &[0, 1]), (2, &[0])]), &out_tiling, &none);
+        assert!(state.keys_with_nothing_beneath.is_empty());
+        let group = |j: u64, m: u64| {
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
+                FunctionGuard::Codomain(Box::new(TileGuard::Function(FunctionGuard::Domain(
+                    Predicate::qualified(
+                        Predicate::qualified(
+                            Predicate::point(Value::UInt(0)),
+                            Predicate::point(Value::UInt(j)),
+                        ),
+                        Predicate::point(Value::UInt(m)),
+                    ),
+                )))),
+            ))))
+        };
+        state.release(&group(2, 0));
+        assert_eq!(
+            state.keys_with_nothing_beneath,
+            HashSet::from([vec![Value::UInt(0), Value::UInt(2)]]),
+            "(0, 2) holds nothing, and key 0 still holds (0, 1)"
+        );
+        state.fold(&key_zero(&[(2, &[3])]), &out_tiling, &none);
+        assert!(
+            state.keys_with_nothing_beneath.is_empty(),
+            "a delivery puts group (0, 2, 3) beneath (0, 2)"
         );
     }
 
