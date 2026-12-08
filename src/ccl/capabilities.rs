@@ -4312,6 +4312,15 @@ impl CapabilityVar {
         self.state(solver).pushed.clone()
     }
 
+    /// Keep the incoming incidence of a copied outgoing edge. The original edge
+    /// already delivered its recorded capabilities to this shared target.
+    pub(crate) fn note_copied_predecessor(&self, solver: &mut Solver, source: &Rc<Self>) {
+        self.state_mut(solver)
+            .pushed_from
+            .entry(source.uid)
+            .or_insert_with(|| Rc::clone(source));
+    }
+
     /// Carry to this copy the edges its original stores, the variables pushing into the original
     /// and what they pushed, each already freshened: a copy carries its original's stored state,
     /// as a type variable's copy carries its bounds, so nothing is pushed again and nothing is

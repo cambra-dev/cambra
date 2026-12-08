@@ -1189,17 +1189,18 @@ impl Copied for Capabilities {
                 )
             })
             .collect();
-        let mut out = Vec::new();
         let mut shared_targets = Vec::new();
-        for (sink, chain) in original.out_edges(solver) {
-            let target_sink = freshen_handle(solver, lim, &sink, target, cache);
-            let chain = freshen_chain(solver, lim, &chain, target, cache);
-            if Rc::ptr_eq(&sink, &target_sink) {
-                shared_targets.push((sink, chain));
-            } else {
-                out.push((target_sink, chain));
-            }
-        }
+        let out = original
+            .out_edges(solver)
+            .into_iter()
+            .map(|(sink, chain)| {
+                let target_sink = freshen_handle(solver, lim, &sink, target, cache);
+                if Rc::ptr_eq(&sink, &target_sink) {
+                    shared_targets.push(sink);
+                }
+                (target_sink, freshen_chain(solver, lim, &chain, target, cache))
+            })
+            .collect();
         let mut pushed = Vec::new();
         for entry in original.pushed(solver) {
             use crate::ccl::capabilities::Pushed;
@@ -1237,8 +1238,9 @@ impl Copied for Capabilities {
             .collect();
         copy.carry_copied(solver, incoming, out, pushed_from, pushed);
         // A shared target does not get a copy that can register the other end.
-        for (sink, chain) in shared_targets {
-            crate::ccl::capabilities::relate(solver, copy, &sink, chain);
+        // It already received the definition's capabilities along the original edge.
+        for sink in shared_targets {
+            sink.note_copied_predecessor(solver, copy);
         }
         // A copied input proxy follows the copied declaration. An enclosing proxy is shared
         // by the uses and must not be changed by a copy's declaration.
