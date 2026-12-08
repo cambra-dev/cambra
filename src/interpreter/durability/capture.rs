@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use super::CheckpointCommitter;
 use super::committer::Written;
-use super::records::{Batch, CheckpointError, CheckpointKey, Removal};
+use super::records::{Batch, CheckpointError, CheckpointFile, CheckpointKey, Removal};
 use super::{Identity, SinkRecord, inputs_of};
 use crate::interpreter::TileGuard;
 use crate::interpreter::tile_operators::Changes;
@@ -88,12 +88,12 @@ impl Recorder {
         self.committer.tokens().uncovered_len()
     }
 
-    /// Write `batch`, whose commit covers `tokens`, answering its handle, or `None` where the
-    /// committer refuses it. The committer keeps the refusal for the run
-    /// ([`CheckpointCommitter::failure`]) and refuses every later write, so `tokens` stay
-    /// uncovered and no gate passes on a release the batch would have covered.
-    fn write(&self, batch: Batch, tokens: Vec<u64>) -> Option<Arc<Written>> {
-        self.committer.write(batch, tokens).ok()
+    /// Write `batch` to `file`, whose commit covers `tokens`, answering its handle, or `None` where
+    /// the committer refuses it. The committer keeps the refusal for the run
+    /// ([`CheckpointCommitter::failure`]) and refuses every later write, so `tokens` stay uncovered
+    /// and no gate passes on a release the batch would have covered.
+    fn write(&self, file: CheckpointFile, batch: Batch, tokens: Vec<u64>) -> Option<Arc<Written>> {
+        self.committer.write(file, batch, tokens).ok()
     }
 
     /// Cover `tokens` once `latest` is durable ([`CheckpointCommitter::cover`]).
@@ -299,6 +299,20 @@ impl Capture {
                 .get()
                 .and_then(|group| group.head.as_ref())
                 .is_some_and(|of| Arc::ptr_eq(of, head))
+    }
+
+    /// The file this breaker's or root's records are written to ([`CheckpointFile`]): a breaker's
+    /// group's, which it joins before any operation on it ends, or the root's own.
+    fn file(&self) -> CheckpointFile {
+        match &self.of {
+            Of::Sink { .. } => CheckpointFile::Sink(self.key),
+            Of::Breaker { .. } => CheckpointFile::Group(
+                self.group
+                    .get()
+                    .and_then(|group| group.head.as_ref())
+                    .map_or(self.key, |head| head.key),
+            ),
+        }
     }
 
     fn last(&self) -> MutexGuard<'_, Last> {
@@ -527,7 +541,12 @@ impl Capture {
         } else {
             // The batch is later than every breaker's latest, so its commit makes each of them
             // durable too: the committer commits its batches in the order written.
-            let Some(written) = self.recorder.write(batch, tokens) else {
+            let file = captures[0].file();
+            debug_assert!(
+                captures.iter().all(|capture| capture.file() == file),
+                "a batch copies the breakers of one file"
+            );
+            let Some(written) = self.recorder.write(file, batch, tokens) else {
                 // Each refused copy took its breaker's changes, which the record its capture holds
                 // does not have, so the breaker's next copy writes every part.
                 for (at, _) in changed {
@@ -1017,6 +1036,7 @@ impl Operation {
                 before.released
             );
             let Some(written) = self.capture.recorder.write(
+                CheckpointFile::Sink(self.capture.key),
                 Batch::of(vec![(
                     CheckpointKey::Sink(self.capture.key),
                     Some(encode("a sink record", &record)),
@@ -1333,6 +1353,7 @@ mod tests {
         assert!(!recorder.covered(token), "a minted token");
         let written = recorder
             .write(
+                super::CheckpointFile::Sink(0),
                 super::Batch::of(vec![(super::CheckpointKey::Sink(0), Some(vec![0]))]),
                 vec![token],
             )

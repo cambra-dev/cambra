@@ -67,7 +67,7 @@ const MORSEL_ROWS_VAR: &str = "CAMBRA_MORSEL_ROWS";
 const DEFAULT_MORSEL_ROWS: usize = 1 << 16;
 
 /// Compile and run `loaded` through the dispatcher, printing its `main` output, durably to the
-/// checkpoint file at `durable` where it is given. Compilation or planning errors, checkpoint
+/// checkpoint directory at `durable` where it is given. Compilation or planning errors, checkpoint
 /// storage that refuses the run, and a refused run return `Err(())`.
 ///
 /// # Panics
@@ -100,7 +100,7 @@ fn run_dispatched(loaded: &LoadedProgram, durable: Option<&Path>) -> Result<(), 
             let storage =
                 crate::interpreter::durability::RedbStorage::create(path).map_err(|failed| {
                     eprintln!(
-                        "error: opening the checkpoint file {}: {failed}",
+                        "error: opening the checkpoint directory {}: {failed}",
                         path.display()
                     );
                 })?;
@@ -763,7 +763,7 @@ pub fn main() {
     let mut dump_snapshot = false;
     let mut durable: Option<String> = None;
 
-    let usage = "Usage: cambra [[--inspect[=PORT]] [--control[=PORT]] | --durable[=]FILE \
+    let usage = "Usage: cambra [[--inspect[=PORT]] [--control[=PORT]] | --durable[=]DIR \
 | --inspect-only[=PORT] | --dump-snapshot] <input_file>\n       cambra check <input_file>\n       cambra --lsp";
     let mut rest = args[1..].iter();
     while let Some(arg) = rest.next() {
@@ -785,7 +785,7 @@ pub fn main() {
             durable = Some(path.to_owned());
         } else if arg == "--durable" {
             let Some(path) = rest.next() else {
-                eprintln!("error: --durable names the checkpoint file");
+                eprintln!("error: --durable names the checkpoint directory");
                 eprintln!("{usage}");
                 std::process::exit(1);
             };

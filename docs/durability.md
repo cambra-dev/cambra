@@ -1025,20 +1025,34 @@ committer's refusal, and a quiescent run waits while a commit or a pass is pendi
 The run writes its records through a `CheckpointCommitter`. The committer takes records in batches,
 each with the tokens of the operations it covers ([Records and tokens](#records-and-tokens)), and
 makes each batch durable whole. Once a commit has made a batch durable, the committer covers the
-batch's tokens (`Tokens`). It commits batches in the order it takes them, so a batch is durable only
-once every earlier batch is. A committer opens once, and every batch it takes carries the fence its
+batch's tokens (`Tokens`). It commits the batches of one file in the order it takes them, so a batch
+is durable only once every earlier batch of its file is. A committer opens once, and every batch it takes carries the fence its
 open answered. A later open of the same storage replaces the fence, and the committer then refuses
 every batch of the earlier open.
 
-The committer writes to a `CheckpointStorage`. Its `write` queues the batch and returns, so no
-operation waits for storage. The commit thread commits when a caller waits for a batch to become
-durable, or once the oldest queued batch has waited `COMMIT_INTERVAL` (10 ms). It then takes every
-batch queued since its last commit, commits them to the storage in one commit, and covers their
-tokens. So every batch becomes durable within the interval, whether or not the run's coordinator
-steps. The storage on disk is a `RedbStorage`: a redb file that keeps the latest record of each key
-and commits the batches of one commit in one write transaction with immediate durability. redb locks
-the file for the process that opens it, so the fence excludes only a `CheckpointCommitter` whose
-storage another `CheckpointCommitter` in the same process opened later.
+The committer writes to a `CheckpointStorage`, which holds its records in files
+(`CheckpointFile`). A store's group writes to one file, named by the store's position in the walk,
+and a breaker in no group writes to a file of its own. Each root's record is in a file of its own,
+so no two groups or roots share a file. A storage commit makes batches of one file durable, so a
+group's batch is durable whole, and the breakers of one file need no order against those of another
+([Checkpoints](#checkpoints)).
+
+The committer's `write` queues the batch in its file's lane and returns, so no operation waits for
+storage. A commit thread commits a lane when a caller waits for one of its batches, or once the
+lane's oldest queued batch has waited `COMMIT_INTERVAL` (10 ms). It then takes every batch queued in
+the lane since its last commit, commits them to the file in one commit, and covers their tokens. So
+every batch becomes durable within the interval, whether or not the run's coordinator steps.
+`COMMIT_THREADS` (4) threads commit different lanes at the same time, and at most one commits a
+lane at a time, so a lane's commits follow the order its batches were written in. A file whose
+commit is slow delays only the releases that rest on its own batches.
+
+The storage on disk is a `RedbStorage`: a directory that holds `run.redb` and one redb file per
+`CheckpointFile`, `group-<n>.redb` or `sink-<i>.redb`. Each record file keeps the latest record of
+each key and commits the batches of one commit in one write transaction with immediate durability.
+The run's file holds the program's digest and the fence and no records, and an open reads the
+records of every file in the directory. redb locks each file for the process that opens it, so the
+fence excludes only a `CheckpointCommitter` whose storage another `CheckpointCommitter` in the same
+process opened later.
 
 ##### Release gates
 
@@ -1281,18 +1295,19 @@ crash keeps what the storage has committed. The test recovers after a crash at a
 points that ends at a run's last step, and at every crash point with `CAMBRA_EVERY_CRASH_POINT=1`.
 It also crashes with each prefix of the queued batches committed. The storage is in memory. With
 every row in one pull, a retaining source and one worker, the test also runs each program over a
-`RedbStorage`, and the recovered process opens a copy of the file taken at the crash point.
+`RedbStorage`, and the recovered process opens a copy of the directory's files taken at the crash
+point.
 
 The command-line test (`tests/it/durable_cli.rs`) runs each program as its own process,
-`cambra --durable=FILE`, which aborts after `CAMBRA_ABORT_AFTER_POINTS` abort points
+`cambra --durable=DIR`, which aborts after `CAMBRA_ABORT_AFTER_POINTS` abort points
 (`durability::abort_point`). An abort point is a package's acknowledgement or a pipeline's finish,
 on any thread, so a crash can land inside a loop over a literal list, where the in-process test has
-no crash point. A second process over the same file recovers the run and must print the answer of
-an uncrashed run, and print nothing where an earlier process recorded sending it. The default suite
-tries the early abort points at one worker and at four, and one deterministic case recovers from a
-transaction's committed record before the answer. `CAMBRA_EVERY_CRASH_POINT=1` tries every early
-point rather than a sample, and the ignored `a_crash_at_every_step_recovers_the_answer` tries every
-point through each run's end.
+no crash point. A second process over the same directory recovers the run and must print the answer
+of an uncrashed run, and print nothing where an earlier process recorded sending it. The default
+suite tries the early abort points at one worker and at four, and one deterministic case recovers
+from a transaction's committed record before the answer. `CAMBRA_EVERY_CRASH_POINT=1` tries every
+early point rather than a sample, and the ignored `a_crash_at_every_step_recovers_the_answer` tries
+every point through each run's end.
 
 
 ### Sinks persist their release
