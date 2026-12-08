@@ -878,11 +878,8 @@ impl TileProducer for LookupProducer {
                 .collect();
             tile.withhold(rows_level, &keep, &withheld);
         }
-        *tile.values_at_mut(self.level) = value;
+        tile.replace_values_at(self.level, value);
         tile.restrict_to(&projection, self.tiling());
-        // Each row now holds its group, which the group's own level can state complete while the
-        // row's key stays unstated (`Tile::state_held_complete`).
-        tile.state_held_complete();
         tile
     }
 
