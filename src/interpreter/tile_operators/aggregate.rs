@@ -1167,11 +1167,15 @@ impl MapAggregateState {
         // group can be present before its member arrives; an empty accumulator contributes no
         // value row, so it contributes no key or terminal flag either. A closed extremum group
         // with no element has no value.
+        #[cfg(debug_assertions)]
+        let mut folding: Vec<&[Value]> = Vec::new();
         entries.retain(|(path, acc)| {
             if kind.is_partial() && acc.rows() == 0 {
                 return false;
             }
             if !complete.contains_path(path) {
+                #[cfg(debug_assertions)]
+                folding.push(path);
                 return false;
             }
             if kind.awaits_first_element(acc) {
@@ -1211,6 +1215,19 @@ impl MapAggregateState {
             } = out.values_at_mut(CurryLevel::new(level))
             {
                 *domain_predicate = stated.predicate.clone();
+            }
+        }
+        // The level statements the output copies close no group it held back: a reader takes a
+        // key stated complete as holding every group beneath it, and a group missing there would
+        // read as absent.
+        #[cfg(debug_assertions)]
+        if let Some(&first) = folding.first() {
+            let stated = out.completion_at(CurryLevel::new(first.len() - 1));
+            for &path in &folding {
+                debug_assert!(
+                    !stated.contains_path(path),
+                    "MapAggregate states complete a group it holds back while it folds: {path:?}"
+                );
             }
         }
         projection.apply(out, tiling)

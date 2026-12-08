@@ -381,14 +381,20 @@ impl Tile {
     /// needs all its cells, including record fields that have yet to arrive.
     ///
     /// An aggregation that is a collection's own codomain is terminal at every key: `MapAggregate`,
-    /// the one producer of one, holds a group back while it still folds
+    /// the only operator that produces one, holds a group back while it still folds
     /// (`src/interpreter/design-operators.md`, "MapAggregate"). An aggregation in a record field
     /// under keys can still fold; a record codomain is read by `is_complete_column`.
     fn whole_at_every_key(&self, keys: usize) -> bool {
         match self {
             Tile::Aggregation { terminal, .. } => {
+                debug_assert_eq!(
+                    terminal.len(),
+                    keys,
+                    "an aggregation under a collection's keys holds one terminal flag per key: \
+                     {self:?}"
+                );
                 debug_assert!(
-                    terminal.len() == keys && terminal.iter().all(|&done| done),
+                    terminal.iter().all(|&done| done),
                     "an aggregation under a collection's keys holds only terminal accumulators: \
                      {self:?}"
                 );
@@ -6745,6 +6751,7 @@ mod tests {
             "an aggregation carries its own completeness, so it answers for what it holds"
         );
     }
+
     /// An accumulator under a collection's keys is terminal: a producer holds a group back while it
     /// folds, so the guard names every held key whole, and a tile holding a group still folding
     /// is refused.
