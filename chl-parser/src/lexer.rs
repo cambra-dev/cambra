@@ -91,6 +91,10 @@ pub enum Token {
     Match,
     #[token("case", priority = 3)]
     Case,
+    /// The body of a `match` arm whose constructor did not build the scrutinee
+    /// (`docs/chl-spec.md`, "4.10 `match` — tag dispatch").
+    #[token("unreachable", priority = 3)]
+    Unreachable,
     // Exceptions (`docs/chl-spec.md`, "Exceptions").
     #[token("raise", priority = 3)]
     Raise,
@@ -284,9 +288,8 @@ pub enum Token {
     LBracket,
     #[token("]")]
     RBracket,
-    /// The postfix unwrap `x!`, and directly after a `]` the proven lookup `c[k]!`
-    /// (`docs/chl-spec.md`, "3.9 Subscript and attribute access"). `!=` lexes as
-    /// one token, so `x! == v` needs the space.
+    /// The postfix unwrap `x!` (`docs/chl-spec.md`, "3.9 Subscript and attribute access").
+    /// `!=` lexes as one token, so `x! == v` needs the space.
     #[token("!")]
     Bang,
     #[token("{")]
@@ -386,6 +389,7 @@ pub const KEYWORDS: &[(&str, Token)] = &[
     ("with", Token::With),
     ("match", Token::Match),
     ("case", Token::Case),
+    ("unreachable", Token::Unreachable),
     ("raise", Token::Raise),
     ("try", Token::Try),
     ("except", Token::Except),
@@ -534,6 +538,7 @@ pub fn highlight_class(token: &Token) -> Option<HighlightClass> {
         | Token::With
         | Token::Match
         | Token::Case
+        | Token::Unreachable
         | Token::Raise
         | Token::Try
         | Token::Except => C::KeywordControl,
@@ -840,6 +845,7 @@ impl fmt::Display for Token {
             Token::With => "with",
             Token::Match => "match",
             Token::Case => "case",
+            Token::Unreachable => "unreachable",
             Token::Raise => "raise",
             Token::Try => "try",
             Token::Except => "except",

@@ -3030,6 +3030,101 @@ fn structural_indexable_values(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::int(expected));
 }
 
+/// `std`'s `values(c)` is the key-to-value function of `c`, and `keys(c)` the collection of its
+/// keys, each at itself.
+#[rstest]
+#[case::list_values("sum(values([1, 2, 3]))", 6)]
+#[case::map_values("sum(values(map([1: 10, 2: 20])))", 30)]
+#[case::list_keys("sum([1 for k in keys([10, 20, 30])])", 3)]
+#[case::box_keys("sum([1 for k in keys(box([4, 5, 6]))])", 3)]
+#[case::map_keys("sum(keys(map([1: 10, 2: 20])))", 3)]
+#[case::set_keys("sum(keys(set([3, 4])))", 7)]
+#[case::generic(indoc! {r#"
+    def total(C, c: C) => Int requires r: Indexable(C), r::Values <: _ |=> Int:
+        sum(values(c))
+    total(map([1: 10, 2: 20])) + total([1, 2])
+"#}, 33)]
+#[case::keys_in_a_definition(indoc! {r#"
+    def count(xs: List(Int)):
+        sum([1 for k in keys(xs)])
+    count(box([4, 5, 6]))
+"#}, 3)]
+// A key `keys(m)` yields is a key of `m`, so the lookup at it is present.
+#[case::lookup_at_a_key(indoc! {r#"
+    m = map([1: 10, 2: 20])
+    total := 0
+    for k in keys(m):
+        total += m[k]!
+    total
+"#}, 30)]
+fn std_keys_and_values(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+/// Whether `std`'s `keys` and `values` reach an instance the root module declares depends on which
+/// instances of an importing module a use may pass, which is not decided (`docs/chl-spec.md`,
+/// "Traits and instances across modules [Decided]"), so the call is refused.
+#[rstest]
+#[case::keys("sum([1 for k in keys(Wrapped::new(box([4, 5])))])")]
+#[case::values("sum(values(Wrapped::new(box([4, 5]))))")]
+fn std_keys_and_values_of_a_nominal_type_are_open(#[case] call: &str) {
+    let declarations = indoc! {"
+        type Wrapped = List(Int)
+        instance Indexable(Wrapped):
+            Values = List(Int)
+            def values(c):
+                c.extract()
+    "};
+    check_compile_error(
+        &format!("{declarations}{call}"),
+        "which instances of a module importing it a use may pass is not decided yet",
+    );
+}
+
+// Gaps in proving a lookup at a key `keys(c)` yields. Each program below answers the value it
+// states; each fails as its `expected` text says.
+
+/// Inside a definition over a map, the key's type names `m` and the lookup's domain names
+/// `values(m)`.
+#[test]
+#[should_panic(expected = "Type mismatch for a value read with no case for `Option::none`")]
+fn std_keys_lookup_gap_in_a_definition() {
+    check_scalar(
+        indoc! {r#"
+            def total(m: Map(Int, Int)):
+                sum([m[k]! for k in keys(m)])
+            total(map([1: 10, 2: 20]))
+        "#},
+        Value::int(30),
+    );
+}
+
+/// A list literal's keys and a lookup in it meet at two key domains, the list's and `UInt`.
+#[test]
+#[should_panic(expected = "Collection domains have no common answer")]
+fn std_keys_lookup_gap_over_a_list() {
+    check_scalar(
+        indoc! {r#"
+            xs = [5, 6, 7]
+            sum([xs[k]! for k in keys(xs)])
+        "#},
+        Value::int(18),
+    );
+}
+
+/// The witness a box's keys carry leaves the A-normalization temporary that names the box.
+#[test]
+#[should_panic(expected = "the bound left its binder's scope without a mediating discharge")]
+fn std_keys_lookup_gap_over_a_box() {
+    check_scalar(
+        indoc! {r#"
+            xs = box([5, 6, 7])
+            sum([xs[k]! for k in keys(xs)])
+        "#},
+        Value::int(18),
+    );
+}
+
 #[rstest]
 #[case::summoned(indoc! {r#"
     f = \x -> x + 1
@@ -3054,7 +3149,7 @@ fn a_diagnostic_prints_a_written_values_call() {
                 ys[int_to_uint(9)]!
             pick([4, 5, 6])
         "#},
-        "expected {‹?1› where Indexable::values(c)[_]! > 4}",
+        "expected {{UInt where 9 == _} where values(c)[_]! > 4}",
     );
 }
 

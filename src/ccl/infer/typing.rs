@@ -268,6 +268,9 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// node-annotation predicate handling in [`emit_node`](super::emit::emit_node).
     fn type_annotation_predicates(&mut self, ty: &mut Type) -> Result<(), LocatedInferError>;
 
+    /// Capture an exact literal collection image in a typed membership predicate.
+    fn materialize_literal_image(&mut self, _pred: &mut Expr) {}
+
     /// Run `f`, which types a refinement predicate of a written type. What the predicate requires
     /// is required wherever the type stands, and it causes nothing
     /// (`src/ccl/design/type-inference.md`, "Capabilities on every expression"). Check records
@@ -584,6 +587,17 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
         None
     }
 
+    /// What a `match` with arms `branches` binds an arm's payload to, where `scrutinee` is the
+    /// read selection its scrutinee yielded; the `match` uses any other selection whole
+    /// ([`crate::ccl::mut_read::selections::Selecting::match_payload`]). Check follows no reads.
+    fn payload_selection(
+        &mut self,
+        _scrutinee: Option<super::selection::Selection>,
+        _branches: &[crate::ccl::Branch],
+    ) -> Option<super::selection::Selection> {
+        None
+    }
+
     /// Run `f`, which emits the body of a `let` of `binding`, with `binding` a copy of
     /// `selection`, the read selection its right-hand side yielded. Check follows no reads.
     fn with_read_copy<R>(
@@ -677,10 +691,6 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// Record that the enclosing function body raises the exception of type `ty` raised at
     /// `site`. Check records nothing.
     fn record_raise(&mut self, _site: NodeId, _ty: &Type) {}
-
-    /// Record that the checked lookup at `site` answers values of type `ty`, which the lookup
-    /// operator must be able to carry as its `some` payload. Check records nothing.
-    fn record_lookup_answer(&mut self, _site: NodeId, _ty: &Type) {}
 
     /// Run `f` as the body of the `try` at `node`, whose clauses catch the types `catches`:
     /// Emit collects what the body causes on a variable of its own, and the exceptions a
@@ -924,6 +934,17 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
         at: &dyn Fn() -> String,
     ) -> Result<(Type, Type), LocatedInferError>;
 
+    /// Read an eliminated collection's domain invariantly, even when its
+    /// values type has not arrived yet.
+    fn as_data_function_at(
+        &mut self,
+        t: &Type,
+        binder: &Name,
+        at: &dyn Fn() -> String,
+    ) -> Result<(Type, Type), LocatedInferError> {
+        self.as_function_at(t, binder, at)
+    }
+
     /// Dual of [`Typing::as_function`], for a node that *provides* a function
     /// shape rather than being consumed at one. Emit records the one-way
     /// `domain ⇒ codomain <: t`, depositing the shape as a lower bound on the
@@ -1068,4 +1089,19 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
         key: &Expr,
         stamped: &Type,
     ) -> Type;
+
+    /// A lookup operand, its key or its collection, in the canonical predicate spelling its
+    /// answer's refinement holds.
+    fn lookup_operand_term(&mut self, operand: &Expr, ty: &Type) -> Expr {
+        use crate::ccl::Duplicate;
+        crate::ccl::ccl_utils::predicate_term(self.solver(), operand)
+            .duplicate()
+            .with_ty(ty.clone())
+    }
+
+    /// Check reads the complete answer, including its membership predicate, since
+    /// subsequent passes may have rewritten the recorded predicate term.
+    fn recorded_lookup_answer(&self, _stamped: &Type) -> Option<Type> {
+        None
+    }
 }

@@ -1027,14 +1027,14 @@ fn a_mismatch_between_dependent_tuples_names_no_minted_binder() {
     assert!(!message.contains("__uncurry"), "{message}");
     assert!(
         message.contains(
-            "expected {(k: {UInt where _ < 2}), ‹the keys of [box([1, 2]), box([3])][k]!›}"
+            "expected {(k: {UInt where _ < 2}), {UInt where _ in keys([box([1, 2]), box([3])][k]!)}}"
         ),
         "{message}"
     );
     assert!(
         message.contains(
-            "found {(k: {UInt where _ < 2}), (k1: ‹the keys of [box([box([1, 2]), box([3])]), \
-             box([box([4])])][k]!›), ‹the keys of"
+            "found {(k: {UInt where _ < 2}), (k1: {UInt where _ in keys([box([box([1, 2]), \
+             box([3])]), box([box([4])])][k]!)}), {UInt where _ in keys("
         ),
         "{message}"
     );

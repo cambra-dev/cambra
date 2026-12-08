@@ -929,7 +929,10 @@ pub(crate) fn zip_pair_ty(f: &Expr, g: &Expr, fun_kind: &FunKind) -> Type {
             // **`⟨id, 𝑔⟩` with `𝑔` reading its input is a dependent pair.** Its first
             // component is the input, so `𝑔`'s codomain reads the first component:
             // `𝐴 ⇒ (𝑥 : 𝐴) × 𝐶(𝑥)`, the type of the pair a lambda over it is eliminated at
-            // (`src/ccl/design/type-inference.md`, "4.8 Dependent tuples").
+            // (`src/ccl/design/type-inference.md`, "4.8 Dependent tuples"). The first component
+            // takes the domain `𝐴` rather than `id`'s codomain, which can read `id`'s own
+            // binder: the function built here binds none, so that reference would dangle. A
+            // lookup into a group-by at a per-row key builds this pair over a key and its group.
             if crate::ccl::ccl_utils::is_builtin(f, Builtin::Id)
                 && let Some(x) = g_name
                 && crate::ccl::subst::references_enclosing_function(c)
@@ -940,7 +943,7 @@ pub(crate) fn zip_pair_ty(f: &Expr, g: &Expr, fun_kind: &FunKind) -> Type {
                     fun_kind: fun_kind.clone(),
                     domain: a.clone(),
                     codomain: Box::new(Type::dep_tuple(vec![
-                        (Some(x.clone()), *b.clone()),
+                        (Some(x.clone()), *a.clone()),
                         (None, second),
                     ])),
                     capabilities: crate::ccl::capabilities::Capabilities::none(),
@@ -2902,20 +2905,20 @@ fn elim_lambda_impl(
             // nothing — so a `match` written for a wider type than the scrutinee
             // was inferred to have is fine, and needs no arms pruned away.
             //
-            // A `match` naming a nominal type's constructors may omit one that inference
-            // proved the scrutinee never carries, and it records that tag in `refuted`
+            // A constructor an `unreachable` arm names has no branch, and inference kept its
+            // tag in `refuted` by proving or requiring that the scrutinee never carries it
             // (`src/ccl/design/type-inference.md`, "Unreachable arms"). The arms then cover
             // every tag the scrutinee carries.
             debug_assert!(
                 variants.iter().all(|(k, _)| {
                     seen_tags.contains(k)
-                        || matches!(k, FieldKey::Name(tag) if refuted.contains(tag))
+                        || matches!(k, FieldKey::Name(tag) if refuted.tags.contains(tag))
                 }),
                 "scrutinee-Case is non-exhaustive: scrutinee tags {:?} are not all \
                  covered by arms {:?} or refuted by inference {:?}",
                 variants.iter().map(|(k, _)| k).collect::<Vec<_>>(),
                 seen_tags,
-                refuted
+                refuted.tags
             );
             let cases = match arms.len() {
                 0 => unreachable!("a scrutinee-Case has at least one branch"),
@@ -4221,7 +4224,7 @@ mod tests {
                 arm("fired", "w", int_ty(), w_plus_1),
                 arm("idle", "a", unit_ty(), lit(0).with_ty(int_ty())),
             ],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         })
         .with_ty(int_ty());
 
@@ -4257,7 +4260,7 @@ mod tests {
                 arm("fired", "w", int_ty(), w_plus_1),
                 arm("idle", "a", unit_ty(), lit(0).with_ty(int_ty())),
             ],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         })
         .with_ty(int_ty());
         let result = run(case).expect("lambda elimination");
@@ -4306,7 +4309,7 @@ mod tests {
                 arm("fired", "w", int_ty(), w_plus_1),
                 arm("idle", "a", unit_ty(), lit(0).with_ty(int_ty())),
             ],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         })
         .with_ty(int_ty());
         let body =
@@ -4364,7 +4367,7 @@ mod tests {
                         .with_ty(Type::Tuple(vec![int_ty(), int_ty()])),
                 ),
             ],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         })
         .with_ty(Type::Tuple(vec![int_ty(), int_ty()]));
 

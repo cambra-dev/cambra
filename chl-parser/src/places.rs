@@ -449,6 +449,7 @@ impl Walk {
             | Expr::Qualified(_)
             | Expr::Summon { .. }
             | Expr::Rest
+            | Expr::Unreachable
             | Expr::Error => {}
             Expr::BinOp { left, right, .. } => {
                 self.expr(left);

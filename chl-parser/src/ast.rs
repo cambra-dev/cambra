@@ -1187,25 +1187,22 @@ pub enum Expr {
         causes: Box<Clause<TraitType>>,
     },
 
-    /// Subscript: the **checked** form `target[index]`, or the proven form
-    /// `target[index]!` — **collection lookup only**. Projecting a product is a
-    /// different operation and has its own spelling, [`Expr::Attribute`].
-    ///
-    /// The two subscript forms are one syntactic form because they are one operation —
-    /// evaluate a finite function at a point — differing only in what happens when the
-    /// point may be absent. `checked` yields `Option(V)` and always type-checks; the
-    /// proven form yields `V` and requires the index's presence to be *provable*
-    /// (`docs/chl-spec.md`, "3.9 Subscript and attribute access").
+    /// `target[index]` looks up a key in a collection and returns an `Option`.
+    /// Product projection uses [`Expr::Attribute`].
     Subscript {
         target: Box<Spanned<Expr>>,
         index: Box<Spanned<Expr>>,
-        checked: bool,
     },
 
     /// Unwrap: `target!` — the payload of an `Option` proven to be `Option::some`
-    /// (`docs/chl-spec.md`, "Subscript and unwrap syntax \[Decided\]"). `c[k]!` directly
-    /// after a subscript is the proven lookup [`Expr::Subscript`] instead.
+    /// (`docs/chl-spec.md`, "Subscript and unwrap syntax \[Decided\]"). The target of
+    /// `c[k]!` is an [`Expr::Subscript`].
     Unwrap(Box<Spanned<Expr>>),
+
+    /// `unreachable`: the body of a `match` arm whose constructor did not build the scrutinee
+    /// (`docs/chl-spec.md`, "4.10 `match` — tag dispatch"). Lowering accepts it only as the
+    /// whole body of an arm.
+    Unreachable,
 
     /// Attribute access: `target.attr` — a record field by **name** (`r.age`) or a
     /// tuple position by **index** (`t.0`, whose digits are held here verbatim).
@@ -1332,6 +1329,10 @@ impl Expr {
         match self {
             Expr::Attribute { target, .. } | Expr::Subscript { target, .. } => {
                 target.node.path_root()
+            }
+            // `c[k]!` unwraps the entry its index reads, a step of the same path.
+            Expr::Unwrap(index) if matches!(index.node, Expr::Subscript { .. }) => {
+                index.node.path_root()
             }
             other => other,
         }
@@ -1639,25 +1640,27 @@ pub fn check_write_spelling(
     let mut node = path;
     let mut last = true;
     loop {
-        match &node.node {
+        let (target, proven) = match &node.node {
             Expr::Attribute { target, .. } => {
                 node = target;
                 last = false;
+                continue;
             }
-            Expr::Subscript {
-                target, checked, ..
-            } => {
-                let proven = !*checked;
-                match (last, form, proven) {
-                    (false, _, false) => return Err((node.span, PAST)),
-                    (true, WriteForm::Compound, false) => return Err((node.span, COMPOUND)),
-                    (true, WriteForm::Assign, true) => return Err((node.span, ASSIGN)),
-                    _ => {}
-                }
-                node = target;
-                last = false;
-            }
+            Expr::Subscript { target, .. } => (target, false),
+            // `c[k]!` unwraps the entry the index reads.
+            Expr::Unwrap(index) => match &index.node {
+                Expr::Subscript { target, .. } => (target, true),
+                _ => return Ok(()),
+            },
             _ => return Ok(()),
+        };
+        match (last, form, proven) {
+            (false, _, false) => return Err((node.span, PAST)),
+            (true, WriteForm::Compound, false) => return Err((node.span, COMPOUND)),
+            (true, WriteForm::Assign, true) => return Err((node.span, ASSIGN)),
+            _ => {}
         }
+        node = target;
+        last = false;
     }
 }

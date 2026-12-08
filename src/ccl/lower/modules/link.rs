@@ -488,12 +488,21 @@ pub(super) fn resolve_owners(
             ),
         };
         // A member the module declares, spelled alone, has the home of the run it is a
-        // member of.
-        names
-            .iter()
-            .find(|(spelling, _)| spelling.split_first().is_some_and(|(_, r)| r.is_empty()))
-            .and_then(|(_, binder)| binder.home().cloned())
-            .map(Owner::Home)
+        // member of. A `use` name of an import is spelled alone too, and has its shared
+        // import's home ([`use_names`]), so it says nothing about the run.
+        let mut homes = names.iter().filter_map(|(spelling, binder)| {
+            let alone = spelling.split_first().is_some_and(|(_, r)| r.is_empty());
+            match binder.home() {
+                Some(home @ Home::Run(_)) if alone => Some(home),
+                _ => None,
+            }
+        });
+        let home = homes.next()?.clone();
+        debug_assert!(
+            homes.all(|other| *other == home),
+            "every member a run declares has the run's home, `{home}`"
+        );
+        Some(Owner::Home(home))
     });
 }
 

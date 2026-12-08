@@ -470,6 +470,46 @@ fn test_value_case_arms_sharing_a_domain_base(#[case] code: &str, #[case] expect
     check_scalar(code, expected);
 }
 
+/// Arms holding boxed collections as values. Realization erases only the `box`es that introduce
+/// an arm's keys, and a value keeps its `box` and its sum, which the site's value type states
+/// (`src/ccl/design/type-inference.md`, "Which `Case` a site realizes, and what a leg
+/// instantiates").
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::values_of_different_lengths(
+    indoc! {r#"
+        def pick(c: Bool):
+            if c:
+                box([box([1])])
+            else:
+                box([box([1, 2]), box([3])])
+        sum([sum(v) for v in pick(1 == 2)])"#},
+    6
+)]
+#[case::values_of_one_length(
+    indoc! {r#"
+        def pick(c: Bool):
+            if c:
+                box([box([1])])
+            else:
+                box([box([2]), box([3])])
+        sum([sum(v) for v in pick(1 == 2)])"#},
+    5
+)]
+#[case::values_from_const(
+    indoc! {r#"
+        c: Bool = True
+        sum([sum(v) for v in (box([box([1]) for x in [1, 2]]) if c else box([box([1, 2]) for x in [1]]))])"#},
+    2
+)]
+#[case::arms_looked_up_in_maps(
+    "sum(map([1: box([1])])[1]! if 1 == 1 else map([1: box([1, 2])])[1]!)",
+    1
+)]
+fn arms_holding_boxed_collections(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
 // A conditional collection used directly as the program result: the tagged
 // union tile carries exactly the selected arm (the other variant is empty).
 #[rstest]

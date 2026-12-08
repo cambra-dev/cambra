@@ -1904,12 +1904,14 @@ fn lower_expr_inner(
             let items: Result<Vec<_>, _> = elts.iter().map(|e| lower_expr(e, ctx)).collect();
             Ok(Expr::tuple(items?))
         }
-        ChlExpr::Subscript {
-            target,
-            index,
-            checked,
-        } => lower_subscript(target, index, *checked, expr.span, ctx),
+        ChlExpr::Subscript { target, index } => lower_subscript(target, index, expr.span, ctx),
         ChlExpr::Unwrap(target) => nominal::lower_unwrap(target, expr.span, ctx),
+        // `lower_match_over` takes an arm whose whole body is `unreachable` before lowering
+        // it, so this is any other position.
+        ChlExpr::Unreachable => Err(LoweringError::unsupported(
+            expr.span,
+            "`unreachable` is accepted only as the whole body of a `match` arm",
+        )),
         // Record value `(name=expr, ...)`. Lowered to a `Record` constructor:
         // `(x=1, y="foo")` becomes `Record([("x", Lit(1)), ("y", Lit("foo"))])`.
         ChlExpr::Record(fields) => {
@@ -2086,7 +2088,7 @@ fn lower_expr_inner(
                         body: false_arm,
                     },
                 ],
-                refuted: Vec::new(),
+                refuted: Default::default(),
             }))
         }
         // `target << value` — feed into a deferred output.

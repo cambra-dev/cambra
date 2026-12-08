@@ -338,9 +338,6 @@ pub enum InferError {
     /// is not a collection, which the compiler does not carry as an exception yet
     /// ([`crate::ccl::capabilities::uncompiled_exception_part`]).
     ExceptionHoldsAFunction { ty: String },
-    /// A checked lookup whose value, of type `value`, holds a collection, which the lookup
-    /// operator does not carry as its `some` payload yet.
-    LookupAnswerHoldsACollection { value: Box<Type> },
     /// A function returning a function that has `item`, which names a variable the
     /// returning function binds.
     EscapesItsVariable { item: String, every: bool },
@@ -528,10 +525,14 @@ pub enum InferError {
     },
     /// The expression kind is not yet handled by this inference pass.
     Unsupported(String),
-    /// A `match` over a value of a nominal type `ty` with no arm for the constructors `ctors`,
-    /// whose arms the value's refinement does not rule out (`src/ccl/design/type-inference.md`,
-    /// "Unreachable arms").
+    /// A `match` over a value of a nominal type `ty` with no arm for the constructors `ctors`
+    /// (`src/ccl/design/type-inference.md`, "Unreachable arms").
     UnhandledConstructors { ty: String, ctors: Vec<String> },
+    /// A `match` over a value of a nominal type `ty` whose `unreachable` arms state that the
+    /// constructors `ctors` did not build it, where no fact in scope proves it and the type's
+    /// values do not state their constructor (`src/ccl/design/type-inference.md`, "Unreachable
+    /// arms").
+    UnprovenUnreachableArms { ty: String, ctors: Vec<String> },
     /// A [`crate::ccl::TypedExprNode::Case`] with no branches was encountered.
     ///
     /// Lowering never produces a 0-branch `Case`; this indicates a malformed
@@ -1096,7 +1097,6 @@ impl InferError {
                 accepted.iter_mut().for_each(&mut each);
             }
             InferError::LookupPositionsNotComparable { collection, .. } => each(collection),
-            InferError::LookupAnswerHoldsACollection { value } => each(value),
             InferError::CollectionsNotComparable { collections, .. } => {
                 collections.iter_mut().for_each(&mut each)
             }
@@ -1154,6 +1154,7 @@ impl InferError {
             | InferError::Place { .. }
             | InferError::EmptyCase { .. }
             | InferError::UnhandledConstructors { .. }
+            | InferError::UnprovenUnreachableArms { .. }
             | InferError::UnresolvedHole { .. }
             | InferError::UnresolvedBoundedHole { .. }
             | InferError::UnresolvedInfer { .. }
@@ -1634,21 +1635,20 @@ fn product_keying_hint(expected: &Type, found: &Type) -> Option<&'static str> {
     }
 }
 
-/// The hint for an application whose **domain is a `Map`'s** and whose argument
-/// cannot be shown to lie in it — i.e. an attempted lookup.
+/// The hint for a key that cannot be shown to lie in a `Map`'s domain: an attempted lookup.
 ///
 /// A collection's domain is not a type an ordinary value inhabits: a `Map`'s is that
-/// collection's own present-key domain. So a bare `Int` index, literal or not, fails
-/// the edge — and the raw mismatch reads as an internal confusion rather than as what it
-/// is, a lookup whose proof obligation cannot be discharged. An `Array(3, 𝑇)`'s range
-/// domain `0..3` is left to its own message, which already says it wanted an index in the
-/// range. Named here rather than at the subscript form because `c[k]!` lowers to
-/// exactly the application `c(k)`, so the diagnosis has to be type-directed to cover both
-/// spellings.
+/// collection's own present-key domain. So a bare `Int` key, literal or not, fails the edge, and
+/// the raw mismatch reads as an internal confusion rather than as what it is, a lookup whose
+/// proof obligation cannot be discharged. An `Array(3, 𝑇)`'s range domain `0..3` is left to its
+/// own message, which already says it wanted an index in the range. Two forms raise the edge, so
+/// the diagnosis is type-directed rather than attached to either: an application `c(k)` relates
+/// its argument to the domain, and `c[k]!` relates the key to it through the checked lookup's
+/// refinement.
 ///
-/// The proven/checked operator pair this points at is specified in `docs/chl-spec.md`,
-/// "3.9 Subscript and attribute access"; the discharge it rests on is
-/// `src/ccl/design/collections.md`, "Lookup: membership discharge".
+/// The checked subscript is specified in `docs/chl-spec.md`, "3.9 Subscript and attribute
+/// access". The proof for unwrapping its result is described in `src/ccl/design/collections.md`,
+/// "The checked lookup's refinement".
 fn undischarged_index_hint(
     type_a: &Type,
     type_b: &Type,
@@ -1688,9 +1688,8 @@ fn undischarged_index_hint(
     }
     Some(format!(
         "hint: `{}` is not known to lie in the collection's domain `{}`, so this lookup is \
-         not provably total. A proven lookup needs an index whose type carries that proof \
-         (one drawn from the collection itself); write `c[k]` for the checked form, which \
-         answers `some(v)`/`none` for any key.",
+         not provably total. The key's type or an enclosing guard can establish membership. \
+         Write `c[k]` to get `some(v)` or `none` for any key.",
         w.ty(index),
         w.ty(domain)
     ))
@@ -1844,12 +1843,6 @@ impl std::fmt::Debug for InferError {
             InferError::ExceptionHoldsAFunction { ty } => write!(
                 f,
                 "an exception of type `{ty}`, which holds a function, is not compiled yet"
-            ),
-            InferError::LookupAnswerHoldsACollection { value } => write!(
-                f,
-                "a checked lookup whose value has type `{}`, which holds a collection, is not \
-                 compiled yet",
-                w.ty(&crate::ccl::ccl_utils::strip_refinements(value))
             ),
             InferError::ExceptTakesPart { clause, raised } => write!(
                 f,
@@ -2364,9 +2357,15 @@ impl std::fmt::Debug for InferError {
             }
             InferError::UnhandledConstructors { ty, ctors } => write!(
                 f,
-                "`match` over `{ty}` has no arm for {}, and nothing proves the matched value was \
-                 not built by it; each constructor is handled by an arm, or `case _:` covers the \
-                 rest",
+                "`match` over `{ty}` has no arm for {}; each constructor is handled by an arm, \
+                 `case _:` covers the rest, or an arm whose body is `unreachable` states that the \
+                 constructor did not build the matched value",
+                ctors.join(", ")
+            ),
+            InferError::UnprovenUnreachableArms { ty, ctors } => write!(
+                f,
+                "`match` over `{ty}` states that {} did not build the matched value, and nothing \
+                 in scope proves it",
                 ctors.join(", ")
             ),
             InferError::UnresolvedHole { .. } => {
@@ -4144,7 +4143,7 @@ fn exclusive_borrows(
                 body,
             } => {
                 if indexed {
-                    scope.push_let(binding, bound_expr);
+                    scope.push_let(binding, Some(bound_expr));
                     *pushed += 1;
                 }
                 parts(body, scope, indexed, pushed)
@@ -4396,7 +4395,7 @@ fn visit_statements(
         // The parts' regions name earlier parts' values, all bound at the statement.
         let pushed = if indexed { parts.len() } else { 0 };
         for (binding, part) in parts.iter().take(pushed) {
-            scope.push_let(binding, part);
+            scope.push_let(binding, Some(part));
         }
         check_statement(&parts, statement, reads, errors, scope, storage);
         for _ in 0..pushed {
@@ -6978,7 +6977,7 @@ mod tests {
                     ),
                 ),
             }],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         });
         let ty = infer(&mut expr, &mut ctx).unwrap();
         assert_eq!(ty, Type::Base(BaseType::Int));
@@ -7004,7 +7003,7 @@ mod tests {
                     ),
                 ),
             }],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         });
         let ty = infer(&mut expr, &mut ctx).unwrap();
         // TODO: pinned on `^+`: the arm's type records the sum, with `x` discharged to its
@@ -7031,7 +7030,7 @@ mod tests {
                     body: Expr::lit(Lit::int(2)),
                 },
             ],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         });
         let ty = infer(&mut expr, &mut ctx).unwrap();
         assert_eq!(ty, Type::Base(BaseType::Int));
@@ -7044,7 +7043,7 @@ mod tests {
         let mut expr = Expr::new(TypedExprNode::Case {
             scrutinee: None,
             branches: vec![],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         });
         assert!(matches!(
             infer_bare(&mut expr, &mut ctx),
@@ -7679,7 +7678,7 @@ mod tests {
             undischarged_index_hint(&key_domain, &Type::Base(BaseType::Int), &Default::default())
                 .expect("a bare index against a present-key domain is an undischarged lookup");
         assert!(
-            hint.contains("write `c[k]` for the checked"),
+            hint.contains("Write `c[k]` to get `some(v)` or `none`"),
             "the hint names the checked form: {hint}"
         );
 

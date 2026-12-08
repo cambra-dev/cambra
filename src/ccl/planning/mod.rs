@@ -164,7 +164,61 @@ pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result
     // point-free chain heads planning leaves, so it needs the identities and nested compositions
     // the last `simplify` removes.
     projection_pruning::run(&mut expr);
+    realize_same_values(&mut expr, instances);
     Ok(expr)
+}
+
+/// A same-value predicate (`≡`) can remain in the types after refinement erasure. Planning lifts
+/// some of those predicates into the executable term, where each becomes `==`. Only a lifted one
+/// compares at run time, so a held predicate requires no `Equatable` instance.
+fn realize_same_values(expr: &mut Expr, instances: &InstanceTable) {
+    crate::util::ensure_sufficient_stack(|| realize_same_value_node(expr, instances))
+}
+
+fn realize_same_value_node(expr: &mut Expr, instances: &InstanceTable) {
+    use crate::ccl::infer::solver::{
+        Solver,
+        traits::{StdTrait, entailed},
+    };
+    use crate::ccl::{BinOpKind, CompareKind, ty::TraitRequirement};
+    expr.walk_children_mut(|child| realize_same_values(child, instances));
+    let same = BinOpKind::Compare(CompareKind::SameValue);
+    let args = match &expr.node {
+        TypedExprNode::Builtin(Builtin::BinOp(op)) if *op == same => {
+            match expr.ty.domain().map(|t| t.peel_refinements().clone()) {
+                Some(Type::Tuple(args)) if args.len() == 2 => args,
+                _ => panic!("a same-value builtin lifted to execution has no operand pair"),
+            }
+        }
+        TypedExprNode::BinOp {
+            left, op, right, ..
+        } if *op == same => vec![left.ty.clone(), right.ty.clone()],
+        _ => return,
+    };
+    let requirement = TraitRequirement {
+        trait_: instances.std_trait(StdTrait::Equatable),
+        args,
+        terms: Vec::new(),
+        effect_assoc: Vec::new(),
+        assoc: Vec::new(),
+        binders: Vec::new(),
+        at: None,
+    };
+    // A lifted `≡` compares its operands because the program compares them, and inference
+    // requires `Equatable` wherever a program compares values.
+    assert!(
+        entailed(&mut Solver::new(), &requirement, &[], instances),
+        "a same-value predicate lifted to execution compares {} with {}, which no `Equatable` \
+         instance accepts",
+        requirement.args[0],
+        requirement.args[1]
+    );
+    match &mut expr.node {
+        TypedExprNode::Builtin(Builtin::BinOp(op)) | TypedExprNode::BinOp { op, .. } => {
+            *op = same.logical_form()
+        }
+        _ => unreachable!("matched a same-value predicate"),
+    }
 }
 
 /// The phases of planning, in the order [`run`] runs them on the program.
@@ -650,6 +704,49 @@ mod tests {
     // test-helper `compose` (`Expr::compose`) explicitly so it wins over the
     // glob and the two don't clash.
     use super::test_helpers::compose;
+
+    fn same_value_builtin(ty: Type) -> Expr {
+        Expr::builtin(Builtin::BinOp(BinOpKind::Compare(CompareKind::SameValue))).with_ty(
+            Type::fun(
+                Type::Tuple(vec![ty.clone(), ty]),
+                Type::Base(BaseType::Bool),
+            ),
+        )
+    }
+
+    #[test]
+    fn a_lifted_same_value_predicate_becomes_equality() {
+        let mut scalar = same_value_builtin(int_ty());
+        realize_same_values(&mut scalar, &crate::ccl::lower::std_instances());
+        let eq = BinOpKind::Compare(CompareKind::Equals);
+        assert!(matches!(scalar.node, TypedExprNode::Builtin(Builtin::BinOp(op)) if op == eq));
+    }
+
+    #[test]
+    #[should_panic(expected = "which no `Equatable` instance accepts")]
+    fn a_lifted_same_value_predicate_over_incomparable_operands_is_a_compiler_bug() {
+        let mut function = same_value_builtin(fun_ty(int_ty(), int_ty()));
+        realize_same_values(&mut function, &crate::ccl::lower::std_instances());
+    }
+
+    #[test]
+    fn a_held_same_value_predicate_does_not_require_runtime_equality() {
+        use crate::ccl::Refinement;
+        let ty = fun_ty(int_ty(), int_ty());
+        let same = BinOpKind::Compare(CompareKind::SameValue);
+        let predicate = Expr::binop(
+            Expr::var(Name::elem()).with_ty(ty.clone()),
+            same,
+            Expr::var("f").with_ty(ty.clone()),
+        )
+        .with_ty(Type::Base(BaseType::Bool));
+        let mut holder =
+            Expr::var("f").with_ty(Type::refined_one(ty, Refinement::born(Rc::new(predicate))));
+        realize_same_values(&mut holder, &crate::ccl::lower::std_instances());
+        assert!(
+            matches!(holder.ty.refinements()[0].predicate.node, TypedExprNode::BinOp { op, .. } if op == same)
+        );
+    }
 
     #[test]
     fn test_is_function_of_single_tuple_arm_on_projection() {

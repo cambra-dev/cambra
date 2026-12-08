@@ -2482,6 +2482,10 @@ impl Interp {
                 place.path.push(ValueProjection::Index(self.eval(index)?));
                 Ok((name, Slot::Mut(place)))
             }
+            // `c[k]!` names the entry `c[k]` reads; `write_spelling` checks the `!`.
+            Expr::Unwrap(index) if matches!(index.node, Expr::Subscript { .. }) => {
+                self.eval_place_path(index)
+            }
             _ => err("a projected write must name a place variable"),
         }
     }
@@ -3377,14 +3381,8 @@ impl Interp {
                 Ok(Value::Record(fields))
             }
 
-            // `c[k]!` is the entry at `k`; the checked `c[k]` answers `Option::some(v)` for an
-            // entry and `Option::none` where there is none (`docs/chl-spec.md`, "3.9 Subscript
-            // and attribute access").
-            Expr::Subscript {
-                target,
-                index,
-                checked,
-            } => {
+            // `c[k]` answers `Option::some(v)` for an entry and `Option::none` for an absent key.
+            Expr::Subscript { target, index } => {
                 let t = self.eval(target)?;
                 let k = self.eval(index)?;
                 if any_pending([&t, &k]) {
@@ -3400,20 +3398,15 @@ impl Interp {
                 match t {
                     Value::Collection(c) => {
                         let found = c.entries().iter().find(|(key, _)| *key == k);
-                        match (found, *checked) {
-                            (Some((_, v)), false) => Ok(v.clone()),
-                            (None, false) => err(format!("no entry at key {k}")),
-                            (Some((_, v)), true) => Ok(Value::Nominal {
-                                ty: OPTION.to_string(),
-                                ctor: "some".to_string(),
-                                payload: Box::new(v.clone()),
-                            }),
-                            (None, true) => Ok(Value::Nominal {
-                                ty: OPTION.to_string(),
-                                ctor: "none".to_string(),
-                                payload: Box::new(Value::Unit),
-                            }),
-                        }
+                        let (ctor, payload) = match found {
+                            Some((_, value)) => ("some", value.clone()),
+                            None => ("none", Value::Unit),
+                        };
+                        Ok(Value::Nominal {
+                            ty: OPTION.to_string(),
+                            ctor: ctor.to_string(),
+                            payload: Box::new(payload),
+                        })
                     }
                     Value::Record(_) => {
                         err("a subscript of a product is not defined; use a projection")
@@ -4517,7 +4510,7 @@ mod tests {
                 def values(c):
                     c.extract()
             w = Wrapped::new(box([4, 5]))
-            out << (w[1] == Option::some(5))
+            out << (w[1] == Option::some(5) and w[1]! == 5 and (w[1])! == 5)
         "#});
         assert_eq!(v.to_string(), "[(): true]");
     }

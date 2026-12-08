@@ -930,7 +930,7 @@ fn lower_for_body_stmt(
                 Expr::new(TypedExprNode::Case {
                     scrutinee: None,
                     branches: out_branches,
-                    refuted: Vec::new(),
+                    refuted: Default::default(),
                 }),
                 stmt.span,
             ))
@@ -2011,7 +2011,7 @@ fn build_loop_if_case(
         Expr::new(TypedExprNode::Case {
             scrutinee: None,
             branches: out,
-            refuted: Vec::new(),
+            refuted: Default::default(),
         }),
         stmt_span,
     ))

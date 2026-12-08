@@ -276,9 +276,9 @@ fn emit_node_inner(
 
         // Builtins with a polymorphic signature (shared type variables across positions) live
         // in the `OperatorSchemes` registry, and each use site instantiates a fresh copy:
-        // `Box`, `CollectionContains`, `Uncurry`, `FinalOrDefault`, `CtorIs`, `CtorPayload`, the
-        // two `get_prev_*` causal accessors, and `AwaitFinal`. All other builtins arrive
-        // pre-stamped from lowering and are converted in place.
+        // `Box`, `CollectionContains`, `Uncurry`, `FinalOrDefault`, `CtorIs`, `CtorPayload`,
+        // `MapDomain`, the two `get_prev_*` causal accessors, and `AwaitFinal`. All other
+        // builtins arrive pre-stamped from lowering and are converted in place.
         TypedExprNode::Builtin(b) => {
             if let Some(scheme) = ctx.schemes.builtin(&mut ctx.solver, b.clone()) {
                 // Through [`Typing::instantiate`], which stamps the *use site's*
@@ -318,6 +318,10 @@ fn emit_node_inner(
         // Cast: rebuild `value`'s function type with `target`'s domain refinements.
         // See [`emit_cast`] (shared with `check_node`).
         TypedExprNode::Cast { value, target } => emit_cast(value, target, ctx)?,
+        TypedExprNode::Member { key, .. } => {
+            ctx.subexpr(key)?;
+            Type::Base(BaseType::Bool)
+        }
         TypedExprNode::Apply { function, argument } => emit_apply(function, argument, ctx)?,
 
         // Scheme-based rules: the dispatcher looks up the op's scheme and hands it to the
@@ -1018,6 +1022,9 @@ fn emit_bare_predicate<C: Typing>(
                     "refinement predicate".to_string()
                 })
             });
+        if typed.is_ok() {
+            ctx.materialize_literal_image(pred);
+        }
     });
     typed
 }
@@ -1744,7 +1751,14 @@ pub(super) fn emit_apply<C: Typing>(
                 };
             }
         }
-        (emit_function(function, ctx)?, arg_ty)
+        let fn_ty = if reads
+            && let Some(fact) = super::solver::smt::application_argument_fact(function, argument)
+        {
+            ctx.assuming(vec![fact], |ctx| emit_function(function, ctx))?
+        } else {
+            emit_function(function, ctx)?
+        };
+        (fn_ty, arg_ty)
     };
     if ctx.reads_argument_lists() {
         call_arity(function, &fn_ty, list)?;
@@ -2060,10 +2074,9 @@ fn emit_lookup_checked<C: Typing>(
     let view = crate::ccl::subst::Subst::eliminating(std::rc::Rc::new(term))
         .apply_type_in(ctx.solver(), collection);
     let binder = Name::fresh("__key");
-    let (_keys, codomain) =
-        ctx.as_function_at(&view, &binder, &|| "checked lookup collection".to_string())?;
+    let (keys, codomain) =
+        ctx.as_data_function_at(&view, &binder, &|| "checked lookup collection".to_string())?;
     let at_key = ctx.keyed_value_at(&codomain, Some(&binder), key, &function.ty);
-    ctx.record_lookup_answer(function.node_id(), &at_key);
     ctx.require_trait(
         Trait::lookup_key(),
         function.node_id(),
@@ -2071,17 +2084,22 @@ fn emit_lookup_checked<C: Typing>(
         None,
         &|| "checked lookup key".to_string(),
     )?;
-    // `Option(V)` requires `Equatable(V, V)`, which no constructor call checks here (`std`'s
-    // `type Option(T) requires Equatable(T, T)`, `stdlib/src/std.cambra`).
-    ctx.require_trait(
-        ctx.std_trait(StdTrait::Equatable),
-        function.node_id(),
-        &[&at_key, &at_key],
-        None,
-        &|| "the value a checked lookup answers".to_string(),
-    )?;
     let option = stamped_option(&function.ty);
-    let result = Type::option_of(&option, at_key);
+    let result = if let Some(answer) = ctx.recorded_lookup_answer(&function.ty) {
+        answer
+    } else {
+        let _g = crate::ccl::provenance::enter(
+            function.node_id(),
+            "infer.lookup_checked",
+            crate::ccl::provenance::Nature::Machinery,
+        );
+        let term = ctx.lookup_operand_term(key, key_ty);
+        let collection = ctx.lookup_operand_term(values, &values.ty);
+        let refinement = crate::ccl::nominal::lookup_checked_refinement(
+            term, collection, keys, view, &option, &at_key,
+        );
+        Type::refined_one(Type::option_of(&option, at_key), refinement)
+    };
     // Stamp the builtin with the concrete instance at this site so later
     // passes read a consistent type off the node. The domain is the pair the operator is
     // applied to, which is what op-conversion reads to size its output.
@@ -2597,6 +2615,9 @@ pub(super) fn emit_binop<C: Typing>(
     let right_ty = emit_value_read(right, ctx)?;
     let at = || crate::ccl::chl_print::chl_operator(&op);
     match sig {
+        // The producer and its binding already relate the operand types.
+        // Stating their identity must not draw a new equality requirement.
+        OpSignature::SameValue => Ok((prim(BaseType::Bool), CallObligation::default())),
         OpSignature::Scheme(scheme, refinement) => {
             let result = apply_binary_scheme(ctx, scheme, &left_ty, &right_ty, &at)?;
             let ty = refine_scheme_result(
@@ -2635,6 +2656,7 @@ pub(super) fn emit_unary<C: Typing>(
         UnaryOpKind::NotRefined => "`^not`".to_string(),
     };
     match sig {
+        OpSignature::SameValue => unreachable!("the same-value judgment is binary"),
         OpSignature::Scheme(scheme, refinement) => {
             let result = apply_unary_scheme(ctx, scheme, &inner_ty, &at)?;
             let ty = refine_scheme_result(
@@ -4208,7 +4230,7 @@ pub(super) fn emit_list<C: Typing>(
 pub(super) fn emit_case<C: Typing>(
     mut scrutinee: Option<&mut Expr>,
     branches: &mut [Branch],
-    refuted: &mut Vec<Label>,
+    refuted: &mut crate::ccl::Refuted,
     label: &str,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
@@ -4249,8 +4271,14 @@ pub(super) fn emit_case<C: Typing>(
         std::rc::Rc<crate::ccl::nominal::NominalDecl>,
         Vec<Type>,
     )> = None;
+    // The read selection an arm's payload copies (`super::selection`).
+    let mut payload = None;
     if let (Some(scrut), Some(decl)) = (scrutinee.as_deref_mut(), nominal) {
-        let args = emit_nominal_scrutinee(scrut, &decl, branches, refuted, ctx)?;
+        ctx.take_selection_from(scrut.node_id());
+        let args = emit_nominal_scrutinee(scrut, &decl, branches, refuted, ctx);
+        let selection = ctx.taken_selection();
+        let args = args?;
+        payload = ctx.payload_selection(selection, branches);
         matched = Some((scrut.clone_preserving_ids(), decl, args));
     } else if let Some(scrut) = scrutinee {
         let scrut_ty = emit_value_read(scrut, ctx)?;
@@ -4326,6 +4354,10 @@ pub(super) fn emit_case<C: Typing>(
             .pattern
             .as_ref()
             .map(|p| (p.binding.name.clone(), p.binding.ty.clone()));
+        let copy = payload
+            .as_ref()
+            .and(b.pattern.as_ref())
+            .map(|p| p.binding.clone_preserving_ids());
         let facts = match (&matched, &b.pattern) {
             (Some((scrut, decl, args)), Some(p)) => {
                 let PatternHead::Constructor { ctor, .. } = &p.head else {
@@ -4360,11 +4392,15 @@ pub(super) fn emit_case<C: Typing>(
             }
             None => emit_case_branch(b, ctx),
         };
-        let body_ty = ctx.in_arm(case, arm, |ctx| {
+        let emit_branch = |ctx: &mut C| {
             ctx.assuming(facts, |ctx| match narrowing {
                 Some((root, refinements)) => ctx.narrowing(&root, refinements, emit_arm),
                 None => emit_arm(ctx),
             })
+        };
+        let body_ty = ctx.in_arm(case, arm, |ctx| match copy {
+            Some(binding) => ctx.with_read_copy(&binding, payload.clone(), emit_branch),
+            None => emit_branch(ctx),
         })?;
         ctx.require_sub(&body_ty, &result_ty, &|| "this branch".to_string())?;
     }
@@ -4424,11 +4460,11 @@ fn arm_facts_recording(scrut: &Expr) -> crate::ccl::provenance::RecordingGuard {
 }
 
 /// What a `match` over `scrut`, a value of the nominal type `decl`, states of its result: the
-/// disjunction over its arms of the arm's facts and `__elem == body`, the binder of the arm's
+/// disjunction over its arms of the arm's facts and `__elem ≡ body`, the binder of the arm's
 /// pattern read as the payload it binds (`src/ccl/design/type-inference.md`, "Arm facts").
 /// For `unwrap_or`'s `match 𝑝.0 { Option::some(𝑣) → 𝑣; Option::none → 𝑝.1 }` it is
-/// `(𝑝.0 ▷ ctor_is(Option::some) and __elem == 𝑝.0 ▷ ctor_payload(Option::some)) or
-/// (𝑝.0 ▷ ctor_is(Option::none) and __elem == 𝑝.1)`.
+/// `(𝑝.0 ▷ ctor_is(Option::some) and __elem ≡ 𝑝.0 ▷ ctor_payload(Option::some)) or
+/// (𝑝.0 ▷ ctor_is(Option::none) and __elem ≡ 𝑝.1)`.
 ///
 /// `None` when a type may not state some arm's body ([`type_may_state`]): copying an arbitrary
 /// body into a type would copy a program into it, and a type may not state an arm that writes or
@@ -4501,7 +4537,7 @@ fn derived_case_refinement(
         }
         let mut conjuncts = facts;
         conjuncts.push(
-            Expr::binop(elem(), BinOpKind::Compare(CompareKind::Equals), body)
+            Expr::binop(elem(), BinOpKind::Compare(CompareKind::SameValue), body)
                 .with_ty(bool_ty.clone()),
         );
         let disjunct = conjuncts
@@ -4530,47 +4566,107 @@ fn emit_nominal_scrutinee<C: Typing>(
     scrut: &mut Expr,
     decl: &std::rc::Rc<crate::ccl::nominal::NominalDecl>,
     branches: &mut [Branch],
-    refuted: &mut Vec<Label>,
+    refuted: &mut crate::ccl::Refuted,
     ctx: &mut C,
 ) -> Result<Vec<Type>, LocatedInferError> {
     let scrut_ty = emit_value_read(scrut, ctx)?;
     let args = fresh_nominal_args(decl, ctx);
     let expected = Type::Nominal(decl.clone(), args.clone());
     ctx.require_sub(&scrut_ty, &expected, &|| "the matched value".to_string())?;
-    // A constructor no arm names is one the scrutinee's refinement rules out: its arm is
-    // unreachable (`src/ccl/design/type-inference.md`, "Unreachable arms"). The `Case` records
-    // each one proved, which is what later passes read in place of the proof.
-    let recorded = std::mem::take(refuted);
-    if branches.iter().all(|b| b.pattern.is_some()) {
-        let named: Vec<&str> = branches
-            .iter()
-            .filter_map(|b| match &b.pattern.as_ref()?.head {
-                PatternHead::Constructor { ctor, .. } => Some(ctor.as_str()),
-                PatternHead::Tag(_) => None,
-            })
-            .collect();
-        let mut unhandled: Vec<String> = Vec::new();
-        for c in decl.body().ctors.iter() {
-            if named.contains(&c.name.as_str()) {
-                continue;
-            }
-            let tag = decl.tag(&c.name);
-            let facts = {
-                let _g = arm_facts_recording(scrut);
-                crate::ccl::nominal::arm_facts(ctx.solver(), scrut, decl, &args, &c.name, None)
-            };
-            if facts.is_some_and(|facts| ctx.refutes(facts, recorded.contains(&tag))) {
-                refuted.push(tag);
-            } else {
+    // A constructor no arm names is an error at the `match`, unless an `unreachable` arm states
+    // that it did not build the scrutinee (`src/ccl/design/type-inference.md`, "Unreachable
+    // arms"). Lowering records those on the `Case`. One the facts in scope refute is ruled out
+    // there. Any other is required of the scrutinee's type, an edge like the one a refined
+    // parameter's argument takes, so over a parameter the requirement reaches the callers. The
+    // `Case` keeps each constructor ruled out either way, which is what later passes read in
+    // place of the proof.
+    let stated = std::mem::take(&mut refuted.tags);
+    let has_default = branches.iter().any(|b| b.pattern.is_none());
+    let named: Vec<&str> = branches
+        .iter()
+        .filter_map(|b| match &b.pattern.as_ref()?.head {
+            PatternHead::Constructor { ctor, .. } => Some(ctor.as_str()),
+            PatternHead::Tag(_) => None,
+        })
+        .collect();
+    let mut required: Vec<smol_str::SmolStr> = Vec::new();
+    let mut unhandled: Vec<String> = Vec::new();
+    let mut unproven: Vec<String> = Vec::new();
+    for c in decl.body().ctors.iter() {
+        if named.contains(&c.name.as_str()) {
+            continue;
+        }
+        let tag = decl.tag(&c.name);
+        if !stated.contains(&tag) {
+            if !has_default {
                 unhandled.push(format!("`{}::{}`", decl.name, c.name));
             }
+            continue;
         }
-        if !unhandled.is_empty() {
-            return Err(ctx.raise(InferError::UnhandledConstructors {
-                ty: decl.name.to_string(),
-                ctors: unhandled,
-            }));
+        let facts = {
+            let _g = arm_facts_recording(scrut);
+            crate::ccl::nominal::arm_facts(ctx.solver(), scrut, decl, &args, &c.name, None)
+        };
+        if facts.is_some_and(|facts| ctx.refutes(facts, true)) {
+            refuted.tags.push(tag);
+        } else if crate::ccl::nominal::states_constructors(decl) {
+            // Only a type whose values state their constructor can meet the requirement;
+            // for any other, no refinement on its values is read yet.
+            required.push(c.name.clone());
+            refuted.tags.push(tag);
+        } else {
+            unproven.push(format!("`{}::{}`", decl.name, c.name));
         }
+    }
+    if !unhandled.is_empty() {
+        return Err(ctx.raise(InferError::UnhandledConstructors {
+            ty: decl.name.to_string(),
+            ctors: unhandled,
+        }));
+    }
+    if !unproven.is_empty() {
+        return Err(ctx.raise(InferError::UnprovenUnreachableArms {
+            ty: decl.name.to_string(),
+            ctors: unproven,
+        }));
+    }
+    if !required.is_empty() {
+        let excluded = {
+            let _g = crate::ccl::provenance::enter(
+                scrut.node_id(),
+                "infer.missing_arm_requirement",
+                crate::ccl::provenance::Nature::Machinery,
+            );
+            let elem = Expr::var(Name::elem()).with_ty(expected.clone());
+            crate::ccl::nominal::default_arm_facts(ctx.solver(), &elem, decl, &args, &required)
+                .expect("a type may state the element reference")
+        };
+        let excluding = Type::refined(
+            expected,
+            excluded
+                .into_iter()
+                .map(|fact| Refinement::born(std::rc::Rc::new(fact)))
+                .collect(),
+        );
+        let missing: Vec<String> = required
+            .iter()
+            .map(|c| format!("`{}::{c}`", decl.name))
+            .collect();
+        // `x!` writes no arm, so its diagnostic names the read; a written `unreachable` arm is
+        // named as the user type's refused statement is (`UnprovenUnreachableArms`).
+        let by_unwrap = refuted.by_unwrap;
+        ctx.require_sub(&scrut_ty, &excluding, &|| {
+            if by_unwrap {
+                format!("a value read with no case for {}", missing.join(", "))
+            } else {
+                format!(
+                    "the `match` over `{}`, which states that {} did not build the matched value, \
+                     and nothing in scope proves it",
+                    decl.name,
+                    missing.join(", ")
+                )
+            }
+        })?;
     }
     for b in branches.iter_mut() {
         let Some(p) = &mut b.pattern else {
@@ -5165,7 +5261,8 @@ fn emit_case_branch<C: Typing>(b: &mut Branch, ctx: &mut C) -> Result<Type, Loca
     // mutable variables would denote a place whose writer the compiler cannot trace, and
     // the position that catches that (`bump(x if c else y)`) reads the argument
     // *node*, not its type, precisely because the type is a value.
-    emit_value_read(&mut b.body, ctx)
+    let facts = super::solver::smt::guard_facts(ctx.solver(), &b.guard);
+    ctx.assuming(facts, |ctx| emit_value_read(&mut b.body, ctx))
 }
 
 /// Type `raise value` (`docs/chl-spec.md`, "Exceptions"): the value is read, and the

@@ -33,7 +33,7 @@ rule.
 | `xs: List[int] = [1, 2]` | `xs: List(Int) = box([1, 2])`; a literal is an `Array` until boxed (spec [7.4 `box`](../../../../docs/chl-spec.md#74-box)) | `Annotation mismatch: annotated as List(Int), but inferred as Array(2, Int)` |
 | `m: dict = {…}` as a `Map` | `box(map([k: v, …]))`; `map(…)` re-keys a list of pairs, `box` makes it a `Map` | `Annotation mismatch: annotated as Map(String, Int), but inferred as …`; as a `Cell` initializer or an argument, ``(a plain collection reached a sum — a collection becomes a sum only through `box`)`` |
 | `m = {}` as an empty map | `m: Map(String, Int) = empty_map()`, or `counts: Cell(Map(String, Int)) := empty_map()`. The annotation gives the key and value types, which an unannotated `empty_map()` has none of | `Nothing determines the type of this expression` |
-| `m.get(k)`, `m.get(k, d)` | `m[k]` is an `Option(V)`: `m[k].unwrap_or(d)` is the value, or `d` where the key is absent, and `match` arms `case Option::some(v):` and `case Option::none:` tell the two apart; on a list, `xs[i]!` unwraps where `i` is a `UInt` proven below the list's length, as in `xs[int_to_uint(1)]!` (spec [3.9 Subscript and attribute access](../../../../docs/chl-spec.md#39-subscript-and-attribute-access)) | ``no type this module declares or reaches has a method `get` `` |
+| `m.get(k)`, `m.get(k, d)` | `m[k]` is an `Option(V)`: `m[k].unwrap_or(d)` is the value, or `d` where the key is absent, and `match` arms `case Option::some(v):` and `case Option::none:` tell the two apart; on a list, `xs[i]!` unwraps where `i` is a `UInt` proven below the list's length: `xs[int_to_uint(1)]!`, or `xs[i]! if i < int_to_uint(3) else 0` under a guard bounding `i`. With the result bound, `r = xs[i]`, the arm `case Option::some(v):` of `match r:` reads the value; a guard `if not r.is_none()` proves nothing (spec [3.9 Subscript and attribute access](../../../../docs/chl-spec.md#39-subscript-and-attribute-access)) | ``no type this module declares or reaches has a method `get` `` |
 
 ## Functions
 
@@ -49,6 +49,7 @@ rule.
 | `f: Callable[[int], int]` on a callback parameter | leave it unannotated, `def apply(f, x)`, so the callback's capabilities are inferred, or write `f: (Int => Int requires _ causes _)`, parenthesized in a parameter list. `f: Int => Int` admits only a function that requires and causes nothing (spec [6.9 Capabilities](../../../../docs/chl-spec.md#69-capabilities)) | ``this has `Transaction`, which the function type it must have does not state`` |
 | a generic function | `def first(T, a: T, b: T) => T:`; bounds with `requires Orderable(T, T)` (spec [6.10 Polymorphic types](../../../../docs/chl-spec.md#610-polymorphic-types)) | — |
 | `raise E()` after `case …:` on one line | a `case` line takes an expression; put a statement such as `raise` or `x := …` in the arm's indented block | ``found 'raise', expected expression, or indented block`` |
+| a `match` with arms only for the cases that can occur | an arm for every constructor, or `case _:` for the rest; for a constructor the scrutinee's type rules out, the arm `case Option::none: unreachable` (spec [4.10 `match`](../../../../docs/chl-spec.md#410-match--tag-dispatch)) | `` `match` over `Option` has no arm for `Option::none` `` |
 | a `yield` generator with setup and several loops | one top-level `for` that yields (spec [4.2 generator `def`](../../../../docs/chl-spec.md#42-def--generator-function)) | — |
 
 ## Loops and comprehensions
@@ -57,7 +58,7 @@ rule.
 | --- | --- | --- |
 | `total = 0` then `total = total + x` in a loop | `total := 0` then `total += x` (spec [8.1 Mutation](../../../../docs/chl-spec.md#81-mutation-is-explicit-the--operator)) | ``assignment to `total` is mutation: … `=` binds immutably`` |
 | a variable that should carry across iterations, first assigned inside the loop | declare it before the loop with `:=`. A `:=` inside a loop body introduces a variable that restarts each iteration ([4.6 `for`](../../../../docs/chl-spec.md#46-for--iteration)); main refuses one in a loop that writes no variable declared outside it | `` `acc` is a mutable variable introduced inside a for-loop body, which is not supported `` |
-| `for k, v in m.items()` | a tuple pattern destructures, `for (a, b) in pairs`, but `for v in m` binds a map's values, so carry the key in the value (spec [4.6 `for`](../../../../docs/chl-spec.md#46-for--iteration), the "[Interim]" note) | `A pattern of 2 positions takes apart a 2-tuple, but the value is Int` |
+| `for k, v in m.items()` | a tuple pattern destructures, `for (a, b) in pairs`, but `for v in m` binds a map's values (spec [4.6 `for`](../../../../docs/chl-spec.md#46-for--iteration), the "[Interim]" note). `for k in keys(m)` binds its keys, and `m[k]!` reads the value at one | `A pattern of 2 positions takes apart a 2-tuple, but the value is Int` |
 | `{k: sum(...) for k, g in groupby(...)}` | `[sum([s.amount for s in g]) for g in groupby(sales, \r -> r.region)]`; the result is a map keyed by the group key (spec [7.2 `groupby`](../../../../docs/chl-spec.md#72-groupby)) | — |
 | `[[x] for x in xs]` | list literal elements are constants; build with a comprehension, e.g. `[(x, 1) for x in xs]` | ``a list element must be a constant, but this one varies with `x` `` |
 | `if k in m`, `x in xs` | `not m[k].is_none()`, or `sum([1 for y in xs if y == x]) > 0` (spec [Membership expressions](../../../../docs/chl-spec.md#membership-expressions-decided) is `[Decided]`) | parse error at `in` |
@@ -87,12 +88,12 @@ rule.
 
 The builtin functions are `sum`, `max`, `min`, `groupby`, `set`, `map`, `box`, `empty_map`,
 `int_to_uint`, `await_final`, `begin` and `summon`; any other name is unbound. `Option` and the
-operator traits, `Iterable` and `Indexable` come from `std` and need no import. `std::http::serve`
-is the one std module a program runs. `std::http` holds the request and response types and the
-helpers that build a response, such as `http::ok_text`, `std::string` the string functions,
-`std::encoding` the encodings, `std::hash` the hashes, `std::math` the integer functions,
-`std::time` the clock and durations, `std::random` random values, and `std::io` standard input and
-output
+operator traits, `Iterable` and `Indexable`, and `keys(c)` and `values(c)` come from `std` and
+need no import. `std::http::serve` is the one std module a program runs. `std::http` holds the
+request and response types and the helpers that build a response, such as `http::ok_text`,
+`std::string` the string functions, `std::encoding` the encodings, `std::hash` the hashes,
+`std::math` the integer functions, `std::time` the clock and durations, `std::random` random
+values, and `std::io` standard input and output
 ([9.16 The std root](../../../../docs/chl-spec.md#916-the-std-root)).
 
 | Python habit | CHL | Diagnostic for the habit |

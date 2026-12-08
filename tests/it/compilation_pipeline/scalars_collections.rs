@@ -1690,17 +1690,17 @@ fn a_map_literal_with_keys_of_two_record_widths_panics() {
     );
 }
 
-/// Not compiled yet: a map literal of two keys under a refined key type. One key is accepted, and
-/// two are refused with `expected Map({Int where _ > 0}, _), found {Int where _ in [1, 2]}`. The
-/// answer is 30.
+/// The domain of a map literal of two keys, `{Int where _ in [1, 2]}`, refines the key type
+/// `{Int where _ > 0}`.
 #[test]
-fn a_map_literal_of_two_keys_under_a_refined_key_type_is_refused() {
-    check_compile_error(
+fn a_map_literal_of_two_keys_under_a_refined_key_type() {
+    check_sink(
         indoc! {r#"
             m: Map({Int where _ > 0}, Int) = box(map([1: 10, 2: 20]))
-            sum(m)
+            out = test_sink()
+            out << sum(m)
         "#},
-        "Type mismatch for collection annotation",
+        "[(): 30]",
     );
 }
 

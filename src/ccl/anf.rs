@@ -150,7 +150,8 @@
 //! binders. Naming the scrutinee makes lifting the `match`'s type past that
 //! binder discharge the definiens into it, which carries those binders into a
 //! type that then passes under them (`crate::ccl::subst`'s Barendregt check).
-//! The scrutinee has one reader, so naming it buys nothing. A
+//! The scrutinee has one reader. The operand bindings it introduces sit outside
+//! the `Case`, where its arms can refer to the same read snapshot. A
 //! *statement*-position `Case` is the separate case above: its scrutinee is
 //! atomized, with the binding threaded past the `ExprStmt` so `mut_elim` still
 //! meets the `Case` directly.
@@ -367,7 +368,7 @@ fn short_circuits_as_branches(e: &mut Expr) {
                 body: otherwise,
             },
         ],
-        refuted: Vec::new(),
+        refuted: Default::default(),
     };
 }
 
@@ -648,6 +649,12 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
                 body: Box::new(body),
                 params,
             })
+        }
+
+        TypedExprNode::Member { .. } => {
+            unreachable!(
+                "a Member reached A-normalization; it stands only in a refinement predicate"
+            )
         }
 
         TypedExprNode::Cast { value, target } => {
@@ -932,15 +939,17 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
             branches,
             refuted,
         } => {
-            // The scrutinee is **not** named. A `match` on a dependent result
-            // — `match c[k]:` — carries the key's discharge in its own type,
-            // and lifting that type past a binder discharges the definiens into
-            // it, putting the collection's own binders in a type that then
-            // passes under them (`crate::ccl::subst`'s Barendregt check). The
-            // scrutinee is a single position with one reader, so naming it buys
-            // nothing here anyway.
+            // Keep the scrutinee itself in place, and move the operand bindings its
+            // normalization introduced in front of the case, so the arms read the
+            // snapshot the scrutinee's type names. The writer's rewrite to a guard-`Case`
+            // (`ccl_utils::tag_case_to_guard_case`) substitutes the scrutinee into each
+            // arm. A read left inside the scrutinee would then run after a write the arm
+            // makes to the collection it reads.
             let (binds, scrutinee) = match scrutinee {
-                Some(scrutinee) => (Vec::new(), Some(Box::new(normalize(*scrutinee, muts)))),
+                Some(scrutinee) => {
+                    let (binds, scrutinee) = peel(normalize(*scrutinee, muts));
+                    (binds, Some(Box::new(scrutinee)))
+                }
                 None => (Vec::new(), None),
             };
             let branches = branches
@@ -1704,7 +1713,7 @@ mod tests {
         let case = Expr::new(TypedExprNode::Case {
             scrutinee: Some(Box::new(scrutinee.duplicate())),
             branches: vec![branch],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         });
         let out = run(case);
         let TypedExprNode::Case {

@@ -2190,14 +2190,7 @@ pub(crate) fn rename_instance_binders(solver: &mut Solver, cache: &FreshenCache)
                 s.guarded_upper.clone(),
             )
         };
-        let lows = lows
-            .iter()
-            .map(|b| instance_bound(solver, b, &renames))
-            .collect();
-        let ups = ups
-            .iter()
-            .map(|b| instance_bound(solver, b, &renames))
-            .collect();
+        let (lows, ups) = map_bound_lists(&lows, &ups, |b| instance_bound(solver, b, &renames));
         let kinds = kinds
             .iter()
             .map(|k| k.map_children(|t| instance_type(solver, t, &renames)))
@@ -2217,8 +2210,7 @@ pub(crate) fn rename_instance_binders(solver: &mut Solver, cache: &FreshenCache)
             })
             .collect();
         let s = v.bounds_mut(solver);
-        s.set_lower(lows);
-        s.set_upper(ups);
+        s.set_bound_lists(lows, ups);
         s.type_kinds = kinds;
         s.guarded_upper = guarded;
     }
@@ -2273,6 +2265,20 @@ pub(crate) fn rename_instance_binders(solver: &mut Solver, cache: &FreshenCache)
     }
 }
 
+fn map_bound_lists(
+    lower: &Rc<Vec<Bound>>,
+    upper: &Rc<Vec<Bound>>,
+    mut f: impl FnMut(&Bound) -> Bound,
+) -> (Rc<Vec<Bound>>, Rc<Vec<Bound>>) {
+    let mapped_lower = Rc::new(lower.iter().map(&mut f).collect());
+    let mapped_upper = if Rc::ptr_eq(lower, upper) {
+        Rc::clone(&mapped_lower)
+    } else {
+        Rc::new(upper.iter().map(f).collect())
+    };
+    (mapped_lower, mapped_upper)
+}
+
 /// `r` as an instance reads it: its types as [`instance_type`] reads them, and the names it reads
 /// and binds renamed.
 fn instance_requirement(
@@ -2316,23 +2322,40 @@ pub(crate) fn instance_type(
 
 /// Replace each variable in `ty` whose telescope holds a binder `renames` maps by its suspension
 /// under those renames ([`instance_type`]).
-fn read_shared_under(solver: &mut Solver, ty: &mut Type, renames: &crate::ccl::scope::Renames) {
+pub(crate) fn read_shared_under(
+    vars: &mut dyn crate::ccl::infer::solver::Vars,
+    value: &mut impl crate::ccl::infer::solver::held::HoldsSolverState,
+    renames: &crate::ccl::scope::Renames,
+) {
     use crate::ccl::infer::solver::held::{HeldRewriter, HoldsSolverState};
     struct SharedUnder<'a> {
-        solver: &'a mut Solver,
+        vars: &'a mut dyn crate::ccl::infer::solver::Vars,
         renames: &'a crate::ccl::scope::Renames,
         memo: &'a crate::ccl::ccl_utils::PredMemo,
+        /// The rename for each set of renamed binders a variable's telescope holds. Every
+        /// suspension under one set stores the same substitution, so they share its map.
+        unders: std::collections::BTreeMap<Vec<crate::ccl::Name>, Subst>,
     }
 
     impl HeldRewriter for SharedUnder<'_> {
         fn type_variable(&mut self, ty: &Type) -> Option<Type> {
             let Type::Infer(v) = ty else { return None };
-            let under = v
+            let mut binders: Vec<crate::ccl::Name> = v
                 .telescope
                 .iter()
-                .filter_map(|n| self.renames.get(n).map(|to| (n.clone(), to.clone())))
-                .fold(Subst::id(), |s, (from, to)| s.extended_rename(from, to));
-            (!under.is_id()).then(|| under.apply_type_in(self.solver, ty))
+                .filter(|n| self.renames.contains_key(*n))
+                .cloned()
+                .collect();
+            if binders.is_empty() {
+                return None;
+            }
+            binders.sort();
+            binders.dedup();
+            let renames = self.renames;
+            let under = self.unders.entry(binders).or_insert_with_key(|binders| {
+                Subst::renaming(binders.iter().map(|n| (n.clone(), renames[n].clone())))
+            });
+            Some(under.apply_type_in(self.vars, ty))
         }
 
         fn held_term(&mut self, held: &mut dyn crate::ccl::ty::HeldTerm) -> bool {
@@ -2344,10 +2367,11 @@ fn read_shared_under(solver: &mut Solver, ty: &mut Type, renames: &crate::ccl::s
     }
 
     let memo = crate::ccl::ccl_utils::PredMemo::new();
-    ty.rewrite_held(&mut SharedUnder {
-        solver,
+    value.rewrite_held(&mut SharedUnder {
+        vars,
         renames,
         memo: &memo,
+        unders: std::collections::BTreeMap::new(),
     });
 }
 
@@ -2464,26 +2488,13 @@ impl Copied for Type {
         // payloads: a payload is a captured argument *term* whose type
         // slots still reference the source graph's variables, so it is
         // freshened through the same `cache`.
-        let new_lows: Vec<_> = lows
-            .iter()
-            .map(|b| Bound {
-                origin: b.origin,
-                self_subst: freshen_subst_payloads(solver, lim, &b.self_subst, target, cache),
-                ty: freshen_above(solver, lim, &b.ty, target, cache),
-                ty_subst: freshen_subst_payloads(solver, lim, &b.ty_subst, target, cache),
-                rendered: Default::default(),
-            })
-            .collect();
-        let new_ups: Vec<_> = ups
-            .iter()
-            .map(|b| Bound {
-                origin: b.origin,
-                self_subst: freshen_subst_payloads(solver, lim, &b.self_subst, target, cache),
-                ty: freshen_above(solver, lim, &b.ty, target, cache),
-                ty_subst: freshen_subst_payloads(solver, lim, &b.ty_subst, target, cache),
-                rendered: Default::default(),
-            })
-            .collect();
+        let (new_lows, new_ups) = map_bound_lists(&lows, &ups, |b| Bound {
+            origin: b.origin,
+            self_subst: freshen_subst_payloads(solver, lim, &b.self_subst, target, cache),
+            ty: freshen_above(solver, lim, &b.ty, target, cache),
+            ty_subst: freshen_subst_payloads(solver, lim, &b.ty_subst, target, cache),
+            rendered: Default::default(),
+        });
         // Every instantiation gets its own copy of the kinding constraints. A
         // generalized definition's requirement is part of its scheme, so dropping
         // it here would make the requirement vanish at each use site — the
@@ -2532,8 +2543,7 @@ impl Copied for Type {
             })
             .collect();
         let s = copy.bounds_mut(solver);
-        s.set_lower(new_lows);
-        s.set_upper(new_ups);
+        s.set_bound_lists(new_lows, new_ups);
         s.type_kinds = new_kinds;
         s.guarded_upper = new_guarded;
         // A suspension's kinds are decided on it, and so on its copy
@@ -2698,6 +2708,33 @@ fn copy_obligation(
                 .collect(),
         );
         let _f = crate::ccl::provenance::copy_frame("infer.freshen_obligation_inputs");
+        if let Some(proof) = obligation.membership_proof.borrow().clone() {
+            let mut key = proof.key.duplicate();
+            freshen_expr_type_slots(solver, &mut key, lim, target, cache);
+            let facts = proof
+                .facts
+                .iter()
+                .map(|fact| {
+                    let mut fact = fact.duplicate();
+                    freshen_expr_type_slots(solver, &mut fact, lim, target, cache);
+                    fact
+                })
+                .collect();
+            let binders = proof
+                .binders
+                .iter()
+                .map(|(name, ty)| (name.clone(), freshen_above(solver, lim, ty, target, cache)))
+                .collect();
+            *copy.membership_proof.borrow_mut() = Some(Rc::new(super::smt::MembershipProof {
+                key,
+                facts,
+                binders,
+                // Literal recovery reads the definitions' value syntax.
+                literals: proof.literals.clone(),
+                definitions: proof.definitions.clone(),
+                skip_smt: proof.skip_smt,
+            }));
+        }
         if let Some(operands) = copy.refinement_operands() {
             copy.set_refinement_operands(
                 operands

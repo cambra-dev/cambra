@@ -557,6 +557,14 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
             (Precedence::Atom, text)
         }
 
+        TypedExprNode::Member { key, domain, .. } => (
+            Precedence::Atom,
+            format!(
+                "({}: {})",
+                fmt(key, Precedence::Lowest, opts),
+                ty_at(domain, opts)
+            ),
+        ),
         TypedExprNode::Lambda { params, body } => {
             // Domain refinements ride the type lattice, so they render as part
             // of each param's `ty` (a `Type::Refinement`) via `Display for Type`.
@@ -1375,7 +1383,7 @@ mod tests {
         TypedExpr::new(TypedExprNode::Case {
             scrutinee: None,
             branches: vec![Branch { pattern: None, guard: Expr::lit(Lit::Bool(true)), body: Expr::lit(Lit::int(0)) }],
-         refuted: Vec::new(), }),
+         refuted: Default::default(), }),
         "{ true → 0 }"
     )]
     // Case: two guards (if/else pattern)
@@ -1386,7 +1394,7 @@ mod tests {
                 Branch { pattern: None, guard: Expr::var("x"), body: Expr::lit(Lit::int(1)) },
                 Branch { pattern: None, guard: Expr::lit(Lit::Bool(true)), body: Expr::lit(Lit::int(0)) },
             ],
-         refuted: Vec::new(), }),
+         refuted: Default::default(), }),
         "{ x → 1; true → 0 }"
     )]
     // Lambda whose parameter carries a domain refinement (refinements ride the

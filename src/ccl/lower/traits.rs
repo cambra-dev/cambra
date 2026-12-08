@@ -2374,6 +2374,16 @@ impl LoweringContext {
         std::mem::take(&mut self.instances)
     }
 
+    /// The trait `std` declares as `named`: the module's own declaration while `std` lowers, and
+    /// the recorded one in every module after it ([`Self::declare_std_traits`]).
+    pub(super) fn std_trait(&self, named: StdTrait) -> Trait {
+        self.traits
+            .iter()
+            .find(|t| t.is_std(named))
+            .cloned()
+            .unwrap_or_else(|| self.instances.std_trait(named))
+    }
+
     /// Record each trait `std` declares that the compiler names, once `std` has lowered: the
     /// module's own traits are `ctx.traits` until the next module begins.
     pub(super) fn declare_std_traits(&mut self) {

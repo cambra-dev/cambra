@@ -504,7 +504,7 @@ carts_by_user: Cell(Map(UserId, Ref(Cart))) := Map::empty
 for req in logins:
     token = with begin():
         u = req.user
-        cart = carts_by_user[u]! if u in carts_by_user.keys() else Ref::new((items=Map::empty))
+        cart = carts_by_user[u]! if u in keys(carts_by_user) else Ref::new((items=Map::empty))
         carts_by_user[u] := cart
         pin(Ref::new((user=u, cart=cart)))                # the Pin goes into a cookie
     login_resps << str(token)
@@ -808,7 +808,7 @@ def carts_by_item() => Map(ItemKey, Set(CartKey)) requires Transaction:
     [i: set([r.1 for r in g]) for i, g in groupby(refs, \r -> r.0)]
 
 with begin():
-    if k not in carts_by_item().keys():
+    if k not in keys(carts_by_item()):
         items.remove(k)        # carts: proved by the view's definition
 ```
 
@@ -816,7 +816,7 @@ with begin():
   the definition, entails that no cart's `lines` contains `k`.
 - **An index has a narrow footprint.** Adding a cart with lines `[i₁, i₂]` writes
   `carts_by_item()[i₁]` and `carts_by_item()[i₂]`. The set inserts commute, so they do not conflict
-  with each other. Testing `k in carts_by_item().keys()` conflicts only with writers that add or
+  with each other. Testing `k in keys(carts_by_item())` conflicts only with writers that add or
   drop a reference to `k`. A scan would conflict with every writer to `carts`.
 - **[Open]** — a declaration of an index by its source cell and field function, such as
   `@Index(carts, \c -> c.lines)`, and the declaration it decorates. Such an index maps each item
@@ -852,7 +852,7 @@ instance std::txn::Realm(Analytics)
 
 @Materialize(realm=Analytics, delay=time::minutes(5))
 def revenue_by_sku() => Map(Sku, Int) requires Transaction:
-    return map([sku: sum(o.qty * o.price for o in orders.values() if o.sku == sku) for sku in skus])
+    return map([sku: sum(o.qty * o.price for o in values(orders) if o.sku == sku) for sku in skus])
 
 for req in dashboard_reqs:
     report = with begin(Analytics):
@@ -938,7 +938,7 @@ total = sum(out)                          # 60
   program may call any number of times, or never, does not establish totality.
 - **Neither type has a contribution that removes or replaces.** A program that needs one uses a
   `Mut` or a cell holding a `Map` or a `List`. An entry defined once by a transaction, such as an
-  idempotent charge, is a cell holding a `Map`, written under an `if id not in receipts.keys():`
+  idempotent charge, is a cell holding a `Map`, written under an `if id not in keys(receipts):`
   guard.
 
 ### Totality and transactions
@@ -995,7 +995,7 @@ merge law decides the ordering.
 
 - **A pointwise read waits for its point.** `m[k]` completes once `k` is defined, before the rest
   of the map is. This is the read of an I-structure (Arvind, Nikhil & Pingali, TOPLAS 1989).
-- **A read of the whole collection waits until it is complete.** `sum(f)`, `sum(m.values())` and a
+- **A read of the whole collection waits until it is complete.** `sum(f)`, `sum(values(m))` and a
   scan complete once every contribution has been made. A deferred collection whose contributors
   never finish has no complete value, and such a read never completes. The compiler does not reject
   it: termination checking is future work ([Termination checking](#termination-checking)).
@@ -1191,14 +1191,14 @@ The running example in this section:
 
 ```python
 items: Cell(Map(Int, Item)) := Map::empty
-type ItemKey requires Transaction = {Int where _ in items.keys()}
+type ItemKey requires Transaction = {Int where _ in keys(items)}
 
 type Cart requires Transaction = {lines: List(ItemKey)}
 carts: Cell(Map(Int, Cart)) := Map::empty
-type CartKey requires Transaction = {Int where _ in carts.keys()}
+type CartKey requires Transaction = {Int where _ in keys(carts)}
 ```
 
-`carts` is a dependent of `items` through the key set `items.keys()`.
+`carts` is a dependent of `items` through the key set `keys(items)`.
 
 ### Validated keys
 
@@ -1210,7 +1210,7 @@ keys](../../../docs/chl-spec.md#validated-keys)).
    `carts` is valid at the position of the transaction's last write to `carts`, or at the read
    version before the transaction writes it. Rule 3 carries it to later positions.
 2. **Elsewhere, a refinement holds at the transaction's read version and current position.** A guard
-   `if k in items.keys():` refines `k` to `ItemKey`, as any guard refines.
+   `if k in keys(items):` refines `k` to `ItemKey`, as any guard refines.
 3. **A write to a key set re-checks later uses.** An insert preserves every key. A remove of `𝑗`
    requires `𝑘 ≠ 𝑗` at each later use of a key `𝑘`. z3 decides each obligation from the chain of
    positions.
@@ -1277,7 +1277,7 @@ Consequences:
   effects on `heap_𝜌`.
 - **A collected map cannot be enumerable.** Iterating `heap_𝜌` would hand out keys from the map
   itself, so every entry would stay reachable. A program-declared map with the collect policy is
-  possible only if its keys are minted by `Ref::new` and it has no `keys()` or iteration.
+  possible only if its keys are minted by `Ref::new` and it has no `keys` or iteration.
 - **A `Ref` leaves a transaction only if the transaction commits.** An aborted transaction
   delivers no result. A later transaction sees the allocation by real-time order.
 
@@ -1286,7 +1286,7 @@ Consequences:
 **Not implemented.**
 
 An unvalidated key is an `Int` or other plain data naming a row, or a `Pin(𝑉)` naming an allocated
-cell. A guard validates it at the transaction's current position: `if k in items.keys():` for a row,
+cell. A guard validates it at the transaction's current position: `if k in keys(items):` for a row,
 `resolve(p)` for a pin. `resolve` returns an `Option` because the key may name nothing.
 
 The holders of an unvalidated key are outside the program, so the collector cannot see them. A
@@ -1303,7 +1303,7 @@ existing form:
 | Need | Form | What it gives |
 |---|---|---|
 | Access for the duration of one call | Lend the path to a `Mut` parameter: `f(&xs[i])` | A borrow that ends with the call (see [The rules](#the-rules)). For a cell reached through a `Ref`, the path crosses with `->`, `f(&r->xs[i])`, inside a transaction. |
-| A durable reference whose target the program deletes | `Cell(Map(𝐾, 𝑇))` and a validated key `{𝐾 where _ in xs.keys()}` | A transparent key, valid within one transaction, under restrict |
+| A durable reference whose target the program deletes | `Cell(Map(𝐾, 𝑇))` and a validated key `{𝐾 where _ in keys(xs)}` | A transparent key, valid within one transaction, under restrict |
 | A durable, opaque reference that the collector manages | Allocate each element as its own cell: `Cell(List(Ref(𝑇)))` | A `Ref(𝑇)` that keeps its element alive, at the cost of an edge in the type graph of cells |
 
 An opaque reference that pairs a container's `Ref` with a path does not exist. Two facts rule it
@@ -1408,9 +1408,9 @@ ways. Each is written by the program or proved, and an obligation none discharge
       carts := map([c: Cart::new(lines=[i for i in cart.lines if i != k]) for c, cart in carts])
       items.remove(k)
   ```
-- **A guard.** A key-position dependent needs one lookup: `if k not in carts.keys():`. A
+- **A guard.** A key-position dependent needs one lookup: `if k not in keys(carts):`. A
   value-position dependent needs a scan:
-  `if sum(1 for cart in carts.values() if k in cart.lines) == 0:`. A scan's footprint is the whole
+  `if sum(1 for cart in values(carts) if k in cart.lines) == 0:`. A scan's footprint is the whole
   dependent, so it conflicts with every concurrent writer to `carts`.
 - **The transaction's own writes alone.** For example, the transaction has just removed the only
   entry that could hold `k`.
@@ -1852,10 +1852,16 @@ the parts the program then looks at. A read's region is the union of what its us
 (`mut_read::selections`):
 
 - A product projection selects a component and an application at a key selects the entry there,
-  as in `x.a[k]`. A checked lookup selects the entry too, and nothing selects from its `Option`.
+  as in `x.a[k]`. A checked lookup selects the entry too, and its `Option` holds that entry.
   Applying a stored function selects its result at the key: a function is written only whole,
   and a whole write overlaps every key. A key that is neither a literal nor the name of an
   immutable value selects every entry.
+- A `match` whose one arm that computes is `Option::some`, over a checked lookup's `Option`,
+  binds its payload to a copy of the entry's selection, so `x[k]!.a` selects the component `a` of
+  the entry at `k`. Its other arm is `case Option::none: unreachable`, which leaves no branch in the
+  `Case`, so the `match` does not read which constructor built the `Option`
+  ([Unreachable arms](type-inference.md#unreachable-arms)). Any other `match` takes its scrutinee
+  whole.
 - A `let` copying a selection binds it, whether `mut_read` minted the binder or the source wrote
   it (`s = x`), and each use of the binder selects from it as the same use of the read would. A
   copy is never an alias: `s` keeps the value `x` held where the read was performed.
@@ -1866,6 +1872,9 @@ the parts the program then looks at. A read's region is the union of what its us
   call, takes the value whole.
 - Any other use takes the value whole: an operand of a call, a constructor or an operator, a place
   declared from it (`local: Mut(V) := x`), a type naming a copy, and a copy nothing uses.
+- A type that names a copy only in the domain of a membership proposition `(𝑘 : 𝐷)` selects
+  nothing of it. Only a checked lookup states that proposition, of its own key and collection
+  operand, and the lookup selects the entry at `𝑘` or more of that operand.
 
 Inference applies these rules as it emits each node. The mention begins a selection, each node
 selecting from an operand extends the operand's selection by its step, and a use taking it whole
@@ -3354,7 +3363,8 @@ path to each block: the condition of each branch around it, first-match
   wherever the store's outputs are read, beyond the branch and ahead of the declaration of a
   channel they feed.
 - The block and the condition each take fresh copies of the bindings they read, through one another,
-  with a `match` arm's payload bound to its projection of the scrutinee. A store is placed on the
+  with a `match` arm's payload bound to its projection of the scrutinee. Types and terms both
+  refer to the copied binders by their fresh names. A store is placed on the
   top-level spine, outside every loop body and branch, so a block that reads a binding of its
   loop's body takes a copy whether it is in a branch or not.
 - A block in value position is read where it stands, at the loop's position ([A block in value

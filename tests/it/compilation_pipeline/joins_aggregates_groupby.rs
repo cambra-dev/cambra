@@ -375,16 +375,13 @@ fn a_set_nested_as_a_comprehension_source_is_driven(#[case] code: &str, #[case] 
     check_scalar(code, Value::int(count));
 }
 
-// Pinned: a set of a set fed to a sink does not compile. The outer set's key domain reads the
-// inner set through a binder, the name `t` or the temporary a literal is bound to, and the
-// discharge of that binder as the fed value leaves its scope does not reach the unresolved
-// variables in the domain's lambda bodies (`Subst::under_binder` sees no binder behind a
-// variable). They later resolve to types naming the binder, so the feed's type names it outside
-// its scope. Expected: `[(): [(): ()]]` for both.
+/// A set of a set fed to a sink. The outer set's key domain reads the inner set through a binder,
+/// the temporary a literal is bound to or the name `t`, inside lambda bodies whose types are still
+/// variables while the feed is typed. The binder's discharge, as the fed value leaves its scope,
+/// reaches those variables (`Subst::under_binder`).
 #[rstest]
 #[timeout(Duration::from_secs(30))]
-#[should_panic(expected = "Scope violation")]
-fn a_set_of_a_literal_s_set_fed_to_a_sink_does_not_compile_yet() {
+fn a_set_of_a_literal_s_set_fed_to_a_sink() {
     check_sink(
         indoc! {r#"
             out = test_sink()
@@ -394,11 +391,10 @@ fn a_set_of_a_literal_s_set_fed_to_a_sink_does_not_compile_yet() {
     );
 }
 
-/// [`a_set_of_a_literal_s_set_fed_to_a_sink_does_not_compile_yet`] over a named collection.
+/// [`a_set_of_a_literal_s_set_fed_to_a_sink`] over a named collection.
 #[rstest]
 #[timeout(Duration::from_secs(30))]
-#[should_panic(expected = "Scope violation")]
-fn a_set_of_a_named_set_fed_to_a_sink_does_not_compile_yet() {
+fn a_set_of_a_named_set_fed_to_a_sink() {
     check_sink(
         indoc! {r#"
             out = test_sink()
@@ -409,9 +405,8 @@ fn a_set_of_a_named_set_fed_to_a_sink_does_not_compile_yet() {
     );
 }
 
-// A bare `groupby(…)` **is** driven: the program tail is a chain head, which is where
-// planning puts the iteration site, so the shape the nested source lacks is present here.
-// Its companion above is the shape that fails, and the two are not one gap.
+// A bare `groupby(…)` is driven: the program tail is a chain head, which is where planning puts
+// the iteration site, so the shape the nested source lacks is present here.
 #[rstest]
 #[timeout(Duration::from_secs(30))]
 fn a_bare_groupby_tail_is_driven() {
@@ -1344,21 +1339,31 @@ fn record_types_in_two_field_orders_compare(#[case] right: &str) {
     check_scalar(&code, Value::int(1));
 }
 
-/// A group is a collection, which the lookup operator does not carry as its `some` payload, so
-/// inference refuses the checked lookup.
-#[test]
-fn a_group_valued_lookup_is_not_converted() {
-    check_compile_error(
-        indoc! {r#"
-            g = groupby([1, 1, 2], \x -> x)
-            match g[1]:
+/// A lookup into a group-by answers a key with its group, at a constant key and at a key that
+/// varies per row, and so does a lookup into a comprehension over the groups.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::constant_key("g", "read(1)", "[(): 2]")]
+#[case::per_row_keys("g", "[read(k) for k in [1, 5, 3]]", "[(): [2, 5, -1]]")]
+#[case::comprehension_over_groups("t", "[read(k) for k in [1, 5, 3, 1]]", "[(): [2, 1, -1, 2]]")]
+fn a_group_valued_lookup_returns_its_group(
+    #[case] collection: &str,
+    #[case] read: &str,
+    #[case] expected: &str,
+) {
+    let code = formatdoc! {r#"
+        g = groupby([1, 1, 5], \x -> x)
+        t = [[1 for v in grp] for grp in g]
+        def read(key):
+            match {collection}[key]:
                 case Option::some(grp):
                     sum(grp)
                 case Option::none:
-                    0
-        "#},
-        "which holds a collection, is not compiled yet",
-    );
+                    -1
+        out = test_sink()
+        out << {read}
+    "#};
+    check_sink(&code, expected);
 }
 
 /// A checked lookup **inside an iteration**, which is what currying buys.

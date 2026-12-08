@@ -234,6 +234,10 @@ not supply facts about their values or verify the fragment's placement in the pr
 post-planning check verifies placement: a name that escaped its binder into a type trips
 `enforce_bound_scope`, and `assert_well_scoped` audits it in debug builds.
 
+Proven lookup keeps its option extraction through refinement erasure. The earlier type check
+establishes membership, and the runtime projects the same `some` payload that checked lookup
+supplies. See [The checked lookup's refinement](collections.md#the-checked-lookups-refinement).
+
 ---
 
 ## Lambda Elimination (`ccl/lambda_elim.rs`)

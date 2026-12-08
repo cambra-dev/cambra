@@ -118,6 +118,7 @@ where
             Token::String(s) => Expr::Lit(Lit::String(s.into())),
             Token::True => Expr::Lit(Lit::Bool(true)),
             Token::False => Expr::Lit(Lit::Bool(false)),
+            Token::Unreachable => Expr::Unreachable,
         }
         .map_with(|node, e| Spanned::new(e.span(), node))
         .boxed();
@@ -842,8 +843,7 @@ where
                 };
                 Box::new(idx)
             })
-            .then(just(Token::Bang).or_not())
-            .map(|(idx, bang)| PostfixOp::Subscript(idx, bang.is_none()))
+            .map(PostfixOp::Subscript)
             .boxed();
         // `.name` or `.0` — one operation, projecting a field keyed by name or by
         // position. A positional key is spelled as an integer literal because an
@@ -884,8 +884,6 @@ where
         let dot_field = field_access(just(Token::Dot).to(None).boxed());
         let ref_field = field_access(just(Token::Arrow).map_with(|_, e| Some(e.span())).boxed());
 
-        // `!` after anything but a subscript unwraps an `Option`; after a subscript the
-        // subscript parser above has already taken it as the proven lookup.
         let unwrap = just(Token::Bang).to(PostfixOp::Unwrap);
 
         // One `&` borrows the atom it marks. A borrow is no place, so `&&x` borrows
@@ -1396,9 +1394,8 @@ where
 #[derive(Clone)]
 enum PostfixOp {
     Call(Vec<Spanned<Expr>>),
-    /// A subscript, plus whether it is checked: `true` for `c[k]`, `false` for the proven
-    /// form `c[k]!`.
-    Subscript(Box<Spanned<Expr>>, bool),
+    /// The key in `c[k]`.
+    Subscript(Box<Spanned<Expr>>),
     /// A field key and the qualifier of its label.
     Attribute(Option<Span>, Spanned<SmolStr>, Vec<Spanned<SmolStr>>),
     /// The arrow's span, if any, followed by the method name, qualifier, and arguments.
@@ -1408,7 +1405,7 @@ enum PostfixOp {
         Vec<Spanned<SmolStr>>,
         Vec<Spanned<Expr>>,
     ),
-    /// `!` after anything but a subscript.
+    /// Postfix `!`.
     Unwrap,
 }
 
@@ -1527,10 +1524,9 @@ fn fold_postfix(target: Spanned<Expr>, op: PostfixOp, span: Span) -> Spanned<Exp
             args,
         },
         PostfixOp::Unwrap => Expr::Unwrap(Box::new(target)),
-        PostfixOp::Subscript(index, checked) => Expr::Subscript {
+        PostfixOp::Subscript(index) => Expr::Subscript {
             target: Box::new(target),
             index,
-            checked,
         },
         PostfixOp::Attribute(deref, attr, attr_qualifier) => Expr::Attribute {
             target: Box::new(field_receiver(target, deref)),
@@ -4091,14 +4087,18 @@ fn expr_to_assign_target(spanned: Spanned<Expr>) -> Result<Spanned<AssignTarget>
             }
             AssignTarget::Tuple(out)
         }
-        // A path from a place, or a reference dereferenced. Either form of every index parses;
-        // whether an index takes `!` depends on the statement (`:=` or a compound write), so
-        // lowering and the interpreter check it with `ast::check_write_spelling`.
+        // A path from a place, or a reference dereferenced. An index parses with or without
+        // the `!` that unwraps its entry; whether it takes one depends on the statement (`:=` or
+        // a compound write), so lowering and the interpreter check it with
+        // `ast::check_write_spelling`.
         node @ (Expr::Attribute { .. }
         | Expr::Subscript { .. }
         | Expr::UnaryOp {
             op: UnaryOp::Deref, ..
         }) => AssignTarget::Projected(Box::new(Spanned::new(span, node))),
+        Expr::Unwrap(operand) if matches!(operand.node, Expr::Subscript { .. }) => {
+            AssignTarget::Projected(Box::new(Spanned::new(span, Expr::Unwrap(operand))))
+        }
         Expr::Qualified(q) => AssignTarget::Qualified(q),
         // `Price::new(r)`: a call of a name qualified by a type, whose arguments are the
         // binders a constructor pattern takes.
@@ -5429,11 +5429,16 @@ mod tests {
     #[test]
     fn call_and_subscript_and_attr() {
         let e = parse_e("f(x)[0]!.name").node;
-        // f(x)[0]!.name = Attribute(Subscript(Call(Name(f), [Name(x)]), 0, false), "name")
         match e {
             Expr::Attribute { target, attr, .. } => {
                 assert_eq!(attr.as_str(), "name");
-                assert!(matches!(target.node, Expr::Subscript { .. }));
+                let Expr::Unwrap(operand) = target.node else {
+                    panic!("expected an unwrap");
+                };
+                let Expr::Subscript { target, .. } = operand.node else {
+                    panic!("expected a subscript");
+                };
+                assert!(matches!(target.node, Expr::Call { .. }));
             }
             other => panic!("expected Attribute, got {other:?}"),
         }
@@ -5714,35 +5719,33 @@ mod tests {
         }
     }
 
-    /// `c[k]` is the checked lookup and `c[k]!` the proven one (`docs/chl-spec.md`, "3.9
-    /// Subscript and attribute access").
     #[test]
-    fn a_bang_after_a_subscript_makes_it_proven() {
-        for (src, checked) in [("c[k]", true), ("c[k]!", false)] {
-            match parse_e(src).node {
-                Expr::Subscript { checked: c, .. } => assert_eq!(c, checked, "{src}"),
-                other => panic!("expected a subscript for {src}, got {other:?}"),
-            }
+    fn a_bang_after_a_subscript_unwraps_it() {
+        assert!(matches!(parse_e("c[k]").node, Expr::Subscript { .. }));
+        for src in ["c[k]!", "(c[k])!"] {
+            let Expr::Unwrap(operand) = parse_e(src).node else {
+                panic!("expected an unwrap for {src}");
+            };
+            assert!(matches!(operand.node, Expr::Subscript { .. }));
         }
     }
 
-    /// The proven form chains like any postfix: `c[i]![j]!.x` is three postfixes.
+    /// Each subscript and unwrap in `c[i]![j]!.x` applies to the preceding expression.
     #[test]
     fn a_proven_subscript_chains() {
         let Expr::Attribute { target, .. } = parse_e("c[i]![j]!.x").node else {
             panic!("expected an attribute");
         };
-        let Expr::Subscript {
-            target, checked, ..
-        } = target.node
-        else {
+        let Expr::Unwrap(outer) = target.node else {
+            panic!("expected the outer unwrap");
+        };
+        let Expr::Subscript { target, .. } = outer.node else {
             panic!("expected the outer subscript");
         };
-        assert!(!checked);
-        assert!(matches!(
-            target.node,
-            Expr::Subscript { checked: false, .. }
-        ));
+        let Expr::Unwrap(inner) = target.node else {
+            panic!("expected the inner unwrap");
+        };
+        assert!(matches!(inner.node, Expr::Subscript { .. }));
     }
 
     /// `!=` is one token, so `c[k]!= v` is a checked lookup compared with `v`.
@@ -5751,11 +5754,10 @@ mod tests {
         let Expr::Compare { left, .. } = parse_e("c[k]!= v").node else {
             panic!("expected a comparison");
         };
-        assert!(matches!(left.node, Expr::Subscript { checked: true, .. }));
+        assert!(matches!(left.node, Expr::Subscript { .. }));
     }
 
-    /// `!` after anything but a subscript unwraps it, binding as tightly as the other
-    /// postfix operations.
+    /// `!` binds as tightly as the other postfix operations.
     #[test]
     fn a_bang_after_a_non_subscript_is_an_unwrap() {
         for src in ["x!", "f(x)!", "r.a!"] {
@@ -6186,7 +6188,10 @@ mod tests {
             "#});
         match &m.body[0].node {
             Stmt::Match { scrutinee, arms } => {
-                assert!(matches!(scrutinee.node, Expr::Subscript { .. }));
+                let Expr::Unwrap(operand) = &scrutinee.node else {
+                    panic!("expected an unwrap");
+                };
+                assert!(matches!(operand.node, Expr::Subscript { .. }));
                 assert_eq!(arms.len(), 1);
                 assert_eq!(arms[0].body.len(), 2);
             }
