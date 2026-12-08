@@ -2,11 +2,13 @@
 //! holder's release until a checkpoint covering it is durable (`docs/durability.md`,
 //! "Checkpoints").
 //!
-//! A [`CheckpointCommitter`] writes to a [`committer::CheckpointStorage`] through a thread of its
-//! own: a write queues its batch and returns, and the thread commits the batches queued since its
-//! last commit in one commit. The storage on disk is a [`redb_storage::RedbStorage`], which keeps
-//! the latest record of each key in a redb file and makes each commit one durable write
-//! transaction.
+//! A [`CheckpointCommitter`] writes to a [`committer::CheckpointStorage`] through threads of its
+//! own: a write queues its batch in its file's lane and returns, and a thread commits the batches
+//! queued in a lane since its last commit in one commit. Each store's group, each breaker in no
+//! group, and each root writes to a file of its own ([`records::CheckpointFile`]), and threads
+//! commit different files at the same time. The storage on disk is a [`redb_storage::RedbStorage`],
+//! a directory of redb files that each keep the latest record of each of their keys and make each
+//! commit one durable write transaction.
 //!
 //! A run is durable when it starts through [`DurableRun::start`]. The start restores the graph from
 //! the storage's records and installs a [`ReleaseGate`] on each data holder ([`visit_holders`]).
@@ -222,7 +224,7 @@ pub(crate) use gate::ReleaseGate;
 pub(crate) use records::{CheckpointError, CheckpointKey};
 pub(crate) use redb_storage::RedbStorage;
 #[cfg(test)]
-pub(crate) use redb_storage::TempFile;
+pub(crate) use redb_storage::TempDirectory;
 
 use crate::interpreter::TileGuard;
 use crate::interpreter::sinks::ProducerSlot;
@@ -1275,7 +1277,11 @@ mod tests {
                 .open(0)
                 .expect("a committer over empty storage opens");
             committer
-                .write(super::records::Batch::of(vec![(key, Some(bytes))]), vec![])
+                .write(
+                    file_of(&key),
+                    super::records::Batch::of(vec![(key, Some(bytes))]),
+                    vec![],
+                )
                 .expect("the committer takes the write");
             committer.flush();
             Arc::new(committer.crashed())
@@ -1344,15 +1350,33 @@ mod tests {
         committer
             .open(0)
             .expect("a committer over empty storage opens");
-        let records = records
-            .into_iter()
-            .map(|(key, bytes)| (key, Some(bytes)))
-            .collect();
-        committer
-            .write(super::records::Batch::of(records), vec![])
-            .expect("the committer takes the write");
+        let mut files: std::collections::BTreeMap<_, Vec<_>> = std::collections::BTreeMap::new();
+        for (key, bytes) in records {
+            files
+                .entry(file_of(&key))
+                .or_default()
+                .push((key, Some(bytes)));
+        }
+        for (file, writes) in files {
+            committer
+                .write(file, super::records::Batch::of(writes), vec![])
+                .expect("the committer takes the write");
+        }
         committer.flush();
         Arc::new(committer.crashed())
+    }
+
+    /// The file a test writes `key`'s record to: the root's own for a root's record, and for a
+    /// breaker's, the file of a group the breaker heads.
+    fn file_of(key: &super::CheckpointKey) -> super::records::CheckpointFile {
+        match key {
+            super::CheckpointKey::Identity(breaker)
+            | super::CheckpointKey::Released(breaker)
+            | super::CheckpointKey::Part { breaker, .. } => {
+                super::records::CheckpointFile::Group(*breaker)
+            }
+            super::CheckpointKey::Sink(root) => super::records::CheckpointFile::Sink(*root),
+        }
     }
 
     /// A record that does not decode refuses the start: a breaker's identity, or a sink's record.
@@ -1834,7 +1858,11 @@ mod tests {
             Ok(std::collections::HashMap::new())
         }
 
-        fn commit(&self, _: Vec<super::records::Batch>) -> Result<(), super::CheckpointError> {
+        fn commit(
+            &self,
+            _: super::records::CheckpointFile,
+            _: Vec<super::records::Batch>,
+        ) -> Result<(), super::CheckpointError> {
             Err(super::CheckpointError::Storage("the disk is full".into()))
         }
     }
@@ -2270,7 +2298,11 @@ mod tests {
             Ok(std::collections::HashMap::new())
         }
 
-        fn commit(&self, _: Vec<super::records::Batch>) -> Result<(), super::CheckpointError> {
+        fn commit(
+            &self,
+            _: super::records::CheckpointFile,
+            _: Vec<super::records::Batch>,
+        ) -> Result<(), super::CheckpointError> {
             if self
                 .commits
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)

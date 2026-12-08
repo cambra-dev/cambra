@@ -4448,19 +4448,19 @@ impl Durable {
 enum StorageKind {
     /// Storage in memory (`CheckpointCommitter::in_memory`).
     Memory,
-    /// A [`RedbStorage`](crate::interpreter::durability::RedbStorage) in a temporary file. A crash
-    /// leaves a copy of the file, taken while no commit is in flight, and the recovered process
-    /// opens the copy.
+    /// A [`RedbStorage`](crate::interpreter::durability::RedbStorage) in a temporary directory. A
+    /// crash leaves a copy of the directory's files, taken while no commit is in flight, and the
+    /// recovered process opens the copy.
     Redb,
 }
 
 /// A recovery test's committer, and what a crash leaves of it.
 struct TestCommitter {
     committer: std::sync::Arc<crate::interpreter::durability::CheckpointCommitter>,
-    /// The file of redb storage, `None` for storage in memory. The durable run holds the committer
-    /// too, so the file's drop can remove the file while the redb storage is open. The storage then
-    /// writes to the removed file until the committer drops.
-    file: Option<crate::interpreter::durability::TempFile>,
+    /// The directory of redb storage, `None` for storage in memory. The durable run holds the
+    /// committer too, so the directory's drop can remove the files while the redb storage is open.
+    /// The storage then writes to the removed files until the committer drops.
+    file: Option<crate::interpreter::durability::TempDirectory>,
     lag: usize,
 }
 
@@ -4474,15 +4474,16 @@ impl TestCommitter {
                 file: None,
                 lag: durable.lag,
             },
-            StorageKind::Redb => {
-                Self::over_file(crate::interpreter::durability::TempFile::new(), durable.lag)
-            }
+            StorageKind::Redb => Self::over_file(
+                crate::interpreter::durability::TempDirectory::new(),
+                durable.lag,
+            ),
         }
     }
 
-    fn over_file(file: crate::interpreter::durability::TempFile, lag: usize) -> Self {
+    fn over_file(file: crate::interpreter::durability::TempDirectory, lag: usize) -> Self {
         let storage = crate::interpreter::durability::RedbStorage::create(&file.0)
-            .unwrap_or_else(|refused| panic!("the checkpoint file opens: {refused}"));
+            .unwrap_or_else(|refused| panic!("the checkpoint directory opens: {refused}"));
         Self {
             committer: std::sync::Arc::new(
                 crate::interpreter::durability::CheckpointCommitter::held(std::sync::Arc::new(
@@ -4541,11 +4542,7 @@ impl TestCommitter {
                 lag: 1,
             },
             Some(file) => {
-                let copy = crate::interpreter::durability::TempFile::new();
-                self.committer.while_quiet(|| {
-                    std::fs::copy(&file.0, &copy.0)
-                        .unwrap_or_else(|refused| panic!("the checkpoint file copies: {refused}"))
-                });
+                let copy = self.committer.while_quiet(|| file.copy());
                 Self::over_file(copy, 1)
             }
         }

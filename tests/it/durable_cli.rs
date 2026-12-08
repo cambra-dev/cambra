@@ -1,6 +1,6 @@
-//! Crash and recovery of a durable run through the command line: `cambra --durable=FILE` aborts
+//! Crash and recovery of a durable run through the command line: `cambra --durable=DIR` aborts
 //! its process after `CAMBRA_ABORT_AFTER_POINTS` abort points, and a second process over the same
-//! file recovers the run and prints the answer of an uncrashed run.
+//! directory recovers the run and prints the answer of an uncrashed run.
 //!
 //! Each run is its own process, so a crash can land at any abort point, including inside a loop
 //! over a literal list. The in-process recovery test (`program_run_tests`) runs only programs over
@@ -185,12 +185,12 @@ impl Case {
         }
     }
 
-    /// A checkpoint file path no earlier run of this case has written.
+    /// A checkpoint directory path no earlier run of this case has written.
     fn file(&self, label: &str) -> PathBuf {
-        let file = self.dir.join(format!("{label}.redb"));
+        let file = self.dir.join(format!("{label}.checkpoints"));
         assert!(
             !file.exists(),
-            "{label}: each run sequence has its own checkpoint file"
+            "{label}: each run sequence has its own checkpoint directory"
         );
         file
     }
@@ -233,7 +233,7 @@ impl Case {
                     "{}: a run over {} with an abort after {abort:?} abort points does not end within \
                      {PROCESS_DEADLINE:?}\n{}",
                     self.label(),
-                    file.map_or("no checkpoint file".into(), |file| file
+                    file.map_or("no checkpoint directory".into(), |file| file
                         .display()
                         .to_string()),
                     std::fs::read_to_string(&stderr).unwrap_or_default()
@@ -304,8 +304,8 @@ impl Drop for Case {
 enum Ran {
     /// The run aborted, after printing the answer where it got that far.
     Crashed(Printed),
-    /// The run ended, and printed the answer where no earlier process over its checkpoint file had
-    /// recorded sending it.
+    /// The run ended, and printed the answer where no earlier process over its checkpoint directory
+    /// had recorded sending it.
     Finished(Printed),
 }
 
@@ -316,7 +316,8 @@ impl Ran {
     }
 }
 
-/// What one process over a checkpoint file printed, and what its recovery logged about the answer.
+/// What one process over a checkpoint directory printed, and what its recovery logged about the
+/// answer.
 struct Printed {
     answer: Option<i64>,
     /// Whether the process recovered a record saying an earlier process sent the `main` output
@@ -390,7 +391,7 @@ fn check_uncrashed(case: &Case, expected: i64) {
     assert_eq!(
         restored,
         0,
-        "{}: a fresh checkpoint file holds no records",
+        "{}: a fresh checkpoint directory holds no records",
         case.label()
     );
     // A finished run commits every batch as its committer closes, so a second process over the file
@@ -398,19 +399,20 @@ fn check_uncrashed(case: &Case, expected: i64) {
     let (again, restored) = case.recover(&file);
     assert!(
         restored > 0,
-        "{}: a second process over a finished run's checkpoint file restored no breaker record",
+        "{}: a second process over a finished run's checkpoint directory restored no breaker \
+         record",
         case.label()
     );
     assert!(
         again.answer.is_none() && again.already_sent,
-        "{}: a second process over a finished run's checkpoint file sends no answer again",
+        "{}: a second process over a finished run's checkpoint directory sends no answer again",
         case.label()
     );
 }
 
-/// Checks what a sequence of processes over one checkpoint file printed: the answer at least once,
-/// and every printed answer `expected`. A process that crashes after printing the answer and before
-/// recording that durably makes the recovering process print it again.
+/// Checks what a sequence of processes over one checkpoint directory printed: the answer at least
+/// once, and every printed answer `expected`. A process that crashes after printing the answer and
+/// before recording that durably makes the recovering process print it again.
 ///
 /// A process that ends printing nothing recovered a record of an earlier process sending the
 /// answer, and a process that prints the answer recovered no such record. A crashed process that
@@ -440,9 +442,9 @@ fn check_printed(case: &Case, expected: i64, runs: &[Ran], sequence: &str) {
     }
 }
 
-/// Crashes a fresh checkpoint file at each point of `points` and recovers it. Returns how many runs
-/// crashed and how many recoveries restored a breaker record. A point past the run's end finishes
-/// the run, whose answer is checked; the iteration stops at the first such point when
+/// Crashes a fresh checkpoint directory at each point of `points` and recovers it. Returns how many
+/// runs crashed and how many recoveries restored a breaker record. A point past the run's end
+/// finishes the run, whose answer is checked; the iteration stops at the first such point when
 /// `until_finished` is set.
 ///
 /// `CAMBRA_ABORT_AFTER_POINTS` counts the packages acknowledged and the pipelines finished on every
@@ -565,10 +567,10 @@ fn a_crash_after_a_durable_commit_recovers_from_its_record() {
     }
 }
 
-/// `--durable FILE`, the path as the next argument, runs durably as `--durable=FILE` does: the
+/// `--durable DIR`, the path as the next argument, runs durably as `--durable=DIR` does: the
 /// run logs the records it starts from, and the next argument is not taken for the program.
 #[test]
-fn the_file_may_follow_the_flag_as_its_own_argument() {
+fn the_directory_may_follow_the_flag_as_its_own_argument() {
     let case = Case::new("separate_file", LOOP, 1);
     let file = case.file("separate");
     let output = crate::it::cli::command()
@@ -588,7 +590,7 @@ fn the_file_may_follow_the_flag_as_its_own_argument() {
         0,
         "a first run restores nothing"
     );
-    assert!(file.exists(), "the run writes its checkpoint file");
+    assert!(file.exists(), "the run writes its checkpoint directory");
 }
 
 /// A program that ends within [`EARLY_POINTS_THROUGH`] points crashes at each point until a run
@@ -609,8 +611,8 @@ fn a_crash_at_each_step_of_a_short_run_recovers_the_answer(
     crash_at_each_point(&case, expected, 1.., true);
 }
 
-/// Each process after the first recovers the checkpoint file and crashes again, counting its points
-/// from its own start. A recovered run that ends before its abort point ends the sequence.
+/// Each process after the first recovers the checkpoint directory and crashes again, counting its
+/// points from its own start. A recovered run that ends before its abort point ends the sequence.
 #[rstest::rstest]
 #[case::txn("txn", TXN, 79)]
 #[case::p_gb("p_gb", P_GB, 360)]
@@ -678,9 +680,9 @@ fn a_crash_at_every_step_recovers_the_answer(
 
 /// A durable run refuses a program that reads stdin, before it takes a line off stdin. A restarted
 /// process numbers stdin's lines from 0 again, so a recovered sink that released position 0 would
-/// drop the first line the restart reads. Each of two processes over one checkpoint file, the
+/// drop the first line the restart reads. Each of two processes over one checkpoint directory, the
 /// second given the line after the first's, is refused and prints nothing. The second checks that
-/// a refused run leaves no checkpoint file for a later run to recover from.
+/// a refused run leaves no checkpoint directory for a later run to recover from.
 #[test]
 fn a_durable_run_refuses_a_program_that_reads_stdin() {
     use std::io::{Read, Write};
@@ -738,7 +740,7 @@ fn a_durable_run_refuses_a_program_that_reads_stdin() {
         assert_eq!(stdout, "", "{line}: a refused run prints nothing");
         assert!(
             !file.exists(),
-            "{line}: a refused run creates no checkpoint file"
+            "{line}: a refused run creates no checkpoint directory"
         );
     }
 }
