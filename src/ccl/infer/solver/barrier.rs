@@ -17,7 +17,7 @@ use crate::ccl::infer::InferError;
 use crate::ccl::infer_var::{BarrierCheck, Origin};
 use crate::ccl::{InferVar, Name, Type};
 
-use super::coalesce::coalesce_position;
+use super::coalesce::coalesce_compact;
 use super::constrain::{ConstrainCache, ConstrainError, constrain_opaque_upper};
 
 /// The error a failed check of a barrier variable's upper bound reports: the one the edge that
@@ -124,13 +124,9 @@ fn check_barrier(
     // nothing determines: it materializes as a variable minted for it alone, and afresh
     // each time, so a check records bounds on that variable and nothing else, and the memo
     // would never match it.
-    let materialized = if own.rec_vars.is_empty() {
-        coalesce_position(solver, &own.term, true)
-            .ok()
-            .filter(|resolved| !matches!(resolved, Type::Infer(_)))
-    } else {
-        None
-    };
+    let materialized = coalesce_compact(solver, &own)
+        .ok()
+        .filter(|resolved| !matches!(resolved, Type::Infer(_)));
     let Some(resolved) = materialized else {
         barrier.record_check(
             solver,
