@@ -318,14 +318,6 @@ impl AggregateKind {
         };
     }
 
-    /// Whether `accumulator` holds no value yet, which is how an extreme with no identity
-    /// stands before its first element. Interim, until `max` and `min` return `Option(T)`
-    /// (`docs/chl-spec.md`, "7.1 Aggregates"). A partial fold's empty accumulator is a value,
-    /// its identity.
-    pub fn awaits_first_element(&self, accumulator: &Tile) -> bool {
-        !self.is_partial() && accumulator.rows() == 0
-    }
-
     /// Stop at the fold of a complete, empty collection where the fold has no identity, which
     /// has no value: an extreme, or `sole`. Interim, as `//` by zero stops: `max` and `min` are
     /// to return `Option::none` there (`docs/chl-spec.md`, "7.1 Aggregates").
