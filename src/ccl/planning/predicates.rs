@@ -149,7 +149,9 @@ impl TypeLetScope {
             };
         }
         let mut term = self.with_unbound_discharged(term);
-        held::list_elements_discharged(&mut term, &|n| self.held.list_definition(n));
+        held::list_elements_discharged(&mut term, &|n| {
+            self.held.definitions.get(n).map(|d| d.term())
+        });
         term
     }
 

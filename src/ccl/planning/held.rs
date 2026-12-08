@@ -327,11 +327,8 @@ pub(crate) struct TypeLetRoles {
 }
 
 impl TypeLetRoles {
-    pub(super) fn list_definition(&self, name: &Name) -> Option<&Expr> {
-        self.definitions
-            .get(name)
-            .map(|d| d.term())
-            .or_else(|| self.list_definitions.get(name))
+    pub(super) fn lexical_list_definition(&self, name: &Name) -> Option<&Expr> {
+        self.list_definitions.get(name)
     }
 
     /// The role a predicate's root binding takes. An alias takes an existing role only

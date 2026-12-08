@@ -950,10 +950,15 @@ fn domain_keys(
     // A refined level's source produces the refined domain it iterates, `{𝐷 | p} ⤇ {𝐷 | p}`,
     // as `make_iterate`'s does: what consumes it, a body casting each element to the refined
     // element type or a product family over it, expects that domain as the codomain.
-    // `domain` rather than the built source's domain, because `make_restrict` drops a
-    // trivially-true layer (`if True`) that the consumer's type still states.
+    // The membership enumerator and filters have now materialized the site's whole
+    // domain, so both sides use the same scoped type the site states.
     Ok(if !stated_refinements.is_empty() {
-        set_codomain(&mut Closed::default(), source, domain.clone())
+        set_extent(
+            &mut Closed::default(),
+            source,
+            domain.clone(),
+            domain.clone(),
+        )
     } else {
         source
     })

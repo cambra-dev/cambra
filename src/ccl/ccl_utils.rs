@@ -2990,11 +2990,10 @@ pub(crate) fn make_restrict_stating_under(
     // degeneracy: the caller emits one `restrict` per refinement the site declared,
     // so dropping one here would leave the source producing a bare extent while the
     // site — and the body's `cast` — still demand the refined one. A vacuous
-    // refinement is the site's business, not this constructor's. Start with the upstream
-    // domain so its known restrictions survive even when the predicate accepts more keys.
+    // refinement is the site's business, not this constructor's.
     //
     let refined_dom = Type::refined_one(
-        upstream_dom,
+        domain.clone(),
         Refinement::born(crate::ccl::ty::HeldTerm::new(bare_predicate_of_fn(
             &domain, stated,
         ))),
