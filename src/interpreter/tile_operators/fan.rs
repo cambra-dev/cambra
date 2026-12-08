@@ -373,6 +373,10 @@ struct ZipState {
     /// Per arm, the rows it deleted, which no consumer releases, so the next release gives them
     /// back.
     dropped_rows: HashMap<usize, TileGuard>,
+    /// The outermost keys the zip has stated complete and its consumer has not released whole. An
+    /// arm's key is complete where the arm holds its value whole, and an arm whose values hold a
+    /// level loses that once a consumer releases part of the value.
+    stated: StatedCompletion,
 }
 
 impl ZipState {
@@ -381,6 +385,7 @@ impl ZipState {
             held: vec![HashSet::new(); arms],
             emitted: Predicate::False,
             dropped_rows: HashMap::new(),
+            stated: StatedCompletion::new(),
         }
     }
 
@@ -1049,6 +1054,11 @@ impl TileProducer for ZipProducer {
             let obsolete = finish(state, None);
             (out, obsolete)
         };
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stated
+            .restate(&mut out, CurryLevel::OUTERMOST);
         if !obsolete.is_empty() {
             out.remove_guarded(obsolete);
         }
@@ -1059,6 +1069,9 @@ impl TileProducer for ZipProducer {
     fn release_impl(&self, obsolete_guard: TileGuard) {
         let (dropped_rows, emitted) = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state
+                .stated
+                .forget(&self.obsolete_guard(), CurryLevel::OUTERMOST);
             (
                 std::mem::take(&mut state.dropped_rows),
                 state.emitted.clone(),
@@ -2441,6 +2454,144 @@ mod tests {
         );
         assert!(before.is_false(), "{before:?}");
         assert!(after.contains(&Value::UInt(0)), "{after:?}");
+    }
+
+    /// A key the zip has stated complete stays complete after a release of part of its value.
+    /// Arm `a` holds a level beneath key 0 and states it complete only beneath that key, so
+    /// key 0 is complete for `a` through what it holds. A release of `a`'s item 0 beneath key 0
+    /// reaches `a`, which may then withdraw what it stated at `(0, 0)`. Key 0 lies outside that
+    /// region, so the zip still states it complete.
+    #[test]
+    fn a_zip_keeps_a_key_complete_after_a_release_of_part_of_it() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
+        let items_tiling = Tiling::data_function(uint(), Tiling::data_function(uint(), int()));
+        // Key 0 holds items 0 and 1, and the level beneath states `beneath` under key 0.
+        let items = |beneath: Predicate| {
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(vec![0, 1]),
+                    Box::new(Tile::from_ints(vec![7, 8])),
+                    Predicate::qualified(Predicate::point(Value::UInt(0)), beneath),
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let (a, a_cell) = ScriptedProducer::new(items(Predicate::True), items_tiling.clone());
+        let (b, _) = ScriptedProducer::new(
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::from_ints(vec![5])),
+                Predicate::False,
+                BitSet::new(),
+            ),
+            Tiling::data_function(uint(), int()),
+        );
+        let output_tiling = Tiling::data_function(
+            uint(),
+            Tiling::Record(HashMap::from([
+                ("a".into(), Tiling::data_function(uint(), int())),
+                ("b".into(), int()),
+            ])),
+        );
+        let mut zip = ZipProducer {
+            level: CurryLevel::new(1),
+            state: Mutex::new(ZipState::new(2)),
+            base: ProducerBase::unowned(ZipProducer::alloc_id(), &output_tiling),
+            names: vec!["a".into(), "b".into()],
+            inputs: vec![Box::new(a), Box::new(b)],
+        };
+        let key_stated = |tile: &Tile| tile.level_statement().contains(&Value::UInt(0));
+        let first = zip.read_in_pipeline(zip.tiling().universal_guard());
+        assert!(key_stated(&first), "key 0 is whole in both arms: {first:?}");
+        zip.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
+            TileGuard::Record(HashMap::from([
+                (
+                    "a".into(),
+                    TileGuard::Function(FunctionGuard::Domain(Predicate::qualified(
+                        Predicate::point(Value::UInt(0)),
+                        Predicate::point(Value::UInt(0)),
+                    ))),
+                ),
+                ("b".into(), TileGuard::Scalar(Predicate::False)),
+            ])),
+        ))));
+        // The release permits arm `a` to withdraw what it stated at `(0, 0)` and nothing else,
+        // which leaves key 0 whole in `a` by none of its statements.
+        *a_cell.write().unwrap_or_else(PoisonError::into_inner) =
+            items(Predicate::True.minus(&Predicate::point(Value::UInt(0))));
+        let second = zip.read_in_pipeline(zip.tiling().universal_guard());
+        assert!(
+            key_stated(&second),
+            "the release named item 0 beneath key 0, not key 0: {second:?}"
+        );
+    }
+
+    /// A key the zip has stated complete and its consumer has released whole is forgotten, so
+    /// what the zip keeps is bounded by the keys its consumer still holds.
+    #[test]
+    fn a_zip_forgets_a_key_released_whole() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
+        let items_tiling = Tiling::data_function(uint(), Tiling::data_function(uint(), int()));
+        // Key 0 holds items 0 and 1, and the level beneath states `beneath` under key 0.
+        let items = |beneath: Predicate| {
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(vec![0, 1]),
+                    Box::new(Tile::from_ints(vec![7, 8])),
+                    Predicate::qualified(Predicate::point(Value::UInt(0)), beneath),
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let (a, _) = ScriptedProducer::new(items(Predicate::True), items_tiling.clone());
+        let (b, _) = ScriptedProducer::new(
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::from_ints(vec![5])),
+                Predicate::False,
+                BitSet::new(),
+            ),
+            Tiling::data_function(uint(), int()),
+        );
+        let output_tiling = Tiling::data_function(
+            uint(),
+            Tiling::Record(HashMap::from([
+                ("a".into(), Tiling::data_function(uint(), int())),
+                ("b".into(), int()),
+            ])),
+        );
+        let mut zip = ZipProducer {
+            level: CurryLevel::new(1),
+            state: Mutex::new(ZipState::new(2)),
+            base: ProducerBase::unowned(ZipProducer::alloc_id(), &output_tiling),
+            names: vec!["a".into(), "b".into()],
+            inputs: vec![Box::new(a), Box::new(b)],
+        };
+        let first = zip.read_in_pipeline(zip.tiling().universal_guard());
+        assert!(
+            first.level_statement().contains(&Value::UInt(0)),
+            "{first:?}"
+        );
+        zip.release(TileGuard::Function(FunctionGuard::Domain(
+            Predicate::point(Value::UInt(0)),
+        )));
+        zip.read_in_pipeline(zip.tiling().universal_guard());
+        let state = zip.state.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            !state.stated.0.contains(&Value::UInt(0)),
+            "key 0 was released whole: {:?}",
+            state.stated.0
+        );
     }
 
     /// Each input's deleted row is dropped from what `Zip` emits, so each input is released

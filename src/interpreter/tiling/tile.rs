@@ -3847,7 +3847,7 @@ fn merged_follow(
 /// level further in. A normalized guard names a whole value by its key
 /// (`src/interpreter/design-operators.md`, "Guard normalization"), so a value whose parts are all
 /// complete is named here although no statement names it.
-fn whole_paths_at(guard: &TileGuard, depth: usize) -> Predicate {
+pub(crate) fn whole_paths_at(guard: &TileGuard, depth: usize) -> Predicate {
     fn walk(guard: &TileGuard, depth: usize) -> Predicate {
         match guard {
             TileGuard::Function(FunctionGuard::Domain(keys)) => keys.descend(depth),

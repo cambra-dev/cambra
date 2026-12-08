@@ -924,6 +924,16 @@ complete for that arm. The pair then stays complete while another arm still hold
 Beneath a standing level the outermost key is a group, which a release does not make final, and
 `Zip` reads only the arm's complete keys.
 
+An input's complete keys also lack a key after a release of part of its value. An arm whose values
+hold a level, or the inner side of a `Product`, can withdraw its own statements within the released
+region, and a key it held whole through those statements is then no longer whole. The key stays
+complete, so `Zip` and `Product` keep what they have stated (`StatedCompletion`). The kept level is
+the one that reads the inputs' complete keys: the outermost level for `Zip`, and the paired rows'
+level for `Product`. At that level, each answer assembled from every input states every key an
+earlier answer stated there. A one-field read of a `Zip` answers with that arm's own statement. A
+release of a whole key permits withdrawing its statement, so both operators forget a key once it is
+released whole.
+
 A record row is complete once all its fields are, so a field read alone can be complete earlier.
 A plain value, a scalar or a record of scalars, is complete once held, which is what the release
 contract releases (`Tile::to_guard`). Where the field `SelectField` selects is plain, the selector

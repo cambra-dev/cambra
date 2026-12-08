@@ -1348,6 +1348,47 @@ pub(crate) fn read_again_toward(
     walk(producer, target, &mut HashMap::new())
 }
 
+/// The paths a producer has stated complete at one level of its output and its consumer has not
+/// released whole.
+///
+/// A stated path stays complete (`src/interpreter/design-operators.md`, "The completeness
+/// contract"). A producer may state a path complete because an input holds its value whole. After
+/// a release of part of that value, the input's complete keys no longer contain the path, so the
+/// producer states again what it stated before. A release of the whole path permits withdrawing its
+/// statement, and the producer forgets the path, which bounds what it keeps by the paths its
+/// consumer still holds.
+pub(crate) struct StatedCompletion(Predicate);
+
+impl StatedCompletion {
+    pub(crate) fn new() -> Self {
+        Self(Predicate::False)
+    }
+
+    /// Add what `tile` states at `level`, and state there every path added so far.
+    ///
+    /// # Panics
+    ///
+    /// When `tile` has no collection at `level`.
+    pub(crate) fn restate(&mut self, tile: &mut Tile, level: CurryLevel) {
+        self.0 = self.0.union(&tile.values_at(level).level_statement());
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = tile.values_at_mut(level)
+        else {
+            panic!("a statement at {level} is a collection's: {tile:?}")
+        };
+        *domain_predicate = self.0.clone();
+    }
+
+    /// Forget the paths at `level` that `released` names whole.
+    pub(crate) fn forget(&mut self, released: &TileGuard, level: CurryLevel) {
+        self.0 = self.0.minus(&crate::interpreter::tiling::whole_paths_at(
+            released,
+            level.index(),
+        ));
+    }
+}
+
 /// `held` less `released`, exactly. A guard of a collection's outermost keys, of a scalar and of an
 /// aggregation, none of them qualified by an enclosing path, each have a spelling for the
 /// difference, and so has a record of such guards, field by field, and a variant of them, arm by

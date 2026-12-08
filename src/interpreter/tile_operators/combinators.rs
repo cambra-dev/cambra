@@ -1906,6 +1906,7 @@ impl TileOperator for Product {
             level,
             empty_level,
             second: self.second,
+            stated: Mutex::new(StatedCompletion::new()),
         })
     }
 }
@@ -1926,6 +1927,12 @@ struct ProductProducer {
     empty_level: Tile,
     /// What each pair holds beside the outer row's value.
     second: Paired,
+    /// The rows the product has stated complete and its consumer has not released whole. A row is
+    /// complete where both sides hold it whole ([`pair_one_level`]), and the inner side loses that
+    /// once a consumer releases some of the row's pairs.
+    // shared-state-ok: this producer's own record of what it has stated, which `get` adds to
+    // through `&self` while several workers pull its pipeline; no other operator reads it.
+    stated: Mutex<StatedCompletion>,
 }
 
 impl TileProducer for ProductProducer {
@@ -2011,6 +2018,10 @@ impl TileProducer for ProductProducer {
         {
             *domain_predicate = domain_predicate.union(&rows_complete);
         }
+        self.stated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .restate(&mut tile, self.level);
         tile.remove_guarded(self.obsolete_guard().clone());
         // The completeness intersected above is each side's, which a side states over the region
         // it was pulled at and the pairing restates over the product's keys, so it is cut to the
@@ -2025,6 +2036,10 @@ impl TileProducer for ProductProducer {
     /// further, down to the keys paired with them, so a release of some of a row's pairs
     /// reaches the inner side's keys and leaves the outer row standing.
     fn release_impl(&self, obsolete_guard: TileGuard) {
+        self.stated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forget(&self.obsolete_guard(), self.level);
         match obsolete_guard {
             g if g.is_universal() => {
                 self.outer.release(self.outer.tiling().universal_guard());
@@ -3741,6 +3756,7 @@ mod tests {
             level: CurryLevel::OUTERMOST,
             empty_level: out_tiling.empty_at_no_rows(),
             second: Paired::Key,
+            stated: Mutex::new(StatedCompletion::new()),
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
         let Tile::DataFunction { codomain, .. } = &out else {
@@ -3891,6 +3907,7 @@ mod tests {
             level: CurryLevel::OUTERMOST,
             empty_level: out_tiling.empty_at_no_rows(),
             second: Paired::Key,
+            stated: Mutex::new(StatedCompletion::new()),
         };
         let _ = producer.read_in_pipeline(out_tiling.universal_guard());
         let first_pair = TileGuard::Function(FunctionGuard::Codomain(Box::new(
@@ -3905,6 +3922,78 @@ mod tests {
             producer.outer.obsolete_guard().is_empty(),
             "the row still has a pair: {:?}",
             producer.outer.obsolete_guard()
+        );
+    }
+
+    /// A row the inner side holds whole stays complete after a release of part of it. The inner
+    /// side states row 0 only by parts: its outermost predicate is `False`, and the level beneath
+    /// states every key complete beneath row 0, so `complete_keys` names row 0 from held data. A
+    /// release of the pair `(0, 0)` reaches the inner side, which may then withdraw what it stated
+    /// at `(0, 0)`. Row 0 lies outside that region, so the product still states it complete.
+    #[test]
+    fn product_keeps_a_row_held_whole_by_parts_complete_after_a_release_of_one_pair() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let int = || Extent::Base(BaseType::Int);
+        let outer_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
+        let outer = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![100]))),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let inner_tiling =
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
+        // Row 0 holds keys 0 and 1, and the level beneath states `beneath` under row 0.
+        let inner_stating = |beneath: Predicate| {
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(vec![0, 1]),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
+                    Predicate::qualified(Predicate::point(Value::UInt(0)), beneath),
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let inner = inner_stating(Predicate::True);
+        assert!(inner.complete_keys().contains(&Value::UInt(0)));
+        let out_tiling = outer_tiling.append_level(
+            uint(),
+            Tiling::tuple(&[Tiling::cells(int()), Tiling::cells(uint())]),
+        );
+        let (inner, inner_cell) = test_helpers::ScriptedProducer::new(inner, inner_tiling);
+        let mut producer = ProductProducer {
+            base: ProducerBase::unowned(ProductProducer::alloc_id(), &out_tiling),
+            outer: Box::new(TestTileProducer::new(outer, outer_tiling)),
+            inner: Box::new(inner),
+            level: CurryLevel::OUTERMOST,
+            empty_level: out_tiling.empty_at_no_rows(),
+            second: Paired::Key,
+            stated: Mutex::new(StatedCompletion::new()),
+        };
+        let row_stated = |tile: &Tile| tile.level_statement().contains(&Value::UInt(0));
+        let first = producer.read_in_pipeline(out_tiling.universal_guard());
+        assert!(
+            row_stated(&first),
+            "row 0 is whole on both sides: {first:?}"
+        );
+        producer.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::qualified(
+                Predicate::point(Value::UInt(0)),
+                Predicate::point(Value::UInt(0)),
+            ))),
+        ))));
+        // The release permits the inner side to withdraw what it stated at `(0, 0)` and nothing
+        // else, which leaves row 0 whole by none of its statements.
+        *inner_cell.write().unwrap_or_else(PoisonError::into_inner) =
+            inner_stating(Predicate::True.minus(&Predicate::point(Value::UInt(0))));
+        let second = producer.read_in_pipeline(out_tiling.universal_guard());
+        assert!(
+            row_stated(&second),
+            "the release named the pair (0, 0), not row 0: {second:?}"
         );
     }
 
@@ -3964,6 +4053,7 @@ mod tests {
             level: CurryLevel::new(2),
             empty_level: out_tiling.values_at(CurryLevel::new(2)).empty_at_no_rows(),
             second: Paired::Key,
+            stated: Mutex::new(StatedCompletion::new()),
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
         let Tile::DataFunction {
@@ -4017,6 +4107,7 @@ mod tests {
             level: CurryLevel::OUTERMOST,
             empty_level: out_tiling.empty_at_no_rows(),
             second: Paired::Key,
+            stated: Mutex::new(StatedCompletion::new()),
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
         assert!(
@@ -4090,6 +4181,7 @@ mod tests {
             level: CurryLevel::new(1),
             empty_level: out_tiling.empty_at_no_rows(),
             second: Paired::Key,
+            stated: Mutex::new(StatedCompletion::new()),
         };
         let row_zero = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
             FunctionGuard::Domain(Predicate::point(Value::UInt(0))),
@@ -4143,6 +4235,7 @@ mod tests {
             level: CurryLevel::OUTERMOST,
             empty_level: out_tiling.empty_at_no_rows(),
             second: Paired::Key,
+            stated: Mutex::new(StatedCompletion::new()),
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
         assert!(
@@ -5320,6 +5413,7 @@ mod product_projection_tests {
                 level: CurryLevel::OUTERMOST,
                 empty_level: out_tiling.empty_at_no_rows(),
                 second: Paired::Key,
+                stated: Mutex::new(StatedCompletion::new()),
             },
             outer_pulled,
             inner_pulled,
@@ -5501,6 +5595,7 @@ mod product_projection_tests {
             level: CurryLevel::OUTERMOST,
             empty_level: out_tiling.empty_at_no_rows(),
             second: Paired::Key,
+            stated: Mutex::new(StatedCompletion::new()),
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
         let Tile::DataFunction {
