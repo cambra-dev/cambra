@@ -42,28 +42,28 @@ def atomTy : Atom → Ty
   | .source s => .dataSource s
   | .txn => .txn
 
-/-- Whether a materialized atom is `UInt` or a range: the atoms `0..𝑚 <: 0..𝑛 <: UInt` orders. -/
-def inUIntChain : Ty → Bool
-  | .base .uint => true
+/-- Whether a materialized atom is `Int` or a range: the atoms `0..𝑚 <: 0..𝑛 <: Int` orders. -/
+def inIntChain : Ty → Bool
+  | .base .int => true
   | .uintRange _ => true
   | _ => false
 
-/-- The order on the `UInt` chain: `0..𝑚 <: 0..𝑛` for `𝑚 ≤ 𝑛`, and every range below `UInt`. -/
-def uintChainLe : Ty → Ty → Bool
+/-- The order on the `Int` chain: `0..𝑚 <: 0..𝑛` for `𝑚 ≤ 𝑛`, and every range below `Int`. -/
+def intChainLe : Ty → Ty → Bool
   | .uintRange a, .uintRange b => decide (a ≤ b)
-  | .uintRange _, .base .uint => true
-  | .base .uint, .base .uint => true
+  | .uintRange _, .base .int => true
+  | .base .int, .base .int => true
   | _, _ => false
 
 /-- `u` is below `t` in the polarity's direction: a join keeps the greatest, a meet the least. -/
-def uintChainToward (pol : Bool) (u t : Ty) : Bool :=
-  if pol then uintChainLe u t else uintChainLe t u
+def intChainToward (pol : Bool) (u t : Ty) : Bool :=
+  if pol then intChainLe u t else intChainLe t u
 
-/-- Mirror of `absorb_uint_ranges` (`coalesce.rs`): where `UInt` and ranges meet, the position
-settles by `0..𝑚 <: 0..𝑛 <: UInt`. A chain atom survives only when every chain atom beside it is
+/-- Mirror of `absorb_uint_ranges` (`coalesce.rs`): where `Int` and ranges meet, the position
+settles by `0..𝑚 <: 0..𝑛 <: Int`. A chain atom survives only when every chain atom beside it is
 toward it, so a join keeps the greatest and a meet the least. -/
 def absorbUIntRanges (pol : Bool) (ts : List Ty) : List Ty :=
-  ts.filter fun t => !inUIntChain t || ts.all fun u => !inUIntChain u || uintChainToward pol u t
+  ts.filter fun t => !inIntChain t || ts.all fun u => !inIntChain u || intChainToward pol u t
 
 /-- The atom contributions a position materializes: one type per distinct atom, then
 `absorbUIntRanges`. -/

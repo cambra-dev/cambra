@@ -11,6 +11,7 @@ use std::sync::PoisonError;
 
 use smol_str::SmolStr;
 
+use super::value::{Crossing, list_index};
 use super::{BaseType, Extent, RowIndex, Value, row_index, uint_of_row};
 use crate::ccl::{FieldKey, TagMap};
 use crate::interpreter::Tile;
@@ -470,9 +471,9 @@ impl Tile {
             Extent::Base(BaseType::Int) => Tile::Scalar(ColumnValue::from_int_values(
                 values.iter().map(|v| v.as_int().clone()).collect(),
             )),
-            Extent::Base(BaseType::UInt) | Extent::UIntRange(..) => Tile::Scalar(
-                ColumnValue::UInts(values.iter().map(Value::as_uint).collect()),
-            ),
+            Extent::UInt | Extent::UIntRange(..) => Tile::Scalar(ColumnValue::UInts(
+                values.iter().map(Value::as_uint).collect(),
+            )),
             Extent::Base(BaseType::String) => Tile::Scalar(ColumnValue::Strings(
                 values.iter().map(|v| v.as_string().clone()).collect(),
             )),
@@ -599,8 +600,7 @@ impl Tile {
             (Tile::Scalar(ColumnValue::Units(_)), Extent::Base(BaseType::Unit)) => true,
             (Tile::Scalar(ColumnValue::Bools(_)), Extent::Base(BaseType::Bool)) => true,
             (Tile::Scalar(ColumnValue::Ints(_)), Extent::Base(BaseType::Int)) => true,
-            (Tile::Scalar(ColumnValue::UInts(_)), Extent::Base(BaseType::UInt)) => true,
-            (Tile::Scalar(ColumnValue::UInts(_)), Extent::UIntRange(..)) => true,
+            (Tile::Scalar(ColumnValue::UInts(_)), Extent::UInt | Extent::UIntRange(..)) => true,
             (Tile::Scalar(ColumnValue::Strings(_)), Extent::Base(BaseType::String)) => true,
             (Tile::Record { fields, .. }, Extent::Record(ext_fields)) => {
                 fields.len() == ext_fields.len()
@@ -1102,6 +1102,77 @@ impl Tile {
         map.select_indices(indices.into_iter().map(row_index), n)
     }
 
+    /// These values as keys of `key_extent`: each list index they hold becomes the `UInt` that
+    /// keys it (`src/interpreter/design-operators.md`, "List indices as keys and as values").
+    /// Keys, whose list indices are `UInt`s already, are returned as they are.
+    pub fn values_as_keys(self, key_extent: &Extent) -> Tile {
+        self.cross(key_extent, Crossing::ToKeys)
+    }
+
+    /// These keys of `key_extent` read as values: each list index they hold becomes the `Int`
+    /// it equals. Values, whose list indices are `Int`s already, are returned as they are.
+    pub fn keys_as_values(self, key_extent: &Extent) -> Tile {
+        self.cross(key_extent, Crossing::ToValues)
+    }
+
+    fn cross(self, key_extent: &Extent, crossing: Crossing) -> Tile {
+        if !key_extent.holds_list_indices() {
+            return self;
+        }
+        match (self, key_extent) {
+            (tile, Extent::Restricted { base, .. }) => tile.cross(base, crossing),
+            (Tile::Scalar(ColumnValue::Ints(ints)), Extent::UIntRange(_))
+                if crossing == Crossing::ToKeys =>
+            {
+                Tile::Scalar(ColumnValue::UInts(
+                    ints.iter().map(|i| list_index(&i)).collect(),
+                ))
+            }
+            (Tile::Scalar(ColumnValue::UInts(uints)), Extent::UIntRange(_))
+                if crossing == Crossing::ToValues =>
+            {
+                Tile::Scalar(ColumnValue::Ints(IntColumn::from_values(
+                    uints.into_iter().map(Int::from).collect(),
+                )))
+            }
+            (Tile::Scalar(ColumnValue::Variants(values)), _) => {
+                Tile::Scalar(ColumnValue::Variants(
+                    values
+                        .into_iter()
+                        .map(|value| match crossing {
+                            Crossing::ToKeys => value.into_key_of(key_extent),
+                            Crossing::ToValues => value.into_value_of_key(key_extent),
+                        })
+                        .collect(),
+                ))
+            }
+            (Tile::Record { fields, absent }, Extent::Record(extents)) => Tile::Record {
+                fields: fields
+                    .into_iter()
+                    .map(|(name, field)| {
+                        let field = match extents.get(&name) {
+                            Some(extent) => field.cross(extent, crossing),
+                            None => field,
+                        };
+                        (name, field)
+                    })
+                    .collect(),
+                absent,
+            },
+            (Tile::Union(mut arms), Extent::Union(extents)) => {
+                for (tag, arm) in arms.iter_mut() {
+                    if let Some(extent) = extents.get(tag) {
+                        let payloads =
+                            std::mem::replace(&mut arm.tile, Tile::Scalar(ColumnValue::Units(0)));
+                        arm.tile = payloads.cross(extent, crossing);
+                    }
+                }
+                Tile::Union(arms)
+            }
+            (tile, _) => tile,
+        }
+    }
+
     /// Returns the booleans if this Tile is a `Bools` column.
     pub fn as_bools(&self) -> Option<&[bool]> {
         if let Tile::Scalar(ColumnValue::Bools(b)) = self {
@@ -1116,6 +1187,68 @@ impl Tile {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// A column of list indices crosses as a whole: `Int`s to the `UInt`s that key them and
+    /// back, a record's field and a variant arm's payloads with it, and a column of variant
+    /// values value by value. Keys already held as keys, and a column off a range, are returned
+    /// as they are.
+    #[test]
+    fn a_column_of_list_indices_crosses_between_values_and_keys() {
+        let indices = Extent::all_indices();
+        let ints = Extent::Base(BaseType::Int);
+        let values = Tile::from_ints(vec![0, 2]);
+        let keys = Tile::from_uints(vec![0, 2]);
+        assert_eq!(values.clone().values_as_keys(&indices), keys);
+        assert_eq!(keys.clone().keys_as_values(&indices), values);
+        assert_eq!(keys.clone().values_as_keys(&indices), keys);
+        assert_eq!(values.clone().values_as_keys(&ints), values);
+
+        let pair = Extent::Record(HashMap::from([
+            ("i".into(), indices.clone()),
+            ("n".into(), ints),
+        ]));
+        let record = |i: Tile| Tile::Record {
+            fields: [("i".into(), i), ("n".into(), Tile::from_ints(vec![-1, -2]))].into(),
+            absent: HashMap::new(),
+        };
+        assert_eq!(
+            record(values.clone()).values_as_keys(&pair),
+            record(keys.clone())
+        );
+
+        let at = FieldKey::Name("at".into());
+        let arms = Extent::Union(TagMap::from_arms(vec![(at.clone(), indices)]));
+        let union = |tile| {
+            Tile::Union(TagMap::from_arms(vec![(
+                at.clone(),
+                UnionArm::new(vec![0, 1], tile),
+            )]))
+        };
+        assert_eq!(union(keys).keys_as_values(&arms), union(values));
+
+        let variants = |inner: Value| {
+            Tile::Scalar(ColumnValue::Variants(vec![Value::Union {
+                tag: at.clone(),
+                inner: Box::new(inner),
+            }]))
+        };
+        let Tile::Scalar(ColumnValue::Variants(crossed)) =
+            variants(Value::int(1)).values_as_keys(&arms)
+        else {
+            panic!("a variant column crosses to a variant column");
+        };
+        assert!(
+            matches!(&crossed[0], Value::Union { inner, .. } if matches!(**inner, Value::UInt(1)))
+        );
+    }
+
+    /// A column used as keys was proved inside the collection's domain, so a negative index in it
+    /// is a compiler bug ([`list_index`]).
+    #[test]
+    #[should_panic(expected = "a list index is in `0..`, and -1 is not")]
+    fn a_negative_value_in_a_column_is_no_list_index() {
+        Tile::from_ints(vec![-1]).values_as_keys(&Extent::all_indices());
+    }
 
     #[test]
     fn a_whole_union_read_requires_only_its_own_rows_payload() {

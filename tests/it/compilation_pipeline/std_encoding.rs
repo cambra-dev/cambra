@@ -1,5 +1,5 @@
 //! `std::encoding` as a program imports it: each function on constants and on a collection's
-//! elements (`docs/chl-spec.md`, "7.8 Encoding").
+//! elements (`docs/chl-spec.md`, "7.7 Encoding").
 
 use std::time::Duration;
 

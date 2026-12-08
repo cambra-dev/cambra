@@ -3411,7 +3411,7 @@ pub(crate) mod test_helpers {
         use crate::interpreter::{BaseType, Extent, FunctionGuard, Position, Predicate, Value};
         use std::collections::HashMap;
         let tiling = full_store_tiling(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             HashMap::from([("acc".into(), Tiling::cells(Extent::Base(BaseType::Int)))]),
         );
         let mut engine = CommitEngine::unopened();
@@ -3458,11 +3458,8 @@ pub(crate) mod test_helpers {
     #[test]
     fn overlapping_store_pulls_can_straddle_the_final_watermark() {
         use crate::interpreter::commit_operator::{CommitEngine, full_store_tiling};
-        use crate::interpreter::{BaseType, Extent, Position, Predicate, Value};
-        let tiling = full_store_tiling(
-            Extent::Base(BaseType::UInt),
-            std::collections::HashMap::new(),
-        );
+        use crate::interpreter::{Extent, Position, Predicate, Value};
+        let tiling = full_store_tiling(Extent::UInt, std::collections::HashMap::new());
         let mut engine = CommitEngine::unopened();
         let mut step = |at| {
             engine.step(Position::new(Value::UInt(at)), None);
@@ -3901,10 +3898,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "neither states complete")]
     fn compact_answer_refuses_an_unstated_unreleased_deleted_row() {
-        let tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        );
+        let tiling =
+            Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let mut answer = Tile::data_function(
             Tile::from_uints(vec![0, 1]),
             Box::new(Tile::from_ints(vec![10, 11])),
@@ -4900,6 +4895,6 @@ pub(crate) fn keys_have_order(extent: &Extent) -> bool {
         Extent::Record(fields) => fields.values().all(keys_have_order),
         Extent::Union(arms) => arms.values().all(keys_have_order),
         Extent::Restricted { base, .. } => keys_have_order(base),
-        Extent::Base(_) | Extent::UIntRange(_) | Extent::DataSourceDomain(_) => true,
+        Extent::Base(_) | Extent::UInt | Extent::UIntRange(_) | Extent::DataSourceDomain(_) => true,
     }
 }

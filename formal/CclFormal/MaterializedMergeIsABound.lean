@@ -386,46 +386,46 @@ theorem eraseDups_ne_nil {α} [BEq α] [LawfulBEq α] :
     rw [hz] at hmem
     simp at hmem
 
-theorem subtypeCheck_of_uintChainLe {x y : Ty} (h : uintChainLe x y = true) :
+theorem subtypeCheck_of_intChainLe {x y : Ty} (h : intChainLe x y = true) :
     subtypeCheck x y = true := by
-  unfold uintChainLe at h
+  unfold intChainLe at h
   split at h <;> simp_all [subtypeCheck]
 
-theorem uintChainToward_refl (pol : Bool) {x : Ty} (h : inUIntChain x = true) :
-    uintChainToward pol x x = true := by
-  unfold inUIntChain at h
-  split at h <;> cases pol <;> simp_all [uintChainToward, uintChainLe]
+theorem intChainToward_refl (pol : Bool) {x : Ty} (h : inIntChain x = true) :
+    intChainToward pol x x = true := by
+  unfold inIntChain at h
+  split at h <;> cases pol <;> simp_all [intChainToward, intChainLe]
 
-theorem uintChainToward_total (pol : Bool) {x y : Ty} (hx : inUIntChain x = true)
-    (hy : inUIntChain y = true) : uintChainToward pol x y = true ∨ uintChainToward pol y x = true := by
-  unfold inUIntChain at hx hy
-  split at hx <;> split at hy <;> cases pol <;> simp_all [uintChainToward, uintChainLe] <;> omega
+theorem intChainToward_total (pol : Bool) {x y : Ty} (hx : inIntChain x = true)
+    (hy : inIntChain y = true) : intChainToward pol x y = true ∨ intChainToward pol y x = true := by
+  unfold inIntChain at hx hy
+  split at hx <;> split at hy <;> cases pol <;> simp_all [intChainToward, intChainLe] <;> omega
 
-theorem uintChainToward_trans (pol : Bool) {x y z : Ty} (h1 : uintChainToward pol x y = true)
-    (h2 : uintChainToward pol y z = true) : uintChainToward pol x z = true := by
-  cases pol <;> simp only [uintChainToward, Bool.false_eq_true, ↓reduceIte] at h1 h2 ⊢ <;>
-    unfold uintChainLe at h1 h2 <;> split at h1 <;> split at h2 <;>
-    simp_all [uintChainLe] <;> omega
+theorem intChainToward_trans (pol : Bool) {x y z : Ty} (h1 : intChainToward pol x y = true)
+    (h2 : intChainToward pol y z = true) : intChainToward pol x z = true := by
+  cases pol <;> simp only [intChainToward, Bool.false_eq_true, ↓reduceIte] at h1 h2 ⊢ <;>
+    unfold intChainLe at h1 h2 <;> split at h1 <;> split at h2 <;>
+    simp_all [intChainLe] <;> omega
 
 /-- A list holding a chain atom holds an extreme one: every chain atom there is toward it. -/
 theorem exists_uintChain_extreme (pol : Bool) :
-    ∀ {L : List Ty} {x : Ty}, x ∈ L → inUIntChain x = true →
-      ∃ m ∈ L, inUIntChain m = true ∧ ∀ u ∈ L, inUIntChain u = true → uintChainToward pol u m = true
+    ∀ {L : List Ty} {x : Ty}, x ∈ L → inIntChain x = true →
+      ∃ m ∈ L, inIntChain m = true ∧ ∀ u ∈ L, inIntChain u = true → intChainToward pol u m = true
   | [], _, hx, _ => absurd hx (by simp)
   | y :: ys, x, hx, hxc => by
-    by_cases hrest : ∃ z ∈ ys, inUIntChain z = true
+    by_cases hrest : ∃ z ∈ ys, inIntChain z = true
     · obtain ⟨z, hz, hzc⟩ := hrest
       obtain ⟨m, hm, hmc, hmax⟩ := exists_uintChain_extreme pol hz hzc
-      by_cases hyc : inUIntChain y = true
-      · rcases uintChainToward_total pol hyc hmc with hym | hmy
+      by_cases hyc : inIntChain y = true
+      · rcases intChainToward_total pol hyc hmc with hym | hmy
         · refine ⟨m, List.mem_cons_of_mem _ hm, hmc, fun u hu huc => ?_⟩
           rcases List.mem_cons.mp hu with rfl | hu
           · exact hym
           · exact hmax u hu huc
         · refine ⟨y, List.mem_cons_self .., hyc, fun u hu huc => ?_⟩
           rcases List.mem_cons.mp hu with rfl | hu
-          · exact uintChainToward_refl pol hyc
-          · exact uintChainToward_trans pol (hmax u hu huc) hmy
+          · exact intChainToward_refl pol hyc
+          · exact intChainToward_trans pol (hmax u hu huc) hmy
       · refine ⟨m, List.mem_cons_of_mem _ hm, hmc, fun u hu huc => ?_⟩
         rcases List.mem_cons.mp hu with rfl | hu
         · exact absurd huc hyc
@@ -437,17 +437,17 @@ theorem exists_uintChain_extreme (pol : Bool) :
       subst hy
       refine ⟨x, List.mem_cons_self .., hxc, fun u hu huc => ?_⟩
       rcases List.mem_cons.mp hu with rfl | hu
-      · exact uintChainToward_refl pol hxc
+      · exact intChainToward_refl pol hxc
       · exact absurd ⟨u, hu, huc⟩ hrest
 
 /-- The extreme chain atom survives `absorbUIntRanges`. -/
 theorem mem_absorbUIntRanges_of_extreme {pol : Bool} {L : List Ty} {m : Ty} (hm : m ∈ L)
-    (hmax : ∀ u ∈ L, inUIntChain u = true → uintChainToward pol u m = true) :
+    (hmax : ∀ u ∈ L, inIntChain u = true → intChainToward pol u m = true) :
     m ∈ absorbUIntRanges pol L := by
   refine List.mem_filter.mpr ⟨hm, ?_⟩
   simp only [Bool.or_eq_true, Bool.not_eq_eq_eq_not, Bool.not_true, List.all_eq_true]
   refine Or.inr fun u hu => ?_
-  cases huc : inUIntChain u
+  cases huc : inIntChain u
   · simp
   · simp [hmax u hu huc]
 
@@ -462,7 +462,7 @@ theorem absorbUIntRanges_ne_nil (pol : Bool) {L : List Ty} (h : L ≠ []) :
     absorbUIntRanges pol L ≠ [] := by
   obtain ⟨x, hx⟩ := List.exists_mem_of_ne_nil L h
   intro he
-  cases hxc : inUIntChain x
+  cases hxc : inIntChain x
   · have : x ∈ absorbUIntRanges pol L := List.mem_filter.mpr ⟨hx, by simp [hxc]⟩
     simp [he] at this
   · obtain ⟨m, hm, -, hmax⟩ := exists_uintChain_extreme pol hx hxc
@@ -1154,17 +1154,17 @@ theorem atomShapes_singleton {pol : Bool} {as : List Atom} {t : Ty}
   have hkept : ∀ y ∈ absorbUIntRanges pol L, y = t := fun y hy => by
     rw [h] at hy
     simpa using hy
-  cases hxc : inUIntChain x
+  cases hxc : inIntChain x
   · obtain rfl := hkept x (List.mem_filter.mpr ⟨hx, by simp [hxc]⟩)
     split <;> exact hrefl
   · obtain ⟨m, hm, -, hmax⟩ := exists_uintChain_extreme pol hx hxc
     obtain rfl := hkept m (mem_absorbUIntRanges_of_extreme hm hmax)
     have hrel := hmax x hx hxc
-    cases pol <;> simp only [uintChainToward, Bool.false_eq_true, ↓reduceIte] at hrel ⊢ <;>
-      exact subtypeCheck_of_uintChainLe hrel
+    cases pol <;> simp only [intChainToward, Bool.false_eq_true, ↓reduceIte] at hrel ⊢ <;>
+      exact subtypeCheck_of_intChainLe hrel
 
 /-- Two atoms related both ways are one atom: the only edges between distinct atoms are a range
-below a wider range and a range below `UInt`, and neither has a converse. -/
+below a wider range and a range below `Int`, and neither has a converse. -/
 theorem atomTy_antisymm (α β : Atom)
     (h1 : subtypeCheck (atomTy α) (atomTy β) = true)
     (h2 : subtypeCheck (atomTy β) (atomTy α) = true) : atomTy α = atomTy β := by
@@ -1894,14 +1894,13 @@ private def provedCovered : List (Bool × CompactTy × CompactTy) :=
   (.mk [] none none
     (some (.data, .mk [.prim .int] none none none (some [.elem]) none, intPosition)) (some []) none)
 
--- `UInt` and ranges settle by `0..𝑚 <: 0..𝑛 <: UInt`: a join keeps the greatest, a meet the
+-- `Int` and ranges settle by `0..𝑚 <: 0..𝑛 <: Int`: a join keeps the greatest, a meet the
 -- least, and the merge bounds both operands at either polarity.
-private def uintPosition : CompactTy := .mk [.prim .uint] none none none (some []) none
 private def rangePosition : CompactTy := .mk [.uintRange 3] none none none (some []) none
-#guard match coalesce true (merge true uintPosition rangePosition) with
-  | .ok (some (.base .uint)) => true
+#guard match coalesce true (merge true intPosition rangePosition) with
+  | .ok (some (.base .int)) => true
   | _ => false
-#guard match coalesce false (merge false uintPosition rangePosition) with
+#guard match coalesce false (merge false intPosition rangePosition) with
   | .ok (some (.uintRange 3)) => true
   | _ => false
 private def widePosition : CompactTy := .mk [.uintRange 4] none none none (some []) none
@@ -1911,12 +1910,12 @@ private def widePosition : CompactTy := .mk [.uintRange 4] none none none (some 
 #guard match coalesce false (merge false widePosition rangePosition) with
   | .ok (some (.uintRange 3)) => true
   | _ => false
-#guard match coalesce false (.mk [.uintRange 4, .prim .uint, .uintRange 3] none none none (some [])
+#guard match coalesce false (.mk [.uintRange 4, .prim .int, .uintRange 3] none none none (some [])
     none) with
   | .ok (some (.uintRange 3)) => true
   | _ => false
-#guard MergeIsBoundAt true uintPosition rangePosition
-#guard MergeIsBoundAt false uintPosition rangePosition
+#guard MergeIsBoundAt true intPosition rangePosition
+#guard MergeIsBoundAt false intPosition rangePosition
 #guard MergeIsBoundAt true widePosition rangePosition
 #guard MergeIsBoundAt false widePosition rangePosition
 

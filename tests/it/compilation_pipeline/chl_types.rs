@@ -29,14 +29,14 @@ use super::panic_message::panic_message;
         xs = [1, 2, 3]
         ys = [x for x in xs if x > 1]
     "},
-    "{UInt where _ < 3 and xs[_]! > 1} |=> Int"
+    "{Int where _ >= 0 and _ < 3 and xs[_]! > 1} |=> Int"
 )]
 #[case::filtered_tuples(
     indoc! {"
         xs = [(1, 2), (3, 4)]
         ys = [p for p in xs if p.0 > 1]
     "},
-    "{UInt where _ < 2 and xs[_]!.0 > 1} |=> {Int, Int}"
+    "{Int where _ >= 0 and _ < 2 and xs[_]!.0 > 1} |=> {Int, Int}"
 )]
 // A function the filter calls is a call; the collection it reads is an index.
 #[case::filter_calling_a_function(
@@ -46,7 +46,7 @@ use super::panic_message::panic_message;
         xs = [1, 2, 3]
         ys = [x for x in xs if big(x)]
     "},
-    "{UInt where _ < 3 and big(xs[_]!)} |=> Int"
+    "{Int where _ >= 0 and _ < 3 and big(xs[_]!)} |=> Int"
 )]
 #[case::nested_comprehension(
     indoc! {"
@@ -54,7 +54,7 @@ use super::panic_message::panic_message;
         ys = [10, 20]
         ps = [(x, y) for x in xs for y in ys]
     "},
-    "{{UInt where _ < 2}, {UInt where _ < 2}} |=> {Int, Int}"
+    "{{Int where _ >= 0 and _ < 2}, {Int where _ >= 0 and _ < 2}} |=> {Int, Int}"
 )]
 #[case::map_literal(
     r#"m = map(["a": 1, "b": 2])"#,
@@ -66,7 +66,7 @@ use super::panic_message::panic_message;
         xs = [1, 2, 3]
         g = groupby(xs, \\x -> x > 1)
     "},
-    "(k: {Bool where _ in [x > 1 for x in xs]}) |=> {UInt where _ < 3 and (xs[_]! > 1) == k} |=> Int"
+    "(k: {Bool where _ in [x > 1 for x in xs]}) |=> {Int where _ >= 0 and _ < 3 and (xs[_]! > 1) == k} |=> Int"
 )]
 // A key the compiler names is spelled apart from the program's own `k`.
 #[case::group_by_beside_k(
@@ -75,7 +75,7 @@ use super::panic_message::panic_message;
         xs = [1, 2, 3]
         g = groupby(xs, \\x -> x + k)
     "},
-    "(k1: {Int where _ in [x + k for x in xs]}) |=> {UInt where _ < 3 and xs[_]! + k == k1} |=> Int"
+    "(k1: {Int where _ in [x + k for x in xs]}) |=> {Int where _ >= 0 and _ < 3 and xs[_]! + k == k1} |=> Int"
 )]
 #[case::boxed_literal("b = box([1, 2, 3])", "Box(Array(3, Int))")]
 #[case::boxed_alternatives(
@@ -143,7 +143,7 @@ fn a_group_key_is_distinct_from_a_tuple_parameters_name() {
     "};
     check_compile_error(
         code,
-        "(k1: {Int where _ in [x + k for x in xs]}) |=> {UInt where _ < 3 and xs[_]! + k == k1} |=> Int",
+        "(k1: {Int where _ in [x + k for x in xs]}) |=> {Int where _ >= 0 and _ < 3 and xs[_]! + k == k1} |=> Int",
     );
 }
 
@@ -162,7 +162,7 @@ fn a_collection_in_a_function_nothing_calls_is_written_in_chl() {
                 1
             1
         "},
-        "annotated as Int, but inferred as {UInt where _ < 3 and xs[_]! > 1} |=> Int",
+        "annotated as Int, but inferred as {Int where _ >= 0 and _ < 3 and xs[_]! > 1} |=> Int",
     );
 }
 
@@ -206,7 +206,7 @@ fn an_inference_variable_keeps_its_identity() {
     assert_eq!(domain, codomain);
 }
 
-/// A sum's witness read outside the sum is the key type `{UInt where _ in keys(c)}` of the value
+/// A sum's witness read outside the sum is the key type `{Int where _ in keys(c)}` of the value
 /// `c` it is projected through, written as the program wrote that value: a loop source's
 /// `elements` call is the collection it iterates.
 #[test]
@@ -217,7 +217,7 @@ fn a_projected_witness_names_the_collection_it_reads() {
             ys = [x for x in box([1, 2])] if c else [x for x in box([1, 2, 3])]
             sum(ys)
         "},
-        "Conflicting Domains: {UInt where _ in keys(box([1, 2]))} vs \
-         {UInt where _ in keys(box([1, 2, 3]))}",
+        "Conflicting Domains: {Int where _ in keys(box([1, 2]))} vs \
+         {Int where _ in keys(box([1, 2, 3]))}",
     );
 }

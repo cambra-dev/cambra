@@ -11,7 +11,7 @@ use num_bigint::BigInt;
 
 #[derive(Clone, Debug)]
 pub enum Value {
-    /// An integer, of any size: `Int` and `UInt` alike.
+    /// An integer, of any size.
     Int(BigInt),
     Str(String),
     Bool(bool),

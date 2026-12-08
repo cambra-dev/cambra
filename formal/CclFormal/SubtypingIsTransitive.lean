@@ -196,7 +196,7 @@ theorem subtyping_trans_aux : (n : Nat) → TransitivityIH n
       | uintRange h12 =>
           cases h2 with
           | uintRange h23 => exact .uintRange (Nat.le_trans h12 h23)
-          | uintRangeUInt _ => exact .uintRangeUInt _
+          | uintRangeInt _ => exact .uintRangeInt _
           | refined hpl hpr hg _ _ =>
               rw [hpr] at hzb
               simp only [Ty.peel, Prod.mk.injEq] at hpl hzb
@@ -205,9 +205,9 @@ theorem subtyping_trans_aux : (n : Nat) → TransitivityIH n
               rcases hg with hg | hg
               · exact absurd rfl hg
               · exact absurd hzb hg
-      | uintRangeUInt m =>
+      | uintRangeInt m =>
           cases h2 with
-          | base _ => exact .uintRangeUInt m
+          | base _ => exact .uintRangeInt m
           | refined hpl hpr hg _ _ =>
               rw [hpr] at hzb
               simp only [Ty.peel, Prod.mk.injEq] at hpl hzb

@@ -689,10 +689,7 @@ mod tests {
 
     fn int_source(keys: Vec<u64>, values: Vec<i64>) -> TerminalSource {
         TerminalSource {
-            tiling: Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(Extent::Base(BaseType::Int)),
-            ),
+            tiling: Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int))),
             domain: Tile::from_uints(keys),
             codomain_tile: Tile::Scalar(ColumnValue::ints(values)),
         }
@@ -752,7 +749,7 @@ mod tests {
             let int = || Tiling::cells(Extent::Base(BaseType::Int));
             RecordSource {
                 tiling: Tiling::data_function(
-                    Extent::Base(BaseType::UInt),
+                    Extent::UInt,
                     Tiling::Record([("a".into(), int()), ("b".into(), int())].into()),
                 ),
             }
@@ -960,10 +957,7 @@ mod tests {
             ("pos", Extent::Base(BaseType::Int)),
         ]);
         let source = TerminalSource {
-            tiling: Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(merged.clone()),
-            ),
+            tiling: Tiling::data_function(Extent::UInt, Tiling::cells(merged.clone())),
             domain: Tile::from_uints(vec![0]),
             codomain_tile: Tile::from_values(vec![union_value("pos", Value::int(5))], &merged),
         };
@@ -999,10 +993,7 @@ mod tests {
             ("pos", Extent::Base(BaseType::Int)),
         ]);
         let source = TerminalSource {
-            tiling: Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(merged.clone()),
-            ),
+            tiling: Tiling::data_function(Extent::UInt, Tiling::cells(merged.clone())),
             domain: Tile::from_uints(vec![]),
             codomain_tile: Tile::from_values(vec![], &merged),
         };
@@ -1036,7 +1027,7 @@ mod tests {
         let value_tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let releases = Arc::new(RwLock::new(Vec::<u64>::new()));
         let source = PartialSource {
-            tiling: Tiling::data_function(Extent::Base(BaseType::UInt), value_tiling.clone()),
+            tiling: Tiling::data_function(Extent::UInt, value_tiling.clone()),
             releases: releases.clone(),
         };
         let default = Constant::new(Value::int(0), Extent::Base(BaseType::Int));

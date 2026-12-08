@@ -606,7 +606,7 @@ fn conditional_ordering_has_no_user_instances(#[case] code: &str, #[case] expect
 }
 
 #[rstest]
-#[case::ordered("UInt", false)]
+#[case::ordered("Int", false)]
 #[case::unordered("{k: Int}", true)]
 fn a_written_ordering_requirement_is_checked_at_each_use(
     #[case] positions: &str,

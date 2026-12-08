@@ -447,10 +447,7 @@ impl InputModel {
 pub(crate) fn nested_tiling() -> Tiling {
     Tiling::data_function(
         Extent::uint_range(KEYS),
-        Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        ),
+        Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int))),
     )
 }
 

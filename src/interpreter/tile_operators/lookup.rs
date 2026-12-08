@@ -215,6 +215,25 @@ enum ProducerSource {
     Paired(Box<dyn TileProducer>),
 }
 
+/// `keys`, values of a collection's key type at their innermost level, as the keys of the
+/// collection whose keys have the extent `collection`: a list index is an `Int` where it is a
+/// value and a `UInt` where it keys a collection ([`Tile::values_as_keys`]).
+fn as_keys_of(mut keys: Tile, collection: &Extent) -> Tile {
+    if collection.holds_list_indices() {
+        let slot = keys.deepest_values_mut();
+        let values = std::mem::replace(slot, Tile::Scalar(ColumnValue::Units(0)));
+        *slot = values.values_as_keys(collection);
+    }
+    keys
+}
+
+/// The extent of the keys of the collection `tiling` tiles: a level, or a map value per row.
+fn collection_keys(tiling: &Tiling) -> Extent {
+    tiling
+        .domain_extent()
+        .unwrap_or_else(|| panic!("a lookup reads a collection, which tiles as {tiling}"))
+}
+
 /// `` `some(v) `` — the tag a present key answers with.
 #[cfg(test)]
 fn some_of(v: Value) -> Value {
@@ -354,9 +373,14 @@ impl<'a> RowCollection<'a> {
         }
     }
 
-    /// Build the union over the answered rows and identify the paths still growing.
+    /// Build the union over the answered rows and identify the paths still growing. `key_at`
+    /// gives each row's key as a value of the collection's key type, and `keys` is the extent of
+    /// the collection's keys: a list index is an `Int` where it is a value and a `UInt` where it
+    /// keys a list, and a value no key is, such as a negative index, answers `none` at once
+    /// ([`Value::key_of`]).
     fn assemble(
         &self,
+        keys: &Extent,
         paths: &[Vec<Value>],
         arms: &TagMap<Tiling>,
         mut key_at: impl FnMut(usize, &[Value]) -> Option<Value>,
@@ -375,8 +399,11 @@ impl<'a> RowCollection<'a> {
         let mut open_payloads = Vec::new();
         let mut answered = 0;
         for (row, path) in paths.iter().enumerate() {
-            let answer = key_at(row, path)
-                .map_or(Answer::Pending, |key| self.answer(row, path, key, layout));
+            let answer =
+                key_at(row, path).map_or(Answer::Pending, |value| match value.key_of(keys) {
+                    Some(key) => self.answer(row, path, key, layout),
+                    None => Answer::Absent,
+                });
             let (held, open) = match answer {
                 Answer::Pending => (false, true),
                 Answer::Absent => {
@@ -554,9 +581,12 @@ impl CheckedLookupProducer {
                     Some(rows) => input.paths_at(rows),
                 };
                 let keys = input.values_at(level);
-                let (answer, keep, growing) =
-                    RowCollection::new(&coll, None)
-                        .assemble(&paths, arms, |row, _| keys.value_at(row));
+                let (answer, keep, growing) = RowCollection::new(&coll, None).assemble(
+                    &collection_keys(collection.tiling()),
+                    &paths,
+                    arms,
+                    |row, _| keys.value_at(row),
+                );
                 (input, answer, keep, growing, paths)
             }
             ProducerSource::Paired(pairs) => {
@@ -578,14 +608,19 @@ impl CheckedLookupProducer {
                 let paths = input.paths_at(CurryLevel::OUTERMOST);
                 let keys = &fields[&tuple_field(1)];
                 let nested = keys.holds_a_level();
-                let (answer, keep, growing) = collection.assemble(&paths, arms, |row, path| {
-                    if !nested {
-                        return keys.value_at(row);
-                    }
-                    let group = (row < keys.rows())
-                        .then(|| keys.group_under(row, path, complete.contains_path(path)))?;
-                    materialize_complete_value(Cow::Owned(group))
-                });
+                let Some(Tiling::Record(pair)) = pairs.tiling().codomain() else {
+                    unreachable!("checked lookup was constructed over pairs");
+                };
+                let coll_keys = collection_keys(&pair[&tuple_field(0)]);
+                let (answer, keep, growing) =
+                    collection.assemble(&coll_keys, &paths, arms, |row, path| {
+                        if !nested {
+                            return keys.value_at(row);
+                        }
+                        let group = (row < keys.rows())
+                            .then(|| keys.group_under(row, path, complete.contains_path(path)))?;
+                        materialize_complete_value(Cow::Owned(group))
+                    });
                 (input, answer, keep, growing, paths)
             }
         };
@@ -772,7 +807,10 @@ impl TileProducer for LookupProducer {
             else {
                 panic!("Lookup: rows carry a key at .0 and a collection at .1; got {fields:?}")
             };
-            let keys = key_tile;
+            let Tiling::Record(pair) = self.input.tiling().values_at(self.level) else {
+                unreachable!("`Lookup::new_at` checked the rows are pairs")
+            };
+            let keys = &as_keys_of(key_tile.clone(), &collection_keys(&pair[&tuple_field(1)]));
             let Tile::DataFunction {
                 domain, codomain, ..
             } = collection
@@ -919,7 +957,7 @@ mod tests {
     }
 
     fn uint() -> Extent {
-        Extent::Base(BaseType::UInt)
+        Extent::UInt
     }
 
     fn option_of_int() -> Extent {
@@ -1298,7 +1336,7 @@ mod tests {
         keys.reject_keys(&[true, false, true]);
         (
             keys,
-            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(int())),
+            Tiling::data_function(Extent::UInt, Tiling::cells(int())),
         )
     }
 
@@ -1336,7 +1374,7 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::assert_release_replays;
         let collection_tiling = Tiling::data_function(int(), Tiling::cells(int()));
         let pairs_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::Record(HashMap::from([
                 (tuple_field(0), collection_tiling),
                 (tuple_field(1), Tiling::cells(int())),
@@ -1362,7 +1400,7 @@ mod tests {
             );
             pairs.reject_keys(&[true, false, true]);
             let tiling = answer_tiling(
-                &Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(int())),
+                &Tiling::data_function(Extent::UInt, Tiling::cells(int())),
                 option_of_int(),
             );
             let (pairs, pairs_log) = ReleaseSpy::new(pairs, pairs_tiling.clone());

@@ -1592,7 +1592,7 @@ mod tests {
     }
 
     fn keyed(values: Tiling) -> Tiling {
-        Tiling::data_function(Extent::Base(crate::interpreter::BaseType::UInt), values)
+        Tiling::data_function(Extent::UInt, values)
     }
 
     fn integer() -> Tiling {
@@ -1620,7 +1620,7 @@ mod tests {
         assert!(!delivery.level_statement().contains(&Value::UInt(0)));
 
         let int = Tiling::cells(Extent::Base(BaseType::Int));
-        let items = Tiling::data_function(Extent::Base(BaseType::UInt), int.clone());
+        let items = Tiling::data_function(Extent::UInt, int.clone());
         let ty = Tiling::data_function(
             Extent::UIntRange(Interval::closed(0, 0).into()),
             Tiling::Record([("k".into(), int), ("items".into(), items)].into()),

@@ -3146,10 +3146,10 @@ fn a_diagnostic_prints_a_written_values_call() {
         indoc! {r#"
             def pick(c):
                 ys = [x for x in summon(Indexable(_))::values(c) if x > 4]
-                ys[int_to_uint(9)]!
+                ys[9]!
             pick([4, 5, 6])
         "#},
-        "expected {{UInt where 9 == _} where values(c)[_]! > 4}",
+        "expected {{Int where _ == 9} where values(c)[_]! > 4}",
     );
 }
 
@@ -3162,17 +3162,17 @@ fn structural_iterable_is_summonable_without_any_rows() {
 #[case::mutable(indoc! {r#"
     xs := [1, 2, 3]
     out = test_sink()
-    out << summon(Indexable(_))::values(xs)[int_to_uint(1)]!
+    out << summon(Indexable(_))::values(xs)[1]!
 "#}, "[(): 2]")]
 #[case::nested(indoc! {r#"
     xs = [[1, 2], [3, 4]]
-    row = summon(Indexable(_))::values(xs)[int_to_uint(1)]!
+    row = summon(Indexable(_))::values(xs)[1]!
     out = test_sink()
-    out << summon(Indexable(_))::values(row)[int_to_uint(0)]!
+    out << summon(Indexable(_))::values(row)[0]!
 "#}, "[(): 3]")]
 #[case::row(indoc! {r#"
     xs = [[1, 2], [3, 4]]
-    row = summon(Indexable(_))::values(xs)[int_to_uint(1)]!
+    row = summon(Indexable(_))::values(xs)[1]!
     out = test_sink()
     out << sum(row)
 "#}, "[(): 7]")]
@@ -3180,21 +3180,21 @@ fn structural_iterable_is_summonable_without_any_rows() {
     xs = [1, 2, 3]
     f = \i -> summon(Indexable(_))::values(xs)[i]!
     out = test_sink()
-    out << f(int_to_uint(1))
+    out << f(1)
 "#}, "[(): 2]")]
 #[case::later_scalar_write(indoc! {r#"
     xs := [1]
-    old = summon(Indexable(_))::values(xs)[int_to_uint(0)]!
+    old = summon(Indexable(_))::values(xs)[0]!
     xs := [2]
     out = test_sink()
-    out << old + summon(Indexable(_))::values(xs)[int_to_uint(0)]!
+    out << old + summon(Indexable(_))::values(xs)[0]!
 "#}, "[(): 3]")]
 #[case::later_record_write(indoc! {r#"
     xs := [(a=1, b=2), (a=2, b=3)]
-    old = summon(Indexable(_))::values(xs)[int_to_uint(0)]!.a
+    old = summon(Indexable(_))::values(xs)[0]!.a
     xs := [(a=3), (a=4)]
     out = test_sink()
-    out << old + summon(Indexable(_))::values(xs)[int_to_uint(0)]!.a
+    out << old + summon(Indexable(_))::values(xs)[0]!.a
 "#}, "[(): 4]")]
 fn indexable_values_wait_for_the_collection(#[case] code: &str, #[case] expected: &str) {
     super::helpers::check_sink(code, expected);

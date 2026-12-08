@@ -1,5 +1,5 @@
 //! `std::math` as a program imports it: each function on constants, and `mod`'s divisor
-//! refinement (`docs/chl-spec.md`, "7.10 Math").
+//! refinement (`docs/chl-spec.md`, "7.9 Math").
 
 use std::time::Duration;
 

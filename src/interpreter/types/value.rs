@@ -117,6 +117,18 @@ impl FunctionDef {
                     .collect();
                 Tile::from_values(values, field)
             }
+            // The key is written into the collection, so it is one of the collection's keys
+            // ([`Tile::values_as_keys`]).
+            (Self::Insert, Tile::Record { mut fields, absent }) => {
+                let key = fields.remove(&tuple_field(1)).expect("insert: no key");
+                fields.insert(
+                    tuple_field(1),
+                    key.values_as_keys(insert_key_extent(argument_extent)),
+                );
+                let mut input = Tile::Record { fields, absent };
+                input.retain_declared_fields(argument_extent);
+                self.apply_selected(input)
+            }
             (_, mut input) => {
                 input.retain_declared_fields(argument_extent);
                 self.apply_selected(input)
@@ -270,7 +282,8 @@ impl FunctionDef {
         // columns. The key is read as one column, and the value is reopened into the shape
         // the collection's values take, at whatever depth that is.
         let new_keys =
-            materialize_collections(fields.remove(&tuple_field(1)).expect("insert: no key"));
+            materialize_collections(fields.remove(&tuple_field(1)).expect("insert: no key"))
+                .values_as_keys(insert_key_extent(argument_extent));
         let new_values = open_collections(
             &materialize_collections(fields.remove(&tuple_field(2)).expect("insert: no value")),
             value_extent,
@@ -319,6 +332,18 @@ impl FunctionDef {
     }
 }
 
+/// The keys of the collection `insert` writes into, whose argument has the extent
+/// `argument_extent`: `(collection, key, value)`.
+fn insert_key_extent(argument_extent: &Extent) -> &Extent {
+    match argument_extent
+        .record_fields()
+        .and_then(|fields| fields.get(&tuple_field(0)))
+    {
+        Some(Extent::Function { domain, .. }) => domain,
+        _ => panic!("insert's argument is `(collection, key, value)`, got {argument_extent}"),
+    }
+}
+
 /// `m` with `key` bound to `value` — replacing an existing binding, appending a new one.
 ///
 /// A map value is a [`Value::Function`] binding list, so a key is present at most once and
@@ -348,6 +373,24 @@ impl std::fmt::Display for FunctionDef {
             FunctionDef::Insert => write!(f, "insert"),
         }
     }
+}
+
+/// Which way a list index crosses between a collection's keys, where it is a `UInt`, and the
+/// values a program computes with, where it is an `Int` (`src/interpreter/design-operators.md`,
+/// "List indices as keys and as values").
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Crossing {
+    /// Values used as keys.
+    ToKeys,
+    /// Keys read as values.
+    ToValues,
+}
+
+/// The key of the list index `i`. Inference applies a range-domain collection only at values it
+/// proved inside the range, so `i` is at least 0.
+pub(crate) fn list_index(i: &Int) -> u64 {
+    i.to_u64()
+        .unwrap_or_else(|| panic!("a list index is in `0..`, and {i} is not"))
 }
 
 /// Values in CCL
@@ -382,6 +425,9 @@ impl PartialEq for Value {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => a == b,
             (Self::UInt(a), Self::UInt(b)) => a == b,
+            // A list index is one value whether it is held as a key or as a value
+            // (`src/interpreter/design-operators.md`, "List indices as keys and as values").
+            (Self::Int(a), Self::UInt(b)) | (Self::UInt(b), Self::Int(a)) => *a == Int::from(*b),
             (Self::String(a), Self::String(b)) => a == b,
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Unit, Self::Unit) => true,
@@ -424,10 +470,14 @@ fn bindings_equal(left: &[FuncBinding], right: &[FuncBinding]) -> bool {
 
 impl Hash for Value {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // A list index held as a key hashes as the `Int` it equals.
+        if let Value::UInt(u) = self {
+            return Value::Int(Int::from(*u)).hash(state);
+        }
         std::mem::discriminant(self).hash(state);
         match self {
             Value::Int(i) => i.hash(state),
-            Value::UInt(i) => i.hash(state),
+            Value::UInt(_) => unreachable!("a `UInt` hashes as the `Int` it equals"),
             Value::String(s) => s.hash(state),
             Value::Bool(b) => b.hash(state),
             Value::Unit => {}
@@ -465,20 +515,16 @@ impl Hash for Value {
 impl PartialOrd for Value {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         match self {
-            Value::Int(i) => {
-                if let Value::Int(o) = other {
-                    i.partial_cmp(o)
-                } else {
-                    None
-                }
-            }
-            Value::UInt(i) => {
-                if let Value::UInt(o) = other {
-                    i.partial_cmp(o)
-                } else {
-                    None
-                }
-            }
+            Value::Int(i) => match other {
+                Value::Int(o) => i.partial_cmp(o),
+                Value::UInt(o) => i.partial_cmp(&Int::from(*o)),
+                _ => None,
+            },
+            Value::UInt(i) => match other {
+                Value::UInt(o) => i.partial_cmp(o),
+                Value::Int(o) => Int::from(*i).partial_cmp(o),
+                _ => None,
+            },
             Value::String(s) => {
                 if let Value::String(o) = other {
                     s.partial_cmp(o)
@@ -916,10 +962,70 @@ impl Value {
         }
     }
 
-    /// The `UInt` carrying the same number as `row`. Lossless: `usize` is at most 64 bits on
-    /// every supported host.
+    /// The `UInt` carrying the same number as `row`: a list's key at that row. Lossless: `usize`
+    /// is at most 64 bits on every supported host.
     pub fn uint_from_row(row: RowIndex) -> Self {
         Value::UInt(uint_of_row(row))
+    }
+
+    /// This value as a key of `key_extent`: each list index it holds becomes the `UInt` that
+    /// keys it (`src/interpreter/design-operators.md`, "List indices as keys and as values").
+    /// A key, whose list indices are `UInt`s already, is returned as it is. The value is one
+    /// inference proved inside the collection's domain, so it names a key.
+    pub fn into_key_of(self, key_extent: &Extent) -> Value {
+        self.key_of(key_extent).unwrap_or_else(|| {
+            panic!(
+                "a value applied at a collection's keys was proved inside its domain, and a \
+                 negative `Int` is no list index"
+            )
+        })
+    }
+
+    /// This value as a key of `key_extent`, as [`Self::into_key_of`], or `None` where no key is
+    /// this value: a list index is in `0..`, so no list holds a negative `Int`. A checked
+    /// lookup answers `none` at such a value.
+    pub fn key_of(self, key_extent: &Extent) -> Option<Value> {
+        self.cross(key_extent, Crossing::ToKeys)
+    }
+
+    /// This key of `key_extent` read as a value: each list index it holds becomes the `Int` it
+    /// equals. A value, whose list indices are `Int`s already, is returned as it is.
+    pub fn into_value_of_key(self, key_extent: &Extent) -> Value {
+        self.cross(key_extent, Crossing::ToValues)
+            .expect("every key reads as a value")
+    }
+
+    /// This value crossed as `crossing` says, or `None` where it is to be a key and names none.
+    fn cross(self, key_extent: &Extent, crossing: Crossing) -> Option<Value> {
+        Some(match (self, key_extent) {
+            (value, Extent::Restricted { base, .. }) => return value.cross(base, crossing),
+            (Value::Int(i), Extent::UIntRange(_)) if crossing == Crossing::ToKeys => {
+                Value::UInt(i.to_u64()?)
+            }
+            (Value::UInt(u), Extent::UIntRange(_)) if crossing == Crossing::ToValues => {
+                Value::Int(Int::from(u))
+            }
+            (Value::Record(fields), Extent::Record(extents)) => Value::Record(
+                fields
+                    .into_iter()
+                    .map(|(name, field)| {
+                        let field = match extents.get(&name) {
+                            Some(extent) => field.cross(extent, crossing)?,
+                            None => field,
+                        };
+                        Some((name, field))
+                    })
+                    .collect::<Option<_>>()?,
+            ),
+            (Value::Union { tag, inner }, Extent::Union(arms)) => {
+                let inner = match arms.get(&tag) {
+                    Some(extent) => Box::new(inner.cross(extent, crossing)?),
+                    None => inner,
+                };
+                Value::Union { tag, inner }
+            }
+            (value, _) => value,
+        })
     }
 
     pub fn as_uint(&self) -> u64 {
@@ -1004,6 +1110,98 @@ mod tests {
     use super::*;
     use crate::interpreter::BaseType;
     use std::collections::HashMap;
+
+    /// A list index crosses between the `Int` a value holds and the `UInt` a key holds, in a
+    /// record's fields and a variant's payload too. A negative `Int` names no key, a key already
+    /// held as one and a value already held as one pass as they are, and off a range nothing
+    /// crosses (`src/interpreter/design-operators.md`, "List indices as keys and as values").
+    #[test]
+    fn a_list_index_crosses_between_value_and_key() {
+        use crate::ccl::{FieldKey, TagMap};
+        let indices = Extent::all_indices();
+        let ints = Extent::Base(BaseType::Int);
+        assert_eq!(Value::int(2).key_of(&indices), Some(Value::UInt(2)));
+        assert_eq!(Value::int(-1).key_of(&indices), None);
+        assert_eq!(Value::UInt(2).key_of(&indices), Some(Value::UInt(2)));
+        assert_eq!(
+            Value::int(2).key_of(&Extent::restricted(indices.clone())),
+            Some(Value::UInt(2))
+        );
+        assert_eq!(Value::int(-1).key_of(&ints), Some(Value::int(-1)));
+        assert!(matches!(
+            Value::UInt(2).into_value_of_key(&indices),
+            Value::Int(i) if i == Int::from(2)
+        ));
+        assert!(matches!(
+            Value::int(2).into_value_of_key(&indices),
+            Value::Int(_)
+        ));
+
+        let pair = Extent::Record(HashMap::from([
+            ("i".into(), indices.clone()),
+            ("n".into(), ints.clone()),
+        ]));
+        let record = |i: Value| {
+            Value::Record(HashMap::from([
+                ("i".into(), i),
+                ("n".into(), Value::int(-1)),
+            ]))
+        };
+        let Some(Value::Record(key)) = record(Value::int(1)).key_of(&pair) else {
+            panic!("a record with an index in range is a key");
+        };
+        assert!(matches!(key["i"], Value::UInt(1)) && matches!(key["n"], Value::Int(_)));
+        assert_eq!(record(Value::int(-1)).key_of(&pair), None);
+        let Value::Record(value) = record(Value::UInt(1)).into_value_of_key(&pair) else {
+            panic!("a record key reads as a record");
+        };
+        assert!(matches!(value["i"], Value::Int(_)));
+
+        let at = FieldKey::Name("at".into());
+        let arms = Extent::Union(TagMap::from_arms(vec![(at.clone(), indices)]));
+        let variant = |inner| Value::Union {
+            tag: at.clone(),
+            inner: Box::new(inner),
+        };
+        let Some(Value::Union { inner, .. }) = variant(Value::int(3)).key_of(&arms) else {
+            panic!("a variant with an index in range is a key");
+        };
+        assert!(matches!(*inner, Value::UInt(3)));
+        let Value::Union { inner, .. } = variant(Value::UInt(3)).into_value_of_key(&arms) else {
+            panic!("a variant key reads as a variant");
+        };
+        assert!(matches!(*inner, Value::Int(_)));
+    }
+
+    /// A value applied at a collection's keys was proved inside its domain, so a negative index
+    /// there is a compiler bug.
+    #[test]
+    #[should_panic(expected = "a negative `Int` is no list index")]
+    fn a_negative_index_applied_at_a_collection_s_keys_panics() {
+        Value::int(-1).into_key_of(&Extent::all_indices());
+    }
+
+    /// A list index is one value whichever way it is held: equal, ordered and hashed as the
+    /// `Int` it equals.
+    #[test]
+    fn a_list_index_is_one_value_as_key_and_as_value() {
+        use std::hash::{BuildHasher, RandomState};
+        let hasher = RandomState::new();
+        assert_eq!(Value::UInt(2), Value::int(2));
+        assert_ne!(Value::UInt(2), Value::int(-2));
+        assert_eq!(
+            hasher.hash_one(Value::UInt(2)),
+            hasher.hash_one(Value::int(2))
+        );
+        assert_eq!(
+            Value::UInt(2).partial_cmp(&Value::int(3)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            Value::int(-1).partial_cmp(&Value::UInt(0)),
+            Some(Ordering::Less)
+        );
+    }
 
     /// `_1` and `_01` spell one position, so name breaks the tie, and the result is the same in
     /// either input order. `_2` before `_10` shows that position still orders first.
@@ -1248,7 +1446,7 @@ mod tests {
             (tuple_field(2), int_lists(&[&[7], &[8, 9]])),
         ]));
         let list = Extent::Function {
-            domain: Box::new(Extent::Base(BaseType::UInt)),
+            domain: Box::new(Extent::UInt),
             codomain: Box::new(Extent::Base(BaseType::Int)),
         };
         let Tile::DataFunction {

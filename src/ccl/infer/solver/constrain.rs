@@ -1517,10 +1517,12 @@ fn check_kind_subtype(
     }
 }
 
-/// The comparison type a closed classifier establishes for its members.
-pub(crate) fn kind_comparison_type(
+/// The comparison type a closed classifier establishes for its members, with every range
+/// compared at `ranges_as`.
+fn kind_comparison_type_reading(
     kind: &TypeKind,
     witnesses: &[crate::ccl::Witness],
+    ranges_as: Type,
 ) -> super::type_kinds::ComparisonType {
     let mut solver = Solver::new();
     let cache = ConstrainCache::for_derivation(Derivation::PostPass);
@@ -1529,7 +1531,29 @@ pub(crate) fn kind_comparison_type(
     let mut below = |solver: &mut Solver, a: &Type, b: &Type, lossless: bool| {
         check_kind_subtype(solver, a, b, lossless, &cache, &SkipSmtScope)
     };
-    super::type_kinds::Query::new(&mut solver, &mut below).kind_comparison_type_in(kind, witnesses)
+    super::type_kinds::Query::new(&mut solver, &mut below)
+        .reading_ranges_as(ranges_as)
+        .kind_comparison_type_in(kind, witnesses)
+}
+
+/// The comparison type a closed classifier establishes for its members.
+#[cfg(any(test, feature = "test-helpers"))]
+pub(crate) fn kind_comparison_type(
+    kind: &TypeKind,
+    witnesses: &[crate::ccl::Witness],
+) -> super::type_kinds::ComparisonType {
+    kind_comparison_type_reading(kind, witnesses, Type::Base(BaseType::Int))
+}
+
+/// The type the domains `kind` admits hold their keys at, with `witnesses` the binders it
+/// reads: its comparison type, with every range read as `0..0`, a representative. A range's
+/// keys are list indices, which the interpreter holds apart from `Int`s, so the comparison type
+/// alone, where a range is an `Int`, does not say how keys are held.
+pub(crate) fn kind_key_type(
+    kind: &TypeKind,
+    witnesses: &[crate::ccl::Witness],
+) -> super::type_kinds::ComparisonType {
+    kind_comparison_type_reading(kind, witnesses, Type::UIntRange(0))
 }
 
 pub(super) fn kind_comparison_choices(
@@ -1696,16 +1720,10 @@ fn constrain_type_kinds(
         (TypeKind::LosslessSubtypesOf(a), TypeKind::LosslessSubtypesOf(b)) => {
             lossless_edge(solver, a, b, sl, sr, cache, scope, mode)
         }
-        (TypeKind::UIntRanges, TypeKind::LosslessSubtypesOf(b)) => lossless_edge(
-            solver,
-            &Type::Base(BaseType::UInt),
-            b,
-            sl,
-            sr,
-            cache,
-            scope,
-            mode,
-        ),
+        // Every range is below `b` exactly when their union, every list index, is.
+        (TypeKind::UIntRanges, TypeKind::LosslessSubtypesOf(b)) => {
+            lossless_edge(solver, &Type::all_indices(), b, sl, sr, cache, scope, mode)
+        }
         (TypeKind::LosslessSubtypesOf(a), TypeKind::SubtypesOf(b))
         | (TypeKind::SubtypesOf(a), TypeKind::SubtypesOf(b)) => {
             if mode == Membership::Check
@@ -1720,7 +1738,7 @@ fn constrain_type_kinds(
             if mode == Membership::Check && crate::ccl::subst::type_contains_infer(b) {
                 return Ok(());
             }
-            constrain_go(solver, &Type::Base(BaseType::UInt), b, sl, sr, cache, scope)
+            constrain_go(solver, &Type::all_indices(), b, sl, sr, cache, scope)
         }
         (TypeKind::UIntRanges, TypeKind::UIntRanges) => Ok(()),
         (
@@ -1905,9 +1923,7 @@ fn filtered_witness_kind(kind: TypeKind, refinements: &[Refinement]) -> TypeKind
     let refine = |ty| Type::refined(ty, refinements.iter().cloned().collect());
     match kind {
         TypeKind::Enumerated(ds) => TypeKind::Enumerated(ds.into_iter().map(refine).collect()),
-        TypeKind::UIntRanges => {
-            TypeKind::LosslessSubtypesOf(Box::new(refine(Type::Base(BaseType::UInt))))
-        }
+        TypeKind::UIntRanges => TypeKind::LosslessSubtypesOf(Box::new(refine(Type::all_indices()))),
         TypeKind::SubtypesOf(bound) => TypeKind::SubtypesOf(Box::new(refine(*bound))),
         TypeKind::LosslessSubtypesOf(bound) => {
             TypeKind::LosslessSubtypesOf(Box::new(refine(*bound)))
@@ -2435,15 +2451,15 @@ fn constrain_go_impl(
         }
         // Leaf types match by structural equality.
         (Type::Base(a), Type::Base(b)) if a == b => Ok(()),
-        // `0..𝑛` is the `UInt`s below `𝑛`, so a range is below every range that includes it and
-        // below `UInt`. A data domain stays invariant: the function edge relates two data
-        // domains in both directions, and inclusion both ways is equality.
+        // `0..𝑛` is the `Int`s from 0 up to and excluding `𝑛`, so a range is below every range
+        // that includes it and below `Int`. A data domain stays invariant: the function edge
+        // relates two data domains in both directions, and inclusion both ways is equality.
         (Type::UIntRange(a), Type::UIntRange(b)) if a <= b => Ok(()),
-        (Type::UIntRange(_), Type::Base(BaseType::UInt)) => Ok(()),
-        // The bound `0..𝑛` puts on a `UInt` is a refinement the bases carry, so a
-        // refinement-blind edge relates the two by the `UInt` they refine. A proven lookup's
-        // key, erased to `UInt`, meets its list's domain `0..𝑛` this way.
-        (Type::Base(BaseType::UInt) | Type::UIntRange(_), Type::UIntRange(_))
+        (Type::UIntRange(_), Type::Base(BaseType::Int)) => Ok(()),
+        // The bounds `0..𝑛` puts on an `Int` are a refinement the bases carry, so a
+        // refinement-blind edge relates the two by the `Int` they refine. A proven lookup's
+        // key, erased to `Int`, meets its list's domain `0..𝑛` this way.
+        (Type::Base(BaseType::Int) | Type::UIntRange(_), Type::UIntRange(_))
             if cache.refinement_blind() =>
         {
             Ok(())
@@ -3762,13 +3778,13 @@ fn constrain_refined(
         .filter(|(_, forced)| !lrefs_in_ambient.contains(forced) && !guard.contains(forced))
         .map(|(r, _)| r.clone())
         .collect();
-    // `0..𝑛` is the `UInt`s below `𝑛`, so a refined `UInt` or wider range is below it
-    // exactly when its refinements entail the bound. That bound is a demand the bases
+    // `0..𝑛` is the `Int`s from 0 up to and excluding `𝑛`, so a refined `Int` or wider range
+    // is below it exactly when its refinements entail the bounds. That bound is a demand the bases
     // carry rather than a refinement layer, so no deficit records it and only the
     // solver decides it. An unrefined pair never reaches this arm: no predicate bounds
     // it, so the base arm's mismatch is already the answer.
     let range_demand = match (lbase, rbase) {
-        (Type::Base(BaseType::UInt), Type::UIntRange(_)) => true,
+        (Type::Base(BaseType::Int), Type::UIntRange(_)) => true,
         (Type::UIntRange(a), Type::UIntRange(b)) => a > b,
         _ => false,
     };
@@ -3880,7 +3896,7 @@ fn constrain_refined(
             Type::Infer(v) => {
                 Type::Infer(InferVar::fresh_in(solver, v.level(solver), &v.telescope))
             }
-            Type::UIntRange(_) => Type::Base(BaseType::UInt),
+            Type::UIntRange(_) => Type::Base(BaseType::Int),
             base => base.clone(),
         };
         let _g = crate::ccl::provenance::enter(
@@ -5769,46 +5785,47 @@ mod tests {
         );
     }
 
-    /// `{UInt | __elem == 𝑛}`, with an encodable predicate.
-    fn uint_eq(n: i64) -> Type {
+    /// `{Int | __elem == 𝑛}`, with an encodable predicate.
+    fn int_eq(n: i64) -> Type {
         let pred = TypedExpr::binop(
-            TypedExpr::var(Name::elem()).with_ty(prim(BaseType::UInt)),
+            TypedExpr::var(Name::elem()).with_ty(prim(BaseType::Int)),
             BinOpKind::Compare(CompareKind::Equals),
             TypedExpr::lit(Lit::int(n)).with_ty(prim(BaseType::Int)),
         )
         .with_ty(prim(BaseType::Bool));
         Type::Refinement(
-            Box::new(prim(BaseType::UInt)),
+            Box::new(prim(BaseType::Int)),
             Refinement::born(Rc::new(pred)).into(),
         )
     }
 
-    /// `0..𝑚 <: 0..𝑛` for `𝑚 ≤ 𝑛`, and `0..𝑛 <: UInt`, hold structurally; the converses do not.
+    /// `0..𝑚 <: 0..𝑛` for `𝑚 ≤ 𝑛`, and `0..𝑛 <: Int`, hold structurally; the converses do not.
     #[test]
-    fn a_range_is_below_uint_and_every_range_including_it() {
+    fn a_range_is_below_int_and_every_range_including_it() {
         let solver = &mut Solver::new();
         let mut cache = ConstrainCache::new();
-        let uint = prim(BaseType::UInt);
+        let int = prim(BaseType::Int);
         let (narrow, wide) = (Type::UIntRange(3), Type::UIntRange(4));
-        assert!(constrain_subtype(solver, &narrow, &uint, &mut cache).is_ok());
-        assert!(constrain_subtype(solver, &uint, &narrow, &mut cache).is_err());
+        assert!(constrain_subtype(solver, &narrow, &int, &mut cache).is_ok());
+        assert!(constrain_subtype(solver, &int, &narrow, &mut cache).is_err());
         assert!(constrain_subtype(solver, &narrow, &wide, &mut cache).is_ok());
         assert!(constrain_subtype(solver, &wide, &narrow, &mut cache).is_err());
     }
 
-    /// A refined `UInt` is below `0..𝑛` exactly when the solver proves its refinements entail
-    /// the bound, and a caller that skips the solver gets the structural mismatch.
+    /// A refined `Int` is below `0..𝑛` exactly when the solver proves its refinements entail
+    /// both bounds, and a caller that skips the solver gets the structural mismatch.
     #[test]
-    fn a_refined_uint_is_below_a_range_it_is_proven_inside() {
+    fn a_refined_int_is_below_a_range_it_is_proven_inside() {
         let solver = &mut Solver::new();
         let range = Type::UIntRange(3);
         let mut cache = ConstrainCache::new();
         let mut proven = |lhs: &Type, cache: &mut ConstrainCache| {
             constrain_subtype_in(solver, lhs, &range, cache, &super::super::smt::NoScope)
         };
-        assert!(proven(&uint_eq(1), &mut cache).is_ok());
-        assert!(proven(&uint_eq(3), &mut cache).is_err());
-        assert!(constrain_subtype(solver, &uint_eq(1), &range, &mut cache).is_err());
+        assert!(proven(&int_eq(1), &mut cache).is_ok());
+        assert!(proven(&int_eq(3), &mut cache).is_err());
+        assert!(proven(&int_eq(-1), &mut cache).is_err());
+        assert!(constrain_subtype(solver, &int_eq(1), &range, &mut cache).is_err());
     }
 
     /// A refined range is below a narrower range exactly when the solver proves its
@@ -5818,8 +5835,8 @@ mod tests {
         let solver = &mut Solver::new();
         let range = Type::UIntRange(3);
         let within = |n: i64| {
-            let Type::Refinement(_, refinements) = uint_eq(n) else {
-                unreachable!("uint_eq builds a refinement")
+            let Type::Refinement(_, refinements) = int_eq(n) else {
+                unreachable!("int_eq builds a refinement")
             };
             Type::Refinement(Box::new(Type::UIntRange(9)), refinements)
         };
@@ -6993,7 +7010,7 @@ mod tests {
             Err(ConstrainError::Mismatch { .. })
         ));
         // The domains equated too: a value pinned on d1 conflicts on d0.
-        constrain_subtype(solver, &prim(BaseType::UInt), &d1, &mut cache).unwrap();
+        constrain_subtype(solver, &prim(BaseType::Bool), &d1, &mut cache).unwrap();
         assert!(matches!(
             constrain_subtype(solver, &d0, &prim(BaseType::String), &mut cache),
             Err(ConstrainError::Mismatch { .. })
@@ -7009,7 +7026,7 @@ mod tests {
         // place. A position that means the value says so itself — `emit_apply`
         // passes a lent place as itself and reads every other argument,
         // and any other operand derefs at `emit::emit_value_read`.
-        let m = mut_ty(prim(BaseType::UInt), prim(BaseType::Int));
+        let m = mut_ty(prim(BaseType::Int), prim(BaseType::Int));
         let mut cache = ConstrainCache::new();
         assert!(matches!(
             constrain_subtype(solver, &prim(BaseType::Int), &m, &mut cache),

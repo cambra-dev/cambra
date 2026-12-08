@@ -100,7 +100,6 @@ spec that its row cites:
 | Partial today | Fix |
 |---|---|
 | `//` by zero | The divisor is refined to be nonzero, `{Int where _ != 0}`, as `**` already refines its exponent to be non-negative (`pow_with_checked_exponent` in `src/ccl/lower/exprs.rs`). The checker discharges the refinement from an `if` guard or a ternary's condition, so `x // y if y != 0 else 0` checks ([3.3 Arithmetic and logical operators](chl-spec.md#33-arithmetic-and-logical-operators)). |
-| `UInt` `+` and `*` above `u64::MAX`, `//` by zero, and `int_to_uint` of an `Int` outside `0..=u64::MAX` | `UInt` goes with `int_to_uint`, which is temporary: once list lookups take `Int` keys, a program no longer writes or builds a `UInt`, and these go with it ([7.6 `int_to_uint` (temporary)](chl-spec.md#76-int_to_uint-temporary)). |
 | `max`, `min` of an empty collection | Each returns an `Option` ([7.1 Aggregates](chl-spec.md#71-aggregates)). |
 | `map(entries)` with two entries under one key | `map` requires its entries' keys to be unique. How the requirement is stated and checked is open ([Keyed constructors](chl-spec.md#keyed-constructors)). |
 | A stdin line that is not UTF-8 | A bytes type, not yet designed, which stdin can yield, so a line is a value whatever its bytes ([7.3 Sources](chl-spec.md#73-sources)). |
@@ -720,8 +719,6 @@ integer.
 | Failure | Where | Today | Fix | Until the fix |
 |---|---|---|---|---|
 | `Int` `//` by zero | `Int::floor_div` (`chl-int`), reached through `zip_big_arithmetic` (`src/scalar_ops.rs`) | panics | a nonzero refinement on the divisor | the panic stalls its claim's region |
-| `UInt` `+` and `*` above `u64::MAX`, and `//` by zero | `zip_uint_arithmetic` (`src/scalar_ops.rs`) | panics | `UInt` goes with `int_to_uint` | the panic stalls its claim's region |
-| `int_to_uint` of an `Int` outside `0..=u64::MAX` | `int_to_uint` (`src/interpreter/unary_op.rs`) | panics | removed once list lookups take `Int` keys | the panic stalls its claim's region |
 | `max`, `min` of an empty collection | `AggregateKind::no_value_of_nothing` (`src/ccl/aggregate.rs`) | panics | `Option` results | the panic stalls its claim's region |
 | `map(entries)` with two entries under one key | `Sole`'s assert in `AggregateKind::accumulate` | panics | unique keys required | the panic stalls its claim's region |
 | A stdin line that is not UTF-8 | `StdinDataSource::check_for_new_data` (`src/interpreter/stdio.rs`) | the reader reports a read error and stops, and the source panics | a bytes type | the source stalls at that line, and nothing after it is read |

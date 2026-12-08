@@ -506,14 +506,19 @@ mod tests {
 
     /// A value no bound compares with is not held, even by a run of touching intervals that covers
     /// every `Int`: each interval with a finite bound fails its comparison. Only an interval with
-    /// no bound holds it (`the_unbounded_set_holds_every_value`).
+    /// no bound holds it (`the_unbounded_set_holds_every_value`). A list index held as a `UInt`
+    /// compares with the `Int` it equals, so it is held.
     #[test]
     fn a_value_of_another_variant_is_not_held() {
         let set = IntervalSet::new(vec![
             Interval::unbound_closed(i(3)),
             Interval::closed_unbound(i(4)),
         ]);
-        assert_holds(&set, &[i(3), i(4)], &[u(9), Value::String("a".into())]);
+        assert_holds(
+            &set,
+            &[i(3), i(4), u(9)],
+            &[Value::String("a".into()), Value::Bool(true)],
+        );
     }
 
     /// The ends of `u64`, where a bound has no neighbour to normalize to.
@@ -609,7 +614,11 @@ mod tests {
             Interval::closed_unbound(u(3)),
             Interval::closed_unbound(u(5)),
         ]);
-        assert_holds(&set, &[u(0), u(3), u(4), u(5), u(9)], &[u(1), u(2), i(4)]);
+        assert_holds(
+            &set,
+            &[u(0), u(3), u(4), u(5), u(9), i(4)],
+            &[u(1), u(2), i(-1)],
+        );
         let with_unbounded =
             IntervalSet::new_unchecked(vec![Interval::unbounded(), Interval::closed_unbound(u(5))]);
         assert_holds(&with_unbounded, &[u(0), u(9), i(4)], &[]);

@@ -74,16 +74,10 @@ pub(super) fn cut_positions(guard: &TileGuard, rows: usize, max_pieces: usize) -
         .map(|&(first, last)| (last + 1).saturating_sub(first))
         .sum();
     let stride = (rows as u128).max(positions.div_ceil(max_pieces as u128));
-    cut_runs(
-        region,
-        &Extent::Base(crate::interpreter::BaseType::UInt),
-        runs,
-        stride,
-        uint_key,
-    )
-    .into_iter()
-    .map(|keys| TileGuard::Function(FunctionGuard::Domain(keys)))
-    .collect()
+    cut_runs(region, &Extent::UInt, runs, stride, uint_key)
+        .into_iter()
+        .map(|keys| TileGuard::Function(FunctionGuard::Domain(keys)))
+        .collect()
 }
 
 /// The runs of `runs` as closed `(first, last)` pairs of positions, in ascending order. `at` reads
