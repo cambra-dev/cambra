@@ -41,17 +41,16 @@ Three other rules make order hard to see in the program text:
 
 The proposal adds five mechanisms:
 
-- **Temporality anchors data and computation in time.** A computation is anchored when it waits,
-  directly or through other computations, for an event from outside the program. Data is anchored
-  when the computation that made it is anchored. The arrival of an element at a source is such an
-  event, and so is the end of a source's stream. Every event **happens before** the data and
-  computation that it anchors. All anchored data and computation **eventually happens**. A
-  computation can be anchored by zero or more events. A function that must run anchored requires the
-  capability `Temporal`. Anchored data implements the `Temporal` trait [Open]. Temporality
-  propagates from anchored data to every computation that uses it. Every element of a source's
-  stream is anchored. So a computation that uses such an element runs in a temporal context. A
-  computation that observes the world, affects the world or runs a transaction runs only in a
-  temporal context. See [Temporal positions](#temporal-positions).
+- **Temporality anchors data and computation in time.** A computation or a part of a value is
+  anchored when it waits, directly or through other computations, for an event from outside the
+  program. The arrival of an element at a source is such an event, and so is the end of a source's
+  stream. Every event **happens before** the data and computation that it anchors. All anchored data
+  and computation **eventually happens**. A computation can be anchored by zero or more events. A
+  function that must run anchored requires the capability `Temporal`. Anchored data implements the
+  `Temporal` trait [Open]. Temporality propagates from anchored data to every computation that uses
+  it. Every element of a source's stream is anchored. So a computation that uses such an element
+  runs in a temporal context. A computation that observes the world, affects the world or runs a
+  transaction runs only in a temporal context. See [Temporal positions](#temporal-positions).
 - **The context decides how statements compose.** Every context holds a `Concurrency` capability.
   Its value is `sequential` or `concurrent`. Two statements written one after another run in written
   order where the value is `sequential`. They run concurrently where the value is `concurrent`. See
@@ -502,20 +501,74 @@ Each failure is held at its element's position. Over an unbounded source, the co
 
 ### The wait model
 
+#### Parts of a value
+
+**[Tentative]** A value becomes available in **parts**. A part becomes available all at once.
+Different parts of one value can become available at different times, so a computation can use one
+part of a value before the others are available. Waits hold between parts, and the language tracks
+no finer granularity. A feed's name denotes its final collection
+([8.4 Deferred collections](chl-spec.md#84-deferred-collections)), and each of its elements reaches
+a consumer when that element's parts are available.
+
+| Value | Parts |
+| --- | --- |
+| A scalar, such as an `Int` or a `String` | The whole value |
+| A record or a tuple | The parts of each field |
+| A variant, including an `Option` | The tag, then the parts of the payload |
+| A domain `𝐷` | None where the type fixes `𝐷`. Otherwise, for each key, whether the key is in `𝐷` |
+| A collection `𝐷 \|=> 𝑉` | The parts of `𝐷`, and for each key of `𝐷`, the parts of its element |
+| A function value `𝐴 => 𝐵` | Its result at each argument |
+
+- **A collection ends when every one of its parts is available.** Its end is not a part of its own.
+- **A collection that may lack an element at a key has optional mappings.** Its type is
+  `𝐷 |=> Option(𝑉)`, and an absent element is a mapping whose tag is `None`.
+- **A source's domain is known only at run time.** Standard input's domain is a `UIntRange` whose
+  upper bound the compiler does not know. Each part of it says whether one position is in the
+  domain. [Temporality propagates](#temporality-propagates) gives the events that make those parts
+  available.
+
+**[Open]** — how a program names a source's domain. Each source has its own domain, which could be a
+type in the module that holds the source. It resembles the witness of a sum such as
+`Σ (𝐷 : UIntRanges). 𝐷 ⤇ 𝑇`, except that the program has only one domain of that type.
+
+**[Open]** — whether a function value has a part for each argument, as its tiling does in
+[Instances](operational-semantics/semantics.md#instances), or is one part.
+
 #### What a computation waits for
 
-**[Tentative]** A computation **waits** for another computation when it cannot run before the other
-one ends. A computation can also wait for an event, such as the arrival of an element at a source.
-[Anchors](#anchors) defines events. A computation waits in only two ways:
+**[Tentative]** A computation **waits** for a part when it cannot run before the part is available.
+It waits for another computation when it cannot run before the other one ends. A computation waits
+in only two ways:
 
 - **In `𝑠₁ ; 𝑠₂`, `𝑠₂` waits for `𝑠₁`.** This is juxtaposition in a sequential context. In a
   sequential context, each iteration of a loop waits for the iteration before it in the same way.
-- **A computation that uses a value waits for the computation that makes the value.** This is data
-  dependence. It holds in both contexts.
+- **A computation that uses a part of a value waits for that part.** This is data dependence. It
+  holds in both contexts. A computation that uses one part of a value does not wait for the other
+  parts.
 
 `𝑠₁ | 𝑠₂` adds no wait. In a concurrent context, only data dependence makes a computation wait.
 [Temporal positions](#temporal-positions) and [Termination](#termination) are both defined on this
 relation.
+
+An operation makes a part of its result available once the available parts of its inputs determine
+that part. The operation's definition says when they do. The part waits for the parts that determine
+it. Where different sets of parts can determine it, the part waits, in each run, for the set that
+made it available. For example:
+
+- **`len(𝑐)` is available once the parts of its domain determine `|𝐷|`.** That can be before any
+  element of `𝑐` is available.
+- **A threshold on an aggregate can be available before the aggregate.** `len(stdin::lines) > 10` is
+  true once position 10 is known to be in the domain, which is when the eleventh line arrives. Over
+  non-negative elements, `sum(xs) >= 100` is true once the available elements sum to at least 100.
+  [Early Termination](operational-semantics/semantics.md#early-termination) gives the operational
+  form.
+- **A lookup of an absent element is available once the element's tag is known to be `None`.** It
+  does not wait for the other mappings.
+
+**[Open]** — how a threshold follows from the rule. The comparison in `len(𝑐) > 10` takes the scalar
+`len(𝑐)`, which is one part. The comparison is available early only if it and the aggregate count as
+one operation over the aggregate's input, or if an aggregate's result has parts of its own, such as
+bounds.
 
 #### What a computation uses
 
@@ -526,22 +579,18 @@ relation.
   such as rewriting `x - x` to `0`, does not remove the wait.
 - **A computation waits only for what it uses on the path that it takes.** A branch that is not
   taken adds no wait.
-- **An element of a collection is made by the computation that stored it.** A computation that uses
-  an element waits for that computation. It does not wait for the other elements.
-- **A computation that uses the final value of a collection or a variable waits for its end.**
+- **The computation that stores an element of a collection makes the element's parts available.**
 
 These computations wait as follows:
 
 | Computation | Waits for |
 | --- | --- |
-| An iteration of a `for` loop or a comprehension, including everything in its body | The element that it iterates, whether or not the body uses the element |
+| An iteration of a `for` loop or a comprehension at key `𝑘`, including everything in its body | The part that says `𝑘` is in the domain, whether or not the body uses the element at `𝑘` |
 | An `if`, `match`, `and` or `or` | The condition, matched value or operands that select the path |
 | A call | Each argument that causes an effect, whether or not the body uses it |
 | A call through a function value that inlining does not resolve | The function value, as a `match` waits for the value that it matches |
 | The body of a closure | Each captured value that the body uses. The body runs at the position of the call |
 | A read of a `Mut` or a cell | The writes that it reads |
-| An aggregate such as `sum` or `len` | The end of its input |
-| A membership test that is false | The end of every position that could hold a match |
 | `await_final(x)` ([8.6 `await_final`](chl-spec.md#86-await_final)) | The end of every writer of `x` |
 
 A call's body runs only where each argument that causes an effect has ended without raising. So the
@@ -583,14 +632,16 @@ placeholder), supplies it. `cambra run` starts a program that keeps running. It 
 
 **[Tentative]**
 
-- **An event anchors every computation that waits for it, directly or through other computations.**
-  [Waits](#waits) defines what a computation waits for. So a computation runs after every event that
-  anchors it.
-- **A value is anchored by the events that anchor the computation that made it.** So temporality
-  propagates from a computation to the values that it makes, and from those values to every
-  computation that uses them.
-- **The end of a source's stream is an event.** An aggregate over the stream waits for the end. So
-  the end anchors the aggregate, even where the stream is empty.
+- **An event makes parts available.** The arrival of an element at a source makes available that the
+  element's position is in the source's domain, and the element itself. The end of a source's stream
+  makes available that no later position is in the domain.
+- **An event anchors every part and every computation that waits for it, directly or through other
+  computations.** A computation waits for an event when it waits for a part that the event makes
+  available. [Waits](#waits) defines what a computation waits for. So a computation runs after every
+  event that anchors it.
+- **Temporality propagates through parts.** It propagates from a computation to the parts that it
+  makes available, and from those parts to every computation that uses them. So the end of standard
+  input anchors `len(stdin::lines)`, even where no line arrives.
 
 A function body waits for a parameter only where it uses the parameter:
 
@@ -769,9 +820,9 @@ def tagged(D, xs: D |=> T) -> D |=> (T, Tag): ...
 ```
 
 `tagged(server::requests)` returns a collection over the source's domain. So iterating the result is
-anchored. An aggregate waits for the end of its input. So every event that anchors an element of the
-input anchors the aggregate, and so does the end of the source's stream. A call that uses the
-aggregate runs after all of those events. See [Temporality propagates](#temporality-propagates).
+anchored. An aggregate waits for the parts of its input that determine it. So the events that made
+those parts available anchor the aggregate, and a call that uses the aggregate runs after them. See
+[Temporality propagates](#temporality-propagates).
 
 ## Termination
 
@@ -802,7 +853,8 @@ aggregate runs after all of those events. See [Temporality propagates](#temporal
   low-level building block that leaves the timeout to its caller.
 - **A block may not end when it holds a loop, call or membership test that may not end.** The body
   of a loop is a block. So a loop over a bounded collection may not end for the same reason.
-- **A computation may not end when it waits for a computation that may not end.**
+- **A computation may not end when it waits for a part that may never be available, or for a
+  computation that may not end.**
 
 #### Marking what may not end
 
@@ -938,7 +990,7 @@ statement that nothing waits for.
   marked outside the body.
 
 **[Open]** — how a generic function states that its call may not end only for some arguments.
-`sum(xs)` waits for the end of `xs`, so it may not end only where `xs` is unbounded.
+`sum(xs)` waits for every part of `xs`, so it may not end only where `xs` is unbounded.
 [Temporality propagates](#temporality-propagates) asks the same question about anchoring: how a
 signature names the parameters that a function waits for. One form is a requirement
 `requires Completes(xs)`. A call whose argument is bounded satisfies it. A call written with `await`
@@ -1153,7 +1205,8 @@ is lost.
 6. **Boxed collections.** `List`, `Collection` and boxed values put their domain in a sum witness.
    Temporality propagates through boxing a source's collection only if a witness kind can carry a
    trait instance.
-7. **Inference of source domains.** It has not been checked whether inference keeps a source's
+7. **Source domains.** How a program names a source's domain. See
+   [Parts of a value](#parts-of-a-value). It has not been checked whether inference keeps a source's
    domain through derived collections. It has also not been checked whether inference tells an
    aggregate from a result over the same domain.
 8. **Deadlines.** The spelling `with deadline(𝑡):` and the name `Timeout`. How the program text
@@ -1164,7 +1217,9 @@ is lost.
 9. **Limits on concurrent contexts.** Whether a nested concurrent context draws from the enclosing
    limit. Whether a program can take a reading of the available parallelism. See
    [Limits on a concurrent context](#limits-on-a-concurrent-context).
-10. **Waits that may not end.** Whether `await_final(x)` becomes `await final(x)`. See
+10. **Waits that may not end.** Which thresholds on an aggregate the language guarantees to end
+    early. The compiler can show that such a threshold ends only where the language promises it.
+    Whether `await_final(x)` becomes `await final(x)`. See
     [Marking what may not end](#marking-what-may-not-end).
 
 ## Prior art
