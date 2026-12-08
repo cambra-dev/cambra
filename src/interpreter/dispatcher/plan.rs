@@ -183,6 +183,98 @@ fn run_into(
     main: Arc<dyn DataSink>,
     on_idle: &mut dyn FnMut(),
 ) -> Result<Vec<Planned>, Refused> {
+    let ended = run_observed(program, morsel_rows, workers, main, |_| {
+        Ok(Box::new(Idle(on_idle)))
+    })?;
+    match ended {
+        Ended::Done(planned) => Ok(planned),
+        Ended::Paused(_) => unreachable!("an observer that never breaks pauses no run"),
+    }
+}
+
+/// [`run_program_into`] as a durable run over `committer`, whose storage holds the checkpoints of
+/// the program whose text digests to `text`. The run restores the graph from the storage's records,
+/// goes on from there, and writes each breaker's record as its operations end
+/// (`crate::interpreter::durability`). The commit thread passes on what each commit makes durable.
+///
+/// # Errors
+///
+/// Where the committer refuses the run (another program, a fence) or a write during it, and where
+/// the run itself is refused.
+pub(crate) fn run_program_durably(
+    program: &mut CompiledProgram,
+    morsel_rows: usize,
+    main: Arc<dyn DataSink>,
+    committer: Arc<crate::interpreter::durability::CheckpointCommitter>,
+    text: u64,
+    on_idle: &mut dyn FnMut(),
+) -> Result<Vec<Planned>, Refused> {
+    let failed = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let ended = run_observed(program, morsel_rows, default_workers(), main, |roots| {
+        let durable_run =
+            crate::interpreter::durability::DurableRun::start(committer.clone(), text, roots)
+                .map_err(|refused| {
+                    Refused(format!("the checkpoint storage refuses the run: {refused}"))
+                })?;
+        Ok(Box::new(Durable {
+            durable_run,
+            on_idle,
+            failed: failed.clone(),
+        }))
+    });
+    if let Some(failed) = failed.borrow_mut().take() {
+        return Err(Refused(format!("the durable run stopped: {failed}")));
+    }
+    let planned = match ended? {
+        Ended::Done(planned) => planned,
+        Ended::Paused(_) => unreachable!("a durable run's observer stops a run only on a refusal"),
+    };
+    // The run's last records, the sink's among them, are written as it ends. The process may exit
+    // once this returns, so it waits for the commit thread to make them durable.
+    committer
+        .wait_until_committed()
+        .map_err(|failed| Refused(format!("the durable run's last records failed: {failed}")))?;
+    Ok(planned)
+}
+
+/// [`run_program_durably`]'s observer. The commit thread passes durable releases on after each
+/// commit (`crate::interpreter::durability`). The observer reads the committer's refusal at each
+/// drained boundary and ends the run at the first boundary after one. The gates hold every release
+/// from that refusal on, so the run makes nothing durable that it should not.
+struct Durable<'a> {
+    durable_run: crate::interpreter::durability::DurableRun,
+    on_idle: &'a mut dyn FnMut(),
+    failed:
+        std::rc::Rc<std::cell::RefCell<Option<crate::interpreter::durability::CheckpointError>>>,
+}
+
+impl RunObserver for Durable<'_> {
+    fn drained(&mut self, changed: bool) -> ControlFlow<()> {
+        if let Some(refused) = self.durable_run.failure() {
+            *self.failed.borrow_mut() = Some(refused);
+            return ControlFlow::Break(());
+        }
+        if !changed {
+            (self.on_idle)();
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn settling(&mut self) -> bool {
+        self.durable_run.failure().is_none() && self.durable_run.settling()
+    }
+}
+
+/// Run the outputs of `program` with `workers` workers, observed by what `observe` makes of the
+/// run's roots ([`DurableRun::start`](crate::interpreter::durability::DurableRun::start) takes
+/// them). The run pauses where the observer breaks at a drained boundary.
+fn run_observed<'o>(
+    program: &mut CompiledProgram,
+    morsel_rows: usize,
+    workers: usize,
+    main: Arc<dyn DataSink>,
+    observe: impl FnOnce(&[ProducerSlot]) -> Result<Box<dyn RunObserver + 'o>, Refused>,
+) -> Result<Ended, Refused> {
     // A `main` output's producer is the driver's to pull; the run takes it into a slot, as a
     // sink's sits in one, and hands it back after. A program has at most one.
     let mut taken = None;
@@ -213,16 +305,14 @@ fn run_into(
         outputs: &mut program.outputs,
         taken: taken.clone(),
     };
-    let result =
-        run_targets(&targets, morsel_rows, workers, &mut Idle(on_idle)).map(|ended| match ended {
-            Ended::Done(planned) => planned,
-            Ended::Paused(_) => unreachable!("an observer that never breaks pauses no run"),
-        });
+    let roots: Vec<ProducerSlot> = targets.iter().map(|(slot, ..)| slot.clone()).collect();
+    let result = observe(&roots)
+        .and_then(|mut observer| run_targets(&targets, morsel_rows, workers, &mut *observer));
     drop(returned);
     if let Some((at, slot)) = &taken {
         let producer = slot.write().unwrap_or_else(PoisonError::into_inner).take();
         debug_assert!(
-            result.is_err()
+            !matches!(result, Ok(Ended::Done(_)))
                 || producer
                     .as_ref()
                     .is_some_and(|producer| producer.obsolete_guard().is_universal()),
@@ -231,9 +321,12 @@ fn run_into(
         );
         program.outputs[*at].producer = producer;
     }
-    let planned = result?;
-    complete_sinks(&targets)?;
-    Ok(planned)
+    let ended = result?;
+    // A paused run pulled no sink, so it completes none.
+    if let Ended::Done(_) = &ended {
+        complete_sinks(&targets)?;
+    }
+    Ok(ended)
 }
 
 /// The `main` producer [`run_program_into`] takes out of its output into the slot the run reads it

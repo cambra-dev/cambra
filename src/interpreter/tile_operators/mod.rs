@@ -3205,7 +3205,8 @@ pub(crate) mod test_helpers {
     }
 
     /// Whether `CAMBRA_EVERY_CRASH_POINT=1` asks a crash test to try every crash point and every
-    /// configuration rather than a sample: the in-process recovery test (`program_run_tests.rs`).
+    /// configuration rather than a sample: the in-process recovery test (`program_run_tests.rs`)
+    /// and the command line's (`tests/it/durable_cli.rs`).
     pub(crate) fn every_crash_point() -> bool {
         std::env::var("CAMBRA_EVERY_CRASH_POINT").is_ok_and(|value| value == "1")
     }

@@ -1236,7 +1236,9 @@ Recovery releases each holder through the replayed releases of breakers and root
 non-breaker's release from state it built on a pull has no record: a row its input deleted, a field
 of a pair a `Zip` emitted, or a `Converse` group by value. A recovered holder can therefore keep a
 region its gate passed on before the crash, until a later release covers it. A `Converse` releases
-such a region again at its first release after a pull that reads it.
+such a region again at its first release after a pull that reads it. The module documentation of
+`src/interpreter/durability/mod.rs` names a run where no breaker's or root's release covers a
+`Converse` release.
 
 A breaker's record can be older than its reader's, since each breaker's record is copied on its own.
 A `RekeySorted` recovered from such a record reads a row again under a key that its reader's
@@ -1279,6 +1281,17 @@ points that ends at a run's last step, and at every crash point with `CAMBRA_EVE
 It also crashes with each prefix of the queued batches committed. The storage is in memory. With
 every row in one pull, a retaining source and one worker, the test also runs each program over a
 `RedbStorage`, and the recovered process opens a copy of the file taken at the crash point.
+
+The command-line test (`tests/it/durable_cli.rs`) runs each program as its own process,
+`cambra --durable=FILE`, which aborts after `CAMBRA_ABORT_AFTER_POINTS` abort points
+(`durability::abort_point`). An abort point is a package's acknowledgement or a pipeline's finish,
+on any thread, so a crash can land inside a loop over a literal list, where the in-process test has
+no crash point. A second process over the same file recovers the run and must print the answer of
+an uncrashed run, and print nothing where an earlier process recorded sending it. The default suite
+tries the early abort points at one worker and at four, and one deterministic case recovers from a
+transaction's committed record before the answer. `CAMBRA_EVERY_CRASH_POINT=1` tries every early
+point rather than a sample, and the ignored `a_crash_at_every_step_recovers_the_answer` tries every
+point through each run's end.
 
 
 ### Sinks persist their release
