@@ -1198,7 +1198,8 @@ impl Copied for Capabilities {
                 if Rc::ptr_eq(&sink, &target_sink) {
                     shared_targets.push(sink);
                 }
-                (target_sink, freshen_chain(solver, lim, &chain, target, cache))
+                let chain = freshen_chain(solver, lim, &chain, target, cache);
+                (target_sink, chain)
             })
             .collect();
         let mut pushed = Vec::new();
