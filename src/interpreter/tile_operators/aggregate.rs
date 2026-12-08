@@ -1154,31 +1154,27 @@ impl MapAggregateState {
         let kind = &self.kind;
         // Completion is per path. An inner group can be complete while its enclosing
         // collections remain open; `complete` combines the statements at every level.
-        let mut entries: Vec<(&[Value], &Tile)> = self
+        let mut entries: Vec<(&[Value], &GroupAccumulator)> = self
             .accumulators
             .iter()
-            .map(|(path, acc)| (path.as_slice(), acc.tile()))
+            .map(|(path, acc)| (path.as_slice(), acc))
             .collect();
         // Sorted so the outermost column stays ordered and a parent's children sit
         // contiguously, which is what rebuilding the offsets assumes.
         entries.sort_by(|a, b| compare_paths(a.0, b.0));
         // A group still folding holds no decided value, so the output holds it back until the
-        // input's statements close it, and every accumulator the output holds is terminal. A Sole
-        // group can be present before its member arrives; an empty accumulator contributes no
-        // value row, so it contributes no key or terminal flag either. A closed extremum group
-        // with no element has no value.
+        // input's statements close it, and every accumulator the output holds is terminal. A
+        // closed group whose fold has no identity and no element has no value: an extremum
+        // before its first element, or a `Sole` group with no member.
         #[cfg(debug_assertions)]
         let mut folding: Vec<&[Value]> = Vec::new();
         entries.retain(|(path, acc)| {
-            if kind.is_partial() && acc.rows() == 0 {
-                return false;
-            }
             if !complete.contains_path(path) {
                 #[cfg(debug_assertions)]
                 folding.push(path);
                 return false;
             }
-            if kind.awaits_first_element(acc) {
+            if !acc.has_value() {
                 kind.no_value_of_nothing();
             }
             true
@@ -1189,7 +1185,7 @@ impl MapAggregateState {
         // column, and `Sole`'s are the elements' own levels.
         let mut accumulator = output_tiling.empty_at_no_rows();
         for &(_, acc) in &entries {
-            accumulator.merge_rows(acc.clone());
+            accumulator.merge_rows(acc.tile().clone());
         }
         let aggregation = Tile::Aggregation {
             kind: self.kind,
@@ -1526,9 +1522,7 @@ impl BreakingProducer for MapAggregateProducer {
         let held: Vec<&Vec<Value>> = state
             .accumulators
             .iter()
-            .filter(|(path, acc)| {
-                stated.complete.contains_path(path) && !state.kind.awaits_first_element(acc.tile())
-            })
+            .filter(|(path, acc)| stated.complete.contains_path(path) && acc.has_value())
             .map(|(path, _)| path)
             .collect();
         if held.len() + state.keys_with_nothing_beneath.len() <= rows {
@@ -3169,8 +3163,8 @@ mod map_aggregate_projection_tests {
                 accumulator: Box::new(element.clone()),
             },
         );
-        // Group 0 has no member yet. Group 1 already holds one member, the complete collection
-        // `[0 ↦ 5]`.
+        // Group 0 has no member yet and is open. Group 1 is closed and holds one member, the
+        // complete collection `[0 ↦ 5]`.
         let member = Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![5]))),
@@ -3186,8 +3180,7 @@ mod map_aggregate_projection_tests {
                 Predicate::False,
                 BitSet::new(),
             )),
-            // Both groups are closed, so only the missing member keeps group 0 out.
-            Predicate::True,
+            Predicate::point(Value::UInt(1)),
             BitSet::new(),
         );
         let mut state = MapAggregateState::new(AggregateKind::Sole);
@@ -3207,6 +3200,92 @@ mod map_aggregate_projection_tests {
         };
         assert_eq!(terminal.len(), 1);
         assert_eq!(accumulator.rows(), 1);
+    }
+
+    /// `Sole` over groups of collections, keyed `0..2`, whose input states every group closed,
+    /// built into the output. `members` gives each group's members as `(group, member
+    /// collection)`, sorted by group.
+    fn closed_sole_groups(members: &[(u64, &[i64])]) -> Tile {
+        let keys = Extent::uint_range(2);
+        let element =
+            Tiling::data_function(keys.clone(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let output = Tiling::data_function(
+            keys,
+            Tiling::Aggregation {
+                kind: AggregateKind::Sole,
+                accumulator: Box::new(element),
+            },
+        );
+        let mut starts = Vec::new();
+        let (mut keys, mut ints) = (Vec::new(), Vec::new());
+        for (_, values) in members {
+            starts.push(keys.len());
+            keys.extend(0..values.len() as u64);
+            ints.extend(values.iter());
+        }
+        let groups = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Box::new(Tile::grouped(
+                (0..2)
+                    .map(|group| members.iter().filter(|(g, _)| *g < group).count())
+                    .collect(),
+                Tile::Scalar(ColumnValue::UInts((0..members.len() as u64).collect())),
+                Box::new(Tile::grouped(
+                    starts,
+                    Tile::Scalar(ColumnValue::UInts(keys)),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(ints))),
+                    Predicate::True,
+                    BitSet::new(),
+                )),
+                Predicate::True,
+                BitSet::new(),
+            )),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let mut state = MapAggregateState::new(AggregateKind::Sole);
+        let stated = state.fold(&groups, &output, &output.empty_guard());
+        state.build(&stated, &Projection::Everything, &output)
+    }
+
+    /// A closed `Sole` group with no member is the `sole` of an empty collection, which has no
+    /// value.
+    #[test]
+    #[should_panic(expected = "`sole` of an empty collection has no value")]
+    fn a_closed_sole_group_with_no_member_has_no_value() {
+        closed_sole_groups(&[(1, &[5])]);
+    }
+
+    /// A closed `Sole` group over `Int`s with no element is the `sole` of an empty collection,
+    /// which has no value.
+    #[test]
+    #[should_panic(expected = "`sole` of an empty collection has no value")]
+    fn a_closed_sole_group_of_ints_with_no_element_has_no_value() {
+        let keys = Extent::uint_range(2);
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
+        let output = Tiling::data_function(
+            keys,
+            Tiling::Aggregation {
+                kind: AggregateKind::Sole,
+                accumulator: Box::new(int()),
+            },
+        );
+        // Group 0 holds no element, group 1 holds `5`, and the input states both closed.
+        let groups = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Box::new(Tile::grouped(
+                vec![0, 0],
+                Tile::Scalar(ColumnValue::UInts(vec![0])),
+                Box::new(Tile::Scalar(ColumnValue::Ints(vec![5]))),
+                Predicate::True,
+                BitSet::new(),
+            )),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let mut state = MapAggregateState::new(AggregateKind::Sole);
+        let stated = state.fold(&groups, &output, &output.empty_guard());
+        state.build(&stated, &Projection::Everything, &output);
     }
 
     /// `Sole` over key 0's members, each a collection of `Int`s: member 0 holding `[5]` and still
@@ -5105,6 +5184,16 @@ impl GroupAccumulator {
                 element: empty,
             },
             false => GroupAccumulator::Fold(empty),
+        }
+    }
+
+    /// Whether the group has a value once closed. A fold with an identity seeds its identity, so
+    /// an empty accumulator is an extremum before its first element or a `Sole` group before its
+    /// member. A `Sole` group over collections has a value once a member has arrived.
+    fn has_value(&self) -> bool {
+        match self {
+            GroupAccumulator::Fold(tile) => tile.rows() != 0,
+            GroupAccumulator::Element { member, .. } => member.is_some(),
         }
     }
 
