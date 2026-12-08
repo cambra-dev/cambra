@@ -134,29 +134,7 @@ pub(super) fn bind_type_let_definitions(expr: Expr) -> Result<TypeLetBindings, S
         .map(|(n, _)| n.clone())
         .collect();
     let mut bound: BTreeMap<Name, RootBinding> = BTreeMap::new();
-    // The root chain's transparent definitions that do nothing besides computing their values:
-    // a list literal's element reading one has it discharged, as inlining discharges one.
-    let discharged_in_lists: std::collections::HashMap<Name, Expr> = {
-        let mut definitions = std::collections::HashMap::new();
-        let mut at = &expr;
-        while let TypedExprNode::Let {
-            binding,
-            bound_expr,
-            body,
-        } = &at.node
-        {
-            if binding.transparency == crate::ccl::BindingTransparency::Transparent
-                && bound_expr.capabilities.set().causes_nothing()
-            {
-                definitions.insert(
-                    binding.name.clone(),
-                    crate::ccl::Duplicate::clone_preserving_ids(&**bound_expr),
-                );
-            }
-            at = body;
-        }
-        definitions
-    };
+    let list_definitions = definitions_for_list_elements(&expr, needed.iter().cloned());
     let mut expr = expr;
     let pending: Vec<usize> = (0..held.len())
         .filter(|&i| {
@@ -255,7 +233,7 @@ pub(super) fn bind_type_let_definitions(expr: Expr) -> Result<TypeLetBindings, S
         };
         // A list literal's element is a value position op-conversion reads whole, so a held
         // definition read there is discharged, as inlining discharges a `let`'s
-        // ([`crate::ccl::inline`]), and so is a definition of the root chain.
+        // ([`crate::ccl::inline`]), and so are the pure definitions it reads in the tree.
         let mut written = written;
         list_elements_discharged(&mut written, &|n| {
             if local_only.contains(n) {
@@ -264,7 +242,7 @@ pub(super) fn bind_type_let_definitions(expr: Expr) -> Result<TypeLetBindings, S
             held.iter()
                 .find(|(h, _)| h == n)
                 .map(|(_, d)| d.term())
-                .or_else(|| discharged_in_lists.get(n))
+                .or_else(|| list_definitions.get(n))
         });
         let mut term = super::predicates::eliminate_lifted(written).map_err(|e| {
             format!("eliminating the lambdas of the definition of `{name}` a type holds: {e:?}")
@@ -324,6 +302,7 @@ pub(super) fn bind_type_let_definitions(expr: Expr) -> Result<TypeLetBindings, S
                 .collect(),
             bound: root_bound,
             moved,
+            list_definitions: Rc::new(list_definitions),
         },
         renamed: bound,
         in_checks,
@@ -343,9 +322,18 @@ pub(crate) struct TypeLetRoles {
     /// under names of its own, and such a `let` takes the role of the type `let`'s binder whose
     /// definition it binds ([`Self::role_of`]).
     pub(crate) definitions: BTreeMap<Name, Rc<crate::ccl::ty::HeldTerm>>,
+    /// Transparent value definitions read by the held terms, available to lifted list elements.
+    list_definitions: Rc<std::collections::HashMap<Name, Expr>>,
 }
 
 impl TypeLetRoles {
+    pub(super) fn list_definition(&self, name: &Name) -> Option<&Expr> {
+        self.definitions
+            .get(name)
+            .map(|d| d.term())
+            .or_else(|| self.list_definitions.get(name))
+    }
+
     /// The role a predicate's root binding takes. An alias takes an existing role only
     /// when its entire typed definition matches that role's definition.
     pub(crate) fn role_of(&self, name: &Name, definition: &Expr) -> Option<Name> {
@@ -493,6 +481,42 @@ fn root_chain_definitions(expr: &Expr) -> std::collections::HashMap<Name, &Expr>
         at = body;
     }
     definitions
+}
+
+/// Keep the tree's definitions referenced from held terms, including through other definitions.
+/// A predicate can come from inside any lexical scope, and uniquified names identify its bindings.
+fn definitions_for_list_elements(
+    expr: &Expr,
+    reads: impl IntoIterator<Item = Name>,
+) -> std::collections::HashMap<Name, Expr> {
+    fn find<'e>(expr: &'e Expr, definitions: &mut std::collections::HashMap<Name, &'e Expr>) {
+        if let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            ..
+        } = &expr.node
+            && binding.transparency == crate::ccl::BindingTransparency::Transparent
+            && bound_expr.capabilities.set().causes_nothing()
+        {
+            definitions.insert(binding.name.clone(), bound_expr);
+        }
+        expr.walk_children(|child| find(child, definitions));
+    }
+
+    let mut definitions = std::collections::HashMap::new();
+    find(expr, &mut definitions);
+    let mut kept = std::collections::HashMap::new();
+    let mut pending: Vec<_> = reads.into_iter().collect();
+    while let Some(name) = pending.pop() {
+        if let Some(definition) = definitions.remove(&name) {
+            pending.extend(crate::ccl::ccl_utils::free_names(definition));
+            kept.insert(
+                name,
+                crate::ccl::Duplicate::clone_preserving_ids(definition),
+            );
+        }
+    }
+    kept
 }
 
 /// `term` with each type `let`'s definition `definitions` gives that a list literal's element reads
