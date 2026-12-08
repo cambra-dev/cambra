@@ -1661,6 +1661,45 @@ fn a_product_of_element_wise_arms_compiles_to_one_map(#[case] code: &str) {
     );
 }
 
+/// A record of element-wise arms that `map` lifts over each group's elements is one map, as it is
+/// over a collection's: nothing fans the group out, maps each arm, or zips the arms' columns.
+#[rstest]
+#[case::per_group_record(
+    r"[[(a=x + 1, b=x * 2) for x in g] for g in groupby(source1(), \x -> x // 2)]"
+)]
+#[case::per_group_tuple(r"[[(x, x > 1) for x in g] for g in groupby(source1(), \x -> x // 2)]")]
+fn a_product_of_element_wise_arms_under_map_compiles_to_one_map(#[case] code: &str) {
+    assert_eq!(
+        operator_kinds_over_source1(code),
+        [
+            "IterateExtent",
+            "MapResultWithSource",
+            "Constant",
+            "MapResult",
+            "Converse",
+            "MapResultWithSource",
+            "Constant",
+            "MapResult"
+        ],
+    );
+}
+
+/// A record under `map` fused into one map answers what its arms answer one by one. A lone
+/// operation under `map` is below the two operations `fuse_prefix` fuses at least, and answers
+/// the same values.
+#[rstest]
+#[case::per_group_record(
+    r"[[(a=x + 1, b=x > 2) for x in g] for g in groupby([1, 2, 3, 4], \x -> x // 2)]",
+    "[(): [[(a: 2, b: false)], [1: (a: 3, b: false), 2: (a: 4, b: true)], [3: (a: 5, b: true)]]]"
+)]
+#[case::lone_negation(
+    r"[[-x for x in g] for g in groupby([1, 2, 3, 4], \x -> x // 2)]",
+    "[(): [[-1], [1: -2, 2: -3], [3: -4]]]"
+)]
+fn a_function_under_map_keeps_its_values(#[case] code: &str, #[case] expected: &str) {
+    check_sink(&format!("out = test_sink()\nout << {code}\n"), expected);
+}
+
 /// A comparison of records leaves out a field holding `()`, which is equal at every row, so it is
 /// one map and agrees with comparing the other fields.
 #[test]
