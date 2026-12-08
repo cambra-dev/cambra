@@ -59,6 +59,10 @@ pub(crate) trait Transport {
     fn carries_written(&self) -> bool {
         false
     }
+    /// Whether this walk copies the term whose value a type holds.
+    fn copies_held_terms(&self) -> bool {
+        true
+    }
     /// What stands for the inference variable `v` at a position on `side`.
     fn var(&mut self, solver: &mut Solver, v: &Rc<InferVar>, side: Side) -> Type;
     /// What stands for the funkind variable `k` on `side`.
@@ -238,6 +242,7 @@ pub(crate) fn transport<T: Transport + ?Sized>(
             history_kind,
         } => Type::history_over(transport(solver, function, Side::Both, t), *history_kind),
         // A projection holds a term as a predicate does.
+        Type::WitnessProjection(_) if !t.copies_held_terms() => ty.clone(),
         Type::WitnessProjection(p) => {
             let _f = crate::ccl::provenance::copy_frame("infer.transport_projection");
             let mut term = (*p.term).duplicate();
@@ -290,6 +295,9 @@ pub(crate) fn transport_refinement<T: Transport + ?Sized>(
     r: &Refinement,
     t: &mut T,
 ) -> Refinement {
+    if !t.copies_held_terms() {
+        return r.clone();
+    }
     // A duplication with nothing rewritten: each copied node descends from the node it copies.
     let _f = crate::ccl::provenance::copy_frame("infer.transport_predicate");
     let mut pred = (*r.predicate).duplicate();
