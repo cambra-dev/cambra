@@ -855,7 +855,7 @@ mod tests {
             domain: Box::new(pair_ty()),
             codomain: Box::new(Type::refined_one(
                 int_ty(),
-                crate::ccl::Refinement::born(std::rc::Rc::new(Expr::var(t))),
+                crate::ccl::Refinement::born(crate::ccl::ty::HeldTerm::new(Expr::var(t))),
             )),
             capabilities: crate::ccl::capabilities::Capabilities::none(),
         };
@@ -1356,7 +1356,7 @@ mod strength_part_tests {
             domain: Box::new(pair_ty()),
             codomain: Box::new(Type::refined_one(
                 int_ty(),
-                crate::ccl::Refinement::born(std::rc::Rc::new(Expr::var(t))),
+                crate::ccl::Refinement::born(crate::ccl::ty::HeldTerm::new(Expr::var(t))),
             )),
             capabilities: crate::ccl::capabilities::Capabilities::none(),
         };

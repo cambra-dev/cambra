@@ -3139,6 +3139,7 @@ impl Subst {
             None => Some(EvaluatedKey::Value(name.clone())),
             Some(Mapping::Rename(to)) => Some(EvaluatedKey::Value(to.clone())),
             Some(Mapping::Discharge(term)) => EvaluatedKey::of(term),
+            Some(Mapping::Let(term)) => EvaluatedKey::of(term),
             Some(Mapping::Join(..)) => None,
         }
     }
@@ -3863,6 +3864,18 @@ impl Subst {
         out
     }
 
+    /// Read a type let's body with its definition held. The local binder shadows any outer entry
+    /// for the same name. The other entries still act on the definition.
+    pub(crate) fn under_type_let(
+        &self,
+        vars: &mut dyn Vars,
+        type_let: &crate::ccl::ty::TypeLet,
+    ) -> Self {
+        let exit = Self::let_exit(type_let.name.clone(), Rc::clone(&type_let.definition));
+        let scope = self.shadow(&type_let.name);
+        Self::then(vars, &exit, &scope)
+    }
+
     /// This substitution with `ids` removed from its source domain — the Σ mirror of
     /// [`Self::shadow`], applied where a function's binders scope over its body.
     ///
@@ -4208,9 +4221,7 @@ impl Subst {
                 if self.joins_in(&l.definition) {
                     // A join reaches a dependent refinement through a type let's definition
                     // the same way it reaches one through a held substitution entry.
-                    let exit = Self::let_exit(l.name.clone(), Rc::clone(&l.definition));
-                    let scope = self.shadow(&l.name);
-                    return Self::then(vars, &exit, &scope).apply_type_go(vars, &l.body);
+                    return self.under_type_let(vars, l).apply_type_go(vars, &l.body);
                 }
                 let terms = self.without_lets();
                 let definition = if terms.acts_on(vars, &l.definition) {
@@ -6663,6 +6674,27 @@ mod tests {
                 TypedExpr::var(n.clone()),
             ))),
         )
+    }
+
+    #[test]
+    fn a_type_let_body_reads_its_own_definition() {
+        let solver = &mut Solver::new();
+        let name = Name::fresh("local");
+        let argument = Name::fresh("argument");
+        let value = |n| TypedExpr::lit(Lit::Int(n));
+        let outer = Subst::then(
+            solver,
+            &Subst::let_exit(name.clone(), HeldTerm::new(value(2))),
+            &Subst::discharge(argument.clone(), value(7)),
+        );
+        let local = crate::ccl::ty::TypeLet::new(
+            name.clone(),
+            HeldTerm::new(TypedExpr::var(argument)),
+            singleton_of(&name),
+        );
+        let body = outer.under_type_let(solver, &local);
+        let expected = Subst::discharge(name, value(7)).apply_type_in(solver, &local.body);
+        assert_eq!(body.apply_type_in(solver, &local.body), expected);
     }
 
     /// A call's discharge of a definition's parameters and a body's discharge of a function
