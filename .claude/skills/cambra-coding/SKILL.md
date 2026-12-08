@@ -58,6 +58,8 @@ implemented, or syntax copied from a program that does not compile.
   `run std::http::serve(port="8080", method="POST", path="/echo") as route` takes string constants.
   With `import std::http`, `route::respond([http::ok_text(r.body()) for r in route::requests])`
   returns each request's body as a text response ([7.3 Sources](../../../docs/chl-spec.md#73-sources)).
+  `http::path(r.target())` is the path before the `?`. `http::query_param(r.target(), name)` and
+  `http::form_field(r.body(), name)` are each an `Option(String)` of the first value of `name`.
 - **String functions are in `std::string`.** After `import std::string`: `string::len(s)` counts
   characters, `string::from_int(n)` writes an `Int`, `string::parse_int(s)` is an `Option(Int)`,
   `string::slice(s, start, end)` takes characters by position as Python's `s[start:end]` does, and

@@ -22,7 +22,7 @@ and `src/std.cambra` is `std`, the core module. `tests/` holds the programs that
 | -- | -- | -- | -- |
 | `std` | [src/std.cambra](src/std.cambra) | the prelude | `Option` with its methods `is_none`, `value` and `unwrap_or`, and the traits operators, loops and aggregates require, with their `@Builtin` instances for base types |
 | `std::random` | [src/std/random.cambra](src/std/random.cambra) | `import std::random` | `next()`, a random `Int` read once per position |
-| `std::http` | [src/std/http.cambra](src/std/http.cambra) | `import std::http` | Nominal HTTP values and pure response helpers |
+| `std::http` | [src/std/http.cambra](src/std/http.cambra) | `import std::http` | Nominal HTTP values, pure response helpers, and readers of a request target's path and query parameters and of a form's fields |
 | `std::http::serve` | [src/std/http/serve.cambra](src/std/http/serve.cambra) | `run std::http::serve(…) as server` | A route's request domain, requests, and complete response connection |
 | `std::string` | [src/std/string.cambra](src/std/string.cambra) | `import std::string` | String length, case, whitespace, character classes, searching, substrings, replacement, repetition and padding, and conversions to and from `Int` and code points |
 | `std::encoding` | [src/std/encoding.cambra](src/std/encoding.cambra) | `import std::encoding` | Base64, URL percent-encoding, HTML escaping and JSON string literals |
