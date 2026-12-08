@@ -1041,10 +1041,10 @@ beneath a key of its own states the key:
   back the key's statement and states the paths kept beneath it.
 - `Tile::merge` states the rows a merge completes in parts. A merge unites the two sides'
   statements level by level, so it never states a row whose parts each stated only themselves.
-  After the union, it adds the held paths at and beneath each outermost key the merged part states
-  or, where the values have absent fields or record state, holds, where
-  `Tile::held_values_complete_at` finds them complete. A `Memo`'s appends that insert items without
-  merging take the same step (`Tile::append`).
+  After the union, it reads the outermost keys the merged part states. Where the values have
+  absent fields or record state, it reads every key the part holds. It adds what
+  `Tile::state_held_complete` states over those rows alone, less what the tile already states. A
+  `Memo`'s appends that insert items without merging take the same step (`Tile::append`).
 
 At a level whose values hold no level, a held key's value is complete by its own shape, and no
 statement need name it. A consumer reads which paths are complete through
