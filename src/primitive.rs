@@ -50,6 +50,15 @@ macro_rules! primitives {
             EncodingJsonQuote, "std::encoding", "json_quote", json_quote(s: String) -> Base(String);
             HttpPath, "std::http", "path", path_owned(target: String) -> Base(String);
             HttpFormField, "std::http", "form_field", form_field(form: String, name: String) -> Option(String);
+            HashSha256Hex, "std::hash", "sha256_hex", sha256_hex(s: String) -> Base(String);
+            HashHmacKeyUtf8, "std::hash", "hmac_key_utf8", hmac_key_utf8(s: String) -> Base(String);
+            HashHmacKeyFromBase64, "std::hash", "__hmac_key_from_base64", hmac_key_from_base64(s: String) -> Option(String);
+            HashHmacSha256, "std::hash", "hmac_sha256", hmac_sha256(key: String, message: String) -> Base(String);
+            HashHmacVerify, "std::hash", "hmac_verify", hmac_verify(key: String, message: String, tag: String) -> Base(Bool);
+            HashHmacVerifyHex, "std::hash", "hmac_verify_hex", hmac_verify_hex(key: String, message: String, tag: String) -> Base(Bool);
+            HashHmacVerifyBase64, "std::hash", "hmac_verify_base64", hmac_verify_base64(key: String, message: String, tag: String) -> Base(Bool);
+            HashHmacTagToBase64, "std::hash", "hmac_tag_to_base64", hmac_tag_to_base64(tag: String) -> Base(String);
+            HashSha256Int64, "std::hash", "sha256_int64", sha256_int64(s: String) -> Base(Int);
         }
     };
 }
@@ -574,6 +583,131 @@ pub mod row {
     pub fn path_owned(target: &str) -> SmolStr {
         SmolStr::from(path(target))
     }
+
+    /// The SHA-256 digest of `s`'s UTF-8 bytes (FIPS 180-4) in lowercase hexadecimal, as Python's
+    /// `hashlib.sha256(s.encode()).hexdigest()` answers it.
+    pub fn sha256_hex(s: &str) -> SmolStr {
+        use sha2::Digest as _;
+        lower_hex(&sha2::Sha256::digest(s.as_bytes()))
+    }
+
+    /// The bytes of the hexadecimal text `s`, two digits of either case per byte; `None` where
+    /// `s` holds anything else.
+    fn hex_bytes(s: &str) -> Option<Vec<u8>> {
+        let digits = s.as_bytes();
+        if !digits.len().is_multiple_of(2) {
+            return None;
+        }
+        let value = |d: u8| char::from(d).to_digit(16).map(|v| v as u8);
+        digits
+            .chunks(2)
+            .map(|pair| Some(value(pair[0])? << 4 | value(pair[1])?))
+            .collect()
+    }
+
+    /// The HMAC key of `s`'s UTF-8 bytes, as the lowercase hexadecimal of the key's bytes, which
+    /// is how an `std::hash::HmacKey` holds a key: the bytes of a key need not be UTF-8.
+    pub fn hmac_key_utf8(s: &str) -> SmolStr {
+        lower_hex(s.as_bytes())
+    }
+
+    /// The HMAC key whose bytes `s` encodes in base64 (as [`base64_encode`] writes it, so
+    /// `base64_decode`'s strictness applies), as the lowercase hexadecimal of those bytes; `None`
+    /// where `s` is not such an encoding. Unlike [`base64_decode`], the bytes need not be UTF-8.
+    pub fn hmac_key_from_base64(s: &str) -> Option<SmolStr> {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(s).ok()?;
+        Some(lower_hex(&bytes))
+    }
+
+    /// The HMAC-SHA-256 (RFC 2104) of `message`'s UTF-8 bytes under the key whose bytes `key`
+    /// holds in hexadecimal ([`hmac_key_utf8`]), as the lowercase hexadecimal of the 32-byte
+    /// tag. Python's `hmac.new(key_bytes, message.encode(), hashlib.sha256).hexdigest()`
+    /// answers it.
+    ///
+    /// An `std::hash::HmacKey` holds only hexadecimal text, so a key that is not hexadecimal
+    /// is unreachable from a program; it reads as the empty key.
+    pub fn hmac_sha256(key: &str, message: &str) -> SmolStr {
+        lower_hex(&hmac_tag(key, message).into_bytes())
+    }
+
+    fn hmac_tag(key: &str, message: &str) -> hmac::digest::CtOutput<hmac::Hmac<sha2::Sha256>> {
+        use hmac::{KeyInit as _, Mac as _};
+        let key = hex_bytes(key).unwrap_or_default();
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&key)
+            .expect("HMAC takes a key of any length");
+        mac.update(message.as_bytes());
+        mac.finalize()
+    }
+
+    /// Whether the 32 bytes `tag` are the HMAC-SHA-256 of `message` under `key`
+    /// ([`hmac_sha256`]). The comparison takes the same time wherever the two differ
+    /// (`hmac`'s `CtOutput`).
+    fn verifies(key: &str, message: &str, tag: &[u8]) -> bool {
+        let Ok(tag) = <[u8; 32]>::try_from(tag) else {
+            return false;
+        };
+        hmac_tag(key, message) == hmac::digest::CtOutput::new(tag.into())
+    }
+
+    /// Whether `tag`, the lowercase hexadecimal of 32 bytes an `std::hash::HmacSha256` holds, is
+    /// the HMAC-SHA-256 of `message` under `key` ([`hmac_sha256`]). A `tag` that is not
+    /// hexadecimal is unreachable from a program, and verifies nothing.
+    pub fn hmac_verify(key: &str, message: &str, tag: &str) -> bool {
+        hex_bytes(tag).is_some_and(|tag| verifies(key, message, &tag))
+    }
+
+    /// Whether `tag`, a received tag written as 64 hexadecimal digits of either case, is the
+    /// HMAC-SHA-256 of `message` under `key`; `false` for any other text.
+    pub fn hmac_verify_hex(key: &str, message: &str, tag: &str) -> bool {
+        hex_bytes(tag).is_some_and(|tag| verifies(key, message, &tag))
+    }
+
+    /// Whether `tag`, a received tag written as the base64 of its 32 bytes (as
+    /// [`base64_encode`] writes it), is the HMAC-SHA-256 of `message` under `key`; `false` for
+    /// any other text.
+    pub fn hmac_verify_base64(key: &str, message: &str, tag: &str) -> bool {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(tag)
+            .is_ok_and(|tag| verifies(key, message, &tag))
+    }
+
+    /// The base64 encoding (standard alphabet, with padding) of the 32 bytes the lowercase
+    /// hexadecimal `tag` holds, which is how Standard Webhooks and RFC 9421 carry a MAC.
+    ///
+    /// An `std::hash::HmacSha256` holds only hexadecimal text, so a `tag` that is not
+    /// hexadecimal is unreachable from a program; it reads as no bytes.
+    pub fn hmac_tag_to_base64(tag: &str) -> SmolStr {
+        use base64::Engine as _;
+        let bytes = hex_bytes(tag).unwrap_or_default();
+        SmolStr::from(base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    /// The first eight bytes of the SHA-256 digest of `s`'s UTF-8 bytes, read as a big-endian
+    /// unsigned integer with its highest bit cleared, so the result is from `0` through
+    /// `i64::MAX`. In Python, `int.from_bytes(hashlib.sha256(s.encode()).digest()[:8], "big")`
+    /// `& (2**63 - 1)`. The value is fixed by the algorithm, so it never changes between runs,
+    /// builds or versions.
+    pub fn sha256_int64(s: &str) -> i64 {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(s.as_bytes());
+        let first: [u8; 8] = digest[..8]
+            .try_into()
+            .expect("a SHA-256 digest holds 32 bytes");
+        i64::try_from(u64::from_be_bytes(first) & (u64::MAX >> 1))
+            .expect("a value below 2^63 fits an i64")
+    }
+
+    /// `bytes` in lowercase hexadecimal, two digits per byte.
+    fn lower_hex(bytes: &[u8]) -> SmolStr {
+        use std::fmt::Write as _;
+        let mut hex = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            write!(hex, "{byte:02x}").expect("writing to a String succeeds");
+        }
+        SmolStr::from(hex)
+    }
 }
 
 #[cfg(test)]
@@ -888,5 +1022,77 @@ mod tests {
         assert_eq!(field("x=%zz", "x").as_deref(), Some("%zz"));
         // A lone 0xe9 byte, which is not UTF-8.
         assert_eq!(field("x=%e9", "x"), None);
+    }
+
+    #[test]
+    fn digests_match_the_published_values() {
+        assert_eq!(
+            sha256_hex(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // RFC 4231, test case 2.
+        let jefe = hmac_key_utf8("Jefe");
+        assert_eq!(
+            hmac_sha256(&jefe, "what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // A key longer than SHA-256's 64-byte block is hashed first.
+        assert_eq!(
+            hmac_sha256(&hmac_key_utf8(&"k".repeat(100)), "é"),
+            "3ac1b3a5dd3261f739971f9de6cb1453d13028b88d2a08bb1e7c0cd12a28f365"
+        );
+    }
+
+    /// A tag verifies under the key and message that made it and under no other.
+    #[test]
+    fn a_tag_verifies_only_under_its_key_and_message() {
+        let jefe = hmac_key_utf8("Jefe");
+        let tag = hmac_sha256(&jefe, "what do ya want for nothing?");
+        assert!(hmac_verify(&jefe, "what do ya want for nothing?", &tag));
+        assert!(!hmac_verify(&jefe, "what do ya want for nothing", &tag));
+        assert!(!hmac_verify(
+            &hmac_key_utf8("Jeff"),
+            "what do ya want for nothing?",
+            &tag
+        ));
+        let other = hmac_sha256(&jefe, "x");
+        assert!(!hmac_verify(&jefe, "what do ya want for nothing?", &other));
+        // A tag of another length has no message.
+        assert!(!hmac_verify(&jefe, "x", "00"));
+    }
+
+    /// A received tag verifies in either encoding, and a tag of the wrong length or text does not.
+    #[test]
+    fn a_received_tag_verifies_in_its_encoding() {
+        let jefe = hmac_key_utf8("Jefe");
+        let m = "what do ya want for nothing?";
+        let hex = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+        let base64 = hmac_tag_to_base64(hex);
+        assert_eq!(base64, "W9zBRr9gdU5qBCQmCJV1x1oAPwidJzmDnexYuWTsOEM=");
+        assert!(hmac_verify_hex(&jefe, m, hex));
+        assert!(hmac_verify_hex(&jefe, m, &hex.to_uppercase()));
+        assert!(hmac_verify_base64(&jefe, m, &base64));
+        // The hexadecimal of the base64 text is not the tag.
+        assert!(!hmac_verify_base64(&jefe, m, hex));
+        assert!(!hmac_verify_hex(&jefe, m, &base64));
+        assert!(!hmac_verify_hex(&jefe, m, &hex[2..]));
+        assert!(!hmac_verify_hex(&jefe, m, "zz"));
+        assert!(!hmac_verify_base64(&jefe, m, "aGk="));
+        assert!(!hmac_verify_hex(&hmac_key_utf8("Jeff"), m, hex));
+        // A key's bytes need not be UTF-8.
+        assert_eq!(hmac_key_from_base64("/w==").as_deref(), Some("ff"));
+        assert_eq!(hmac_key_from_base64("/w"), None);
+    }
+
+    /// The values Python computes from the same digests, so they never change.
+    #[test]
+    fn an_int_hash_is_fixed_by_the_digest() {
+        assert_eq!(sha256_int64(""), 7183457195969485844);
+        assert_eq!(sha256_int64("abc"), 4213142463398924266);
+        assert_eq!(sha256_int64("héllo"), 4343819824053979717);
     }
 }

@@ -1198,6 +1198,7 @@ pub(super) fn lower_middle_stmt(
                     params,
                     output.as_ref().expect("builtin result").span,
                     &mut func_expr,
+                    ctx,
                 )?;
             }
             Ok(bind_lowered_function(
@@ -6610,15 +6611,41 @@ fn builtin_body(
     Ok(ctx.tag_image(Expr::apply(argument, function), at))
 }
 
+/// The nominal type `ty` names where it is the single-constructor form `type N = R` of a module
+/// with no type parameters over a base type `R`, with its declaration and `R`. A `@Builtin def`
+/// may take and answer such a type: its primitive reads and answers `R`, and the definition
+/// unwraps each such argument with `N::extract` and wraps such a result with `N::new`
+/// ([`stamp_primitive`]).
+fn scalar_nominal(ty: &Type) -> Option<(Rc<NominalDecl>, Type)> {
+    let Type::Nominal(decl, args) = ty.peel_refinements() else {
+        return None;
+    };
+    if !args.is_empty() || !decl.declares_extract {
+        return None;
+    }
+    let [ctor] = decl.body().ctors.as_slice() else {
+        return None;
+    };
+    let [(_, payload)] = ctor.params.as_slice() else {
+        return None;
+    };
+    matches!(payload.peel_refinements(), Type::Base(_)).then(|| (Rc::clone(decl), payload.clone()))
+}
+
 /// Stamp the primitive from the lowered function's declaration. The parameter and result
 /// annotations are lowered by the ordinary definition path. Their refinements are trusted;
 /// the implementation's signature checks only their underlying types.
+///
+/// A parameter or result that is a [`scalar_nominal`] declares the primitive's type at the
+/// nominal type's representation: the body reads such a parameter through `N::extract` and
+/// builds such a result with `N::new`, so the runtime still runs the primitive over base columns.
 fn stamp_primitive(
     at: Span,
     primitive: Primitive,
     params: &[Param],
     output: Span,
     func: &mut Expr,
+    ctx: &mut LoweringContext,
 ) -> Result<(), LoweringError> {
     let (module, name) = primitive.declared_at();
     let TypedExprNode::Lambda {
@@ -6656,6 +6683,21 @@ fn stamp_primitive(
             ),
         ));
     }
+    let written_domain = domain.clone();
+    let written_result = result.clone();
+    let unwrapped_params: Vec<Option<Rc<NominalDecl>>> = domain
+        .iter_mut()
+        .map(|ty| {
+            scalar_nominal(ty).map(|(decl, payload)| {
+                *ty = payload;
+                decl
+            })
+        })
+        .collect();
+    let (result, wrapped_result) = match scalar_nominal(&result) {
+        Some((decl, payload)) => (payload, Some(decl)),
+        None => (result, None),
+    };
     let signature = primitive.signature();
     let base = |t: crate::primitive::ScalarType| match t {
         crate::primitive::ScalarType::Int => BaseType::Int,
@@ -6697,8 +6739,10 @@ fn stamp_primitive(
                     answered
                 ),
                 written(
-                    &mut domain.iter().map(|ty| ty.peel_refinements().to_string()),
-                    result.peel_refinements().to_string()
+                    &mut written_domain
+                        .iter()
+                        .map(|ty| ty.peel_refinements().to_string()),
+                    written_result.peel_refinements().to_string()
                 ),
             ),
         ));
@@ -6714,6 +6758,33 @@ fn stamp_primitive(
         matches!(function.node, TypedExprNode::Builtin(Builtin::Primitive(p)) if p == primitive)
     );
     function.ty = Type::fun(domain, result);
+    // The arguments the definition passes are its parameters, one or a tuple of them.
+    let label = "lower.builtin_def";
+    let TypedExprNode::Apply { argument, .. } = &mut bound_expr.node else {
+        unreachable!("a primitive body applies its compiler-supplied function");
+    };
+    for (param, decl) in params.iter().zip(&unwrapped_params) {
+        let Some(decl) = decl else { continue };
+        let extract = format!("{}::extract", decl.name);
+        let unwrap = |read: &mut Expr, ctx: &mut LoweringContext| {
+            let name = Name::from(param.name.as_str());
+            if matches!(&read.node, TypedExprNode::Var(n) if *n == name) {
+                let function =
+                    ctx.tag_machinery(Expr::var(extract.as_str()), param.name_span, label);
+                let argument = std::mem::replace(read, crate::ccl::ccl_utils::unit_expr());
+                *read = ctx.tag_machinery(Expr::apply(argument, function), param.name_span, label);
+            }
+        };
+        match &mut argument.node {
+            TypedExprNode::Tuple(elements) => elements.iter_mut().for_each(|e| unwrap(e, ctx)),
+            _ => unwrap(argument, ctx),
+        }
+    }
+    if let Some(decl) = wrapped_result {
+        let build = ctx.tag_machinery(Expr::var(format!("{}::new", decl.name)), output, label);
+        let payload = std::mem::replace(bound_expr.as_mut(), crate::ccl::ccl_utils::unit_expr());
+        **bound_expr = ctx.tag_machinery(Expr::apply(payload, build), output, label);
+    }
     Ok(())
 }
 

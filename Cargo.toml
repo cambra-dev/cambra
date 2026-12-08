@@ -85,6 +85,10 @@ unicase = "2.10"
 # uses the scalar `STANDARD` engine, so the feature is off.
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 percent-encoding = "2.3"
+# `std::hash`'s SHA-256 and HMAC-SHA-256 (`src/primitive.rs`). Both use `digest` 0.11, which
+# `tungstenite`'s `sha1` already brings in.
+sha2 = "0.11"
+hmac = "0.13"
 
 # Line tables only: backtraces, profilers and line breakpoints keep `file.rs:line`,
 # and a debugger loses variables, arguments and types. Full debug info is ~80% of

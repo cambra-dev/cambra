@@ -50,6 +50,10 @@ const STD_MODULES: &[(&str, &str)] = &[
         "std::encoding",
         include_str!("../../../stdlib/src/std/encoding.cambra"),
     ),
+    (
+        "std::hash",
+        include_str!("../../../stdlib/src/std/hash.cambra"),
+    ),
 ];
 
 /// The prelude's source: the `import` statements whose `use` items every module outside
