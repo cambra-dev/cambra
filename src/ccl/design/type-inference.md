@@ -3450,7 +3450,8 @@ with its candidates under the `let`s of the projected term's type (`WitnessProje
 Composition stacks `let` exits rather than rewriting the first substitution's terms through them
 (`Subst::then`), so a composite holds each definition once. A join over a binder a definition reads
 first discharges the definition into its readers, which then name the joined binder
-(`Subst::lets_joined_by`). A comparison holds the `let` exit on a projection it substitutes:
+(`Subst::lets_joined_by`). This applies both to a `let` already in the type and to `let` exits
+held by the substitution. A comparison holds the `let` exit on a projection it substitutes:
 `σ(𝑥)` under `[𝑥 ↦ 𝑒]` is `let 𝑥 = 𝑒 in σ(𝑥)`, a projection to every rule of the comparison
 (`constrain::substituted_projection`). A substitution acting on a realized conditional acts on the
 conditional it stages as on its legs (`Subst::apply_staged`).

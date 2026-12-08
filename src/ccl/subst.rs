@@ -4205,6 +4205,13 @@ impl Subst {
             // The definition is substituted once, as a held term, and the body under the binder,
             // which the definition does not read.
             Type::Let(l) => {
+                if self.joins_in(&l.definition) {
+                    // A join reaches a dependent refinement through a type let's definition
+                    // the same way it reaches one through a held substitution entry.
+                    let exit = Self::let_exit(l.name.clone(), Rc::clone(&l.definition));
+                    let scope = self.shadow(&l.name);
+                    return Self::then(vars, &exit, &scope).apply_type_go(vars, &l.body);
+                }
                 let terms = self.without_lets();
                 let definition = if terms.acts_on(vars, &l.definition) {
                     HeldTerm::derived(terms.apply_expr_in(vars, &l.definition), &l.definition)
