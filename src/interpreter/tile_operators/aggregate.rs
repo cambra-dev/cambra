@@ -2434,6 +2434,63 @@ mod tests {
             "group (0, 0) still folds: {after:?}"
         );
     }
+
+    /// `complete()` names the closed groups and none still folding. Outer key 0 holds the open
+    /// group `(0, 0)` and the closed group `(0, 1)`, key 1 is closed with its group `(1, 0)`, and
+    /// key 2 holds only the open group `(2, 0)`. Only the two closed groups count toward a
+    /// morsel's rows.
+    #[test]
+    fn complete_names_closed_groups_beside_open_ones() {
+        let (in_tiling, out_tiling) = three_level_sums();
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![0, 1, 2]),
+            Box::new(Tile::grouped(
+                vec![0, 2, 3],
+                Tile::from_uints(vec![0, 1, 0, 0]),
+                Box::new(Tile::grouped(
+                    vec![0, 1, 2, 3],
+                    Tile::from_uints(vec![0, 0, 0, 0]),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30, 40]))),
+                    Predicate::False,
+                    BitSet::new(),
+                )),
+                Predicate::qualified(
+                    Predicate::point(Value::UInt(0)),
+                    Predicate::point(Value::UInt(1)),
+                ),
+                BitSet::new(),
+            )),
+            Predicate::point(Value::UInt(1)),
+            BitSet::new(),
+        );
+        let (producer, _) = summing(tile, &in_tiling, &out_tiling);
+        producer.consume_in_pipeline(InputId::ONLY, in_tiling.universal_guard());
+        let complete = producer.complete();
+        let path = |keys: [u64; 2]| keys.map(Value::UInt);
+        for closed in [[0, 1], [1, 0]] {
+            assert!(
+                complete.covers_path(&path(closed)),
+                "group {closed:?} is closed: {complete:?}"
+            );
+        }
+        for open in [[0, 0], [2, 0]] {
+            assert!(
+                !complete.covers_path(&path(open)),
+                "group {open:?} still folds: {complete:?}"
+            );
+        }
+        let whole = complete.whole_keys();
+        assert!(whole.contains(&Value::UInt(1)), "{complete:?}");
+        assert!(
+            !whole.contains(&Value::UInt(0)) && !whole.contains(&Value::UInt(2)),
+            "keys 0 and 2 hold a group still folding: {complete:?}"
+        );
+        assert_eq!(
+            producer.morsels(&complete, 2),
+            vec![complete.clone()],
+            "two closed groups fit one morsel of two rows"
+        );
+    }
 }
 
 #[cfg(test)]
