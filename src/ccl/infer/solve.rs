@@ -206,6 +206,9 @@ pub(super) struct CoalesceCtx {
     /// Predicate-resolution inputs on the current recursion path, including held type
     /// slots. Equal predicates alone do not identify a resolution input.
     predicates_in_progress: Vec<crate::ccl::Refinement>,
+    /// The held terms [`walk_type_predicates`] is inside, outermost first: the write pass's
+    /// [`Self::predicates_in_progress`] ([`assert_resolution_not_repeated`]).
+    held_on_path: Vec<Rc<Expr>>,
     /// The right-hand sides [`pin_unreached_values`] skipped as generalized, whose
     /// literals only the walk's copies pin. The walk checks that it generalizes each of
     /// them too: one it walked as monomorphic would keep a literal nothing pins. Debug
@@ -1520,6 +1523,7 @@ pub(super) fn coalesce_pass(
         occurrences: OccurrenceIndex::default(),
         in_held: 0,
         predicates_in_progress: Vec::new(),
+        held_on_path: Vec::new(),
         #[cfg(debug_assertions)]
         skipped_as_generalized: std::collections::HashSet::new(),
     };
@@ -1871,7 +1875,14 @@ impl<'m> Closer<'m> {
 
     /// A funkind variable's closed copy, one per variable.
     fn kind(&mut self, k: &Rc<crate::ccl::ty::FunKindVar>) -> Rc<crate::ccl::ty::FunKindVar> {
-        Rc::clone(self.kinds.entry(k.uid).or_insert_with(|| k.closed()))
+        if let Some(closed) = self.kinds.get(&k.uid) {
+            return Rc::clone(closed);
+        }
+        // A proxy binds its original's binders, so its copy binds those of the original's copy.
+        let owner = k.binders_of().map(|owner| self.kind(owner));
+        let closed = k.closed(owner);
+        self.kinds.insert(k.uid, Rc::clone(&closed));
+        closed
     }
 }
 
@@ -3451,13 +3462,17 @@ fn walk_type_predicates(solver: &mut Solver, ty: &Type, level: Level, ctx: &mut 
         if ctx.walked_predicates.contains_key(&at) {
             continue;
         }
+        // The stamp pass would refuse the same input; this walk would not reach it.
+        assert_resolution_not_repeated(&ctx.held_on_path, &predicate);
         ctx.walked_predicates.insert(at, Rc::clone(&predicate));
         // A copy at the predicate's own ids: what the write pass decides for a use inside it,
         // the stamp pass finds by that use's node.
         let mut walked = predicate.clone_preserving_ids();
+        ctx.held_on_path.push(Rc::clone(&predicate));
         ctx.in_held += 1;
         coalesce_node(solver, &mut walked, level, ctx);
         ctx.in_held -= 1;
+        ctx.held_on_path.pop();
     }
 }
 
@@ -3807,28 +3822,51 @@ struct PredicateResolution {
 
 impl PredicateResolution {
     fn of(predicate: &crate::ccl::Refinement) -> Self {
-        fn term(
-            e: &Expr,
-            slots: &mut Vec<Type>,
-            seen: &mut std::collections::HashSet<crate::ccl::PredicateId>,
-        ) {
-            e.walk_type_slots(|ty| {
-                slots.push(ty.clone());
-                ty.walk_held_terms(&mut |held| {
-                    if seen.insert(Rc::as_ptr(held)) {
-                        term(held, slots, seen);
-                    }
-                });
-            });
-            e.walk_children(|child| term(child, slots, seen));
-        }
-        let mut slots = Vec::new();
-        term(&predicate.predicate, &mut slots, &mut Default::default());
         Self {
             predicate: predicate.clone(),
-            slots,
+            slots: resolution_slots(&predicate.predicate),
         }
     }
+}
+
+/// What the stamp pass panics with where a predicate resolution repeats ([`PredicateResolution`]).
+const RESOLUTION_REPEATED: &str = "predicate resolution repeated inside its own type slots";
+
+/// Every type slot `term` reads, and every slot of the terms those types hold, without following
+/// inference-variable bounds: with the term, the input of a predicate resolution.
+fn resolution_slots(term: &Expr) -> Vec<Type> {
+    fn go(e: &Expr, slots: &mut Vec<Type>, seen: &mut std::collections::HashSet<*const Expr>) {
+        e.walk_type_slots(|ty| {
+            slots.push(ty.clone());
+            ty.walk_held_terms(&mut |held| {
+                if seen.insert(Rc::as_ptr(held)) {
+                    go(held, slots, seen);
+                }
+            });
+        });
+        e.walk_children(|child| go(child, slots, seen));
+    }
+    let mut slots = Vec::new();
+    go(term, &mut slots, &mut Default::default());
+    slots
+}
+
+/// Panic where a walk resolving the held terms `path` holds, outermost first, meets `term` as
+/// the same input as one of them: an equal term at the same type slots ([`resolution_slots`]).
+/// Resolving a type copies the predicates it carries, so a term whose own type slots carry it
+/// would be met again at every level, each copy a new allocation. A finite chain of equal terms
+/// has different slots at each step, and is walked.
+pub(super) fn assert_resolution_not_repeated(path: &[Rc<Expr>], term: &Expr) {
+    let slots = std::cell::OnceCell::new();
+    let repeats = path.iter().any(|on| {
+        crate::ccl::ty::eq_term_modulo_ty_slots(on, term)
+            && resolution_slots(on) == *slots.get_or_init(|| resolution_slots(term))
+    });
+    assert!(
+        !repeats,
+        "{RESOLUTION_REPEATED}: {} reads itself",
+        symbolic(term),
+    );
 }
 
 /// [`coalesce_type_predicates`] carrying the functions it has descended
@@ -3889,7 +3927,7 @@ fn coalesce_type_predicates_go(
                     });
                     assert!(
                         !repeats,
-                        "predicate resolution repeated inside its own type slots: {} reads itself",
+                        "{RESOLUTION_REPEATED}: {} reads itself",
                         symbolic(&entered),
                     );
                     ctx.predicates_in_progress.push(this.clone());
