@@ -588,8 +588,11 @@ of generalized definitions.
 
 The analysis reads the variable sets produced by compaction. A negative-position merge includes
 identities from both bound directions, so its co-occurrence set is not just the set of variables
-visible in the final rendered type. Refinements belong to positions, not variable identities;
-`simplify_reconstruct` retains them while changing the variable sets.
+visible in the final rendered type. Refinements belong to positions, not variable identities. At a
+negative position every side's refinements stay. At a positive position, a side that names no
+shape contributes none beside a side that names one; see
+[Refinements on the lattice](#refinements-on-the-lattice). `simplify_reconstruct` retains the
+position's refinements while changing the variable sets.
 
 #### Materialization outcomes
 
@@ -2155,8 +2158,14 @@ The target and inferred result remain distinct;
 see [Cast targets and inferred views](#cast-targets-and-inferred-views).
 
 At a compact position, positive merging intersects refinement sets and negative merging unions
-them. Simplification preserves these positional contributions while rewriting variable identities;
-see [Simplification](#simplification).
+them. At a positive position, a side that names no shape contributes no refinements beside a side
+that names one (`CompactType::contributed_refinements`). Compaction inlines every bound a variable
+reaches, so such a side holds variables that no concrete lower bound reaches. Coalesce
+materializes the position from the shape and drops those variables. The side contributes no values
+to the type, and its refinements describe none of the type's values. At a negative position, a
+side that names no shape admits every value, and its refinements are demands that every value of
+the position meets, so both sides contribute. Simplification preserves these positional
+contributions while rewriting variable identities; see [Simplification](#simplification).
 
 ##### Semantic entailment as a fallback
 

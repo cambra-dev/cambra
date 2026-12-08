@@ -1293,7 +1293,9 @@ pub struct CompactType {
     /// rather than each keeping its own bag. A refinement set is width-subtyped
     /// exactly like `rec`: more refinements ⇒ subtype (`{T | p, q} <: {T | p}`), so
     /// at positive polarity the sets are *intersected* and at negative
-    /// *unioned* (see [`CompactType::merge`]).
+    /// *unioned* (see [`CompactType::merge`]). At positive polarity a side naming
+    /// no shape contributes none beside a side that names one
+    /// ([`CompactType::contributed_refinements`]).
     ///
     /// `None` and `Some(empty)` are **distinct**, the same distinction
     /// [`rec`](Self::rec) draws and for the same reason. `None` is "no refinement
@@ -2028,7 +2030,9 @@ impl CompactType {
     ///
     /// - `refinements`: `None` is the identity; two present sets intersect at
     ///   positive polarity and union at negative
-    ///   ([`merge_refinements`](Self::merge_refinements)).
+    ///   ([`merge_refinements`](Self::merge_refinements)). At positive polarity a side
+    ///   naming no shape contributes no refinements beside one that names a shape
+    ///   ([`contributed_refinements`](Self::contributed_refinements)).
     pub(super) fn merge(
         solver: &mut Solver,
         pol: bool,
@@ -2044,6 +2048,11 @@ impl CompactType {
         // Sums share the function slot with plain functions. Its kind merge retains
         // boxed/plain conflicts; this merge neither introduces nor dissolves a sum.
         // See `src/ccl/design/type-inference.md`, "How a sum flows through the solver".
+        let refinements = Self::contributed_refinements(
+            pol,
+            (lhs.shapes() > 0, lhs.refinements),
+            (rhs.shapes() > 0, rhs.refinements),
+        );
         let vars = union_into_larger(lhs.vars, rhs.vars);
         let (lhs_origins, rhs_origins) = (lhs.origins, rhs.origins);
         #[allow(clippy::mutable_key_type)]
@@ -2131,13 +2140,13 @@ impl CompactType {
         let combined_refinements = lhs
             .combined_refinements
             .or(rhs.combined_refinements)
-            .or_else(|| match (&lhs.refinements, &rhs.refinements) {
+            .or_else(|| match &refinements {
                 (Some(a), Some(b)) if a != b => {
                     Some(CombinedRefinements(Box::new((a.clone(), b.clone()))))
                 }
                 _ => None,
             });
-        let refinements = match (lhs.refinements, rhs.refinements) {
+        let refinements = match refinements {
             // `None` is the identity, exactly as for the shape slots above.
             (None, r) | (r, None) => r,
             (Some(a), Some(b)) => Some(Self::merge_refinements(pol, a, b)),
@@ -2292,6 +2301,32 @@ impl CompactType {
         self.origins = self.origins.union(identity.origins);
         self
     }
+
+    /// The refinements each side contributes to a merge, given whether it names a shape
+    /// ([`shapes`](Self::shapes)).
+    ///
+    /// At a positive position, a side that names no shape contributes none beside a side that
+    /// names one. Compaction inlines every bound a variable reaches, so such a side holds
+    /// variables that no concrete lower bound reached. Coalesce materializes a position that
+    /// names a shape from that shape and drops its variables, so the side contributes no values
+    /// to the type, and its refinements describe none of the type's values. Keeping them would
+    /// read them as refinements of the shape's values. Where neither side names a shape,
+    /// coalesce keeps a variable, and the refinements stay with it.
+    ///
+    /// At a negative position, a side that names no shape admits every value, and its
+    /// refinements are demands every value of the position meets, so both sides contribute.
+    fn contributed_refinements(
+        pol: bool,
+        (lhs_shaped, lhs): (bool, Option<RefinementSet>),
+        (rhs_shaped, rhs): (bool, Option<RefinementSet>),
+    ) -> (Option<RefinementSet>, Option<RefinementSet>) {
+        match (pol, lhs_shaped, rhs_shaped) {
+            (true, false, true) => (None, rhs),
+            (true, true, false) => (lhs, None),
+            _ => (lhs, rhs),
+        }
+    }
+
     fn merge_refinements(pol: bool, lhs: RefinementSet, rhs: RefinementSet) -> RefinementSet {
         if pol {
             // The types are being unioned, so the refinements should be intersected.
@@ -6827,6 +6862,58 @@ mod refinement_slot_tests {
             ..CompactType::value()
         };
         assert!(!refinement_slot_present(&outer));
+    }
+
+    fn refined(base: CompactType, names: &[&str]) -> CompactType {
+        use crate::ccl::{Refinement, TypedExpr};
+        let set = names
+            .iter()
+            .map(|n| {
+                Refinement::born(Rc::new(
+                    TypedExpr::var(Name::raw(*n)).with_ty(Type::Base(BaseType::Bool)),
+                ))
+            })
+            .collect();
+        CompactType {
+            refinements: Some(set),
+            ..base
+        }
+    }
+
+    /// A refined variable that no concrete bound reached names no shape. Beside `{Int | p, q}`
+    /// a positive merge keeps the shape's refinements alone, in either order, and a negative
+    /// merge conjoins both sides'.
+    #[test]
+    fn a_positive_merge_takes_no_refinements_from_a_side_naming_no_shape() {
+        let solver = &mut Solver::new();
+        let variable = refined(CompactType::from_var(InferVarId(0)), &["p"]);
+        let int = refined(
+            CompactType::from_atom(AtomKey::Prim(BaseType::Int)),
+            &["p", "q"],
+        );
+        let spelled = |ct: &CompactType| {
+            let mut names = ct
+                .refinements
+                .iter()
+                .flatten()
+                .map(|r| match &r.predicate.node {
+                    crate::ccl::TypedExprNode::Var(name) => name.to_string(),
+                    other => unreachable!("the test's predicates are names, got {other:?}"),
+                })
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        for (lhs, rhs) in [(&variable, &int), (&int, &variable)] {
+            let joined = CompactType::merge(solver, true, lhs.clone(), rhs.clone());
+            assert_eq!(spelled(&joined), ["p", "q"]);
+            assert!(joined.combined_refinements.is_none());
+            let met = CompactType::merge(solver, false, lhs.clone(), rhs.clone());
+            assert_eq!(spelled(&met), ["p", "q"]);
+        }
+        let other = refined(CompactType::from_var(InferVarId(1)), &["p", "r"]);
+        let joined = CompactType::merge(solver, true, variable.clone(), other);
+        assert_eq!(spelled(&joined), ["p"]);
     }
 }
 
