@@ -728,6 +728,103 @@ impl Tile {
         self.drop_covered_completion();
     }
 
+    /// State every held path whose value holds a level and is complete ([`Self::rows_complete`]),
+    /// at each level of the outermost chain of collections ([`Self::values_at`]), outermost first.
+    ///
+    /// An operator that places a value holding a collection beneath a key of its own calls this
+    /// on its answer: the value's own level can state it complete while the key above stays
+    /// unstated, and the completeness contract asks the answer to state the key
+    /// (`src/interpreter/design-operators.md`, "The completeness contract"). A collection inside
+    /// a record field or a variant arm is not read. Statements beneath a newly stated path stay,
+    /// as in [`Self::state_touched_rows_whole`].
+    pub(crate) fn state_held_complete(&mut self) {
+        let mut level = CurryLevel::OUTERMOST;
+        while let Some(unstated) = self.unstated_complete_keys(level) {
+            if unstated.contains(&true) {
+                let whole = self.paths_predicate_where(level, Some(&unstated));
+                if let Tile::DataFunction {
+                    domain_predicate, ..
+                } = self.values_at_mut(level)
+                {
+                    *domain_predicate = domain_predicate.union(&whole);
+                }
+            }
+            if !self.lift_descends_beneath(level) {
+                return;
+            }
+            level = CurryLevel::new(level.index() + 1);
+        }
+    }
+
+    /// The first level, and the held paths at it, that [`Self::state_held_complete`] would
+    /// state: where this answer breaks the completeness contract. `None` where it keeps it.
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn unstated_complete_paths(&self) -> Option<(CurryLevel, Vec<Vec<Value>>)> {
+        let mut level = CurryLevel::OUTERMOST;
+        while let Some(unstated) = self.unstated_complete_keys(level) {
+            if unstated.contains(&true) {
+                let paths = self
+                    .paths_at(level)
+                    .into_iter()
+                    .zip(unstated)
+                    .filter_map(|(path, unstated)| unstated.then_some(path))
+                    .collect();
+                return Some((level, paths));
+            }
+            if !self.lift_descends_beneath(level) {
+                return None;
+            }
+            level = CurryLevel::new(level.index() + 1);
+        }
+        None
+    }
+
+    /// One flag per key of `level`: whether the key's value holds a level and is complete,
+    /// while no statement names its path. `None` where nothing at or beneath `level` needs
+    /// reading: no collection there, no key, values holding no level, or statements naming
+    /// every path. A deleted key's flag is false, because a reader takes the key as absent
+    /// whatever its value holds.
+    fn unstated_complete_keys(&self, level: CurryLevel) -> Option<Vec<bool>> {
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            deleted,
+            ..
+        } = self.values_at(level)
+        else {
+            return None;
+        };
+        if domain.is_empty() || !codomain.holds_a_level() {
+            return None;
+        }
+        let stated = self.completion_at(level);
+        if stated.is_true() {
+            return None;
+        }
+        let complete = self.held_values_complete_at(level);
+        if !complete.contains(&true) {
+            return Some(complete);
+        }
+        let paths = self.paths_at(level);
+        Some(
+            complete
+                .into_iter()
+                .enumerate()
+                .map(|(key, complete)| {
+                    complete && !deleted.contains(key) && !stated.contains_path(&paths[key])
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether the walk of [`Self::state_held_complete`] continues to the level beneath `level`.
+    fn lift_descends_beneath(&self, level: CurryLevel) -> bool {
+        matches!(
+            self.values_at(level),
+            Tile::DataFunction { codomain, .. } if codomain.is_data_function()
+        )
+    }
+
     /// Drop the completion a level above already states.
     ///
     /// A merge unions each level's completion, and a statement naming an enclosing path
@@ -8969,6 +9066,57 @@ mod tests {
             "[0, 0] can still gain a key whose group is empty: {tile:?}"
         );
         assert!(!is_complete(&tile, 0), "0 can still gain keys: {tile:?}");
+    }
+
+    /// Keys `0` and `1`, each holding a one-key group, where the level beneath states only the
+    /// group under `0` whole.
+    fn two_keys_with_the_first_group_stated(deleted: BitSet) -> Tile {
+        Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::grouped(
+                vec![0, 1],
+                Tile::from_uints(vec![5, 6]),
+                Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+                Predicate::qualified(Predicate::point(Value::UInt(0)), Predicate::True),
+                BitSet::new(),
+            )),
+            Predicate::False,
+            deleted,
+        )
+    }
+
+    /// A held key whose group the level beneath states whole is stated at its own level, and
+    /// a key whose group is open stays unstated. Stating twice states what stating once does.
+    #[test]
+    fn stating_held_complete_paths_states_a_key_whose_group_is_stated() {
+        let mut tile = two_keys_with_the_first_group_stated(BitSet::new());
+        assert_eq!(
+            tile.unstated_complete_paths(),
+            Some((CurryLevel::OUTERMOST, vec![vec![Value::UInt(0)]])),
+            "key 0's value is complete and unstated: {tile:?}"
+        );
+        tile.state_held_complete();
+        let stated = tile.completion_at(CurryLevel::OUTERMOST);
+        assert!(stated.contains_path(&[Value::UInt(0)]), "{tile:?}");
+        assert!(!stated.contains_path(&[Value::UInt(1)]), "{tile:?}");
+        assert_eq!(tile.unstated_complete_paths(), None, "{tile:?}");
+        let once = tile.clone();
+        tile.state_held_complete();
+        assert_eq!(tile, once);
+    }
+
+    /// A deleted key is never stated, whatever its value holds.
+    #[test]
+    fn stating_held_complete_paths_leaves_a_deleted_key_unstated() {
+        let mut tile = two_keys_with_the_first_group_stated(BitSet::from_iter([0]));
+        assert_eq!(tile.unstated_complete_paths(), None, "{tile:?}");
+        tile.state_held_complete();
+        assert!(
+            !tile
+                .completion_at(CurryLevel::OUTERMOST)
+                .contains_path(&[Value::UInt(0)]),
+            "{tile:?}"
+        );
     }
 
     /// A group is complete where its level states every key beneath its path apart from held
