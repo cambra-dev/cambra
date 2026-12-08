@@ -234,12 +234,15 @@ EXPECTED_EXCEPTIONS = [
     # The latest record, which every copy of this breaker reads and replaces under this lock, so
     # copies and writes of one key are in one order.
     ("src/interpreter/durability/capture.rs", "cell of `Last`"),
-    # The run's token table, which an operation's end and a gate's pass reach on any thread; no
-    # operator reads it.
-    ("src/interpreter/durability/capture.rs", "cell of `Outstanding`"),
     # The durable run's count of operations on this breaker, which begins and ends reach on any
     # thread; no operator reads it.
     ("src/interpreter/durability/capture.rs", "cell of `usize`"),
+    # The run's uncovered tokens, which an operation's begin, a commit and a gate's pass reach on
+    # any thread; no operator reads it.
+    ("src/interpreter/durability/committer.rs", "cell of `HashSet<u64>`"),
+    # The tokens waiting on a batch, which an operation's end adds to and the commit takes; no
+    # operator reads it.
+    ("src/interpreter/durability/committer.rs", "cell of `Option<Vec<u64>>`"),
     # The committer's queue, which every write and the commit thread reach; no operator reads it.
     ("src/interpreter/durability/committer.rs", "cell of `Queue`"),
     # The gate's own record, which a release and the run's forward reach on any worker thread; no

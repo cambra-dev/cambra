@@ -6,13 +6,6 @@ use std::collections::HashMap;
 
 use crate::interpreter::tile_operators::{KeyFilter, Part};
 
-/// A batch's log sequence number (LSN): its place in the order a committer makes batches durable.
-/// A batch is durable once the committer's
-/// [`durable_through`](super::CheckpointCommitter::durable_through) has reached its LSN, and every
-/// batch with an earlier LSN is durable with it.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Lsn(pub(super) u64);
-
 /// Which open of the storage a committer's batches come from. A committer refuses its batches once
 /// another committer's open of the same storage has replaced its fence, so a process that another
 /// one has replaced writes nothing.

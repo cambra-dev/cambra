@@ -1,23 +1,22 @@
 //! The commit thread: the one thread that writes a durable run's checkpoint batches to storage and
 //! makes them durable, several batches to one commit (`docs/durability.md`, "Checkpoints").
 //!
-//! [`CheckpointCommitter`] writes over a [`CheckpointStorage`]. Its `write` queues the batch, hands
-//! out its LSN, and returns, so no step of a run waits for the storage. The thread commits when a
-//! caller waits for a batch, when a quiescent run asks for the queued batches, or once the oldest
-//! queued batch has waited [`COMMIT_INTERVAL`]. It then takes every batch queued since its last
-//! commit and commits them to the storage in one commit, under the fence its open answered. Then it
-//! advances [`durable_through`](CheckpointCommitter::durable_through) to the last of them, and runs
-//! the durable run's pass, which passes on what the durable records cover
-//! ([`CheckpointCommitter::after_commit`]). LSNs are a `CheckpointCommitter`'s own: a new one over
-//! the same storage starts again at the first.
+//! [`CheckpointCommitter`] writes over a [`CheckpointStorage`]. Its `write` queues the batch with
+//! the tokens it covers, hands out the batch's [`Written`] handle, and returns, so no step of a run
+//! waits for the storage. The thread commits when a caller waits for a batch, when a quiescent run
+//! asks for the queued batches, or once the oldest queued batch has waited [`COMMIT_INTERVAL`]. It
+//! then takes every batch queued since its last commit and commits them to the storage in one
+//! commit, under the fence its open answered. Then it marks each batch durable, covers the tokens
+//! each batch carries ([`Tokens`]), and runs the durable run's pass, which passes on what the
+//! durable records cover ([`CheckpointCommitter::after_commit`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::records::{Batch, CheckpointError, CheckpointKey, Fence, Lsn, check_batch};
+use super::records::{Batch, CheckpointError, CheckpointKey, Fence, check_batch};
 
 /// Storage that makes batches durable in the order committed: a crash keeps a prefix of the
 /// batches committed, each batch whole or not at all. Of each key it keeps the latest durable
@@ -39,16 +38,16 @@ pub(crate) trait CheckpointStorage: Send + Sync {
 
 /// Where a run's checkpoints are written, through a thread of its own (the module doc), as batches
 /// of records that become durable whole: a crash keeps every record of a batch or none of them. A
-/// write returns before its batch is durable, and the run reads
-/// [`durable_through`](Self::durable_through) to learn which batches are. The storage keeps, per
-/// key, only the latest durable record, and none for a key whose latest durable write deletes it.
+/// write returns before its batch is durable, and the run learns which batches are from the
+/// tokens their commits cover ([`Tokens`]). The storage keeps, per key, only the latest durable
+/// record, and none for a key whose latest durable write deletes it.
 ///
 /// A committer opens once, and a process that opens the storage again makes a new committer over
 /// it, so every batch a committer takes carries the one fence its open answered. An open by another
 /// committer of the same storage replaces that fence. From then on the committer refuses every
 /// batch, at the write or at the commit that would have made it durable, and a batch refused at its
 /// commit never becomes durable. No batch of the committer becomes durable after a refused one, so
-/// `durable_through` never reaches a batch that is not durable.
+/// no token a refused batch carries is covered.
 pub(crate) struct CheckpointCommitter {
     state: Arc<CheckpointCommitterState>,
     thread: Option<JoinHandle<()>>,
@@ -67,11 +66,89 @@ struct CheckpointCommitterState {
     queued: Condvar,
     /// Signalled when the thread has committed the batches it took, been refused, or stopped.
     committed: Condvar,
-    /// The last LSN the storage has made durable, `0` before the first.
-    durable: AtomicU64,
+    /// The run's tokens, which each commit covers as it makes their batches durable.
+    tokens: Arc<Tokens>,
     /// What runs after each commit, on the thread that committed
     /// ([`CheckpointCommitter::after_commit`]).
     after_commit: std::sync::OnceLock<AfterCommit>,
+}
+
+/// The tokens of a durable run's operations (`crate::interpreter::durability::capture`), and which
+/// of them a durable record covers. A token is minted uncovered. A commit covers the tokens its
+/// batches carry, and [`CheckpointCommitter::cover`] covers a token whose operation wrote nothing,
+/// once the breaker's latest batch is durable. A token is never uncovered again.
+#[derive(Default)]
+pub(crate) struct Tokens {
+    next: AtomicU64,
+    // shared-state-ok: the run's uncovered tokens, which an operation's begin, a commit and a
+    // gate's pass reach on any thread; no operator reads it.
+    uncovered: Mutex<HashSet<u64>>,
+}
+
+impl Tokens {
+    fn uncovered(&self) -> MutexGuard<'_, HashSet<u64>> {
+        self.uncovered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A new token, uncovered.
+    pub(crate) fn mint(&self) -> u64 {
+        let mut uncovered = self.uncovered();
+        let token = self.next.fetch_add(1, Ordering::SeqCst);
+        uncovered.insert(token);
+        token
+    }
+
+    /// Whether a durable record covers the operation of `token`.
+    pub(crate) fn covered(&self, token: u64) -> bool {
+        debug_assert!(
+            token < self.next.load(Ordering::SeqCst),
+            "a token is minted before it is looked up: token {token}"
+        );
+        !self.uncovered().contains(&token)
+    }
+
+    fn cover(&self, tokens: impl IntoIterator<Item = u64>) {
+        let mut uncovered = self.uncovered();
+        for token in tokens {
+            uncovered.remove(&token);
+        }
+    }
+
+    /// How many tokens are uncovered.
+    #[cfg(test)]
+    pub(crate) fn uncovered_len(&self) -> usize {
+        self.uncovered().len()
+    }
+}
+
+/// A batch the committer has taken: the handle a breaker's capture keeps of its latest record. It
+/// holds the tokens the batch covers until a commit makes the batch durable and covers them. A
+/// batch the committer refuses keeps its tokens uncovered for good.
+pub(crate) struct Written {
+    /// The batch's place in the order the committer took its batches, which is the order it
+    /// commits them in.
+    seq: u64,
+    // shared-state-ok: the tokens waiting on this batch, which an operation's end adds to and the
+    // commit takes; no operator reads it.
+    waiting: Mutex<Option<Vec<u64>>>,
+}
+
+impl Written {
+    fn waiting(&self) -> MutexGuard<'_, Option<Vec<u64>>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the batch is durable.
+    pub(crate) fn durable(&self) -> bool {
+        self.waiting().is_none()
+    }
+
+    /// The later of two batches: the one whose durability implies the other's.
+    pub(crate) fn later<'a>(a: &'a Arc<Written>, b: &'a Arc<Written>) -> &'a Arc<Written> {
+        if a.seq >= b.seq { a } else { b }
+    }
 }
 
 /// A durable run's pass over its gates after a commit. It answers whether it left work, which the
@@ -83,10 +160,12 @@ pub(crate) type AfterCommit = Box<dyn Fn() -> bool + Send + Sync>;
 const PASS_AGAIN: Duration = Duration::from_millis(10);
 
 struct Queue {
-    /// The batches queued and not committed yet, in LSN order.
-    batches: Vec<(Lsn, Batch)>,
-    /// The last LSN handed out.
+    /// The batches queued and not committed yet, in the order written.
+    batches: Vec<(Arc<Written>, Batch)>,
+    /// The number of the last batch written.
     last: u64,
+    /// How many batches a commit in flight holds.
+    in_flight: usize,
     /// Whether the thread is committing batches it has taken from `batches`.
     committing: bool,
     /// Whether the committer is dropping: the thread stops once the queue is empty.
@@ -185,6 +264,7 @@ impl CheckpointCommitter {
             queue: Mutex::new(Queue {
                 batches: Vec::new(),
                 last: 0,
+                in_flight: 0,
                 committing: false,
                 closed: false,
                 fence: None,
@@ -203,7 +283,7 @@ impl CheckpointCommitter {
             }),
             queued: Condvar::new(),
             committed: Condvar::new(),
-            durable: AtomicU64::new(0),
+            tokens: Arc::new(Tokens::default()),
             after_commit: std::sync::OnceLock::new(),
         });
         let thread = std::thread::Builder::new()
@@ -280,8 +360,7 @@ impl CheckpointCommitter {
     #[cfg(test)]
     pub(crate) fn uncommitted(&self) -> usize {
         let queue = self.state.queue();
-        let durable = self.state.durable.load(Ordering::SeqCst);
-        usize::try_from(queue.last - durable).expect("a count of batches fits a usize")
+        queue.batches.len() + queue.in_flight
     }
 
     /// A committer over `storage` whose thread commits nothing until the test commits it
@@ -337,8 +416,8 @@ impl CheckpointCommitter {
         self.flush_first(usize::MAX);
     }
 
-    /// Commit the first `count` batches queued and not committed, in LSN order, as a committer that
-    /// stops partway through committing them does. A commit the storage refuses drops them.
+    /// Commit the first `count` batches queued and not committed, in the order written, as a
+    /// committer that stops partway through committing them does. A commit the storage refuses drops them.
     #[cfg(test)]
     pub(crate) fn flush_first(&self, count: usize) {
         let (fence, taken) = {
@@ -349,6 +428,7 @@ impl CheckpointCommitter {
             let count = count.min(queue.batches.len());
             let taken: Vec<_> = queue.batches.drain(..count).collect();
             queue.committing = true;
+            queue.in_flight = taken.len();
             let fence = queue
                 .fence
                 .expect("a committer takes writes only after its open");
@@ -445,7 +525,7 @@ impl CheckpointCommitterState {
             let (fence, taken) = {
                 let mut queue = self.queue();
                 // A test's `flush_first` commits on its own thread; this thread takes no batch
-                // while that commit is in flight, so the commits follow LSN order.
+                // while that commit is in flight, so the commits follow the order written.
                 loop {
                     let now = Instant::now();
                     let ready = !queue.batches.is_empty()
@@ -492,6 +572,7 @@ impl CheckpointCommitterState {
                     return;
                 }
                 queue.committing = true;
+                queue.in_flight = queue.batches.len();
                 queue.oldest = None;
                 queue.hurried = false;
                 let fence = queue
@@ -526,6 +607,7 @@ impl CheckpointCommitterState {
     fn committed(&self, committed: Result<bool, CheckpointError>) -> bool {
         let mut queue = self.queue();
         queue.committing = false;
+        queue.in_flight = 0;
         queue.forwarding = matches!(committed, Ok(true)) && self.after_commit.get().is_some();
         let stop = match committed {
             Ok(true) => false,
@@ -551,29 +633,35 @@ impl CheckpointCommitterState {
         stop
     }
 
-    /// Commit `batches` to the storage in one commit under `fence`, and advance `durable` past its
-    /// last LSN. Answers whether the storage committed it, `false` where the storage refused the
-    /// fence, or the storage failure after which the thread commits nothing more.
+    /// Commit `batches` to the storage in one commit under `fence`, then mark each durable and
+    /// cover the tokens it carries. Answers whether the storage committed them, `false` where the
+    /// storage refused the fence, or the storage failure after which the thread commits nothing
+    /// more.
     ///
     /// # Panics
     ///
     /// Where the storage refuses a commit for a reason other than a fence or a storage failure.
-    fn commit(&self, fence: Fence, batches: Vec<(Lsn, Batch)>) -> Result<bool, CheckpointError> {
-        let (lsns, batches): (Vec<Lsn>, Vec<Batch>) = batches.into_iter().unzip();
-        let (Some(first), Some(last)) = (lsns.first(), lsns.last()) else {
-            unreachable!("the thread commits only where a batch is queued")
-        };
+    fn commit(
+        &self,
+        fence: Fence,
+        batches: Vec<(Arc<Written>, Batch)>,
+    ) -> Result<bool, CheckpointError> {
+        let (written, batches): (Vec<Arc<Written>>, Vec<Batch>) = batches.into_iter().unzip();
         debug_assert!(
-            first.0 > self.durable.load(Ordering::SeqCst),
-            "the LSNs of a commit's batches lie past the durable one"
+            !written.is_empty(),
+            "the thread commits only where a batch is queued"
         );
         debug_assert!(
-            lsns.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1),
-            "the LSNs of a commit's batches are consecutive"
+            written.windows(2).all(|pair| pair[0].seq < pair[1].seq),
+            "a commit takes its batches in the order written"
         );
         match self.storage.commit(fence, batches) {
             Ok(()) => {
-                self.durable.store(last.0, Ordering::SeqCst);
+                for written in written {
+                    let tokens = written.waiting().take();
+                    self.tokens
+                        .cover(tokens.expect("a batch becomes durable once"));
+                }
                 Ok(true)
             }
             Err(CheckpointError::Fenced) => Ok(false),
@@ -606,18 +694,22 @@ impl CheckpointCommitter {
         Ok(records)
     }
 
-    /// Queue `batch` for the thread and hand out its LSN, without waiting for the storage. The
+    /// Queue `batch` for the thread and hand out its handle, without waiting for the storage. The
     /// commit deletes the records `batch`'s removals name, then writes each record of `batch` as
     /// its key's latest checkpoint and deletes each record it deletes, all of them durable
-    /// together. The caller passes a batch that holds at least one removal or write and names each
-    /// key once in its writes.
+    /// together, and then covers `tokens`. The caller passes a batch that holds at least one
+    /// removal or write and names each key once in its writes.
     /// Refuses every batch once the storage has refused the committer's fence, and once the thread
     /// has stopped.
     ///
     /// # Panics
     ///
     /// Where the committer has not opened.
-    pub(crate) fn write(&self, batch: Batch) -> Result<Lsn, CheckpointError> {
+    pub(crate) fn write(
+        &self,
+        batch: Batch,
+        tokens: Vec<u64>,
+    ) -> Result<Arc<Written>, CheckpointError> {
         check_batch(&batch);
         let mut queue = self.state.queue();
         assert!(
@@ -637,34 +729,47 @@ impl CheckpointCommitter {
                 .sum::<usize>();
         }
         queue.last += 1;
-        let lsn = Lsn(queue.last);
+        let written = Arc::new(Written {
+            seq: queue.last,
+            waiting: Mutex::new(Some(tokens)),
+        });
         if queue.batches.is_empty() {
             queue.oldest = Some(Instant::now());
         }
-        queue.batches.push((lsn, batch));
+        queue.batches.push((written.clone(), batch));
         drop(queue);
         self.state.queued.notify_one();
-        Ok(lsn)
+        Ok(written)
     }
 
-    /// The LSN through which every batch is durable, `None` before the first is.
-    pub(crate) fn durable_through(&self) -> Option<Lsn> {
-        match self.state.durable.load(Ordering::SeqCst) {
-            0 => None,
-            durable => Some(Lsn(durable)),
+    /// The run's tokens.
+    pub(crate) fn tokens(&self) -> &Arc<Tokens> {
+        &self.state.tokens
+    }
+
+    /// Cover `tokens` once `latest` is durable, at once where it is or where there is none: the
+    /// operations of `tokens` wrote nothing, and `latest` is the batch that holds what they
+    /// changed.
+    pub(crate) fn cover(&self, latest: Option<&Arc<Written>>, tokens: Vec<u64>) {
+        if let Some(latest) = latest
+            && let Some(waiting) = &mut *latest.waiting()
+        {
+            waiting.extend(tokens);
+            return;
         }
+        self.state.tokens.cover(tokens);
     }
 
-    /// Wait until the batch of `lsn` is durable. Answers the committer's refusal where it refuses
-    /// the batch, or has refused a write before ([`failure`](Self::failure)) and the batch is not
+    /// Wait until `written` is durable. Answers the committer's refusal where it refuses the
+    /// batch, or has refused a write before ([`failure`](Self::failure)) and the batch is not
     /// durable.
-    pub(crate) fn wait_durable(&self, lsn: Lsn) -> Result<(), CheckpointError> {
+    pub(crate) fn wait_durable(&self, written: &Written) -> Result<(), CheckpointError> {
         let mut queue = self.state.queue();
         queue.waiting += 1;
         self.state.queued.notify_all();
         let waited = loop {
-            // A batch durable before a refusal stays durable, so the durable LSN answers first.
-            if self.durable_through().is_some_and(|durable| lsn <= durable) {
+            // A batch durable before a refusal stays durable, so durability answers first.
+            if written.durable() {
                 break Ok(());
             }
             if let Some(refused) = queue.refusal() {
@@ -851,15 +956,25 @@ mod tests {
         let writer = CheckpointCommitter::new(held.clone());
         let _let_through = LetThrough(held.clone());
         let _ = writer.open(7).expect("empty storage opens");
-        let first = writer.write(record(0, 1)).expect("the fence writes");
+        let first = writer
+            .write(record(0, 1), vec![])
+            .expect("the fence writes");
         committing(&writer);
-        let second = writer.write(record(1, 2)).expect("the fence writes");
-        let third = writer.write(record(0, 3)).expect("the fence writes");
-        assert!(first < second && second < third, "LSNs rise in write order");
-        assert!(writer.durable_through().is_none(), "nothing is durable yet");
+        let second = writer
+            .write(record(1, 2), vec![])
+            .expect("the fence writes");
+        let third = writer
+            .write(record(0, 3), vec![])
+            .expect("the fence writes");
+        assert!(
+            Arc::ptr_eq(super::Written::later(&first, &third), &third)
+                && Arc::ptr_eq(super::Written::later(&second, &first), &second),
+            "a later write is the later batch"
+        );
+        assert!(!third.durable(), "nothing is durable yet");
         held.let_through();
         writer.wait_until_committed().expect("the storage commits");
-        assert!(writer.durable_through() == Some(third));
+        assert!(first.durable() && second.durable() && third.durable());
         assert_eq!(
             held.storage.commits(),
             (2, 3),
@@ -886,15 +1001,22 @@ mod tests {
         let writer = CheckpointCommitter::new(storage.clone());
         let _ = writer.open(7).expect("empty storage opens");
         storage.open(7).expect("another process opens the storage");
-        writer.write(record(0, 1)).expect("the write is queued");
+        let token = writer.tokens().mint();
+        let written = writer
+            .write(record(0, 1), vec![token])
+            .expect("the write is queued");
         assert!(
             matches!(writer.wait_until_committed(), Err(CheckpointError::Fenced)),
             "a refused batch is dropped, and the wait answers the refusal"
         );
-        assert!(writer.durable_through().is_none());
+        assert!(!written.durable());
+        assert!(
+            !writer.tokens().covered(token),
+            "a refused batch covers nothing"
+        );
         assert!(matches!(writer.failure(), Some(CheckpointError::Fenced)));
         assert!(matches!(
-            writer.write(record(0, 2)),
+            writer.write(record(0, 2), vec![]),
             Err(CheckpointError::Fenced)
         ));
     }
@@ -922,12 +1044,14 @@ mod tests {
         }));
         let _ = writer.open(7).expect("empty storage opens");
         assert!(!writer.settling(), "nothing is queued");
-        writer.write(record(0, 1)).expect("the write is queued");
+        let written = writer
+            .write(record(0, 1), vec![])
+            .expect("the write is queued");
         writer.wait_until_committed().expect("the batch commits");
         eventually("the passes run until one leaves no work", || {
             passes.load(Ordering::SeqCst) == 3 && !writer.settling()
         });
-        assert_eq!(writer.durable_through().map(|lsn| lsn.0), Some(1));
+        assert!(written.durable());
     }
 
     #[test]
@@ -936,13 +1060,13 @@ mod tests {
         let _let_through = LetThrough(held.clone());
         let earlier_writer = CheckpointCommitter::new(held.clone());
         let _ = earlier_writer.open(7).expect("empty storage opens");
-        earlier_writer
-            .write(record(0, 1))
+        let refused = earlier_writer
+            .write(record(0, 1), vec![])
             .expect("the write is queued");
         let later_writer = CheckpointCommitter::new(held.clone());
         let _ = later_writer.open(7).expect("the same program opens again");
         let first = later_writer
-            .write(record(1, 2))
+            .write(record(1, 2), vec![])
             .expect("the later fence writes");
         held.let_through();
         assert!(
@@ -956,17 +1080,17 @@ mod tests {
             .wait_until_committed()
             .expect("the later fence's batch commits");
         assert!(
-            earlier_writer.durable_through().is_none(),
+            !refused.durable(),
             "the earlier writer's refused batch is never durable"
         );
         assert!(
             matches!(
-                earlier_writer.write(record(0, 9)),
+                earlier_writer.write(record(0, 9), vec![]),
                 Err(CheckpointError::Fenced)
             ),
             "the earlier writer refuses every write after its fence's refusal"
         );
-        assert!(later_writer.durable_through() == Some(first));
+        assert!(first.durable());
         let (_, records) = held
             .storage
             .crashed()
@@ -1008,13 +1132,15 @@ mod tests {
     fn a_commit_that_panics_stops_the_committer_and_its_drop_raises_the_panic() {
         let writer = CheckpointCommitter::new(Arc::new(Panics));
         let _ = writer.open(7).expect("the storage opens");
-        writer.write(record(0, 1)).expect("the write is queued");
+        writer
+            .write(record(0, 1), vec![])
+            .expect("the write is queued");
         assert!(matches!(
             writer.wait_until_committed(),
             Err(CheckpointError::Stopped)
         ));
         assert!(matches!(
-            writer.write(record(0, 2)),
+            writer.write(record(0, 2), vec![]),
             Err(CheckpointError::Stopped)
         ));
         let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(writer)));
@@ -1027,7 +1153,9 @@ mod tests {
         let writer = CheckpointCommitter::new(storage.clone());
         let _ = writer.open(7).expect("empty storage opens");
         for value in 0..5 {
-            writer.write(record(0, value)).expect("the fence writes");
+            writer
+                .write(record(0, value), vec![])
+                .expect("the fence writes");
         }
         drop(writer);
         let (_, records) = storage.crashed().open(7).expect("the same program opens");
@@ -1042,15 +1170,15 @@ mod tests {
             .expect("a committer over empty storage opens");
         assert!(records.is_empty());
         let first = committer
-            .write(record(0, 1))
+            .write(record(0, 1), vec![])
             .expect("the open's fence writes");
-        assert!(committer.durable_through().is_none());
+        assert!(!first.durable());
         committer.flush();
-        assert!(committer.durable_through() == Some(first));
+        assert!(first.durable());
         let second = committer
-            .write(record(0, 2))
+            .write(record(0, 2), vec![])
             .expect("the open's fence writes");
-        assert!(second > first);
+        assert!(!second.durable());
         let records = committer.crashed().open(7).expect("the same program opens");
         assert_eq!(
             records,
@@ -1071,8 +1199,12 @@ mod tests {
                 (CheckpointKey::Sink(0), Some(vec![value])),
             ])
         };
-        committer.write(batch(1)).expect("the open's fence writes");
-        committer.write(batch(2)).expect("the open's fence writes");
+        committer
+            .write(batch(1), vec![])
+            .expect("the open's fence writes");
+        committer
+            .write(batch(2), vec![])
+            .expect("the open's fence writes");
         committer.flush_first(1);
         assert_eq!(committer.uncommitted(), 1);
         let records = committer.crashed().open(7).expect("the same program opens");
@@ -1092,15 +1224,15 @@ mod tests {
         let _ = committer
             .open(7)
             .expect("a committer over empty storage opens");
-        let lsn = committer
-            .write(record(0, 1))
+        let written = committer
+            .write(record(0, 1), vec![])
             .expect("the open's fence writes");
         committer
-            .wait_durable(lsn)
+            .wait_durable(&written)
             .expect("the wait lets the commit through");
-        assert!(committer.durable_through() == Some(lsn));
+        assert!(written.durable());
         committer
-            .write(record(0, 2))
+            .write(record(0, 2), vec![])
             .expect("the open's fence writes");
         assert_eq!(
             committer.uncommitted(),
@@ -1127,22 +1259,19 @@ mod tests {
         let _ = committer
             .open(7)
             .expect("a committer over empty storage opens");
-        let lsn = committer
-            .write(record(0, 1))
+        let written = committer
+            .write(record(0, 1), vec![])
             .expect("the open's fence writes");
         let other = committer.another_process();
         other.open(7).expect("the same program opens again");
         committer.flush();
-        assert!(
-            committer.durable_through().is_none(),
-            "the refused batch is never durable"
-        );
+        assert!(!written.durable(), "the refused batch is never durable");
         assert!(matches!(
-            committer.wait_durable(lsn),
+            committer.wait_durable(&written),
             Err(CheckpointError::Fenced)
         ));
         assert!(matches!(
-            committer.write(record(0, 2)),
+            committer.write(record(0, 2), vec![]),
             Err(CheckpointError::Fenced)
         ));
         let records = committer.crashed().open(7).expect("the same program opens");
@@ -1155,11 +1284,13 @@ mod tests {
     fn a_batch_nobody_waits_for_is_durable_within_the_interval() {
         let writer = CheckpointCommitter::new(Arc::new(MemoryStorage::default()));
         let _ = writer.open(7).expect("empty storage opens");
-        let lsn = writer.write(record(0, 1)).expect("the fence writes");
+        let written = writer
+            .write(record(0, 1), vec![])
+            .expect("the fence writes");
         // The claim is that the batch becomes durable with no waiter; the bound only keeps a
         // broken thread from hanging the test, and is loose for a loaded machine.
         let deadline = Instant::now() + 1000 * COMMIT_INTERVAL;
-        while writer.durable_through() != Some(lsn) {
+        while !written.durable() {
             assert!(
                 Instant::now() < deadline,
                 "the batch becomes durable with no waiter"

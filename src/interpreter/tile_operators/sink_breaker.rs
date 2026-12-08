@@ -430,7 +430,7 @@ impl SinkBreaker {
 
     /// [`Breaker::finish_impl`]'s sends: a batching sink makes every send durable
     /// ([`DataSink::flush`]), and a `main` output sends its answer. Answers why the sink failed,
-    /// where it did. A failure ends the finish's operation unrecorded: its token stays unresolved,
+    /// where it did. A failure ends the finish's operation unrecorded: its token stays uncovered,
     /// so a durable run's gates pass on nothing that rests on it.
     fn finish_sending(&self) -> Result<(), SinkError> {
         let sink = &self.sink.target;
@@ -660,7 +660,7 @@ impl Breaker for SinkBreaker {
         let stated = crate::interpreter::sinks::sink_release(self.sink.target.as_ref(), &tile);
         let durable = match self.deliver(tile, &stated, capture.as_deref()) {
             Ok(durable) => durable,
-            // The operation ends unrecorded: its token stays unresolved, so a durable run's gates
+            // The operation ends unrecorded: its token stays uncovered, so a durable run's gates
             // pass on nothing that rests on it, and the answer's rows stay unreleased.
             Err(failed) => return self.fail(failed),
         };

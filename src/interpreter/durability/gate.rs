@@ -87,7 +87,7 @@ impl ReleaseGate {
     /// Whether [`durable`](Self::durable) would pass a release on with `covered` as it answers
     /// now: the latest release whose tokens, and every earlier release's, `covered` answers
     /// durable differs from what the gate has passed on.
-    pub(crate) fn advances(&self, covered: impl Fn(u64) -> Option<bool>) -> bool {
+    pub(crate) fn advances(&self, covered: impl Fn(u64) -> bool) -> bool {
         let state = self.state();
         state
             .pending
@@ -100,7 +100,7 @@ impl ReleaseGate {
     /// Take off the gate the releases at its front that `covered` answers durable and that pass
     /// nothing on, each equal to what the gate has passed on. The gate passes nothing on here, so
     /// the holder needs no operation for it.
-    pub(crate) fn drain_unchanged(&self, covered: impl Fn(u64) -> Option<bool>) {
+    pub(crate) fn drain_unchanged(&self, covered: impl Fn(u64) -> bool) {
         let mut state = self.state();
         while let Some((tokens, issued)) = state.pending.front()
             && all_covered(tokens, &covered)
@@ -112,13 +112,13 @@ impl ReleaseGate {
 
     /// The release to pass on to the holder: what it had been issued at the latest release whose
     /// tokens, and every earlier release's, `covered` answers durable, where that differs from what
-    /// the gate has passed on. `covered` answers `None` for a token not resolved yet.
+    /// the gate has passed on.
     ///
     /// The comparison is by form, not by region: a holder can read a region from its form, as
     /// `MapResultWithSource` releases a source position only from a guard over its component, so
     /// a union that covers every position and the universal guard release different positions
     /// upstream.
-    pub(crate) fn durable(&self, covered: impl Fn(u64) -> Option<bool>) -> Option<TileGuard> {
+    pub(crate) fn durable(&self, covered: impl Fn(u64) -> bool) -> Option<TileGuard> {
         let mut state = self.state();
         // What the holder had been issued before the drain, which the debug check below bounds the
         // release by: the drain can empty `pending`, after which `issued` reads `forwarded`.
@@ -147,10 +147,10 @@ impl ReleaseGate {
     }
 }
 
-/// Whether durable records cover a release resting on `tokens`: each resolved and covered. A
+/// Whether durable records cover a release resting on `tokens`: each covered. A
 /// release resting on no token was issued outside every operation and is never covered.
-fn all_covered(tokens: &[u64], covered: &impl Fn(u64) -> Option<bool>) -> bool {
-    !tokens.is_empty() && tokens.iter().all(|token| covered(*token) == Some(true))
+fn all_covered(tokens: &[u64], covered: &impl Fn(u64) -> bool) -> bool {
+    !tokens.is_empty() && tokens.iter().all(|token| covered(*token))
 }
 
 #[cfg(test)]
@@ -160,10 +160,10 @@ mod tests {
 
     #[test]
     fn a_release_resting_on_no_operation_is_never_covered() {
-        assert!(!all_covered(&[], &|_| Some(true)));
-        assert!(all_covered(&[1, 2], &|_| Some(true)));
+        assert!(!all_covered(&[], &|_| true));
+        assert!(all_covered(&[1, 2], &|_| true));
         assert!(
-            !all_covered(&[1, 2], &|token| (token == 1).then_some(true)),
+            !all_covered(&[1, 2], &|token| token == 1),
             "a token not resolved yet holds the release"
         );
     }
@@ -187,7 +187,7 @@ mod tests {
         gate.issue(&through(7), &tiling, vec![1]);
         gate.issue(&through(9), &tiling, vec![2]);
         gate.issue(&through(11), &tiling, vec![2]);
-        let durable = |through: u64| move |token: u64| Some(token <= through);
+        let durable = |through: u64| move |token: u64| token <= through;
         assert_eq!(gate.durable(durable(0)), Some(through(3)));
         assert_eq!(
             gate.durable(durable(0)),
@@ -195,7 +195,7 @@ mod tests {
             "a gate passes a region on once"
         );
         assert_eq!(
-            gate.durable(|token| (token == 0).then_some(true)),
+            gate.durable(|token| token == 0),
             None,
             "a release waits for every earlier one"
         );
@@ -242,14 +242,14 @@ mod tests {
         assert!(!gate.holds(), "the starting release is passed on already");
         gate.issue(&through(2), &tiling, vec![0]);
         assert_eq!(
-            gate.durable(|_| Some(true)),
+            gate.durable(|_| true),
             None,
             "a release within the starting one passes nothing on"
         );
         gate.issue(&tiling.universal_guard(), &tiling, vec![1]);
-        assert!(gate.advances(|_| Some(true)));
+        assert!(gate.advances(|_| true));
         assert_eq!(gate.issued(), tiling.universal_guard());
-        assert_eq!(gate.durable(|_| Some(true)), Some(tiling.universal_guard()));
+        assert_eq!(gate.durable(|_| true), Some(tiling.universal_guard()));
         assert_eq!(gate.forwarded(), tiling.universal_guard());
     }
 
@@ -267,7 +267,7 @@ mod tests {
         let gate = ReleaseGate::new(through(3));
         gate.issue(&through(3), &tiling, vec![0]);
         gate.issue(&through(2), &tiling, vec![1]);
-        let covered = |_| Some(true);
+        let covered = |_| true;
         assert!(
             !gate.advances(covered),
             "a repeated release passes nothing on"
@@ -275,7 +275,7 @@ mod tests {
         gate.drain_unchanged(covered);
         assert!(!gate.holds() && gate.durable(covered).is_none());
         gate.issue(&through(5), &tiling, vec![2]);
-        assert!(!gate.advances(|token| (token < 2).then_some(true)));
+        assert!(!gate.advances(|token| token < 2));
         assert!(gate.advances(covered));
         assert_eq!(gate.durable(covered), Some(through(5)));
     }

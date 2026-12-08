@@ -1022,22 +1022,23 @@ committer's refusal, and a quiescent run waits while a commit or a pass is pendi
 
 ##### The committer and the storage
 
-The run writes its records through a `CheckpointCommitter`. The committer takes records in
-batches, makes each batch durable whole, hands out a log sequence number (LSN) per batch, and
-reports the LSN through which batches are durable (`durable_through`). A batch is durable once
-`durable_through` reaches its LSN, and every batch with a lower LSN is durable with it. A committer
-opens once, and every batch it takes carries the fence its open answered. A later open of the same
-storage replaces the fence, and the committer then refuses every batch of the earlier open.
+The run writes its records through a `CheckpointCommitter`. The committer takes records in batches,
+each with the tokens of the operations it covers ([Records and tokens](#records-and-tokens)), and
+makes each batch durable whole. Once a commit has made a batch durable, the committer covers the
+batch's tokens (`Tokens`). It commits batches in the order it takes them, so a batch is durable only
+once every earlier batch is. A committer opens once, and every batch it takes carries the fence its
+open answered. A later open of the same storage replaces the fence, and the committer then refuses
+every batch of the earlier open.
 
 The committer writes to a `CheckpointStorage`. Its `write` queues the batch and returns, so no
 operation waits for storage. The commit thread commits when a caller waits for a batch to become
 durable, or once the oldest queued batch has waited `COMMIT_INTERVAL` (10 ms). It then takes every
-batch queued since its last commit, commits them to the storage in one commit, and advances
-`durable_through`. So every batch becomes durable within the interval, whether or not the run's
-coordinator steps. The storage on disk is a `RedbStorage`: a redb file that keeps the latest record
-of each key and commits the batches of one commit in one write transaction with immediate
-durability. redb locks the file for the process that opens it, so the fence excludes only a
-`CheckpointCommitter` whose storage another `CheckpointCommitter` in the same process opened later.
+batch queued since its last commit, commits them to the storage in one commit, and covers their
+tokens. So every batch becomes durable within the interval, whether or not the run's coordinator
+steps. The storage on disk is a `RedbStorage`: a redb file that keeps the latest record of each key
+and commits the batches of one commit in one write transaction with immediate durability. redb locks
+the file for the process that opens it, so the fence excludes only a `CheckpointCommitter` whose
+storage another `CheckpointCommitter` in the same process opened later.
 
 ##### Release gates
 
@@ -1062,21 +1063,21 @@ Each breaker and each root writes its own record as its operations end
 acknowledgement or a release that reaches a breaker or a root, or a borrow of a store. It runs
 between `durability::begin` and an end, and carries a token from the run's counter. The end copies
 the breaker's released input guards and then its state, or the changes to its state. Where the copy
-differs from the breaker's latest record, the end writes it as a batch. The end then resolves the
-token to the LSN of the batch that holds the copy, or to the breaker's latest LSN where the copy is
-unchanged.
+differs from the breaker's latest record, the end writes it as a batch that carries the token. Where
+the copy is unchanged, the token waits on the breaker's latest batch, and is covered at once where
+that batch is durable or the breaker has none (`CheckpointCommitter::cover`).
 
 A gate tags each release with the tokens of the operations it rests on: the operation that issued
 it, and for a fan-out's release upstream, the latest release through every slot and the store's
 latest publication that released a slot. Each pass passes on to each holder the releases whose
-tokens all resolve to durable LSNs, which is when the holder reclaims. Every release to a gated
+tokens are all covered, which is when the holder reclaims. Every release to a gated
 holder rests on at least one token: `accumulate_release` asserts that a release arrives inside an
 operation.
 
 Operations on one breaker run beside each other, and the breaker's capture counts those in flight
 (`Capture::operations`). The operation whose end brings the count to zero copies the breaker while
-it holds the count's lock, so no operation begins during the copy, and the copy resolves the tokens
-that earlier ends left on the breaker. Recovery restores a dropped breaker from its latest record
+it holds the count's lock, so no operation begins during the copy, and the copy's batch carries the
+tokens that earlier ends left on the breaker. Recovery restores a dropped breaker from its latest record
 like any other breaker of the recompiled graph.
 
 ##### Groups
@@ -1091,7 +1092,7 @@ member leaves its token with the store, and the end of the store's next borrow c
 every member as one batch. Where an operation on a member is in flight at that end, the copy waits
 for the next borrow or the next pass. A store the run drops while tokens wait on its group ends one
 last borrow as it drops. That copy does not wait for a member's operations, so a member with one in
-flight at the drop leaves the tokens unresolved.
+flight at the drop leaves the tokens uncovered.
 
 Every copy skips a breaker that nothing has touched since its last copy (`Capture::touch`): an
 operation's end, the retry of a deferred copy, and the group's copy. A use of a borrow of the store

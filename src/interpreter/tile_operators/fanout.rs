@@ -491,7 +491,7 @@ impl Store {
 /// A durable run's store holds its group members' deferred tokens until a borrow's end copies the
 /// group (`crate::interpreter::durability::Operation::end_group`). A store the run drops ends one
 /// last borrow where tokens wait, since no later step can borrow it. That copy waits for no member
-/// lock, so a member whose lock is held at the drop leaves the tokens unresolved (the gaps in the
+/// lock, so a member whose lock is held at the drop leaves the tokens uncovered (the gaps in the
 /// `durability` module docs). An unwind skips the borrow, as it skips a borrow's end.
 impl Drop for Store {
     fn drop(&mut self) {

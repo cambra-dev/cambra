@@ -735,7 +735,9 @@ mod tests {
         let writer = CheckpointCommitter::new(Arc::new(storage));
         let _ = writer.open(7).expect("empty storage opens");
         disk.left.store(0, Ordering::SeqCst);
-        writer.write(record(0, 1)).expect("the write is queued");
+        let written = writer
+            .write(record(0, 1), vec![])
+            .expect("the write is queued");
         assert!(
             matches!(
                 writer.wait_until_committed(),
@@ -743,9 +745,9 @@ mod tests {
             ),
             "a disk failure is answered, not raised"
         );
-        assert!(writer.durable_through().is_none());
+        assert!(!written.durable());
         assert!(matches!(
-            writer.write(record(0, 2)),
+            writer.write(record(0, 2), vec![]),
             Err(CheckpointError::Storage(_))
         ));
     }
@@ -761,12 +763,12 @@ mod tests {
             for value in 0..5 {
                 last = Some(
                     writer
-                        .write(record(usize::from(value % 2), value))
+                        .write(record(usize::from(value % 2), value), vec![])
                         .expect("the fence writes"),
                 );
             }
             writer.wait_until_committed().expect("the storage commits");
-            assert!(writer.durable_through() == last);
+            assert!(last.is_some_and(|last| last.durable()));
         }
         let writer = CheckpointCommitter::new(Arc::new(
             RedbStorage::create(&file.0).expect("the file reopens"),

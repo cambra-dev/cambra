@@ -27,9 +27,10 @@
 //! holder does not tell that path apart.
 //!
 //! Each breaker and each root writes its own record as an operation on it ends ([`capture`]). The
-//! end resolves the operation's token to the LSN of the batch that holds the record. A gate tags
-//! each release with the tokens of the operations it rests on, and the pass after each commit
-//! passes on to each holder the releases whose tokens resolve to durable LSNs. So no holder
+//! batch that holds the record carries the operation's token, and the commit that makes the batch
+//! durable covers the token. A gate tags each release with the tokens of the operations it rests
+//! on, and the pass after each commit passes on to each holder the releases whose tokens are all
+//! covered. So no holder
 //! reclaims a region that a breaker's or a root's release reached before a durable batch holds that
 //! breaker's or root's record. Operations on one breaker run beside each other; the last of them to
 //! end copies the breaker, and an earlier end leaves its token for that copy. A store with tokens
@@ -174,7 +175,7 @@
 //!   breaker's or root's release covers it, a recovered holder keeps the region until a later
 //!   release does: for a `Converse`, its first release after a pull that reads the region.
 //! - A store's drop copies its group without waiting for a member's operations. Where one is in
-//!   flight at that moment, the tokens waiting on the group stay unresolved, and a gate holding a
+//!   flight at that moment, the tokens waiting on the group stay uncovered, and a gate holding a
 //!   release that rests on one holds it for good.
 //! - A whole-state breaker rewrites its one part at every copy after something touched it, and a
 //!   group member that another producer owns is copied at every copy of its group. A touch does not
@@ -875,7 +876,7 @@ pub(super) fn inputs_of(breaker: &dyn BreakingProducer) -> Vec<TileGuard> {
 fn forward(
     producer: &dyn TileProducer,
     recorder: &capture::Recorder,
-    covered: &impl Fn(u64) -> Option<bool>,
+    covered: &impl Fn(u64) -> bool,
 ) {
     let Some(gate) = producer.base().release_gate.get() else {
         return;
@@ -1266,7 +1267,7 @@ mod tests {
                 .open(0)
                 .expect("a committer over empty storage opens");
             committer
-                .write(super::records::Batch::of(vec![(key, Some(bytes))]))
+                .write(super::records::Batch::of(vec![(key, Some(bytes))]), vec![])
                 .expect("the open's fence writes");
             committer.flush();
             Arc::new(committer.crashed())
@@ -1340,7 +1341,7 @@ mod tests {
             .map(|(key, bytes)| (key, Some(bytes)))
             .collect();
         committer
-            .write(super::records::Batch::of(records))
+            .write(super::records::Batch::of(records), vec![])
             .expect("the open's fence writes");
         committer.flush();
         Arc::new(committer.crashed())
@@ -2001,7 +2002,7 @@ mod tests {
         token
     }
 
-    /// An operation on a root that changes nothing writes nothing, and its token resolves to the
+    /// An operation on a root that changes nothing writes nothing, and its token waits on the
     /// root's latest record: the state the run started from, covered at once, or the latest batch,
     /// covered once that batch is durable.
     #[test]
@@ -2012,7 +2013,7 @@ mod tests {
             .expect("a committer over empty storage opens");
         let token = idle_root_operation(&root);
         assert_eq!(committer.uncommitted(), 0);
-        assert_eq!(durable_run.recorder.covered(token), Some(true));
+        assert!(durable_run.recorder.covered(token));
         release_root(&root, first_row());
         assert_eq!(committer.uncommitted(), 1);
         let token = idle_root_operation(&root);
@@ -2021,9 +2022,9 @@ mod tests {
             1,
             "the unchanged root writes nothing"
         );
-        assert_eq!(durable_run.recorder.covered(token), Some(false));
+        assert!(!durable_run.recorder.covered(token));
         committer.flush();
-        assert_eq!(durable_run.recorder.covered(token), Some(true));
+        assert!(durable_run.recorder.covered(token));
     }
 
     /// The commit that makes a release's record durable passes the release on, in the pass that
@@ -2570,9 +2571,10 @@ mod tests {
             .expect("the same program opens again");
         release_root(&root, first_row());
         committer.flush();
-        assert!(
-            committer.durable_through().is_none(),
-            "the storage refuses the fenced run's record"
+        assert_eq!(
+            committer.uncommitted(),
+            0,
+            "the storage refuses the fenced run's record and drops it"
         );
         let mut records = committer.crashed().open(0).expect("the same program opens");
         assert!(

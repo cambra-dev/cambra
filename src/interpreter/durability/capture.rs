@@ -7,8 +7,9 @@
 //! the release rests on ([`current`]): the innermost operation on the thread, which is the one of
 //! the breaker that issued the release, or the tokens [`as_issued`] names. The end copies the
 //! breaker's issued releases and then its state. It writes them as the breaker's record where they
-//! differ from its latest one, and resolves the token to the record's LSN. A gate passes the
-//! release on once the committer has made every LSN it rests on durable
+//! differ from its latest one, with the token, and the commit that makes the record durable covers
+//! the token. Where the copy is unchanged, the token waits on the breaker's latest record. A gate
+//! passes the release on once every token it rests on is covered
 //! ([`all_covered`](super::gate::all_covered)).
 //!
 //! A consume, a finish and a parallel input's finish run as operations inside the breaker's own
@@ -20,7 +21,7 @@
 //! each other, and each breaker's capture counts those in flight ([`Capture::operations`]). The
 //! operation whose end brings the count to zero copies the breaker while it holds the count's lock,
 //! so no operation begins during the copy. An end that leaves others in flight leaves its token on
-//! the breaker ([`Last::deferred`]), and the last end's copy resolves it.
+//! the breaker ([`Last::deferred`]), and the last end's copy covers it.
 //!
 //! A store and the breakers beneath it are one [`Group`]: an operation on a member leaves its
 //! token with the store, and the end of the store's next borrow copies the whole group as one
@@ -29,17 +30,20 @@
 //! a use of the store's borrow touches the store, and an operation's begin touches its breaker. A
 //! member that another producer owns is copied every time ([`copy_group`]).
 //!
-//! A breaker's copies and writes take its [`Capture`]'s lock, so the committer's LSN order for
-//! the breaker's key is the order of its copies, and the storage's latest record of a key is its
-//! latest copy.
+//! A breaker's copies and writes take its [`Capture`]'s lock, so the committer takes the breaker's
+//! batches in the order of its copies, and the storage's latest record of a key is its latest
+//! copy.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(debug_assertions)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use super::CheckpointCommitter;
-use super::records::{Batch, CheckpointError, CheckpointKey, Lsn, Removal};
+use super::committer::Written;
+use super::records::{Batch, CheckpointError, CheckpointKey, Removal};
 use super::{Identity, SinkRecord, inputs_of};
 use crate::interpreter::TileGuard;
 use crate::interpreter::tile_operators::Changes;
@@ -49,118 +53,52 @@ use crate::interpreter::tile_operators::{
     BreakingProducer, KeyFilter, KeyedParts, Part, TileProducer,
 };
 
-/// What every capture of one durable run writes through, and where an operation's token resolves.
+/// What every capture of one durable run writes through, and where its operations' tokens come
+/// from.
 pub(crate) struct Recorder {
     committer: Arc<CheckpointCommitter>,
-    next: AtomicU64,
-    /// The tokens whose operations a durable record does not cover yet: each unresolved one, and
-    /// each resolved one with the LSN of the record that covers its releases. A token absent
-    /// from the table and below `next` is covered. [`token`](Self::token) enters each token
-    /// unresolved, and an entry leaves only once its LSN is durable, which it stays, since
-    /// `durable_through` only rises. An entry leaves at the lookup that finds it durable, or at the
-    /// sweep of a later resolve ([`sweep`](Self::sweep)), so the table holds the unresolved
-    /// operations and the records not yet durable, and no more.
-    // shared-state-ok: the run's token table, which an operation's end and a gate's pass reach
-    // on any thread; no operator reads it.
-    outstanding: Mutex<Outstanding>,
 }
 
 impl Recorder {
     pub(super) fn new(committer: Arc<CheckpointCommitter>) -> Self {
-        Self {
-            committer,
-            next: AtomicU64::new(0),
-            outstanding: Mutex::new(Outstanding::default()),
-        }
+        Self { committer }
     }
 
-    fn outstanding(&self) -> MutexGuard<'_, Outstanding> {
-        self.outstanding
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Whether the committer has made the batch of `lsn` durable.
-    fn durable(&self, lsn: Lsn) -> bool {
-        self.committer
-            .durable_through()
-            .is_some_and(|durable| lsn <= durable)
-    }
-
-    /// A new token, entered unresolved.
+    /// A new token, uncovered.
     fn token(&self) -> u64 {
-        let mut outstanding = self.outstanding();
-        let token = self.next.fetch_add(1, Ordering::SeqCst);
-        outstanding.tokens.insert(token, None);
-        token
-    }
-
-    /// Resolve `token` to `lsn`, the record that covers its operation's releases, `None` where
-    /// that is the record the run started from.
-    fn resolve(&self, token: u64, lsn: Option<Lsn>) {
-        let mut outstanding = self.outstanding();
-        let entry = outstanding.tokens.remove(&token);
-        debug_assert!(
-            entry == Some(None),
-            "a token resolves once, from unresolved: token {token}"
-        );
-        if let Some(lsn) = lsn.filter(|lsn| !self.durable(*lsn)) {
-            outstanding.tokens.insert(token, Some(lsn));
-        }
-        self.sweep(&mut outstanding);
-    }
-
-    /// Drop every entry whose LSN is durable, once the table has doubled since the last sweep,
-    /// so a token that no gate looks up leaves too, at a cost amortized over the resolves.
-    fn sweep(&self, outstanding: &mut Outstanding) {
-        if outstanding.tokens.len() < (2 * outstanding.swept).max(SWEEP_AT_LEAST) {
-            return;
-        }
-        let durable = self.committer.durable_through();
-        outstanding
-            .tokens
-            .retain(|_, lsn| lsn.is_none_or(|lsn| durable.is_none_or(|durable| lsn > durable)));
-        outstanding.swept = outstanding.tokens.len();
-    }
-
-    /// How many tokens the table holds.
-    #[cfg(test)]
-    fn outstanding_len(&self) -> usize {
-        self.outstanding().tokens.len()
+        self.committer.tokens().mint()
     }
 
     /// A token that durable records cover already: a holder's release onward, once its gate passes
     /// on what a durable record covers, which recovery replays through the holder.
     pub(super) fn covered_token(&self) -> u64 {
         let token = self.token();
-        self.resolve(token, None);
+        self.committer.cover(None, vec![token]);
         token
     }
 
-    /// Whether the release tagged `token` is covered by a durable record: `None` while the
-    /// operation has not resolved it.
-    pub(crate) fn covered(&self, token: u64) -> Option<bool> {
-        let mut outstanding = self.outstanding();
-        let Some(&lsn) = outstanding.tokens.get(&token) else {
-            debug_assert!(
-                token < self.next.load(Ordering::SeqCst),
-                "a token absent from the table was minted and is covered: token {token}"
-            );
-            return Some(true);
-        };
-        let durable = self.durable(lsn?);
-        if durable {
-            outstanding.tokens.remove(&token);
-        }
-        Some(durable)
+    /// Whether a durable record covers the release tagged `token`.
+    pub(crate) fn covered(&self, token: u64) -> bool {
+        self.committer.tokens().covered(token)
     }
 
-    /// Write `batch`, answering its LSN, or `None` where the committer refuses it. The committer
-    /// keeps the refusal for the run ([`CheckpointCommitter::failure`]) and refuses every later
-    /// write, and the caller leaves its tokens unresolved, so no gate passes on a release the batch
-    /// would have covered.
-    fn write(&self, batch: Batch) -> Option<Lsn> {
-        self.committer.write(batch).ok()
+    /// How many tokens are uncovered.
+    #[cfg(test)]
+    fn uncovered_len(&self) -> usize {
+        self.committer.tokens().uncovered_len()
+    }
+
+    /// Write `batch`, whose commit covers `tokens`, answering its handle, or `None` where the
+    /// committer refuses it. The committer keeps the refusal for the run
+    /// ([`CheckpointCommitter::failure`]) and refuses every later write, so `tokens` stay
+    /// uncovered and no gate passes on a release the batch would have covered.
+    fn write(&self, batch: Batch, tokens: Vec<u64>) -> Option<Arc<Written>> {
+        self.committer.write(batch, tokens).ok()
+    }
+
+    /// Cover `tokens` once `latest` is durable ([`CheckpointCommitter::cover`]).
+    fn cover(&self, latest: Option<&Arc<Written>>, tokens: Vec<u64>) {
+        self.committer.cover(latest, tokens);
     }
 
     /// The refusal that stopped the run's writes, where one did.
@@ -173,18 +111,6 @@ impl Recorder {
         self.committer.settling()
     }
 }
-
-/// The table of [`Recorder::outstanding`].
-#[derive(Default)]
-struct Outstanding {
-    /// Per token, `None` while unresolved, and the LSN of its covering record once resolved.
-    tokens: HashMap<u64, Option<Lsn>>,
-    /// How many tokens the table held after its last sweep.
-    swept: usize,
-}
-
-/// The table size below which a resolve sweeps nothing.
-const SWEEP_AT_LEAST: usize = 64;
 
 /// A breaker's or a root's link to its durable run: its key, and what its latest record holds.
 pub(crate) struct Capture {
@@ -220,7 +146,7 @@ pub(crate) struct Capture {
 /// store counts the proposals of each writer it has attempted, and a writer's record older than
 /// the store's would number a recovered proposal below that count.
 ///
-/// An operation on a member resolves through the group: its token waits on the head
+/// An operation on a member is covered through the group: its token waits on the head
 /// ([`Last::deferred`]) until the store's next borrow ends ([`Operation::end_group`]) or a pass
 /// after a commit retries the copy ([`Capture::retry`]).
 struct Group {
@@ -239,9 +165,9 @@ enum Of {
 
 struct Last {
     record: Recorded,
-    /// The LSN of the latest record, `None` where it is the state the run started from.
-    lsn: Option<Lsn>,
-    /// Tokens of operations whose copy was deferred, which the next copy resolves.
+    /// The batch of the latest record, `None` where it is the state the run started from.
+    latest: Option<Arc<Written>>,
+    /// Tokens of operations whose copy was deferred, which the next copy covers.
     deferred: Vec<u64>,
     /// Whether a group's copy has taken `deferred` and not yet written its record or put the
     /// tokens back ([`Operation::end_group`]). The latest record then misses changes that
@@ -309,7 +235,7 @@ impl Capture {
                     #[cfg(debug_assertions)]
                     parts: encode_all(breaker),
                 }),
-                lsn: None,
+                latest: None,
                 deferred: Vec::new(),
                 copying: false,
             }),
@@ -331,7 +257,7 @@ impl Capture {
             },
             last: Mutex::new(Last {
                 record: Recorded::Sink(record),
-                lsn: None,
+                latest: None,
                 deferred: Vec::new(),
                 copying: false,
             }),
@@ -402,17 +328,17 @@ impl Capture {
     /// Answers the committer's refusal where it has refused a write and the latest record is not
     /// durable.
     pub(crate) fn wait_durable(&self) -> Result<bool, CheckpointError> {
-        let lsn = {
+        let latest = {
             let last = self.last();
             if !last.deferred.is_empty() || last.copying {
                 return Ok(false);
             }
-            last.lsn
+            last.latest.clone()
         };
-        match lsn {
+        match latest {
             // The committer answers a durable record first, and its refusal only where the record
             // is not durable.
-            Some(lsn) => self.recorder.committer.wait_durable(lsn)?,
+            Some(latest) => self.recorder.committer.wait_durable(&latest)?,
             None => {
                 if let Some(failed) = self.recorder.failure() {
                     return Err(failed);
@@ -482,10 +408,11 @@ impl Capture {
         sent_terminal.store(true, Ordering::SeqCst);
     }
 
-    /// Write the `copies` that differ from their breakers' latest records as one batch, and
-    /// resolve `tokens` to the batch's LSN, or to an unchanged breaker's latest LSN. A copy
-    /// of [`Copied::Unchanged`] writes nothing, and neither does a base equal to the latest
-    /// record. With [`Drain::Deferred`], resolve every deferred token of those breakers too: the
+    /// Write the `copies` that differ from their breakers' latest records as one batch, whose
+    /// commit covers `tokens`. Where every copy is unchanged, `tokens` wait on the latest of the
+    /// breakers' latest batches. A copy of [`Copied::Unchanged`] writes nothing, and neither does
+    /// a base equal to the latest record. With [`Drain::Deferred`], cover every deferred token of
+    /// those breakers the same way: the
     /// caller holds the one copied breaker exclusively from its copy through this call, so a
     /// token deferred on it before this call rests on a change the copy holds. A group's copy
     /// releases each member as it copies it, so it names its tokens instead
@@ -508,7 +435,7 @@ impl Capture {
         let mut changed = Vec::new();
         #[cfg(debug_assertions)]
         let mut new_parts = Vec::new();
-        let mut covering = None;
+        let mut covering: Option<&Arc<Written>> = None;
         for (at, (capture, copy)) in copies.into_iter().enumerate() {
             let Of::Breaker { identity, .. } = &capture.of else {
                 unreachable!("a breaker's capture copies a breaker")
@@ -516,7 +443,7 @@ impl Capture {
             let (write_identity, released, released_moved, unkeyed, put, delete, removals) =
                 match copy {
                     Copied::Unchanged => {
-                        covering = covering.max(lasts[at].lsn);
+                        covering = later(covering, lasts[at].latest.as_ref());
                         continue;
                     }
                     Copied::Parts {
@@ -588,8 +515,19 @@ impl Capture {
             }
             changed.push((at, released));
         }
-        if !batch.is_empty() {
-            let Some(lsn) = self.recorder.write(batch) else {
+        let mut tokens = tokens;
+        if drain == Drain::Deferred {
+            for last in &lasts {
+                tokens.extend(&last.deferred);
+            }
+        }
+        if batch.is_empty() {
+            let covering = covering.cloned();
+            self.recorder.cover(covering.as_ref(), tokens);
+        } else {
+            // The batch is later than every breaker's latest, so its commit makes each of them
+            // durable too: the committer commits its batches in the order written.
+            let Some(written) = self.recorder.write(batch, tokens) else {
                 // Each refused copy took its breaker's changes, which the record its capture holds
                 // does not have, so the breaker's next copy writes every part.
                 for (at, _) in changed {
@@ -605,7 +543,7 @@ impl Capture {
                 };
                 last.released = released;
                 last.rewrite = false;
-                lasts[at].lsn = Some(lsn);
+                lasts[at].latest = Some(written.clone());
             }
             #[cfg(debug_assertions)]
             for (at, removals, unkeyed, put, delete) in new_parts {
@@ -613,17 +551,11 @@ impl Capture {
                     apply_copy(&mut last.parts, &removals, unkeyed.as_ref(), &put, &delete);
                 }
             }
-            covering = covering.max(Some(lsn));
         }
         if drain == Drain::Deferred {
             for last in &mut lasts {
-                for deferred in std::mem::take(&mut last.deferred) {
-                    self.recorder.resolve(deferred, covering.max(last.lsn));
-                }
+                last.deferred.clear();
             }
-        }
-        for token in tokens {
-            self.recorder.resolve(token, covering);
         }
     }
 
@@ -646,7 +578,15 @@ impl Capture {
     }
 }
 
-/// Which tokens [`Capture::write_copies`] resolves besides the ones it is given.
+/// The later of two batches, either of which may be absent.
+fn later<'a>(a: Option<&'a Arc<Written>>, b: Option<&'a Arc<Written>>) -> Option<&'a Arc<Written>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(Written::later(a, b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Which tokens [`Capture::write_copies`] covers besides the ones it is given.
 #[derive(PartialEq)]
 enum Drain {
     /// Every token deferred on a copied breaker.
@@ -979,7 +919,7 @@ impl Operation {
     }
 
     /// End the operation on `breaker`. Where it was the last operation on the breaker in flight,
-    /// copy the breaker while holding the count's lock, and resolve every token left on it. The
+    /// copy the breaker while holding the count's lock, and cover every token left on it. The
     /// copy is skipped where nothing touched the breaker since its latest copy ([`copy_touched`]);
     /// every operation's begin touches its breaker. Where others are in flight, leave the token on
     /// the breaker for the copy the last of them takes. A member of a store's group leaves its
@@ -1014,7 +954,7 @@ impl Operation {
     }
 
     /// End the operation on a store, which the caller borrows: copy the store's group as one
-    /// batch, and resolve the operation and every member operation that waits on the group.
+    /// batch, and cover the operation and every member operation that waits on the group.
     /// Where a member is held elsewhere, the copy waits for the next borrow or the next pass.
     ///
     /// The waiting tokens are taken before the copies: a member's operation leaves its token
@@ -1076,21 +1016,27 @@ impl Operation {
                 record.released,
                 before.released
             );
-            let Some(lsn) = self.capture.recorder.write(Batch::of(vec![(
-                CheckpointKey::Sink(self.capture.key),
-                Some(encode("a sink record", &record)),
-            )])) else {
+            let Some(written) = self.capture.recorder.write(
+                Batch::of(vec![(
+                    CheckpointKey::Sink(self.capture.key),
+                    Some(encode("a sink record", &record)),
+                )]),
+                vec![self.token],
+            ) else {
                 return;
             };
             last.record = Recorded::Sink(record);
-            last.lsn = Some(lsn);
+            last.latest = Some(written);
+            return;
         }
-        self.capture.recorder.resolve(self.token, last.lsn);
+        self.capture
+            .recorder
+            .cover(last.latest.as_ref(), vec![self.token]);
     }
 }
 
 impl Drop for Operation {
-    /// An operation a panic cuts short leaves its token unresolved, so a gate holds its releases.
+    /// An operation a panic cuts short leaves its token uncovered, so a gate holds its releases.
     fn drop(&mut self) {
         if !self.ended {
             drop(self.pop());
@@ -1381,31 +1327,44 @@ mod tests {
     }
 
     #[test]
-    fn a_covered_token_waits_for_its_lsn_to_be_durable() {
+    fn a_token_waits_on_its_batch_until_the_batch_is_durable() {
         let (committer, recorder) = recorder();
-        let lsn = recorder
-            .write(super::Batch::of(vec![(
-                super::CheckpointKey::Sink(0),
-                Some(vec![0]),
-            )]))
-            .expect("the committer takes the write");
         let token = recorder.token();
-        assert_eq!(recorder.covered(token), None, "an unresolved token");
-        recorder.resolve(token, Some(lsn));
-        assert_eq!(recorder.covered(token), Some(false));
+        assert!(!recorder.covered(token), "a minted token");
+        let written = recorder
+            .write(
+                super::Batch::of(vec![(super::CheckpointKey::Sink(0), Some(vec![0]))]),
+                vec![token],
+            )
+            .expect("the committer takes the write");
+        let unchanged = recorder.token();
+        recorder.cover(Some(&written), vec![unchanged]);
+        assert!(!recorder.covered(token) && !recorder.covered(unchanged));
         committer.flush();
-        assert_eq!(recorder.covered(token), Some(true));
-        assert_eq!(
+        assert!(
+            recorder.covered(token),
+            "the batch's commit covers its token"
+        );
+        assert!(
+            recorder.covered(unchanged),
+            "the commit covers a token that waited on the batch"
+        );
+        let late = recorder.token();
+        recorder.cover(Some(&written), vec![late]);
+        assert!(
+            recorder.covered(late),
+            "a token waiting on a durable batch is covered at once"
+        );
+        assert!(
             recorder.covered(recorder.covered_token()),
-            Some(true),
-            "a token resolved to the start state is covered at once"
+            "a token of the start state is covered at once"
         );
     }
 
-    /// Many operations, most of whose tokens no gate looks up, leave the table holding only what
-    /// is not durable yet.
+    /// Many operations, most of whose tokens no gate looks up, leave uncovered only the tokens
+    /// whose batches are not durable yet.
     #[test]
-    fn the_token_table_holds_only_what_is_not_durable() {
+    fn only_tokens_of_batches_not_yet_durable_stay_uncovered() {
         let group = Group::of(1);
         let mut first = None;
         for round in 0..10_000 {
@@ -1414,25 +1373,16 @@ mod tests {
             first.get_or_insert(token);
             if round % 16 == 0 {
                 group.committer.flush();
+                assert_eq!(group.recorder.uncovered_len(), 0, "round {round}");
             }
-            assert!(
-                group.recorder.outstanding_len() <= 2 * super::SWEEP_AT_LEAST,
-                "round {round}: {} tokens outstanding",
-                group.recorder.outstanding_len()
-            );
         }
         group.committer.flush();
         let first = first.expect("a borrow ran");
-        assert_eq!(
-            group.recorder.covered(first),
-            Some(true),
-            "a token that left the table is covered"
-        );
-        let unresolved = group.recorder.token();
-        assert_eq!(
-            group.recorder.covered(unresolved),
-            None,
-            "an unresolved token stays until it resolves"
+        assert!(group.recorder.covered(first));
+        let minted = group.recorder.token();
+        assert!(
+            !group.recorder.covered(minted),
+            "a token stays uncovered until a commit covers it"
         );
     }
 
@@ -1466,7 +1416,7 @@ mod tests {
     }
 
     #[test]
-    fn a_borrow_that_touches_no_member_writes_nothing_and_resolves_its_token() {
+    fn a_borrow_that_touches_no_member_writes_nothing_and_covers_its_token() {
         let group = Group::of(1);
         group.bump(0);
         drop(group.cell.write());
@@ -1482,10 +1432,9 @@ mod tests {
             0,
             "an untouched group writes no batch"
         );
-        assert_eq!(
+        assert!(
             group.recorder.covered(token),
-            Some(true),
-            "the token resolves to the member's latest, durable LSN"
+            "the token waits on the member's latest batch, which is durable"
         );
     }
 
@@ -1525,7 +1474,7 @@ mod tests {
     }
 
     /// Operations on one breaker that run beside each other and end in any order leave the copy to
-    /// the last of them to end, which copies the breaker once and resolves every token.
+    /// the last of them to end, which copies the breaker once and carries every token.
     #[test]
     fn operations_ending_in_any_order_copy_their_breaker_once_at_the_last_end() {
         for count in [2, 3] {
@@ -1554,14 +1503,13 @@ mod tests {
                         "order {order:?}: only the last end copies"
                     );
                     if !last {
-                        assert_eq!(recorder.covered(tokens[at]), None, "order {order:?}");
+                        assert!(!recorder.covered(tokens[at]), "order {order:?}");
                     }
                 }
                 committer.flush();
                 for token in tokens {
-                    assert_eq!(
+                    assert!(
                         recorder.covered(token),
-                        Some(true),
                         "order {order:?}: the last end's copy covers token {token}"
                     );
                 }
@@ -1569,11 +1517,11 @@ mod tests {
         }
     }
 
-    /// An operation that never reaches its end, as a panic leaves it, leaves its token unresolved,
+    /// An operation that never reaches its end, as a panic leaves it, leaves its token uncovered,
     /// so a gate holds a release resting on it. It counts itself out of the operations in flight,
-    /// so the next operation's end copies the breaker and resolves the tokens left on it.
+    /// so the next operation's end copies the breaker and carries the tokens left on it.
     #[test]
-    fn an_operation_cut_short_leaves_its_token_unresolved() {
+    fn an_operation_cut_short_leaves_its_token_uncovered() {
         let (committer, recorder) = recorder();
         let recorder = Arc::new(recorder);
         let (counter, capture) = lone_counter(&recorder);
@@ -1594,18 +1542,17 @@ mod tests {
         super::end(Some(next), Some(&counter));
         assert!(!capture.deferred(), "the next end copies the breaker");
         committer.flush();
-        assert_eq!(recorder.covered(ended_token), Some(true));
-        assert_eq!(recorder.covered(next_token), Some(true));
-        assert_eq!(
-            recorder.covered(cut_short_token),
-            None,
-            "the token of an operation cut short never resolves"
+        assert!(recorder.covered(ended_token));
+        assert!(recorder.covered(next_token));
+        assert!(
+            !recorder.covered(cut_short_token),
+            "the token of an operation cut short is never covered"
         );
     }
 
-    /// A refused write leaves the latest record where it was and its tokens unresolved, so no gate
+    /// A refused write leaves the latest record where it was and its tokens uncovered, so no gate
     /// passes on a release the batch would have covered. A batch the storage refuses at its commit
-    /// never becomes durable, so the tokens resolved to it are never covered.
+    /// never becomes durable, so the tokens it carries are never covered.
     #[test]
     fn a_refused_write_leaves_every_token_it_would_have_covered_held() {
         let group = Group::of(1);
@@ -1621,19 +1568,18 @@ mod tests {
             group.recorder.failure(),
             Some(super::CheckpointError::Fenced)
         ));
-        assert_eq!(group.recorder.covered(refused_at_commit), Some(false));
+        assert!(!group.recorder.covered(refused_at_commit));
         group.bump(0);
         let refused_at_write = group.idle_borrow();
-        assert_eq!(
-            group.recorder.covered(refused_at_write),
-            None,
-            "a token whose write is refused stays unresolved"
+        assert!(
+            !group.recorder.covered(refused_at_write),
+            "a token whose write is refused stays uncovered"
         );
     }
 
     /// A storage failure refuses the write that follows it, as a fence does.
     #[test]
-    fn a_write_after_a_storage_failure_leaves_its_token_unresolved() {
+    fn a_write_after_a_storage_failure_leaves_its_token_uncovered() {
         let committer = Arc::new(CheckpointCommitter::held(Arc::new(
             super::super::tests::FailsCommits,
         )));
@@ -1649,12 +1595,12 @@ mod tests {
             recorder.failure(),
             Some(super::CheckpointError::Storage(_))
         ));
-        assert_eq!(recorder.covered(failed_at_commit), Some(false));
+        assert!(!recorder.covered(failed_at_commit));
         let second = super::begin(&counter).expect("the run captures the breaker");
         let refused_at_write = second.token;
         counter.value.fetch_add(1, Ordering::SeqCst);
         super::end(Some(second), Some(&counter));
-        assert_eq!(recorder.covered(refused_at_write), None);
+        assert!(!recorder.covered(refused_at_write));
     }
 
     /// A wait for durability answers a record that became durable before the committer refused a
@@ -1864,7 +1810,7 @@ mod tests {
             "the copy does not reach the member"
         );
         group.committer.flush();
-        assert_eq!(group.recorder.covered(token), Some(true));
+        assert!(group.recorder.covered(token));
     }
 
     /// A copy that cannot take an input's lock discards the group's copy and leaves its tokens on
@@ -1877,12 +1823,12 @@ mod tests {
         group.bump(0);
         let token = group.idle_borrow();
         assert!(group.head().deferred());
-        assert_eq!(group.recorder.covered(token), None);
+        assert!(!group.recorder.covered(token));
     }
 
     /// A member the store owns, rather than reads through a handle, has no operations of its own:
-    /// the store's operations reach it. The group's copy copies it every time, touched or not, so a change
-    /// made without touching it is written at the next borrow's end.
+    /// the store's operations reach it. The group's copy copies it every time, touched or not, so a
+    /// change made without touching it is written at the next borrow's end.
     #[test]
     fn a_group_copies_a_member_its_store_owns_at_every_borrow() {
         let (committer, recorder) = recorder();
@@ -1930,7 +1876,7 @@ mod tests {
             head.deferred(),
             "a retry waits while a reader holds the store"
         );
-        assert_eq!(group.recorder.covered(token), None);
+        assert!(!group.recorder.covered(token));
         drop(read);
         assert!(!head.deferred(), "the read's end copies the group");
         assert_eq!(recorded(&group, 0), 1);
@@ -1947,11 +1893,11 @@ mod tests {
         );
         assert_eq!(recorded(&group, 0), 2);
         group.committer.flush();
-        assert_eq!(group.recorder.covered(token), Some(true));
+        assert!(group.recorder.covered(token));
     }
 
     /// A store dropped while an operation on a member is in flight cannot copy its group, so the
-    /// tokens deferred on it stay unresolved: no gate passes on a release that rests on a change
+    /// tokens deferred on it stay uncovered: no gate passes on a release that rests on a change
     /// no record holds.
     #[test]
     fn a_store_dropped_while_a_member_operation_is_in_flight_leaves_its_tokens_held() {
@@ -1979,8 +1925,8 @@ mod tests {
         drop(cell);
         super::end(operation, Some(&*handles[0]));
         head.retry();
-        assert_eq!(recorder.covered(borrow_token), None);
-        assert_eq!(recorder.covered(member_token), None);
+        assert!(!recorder.covered(borrow_token));
+        assert!(!recorder.covered(member_token));
     }
 
     /// A forwarder over no roots whose passes retry `captures`. A run's forwarder holds the roots
@@ -2024,8 +1970,8 @@ mod tests {
         super::end(operation, Some(&*handles[0]));
         assert!(!forwarder.pass(), "the operation's end copies the group");
         committer.flush();
-        assert_eq!(recorder.covered(borrow_token), Some(true));
-        assert_eq!(recorder.covered(member_token), Some(true));
+        assert!(recorder.covered(borrow_token));
+        assert!(recorder.covered(member_token));
     }
 
     /// A pass that reaches a store's capture with deferred tokens after the store dropped would
@@ -2109,10 +2055,10 @@ mod tests {
     }
 
     /// An operation that ends while another on its breaker is in flight leaves its token on the
-    /// breaker. The last operation to end copies the breaker, so the token resolves to a record
+    /// breaker. The last operation to end copies the breaker, so the token rides on a record
     /// that holds its change, and a gate passes on the release that rests on the token.
     #[test]
-    fn the_last_operation_to_end_resolves_the_tokens_left_on_its_breaker() {
+    fn the_last_operation_to_end_covers_the_tokens_left_on_its_breaker() {
         let (committer, recorder) = recorder();
         let recorder = Arc::new(recorder);
         let (handle, capture, value) = captured_counter(&recorder);
@@ -2131,7 +2077,7 @@ mod tests {
         assert_eq!(
             gate.durable(|token| recorder.covered(token)),
             Some(released),
-            "the token left on the breaker resolves to a durable record"
+            "the token left on the breaker is covered by a durable record"
         );
         assert_eq!(
             recorded_value(&committer, 0),
@@ -2173,10 +2119,9 @@ mod tests {
 
     /// An operation on a store's member leaves its token with the store, and the group's copy
     /// finds another operation on the member in flight. That operation is cut short, and the run
-    /// drops the store. The drop copies the group, so the token resolves.
+    /// drops the store. The drop copies the group, so the token is covered.
     #[test]
-    fn dropping_a_store_once_its_members_operations_end_resolves_the_tokens_deferred_on_its_group()
-    {
+    fn dropping_a_store_once_its_members_operations_end_covers_the_tokens_deferred_on_its_group() {
         let Group {
             committer,
             recorder,
@@ -2202,7 +2147,7 @@ mod tests {
         assert_eq!(
             gate.durable(|token| recorder.covered(token)),
             Some(released),
-            "the dropped group's token resolves to a durable record"
+            "the dropped group's token is covered by a durable record"
         );
         assert_eq!(
             recorded_value(&committer, 1),
