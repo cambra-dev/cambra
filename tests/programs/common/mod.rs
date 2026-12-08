@@ -106,8 +106,19 @@ pub fn expect_scalar_file(root: &Path, expected: &str) {
     expect_loaded_scalar(&loaded, expected);
 }
 
+/// As [`expect_scalar`], with the program dispatched across `workers` worker threads.
+pub fn expect_scalar_on_workers(source: &str, expected: &str, workers: usize) {
+    let tile = run_loaded_to_tile(&LoadedProgram::test(source), workers);
+    let actual = tile_to_canonical(tile);
+    assert_eq!(
+        actual.trim(),
+        expected.trim(),
+        "\nscalar output mismatch on {workers} workers\n  actual:   {actual}\n  expected: {expected}\n",
+    );
+}
+
 fn expect_loaded_scalar(loaded: &LoadedProgram, expected: &str) {
-    let tile = run_loaded_to_tile(loaded);
+    let tile = run_loaded_to_tile(loaded, 1);
     let actual = tile_to_canonical(tile);
     assert_eq!(
         actual.trim(),
@@ -265,13 +276,13 @@ pub fn expect_stdin_file(program_path: &Path, stdin_input: &str, expected_substr
 /// `main`-output [`Tile`].  Panics if the program has no `main` output
 /// (e.g. a sink-only program — those use [`compile_sink`] instead).
 pub(crate) fn run_to_tile(source: &str) -> Tile {
-    run_loaded_to_tile(&LoadedProgram::test(source))
+    run_loaded_to_tile(&LoadedProgram::test(source), 1)
 }
 
-fn run_loaded_to_tile(loaded: &LoadedProgram) -> Tile {
+fn run_loaded_to_tile(loaded: &LoadedProgram, workers: usize) -> Tile {
     let mut ctx = GlobalContext::default();
     let mut compiled = compile_program(&mut ctx, loaded, Box::new(|| {})).unwrap_or_render(loaded);
-    let mut result = cambra::interpreter::dispatcher::run_program(&mut compiled, 1)
+    let mut result = cambra::interpreter::dispatcher::run_program(&mut compiled, workers)
         .expect("program dispatches")
         .main
         .expect("program has a main output");

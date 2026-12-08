@@ -1573,6 +1573,17 @@ impl TileProducer for RestrictProducer {
         )
     }
 
+    /// Restates the predicate's, since [`obsolete_guard`](TileProducer::obsolete_guard) restates
+    /// the predicate's release.
+    #[cfg(debug_assertions)]
+    fn deleted_beneath(&self) -> TileGuard {
+        crate::interpreter::tiling::through_shared_levels(
+            self.predicate.deleted_beneath(),
+            1,
+            self.tiling(),
+        )
+    }
+
     fn forward_release(&self, guard: TileGuard) {
         self.release_impl(guard);
     }

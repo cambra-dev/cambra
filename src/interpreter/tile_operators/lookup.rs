@@ -474,6 +474,18 @@ impl TileProducer for CheckedLookupProducer {
         released_over_keys(self, &**positions, self.tiling().levels())
     }
 
+    #[cfg(debug_assertions)]
+    fn deleted_beneath(&self) -> TileGuard {
+        let (positions, dropped) = match &self.source {
+            ProducerSource::Split { keys, .. } => (keys, &self.dropped_rows[1]),
+            ProducerSource::Paired(pairs) => (pairs, &self.dropped_rows[0]),
+        };
+        let levels = self.tiling().levels();
+        deleted_beneath_restated(self, dropped, &**positions, |rows| {
+            crate::interpreter::tiling::through_shared_levels(rows, levels, self.tiling())
+        })
+    }
+
     fn forward_release(&self, guard: TileGuard) {
         release_over_keys(self, guard, self.tiling().levels());
     }

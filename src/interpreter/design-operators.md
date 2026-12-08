@@ -823,6 +823,12 @@ in output coordinates. Its ordinary read can use the tile that the input already
 In debug builds a subscription checks its reported release against the cumulative output releases,
 including the release inherited on subscription and permanently deleted output keys. It records
 a request before forwarding and samples the reported guard before checking the authorization.
+A producer that compacts its input's deleted rows out of its answers and releases them upstream
+(`DroppedRows`) reports them released, but no consumer above it reads them deleted.
+`TileProducer::deleted_beneath` restates those keys in a producer's output, and the check counts
+them as deleted output keys. `MapResult`, `SelectField` and the checked lookup report their own
+and their input's, and `Restrict` its predicate's. Every other producer reports none, so the
+check still fails on a chain that passes dropped keys through one of them.
 Active probes can also ask for the reported release. Operators that only
 support whole-value release use `TileGuard::expect_universal_or_empty` to reject partial guards
 at release time, even if no subsequent pull would exercise the `get` postcondition.

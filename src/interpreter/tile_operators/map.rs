@@ -879,6 +879,20 @@ impl TileProducer for MapResultProducer {
         }
     }
 
+    #[cfg(debug_assertions)]
+    fn deleted_beneath(&self) -> TileGuard {
+        if self.level == CurryLevel::OUTERMOST {
+            return self.tiling().empty_guard();
+        }
+        deleted_beneath_restated(self, &self.dropped_rows, &*self.input, |rows| {
+            crate::interpreter::tiling::through_shared_levels(
+                rows,
+                self.level.index(),
+                self.tiling(),
+            )
+        })
+    }
+
     fn release_impl(&self, obsolete_guard: TileGuard) {
         self.dropped_rows.release_to(&*self.input);
         // A guard is shaped by the tiling it is handed to, so the input's is built

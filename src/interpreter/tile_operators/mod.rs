@@ -2119,12 +2119,20 @@ fn released_over_keys(
     including_local_release(p, keys)
 }
 
-/// Input rows omitted from an answer, retained until its consumer delivers a release.
+/// Input rows omitted from an answer, retained until its consumer delivers a release, and in a
+/// debug build the rows released that way, which [`TileProducer::deleted_beneath`] reports.
 #[derive(Default)]
-pub(crate) struct DroppedRows(RwLock<Option<TileGuard>>);
+pub(crate) struct DroppedRows {
+    retained: RwLock<Option<TileGuard>>,
+    #[cfg(debug_assertions)]
+    released: RwLock<Option<TileGuard>>,
+}
 impl DroppedRows {
     pub(crate) fn remember(&self, guard: TileGuard) {
-        let mut retained = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let mut retained = self
+            .retained
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         *retained = Some(match retained.take() {
             Some(before) => before.union(&guard),
             None => guard,
@@ -2132,13 +2140,49 @@ impl DroppedRows {
     }
     pub(crate) fn release_to(&self, input: &dyn TileProducer) {
         let released = self
-            .0
+            .retained
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(guard) = released {
+            #[cfg(debug_assertions)]
+            {
+                let mut all = self
+                    .released
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *all = Some(match all.take() {
+                    Some(before) => before.union(&guard),
+                    None => guard.clone(),
+                });
+            }
             input.release(guard);
         }
+    }
+
+    /// The rows released so far, in the coordinates they were remembered in, or `None`.
+    #[cfg(debug_assertions)]
+    pub(crate) fn released(&self) -> Option<TileGuard> {
+        self.released
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// [`TileProducer::deleted_beneath`] of a producer that restates its input's release with
+/// `restate`: the rows it dropped and released itself, and those beneath its input.
+#[cfg(debug_assertions)]
+pub(crate) fn deleted_beneath_restated(
+    p: &dyn TileProducer,
+    dropped: &DroppedRows,
+    input: &dyn TileProducer,
+    restate: impl Fn(TileGuard) -> TileGuard,
+) -> TileGuard {
+    let beneath = restate(input.deleted_beneath());
+    match dropped.released() {
+        Some(own) => beneath.union(&restate(own)).closed_over(p.tiling()),
+        None => beneath,
     }
 }
 
@@ -2465,6 +2509,15 @@ pub trait TileProducer: Send + Sync {
         false
     }
 
+    /// The keys of this producer's output deleted upstream and released without reaching an
+    /// answer: rows a producer at or beneath this one dropped ([`DroppedRows`]), restated in this
+    /// producer's output. Its reported release includes them, and no consumer read them deleted,
+    /// so the debug check of [`release`](Self::release) counts them as deleted output keys.
+    #[cfg(debug_assertions)]
+    fn deleted_beneath(&self) -> TileGuard {
+        self.tiling().empty_guard()
+    }
+
     /// Permanently release a region after checking its shape and normalizing it.
     /// Accumulate the region in [`obsolete_guard`](Self::obsolete_guard), closed over the tiling
     /// ([`TileGuard::closed_over`]), and deliver every release to [`release_impl`](Self::release_impl), including repeated or empty
@@ -2489,7 +2542,8 @@ pub trait TileProducer: Send + Sync {
                 .base()
                 .authorized_release
                 .read()
-                .unwrap_or_else(PoisonError::into_inner);
+                .unwrap_or_else(PoisonError::into_inner)
+                .union(&self.deleted_beneath());
             assert!(
                 allowed.subsumes(&reported),
                 "{} reported {reported:?} beyond authorized {allowed:?}",

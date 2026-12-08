@@ -1708,6 +1708,18 @@ impl TileProducer for SelectFieldProducer {
         )
     }
 
+    #[cfg(debug_assertions)]
+    fn deleted_beneath(&self) -> TileGuard {
+        deleted_beneath_restated(self, &self.dropped_rows, &*self.input, |rows| {
+            crate::interpreter::tiling::onto_record_field(
+                rows,
+                self.input.tiling().levels(),
+                &self.name,
+                self.tiling(),
+            )
+        })
+    }
+
     fn forward_release(&self, guard: TileGuard) {
         assert!(guard.check_from(self.tiling()));
         self.release_impl(guard);

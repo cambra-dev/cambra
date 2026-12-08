@@ -8,7 +8,9 @@
 
 use std::{collections::BTreeSet, fs, path::Path, path::PathBuf};
 
-use super::common::{expect_scalar, expect_scalar_file, expect_stdin_file};
+use super::common::{
+    expect_scalar, expect_scalar_file, expect_scalar_on_workers, expect_stdin_file,
+};
 use super::serving::{compile_sink, exchange, http_get, http_post, reserve_test_port};
 
 /// Run `test` on a thread with a 16 MB stack. Compiling `inventory_service.cambra` recurses deeper
@@ -50,6 +52,28 @@ fn sales_report() {
             r#"(by_customer: Function [ "ada": 1215, "bo": 1500, "cy": 0 ], largest: 1500)"#,
         );
     });
+}
+
+/// The report on several workers. Its generator reads the joined rows through a lookup, a
+/// `MapResult` that drops the pairs the join's `Restrict` rejects and releases them upstream. The
+/// `MapResult` computing the second filter's predicate above it reports those pairs released
+/// without having read them, and the debug release check accepts them only as keys deleted
+/// beneath it (`TileProducer::deleted_beneath`). Whether the pairs are released before that check
+/// runs depends on the order the workers run in.
+#[test]
+fn sales_report_on_several_workers() {
+    for workers in [2, 4] {
+        on_large_stack(move || {
+            expect_scalar_on_workers(
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/.claude/skills/cambra-coding/examples/sales_report.cambra"
+                )),
+                r#"(by_customer: Function [ "ada": 1215, "bo": 1500, "cy": 0 ], largest: 1500)"#,
+                workers,
+            );
+        });
+    }
 }
 
 #[test]
