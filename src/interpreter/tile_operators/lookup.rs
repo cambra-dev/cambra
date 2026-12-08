@@ -215,6 +215,13 @@ enum ProducerSource {
     Paired(Box<dyn TileProducer>),
 }
 
+/// The extent of the keys of the collection `tiling` tiles: a level, or a map value per row.
+fn collection_keys(tiling: &Tiling) -> Extent {
+    tiling
+        .domain_extent()
+        .unwrap_or_else(|| panic!("a lookup reads a collection, which tiles as {tiling}"))
+}
+
 /// `` `some(v) `` — the tag a present key answers with.
 #[cfg(test)]
 fn some_of(v: Value) -> Value {
@@ -354,9 +361,12 @@ impl<'a> RowCollection<'a> {
         }
     }
 
-    /// Build the union over the answered rows and identify the paths still growing.
+    /// Build the union over the answered rows and identify the paths still growing. `key_at`
+    /// gives each row's key, and `keys` is the extent of the collection's keys: a value no key
+    /// is, such as a negative list index, answers `none` at once ([`Value::is_key_of`]).
     fn assemble(
         &self,
+        keys: &Extent,
         paths: &[Vec<Value>],
         arms: &TagMap<Tiling>,
         mut key_at: impl FnMut(usize, &[Value]) -> Option<Value>,
@@ -375,8 +385,13 @@ impl<'a> RowCollection<'a> {
         let mut open_payloads = Vec::new();
         let mut answered = 0;
         for (row, path) in paths.iter().enumerate() {
-            let answer = key_at(row, path)
-                .map_or(Answer::Pending, |key| self.answer(row, path, key, layout));
+            let answer = key_at(row, path).map_or(Answer::Pending, |key| {
+                if key.is_key_of(keys) {
+                    self.answer(row, path, key, layout)
+                } else {
+                    Answer::Absent
+                }
+            });
             let (held, open) = match answer {
                 Answer::Pending => (false, true),
                 Answer::Absent => {
@@ -554,9 +569,12 @@ impl CheckedLookupProducer {
                     Some(rows) => input.paths_at(rows),
                 };
                 let keys = input.values_at(level);
-                let (answer, keep, growing) =
-                    RowCollection::new(&coll, None)
-                        .assemble(&paths, arms, |row, _| keys.value_at(row));
+                let (answer, keep, growing) = RowCollection::new(&coll, None).assemble(
+                    &collection_keys(collection.tiling()),
+                    &paths,
+                    arms,
+                    |row, _| keys.value_at(row),
+                );
                 (input, answer, keep, growing, paths)
             }
             ProducerSource::Paired(pairs) => {
@@ -578,14 +596,19 @@ impl CheckedLookupProducer {
                 let paths = input.paths_at(CurryLevel::OUTERMOST);
                 let keys = &fields[&tuple_field(1)];
                 let nested = keys.holds_a_level();
-                let (answer, keep, growing) = collection.assemble(&paths, arms, |row, path| {
-                    if !nested {
-                        return keys.value_at(row);
-                    }
-                    let group = (row < keys.rows())
-                        .then(|| keys.group_under(row, path, complete.contains_path(path)))?;
-                    materialize_complete_value(Cow::Owned(group))
-                });
+                let Some(Tiling::Record(pair)) = pairs.tiling().codomain() else {
+                    unreachable!("checked lookup was constructed over pairs");
+                };
+                let coll_keys = collection_keys(&pair[&tuple_field(0)]);
+                let (answer, keep, growing) =
+                    collection.assemble(&coll_keys, &paths, arms, |row, path| {
+                        if !nested {
+                            return keys.value_at(row);
+                        }
+                        let group = (row < keys.rows())
+                            .then(|| keys.group_under(row, path, complete.contains_path(path)))?;
+                        materialize_complete_value(Cow::Owned(group))
+                    });
                 (input, answer, keep, growing, paths)
             }
         };
@@ -919,7 +942,7 @@ mod tests {
     }
 
     fn uint() -> Extent {
-        Extent::Base(BaseType::UInt)
+        Extent::UInt
     }
 
     fn option_of_int() -> Extent {
@@ -1298,7 +1321,7 @@ mod tests {
         keys.reject_keys(&[true, false, true]);
         (
             keys,
-            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(int())),
+            Tiling::data_function(Extent::UInt, Tiling::cells(int())),
         )
     }
 
@@ -1336,7 +1359,7 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::assert_release_replays;
         let collection_tiling = Tiling::data_function(int(), Tiling::cells(int()));
         let pairs_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::Record(HashMap::from([
                 (tuple_field(0), collection_tiling),
                 (tuple_field(1), Tiling::cells(int())),
@@ -1362,7 +1385,7 @@ mod tests {
             );
             pairs.reject_keys(&[true, false, true]);
             let tiling = answer_tiling(
-                &Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(int())),
+                &Tiling::data_function(Extent::UInt, Tiling::cells(int())),
                 option_of_int(),
             );
             let (pairs, pairs_log) = ReleaseSpy::new(pairs, pairs_tiling.clone());
@@ -1898,7 +1921,7 @@ mod projection_tests {
     use crate::ccl::TagMap;
     use crate::interpreter::BaseType;
     use crate::interpreter::tile_operators::test_helpers::{
-        GuardLog, ProjectionSpy, TestTileProducer, assert_conforms, keys_between,
+        GuardLog, ProjectionSpy, TestTileProducer, assert_conforms, indices_between,
     };
 
     const ROWS: u64 = 8;
@@ -1924,7 +1947,7 @@ mod projection_tests {
         let keys: Vec<i64> = (0..ROWS as i64).collect();
         let (key_stream, key_pulls, _) = ProjectionSpy::new(
             Tile::data_function(
-                Tile::from_uints((0..ROWS).collect()),
+                Tile::from_indices(0..ROWS),
                 Box::new(Tile::Scalar(ColumnValue::ints(keys))),
                 Predicate::True,
                 BitSet::new(),
@@ -1961,10 +1984,7 @@ mod projection_tests {
         };
         let values = scalar_tile_to_column_value((**codomain).clone());
         (0..domain.len())
-            .map(|i| match domain.index_at(i) {
-                Value::UInt(key) => (key, values.index_at(i)),
-                other => panic!("a position key, got {other:?}"),
-            })
+            .map(|i| (domain.index_at(i).as_position(), values.index_at(i)))
             .collect()
     }
 
@@ -1974,7 +1994,7 @@ mod projection_tests {
     #[test]
     fn a_morsel_of_keys_is_answered_against_the_whole_collection() {
         let (mut lookup, key_pulls, collection_pulls) = lookup_over_streams();
-        let morsel = lookup.read_in_pipeline(keys_between(2, 5));
+        let morsel = lookup.read_in_pipeline(indices_between(2, 5));
         assert_eq!(
             answers(&morsel),
             vec![
@@ -1986,7 +2006,7 @@ mod projection_tests {
         );
         assert_eq!(
             *key_pulls.read().unwrap_or_else(PoisonError::into_inner),
-            vec![keys_between(2, 5)]
+            vec![indices_between(2, 5)]
         );
         let universal = Tiling::data_function(int(), Tiling::cells(int())).universal_guard();
         assert_eq!(
@@ -2002,9 +2022,9 @@ mod projection_tests {
     #[test]
     fn consecutive_morsels_are_answered_in_turn() {
         let (mut lookup, key_pulls, _) = lookup_over_streams();
-        lookup.read_in_pipeline(keys_between(0, 3));
-        lookup.release(keys_between(0, 3));
-        let next = lookup.read_in_pipeline(keys_between(4, 7));
+        lookup.read_in_pipeline(indices_between(0, 3));
+        lookup.release(indices_between(0, 3));
+        let next = lookup.read_in_pipeline(indices_between(4, 7));
         assert_eq!(
             answers(&next),
             vec![
@@ -2016,13 +2036,17 @@ mod projection_tests {
         );
         assert_eq!(
             key_pulls.read().unwrap_or_else(PoisonError::into_inner)[1],
-            keys_between(4, 7)
+            indices_between(4, 7)
         );
     }
 
     #[test]
     fn the_morsels_together_are_the_whole_pull() {
-        for guard in [keys_between(0, 3), keys_between(2, 5), keys_between(5, 5)] {
+        for guard in [
+            indices_between(0, 3),
+            indices_between(2, 5),
+            indices_between(5, 5),
+        ] {
             assert_conforms(|| Box::new(lookup_over_streams().0), guard);
         }
     }
@@ -2067,6 +2091,6 @@ mod projection_tests {
                 )),
             },
         };
-        lookup.read_in_pipeline(keys_between(0, 1));
+        lookup.read_in_pipeline(indices_between(0, 1));
     }
 }

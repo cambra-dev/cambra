@@ -21,7 +21,7 @@ private def comparisonTagLE : FieldKey → FieldKey → Bool
 mutual
   def comparisonType : Ty → Ty
     | .refined t _ => comparisonType t
-    | .uintRange _ => .base .uint
+    | .uintRange _ => .base .int
     | .tuple ts => .tuple (comparisonTypes ts)
     | .openTuple ts => .openTuple (comparisonTypes ts)
     | .record fs => .record ((comparisonTypeFields fs).mergeSort fun a b => decide (a.1 ≤ b.1))
@@ -653,12 +653,12 @@ theorem bounded_ranges (m n : Nat) :
 #guard subtypeCheck (.tuple [.base .int, .base .int]) (.openTuple [.base .int])
 #guard !losslessCheck (.tuple [.base .int, .base .int]) (.openTuple [.base .int])
 #guard losslessCheck (.tuple [.base .int]) (.openTuple [.base .int])
-/- A variant with fewer arms, a dropped refinement and a range below `UInt` keep values distinct. -/
+/- A variant with fewer arms, a dropped refinement and a range below `Int` keep values distinct. -/
 #guard losslessCheck (.variant [(.name "red", .tuple [])])
     (.variant [(.name "red", .tuple []), (.name "green", .tuple [])])
 #guard losslessCheck (.refined (.base .int) [.elem]) (.base .int)
-#guard losslessCheck (.uintRange 3) (.base .uint)
-#guard !(losslessCheck (.uintRange 3) (.base .int))
+#guard losslessCheck (.uintRange 3) (.base .int)
+#guard !(losslessCheck (.uintRange 3) (.base .string))
 /- A forgetting step inside an arm's payload forgets too. -/
 #guard !losslessCheck (.variant [(.name "a", .record [("x", .base .int), ("y", .base .int)])])
     (.variant [(.name "a", .record [("x", .base .int)])])

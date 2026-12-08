@@ -1777,10 +1777,10 @@ mod tests {
         let keyed = |value| Tiling::data_function(Extent::uint_range(16), value);
         let by_customer = |values, closed| {
             Tile::data_function(
-                Tile::Scalar(ColumnValue::UInts(vec![7])),
+                Tile::from_indices(vec![7]),
                 Box::new(values),
                 if closed {
-                    Predicate::point(Value::UInt(7))
+                    Predicate::point(Value::index(7))
                 } else {
                     Predicate::False
                 },
@@ -1791,7 +1791,7 @@ mod tests {
             by_customer(
                 Tile::grouped(
                     vec![0],
-                    Tile::Scalar(ColumnValue::UInts(items.to_vec())),
+                    Tile::from_indices(items.to_vec()),
                     Box::new(Tile::Scalar(ColumnValue::ints(
                         items.iter().map(|x| *x as i64 * 10).collect(),
                     ))),
@@ -1820,9 +1820,9 @@ mod tests {
             &mut SubscribeContext::new(),
         );
         let mut memo = MemoProducer::over(input, &ty);
-        let point = |k| Predicate::point(Value::UInt(k));
+        let point = |k| Predicate::point(Value::index(k));
         let row = Projection::admitting(point(7));
-        let order = |i| Projection::of_path(&[Value::UInt(7), Value::UInt(i)]);
+        let order = |i| Projection::of_path(&[Value::index(7), Value::index(i)]);
         let pop = || std::mem::take(&mut *notifications.write().unwrap());
         let consume = |memo: &mut MemoProducer, p: &Projection| {
             memo.consume_in_pipeline(InputId::ONLY, p.guard(&ty))
@@ -1934,7 +1934,7 @@ mod tests {
 
     fn keyed_ints() -> (Tile, Tiling) {
         let int = Extent::Base(BaseType::Int);
-        let tiling = Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(int));
+        let tiling = Tiling::data_function(Extent::UInt, Tiling::cells(int));
         let tile = Tile::data_function(
             Tile::from_uints(vec![0, 1]),
             Box::new(Tile::from_ints(vec![10, 20])),
@@ -1970,7 +1970,7 @@ mod tests {
     /// Wrap the records that pass a collection-valued filter. Rows 42 and 43 pass and
     /// row 44 is rejected; each has two independently releasable scalar fields.
     fn wrapped_filtered_records() -> Box<dyn TileProducer> {
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let field = Tiling::cells(uint.clone());
         let data = Tile::record(
             [
@@ -2166,7 +2166,7 @@ mod tests {
     #[test]
     fn record_wrap_forwards_the_part_of_the_field_a_release_names() {
         let int = Extent::Base(BaseType::Int);
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let tiling = Tiling::data_function(
             uint.clone(),
             Tiling::data_function(uint, Tiling::cells(int)),
@@ -2358,15 +2358,12 @@ mod tests {
     /// `UInt ⤇ {a: Int, xs: UInt ⤇ Int}`: a record holding a collection, under a level.
     fn record_under_a_level() -> Tiling {
         Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::Record(HashMap::from([
                 ("a".into(), Tiling::cells(Extent::Base(BaseType::Int))),
                 (
                     "xs".into(),
-                    Tiling::data_function(
-                        Extent::Base(BaseType::UInt),
-                        Tiling::cells(Extent::Base(BaseType::Int)),
-                    ),
+                    Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int))),
                 ),
             ])),
         )
@@ -2424,7 +2421,7 @@ mod tests {
     fn small_morsels_release_only_the_selected_records_rows() {
         let scalar = Tiling::cells(Extent::Base(BaseType::Int));
         let input_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::Record(HashMap::from([
                 ("a".into(), scalar.clone()),
                 ("b".into(), scalar),
@@ -2515,7 +2512,7 @@ mod tests {
     /// complete ([`Tile::reject_keys`]).
     fn rejected_collection() -> Tile {
         let mut tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
+            Tile::from_uints(vec![0, 1, 2]),
             Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 11, 12]))),
             Predicate::False,
             BitSet::new(),
@@ -2533,10 +2530,8 @@ mod tests {
     /// complete, so a release of the answer names it, and a fresh producer releases it the same.
     #[test]
     fn select_field_releases_a_rejected_row_it_drops() {
-        let field_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        );
+        let field_tiling =
+            Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let input_tiling = Tiling::Record(HashMap::from([("xs".into(), field_tiling.clone())]));
         let released = assert_release_replays(|| {
             let (spy, log) = ReleaseSpy::new(
@@ -2561,7 +2556,7 @@ mod tests {
     /// only, beside `b`, a collection still growing under both keys.
     #[test]
     fn select_field_drops_a_row_whose_cell_was_given_back() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let row_tiling = Tiling::Record(HashMap::from([
             ("a".into(), Tiling::cells(int())),
@@ -2613,7 +2608,7 @@ mod tests {
     /// collection still growing: first with `a` holding `earlier`, then after the part of key
     /// `0` that holds `later` merges into its input.
     fn stated_as_a_arrives(earlier: Tile, later: Tile, a_tiling: Tiling) -> (Predicate, Predicate) {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let row_tiling = Tiling::Record(HashMap::from([
             ("a".into(), a_tiling.clone()),
@@ -2705,12 +2700,10 @@ mod tests {
     /// A zip over two arms of one-level collections of integers, named `a` and `b`, reading
     /// `arms` through spies that log what they are released.
     fn zip_over(arms: [Tile; 2]) -> (Box<dyn TileProducer>, Vec<GuardLog>) {
-        let input_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        );
+        let input_tiling =
+            Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let output_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::Record(HashMap::from([
                 ("a".into(), Tiling::cells(Extent::Base(BaseType::Int))),
                 ("b".into(), Tiling::cells(Extent::Base(BaseType::Int))),
@@ -2732,7 +2725,7 @@ mod tests {
     /// The collection of [`rejected_collection`] with row 1 live and nothing stated.
     fn live_collection() -> Tile {
         Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
+            Tile::from_uints(vec![0, 1, 2]),
             Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 11, 12]))),
             Predicate::False,
             BitSet::new(),
@@ -2807,10 +2800,7 @@ mod tests {
             )
         };
         let levels = |values| {
-            Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::data_function(Extent::Base(BaseType::UInt), values),
-            )
+            Tiling::data_function(Extent::UInt, Tiling::data_function(Extent::UInt, values))
         };
         let int = Tiling::cells(Extent::Base(BaseType::Int));
         let inputs = [
@@ -2861,10 +2851,7 @@ mod tests {
     /// The output should restrict to the intersection of those positions.
     #[test]
     fn zip_producer_intersects_branch_presence() {
-        let input_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::UInt)),
-        );
+        let input_tiling = Tiling::data_function(Extent::UInt, Tiling::cells(Extent::UInt));
         let tile_a = Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
             Box::new(Tile::Scalar(ColumnValue::UInts(vec![10, 11, 12]))),
@@ -2881,10 +2868,10 @@ mod tests {
         );
 
         let output_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::Record(HashMap::from([
-                ("a".into(), Tiling::cells(Extent::Base(BaseType::UInt))),
-                ("b".into(), Tiling::cells(Extent::Base(BaseType::UInt))),
+                ("a".into(), Tiling::cells(Extent::UInt)),
+                ("b".into(), Tiling::cells(Extent::UInt)),
             ])),
         );
         let mut zip = ZipProducer {
@@ -2940,7 +2927,7 @@ mod tests {
     /// follows no level of its own: its values are a record of the arms'.
     #[test]
     fn a_pair_states_the_meet_of_its_arms_level_statements() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let arm0_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
         let arm1_tiling =
@@ -3011,7 +2998,7 @@ mod tests {
         #[case] left: &[(u64, u64)],
         #[case] right: &[(u64, u64)],
     ) {
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let key_extent = Extent::Record(
             [
                 ("user".into(), uint.clone()),
@@ -3112,7 +3099,7 @@ mod tests {
 
     #[test]
     fn zip_states_a_pair_completed_by_held_collections_only() {
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let collection = |values| Tiling::data_function(uint.clone(), values);
         let items = collection(Tiling::Scalar(uint.clone()));
         let arm = |whole: Predicate| -> Box<dyn TileProducer> {
@@ -3154,7 +3141,7 @@ mod tests {
 
     #[test]
     fn qualified_statements_in_both_zip_arms_stay_under_the_matched_parent_paths() {
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let collection = |values| Tiling::data_function(uint.clone(), values);
         let children = collection(Tiling::Scalar(uint.clone()));
         let arm_type = collection(collection(children.clone()));
@@ -3217,7 +3204,7 @@ mod tests {
     /// while row 0 of the collection-valued arm is still open.
     #[test]
     fn a_zip_release_reaches_each_arm_as_its_own_field() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let arm0_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
         let arm1_tiling =
@@ -3322,7 +3309,7 @@ mod tests {
     /// row back, so a row one arm holds and another has not reached stays with the arm.
     #[test]
     fn a_field_release_reaches_an_arm_only_at_emitted_pairs() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let arm_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
         // Arm 0 holds rows 0, 1 and 2. Arm 1 holds only row 0, so that is the only emitted pair.
@@ -3486,7 +3473,7 @@ mod tests {
     /// release of every pair it saw then leaves nothing held.
     #[test]
     fn a_row_an_arm_withholds_leaves_the_row_tracking_state() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let arm_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
         let rows = |keys: Vec<u64>, deleted: BitSet| {
@@ -3562,7 +3549,7 @@ mod tests {
     /// holds, and states nothing new of it.
     #[test]
     fn a_row_an_arm_was_released_a_field_of_stays_paired_and_unstated() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let arm_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
         let rows = |stated: Predicate, deleted: BitSet| {
@@ -3645,7 +3632,7 @@ mod tests {
     }
 
     fn scripted_flat_zip(left: Arc<RwLock<Tile>>, right: Arc<RwLock<Tile>>) -> ZipProducer {
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let int = Tiling::Scalar(Extent::Base(BaseType::Int));
         let arm_type = Tiling::data_function(uint.clone(), int.clone());
         let pair_type = Tiling::data_function(
@@ -3832,7 +3819,7 @@ mod tests {
     #[test]
     fn a_release_can_finish_while_a_matched_zip_read_assembles_its_record() {
         use std::{sync::mpsc, time::Duration};
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Tiling::Scalar(Extent::Base(BaseType::Int));
         let arm_ty = Tiling::data_function(uint(), int());
         let pair_ty = Tiling::data_function(
@@ -3891,7 +3878,7 @@ mod tests {
     #[test]
     fn concurrent_pulls_keep_the_rows_each_arm_holds() {
         const THREADS: u64 = 8;
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let arm_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
         let out_tiling = Tiling::data_function(
@@ -3943,7 +3930,7 @@ mod tests {
 
     #[test]
     fn a_zip_keeps_an_unselected_collections_keys_under_standing_levels() {
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let scalar = Tiling::cells(Extent::Base(BaseType::Int));
         let under = |mut tiling: Tiling, levels| {
             for _ in 0..levels {
@@ -4029,7 +4016,7 @@ mod tests {
     /// those rows back rather than lacking them, at the outermost keys as at the rows.
     #[test]
     fn rows_an_arm_gave_back_beneath_a_standing_level_stay() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let arm0_tiling =
             Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
@@ -4140,7 +4127,7 @@ mod tests {
 
     #[rstest::rstest]
     fn zip_keeps_a_child_complete_when_one_arm_finishes_its_parent(#[values(2, 3)] levels: usize) {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Tiling::cells(Extent::Base(BaseType::Int));
         let nested =
             |values| (0..levels).fold(values, |inner, _| Tiling::data_function(uint(), inner));
@@ -4214,7 +4201,7 @@ mod tests {
     /// every arm: only a release counts as giving a row back.
     #[test]
     fn a_row_an_arm_lacks_without_a_release_drops_beneath_a_standing_level() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let arm0_tiling =
             Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
@@ -4293,7 +4280,8 @@ mod tests {
 mod projection_tests {
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::{
-        GuardLog, ProjectionSpy, assert_conforms, int_entries, ints_by_position, keys_between,
+        GuardLog, ProjectionSpy, assert_conforms, indices_between, int_entries, ints_by_position,
+        keys_between,
     };
     use crate::interpreter::{BaseType, Extent};
 
@@ -4340,20 +4328,20 @@ mod projection_tests {
     #[test]
     fn a_wrapped_stream_pulls_its_input_at_the_morsel() {
         let (mut wrap, pulled) = wrapped();
-        let morsel = wrap.read_in_pipeline(keys_between(2, 4));
+        let morsel = wrap.read_in_pipeline(indices_between(2, 4));
         let Tile::DataFunction { domain, .. } = &morsel else {
             panic!("a collection")
         };
         assert_eq!(domain.len(), 3);
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
-            [keys_between(2, 4)]
+            [indices_between(2, 4)]
         );
     }
 
     #[test]
     fn a_wrapped_morsel_is_the_whole_pull_cut_to_it() {
-        for guard in [keys_between(0, 2), keys_between(6, 20)] {
+        for guard in [indices_between(0, 2), indices_between(6, 20)] {
             assert_conforms(|| Box::new(wrapped().0), guard);
         }
     }
@@ -4361,7 +4349,7 @@ mod projection_tests {
     /// `[r.amount for r in rows]`: a field read out of a stream of records.
     fn amounts_of_records() -> (SelectFieldProducer, GuardLog) {
         let rows = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts((0..ROWS).collect())),
+            Tile::from_indices(0..ROWS),
             Box::new(Tile::record(HashMap::from([
                 (
                     SmolStr::new("amount"),
@@ -4405,17 +4393,17 @@ mod projection_tests {
     #[test]
     fn a_field_of_a_record_stream_is_read_at_the_morsel() {
         let (mut select, pulled) = amounts_of_records();
-        let morsel = select.read_in_pipeline(keys_between(1, 3));
+        let morsel = select.read_in_pipeline(indices_between(1, 3));
         assert_eq!(int_entries(&morsel), [(1, 101), (2, 102), (3, 103)]);
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
-            [keys_between(1, 3)]
+            [indices_between(1, 3)]
         );
     }
 
     #[test]
     fn a_field_morsel_is_the_whole_pull_cut_to_it() {
-        for guard in [keys_between(0, 1), keys_between(6, 20)] {
+        for guard in [indices_between(0, 1), indices_between(6, 20)] {
             assert_conforms(|| Box::new(amounts_of_records().0), guard);
         }
     }
@@ -4452,16 +4440,16 @@ mod projection_tests {
             )
         };
         let (mut select, pulled) = make();
-        let morsel = select.read_in_pipeline(keys_between(2, 3));
+        let morsel = select.read_in_pipeline(indices_between(2, 3));
         assert_eq!(int_entries(&morsel), [(2, 2), (3, 3)]);
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
             [
-                Projection::of_field("a", Projection::of(&keys_between(2, 3)).unwrap())
+                Projection::of_field("a", Projection::of(&indices_between(2, 3)).unwrap())
                     .guard(&product_tiling)
             ]
         );
-        assert_conforms(|| Box::new(make().0), keys_between(2, 3));
+        assert_conforms(|| Box::new(make().0), indices_between(2, 3));
     }
 
     /// `[(x, y) for ...]`: two arms over the same positions, the second holding only what has
@@ -4497,7 +4485,7 @@ mod projection_tests {
     #[test]
     fn a_pair_of_streams_pulls_each_arm_at_the_morsel() {
         let (mut zip, a_pulled, b_pulled) = pair(ROWS as usize);
-        let morsel = zip.read_in_pipeline(keys_between(2, 4));
+        let morsel = zip.read_in_pipeline(indices_between(2, 4));
         let Tile::DataFunction {
             domain,
             domain_predicate,
@@ -4507,17 +4495,17 @@ mod projection_tests {
             panic!("a collection")
         };
         assert_eq!(domain.len(), 3);
-        let TileGuard::Function(FunctionGuard::Domain(stated)) = keys_between(2, 4) else {
+        let TileGuard::Function(FunctionGuard::Domain(stated)) = indices_between(2, 4) else {
             unreachable!("a morsel is a domain guard")
         };
         assert_eq!(*domain_predicate, stated);
         assert_eq!(
             *a_pulled.read().unwrap_or_else(PoisonError::into_inner),
-            [keys_between(2, 4)]
+            [indices_between(2, 4)]
         );
         assert_eq!(
             *b_pulled.read().unwrap_or_else(PoisonError::into_inner),
-            [keys_between(2, 4)]
+            [indices_between(2, 4)]
         );
     }
 
@@ -4526,7 +4514,7 @@ mod projection_tests {
     #[test]
     fn a_morsel_past_a_lagging_arm_pairs_the_common_keys_and_states_them_complete() {
         let (mut zip, _, _) = pair(4);
-        let morsel = zip.read_in_pipeline(keys_between(2, 6));
+        let morsel = zip.read_in_pipeline(indices_between(2, 6));
         let Tile::DataFunction {
             domain,
             domain_predicate,
@@ -4535,11 +4523,8 @@ mod projection_tests {
         else {
             panic!("a collection")
         };
-        assert_eq!(
-            *domain,
-            Box::new(Tile::Scalar(ColumnValue::UInts(vec![2, 3])))
-        );
-        let TileGuard::Function(FunctionGuard::Domain(stated)) = keys_between(2, 3) else {
+        assert_eq!(*domain, Box::new(Tile::from_indices(vec![2, 3])));
+        let TileGuard::Function(FunctionGuard::Domain(stated)) = indices_between(2, 3) else {
             unreachable!("a morsel is a domain guard")
         };
         assert_eq!(*domain_predicate, stated);
@@ -4548,7 +4533,7 @@ mod projection_tests {
     #[test]
     fn a_paired_morsel_is_the_whole_pull_cut_to_it() {
         for delivered in [ROWS as usize, 5] {
-            for guard in [keys_between(0, 2), keys_between(3, 20)] {
+            for guard in [indices_between(0, 2), indices_between(3, 20)] {
                 assert_conforms(|| Box::new(pair(delivered).0), guard);
             }
         }

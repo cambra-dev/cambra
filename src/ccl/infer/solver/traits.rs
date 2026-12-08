@@ -530,9 +530,9 @@ impl StdTrait {
     /// The primitive a `@Builtin` instance of this trait runs for its function `function`
     /// at the base types `bases`, or `None` where the compiler has none.
     pub fn primitive(self, function: &str, bases: &[BaseType]) -> Option<InstanceBody> {
-        use BaseType::{Int, String, UInt};
+        use BaseType::{Int, String};
         let numeric = |kind| match bases {
-            [Int, Int] | [UInt, UInt] => Some(InstanceBody::Binary(BinOpKind::Arithmetic(kind))),
+            [Int, Int] => Some(InstanceBody::Binary(BinOpKind::Arithmetic(kind))),
             _ => None,
         };
         match (self, function) {
@@ -7165,10 +7165,7 @@ mod tests {
         lookup.watch(solver, &key, 1);
         lookup.redeliver(solver, cache).unwrap();
 
-        assert_eq!(
-            &*lookup.lookup_types.borrow(),
-            &[Type::Base(BaseType::UInt)]
-        );
+        assert_eq!(&*lookup.lookup_types.borrow(), &[Type::Base(BaseType::Int)]);
     }
 
     /// A bound reaches an obligation watching below a renaming edge in the operand's frame, for
@@ -7285,17 +7282,23 @@ mod tests {
         let domain = fresh_var(solver, 0);
         let key_slot = fresh_var(solver, 0);
         let actual = Type::UIntRange(3);
-        let uint = Type::Base(BaseType::UInt);
-        let key = TypedExpr::var(Name::fresh("key")).with_ty(uint.clone());
-        let guard = TypedExpr::binop(
-            key.clone_preserving_ids(),
-            BinOpKind::Compare(CompareKind::Less),
-            TypedExpr::lit(Lit::int(3)).with_ty(uint.clone()),
-        )
-        .with_ty(Type::Base(BaseType::Bool));
+        let int = Type::Base(BaseType::Int);
+        let key = TypedExpr::var(Name::fresh("key")).with_ty(int.clone());
+        let bound = |compare, n| {
+            TypedExpr::binop(
+                key.clone_preserving_ids(),
+                BinOpKind::Compare(compare),
+                TypedExpr::lit(Lit::int(n)).with_ty(int.clone()),
+            )
+            .with_ty(Type::Base(BaseType::Bool))
+        };
+        let guards = [
+            bound(CompareKind::GreaterOrEq, 0),
+            bound(CompareKind::Less, 3),
+        ];
         let scope = super::super::smt::WithFacts {
             inner: &super::super::smt::NoScope,
-            facts: std::slice::from_ref(&guard),
+            facts: &guards,
         };
         let evidence = super::super::smt::MembershipProof::capture(solver, &key, &scope);
         if domain_first {
@@ -7308,7 +7311,7 @@ mod tests {
             Some(evidence),
         );
         proof.watch(solver, &key_slot, 1);
-        constrain_subtype(solver, &uint, &key_slot, cache).unwrap();
+        constrain_subtype(solver, &int, &key_slot, cache).unwrap();
         let (Type::Infer(domain_var), Type::Infer(key_var)) = (&domain, &key_slot) else {
             unreachable!()
         };

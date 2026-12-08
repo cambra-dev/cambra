@@ -169,7 +169,7 @@ impl DataSourceDomainExtentImpl for StdinDataSource {
     }
 
     fn element_extent(&self) -> Extent {
-        Extent::Base(BaseType::UInt)
+        Extent::UInt
     }
 
     fn get(&self, key: Tile) -> Tile {

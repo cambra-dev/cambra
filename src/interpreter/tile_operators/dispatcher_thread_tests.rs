@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::growing::{Rng, predicate, same_region};
-use super::test_helpers::{breaker_with_readers, keys_between, push_to};
+use super::test_helpers::{breaker_with_readers, indices_between, push_to};
 use super::*;
 use crate::interpreter::dispatcher::{
     BreakerHandle, Dispatcher, Event, Morsel, Next, PipelineId, run,
@@ -39,7 +39,7 @@ fn keys_tiling(positions: u64) -> Tiling {
 fn mask_of(guard: &TileGuard) -> u64 {
     let predicate = predicate(guard);
     (0..UNIVERSE)
-        .filter(|key| predicate.contains(&Value::UInt(*key)))
+        .filter(|key| predicate.contains(&Value::index(*key)))
         .fold(0, |mask, key| mask | 1 << key)
 }
 
@@ -56,7 +56,7 @@ fn guard_of(mask: u64) -> TileGuard {
         while key < UNIVERSE && mask & 1 << key != 0 {
             key += 1;
         }
-        guard = guard.union(&keys_between(first, key - 1));
+        guard = guard.union(&indices_between(first, key - 1));
     }
     guard
 }
@@ -69,7 +69,7 @@ fn cut(guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
         .iter()
         .skip(rows)
         .step_by(rows)
-        .map(|key| Value::UInt(*key))
+        .map(|key| Value::index(*key))
         .collect();
     split_before(&predicate(guard), &cuts, &Extent::uint_range(UNIVERSE))
         .into_iter()
@@ -1247,7 +1247,7 @@ fn notified_while_claimed(seed: u64, threads: usize) {
             let mut key = 0;
             while key < UNIVERSE {
                 let last = (key + rng.below(6)).min(UNIVERSE - 1);
-                for piece in cut(&keys_between(key, last), rows) {
+                for piece in cut(&indices_between(key, last), rows) {
                     dispatcher.admit(PipelineId(0), &piece);
                 }
                 key = last + 1;
@@ -1339,7 +1339,7 @@ fn notified_from_two(seed: u64, threads: usize) {
                 let mut key = half * UNIVERSE / 2;
                 while key < end {
                     let last = (key + rng.below(6)).min(end - 1);
-                    for piece in cut(&keys_between(key, last), rows) {
+                    for piece in cut(&indices_between(key, last), rows) {
                         dispatcher.admit(PipelineId(0), &piece);
                     }
                     key = last + 1;
@@ -1406,7 +1406,7 @@ fn limited(seed: u64, threads: usize) {
         let (dispatcher, consumed) = (&dispatcher, &consumed);
         scope.spawn(move || {
             for key in 0..UNIVERSE {
-                dispatcher.admit(PipelineId(0), &keys_between(key, key));
+                dispatcher.admit(PipelineId(0), &indices_between(key, key));
                 let outstanding = dispatcher.outstanding(PipelineId(0));
                 assert!(
                     outstanding <= limit,
@@ -1447,10 +1447,11 @@ fn a_notify_at_its_limit_returns_once_the_run_fails() {
     within("a waiting notify".to_string(), || {
         let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
         dispatcher.limit(PipelineId(0), 1);
-        dispatcher.admit(PipelineId(0), &keys_between(0, 0));
+        dispatcher.admit(PipelineId(0), &indices_between(0, 0));
         thread::scope(|scope| {
             let dispatcher = &dispatcher;
-            let waiting = scope.spawn(move || dispatcher.admit(PipelineId(0), &keys_between(1, 1)));
+            let waiting =
+                scope.spawn(move || dispatcher.admit(PipelineId(0), &indices_between(1, 1)));
             while dispatcher.waiting() == 0 {
                 thread::yield_now();
             }
@@ -1544,7 +1545,7 @@ fn pushed_from_several_threads(seed: u64, threads: usize) {
             let mut key = 0;
             while key < UNIVERSE {
                 let last = (key + rng.below(6)).min(UNIVERSE - 1);
-                for piece in cut(&keys_between(key, last), rows) {
+                for piece in cut(&indices_between(key, last), rows) {
                     dispatcher.admit(PipelineId(0), &piece);
                 }
                 key = last + 1;
@@ -1618,7 +1619,7 @@ fn read_from_two(seed: u64, threads: usize) {
         scope.spawn(move || {
             let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             for key in 0..UNIVERSE {
-                dispatcher.admit(PipelineId((key % 2) as usize), &keys_between(key, key));
+                dispatcher.admit(PipelineId((key % 2) as usize), &indices_between(key, key));
                 jitter(&mut rng);
             }
             dispatcher.close(PipelineId(0));
@@ -1709,7 +1710,7 @@ fn landed_while_claimed(seed: u64, threads: usize) {
             let mut key = 0;
             while key < UNIVERSE {
                 let last = (key + rng.below(6)).min(UNIVERSE - 1);
-                for piece in cut(&keys_between(key, last), rows) {
+                for piece in cut(&indices_between(key, last), rows) {
                     dispatcher.admit(PipelineId(0), &piece);
                 }
                 key = last + 1;
@@ -1795,7 +1796,7 @@ fn stepped_in_rounds(seed: u64, threads: usize) {
     // Positions the body consumed, and the positions the store stepped, in step order.
     let bodied = AtomicU64::new(0);
     let stepped = Mutex::new(Vec::new());
-    let position = |p: u64| keys_between(p, p);
+    let position = |p: u64| indices_between(p, p);
     dispatcher.admit(PipelineId(0), &position(0));
     dispatcher.queue_for(PipelineId(2), &position(0));
     thread::scope(|scope| {
@@ -1884,7 +1885,7 @@ fn row_rounds(seed: u64, threads: usize) {
     dispatcher.order(PipelineId(3));
     dispatcher.follow(PipelineId(3), PipelineId(2));
     for key in 0..ROWS {
-        dispatcher.admit(PipelineId(0), &keys_between(key, key));
+        dispatcher.admit(PipelineId(0), &indices_between(key, key));
     }
     dispatcher.close(PipelineId(0));
     let request = Mutex::new(None);
@@ -1913,7 +1914,7 @@ fn row_rounds(seed: u64, threads: usize) {
                                     *pending = Some(morsel);
                                     drop(pending);
                                     let guard =
-                                        keys_between(position * POSITIONS, position * POSITIONS);
+                                        indices_between(position * POSITIONS, position * POSITIONS);
                                     dispatcher.admit(PipelineId(1), &guard);
                                     dispatcher.queue_for(PipelineId(3), &guard);
                                 }
@@ -1946,7 +1947,7 @@ fn row_rounds(seed: u64, threads: usize) {
                                             .expect("the row's request is still in flight");
                                         dispatcher.acknowledge(parent);
                                     } else {
-                                        let guard = keys_between(position + 1, position + 1);
+                                        let guard = indices_between(position + 1, position + 1);
                                         dispatcher.admit(PipelineId(1), &guard);
                                         dispatcher.queue_for(PipelineId(3), &guard);
                                     }

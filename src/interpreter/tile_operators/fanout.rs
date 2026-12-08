@@ -1790,7 +1790,7 @@ fn last_position_of_range(extent: &Extent) -> Option<Position> {
     } else {
         bound.value().checked_sub(1)?
     };
-    Some(Position::new(Value::UInt(last)))
+    Some(Position::new(Value::index(last)))
 }
 
 /// Release upstream what every live slot, and every slot an open handover holds, has released
@@ -2051,7 +2051,9 @@ impl MemoProducer {
             ),
             // The interval width may far exceed the live row count. Bound speculative cuts
             // without reacquiring the cache to enumerate keys another worker may be appending.
-            MemoCut::Positions => morsels::cut_positions(new, rows, 64),
+            MemoCut::Positions => {
+                morsels::cut_positions(new, self.tiling().domain_extent().as_ref(), rows, 64)
+            }
             MemoCut::Single => vec![new.clone()],
         });
     }
@@ -2255,8 +2257,8 @@ mod nested_projection_tests {
 
     fn path(k: u64, j: u64) -> TileGuard {
         paths_guard(Predicate::qualified(
-            Predicate::point(Value::UInt(k)),
-            Predicate::point(Value::UInt(j)),
+            Predicate::point(Value::index(k)),
+            Predicate::point(Value::index(j)),
         ))
     }
 
@@ -2316,20 +2318,20 @@ mod nested_projection_tests {
         );
         // 0 -> {0 -> {0 -> 7, 1 -> 8}}, 1 -> {}
         let leaves = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::from_indices(vec![0, 1]),
             Box::new(Tile::Scalar(ColumnValue::ints(vec![7, 8]))),
             Predicate::True,
             Default::default(),
         );
         let groups = Tile::grouped(
             vec![0, 1],
-            Tile::Scalar(ColumnValue::UInts(vec![0])),
+            Tile::from_indices(vec![0]),
             Box::new(leaves),
             Predicate::True,
             Default::default(),
         );
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::from_indices(vec![0, 1]),
             Box::new(groups),
             Predicate::True,
             Default::default(),
@@ -2355,7 +2357,7 @@ mod nested_projection_tests {
             assert_eq!(expected.minus(&emitted), Projection::Nothing);
         };
         let path = |p: &[u64]| {
-            let keys: Vec<_> = p.iter().copied().map(Value::UInt).collect();
+            let keys: Vec<_> = p.iter().copied().map(Value::index).collect();
             Projection::keys_at(CurryLevel::new(p.len() - 1), Predicate::exactly(&keys))
         };
         let first = path(&[0, 0, 1]);
@@ -2372,7 +2374,7 @@ mod nested_projection_tests {
     fn a_memo_releases_deleted_rows_but_publishes_only_the_surviving_answer() {
         use crate::interpreter::dispatcher::{Dispatcher, Next, PipelineId};
         use crate::interpreter::tile_operators::test_helpers::{
-            TestTileProducer, int_column, keys_between, push_to,
+            TestTileProducer, indices_between, int_list_column, push_to,
         };
         use crate::interpreter::{BaseType, Extent};
 
@@ -2380,8 +2382,8 @@ mod nested_projection_tests {
             Extent::uint_range(4),
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
-        let mut tile = int_column(vec![1, 2], Predicate::False);
-        tile.remove_guarded(keys_between(2, 2));
+        let mut tile = int_list_column(vec![1, 2], Predicate::False);
+        tile.remove_guarded(indices_between(2, 2));
         let mut memo = MemoProducer::over(
             Box::new(TestTileProducer::new(tile, tiling.clone())),
             &tiling,
@@ -2393,12 +2395,12 @@ mod nested_projection_tests {
         dispatcher.land(pushes);
         assert!(guard_covers(
             &memo.input.obsolete_guard(),
-            &keys_between(1, 2)
+            &indices_between(1, 2)
         ));
         let Next::Morsel(morsel) = dispatcher.try_claim(Some(PipelineId(1))) else {
             panic!("the surviving row is ready")
         };
-        assert_eq!(morsel.guard, keys_between(1, 1));
+        assert_eq!(morsel.guard, indices_between(1, 1));
         dispatcher.acknowledge(morsel);
         assert_eq!(dispatcher.outstanding(PipelineId(1)), 0);
     }
@@ -2410,7 +2412,7 @@ mod nested_projection_tests {
     fn a_memo_consumed_at_paths_releases_what_its_input_states_complete() {
         use crate::interpreter::{BaseType, Extent};
         use bit_set::BitSet;
-        let point = |k: u64| Predicate::point(Value::UInt(k));
+        let point = |k: u64| Predicate::point(Value::index(k));
         let tiling = Tiling::data_function(
             Extent::uint_range(2),
             Tiling::data_function(
@@ -2421,10 +2423,10 @@ mod nested_projection_tests {
         // Each row holds its positions 0 and 1. Row 0 is complete, its position 2 included,
         // and of row 1 the positions 0 and 1 are.
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::from_indices(vec![0, 1]),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
+                Tile::from_indices(vec![0, 1, 0, 1]),
                 Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 1, 10, 11]))),
                 Predicate::qualified(point(1), point(0).union(&point(1))),
                 BitSet::new(),
@@ -2598,10 +2600,7 @@ mod tests {
 
     /// The positions of a stream: `UInt` keys over `Int` values.
     fn positions() -> Tiling {
-        Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        )
+        Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)))
     }
 
     fn released_points(points: &[u64]) -> TileGuard {
@@ -3083,7 +3082,7 @@ mod tests {
     fn an_announcement_names_the_keys_a_release_of_cells_leaves_whole() {
         let int = || Tiling::cells(Extent::Base(BaseType::Int));
         let tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::Record(HashMap::from([("_0".into(), int()), ("_1".into(), int())])),
         );
         let (input, _, _) = test_helpers::ProjectionSpyOp::new(tiling.empty_tile(), tiling.clone());
@@ -3385,16 +3384,16 @@ mod tests {
     #[rstest::rstest]
     // A transaction drive releases the positions above its extent first; what is left to
     // release is bounded by the extent's last position.
-    #[case::above_the_extent_first(Predicate::True.minus(&Predicate::at_or_below(Value::UInt(2))))]
+    #[case::above_the_extent_first(Predicate::True.minus(&Predicate::at_or_below(Value::index(2))))]
     // A prefix leaves the rest unbounded above, and the release of everything finishes it.
-    #[case::a_prefix(Predicate::at_or_below(Value::UInt(1)))]
+    #[case::a_prefix(Predicate::at_or_below(Value::index(1)))]
     fn a_release_of_everything_stands_at_the_ranges_last_position(#[case] first: Predicate) {
         let tiling = Tiling::data_function(
             Extent::uint_range(3),
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
+            Tile::from_indices(vec![0, 1, 2]),
             Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3]))),
             Predicate::True,
             BitSet::new(),
@@ -3414,7 +3413,7 @@ mod tests {
         assert!(fan.released_in_full());
         assert_eq!(
             fan.released_position_of(reader),
-            Some(Position::new(Value::UInt(2)))
+            Some(Position::new(Value::index(2)))
         );
     }
 
@@ -3726,10 +3725,7 @@ mod tests {
 
     /// An open tiling whose cached answer remains partial between notifications.
     fn partial_tiling() -> Tiling {
-        Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        )
+        Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)))
     }
 
     /// One row at `key`, under a domain predicate that claims only the prefix up to
@@ -3817,8 +3813,8 @@ mod projection_tests {
     use crate::interpreter::tile_operators::SubscribeContext;
     use crate::interpreter::tile_operators::test_helpers::push_to;
     use crate::interpreter::tile_operators::test_helpers::{
-        GuardLog, ProjectionSpy, ProjectionSpyOp, consume_breakers, int_entries, ints_by_position,
-        keys_between,
+        GuardLog, ProjectionSpy, ProjectionSpyOp, consume_breakers, indices_between, int_entries,
+        ints_by_position,
     };
     use crate::interpreter::{BaseType, Extent};
 
@@ -3894,7 +3890,7 @@ mod projection_tests {
     #[test]
     fn a_slot_withholds_its_release_while_shared_reclamation_is_pending() {
         let (mut first, mut second, _) = two_slots();
-        let released = keys_between(1, 2);
+        let released = indices_between(1, 2);
         // Pause release after accumulate_release publishes this reader's guard,
         // before release_impl can acquire the shared fan-out and reclaim the rows.
         *first
@@ -3924,17 +3920,17 @@ mod projection_tests {
     fn slots_read_their_own_morsels_through_one_input() {
         let (mut first, mut second, pulled) = two_slots();
 
-        let one = first.read_in_pipeline(keys_between(0, 3));
+        let one = first.read_in_pipeline(indices_between(0, 3));
         assert_eq!(int_entries(&one), vec![(0, 0), (1, 1), (2, 2), (3, 3)]);
 
-        let two = second.read_in_pipeline(keys_between(4, 7));
+        let two = second.read_in_pipeline(indices_between(4, 7));
         assert_eq!(int_entries(&two), vec![(4, 4), (5, 5), (6, 6), (7, 7)]);
 
         let pulled = pulled.read().unwrap_or_else(PoisonError::into_inner);
-        assert_eq!(pulled[0], keys_between(0, 3));
+        assert_eq!(pulled[0], indices_between(0, 3));
         assert_eq!(
             pulled[1],
-            keys_between(4, 7),
+            indices_between(4, 7),
             "the second pull is the second slot's morsel alone"
         );
     }
@@ -3959,7 +3955,7 @@ mod projection_tests {
     #[test]
     fn a_later_universal_pull_reads_everything_and_the_first_slot_keeps_its_region() {
         let (mut first, mut second, pulled) = two_slots();
-        first.read_in_pipeline(keys_between(0, 1));
+        first.read_in_pipeline(indices_between(0, 1));
         let all = second.read_in_pipeline(ints().universal_guard());
         assert_eq!(int_entries(&all).len(), ROWS as usize);
         assert_eq!(
@@ -3971,7 +3967,7 @@ mod projection_tests {
             ints().universal_guard()
         );
 
-        let again = first.read_in_pipeline(keys_between(0, 1));
+        let again = first.read_in_pipeline(indices_between(0, 1));
         assert_eq!(int_entries(&again), vec![(0, 0), (1, 1)]);
     }
 
@@ -3990,25 +3986,25 @@ mod projection_tests {
     fn a_memo_reads_and_releases_one_morsel_at_a_time() {
         let (memo, pulled, released) = memo_over_stream();
 
-        memo.consume_in_pipeline(InputId::ONLY, keys_between(0, 3));
-        let first = memo.get(keys_between(0, 3));
+        memo.consume_in_pipeline(InputId::ONLY, indices_between(0, 3));
+        let first = memo.get(indices_between(0, 3));
         assert_eq!(int_entries(&first), vec![(0, 0), (1, 1), (2, 2), (3, 3)]);
         assert_eq!(
             pulled.read().unwrap_or_else(PoisonError::into_inner)[0],
-            keys_between(0, 3)
+            indices_between(0, 3)
         );
         assert_eq!(
             released.read().unwrap_or_else(PoisonError::into_inner)[0],
-            keys_between(0, 3)
+            indices_between(0, 3)
         );
-        memo.release(keys_between(0, 3));
+        memo.release(indices_between(0, 3));
 
-        memo.consume_in_pipeline(InputId::ONLY, keys_between(4, 7));
-        let second = memo.get(keys_between(4, 7));
+        memo.consume_in_pipeline(InputId::ONLY, indices_between(4, 7));
+        let second = memo.get(indices_between(4, 7));
         assert_eq!(int_entries(&second), vec![(4, 4), (5, 5), (6, 6), (7, 7)]);
         assert_eq!(
             pulled.read().unwrap_or_else(PoisonError::into_inner)[1],
-            keys_between(4, 7)
+            indices_between(4, 7)
         );
     }
 
@@ -4017,26 +4013,26 @@ mod projection_tests {
     #[test]
     fn a_memo_answers_a_read_region_from_its_cache_and_reads_a_new_one() {
         let (memo, pulled, _) = memo_over_stream();
-        memo.consume_in_pipeline(InputId::ONLY, keys_between(0, 3));
-        memo.release(keys_between(0, 1));
+        memo.consume_in_pipeline(InputId::ONLY, indices_between(0, 3));
+        memo.release(indices_between(0, 1));
 
-        let kept = memo.get(keys_between(2, 3));
+        let kept = memo.get(indices_between(2, 3));
         assert_eq!(int_entries(&kept), vec![(2, 2), (3, 3)]);
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
-            vec![keys_between(0, 3)],
+            vec![indices_between(0, 3)],
             "a read region does not reach the input"
         );
 
-        memo.consume_in_pipeline(InputId::ONLY, keys_between(2, 5));
-        let wider = memo.get(keys_between(2, 5));
+        memo.consume_in_pipeline(InputId::ONLY, indices_between(2, 5));
+        let wider = memo.get(indices_between(2, 5));
         assert_eq!(
             *pulled
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .last()
                 .unwrap(),
-            keys_between(2, 5),
+            indices_between(2, 5),
             "an unread region reaches the input"
         );
         assert_eq!(wider_keys(&wider), vec![2, 3, 4, 5]);
@@ -4053,8 +4049,8 @@ mod projection_tests {
 
         for guard in [
             ints().universal_guard(),
-            keys_between(0, 3),
-            keys_between(2, 5),
+            indices_between(0, 3),
+            indices_between(2, 5),
             ints().empty_guard(),
         ] {
             assert_eq!(
@@ -4092,7 +4088,7 @@ mod projection_tests {
         );
 
         for _ in 0..3 {
-            memo.get(keys_between(0, 3));
+            memo.get(indices_between(0, 3));
             memo.get(ints().universal_guard());
         }
         assert_eq!(
@@ -4107,19 +4103,19 @@ mod projection_tests {
     #[test]
     fn a_memo_consumed_in_part_answers_that_part_and_pulls_no_more() {
         let (memo, pulled, released) = memo_over_stream();
-        memo.consume_in_pipeline(InputId::ONLY, keys_between(0, 3));
+        memo.consume_in_pipeline(InputId::ONLY, indices_between(0, 3));
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
-            vec![keys_between(0, 3)]
+            vec![indices_between(0, 3)]
         );
         assert_eq!(
             *released.read().unwrap_or_else(PoisonError::into_inner),
-            vec![keys_between(0, 3)]
+            vec![indices_between(0, 3)]
         );
 
-        let part = memo.get(keys_between(0, 3));
+        let part = memo.get(indices_between(0, 3));
         assert_eq!(int_entries(&part), vec![(0, 0), (1, 1), (2, 2), (3, 3)]);
-        let rest = memo.get(keys_between(4, 7));
+        let rest = memo.get(indices_between(4, 7));
         assert!(int_entries(&rest).is_empty(), "the rest is not consumed");
         assert_eq!(
             pulled.read().unwrap_or_else(PoisonError::into_inner).len(),
@@ -4165,7 +4161,7 @@ mod projection_tests {
         let fields = || HashMap::from([(SmolStr::new("a"), int()), (SmolStr::new("b"), int())]);
         let tiling = Tiling::data_function(Extent::uint_range(ROWS), Tiling::Record(fields()));
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::from_indices(vec![0, 1]),
             Box::new(Tile::record(HashMap::from([
                 (
                     SmolStr::new("a"),
@@ -4181,7 +4177,7 @@ mod projection_tests {
         );
         let (upstream, pulled, _) = ProjectionSpy::new(tile, tiling.clone());
         let memo = MemoProducer::over(Box::new(upstream), &tiling);
-        let row = |k| Predicate::point(Value::UInt(k));
+        let row = |k| Predicate::point(Value::index(k));
         memo.consume_in_pipeline(
             InputId::ONLY,
             TileGuard::Function(FunctionGuard::Domain(row(0))),
@@ -4232,7 +4228,7 @@ mod projection_tests {
         let (first, _, _) = memo_over_stream();
         let (second, pulled, released) = memo_over_stream();
         first.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
-        first.release(keys_between(0, 3));
+        first.release(indices_between(0, 3));
         let handed = first.final_guard();
         assert_ne!(
             handed,
@@ -4309,7 +4305,7 @@ mod projection_tests {
         let mut producer = map.clone().subscribe(guard, Box::new(|| {}), &mut cx);
         consume_breakers(&*producer);
 
-        let morsel = producer.read_in_pipeline(keys_between(2, 3));
+        let morsel = producer.read_in_pipeline(indices_between(2, 3));
         let Tile::DataFunction { domain, .. } = &morsel else {
             panic!("a collection, got {morsel:?}")
         };
@@ -4317,7 +4313,7 @@ mod projection_tests {
             (0..domain.len())
                 .map(|i| domain.index_at(i))
                 .collect::<Vec<_>>(),
-            vec![Value::UInt(2), Value::UInt(3)]
+            vec![Value::index(2), Value::index(3)]
         );
         // Position 2 holds value 0, shared with positions 0 and 6; position 3 holds 1, shared
         // with 1 and 7.
@@ -4333,7 +4329,7 @@ mod projection_tests {
         // The members follow the cache's order of positions.
         assert_eq!(
             *members,
-            Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 2, 6, 1, 3, 7])))
+            Box::new(Tile::from_indices(vec![0, 2, 6, 1, 3, 7]))
         );
         // The memo pulls the stream once, whole, and both legs read its cache.
         assert_eq!(
@@ -4364,8 +4360,9 @@ mod consuming_tests {
         Input, InputModel, KEYS, Region, Released, Rng, Shared, Step, entries, growing_source,
         ints, keys_of, keys_predicate, predicate, rows_of, same_region, source, value,
     };
-    use crate::interpreter::tile_operators::test_helpers::keys_between;
-    use crate::interpreter::tile_operators::test_helpers::push_to;
+    use crate::interpreter::tile_operators::test_helpers::{
+        indices_between, keys_between, push_to,
+    };
     use crate::interpreter::{Predicate, Value};
 
     /// A memo over `source`.
@@ -4393,7 +4390,7 @@ mod consuming_tests {
         use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
         use crate::interpreter::{BaseType, Extent};
         let int = Tiling::cells(Extent::Base(BaseType::Int));
-        let keyed = |v| Tiling::data_function(Extent::Base(BaseType::UInt), v);
+        let keyed = |v| Tiling::data_function(Extent::UInt, v);
         let ty = keyed(Tiling::Record(
             [("k".into(), int.clone()), ("items".into(), keyed(int))].into(),
         ));
@@ -4460,7 +4457,7 @@ mod consuming_tests {
         let stated = statement(&memo);
         assert!(same_region(&stated, &keys_predicate(2, 5)), "{stated:?}");
         for outside in [0, 1, 6, 9] {
-            assert!(!stated.contains(&Value::UInt(outside)), "key {outside}");
+            assert!(!stated.contains(&Value::index(outside)), "key {outside}");
         }
         assert_eq!(
             source.read().unwrap_or_else(PoisonError::into_inner).pulled,
@@ -4491,7 +4488,7 @@ mod consuming_tests {
         let both = keys_predicate(1, 2).union(&keys_predicate(7, 9));
         assert!(same_region(&stated, &both), "{stated:?}");
         assert!(
-            !stated.contains(&Value::UInt(5)),
+            !stated.contains(&Value::index(5)),
             "a key between is not stated"
         );
         assert_eq!(
@@ -4499,7 +4496,7 @@ mod consuming_tests {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .released,
-            vec![keys_between(1, 2), keys_between(7, 9)]
+            vec![indices_between(1, 2), indices_between(7, 9)]
         );
     }
 
@@ -4520,7 +4517,7 @@ mod consuming_tests {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .released,
-            vec![keys_between(2, 5), keys_between(4, 8)],
+            vec![indices_between(2, 5), indices_between(4, 8)],
             "the input is released at each guard consumed"
         );
     }
@@ -4566,9 +4563,9 @@ mod consuming_tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .released[0],
         );
-        assert!(first.contains(&Value::UInt(2)));
+        assert!(first.contains(&Value::index(2)));
         assert!(
-            !first.contains(&Value::UInt(3)),
+            !first.contains(&Value::index(3)),
             "the input did not answer key 3"
         );
 
@@ -4587,7 +4584,7 @@ mod consuming_tests {
                 .last()
                 .unwrap(),
         );
-        assert!(second.contains(&Value::UInt(3)));
+        assert!(second.contains(&Value::index(3)));
     }
 
     /// An offer at a region nothing consumed states nothing complete there.
@@ -4673,7 +4670,7 @@ mod consuming_tests {
         let source = source(0..10);
         let memo = memo_over(&source);
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
-        memo.release(keys_between(2, 3));
+        memo.release(indices_between(2, 3));
         let guard = memo.final_guard();
         assert!(same_region(
             &predicate(&guard),
@@ -4691,8 +4688,8 @@ mod consuming_tests {
     fn final_guard_includes_rows_added_and_consumed_later_and_still_excludes_released_ones() {
         let source = source(0..6);
         let memo = memo_over(&source);
-        memo.consume_in_pipeline(InputId::ONLY, keys_between(0, 5));
-        memo.release(keys_between(2, 3));
+        memo.consume_in_pipeline(InputId::ONLY, indices_between(0, 5));
+        memo.release(indices_between(2, 3));
 
         source
             .write()
@@ -4727,7 +4724,7 @@ mod consuming_tests {
     #[should_panic(expected = "the guard algebra has no difference")]
     fn guard_minus_of_a_shape_without_a_spelling_panics() {
         let scalar = TileGuard::Scalar(Predicate::qualified(
-            Predicate::point(Value::UInt(1)),
+            Predicate::point(Value::index(1)),
             Predicate::True,
         ));
         guard_minus(&ints().universal_guard(), &scalar);
@@ -4740,7 +4737,8 @@ mod consuming_tests {
         use crate::interpreter::tile_operators::growing::{NestedInput, nested_tiling};
         let memo = MemoProducer::over(Box::new(NestedInput::over(&source(0..4))), &nested_tiling());
         memo.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
-        let released = TileGuard::Function(FunctionGuard::Codomain(Box::new(Keys(0, 1).guard())));
+        // The members at positions 0 and 1 of every group.
+        let released = TileGuard::Function(FunctionGuard::Codomain(Box::new(keys_between(0, 1))));
         memo.release(released.clone());
         let before = Projection::of(&memo.complete()).expect("a region of keys");
         let held = Projection::of(&memo.final_guard()).expect("a region of paths");
@@ -4765,7 +4763,7 @@ mod consuming_tests {
         push_to(&mut memo, &[1]);
         memo.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
         memo.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-            Keys(0, 1).guard(),
+            keys_between(0, 1),
         ))));
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(&memo);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| pushes.push_final(&memo));
@@ -4797,10 +4795,10 @@ mod consuming_tests {
         );
         // 0 ↦ {0 ↦ 1, 1 ↦ 2}, 1 ↦ {0 ↦ 3, 1 ↦ 4}, every level stated complete.
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::from_indices(vec![0, 1]),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
+                Tile::from_indices(vec![0, 1, 0, 1]),
                 Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3, 4]))),
                 Predicate::True,
                 BitSet::new(),
@@ -4816,18 +4814,21 @@ mod consuming_tests {
         for last in 0..2 {
             memo.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
                 TileGuard::Function(FunctionGuard::Domain(Predicate::qualified(
-                    Predicate::point(Value::UInt(0)),
-                    Predicate::at_or_below(Value::UInt(last)),
+                    Predicate::point(Value::index(0)),
+                    Predicate::at_or_below(Value::index(last)),
                 ))),
             ))));
         }
         let row_0 = |here: Predicate| {
             TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
-                FunctionGuard::Domain(Predicate::qualified(Predicate::point(Value::UInt(0)), here)),
+                FunctionGuard::Domain(Predicate::qualified(
+                    Predicate::point(Value::index(0)),
+                    here,
+                )),
             ))))
         };
         let held = memo.final_guard();
-        let positions = row_0(Predicate::at_or_below(Value::UInt(1)));
+        let positions = row_0(Predicate::at_or_below(Value::index(1)));
         assert!(
             held.intersect(&positions).is_empty(),
             "row 0 is released through its last position: {held:?}"
@@ -4853,7 +4854,7 @@ mod consuming_tests {
         );
         // 0 ↦ (_0: 1, _1: 3), 1 ↦ (_0: 2, _1: 4).
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::from_indices(vec![0, 1]),
             Box::new(Tile::Record {
                 fields: HashMap::from([
                     ("_0".into(), Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
@@ -4876,11 +4877,11 @@ mod consuming_tests {
             ])),
         )));
         memo.release(TileGuard::Or(vec![
-            TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(0)))),
+            TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::index(0)))),
             first_field,
         ]));
         let held = Projection::of(&memo.final_guard()).expect("a region of keys");
-        let key = |k| Projection::admitting(Predicate::point(Value::UInt(k)));
+        let key = |k| Projection::admitting(Predicate::point(Value::index(k)));
         assert_eq!(
             held.intersect(&key(0)),
             Projection::Nothing,
@@ -5419,14 +5420,14 @@ mod cycle_tests {
     #[test]
     fn the_last_read_borrow_settles_the_exact_union_of_pending_releases() {
         use super::growing::{Input, keys_of, source};
-        use super::test_helpers::keys_between;
+        use super::test_helpers::indices_between;
 
         let source = source(0..10);
         let store = Store::new(Box::new(Input::over(&source)));
         let first = store.read();
         let last = store.read();
-        store.release(keys_between(1, 2));
-        store.release(keys_between(5, 6));
+        store.release(indices_between(1, 2));
+        store.release(indices_between(5, 6));
         assert!(
             source
                 .read()

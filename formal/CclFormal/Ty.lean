@@ -11,7 +11,7 @@ namespace CclFormal
 
 /-- Mirror of `ccl::ops::BaseType`. -/
 inductive BaseTy where
-  | int | uint | string | bool | unit
+  | int | string | bool | unit
 deriving Repr, DecidableEq
 
 /-- Mirror of `ccl::ty::FieldKey`: a record/tuple field or variant tag. -/

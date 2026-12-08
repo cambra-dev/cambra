@@ -260,7 +260,7 @@ fn test_comp_with_record_body() {
 )]
 #[case(
     r#"[r.y for r in [(x=1, y="a"), (x=2, y="b"), (x=3, y="c")]]"#,
-    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])), Box::new(Tile::Scalar(ColumnValue::Strings(vec![
+    Tile::data_function(Tile::from_indices(vec![0, 1, 2]), Box::new(Tile::Scalar(ColumnValue::Strings(vec![
             "a".into(),
             "b".into(),
             "c".into(),
@@ -549,7 +549,7 @@ fn test_list_of_records_holding_collections() {
     check_tile(
         "xs = [(a=1, b=[1, 2]), (a=3, b=[4, 5])]; xs",
         Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::from_indices(vec![0, 1]),
             Box::new(Tile::record(
                 [
                     ("a".into(), Tile::Scalar(ColumnValue::ints(vec![1, 3]))),
@@ -557,7 +557,7 @@ fn test_list_of_records_holding_collections() {
                         "b".into(),
                         Tile::grouped(
                             vec![0, 2],
-                            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
+                            Tile::from_indices(vec![0, 1, 0, 1]),
                             Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 4, 5]))),
                             Predicate::False,
                             BitSet::new(),
@@ -632,7 +632,7 @@ fn test_a_filtered_component_keeps_the_domain_it_binds() {
                 (
                     "xs".into(),
                     Tile::data_function(
-                        Tile::Scalar(ColumnValue::UInts(vec![2])),
+                        Tile::from_indices(vec![2]),
                         Box::new(Tile::Scalar(ColumnValue::ints(vec![3]))),
                         Predicate::True,
                         BitSet::new(),
@@ -727,7 +727,7 @@ fn a_source_opens_collection_fields(#[case] code: &str, #[case] expected: Vec<i6
         Extent::Record(HashMap::from([(
             "headers".into(),
             Extent::Function {
-                domain: Box::new(Extent::Base(BaseType::UInt)),
+                domain: Box::new(Extent::all_indices()),
                 codomain: Box::new(Extent::Base(BaseType::String)),
             },
         )])),
@@ -735,7 +735,7 @@ fn a_source_opens_collection_fields(#[case] code: &str, #[case] expected: Vec<i6
     let headers = Value::Function(
         (0..2)
             .map(|n| FuncBinding {
-                input: Value::UInt(n),
+                input: Value::index(n),
                 output: Value::String("header".into()),
             })
             .collect(),

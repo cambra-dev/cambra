@@ -765,7 +765,7 @@ impl Dispatcher {
                 continue;
             }
             let tiling = Tiling::data_function(
-                Extent::Base(BaseType::UInt),
+                Extent::all_indices(),
                 Tiling::cells(Extent::Base(BaseType::Int)),
             );
             let downstream =
@@ -1550,16 +1550,15 @@ fn unreleased(rows: &TileGuard, released: &TileGuard, input: &Tiling) -> Option<
     // part of a row's values beneath it.
     let rows = match input.domain_extent() {
         Some(Extent::UIntRange(positions)) if !rows.is_universal() => {
-            let held = TileGuard::Function(FunctionGuard::Domain(Predicate::intervals(
-                intervalsets::IntervalSet::from_iter(positions.intervals().iter().filter_map(
-                    |run| {
-                        Some(intervalsets::Interval::closed(
-                            Value::UInt(*run.lval()?),
-                            Value::UInt(*run.rval()?),
-                        ))
-                    },
-                )),
-            )));
+            let bounded = intervalsets::IntervalSet::from_iter(
+                positions
+                    .intervals()
+                    .iter()
+                    .filter(|run| run.lval().is_some() && run.rval().is_some())
+                    .cloned(),
+            );
+            let held =
+                TileGuard::Function(FunctionGuard::Domain(Predicate::of_positions(&bounded)));
             match Projection::of(rows) {
                 Ok(
                     region @ (Projection::Keys { .. }
@@ -2426,7 +2425,7 @@ mod tests {
             ),
         );
         let level = CurryLevel::new(1);
-        let rows = Predicate::at_or_below(Value::UInt(1));
+        let rows = Predicate::at_or_below(Value::index(1));
         let end = Projection::keys_at(level, Predicate::True.minus(&rows));
         let field = Projection::within(
             level,
@@ -2478,7 +2477,7 @@ mod tests {
 
     #[test]
     fn a_read_counts_as_finished_for_intake_only_after_its_last_push_lands() {
-        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        use crate::interpreter::tile_operators::test_helpers::indices_between;
         struct LastPush {
             reader: PipelineId,
         }
@@ -2495,7 +2494,7 @@ mod tests {
                     "the follower must wait for this publication"
                 );
                 assert!(!dispatcher.only_arrivals_remain(self.reader));
-                landing.queue(self.reader, &keys_between(0, 0));
+                landing.queue(self.reader, &indices_between(0, 0));
             }
         }
 
@@ -2504,7 +2503,7 @@ mod tests {
         dispatcher.take_arrivals(reader);
         let follower = PipelineId(3);
         dispatcher.follow(follower, PipelineId(1));
-        dispatcher.queue_for(follower, &keys_between(1, 1));
+        dispatcher.queue_for(follower, &indices_between(1, 1));
         for p in [PipelineId(0), PipelineId(1)] {
             dispatcher.close(p);
             dispatcher.begin_finish(p);
@@ -2518,7 +2517,7 @@ mod tests {
             }],
         );
         let mut pushes = dispatcher.pushes(PipelineId(1));
-        pushes.publish(0, &keys_between(0, 0), |guard, _| vec![guard.clone()]);
+        pushes.publish(0, &indices_between(0, 0), |guard, _| vec![guard.clone()]);
 
         dispatcher.finish(pushes);
         assert!(dispatcher.only_arrivals_remain(reader));
@@ -2526,12 +2525,12 @@ mod tests {
         let morsel = dispatcher
             .claim_morsel(follower)
             .expect("the last push is claimable");
-        assert_eq!(morsel.guard, keys_between(1, 1));
+        assert_eq!(morsel.guard, indices_between(1, 1));
         dispatcher.acknowledge(morsel);
         let last = dispatcher
             .claim_morsel(reader)
             .expect("the final publication landed");
-        assert_eq!(last.guard, keys_between(0, 0));
+        assert_eq!(last.guard, indices_between(0, 0));
         assert!(!dispatcher.ready_to_finish(reader.0));
         dispatcher.acknowledge(last);
         assert!(dispatcher.ready_to_finish(reader.0));
@@ -2577,20 +2576,20 @@ mod tests {
     /// morsels behind it wait with it; a morsel disjoint from every one in flight claims at once.
     #[test]
     fn a_morsel_waits_for_an_overlapping_one_in_flight() {
-        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        use crate::interpreter::tile_operators::test_helpers::indices_between;
         let dispatcher = Dispatcher::new(vec![vec![]], 1 << 20).unrecorded();
         let source = PipelineId(0);
-        dispatcher.admit(source, &keys_between(0, 9));
+        dispatcher.admit(source, &indices_between(0, 9));
         let first = dispatcher
             .claim_morsel(source)
             .expect("the first morsel claims");
-        dispatcher.admit(source, &keys_between(20, 29));
+        dispatcher.admit(source, &indices_between(20, 29));
         let disjoint = dispatcher
             .claim_morsel(source)
             .expect("a morsel disjoint from the one in flight claims");
-        assert_eq!(disjoint.guard, keys_between(20, 29));
-        dispatcher.admit(source, &keys_between(5, 14));
-        dispatcher.admit(source, &keys_between(40, 49));
+        assert_eq!(disjoint.guard, indices_between(20, 29));
+        dispatcher.admit(source, &indices_between(5, 14));
+        dispatcher.admit(source, &indices_between(40, 49));
         assert!(
             dispatcher.claim_morsel(source).is_none(),
             "a morsel meeting one in flight waits, and the morsel behind it waits with it"
@@ -2599,7 +2598,7 @@ mod tests {
         let overlapping = dispatcher
             .claim_morsel(source)
             .expect("the acknowledgement frees the overlapping morsel");
-        assert_eq!(overlapping.guard, keys_between(5, 14));
+        assert_eq!(overlapping.guard, indices_between(5, 14));
         for morsel in [disjoint, overlapping] {
             dispatcher.acknowledge(morsel);
         }
@@ -2615,7 +2614,7 @@ mod tests {
         let field = |key, name| {
             Projection::within(
                 crate::interpreter::CurryLevel::OUTERMOST,
-                Predicate::point(Value::UInt(key)),
+                Predicate::point(Value::index(key)),
                 Projection::of_field(name, Projection::Everything),
             )
             .guard(&tiling)
@@ -2642,15 +2641,15 @@ mod tests {
     /// [`Dispatcher::wait`] before the acknowledgement, and must return within a bounded wait.
     #[test]
     fn acknowledging_an_overlap_wakes_a_sleeping_claimant() {
-        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        use crate::interpreter::tile_operators::test_helpers::indices_between;
         use std::time::{Duration, Instant};
         let dispatcher = Dispatcher::new(vec![vec![]], 1 << 20).unrecorded();
         let source = PipelineId(0);
-        dispatcher.admit(source, &keys_between(0, 9));
+        dispatcher.admit(source, &indices_between(0, 9));
         let first = dispatcher
             .claim_morsel(source)
             .expect("the first morsel claims");
-        dispatcher.admit(source, &keys_between(5, 14));
+        dispatcher.admit(source, &indices_between(5, 14));
         let (claimed, woke) = std::sync::mpsc::channel();
         thread::scope(|scope| {
             scope.spawn(|| {
@@ -2672,7 +2671,7 @@ mod tests {
             let Ok(Next::Morsel(morsel)) = next else {
                 panic!("the acknowledgement left the claimant asleep: {next:?}")
             };
-            assert_eq!(morsel.guard, keys_between(5, 14));
+            assert_eq!(morsel.guard, indices_between(5, 14));
             dispatcher.acknowledge(morsel);
         });
     }
@@ -2696,14 +2695,14 @@ mod tests {
 
     #[test]
     fn concurrent_publishers_share_one_credit() {
-        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        use crate::interpreter::tile_operators::test_helpers::indices_between;
         let mut dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
         let source = PipelineId(0);
         dispatcher.limit(source, 1);
         let start = std::sync::Barrier::new(2);
         let publish = |key| {
             start.wait();
-            dispatcher.try_admit(source, &keys_between(key, key))
+            dispatcher.try_admit(source, &indices_between(key, key))
         };
         thread::scope(|scope| {
             let other = scope.spawn(|| publish(0));
@@ -2719,12 +2718,12 @@ mod tests {
     /// An admission attempt after the run's claims stop queues nothing: no claim will take it.
     #[test]
     fn admission_after_claims_stop_queues_nothing() {
-        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        use crate::interpreter::tile_operators::test_helpers::indices_between;
         let mut dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
         let source = PipelineId(0);
         dispatcher.limit(source, 1);
         dispatcher.stop_claims();
-        for keys in [keys_between(0, 0), keys_between(1, 1)] {
+        for keys in [indices_between(0, 0), indices_between(1, 1)] {
             assert!(matches!(
                 dispatcher.try_admit(source, &keys),
                 Admission::Stopped
@@ -2742,16 +2741,16 @@ mod tests {
     /// [`Dispatcher::wait`] before the stop, and must return within a bounded wait.
     #[test]
     fn a_publisher_waiting_for_credit_returns_when_claims_stop() {
-        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        use crate::interpreter::tile_operators::test_helpers::indices_between;
         use std::time::{Duration, Instant};
         let mut dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
         let source = PipelineId(0);
         dispatcher.limit(source, 1);
-        let _ = dispatcher.admit(source, &keys_between(0, 0));
+        let _ = dispatcher.admit(source, &indices_between(0, 0));
         let (returned, done) = std::sync::mpsc::channel();
         thread::scope(|scope| {
             scope.spawn(|| {
-                let admitted = dispatcher.admit(source, &keys_between(1, 1));
+                let admitted = dispatcher.admit(source, &indices_between(1, 1));
                 returned
                     .send(matches!(admitted, Admission::Stopped))
                     .expect("the test waits for the publisher");
@@ -2783,13 +2782,13 @@ mod tests {
 
     #[test]
     fn concurrent_ordered_claims_reserve_one_morsel() {
-        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        use crate::interpreter::tile_operators::test_helpers::indices_between;
         use std::sync::Barrier;
         let mut dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
         let source = PipelineId(0);
         dispatcher.order(source);
-        dispatcher.admit(source, &keys_between(0, 0));
-        dispatcher.admit(source, &keys_between(1, 1));
+        dispatcher.admit(source, &indices_between(0, 0));
+        dispatcher.admit(source, &indices_between(1, 1));
         let start = Barrier::new(8);
         let morsels = thread::scope(|scope| {
             let claims: Vec<_> = (0..8)
@@ -2812,7 +2811,7 @@ mod tests {
         let next = dispatcher
             .claim_morsel(source)
             .expect("acknowledgement unlocks the next claim");
-        assert_eq!(next.guard, keys_between(1, 1));
+        assert_eq!(next.guard, indices_between(1, 1));
         dispatcher.acknowledge(next);
         assert!(dispatcher.claim_morsel(source).is_none());
     }
@@ -2822,11 +2821,11 @@ mod tests {
     #[test]
     #[cfg(debug_assertions)]
     fn a_claim_is_in_flight_until_it_completes() {
-        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        use crate::interpreter::tile_operators::test_helpers::indices_between;
 
         let dispatcher = Dispatcher::new(vec![vec![]], usize::MAX).unrecorded();
         let source = PipelineId(0);
-        dispatcher.admit(source, &keys_between(0, 0));
+        dispatcher.admit(source, &indices_between(0, 0));
         let morsel = dispatcher
             .claim_morsel(source)
             .expect("the delivered morsel");
@@ -2844,7 +2843,7 @@ mod tests {
 
     #[rstest::rstest]
     fn a_finish_snapshot_cannot_miss_an_arrival_before_close(#[values(false, true)] manual: bool) {
-        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        use crate::interpreter::tile_operators::test_helpers::indices_between;
         use std::sync::{Arc, Barrier};
 
         let dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
@@ -2872,7 +2871,7 @@ mod tests {
                 }
             });
             snapshot.wait();
-            dispatcher.admit(PipelineId(0), &keys_between(0, 0));
+            dispatcher.admit(PipelineId(0), &indices_between(0, 0));
             dispatcher.close(PipelineId(0));
             resume.wait();
             worker.join().unwrap();
@@ -2901,7 +2900,7 @@ mod tests {
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let released = |through: u64| {
-            TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::index(
                 through,
             ))))
         };

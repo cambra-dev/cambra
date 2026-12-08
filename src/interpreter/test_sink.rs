@@ -226,13 +226,13 @@ mod tests {
     fn a_nested_collection_reads_each_row_s_run() {
         let inner = Tile::grouped(
             vec![0, 2],
-            Tile::from_uints(vec![0, 1, 0]),
+            Tile::from_indices([0, 1, 0]),
             ints(vec![10, 11, 20]),
             Predicate::True,
             BitSet::new(),
         );
         let outer = Tile::data_function(
-            Tile::from_uints(vec![0, 1]),
+            Tile::from_indices([0, 1]),
             Box::new(inner),
             Predicate::True,
             BitSet::new(),
@@ -285,7 +285,7 @@ mod tests {
             terminal: vec![true; 1],
         };
         let store = crate::interpreter::commit_operator::full_store_tiling(
-            crate::interpreter::Extent::Base(crate::interpreter::BaseType::UInt),
+            crate::interpreter::Extent::UInt,
             std::collections::HashMap::new(),
         )
         .empty_tile();

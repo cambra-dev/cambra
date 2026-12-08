@@ -1557,6 +1557,16 @@ mod tests {
         )
     }
 
+    /// The list `values`, complete.
+    fn int_list(values: Vec<i64>) -> Tile {
+        Tile::data_function(
+            Tile::from_indices(0..values.len() as u64),
+            Box::new(Tile::Scalar(ColumnValue::ints(values))),
+            Predicate::True,
+            BitSet::new(),
+        )
+    }
+
     /// A map aggregate keeps what its input's answers state across consumes, so a group whose
     /// elements two answers state complete in parts is terminal once the parts cover it.
     #[test]
@@ -1564,11 +1574,8 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
         let point = |k: u64| Predicate::point(Value::UInt(k));
         let input_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(Extent::Base(BaseType::Int)),
-            ),
+            Extent::UInt,
+            Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int))),
         );
         let through_two = Predicate::at_or_below(Value::UInt(2));
         // Group 0's elements, stated complete through `stated` beneath it.
@@ -1591,7 +1598,7 @@ mod tests {
             input_tiling,
         );
         let output = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::Aggregation {
                 kind: AggregateKind::Sum,
                 accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
@@ -1620,7 +1627,7 @@ mod tests {
     fn a_folding_group_beneath_a_level_is_not_held_decided() {
         use crate::interpreter::dispatcher::{Dispatcher, Entry, PipelineId};
         use crate::interpreter::tile_operators::test_helpers::ProjectionSpy;
-        let uints = || Extent::Base(BaseType::UInt);
+        let uints = || Extent::UInt;
         let input_tiling = Tiling::data_function(
             uints(),
             Tiling::data_function(
@@ -1705,11 +1712,8 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::{ProjectionSpy, paths_guard};
         let point = |k: u64| Predicate::point(Value::UInt(k));
         let input_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(Extent::Base(BaseType::Int)),
-            ),
+            Extent::UInt,
+            Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int))),
         );
         // The second claim covers every position past element 2, including an empty tail.
         let whole = Tile::data_function(
@@ -1723,7 +1727,7 @@ mod tests {
         );
         let (input, _, _) = ProjectionSpy::new(whole, input_tiling);
         let output = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::Aggregation {
                 kind: AggregateKind::Sum,
                 accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
@@ -1793,8 +1797,7 @@ mod tests {
             Extent::uint_range(2),
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
-        let (spy, _released) =
-            ReleaseSpy::new(int_function(vec![0, 1], vec![10, 20]), in_tiling.clone());
+        let (spy, _released) = ReleaseSpy::new(int_list(vec![10, 20]), in_tiling.clone());
         let tiling = Tiling::Aggregation {
             kind: AggregateKind::Sum,
             accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
@@ -1831,7 +1834,7 @@ mod tests {
             Extent::uint_range(2),
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
-        let (spy, released) = ReleaseSpy::new(int_function(vec![0], vec![10]), in_tiling.clone());
+        let (spy, released) = ReleaseSpy::new(int_list(vec![10]), in_tiling.clone());
         let tiling = Tiling::Aggregation {
             kind: AggregateKind::Sum,
             accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
@@ -2013,7 +2016,7 @@ mod tests {
     /// so a second consume adds nothing.
     #[test]
     fn a_sum_over_a_group_held_out_of_order_counts_each_element_once() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let in_tiling =
             Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
@@ -2125,7 +2128,7 @@ mod tests {
     #[test]
     fn groups_following_the_level_beneath_settle_once_their_parts_cover_it() {
         use crate::interpreter::tile_operators::test_helpers::ProjectionSpy;
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let in_tiling =
             Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
@@ -2184,7 +2187,7 @@ mod tests {
     /// the output, which holds the input's keys there.
     #[test]
     fn map_aggregate_states_a_settled_group_at_its_own_level() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let in_tiling = Tiling::data_function(
             uint(),
@@ -2258,7 +2261,7 @@ mod tests {
     /// holds no group and outer key 1 holds the group `(1, 0) -> [10, 20]`.
     #[test]
     fn map_aggregate_keeps_a_key_with_nothing_beneath() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let in_tiling = Tiling::data_function(
             uint(),
@@ -2320,7 +2323,7 @@ mod tests {
 mod aggregate_projection_tests {
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::{
-        GuardLog, ProjectionSpy, ints_by_position, keys_between,
+        GuardLog, ProjectionSpy, indices_between, ints_by_position,
     };
     use crate::interpreter::{BaseType, Extent, Tile};
 
@@ -2352,21 +2355,23 @@ mod aggregate_projection_tests {
     #[test]
     fn a_sum_over_a_union_folds_each_row_once_across_pulls() {
         use crate::interpreter::tile_operators::UnionOperator;
-        use crate::interpreter::tile_operators::test_helpers::{ScriptedOp, int_column};
+        use crate::interpreter::tile_operators::test_helpers::{
+            ScriptedOp, indices_between, int_list_column,
+        };
         use crate::interpreter::{FunctionGuard, Predicate, SubscribeContext, Value};
 
         let stream = Tiling::data_function(
             Extent::uint_range(8),
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
-        let TileGuard::Function(FunctionGuard::Domain(through_3)) = keys_between(0, 3) else {
-            unreachable!("keys_between names a key region")
+        let TileGuard::Function(FunctionGuard::Domain(through_3)) = indices_between(0, 3) else {
+            unreachable!("indices_between names a key region")
         };
         let (even, _) = ScriptedOp::new(
-            int_column(vec![0, 2, 4, 6], Predicate::True),
+            int_list_column(vec![0, 2, 4, 6], Predicate::True),
             stream.clone(),
         );
-        let (odd, odd_cell) = ScriptedOp::new(int_column(vec![1, 3], through_3), stream);
+        let (odd, odd_cell) = ScriptedOp::new(int_list_column(vec![1, 3], through_3), stream);
         let union = UnionOperator::new_flat(
             vec![Arc::new(even), Arc::new(odd)],
             Extent::Base(BaseType::Int),
@@ -2410,14 +2415,14 @@ mod aggregate_projection_tests {
 
         // The odd arm delivers row 5 without finishing: the sum takes it once and stays open.
         *odd_cell.write().unwrap_or_else(PoisonError::into_inner) =
-            int_column(vec![1, 3, 5], Predicate::exactly(&[Value::UInt(5)]));
+            int_list_column(vec![1, 3, 5], Predicate::exactly(&[Value::index(5)]));
         let (partial, terminal) = total(consume_and_read());
         assert_eq!(partial, Tile::Scalar(ColumnValue::ints(vec![16 + 5])));
         assert_eq!(terminal, open());
 
         // Both arms have now decided every position, so the sum is final.
         *odd_cell.write().unwrap_or_else(PoisonError::into_inner) =
-            int_column(vec![1, 3, 5, 7], Predicate::True);
+            int_list_column(vec![1, 3, 5, 7], Predicate::True);
         let (last, terminal) = total(consume_and_read());
         assert_eq!(last, Tile::Scalar(ColumnValue::ints(vec![(0..8).sum()])));
         assert_eq!(terminal, vec![true]);
@@ -2464,7 +2469,7 @@ mod aggregate_projection_tests {
     #[should_panic(expected = "one accumulator")]
     fn a_key_projection_of_a_sum_is_rejected() {
         let (mut sum, _) = sum_of_finished_stream();
-        sum.read_in_pipeline(keys_between(0, 1));
+        sum.read_in_pipeline(indices_between(0, 1));
     }
 }
 
@@ -2554,13 +2559,13 @@ mod map_aggregate_nested_projection_tests {
             .flat_map(|k| (0..3).flat_map(move |j| (0..2).map(move |z| 100 * k + 10 * j + z)))
             .collect();
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::from_indices(vec![0, 1]),
             Box::new(Tile::grouped(
                 vec![0, 3],
-                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 0, 1, 2])),
+                Tile::from_indices(vec![0, 1, 2, 0, 1, 2]),
                 Box::new(Tile::grouped(
                     vec![0, 2, 4, 6, 8, 10],
-                    Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1])),
+                    Tile::from_indices(vec![0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1]),
                     Box::new(Tile::Scalar(ColumnValue::ints(values))),
                     Predicate::True,
                     BitSet::new(),
@@ -2618,7 +2623,7 @@ mod map_aggregate_nested_projection_tests {
     fn a_consuming_sum_offers_a_projection_of_paths_as_a_pull_answers_it() {
         use crate::interpreter::tile_operators::test_helpers::paths_guard;
         use crate::interpreter::{Predicate, Value};
-        let point = |k: u64| Predicate::point(Value::UInt(k));
+        let point = |k: u64| Predicate::point(Value::index(k));
         let paths = paths_guard(
             Predicate::qualified(point(0), point(1))
                 .union(&Predicate::qualified(point(1), point(0))),
@@ -2651,8 +2656,8 @@ mod map_aggregate_nested_projection_tests {
         use crate::interpreter::{Predicate, Value};
         let path = |k: u64, j: u64| {
             paths_guard(Predicate::qualified(
-                Predicate::point(Value::UInt(k)),
-                Predicate::point(Value::UInt(j)),
+                Predicate::point(Value::index(k)),
+                Predicate::point(Value::index(j)),
             ))
         };
         let sum = || MapAggregate::new(three_levels_of_ints(), AggregateKind::Sum);
@@ -2671,8 +2676,7 @@ mod map_aggregate_nested_projection_tests {
             BaseType::Int,
         ))))));
         let values = (0..16).map(|i| 1000 * (i / 8) + 100 * (i / 4 % 2) + 10 * (i / 2 % 2) + i % 2);
-        let positions =
-            |n: usize| Tile::Scalar(ColumnValue::UInts((0..n as u64).map(|i| i % 2).collect()));
+        let positions = |n: usize| Tile::from_indices((0..n as u64).map(|i| i % 2));
         let offsets = |groups: usize| (0..groups).map(|g| 2 * g).collect::<Vec<_>>();
         let tile = Tile::data_function(
             positions(2),
@@ -2709,8 +2713,8 @@ mod map_aggregate_nested_projection_tests {
         use crate::interpreter::{FunctionGuard, Predicate, Value, sort_function_by_domain};
         let path = |k: u64, j: u64, z: u64| {
             Predicate::qualified(
-                Predicate::exactly(&[Value::UInt(k), Value::UInt(j)]),
-                Predicate::point(Value::UInt(z)),
+                Predicate::exactly(&[Value::index(k), Value::index(j)]),
+                Predicate::point(Value::index(z)),
             )
         };
         let paths = path(0, 1, 1).union(&path(1, 0, 0));
@@ -2776,7 +2780,7 @@ mod map_extract_aggregate_nested_projection_tests {
 mod map_aggregate_projection_tests {
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::{
-        GuardLog, ProjectionSpy, assert_conforms, keys_between,
+        GuardLog, ProjectionSpy, assert_conforms, indices_between,
     };
     use crate::interpreter::{BaseType, Extent, Tile};
 
@@ -2785,14 +2789,14 @@ mod map_aggregate_projection_tests {
     /// `{k: sum(group) for k, group in groups}` over the groups `0: [1, 2]`, `1: [3]`,
     /// `2: [4, 5]`, `3: [6]`, each stated whole, with the pulls of the groups logged.
     fn sums_of_groups() -> (MapAggregateProducer, GuardLog) {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let in_tiling = Tiling::data_function(
             Extent::uint_range(GROUPS),
             Tiling::data_function(uint(), Tiling::cells(int())),
         );
         let groups = Tile::data_function(
-            Tile::from_uints(vec![0, 1, 2, 3]),
+            Tile::from_indices(vec![0, 1, 2, 3]),
             Box::new(Tile::grouped(
                 vec![0, 2, 3, 5],
                 Tile::from_uints(vec![0, 1, 0, 0, 1, 0]),
@@ -2867,7 +2871,7 @@ mod map_aggregate_projection_tests {
                     (
                         "history".into(),
                         Tile::data_function(
-                            Tile::Scalar(ColumnValue::UInts(keys)),
+                            Tile::from_indices(keys),
                             Box::new(Tile::Scalar(ColumnValue::ints(items))),
                             Predicate::False,
                             BitSet::new(),
@@ -2903,9 +2907,9 @@ mod map_aggregate_projection_tests {
         // Both deliveries name member 1 of group 0.
         let delivery = |value: Tile, complete: Predicate| {
             Tile::data_function(
-                Tile::Scalar(ColumnValue::UInts(vec![0])),
+                Tile::from_indices(vec![0]),
                 Box::new(Tile::data_function(
-                    Tile::Scalar(ColumnValue::UInts(vec![1])),
+                    Tile::from_indices(vec![1]),
                     Box::new(value),
                     complete.clone(),
                     BitSet::new(),
@@ -2944,10 +2948,10 @@ mod map_aggregate_projection_tests {
             let mut values = vec![Int::ONE; groups];
             values[groups - 1] = Int::from(1_u64 << 63);
             let input = Tile::data_function(
-                Tile::from_uints((0..groups as u64).collect()),
+                Tile::from_indices(0..groups as u64),
                 Box::new(Tile::grouped(
                     (0..groups).collect(),
-                    Tile::from_uints(vec![0; groups]),
+                    Tile::from_indices(vec![0; groups]),
                     Box::new(Tile::Scalar(ColumnValue::from_int_values(values))),
                     Predicate::True,
                     BitSet::new(),
@@ -2969,7 +2973,7 @@ mod map_aggregate_projection_tests {
             });
             assert_eq!(state.accumulators.len(), groups);
             assert_eq!(
-                state.accumulators[&vec![Value::UInt((groups - 1) as u64)]]
+                state.accumulators[&vec![Value::index((groups - 1) as u64)]]
                     .tile()
                     .index_at(0),
                 Value::Int(Int::from(1_u64 << 63)),
@@ -2995,14 +2999,14 @@ mod map_aggregate_projection_tests {
         let fold_allocations = |width: usize| {
             let values = Tile::record(
                 (0..width)
-                    .map(|field| (format!("f{field}").into(), Tile::from_uints(vec![1, 2])))
+                    .map(|field| (format!("f{field}").into(), Tile::from_indices(vec![1, 2])))
                     .collect(),
             );
             let groups = Tile::data_function(
-                Tile::from_uints(vec![0, 1]),
+                Tile::from_indices(vec![0, 1]),
                 Box::new(Tile::grouped(
                     vec![0, 1],
-                    Tile::from_uints(vec![0, 0]),
+                    Tile::from_indices(vec![0, 0]),
                     Box::new(values),
                     Predicate::True,
                     BitSet::new(),
@@ -3042,10 +3046,10 @@ mod map_aggregate_projection_tests {
         );
         // Group 0 has no member yet. Group 1 already holds one member, an empty collection.
         let groups = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::from_indices(vec![0, 1]),
             Box::new(Tile::grouped(
                 vec![0, 0],
-                Tile::Scalar(ColumnValue::UInts(vec![0])),
+                Tile::from_indices(vec![0]),
                 Box::new(element.empty_tile()),
                 Predicate::False,
                 BitSet::new(),
@@ -3058,7 +3062,7 @@ mod map_aggregate_projection_tests {
         let answer = state.build(&stated, &Projection::Everything, &output);
         assert_eq!(
             answer.paths_at(CurryLevel::OUTERMOST),
-            vec![vec![Value::UInt(1)]]
+            vec![vec![Value::index(1)]]
         );
         let Tile::Aggregation {
             accumulator,
@@ -3101,15 +3105,13 @@ mod map_aggregate_projection_tests {
                 ints.extend(values.iter());
             }
             Tile::data_function(
-                Tile::Scalar(ColumnValue::UInts(vec![0])),
+                Tile::from_indices(vec![0]),
                 Box::new(Tile::grouped(
                     vec![0],
-                    Tile::Scalar(ColumnValue::UInts(
-                        members.iter().map(|(member, _)| *member).collect(),
-                    )),
+                    Tile::from_indices(members.iter().map(|(member, _)| *member)),
                     Box::new(Tile::grouped(
                         starts,
-                        Tile::Scalar(ColumnValue::UInts(keys)),
+                        Tile::from_indices(keys),
                         Box::new(Tile::Scalar(ColumnValue::ints(ints))),
                         Predicate::False,
                         BitSet::new(),
@@ -3127,9 +3129,9 @@ mod map_aggregate_projection_tests {
             Box::new(input),
             AggregateKind::Sole,
         );
-        aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 0));
+        aggregate.consume_in_pipeline(InputId::ONLY, indices_between(0, 0));
         *script.write().unwrap() = members(&[(0, &[5, 6]), (1, &[7])]);
-        aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 0));
+        aggregate.consume_in_pipeline(InputId::ONLY, indices_between(0, 0));
     }
 
     #[test]
@@ -3151,13 +3153,13 @@ mod map_aggregate_projection_tests {
             ),
         );
         let source = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::from_indices(vec![0, 1]),
             Box::new(Tile::grouped(
                 vec![0, 0],
-                Tile::Scalar(ColumnValue::UInts(vec![0])),
+                Tile::from_indices(vec![0]),
                 Box::new(Tile::grouped(
                     vec![0],
-                    Tile::Scalar(ColumnValue::UInts(vec![0])),
+                    Tile::from_indices(vec![0]),
                     Box::new(Tile::Scalar(ColumnValue::ints(vec![7]))),
                     Predicate::True,
                     BitSet::new(),
@@ -3174,25 +3176,25 @@ mod map_aggregate_projection_tests {
             Box::new(input),
             AggregateKind::Sum,
         );
-        aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 0));
-        let first = aggregate.get(keys_between(0, 0));
+        aggregate.consume_in_pipeline(InputId::ONLY, indices_between(0, 0));
+        let first = aggregate.get(indices_between(0, 0));
         assert_eq!(
             first.paths_at(CurryLevel::OUTERMOST),
-            vec![vec![Value::UInt(0)]]
+            vec![vec![Value::index(0)]]
         );
         assert!(first.paths_at(CurryLevel::new(1)).is_empty());
         assert!(
             first
                 .completion_at(CurryLevel::new(1))
-                .within(&[Value::UInt(0)], 0)
+                .within(&[Value::index(0)], 0)
                 .is_true()
         );
-        aggregate.release(keys_between(0, 0));
-        aggregate.consume_in_pipeline(InputId::ONLY, keys_between(1, 1));
-        let next = aggregate.get(keys_between(1, 1));
+        aggregate.release(indices_between(0, 0));
+        aggregate.consume_in_pipeline(InputId::ONLY, indices_between(1, 1));
+        let next = aggregate.get(indices_between(1, 1));
         assert_eq!(
             next.paths_at(CurryLevel::new(1)),
-            vec![vec![Value::UInt(1), Value::UInt(0)]]
+            vec![vec![Value::index(1), Value::index(0)]]
         );
     }
 
@@ -3201,15 +3203,15 @@ mod map_aggregate_projection_tests {
     #[test]
     fn a_morsel_of_groups_is_summed_from_a_morsel_of_the_input() {
         let (sums_of, pulled) = sums_of_groups();
-        sums_of.consume_in_pipeline(InputId::ONLY, keys_between(1, 2));
-        let morsel = sums_of.get(keys_between(1, 2));
+        sums_of.consume_in_pipeline(InputId::ONLY, indices_between(1, 2));
+        let morsel = sums_of.get(indices_between(1, 2));
         assert_eq!(
             sums(&morsel),
-            vec![(Value::UInt(1), 3), (Value::UInt(2), 9)]
+            vec![(Value::index(1), 3), (Value::index(2), 9)]
         );
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
-            vec![keys_between(1, 2)]
+            vec![indices_between(1, 2)]
         );
     }
 
@@ -3218,11 +3220,14 @@ mod map_aggregate_projection_tests {
     #[test]
     fn successive_morsels_answer_their_own_groups() {
         let (sums_of, _) = sums_of_groups();
-        sums_of.consume_in_pipeline(InputId::ONLY, keys_between(0, 1));
-        sums_of.release(keys_between(0, 1));
-        sums_of.consume_in_pipeline(InputId::ONLY, keys_between(2, 3));
-        let next = sums_of.get(keys_between(2, 3));
-        assert_eq!(sums(&next), vec![(Value::UInt(2), 9), (Value::UInt(3), 6)]);
+        sums_of.consume_in_pipeline(InputId::ONLY, indices_between(0, 1));
+        sums_of.release(indices_between(0, 1));
+        sums_of.consume_in_pipeline(InputId::ONLY, indices_between(2, 3));
+        let next = sums_of.get(indices_between(2, 3));
+        assert_eq!(
+            sums(&next),
+            vec![(Value::index(2), 9), (Value::index(3), 6)]
+        );
     }
 
     #[test]
@@ -3240,7 +3245,11 @@ mod map_aggregate_projection_tests {
 
     #[test]
     fn the_morsels_together_are_the_whole_pull() {
-        for guard in [keys_between(0, 3), keys_between(2, 5), keys_between(5, 5)] {
+        for guard in [
+            indices_between(0, 3),
+            indices_between(2, 5),
+            indices_between(5, 5),
+        ] {
             assert_conforms(|| Box::new(sums_of_groups().0), guard);
         }
     }
@@ -3250,7 +3259,7 @@ mod map_aggregate_projection_tests {
 mod map_extract_aggregate_projection_tests {
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::{
-        GuardLog, ProjectionSpy, assert_conforms, keys_between,
+        GuardLog, ProjectionSpy, assert_conforms, indices_between,
     };
     use crate::interpreter::{BaseType, Extent, Tile};
 
@@ -3265,7 +3274,7 @@ mod map_extract_aggregate_projection_tests {
             },
         );
         let source = Tile::data_function(
-            Tile::from_uints(vec![0, 1]),
+            Tile::from_indices(vec![0, 1]),
             Box::new(Tile::Aggregation {
                 kind: AggregateKind::Sole,
                 accumulator: Box::new(values),
@@ -3293,7 +3302,7 @@ mod map_extract_aggregate_projection_tests {
             ),
             Tile::grouped(
                 vec![0, 2],
-                Tile::from_uints(vec![0, 1, 0, 1]),
+                Tile::from_indices(vec![0, 1, 0, 1]),
                 Box::new(Tile::from_ints(vec![1, 2, 3, 4])),
                 Predicate::True,
                 BitSet::new(),
@@ -3323,7 +3332,7 @@ mod map_extract_aggregate_projection_tests {
                             field.into(),
                             TileGuard::Scalar(if field == name {
                                 Predicate::qualified(
-                                    Predicate::point(Value::UInt(0)),
+                                    Predicate::point(Value::index(0)),
                                     Predicate::True,
                                 )
                             } else {
@@ -3346,18 +3355,21 @@ mod map_extract_aggregate_projection_tests {
             extract
                 .input
                 .obsolete_guard()
-                .covers_path(&[Value::UInt(0)])
+                .covers_path(&[Value::index(0)])
         );
         let mut rest = extract.read_in_pipeline(all);
         rest.compact();
-        assert_eq!(rest.paths_at(CurryLevel::OUTERMOST), [vec![Value::UInt(1)]]);
+        assert_eq!(
+            rest.paths_at(CurryLevel::OUTERMOST),
+            [vec![Value::index(1)]]
+        );
     }
 
     #[test]
     fn extracted_collections_require_whole_group_releases() {
         let mut extract = extracted_collections();
-        let group = keys_between(0, 0);
-        let item = Projection::of_path(&[Value::UInt(1), Value::UInt(0)]).guard(extract.tiling());
+        let group = indices_between(0, 0);
+        let item = Projection::of_path(&[Value::index(1), Value::index(0)]).guard(extract.tiling());
         for invalid in [item.clone(), group.union(&item)] {
             let error =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract.release(invalid)))
@@ -3380,8 +3392,8 @@ mod map_extract_aggregate_projection_tests {
         assert_eq!(
             answer.paths_at(CurryLevel::new(1)),
             [
-                vec![Value::UInt(1), Value::UInt(0)],
-                vec![Value::UInt(1), Value::UInt(1)]
+                vec![Value::index(1), Value::index(0)],
+                vec![Value::index(1), Value::index(1)]
             ]
         );
     }
@@ -3390,11 +3402,11 @@ mod map_extract_aggregate_projection_tests {
     fn small_morsels_bound_a_collections_extracted_completeness() {
         let mut extract = extracted_collections();
         for key in 0..2 {
-            let guard = keys_between(key, key);
+            let guard = indices_between(key, key);
             let actual = extract.read_in_pipeline(guard.clone());
             assert_eq!(
                 actual.paths_at(CurryLevel::OUTERMOST),
-                vec![vec![Value::UInt(key)]]
+                vec![vec![Value::index(key)]]
             );
             let Tile::DataFunction { codomain, .. } = &actual else {
                 unreachable!()
@@ -3405,10 +3417,10 @@ mod map_extract_aggregate_projection_tests {
             else {
                 unreachable!()
             };
-            assert!(domain_predicate.within(&[Value::UInt(key)], 0).is_true());
+            assert!(domain_predicate.within(&[Value::index(key)], 0).is_true());
             assert!(
                 domain_predicate
-                    .within(&[Value::UInt(1 - key)], 0)
+                    .within(&[Value::index(1 - key)], 0)
                     .is_false()
             );
             extract.release(guard);
@@ -3427,14 +3439,14 @@ mod map_extract_aggregate_projection_tests {
             },
         );
         let sums = Tile::data_function(
-            Tile::from_uints(vec![0, 1, 2, 3]),
+            Tile::from_indices(vec![0, 1, 2, 3]),
             Box::new(Tile::Aggregation {
                 kind: AggregateKind::Sum,
                 accumulator: Box::new(Tile::Scalar(ColumnValue::ints(vec![3, 3, 9, 6]))),
                 terminal: vec![true, true, false, true],
             }),
             // Groups 0 and 1 are stated settled. Group 3 is terminal but not yet stated.
-            Predicate::at_or_below(Value::UInt(1)),
+            Predicate::at_or_below(Value::index(1)),
             BitSet::new(),
         );
         let (input, pulled, _) = ProjectionSpy::new(sums, in_tiling);
@@ -3469,11 +3481,11 @@ mod map_extract_aggregate_projection_tests {
     #[test]
     fn a_morsel_extracts_the_finished_groups_in_it() {
         let (mut extract, pulled) = finished_sums();
-        let morsel = extract.read_in_pipeline(keys_between(1, 2));
-        assert_eq!(extracted(&morsel), vec![(Value::UInt(1), 3)]);
+        let morsel = extract.read_in_pipeline(indices_between(1, 2));
+        assert_eq!(extracted(&morsel), vec![(Value::index(1), 3)]);
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
-            vec![keys_between(1, 2)]
+            vec![indices_between(1, 2)]
         );
     }
 
@@ -3490,13 +3502,13 @@ mod map_extract_aggregate_projection_tests {
         else {
             panic!("a collection, got {tile:?}")
         };
-        assert_eq!(*domain_predicate, Predicate::at_or_below(Value::UInt(1)));
+        assert_eq!(*domain_predicate, Predicate::at_or_below(Value::index(1)));
         assert_eq!(
             extracted(&tile),
             vec![
-                (Value::UInt(0), 3),
-                (Value::UInt(1), 3),
-                (Value::UInt(3), 6)
+                (Value::index(0), 3),
+                (Value::index(1), 3),
+                (Value::index(3), 6)
             ]
         );
         extract.release(tile.to_guard());
@@ -3505,12 +3517,12 @@ mod map_extract_aggregate_projection_tests {
             panic!("a key region, got {released:?}")
         };
         assert!(
-            region.intersect(&Predicate::exactly(&[Value::UInt(2)])) == Predicate::False,
+            region.intersect(&Predicate::exactly(&[Value::index(2)])) == Predicate::False,
             "group 2 is still open: {region:?}"
         );
         for held in [0, 1, 3] {
             assert!(
-                region.contains(&Value::UInt(held)),
+                region.contains(&Value::index(held)),
                 "group {held} was emitted, so its release is forwarded: {region:?}"
             );
         }
@@ -3531,7 +3543,11 @@ mod map_extract_aggregate_projection_tests {
 
     #[test]
     fn the_morsels_together_are_the_whole_pull() {
-        for guard in [keys_between(0, 3), keys_between(2, 5), keys_between(5, 5)] {
+        for guard in [
+            indices_between(0, 3),
+            indices_between(2, 5),
+            indices_between(5, 5),
+        ] {
             assert_conforms(|| Box::new(finished_sums().0), guard);
         }
     }
@@ -3551,7 +3567,7 @@ mod aggregate_consuming_tests {
         Input, InputModel, KEYS, Region, Rng, Shared, Step, growing_source, ints, predicate,
         source, value,
     };
-    use crate::interpreter::tile_operators::test_helpers::keys_between;
+    use crate::interpreter::tile_operators::test_helpers::indices_between;
     use crate::interpreter::tile_operators::test_helpers::push_to;
     use Region::{All, Keys};
     use Step::{Add, Close, Consume, Release};
@@ -3596,7 +3612,7 @@ mod aggregate_consuming_tests {
     fn a_region_is_folded_pulled_and_released_once() {
         let source = source(0..10);
         let aggregate = sum_over(&source);
-        aggregate.consume_in_pipeline(InputId::ONLY, keys_between(2, 5));
+        aggregate.consume_in_pipeline(InputId::ONLY, indices_between(2, 5));
         assert_eq!(held(&aggregate), (sum_of(2..=5), false));
         assert!(
             aggregate.final_guard().is_empty(),
@@ -3604,27 +3620,27 @@ mod aggregate_consuming_tests {
         );
         assert_eq!(
             source.read().unwrap_or_else(PoisonError::into_inner).pulled,
-            vec![keys_between(2, 5)]
+            vec![indices_between(2, 5)]
         );
         assert_eq!(
             source
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .released,
-            vec![keys_between(2, 5)]
+            vec![indices_between(2, 5)]
         );
     }
 
     #[test]
     fn redundant_wakes_during_a_flat_union_pull_fold_each_row_once() {
         use crate::interpreter::dispatcher::{Next, consume, finish_pipeline};
-        use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, int_column};
+        use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, int_list_column};
         use std::sync::{Mutex, mpsc};
         use std::time::Duration;
         for late in [false, true] {
-            let (left, _) = NotifyingOp::new(int_column(vec![3], Predicate::True), ints());
+            let (left, _) = NotifyingOp::new(int_list_column(vec![3], Predicate::True), ints());
             let (mut right, _, cell, _) =
-                NotifyingOp::scripted(int_column(vec![], Predicate::False), ints());
+                NotifyingOp::scripted(int_list_column(vec![], Predicate::False), ints());
             let (captured, blocked) = mpsc::channel();
             let (resume, permit) = mpsc::channel();
             right.after_snapshot = Some(Arc::new(Mutex::new(Some(Box::new(move || {
@@ -3650,7 +3666,7 @@ mod aggregate_consuming_tests {
                 scope.spawn(|| consume(&d, &breakers, d.claim_morsel(id).unwrap()));
                 blocked.recv_timeout(Duration::from_secs(10)).unwrap();
                 *cell.write().unwrap() =
-                    int_column(if late { vec![5] } else { vec![] }, Predicate::True);
+                    int_list_column(if late { vec![5] } else { vec![] }, Predicate::True);
                 d.admit(id, &guard);
                 d.admit(id, &guard);
                 d.close(id);
@@ -3693,7 +3709,7 @@ mod aggregate_consuming_tests {
             consume(&dispatcher, &breakers, morsel);
         };
 
-        let lower = keys_between(0, 4);
+        let lower = indices_between(0, 4);
         // The upper morsel holds 5 through 10 and settles the empty tail above 10.
         deliver(&guard_minus(&ints().universal_guard(), &lower));
         assert_eq!(held(&sum), (45, false));
@@ -3714,10 +3730,10 @@ mod aggregate_consuming_tests {
     fn disjoint_and_overlapping_regions_fold_each_row_once() {
         let source = source(0..10);
         let aggregate = sum_over(&source);
-        aggregate.consume_in_pipeline(InputId::ONLY, keys_between(1, 2));
-        aggregate.consume_in_pipeline(InputId::ONLY, keys_between(7, 9));
+        aggregate.consume_in_pipeline(InputId::ONLY, indices_between(1, 2));
+        aggregate.consume_in_pipeline(InputId::ONLY, indices_between(7, 9));
         assert_eq!(held(&aggregate).0, sum_of([1, 2, 7, 8, 9]));
-        aggregate.consume_in_pipeline(InputId::ONLY, keys_between(2, 7));
+        aggregate.consume_in_pipeline(InputId::ONLY, indices_between(2, 7));
         assert_eq!(
             held(&aggregate).0,
             sum_of(1..=9),
@@ -3775,7 +3791,7 @@ mod aggregate_consuming_tests {
     fn finish_over_a_partial_input_panics() {
         let source = source(0..10);
         let aggregate = sum_over(&source);
-        aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 4));
+        aggregate.consume_in_pipeline(InputId::ONLY, indices_between(0, 4));
         aggregate.finish(
             InputId::ONLY,
             &mut Dispatcher::new(vec![vec![]], usize::MAX).pushes(PipelineId(0)),
@@ -3788,7 +3804,7 @@ mod aggregate_consuming_tests {
     fn finish_after_the_output_was_released_pushes_nothing() {
         let source = source(0..10);
         let mut aggregate = sum_over(&source);
-        aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 4));
+        aggregate.consume_in_pipeline(InputId::ONLY, indices_between(0, 4));
         aggregate.release(sum_tiling().universal_guard());
         push_to(&mut aggregate, &[1]);
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(&aggregate);
@@ -3861,7 +3877,7 @@ mod aggregate_consuming_tests {
     fn a_key_the_input_withheld_is_folded_by_a_later_consume() {
         let source = growing_source([0, 1, 2, 4, 5]);
         let aggregate = sum_over(&source);
-        aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 5));
+        aggregate.consume_in_pipeline(InputId::ONLY, indices_between(0, 5));
         assert!(
             !predicate(
                 &source
@@ -3869,14 +3885,14 @@ mod aggregate_consuming_tests {
                     .unwrap_or_else(PoisonError::into_inner)
                     .released[0]
             )
-            .contains(&Value::UInt(3))
+            .contains(&Value::index(3))
         );
         source
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .rows
             .insert(3, value(3));
-        aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 5));
+        aggregate.consume_in_pipeline(InputId::ONLY, indices_between(0, 5));
         assert_eq!(held(&aggregate).0, sum_of(0..=5));
         assert!(
             predicate(
@@ -3887,7 +3903,7 @@ mod aggregate_consuming_tests {
                     .last()
                     .unwrap()
             )
-            .contains(&Value::UInt(3))
+            .contains(&Value::index(3))
         );
     }
 
@@ -3896,7 +3912,7 @@ mod aggregate_consuming_tests {
     fn a_consume_after_a_release_pulls_nothing() {
         let source = growing_source(0..4);
         let aggregate = sum_over(&source);
-        aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 1));
+        aggregate.consume_in_pipeline(InputId::ONLY, indices_between(0, 1));
         aggregate.release(sum_tiling().universal_guard());
         let pulls = source
             .read()
@@ -4085,7 +4101,7 @@ mod aggregate_consuming_tests {
         let source = source(0..10);
         let memo = MemoProducer::over(Box::new(Input::over(&source)), &ints());
         memo.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
-        memo.release(keys_between(2, 3));
+        memo.release(indices_between(2, 3));
         let handed = memo.final_guard();
         let aggregate = AggregateProducer::new(
             ProducerBase::unowned(AggregateProducer::alloc_id(), &sum_tiling()),
@@ -4176,7 +4192,7 @@ mod aggregate_consuming_tests {
     fn a_partial_aggregation_extracts_nothing() {
         let source = source(0..10);
         let sum = sum_over(&source);
-        sum.consume_in_pipeline(InputId::ONLY, keys_between(0, 3));
+        sum.consume_in_pipeline(InputId::ONLY, indices_between(0, 3));
         let extract = extract_over_input(Box::new(sum));
         extract.consume_in_pipeline(InputId::ONLY, sum_tiling().universal_guard());
         assert_eq!(
@@ -4439,7 +4455,7 @@ mod map_aggregate_consuming_tests {
         KEYS, NestedInput, Region, Rng, Shared, Step, growing_source, members, members_of,
         nested_tiling, source, value,
     };
-    use crate::interpreter::tile_operators::test_helpers::keys_between;
+    use crate::interpreter::tile_operators::test_helpers::indices_between;
     use Region::{All, Keys};
     use Step::{Add, Close, Consume, Release};
 
@@ -4474,7 +4490,7 @@ mod map_aggregate_consuming_tests {
     fn output_guard(region: Region) -> TileGuard {
         match region {
             All => out_tiling().universal_guard(),
-            Keys(first, last) => keys_between(first, last),
+            Keys(first, last) => indices_between(first, last),
         }
     }
 
@@ -4490,9 +4506,7 @@ mod map_aggregate_consuming_tests {
             .accumulators
             .iter()
             .map(|(path, accumulator)| {
-                let Value::UInt(key) = path[0] else {
-                    panic!("a group key, got {path:?}")
-                };
+                let key = path[0].as_position();
                 let Tile::Scalar(ColumnValue::Ints(sum)) = accumulator.tile() else {
                     panic!("a sum per group, got {:?}", accumulator.tile())
                 };
@@ -4526,9 +4540,7 @@ mod map_aggregate_consuming_tests {
         };
         (0..domain.len())
             .map(|row| {
-                let Value::UInt(key) = domain.index_at(row) else {
-                    panic!("a group key, got {domain:?}")
-                };
+                let key = domain.index_at(row).as_position();
                 (key, (sums.as_small().unwrap()[row], terminal[row]))
             })
             .collect()
@@ -4545,7 +4557,7 @@ mod map_aggregate_consuming_tests {
     fn outer_keys(guard: &TileGuard) -> BTreeSet<u64> {
         match guard {
             TileGuard::Function(FunctionGuard::Domain(predicate)) => (0..KEYS)
-                .filter(|key| predicate.contains(&Value::UInt(*key)))
+                .filter(|key| predicate.contains(&Value::index(*key)))
                 .collect(),
             TileGuard::Or(arms) => arms.iter().flat_map(outer_keys).collect(),
             _ => BTreeSet::new(),
@@ -4665,7 +4677,7 @@ mod map_aggregate_consuming_tests {
             .len();
         for _ in 0..3 {
             map.get(out_tiling().universal_guard());
-            map.get(keys_between(1, 3));
+            map.get(indices_between(1, 3));
         }
         assert_eq!(
             source
@@ -4692,11 +4704,11 @@ mod map_aggregate_consuming_tests {
             panic!("a collection of sums")
         };
         assert!(
-            domain_predicate.contains(&Value::UInt(1))
-                && domain_predicate.contains(&Value::UInt(2))
+            domain_predicate.contains(&Value::index(1))
+                && domain_predicate.contains(&Value::index(2))
         );
         assert!(
-            !domain_predicate.contains(&Value::UInt(5)),
+            !domain_predicate.contains(&Value::index(5)),
             "the offer is cut to its region"
         );
     }

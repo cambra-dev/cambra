@@ -189,8 +189,8 @@ pub fn run_interpreted(source: &str) -> Result<Value, String> {
 
 /// Read a compiled value of type `ty` in the interpreter's domain.
 ///
-/// `UInt` reads as `Int`: a key the compiler numbers is the key the interpreter numbers, and
-/// the two integer types differ only in representation.
+/// A `UInt`, which the runtime keeps for its own counters such as a source's positions, reads as
+/// the `Int` it equals: a key the compiler numbers is the key the interpreter numbers.
 pub fn convert(v: TileValue, ty: &Type) -> Value {
     match (v, ty.peel_refinements()) {
         (

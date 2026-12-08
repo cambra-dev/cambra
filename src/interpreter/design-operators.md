@@ -19,11 +19,12 @@ distinguish a collection from a store or an aggregate from its final result.
 
 | Variant | Representation |
 | --- | --- |
-| `Base(BaseType)` | A primitive type: `Int`, `UInt`, `String`, `Bool` or `Unit`. |
+| `Base(BaseType)` | A primitive type: `Int`, `String`, `Bool` or `Unit`. |
+| `UInt` | The runtime's own counter: commit clock ticks and source stream indices, held as `Value::UInt`. No CHL value has this type. |
 | `Function { domain, codomain }` | A mapping between extents. |
 | `Record(fields)` | Field names mapped to their extents. |
 | `Union(variants)` | Tagged alternatives and their extents. |
-| `UIntRange(IntervalSet<u64>)` | A finite set of unsigned indices. `uint_range(n)` creates the half-open range from zero to `n`; `uint_range_interval(start, end)` creates a half-open interval. |
+| `UIntRange(IntervalSet<u64>)` | A set of list indices as keys. `uint_range(n)` creates the half-open range from zero to `n`; `uint_range_interval(start, end)` creates a half-open interval; `all_indices()` is the unbounded `0..`. |
 | `DataSourceDomain(…)` | A streaming source domain whose elements and completion are provided by the source implementation. |
 | `Restricted { base, restriction }` | A base extent with a placeholder restriction handle. The tile path does not implement iteration of this variant. |
 
@@ -31,6 +32,38 @@ An `IterateExtentProducer` subtracts released indices from its remaining `UIntRa
 Source-domain availability and release are delegated to the source implementation.
 Runtime filtering uses `Filter` operators, not a populated `Restriction` handle;
 `iterate_extent` panics on `Extent::Restricted`.
+
+### List indices as keys and as values
+
+A list index is a `Value::Int`, as a key of the list and as a value a program computes with.
+`Extent::UIntRange` is the extent of a list's keys, the set of indices the list holds. The keys of
+such a domain range over every `Int`, and an `Int` outside the set is a key the list does not hold,
+a negative one included. `Extent::UInt` and `Value::UInt` are the runtime's own counters, such as
+a source's positions and the commit clock, and no list index is one.
+
+Op-conversion converts a range type by where the type stands (`Role` in `operator_conversion.rs`).
+A function type's domain is a key, and a range in it converts to `UIntRange`, through records and
+unions. Every other range converts to `Int`. Both extents hold a list index as the same `Int`, so
+no operator converts one. An operator whose values are its input's keys gives them the extent of
+the keys read as values (`Extent::as_values`): `IterateExtent`, its Cartesian iteration included,
+and `MapDomain`. A computable function's arguments keep their own extent cut to the declared fields
+(`Extent::declared_by`), because a transaction driver's record holds its item position as a key
+beside value fields. A list stands where a collection keyed by `Int` is declared: `Extent::includes`
+and op-conversion's `extent_shapes_agree` both accept `UIntRange` keys for `Int` ones.
+
+A region of a list's keys states every key the list holds where it admits every index of the list's
+set (`Predicate::covers_positions`), and it need not admit the negative keys. A release that names
+the keys of a list below a key names only its indices (`Predicate::of_extent`), as `ExtractFinal`'s
+release and an induction store's completed rows do. A checked lookup at a negative index answers
+`none` at once (`Value::is_key_of`). Every other read of a list index as a position panics on a
+negative one (`Value::as_position`), because inference applies a list only at a value it proved
+inside its range.
+
+A reply tap is keyed by its writer's item positions (`TransactionReplies`), so a list source's tap
+is keyed by list indices.
+
+A list index held as a `Value::UInt` fails loudly: a tile whose column does not match its tiling's
+extent fails the tiling conformance that `get` asserts in every build.
 
 ### Cartesian iteration
 
@@ -1556,7 +1589,7 @@ would release given the same accumulated release and the same answers.
 | `MapResult` | Arguments at a specified level and a function | The argument levels above the application, with the function's values at that level | Applies one shared function to each argument. A collection-valued result contributes its own levels. See [Applying a collection at a key](#applying-a-collection-at-a-key). |
 | `MaterializeValue` | Values at a specified level | The enclosing levels with cells at that level | Withholds values until complete. See [Materialization of a value used as a key](#materialization-of-a-value-used-as-a-key). |
 | `MapResultToConst` | `DataFunction(extent → *)` | `DataFunction(extent → C)`, `C` the constant's tiling | Replaces each value of a function input at the level op-conversion states with the same constant (or zips it in, per its mode), preserving the levels above it. A value at that level may itself be a collection, which the constant replaces or pairs with whole. A scalar constant must be present (terminal) before it can be broadcast: a still-absent one (e.g. a scalar read from a sibling induction loop that has not yet converged) yields an empty, non-terminal output rather than fabricating a value for the unknown positions. A collection constant streams: each row holds what has arrived of it and is left open until it is complete, and the constant is released once everything is. |
-| `Readings` | `DataFunction(extent → *)`, or none | `DataFunction(extent → Int)`, or `Int` | Replaces each value of a function input at the level op-conversion states with the reading at that value's position, the key path above it; with no input, the reading at the one position with no keys. Every `Readings` of one call path reads one `ReadingSource`, boundary state like a data source's arrival state, which holds the value taken the first time any of them asks for a position and returns it to each after, so copies of one call agree and a position's value never changes (`docs/chl-spec.md`, "Inputs from outside the program"). The source drops a position once every reader has released it, a reader whose producer is gone counting as having released everything, and a row the input marks deleted takes no reading. The input's values are not read. The clock reading is the uncorrected system wall clock in signed nanoseconds since the Unix epoch; a reading outside the range of `Int` fails. The random reading may equal a prior reading and has no cryptographic security guarantee. |
+| `Readings` | `DataFunction(extent → *)`, or none | `DataFunction(extent → Int)`, or `Int` | Replaces each value of a function input at the level op-conversion states with the reading at that value's position, the key path above it; with no input, the reading at the one position with no keys. Every `Readings` of one call path reads one `ReadingSource`, boundary state like a data source's arrival state, which holds the value taken the first time any of them asks for a position and returns it to each after, so copies of one call agree and a position's value never changes (`docs/chl-spec.md`, "Inputs from outside the program"). The source drops a position once every reader has released it, a reader whose producer is gone counting as having released everything, and a row the input marks deleted takes no reading. In a transaction writer's body the input's rows are the driver's attempts, which carry no position, and the operator also reads the driver's finished items (`Finished`): the source keeps a position until its item is finished, since a retried attempt reads what the first read. The input's values are not read. The clock reading is the uncorrected system wall clock in signed nanoseconds since the Unix epoch; a reading outside the range of `Int` fails. The random reading may equal a prior reading and has no cryptographic security guarantee. |
 | `RecordWrap` | `DataFunction(… → T)` | `DataFunction(… → Record(name: T))` | The values of the input at one level as a one-field record, keeping the input's keys: `Zip` with one arm. `zip_arms_named_at` builds it for a record literal with one field over a collection; a lone scalar field is a `MakeRecord`. Forwards a release to the input, naming the field's part at its level. |
 | `SelectField` | `Record{name: T, …}` | `T` | Hands back one field's tile, the eliminator for `MakeRecord`. Pulls the product at its field's part, and forwards releases of enclosing positions unchanged. Within a bare record it releases the selected region and the unused fields (`guard_at_field`). |
 | `Converse` | `DataFunction(domain → Scalar(codomain))` | `DataFunction(codomain → domain)` | Inverts a function operator: each codomain value maps to the list of domain values that produced it. |
@@ -2341,12 +2374,13 @@ Two operators apply a collection at keys. `MapResult` applies one shared functio
 argument, and [`Lookup`] reads each row's key in that row's own collection.
 
 `MapResult` reads one shared function for its arguments. Construction asserts that the
-function's domain extent includes the arguments' value extent, with one exception: a `UInt` or
-range value extent at a `0..𝑛` domain, the erasure of a refined `UInt` or range that inference
-proved inside the range (`map.rs`, `MapResult::new_at`). The function is read with its deleted
-keys removed, which are the keys a gated leg's `Restrict` rejected. An entry is settled where the
-function's `complete_keys` contains its key, so a held scalar, or a held value whose parts are all
-complete, is settled whether or not the function states it. At one scalar key a settled
+function's domain extent includes the arguments' extent, both read as values
+([List indices as keys and as values](#list-indices-as-keys-and-as-values)). An argument applied
+at a `0..𝑛` domain is the erasure of `{Int | 𝑝}` or a range refined by `𝑝`, and inference admits
+it only where `𝑝` entails the bound (`map.rs`, `MapResult::new_at`). The function is read with
+its deleted keys removed, which are the keys a gated leg's `Restrict` rejected. An entry is settled
+where the function's `complete_keys` contains its key, so a held scalar, or a held value whose parts
+are all complete, is settled whether or not the function states it. At one scalar key a settled
 absent entry yields a complete empty group. Under a collection of arguments, a settled absent
 entry omits its row. A pending entry is withheld: its row is dropped from the output, and answered
 on a later pull. Arguments beneath more than one level are looked up the same way. Each key's
@@ -2540,11 +2574,12 @@ holds no part of the recurrence and reads the store on two axes:
 What the driver keeps is `emitted_through`, the item cursor, because a restricted source's
 positions are sparser than its extent's and the frontier does not name the next one. The next
 position is the smallest delivered path above it, and it goes only once the source calls every
-path before it complete. A source need not deliver in the drive's order: a product or a
-concatenation with a streamed part delivers a later position before an earlier one. The drive
-never looks back, so a path arriving below the cursor would be dropped. It waits on the paths
-before the next position and on nothing after it. An emitted row is otherwise a function of the
-store tile and the source tile. The driver decodes the source into `(path, item)` pairs
+path before it complete. The paths before a position are those through keys each level's domain
+holds (`held_path_prefix`): a list holds no negative index, so no path through one can arrive. A
+source need not deliver in the drive's order: a product or a concatenation with a streamed part
+delivers a later position before an earlier one. The drive never looks back, so a path arriving
+below the cursor would be dropped. It waits on the paths before the next position and on nothing
+after it. An emitted row is otherwise a function of the store tile and the source tile. The driver decodes the source into `(path, item)` pairs
 (`decode_source_paths`), since an async source's domain arrives unordered and compacts as its
 consumed prefix is released.
 
@@ -2637,7 +2672,9 @@ Under rows the read produces the same shape per enclosing position: one history 
 against that row's own store, so a position that writes nothing resolves to the value its row
 began with rather than the previous row's last write. A row's positions at or below its frontier
 are decided, so the read states them complete beneath that row rather than waiting for the row
-to close.
+to close. A step in a row also states every row before it complete, at each level above,
+including the rows before the first key a list holds: the drive is sequential, so it has run them
+all.
 
 The trailing read of an accumulator, `final_read(history)`, is a `StoreFinalRead`: the key's
 value once the store has settled, sampled from the store rather than reduced from a stream, and

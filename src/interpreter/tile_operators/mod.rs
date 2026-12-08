@@ -2847,10 +2847,19 @@ pub(crate) mod test_helpers {
         }
     }
 
-    /// The projection guard naming the keys `[first, last]` of the outermost collection.
+    /// The projection guard naming the `UInt` keys `[first, last]` of the outermost collection,
+    /// a collection keyed by a counter such as a source's positions.
     pub(crate) fn keys_between(first: u64, last: u64) -> TileGuard {
         TileGuard::Function(FunctionGuard::Domain(Predicate::intervals(
             IntervalSet::from(Interval::closed(Value::UInt(first), Value::UInt(last))),
+        )))
+    }
+
+    /// The projection guard naming the list indices `[first, last]` of the outermost
+    /// collection, a list.
+    pub(crate) fn indices_between(first: u64, last: u64) -> TileGuard {
+        TileGuard::Function(FunctionGuard::Domain(Predicate::intervals(
+            IntervalSet::from(Interval::closed(Value::index(first), Value::index(last))),
         )))
     }
 
@@ -2860,14 +2869,28 @@ pub(crate) mod test_helpers {
         let domain_predicate = match (complete, values.len()) {
             (true, _) => Predicate::True,
             (false, 0) => Predicate::False,
-            (false, n) => Predicate::at_or_below(Value::UInt(n as u64 - 1)),
+            (false, n) => Predicate::intervals(IntervalSet::from(Interval::closed(
+                Value::index(0),
+                Value::index(n as u64 - 1),
+            ))),
         };
         Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts((0..values.len() as u64).collect())),
+            Tile::from_indices(0..values.len() as u64),
             Box::new(Tile::Scalar(ColumnValue::ints(values.to_vec()))),
             domain_predicate,
             BitSet::new(),
         )
+    }
+
+    /// The positions a key column holds, in row order: a counter's `UInt`s, or a list's indices.
+    pub(crate) fn key_positions(column: &Tile) -> Vec<u64> {
+        match column {
+            Tile::Scalar(ColumnValue::UInts(keys)) => keys.clone(),
+            Tile::Scalar(ColumnValue::Ints(_)) => (0..column.len())
+                .map(|row| column.index_at(row).as_position())
+                .collect(),
+            _ => panic!("a column of positions, got {column:?}"),
+        }
     }
 
     /// The `(position, value)` entries of a collection of integers keyed by position, in key
@@ -2883,14 +2906,12 @@ pub(crate) mod test_helpers {
         else {
             panic!("a collection, got {tile:?}");
         };
-        let (Tile::Scalar(ColumnValue::UInts(keys)), Tile::Scalar(ColumnValue::Ints(values))) =
-            (domain.as_ref(), codomain.as_ref())
-        else {
+        let keys = key_positions(domain);
+        let Tile::Scalar(ColumnValue::Ints(values)) = codomain.as_ref() else {
             panic!("positions to integers, got {tile:?}");
         };
         let mut entries: Vec<(u64, i64)> = keys
-            .iter()
-            .copied()
+            .into_iter()
             .zip(values.as_small().unwrap().iter().copied())
             .enumerate()
             .filter(|(row, _)| !deleted.contains(*row))
@@ -2913,10 +2934,10 @@ pub(crate) mod test_helpers {
             ),
         );
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::from_indices([0, 1]),
             Box::new(Tile::grouped(
                 vec![0, 3],
-                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 0, 1, 2])),
+                Tile::from_indices([0, 1, 2, 0, 1, 2]),
                 Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 1, 2, 10, 11, 12]))),
                 Predicate::True,
                 BitSet::new(),
@@ -2939,7 +2960,7 @@ pub(crate) mod test_helpers {
     /// a pull at a projection of paths as the whole of its answer cut to it
     /// ([`assert_conforms`]): one path, and paths of two rows.
     pub(crate) fn assert_conforms_beneath(make: impl Fn() -> std::sync::Arc<dyn TileOperator>) {
-        let point = |k: u64| Predicate::point(Value::UInt(k));
+        let point = |k: u64| Predicate::point(Value::index(k));
         for paths in [
             Predicate::qualified(point(0), point(1)),
             Predicate::qualified(point(0), point(2))
@@ -3169,6 +3190,17 @@ pub(crate) mod test_helpers {
         let values = keys.iter().map(|&key| key as i64).collect();
         Tile::data_function(
             Tile::from_uints(keys),
+            Box::new(Tile::Scalar(ColumnValue::ints(values))),
+            decided,
+            BitSet::new(),
+        )
+    }
+
+    /// [`int_column`] keyed by a list's indices.
+    pub(crate) fn int_list_column(indices: Vec<u64>, decided: Predicate) -> Tile {
+        let values = indices.iter().map(|&index| index as i64).collect();
+        Tile::data_function(
+            Tile::from_indices(indices),
             Box::new(Tile::Scalar(ColumnValue::ints(values))),
             decided,
             BitSet::new(),
@@ -3411,7 +3443,7 @@ pub(crate) mod test_helpers {
         use crate::interpreter::{BaseType, Extent, FunctionGuard, Position, Predicate, Value};
         use std::collections::HashMap;
         let tiling = full_store_tiling(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             HashMap::from([("acc".into(), Tiling::cells(Extent::Base(BaseType::Int)))]),
         );
         let mut engine = CommitEngine::unopened();
@@ -3458,11 +3490,8 @@ pub(crate) mod test_helpers {
     #[test]
     fn overlapping_store_pulls_can_straddle_the_final_watermark() {
         use crate::interpreter::commit_operator::{CommitEngine, full_store_tiling};
-        use crate::interpreter::{BaseType, Extent, Position, Predicate, Value};
-        let tiling = full_store_tiling(
-            Extent::Base(BaseType::UInt),
-            std::collections::HashMap::new(),
-        );
+        use crate::interpreter::{Extent, Position, Predicate, Value};
+        let tiling = full_store_tiling(Extent::UInt, std::collections::HashMap::new());
         let mut engine = CommitEngine::unopened();
         let mut step = |at| {
             engine.step(Position::new(Value::UInt(at)), None);
@@ -3561,18 +3590,18 @@ pub(crate) mod test_helpers {
         );
     }
 
-    /// A stream of `0..8` whose answer holds the keys `from..=to` and states `stated` complete.
+    /// A list of `0..8` whose answer holds the indices `from..=to` and states `stated` complete.
     fn answered(from: u64, to: u64, stated: (u64, u64)) -> (Tile, Tiling) {
         use crate::interpreter::{BaseType, ColumnValue, Extent, Predicate, Value};
         use bit_set::BitSet;
         let region = |first: u64, last: u64| {
             Predicate::intervals(IntervalSet::from(Interval::closed(
-                Value::UInt(first),
-                Value::UInt(last),
+                Value::index(first),
+                Value::index(last),
             )))
         };
         let tile = Tile::data_function(
-            Tile::from_uints((from..=to).collect()),
+            Tile::from_indices(from..=to),
             Box::new(Tile::Scalar(ColumnValue::ints(
                 (from..=to).map(|key| key as i64).collect(),
             ))),
@@ -3628,14 +3657,14 @@ pub(crate) mod test_helpers {
     /// again as it did passes.
     #[test]
     fn a_producer_asked_for_two_regions_in_turn_may_repeat_its_first_answer() {
-        use crate::interpreter::tile_operators::test_helpers::{ScriptedProducer, keys_between};
+        use crate::interpreter::tile_operators::test_helpers::{ScriptedProducer, indices_between};
         let (first, tiling) = answered(0, 3, (0, 3));
         let (producer, answer) = ScriptedProducer::new(first.clone(), tiling);
-        producer.get(keys_between(0, 3));
+        producer.get(indices_between(0, 3));
         *answer.write().unwrap_or_else(PoisonError::into_inner) = answered(4, 7, (4, 7)).0;
-        producer.get(keys_between(4, 7));
+        producer.get(indices_between(4, 7));
         *answer.write().unwrap_or_else(PoisonError::into_inner) = first;
-        producer.get(keys_between(0, 3));
+        producer.get(indices_between(0, 3));
     }
 
     /// An input that states a region complete, answers a pull of another region, and then
@@ -3645,14 +3674,14 @@ pub(crate) mod test_helpers {
     #[test]
     #[should_panic(expected = "withdrew completion")]
     fn a_producer_that_retracts_a_region_after_a_pull_of_another_is_reported() {
-        use crate::interpreter::tile_operators::test_helpers::{ScriptedProducer, keys_between};
+        use crate::interpreter::tile_operators::test_helpers::{ScriptedProducer, indices_between};
         let (first, tiling) = answered(0, 3, (0, 3));
         let (producer, answer) = ScriptedProducer::new(first, tiling);
-        producer.get(keys_between(0, 3));
+        producer.get(indices_between(0, 3));
         *answer.write().unwrap_or_else(PoisonError::into_inner) = answered(4, 7, (4, 7)).0;
-        producer.get(keys_between(4, 7));
+        producer.get(indices_between(4, 7));
         *answer.write().unwrap_or_else(PoisonError::into_inner) = answered(0, 3, (0, 1)).0;
-        producer.get(keys_between(0, 3));
+        producer.get(indices_between(0, 3));
     }
 
     #[test]
@@ -3704,13 +3733,13 @@ pub(crate) mod test_helpers {
         let (finished, released) = mpsc::channel();
         let producer = PausedSnapshot {
             base: ProducerBase::unowned(PausedSnapshot::alloc_id(), &tiling),
-            tile: RwLock::new(int_column(vec![0, 1], Predicate::True)),
+            tile: RwLock::new(int_list_column(vec![0, 1], Predicate::True)),
             pause_next_read: AtomicBool::new(true),
             entered,
             released: Mutex::new(released),
         };
-        let first = keys_between(0, 0);
-        let second = keys_between(1, 1);
+        let first = indices_between(0, 0);
+        let second = indices_between(1, 1);
         std::thread::scope(|scope| {
             let reader = scope.spawn(|| producer.get(first));
             started.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -3723,7 +3752,7 @@ pub(crate) mod test_helpers {
             let Tile::DataFunction { domain, .. } = answer else {
                 panic!("a collection snapshot")
             };
-            assert_eq!(domain, Box::new(Tile::Scalar(ColumnValue::UInts(vec![0]))));
+            assert_eq!(domain, Box::new(Tile::from_indices([0])));
         });
         assert!(producer.obsolete_guard().subsumes(&second));
         assert!(!producer.tile.read().unwrap().contains_guarded(&second));
@@ -3901,10 +3930,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "neither states complete")]
     fn compact_answer_refuses_an_unstated_unreleased_deleted_row() {
-        let tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        );
+        let tiling =
+            Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let mut answer = Tile::data_function(
             Tile::from_uints(vec![0, 1]),
             Box::new(Tile::from_ints(vec![10, 11])),
@@ -3917,7 +3944,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn release_authorization_survives_reordered_row_ends() {
-        use super::test_helpers::keys_between;
+        use super::test_helpers::indices_between;
         use crate::interpreter::CurryLevel;
 
         let tiling = Tiling::data_function(
@@ -3926,8 +3953,8 @@ mod tests {
         );
         let base = ProducerBase::unowned(0, &tiling);
         let inner = CurryLevel::new(1);
-        let end = inner.wrap_guard(keys_between(9, 10));
-        let first = inner.wrap_guard(keys_between(0, 0));
+        let end = inner.wrap_guard(indices_between(9, 10));
+        let first = inner.wrap_guard(indices_between(0, 0));
         base.authorize_release(&end);
         base.authorize_release(&first);
         // The input can receive the same two releases in the opposite order.
@@ -3938,7 +3965,7 @@ mod tests {
             "forwarding order preserves authorized releases"
         );
         assert!(
-            !allowed.subsumes(&inner.wrap_guard(keys_between(1, 1))),
+            !allowed.subsumes(&inner.wrap_guard(indices_between(1, 1))),
             "a row end never authorizes another live position"
         );
     }
@@ -3971,17 +3998,17 @@ mod tests {
 
     #[test]
     fn concurrent_reads_of_different_keys_can_restate_the_same_level_complete() {
-        use super::{overlapping_violation, test_helpers::int_column};
+        use super::{overlapping_violation, test_helpers::int_list_column};
         use crate::interpreter::Predicate;
         // A broad read includes 0 and 1; the narrow read returns only the value at 1.
         // Both carry the level's closure and both agree on the value they share.
-        let broad = int_column(vec![0, 1], Predicate::True);
-        let narrow = int_column(vec![1], Predicate::True);
+        let broad = int_list_column(vec![0, 1], Predicate::True);
+        let narrow = int_list_column(vec![1], Predicate::True);
         let tiling = Tiling::data_function(Extent::uint_range(2), int_tiling());
         let release = tiling.empty_guard();
         let mut common = broad.clone();
         let narrow_region = crate::interpreter::Projection::admitting(Predicate::point(
-            crate::interpreter::Value::UInt(1),
+            crate::interpreter::Value::index(1),
         ));
         common.restrict_to(&narrow_region, &tiling);
         assert!(
@@ -4024,7 +4051,7 @@ mod tests {
         };
         fn row(k: u64, value: Tile) -> Tile {
             Tile::data_function(
-                Tile::Scalar(ColumnValue::UInts(vec![k])),
+                Tile::from_indices(vec![k]),
                 Box::new(value),
                 Predicate::True,
                 Default::default(),
@@ -4075,13 +4102,13 @@ mod tests {
             ));
             let history = Projection::of_field(
                 "history",
-                Projection::admitting(Predicate::point(Value::UInt(3))),
+                Projection::admitting(Predicate::point(Value::index(3))),
             );
             (
                 tiling,
                 Projection::within(
                     CurryLevel::OUTERMOST,
-                    Predicate::point(Value::UInt(7)),
+                    Predicate::point(Value::index(7)),
                     history,
                 ),
             )
@@ -4191,7 +4218,7 @@ mod tests {
     #[test]
     #[cfg(debug_assertions)]
     fn a_read_recorded_after_release_uses_each_answers_release_snapshot() {
-        use super::test_helpers::int_column;
+        use super::test_helpers::int_list_column;
         use crate::interpreter::{CurryLevel, Predicate, Value};
         use std::sync::{
             Barrier,
@@ -4208,7 +4235,7 @@ mod tests {
             impl_producer_base!();
 
             fn get_impl(&self, _: TileGuard) -> Tile {
-                let mut tile = int_column(vec![1], Predicate::True);
+                let mut tile = int_list_column(vec![1], Predicate::True);
                 tile.remove_guarded(self.obsolete_guard());
                 tile.compact();
                 tile
@@ -4246,7 +4273,7 @@ mod tests {
             assert!(second.paths_at(CurryLevel::OUTERMOST).is_empty());
             assert_eq!(
                 first.join().unwrap().paths_at(CurryLevel::OUTERMOST),
-                [vec![Value::UInt(1)]]
+                [vec![Value::index(1)]]
             );
         });
     }
@@ -4272,10 +4299,10 @@ mod tests {
                     0 => {
                         self.entered.wait();
                         self.resume.wait();
-                        super::test_helpers::int_column(vec![], Predicate::False)
+                        super::test_helpers::int_list_column(vec![], Predicate::False)
                     }
-                    1 => super::test_helpers::int_column(vec![1], Predicate::True),
-                    _ => super::test_helpers::int_column(vec![], Predicate::True),
+                    1 => super::test_helpers::int_list_column(vec![1], Predicate::True),
+                    _ => super::test_helpers::int_list_column(vec![], Predicate::True),
                 }
             }
             fn release_impl(&self, _: TileGuard) {}
@@ -4297,7 +4324,7 @@ mod tests {
             producer.entered.wait();
             assert_eq!(
                 pull().paths_at(crate::interpreter::CurryLevel::OUTERMOST),
-                vec![vec![Value::UInt(1)]]
+                vec![vec![Value::index(1)]]
             );
             producer.resume.wait();
             old.join().unwrap();
@@ -4374,7 +4401,7 @@ mod tests {
         use crate::interpreter::{Predicate, Value};
         let (deepening, tiling) = deepening();
         let outermost =
-            TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(0))));
+            TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::index(0))));
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             deepening.get(outermost.clone())
         }));
@@ -4900,6 +4927,6 @@ pub(crate) fn keys_have_order(extent: &Extent) -> bool {
         Extent::Record(fields) => fields.values().all(keys_have_order),
         Extent::Union(arms) => arms.values().all(keys_have_order),
         Extent::Restricted { base, .. } => keys_have_order(base),
-        Extent::Base(_) | Extent::UIntRange(_) | Extent::DataSourceDomain(_) => true,
+        Extent::Base(_) | Extent::UInt | Extent::UIntRange(_) | Extent::DataSourceDomain(_) => true,
     }
 }

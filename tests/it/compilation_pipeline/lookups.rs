@@ -4,108 +4,80 @@ use super::helpers::{check_compile_error, check_scalar};
 
 use cambra::interpreter::Value;
 
-/// `int_to_uint`'s result is refined by `int_eq_uint` to equal its argument, so the solver
-/// proves two conversions of one `Int` equal. CHL has no `UInt` literal, so the bound is a name.
-#[test]
-fn int_to_uint_result_equals_its_argument() {
-    check_scalar(
-        indoc! {r#"
-z = int_to_uint(1)
-y: {UInt where _ == z} = int_to_uint(1)
-y == z
-        "#},
-        Value::Bool(true),
-    )
-}
-
-#[test]
-fn int_to_uint_of_a_different_int_is_not_equal() {
-    check_compile_error(
-        indoc! {r#"
-z = int_to_uint(1)
-y: {UInt where _ == z} = int_to_uint(2)
-y
-        "#},
-        "Annotation mismatch",
-    )
-}
-
-#[test]
-fn int_to_uint_takes_an_int() {
-    check_compile_error("int_to_uint(\"one\")", "Type mismatch")
-}
-
-#[test]
-fn int_to_uint_takes_one_argument() {
-    check_compile_error(
-        "int_to_uint(1, 2)",
-        "`int_to_uint` takes exactly one argument",
-    )
-}
-
-/// No `UInt` equals a negative `Int`, so the conversion stops execution rather than produce a
-/// value its refinement does not admit.
-#[test]
-#[should_panic(expected = "int_to_uint applied to the negative Int -1")]
-fn int_to_uint_of_a_negative_int_panics() {
-    check_scalar("int_to_uint(0 - 1)", Value::UInt(0))
-}
-
-/// No `UInt` equals an `Int` above `u64::MAX` either.
-#[test]
-#[should_panic(expected = "int_to_uint applied to the Int 18446744073709551616, above u64::MAX")]
-fn int_to_uint_past_the_largest_uint_panics() {
-    check_scalar("int_to_uint(2 ** 64)", Value::UInt(0))
-}
-
-/// A checked lookup's key is bounded by the range's base, `UInt`, so a key inside the range
+/// A checked lookup's key is bounded by the range's base, `Int`, so a key inside the range
 /// answers `some`.
 #[test]
 fn list_lookup_checked_some() {
     check_scalar(
         indoc! {r#"
 xs = [1,2,3]
-xs[int_to_uint(1)] == Option::some(2)
+xs[1] == Option::some(2)
         "#},
         Value::Bool(true),
     )
 }
 
-/// A key outside the range types as a `UInt` and answers `none`.
+/// A key past the range is an `Int` and answers `none`.
+#[test]
+fn list_lookup_checked_past_the_end() {
+    check_scalar(
+        indoc! {r#"
+xs = [1,2,3]
+xs[3] == Option::none
+        "#},
+        Value::Bool(true),
+    )
+}
+
+/// A negative key indexes no list, so it answers `none`.
 #[test]
 fn list_lookup_checked_negative() {
     check_scalar(
         indoc! {r#"
 xs = [1,2,3]
-xs[int_to_uint(3)] == Option::none
+xs[0 - 1] == Option::none
         "#},
         Value::Bool(true),
     )
 }
 
-/// The key's refinement entails the bound `__elem < 3`, so `{UInt | …} <: 0..3` holds.
+/// The key's refinement entails the bound `0 <= __elem and __elem < 3`, so `{Int | …} <: 0..3`
+/// holds.
 #[test]
 fn list_lookup_proven() {
     check_scalar(
         indoc! {r#"
 xs = [1,2,3]
-xs[int_to_uint(1)]! == 2
+xs[1]! == 2
         "#},
         Value::Bool(true),
     )
 }
 
 /// The key's refinement refutes the bound, so the unwrap, which handles no `Option::none`, is
-/// rejected. The key's type is `int_to_uint`'s result at the argument `5`.
+/// rejected.
 #[test]
 fn list_lookup_rejected() {
     check_compile_error(
         indoc! {r#"
 xs = [1,2,3]
-xs[int_to_uint(5)]! == 2
+xs[5]! == 2
         "#},
-        "Type mismatch for a value read with no case for `Option::none`: expected {UInt where \
-         _ < 3}, found {UInt where 5 == _}",
+        "Type mismatch for a value read with no case for `Option::none`: expected {Int where _ >= \
+         0 and _ < 3}, found {Int where _ == 5}",
+    )
+}
+
+/// A negative key refutes the bound's lower half.
+#[test]
+fn list_lookup_rejected_negative() {
+    check_compile_error(
+        indoc! {r#"
+xs = [1,2,3]
+xs[0 - 1]! == 2
+        "#},
+        "Type mismatch for a value read with no case for `Option::none`: expected {Int where _ >= \
+         0 and _ < 3}",
     )
 }
 
@@ -116,7 +88,7 @@ fn deferred_checked_lookup_at_an_unannotated_collection_parameter() {
             def lookup(c, k):
                 c[k]
             out = test_sink()
-            out << (lookup([1, 2], int_to_uint(1)) == Option::some(2))
+            out << (lookup([1, 2], 1) == Option::some(2))
         "#},
         "[(): true]",
     );
@@ -142,10 +114,10 @@ fn deferred_checked_lookup_does_not_pin_a_later_write() {
     super::helpers::check_sink(
         indoc! {r#"
             xs := [1]
-            old = xs[int_to_uint(0)]
+            old = xs[0]
             xs := [2]
             out = test_sink()
-            out << old.unwrap_or(0) + xs[int_to_uint(0)].unwrap_or(0)
+            out << old.unwrap_or(0) + xs[0].unwrap_or(0)
         "#},
         "[(): 3]",
     );
@@ -180,7 +152,7 @@ fn deferred_checked_lookup_into_an_abstract_list() {
     super::helpers::check_sink(
         indoc! {r#"
             def lookup(xs: List(Int)):
-                xs[int_to_uint(1)]
+                xs[1]
             out = test_sink()
             out << (lookup(box([1, 2])) == Option::some(2))
         "#},
@@ -237,7 +209,7 @@ fn deferred_checked_lookup_through_a_nominal_instance() {
                     c.extract()
             out = test_sink()
             w = Wrapped::new(box([4, 5]))
-            out << (w[int_to_uint(1)] == Option::some(5))
+            out << (w[1] == Option::some(5))
         "#},
         "[(): true]",
     );
@@ -254,7 +226,7 @@ fn a_proven_lookup_through_a_nominal_instance() {
                 def values(c):
                     c.extract()
             w = Pair::new([4, 5])
-            w[int_to_uint(1)]!
+            w[1]!
         "#},
         Value::int(5),
     );
@@ -293,7 +265,7 @@ fn deferred_checked_lookup_requires_comparable_positions() {
     check_compile_error(
         indoc! {r#"
             def lookup(c: Collection(Int)):
-                c[int_to_uint(0)]
+                c[0]
             lookup(box([1, 2]))
         "#},
         "Cannot look up a key in Collection(Int): its positions are not known to be comparable \
@@ -308,7 +280,7 @@ fn deferred_checked_lookup_rejects_concatenated_collections() {
     check_compile_error(
         indoc! {r#"
             c = [1, 2] ++ [3, 4]
-            c[int_to_uint(0)]
+            c[0]
         "#},
         "Cannot look up a key in a concatenation: its positions are tagged with the part they \
          come from, so no key compares with them",
@@ -322,7 +294,7 @@ fn proven_lookup_can_return_a_collection() {
         indoc! {r#"
             xss = [[1, 2], [3, 4]]
             out = test_sink()
-            out << xss[int_to_uint(1)]![int_to_uint(0)]!
+            out << xss[1]![0]!
         "#},
         "[(): 3]",
     );
@@ -333,12 +305,12 @@ fn proven_lookup_can_return_a_collection() {
 #[case::of_a_bound_list(indoc! {r#"
     def go():
         r = [4, 5]
-        r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+        r[0]! * 10 + r[1]!
     go()
 "#}, 45)]
 #[case::of_a_parameter(indoc! {r#"
     def go(r):
-        r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+        r[0]! * 10 + r[1]!
     go([4, 5])
 "#}, 45)]
 fn a_proven_lookup_in_a_function(#[case] program: &str, #[case] expected: i64) {
@@ -352,7 +324,7 @@ fn lookup_membership_nested_ordinary_unwrap() {
         indoc! {r#"
             xss = [[1, 2], [3, 4]]
             out = test_sink()
-            out << ((xss[int_to_uint(1)])![int_to_uint(0)])!
+            out << ((xss[1])![0])!
         "#},
         "[(): 3]",
     );
@@ -371,9 +343,9 @@ fn checked_lookup_matches_a_collection_payload() {
 
             xs = [[1, 2], [3, 4]]
             out = test_sink()
-            out << [read(xs, int_to_uint(k)) for k in [1, 9]]
+            out << [read(xs, k) for k in [1, 9, -1]]
         "#},
-        "[(): [7, -1]]",
+        "[(): [7, -1, -1]]",
     );
 }
 
@@ -389,7 +361,7 @@ fn checked_lookup_matches_a_record_with_a_collection_field() {
                     case Option::none:
                         0
             out = test_sink()
-            out << read(int_to_uint(1))
+            out << read(1)
         "#},
         "[(): 18]",
     );
@@ -408,7 +380,7 @@ fn checked_lookup_returns_the_collection_at_each_pairs_key() {
 
             matrices = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]
             out = test_sink()
-            out << [read(m, int_to_uint(1)) for m in matrices]
+            out << [read(m, 1) for m in matrices]
         "#},
         "[(): [7, 15]]",
     );
@@ -484,6 +456,9 @@ fn a_checked_lookup_answers_a_boxed_value(#[case] comparison: &str, #[case] expe
 #[case::record("(a=1, b=[2, 3]) == (a=1, b=[2, 3])", true)]
 #[case::boxed("box([1, 2]) == box([1, 2])", true)]
 #[case::mixed("box([1, 2]) == [1, 2]", true)]
+#[case::list_and_map("[1, 2] == map([0: 1, 1: 2])", true)]
+#[case::list_and_shifted_map("[1, 2] == map([1: 1, 2: 2])", false)]
+#[case::list_key_of_a_map("map([box([1]): 10])[box(map([0: 1]))] == Option::some(10)", true)]
 #[case::generic(indoc! {r#"
     def eq(a, b):
         a == b
@@ -692,7 +667,7 @@ fn lookup_membership_unwraps_a_known_list_position() {
     check_scalar(
         indoc! {r#"
             xs = [1,2,3]
-            answer = xs[int_to_uint(1)]
+            answer = xs[1]
             answer!
         "#},
         Value::int(2),
@@ -704,7 +679,7 @@ fn lookup_membership_rejects_an_absent_list_position() {
     check_compile_error(
         indoc! {r#"
             xs = [1,2,3]
-            answer = xs[int_to_uint(5)]
+            answer = xs[5]
             answer!
         "#},
         "Type mismatch",
@@ -717,7 +692,7 @@ fn lookup_membership_unwrap_bounds_a_lambda_key() {
         indoc! {r#"
             xs = [1, 2, 3]
             f = \i -> (xs[i])!
-            f(int_to_uint(1))
+            f(1)
         "#},
         Value::int(2),
     );
@@ -729,7 +704,7 @@ fn lookup_membership_unwrap_rejects_an_absent_lambda_key() {
         indoc! {r#"
             xs = [1, 2, 3]
             f = \i -> (xs[i])!
-            f(int_to_uint(5))
+            f(5)
         "#},
         "Type mismatch",
     );
@@ -741,7 +716,7 @@ fn lookup_membership_unwraps_a_mutable_list_lookup() {
         indoc! {r#"
             xs := [1, 2, 3]
             out = test_sink()
-            out << (xs[int_to_uint(1)])!
+            out << (xs[1])!
         "#},
         "[(): 2]",
     );
@@ -753,7 +728,7 @@ fn lookup_membership_unwraps_a_nested_collection() {
         indoc! {r#"
             xss = [[1, 2], [3, 4]]
             out = test_sink()
-            out << sum((xss[int_to_uint(1)])!)
+            out << sum((xss[1])!)
         "#},
         "[(): 7]",
     );
@@ -763,34 +738,29 @@ fn lookup_membership_unwraps_a_nested_collection() {
 fn lookup_membership_guard_unwrap() {
     check_scalar(
         indoc! {r#"
-            def f(xs: List(Int), k: UInt):
+            def f(xs: List(Int), k: Int):
                 r = xs[k]
                 match r:
                     case Option::some(_): r!
                     case Option::none: 0
-            f(box([1, 2, 3]), int_to_uint(1))
+            f(box([1, 2, 3]), 1)
         "#},
         Value::int(2),
     );
 }
 
-/// A guard bounding the key proves the lookup in its true arm, whether it is written in the
-/// conditional, bound to a name first, or stated of the `Int` the key is converted from.
+/// A guard bounding the key on both sides proves the lookup in its true arm, whether it is
+/// written in the conditional or bound to a name first.
 #[rstest::rstest]
 #[case::in_the_conditional(indoc! {r#"
-    def get(k: UInt):
-        xs[k]! if k < int_to_uint(3) else 0
-    get(int_to_uint(1))
+    def get(k: Int):
+        xs[k]! if 0 <= k and k < 3 else 0
+    get(1)
 "#})]
 #[case::bound_to_a_name(indoc! {r#"
-    def get(k: UInt):
-        ok = k < int_to_uint(3)
-        xs[k]! if ok else 0
-    get(int_to_uint(1))
-"#})]
-#[case::of_a_converted_key(indoc! {r#"
     def get(k: Int):
-        xs[int_to_uint(k)]! if k < 3 else 0
+        ok = 0 <= k and k < 3
+        xs[k]! if ok else 0
     get(1)
 "#})]
 fn lookup_membership_uses_a_range_guard(#[case] code: &str) {
@@ -803,28 +773,33 @@ fn lookup_membership_uses_a_range_guard(#[case] code: &str) {
 /// A guard supplies a fact only to its own arm, and only when it is a term
 /// (`src/ccl/design/collections.md`, "Which guards supply a fact"). An `else` arm is not given
 /// the negation of the guard before it, and `r.is_none()` in a guard is a call to the method's
-/// function, not a term, so none of these proves its unwrap.
+/// function, not a term, so none of these proves its unwrap. Nor does an upper bound alone: a
+/// list's keys are at least 0, and the key is any `Int`.
 #[rstest::rstest]
 #[case::negated_into_the_else_arm(indoc! {r#"
-    def get(k: UInt):
-        0 if k >= int_to_uint(3) else xs[k]!
+    def get(k: Int):
+        0 if k < 0 or k >= 3 else xs[k]!
 "#})]
 #[case::a_bound_result_tested_by_a_method(indoc! {r#"
-    def get(k: UInt):
+    def get(k: Int):
         r = xs[k]
         r! if not r.is_none() else 0
 "#})]
 #[case::the_lookup_tested_by_a_method(indoc! {r#"
-    def get(k: UInt):
+    def get(k: Int):
         xs[k]! if not xs[k].is_none() else 0
+"#})]
+#[case::an_upper_bound_alone(indoc! {r#"
+    def get(k: Int):
+        xs[k]! if k < 3 else 0
 "#})]
 fn a_guard_that_is_not_a_fact_of_its_arm_leaves_the_unwrap_unproven(#[case] get: &str) {
     let program = formatdoc! {"
         xs = [1, 2, 3]
         {get}
-        get(int_to_uint(1))
+        get(1)
     "};
-    check_compile_error(&program, "expected {UInt where _ < 3}, found UInt");
+    check_compile_error(&program, "expected {Int where _ >= 0 and _ < 3}, found Int");
 }
 
 /// A proven lookup into a map bound to a name, as an element of a list literal: 10 + 5. Inlining
@@ -864,22 +839,6 @@ fn a_rejected_unwrap_names_the_domain_at_the_key_s_type() {
             get(3)
         "#},
         "expected {Int where _ in [1, 2]}, found Int",
-    );
-}
-
-/// The guard `k < 3` proves the lookup at `int_to_uint(k)` for every `k` the conversion accepts,
-/// and the conversion faults on a negative one.
-#[test]
-#[should_panic(expected = "int_to_uint applied to the negative Int -1")]
-fn a_range_guard_on_a_converted_key_leaves_the_conversion_s_fault() {
-    check_scalar(
-        indoc! {r#"
-            xs = [1, 2, 3]
-            def get(k: Int):
-                xs[int_to_uint(k)]! if k < 3 else 0
-            get(-1)
-        "#},
-        Value::int(0),
     );
 }
 
@@ -959,9 +918,9 @@ fn lookup_membership_rejects_a_guard_that_includes_an_absent_key() {
     check_compile_error(
         indoc! {r#"
             xs = [1, 2, 3]
-            def get(k: UInt):
-                xs[k]! if k <= int_to_uint(3) else 0
-            get(int_to_uint(3))
+            def get(k: Int):
+                xs[k]! if 0 <= k and k <= 3 else 0
+            get(3)
         "#},
         "Type mismatch",
     );
@@ -1084,9 +1043,9 @@ fn lookup_membership_does_not_use_a_guard_in_the_other_arm() {
     check_compile_error(
         indoc! {r#"
             xs = [1, 2, 3]
-            def get(k: UInt):
-                0 if k < int_to_uint(3) else xs[k]!
-            get(int_to_uint(3))
+            def get(k: Int):
+                0 if 0 <= k and k < 3 else xs[k]!
+            get(3)
         "#},
         "Type mismatch",
     );
@@ -1097,9 +1056,9 @@ fn lookup_membership_checks_the_value_after_a_write_inside_a_guarded_arm() {
     check_compile_error(
         indoc! {r#"
             xs = [1, 2, 3]
-            k := int_to_uint(1)
-            if k < int_to_uint(3):
-                k := int_to_uint(3)
+            k := 1
+            if k < 3:
+                k := 3
                 xs[k]!
             else:
                 0
@@ -1113,7 +1072,7 @@ fn lookup_absence_proof() {
     check_scalar(
         indoc! {r#"
             xs = [1, 2, 3]
-            k = int_to_uint(3)
+            k = 3
             r: {Option(Int) where _.is_none()} = xs[k]
             r.is_none()
         "#},
@@ -1126,7 +1085,7 @@ fn lookup_absence_rejects_present_key() {
     check_compile_error(
         indoc! {r#"
             xs = [1, 2, 3]
-            k = int_to_uint(1)
+            k = 1
             r: {Option(Int) where _.is_none()} = xs[k]
             r.is_none()
         "#},
@@ -1139,7 +1098,7 @@ fn lookup_membership_as_map_key() {
     check_scalar(
         indoc! {r#"
         xs = [1, 2]
-        k = xs[int_to_uint(0)]
+        k = xs[0]
         m = map([(k, 10) for _ in [1]])
         m[Option::some(1)] == Option::some(10)
     "#},
@@ -1152,7 +1111,7 @@ fn lookup_membership_nested_option() {
     check_scalar(
         indoc! {r#"
         xs = [1, 2]
-        a = xs[int_to_uint(0)]
+        a = xs[0]
         Option::some(a) == Option::some(Option::some(1))
     "#},
         Value::Bool(true),
@@ -1164,10 +1123,10 @@ fn option_identity_does_not_pin_later_record_write() {
     super::helpers::check_sink(
         indoc! {r#"
             xs := [(a=1, b=2), (a=2, b=3)]
-            old = (xs[int_to_uint(0)])!.a
+            old = (xs[0])!.a
             xs := [(a=3), (a=4)]
             out = test_sink()
-            out << old + (xs[int_to_uint(0)])!.a
+            out << old + (xs[0])!.a
         "#},
         "[(): 4]",
     );

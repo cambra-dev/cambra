@@ -595,7 +595,7 @@ fn run_targets(
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .element_extent()
-            != Extent::Base(BaseType::UInt)
+            != Extent::UInt
     }) {
         unplace(&planner.placements, targets);
         return Err(Refused("an external source must use UInt positions".into()));
@@ -891,12 +891,12 @@ pub(super) fn pushes_of(output: &Tiling) -> Vec<Projection> {
         Some(match extent {
             Extent::Base(base) => vec![match base {
                 BaseType::Int => Value::Int(Int::ZERO),
-                BaseType::UInt => Value::UInt(0),
                 BaseType::String => Value::String(SmolStr::default()),
                 BaseType::Bool => Value::Bool(false),
                 BaseType::Unit => Value::Unit,
             }],
-            Extent::UIntRange(_) | Extent::DataSourceDomain(_) => vec![Value::UInt(0)],
+            Extent::UInt | Extent::DataSourceDomain(_) => vec![Value::UInt(0)],
+            Extent::UIntRange(_) => vec![Value::index(0)],
             Extent::Record(fields) => {
                 let mut record = HashMap::new();
                 for (name, extent) in fields {
@@ -1631,10 +1631,7 @@ mod tests {
     #[test]
     fn concurrent_publications_of_the_same_region_close_after_the_last_landing() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
-        let rows = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        );
+        let rows = Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
         let reader = PipelineId(1);
         let source = PipelineId(0);
@@ -1673,7 +1670,7 @@ mod tests {
     fn outputs_close_independently_after_the_last_landing() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
         let scalar = Tiling::cells(Extent::Base(BaseType::Int));
-        let rows = Tiling::data_function(Extent::Base(BaseType::UInt), scalar.clone());
+        let rows = Tiling::data_function(Extent::UInt, scalar.clone());
         let d = with_outputs(
             vec![vec![], vec![0], vec![0]],
             &[output(1, rows.clone()), output(2, scalar.clone())],
@@ -1739,7 +1736,7 @@ mod tests {
     fn released_positions_close_without_an_extra_delivery() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
         let scalar = Tiling::cells(Extent::Base(BaseType::Int));
-        let rows = Tiling::data_function(Extent::Base(BaseType::UInt), scalar.clone());
+        let rows = Tiling::data_function(Extent::UInt, scalar.clone());
         let d = with_outputs(
             vec![vec![], vec![0], vec![0]],
             &[output(1, rows.clone()), output(2, scalar)],
@@ -1798,10 +1795,7 @@ mod tests {
 
     #[test]
     fn an_output_cuts_a_sparse_publication_at_held_keys() {
-        let rows = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        );
+        let rows = Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
         let mut pushes = d.pushes(PipelineId(0));
         pushes.publish(0, &rows.universal_guard(), |g, n| {
@@ -1895,7 +1889,7 @@ mod tests {
 
         let int = Extent::Base(BaseType::Int);
         let pair = Tiling::tuple(&[Tiling::cells(int.clone()), Tiling::cells(int.clone())]);
-        let tiling = Tiling::data_function(Extent::Base(BaseType::UInt), pair.clone());
+        let tiling = Tiling::data_function(Extent::UInt, pair.clone());
         let data = Tile::data_function(
             Tile::from_uints(vec![7, 8]),
             Box::new(Tile::tuple(vec![
@@ -1971,7 +1965,7 @@ mod tests {
             Arc::new(Constant::new(Value::int(42), int)),
             Arc::new(Constant::collection(
                 Tile::data_function(
-                    Tile::from_uints(vec![]),
+                    Tile::from_indices(vec![]),
                     Box::new(Tile::from_ints(vec![])),
                     Predicate::True,
                     Default::default(),
@@ -2109,7 +2103,7 @@ mod tests {
         assert!(arrivals[0].morsels[0].is_universal());
         // The range ends at 4, so the final cut holds only the last key.
         let cuts = [(0, 1), (2, 3), (4, 4)].map(|(first, last)| {
-            let keys = Interval::closed(Value::UInt(first), Value::UInt(last));
+            let keys = Interval::closed(Value::index(first), Value::index(last));
             TileGuard::Function(FunctionGuard::Domain(Predicate::intervals(
                 IntervalSet::from(keys),
             )))
@@ -2131,7 +2125,7 @@ mod tests {
         };
         let sparse = Arc::new(Constant::collection(
             Tile::data_function(
-                Tile::from_uints(vec![1, 2, 20, 21, 60]),
+                Tile::from_indices(vec![1, 2, 20, 21, 60]),
                 Box::new(Tile::from_ints(vec![1, 2, 3, 4, 5])),
                 Predicate::True,
                 Default::default(),
@@ -2178,7 +2172,7 @@ mod tests {
                 } else {
                     crate::interpreter::tile_operators::split_before(
                         &Predicate::True,
-                        &cuts.map(Value::UInt),
+                        &cuts.map(Value::index),
                         &input.domain_extent().unwrap(),
                     )
                     .into_iter()
@@ -2198,7 +2192,7 @@ mod tests {
     #[test]
     fn a_later_cut_can_revisit_an_earlier_outer_row() {
         fn row(key: u64) -> Projection {
-            Projection::admitting(Predicate::point(Value::UInt(key)))
+            Projection::admitting(Predicate::point(Value::index(key)))
         }
 
         struct RemapLast(Entry, u64);
@@ -2235,8 +2229,9 @@ mod tests {
         );
         let id = PipelineId(0);
         let consumer: SharedConsumer = Arc::new(Entry::new(id, input));
-        let pieces = [0, 1]
-            .map(|key| Projection::keys_at(CurryLevel::new(1), Predicate::point(Value::UInt(key))));
+        let pieces = [0, 1].map(|key| {
+            Projection::keys_at(CurryLevel::new(1), Predicate::point(Value::index(key)))
+        });
         assert!(!lands_as_morsels(&consumer, id, &pieces));
     }
 
@@ -2291,7 +2286,7 @@ mod tests {
         let keys = |values: &[u64]| {
             TileGuard::Function(FunctionGuard::Domain(
                 values.iter().fold(Predicate::False, |keys, &value| {
-                    keys.union(&Predicate::point(Value::UInt(value)))
+                    keys.union(&Predicate::point(Value::index(value)))
                 }),
             ))
         };

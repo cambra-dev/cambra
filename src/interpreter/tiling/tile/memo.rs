@@ -1592,7 +1592,7 @@ mod tests {
     }
 
     fn keyed(values: Tiling) -> Tiling {
-        Tiling::data_function(Extent::Base(crate::interpreter::BaseType::UInt), values)
+        Tiling::data_function(Extent::UInt, values)
     }
 
     fn integer() -> Tiling {
@@ -1603,7 +1603,12 @@ mod tests {
     #[test]
     #[should_panic(expected = "release requires every complete collection-valued path")]
     fn stated_release_rejects_an_unstated_complete_row() {
-        let mut tile = super::super::tests::part_of_row_zero(0, Predicate::True, true);
+        let mut tile = super::super::tests::part_of_row_zero(
+            Tile::from_uints(vec![0]),
+            0,
+            Predicate::True,
+            true,
+        );
         tile.remove_guarded_stated(TileGuard::Function(FunctionGuard::Domain(Predicate::True)));
     }
 
@@ -1614,13 +1619,19 @@ mod tests {
         use intervalsets::Interval;
 
         let first = Predicate::point(Value::UInt(0));
-        let mut delivery = part_of_row_zero(0, first.clone(), true);
-        delivery.merge(part_of_row_zero(1, Predicate::True.minus(&first), false));
-        assert!(delivery.complete_keys().contains(&Value::UInt(0)));
-        assert!(!delivery.level_statement().contains(&Value::UInt(0)));
+        let row = || Tile::from_indices([0]);
+        let mut delivery = part_of_row_zero(row(), 0, first.clone(), true);
+        delivery.merge(part_of_row_zero(
+            row(),
+            1,
+            Predicate::True.minus(&first),
+            false,
+        ));
+        assert!(delivery.complete_keys().contains(&Value::index(0)));
+        assert!(!delivery.level_statement().contains(&Value::index(0)));
 
         let int = Tiling::cells(Extent::Base(BaseType::Int));
-        let items = Tiling::data_function(Extent::Base(BaseType::UInt), int.clone());
+        let items = Tiling::data_function(Extent::UInt, int.clone());
         let ty = Tiling::data_function(
             Extent::UIntRange(Interval::closed(0, 0).into()),
             Tiling::Record([("k".into(), int), ("items".into(), items)].into()),
@@ -1682,6 +1693,9 @@ mod tests {
         } else {
             keyed(record)
         };
+        // A finite domain of rows is a list's, keyed by its indices; an open one is a source's.
+        let rows = ty.domain_extent().expect("a collection of rows");
+        let row_key = rows.position(0);
         let row = |items: &[u64], items_stated: Predicate, row_stated: Predicate| {
             let record = Tile::record(
                 [
@@ -1694,7 +1708,7 @@ mod tests {
                             Box::new(Tile::Scalar(ColumnValue::ints(
                                 items.iter().map(|&i| i as i64).collect(),
                             ))),
-                            Predicate::qualified(Predicate::point(Value::UInt(0)), items_stated),
+                            Predicate::qualified(Predicate::point(row_key.clone()), items_stated),
                             BitSet::new(),
                         ),
                     ),
@@ -1702,13 +1716,13 @@ mod tests {
                 .into(),
             );
             Tile::data_function(
-                Tile::from_uints(vec![0]),
+                Tile::from_values(vec![row_key.clone()], &rows),
                 Box::new(record),
                 row_stated,
                 BitSet::new(),
             )
         };
-        let key = Predicate::point(Value::UInt(0));
+        let key = Predicate::point(row_key.clone());
         let whole_row = Projection::keys_at(CurryLevel::OUTERMOST, key.clone());
         let first = Predicate::from_column_value(&Tile::from_uints(vec![0, 1, 2, 3]));
         let rest = Predicate::True.minus(&Predicate::below(Value::UInt(4)));
@@ -1762,9 +1776,12 @@ mod tests {
         whole.remove_guarded(release);
         for tile in [&mut parts, &mut whole] {
             tile.compact();
-            assert_eq!(tile.paths_at(CurryLevel::OUTERMOST), [vec![Value::UInt(0)]]);
+            assert_eq!(
+                tile.paths_at(CurryLevel::OUTERMOST),
+                [vec![row_key.clone()]]
+            );
         }
-        assert!(parts.level_statement().contains(&Value::UInt(0)));
+        assert!(parts.level_statement().contains(&row_key));
         assert_eq!(parts.level_statement(), whole.level_statement());
         let (parts_guard, whole_guard) = (parts.to_guard(), whole.to_guard());
         assert!(
@@ -2075,7 +2092,7 @@ mod tests {
             Tile::from_uints(vec![9, 7, 12, 16]),
             Box::new(Tile::grouped(
                 vec![0, 2, 3, 4],
-                Tile::from_uints(vec![0, 1, 0, 0, 0]),
+                Tile::from_indices(vec![0, 1, 0, 0, 0]),
                 Box::new(Tile::Scalar(ColumnValue::ints(vec![90, 91, 70, 120, 160]))),
                 Predicate::False,
                 BitSet::new(),
@@ -2100,7 +2117,7 @@ mod tests {
         };
         *domain_predicate = Predicate::qualified(
             Predicate::from_column_value(&Tile::from_uints(vec![7, 12])),
-            Predicate::point(Value::UInt(1)),
+            Predicate::point(Value::index(1)),
         );
         let delta = cache.append_unreleased(absent.clone(), &Projection::Everything, &ty);
         assert!(initial.intersect(&delta).is_empty());
@@ -2134,7 +2151,12 @@ mod tests {
         let mut published = ty.empty_guard();
         for day_key in [3, 4] {
             let mut day = ints(&[day_key], &[]);
-            let mut items = ints(&[0], &[]);
+            let mut items = Tile::data_function(
+                Tile::from_indices([0]),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![]))),
+                Predicate::False,
+                BitSet::new(),
+            );
             *items.deepest_values_mut() = record.clone();
             *day.deepest_values_mut() = items;
             published =
@@ -2149,14 +2171,14 @@ mod tests {
         else {
             unreachable!()
         };
-        *domain_predicate = Predicate::exactly(&[Value::UInt(3), Value::UInt(1)]);
+        *domain_predicate = Predicate::exactly(&[Value::UInt(3), Value::index(1)]);
         let end = cache.append_unreleased(absent.clone(), &Projection::Everything, &ty);
         let day = Projection::admitting(Predicate::point(Value::UInt(3))).guard(&ty);
         assert!(cache.level_statement().contains(&Value::UInt(3)));
         assert!(!cache.level_statement().contains(&Value::UInt(4)));
         let expected = Projection::of(&day)
             .unwrap()
-            .minus(&Projection::of_path(&[Value::UInt(3), Value::UInt(0)]));
+            .minus(&Projection::of_path(&[Value::UInt(3), Value::index(0)]));
         let actual = Projection::of(&end).unwrap();
         assert_eq!(
             expected.minus(&actual),
@@ -2503,15 +2525,15 @@ mod tests {
             Tiling::data_function(Extent::uint_range(3), integer()),
         );
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::from_indices(vec![0, 1]),
             Box::new(Tile::grouped(
                 vec![0, 1],
-                Tile::Scalar(ColumnValue::UInts(vec![0, 0])),
+                Tile::from_indices(vec![0, 0]),
                 Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 11]))),
-                Predicate::qualified(Predicate::point(Value::UInt(1)), Predicate::True),
+                Predicate::qualified(Predicate::point(Value::index(1)), Predicate::True),
                 Default::default(),
             )),
-            Predicate::point(Value::UInt(0)),
+            Predicate::point(Value::index(0)),
             Default::default(),
         );
         assert_eq!(position_closure(&tile, &tiling), Some(Predicate::True));
@@ -2529,8 +2551,7 @@ mod tests {
         else {
             unreachable!()
         };
-        *domain_predicate =
-            Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![0, 1])));
+        *domain_predicate = Predicate::from_column_value(&Tile::from_indices(vec![0, 1]));
         let delta = cache.append_unreleased(absent.clone(), &Projection::Everything, &ty);
         assert!(cache.values_at(leaf).level_statement().is_true());
         assert_eq!(Projection::of(&delta).unwrap(), Projection::Everything);
@@ -2553,7 +2574,7 @@ mod tests {
         let column = |starts, keys, values| {
             Tile::grouped(
                 starts,
-                Tile::Scalar(ColumnValue::UInts(keys)),
+                Tile::from_indices(keys),
                 Box::new(values),
                 Predicate::False,
                 Default::default(),
@@ -2569,16 +2590,18 @@ mod tests {
                 Tile::Scalar(ColumnValue::ints(vec![70, 71, 90])),
             ),
         );
-        let batch = column(
+        let batch = Tile::grouped(
             vec![0],
-            vec![7, 9],
-            Tile::record(
+            Tile::from_uints(vec![7, 9]),
+            Box::new(Tile::record(
                 [
                     ("id".into(), Tile::Scalar(ColumnValue::ints(vec![7, 9]))),
                     ("history".into(), days),
                 ]
                 .into(),
-            ),
+            )),
+            Predicate::False,
+            Default::default(),
         );
         let mut cache = ty.empty_tile();
         let payload = cache.append_unreleased(batch, &Projection::Everything, &ty);
@@ -2603,7 +2626,7 @@ mod tests {
         else {
             unreachable!()
         };
-        *domain_predicate = Predicate::exactly(&[Value::UInt(7), Value::UInt(0), Value::UInt(2)]);
+        *domain_predicate = Predicate::exactly(&[Value::UInt(7), Value::index(0), Value::index(2)]);
         let region = history_of(7);
         let end = cache.append_unreleased(absent.clone(), &region, &ty);
         let expected = region.minus(&Projection::of(&payload).unwrap());

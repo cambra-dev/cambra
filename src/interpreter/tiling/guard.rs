@@ -9,8 +9,6 @@ use crate::interpreter::Tile;
 use smol_str::SmolStr;
 use std::collections::HashMap;
 
-use intervalsets::{Bounding, Interval, IntervalSet};
-
 use crate::ccl::TagMap;
 use crate::interpreter::{CurryLevel, Extent, Predicate, Tiling, Value};
 
@@ -1240,17 +1238,7 @@ fn names_no_key_of_its_level(
         TileGuard::Function(FunctionGuard::Domain(keys)) if depth > 0 => {
             match tiling.domain_extent() {
                 Some(Extent::UIntRange(positions)) if !keep_row_ends => keys
-                    .intersect(&Predicate::intervals(IntervalSet::from_iter(
-                        positions.intervals().iter().map(|positions| {
-                            let first = positions.lval().copied().unwrap_or(0);
-                            match positions.rval() {
-                                Some(last) => {
-                                    Interval::closed(Value::UInt(first), Value::UInt(*last))
-                                }
-                                None => Interval::closed_unbound(Value::UInt(first)),
-                            }
-                        }),
-                    )))
+                    .intersect(&Predicate::of_positions(&positions))
                     .is_false(),
                 // A predicate qualified by an enclosing path answers no part per tag, and is kept.
                 Some(Extent::Union(tags)) => tags
@@ -1588,7 +1576,7 @@ mod tests {
     #[test]
     fn released_fields_keep_every_arm_of_a_store_fields_or() {
         let store = Tiling::Store {
-            domain: Extent::Base(BaseType::UInt),
+            domain: Extent::UInt,
             codomain: Box::new(Tiling::Record(HashMap::new())),
         };
         let tiling = Tiling::data_function(
@@ -2354,11 +2342,8 @@ mod tests {
     fn guard_intersect_domain_with_codomain_checks_from_its_tiling() {
         let met = upto(0).intersect(&inner_upto(1));
         let tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(Extent::Base(BaseType::Int)),
-            ),
+            Extent::UInt,
+            Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int))),
         );
         assert!(met.check_from(&tiling), "{met:?} against {tiling}");
     }

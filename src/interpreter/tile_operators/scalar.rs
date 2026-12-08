@@ -1286,7 +1286,7 @@ mod nested_projection_tests {
         let tiling = make().tiling().clone();
         let projection = Projection::Keys {
             level: CurryLevel::OUTERMOST,
-            keys: Predicate::point(Value::UInt(0)),
+            keys: Predicate::point(Value::index(0)),
         };
         assert_conforms(make, projection.guard(&tiling));
     }
@@ -1328,7 +1328,7 @@ mod tests {
         let keys = Tile::from_uints((0..column.len() as u64).collect());
         FixedOp {
             tile: Tile::data_function(keys, Box::new(column), Predicate::True, BitSet::new()),
-            tiling: Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(extent)),
+            tiling: Tiling::data_function(Extent::UInt, Tiling::cells(extent)),
         }
     }
 
@@ -1542,7 +1542,7 @@ mod tests {
             BitSet::new(),
         );
         let union_stream_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::cells(Extent::Union(TagMap::from_positional(vec![
                 Extent::Base(BaseType::Int),
                 Extent::Base(BaseType::Unit),
@@ -1560,10 +1560,7 @@ mod tests {
         );
         assert_eq!(
             vp.tiling(),
-            &Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::Int))
-            )
+            &Tiling::data_function(Extent::UInt, Tiling::Scalar(Extent::Base(BaseType::Int)))
         );
 
         // The outer element stream (e.g. `x.time`) over the *same* keys.
@@ -1573,10 +1570,8 @@ mod tests {
             Predicate::True,
             BitSet::new(),
         );
-        let outer_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        );
+        let outer_tiling =
+            Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
 
         // ⟨outer, x.decision ≫ variant_project(`commit)⟩ — the Zip joins
         // the full outer collection with the tag-restricted payload on shared keys.
@@ -1639,7 +1634,7 @@ mod tests {
         );
         let (spy, released) = ReleaseSpy::new(
             Tile::data_function(
-                Tile::from_uints(vec![0, 1]),
+                Tile::from_indices(vec![0, 1]),
                 Box::new(Tile::Union(TagMap::from_arms(vec![(
                     FieldKey::Index(0),
                     UnionArm::new(vec![0, 1], Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
@@ -1663,7 +1658,7 @@ mod tests {
         };
 
         let prefix = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
-            Value::UInt(0),
+            Value::index(0),
         )));
         producer.release(prefix.clone());
 
@@ -1694,7 +1689,7 @@ mod tests {
     /// The collection `{0 ↦ 10}`, its key `1` still to come.
     fn growing_collection() -> Tile {
         Tile::data_function(
-            Tile::from_uints(vec![0]),
+            Tile::from_indices(vec![0]),
             Box::new(Tile::Scalar(ColumnValue::ints(vec![10]))),
             Predicate::False,
             BitSet::new(),
@@ -1706,8 +1701,7 @@ mod tests {
         let tag = FieldKey::Name("Sale".into());
         let int = Extent::Base(BaseType::Int);
         let record = Extent::Record([("sku".into(), int.clone()), ("qty".into(), int)].into());
-        let input_tiling =
-            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(record.clone()));
+        let input_tiling = Tiling::data_function(Extent::UInt, Tiling::cells(record.clone()));
         let tile = Tile::data_function(
             Tile::from_uints(vec![8, 9]),
             Box::new(Tile::Record {
@@ -1768,10 +1762,9 @@ mod tests {
         let int = Extent::Base(BaseType::Int);
         let tag = FieldKey::Name("Sale".into());
         let record = Extent::Record([("qty".into(), int)].into());
-        let input =
-            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(record.clone()));
+        let input = Tiling::data_function(Extent::UInt, Tiling::cells(record.clone()));
         let output = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::cells(Extent::Union(TagMap::from_arms(vec![(
                 tag.clone(),
                 record,
@@ -1917,7 +1910,7 @@ mod tests {
         let arms = some_of_a_collection();
         let extent = arms.get(&some).unwrap().clone();
         let collection = Tile::data_function(
-            Tile::from_uints(vec![0, 1]),
+            Tile::from_indices(vec![0, 1]),
             Box::new(Tile::from_ints(vec![10, 11])),
             Predicate::True,
             BitSet::new(),
@@ -1936,7 +1929,7 @@ mod tests {
         let whole = project.tiling().universal_guard();
         let mut reader =
             project.subscribe(whole.clone(), Box::new(|| {}), &mut SubscribeContext::new());
-        let first = TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(0))));
+        let first = TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::index(0))));
         reader.release(first.clone());
         assert_eq!(reader.obsolete_guard(), first);
         assert!(reader.base().local_release.get().is_none());
@@ -1950,7 +1943,7 @@ mod tests {
         remaining.compact();
         assert_eq!(
             remaining.paths_at(CurryLevel::OUTERMOST),
-            [vec![Value::UInt(1)]]
+            [vec![Value::index(1)]]
         );
         assert_eq!(remaining.deepest_values(), &Tile::from_ints(vec![11]));
     }
@@ -1961,7 +1954,7 @@ mod tests {
         let arms = some_of_a_collection();
         let extent = arms.get(&some).unwrap().clone();
         let collection = Tile::data_function(
-            Tile::from_uints(vec![0, 1]),
+            Tile::from_indices(vec![0, 1]),
             Box::new(Tile::from_ints(vec![10, 11])),
             Predicate::True,
             BitSet::new(),
@@ -1975,11 +1968,14 @@ mod tests {
         let all = project.tiling().universal_guard();
         let reader = project.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
         reader.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::point(Value::UInt(0)),
+            Predicate::point(Value::index(0)),
         )));
         let mut rest = reader.get(all);
         rest.compact();
-        assert_eq!(rest.paths_at(CurryLevel::OUTERMOST), [vec![Value::UInt(1)]]);
+        assert_eq!(
+            rest.paths_at(CurryLevel::OUTERMOST),
+            [vec![Value::index(1)]]
+        );
         assert_eq!(rest.deepest_values(), &Tile::from_ints(vec![11]));
     }
 
@@ -2028,7 +2024,7 @@ mod tests {
         );
         let (spy, released) = ReleaseSpy::new(
             Tile::data_function(
-                Tile::from_uints(vec![0, 1]),
+                Tile::from_indices(vec![0, 1]),
                 Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
                 Predicate::False,
                 BitSet::new(),
@@ -2050,7 +2046,7 @@ mod tests {
         };
 
         let prefix = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
-            Value::UInt(0),
+            Value::index(0),
         )));
         producer.release(prefix.clone());
 
@@ -2072,7 +2068,7 @@ mod tests {
 mod projection_tests {
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::{
-        int_entries, ints_by_position, keys_between,
+        indices_between, int_entries, ints_by_position,
     };
     use crate::interpreter::{BaseType, FunctionGuard};
 
@@ -2104,9 +2100,9 @@ mod projection_tests {
     #[test]
     fn a_list_literal_answers_the_morsel_it_is_looked_up_at() {
         let mut literal = list_literal();
-        let first = literal.read_in_pipeline(keys_between(0, 2));
+        let first = literal.read_in_pipeline(indices_between(0, 2));
         assert_eq!(int_entries(&first), [(0, 10), (1, 20), (2, 30)]);
-        let TileGuard::Function(FunctionGuard::Domain(morsel)) = keys_between(0, 2) else {
+        let TileGuard::Function(FunctionGuard::Domain(morsel)) = indices_between(0, 2) else {
             unreachable!("a morsel is a domain guard")
         };
         assert_eq!(
@@ -2114,8 +2110,8 @@ mod projection_tests {
             morsel,
             "the literal is decided in full, so the morsel is complete"
         );
-        literal.release(keys_between(0, 2));
-        let rest = literal.read_in_pipeline(keys_between(3, 9));
+        literal.release(indices_between(0, 2));
+        let rest = literal.read_in_pipeline(indices_between(3, 9));
         assert_eq!(int_entries(&rest), [(3, 40), (4, 50)]);
     }
 
@@ -2124,7 +2120,7 @@ mod projection_tests {
     #[test]
     fn scattered_keys_are_answered_alone() {
         let mut literal = list_literal();
-        let scattered = Predicate::point(Value::UInt(1)).union(&Predicate::point(Value::UInt(4)));
+        let scattered = Predicate::point(Value::index(1)).union(&Predicate::point(Value::index(4)));
         let tile = literal.read_in_pipeline(TileGuard::Function(FunctionGuard::Domain(scattered)));
         assert_eq!(int_entries(&tile), [(1, 20), (4, 50)]);
     }
@@ -2132,8 +2128,8 @@ mod projection_tests {
     #[test]
     fn a_released_key_is_not_answered_inside_a_projection() {
         let mut literal = list_literal();
-        literal.release(keys_between(1, 1));
-        let tile = literal.read_in_pipeline(keys_between(0, 2));
+        literal.release(indices_between(1, 1));
+        let tile = literal.read_in_pipeline(indices_between(0, 2));
         assert_eq!(int_entries(&tile), [(0, 10), (2, 30)]);
     }
 
@@ -2174,7 +2170,7 @@ mod variant_projection_tests {
     use crate::ccl::TagMap;
     use crate::interpreter::BaseType;
     use crate::interpreter::tile_operators::test_helpers::{
-        GuardLog, ProjectionSpy, assert_conforms, ints_by_position, keys_between,
+        GuardLog, ProjectionSpy, assert_conforms, indices_between, ints_by_position, keys_between,
     };
     use std::sync::{Mutex, mpsc};
 
@@ -2360,15 +2356,15 @@ mod variant_projection_tests {
         };
         let payload = Tile::grouped(
             vec![0, 2],
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0])),
+            Tile::from_indices(vec![0, 1, 0]),
             Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3]))),
             Predicate::False,
             BitSet::new(),
         );
         let rows = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::from_indices(vec![0, 1]),
             Box::new(payload.clone()),
-            Predicate::exactly(&[Value::UInt(0)]),
+            Predicate::exactly(&[Value::index(0)]),
             BitSet::new(),
         );
         let (collections, _, _) = ProjectionSpy::new(rows, tiling(2));
@@ -2384,7 +2380,7 @@ mod variant_projection_tests {
             tag: commit(),
         };
         let tile = wrap.read_in_pipeline(out_tiling.universal_guard());
-        assert_eq!(keys(&tile), Tile::Scalar(ColumnValue::UInts(vec![0, 1])));
+        assert_eq!(keys(&tile), Tile::from_indices(vec![0, 1]));
         let Tile::DataFunction {
             domain_predicate,
             codomain,
@@ -2394,8 +2390,8 @@ mod variant_projection_tests {
             panic!("a collection, got {tile:?}")
         };
         assert!(
-            domain_predicate.contains_path(&[Value::UInt(0)])
-                && !domain_predicate.contains_path(&[Value::UInt(1)]),
+            domain_predicate.contains_path(&[Value::index(0)])
+                && !domain_predicate.contains_path(&[Value::index(1)]),
             "only row 0 is complete: {domain_predicate:?}"
         );
         let Tile::Union(arms) = &**codomain else {
@@ -2460,7 +2456,7 @@ mod variant_projection_tests {
         };
         let empty_collection = Tile::grouped(
             vec![0],
-            Tile::Scalar(ColumnValue::UInts(vec![])),
+            Tile::from_indices(Vec::<u64>::new()),
             Box::new(Tile::Scalar(ColumnValue::ints(vec![]))),
             Predicate::True,
             BitSet::new(),
@@ -2474,20 +2470,17 @@ mod variant_projection_tests {
     #[test]
     fn a_wrapped_payload_stream_is_read_at_the_morsel() {
         let (mut wrap, pulled) = wrapped_payloads();
-        let morsel = wrap.read_in_pipeline(keys_between(2, 4));
-        assert_eq!(
-            keys(&morsel),
-            Tile::Scalar(ColumnValue::UInts(vec![2, 3, 4]))
-        );
+        let morsel = wrap.read_in_pipeline(indices_between(2, 4));
+        assert_eq!(keys(&morsel), Tile::from_indices(vec![2, 3, 4]));
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
-            [keys_between(2, 4)]
+            [indices_between(2, 4)]
         );
     }
 
     #[test]
     fn a_wrapped_morsel_is_the_whole_pull_cut_to_it() {
-        for guard in [keys_between(0, 1), keys_between(5, 40)] {
+        for guard in [indices_between(0, 1), indices_between(5, 40)] {
             assert_conforms(|| Box::new(wrapped_payloads().0), guard);
         }
     }
@@ -2499,7 +2492,7 @@ mod variant_projection_tests {
         let aborts: Vec<usize> = (1..ROWS as usize).step_by(2).collect();
         let payloads: Vec<i64> = commits.iter().map(|row| 10 * *row as i64).collect();
         Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts((0..ROWS).collect())),
+            Tile::from_indices(0..ROWS),
             Box::new(Tile::Union(TagMap::from_arms(vec![
                 (
                     commit(),
@@ -2547,21 +2540,18 @@ mod variant_projection_tests {
     #[test]
     fn an_arm_reads_its_rows_of_the_morsel_from_the_decision_stream() {
         let (mut commits, pulled) = commit_arm();
-        let morsel = commits.read_in_pipeline(keys_between(2, 5));
+        let morsel = commits.read_in_pipeline(indices_between(2, 5));
         let Tile::DataFunction {
             domain, codomain, ..
         } = &morsel
         else {
             panic!("a collection")
         };
-        assert_eq!(
-            *domain,
-            Box::new(Tile::Scalar(ColumnValue::UInts(vec![2, 4])))
-        );
+        assert_eq!(*domain, Box::new(Tile::from_indices(vec![2, 4])));
         assert_eq!(**codomain, Tile::Scalar(ColumnValue::ints(vec![20, 40])));
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
-            [keys_between(2, 5)]
+            [indices_between(2, 5)]
         );
     }
 
@@ -2570,13 +2560,13 @@ mod variant_projection_tests {
     #[test]
     fn the_arms_of_a_match_partition_the_morsel() {
         let morsel = |mut arm: VariantProjectProducer| -> Vec<u64> {
-            let Tile::DataFunction { domain, .. } = arm.read_in_pipeline(keys_between(2, 5)) else {
+            let Tile::DataFunction { domain, .. } = arm.read_in_pipeline(indices_between(2, 5))
+            else {
                 panic!("a collection of positions")
             };
-            let Tile::Scalar(ColumnValue::UInts(keys)) = *domain else {
-                panic!("unexpected key type")
-            };
-            keys
+            (0..domain.len())
+                .map(|row| domain.index_at(row).as_position())
+                .collect()
         };
         let (mut held, mut other) = (morsel(commit_arm().0), morsel(abort_arm().0));
         held.append(&mut other);
@@ -2586,7 +2576,7 @@ mod variant_projection_tests {
 
     #[test]
     fn an_arm_morsel_is_the_whole_pull_cut_to_it() {
-        for guard in [keys_between(0, 3), keys_between(6, 30)] {
+        for guard in [indices_between(0, 3), indices_between(6, 30)] {
             assert_conforms(|| Box::new(commit_arm().0), guard.clone());
             assert_conforms(|| Box::new(abort_arm().0), guard);
         }
@@ -2604,10 +2594,8 @@ mod variant_projection_tests {
                 unreachable!("decisions are a stream")
             };
             // The output domain `VariantProject::new` builds over a bare union.
-            let out = Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(Extent::Base(BaseType::Int)),
-            );
+            let out =
+                Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
             let (scrutinee, pulled, released) = ProjectionSpy::new(*codomain, bare_tiling.clone());
             (
                 VariantProjectProducer {
@@ -2629,10 +2617,7 @@ mod variant_projection_tests {
         let Tile::DataFunction { domain, .. } = &morsel else {
             panic!("a collection")
         };
-        assert_eq!(
-            *domain,
-            Box::new(Tile::Scalar(ColumnValue::UInts(vec![2, 4])))
-        );
+        assert_eq!(*domain, Box::new(Tile::from_uints(vec![2, 4])));
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
             [bare_tiling.universal_guard()]
@@ -2658,7 +2643,7 @@ mod variant_projection_tests {
         };
         assert_eq!(
             *domain,
-            Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 6]))),
+            Box::new(Tile::from_uints(vec![0, 6])),
             "no released position"
         );
         assert!(
@@ -2737,7 +2722,7 @@ mod variant_projection_tests {
             Box::new(|| {}),
             &mut SubscribeContext::new(),
         );
-        let keys = keys_between(6, 7);
+        let keys = indices_between(6, 7);
         let read = |tag: &mut dyn TileProducer| {
             let mut answer = tag.read_in_pipeline(keys.clone());
             answer.compact();
@@ -2745,10 +2730,10 @@ mod variant_projection_tests {
         };
         assert_eq!(
             read(&mut *tag),
-            [vec![Value::UInt(6)], vec![Value::UInt(7)]]
+            [vec![Value::index(6)], vec![Value::index(7)]]
         );
-        tag.release(keys_between(7, 7));
-        assert_eq!(read(&mut *tag), [vec![Value::UInt(6)]]);
+        tag.release(indices_between(7, 7));
+        assert_eq!(read(&mut *tag), [vec![Value::index(6)]]);
     }
 
     const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -2861,7 +2846,7 @@ mod variant_projection_tests {
         let (resume, wait) = mpsc::channel();
         let (mut tag, _) = is_commit();
         tag.input = Box::new(PausedRelease {
-            guard: keys_between(7, 7),
+            guard: indices_between(7, 7),
             input: ProjectionSpy::new(decisions(), decisions_tiling()).0,
             entered,
             resume: Mutex::new(wait),
@@ -2872,7 +2857,7 @@ mod variant_projection_tests {
         let reader = PipelineId(0);
         let dispatcher = Dispatcher::new(vec![vec![]], 1);
         for key in [7, 6] {
-            dispatcher.admit(reader, &keys_between(key, key));
+            dispatcher.admit(reader, &indices_between(key, key));
         }
         let consume = || {
             let morsel = dispatcher
@@ -2895,29 +2880,29 @@ mod variant_projection_tests {
                     .unwrap()
                     .as_ref()
                     .unwrap()
-                    .get(keys_between(6, 7))
+                    .get(indices_between(6, 7))
             });
             during.compact();
             assert_eq!(
                 during.paths_at(CurryLevel::OUTERMOST),
-                [vec![Value::UInt(6)], vec![Value::UInt(7)]]
+                [vec![Value::index(6)], vec![Value::index(7)]]
             );
             consume();
             assert_eq!(dispatcher.outstanding(reader), 1);
             assert_eq!(
                 received.recv_timeout(TIMEOUT).unwrap(),
-                [(Value::UInt(7), Value::Bool(false))]
+                [(Value::index(7), Value::Bool(false))]
             );
             assert_eq!(
                 received.recv_timeout(TIMEOUT).unwrap(),
-                [(Value::UInt(6), Value::Bool(true))]
+                [(Value::index(6), Value::Bool(true))]
             );
             resume.send(()).unwrap();
         });
         assert_eq!(dispatcher.outstanding(reader), 0);
         assert_eq!(
             sink.input_released(InputId::ONLY),
-            keys_between(6, 6).union(&keys_between(7, 7))
+            indices_between(6, 6).union(&indices_between(7, 7))
         );
         assert!(received.try_recv().is_err());
     }
@@ -2934,18 +2919,18 @@ mod variant_projection_tests {
                 ])),
             ))));
         assert!(tag.obsolete_guard().is_empty());
-        tag.release(keys_between(7, 7));
-        assert_eq!(tag.obsolete_guard(), keys_between(7, 7));
+        tag.release(indices_between(7, 7));
+        assert_eq!(tag.obsolete_guard(), indices_between(7, 7));
     }
 
     #[test]
     fn variant_is_a_nested_release_only_retires_the_key_under_its_parent() {
         let tiling = Tiling::data_function(Extent::uint_range(2), decisions_tiling());
         let nested = Tile::data_function(
-            Tile::from_uints(vec![0, 1]),
+            Tile::from_indices(vec![0, 1]),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                Tile::from_uints(vec![6, 7, 6, 7]),
+                Tile::from_indices(vec![6, 7, 6, 7]),
                 Box::new(Tile::Union(TagMap::from_arms(vec![
                     (
                         commit(),
@@ -2970,7 +2955,7 @@ mod variant_projection_tests {
             tag: commit(),
         };
         let level = CurryLevel::new(1);
-        let path = |parent, key| vec![Value::UInt(parent), Value::UInt(key)];
+        let path = |parent, key| vec![Value::index(parent), Value::index(key)];
         tag.release(Projection::keys_at(level, Predicate::exactly(&path(0, 7))).guard(&output));
         let mut answer = tag.read_in_pipeline(output.universal_guard());
         answer.compact();
@@ -2984,30 +2969,27 @@ mod variant_projection_tests {
     #[test]
     fn a_tag_test_reads_the_decisions_of_the_morsel() {
         let (mut is_commit, pulled) = is_commit();
-        let morsel = is_commit.read_in_pipeline(keys_between(2, 5));
+        let morsel = is_commit.read_in_pipeline(indices_between(2, 5));
         let Tile::DataFunction {
             domain, codomain, ..
         } = &morsel
         else {
             panic!("a collection")
         };
-        assert_eq!(
-            *domain,
-            Box::new(Tile::Scalar(ColumnValue::UInts(vec![2, 3, 4, 5])))
-        );
+        assert_eq!(*domain, Box::new(Tile::from_indices(vec![2, 3, 4, 5])));
         assert_eq!(
             **codomain,
             Tile::Scalar(ColumnValue::Bools(vec![true, false, true, false]))
         );
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
-            [keys_between(2, 5)]
+            [indices_between(2, 5)]
         );
     }
 
     #[test]
     fn a_tag_test_morsel_is_the_whole_pull_cut_to_it() {
-        for guard in [keys_between(0, 3), keys_between(6, 30)] {
+        for guard in [indices_between(0, 3), indices_between(6, 30)] {
             assert_conforms(|| Box::new(is_commit().0), guard);
         }
     }

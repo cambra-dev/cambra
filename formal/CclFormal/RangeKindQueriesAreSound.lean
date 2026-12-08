@@ -135,7 +135,7 @@ private def rangeLength : Ty → Option Nat
 
 private def rangeSubtypeTest : Ty → Option RangeTest
   | .uintRange n => some (.atMost n)
-  | .base b => some (.constant (b == .uint))
+  | .base b => some (.constant (b == .int))
   | _ => none
 
 /-- The ranges above a lower bound: none above a type that is not a range. A range bound is left

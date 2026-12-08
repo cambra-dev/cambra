@@ -435,23 +435,28 @@ impl ExtractFinalProducer {
 
     /// Release the rows beneath the greatest key merged, while the source is not released whole;
     /// once it is, extract the row at the greatest key, or read the default where the source held
-    /// nothing.
+    /// nothing. The rows released are a position domain's: a counter's, or a list's, of which the
+    /// release names only the indices from 0.
     fn extract_once_released(&self, state: &mut FinalValueState) {
         let Tile::DataFunction { domain, .. } = &state.merged else {
             panic!("ExtractFinal source must be a collection tile");
         };
         if !self.source.obsolete_guard().is_universal() {
-            let greatest = (0..domain.len())
-                .filter_map(|row| match domain.index_at(row) {
-                    Value::UInt(position) => Some(position),
-                    _ => None,
-                })
-                .max();
-            if let Some(greatest) = greatest.filter(|position| *position > 0) {
+            let level = self
+                .source
+                .tiling()
+                .domain_extent()
+                .expect("ExtractFinal source must be a collection");
+            let below = greatest_key_row(domain).and_then(|row| match domain.index_at(row) {
+                key @ Value::UInt(_) => Some(Predicate::below_in(key, &level)),
+                key @ Value::Int(_) if matches!(level, Extent::UIntRange(_)) => {
+                    Some(Predicate::below_in(key, &level).intersect(&Predicate::of_extent(&level)))
+                }
+                _ => None,
+            });
+            if let Some(below) = below.filter(|below| !below.is_false()) {
                 self.source
-                    .release(TileGuard::Function(FunctionGuard::Domain(
-                        Predicate::at_or_below(Value::UInt(greatest - 1)),
-                    )));
+                    .release(TileGuard::Function(FunctionGuard::Domain(below)));
             }
             return;
         }
@@ -689,10 +694,7 @@ mod tests {
 
     fn int_source(keys: Vec<u64>, values: Vec<i64>) -> TerminalSource {
         TerminalSource {
-            tiling: Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(Extent::Base(BaseType::Int)),
-            ),
+            tiling: Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int))),
             domain: Tile::from_uints(keys),
             codomain_tile: Tile::Scalar(ColumnValue::ints(values)),
         }
@@ -752,7 +754,7 @@ mod tests {
             let int = || Tiling::cells(Extent::Base(BaseType::Int));
             RecordSource {
                 tiling: Tiling::data_function(
-                    Extent::Base(BaseType::UInt),
+                    Extent::UInt,
                     Tiling::Record([("a".into(), int()), ("b".into(), int())].into()),
                 ),
             }
@@ -849,7 +851,7 @@ mod tests {
 
     #[test]
     fn a_late_empty_read_cannot_reopen_a_released_extraction() {
-        use crate::interpreter::tile_operators::test_helpers::{int_column, keys_between};
+        use crate::interpreter::tile_operators::test_helpers::{indices_between, int_list_column};
         use std::{sync::mpsc, time::Duration};
 
         struct Source {
@@ -862,11 +864,11 @@ mod tests {
             impl_producer_base!();
 
             fn get_impl(&self, guard: TileGuard) -> Tile {
-                let mut tile = int_column(vec![0], Predicate::True);
+                let mut tile = int_list_column(vec![0], Predicate::True);
                 tile.remove_guarded(self.obsolete_guard());
                 tile.compact();
                 tile.restrict_to(&guard.projection_for(self), self.tiling());
-                if guard == keys_between(1, 1) {
+                if guard == indices_between(1, 1) {
                     self.entered.send(()).unwrap();
                     self.resume
                         .lock()
@@ -895,11 +897,11 @@ mod tests {
         );
         // Keys 1 and 2 are known empty. A later notification repeats key 1
         // while the worker with the only live row at key 0 can still finish.
-        let empty = keys_between(1, 2);
+        let empty = indices_between(1, 2);
         let remaining = guard_minus(&input.universal_guard(), &empty);
         extract.consume_impl(InputId::ONLY, empty);
         std::thread::scope(|threads| {
-            let late = threads.spawn(|| extract.consume_impl(InputId::ONLY, keys_between(1, 1)));
+            let late = threads.spawn(|| extract.consume_impl(InputId::ONLY, indices_between(1, 1)));
             reading.recv_timeout(Duration::from_secs(5)).unwrap();
             extract.consume_impl(InputId::ONLY, remaining);
             let whole = output.universal_guard();
@@ -960,10 +962,7 @@ mod tests {
             ("pos", Extent::Base(BaseType::Int)),
         ]);
         let source = TerminalSource {
-            tiling: Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(merged.clone()),
-            ),
+            tiling: Tiling::data_function(Extent::UInt, Tiling::cells(merged.clone())),
             domain: Tile::from_uints(vec![0]),
             codomain_tile: Tile::from_values(vec![union_value("pos", Value::int(5))], &merged),
         };
@@ -999,10 +998,7 @@ mod tests {
             ("pos", Extent::Base(BaseType::Int)),
         ]);
         let source = TerminalSource {
-            tiling: Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(merged.clone()),
-            ),
+            tiling: Tiling::data_function(Extent::UInt, Tiling::cells(merged.clone())),
             domain: Tile::from_uints(vec![]),
             codomain_tile: Tile::from_values(vec![], &merged),
         };
@@ -1036,7 +1032,7 @@ mod tests {
         let value_tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let releases = Arc::new(RwLock::new(Vec::<u64>::new()));
         let source = PartialSource {
-            tiling: Tiling::data_function(Extent::Base(BaseType::UInt), value_tiling.clone()),
+            tiling: Tiling::data_function(Extent::UInt, value_tiling.clone()),
             releases: releases.clone(),
         };
         let default = Constant::new(Value::int(0), Extent::Base(BaseType::Int));
@@ -1067,7 +1063,7 @@ mod tests {
 mod projection_tests {
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::{
-        GuardLog, ProjectionSpyOp, keys_between,
+        GuardLog, ProjectionSpyOp, indices_between,
     };
     use crate::interpreter::{BaseType, Extent};
 
@@ -1077,7 +1073,7 @@ mod projection_tests {
         let int = || Extent::Base(BaseType::Int);
         let tiling = Tiling::data_function(Extent::uint_range(3), Tiling::cells(int()));
         let finished = Tile::data_function(
-            Tile::from_uints(vec![0, 1, 2]),
+            Tile::from_indices(vec![0, 1, 2]),
             Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20, 30]))),
             Predicate::True,
             bit_set::BitSet::new(),
@@ -1124,7 +1120,7 @@ mod projection_tests {
     #[should_panic(expected = "extracts one final value")]
     fn a_key_projection_is_rejected() {
         let (mut last, _) = final_of_finished_stream();
-        last.read_in_pipeline(keys_between(0, 1));
+        last.read_in_pipeline(indices_between(0, 1));
     }
 }
 
@@ -1142,7 +1138,7 @@ mod consuming_tests {
     };
     use crate::interpreter::tile_operators::test_helpers::push_to;
     use crate::interpreter::tile_operators::test_helpers::{
-        ScriptedProducer, TestTileProducer, keys_between,
+        ScriptedProducer, TestTileProducer, indices_between,
     };
     use crate::interpreter::{BaseType, Extent};
     use Region::{All, Keys};
@@ -1185,7 +1181,7 @@ mod consuming_tests {
     fn the_greatest_key_is_final_whatever_arrived_last() {
         let source = source(0..12);
         let mut extract = final_over(&source, None);
-        extract.consume_in_pipeline(InputId::ONLY, keys_between(8, 11));
+        extract.consume_in_pipeline(InputId::ONLY, indices_between(8, 11));
         assert_eq!(
             offer(&mut extract),
             None,
@@ -1209,7 +1205,7 @@ mod consuming_tests {
     fn extraction_reclaims_the_merged_source_and_accounts_for_pending_rows() {
         let source = source(0..10);
         let mut extract = final_over(&source, None);
-        extract.consume_in_pipeline(InputId::ONLY, keys_between(2, 5));
+        extract.consume_in_pipeline(InputId::ONLY, indices_between(2, 5));
         assert!(extract.state.get_mut().unwrap().merged.cell_count() > 0);
         assert_eq!(
             extract.state_info().values,
@@ -1259,8 +1255,8 @@ mod consuming_tests {
     fn a_later_morsel_with_smaller_keys_does_not_replace_the_final_row() {
         let source = source([1, 2, 9, 10]);
         let mut extract = final_over(&source, None);
-        extract.consume_in_pipeline(InputId::ONLY, keys_between(9, 11));
-        extract.consume_in_pipeline(InputId::ONLY, keys_between(0, 3));
+        extract.consume_in_pipeline(InputId::ONLY, indices_between(9, 11));
+        extract.consume_in_pipeline(InputId::ONLY, indices_between(0, 3));
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         assert_eq!(offer(&mut extract), Some(value(10)));
     }
@@ -1272,33 +1268,33 @@ mod consuming_tests {
     fn a_region_is_pulled_and_released_and_yields_no_value_yet() {
         let source = source(0..10);
         let mut extract = final_over(&source, None);
-        extract.consume_in_pipeline(InputId::ONLY, keys_between(2, 5));
+        extract.consume_in_pipeline(InputId::ONLY, indices_between(2, 5));
         assert_eq!(
             source.read().unwrap_or_else(PoisonError::into_inner).pulled,
-            vec![keys_between(2, 5)]
+            vec![indices_between(2, 5)]
         );
         assert_eq!(
             source
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .released,
-            vec![keys_between(2, 5), keys_between(0, 4)]
+            vec![indices_between(2, 5), indices_between(0, 4)]
         );
         assert_eq!(offer(&mut extract), None);
-        extract.consume_in_pipeline(InputId::ONLY, keys_between(7, 9));
-        extract.consume_in_pipeline(InputId::ONLY, keys_between(4, 8));
+        extract.consume_in_pipeline(InputId::ONLY, indices_between(7, 9));
+        extract.consume_in_pipeline(InputId::ONLY, indices_between(4, 8));
         assert_eq!(
             source
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .released,
             vec![
-                keys_between(2, 5),
-                keys_between(0, 4),
-                keys_between(7, 9),
-                keys_between(0, 8),
-                keys_between(4, 8),
-                keys_between(0, 8),
+                indices_between(2, 5),
+                indices_between(0, 4),
+                indices_between(7, 9),
+                indices_between(0, 8),
+                indices_between(4, 8),
+                indices_between(0, 8),
             ]
         );
     }
@@ -1369,7 +1365,7 @@ mod consuming_tests {
     fn finish_after_the_output_was_released_pushes_nothing() {
         let source = growing_source(0..4);
         let mut extract = final_over(&source, None);
-        extract.consume_in_pipeline(InputId::ONLY, keys_between(0, 1));
+        extract.consume_in_pipeline(InputId::ONLY, indices_between(0, 1));
         extract.release(int().universal_guard());
         assert_eq!(extract.complete(), int().empty_guard());
         push_to(&mut extract, &[1]);
@@ -1430,7 +1426,7 @@ mod consuming_tests {
     fn a_key_the_source_withheld_is_merged_by_a_later_consume() {
         let source = growing_source([0, 1, 2]);
         let mut extract = final_over(&source, None);
-        extract.consume_in_pipeline(InputId::ONLY, keys_between(0, 5));
+        extract.consume_in_pipeline(InputId::ONLY, indices_between(0, 5));
         assert!(
             !predicate(
                 &source
@@ -1438,7 +1434,7 @@ mod consuming_tests {
                     .unwrap_or_else(PoisonError::into_inner)
                     .released[0]
             )
-            .contains(&Value::UInt(3))
+            .contains(&Value::index(3))
         );
         source
             .write()
@@ -1458,7 +1454,7 @@ mod consuming_tests {
     fn a_consume_after_a_release_pulls_nothing() {
         let source = growing_source(0..4);
         let extract = final_over(&source, None);
-        extract.consume_in_pipeline(InputId::ONLY, keys_between(0, 1));
+        extract.consume_in_pipeline(InputId::ONLY, indices_between(0, 1));
         extract.release(int().universal_guard());
         let pulls = source
             .read()

@@ -297,9 +297,20 @@ pub fn compile_panic(code: &str) -> String {
 // Value constructors
 // ---------------------------------------------------------------------------
 
+/// A list of `Int`s, keyed by its indices.
 pub(crate) fn make_int_list(v: &[i64]) -> Tile {
     Tile::data_function(
-        Tile::uints_from_rows(0..v.len()),
+        Tile::from_indices(0..v.len() as u64),
+        Box::new(Tile::Scalar(ColumnValue::ints(v.into()))),
+        Predicate::True,
+        BitSet::new(),
+    )
+}
+
+/// `Int`s keyed by a source's positions from `0`, as a collection over a source is.
+pub(crate) fn make_int_stream(v: &[i64]) -> Tile {
+    Tile::data_function(
+        Tile::from_uints((0..v.len() as u64).collect()),
         Box::new(Tile::Scalar(ColumnValue::ints(v.into()))),
         Predicate::True,
         BitSet::new(),

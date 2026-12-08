@@ -11,6 +11,7 @@ use std::sync::PoisonError;
 
 use smol_str::SmolStr;
 
+use super::value::list_index;
 use super::{BaseType, Extent, RowIndex, Value, row_index, uint_of_row};
 use crate::ccl::{FieldKey, TagMap};
 use crate::interpreter::Tile;
@@ -20,7 +21,7 @@ pub fn bindings_are_list(bindings: &[FuncBinding]) -> bool {
     bindings
         .iter()
         .enumerate()
-        .all(|(i, b)| b.input == Value::uint_from_row(i))
+        .all(|(i, b)| b.input == Value::index_from_row(i))
 }
 
 /// A function binding represents a single input-output pair for a function
@@ -467,12 +468,13 @@ impl Tile {
             Extent::Base(BaseType::Bool) => Tile::Scalar(ColumnValue::Bools(
                 values.iter().map(Value::as_bool).collect(),
             )),
-            Extent::Base(BaseType::Int) => Tile::Scalar(ColumnValue::from_int_values(
-                values.iter().map(|v| v.as_int().clone()).collect(),
-            )),
-            Extent::Base(BaseType::UInt) | Extent::UIntRange(..) => Tile::Scalar(
-                ColumnValue::UInts(values.iter().map(Value::as_uint).collect()),
+            // A list index is an `Int`.
+            Extent::Base(BaseType::Int) | Extent::UIntRange(..) => Tile::Scalar(
+                ColumnValue::from_int_values(values.iter().map(|v| v.as_int().clone()).collect()),
             ),
+            Extent::UInt => Tile::Scalar(ColumnValue::UInts(
+                values.iter().map(Value::as_uint).collect(),
+            )),
             Extent::Base(BaseType::String) => Tile::Scalar(ColumnValue::Strings(
                 values.iter().map(|v| v.as_string().clone()).collect(),
             )),
@@ -598,9 +600,11 @@ impl Tile {
         extent.check_element(|element| match (self, element) {
             (Tile::Scalar(ColumnValue::Units(_)), Extent::Base(BaseType::Unit)) => true,
             (Tile::Scalar(ColumnValue::Bools(_)), Extent::Base(BaseType::Bool)) => true,
-            (Tile::Scalar(ColumnValue::Ints(_)), Extent::Base(BaseType::Int)) => true,
-            (Tile::Scalar(ColumnValue::UInts(_)), Extent::Base(BaseType::UInt)) => true,
-            (Tile::Scalar(ColumnValue::UInts(_)), Extent::UIntRange(..)) => true,
+            (
+                Tile::Scalar(ColumnValue::Ints(_)),
+                Extent::Base(BaseType::Int) | Extent::UIntRange(..),
+            ) => true,
+            (Tile::Scalar(ColumnValue::UInts(_)), Extent::UInt) => true,
             (Tile::Scalar(ColumnValue::Strings(_)), Extent::Base(BaseType::String)) => true,
             (Tile::Record { fields, .. }, Extent::Record(ext_fields)) => {
                 fields.len() == ext_fields.len()
@@ -731,6 +735,13 @@ impl Tile {
     /// Create a `Tile` from a `Vec<i64>`.
     pub fn from_ints(values: Vec<i64>) -> Self {
         Tile::Scalar(ColumnValue::ints(values))
+    }
+
+    /// A column of the list indices `positions`, each an `Int`.
+    pub fn from_indices(positions: impl IntoIterator<Item = u64>) -> Self {
+        Tile::Scalar(ColumnValue::from_int_values(
+            positions.into_iter().map(Int::from).collect(),
+        ))
     }
 
     /// Create a `Tile` from a `Vec<u64>`.
@@ -1088,18 +1099,21 @@ impl Tile {
         map_values.select_indices(indices.into_iter(), n)
     }
 
-    /// Map each element of `self` (which must be [`ColumnValue::UInts`] used as
-    /// zero-based indices) through `map`, returning the selected entries.
+    /// Map each element of `self`, an [`ColumnValue::Ints`] column of list indices, through
+    /// `map`, returning the selected entries.
     ///
     /// Delegates entirely to [`Tile::select_indices`], so `map` may be
     /// any `Tile` variant.  Drains `self` as a side effect.
     pub fn transform_by_list(&mut self, map: Tile) -> Tile {
-        let Tile::Scalar(ColumnValue::UInts(v)) = self else {
-            panic!("transform_by_list: input must be UInts, got {self:?}")
+        let Tile::Scalar(ColumnValue::Ints(v)) = self else {
+            panic!("transform_by_list: input must be list indices, got {self:?}")
         };
-        let indices = take(v);
+        let indices = take(v)
+            .into_values()
+            .map(|at| row_index(list_index(&at)))
+            .collect::<Vec<_>>();
         let n = indices.len();
-        map.select_indices(indices.into_iter().map(row_index), n)
+        map.select_indices(indices.into_iter(), n)
     }
 
     /// Returns the booleans if this Tile is a `Bools` column.
