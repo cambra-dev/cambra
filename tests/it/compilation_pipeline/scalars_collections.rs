@@ -1422,3 +1422,27 @@ fn a_generic_join_refuses_differently_filtered_arguments_at_the_call() {
         "Collection domains have no common answer",
     );
 }
+
+// An `empty_map()` that inlining leaves as the operand of a lookup, or that a comprehension
+// broadcasts to every row: the lookup finds nothing in it, and a fold over it is empty.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_lookup("look(empty_map())", 7)]
+#[case::a_lookup_in_every_row("sum([look(empty_map()) + x for x in [1, 2, 3]])", 27)]
+#[case::a_fold_in_every_row("sum([size(empty_map()) + x for x in [1, 2, 3]])", 6)]
+fn an_empty_map_operand_is_empty(#[case] tail: &str, #[case] expected: i64) {
+    check_scalar(
+        &indoc::formatdoc! {r#"
+            def look(m: Map(Int, Int)) => Int:
+                match m[1]:
+                    case Option::some(v):
+                        v
+                    case Option::none:
+                        7
+            def size(m: Map(Int, Int)) => Int:
+                sum([v for v in m])
+            {tail}
+        "#},
+        Value::Int(expected),
+    );
+}
