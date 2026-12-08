@@ -319,7 +319,8 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   predicate and any other alike, so a domain refinement that is not about presence is not enforced
   at a write either.  `mut_elim::desugar_keyed_writes` then rewrites it to the whole-value write it
   denotes, `m := insert(m, k, v)`, so every phase below sees one kind of `MutWrite` and none of them
-  needs a key.
+  needs a key. Inside a transaction, the transaction keeps a delta of the map
+  ([A keyed write commits its delta](#a-keyed-write-commits-its-delta)).
 - `Begin { body, commits_on }` — one `with begin():` transaction block, made a *single* statement
   (`ExprStmt(Begin{block}, rest)`), or bound by a `let` in value position
   ([A block in value position](#a-block-in-value-position)), so a loop body may freely mix a
@@ -1280,6 +1281,69 @@ The two loop engines are **not interchangeable**: the commit operator is built f
 clock and mis-drives an incremental/live source, while the induction accumulator is the ordered loop recurrence.
 Dispatch on the sequencing domain is load-bearing, not an optimization.
 
+### A keyed write commits its delta
+
+A transaction keeps a delta of each map variable it writes by key in place of the map, and the
+commit engine stores the delta. The change the engine logs for a transaction that writes a map only
+by key, and the checkpoint part that holds it, hold the keys the transaction wrote and their values.
+A transaction that writes the whole map stores the whole new map. Evaluating the block costs, per
+keyed write, a pass over the keys written before it. A lookup costs that pass plus a lookup in the
+snapshot. A whole read of the map builds the whole map. A read of the store at a position
+(`CommitEngine::read_as_of`) copies the map at the latest change that replaced it, or the seed, and
+makes a pass over the map for each change since. The rendered store (`render_engines`) builds the
+whole map at every position it holds a change of the map
+([A change is a whole value or a delta](../../interpreter/design-operators.md#a-change-is-a-whole-value-or-a-delta)).
+
+`map_delta::keep_deltas` rewrites a `with begin():` block before `transact_phase::build_writer`
+walks it. It applies to a variable `m` that the block reads and writes and that has a keyed write
+`m := (m, 𝑘, 𝑣) ▷ insert`, which is how `mut_elim::desugar_keyed_writes` leaves `m[𝑘] := 𝑣`. The
+walk holds four parts of `m` under names of their own (`map_delta::DeltaVars`):
+
+| Part | Holds | Before the block's first statement |
+|---|---|---|
+| `snapshot` | the value of `m` the transaction read; nothing writes it | the read value |
+| `base` | the map a lookup falls back to | the read value |
+| `over` | `` `fired(𝑒) `` after a whole write `m := 𝑒` | `` `idle `` |
+| `puts` | the keyed writes since the snapshot or the last whole write | `empty_map_value` (`Builtin::EmptyMapValue`) |
+
+The block's statements change in source order:
+
+- `m[𝑘] := 𝑣` becomes `puts := (puts, 𝑘, 𝑣) ▷ insert`. A key `puts` holds keeps its position and
+  takes the new value, and a new key appends.
+- `m := 𝑒` becomes ``over := `fired(𝑒); base := 𝑒; puts := empty_map_value``.
+- A lookup `(m, 𝑘) ▷ lookup?` becomes a lookup in `puts` that falls back to a lookup in `base`.
+  Where no write to `m` can precede the lookup, `puts` is empty, and the lookup becomes
+  `(base, 𝑘) ▷ lookup?` alone. A write precedes a lookup if it is in an earlier statement, in a
+  `let`'s value above it, or in a `Case`'s scrutinee or guard. Inside a lambda, and inside any other
+  node that holds a write to `m`, every lookup falls back.
+- Every write to `m` is followed by `m := (snapshot, over, puts) ▷ map_patch` (`Builtin::MapPatch`).
+  A whole read of `m` later in the block reads that value, and the walk records the path that `m`
+  is written on from it.
+
+The walk merges each of the four parts across the arms of an `if` or a `match` as it merges any
+variable, so each part holds what the arm taken left it. A repeated write and a read of an earlier
+write need nothing more.
+
+The decision states the write of `m` as `(snapshot, over, puts) ▷ map_patch` over the parts where
+the block ends. It fires on every path. Where the path that writes `m` does not hold, `over` is
+`` `idle `` and `puts` is empty, so the delta is empty (`map_delta::DeltaVars::decided`). The writer
+records `m` in `WriterSite::delta_keys`, which the commit record carries to loop planning as its
+`delta_targets` field. After planning, the write is
+``(.𝑖, over, puts) ▷ zip ≫ map_patch ≫ variant_wrap(`fired)``, where `.𝑖` is the snapshot of `m`.
+Op-conversion rewrites it to ``(over: over, puts: puts) ▷ zip ≫ variant_wrap(`fired)``
+(`operator_conversion::commit_deltas`), so the writer proposes the parts and never evaluates the
+patch. A delta key whose write has another shape is a conversion error.
+
+The commit engine stores a delta as a `StoredChange`: the replacing map where `over` is
+`` `fired ``, and the puts. An empty delta stores nothing, so the changelog of `m` holds a change
+exactly where the block wrote `m`. A delta without a replacement applies to the value of `m` at the
+commit. That value is the snapshot: the block reads `m`, so validation refuses the commit after any
+other commit to `m`.
+
+Validation still treats `m` as one key, read and written by every block that writes it by key, so
+two transactions that write one map conflict whatever keys they write. A stale transaction runs its
+block again at the new snapshot, which rebuilds its delta.
+
 ### Watermarks
 
 A consumer reading "as of `𝑡`" must know no further commits will land at `≤ 𝑡`. The runtime already
@@ -1306,10 +1370,10 @@ affordable by that complete compile-time knowledge.
 - **Append-only mutable collections** — an `Appendable` collection as a letrec binding, its
   commit stream being the collection's history. A keyed write overwrites; an append needs the
   domain to grow with the history.
-- **Per-key store keys for a mutable collection** — `m[k] := v` commits today by writing the
-  mutable variable's whole collection to one store key, so two transactions touching one
-  map conflict whatever keys they touch. The write is recoverable per key: its decision slot is
-  `` (.i, key, value) ▷ zip ≫ insert ``, whose key and value legs each compile on their own.
+- **Per-key store keys for a mutable collection** — a transaction's `m[k] := v` commits its delta
+  ([A keyed write commits its delta](#a-keyed-write-commits-its-delta)), but validation treats the
+  mutable variable as one store key, so two transactions touching one map conflict whatever keys
+  they touch. The keys a delta writes are its `puts` and, after a whole write, every key.
   Narrowing the read footprint alongside it needs `Proposal.reads` to record *absence*, since
   a transaction that read a missing key must conflict with a concurrent insert. Correctness
   does not depend on the narrowing — an unrecovered write keeps whole-collection footprints —
@@ -1871,9 +1935,9 @@ value reading the payload answers on its own arm's positions only. Under the tag
 
 A write key joins the *read* set only where the block reads it (`transact_phase::block_keys`): a
 read-modify-write reads it through its type, a read after the block's own write reads it where a
-path left it alone, and a keyed write `m[k] := 𝑣` reads it too, since its desugared
-`m := insert(m, k, 𝑣)` commits the whole collection, whose other keys come from the snapshot,
-though its type writes `m` and reads none of it. A key written conditionally and never read (an
+path left it alone, and a keyed write `m[k] := 𝑣` reads it too, since its delta applies to the
+snapshot ([A keyed write commits its delta](#a-keyed-write-commits-its-delta)), though its type
+writes `m` and reads none of it. A key written conditionally and never read (an
 absolute `k := 𝑒` inside a `Case` arm), or written on no path at all (a write a clause declares),
 stays write-only: a path that leaves it alone writes nothing to it, so a commit to it by another
 transaction does not make this one stale.

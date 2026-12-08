@@ -1107,6 +1107,7 @@ fn builtin_preserves_domain(builtin: &Builtin) -> bool {
         | Builtin::Reading(_)
         | Builtin::CollectionContains => true,
         Builtin::EmptyMap
+        | Builtin::EmptyMapValue
         | Builtin::Curry
         | Builtin::CurryOver
         | Builtin::StrengthOver
@@ -1133,7 +1134,8 @@ fn builtin_preserves_domain(builtin: &Builtin) -> bool {
         | Builtin::FinalRead
         | Builtin::VariantProject(_)
         | Builtin::LookupChecked
-        | Builtin::Insert => false,
+        | Builtin::Insert
+        | Builtin::MapPatch => false,
     }
 }
 
