@@ -1290,6 +1290,9 @@ impl MapResultToConstProducer {
         // Each row is rebuilt from the input and the constant on every pull, so what a
         // consumer has released beneath a row still open comes back unless it is left out.
         output.remove_guarded(self.obsolete_guard().clone());
+        // A collection constant is stated complete beneath each row, while the row's key stays
+        // what the input stated (`Tile::state_held_complete`).
+        output.state_held_complete();
         output
     }
 }
@@ -1764,6 +1767,9 @@ impl TileProducer for MapResultWithSourceProducer {
             }));
         }
         *input_tile.values_at_mut(values_at) = values;
+        // Each row now holds the source row it read, which the source can state complete while
+        // the row's key stays unstated (`Tile::state_held_complete`).
+        input_tile.state_held_complete();
         drop(source);
         // What the accumulated release frees grows with the keys the input settles, so a pull that
         // settles more applies the release again, as the next release would. A producer released
@@ -3431,6 +3437,45 @@ mod tests {
         };
         let out = producer.read_in_pipeline(producer.tiling().universal_guard());
         assert!(out.is_empty(), "no argument, no result: {out:?}");
+    }
+
+    /// A complete collection constant beneath a held key the input leaves unstated completes
+    /// the key, and the answer states it.
+    #[test]
+    fn a_complete_collection_constant_states_the_keys_it_replaces_beneath() {
+        let uint = Extent::Base(BaseType::UInt);
+        let in_tiling =
+            Tiling::data_function(uint.clone(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let c_tiling =
+            Tiling::data_function(uint.clone(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let out_tiling = Tiling::data_function(uint, c_tiling.clone());
+        let input = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let constant = Tile::data_function(
+            Tile::from_uints(vec![5]),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let mut producer = MapResultToConstProducer {
+            base: ProducerBase::unowned(MapResultToConstProducer::alloc_id(), &out_tiling),
+            input: Box::new(TestTileProducer::new(input, in_tiling)),
+            constant: Box::new(TestTileProducer::new(constant, c_tiling)),
+            mode: MapResultToConstMode::Replace,
+            level: CurryLevel::new(1),
+        };
+        let out = producer.read_in_pipeline(producer.tiling().universal_guard());
+        let stated = out.completion_at(CurryLevel::OUTERMOST);
+        for key in [0, 1] {
+            assert!(
+                stated.contains_path(&[Value::UInt(key)]),
+                "key {key} holds the complete constant: {out:?}"
+            );
+        }
     }
 
     /// While its constant is not terminal, `MapResultToConst` emits no rows and states what
