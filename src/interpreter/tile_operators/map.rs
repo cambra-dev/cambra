@@ -443,6 +443,8 @@ impl MapResultProducer {
         let complete = input_tile.completion_at(innermost);
         let mut applied = gather_applied(f_groups, &groups);
         applied.map_level_predicates(&mut |depth, _| complete.descend(depth + 1));
+        // No lift: the applied values state the input's completion, so a key they complete
+        // is one the input states already.
         *input_tile.values_at_mut(self.level) = applied;
         input_tile
     }
@@ -737,6 +739,7 @@ impl MapResultProducer {
                 }
             }
             input_tile.unfollow_values_at(self.level);
+            // No lift: the gathered values state no more than the input's completion.
             *input_tile.values_at_mut(self.level) = gathered;
             return input_tile;
         }
@@ -804,6 +807,7 @@ impl MapResultProducer {
                 "one kernel result per selected row"
             );
         }
+        // No lift: the kernel's statements are cut to the rows the input states complete.
         *input_tile.values_at_mut(level) = result;
         input_tile
     }
@@ -1279,20 +1283,23 @@ impl MapResultToConstProducer {
             const_tile
                 .qualify_under_rows(&std::cell::LazyCell::new(|| output.paths_predicate(level)));
         }
-        *output.values_at_mut(self.level) = match mode {
-            MapResultToConstMode::Replace => const_tile,
-            MapResultToConstMode::ZipLeft => Tile::tuple(vec![const_tile, values]),
-            MapResultToConstMode::ZipRight => Tile::tuple(vec![values, const_tile]),
-        };
+        // Opening the live rows rewrites only the levels above the values, so it runs before
+        // the values are placed: placing them states each row whose new value is complete,
+        // which a later opening would take back.
         if let Some(live) = &growing {
             self.open_live_rows(live, &mut output);
         }
+        output.replace_values_at(
+            self.level,
+            match mode {
+                MapResultToConstMode::Replace => const_tile,
+                MapResultToConstMode::ZipLeft => Tile::tuple(vec![const_tile, values]),
+                MapResultToConstMode::ZipRight => Tile::tuple(vec![values, const_tile]),
+            },
+        );
         // Each row is rebuilt from the input and the constant on every pull, so what a
         // consumer has released beneath a row still open comes back unless it is left out.
         output.remove_guarded(self.obsolete_guard().clone());
-        // A collection constant is stated complete beneath each row, while the row's key stays
-        // what the input stated (`Tile::state_held_complete`).
-        output.state_held_complete();
         output
     }
 }
@@ -1766,10 +1773,7 @@ impl TileProducer for MapResultWithSourceProducer {
                 input_tile.paths_predicate(level)
             }));
         }
-        *input_tile.values_at_mut(values_at) = values;
-        // Each row now holds the source row it read, which the source can state complete while
-        // the row's key stays unstated (`Tile::state_held_complete`).
-        input_tile.state_held_complete();
+        input_tile.replace_values_at(values_at, values);
         drop(source);
         // What the accumulated release frees grows with the keys the input settles, so a pull that
         // settles more applies the release again, as the next release would. A producer released
@@ -3474,6 +3478,47 @@ mod tests {
             assert!(
                 stated.contains_path(&[Value::UInt(key)]),
                 "key {key} holds the complete constant: {out:?}"
+            );
+        }
+    }
+
+    /// A growing constant whose held keys cover its domain keeps the completeness contract: its
+    /// copies are complete although the constant is not terminal (`Tile::is_terminal`), and the
+    /// answer states the rows that hold them rather than opening them.
+    #[test]
+    fn a_growing_constant_whose_held_keys_cover_its_domain_states_its_rows() {
+        let uint = Extent::Base(BaseType::UInt);
+        let boolean = Extent::Base(BaseType::Bool);
+        let in_tiling =
+            Tiling::data_function(uint.clone(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let c_tiling = Tiling::data_function(boolean, Tiling::cells(Extent::Base(BaseType::Int)));
+        let out_tiling = Tiling::data_function(uint, c_tiling.clone());
+        let input = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let constant = Tile::data_function(
+            Tile::Scalar(ColumnValue::Bools(vec![true, false])),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+            Predicate::point(Value::Bool(true)),
+            BitSet::new(),
+        );
+        assert!(!constant.is_terminal(), "the constant grows: {constant:?}");
+        let mut producer = MapResultToConstProducer {
+            base: ProducerBase::unowned(MapResultToConstProducer::alloc_id(), &out_tiling),
+            input: Box::new(TestTileProducer::new(input, in_tiling)),
+            constant: Box::new(TestTileProducer::new(constant, c_tiling)),
+            mode: MapResultToConstMode::Replace,
+            level: CurryLevel::new(1),
+        };
+        let out = producer.read_in_pipeline(producer.tiling().universal_guard());
+        let stated = out.completion_at(CurryLevel::OUTERMOST);
+        for key in [0, 1] {
+            assert!(
+                stated.contains_path(&[Value::UInt(key)]),
+                "row {key}: {out:?}"
             );
         }
     }
