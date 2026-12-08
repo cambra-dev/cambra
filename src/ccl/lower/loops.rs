@@ -1149,13 +1149,20 @@ pub(super) struct ForSite<'a> {
     pub for_span: Span,
 }
 
-/// Whether a statement list holds a `with begin():` block anywhere beneath it.
+/// Whether a statement list holds a `with begin():` block anywhere beneath it. The search enters
+/// the blocks [`any_stmt_beneath`] enters, and also a block statement in value position on an
+/// assignment's right-hand side or in an expression statement ([`block_value_stmt`]), as in
+/// `z = if c: …`.
 ///
 /// [`for_body_has_with`] asks only about the body's own statements, which is what
 /// routes a loop carrying a transaction. This asks the transitive question an inner
 /// loop needs: a commit site anywhere inside it is one the nested `Transact` cannot key.
 fn body_has_with(stmts: &[Spanned<ChlStmt>]) -> bool {
-    any_stmt_beneath(stmts, &is_with)
+    any_stmt_beneath(stmts, &|stmt| {
+        matches!(stmt.node, ChlStmt::With { .. })
+            || block_value_stmt(stmt)
+                .is_some_and(|inner| body_has_with(std::slice::from_ref(inner)))
+    })
 }
 
 /// Whether `body` holds a bare effect statement — a call that may hide a write through a
