@@ -278,7 +278,16 @@ Its intake queues the ready retry alone or with the delivered rows, and never cl
 (`Body::queue_offered`). The loop around it settles its body between requests too
 ([A loop in rounds](#a-loop-in-rounds)).
 
-Waiting positions are scope state, which a pause or reload does not keep.
+Waiting positions and the round to rerun belong to the plan. A pause drops both, but keeps
+the loop driver's window and the store. A reload that retains those operators can retry the same
+way. On the first request, the store takes as waiting the positions the driver has emitted or
+read past and the store has yet to decide (`InductionStoreProducer::emitted_undecided`). It steps
+the store and reruns the body at those positions, which can still read their rows from the
+driver's window. See `a_reload_retries_a_parked_row_once_when_its_input_closes`.
+
+A rebuilt driver inherits its predecessor's cursor and starts with an empty window. The release
+guard identifies positions the driver read, but cannot supply a previously emitted row to its
+body. See [What a pause and a reload keep](#what-a-pause-and-a-reload-keep).
 
 ## Morsels of a live source
 
@@ -469,9 +478,9 @@ Transaction control retains no dispatcher handle and constructs no additional pr
 
 An induction store owns its accumulator, published snapshot and optional run-local body
 (`InductionRun`). The loop's `Scope` owns its request and round state (`LoopSchedule`): an active
-round holds its request, and a loop between rounds can retain one emitted position to retry. The request, body and
-store-step pipelines share the program's dispatcher. The run's handlers hold the store cell, and
-the store holds no handle to its own cell.
+round holds its request, and a loop between rounds can retain the emitted positions it left
+undecided to retry. The request, body and store-step pipelines share the program's dispatcher. The
+run's handlers hold the store cell, and the store holds no handle to its own cell.
 
 A request remains unacknowledged until all its positions and any closing round have stepped. Each
 position first runs the body, publishes held output, and then steps the store. The next position
