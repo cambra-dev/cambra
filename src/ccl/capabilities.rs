@@ -3360,7 +3360,25 @@ impl Pushed {
                 if step.waits(solver, &capability)
                     || (guard.ordered()
                         && !guard.is_empty()
-                        && (capability.item.footprint().is_some() || !step.order_free(solver)))
+                        && (capability.item.footprint().is_some()
+                            || capability.item.any_key(&|_| true)
+                            || !step.order_free(solver)
+                            || guard.iter().any(|earlier| {
+                                earlier.filter.keys.is_some()
+                                    || earlier
+                                        .filter
+                                        .except
+                                        .iter()
+                                        .any(|item| item.any_key(&|_| true))
+                                    || earlier
+                                        .filter
+                                        .discharges
+                                        .iter()
+                                        .filter_map(Requirement::footprint)
+                                        .any(|region| {
+                                            region.path.iter().any(|step| step.key_name().is_some())
+                                        })
+                            })))
                 {
                     capability.at = step.filter.at.or(capability.at);
                     return Some(Pushed::Item(capability, guard.including(step)));
@@ -3421,7 +3439,8 @@ impl Step {
     /// guard: it subtracts nothing, and nothing it checks reads what a step before it subtracted.
     /// Such a step is decided as it is crossed, even behind a deferred one.
     fn order_free(&self, solver: &mut Solver) -> bool {
-        self.filter.except.is_empty()
+        self.filter.keys.is_none()
+            && self.filter.except.is_empty()
             && self.filter.discharges.is_empty()
             && self.filter.stated.is_empty()
             && self.filter.catches.is_none()
@@ -5919,7 +5938,8 @@ mod tests {
         let kind = crate::ccl::ty::FunKindVar::fresh(solver, 0, &scope);
         let source = CapabilityVar::fresh(solver, 0, &scope);
         let downstream = CapabilityVar::fresh(solver, 0, &scope);
-        let transaction = Requirement::transaction();
+        let transaction =
+            Requirement::transaction_of_domain(&crate::ccl::Type::default_txn_for_tests());
         downstream.flows_from(
             solver,
             &source,
