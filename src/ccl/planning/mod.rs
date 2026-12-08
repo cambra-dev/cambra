@@ -20,7 +20,7 @@
 use log::trace;
 
 use crate::ccl::ccl_utils::{
-    self, PredMemo, apply_function, make_iterate, make_restrict, refine_extent, set_codomain,
+    self, PredMemo, apply_function, make_iterate, make_restrict, refine_extent, set_extent,
     trivially_true_predicate, typed_compose,
 };
 // Re-exported so the `planning` submodules (`groupby`, `join`) can keep calling
@@ -328,10 +328,13 @@ enum Root {
 /// The error is planning's ([`run`]), or a term that applies a union of collections at its
 /// input ([`refuse_a_union_applied_at_the_input`]).
 pub(super) fn plan_lifted(
-    term: Expr,
+    mut term: Expr,
     lifted_during: PlanningPhase,
     ctx: &mut PlanningCtx,
 ) -> Result<Expr, String> {
+    // An executed list needs its elements as values. The type's held definitions keep
+    // reading their lexical binders by name.
+    held::list_elements_discharged(&mut term, &|name| ctx.held.lexical_list_definition(name));
     let through = PlanningPhase::ALL
         .iter()
         .position(|&p| p == lifted_during)
