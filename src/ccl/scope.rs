@@ -539,7 +539,7 @@ where
                     open(f, &k.init);
                 }
                 for w in writers {
-                    for k in w.read_keys.iter().chain(&w.write_keys) {
+                    for k in w.read_keys.iter().chain(&w.write_keys).chain(&w.delta_keys) {
                         f(ScopedItem::KeyRef(k));
                     }
                     if w.fed_back.is_empty() {
@@ -1240,7 +1240,12 @@ where
                 f(ScopedItemMut::KeyRef(&mut k.name));
             }
             for w in writers {
-                for k in w.read_keys.iter_mut().chain(&mut w.write_keys) {
+                for k in w
+                    .read_keys
+                    .iter_mut()
+                    .chain(&mut w.write_keys)
+                    .chain(&mut w.delta_keys)
+                {
                     f(ScopedItemMut::KeyRef(k));
                 }
             }
@@ -1541,6 +1546,7 @@ mod tests {
                 source: var("src"),
                 body: var("wbody"),
                 fed_back: Vec::new(),
+                delta_keys: vec![Name::raw("k")],
             }],
             domain: Type::default_txn_for_tests(),
             parameter: None,
@@ -1934,11 +1940,15 @@ mod tests {
             });
         };
         record(&TypedExpr::feed("d", Occurrence::mint(), var("v")));
-        record(&transact_one_key_one_writer());
+        let mut transaction = transact_one_key_one_writer();
+        let rename = Renames::from([(Name::raw("k"), Name::raw("renamed"))]);
+        rename_names_in_term(&mut transaction, &rename, crate::ccl::Ids::Fresh);
+        record(&transaction);
         assert_eq!(vars, vec!["d".to_string()]);
         assert_eq!(
             keys,
-            vec!["k".to_string(), "k".to_string(), "k".to_string()]
+            vec!["renamed".to_string(); 4],
+            "the cell and its read, write and delta references rename together"
         );
     }
 }
