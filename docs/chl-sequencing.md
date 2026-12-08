@@ -565,14 +565,16 @@ homomorphisms
 ([Streaming via Homomorphisms](operational-semantics/semantics.md#streaming-via-homomorphisms)).
 Each of them makes a part of its result from particular parts of its input. Per-element computation
 is one: a comprehension's element at `𝑘` waits only for the parts of its input at `𝑘`. `len` over a
-collection whose domain is known only at run time is another, because it reads only the domain. A
-threshold on an aggregate, such as `sum(xs) >= 100`, is not a homomorphism, so it waits for the
-aggregate.
+collection whose domain is known only at run time is another, because it reads only the domain. An
+aggregate returns a scalar, which is one part. So a compound expression around an aggregate cannot
+end before the aggregate ends. `len(stdin::lines) > 10` waits for the end of standard input.
 
-**[Open]** — the API for thresholds that end early. A threshold can end early only where every
-operation between the input and the threshold stays in a homomorphic closure for that threshold. A
-threshold over a collection known to be monotonic is an example. A type states such a threshold as
-an API contract, and a program opts into it. The design is deferred.
+**[Open]** — the limits of early termination, and how the types make them explicit. A feed is an
+LVar (Kuper and Newton, FHPC 2013), and a read of one of its elements is a threshold read
+([Other merge laws](../src/ccl/design/mutability-model.md#other-merge-laws)). A threshold on a count
+or a sum would need an LVar of its own, in another lattice, and its type would show it.
+[Membership expressions](chl-spec.md#membership-expressions-decided) is a case to settle: it answers
+`true` once an equal item is present, before the collection is final.
 
 #### What a computation uses
 
@@ -1021,8 +1023,8 @@ may not end where a writer of `x` may not end.
 - **A transaction can read a cell's snapshot while writers of the cell are live.** The snapshot
   waits for nothing that may not end.
 - **A consumer of a whole live collection waits for its end.** A sum in a balance reply waits for
-  every deposit. So the sum is written `await sum(deposits)`. A filtered sum can end earlier only
-  through the API for thresholds that end early. See
+  every deposit. So the sum is written `await sum(deposits)`. Whether a filtered sum can end earlier
+  is open. See
   [When a group in an unbounded collection ends](#when-a-group-in-an-unbounded-collection-ends).
 - **A transaction that stores a whole collection consumes the collection's final value.** It waits
   for the end of the collection, like any other consumer of the final value. The wait cannot be in
@@ -1065,11 +1067,11 @@ loop.
 
 #### When a group in an unbounded collection ends
 
-**[Open]** — deferred to the API for thresholds that end early, under
-[What a computation waits for](#what-a-computation-waits-for). The inference below is a threshold
-over a monotonic collection.
+**[Open]** — part of the open question on early termination under
+[What a computation waits for](#what-a-computation-waits-for). The inference below ends a sum before
+its input ends, so a type would have to make it explicit.
 
-**[Tentative]** Under that API, the compiler infers from filters which inputs can contribute to a
+**[Tentative]** With such a type, the compiler infers from filters which inputs can contribute to a
 requested group. This includes filters inside a helper. The inference applies the membership rule
 under [Bounded and unbounded collections](#bounded-and-unbounded-collections) to a group.
 
@@ -1226,9 +1228,10 @@ is lost.
 9. **Limits on concurrent contexts.** Whether a nested concurrent context draws from the enclosing
    limit. Whether a program can take a reading of the available parallelism. See
    [Limits on a concurrent context](#limits-on-a-concurrent-context).
-10. **Waits that may not end.** The API for thresholds that end early. See
-    [What a computation waits for](#what-a-computation-waits-for). Whether `await_final(x)` becomes
-    `await final(x)`. See [Marking what may not end](#marking-what-may-not-end).
+10. **Waits that may not end.** The limits of early termination, and how the types make them
+    explicit. See [What a computation waits for](#what-a-computation-waits-for). Whether
+    `await_final(x)` becomes `await final(x)`. See
+    [Marking what may not end](#marking-what-may-not-end).
 
 ## Prior art
 
@@ -1271,6 +1274,8 @@ is lost.
   in place of a clock.
 - **Timely dataflow.** An operator that receives a message at time 𝑡 holds a capability for 𝑡. It
   may emit output at 𝑡 only while it holds that capability.
+- **LVars.** Kuper and Newton (FHPC 2013) give lattice variables whose reads are threshold reads. A
+  feed is one. A threshold on an aggregate would need another.
 - **Lock inference.** Autolocker (McCloskey et al., POPL 2006) infers the locks that an atomic
   section needs from the locations it touches. `with external::begin():` infers its locks in the
   same way.
