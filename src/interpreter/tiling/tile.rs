@@ -649,8 +649,8 @@ impl Tile {
     }
 
     /// Add to each level's statement the held paths at and beneath the `touched` outermost keys
-    /// whose values are complete although no statement names them
-    /// ([`Tile::held_values_complete_at`]).
+    /// whose values are complete although no statement names them: what
+    /// [`Self::state_held_complete`] states over a tile of the touched rows alone.
     ///
     /// A value holding a level can complete in parts: a whole-row read while its collection is
     /// open, then a read of that collection alone, which carries only the collection's
@@ -659,8 +659,8 @@ impl Tile {
     /// a reader of its statement ([`Tile::completion_at`]) reads the row complete, as
     /// [`Tile::complete_paths_at`] does, and the statement survives a release of the row's parts.
     ///
-    /// Only the touched rows are read, as a tile of their own. A level whose values hold no
-    /// level is skipped, so a row completed by its scalar fields alone stays unstated.
+    /// Only the touched rows are read, as a tile of their own, so a merge costs what it touches
+    /// rather than the whole tile.
     ///
     /// The statements beneath a newly stated path are dropped in the same step
     /// ([`Tile::drop_covered_completion`]), so no level states what a level above it states. A
@@ -685,24 +685,19 @@ impl Tile {
         if rows.is_empty() {
             return;
         }
-        let touched_rows = Tile::data_function(
+        let mut touched_rows = Tile::data_function(
             domain.select_indices(rows.iter().copied(), rows.len()),
             Box::new(codomain.select_rows(&rows)),
             Predicate::False,
             BitSet::new(),
         );
-        let mut level = CurryLevel::OUTERMOST;
-        loop {
-            let Tile::DataFunction { codomain, .. } = touched_rows.values_at(level) else {
-                unreachable!("the walk stops before a level that is no collection")
-            };
-            if !codomain.holds_a_level() {
-                break;
-            }
-            let complete = touched_rows.held_values_complete_at(level);
-            let whole = touched_rows
-                .paths_predicate_where(level, Some(&complete))
-                .minus(&self.completion_at(level));
+        for (level, stated) in touched_rows
+            .state_held_complete_paths()
+            .into_iter()
+            .enumerate()
+        {
+            let level = CurryLevel::new(level);
+            let whole = stated.minus(&self.completion_at(level));
             if !whole.is_false()
                 && let Tile::DataFunction {
                     domain_predicate, ..
@@ -710,10 +705,6 @@ impl Tile {
             {
                 *domain_predicate = domain_predicate.union(&whole);
             }
-            if !codomain.is_data_function() {
-                break;
-            }
-            level = CurryLevel::new(level.index() + 1);
         }
         self.drop_covered_completion();
     }
@@ -728,19 +719,30 @@ impl Tile {
     /// a record field or a variant arm is not read. Statements beneath a newly stated path stay,
     /// as in [`Self::state_touched_rows_whole`].
     pub(crate) fn state_held_complete(&mut self) {
+        self.state_held_complete_paths();
+    }
+
+    /// [`Self::state_held_complete`], returning the paths it newly states at each level it
+    /// reaches, outermost first.
+    fn state_held_complete_paths(&mut self) -> Vec<Predicate> {
         #[cfg(debug_assertions)]
         let before = self.chain_statements();
+        let mut stated = Vec::new();
         let mut level = CurryLevel::OUTERMOST;
         while let Some(unstated) = self.unstated_complete_keys(level) {
-            if unstated.contains(&true) {
-                let whole = self.paths_predicate_where(level, Some(&unstated));
-                if let Tile::DataFunction {
+            let whole = if unstated.contains(&true) {
+                self.paths_predicate_where(level, Some(&unstated))
+            } else {
+                Predicate::False
+            };
+            if !whole.is_false()
+                && let Tile::DataFunction {
                     domain_predicate, ..
                 } = self.values_at_mut(level)
-                {
-                    *domain_predicate = domain_predicate.union(&whole);
-                }
+            {
+                *domain_predicate = domain_predicate.union(&whole);
             }
+            stated.push(whole);
             if !self.lift_descends_beneath(level) {
                 break;
             }
@@ -761,6 +763,7 @@ impl Tile {
                 "stating held complete paths leaves none unstated: {self:?}"
             );
         }
+        stated
     }
 
     /// Each level's own statement down the outermost chain of collections, outermost first.
