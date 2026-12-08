@@ -10149,6 +10149,91 @@ mod tests {
     }
 
     #[test]
+    fn writer_closure_oracle_compares_every_three_writer_footprint_and_finish_order() {
+        let keys = [0, 1, 2, 3].map(Value::UInt);
+        for layout in 0..512 {
+            let footprint = |writer: usize, key: usize| (layout >> (3 * writer + key)) & 1 == 1;
+            let footprints: Vec<Vec<_>> = (0..3)
+                .map(|writer| {
+                    (0..3)
+                        .filter(|&key| footprint(writer, key))
+                        .map(|key| keys[key].clone())
+                        .collect()
+                })
+                .collect();
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let mut finished = [false; 3];
+                let mut announced = [false; 4];
+                let mut closed = Arc::default();
+                for writer in order {
+                    finished[writer] = true;
+                    let delta = writer_closure_delta(&footprints, &finished, writer, &mut closed);
+                    for (k, key) in keys.iter().enumerate() {
+                        let writers: Vec<_> =
+                            (0..3).filter(|&w| k < 3 && footprint(w, k)).collect();
+                        let final_now = if writers.is_empty() {
+                            finished.iter().all(|&done| done)
+                        } else {
+                            writers.iter().all(|&w| finished[w])
+                        };
+                        let pushed = delta
+                            .as_ref()
+                            .and_then(|d| d.for_reader(StoreInterest::Final(key), None));
+                        assert_eq!(
+                            pushed,
+                            (final_now && !announced[k]).then_some(Projection::Everything),
+                            "layout {layout}, order {order:?}, writer {writer}, key {key}"
+                        );
+                        announced[k] = final_now;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_closure_oracle_announces_each_finished_path_once() {
+        let events = [(0, 0), (1, 1), (2, 1), (1, 0), (0, 1), (2, 0)];
+        for rotation in 0..events.len() {
+            for reverse in [false, true] {
+                let mut complete = vec![Predicate::False; 3];
+                let mut closed = [[false; 3]; 3];
+                for step in 0..events.len() * 2 {
+                    let i = (step + rotation) % events.len();
+                    let (customer, level) = events[if reverse { events.len() - 1 - i } else { i }];
+                    let day = (customer + 1) % 3;
+                    let parent = Predicate::point(Value::UInt(customer as u64));
+                    let region = if level == 0 {
+                        parent
+                    } else {
+                        Predicate::qualified(parent, Predicate::point(Value::UInt(day as u64)))
+                    };
+                    let mut delta = Predicate::False;
+                    extend_loop_completion(&mut complete, level, &region, &mut delta);
+                    for (c, row) in closed.iter_mut().enumerate() {
+                        for (d, was_closed) in row.iter_mut().enumerate() {
+                            let finishes = customer == c && (level == 0 || day == d);
+                            assert_eq!(
+                                delta
+                                    .contains_path(&[Value::UInt(c as u64), Value::UInt(d as u64)]),
+                                finishes && !*was_closed
+                            );
+                            *was_closed |= finishes;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn closing_a_writer_only_publishes_keys_that_lost_their_last_writer() {
         let a = Value::String("a".into());
         let b = Value::String("b".into());

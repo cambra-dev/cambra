@@ -5251,6 +5251,57 @@ mod tests {
     /// row now holds, the rows above stand, and each group's statement is read beneath its
     /// own row.
     #[test]
+    fn grouped_read_oracle_distinguishes_empty_parents_from_empty_groups() {
+        let level = CurryLevel::new(1);
+        for parents in 0..=3 {
+            for mask in 0..1 << (2 * parents) {
+                let mut offsets = Vec::new();
+                let mut children = Vec::new();
+                let mut values = Vec::new();
+                let mut paths = Vec::new();
+                for parent in 0..parents {
+                    offsets.push(children.len());
+                    for child in 0..2 {
+                        if mask & (1 << (2 * parent + child)) != 0 {
+                            children.push(child);
+                            values.push((10 * parent + child) as i64);
+                            paths.push(vec![Value::UInt(parent), Value::UInt(child)]);
+                        }
+                    }
+                }
+                let input = two_level_uint_int(
+                    (0..parents).collect(),
+                    offsets,
+                    children,
+                    values,
+                    Predicate::False,
+                );
+                let mut fallback = 0;
+                let mut visited = Vec::new();
+                let rebuilt = input.map_groups(
+                    level,
+                    || {
+                        fallback += 1;
+                        input.values_at(level).clone()
+                    },
+                    &mut |path, group| {
+                        visited.push(path.to_vec());
+                        group.into_owned()
+                    },
+                );
+                assert_eq!(fallback, usize::from(parents == 0));
+                assert_eq!(
+                    visited,
+                    (0..parents)
+                        .map(|p| vec![Value::UInt(p)])
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(rebuilt.paths_at(level), paths);
+            }
+        }
+    }
+
+    #[test]
     fn regroup_beneath_recuts_the_runs_around_new_keys() {
         let rebuilt = two_rows().regroup_beneath(
             CurryLevel::new(1),
