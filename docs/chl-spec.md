@@ -5422,6 +5422,36 @@ def partition(key: String) => Int:
     hash::sha256_int64(key) // 2 ** 60
 ```
 
+### 7.10 Math
+
+`std::math` holds functions of `Int`s beyond the operators. A module imports it,
+`import std::math`, and calls each function qualified: `math::abs(n)`. Each function answers every
+argument of its parameter types except `math::abs` of the least `Int`, whose absolute value is
+not representable ([Partiality is not yet defined](#partiality-is-not-yet-defined-open)).
+
+| Function | Result |
+|---|---|
+| `math::abs(n: Int) => {Int where _ >= 0}` | `n` without its sign. |
+| `math::sign(n: Int) => {Int where _ >= -1 and _ <= 1}` | `1` where `n` is positive, `-1` where it is negative, and `0` where it is `0`. |
+| `math::max_of(a: Int, b: Int) => Int` | The larger of `a` and `b`. |
+| `math::min_of(a: Int, b: Int) => Int` | The smaller of `a` and `b`. |
+| `math::clamp(n: Int, low: Int, high: Int) => Int` | `math::max_of(low, math::min_of(n, high))`: `n` where it is from `low` through `high`, `low` where it is below, and `high` where it is above. Where `low > high`, the result is `low`. |
+| `math::mod(a: Int, b: {Int where _ != 0}) => Int` | The remainder of floor division: `0` or of `b`'s sign, smaller in magnitude than `b`. |
+
+`max` and `min` are the aggregates over a collection's elements ([7.1 Aggregates](#71-aggregates)),
+so the functions of two `Int`s are `math::max_of` and `math::min_of`. `math::mod(a, b)` is Python's
+`a % b`: it is `0` or has `b`'s sign, so `math::mod(-7, 3)` is `2` and `math::mod(7, -3)` is `-2`.
+The remainder is representable for every nonzero divisor, including the least `Int` divided by
+`-1`, whose remainder is `0`. A call whose divisor is not known to be nonzero is
+refused. Where the divisor is a parameter, a refinement on it passes the obligation to the caller:
+
+```python
+import std::math
+
+def bucket(value: Int, n: {Int where _ > 0}) => Int:
+    math::mod(value, n)
+```
+
 ## 8. Mutability, transactions, and feeds
 
 CHL programs reassign variables, accumulate in loops, run transactions,
@@ -6794,7 +6824,8 @@ in every module, a module that declares its own `Option` included.
 `std::string` is embedded and importable; it declares the functions of [7.7 Strings](#77-strings).
 `std::encoding` is embedded and importable; it declares the functions of
 [7.8 Encoding](#78-encoding). `std::hash` is embedded and importable; it declares the functions of
-[7.9 Hashing](#79-hashing).
+[7.9 Hashing](#79-hashing). `std::math` is embedded and importable; it declares the functions of
+[7.10 Math](#710-math).
 `run std::http::serve(…) as server` exposes `server::requests` and `server::respond(values)`
 ([7.3 Sources](#73-sources)). The module `std::http::serve` declares state and IO, so it is run.
 Its address arguments are constants ([9.19 Constants](#919-constants)), and each run serves its
