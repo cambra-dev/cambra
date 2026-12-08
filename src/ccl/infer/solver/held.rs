@@ -43,6 +43,16 @@ pub enum HeldKey {
 }
 
 impl Held {
+    /// Run-local variable level, or no level for a proof.
+    pub(crate) fn level(&self, solver: &super::Solver) -> Option<crate::ccl::Level> {
+        match self {
+            Held::Infer(v) => Some(v.level(solver)),
+            Held::FunKind(k) => Some(k.level(solver)),
+            Held::Capability(c) => Some(c.level(solver)),
+            Held::Ordering(_) | Held::Obligation(_) => None,
+        }
+    }
+
     pub fn key(&self) -> HeldKey {
         match self {
             Held::Infer(v) => HeldKey::Infer(v.uid),
@@ -98,6 +108,14 @@ held_kind!(Requirement, Ordering, |r| r
 /// What a walk of held state does at each handle and at each held term.
 pub trait HeldVisitor {
     fn held(&mut self, held: Held);
+
+    /// The type node itself, before its handles and children.
+    fn type_node(&mut self, _ty: &Type) {}
+
+    /// Whether to enter a run-global ordering proof's state.
+    fn enter_ordering(&mut self, _r: &Requirement) -> bool {
+        true
+    }
 
     /// Whether to walk `term`, a term a type holds (a refinement's predicate, a projection's
     /// sum, a family's argument). A term can be shared by many types, so a walk that has seen
@@ -174,6 +192,7 @@ pub trait HoldsSolverState {
 
 impl HoldsSolverState for Type {
     fn walk_held(&self, v: &mut dyn HeldVisitor) {
+        v.type_node(self);
         match self {
             Type::Infer(var) => v.held(Held::Infer(Rc::clone(var))),
             Type::Fun {

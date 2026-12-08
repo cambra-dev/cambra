@@ -148,6 +148,10 @@ pub(super) struct CoalesceCtx {
     /// For each error a walk of a discarded definition kept, the node of the source tree
     /// it was raised at ([`source_node`](Self::source_node)).
     discarded_sources: HashMap<NodeId, NodeId>,
+    /// Each definition the stamp pass checked alone ([`typecheck_discarded_definition`]), as
+    /// that walk resolved it. The tree a run hands back holds only the definitions' clones, so
+    /// the place checks read these beside it ([`super::check_places`]).
+    checked_alone: Vec<Expr>,
     /// Whether a **discarded** subtree is being walked — a dead generalized
     /// definition, resolved for its diagnostics and then dropped
     /// ([`typecheck_discarded_definition`]).
@@ -1488,13 +1492,15 @@ pub(super) fn push_barrier_failures(
     }
 }
 
+/// Coalesce `expr`: its errors, and each definition the walk checked alone
+/// ([`CoalesceCtx::checked_alone`]), settled as `expr` is.
 pub(super) fn coalesce_pass(
     solver: &mut Solver,
     expr: &mut Expr,
     bound_at_annotation: std::collections::HashSet<Name>,
     definition_telescopes: HashMap<Name, crate::ccl::infer_var::Telescope>,
     instances: Rc<InstanceTable>,
-) -> Vec<LocatedInferError> {
+) -> (Vec<LocatedInferError>, Vec<Expr>) {
     let mut ctx = CoalesceCtx {
         pass: Pass::Write,
         plan: Plan::default(),
@@ -1511,6 +1517,7 @@ pub(super) fn coalesce_pass(
         failed_type_vars: HashMap::new(),
         reported_at: HashMap::new(),
         discarded_sources: HashMap::new(),
+        checked_alone: Vec::new(),
         lambda_params: Vec::new(),
         errors: Vec::new(),
         pred_memo: PredMemo::new(),
@@ -1575,7 +1582,10 @@ pub(super) fn coalesce_pass(
     // Every node's capabilities are known once inference ends, those of a node the walk
     // resolves no type at included.
     settle_capabilities(solver, expr);
-    ctx.errors
+    for def in &mut ctx.checked_alone {
+        settle_capabilities(solver, def);
+    }
+    (ctx.errors, ctx.checked_alone)
 }
 
 /// Settle `expr` as its run ends ([`Settler`]): every capability value and ordering requirement
@@ -5593,16 +5603,18 @@ fn blamed_use(held: &HeldError, all: &[HeldError]) -> Option<NodeId> {
 }
 
 /// Resolve a generalized definition for its diagnostics alone, returning every error
-/// the walk raised, repeats included: the definition is dropped as soon as this
-/// returns, and only its specializations are spliced.
+/// the walk raised, repeats included. Only the definition's specializations are spliced
+/// into the tree. The stamp pass moves the definition itself out of `def` into
+/// [`CoalesceCtx::checked_alone`] for the place checks.
 ///
 /// A used definition comes here once every use has been specialized: coalescing a
 /// definition in place overwrites the bound-bearing variables its per-use clones
 /// freshen from (see [`coalesce_node`]), which is harmless only after the last
 /// clone. An unused definition has no clone, and the binding goes out of scope here,
 /// so nothing can clone it later. What is left is the under-determination, which
-/// inference tolerates (`Type::Infer`'s invariant) and which no strict check ever
-/// sees, because the resolved types are dropped with the definition.
+/// inference tolerates (`Type::Infer`'s invariant). The place checks read the
+/// definition, and an unresolved position is neither a place nor a function, so no place rule
+/// reads it.
 ///
 /// What the walk is *for* is the class of error only resolution sees. Emission
 /// visits a definition body whether or not it is used, so a demand that conflicts
@@ -5686,6 +5698,9 @@ fn typecheck_discarded_definition(
             i += 1;
         }
     }
+    // The tree keeps only the definition's specializations. The place checks read the
+    // definition itself beside that tree, so it is kept for them.
+    ctx.checked_alone.push(std::mem::take(def));
     raised
 }
 
@@ -6436,6 +6451,44 @@ mod tests {
         );
     }
 
+    /// A fully annotated call graph has concrete domains and codomains but inferred
+    /// capabilities. Generalizing those capabilities must not specialize each call path.
+    #[test]
+    fn a_concrete_capability_graph_shares_specializations() {
+        let graph = |depth: usize, calls: usize| {
+            let mut s = String::from(indoc::indoc! {"
+                def f0(x: Int) => Int:
+                    x
+            "});
+            for k in 1..=depth {
+                s.push_str(&format!(
+                    "def f{k}(x: Int) => Int:\n    f{p}(f{p}(x))\n",
+                    p = k - 1
+                ));
+            }
+            let call = format!("f{depth}(1)");
+            s.push_str(&vec![call.as_str(); calls].join(" + "));
+            s.push('\n');
+            s
+        };
+        let shallow = inference_clones(&graph(2, 1));
+        let deep = inference_clones(&graph(4, 1));
+        let repeated = inference_clones(&graph(4, 4));
+        assert_eq!(
+            deep, repeated,
+            "four calls made {repeated} clones where one call made {deep}: the calls are not \
+             sharing their callee's clone",
+        );
+        // Each definition is cloned once, at its written types.
+        assert_eq!(
+            deep - shallow,
+            2,
+            "two more levels of the call graph made {} more clones ({shallow} at depth 2, \
+             {deep} at depth 4): each definition should clone once",
+            deep - shallow,
+        );
+    }
+
     /// `x : history := 10 in λ y → body`, inferred, as the type its lambda has.
     fn lambda_over_a_mutable_variable(history: Type, body: TypedExpr) -> Type {
         let lambda = TypedExpr::lambda("y", crate::ccl::Occurrence::mint(), Type::Hole, body);
@@ -6824,8 +6877,14 @@ mod tests {
             ),
         );
         run_inference(&mut e).expect("projection-through-identity program type-checks");
+        // `g` generalizes too, its body's capability variable standing above the binding
+        // level, and its clone's domain is `Int`: the assertion is about `f`'s, the tuple.
+        let tuple_domains: Vec<Type> = collect_mono_param_types(&e)
+            .into_iter()
+            .filter(|t| matches!(t, Type::Tuple(_)))
+            .collect();
         assert_eq!(
-            collect_mono_param_types(&e),
+            tuple_domains,
             vec![Type::Tuple(vec![
                 int_lit_ty(0),
                 int_lit_ty(1),
@@ -7358,6 +7417,7 @@ mod predicate_resolution_tests {
                 Default::default(),
                 InstanceTable::std(),
             )
+            .0
             .is_empty()
         );
     }

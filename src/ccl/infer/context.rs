@@ -133,9 +133,7 @@ pub(super) fn should_generalize(
         TypedExprNode::TraitFn { .. } => true,
         _ => false,
     };
-    polymorphic_form
-        && (type_level(solver, &def.ty) > level
-            || crate::ccl::capabilities::input_capability_level(solver, &def.ty) > level)
+    polymorphic_form && type_level(solver, &def.ty) > level
 }
 
 /// Emission context for Cambra's inference algorithm (Pass 1).
@@ -5549,6 +5547,70 @@ mod tests {
     use super::*;
     use crate::ccl::Name;
     use crate::ccl::infer::typing::Typing;
+
+    /// A function type whose domain and codomain are concrete still generalizes when its
+    /// capability variable stands above the binding level: one rule reads every solver variable
+    /// a type holds, a capability variable as a type variable.
+    #[test]
+    fn a_concrete_interface_generalizes_only_for_its_capability() {
+        use crate::ccl::TypedExpr;
+        let solver = &mut Solver::new();
+        let cap = CapabilityVar::fresh(solver, 1, &Telescope::empty());
+        let base = Type::Base(crate::ccl::BaseType::Int);
+        let mut def = TypedExpr::lambda(
+            "x",
+            crate::ccl::Occurrence::mint(),
+            base.clone(),
+            TypedExpr::var("x"),
+        );
+        def.ty = Type::Fun {
+            binder: crate::ccl::FunBinder::None,
+            fun_kind: crate::ccl::FunKind::Compute,
+            domain: Box::new(base.clone()),
+            codomain: Box::new(base),
+            capabilities: Capabilities::var(cap),
+        };
+        assert!(should_generalize(solver, &def, 0, |_| false));
+        let Type::Fun { capabilities, .. } = &mut def.ty else {
+            unreachable!();
+        };
+        *capabilities = Capabilities::none();
+        assert!(!should_generalize(solver, &def, 0, |_| false));
+    }
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    fn a_concrete_interface_generalizes_for_a_capability_payload(#[case] excluded: bool) {
+        use crate::ccl::TypedExpr;
+        use crate::ccl::capabilities::{Capability, CapabilitySet, Effect, Every, Raised};
+        let solver = &mut Solver::new();
+        let base = Type::Base(crate::ccl::BaseType::Int);
+        let mut def = TypedExpr::lambda(
+            "x",
+            crate::ccl::Occurrence::mint(),
+            base.clone(),
+            TypedExpr::var("x"),
+        );
+        let raised = Raised::at(NodeId::fresh(), Type::Infer(InferVar::fresh(solver, 1)));
+        let mut set = CapabilitySet::default();
+        if excluded {
+            set.tops.insert(Every {
+                except: [Capability::Causes(Effect::Raise(raised))].into(),
+                ..Every::of_direction(true)
+            });
+        } else {
+            set.causes.insert(Effect::Raise(raised));
+        }
+        def.ty = Type::Fun {
+            binder: crate::ccl::FunBinder::None,
+            fun_kind: crate::ccl::FunKind::Compute,
+            domain: Box::new(base.clone()),
+            codomain: Box::new(base),
+            capabilities: Capabilities::known(set),
+        };
+        assert!(should_generalize(solver, &def, 0, |_| false));
+    }
 
     /// A variable minted inside `scoped` carries the binder in its telescope,
     /// and one minted outside does not. This is the threading end to end
