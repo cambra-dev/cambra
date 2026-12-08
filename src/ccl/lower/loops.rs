@@ -19,11 +19,12 @@ use crate::{
 /// `__` spelling lowering mints is; uniquification gives each loop its own.
 pub(super) const LOOP_POSITION: &str = "__pos";
 
-/// Return `true` if any statement in `stmts` contains a `yield` expression
-/// (checked recursively through `if` guards and nested `for` loops).
+/// Whether a `yield` statement sits in `stmts` or beneath it, in the blocks [`any_stmt_beneath`]
+/// enters: a nested `for` body, an `if` branch or its `else`, a `match` arm, a `try` block or an
+/// `except` clause.
 ///
-/// Does not recurse into `with`/`try` blocks — those are rejected later by
-/// the "only assignments and function definitions" check in `lower_for_body_stmts`.
+/// A `yield` in a `with` body is not found. Lowering refuses it there as "yield outside a
+/// generator for-loop context".
 pub(super) fn for_body_has_yield(stmts: &[Spanned<ChlStmt>]) -> bool {
     any_stmt_beneath(stmts, &|stmt| match &stmt.node {
         ChlStmt::Expr(value) => matches!(value.node, ChlExpr::Yield(_)),
@@ -31,9 +32,8 @@ pub(super) fn for_body_has_yield(stmts: &[Spanned<ChlStmt>]) -> bool {
     })
 }
 
-/// Return `true` if any statement in `stmts` contains a `<<` feed expression
-/// (checked recursively through `if` guards and nested `for` loops), mirroring
-/// [`for_body_has_yield`].
+/// Whether a `<<` feed statement sits in `stmts` or beneath it, in the blocks
+/// [`for_body_has_yield`] searches.
 ///
 /// Used to keep a feed-bearing side-effect loop on the `Compose`/`channelize`
 /// path: only a loop with neither a feed nor a yield (a bare-effect body such
