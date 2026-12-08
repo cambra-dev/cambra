@@ -5508,11 +5508,9 @@ mod tests {
         let errs =
             infer_bare(&mut expr, &mut ctx).expect_err("expected error for non-function input");
         assert!(
-            errs.iter().any(|e| matches!(
-                e,
-                InferError::TypeMismatch { .. } | InferError::ExpectedFunction { .. }
-            )),
-            "expected TypeMismatch or ExpectedFunction, got {errs:?}"
+            errs.iter()
+                .any(|e| matches!(e, InferError::ExpectedFunction { .. })),
+            "expected ExpectedFunction, got {errs:?}"
         );
     }
 
@@ -5608,25 +5606,33 @@ mod tests {
         }));
     }
 
-    /// `λ p → f(p._0) and g(p._0)` where f : Int ⇒ Int and g : String ⇒ String.
+    /// `λ p → f(p._0) and g(p._0)` where `f : Int ⇒ Bool` and `g : String ⇒ Bool`.
     ///
-    /// Both projections bound `p._0` from above, by `Int` and by `String`. The asserted
-    /// `TypeMismatch` is the `and` rejecting its operand `f(p._0) : Int`, which is not
-    /// `Bool`; the test does not isolate the projection conflict.
+    /// The two projections bound `p._0` from above by `Int` and by `String`, which have no meet,
+    /// so inference reports `IncompatibleBounds` on the upper bounds. Both functions return
+    /// `Bool`, so the `and` accepts its operands and the conflict on `p._0` is the only error.
     #[test]
-    fn test_tuple_field_conflict_returns_mismatch() {
+    fn test_tuple_field_conflict_returns_incompatible_bounds() {
         let solver = &mut Solver::new();
         let f = Expr::lambda(
             "a",
             Occurrence::mint(),
             Type::Base(BaseType::Int),
-            Expr::var("a"),
+            Expr::binop(
+                Expr::var("a"),
+                BinOpKind::Compare(CompareKind::Equals),
+                Expr::lit(Lit::Int(0)),
+            ),
         );
         let g = Expr::lambda(
             "b",
             Occurrence::mint(),
             Type::Base(BaseType::String),
-            Expr::var("b"),
+            Expr::binop(
+                Expr::var("b"),
+                BinOpKind::Compare(CompareKind::Equals),
+                Expr::lit(Lit::String("".into())),
+            ),
         );
         let mut expr = Expr::lambda(
             "p",
@@ -5639,10 +5645,21 @@ mod tests {
             ),
         );
         let mut ctx = TypeInferenceContext::new();
-        assert!(infer_bare(&mut expr, &mut ctx).is_err_and(|errs| {
-            errs.iter()
-                .any(|e| matches!(e, InferError::TypeMismatch { .. }))
-        }));
+        let errs = infer_bare(&mut expr, &mut ctx).expect_err("no type meets Int and String");
+        let [
+            InferError::IncompatibleBounds {
+                polarity: false,
+                conflicting,
+                ..
+            },
+        ] = errs.as_slice()
+        else {
+            panic!("expected one upper-bound IncompatibleBounds, got {errs:?}");
+        };
+        // The order of the conflicting types is not part of the result.
+        let mut types: Vec<&str> = conflicting.split(" | ").collect();
+        types.sort_unstable();
+        assert_eq!(types, ["Int", "String"], "conflicting types: {conflicting}");
     }
 
     // -----------------------------------------------------------------------
