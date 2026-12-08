@@ -1024,7 +1024,7 @@ impl InductionStoreProducer {
         if matches!(schedule, LoopSchedule::New) {
             // An earlier run's plan held the positions its drive emitted and its store left
             // undecided as waiting and as the round to rerun. A new plan holds neither, and the
-            // drive emits no position twice, so the run's first request takes them as waiting:
+            // retained drive still has their rows in its window. The first request takes them as waiting:
             // it steps the store over them first and runs their round again. See
             // `src/interpreter/design-dispatcher.md`, "Waiting for input completion".
             let carried = self.emitted_undecided();

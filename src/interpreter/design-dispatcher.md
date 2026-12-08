@@ -278,14 +278,16 @@ Its intake queues the ready retry alone or with the delivered rows, and never cl
 (`Body::queue_offered`). The loop around it settles its body between requests too
 ([A loop in rounds](#a-loop-in-rounds)).
 
-Waiting positions and the round to rerun are scope state, which a pause or a reload drops with the
-plan. The drive's and the store's input releases survive it
-([What a pause and a reload keep](#what-a-pause-and-a-reload-keep)). The drive emits no position
-twice, and only a round at a position notifies the body's sources there. A run's first request
-therefore takes as waiting the positions that the drive has emitted or read past and the store has
-not decided (`InductionStoreProducer::emitted_undecided`). It steps the store over them first, as a
-woken retry does, and runs their round again (`a_loop_over_a_list_reading_a_live_sum` in
-`a_run_paused_at_every_boundary_answers_each_arrival_once`).
+Waiting positions and the round to rerun belong to the plan. A pause drops both, but keeps
+the loop driver's window and the store. A reload that retains those operators can retry the same
+way. On the first request, the store takes as waiting the positions the driver has emitted or
+read past and the store has yet to decide (`InductionStoreProducer::emitted_undecided`). It steps
+the store and reruns the body at those positions, which can still read their rows from the
+driver's window. See `a_reload_retries_a_parked_row_once_when_its_input_closes`.
+
+A rebuilt driver inherits its predecessor's cursor and starts with an empty window. The release
+guard identifies positions the driver read, but cannot supply a previously emitted row to its
+body. See [What a pause and a reload keep](#what-a-pause-and-a-reload-keep).
 
 ## Morsels of a live source
 

@@ -942,6 +942,54 @@ fn assert_lag_changes_nothing(install: Install) {
     );
 }
 
+/// A reload that keeps the loop can retry its parked row from the retained driver window.
+#[test]
+fn a_reload_retries_a_parked_row_once_when_its_input_closes() {
+    let (mut ctx, weights) = with_src();
+    let code = indoc! {"
+        x := 0
+        for item in [7, 11]:
+            x += item * sum(src())
+        x
+    "};
+    let mut live = LiveProgram::start_text(&mut ctx, code, &no_main).expect("v1 compiles");
+    add(&weights, 0, &[3]);
+    pull(&mut ctx, &mut live, MAIN_BRANCH);
+    let store = live
+        .held_operators(MAIN_BRANCH)
+        .unwrap()
+        .into_iter()
+        .find(|fan| {
+            fan.upgrade()
+                .is_some_and(|fan| fan.with_input(|input| input.kind() == "InductionStore"))
+        })
+        .expect("the loop owns an induction store");
+    assert_eq!(x_of(&live, MAIN_BRANCH), 0, "the sum is still open");
+
+    let edited = format!("{} + 1\n", code.trim_end());
+    live.reload_text(&mut ctx, MAIN_BRANCH, &edited, &no_main)
+        .expect("only the program result changes");
+    assert!(
+        live.held_operators(MAIN_BRANCH)
+            .unwrap()
+            .iter()
+            .any(|fan| store.ptr_eq(fan)),
+        "the edited version keeps the store and its loop driver"
+    );
+    weights
+        .write()
+        .unwrap()
+        .set_yield_predicate(Predicate::True);
+    pull(&mut ctx, &mut live, MAIN_BRANCH);
+    assert_eq!(x_of(&live, MAIN_BRANCH), 54, "each row contributes once");
+    pull(&mut ctx, &mut live, MAIN_BRANCH);
+    assert_eq!(
+        x_of(&live, MAIN_BRANCH),
+        54,
+        "an idle run cannot replay the row"
+    );
+}
+
 /// A version that rebuilds a loop's iteration over a source resumes one past the
 /// last position its predecessor decided, whether a reload or branch-and-reload
 /// installs it.
