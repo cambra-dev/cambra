@@ -23,7 +23,7 @@ open CclFormal
 theory is refused, so a demand the deficit leaves unsupplied, or a range demand, is a mismatch.
 The Rust half runs the subtyping and membership differentials under that scope, so the model asks
 the same. -/
-def skipSmtAsk : Ask := fun _ _ _ _ => false
+def skipSmtAsk : Ask := fun _ _ _ => false
 
 /-- `{"op":"sub","lhs":<Ty>,"rhs":<Ty>}` — the concrete subtype verdict. -/
 def subVerdict (j : Lean.Json) : Except String String := do
@@ -44,7 +44,8 @@ partial def slotsAgree : CompactTy → CompactTy → Bool
           | some w => slotsAgree v w
           | none => true
       | _, _ => true
-    refinementsEquiv t.chainRank.isSome c1 c2 && keyed r1 r2 && keyed v1 v2 &&
+    refinementsEquiv t.chainRank.isSome c1 c2 && keyed (r1.map (·.1)) (r2.map (·.1)) &&
+      keyed v1 v2 &&
       match f1, f2 with
       | some (_, d1, cod1), some (_, d2, cod2) => slotsAgree d1 d2 && slotsAgree cod1 cod2
       | _, _ => true

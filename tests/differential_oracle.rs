@@ -190,6 +190,160 @@ fn gen_pair(rng: &mut Rng, depth: u32) -> (Type, Type) {
     }
 }
 
+/// A product of tuples and records, at most `depth` deep, whose leaves are mostly `Int`: the
+/// shape a refinement reads through `.𝑘` and field names.
+fn gen_product(rng: &mut Rng, depth: u32) -> Type {
+    let part = |rng: &mut Rng| {
+        if depth > 1 && rng.chance(1, 3) {
+            gen_product(rng, depth - 1)
+        } else if rng.chance(3, 4) {
+            Type::Base(BaseType::Int)
+        } else {
+            gen_leaf(rng)
+        }
+    };
+    if rng.chance(1, 2) {
+        Type::Tuple((0..1 + rng.below(3)).map(|_| part(rng)).collect())
+    } else {
+        let mut fields = Vec::new();
+        for key in ["a", "b", "c"] {
+            if fields.is_empty() || rng.chance(1, 2) {
+                fields.push((key.into(), part(rng)));
+            }
+        }
+        Type::Record(fields)
+    }
+}
+
+/// The paths from `t`'s root to each of its leaves, through tuple positions and record fields.
+fn leaf_paths(t: &Type, prefix: &mut Vec<ProjKey>, out: &mut Vec<Vec<ProjKey>>) {
+    match t {
+        Type::Tuple(ts) => {
+            for (i, t) in ts.iter().enumerate() {
+                prefix.push(ProjKey::Index(i));
+                leaf_paths(t, prefix, out);
+                prefix.pop();
+            }
+        }
+        Type::Record(fs) => {
+            for (name, t) in fs {
+                prefix.push(ProjKey::Field(name.clone()));
+                leaf_paths(t, prefix, out);
+                prefix.pop();
+            }
+        }
+        _ => out.push(prefix.clone()),
+    }
+}
+
+/// `t` with `f` applied to the part at `path`.
+fn at_path(t: &Type, path: &[ProjKey], f: &dyn Fn(&Type) -> Type) -> Type {
+    let Some((key, rest)) = path.split_first() else {
+        return f(t);
+    };
+    match (t, key) {
+        (Type::Tuple(ts), ProjKey::Index(i)) => Type::Tuple(
+            ts.iter()
+                .enumerate()
+                .map(|(j, c)| {
+                    if j == *i {
+                        at_path(c, rest, f)
+                    } else {
+                        c.clone()
+                    }
+                })
+                .collect(),
+        ),
+        (Type::Record(fs), ProjKey::Field(name)) => Type::Record(
+            fs.iter()
+                .map(|(n, c)| {
+                    let c = if n == name {
+                        at_path(c, rest, f)
+                    } else {
+                        c.clone()
+                    };
+                    (n.clone(), c)
+                })
+                .collect(),
+        ),
+        _ => unreachable!("a path `leaf_paths` produced"),
+    }
+}
+
+/// `__elem` read through `path`: `__elem ▷ .𝑘₀ ▷ .𝑘₁ …`.
+fn elem_at(path: &[ProjKey]) -> TypedExpr {
+    path.iter().fold(TypedExpr::var(Name::elem()), |e, key| {
+        let proj = match key {
+            ProjKey::Index(i) => TypedExpr::proj_index(*i),
+            ProjKey::Field(name) => TypedExpr::proj_field(name.clone()),
+        };
+        TypedExpr::apply(e, proj)
+    })
+}
+
+/// A comparison of `subject` with a literal or a free binder, chosen by `shape`.
+fn compare_subject(subject: TypedExpr, shape: (u64, i64)) -> Rc<TypedExpr> {
+    let (kind, rhs) = match shape.0 {
+        0 => (CompareKind::Equals, TypedExpr::lit(Lit::int(shape.1))),
+        1 => (CompareKind::Less, TypedExpr::lit(Lit::int(shape.1))),
+        2 => (CompareKind::GreaterOrEq, TypedExpr::lit(Lit::int(shape.1))),
+        _ => (CompareKind::Equals, TypedExpr::var(Name::raw("x"))),
+    };
+    Rc::new(TypedExpr::binop(subject, BinOpKind::Compare(kind), rhs))
+}
+
+/// A pair of one product refined in two places that read the same values: a predicate written
+/// at one part of the product, and the same predicate written at another part on the path to it,
+/// reading through the rest of the path. A refinement of a product reads its positions and
+/// fields, so the two are one type unless the pair is a near miss. The other form is a range
+/// leaf against an `Int` leaf whose bounds the product's root states.
+fn gen_path_pair(rng: &mut Rng) -> (Type, Type) {
+    let skeleton = gen_product(rng, 3);
+    let mut paths = Vec::new();
+    leaf_paths(&skeleton, &mut Vec::new(), &mut paths);
+    let path = paths[rng.below(paths.len() as u64) as usize].clone();
+    // Inference admits a comparison of the leaf at `path` with an integer only where the leaf is
+    // an `Int` or a range, so any other leaf there becomes `Int` (`formal/design.md`, "The
+    // differential oracles").
+    let skeleton = at_path(&skeleton, &path, &|t| match t {
+        Type::UIntRange(_) => t.clone(),
+        _ => Type::Base(BaseType::Int),
+    });
+    let (a, b) = if rng.chance(2, 3) {
+        // Where along the path each side writes the predicate: `k` keys in, reading the rest.
+        let ka = rng.below(path.len() as u64 + 1) as usize;
+        let kb = rng.below(path.len() as u64 + 1) as usize;
+        let shape = (rng.below(4), rng.below(3) as i64);
+        let near_miss = rng.chance(1, 4);
+        let written = |k: usize, shape: (u64, i64)| {
+            let p = compare_subject(elem_at(&path[k..]), shape);
+            at_path(&skeleton, &path[..k], &|t| {
+                Type::refined_one(t.clone(), Refinement::born(Rc::clone(&p)))
+            })
+        };
+        let other = if near_miss {
+            (shape.0, shape.1 + 1)
+        } else {
+            shape
+        };
+        (written(ka, shape), written(kb, other))
+    } else {
+        let n = 2 + rng.below(3);
+        let ranged = at_path(&skeleton, &path, &|_| Type::UIntRange(n));
+        let bounded = Type::Refinement(
+            Box::new(at_path(&skeleton, &path, &|_| Type::Base(BaseType::Int))),
+            [
+                Refinement::born(compare_subject(elem_at(&path), (2, 0))),
+                Refinement::born(compare_subject(elem_at(&path), (1, n as i64))),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        (ranged, bounded)
+    };
+    if rng.chance(1, 2) { (a, b) } else { (b, a) }
+}
+
 /// Serialize a predicate into the model's `Predicate` wire schema. `None` means
 /// "outside the modeled vocabulary" — the case is refused rather than
 /// serialized wrongly (the generator never produces such a predicate, so a
@@ -595,7 +749,25 @@ fn cty_json(ct: &CompactType) -> Option<String> {
     };
     let rec = match &ct.rec {
         None => "null".to_string(),
-        Some(m) => map(m)?,
+        Some(record) => map(&record.fields)?,
+    };
+    // A product's rows, each a list of conjuncts; `null` exactly where `rec` is.
+    let rows = match &ct.rec {
+        None => "null".to_string(),
+        Some(record) => {
+            let rows: Option<Vec<String>> = record
+                .rows
+                .iter()
+                .map(|row| {
+                    let conjuncts: Option<Vec<String>> = row
+                        .iter()
+                        .map(|r| pred_json(&r.predicate, &mut Vec::new()))
+                        .collect();
+                    Some(format!("[{}]", conjuncts?.join(",")))
+                })
+                .collect();
+            format!("[{}]", rows?.join(","))
+        }
     };
     let var = match &ct.var {
         None => "null".to_string(),
@@ -645,7 +817,7 @@ fn cty_json(ct: &CompactType) -> Option<String> {
         Some(w) => width_json(w),
     };
     Some(format!(
-        r#"{{"atoms":[{}],"rec":{rec},"var":{var},"fn":{fun},"refinements":{refinements},"width":{width}}}"#,
+        r#"{{"atoms":[{}],"rec":{rec},"rows":{rows},"var":{var},"fn":{fun},"refinements":{refinements},"width":{width}}}"#,
         atoms?.join(",")
     ))
 }
@@ -1231,7 +1403,7 @@ fn differential_concrete_subtype_vs_lean_model() {
     let mut rng = Rng::new(seed);
     let mut cases = Vec::with_capacity(n);
     while cases.len() < n {
-        let (lhs, rhs) = match rng.below(8) {
+        let (lhs, rhs) = match rng.below(10) {
             0 => {
                 let t = gen_ty(&mut rng, 3, Fragment::Modelled);
                 let t = open_some_tuples(&mut rng, t);
@@ -1242,6 +1414,7 @@ fn differential_concrete_subtype_vs_lean_model() {
                 let e = edit(&mut rng, &t, Fragment::Modelled);
                 (t, e)
             }
+            3 | 4 => gen_path_pair(&mut rng),
             _ => gen_pair(&mut rng, 3),
         };
         // Enter the model's concrete fragment, which is closed — what

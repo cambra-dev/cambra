@@ -36,7 +36,15 @@ use super::panic_message::panic_message;
         xs = [(1, 2), (3, 4)]
         ys = [p for p in xs if p.0 > 1]
     "},
-    "{Int where _ >= 0 and _ < 2 and xs[_]!.0 > 1} |=> {{Int where _ == 1 or _ == 3}, {Int where _ == 2 or _ == 4}}"
+    "{Int where _ >= 0 and _ < 2 and xs[_]!.0 > 1} |=> {{{Int where _ == 1 or _ == 3}, \
+     {Int where _ == 2 or _ == 4}} where _.0 == 1 and _.1 == 2 or _.0 == 3 and _.1 == 4}"
+)]
+// The join of the elements keeps which values occurred together (`docs/chl-spec.md`, "Joining
+// tuples and records").
+#[case::tuples_keep_which_values_occurred_together(
+    "xs = [(0, 0), (1, 1)]",
+    "Array(2, {{{Int where _ == 0 or _ == 1}, {Int where _ == 0 or _ == 1}} \
+     where _.0 == 0 and _.1 == 0 or _.0 == 1 and _.1 == 1})"
 )]
 // A function the filter calls is a call; the collection it reads is an index.
 #[case::filter_calling_a_function(

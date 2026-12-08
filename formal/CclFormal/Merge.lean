@@ -663,6 +663,126 @@ theorem joinKind_assoc (a b c : KindMerge) :
 theorem joinKind_idem (a : KindMerge) : joinKind a a = a := by
   cases a <;> rfl
 
+/-! ## The rows of a product
+
+A merge of two products restricts each side's rows to the paths both that side's tree and the
+merged product's tree hold. A positive merge appends the restricted rows: a value of the join is a
+value of one side, read at the paths the join keeps. A negative merge pairs them: a value of the
+meet is a value of both.
+
+A product's rows read only paths of its own tree (`CompactTy.wellFormed`), so the restriction to the
+side's own tree removes nothing from a well-formed side: a positive merge restricts the rows to the
+merged tree, and a negative merge, whose tree holds both sides' trees, restricts nothing. Rust
+restricts a positive merge's rows to the merged tree alone. The model also reads each side's own
+tree so that the merge laws hold of every position, well-formed or not.
+-/
+
+/-- The rows of a merge of two products, each side's rows restricted to `keep1` and `keep2`. -/
+def mergeRows (pol : Bool) (keep1 keep2 : Path → Bool) (L1 L2 : List (List Predicate)) :
+    List (List Predicate) :=
+  if pol then restrictRows keep1 [] L1 ++ restrictRows keep2 [] L2
+  else conjProd (restrictRows keep1 [] L1) (restrictRows keep2 [] L2)
+
+theorem rowsHold_mergeRows (v : Predicate → Bool) (pol : Bool) (keep1 keep2 : Path → Bool)
+    (L1 L2 : List (List Predicate)) :
+    rowsHold v (mergeRows pol keep1 keep2 L1 L2) =
+      if pol then rowsHold (keepingAt keep1 v) L1 || rowsHold (keepingAt keep2 v) L2
+      else rowsHold (keepingAt keep1 v) L1 && rowsHold (keepingAt keep2 v) L2 := by
+  cases pol <;>
+    simp [mergeRows, rowsHold_append, rowsHold_conjProd, rowsHold_restrictRows_iff]
+
+theorem mergeRows_comm (pol : Bool) (keep1 keep2 : Path → Bool) (L1 L2 : List (List Predicate)) :
+    rowsEquiv (mergeRows pol keep1 keep2 L1 L2) (mergeRows pol keep2 keep1 L2 L1) = true := by
+  cases pol
+  · exact rowsEquiv_conjProd_comm _ _
+  · exact rowsEquiv_append_comm _ _
+
+/-- The rows of a merge whose sides' rows are restricted once more, to `keep`. -/
+theorem mergeRows_restrictRows (pol : Bool) (keep keep1 keep2 : Path → Bool)
+    (L1 L2 : List (List Predicate)) :
+    rowsEquiv (restrictRows keep [] (mergeRows pol keep1 keep2 L1 L2))
+      (if pol then restrictRows keep [] (restrictRows keep1 [] L1) ++
+          restrictRows keep [] (restrictRows keep2 [] L2)
+        else conjProd (restrictRows keep [] (restrictRows keep1 [] L1))
+          (restrictRows keep [] (restrictRows keep2 [] L2))) = true := by
+  cases pol
+  · exact rowsEquiv_restrictRows_conjProd _ _ _
+  · simp only [mergeRows, if_true, restrictRows_append]
+    exact rowsEquiv_refl _
+
+/-- Associativity: both triple merges restrict each operand's rows to the same paths at every path
+those rows read. -/
+theorem mergeRows_assoc (pol : Bool) {k1 k2 k12 k3 j1 j2 j3 j23 : Path → Bool}
+    {L1 L2 L3 : List (List Predicate)}
+    (h1 : ∀ r ∈ L1, ∀ c ∈ r, ∀ π ∈ c.readPaths, (k12 π && k1 π) = j1 π)
+    (h2 : ∀ r ∈ L2, ∀ c ∈ r, ∀ π ∈ c.readPaths, (k12 π && k2 π) = (j23 π && j2 π))
+    (h3 : ∀ r ∈ L3, ∀ c ∈ r, ∀ π ∈ c.readPaths, k3 π = (j23 π && j3 π)) :
+    rowsEquiv (mergeRows pol k12 k3 (mergeRows pol k1 k2 L1 L2) L3)
+      (mergeRows pol j1 j23 L1 (mergeRows pol j2 j3 L2 L3)) = true := by
+  -- Both sides restrict each operand's rows once, to the same paths.
+  have e1 := rowsEquiv_restrictRows_restrictRows h1
+  have e2 := rowsEquiv_restrictRows_restrictRows h2
+  have e2' := rowsEquiv_restrictRows_restrictRows (L := L2)
+    (keep := j23) (keep' := j2) (keep'' := fun π => j23 π && j2 π) fun _ _ _ _ _ _ => rfl
+  have e3' := rowsEquiv_restrictRows_restrictRows (L := L3)
+    (keep := j23) (keep' := j3) (keep'' := fun π => j23 π && j3 π) fun _ _ _ _ _ _ => rfl
+  have e3 : rowsEquiv (restrictRows k3 [] L3) (restrictRows (fun π => j23 π && j3 π) [] L3)
+      = true := by
+    rw [restrictRows_congr h3]
+    exact rowsEquiv_refl _
+  have l := mergeRows_restrictRows pol k12 k1 k2 L1 L2
+  have r := mergeRows_restrictRows pol j23 j2 j3 L2 L3
+  cases pol
+  · simp only [mergeRows, Bool.false_eq_true, if_false] at l r ⊢
+    refine rowsEquiv_trans (rowsEquiv_conjProd_congr l (rowsEquiv_refl _)) ?_
+    refine rowsEquiv_trans ?_ (rowsEquiv_conjProd_congr (rowsEquiv_refl _) (rowsEquiv_symm r))
+    refine rowsEquiv_trans (rowsEquiv_conjProd_congr
+      (rowsEquiv_conjProd_congr e1 e2) e3) ?_
+    refine rowsEquiv_trans (rowsEquiv_conjProd_assoc _ _ _) ?_
+    exact rowsEquiv_conjProd_congr (rowsEquiv_refl _)
+      (rowsEquiv_conjProd_congr (rowsEquiv_symm e2') (rowsEquiv_symm e3'))
+  · simp only [mergeRows, if_true] at l r ⊢
+    rw [restrictRows_append, restrictRows_append]
+    refine rowsEquiv_trans (rowsEquiv_append_congr
+      (rowsEquiv_append_congr e1 e2) e3) ?_
+    refine rowsEquiv_trans (rowsEquiv_append_assoc _ _ _) ?_
+    exact rowsEquiv_append_congr (rowsEquiv_refl _)
+      (rowsEquiv_append_congr (rowsEquiv_symm e2') (rowsEquiv_symm e3'))
+
+/-- Idempotence, for rows reading only paths `keep` holds. -/
+theorem mergeRows_idem (pol : Bool) {keep : Path → Bool} {L : List (List Predicate)}
+    (h : ∀ r ∈ L, ∀ q ∈ r, q.readsOnly keep = true) :
+    rowsEquiv (mergeRows pol keep keep L L) L = true := by
+  have hself := rowsEquiv_restrictRows_self h
+  cases pol
+  · exact rowsEquiv_trans (rowsEquiv_conjProd_self _) hself
+  · exact rowsEquiv_trans (rowsEquiv_append_self _) hself
+
+theorem mergeRows_congr (pol : Bool) (keep1 keep2 : Path → Bool)
+    {L1 L1' L2 L2' : List (List Predicate)}
+    (h1 : rowsEquiv L1 L1' = true) (h2 : rowsEquiv L2 L2' = true) :
+    rowsEquiv (mergeRows pol keep1 keep2 L1 L2) (mergeRows pol keep1 keep2 L1' L2') = true := by
+  cases pol
+  · exact rowsEquiv_conjProd_congr (rowsEquiv_restrictRows h1) (rowsEquiv_restrictRows h2)
+  · exact rowsEquiv_append_congr (rowsEquiv_restrictRows h1) (rowsEquiv_restrictRows h2)
+
+/-- A merge's rows read only paths one of the two keeps holds. -/
+theorem readsOnly_of_mem_mergeRows (pol : Bool) {keep1 keep2 keep : Path → Bool}
+    (h1 : ∀ π, keep1 π = true → keep π = true) (h2 : ∀ π, keep2 π = true → keep π = true)
+    {L1 L2 : List (List Predicate)} :
+    ∀ r ∈ mergeRows pol keep1 keep2 L1 L2, ∀ q ∈ r, q.readsOnly keep = true := by
+  intro r hr q hq
+  cases pol
+  · simp only [mergeRows, Bool.false_eq_true, if_false] at hr
+    obtain ⟨x, hx, y, hy, rfl⟩ := mem_conjProd.mp hr
+    rcases List.mem_append.mp hq with hq | hq
+    · exact Predicate.readsOnly_mono h1 (readsOnly_of_mem_restrictRows x hx q hq)
+    · exact Predicate.readsOnly_mono h2 (readsOnly_of_mem_restrictRows y hy q hq)
+  · simp only [mergeRows, if_true] at hr
+    rcases List.mem_append.mp hr with hr | hr
+    · exact Predicate.readsOnly_mono h1 (readsOnly_of_mem_restrictRows r hr q hq)
+    · exact Predicate.readsOnly_mono h2 (readsOnly_of_mem_restrictRows r hr q hq)
+
 /-! ## The tuple width
 
 A tuple contributes its positions to the record slot and its width to this one, mirroring
@@ -752,10 +872,12 @@ theorem mergeWidth_assoc (pol : Bool) (a b c : Option TupleWidth) :
 /-- Compact atoms, optional keyed shapes, an optional function, a refinement contribution and a
 tuple width.
 A function contains one domain and one codomain. In optional slots, `none` is absence,
-not a populated slot with empty content. See `formal/design.md`, "The polar merge". -/
+not a populated slot with empty content. The record slot carries its fields and its rows: the
+description of each value the product was joined from, read at the product's paths
+(`Formula.lean`, "Rows"). See `formal/design.md`, "The polar merge". -/
 inductive CompactTy where
   | mk (atoms : List Atom)
-       (recF : Option (List (FieldKey × CompactTy)))
+       (recF : Option (List (FieldKey × CompactTy) × List (List Predicate)))
        (varT : Option (List (FieldKey × CompactTy)))
        (fn : Option (KindMerge × CompactTy × CompactTy))
        (refinements : Option (List Predicate))
@@ -812,6 +934,76 @@ theorem lookup_sizeOf {m : List (FieldKey × CompactTy)} {k : FieldKey} {w : Com
       simp
       omega
 
+/-! ## A position's product tree -/
+
+mutual
+
+/-- Whether `π` is a path of a position's product tree: the root, or a key of its record slot
+followed by a path of that key's payload. Coalesce materializes the record slot's keys as the
+product's positions or fields, so this is `Ty.hasPath` on the materialized type. -/
+def hasPath : CompactTy → Path → Bool
+  | .mk _ (some (m, _)) _ _ _ _, π => mapHasPath m π
+  | .mk _ none _ _ _ _, π => π.isEmpty
+termination_by t => (sizeOf t, 1)
+
+/-- Whether `π` is a path of the product tree of a product whose record slot is `m`. -/
+def mapHasPath (m : List (FieldKey × CompactTy)) : Path → Bool
+  | [] => true
+  | k :: π =>
+    match h : m.lookup k with
+    | some v => hasPath v π
+    | none => false
+termination_by (sizeOf m, 0)
+decreasing_by
+  all_goals simp_wf
+  all_goals first
+    | (apply Prod.Lex.left; have := lookup_sizeOf h; omega)
+    | (apply Prod.Lex.left; omega)
+
+end
+
+theorem hasPath_record {a : List Atom} {m : List (FieldKey × CompactTy)}
+    {L : List (List Predicate)} {v : Option (List (FieldKey × CompactTy))}
+    {f : Option (KindMerge × CompactTy × CompactTy)} {c : Option (List Predicate)}
+    {wd : Option TupleWidth} : (CompactTy.mk a (some (m, L)) v f c wd).hasPath = mapHasPath m := by
+  funext π
+  rw [hasPath]
+
+theorem hasPath_nil (t : CompactTy) : t.hasPath [] = true := by
+  rcases t with ⟨a, _ | ⟨m, L⟩, v, f, c, wd⟩
+  · rw [hasPath]; rfl
+  · rw [hasPath, mapHasPath]
+
+theorem hasPath_cons_none {a : List Atom} {v : Option (List (FieldKey × CompactTy))}
+    {f : Option (KindMerge × CompactTy × CompactTy)} {c : Option (List Predicate)}
+    {wd : Option TupleWidth} (k : FieldKey) (π : Path) :
+    (CompactTy.mk a none v f c wd).hasPath (k :: π) = false := by
+  rw [hasPath]; rfl
+
+theorem mapHasPath_cons (m : List (FieldKey × CompactTy)) (k : FieldKey) (π : Path) :
+    mapHasPath m (k :: π) = match m.lookup k with
+      | some v => v.hasPath π
+      | none => false := by
+  rw [mapHasPath]
+  split <;> rename_i h <;> rw [h]
+
+/-- Two record slots whose keys resolve alike, to payloads with the same trees, have the same
+tree. -/
+theorem mapHasPath_congr {m m' : List (FieldKey × CompactTy)}
+    (hkeys : ∀ k, (m.lookup k).isSome ↔ (m'.lookup k).isSome)
+    (hpay : ∀ k v v', m.lookup k = some v → m'.lookup k = some v' → v.hasPath = v'.hasPath) :
+    mapHasPath m = mapHasPath m' := by
+  funext π
+  rcases π with _ | ⟨k, π⟩
+  · rw [mapHasPath, mapHasPath]
+  · rw [mapHasPath_cons, mapHasPath_cons]
+    rcases h : m.lookup k with _ | v <;> rcases h' : m'.lookup k with _ | v'
+    · rfl
+    · have := (hkeys k).mpr (by simp [h']); simp [h] at this
+    · have := (hkeys k).mp (by simp [h]); simp [h'] at this
+    · dsimp only
+      rw [hpay k v v' h h']
+
 /-! ## Representation equivalence
 
 Compare modeled fields only; see `formal/design.md`, "Why the model carries `CompactTy` at all".
@@ -831,8 +1023,9 @@ def equiv : CompactTy → CompactTy → Bool
     a1.all (a2.contains ·) && a2.all (a1.contains ·)
       && ((match r1, r2 with
           | none, none => true
-          | some m1, some m2 =>
+          | some (m1, L1), some (m2, L2) =>
             subtypeKeys m1 m2 (m1.map Prod.fst) && subtypeKeys m2 m1 (m2.map Prod.fst)
+              && rowsEquiv L1 L2
           | _, _ => false)
           && wd1 == wd2)
       && (match v1, v2 with
@@ -892,10 +1085,14 @@ def merge (pol : Bool) : CompactTy → CompactTy → CompactTy
     .mk (a1 ++ a2)
         (match r1, r2 with
          | none, r | r, none => r
-         | some m1, some m2 =>
+         | some (m1, L1), some (m2, L2) =>
            some
              (if pol then intersectMap pol m1 m2
-              else unionMapGo pol m1 m2 ++ m2.filter (fun kw => (m1.lookup kw.1).isNone)))
+              else unionMapGo pol m1 m2 ++ m2.filter (fun kw => (m1.lookup kw.1).isNone),
+              let m := if pol then intersectMap pol m1 m2
+                else unionMapGo pol m1 m2 ++ m2.filter (fun kw => (m1.lookup kw.1).isNone)
+              mergeRows pol (fun π => mapHasPath m1 π && mapHasPath m π)
+                (fun π => mapHasPath m2 π && mapHasPath m π) L1 L2))
         (match v1, v2 with
          | none, v | v, none => v
          | some m1, some m2 =>
@@ -1151,12 +1348,12 @@ theorem equiv_refl : (t : CompactTy) → equiv t t = true
     refine ⟨⟨⟨⟨⟨?_, ?_⟩, ⟨?_, by simp⟩⟩, ?_⟩, ?_⟩, ?_⟩
     · simp [List.all_eq_true]
     · simp [List.all_eq_true]
-    · rcases r with _ | m
+    · rcases r with _ | ⟨m, L⟩
       · rfl
-      · have hm : sizeOf m < sizeOf (CompactTy.mk a (some m) v f c wd) := by
+      · have hm : sizeOf m < sizeOf (CompactTy.mk a (some (m, L)) v f c wd) := by
           simp
           omega
-        simp [hmap m hm]
+        simp [hmap m hm, rowsEquiv_refl]
     · rcases v with _ | m
       · rfl
       · have hm : sizeOf m < sizeOf (CompactTy.mk a r (some m) f c wd) := by
@@ -1218,6 +1415,40 @@ theorem mapClause_iff {m1 m2 : List (FieldKey × CompactTy)} :
       obtain ⟨v, hv⟩ := Option.isSome_iff_exists.mp ((hdom k).mpr (by simp [hw]))
       exact ⟨w, v, hw, hv, hbwd k v w hv hw⟩
 
+/-- Equivalent positions have the same product tree: `equiv` compares record slots by their keys,
+and their payloads by `equiv`. -/
+theorem hasPath_of_equiv : (a b : CompactTy) → equiv a b = true → a.hasPath = b.hasPath
+  | .mk a1 none v1 f1 c1 wd1, .mk a2 none v2 f2 c2 wd2, _ => by
+    funext π
+    rw [hasPath, hasPath]
+  | .mk a1 (some (m1, L1)) v1 f1 c1 wd1, .mk a2 (some (m2, L2)) v2 f2 c2 wd2, h => by
+    rw [equiv.eq_def] at h
+    simp only [Bool.and_eq_true] at h
+    obtain ⟨⟨⟨⟨⟨-, -⟩, ⟨hr, -⟩⟩, -⟩, -⟩, -⟩ := h
+    have hmap : (subtypeKeys m1 m2 (m1.map Prod.fst) && subtypeKeys m2 m1 (m2.map Prod.fst))
+        = true := by
+      simp only [Bool.and_eq_true] at hr ⊢
+      exact hr.1
+    obtain ⟨hkeys, hvw, -⟩ := mapClause_iff.mp hmap
+    rw [hasPath_record, hasPath_record]
+    exact mapHasPath_congr hkeys fun k v v' hv hv' => by
+      have := lookup_sizeOf hv
+      have := lookup_sizeOf hv'
+      exact hasPath_of_equiv v v' (hvw k v v' hv hv')
+  | .mk a1 none v1 f1 c1 wd1, .mk a2 (some _) v2 f2 c2 wd2, h
+  | .mk a1 (some _) v1 f1 c1 wd1, .mk a2 none v2 f2 c2 wd2, h => by
+    rw [equiv.eq_def] at h
+    simp at h
+termination_by a b => sizeOf a + sizeOf b
+decreasing_by all_goals (simp; omega)
+
+/-- Record slots `equiv` relates have the same tree. -/
+theorem mapHasPath_of_mapClause {m1 m2 : List (FieldKey × CompactTy)}
+    (h : (subtypeKeys m1 m2 (m1.map Prod.fst) && subtypeKeys m2 m1 (m2.map Prod.fst)) = true) :
+    mapHasPath m1 = mapHasPath m2 := by
+  obtain ⟨hkeys, hvw, -⟩ := mapClause_iff.mp h
+  exact mapHasPath_congr hkeys fun k v v' hv hv' => hasPath_of_equiv v v' (hvw k v v' hv hv')
+
 /-- Equivalent positions hold the same atoms and the same shape slots, so they agree on their rank
 in the `Int` chain and on content off it. -/
 theorem chain_of_equiv : (a b : CompactTy) → equiv a b = true →
@@ -1273,7 +1504,12 @@ theorem equiv_symm : (a b : CompactTy) → equiv a b = true → equiv b a = true
     rw [equiv.eq_def]
     simp only [Bool.and_eq_true]
     refine ⟨⟨⟨⟨⟨h2, h1⟩, ?_⟩, ?_⟩, ?_⟩, by rw [← hg, ← hw]; exact gated_symm hc⟩
-    · rcases r1 with _ | m1 <;> rcases r2 with _ | m2 <;> simp_all
+    · rcases r1 with _ | ⟨m1, L1⟩ <;> rcases r2 with _ | ⟨m2, L2⟩
+      · simp_all
+      · simp at hr
+      · simp at hr
+      · simp only [Bool.and_eq_true] at hr ⊢
+        exact ⟨⟨⟨hr.1.1.2, hr.1.1.1⟩, rowsEquiv_symm hr.1.2⟩, by simp_all⟩
     · rcases v1 with _ | m1 <;> rcases v2 with _ | m2 <;> simp_all
     · rcases f1 with _ | ⟨k1, d1, cod1⟩ <;> rcases f2 with _ | ⟨k2, d2, cod2⟩
       · rfl
@@ -1354,12 +1590,23 @@ theorem equiv_trans : (a b c : CompactTy) → equiv a b = true → equiv b c = t
         exact habr.2.trans hbcr.2
       replace habr := habr.1
       replace hbcr := hbcr.1
-      rcases r1 with _ | m1 <;> rcases r2 with _ | m2 <;> rcases r3 with _ | m3 <;>
+      rcases r1 with _ | ⟨m1, L1⟩ <;> rcases r2 with _ | ⟨m2, L2⟩ <;>
+        rcases r3 with _ | ⟨m3, L3⟩ <;>
         first
         | rfl
         | (simp at habr; done)
         | (simp at hbcr; done)
-        | (exact hmapTrans m1 m2 m3 (by simp; omega) (by simp; omega) habr hbcr)
+        | skip
+      have habr' : ((subtypeKeys m1 m2 (m1.map Prod.fst) && subtypeKeys m2 m1 (m2.map Prod.fst))
+          && rowsEquiv L1 L2) = true := habr
+      have hbcr' : ((subtypeKeys m2 m3 (m2.map Prod.fst) && subtypeKeys m3 m2 (m3.map Prod.fst))
+          && rowsEquiv L2 L3) = true := hbcr
+      rw [Bool.and_eq_true] at habr' hbcr'
+      show ((subtypeKeys m1 m3 (m1.map Prod.fst) && subtypeKeys m3 m1 (m3.map Prod.fst))
+          && rowsEquiv L1 L3) = true
+      rw [hmapTrans m1 m2 m3 (by simp; omega) (by simp; omega) habr'.1 hbcr'.1,
+        rowsEquiv_trans habr'.2 hbcr'.2]
+      rfl
     · rcases v1 with _ | m1 <;> rcases v2 with _ | m2 <;> rcases v3 with _ | m3 <;>
         first
         | rfl
@@ -1503,12 +1750,93 @@ theorem unionMap_lookup {pol : Bool} {m1 m2 : List (FieldKey × CompactTy)} {k :
   rw [unionMap, List.lookup_append, unionMapGo_lookup, lookup_filter_leftover]
   rcases h1 : m1.lookup k with _ | v <;> rcases h2 : m2.lookup k with _ | w <;> simp
 
+
+/-! ## The tree of a merge -/
+
+/-- A position's record slot's map. -/
+def recordMap : CompactTy → Option (List (FieldKey × CompactTy))
+  | .mk _ r _ _ _ _ => r.map Prod.fst
+
+theorem hasPath_cons (t : CompactTy) (k : FieldKey) (π : Path) :
+    t.hasPath (k :: π) = match t.recordMap with
+      | some m => mapHasPath m (k :: π)
+      | none => false := by
+  rcases t with ⟨a, _ | ⟨m, L⟩, v, f, c, wd⟩
+  · rw [hasPath_cons_none]; rfl
+  · rw [hasPath_record]; rfl
+
+/-- The record slot of a merge holds a side's map where the other side has none. Where both have
+one, the keys intersect at a positive merge and unite at a negative one. -/
+theorem recordMap_merge (pol : Bool) (a b : CompactTy) :
+    (merge pol a b).recordMap = match a.recordMap, b.recordMap with
+      | none, r => r
+      | some m, none => some m
+      | some m1, some m2 => some (if pol then intersectMap pol m1 m2 else unionMap pol m1 m2) := by
+  rcases a with ⟨a1, _ | ⟨m1, L1⟩, v1, f1, c1, wd1⟩ <;>
+    rcases b with ⟨a2, _ | ⟨m2, L2⟩, v2, f2, c2, wd2⟩ <;>
+    rw [merge.eq_def] <;> cases pol <;> simp [recordMap, unionMap]
+
+/-- A path of an operand that survives a second positive merge survives the first. A positive merge
+keeps a key only where both sides hold it or one side holds no record slot, and the first merge
+holds a record slot wherever the operand does along the path. -/
+theorem hasPath_merge_merge_true : (u y z : CompactTy) → (ρ : Path) → u.hasPath ρ = true →
+    (merge true (merge true u y) z).hasPath ρ = true → (merge true u y).hasPath ρ = true
+  | _, _, _, [], _, _ => hasPath_nil _
+  | u, y, z, k :: σ, hu, hm => by
+    rw [hasPath_cons] at hu hm ⊢
+    rw [recordMap_merge, recordMap_merge] at hm
+    rw [recordMap_merge]
+    rcases hu1 : u.recordMap with _ | m1 <;> rcases hy : y.recordMap with _ | m2 <;>
+      rcases hz : z.recordMap with _ | m3 <;>
+      simp only [hu1, hy, hz, ↓reduceIte, mapHasPath_cons, intersectMap_lookup,
+        Bool.false_eq_true] at hu hm ⊢
+    all_goals first
+      | exact hm
+      | exact hu
+      | (rcases h1 : m1.lookup k with _ | u' <;> rcases h2 : m2.lookup k with _ | y' <;>
+          rcases h3 : m3.lookup k with _ | z' <;>
+          simp only [h1, h2, h3, Bool.false_eq_true] at hu hm ⊢
+         exact hasPath_merge_merge_true _ _ _ σ hu hm)
+
+/-- A negative merge holds every path of its left operand. -/
+theorem hasPath_merge_false_left : (x y : CompactTy) → (ρ : Path) → x.hasPath ρ = true →
+    (merge false x y).hasPath ρ = true
+  | _, _, [], _ => hasPath_nil _
+  | x, y, k :: σ, hx => by
+    rw [hasPath_cons] at hx ⊢
+    rw [recordMap_merge]
+    rcases h1 : x.recordMap with _ | m1 <;> rcases hy : y.recordMap with _ | m2 <;>
+      simp only [h1, Bool.false_eq_true, ↓reduceIte, mapHasPath_cons, unionMap_lookup]
+        at hx ⊢
+    all_goals first
+      | exact hx
+      | (rcases hk : m1.lookup k with _ | x' <;> rcases h2 : m2.lookup k with _ | y' <;>
+           simp only [hk, Bool.false_eq_true] at hx ⊢
+         all_goals first | exact hx | exact hasPath_merge_false_left _ _ σ hx)
+
+/-- A negative merge holds every path of its right operand. -/
+theorem hasPath_merge_false_right : (x y : CompactTy) → (ρ : Path) → y.hasPath ρ = true →
+    (merge false x y).hasPath ρ = true
+  | _, _, [], _ => hasPath_nil _
+  | x, y, k :: σ, hy => by
+    rw [hasPath_cons] at hy ⊢
+    rw [recordMap_merge]
+    rcases hx : x.recordMap with _ | m1 <;> rcases h2 : y.recordMap with _ | m2 <;>
+      simp only [h2, Bool.false_eq_true, ↓reduceIte, mapHasPath_cons, unionMap_lookup]
+        at hy ⊢
+    all_goals first
+      | exact hy
+      | (rcases h1 : m1.lookup k with _ | x' <;> rcases hk : m2.lookup k with _ | y' <;>
+           simp only [hk, Bool.false_eq_true] at hy ⊢
+         all_goals first | exact hy | exact hasPath_merge_false_right _ _ σ hy)
+
 /-- The merge leaves a slot absent only when both operands do: the atom lists
 concatenate, each shape slot takes the other side's when one is the identity, and the refinement
 slots merge. What a slot *holds* is the polarity's question; that
 it is populated at all is not. -/
 theorem merge_slots (pol : Bool) (a1 a2 : List Atom)
-    (r1 r2 v1 v2 : Option (List (FieldKey × CompactTy)))
+    (r1 r2 : Option (List (FieldKey × CompactTy) × List (List Predicate)))
+    (v1 v2 : Option (List (FieldKey × CompactTy)))
     (f1 f2 : Option (KindMerge × CompactTy × CompactTy)) (c1 c2 : Option (List Predicate)) :
     ∃ r v f, merge pol (.mk a1 r1 v1 f1 c1 wd1) (.mk a2 r2 v2 f2 c2 wd2)
         = .mk (a1 ++ a2) r v f
@@ -1519,7 +1847,7 @@ theorem merge_slots (pol : Bool) (a1 a2 : List Atom)
       (f = none ↔ f1 = none ∧ f2 = none) := by
   rw [merge.eq_def]
   refine ⟨_, _, _, rfl, ?_, ?_, ?_⟩
-  · rcases r1 with _ | m1 <;> rcases r2 with _ | m2 <;> simp
+  · rcases r1 with _ | ⟨m1, L1⟩ <;> rcases r2 with _ | ⟨m2, L2⟩ <;> simp
   · rcases v1 with _ | m1 <;> rcases v2 with _ | m2 <;> simp
   · rcases f1 with _ | g1 <;> rcases f2 with _ | g2 <;> simp
 
@@ -1648,10 +1976,10 @@ theorem merge_comm (pol : Bool) : (a b : CompactTy) → equiv (merge pol a b) (m
     · simp only [List.all_eq_true, List.contains_iff_mem, List.mem_append]
       intro x hx
       exact hx.symm
-    · rcases r1 with _ | m1 <;> rcases r2 with _ | m2
+    · rcases r1 with _ | ⟨m1, L1⟩ <;> rcases r2 with _ | ⟨m2, L2⟩
       · rfl
-      · simp [subtypeKeys_self]
-      · simp [subtypeKeys_self]
+      · simp [subtypeKeys_self, rowsEquiv_refl]
+      · simp [subtypeKeys_self, rowsEquiv_refl]
       · have hpay : ∀ x y k, m1.lookup k = some x → m2.lookup k = some y →
             equiv (merge pol x y) (merge pol y x) = true := by
           intro x y k hx hy
@@ -1659,8 +1987,16 @@ theorem merge_comm (pol : Bool) : (a b : CompactTy) → equiv (merge pol a b) (m
           have hszy := lookup_sizeOf hy
           exact merge_comm pol x y
         cases pol
-        · simpa [unionMap] using hunion false m1 m2 hpay
-        · simpa [unionMap] using hinter true m1 m2 hpay
+        · simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true]
+          refine ⟨by simpa [unionMap] using hunion false m1 m2 hpay, ?_⟩
+          have hK := mapHasPath_of_mapClause (hunion false m1 m2 hpay)
+          simp only [unionMap] at hK
+          rw [← hK]
+          exact mergeRows_comm false _ _ L1 L2
+        · simp only [↓reduceIte, Bool.and_eq_true]
+          refine ⟨by simpa using hinter true m1 m2 hpay, ?_⟩
+          rw [← mapHasPath_of_mapClause (hinter true m1 m2 hpay)]
+          exact mergeRows_comm true _ _ L1 L2
     · rcases v1 with _ | m1 <;> rcases v2 with _ | m2
       · rfl
       · simp [subtypeKeys_self]
@@ -1727,7 +2063,11 @@ mutual
 do not nest, so they do not count. -/
 def depth : CompactTy → Nat
   | .mk _ recF varT fn _ _ =>
-    1 + Nat.max (optMapDepth recF) (Nat.max (optMapDepth varT) (optFnDepth fn))
+    1 + Nat.max (optRecDepth recF) (Nat.max (optMapDepth varT) (optFnDepth fn))
+
+def optRecDepth : Option (List (FieldKey × CompactTy) × List (List Predicate)) → Nat
+  | none => 0
+  | some (m, _) => mapDepth m
 
 def optMapDepth : Option (List (FieldKey × CompactTy)) → Nat
   | none => 0
@@ -1901,9 +2241,11 @@ theorem succ_max_le (A B : Nat) : 1 + Nat.max A B ≤ Nat.max (1 + A) (1 + B) :=
   split <;> split <;> omega
 
 /-- A position is one deeper than its deepest component. -/
-theorem depth_mk_le {a1 : List Atom} {r v : Option (List (FieldKey × CompactTy))}
+theorem depth_mk_le {a1 : List Atom}
+    {r : Option (List (FieldKey × CompactTy) × List (List Predicate))}
+    {v : Option (List (FieldKey × CompactTy))}
     {f : Option (KindMerge × CompactTy × CompactTy)} {c : Option (List Predicate)} {bnd : Nat}
-    (hr : optMapDepth r ≤ bnd) (hv : optMapDepth v ≤ bnd) (hf : optFnDepth f ≤ bnd) :
+    (hr : optRecDepth r ≤ bnd) (hv : optMapDepth v ≤ bnd) (hf : optFnDepth f ≤ bnd) :
     depth (CompactTy.mk a1 r v f c wd) ≤ 1 + bnd := by
   rw [depth]
   exact Nat.add_le_add_left (Nat.max_le.mpr ⟨hr, Nat.max_le.mpr ⟨hv, hf⟩⟩) 1
@@ -1925,50 +2267,50 @@ theorem merge_depth_le_bounded : ∀ (n : Nat) (pol : Bool) (a b : CompactTy),
     -- Children are shallower than their position, so the bound drops by one and the
     -- induction hypothesis applies to any pair of them.
     have hchild : ∀ x y : CompactTy,
-        depth x ≤ Nat.max (optMapDepth r1) (Nat.max (optMapDepth v1) (optFnDepth f1)) →
-        depth y ≤ Nat.max (optMapDepth r2) (Nat.max (optMapDepth v2) (optFnDepth f2)) →
+        depth x ≤ Nat.max (optRecDepth r1) (Nat.max (optMapDepth v1) (optFnDepth f1)) →
+        depth y ≤ Nat.max (optRecDepth r2) (Nat.max (optMapDepth v2) (optFnDepth f2)) →
         depth (merge pol x y) ≤ Nat.max (depth x) (depth y) := by
       intro x y hx hy
-      have hA : Nat.max (optMapDepth r1) (Nat.max (optMapDepth v1) (optFnDepth f1)) ≤ n := by
+      have hA : Nat.max (optRecDepth r1) (Nat.max (optMapDepth v1) (optFnDepth f1)) ≤ n := by
         rw [depth] at ha
         omega
-      have hB : Nat.max (optMapDepth r2) (Nat.max (optMapDepth v2) (optFnDepth f2)) ≤ n := by
+      have hB : Nat.max (optRecDepth r2) (Nat.max (optMapDepth v2) (optFnDepth f2)) ≤ n := by
         rw [depth] at hb
         omega
       exact ih pol x y (Nat.le_trans hx hA) (Nat.le_trans hy hB)
     -- The domain merges **contravariantly**, so the child bound is needed at `!pol` too.
     have hchild' : ∀ x y : CompactTy,
-        depth x ≤ Nat.max (optMapDepth r1) (Nat.max (optMapDepth v1) (optFnDepth f1)) →
-        depth y ≤ Nat.max (optMapDepth r2) (Nat.max (optMapDepth v2) (optFnDepth f2)) →
+        depth x ≤ Nat.max (optRecDepth r1) (Nat.max (optMapDepth v1) (optFnDepth f1)) →
+        depth y ≤ Nat.max (optRecDepth r2) (Nat.max (optMapDepth v2) (optFnDepth f2)) →
         depth (merge (!pol) x y) ≤ Nat.max (depth x) (depth y) := by
       intro x y hx hy
-      have hA : Nat.max (optMapDepth r1) (Nat.max (optMapDepth v1) (optFnDepth f1)) ≤ n := by
+      have hA : Nat.max (optRecDepth r1) (Nat.max (optMapDepth v1) (optFnDepth f1)) ≤ n := by
         rw [depth] at ha
         omega
-      have hB : Nat.max (optMapDepth r2) (Nat.max (optMapDepth v2) (optFnDepth f2)) ≤ n := by
+      have hB : Nat.max (optRecDepth r2) (Nat.max (optMapDepth v2) (optFnDepth f2)) ≤ n := by
         rw [depth] at hb
         omega
       exact ih (!pol) x y (Nat.le_trans hx hA) (Nat.le_trans hy hB)
     -- The three components, each bounded by the deeper input's deepest component.
     have hB1 := Nat.le_max_left
-      (Nat.max (optMapDepth r1) (Nat.max (optMapDepth v1) (optFnDepth f1)))
-      (Nat.max (optMapDepth r2) (Nat.max (optMapDepth v2) (optFnDepth f2)))
+      (Nat.max (optRecDepth r1) (Nat.max (optMapDepth v1) (optFnDepth f1)))
+      (Nat.max (optRecDepth r2) (Nat.max (optMapDepth v2) (optFnDepth f2)))
     have hB2 := Nat.le_max_right
-      (Nat.max (optMapDepth r1) (Nat.max (optMapDepth v1) (optFnDepth f1)))
-      (Nat.max (optMapDepth r2) (Nat.max (optMapDepth v2) (optFnDepth f2)))
+      (Nat.max (optRecDepth r1) (Nat.max (optMapDepth v1) (optFnDepth f1)))
+      (Nat.max (optRecDepth r2) (Nat.max (optMapDepth v2) (optFnDepth f2)))
     rw [merge.eq_def]
     dsimp only
     refine Nat.le_trans
       (depth_mk_le
-        (bnd := Nat.max (Nat.max (optMapDepth r1) (Nat.max (optMapDepth v1) (optFnDepth f1)))
-          (Nat.max (optMapDepth r2) (Nat.max (optMapDepth v2) (optFnDepth f2))))
+        (bnd := Nat.max (Nat.max (optRecDepth r1) (Nat.max (optMapDepth v1) (optFnDepth f1)))
+          (Nat.max (optRecDepth r2) (Nat.max (optMapDepth v2) (optFnDepth f2))))
         ?_ ?_ ?_) ?_
     · -- Records: intersected at a positive position, united at a negative one.
-      rcases r1 with _ | m1
-      · rcases r2 with _ | m2
-        · simp [optMapDepth]
+      rcases r1 with _ | ⟨m1, L1⟩
+      · rcases r2 with _ | ⟨m2, L2⟩
+        · simp [optRecDepth]
         · exact Nat.le_trans (Nat.le_max_left _ _) hB2
-      · rcases r2 with _ | m2
+      · rcases r2 with _ | ⟨m2, L2⟩
         · exact Nat.le_trans (Nat.le_max_left _ _) hB1
         · have h1 : mapDepth m1 ≤ _ := Nat.le_trans (Nat.le_max_left _ _) hB1
           have h2 : mapDepth m2 ≤ _ := Nat.le_trans (Nat.le_max_left _ _) hB2
@@ -1977,8 +2319,8 @@ theorem merge_depth_le_bounded : ∀ (n : Nat) (pol : Bool) (a b : CompactTy),
             hchild v w (Nat.le_trans hv (Nat.le_max_left _ _))
               (Nat.le_trans hw (Nat.le_max_left _ _))
           cases pol
-          · simpa [optMapDepth] using unionMap_depth_le h1 h2 hr
-          · simpa [optMapDepth] using intersectMap_depth_le h1 h2 hr
+          · simpa [optRecDepth] using unionMap_depth_le h1 h2 hr
+          · simpa [optRecDepth] using intersectMap_depth_le h1 h2 hr
     · -- Variants: the dual.
       rcases v1 with _ | m1
       · rcases v2 with _ | m2
@@ -2035,8 +2377,9 @@ theorem merge_depth_le (pol : Bool) (a b : CompactTy) :
 /-! ## Well-formedness of input bounds
 
 `wellFormed` requires unique map keys, recursively well-formed children, non-conflicting
-function kinds, and a refinement slot whenever content is present. It permits `unknown`
-kinds; `kindResolved` adds the concrete-kind requirement.
+function kinds, and a refinement slot whenever content is present. A product has at least one row,
+and its rows read only paths of its own tree (`hasPath`). It permits `unknown` kinds;
+`kindResolved` adds the concrete-kind requirement.
 
 Idempotence and duplicate-invariance assume this invariant. Their hypotheses do not establish
 that every Rust intermediate compact value satisfies it.
@@ -2057,7 +2400,9 @@ def wellFormed : CompactTy → Bool
   | .mk atoms r v f c _ =>
     (match r with
      | none => true
-     | some m => wellFormedKeys m (m.map Prod.fst) && nodupKeys (m.map Prod.fst))
+     | some (m, L) =>
+       wellFormedKeys m (m.map Prod.fst) && nodupKeys (m.map Prod.fst)
+         && (!L.isEmpty && L.all (·.all (·.readsOnly (mapHasPath m)))))
       && (match v with
           | none => true
           | some m => wellFormedKeys m (m.map Prod.fst) && nodupKeys (m.map Prod.fst))
@@ -2174,24 +2519,40 @@ theorem merge_idem (pol : Bool) : (a : CompactTy) → wellFormed a = true → eq
       exact fun x hx => hx.elim id id
     · simp only [List.all_eq_true, List.contains_iff_mem, List.mem_append]
       exact fun x hx => Or.inl hx
-    · rcases r1 with _ | m
+    · rcases r1 with _ | ⟨m, L⟩
       · rfl
       · have hpay : ∀ x k, m.lookup k = some x → equiv (merge pol x x) x = true := by
           intro x k hx
           have hszx := lookup_sizeOf hx
           have hwx : wellFormed x = true :=
-            (wfKeys_iff.mp (by simp only [Bool.and_eq_true] at hwr; simpa using hwr.1)) k
+            (wfKeys_iff.mp (by simp only [Bool.and_eq_true] at hwr; simpa using hwr.1.1)) k
             (mem_keys_of_lookup hx) x hx
           exact merge_idem pol x hwx
+        have hreads : ∀ r ∈ L, ∀ q ∈ r, q.readsOnly (mapHasPath m) = true := by
+          simp only [Bool.and_eq_true, List.all_eq_true] at hwr
+          exact hwr.2.2
+        have hrows : rowsEquiv (mergeRows pol (fun π => mapHasPath m π && mapHasPath m π)
+            (fun π => mapHasPath m π && mapHasPath m π) L L) L = true := by
+          simpa only [Bool.and_self] using mergeRows_idem pol hreads
         cases pol
-        · simpa [unionMap] using hmap false m hpay (unionMap false m m)
+        · have hc := hmap false m hpay (unionMap false m m)
             (fun k => by
               rw [unionMap_lookup]
               rcases m.lookup k with _ | v <;> rfl)
-        · simpa using hmap true m hpay (intersectMap true m m)
+          have hK := mapHasPath_of_mapClause hc
+          simp only [unionMap] at hc hK
+          simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true]
+          refine ⟨by simpa using hc, ?_⟩
+          rw [hK]
+          exact hrows
+        · have hc := hmap true m hpay (intersectMap true m m)
             (fun k => by
               rw [intersectMap_lookup]
               rcases m.lookup k with _ | v <;> rfl)
+          simp only [↓reduceIte, Bool.and_eq_true]
+          refine ⟨by simpa using hc, ?_⟩
+          rw [mapHasPath_of_mapClause hc]
+          exact hrows
     · rcases v1 with _ | m
       · rfl
       · have hpay : ∀ x k, m.lookup k = some x → equiv (merge pol x x) x = true := by
@@ -2448,27 +2809,42 @@ theorem merge_congr_left (pol : Bool) :
       exact fun x hx => hx.imp (fun hm => by simpa using h1 x hm) id
     · simp only [List.all_eq_true, List.contains_iff_mem, List.mem_append]
       exact fun x hx => hx.imp (fun hm => by simpa using h2 x hm) id
-    · rcases r1 with _ | m1 <;> rcases r1' with _ | m1' <;>
+    · rcases r1 with _ | ⟨m1, L1⟩ <;> rcases r1' with _ | ⟨m1', L1'⟩ <;>
         first
         | (simp at hr; done)
         | skip
-      · rcases rb with _ | mb
+      · rcases rb with _ | ⟨mb, Lb⟩
         · rfl
-        · simp [subtypeKeys_self]
-      · rcases rb with _ | mb
+        · simp [subtypeKeys_self, rowsEquiv_refl]
+      · rcases rb with _ | ⟨mb, Lb⟩
         · simpa using hr
-        · have hcong : ∀ x x' y k, m1.lookup k = some x → m1'.lookup k = some x' →
+        · simp only [Bool.and_eq_true] at hr
+          have hrm : (subtypeKeys m1 m1' (m1.map Prod.fst)
+              && subtypeKeys m1' m1 (m1'.map Prod.fst)) = true := by
+            simpa using hr.1
+          have hcong : ∀ x x' y k, m1.lookup k = some x → m1'.lookup k = some x' →
               mb.lookup k = some y → equiv (merge pol x y) (merge pol x' y) = true := by
             intro x x' y k hx hx' hy
             have hszx := lookup_sizeOf hx
             have hszx' := lookup_sizeOf hx'
             have hszy := lookup_sizeOf hy
             have hxx' : equiv x x' = true :=
-              (mapClause_iff.mp (by simpa using hr)).2.1 k x x' hx hx'
+              (mapClause_iff.mp hrm).2.1 k x x' hx hx'
             exact merge_congr_left pol x x' y hxx'
+          have hK1 := mapHasPath_of_mapClause hrm
           cases pol
-          · simpa [unionMap] using hunionC false m1 m1' mb (by simpa using hr) hcong
-          · simpa using hinterC true m1 m1' mb (by simpa using hr) hcong
+          · have hc := hunionC false m1 m1' mb hrm hcong
+            have hKM := mapHasPath_of_mapClause hc
+            simp only [unionMap] at hc hKM
+            simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true]
+            refine ⟨by simpa using hc, ?_⟩
+            rw [← hK1, ← hKM]
+            exact mergeRows_congr false _ _ hr.2 (rowsEquiv_refl Lb)
+          · have hc := hinterC true m1 m1' mb hrm hcong
+            simp only [↓reduceIte, Bool.and_eq_true]
+            refine ⟨by simpa using hc, ?_⟩
+            rw [← hK1, ← mapHasPath_of_mapClause hc]
+            exact mergeRows_congr true _ _ hr.2 (rowsEquiv_refl Lb)
     · rcases v1 with _ | m1 <;> rcases v1' with _ | m1' <;>
         first
         | (simp at hv; done)
@@ -2558,6 +2934,88 @@ theorem merge_congr (pol : Bool) {a a' b b' : CompactTy}
     (ha : equiv a a' = true) (hb : equiv b b' = true) :
     equiv (merge pol a b) (merge pol a' b') = true :=
   equiv_trans _ _ _ (merge_congr_left pol a a' b ha) (merge_congr_right pol a' b b' hb)
+
+/-! ## The trees of the two associations
+
+Each operand's rows are restricted to the paths its own tree and the merged tree both hold
+([`mergeRows`]). Associativity of the rows needs the two associations to restrict each operand's
+rows to the same paths, which holds because the trees nest as follows. -/
+
+theorem hasPath_of_recordMap {t : CompactTy} {m : List (FieldKey × CompactTy)}
+    (h : t.recordMap = some m) : t.hasPath = mapHasPath m := by
+  rcases t with ⟨a, _ | ⟨m', L⟩, v, f, c, wd⟩
+  · cases h
+  · cases h
+    exact hasPath_record
+
+theorem recordMap_merge_some (pol : Bool) {x y : CompactTy} {m1 m2 : List (FieldKey × CompactTy)}
+    (hx : x.recordMap = some m1) (hy : y.recordMap = some m2) :
+    (merge pol x y).recordMap =
+      some (if pol then intersectMap pol m1 m2 else unionMap pol m1 m2) := by
+  rw [recordMap_merge, hx, hy]
+
+/-- [`hasPath_merge_merge_true`] for the second operand. -/
+theorem hasPath_merge_merge_true_mid (u y z : CompactTy) (ρ : Path) (hy : y.hasPath ρ = true)
+    (hm : (merge true (merge true u y) z).hasPath ρ = true) :
+    (merge true u y).hasPath ρ = true := by
+  rw [hasPath_of_equiv _ _ (merge_comm true u y)]
+  refine hasPath_merge_merge_true y u z ρ hy ?_
+  rwa [← hasPath_of_equiv _ _ (merge_congr_left true _ _ z (merge_comm true u y))]
+
+/-- A path of the inner left operand that survives the right-nested merge survives the inner one. -/
+theorem hasPath_merge_true_merge_left (x y z : CompactTy) (ρ : Path) (hy : y.hasPath ρ = true)
+    (hm : (merge true x (merge true y z)).hasPath ρ = true) :
+    (merge true y z).hasPath ρ = true := by
+  refine hasPath_merge_merge_true y z x ρ hy ?_
+  rwa [← hasPath_of_equiv _ _ (merge_comm true x (merge true y z))]
+
+/-- A path of the inner right operand that survives the right-nested merge survives the inner
+one. -/
+theorem hasPath_merge_true_merge_right (x y z : CompactTy) (ρ : Path) (hz : z.hasPath ρ = true)
+    (hm : (merge true x (merge true y z)).hasPath ρ = true) :
+    (merge true y z).hasPath ρ = true := by
+  rw [hasPath_of_equiv _ _ (merge_comm true y z)]
+  refine hasPath_merge_merge_true z y x ρ hz ?_
+  rw [← hasPath_of_equiv _ _ (merge_congr_left true _ _ x (merge_comm true y z))]
+  rwa [← hasPath_of_equiv _ _ (merge_comm true x (merge true y z))]
+
+theorem assoc_keeps_bool {t1 t2 t3 t12 t23 tl tr : Bool} (hK : tl = tr)
+    (hA : t1 = true → tl = true → t12 = true) (hB : t2 = true → tl = true → t12 = true)
+    (hC : t2 = true → tr = true → t23 = true) (hD : t3 = true → tr = true → t23 = true) :
+    ((t12 && tl) && (t1 && t12)) = (t1 && tr) ∧
+      ((t12 && tl) && (t2 && t12)) = ((t23 && tr) && (t2 && t23)) ∧
+      (t3 && tl) = ((t23 && tr) && (t3 && t23)) := by
+  subst hK
+  revert hA hB hC hD
+  cases t1 <;> cases t2 <;> cases t3 <;> cases tl <;> cases t12 <;> cases t23 <;> decide
+
+/-- Where the two associations' trees agree at a path, they restrict each operand's rows alike
+there: the three conditions of [`mergeRows_assoc`]. -/
+theorem assoc_keeps (pol : Bool) (x y z : CompactTy) (π : Path)
+    (hK : (merge pol (merge pol x y) z).hasPath π = (merge pol x (merge pol y z)).hasPath π) :
+    (((merge pol x y).hasPath π && (merge pol (merge pol x y) z).hasPath π) &&
+        (x.hasPath π && (merge pol x y).hasPath π)) =
+      (x.hasPath π && (merge pol x (merge pol y z)).hasPath π) ∧
+    (((merge pol x y).hasPath π && (merge pol (merge pol x y) z).hasPath π) &&
+        (y.hasPath π && (merge pol x y).hasPath π)) =
+      (((merge pol y z).hasPath π && (merge pol x (merge pol y z)).hasPath π) &&
+        (y.hasPath π && (merge pol y z).hasPath π)) ∧
+    (z.hasPath π && (merge pol (merge pol x y) z).hasPath π) =
+      (((merge pol y z).hasPath π && (merge pol x (merge pol y z)).hasPath π) &&
+        (z.hasPath π && (merge pol y z).hasPath π)) := by
+  refine assoc_keeps_bool hK ?_ ?_ ?_ ?_
+  · cases pol
+    · exact fun h _ => hasPath_merge_false_left x y π h
+    · exact hasPath_merge_merge_true x y z π
+  · cases pol
+    · exact fun h _ => hasPath_merge_false_right x y π h
+    · exact hasPath_merge_merge_true_mid x y z π
+  · cases pol
+    · exact fun h _ => hasPath_merge_false_left y z π h
+    · exact hasPath_merge_true_merge_left x y z π
+  · cases pol
+    · exact fun h _ => hasPath_merge_false_right y z π h
+    · exact hasPath_merge_true_merge_right x y z π
 
 /-! ## Associativity
 
@@ -2696,10 +3154,11 @@ theorem merge_assoc (pol : Bool) :
       exact fun x hx => by simpa [or_assoc] using hx
     · simp only [List.all_eq_true, List.contains_iff_mem, List.mem_append]
       exact fun x hx => by simpa [or_assoc] using hx
-    · rcases r1 with _ | m1 <;> rcases r2 with _ | m2 <;> rcases r3 with _ | m3 <;>
+    · rcases r1 with _ | ⟨m1, L1⟩ <;> rcases r2 with _ | ⟨m2, L2⟩ <;>
+          rcases r3 with _ | ⟨m3, L3⟩ <;>
         first
         | rfl
-        | (simp [subtypeKeys_self]; done)
+        | (simp [subtypeKeys_self, rowsEquiv_refl]; done)
         | skip
       have hassoc : ∀ x y z k, m1.lookup k = some x → m2.lookup k = some y →
           m3.lookup k = some z →
@@ -2709,9 +3168,34 @@ theorem merge_assoc (pol : Bool) :
         have hszy := lookup_sizeOf hy
         have hszz := lookup_sizeOf hz
         exact merge_assoc pol x y z
+      have hx1 : (CompactTy.mk a1 (some (m1, L1)) v1 f1 c1 wd1).recordMap = some m1 := rfl
+      have hx2 : (CompactTy.mk a2 (some (m2, L2)) v2 f2 c2 wd2).recordMap = some m2 := rfl
+      have hx3 : (CompactTy.mk a3 (some (m3, L3)) v3 f3 c3 wd3).recordMap = some m3 := rfl
+      have r12 := recordMap_merge_some pol hx1 hx2
+      have r23 := recordMap_merge_some pol hx2 hx3
+      have rL := recordMap_merge_some pol r12 hx3
+      have rR := recordMap_merge_some pol hx1 r23
+      have hk := fun π => assoc_keeps pol (.mk a1 (some (m1, L1)) v1 f1 c1 wd1)
+        (.mk a2 (some (m2, L2)) v2 f2 c2 wd2) (.mk a3 (some (m3, L3)) v3 f3 c3 wd3) π
+      rw [hasPath_of_recordMap rL, hasPath_of_recordMap rR, hasPath_of_recordMap r12,
+        hasPath_of_recordMap r23, hasPath_of_recordMap hx1, hasPath_of_recordMap hx2,
+        hasPath_of_recordMap hx3] at hk
       cases pol
-      · simpa [unionMap] using hunionA false m1 m2 m3 hassoc
-      · simpa using hinterA true m1 m2 m3 hassoc
+      · have hc := hunionA false m1 m2 m3 hassoc
+        simp only [Bool.false_eq_true, ↓reduceIte] at hk
+        replace hk := fun π => hk π (congrFun (mapHasPath_of_mapClause hc) π)
+        simp only [unionMap] at hk hc
+        simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true]
+        refine ⟨by simpa using hc, ?_⟩
+        exact mergeRows_assoc false (fun _ _ _ _ π _ => (hk π).1)
+          (fun _ _ _ _ π _ => (hk π).2.1) (fun _ _ _ _ π _ => (hk π).2.2)
+      · have hc := hinterA true m1 m2 m3 hassoc
+        simp only [↓reduceIte] at hk
+        replace hk := fun π => hk π (congrFun (mapHasPath_of_mapClause hc) π)
+        simp only [↓reduceIte, Bool.and_eq_true]
+        refine ⟨by simpa using hc, ?_⟩
+        exact mergeRows_assoc true (fun _ _ _ _ π _ => (hk π).1)
+          (fun _ _ _ _ π _ => (hk π).2.1) (fun _ _ _ _ π _ => (hk π).2.2)
     · rcases v1 with _ | m1 <;> rcases v2 with _ | m2 <;> rcases v3 with _ | m3 <;>
         first
         | rfl

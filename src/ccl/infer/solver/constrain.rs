@@ -328,6 +328,15 @@ pub struct ConstrainCache {
     /// Whether a lower bound arriving at a variable is checked against its guarded bounds. A
     /// pin's is not ([`Self::without_guarded_checks`]).
     checks_guarded: bool,
+    /// Whether the edge being walked is a position, a field or a refinement's base inside an edge
+    /// between two products, whose root decides every refinement the walk passes over
+    /// ([`constrain_product_root`]).
+    within_product: bool,
+    /// Set by a product edge just before it walks one of its positions, fields or refinement
+    /// bases ([`constrain_within_product`]), and taken by the next [`constrain_go`]. Every other
+    /// edge, a function's domain and codomain and a variable's closure included, finds it unset
+    /// and is decided where it is drawn.
+    next_within_product: bool,
 }
 
 /// The derivation a [`ConstrainCache`] serves: what the solver is doing when it
@@ -382,6 +391,8 @@ impl ConstrainCache {
             extruded: HashMap::new(),
             relates_capabilities: true,
             checks_guarded: true,
+            within_product: false,
+            next_within_product: false,
         }
     }
 
@@ -517,6 +528,15 @@ impl ConstrainCache {
     /// [`Derivation::RefinementBlind`], outside the domains of two data functions.
     fn refinement_blind(&self) -> bool {
         self.derivation == Derivation::RefinementBlind && !self.in_data_domains
+    }
+
+    /// Run `f` deciding its edges where they are drawn, outside any product edge being walked:
+    /// for a check that reaches [`constrain_refined`] without passing through [`constrain_go`].
+    fn outside_product<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let previous = std::mem::replace(&mut self.within_product, false);
+        let out = f(self);
+        self.within_product = previous;
+        out
     }
 
     /// Run `f` with the two sides traded, for a descent that relates them the other way
@@ -1769,6 +1789,43 @@ fn constrain_go(
     cache: &mut ConstrainCache,
     scope: &dyn ScopeEnv,
 ) -> Result<(), ConstrainError> {
+    // A part of a product edge stays within it while its value side is one the root reads
+    // through ([`read_at_product_root`]). Any other edge is decided where it is drawn.
+    let within = std::mem::take(&mut cache.next_within_product)
+        && cache.within_product
+        && read_at_product_root(lhs.peel_refinements());
+    let outer = std::mem::replace(&mut cache.within_product, within);
+    let out = constrain_edge(solver, lhs, rhs, sl, sr, cache, scope);
+    cache.within_product = outer;
+    out
+}
+
+/// A position, a field or a refinement's base of the product edge being walked: the edge
+/// `lhs‹sl› <: rhs‹sr›`, whose refinements the product's root decides
+/// ([`constrain_product_root`]).
+fn constrain_within_product(
+    solver: &mut Solver,
+    lhs: &Type,
+    rhs: &Type,
+    sl: &Subst,
+    sr: &Subst,
+    cache: &mut ConstrainCache,
+    scope: &dyn ScopeEnv,
+) -> Result<(), ConstrainError> {
+    cache.next_within_product = true;
+    constrain_go(solver, lhs, rhs, sl, sr, cache, scope)
+}
+
+/// [`constrain_go`] once the edge's place in a product edge is settled.
+fn constrain_edge(
+    solver: &mut Solver,
+    lhs: &Type,
+    rhs: &Type,
+    sl: &Subst,
+    sr: &Subst,
+    cache: &mut ConstrainCache,
+    scope: &dyn ScopeEnv,
+) -> Result<(), ConstrainError> {
     // Checked *before* the short-circuit, deliberately: the case the two
     // disagree on is `𝑡 <: 𝑡` itself, which the short-circuit would answer and
     // return before any arm looked at the keys.
@@ -1928,6 +1985,14 @@ fn constrain_go_impl(
         seen.push((sl.clone(), sr.clone()));
     }
 
+    if !cache.within_product
+        && !cache.refinement_blind()
+        && is_product(lhs.peel_refinements())
+        && is_product(rhs.peel_refinements())
+    {
+        return constrain_product_root(solver, lhs, rhs, sl, sr, &[], cache, scope);
+    }
+
     match (lhs, rhs) {
         // A type a finished run determined nothing about imposes nothing on a run reading it
         // later, a check of the typed tree or planning, and nothing that run relates it to
@@ -1946,6 +2011,13 @@ fn constrain_go_impl(
         // key, erased to `Int`, meets its list's domain `0..𝑛` this way.
         (Type::Base(BaseType::Int) | Type::UIntRange(_), Type::UIntRange(_))
             if cache.refinement_blind() =>
+        {
+            Ok(())
+        }
+        // Within a product edge the bound is one of the demands its root decides
+        // ([`constrain_product_root`]).
+        (Type::Base(BaseType::Int) | Type::UIntRange(_), Type::UIntRange(_))
+            if cache.within_product =>
         {
             Ok(())
         }
@@ -2322,7 +2394,7 @@ fn constrain_go_impl(
                 return Err(mismatch(solver, lhs, rhs, sl, sr));
             }
             for (t0, t1) in a.iter().zip(b) {
-                constrain_go(solver, t0, t1, sl, sr, cache, scope)?;
+                constrain_within_product(solver, t0, t1, sl, sr, cache, scope)?;
             }
             Ok(())
         }
@@ -2365,7 +2437,7 @@ fn constrain_go_impl(
         (Type::Tuple(a) | Type::OpenTuple(a), Type::OpenTuple(b)) => {
             for (i, t1) in b.iter().enumerate() {
                 match a.get(i) {
-                    Some(t0) => constrain_go(solver, t0, t1, sl, sr, cache, scope)?,
+                    Some(t0) => constrain_within_product(solver, t0, t1, sl, sr, cache, scope)?,
                     None => {
                         // A `Tuple` is **dense**, so the failure here is one of *width*
                         // and the widest position rhs demands is its sharpest witness —
@@ -2512,7 +2584,9 @@ fn constrain_go_impl(
         (Type::Record(a), Type::Record(b)) => {
             for (name, t1) in b {
                 match a.iter().find(|(n, _)| n == name) {
-                    Some((_, t0)) => constrain_go(solver, t0, t1, sl, sr, cache, scope)?,
+                    Some((_, t0)) => {
+                        constrain_within_product(solver, t0, t1, sl, sr, cache, scope)?
+                    }
                     None => {
                         return Err(ConstrainError::MissingField {
                             key: FieldKey::Name(name.clone()),
@@ -3153,6 +3227,18 @@ fn constrain_go_impl(
             if cache.refinement_blind() {
                 return constrain_go(solver, lbase, rhs.peel_refinements(), sl, sr, cache, scope);
             }
+            // The product's root decides both sides' refinements here.
+            if cache.within_product {
+                return constrain_within_product(
+                    solver,
+                    lbase,
+                    rhs.peel_refinements(),
+                    sl,
+                    sr,
+                    cache,
+                    scope,
+                );
+            }
             // Each side's refinements are forced through its own morphism into the ambient
             // frame before comparing (`sl(S₁)` vs `sr(S₂)`), each in its normal form
             // ([`normal_refinement_in`]), which is what refinement equality compares and what
@@ -3209,6 +3295,10 @@ fn constrain_refined(
     scope: &dyn ScopeEnv,
 ) -> Result<(), ConstrainError> {
     let (rbase, rrefs) = (rhs.peel_refinements(), rhs.refinements());
+    // A guarded bound's check meets two products here rather than in `constrain_go_impl`.
+    if is_product(lbase) && is_product(rbase) && !cache.within_product {
+        return constrain_product_root(solver, lhs, rhs, sl, sr, guard, cache, scope);
+    }
     // Transported, unlike `deficit`'s members: `smt_sub` below reads both
     // sides' predicates as terms of one formula, so a name has to mean the
     // same thing on both. It is also what makes the entailment decidable at
@@ -3221,29 +3311,15 @@ fn constrain_refined(
             normal_refinement_in(solver, &forced)
         })
         .collect();
-    // The refinements rhs requires that no transported lhs layer matches (by
-    // `Refinement`'s structural `PartialEq`). The deficit keeps the *untransported* rhs
-    // refinements, since the recursive constraint below carries `sr` for them.
-    //
-    // A requirement the lhs layers imply structurally is supplied too: read as a disjunction,
-    // each disjunct of the lhs layers implies one of the requirement's, the relation a join
-    // absorbs a disjunct by (`src/ccl/design/type-inference.md`, "A positive merge joins
-    // refinements by disjunction").
-    let mut held: Option<Vec<super::compact::JoinDisjunct>> = None;
+    // The refinements rhs requires that the transported lhs layers and the guard do not supply
+    // ([`supplied`]). The deficit keeps the *untransported* rhs refinements, since the
+    // recursive constraint below carries `sr` for them.
+    let held: Vec<Refinement> = lrefs_in_ambient.iter().chain(guard).cloned().collect();
+    let mut joined = None;
     let deficit: RefinementSet = rrefs
         .iter()
         .zip(&rrefs_in_ambient)
-        .filter(|(_, forced)| {
-            if lrefs_in_ambient.contains(forced) || guard.contains(forced) {
-                return false;
-            }
-            let held = held.get_or_insert_with(|| {
-                super::compact::JoinDisjunct::of_set(
-                    &lrefs_in_ambient.iter().chain(guard).cloned().collect(),
-                )
-            });
-            !super::compact::entails_structurally(solver, held, forced)
-        })
+        .filter(|(_, forced)| !supplied(solver, &held, &mut joined, forced))
         .map(|(r, _)| r.clone())
         .collect();
     // `0..𝑛` is the `Int`s from 0 up to and excluding `𝑛`, so a refined `Int` or wider range
@@ -3322,6 +3398,256 @@ fn constrain_refined(
         } else {
             Err(mismatch(solver, lhs, rhs, sl, sr))
         }
+    }
+}
+
+/// A tuple, an open tuple or a record: a type whose positions or fields a refinement of it reads
+/// through `.𝑘` and field names.
+fn is_product(t: &Type) -> bool {
+    matches!(t, Type::Tuple(_) | Type::OpenTuple(_) | Type::Record(_))
+}
+
+/// Whether the root of a product edge decides the refinements at a part of it whose value side
+/// is `t`, a type with its refinements peeled. A variable is not read through: the walk gives it
+/// the demand's whole type as a bound, refinements included. Neither are the other forms a
+/// predicate cannot read a product through, such as a dependent tuple, whose components read the
+/// ones before them by name, a nominal type and a witness; each starts an edge of its own.
+fn read_at_product_root(t: &Type) -> bool {
+    matches!(
+        t,
+        Type::Tuple(_)
+            | Type::OpenTuple(_)
+            | Type::Record(_)
+            | Type::Base(_)
+            | Type::UIntRange(_)
+            | Type::DataSource(_)
+            | Type::Txn(_)
+            | Type::Fun { .. }
+            | Type::Variant(..)
+    )
+}
+
+/// Whether `held` supplies `required`: as a member, or by `entails_structurally` over `held` read
+/// as a disjunction. `joined` caches that reading across calls with the same `held`.
+fn supplied(
+    solver: &mut Solver,
+    held: &[Refinement],
+    joined: &mut Option<Vec<super::compact::JoinDisjunct>>,
+    required: &Refinement,
+) -> bool {
+    use super::compact::{JoinDisjunct, entails_structurally};
+    if held.contains(required) {
+        return true;
+    }
+    let all = joined.get_or_insert_with(|| JoinDisjunct::of_set(&held.iter().cloned().collect()));
+    entails_structurally(solver, all, required)
+}
+
+/// What the rhs of a product edge demands, read at the product's root, each demand with the
+/// edge whose rhs states it.
+struct Demands<'t> {
+    refinements: Vec<(Refinement, (&'t Type, &'t Type))>,
+    /// A range leaf's bound `0..𝑛` at a path, where the lhs leaf there is wider.
+    ranges: Vec<(u64, Vec<FieldKey>, (&'t Type, &'t Type))>,
+}
+
+/// Collect into `out` what `rhs` demands of `lhs` at `path` and below it: each rhs refinement,
+/// and each range bound a wider lhs leaf owes, read at the root. A refinement an lhs layer at the
+/// same path states is supplied there and left out. A part whose lhs the root does not read
+/// through ([`read_at_product_root`]) is left to the edge the walk draws there, which decides
+/// its refinements itself.
+fn collect_demands<'t>(
+    solver: &mut Solver,
+    path: &mut Vec<FieldKey>,
+    lhs: &'t Type,
+    rhs: &'t Type,
+    sl: &Subst,
+    sr: &Subst,
+    out: &mut Demands<'t>,
+) {
+    let lbase = lhs.peel_refinements();
+    if !read_at_product_root(lbase) {
+        return;
+    }
+    let rbase = rhs.peel_refinements();
+    let rrefs = all_refinements(rhs);
+    if !rrefs.is_empty() {
+        let local: Vec<Refinement> = all_refinements(lhs)
+            .iter()
+            .map(|l| {
+                let forced = sl.force_refinement(solver, l);
+                normal_refinement_in(solver, &forced)
+            })
+            .collect();
+        for r in rrefs {
+            let forced = sr.force_refinement(solver, r);
+            let forced = normal_refinement_in(solver, &forced);
+            if !local.contains(&forced) {
+                let lifted = super::rows::lift_to_compare(solver, &forced, path);
+                out.refinements.push((lifted, (lhs, rhs)));
+            }
+        }
+    }
+    match (lbase, rbase) {
+        (Type::Base(BaseType::Int), Type::UIntRange(n)) => {
+            out.ranges.push((*n, path.clone(), (lhs, rhs)));
+        }
+        (Type::UIntRange(m), Type::UIntRange(n)) if n < m => {
+            out.ranges.push((*n, path.clone(), (lhs, rhs)));
+        }
+        (Type::Tuple(a) | Type::OpenTuple(a), Type::Tuple(b) | Type::OpenTuple(b)) => {
+            for (i, (t0, t1)) in a.iter().zip(b).enumerate() {
+                path.push(FieldKey::Index(i));
+                collect_demands(solver, path, t0, t1, sl, sr, out);
+                path.pop();
+            }
+        }
+        (Type::Record(a), Type::Record(b)) => {
+            for (name, t1) in b {
+                if let Some((_, t0)) = a.iter().find(|(n, _)| n == name) {
+                    path.push(FieldKey::Name(name.clone()));
+                    collect_demands(solver, path, t0, t1, sl, sr, out);
+                    path.pop();
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collect into `out` the refinements `lhs` carries at `path` and below it, through its tuple
+/// positions and record fields, read at the root.
+fn collect_lifted(
+    solver: &mut Solver,
+    path: &mut Vec<FieldKey>,
+    lhs: &Type,
+    sl: &Subst,
+    out: &mut Vec<Refinement>,
+) {
+    for l in all_refinements(lhs) {
+        let forced = sl.force_refinement(solver, l);
+        let forced = normal_refinement_in(solver, &forced);
+        let lifted = super::rows::lift_to_compare(solver, &forced, path);
+        if !out.contains(&lifted) {
+            out.push(lifted);
+        }
+    }
+    match lhs.peel_refinements() {
+        Type::Tuple(ts) | Type::OpenTuple(ts) => {
+            for (i, t) in ts.iter().enumerate() {
+                path.push(FieldKey::Index(i));
+                collect_lifted(solver, path, t, sl, out);
+                path.pop();
+            }
+        }
+        Type::Record(fs) => {
+            for (name, t) in fs {
+                path.push(FieldKey::Name(name.clone()));
+                collect_lifted(solver, path, t, sl, out);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The refinements of every layer `t` carries above its base, outermost first.
+fn all_refinements(t: &Type) -> Vec<&Refinement> {
+    let mut out = Vec::new();
+    let mut t = t;
+    while let Type::Refinement(base, refinements) = t {
+        out.extend(refinements.iter());
+        t = base;
+    }
+    out
+}
+
+/// An edge between two products, `{lhs | guard}‹sl› <: rhs‹sr›` (`docs/chl-spec.md`, "Joining
+/// tuples and records"; `src/ccl/design/type-inference.md`, "A product edge is decided at its
+/// root"). The walk relates the two sides' shapes part by part and passes over every refinement
+/// it meets, except where a part starts an edge of its own ([`read_at_product_root`]). Then the
+/// refinements of `lhs` and the guard, read at the root through the paths they stand at, must
+/// supply what `rhs` demands there: its refinements and the bounds of the ranges a wider lhs leaf
+/// meets. The shapes are related first, as the model's `structCheck` is, so a pair of unrelated
+/// shapes asks the solver nothing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the edge's two sides with their morphisms, a guarded bound's guard, and the walk's \
+              state"
+)]
+fn constrain_product_root(
+    solver: &mut Solver,
+    lhs: &Type,
+    rhs: &Type,
+    sl: &Subst,
+    sr: &Subst,
+    guard: &[Refinement],
+    cache: &mut ConstrainCache,
+    scope: &dyn ScopeEnv,
+) -> Result<(), ConstrainError> {
+    debug_assert!(
+        !cache.within_product,
+        "a product edge's root is not within another"
+    );
+    cache.within_product = true;
+    let walked = constrain_go_impl(solver, lhs, rhs, sl, sr, cache, scope);
+    cache.within_product = false;
+    walked?;
+
+    let mut demands = Demands {
+        refinements: Vec::new(),
+        ranges: Vec::new(),
+    };
+    collect_demands(solver, &mut Vec::new(), lhs, rhs, sl, sr, &mut demands);
+    if demands.refinements.is_empty() && demands.ranges.is_empty() {
+        return Ok(());
+    }
+    let mut held: Vec<Refinement> = guard.to_vec();
+    collect_lifted(solver, &mut Vec::new(), lhs, sl, &mut held);
+
+    let mut joined = None;
+    let mut deficit: Vec<(Refinement, (&Type, &Type))> = Vec::new();
+    for (r, origin) in demands.refinements {
+        if !supplied(solver, &held, &mut joined, &r) {
+            deficit.push((r, origin));
+        }
+    }
+    for (n, path, origin) in demands.ranges {
+        // With nothing held, the lhs leaf's own values include one outside `0..𝑛`: `Int` holds
+        // `-1`, and a wider range holds `𝑛`.
+        if held.is_empty() {
+            return Err(mismatch(solver, origin.0, origin.1, sl, sr));
+        }
+        for bound in super::rows::range_bound_to_compare(solver, n, &path) {
+            if !supplied(solver, &held, &mut joined, &bound) {
+                deficit.push((bound, origin));
+            }
+        }
+    }
+    let Some(((_, first), rest)) = deficit.split_first() else {
+        return Ok(());
+    };
+    // A deficit stated at one part reports that part, as the part's own edge would.
+    let (l, r) = if rest
+        .iter()
+        .all(|(_, o)| std::ptr::eq(o.0, first.0) && std::ptr::eq(o.1, first.1))
+    {
+        *first
+    } else {
+        (lhs, rhs)
+    };
+    if scope.is_skip_smt() {
+        return Err(mismatch(solver, l, r, sl, sr));
+    }
+    // The base's refinements are in `held`, transported through `sl`; read untransported off
+    // the base they would name the lhs's binders in the rhs's frame.
+    let base = crate::ccl::ccl_utils::strip_refinements_in(solver, lhs);
+    let goals: Vec<Refinement> = deficit.into_iter().map(|(d, _)| d).collect();
+    let answer = super::smt::smt_sub(solver, &base, &held, &goals, scope);
+    if entailed(solver, answer, l, r, sl, sr)? {
+        Ok(())
+    } else {
+        Err(mismatch(solver, l, r, sl, sr))
     }
 }
 
@@ -3435,30 +3761,32 @@ fn close_guarded(
         })
         .filter(|g| !lrefs_in_ambient.contains(g))
         .collect();
-    cache.with_origins((low.origin, entry.bound.origin), |cache| {
-        if cache.refinement_blind() {
-            return constrain_go(
+    cache.outside_product(|cache| {
+        cache.with_origins((low.origin, entry.bound.origin), |cache| {
+            if cache.refinement_blind() {
+                return constrain_go(
+                    solver,
+                    low.ty.peel_refinements(),
+                    entry.bound.ty.peel_refinements(),
+                    &low_subst,
+                    &upper_subst,
+                    cache,
+                    scope,
+                );
+            }
+            constrain_refined(
                 solver,
+                &low.ty,
                 low.ty.peel_refinements(),
-                entry.bound.ty.peel_refinements(),
+                lrefs_in_ambient,
+                &guard,
+                &entry.bound.ty,
                 &low_subst,
                 &upper_subst,
                 cache,
                 scope,
-            );
-        }
-        constrain_refined(
-            solver,
-            &low.ty,
-            low.ty.peel_refinements(),
-            lrefs_in_ambient,
-            &guard,
-            &entry.bound.ty,
-            &low_subst,
-            &upper_subst,
-            cache,
-            scope,
-        )
+            )
+        })
     })
 }
 
@@ -5104,6 +5432,89 @@ mod tests {
             Box::new(prim(BaseType::Int)),
             Refinement::born(Rc::new(pred)).into(),
         )
+    }
+
+    /// `__elem ▷ .0 <op> 𝑛`: what a refinement of position 0 states, read at its product's root.
+    fn position_0(op: CompareKind, n: i64) -> Refinement {
+        let int = prim(BaseType::Int);
+        let pred = TypedExpr::binop(
+            TypedExpr::apply(TypedExpr::var(Name::elem()), TypedExpr::proj_index(0))
+                .with_ty(int.clone()),
+            BinOpKind::Compare(op),
+            TypedExpr::lit(Lit::int(n)).with_ty(int),
+        )
+        .with_ty(prim(BaseType::Bool));
+        Refinement::born(Rc::new(pred))
+    }
+
+    fn pair_refined(refinements: Vec<Refinement>) -> Type {
+        Type::Refinement(
+            Box::new(Type::Tuple(vec![prim(BaseType::Int), prim(BaseType::Int)])),
+            refinements.into_iter().collect(),
+        )
+    }
+
+    /// A position's refinement and the product's refinement reading that position state one
+    /// fact (`src/ccl/design/type-inference.md`, "A product edge is decided at its root").
+    #[test]
+    fn a_position_s_refinement_and_the_product_s_reading_it_supply_each_other() {
+        let solver = &mut Solver::new();
+        let at_position = Type::Tuple(vec![int_eq(1), prim(BaseType::Int)]);
+        let at_root = pair_refined(vec![position_0(CompareKind::Equals, 1)]);
+        let mut cache = ConstrainCache::new();
+        assert!(constrain_subtype(solver, &at_position, &at_root, &mut cache).is_ok());
+        assert!(constrain_subtype(solver, &at_root, &at_position, &mut cache).is_ok());
+        let other = pair_refined(vec![position_0(CompareKind::Equals, 2)]);
+        assert!(constrain_subtype(solver, &at_position, &other, &mut cache).is_err());
+    }
+
+    /// The bound of a range position is a demand the product's root decides, so the root
+    /// stating it supplies it, and an unrefined `Int` position reports its own mismatch.
+    #[test]
+    fn a_range_position_s_bound_is_decided_at_the_root() {
+        let solver = &mut Solver::new();
+        let ranged = Type::Tuple(vec![Type::UIntRange(3), prim(BaseType::Int)]);
+        let bounded = pair_refined(vec![
+            position_0(CompareKind::GreaterOrEq, 0),
+            position_0(CompareKind::Less, 3),
+        ]);
+        let mut cache = ConstrainCache::new();
+        assert!(constrain_subtype(solver, &bounded, &ranged, &mut cache).is_ok());
+        let proven = constrain_subtype_in(
+            solver,
+            &pair_refined(vec![position_0(CompareKind::Equals, 1)]),
+            &ranged,
+            &mut cache,
+            &super::super::smt::NoScope,
+        );
+        assert!(proven.is_ok(), "{proven:?}");
+        let plain = Type::Tuple(vec![prim(BaseType::Int), prim(BaseType::Int)]);
+        let err = constrain_subtype(solver, &plain, &ranged, &mut cache).unwrap_err();
+        assert!(
+            matches!(&err, ConstrainError::Mismatch { lhs, rhs }
+                if **lhs == prim(BaseType::Int) && **rhs == Type::UIntRange(3)),
+            "{err:?}"
+        );
+    }
+
+    /// A variable at a position is an edge of its own, and takes the demand's refined type as
+    /// its bound.
+    #[test]
+    fn a_variable_position_takes_the_refined_demand_as_its_bound() {
+        let solver = &mut Solver::new();
+        let a = fresh_var(solver, 0);
+        let lhs = Type::Tuple(vec![a.clone(), prim(BaseType::Int)]);
+        let rhs = Type::Tuple(vec![int_eq(1), prim(BaseType::Int)]);
+        let mut cache = ConstrainCache::new();
+        assert!(constrain_subtype(solver, &lhs, &rhs, &mut cache).is_ok());
+        let Type::Infer(v) = &a else { unreachable!() };
+        let uppers: Vec<Type> = v
+            .bounds(solver)
+            .upper()
+            .iter()
+            .map(|u| u.ty.clone())
+            .collect();
+        assert_eq!(uppers, vec![int_eq(1)]);
     }
 
     /// `0..𝑚 <: 0..𝑛` for `𝑚 ≤ 𝑛`, and `0..𝑛 <: Int`, hold structurally; the converses do not.

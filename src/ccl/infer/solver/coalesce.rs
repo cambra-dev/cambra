@@ -238,7 +238,7 @@ pub fn refuse_param_joined_with_outer_variable(
         if polarity && let Some(err) = param_beside_an_outer_variable(solver, ct) {
             return Err(err);
         }
-        for field in ct.rec.iter().flat_map(|fields| fields.values()) {
+        for field in ct.rec.iter().flat_map(|rec| rec.fields.values()) {
             go(solver, field, polarity)?;
         }
         for component in ct.dep_tuple.iter().flat_map(|d| &d.components) {
@@ -1044,7 +1044,23 @@ fn materialize_variant(
     Ok(Type::Variant(out, variant.openness))
 }
 
+/// Materialize a product: its positions or fields, and what its rows say beyond their
+/// descriptions (`super::rows::rows_refinements`).
 fn materialize_record(
+    solver: &mut Solver,
+    record: &super::compact::CompactRecord,
+    width: Option<&super::compact::TupleWidth>,
+    polarity: bool,
+    position: &FailedPosition,
+    scope: &[crate::ccl::ty::Witness],
+) -> Result<Type, CoalesceError> {
+    let bare = materialize_fields(solver, &record.fields, width, polarity, position, scope)?;
+    let refinements = super::rows::rows_refinements(solver, &bare, &record.rows);
+    Ok(Type::refined(bare, refinements.into_iter().collect()))
+}
+
+/// A product's positions or fields, materialized into the tuple or record they make.
+fn materialize_fields(
     solver: &mut Solver,
     rec: &BTreeMap<FieldKey, CompactType>,
     width: Option<&super::compact::TupleWidth>,

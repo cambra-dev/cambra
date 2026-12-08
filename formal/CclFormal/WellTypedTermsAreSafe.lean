@@ -1,23 +1,23 @@
 import CclFormal.Term
+import CclFormal.SubtypingIsTransitive
 
 /-!
 # Well-typed terms are safe: progress, preservation, and refinement soundness
 
-The proof battery over `Term.lean`'s judgment: weakening and the substitution lemma (the de Bruijn
-payoff), `Subtyping` inversion and canonical forms modulo refinement peeling, progress (a well-typed
-closed term is a value, steps, or is filter-blocked at a cast), preservation, and the two
-corollaries — refinement soundness and case-binder soundness. Every result holds in every theory
-`Th` the judgment is read in, and refinement soundness in every theory with a reading of the values
-(`Theory.ValueReading`).
+The proof battery over `Term.lean`'s judgment: weakening and the substitution lemma over de Bruijn
+indices, `Subtyping` inversion and canonical forms modulo refinement peeling, progress (a well-typed
+closed term is a value, steps, or is filter-blocked at a cast), preservation, and two corollaries,
+refinement soundness and case-binder soundness. Progress and case-binder soundness hold in every
+theory `Th` the judgment is read in. Preservation and refinement soundness hold in every theory with
+a reading of the values (`Theory.ValueReading`).
 
 Two structural choices keep the proofs out of transitivity's territory:
 
-- **`Subtyping` inversions are case analyses, not inductions.** Every `Subtyping`
-  constructor pins both sides' head constructors. The `refined` arm recurses on fully-peeled
-  bases, and the `refinedRange` arm relates two leaves outright, its rhs a range — so
-  `subtyping_peel_inv` (peel both sides) plus one non-recursive `cases` per head is all the
-  inversion there is, and at a head other than a range `subtyping_peel_base` leaves only the
-  first.
+- **`Subtyping` inversions are case analyses, not inductions.** `Subtyping` is a structural
+  part and a semantic part (`Theory.Within`). Every `StructurallyBelow` constructor pins both
+  sides' head constructors, except a refinement layer on either side and `chain`, which relates
+  two leaves of the `Int` chain outright. So peeling both sides (`StructurallyBelow.peel_to`)
+  plus one non-recursive `cases` per head is all the inversion there is.
 - **Typing inversions absorb subsumption chains with typing transport, not
   `Subtyping` composition.** Inverting a derivation that ends in `sub` would otherwise lean on
   transitivity of `Subtyping`. Instead `HasTy.lam_inv` returns implications of the form "whatever is
@@ -33,14 +33,14 @@ variable {Th : Theory}
 /-! ## Peeling -/
 
 theorem Ty.TermFragment.peel_fst : {t : Ty} → t.TermFragment → t.peel.1.TermFragment
-  | .refined _ _, .refined _ hb => by simpa [Ty.peel] using hb.peel_fst
+  | .refined _ _, .refined _ _ _ hb => by simpa [Ty.peel] using hb.peel_fst
   | .base _, h | .uintRange _, h | .dataSource _, h | .txn, h
   | .fn .., h | .tuple _, h | .openTuple _, h | .record _, h | .variant _, h => by
       simpa [Ty.peel] using h
 
 theorem Ty.TermFragment.peel_refinements : {t : Ty} → t.TermFragment →
     ∀ p ∈ t.peel.2, p.elemOnly = true
-  | .refined _ _, .refined hps hb => by
+  | .refined _ _, .refined hps _ _ hb => by
       intro p hp
       simp [Ty.peel] at hp
       rcases hp with hp | hp
@@ -50,73 +50,84 @@ theorem Ty.TermFragment.peel_refinements : {t : Ty} → t.TermFragment →
   | .fn .., h | .tuple _, h | .openTuple _, h | .record _, h | .variant _, h => by
       simp [Ty.peel]
 
-/-! ## `Subtyping` inversion: peel, then one `cases` per head -/
+/-! ## Structural inversion: peel, then one `cases` per head -/
 
-/-- An unrefined subtype of a function type is a function type. (The
-`refined` arm cannot apply: both sides peel trivially, starving its
-at-least-one-layer guard.) -/
-theorem Subtyping.fn_src {S : Ty} {n k d c}
-    (h : Subtyping Th S (.fn n k d c)) (hS : S.isRefined = false) :
+/-- An unrefined type structurally below a function type is a function type. -/
+theorem StructurallyBelow.fn_src {S : Ty} {n k d c}
+    (h : StructurallyBelow Th S (.fn n k d c)) (hS : S.isRefined = false) :
     ∃ n' k' d' c', S = .fn n' k' d' c' := by
   cases h with
-  | fnCompute _ _ _ _ => exact ⟨_, _, _, _, rfl⟩
-  | fnData _ _ _ => exact ⟨_, _, _, _, rfl⟩
-  | refined hl hr hne _ _ | refinedRange hl hr hne _ _ =>
-      rw [Ty.peel_of_not_refined hS] at hl
-      simp [Ty.peel] at hl hr
-      obtain ⟨-, hl2⟩ := hl
-      obtain ⟨-, hr2⟩ := hr
-      simp [hl2, hr2] at hne
+  | fnCompute => exact ⟨_, _, _, _, rfl⟩
+  | fnData => exact ⟨_, _, _, _, rfl⟩
+  | chain _ hb => simp [inIntChain] at hb
+  | refinedL _ => simp [Ty.isRefined] at hS
 
-/-- Function edge inversion: exactly the contravariant domain and the
-codomain edge. -/
-theorem Subtyping.fn_inv {n0 n1 : Option String} {k0 k1 : FunKind}
-    {d0 d1 c0 c1 : Ty}
-    (h : Subtyping Th (.fn n0 k0 d0 c0) (.fn n1 k1 d1 c1)) :
+/-- Function edge inversion: exactly the contravariant domain and the codomain edge, each a frame
+of its own. -/
+theorem StructurallyBelow.fn_inv {n0 n1 : Option String} {k0 k1 : FunKind} {d0 d1 c0 c1 : Ty}
+    (h : StructurallyBelow Th (.fn n0 k0 d0 c0) (.fn n1 k1 d1 c1)) :
     Subtyping Th d1 d0 ∧ Subtyping Th c0 c1 := by
   cases h with
-  | fnCompute _ _ hdom hcod => exact ⟨hdom, hcod⟩
-  | fnData hd1 _ hcod => exact ⟨hd1, hcod⟩
-  | refined hl hr hne _ _ | refinedRange hl hr hne _ _ =>
-      simp [Ty.peel] at hl hr
-      obtain ⟨-, hl2⟩ := hl
-      obtain ⟨-, hr2⟩ := hr
-      simp [hl2, hr2] at hne
+  | fnCompute _ _ hd hwd hc hwc => exact ⟨⟨hd, hwd⟩, ⟨hc, hwc⟩⟩
+  | fnData hd hwd _ _ hc hwc => exact ⟨⟨hd, hwd⟩, ⟨hc, hwc⟩⟩
+  | chain ha _ => simp [inIntChain] at ha
 
-/-- An unrefined subtype of a tuple type is a tuple type of the same width,
-elementwise below it. -/
-theorem Subtyping.tuple_inv {S : Ty} {Ts : List Ty}
-    (h : Subtyping Th S (.tuple Ts)) (hS : S.isRefined = false) :
+/-- An unrefined type structurally below a tuple type is a tuple type of the same width,
+structurally below it position by position. -/
+theorem StructurallyBelow.tuple_inv {S : Ty} {Ts : List Ty}
+    (h : StructurallyBelow Th S (.tuple Ts)) (hS : S.isRefined = false) :
     ∃ Ss, S = .tuple Ss ∧ Ss.length = Ts.length ∧
       ∀ (i : Nat) t0 t1, Ss[i]? = some t0 → Ts[i]? = some t1 →
-        Subtyping Th t0 t1 := by
+        StructurallyBelow Th t0 t1 := by
   cases h with
   | tuple hlen helem => exact ⟨_, rfl, hlen, helem⟩
-  | refined hl hr hne _ _ | refinedRange hl hr hne _ _ =>
-      rw [Ty.peel_of_not_refined hS] at hl
-      simp [Ty.peel] at hl hr
-      obtain ⟨-, hl2⟩ := hl
-      obtain ⟨-, hr2⟩ := hr
-      simp [hl2, hr2] at hne
+  | chain _ hb => simp [inIntChain] at hb
+  | refinedL _ => simp [Ty.isRefined] at hS
 
-/-- An unrefined subtype of a variant type is a variant type, every tag it
-may produce accepted (find-first) with its payload below the acceptor's. -/
-theorem Subtyping.variant_inv {S : Ty} {tagsW : List (FieldKey × Ty)}
-    (h : Subtyping Th S (.variant tagsW)) (hS : S.isRefined = false) :
+/-- An unrefined type structurally below a variant type is a variant type, every tag it may
+produce accepted (find-first) with its payload below the acceptor's, each a frame of its own. -/
+theorem StructurallyBelow.variant_inv {S : Ty} {tagsW : List (FieldKey × Ty)}
+    (h : StructurallyBelow Th S (.variant tagsW)) (hS : S.isRefined = false) :
     ∃ tagsS, S = .variant tagsS ∧
       ∀ tg t0, (tg, t0) ∈ tagsS →
         ∃ t1, lookupBy tagsW tg = some t1 ∧ Subtyping Th t0 t1 := by
   cases h with
-  | variant hcov hpay =>
+  | variant hcov hpay hw =>
       refine ⟨_, rfl, fun tg t0 hmem => ?_⟩
       obtain ⟨t1, ht1⟩ := Option.isSome_iff_exists.mp (hcov tg t0 hmem)
-      exact ⟨t1, ht1, hpay tg t0 t1 hmem ht1⟩
-  | refined hl hr hne _ _ | refinedRange hl hr hne _ _ =>
-      rw [Ty.peel_of_not_refined hS] at hl
-      simp [Ty.peel] at hl hr
-      obtain ⟨-, hl2⟩ := hl
-      obtain ⟨-, hr2⟩ := hr
-      simp [hl2, hr2] at hne
+      exact ⟨t1, ht1, hpay tg t0 t1 hmem ht1, hw tg t0 t1 hmem ht1⟩
+  | chain _ hb => simp [inIntChain] at hb
+  | refinedL _ => simp [Ty.isRefined] at hS
+
+/-- An unrefined type structurally below a record type is a record type. -/
+theorem StructurallyBelow.record_src {S : Ty} {fs : List (String × Ty)}
+    (h : StructurallyBelow Th S (.record fs)) (hS : S.isRefined = false) :
+    ∃ fs', S = .record fs' := by
+  cases h with
+  | record => exact ⟨_, rfl⟩
+  | chain _ hb => simp [inIntChain] at hb
+  | refinedL _ => simp [Ty.isRefined] at hS
+
+/-- A structural edge into a type whose peel is `X` is one from the peeled source into `X`. -/
+theorem StructurallyBelow.peel_to {S W X : Ty} (h : StructurallyBelow Th S W) (hW : W.peel.1 = X) :
+    StructurallyBelow Th S.peel.1 X :=
+  hW ▸ StructurallyBelow.peel_iff.mp h
+
+/-- A type whose leaves the theory does not read and that carries no lifted refinement is above
+every type: a function, a variant, a data source and `Txn` are. -/
+theorem Theory.within_of_opaque {S W : Ty}
+    (hp : ∀ p : Th.Point, ∀ e ∈ W.leaves [], Th.inLeaf p e.1 e.2)
+    (hr : W.liftedRefinements [] = []) : Th.Within S W :=
+  fun p _ _ => ⟨hp p, by rw [hr]; rfl⟩
+
+/-- A one-leaf type the theory does not read: every point is in it. -/
+theorem Theory.inLeaves_opaque {W : Ty} (hW : ∀ π, W.leaves π = [(π, W)])
+    (hl : ∀ (p : Th.Point) π, Th.inLeaf p π W) (p : Th.Point) :
+    ∀ e ∈ W.leaves [], Th.inLeaf p e.1 e.2 := by
+  intro e he
+  rw [hW, List.mem_singleton] at he
+  subst he
+  exact hl p []
 
 /-! ## The fragment is a derivation invariant -/
 
@@ -156,8 +167,9 @@ theorem hasTy_fragment {Γ : List Ty} {e : Term} {T : Ty} (h : HasTy Th Γ e T) 
       cases ih hΓ with | tuple ha => exact ha _ (List.mem_of_getElem? hi)
   | variant hfrag _ _ _ => exact fun _ => hfrag
   | caseE hU _ _ _ _ _ => exact fun _ => hU
-  | cast _ _ hrefinements _ ih => exact fun hΓ => .refined hrefinements (ih hΓ)
-  | refineV _ _ _ _ hrefinements _ ih => exact fun hΓ => .refined hrefinements (ih hΓ)
+  | cast _ hne hrefinements hb ih => exact fun hΓ => .refined hrefinements hne hb (ih hΓ)
+  | refineV _ _ _ hne hrefinements hb ih =>
+      exact fun hΓ => .refined hrefinements hne hb (ih hΓ)
   | sub _ _ hfrag _ => exact fun _ => hfrag
 
 /-! ## Shift and substitution, constructor-wise
@@ -298,25 +310,68 @@ theorem IsVal.subst {v : Term} (hv : v.IsVal) (k : Nat) (u : Term) :
       rw [subst_variant]
       exact .variant tag (ih k u)
 
+theorem valueAt_shift (c : Nat) : (π : Path) → (v : Term) →
+    (v.shift c).valueAt π = (v.valueAt π).map (·.shift c)
+  | [], _ => rfl
+  | k :: π, v => by
+      have hchild : (v.shift c).child k = (v.child k).map (·.shift c) := by
+        cases v
+        case var n => by_cases h : n < c <;> cases k <;> simp [h, Term.child]
+        all_goals cases k <;> simp [Term.child]
+      simp only [Term.valueAt, hchild]
+      cases v.child k with
+      | none => rfl
+      | some w => exact valueAt_shift c π w
+
+theorem litAt_shift (c : Nat) (π : Path) (v : Term) : (v.shift c).litAt π = v.litAt π := by
+  unfold Term.litAt
+  rw [valueAt_shift]
+  cases v.valueAt π with
+  | none => rfl
+  | some w =>
+      cases w
+      case var n => by_cases h : n < c <;> simp [h]
+      all_goals simp
+
+theorem valueAt_subst (k : Nat) (u : Term) : (π : Path) → {v : Term} → v.IsVal →
+    (Term.subst k u v).valueAt π = (v.valueAt π).map (Term.subst k u)
+  | [], _, _ => rfl
+  | j :: π, v, hv => by
+      cases hv with
+      | lit l => simp [Term.valueAt, Term.child]
+      | lam dom body => simp [Term.valueAt, Term.child]
+      | variant tag he => simp [Term.valueAt, Term.child]
+      | @tuple es hall =>
+          cases j with
+          | name s => simp [Term.valueAt, Term.child]
+          | idx i =>
+              simp only [subst_tuple, Term.valueAt, Term.child, List.getElem?_map]
+              cases hi : es[i]? with
+              | none => rfl
+              | some e => exact valueAt_subst k u π (hall e (List.mem_of_getElem? hi))
+
+theorem litAt_subst {v : Term} (hv : v.IsVal) (k : Nat) (u : Term) (π : Path) :
+    (Term.subst k u v).litAt π = v.litAt π := by
+  unfold Term.litAt
+  rw [valueAt_subst k u π hv]
+  cases hw : v.valueAt π with
+  | none => rfl
+  | some w =>
+      have hwv := Term.isVal_valueAt π hv hw
+      cases hwv <;> simp
+
 /-- Predicate evaluation reads a value only through its literal shape, and
 shifting never changes that shape. -/
 theorem eval_shift {v : Term} (c : Nat) : (p : Predicate) →
     Predicate.eval (v.shift c) p = Predicate.eval v p
-  | .elem => by
-      cases v with
-      | var n => by_cases h : n < c <;> simp [h, Predicate.eval]
-      | lit l => simp [Predicate.eval]
-      | lam dom body => simp [Predicate.eval]
-      | app f a => simp [Predicate.eval]
-      | letE b body => simp [Predicate.eval]
-      | tuple es => simp [Predicate.eval]
-      | proj e i => simp [Predicate.eval]
-      | variant tag e => simp [Predicate.eval]
-      | caseE sc arms => simp [Predicate.eval]
-      | cast cl e => simp [Predicate.eval]
+  | .elem => by simp [Predicate.eval, litAt_shift]
+  | .proj a k => by
+      simp only [Predicate.eval]
+      generalize (Predicate.proj a k).asPath = o
+      cases o <;> simp [litAt_shift]
   | .unop _ a => by simp [Predicate.eval, eval_shift c a]
   | .binop _ a b => by simp [Predicate.eval, eval_shift c a, eval_shift c b]
-  | .proj _ _ | .app _ _ | .var _ | .piBound _ | .litInt _ | .litBool _
+  | .app _ _ | .var _ | .piBound _ | .litInt _ | .litBool _
   | .litStr _ | .litUnit | .lam _ | .boundVar _ | .cast _ _ => by simp [Predicate.eval]
 termination_by p => sizeOf p
 decreasing_by all_goals (simp_wf; omega)
@@ -325,10 +380,14 @@ decreasing_by all_goals (simp_wf; omega)
 their literal-observable surface. -/
 theorem eval_subst {v : Term} (hv : v.IsVal) (k : Nat) (u : Term) : (p : Predicate) →
     Predicate.eval (Term.subst k u v) p = Predicate.eval v p
-  | .elem => by cases hv <;> simp [Predicate.eval]
+  | .elem => by simp [Predicate.eval, litAt_subst hv]
+  | .proj a k' => by
+      simp only [Predicate.eval]
+      generalize (Predicate.proj a k').asPath = o
+      cases o <;> simp [litAt_subst hv]
   | .unop _ a => by simp [Predicate.eval, eval_subst hv k u a]
   | .binop _ a b => by simp [Predicate.eval, eval_subst hv k u a, eval_subst hv k u b]
-  | .proj _ _ | .app _ _ | .var _ | .piBound _ | .litInt _ | .litBool _
+  | .app _ _ | .var _ | .piBound _ | .litInt _ | .litBool _
   | .litStr _ | .litUnit | .lam _ | .boundVar _ | .cast _ _ => by simp [Predicate.eval]
 termination_by p => sizeOf p
 decreasing_by all_goals (simp_wf; omega)
@@ -578,9 +637,8 @@ theorem HasTy.subst_one {Γ : List Ty} {body v : Term} {T U : Ty}
 /-! ## Canonical forms (modulo refinement peeling)
 
 Each is an induction over the typing derivation: the head rule supplies the shape, `refineV` peels a
-layer, and `sub` crosses one relation link via `subtyping_peel_inv` plus the head inversion. `IsVal`
-dismisses every non-value
-rule. -/
+layer, and `sub` crosses one relation link via `StructurallyBelow.peel_to` plus the head
+inversion. `IsVal` dismisses every non-value rule. -/
 
 theorem HasTy.canonical_fn {Γ : List Ty} {v : Term} {W : Ty}
     (h : HasTy Th Γ v W) :
@@ -609,16 +667,16 @@ theorem HasTy.canonical_fn {Γ : List Ty} {v : Term} {W : Ty}
       exact ih hv n k d c hW
   | @sub Γ' e S W' _ hsub hfrag ih =>
       intro hv n k d c hW
-      have hpeel := subtyping_peel_base hsub (by intro _ h; rw [hW] at h; cases h)
-      rw [hW] at hpeel
-      obtain ⟨n', k', d', c', hS⟩ := hpeel.fn_src (Ty.peel_fst_not_refined _)
+      obtain ⟨n', k', d', c', hS⟩ :=
+        (hsub.1.peel_to hW).fn_src (Ty.peel_fst_not_refined _)
       exact ih hv n' k' d' c' hS
 
 theorem HasTy.canonical_tuple {Γ : List Ty} {v : Term} {W : Ty}
     (h : HasTy Th Γ v W) :
     v.IsVal → ∀ Ts, W.peel.1 = .tuple Ts →
       ∃ es, v = .tuple es ∧ es.length = Ts.length ∧
-        (∀ (i : Nat) e T, es[i]? = some e → Ts[i]? = some T → HasTy Th Γ e T) := by
+        (∀ (i : Nat) e T, es[i]? = some e → Ts[i]? = some T →
+          ∃ U, HasTy Th Γ e U ∧ (U = T ∨ StructurallyBelow Th U T)) := by
   induction h with
   | lit l =>
       intro _ Ts hW
@@ -634,7 +692,7 @@ theorem HasTy.canonical_tuple {Γ : List Ty} {v : Term} {W : Ty}
       rw [Ty.peel_of_not_refined (by simp [Ty.isRefined])] at hW
       injection hW with hTs
       subst hTs
-      exact ⟨es, rfl, hlen, helem⟩
+      exact ⟨es, rfl, hlen, fun i e T h1 h2 => ⟨T, helem i e T h1 h2, .inl rfl⟩⟩
   | proj _ _ _ => intro hv; cases hv
   | variant _ _ _ _ =>
       intro _ Ts hW
@@ -645,23 +703,46 @@ theorem HasTy.canonical_tuple {Γ : List Ty} {v : Term} {W : Ty}
       intro hv Ts hW
       simp only [Ty.peel] at hW
       exact ih hv Ts hW
-  | @sub Γ' e S W' _ hsub hfrag ih =>
+  | @sub Γ' e S W' _ hsub _ ih =>
       intro hv Ts hW
-      have hpeel := subtyping_peel_base hsub (by intro _ h; rw [hW] at h; cases h)
-      rw [hW] at hpeel
       obtain ⟨Ss, hS, hwidth, hsubel⟩ :=
-        hpeel.tuple_inv (Ty.peel_fst_not_refined _)
+        (hsub.1.peel_to hW).tuple_inv (Ty.peel_fst_not_refined _)
       obtain ⟨es, hes, hlen', hty⟩ := ih hv Ss hS
-      have hWp : (Ty.tuple Ts).TermFragment := hW ▸ hfrag.peel_fst
       refine ⟨es, hes, hlen'.trans hwidth, ?_⟩
       intro i e T h1 h2
       have hiS : i < Ss.length := by
         have := (List.getElem?_eq_some_iff.mp h2).1
         omega
       have hSs : Ss[i]? = some Ss[i] := List.getElem?_eq_getElem hiS
-      have hTfrag : T.TermFragment := by
-        cases hWp with | tuple ha => exact ha _ (List.mem_of_getElem? h2)
-      exact (hty i e Ss[i] h1 hSs).sub (hsubel i Ss[i] T hSs h2) hTfrag
+      obtain ⟨U, hU, hUS⟩ := hty i e Ss[i] h1 hSs
+      refine ⟨U, hU, .inr ?_⟩
+      rcases hUS with rfl | hUS
+      · exact hsubel i _ T hSs h2
+      · exact hUS.trans (hsubel i Ss[i] T hSs h2)
+
+/-- No value is typed at a record type: no rule types one, and a structural edge into a record
+starts at a record. -/
+theorem HasTy.not_record {Γ : List Ty} {v : Term} {W : Ty} (h : HasTy Th Γ v W) :
+    v.IsVal → ∀ fs, W.peel.1 ≠ .record fs := by
+  induction h with
+  | lit l => intro _ fs hW; cases l <;> simp [Lit.ty, Ty.peel] at hW
+  | lam _ _ _ => intro _ fs hW; simp [Ty.peel] at hW
+  | var _ => intro hv; cases hv
+  | app _ _ _ _ => intro hv; cases hv
+  | letE _ _ _ _ => intro hv; cases hv
+  | tuple _ _ _ => intro _ fs hW; simp [Ty.peel] at hW
+  | proj _ _ _ => intro hv; cases hv
+  | variant _ _ _ _ => intro _ fs hW; simp [Ty.peel] at hW
+  | caseE _ _ _ _ _ _ => intro hv; cases hv
+  | cast _ _ _ _ _ => intro hv; cases hv
+  | refineV _ _ _ _ _ _ ih =>
+      intro hv fs hW
+      simp only [Ty.peel] at hW
+      exact ih hv fs hW
+  | sub _ hsub _ ih =>
+      intro hv fs hW
+      obtain ⟨fs', hS⟩ := (hsub.1.peel_to hW).record_src (Ty.peel_fst_not_refined _)
+      exact ih hv fs' hS
 
 theorem HasTy.canonical_variant {Γ : List Ty} {v : Term} {W : Ty}
     (h : HasTy Th Γ v W) :
@@ -696,10 +777,8 @@ theorem HasTy.canonical_variant {Γ : List Ty} {v : Term} {W : Ty}
       exact ih hv tags hW
   | @sub Γ' e S W' _ hsub hfrag ih =>
       intro hv tags hW
-      have hpeel := subtyping_peel_base hsub (by intro _ h; rw [hW] at h; cases h)
-      rw [hW] at hpeel
       obtain ⟨tagsS, hS, hpay⟩ :=
-        hpeel.variant_inv (Ty.peel_fst_not_refined _)
+        (hsub.1.peel_to hW).variant_inv (Ty.peel_fst_not_refined _)
       obtain ⟨tag, w, T', hw, hlkS, hty⟩ := ih hv tagsS hS
       obtain ⟨T, hlkW, hsubT⟩ := hpay tag T' (lookupBy_mem hlkS)
       have hWp : (Ty.variant tags).TermFragment := hW ▸ hfrag.peel_fst
@@ -744,8 +823,7 @@ theorem HasTy.lam_inv {Γ : List Ty} {L : Term} {W : Ty} (h : HasTy Th Γ L W) :
   | @sub Γ' e S W' hty hsub hfrag ih =>
       intro d body hL hΓ n k dom cod hW
       subst hL
-      have hpeel := subtyping_peel_base hsub (by intro _ h; rw [hW] at h; cases h)
-      rw [hW] at hpeel
+      have hpeel := hsub.1.peel_to hW
       obtain ⟨n', k', d', c', hS⟩ := hpeel.fn_src (Ty.peel_fst_not_refined _)
       rw [hS] at hpeel
       have hSfrag : S.TermFragment := hasTy_fragment hty hΓ
@@ -878,9 +956,300 @@ theorem progress {e : Term} {T : Ty} (h : HasTy Th [] e T) :
     e.IsVal ∨ (∃ e', Term.Step e e') ∨ Term.Blocked e :=
   progress_aux h rfl
 
+/-! ## Reading values at paths
+
+A reading's point for a value reads each component at the component's path as the component's own
+point reads it at its root. So a value satisfies its type's whole lifted description at its point
+(`HasTy.value_refinements`), and a component of a value is typed at any type whose description its
+point satisfies and whose shape is above the component's (`HasTy.of_reading`). -/
+
+namespace Theory.ValueReading
+
+variable (R : Th.ValueReading) {v w : Term} (hv : v.IsVal) {π : Path} (hw : v.valueAt π = some w)
+include hv hw
+
+theorem atom_lift (q : Predicate) : Th.atom (R.pt v) (q.lift π) = Th.atom (R.pt w) q := by
+  rw [R.atom_eval v hv, R.atom_eval w (Term.isVal_valueAt π hv hw), Predicate.eval_lift hw]
+
+theorem allHold_map_lift (qs : List Predicate) :
+    Predicate.allHold (Th.atom (R.pt v)) (qs.map (·.lift π)) =
+      Predicate.allHold (Th.atom (R.pt w)) qs := by
+  rw [Predicate.allHold_lift]
+  congr 1
+  funext q
+  exact R.atom_lift hv hw q
+
+theorem prim_append (σ : Path) (b : BaseTy) :
+    Th.prim (R.pt v) (π ++ σ) b ↔ Th.prim (R.pt w) σ b := by
+  rw [R.prim_lit v hv, R.prim_lit w (Term.isVal_valueAt π hv hw), Term.litAt_append hw]
+
+theorem inLeaf_append (σ : Path) (l : Ty) :
+    Th.inLeaf (R.pt v) (π ++ σ) l ↔ Th.inLeaf (R.pt w) σ l := by
+  cases l with
+  | base b => exact R.prim_append hv hw σ b
+  | uintRange n =>
+      have hlift : ((rangeBound n).map (·.lift (π ++ σ))) =
+          ((rangeBound n).map (·.lift σ)).map (·.lift π) := by
+        rw [List.map_map]
+        exact List.map_congr_left fun q _ => (Predicate.lift_lift π σ q).symm
+      simp only [Theory.inLeaf]
+      constructor
+      · intro h
+        have hp := Th.below_int h
+        have hp' := (R.prim_append hv hw σ .int).mp hp
+        refine (Th.allHold_rangeBound_iff _ hp' n).mp ?_
+        have := (Th.allHold_rangeBound_iff _ hp n).mpr h
+        rwa [hlift, R.allHold_map_lift hv hw] at this
+      · intro h
+        have hp' := Th.below_int h
+        have hp := (R.prim_append hv hw σ .int).mpr hp'
+        refine (Th.allHold_rangeBound_iff _ hp n).mp ?_
+        rw [hlift, R.allHold_map_lift hv hw]
+        exact (Th.allHold_rangeBound_iff _ hp' n).mpr h
+  | refined _ _ | dataSource _ | txn | fn _ _ _ _ | tuple _ | openTuple _ | record _
+  | variant _ => exact Iff.rfl
+
+/-- A value's point is in a type's leaves at `π` exactly where its component's point is in the
+type. -/
+theorem inLeaves_iff (t : Ty) :
+    (∀ e ∈ t.leaves π, Th.inLeaf (R.pt v) e.1 e.2) ↔ Th.inBase (R.pt w) t := by
+  have h := Ty.leaves_append π [] t
+  simp only [List.append_nil] at h
+  rw [h]
+  unfold Theory.inBase
+  constructor
+  · intro H e he
+    exact (R.inLeaf_append hv hw e.1 e.2).mp (H (π ++ e.1, e.2) (List.mem_map.mpr ⟨e, he, rfl⟩))
+  · intro H e he
+    obtain ⟨e', he', rfl⟩ := List.mem_map.mp he
+    exact (R.inLeaf_append hv hw e'.1 e'.2).mpr (H e' he')
+
+/-- A value's point satisfies a type's lifted refinements at `π` exactly where its component's
+point satisfies them at the root. -/
+theorem allHold_lifted (t : Ty) :
+    Predicate.allHold (Th.atom (R.pt v)) (t.liftedRefinements π) =
+      Predicate.allHold (Th.atom (R.pt w)) (t.liftedRefinements []) := by
+  have h := Ty.liftedRefinements_append π [] t
+  simp only [List.append_nil] at h
+  rw [h, R.allHold_map_lift hv hw]
+
+end Theory.ValueReading
+
+/-- A tuple value's component `j` sits at the path `[.idx j]`. -/
+theorem Term.valueAt_tuple_idx {es : List Term} {j : Nat} {e : Term} (h : es[j]? = some e) :
+    (Term.tuple es).valueAt [.idx j] = some e := by
+  simp [Term.valueAt, Term.child, h]
+
+/-- A tuple value's point satisfies the description of a tuple type exactly where each component's
+point satisfies its position's. -/
+theorem Theory.ValueReading.tuple_iff (R : Th.ValueReading) {es : List Term} {Ts : List Ty}
+    (hv : (Term.tuple es).IsVal) (hlen : es.length = Ts.length) :
+    (Th.inBase (R.pt (.tuple es)) (.tuple Ts) ∧
+      Predicate.allHold (Th.atom (R.pt (.tuple es))) ((Ty.tuple Ts).liftedRefinements []) = true) ↔
+    ∀ (j : Nat) e T, es[j]? = some e → Ts[j]? = some T →
+      Th.inBase (R.pt e) T ∧
+        Predicate.allHold (Th.atom (R.pt e)) (T.liftedRefinements []) = true := by
+  have hat : ∀ j e, es[j]? = some e → (Term.tuple es).valueAt [.idx j] = some e :=
+    fun _ _ h => Term.valueAt_tuple_idx h
+  have hes : ∀ (j : Nat) (T : Ty), Ts[j]? = some T → ∃ e, es[j]? = some e := by
+    intro j T hT
+    have hj : j < Ts.length := (List.getElem?_eq_some_iff.mp hT).1
+    exact ⟨es[j], List.getElem?_eq_getElem (by omega)⟩
+  unfold Theory.inBase
+  simp only [Ty.leaves, Ty.liftedRefinements, Predicate.allHold_iff]
+  constructor
+  · rintro ⟨hb, hr⟩ j e T h1 h2
+    constructor
+    · refine (R.inLeaves_iff hv (hat j e h1) T).mp fun x hx => hb x ?_
+      exact Ty.mem_leavesSeq.mpr ⟨j, T, h2, by simpa using hx⟩
+    · rw [← Predicate.allHold_iff, ← R.allHold_lifted hv (hat j e h1) T, Predicate.allHold_iff]
+      intro q hq
+      exact hr q (Ty.mem_liftedRefinementsSeq.mpr ⟨j, T, h2, by simpa using hq⟩)
+  · intro H
+    constructor
+    · intro x hx
+      obtain ⟨j, T, hT, hxT⟩ := Ty.mem_leavesSeq.mp hx
+      obtain ⟨e, he⟩ := hes j T hT
+      exact (R.inLeaves_iff hv (hat j e he) T).mpr (H j e T he hT).1 x (by simpa using hxT)
+    · intro q hq
+      obtain ⟨j, T, hT, hqT⟩ := Ty.mem_liftedRefinementsSeq.mp hq
+      obtain ⟨e, he⟩ := hes j T hT
+      have := (Predicate.allHold_iff _ _).mpr (H j e T he hT).2
+      rw [← R.allHold_lifted hv (hat j e he) T, Predicate.allHold_iff] at this
+      exact this q (by simpa using hqT)
+
+/-- A value is in the type it is typed at, at its point in a reading, and satisfies the type's whole
+lifted description there: `lit` and `refineV` by evaluation, `tuple` position by position, and `sub`
+by the relation's semantic part. -/
+theorem HasTy.value_refinements (R : Th.ValueReading) {Γ : List Ty} {v : Term} {W : Ty}
+    (h : HasTy Th Γ v W) :
+    v.IsVal → Th.inBase (R.pt v) W ∧
+      Predicate.allHold (Th.atom (R.pt v)) (W.liftedRefinements []) = true := by
+  induction h with
+  | lit l =>
+      intro hv
+      rw [Lit.ty_eq]
+      refine ⟨fun e he => ?_, rfl⟩
+      simp only [Ty.leaves, List.mem_singleton] at he
+      subst he
+      exact (R.prim_lit _ hv [] l.base).mpr ⟨l, rfl, rfl⟩
+  | lam _ _ _ =>
+      intro _
+      refine ⟨fun e he => ?_, rfl⟩
+      simp only [Ty.leaves, List.mem_singleton] at he
+      subst he
+      trivial
+  | var _ => intro hv; cases hv
+  | app _ _ _ _ => intro hv; cases hv
+  | letE _ _ _ _ => intro hv; cases hv
+  | @tuple Γ' es Ts hlen helem ih =>
+      intro hv
+      have hall : ∀ e ∈ es, e.IsVal := by cases hv with | tuple h => exact h
+      exact (R.tuple_iff hv hlen).mpr fun j e T h1 h2 =>
+        ih j e T h1 h2 (hall e (List.mem_of_getElem? h1))
+  | proj _ _ _ => intro hv; cases hv
+  | variant _ _ _ _ =>
+      intro _
+      refine ⟨fun e he => ?_, rfl⟩
+      simp only [Ty.leaves, List.mem_singleton] at he
+      subst he
+      trivial
+  | caseE _ _ _ _ _ _ => intro hv; cases hv
+  | cast _ _ _ _ _ => intro hv; cases hv
+  | @refineV Γ' v' T ps _ _ hch _ _ _ ih =>
+      intro hv
+      obtain ⟨hbase, hrest⟩ := ih hv
+      refine ⟨by simpa [Theory.inBase, Ty.leaves] using hbase, ?_⟩
+      rw [Ty.liftedRefinements_refined_nil, Predicate.allHold_append, hrest, R.allHold_eq hv, hch]
+      rfl
+  | sub _ hsub _ ih =>
+      intro hv
+      obtain ⟨hbase, hrest⟩ := ih hv
+      exact hsub.2 _ hbase hrest
+
+/-- **A value is typed at every type its point satisfies**, given its shape: a value typed at `U`,
+with `U` structurally below a fragment type `T` or equal to it, is typed at `T` wherever its point
+is in `T` and satisfies `T`'s lifted refinements. A leaf is a literal of its base, a range a literal
+whose range bound holds (`refineV`, then `sub`), a tuple each component at its position's type, a
+refinement layer its base by `refineV`, and every other head is opaque to the theory, so `sub`
+takes it. -/
+theorem HasTy.of_reading (R : Th.ValueReading) {T : Ty} (hT : T.TermFragment) :
+    ∀ {Γ : List Ty} {v : Term} {U : Ty}, HasTy Th Γ v U → v.IsVal →
+      (U = T ∨ StructurallyBelow Th U T) →
+      Th.inBase (R.pt v) T →
+      Predicate.allHold (Th.atom (R.pt v)) (T.liftedRefinements []) = true →
+      HasTy Th Γ v T := by
+  induction hT with
+  | base b =>
+      intro Γ v U _ hv _ hb _
+      have hp := hb ([], .base b) (by simp [Ty.leaves])
+      obtain ⟨l, hl, hlb⟩ := (R.prim_lit v hv [] b).mp hp
+      rw [Term.eq_lit_of_litAt_nil hl, ← hlb, ← Lit.ty_eq]
+      exact .lit _
+  | uintRange n =>
+      intro Γ v U _ hv _ hb _
+      have hbelow : Th.below (R.pt v) [] n := hb ([], .uintRange n) (by simp [Ty.leaves])
+      obtain ⟨l, hl, hlb⟩ := (R.prim_lit v hv [] .int).mp (Th.below_int hbelow)
+      have hvl := Term.eq_lit_of_litAt_nil hl
+      subst hvl
+      obtain ⟨k, rfl⟩ : ∃ k, l = .int k := by cases l <;> simp_all [Lit.base]
+      have hrb := (Th.allHold_rangeBound_iff _ (Th.below_int hbelow) n).mpr hbelow
+      simp only [Predicate.lift_nil, List.map_id'] at hrb
+      have hch : Term.refinementsHold (rangeBound n) (.lit (.int k)) = true := by
+        rw [← R.allHold_eq hv]
+        simpa [List.map_id'', Predicate.lift_nil] using hrb
+      have hty : HasTy Th Γ (.lit (.int k)) (.refined (.base .int) (rangeBound n)) :=
+        .refineV (.lit (.int k)) hv hch (by simp [rangeBound]) (by
+          intro p hp
+          simp only [rangeBound, List.mem_cons, List.not_mem_nil, or_false] at hp
+          rcases hp with rfl | rfl <;> rfl) rfl
+      refine hty.sub ⟨.refinedL (.chain rfl rfl), fun p hp hH => ⟨?_, rfl⟩⟩ (.uintRange n)
+      intro e he
+      simp only [Ty.leaves, List.mem_singleton] at he
+      subst he
+      have hpi : Th.prim p [] .int := hp ([], .base .int) (by simp [Ty.leaves])
+      rw [Ty.liftedRefinements_refined_nil] at hH
+      simp only [Ty.liftedRefinements, List.append_nil] at hH
+      refine (Th.allHold_rangeBound_iff p hpi n).mp ?_
+      simpa [Predicate.lift_nil] using hH
+  | dataSource s =>
+      intro Γ v U hty _ hUT _ _
+      rcases hUT with rfl | hUT
+      · exact hty
+      · exact hty.sub ⟨hUT, Th.within_of_opaque (fun _ e he => by
+          simp only [Ty.leaves, List.mem_singleton] at he; subst he; trivial) rfl⟩ (.dataSource s)
+  | txn =>
+      intro Γ v U hty _ hUT _ _
+      rcases hUT with rfl | hUT
+      · exact hty
+      · exact hty.sub ⟨hUT, Th.within_of_opaque (fun _ e he => by
+          simp only [Ty.leaves, List.mem_singleton] at he; subst he; trivial) rfl⟩ .txn
+  | fn hd hc =>
+      intro Γ v U hty _ hUT _ _
+      rcases hUT with rfl | hUT
+      · exact hty
+      · exact hty.sub ⟨hUT, Th.within_of_opaque (fun _ e he => by
+          simp only [Ty.leaves, List.mem_singleton] at he; subst he; trivial) rfl⟩ (.fn hd hc)
+  | variant htags =>
+      intro Γ v U hty _ hUT _ _
+      rcases hUT with rfl | hUT
+      · exact hty
+      · exact hty.sub ⟨hUT, Th.within_of_opaque (fun _ e he => by
+          simp only [Ty.leaves, List.mem_singleton] at he; subst he; trivial) rfl⟩ (.variant htags)
+  | @record fs _ _ =>
+      intro Γ v U hty hv hUT _ _
+      exfalso
+      rcases hUT with rfl | hUT
+      · exact hty.not_record hv fs rfl
+      · obtain ⟨fs', hS⟩ := (hUT.peel_to rfl).record_src (Ty.peel_fst_not_refined _)
+        exact hty.not_record hv fs' hS
+  | @tuple ts hts ih =>
+      intro Γ v U hty hv hUT hb hr
+      -- The components, each typed at a type its position's type is structurally above.
+      obtain ⟨es, rfl, hlen, hcomp⟩ :
+          ∃ es, v = .tuple es ∧ es.length = ts.length ∧
+            ∀ (i : Nat) e T, es[i]? = some e → ts[i]? = some T →
+              ∃ U', HasTy Th Γ e U' ∧ (U' = T ∨ StructurallyBelow Th U' T) := by
+        rcases hUT with rfl | hUT
+        · exact hty.canonical_tuple hv ts rfl
+        · obtain ⟨Ss, hS, hwidth, hsubel⟩ :=
+            (hUT.peel_to rfl).tuple_inv (Ty.peel_fst_not_refined _)
+          obtain ⟨es, hes, hlen', hty'⟩ := hty.canonical_tuple hv Ss hS
+          refine ⟨es, hes, hlen'.trans hwidth, fun i e T h1 h2 => ?_⟩
+          have hiS : i < Ss.length := by
+            have := (List.getElem?_eq_some_iff.mp h2).1
+            omega
+          have hSs : Ss[i]? = some Ss[i] := List.getElem?_eq_getElem hiS
+          obtain ⟨U', hU', hUS⟩ := hty' i e Ss[i] h1 hSs
+          refine ⟨U', hU', .inr ?_⟩
+          rcases hUS with rfl | hUS
+          · exact hsubel i _ T hSs h2
+          · exact hUS.trans (hsubel i Ss[i] T hSs h2)
+      have hall : ∀ e ∈ es, e.IsVal := by cases hv with | tuple h => exact h
+      have hsat := (R.tuple_iff hv hlen).mp ⟨hb, hr⟩
+      refine .tuple hlen fun i e T h1 h2 => ?_
+      obtain ⟨U', hU', hUT'⟩ := hcomp i e T h1 h2
+      obtain ⟨hbT, hrT⟩ := hsat i e T h1 h2
+      exact ih T (List.mem_of_getElem? h2) hU' (hall e (List.mem_of_getElem? h1)) hUT' hbT hrT
+  | @refined b ps hps hne hbr _ ih =>
+      intro Γ v U hty hv hUT hb hr
+      rcases hUT with rfl | hUT
+      · exact hty
+      · have hUb : StructurallyBelow Th U b := by
+          have h1 := StructurallyBelow.peel_iff.mp hUT
+          rw [show (Ty.refined b ps).peel.1 = b.peel.1 from rfl] at h1
+          exact StructurallyBelow.peel_iff.mpr h1
+        rw [Ty.liftedRefinements_refined_nil, Predicate.allHold_append, Bool.and_eq_true] at hr
+        have hbb : Th.inBase (R.pt v) b := by simpa [Theory.inBase, Ty.leaves] using hb
+        have hvb := ih hty hv (.inr hUb) hbb hr.2
+        refine .refineV hvb hv ?_ hne hps hbr
+        rw [← R.allHold_eq hv]
+        exact hr.1
+
 /-! ## Preservation -/
 
-theorem preservation_aux {Γ : List Ty} {e : Term} {T : Ty} (h : HasTy Th Γ e T) :
+theorem preservation_aux (R : Th.ValueReading) {Γ : List Ty} {e : Term} {T : Ty}
+    (h : HasTy Th Γ e T) :
     ∀ e', Term.Step e e' → (∀ X ∈ Γ, X.TermFragment) → HasTy Th Γ e' T := by
   induction h with
   | lit l => intro e' hs; cases hs
@@ -929,11 +1298,18 @@ theorem preservation_aux {Γ : List Ty} {e : Term} {T : Ty} (h : HasTy Th Γ e T
       cases hs with
       | projE hse => exact .proj (ih _ hse hΓ) hi
       | projV hall hes =>
-          obtain ⟨es', heq, _, hty⟩ :=
+          -- The component's point satisfies its position's description, which the tuple's point
+          -- satisfies at the component's path, so the reading types it there.
+          obtain ⟨es', heq, hlen, hty⟩ :=
             he.canonical_tuple (.tuple hall) Ts (by simp [Ty.peel])
           injection heq with heq
           subst heq
-          exact hty i _ T hes hi
+          obtain ⟨U, hU, hUT⟩ := hty i _ T hes hi
+          have hsat := (R.tuple_iff (.tuple hall) hlen).mp (he.value_refinements R (.tuple hall))
+          obtain ⟨hbT, hrT⟩ := hsat i _ T hes hi
+          have hTfrag : T.TermFragment := by
+            cases hasTy_fragment he hΓ with | tuple ha => exact ha T (List.mem_of_getElem? hi)
+          exact HasTy.of_reading R hTfrag hU (hall _ (List.mem_of_getElem? hes)) hUT hbT hrT
   | variant hfrag _ hlk ih =>
       intro e' hs hΓ
       cases hs with
@@ -962,11 +1338,14 @@ theorem preservation_aux {Γ : List Ty} {e : Term} {T : Ty} (h : HasTy Th Γ e T
       intro e' hs hΓ
       exact .sub (ih _ hs hΓ) hsub hfrag
 
-/-- **Preservation**: one step keeps the type, under a fragment context. -/
-theorem preservation {Γ : List Ty} {e e' : Term} {T : Ty}
+/-- **Preservation**: one step keeps the type, under a fragment context, in a theory that reads the
+values. A projection needs the reading: the relation's semantic part relates two tuple types by
+their whole lifted descriptions, so a component's type follows from what the tuple's point
+satisfies, not from a per-position edge. -/
+theorem preservation (R : Th.ValueReading) {Γ : List Ty} {e e' : Term} {T : Ty}
     (hΓ : ∀ X ∈ Γ, X.TermFragment) (h : HasTy Th Γ e T) (hs : Term.Step e e') :
     HasTy Th Γ e' T :=
-  preservation_aux h e' hs hΓ
+  preservation_aux R h e' hs hΓ
 
 /-! ## Multi-step evaluation and refinement soundness -/
 
@@ -975,47 +1354,12 @@ inductive Term.Steps : Term → Term → Prop
   | refl (e : Term) : Term.Steps e e
   | head {e e' e''} : Term.Step e e' → Term.Steps e' e'' → Term.Steps e e''
 
-theorem preservation_star {Γ : List Ty} {e e' : Term}
+theorem preservation_star (R : Th.ValueReading) {Γ : List Ty} {e e' : Term}
     (hs : Term.Steps e e') (hΓ : ∀ X ∈ Γ, X.TermFragment) :
     ∀ {T : Ty}, HasTy Th Γ e T → HasTy Th Γ e' T := by
   induction hs with
   | refl _ => exact fun h => h
-  | head hstep _ ih => exact fun h => ih (preservation hΓ h hstep)
-
-/-- A value is in the base it is typed at, at its point in a reading, and its ascribed refinements
-all evaluate true on it: `lit` supplies the base, `refineV` supplies refinements checked, `sub`
-entails the supertype's at the point, and no other rule types a value at a refined type. -/
-theorem HasTy.value_refinements (R : Th.ValueReading) {Γ : List Ty} {v : Term} {W : Ty}
-    (h : HasTy Th Γ v W) :
-    v.IsVal → Th.inBase (R.pt v) W.peel.1 ∧ Term.refinementsHold W.peel.2 v = true := by
-  induction h with
-  | lit l =>
-      intro _
-      rw [Ty.peel_of_not_refined (by cases l <;> rfl)]
-      exact ⟨R.lit_base l, rfl⟩
-  | lam _ _ _ => intro _; exact ⟨trivial, rfl⟩
-  | var _ => intro hv; cases hv
-  | app _ _ _ _ => intro hv; cases hv
-  | letE _ _ _ _ => intro hv; cases hv
-  | tuple _ _ _ => intro _; exact ⟨trivial, rfl⟩
-  | proj _ _ _ => intro hv; cases hv
-  | variant _ _ _ _ => intro _; exact ⟨trivial, rfl⟩
-  | caseE _ _ _ _ _ _ => intro hv; cases hv
-  | cast _ _ _ _ _ => intro hv; cases hv
-  | refineV _ _ hch _ _ _ ih =>
-      intro hv
-      obtain ⟨hbase, hrest⟩ := ih hv
-      refine ⟨hbase, ?_⟩
-      simp only [Ty.peel, Term.refinementsHold, List.all_append, Bool.and_eq_true] at hch hrest ⊢
-      exact ⟨hch, hrest⟩
-  | @sub Γ' e S W' _ hsub _ ih =>
-      intro hv
-      obtain ⟨hbase, hrest⟩ := ih hv
-      rw [← R.allHold_eq hv] at hrest ⊢
-      rcases subtyping_peel_inv hsub with ⟨hent, hb⟩ | ⟨_, hent⟩
-      · exact ⟨hb.inBase_mono (Ty.peel_fst_not_refined _) (Ty.peel_fst_not_refined _) hbase,
-          hent _ hbase hrest⟩
-      · exact hent _ hbase hrest
+  | head hstep _ ih => exact fun h => ih (preservation R hΓ h hstep)
 
 /-- **Refinement soundness**: in a theory that reads values, a closed term of refined type that
 evaluates to a value satisfies every refinement. The relation adds a refinement only where the
@@ -1024,9 +1368,10 @@ theorem refinement_soundness (R : Th.ValueReading) {e v : Term} {T : Ty}
     {refinements : List Predicate}
     (h : HasTy Th [] e (.refined T refinements)) (hs : Term.Steps e v)
     (hv : v.IsVal) : Term.refinementsHold refinements v = true := by
-  have hty := preservation_star hs (by simp) h
+  have hty := preservation_star R hs (by simp) h
   have hcl := (hty.value_refinements R hv).2
-  simp only [Ty.peel, Term.refinementsHold, List.all_append, Bool.and_eq_true] at hcl ⊢
+  rw [Ty.liftedRefinements_refined_nil, Predicate.allHold_append, Bool.and_eq_true] at hcl
+  rw [← R.allHold_eq hv]
   exact hcl.1
 
 /-! ## Case-binder soundness -/

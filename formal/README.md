@@ -143,7 +143,7 @@ definition/proof family relevant to the operation being changed.
 | `Term.lean`, `WellTypedTermsAreSafe.lean` | Pure-core typing, evaluation and safety. |
 | `Merge.lean` | Compact representation, polar merge, absorption order and algebraic laws. |
 | `Coalesce.lean` | Total computation of a type, unresolved outcome or error. |
-| `MaterializedMergeIsABound.lean`, `MaterializedMergeIsTheLeastBound.lean` | Materialized bound and leastness statements with their hypotheses. |
+| `MaterializedMergeIsABound.lean`, `MaterializedMergeIsTheLeastBound.lean`, `MergeIsExact.lean` | Materialized bound and leastness statements with their hypotheses, and where the merge is exact. |
 | `TypeKind.lean`, `TypeKindIsALattice.lean`, `TypeKindMerge.lean` | Kind membership, bounds and compact-kind merging. |
 | `SigmaIsTheElementwiseReading.lean` | The kind-premise direction for the separate Σ rule. |
 | `Json.lean`, `Axioms.lean` | Codec and named-result axiom checks. |

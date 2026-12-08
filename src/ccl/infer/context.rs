@@ -934,6 +934,7 @@ impl InferCtx {
     /// `root` seeds [`current_node_id`](Self::current_node_id) so the context is
     /// never in a state where an error has no node to blame.
     pub(super) fn new(mut solver: Solver, sources: HashMap<String, Type>, root: NodeId) -> Self {
+        solver.root = Some(root);
         let telescope = Telescope::empty();
         let schemes = OperatorSchemes::new(&mut solver);
         Self {

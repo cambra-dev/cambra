@@ -12,7 +12,8 @@ implicit.
 
 Well-formedness is the only hypothesis. A refinement's binding is its index, so the relation
 transports nothing between the two sides and the proof is a structural recursion: each head
-constructor relates to itself from its children, and the refined case peels and recurses. Under a
+constructor relates to itself from its children, and a refinement layer is passed over on both
+sides. The semantic part relates every type to itself (`Theory.Within.refl`). Under a
 name-spelled representation the same proof carries identity-acting morphisms through every rule and
 needs their preservation under the codomain extension.
 -/
@@ -21,21 +22,21 @@ namespace CclFormal
 
 variable {T : Theory}
 
-/-- **Reflexivity is derivable** (for uniquely-keyed types): the model needs
-no analog of `constrain_go`'s trivial-equality short-circuit. -/
-theorem Subtyping.refl : (t : Ty) → t.WellFormed → Subtyping T t t
+/-- Every well-formed type is structurally below itself. -/
+theorem StructurallyBelow.refl : (t : Ty) → t.WellFormed → StructurallyBelow T t t
   | .base b, _ => .base b
-  | .uintRange _, _ => .uintRange (Nat.le_refl _)
+  | .uintRange _, _ => .chain rfl rfl
   | .dataSource s, _ => .dataSource s
   | .txn, _ => .txn
   | .fn n k d c, hwf => by
       cases hwf with
       | fn hd hc =>
-        have hcod := Subtyping.refl c hc
+        have hcod := StructurallyBelow.refl c hc
+        have hdom := StructurallyBelow.refl d hd
         cases k with
-        | data => exact .fnData (Subtyping.refl d hd) (Subtyping.refl d hd) hcod
+        | data => exact .fnData hdom (.refl d) hdom (.refl d) hcod (.refl c)
         | compute =>
-            exact .fnCompute trivial (fun h => nomatch h.1) (Subtyping.refl d hd) hcod
+            exact .fnCompute trivial (fun h => nomatch h.1) hdom (.refl d) hcod (.refl c)
   | .tuple ts, hwf => by
       cases hwf with
       | tuple hts =>
@@ -45,7 +46,7 @@ theorem Subtyping.refl : (t : Ty) → t.WellFormed → Subtyping T t t
         subst h
         have hm : t0 ∈ ts := List.mem_of_getElem? h0
         have hsz : sizeOf t0 < sizeOf ts := List.sizeOf_lt_of_mem hm
-        exact Subtyping.refl t0 (hts t0 hm)
+        exact StructurallyBelow.refl t0 (hts t0 hm)
   | .openTuple ts, hwf => by
       cases hwf with
       | openTuple hts =>
@@ -55,7 +56,7 @@ theorem Subtyping.refl : (t : Ty) → t.WellFormed → Subtyping T t t
         subst h
         have hm : t0 ∈ ts := List.mem_of_getElem? h0
         have hsz : sizeOf t0 < sizeOf ts := List.sizeOf_lt_of_mem hm
-        exact Subtyping.refl t0 (hts t0 hm)
+        exact StructurallyBelow.refl t0 (hts t0 hm)
   | .record fs, hwf => by
       cases hwf with
       | record hnd hf =>
@@ -64,24 +65,24 @@ theorem Subtyping.refl : (t : Ty) → t.WellFormed → Subtyping T t t
         · rw [lookupBy_of_mem_nodup hnd hm] at hlk
           injection hlk with h
           subst h
-          exact Subtyping.refl t1 (hf (n, t1) hm)
+          exact StructurallyBelow.refl t1 (hf (n, t1) hm)
   | .variant tags, hwf => by
       cases hwf with
       | variant hnd ht =>
         refine .variant (fun k t0 hm => ?_) (fun k t0 t1 hm hlk => ?_)
+          (fun k t0 t1 hm hlk => ?_)
         · rw [lookupBy_of_mem_nodup hnd hm]; rfl
         · rw [lookupBy_of_mem_nodup hnd hm] at hlk
           injection hlk with h
           subst h
-          exact Subtyping.refl t0 (ht (k, t0) hm)
+          exact StructurallyBelow.refl t0 (ht (k, t0) hm)
+        · rw [lookupBy_of_mem_nodup hnd hm] at hlk
+          injection hlk with h
+          subst h
+          exact .refl t0
   | .refined b ps, hwf => by
       cases hwf with
-      | refined hne _ hb =>
-        refine .refined rfl rfl
-          (.inl (by simp; exact fun hc => absurd hc hne))
-          (Theory.Entails.refl _ _) ?_
-        show Subtyping T b.peel.1 b.peel.1
-        exact Subtyping.refl b.peel.1 (Ty.WellFormed.peel_fst hb)
+      | refined _ _ hb => exact .refinedL (.refinedR (StructurallyBelow.refl b hb))
 termination_by t _ => sizeOf t
 decreasing_by
   all_goals simp_wf
@@ -89,7 +90,11 @@ decreasing_by
   all_goals first
     | omega
     | (have := List.sizeOf_lt_of_mem ‹_ ∈ _›; try simp at this; omega)
-    | apply Ty.peel_fst_lt_one_add
     | (simp at hsz; omega)
+
+/-- **Reflexivity is derivable** (for uniquely-keyed types): the model needs
+no analog of `constrain_go`'s trivial-equality short-circuit. -/
+theorem Subtyping.refl (t : Ty) (hwf : t.WellFormed) : Subtyping T t t :=
+  ⟨StructurallyBelow.refl t hwf, .refl t⟩
 
 end CclFormal

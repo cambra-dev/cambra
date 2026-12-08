@@ -1,4 +1,5 @@
 import CclFormal.Merge
+import CclFormal.Subtyping
 
 /-!
 # `coalesce`: materializing a compact type back out as a `Ty`
@@ -122,52 +123,58 @@ Shape helpers use these strict child-depth bounds. Same-position helper calls in
 decrease the second component of the lexicographic termination measure.
 -/
 
-theorem depth_cod_lt {a : List Atom} {r v : Option (List (FieldKey × CompactTy))}
+theorem depth_cod_lt {a : List Atom}
+    {r : Option (List (FieldKey × CompactTy) × List (List Predicate))}
+    {v : Option (List (FieldKey × CompactTy))}
     {c : Option (List Predicate)} {k : KindMerge} {ds cod : CompactTy} :
     depth cod < depth (CompactTy.mk a r v (some (k, ds, cod)) c wd) := by
   have h1 : depth cod ≤ optFnDepth (some (k, ds, cod)) := by
     simp only [optFnDepth]
     exact Nat.le_max_right _ _
   have h2 : optFnDepth (some (k, ds, cod))
-      ≤ Nat.max (optMapDepth r) (Nat.max (optMapDepth v) (optFnDepth (some (k, ds, cod)))) :=
+      ≤ Nat.max (optRecDepth r) (Nat.max (optMapDepth v) (optFnDepth (some (k, ds, cod)))) :=
     Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)
   rw [depth]
   omega
 
-theorem depth_dom_lt {a : List Atom} {r v : Option (List (FieldKey × CompactTy))}
+theorem depth_dom_lt {a : List Atom}
+    {r : Option (List (FieldKey × CompactTy) × List (List Predicate))}
+    {v : Option (List (FieldKey × CompactTy))}
     {c : Option (List Predicate)} {k : KindMerge} {cod d : CompactTy} :
     depth d < depth (CompactTy.mk a r v (some (k, d, cod)) c wd) := by
   have h1 : depth d ≤ optFnDepth (some (k, d, cod)) := by
     simp only [optFnDepth]
     exact Nat.le_max_left _ _
   have h2 : optFnDepth (some (k, d, cod))
-      ≤ Nat.max (optMapDepth r) (Nat.max (optMapDepth v) (optFnDepth (some (k, d, cod)))) :=
+      ≤ Nat.max (optRecDepth r) (Nat.max (optMapDepth v) (optFnDepth (some (k, d, cod)))) :=
     Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)
   rw [depth]
   omega
 
 theorem depth_recordPayload_lt {a : List Atom} {m : List (FieldKey × CompactTy)}
+    {L : List (List Predicate)}
     {v : Option (List (FieldKey × CompactTy))} {f : Option (KindMerge × CompactTy × CompactTy)}
     {c : Option (List Predicate)} {p : FieldKey × CompactTy} (h : p ∈ m) :
-    depth p.2 < depth (CompactTy.mk a (some m) v f c wd) := by
-  have h1 : depth p.2 ≤ optMapDepth (some m) := by
-    simp only [optMapDepth]
+    depth p.2 < depth (CompactTy.mk a (some (m, L)) v f c wd) := by
+  have h1 : depth p.2 ≤ optRecDepth (some (m, L)) := by
+    simp only [optRecDepth]
     exact le_mapDepth h
-  have h2 : optMapDepth (some m)
-      ≤ Nat.max (optMapDepth (some m)) (Nat.max (optMapDepth v) (optFnDepth f)) :=
+  have h2 : optRecDepth (some (m, L))
+      ≤ Nat.max (optRecDepth (some (m, L))) (Nat.max (optMapDepth v) (optFnDepth f)) :=
     Nat.le_max_left _ _
   rw [depth]
   omega
 
 theorem depth_variantPayload_lt {a : List Atom} {m : List (FieldKey × CompactTy)}
-    {r : Option (List (FieldKey × CompactTy))} {f : Option (KindMerge × CompactTy × CompactTy)}
+    {r : Option (List (FieldKey × CompactTy) × List (List Predicate))}
+    {f : Option (KindMerge × CompactTy × CompactTy)}
     {c : Option (List Predicate)} {p : FieldKey × CompactTy} (h : p ∈ m) :
     depth p.2 < depth (CompactTy.mk a r (some m) f c wd) := by
   have h1 : depth p.2 ≤ optMapDepth (some m) := by
     simp only [optMapDepth]
     exact le_mapDepth h
   have h2 : optMapDepth (some m)
-      ≤ Nat.max (optMapDepth r) (Nat.max (optMapDepth (some m)) (optFnDepth f)) :=
+      ≤ Nat.max (optRecDepth r) (Nat.max (optMapDepth (some m)) (optFnDepth f)) :=
     Nat.le_trans (Nat.le_max_left _ _) (Nat.le_max_right _ _)
   rw [depth]
   omega
@@ -176,16 +183,52 @@ theorem depth_variantPayload_lt {a : List Atom} {m : List (FieldKey × CompactTy
 find them without naming the lambda's binder. -/
 
 theorem depth_recordAttach_lt {a : List Atom} {m : List (FieldKey × CompactTy)}
+    {L : List (List Predicate)}
     {v : Option (List (FieldKey × CompactTy))} {f : Option (KindMerge × CompactTy × CompactTy)}
     {c : Option (List Predicate)} (rp : {x : FieldKey × CompactTy // x ∈ m}) :
-    depth rp.1.2 < depth (CompactTy.mk a (some m) v f c wd) :=
+    depth rp.1.2 < depth (CompactTy.mk a (some (m, L)) v f c wd) :=
   depth_recordPayload_lt rp.2
 
 theorem depth_variantAttach_lt {a : List Atom} {m : List (FieldKey × CompactTy)}
-    {r : Option (List (FieldKey × CompactTy))} {f : Option (KindMerge × CompactTy × CompactTy)}
+    {r : Option (List (FieldKey × CompactTy) × List (List Predicate))}
+    {f : Option (KindMerge × CompactTy × CompactTy)}
     {c : Option (List Predicate)} (vp : {x : FieldKey × CompactTy // x ∈ m}) :
     depth vp.1.2 < depth (CompactTy.mk a r (some m) f c wd) :=
   depth_variantPayload_lt vp.2
+
+/-- Whether `π` is a path of `t`'s product tree: the root, or a position or field followed by a path
+of its type. Paths stop at every type that is not a product (`docs/chl-spec.md`, "Joining tuples and
+records"). -/
+def _root_.CclFormal.Ty.hasPath : Ty → Path → Bool
+  | _, [] => true
+  | .refined b _, π => b.hasPath π
+  | .tuple ts, .idx i :: π =>
+    match h : ts[i]? with
+    | some t => t.hasPath π
+    | none => false
+  | .openTuple ts, .idx i :: π =>
+    match h : ts[i]? with
+    | some t => t.hasPath π
+    | none => false
+  | .record fs, .name n :: π =>
+    match h : lookupBy fs n with
+    | some t => t.hasPath π
+    | none => false
+  | _, _ :: _ => false
+termination_by t => sizeOf t
+decreasing_by
+  all_goals simp_wf
+  · omega
+  · have := List.sizeOf_lt_of_mem (List.mem_of_getElem? h); omega
+  · have := List.sizeOf_lt_of_mem (List.mem_of_getElem? h); omega
+  · have := lookupBy_sizeOf h; omega
+
+/-- A product's materialized type with its rows' refinements (`rowsRefinements`): the rows read
+through the product's paths, beside the description its positions' and fields' types give, their
+lifted refinements and range bounds. -/
+def withRows (L : List (List Predicate)) (bare : Ty) : Ty :=
+  attachRefinements bare
+    (some (rowsRefinements bare.hasPath (bare.liftedRefinements [] ++ bare.leafBounds) L))
 
 /-- Build a function type from two materialized halves, unresolved if either is. -/
 def funTy (kind : FunKind) : Option Ty → Option Ty → Option Ty
@@ -233,18 +276,19 @@ Index keys produce the tuple the width names (`tupleShape`); names produce a rec
 width, as `materialize_record` does. Payload failures propagate before the width is read. -/
 def recordShapes (pol : Bool) : CompactTy → Except CoalesceError (Option Ty)
   | .mk _ none _ _ _ _ => pure none
-  | .mk _ (some m) _ _ _ width =>
+  | .mk _ (some (m, L)) _ _ _ width =>
     if m.isEmpty then .error .incompatible
     else
       match indexKeys m with
       | some idxs => do
         let payloads ← m.attach.mapM fun rp => coalesce pol rp.1.2
-        tupleShape width idxs payloads
+        let shape ← tupleShape width idxs payloads
+        pure (shape.map (withRows L))
       | none =>
         match nameKeys m with
         | some names => do
           let payloads ← m.attach.mapM fun rp => coalesce pol rp.1.2
-          pure ((payloads.mapM id).map (fun ts => Ty.record (names.zip ts)))
+          pure ((payloads.mapM id).map (fun ts => withRows L (Ty.record (names.zip ts))))
         | none => .error .partialRecord
 termination_by t => (depth t, 0)
 decreasing_by all_goals (apply Prod.Lex.left; exact depth_recordAttach_lt _)
@@ -456,11 +500,12 @@ theorem nameKeys_keys : ∀ {m : List (FieldKey × CompactTy)} {names : List Str
 
 /-! ## The comparison the differential uses
 
-Refinements compare as a **set**, mirroring `RefinementSet`: the Rust's refinement set is
-deduplicated and insertion-ordered, and the model appends, so a positional comparison would report
-an order difference as a divergence. Binders compare normally — the harness erases them on its side,
-because `CompactTy` has no binder slot
-and the model can only ever emit `none`. -/
+Refinements compare as propositions, each atom read as itself (`propEquiv`): the Rust's refinement
+set is deduplicated and insertion-ordered, and the model appends, so a positional comparison would
+report an order difference as a divergence. A product's rows reach both sides as one disjunction,
+which the comparison reads up to the order of its rows and conjuncts. Binders compare normally. The
+harness erases them on its side, because `CompactTy` has no binder slot and the model can only ever
+emit `none`. -/
 
 mutual
 
@@ -474,8 +519,7 @@ def tyEquiv : Ty → Ty → Bool
   | .openTuple a, .openTuple b => tyEquivSeq a b
   | .record a, .record b => tyEquivRec a b
   | .variant a, .variant b => tyEquivVar a b
-  | .refined b1 p1, .refined b2 p2 =>
-      tyEquiv b1 b2 && p1.all (p2.contains ·) && p2.all (p1.contains ·)
+  | .refined b1 p1, .refined b2 p2 => tyEquiv b1 b2 && propEquiv p1 p2
   | _, _ => false
 termination_by a b => sizeOf a + sizeOf b
 

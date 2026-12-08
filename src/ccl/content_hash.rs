@@ -21,7 +21,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use super::scope::{ScopedItem, for_each_scoped_item};
+use super::ty::{PredicateId, WitnessId};
 use super::{Builtin, FunKind, Lit, Name, ProjKey, Type, TypedBinding, TypedExpr, TypedExprNode};
+use std::rc::Rc;
 
 /// A 64-bit term fingerprint under the chosen free-variable and structural hashing rules.
 /// Equal fingerprints can collide; they do not prove term equivalence.
@@ -40,12 +42,7 @@ pub type NodeId = *const TypedExpr;
 /// [`hash_free_var`]. This is what makes a subterm match its twin in another
 /// program regardless of how deeply each sits — the GumTree precondition.
 pub fn content_hash(e: &TypedExpr) -> ContentHash {
-    ContentHash(hash_rel(
-        e,
-        &mut Vec::new(),
-        &mut Vec::new(),
-        FreeVars::BySpelling,
-    ))
+    ContentHash(hash_rel(e, &mut Hashing::new(FreeVars::BySpelling)))
 }
 
 /// The α-invariant hash of `e` with its free variables resolved **through the
@@ -59,12 +56,7 @@ pub fn content_hash(e: &TypedExpr) -> ContentHash {
 /// resolves to, so a binding renamed between versions is invisible, and a
 /// same-spelled binding of something else is not mistaken for it.
 pub fn resolved_hash(e: &TypedExpr, scope: &[(&Name, u64)]) -> ContentHash {
-    ContentHash(hash_rel(
-        e,
-        &mut Vec::new(),
-        &mut Vec::new(),
-        FreeVars::ByBinder(scope),
-    ))
+    ContentHash(hash_rel(e, &mut Hashing::new(FreeVars::ByBinder(scope))))
 }
 
 /// Hash the node-local payload used to distinguish a change here from a change below.
@@ -72,18 +64,16 @@ pub fn resolved_hash(e: &TypedExpr, scope: &[(&Name, u64)]) -> ContentHash {
 /// Included fields and omitted type slots are specified in `src/ccl/design/diffing.md`,
 /// "Three hashes, three questions". Equal fingerprints do not prove equivalence.
 pub fn own_hash(e: &TypedExpr, scope: &[(&Name, u64)]) -> ContentHash {
-    let free = FreeVars::ByBinder(scope);
-    let env = &mut Vec::new();
-    let wenv = &mut Vec::new();
+    let cx = &mut Hashing::new(FreeVars::ByBinder(scope));
     let mut h = DefaultHasher::new();
     std::mem::discriminant(&e.node).hash(&mut h);
-    hash_payload(e, env, wenv, free, Fold::Own, &mut h);
+    hash_payload(e, cx, Fold::Own, &mut h);
     for_each_scoped_item(e, &mut |item| match item {
-        ScopedItem::VarRef(name) => hash_name_ref(name, env, free, &mut h),
+        ScopedItem::VarRef(name) => hash_name_ref(name, &cx.env, cx.free, &mut h),
         ScopedItem::KeyRef(name) => hash_key_ref(name, &mut h),
         ScopedItem::Child { .. } | ScopedItem::TypeSlot { .. } => {}
     });
-    hash_opt_type(e.user_annotation.as_ref(), env, wenv, free, &mut h);
+    hash_opt_type(e.user_annotation.as_ref(), cx, &mut h);
     ContentHash(h.finish())
 }
 
@@ -102,6 +92,37 @@ pub enum FreeVars<'r> {
     /// correspondence exists, so this is for classifying a matching, not for
     /// producing one.
     ByBinder(&'r [(&'r Name, u64)]),
+}
+
+/// The scope one hash runs in: the term binders and witness binders in scope, each innermost
+/// last, and how a free name is identified.
+struct Hashing<'a, 'r> {
+    env: Vec<&'a Name>,
+    wenv: Vec<WitnessId>,
+    free: FreeVars<'r>,
+    /// The hash of each refinement predicate hashed so far, by its allocation and the binders
+    /// and witness binders in scope where it was hashed.
+    ///
+    /// A predicate is one term shared by allocation across every type slot that holds it, and
+    /// the types inside a predicate hold predicates in turn. Hashed afresh at each occurrence, a
+    /// predicate costs one walk per path that reaches it, and the paths multiply with each level
+    /// of nesting. A predicate's hash depends only on the predicate, the two binder lists and
+    /// `free`, which one `Hashing` keeps fixed, so an entry answers every occurrence under the
+    /// same binders. A binder is keyed by its address: a hit is exact, and two equal binders at
+    /// different addresses only cost a second walk.
+    predicates: HashMap<(PredicateId, Vec<*const Name>, Vec<WitnessId>), u64>,
+}
+
+impl<'r> Hashing<'_, 'r> {
+    /// A hash with no binder in scope.
+    fn new(free: FreeVars<'r>) -> Self {
+        Hashing {
+            env: Vec::new(),
+            wenv: Vec::new(),
+            free,
+            predicates: HashMap::new(),
+        }
+    }
 }
 
 /// The standalone [`content_hash`] of every subterm of `root`, keyed by node
@@ -247,7 +268,9 @@ fn hash_capabilities(
             hash_name_ref(&region.root, env, free, state);
         }
         if let Some(realm) = r.transaction_realm() {
-            hash_type(realm, &mut env.to_vec(), &mut Vec::new(), free, state);
+            let mut cx = Hashing::new(free);
+            cx.env = env.to_vec();
+            hash_type(realm, &mut cx, state);
         }
     }
     set.causes.len().hash(state);
@@ -268,13 +291,7 @@ fn hash_capabilities(
 /// predicate terms retain the witness scope. Unresolved type identities and witness references
 /// outside that scope are not distinguished; see
 /// `src/ccl/design/diffing.md`, "The hash is type-aware".
-fn hash_type<'a>(
-    ty: &'a Type,
-    env: &mut Vec<&'a Name>,
-    wenv: &mut Vec<crate::ccl::ty::WitnessId>,
-    free: FreeVars<'_>,
-    state: &mut DefaultHasher,
-) {
+fn hash_type<'a>(ty: &'a Type, cx: &mut Hashing<'a, '_>, state: &mut DefaultHasher) {
     use Type as T;
     std::mem::discriminant(ty).hash(state);
     match ty {
@@ -294,7 +311,7 @@ fn hash_type<'a>(
         T::FamilyApp(app) => {
             app.param.spelling.hash(state);
             for a in &app.args {
-                hash_rel(&a.term, env, wenv, free).hash(state);
+                hash_rel(&a.term, cx).hash(state);
             }
         }
         // A declaration is identified by its module's path and its name, the same in
@@ -310,24 +327,24 @@ fn hash_type<'a>(
                 ctor.name.hash(state);
                 ctor.params.len().hash(state);
                 for (_, t) in &ctor.params {
-                    hash_type(t, &mut Vec::new(), &mut Vec::new(), free, state);
+                    hash_type(t, &mut Hashing::new(cx.free), state);
                 }
             }
             args.len().hash(state);
             for t in args {
-                hash_type(t, env, wenv, free, state);
+                hash_type(t, cx, state);
             }
         }
         T::Split { input, output } => {
-            hash_type(input, env, wenv, free, state);
-            hash_type(output, env, wenv, free, state);
+            hash_type(input, cx, state);
+            hash_type(output, cx, state);
         }
         T::Poly(poly) => {
             for p in &poly.params {
                 p.param.spelling.hash(state);
             }
             for t in poly.types() {
-                hash_type(t, env, wenv, free, state);
+                hash_type(t, cx, state);
             }
         }
         // `SharedHole`'s id joins `Infer`'s uid as an identity that is only
@@ -340,7 +357,7 @@ fn hash_type<'a>(
         // A bounded annotation's ceiling is content, not an identity: `x <: Int`
         // and `x <: Str` state different obligations. The discriminant separates
         // it from a plain `Hole`.
-        T::BoundedHole(bound) | T::Txn(bound) => hash_type(bound, env, wenv, free, state),
+        T::BoundedHole(bound) | T::Txn(bound) => hash_type(bound, cx, state),
         // The kind is content: a data function's domain *is* its data and its
         // joins have to be lossless, so `A ⇒ B` and `A ⤇ B` are not the same
         // computation. A `FunKind::Var`'s `uid` is a per-compilation identity
@@ -356,7 +373,7 @@ fn hash_type<'a>(
         } => {
             binder.parameter_count().hash(state);
             std::mem::discriminant(fun_kind).hash(state);
-            hash_capabilities(capabilities, env, free, state);
+            hash_capabilities(capabilities, &cx.env, cx.free, state);
             if let FunKind::Var(v) = fun_kind {
                 std::mem::discriminant(&v.resolved()).hash(state);
             }
@@ -369,30 +386,30 @@ fn hash_type<'a>(
             for w in ws {
                 std::mem::discriminant(&w.type_kind()).hash(state);
                 for c in w.children() {
-                    hash_type(c, env, wenv, free, state);
+                    hash_type(c, cx, state);
                 }
-                wenv.push(*w.id());
+                cx.wenv.push(*w.id());
             }
-            hash_type(domain, env, wenv, free, state);
-            hash_type(codomain, env, wenv, free, state);
-            wenv.truncate(wenv.len() - ws.len());
+            hash_type(domain, cx, state);
+            hash_type(codomain, cx, state);
+            cx.wenv.truncate(cx.wenv.len() - ws.len());
         }
         // Bound references retain their position through nested types and predicate terms.
         // A free witness reference contributes only its discriminant.
         T::WitnessRef(w) => {
-            if let Some(depth) = wenv.iter().rev().position(|b| b == w) {
+            if let Some(depth) = cx.wenv.iter().rev().position(|b| b == w) {
                 depth.hash(state);
             }
         }
         // The projected sum is a term the type holds, hashed as a predicate is.
         T::WitnessProjection(p) => {
             p.position.hash(state);
-            hash_rel(&p.term, env, wenv, free).hash(state);
+            hash_rel(&p.term, cx).hash(state);
         }
         T::Tuple(tys) | T::OpenTuple(tys) => {
             tys.len().hash(state);
             for t in tys {
-                hash_type(t, env, wenv, free, state);
+                hash_type(t, cx, state);
             }
         }
         // References between components are indices, so the names stay out, as a
@@ -400,7 +417,7 @@ fn hash_type<'a>(
         T::DepTuple(cs) => {
             cs.len().hash(state);
             for (_, t) in cs {
-                hash_type(t, env, wenv, free, state);
+                hash_type(t, cx, state);
             }
         }
         // The body's references to the binders are indices, so the names stay out, as a
@@ -408,26 +425,26 @@ fn hash_type<'a>(
         T::Family { binders, body } => {
             binders.len().hash(state);
             for (_, t) in binders {
-                hash_type(t, env, wenv, free, state);
+                hash_type(t, cx, state);
             }
-            hash_type(body, env, wenv, free, state);
+            hash_type(body, cx, state);
         }
-        T::Record(fields) => hash_type_fields(fields, env, wenv, free, state),
+        T::Record(fields) => hash_type_fields(fields, cx, state),
         // Openness is not decoration: an open arm set commits only to the arms it
         // lists, so a closed and an open type over the same arms make different
         // demands and are not the same computation.
         T::Variant(fields, openness) => {
             openness.hash(state);
-            hash_type_fields(fields, env, wenv, free, state);
+            hash_type_fields(fields, cx, state);
         }
         // A refinement set is a set: its physical order carries nothing, so the
         // predicate hashes sort before they fold — the canonicalization
         // `hash_rel` applies to its AC nodes.
         T::Refinement(base, refinements) => {
-            hash_type(base, env, wenv, free, state);
+            hash_type(base, cx, state);
             let mut predicates: Vec<u64> = refinements
                 .iter()
-                .map(|r| hash_rel(&r.predicate, env, wenv, free))
+                .map(|r| hash_predicate(&r.predicate, cx))
                 .collect();
             predicates.sort_unstable();
             predicates.hash(state);
@@ -437,28 +454,22 @@ fn hash_type<'a>(
             history_kind,
         } => {
             history_kind.hash(state);
-            hash_type(function, env, wenv, free, state);
+            hash_type(function, cx, state);
         }
     }
 }
 
 /// [`hash_type`] over what a type alias names: its type, or each entry of its
 /// Module type with the entry's name.
-fn hash_alias_type<'a>(
-    ty: &'a AliasType,
-    env: &mut Vec<&'a Name>,
-    wenv: &mut Vec<crate::ccl::ty::WitnessId>,
-    free: FreeVars<'_>,
-    state: &mut DefaultHasher,
-) {
+fn hash_alias_type<'a>(ty: &'a AliasType, cx: &mut Hashing<'a, '_>, state: &mut DefaultHasher) {
     std::mem::discriminant(ty).hash(state);
     match ty {
-        AliasType::Type(ty) => hash_type(ty, env, wenv, free, state),
+        AliasType::Type(ty) => hash_type(ty, cx, state),
         AliasType::Module(module) => {
             module.entries.len().hash(state);
             for entry in &module.entries {
                 entry.name.hash(state);
-                hash_alias_type(&entry.ty, env, wenv, free, state);
+                hash_alias_type(&entry.ty, cx, state);
             }
         }
     }
@@ -469,9 +480,7 @@ fn hash_alias_type<'a>(
 /// folding, so field declaration order does not matter.
 fn hash_type_fields<'a, K: Hash>(
     fields: &'a [(K, Type)],
-    env: &mut Vec<&'a Name>,
-    wenv: &mut Vec<crate::ccl::ty::WitnessId>,
-    free: FreeVars<'_>,
+    cx: &mut Hashing<'a, '_>,
     state: &mut DefaultHasher,
 ) {
     let mut hs: Vec<u64> = fields
@@ -479,7 +488,7 @@ fn hash_type_fields<'a, K: Hash>(
         .map(|(key, t)| {
             let mut h = DefaultHasher::new();
             key.hash(&mut h);
-            hash_type(t, env, wenv, free, &mut h);
+            hash_type(t, cx, &mut h);
             h.finish()
         })
         .collect();
@@ -488,17 +497,11 @@ fn hash_type_fields<'a, K: Hash>(
 }
 
 /// Hash an optional type, with a leading tag distinguishing `Some` from `None`.
-fn hash_opt_type<'a>(
-    ty: Option<&'a Type>,
-    env: &mut Vec<&'a Name>,
-    wenv: &mut Vec<crate::ccl::ty::WitnessId>,
-    free: FreeVars<'_>,
-    state: &mut DefaultHasher,
-) {
+fn hash_opt_type<'a>(ty: Option<&'a Type>, cx: &mut Hashing<'a, '_>, state: &mut DefaultHasher) {
     match ty {
         Some(t) => {
             1u8.hash(state);
-            hash_type(t, env, wenv, free, state);
+            hash_type(t, cx, state);
         }
         None => 0u8.hash(state),
     }
@@ -513,16 +516,14 @@ fn hash_opt_type<'a>(
 /// stays either way.
 fn hash_binding<'a>(
     b: &'a TypedBinding,
-    env: &mut Vec<&'a Name>,
-    wenv: &mut Vec<crate::ccl::ty::WitnessId>,
-    free: FreeVars<'_>,
+    cx: &mut Hashing<'a, '_>,
     fold: Fold,
     state: &mut DefaultHasher,
 ) {
     if fold == Fold::Whole {
-        hash_type(&b.ty, env, wenv, free, state);
+        hash_type(&b.ty, cx, state);
     }
-    hash_opt_type(b.annotation_ty(), env, wenv, free, state);
+    hash_opt_type(b.annotation_ty(), cx, state);
     // Authored at the binder and derived from nothing else in the tree, so it
     // rides both folds: `y = e` and `y ^= e` are different programs.
     std::mem::discriminant(&b.transparency).hash(state);
@@ -565,14 +566,7 @@ fn hash_key_ref(name: &Name, state: &mut DefaultHasher) {
 ///
 /// Binder types are hashed *before* `env` is extended, because a binder's
 /// declared type lives in the enclosing scope.
-fn hash_payload<'a>(
-    e: &'a TypedExpr,
-    env: &mut Vec<&'a Name>,
-    wenv: &mut Vec<crate::ccl::ty::WitnessId>,
-    free: FreeVars<'_>,
-    fold: Fold,
-    h: &mut DefaultHasher,
-) {
+fn hash_payload<'a>(e: &'a TypedExpr, cx: &mut Hashing<'a, '_>, fold: Fold, h: &mut DefaultHasher) {
     use TypedExprNode as N;
     match &e.node {
         N::Borrow(place) | N::MutWrite { place, .. } => {
@@ -594,7 +588,7 @@ fn hash_payload<'a>(
         N::Comprehension { generators, .. } => {
             generators.len().hash(h);
             for g in generators {
-                hash_binding(&g.target, env, wenv, free, fold, h);
+                hash_binding(&g.target, cx, fold, h);
                 g.guards.len().hash(h);
             }
         }
@@ -622,7 +616,7 @@ fn hash_payload<'a>(
         N::Begin {
             domain, commits_on, ..
         } => {
-            hash_type(domain, env, wenv, free, h);
+            hash_type(domain, cx, h);
             commits_on.hash(h);
         }
         N::Proj(ProjKey::Index(i)) => i.hash(h),
@@ -658,14 +652,14 @@ fn hash_payload<'a>(
         // at the cast, with nothing below it to explain it.
         N::Cast { target, .. } => {
             if fold == Fold::Whole {
-                hash_type(target, env, wenv, free, h);
+                hash_type(target, cx, h);
             }
         }
         // A type alias's content is its spelling and the type it names; its body is
         // its one child.
         N::LetType { name, ty, .. } => {
             name.hash(h);
-            hash_alias_type(ty, env, wenv, free, h);
+            hash_alias_type(ty, cx, h);
         }
         // A run's content is its name and its module; its body is its one child.
         N::Run { name, module, .. } => {
@@ -714,7 +708,7 @@ fn hash_payload<'a>(
         N::Lambda { params, .. } => {
             params.len().hash(h);
             for b in params {
-                hash_binding(b, env, wenv, free, fold, h);
+                hash_binding(b, cx, fold, h);
             }
         }
         N::MutDecl {
@@ -723,15 +717,13 @@ fn hash_payload<'a>(
             ..
         } => {
             storage.hash(h);
-            hash_binding(b, env, wenv, free, fold, h)
+            hash_binding(b, cx, fold, h)
         }
-        N::Let { binding: b, .. } | N::For { target: b, .. } => {
-            hash_binding(b, env, wenv, free, fold, h)
-        }
+        N::Let { binding: b, .. } | N::For { target: b, .. } => hash_binding(b, cx, fold, h),
         N::LetRec { bindings, .. } | N::DefGroup { bindings, .. } => {
             bindings.len().hash(h);
             for (b, _) in bindings {
-                hash_binding(b, env, wenv, free, fold, h);
+                hash_binding(b, cx, fold, h);
             }
         }
         N::Case {
@@ -747,7 +739,7 @@ fn hash_payload<'a>(
                     Some(p) => {
                         1u8.hash(h);
                         p.head.hash(h);
-                        hash_binding(&p.binding, env, wenv, free, fold, h);
+                        hash_binding(&p.binding, cx, fold, h);
                     }
                     None => 0u8.hash(h),
                 }
@@ -761,9 +753,9 @@ fn hash_payload<'a>(
             handlers.len().hash(h);
             for handler in handlers {
                 if fold == Fold::Whole {
-                    hash_type(&handler.catches, env, wenv, free, h);
+                    hash_type(&handler.catches, cx, h);
                 }
-                hash_binding(&handler.binding, env, wenv, free, fold, h);
+                hash_binding(&handler.binding, cx, fold, h);
             }
         }
         N::Transact {
@@ -772,12 +764,12 @@ fn hash_payload<'a>(
             domain,
             parameter,
         } => {
-            hash_type(domain, env, wenv, free, h);
+            hash_type(domain, cx, h);
             // A nested `Transact` is a different node from a top-level one with the same
             // writers, so the writer parameter contributes.
             parameter.is_some().hash(h);
             if let Some(t) = parameter {
-                hash_type(t, env, wenv, free, h);
+                hash_type(t, cx, h);
             }
             keys.len().hash(h);
             writers.len().hash(h);
@@ -789,28 +781,39 @@ fn hash_payload<'a>(
     }
 }
 
+/// [`hash_rel`] of a refinement predicate, walked once for each scope it is hashed in
+/// ([`Hashing::predicates`]).
+fn hash_predicate<'a>(predicate: &'a Rc<TypedExpr>, cx: &mut Hashing<'a, '_>) -> u64 {
+    let key = (
+        Rc::as_ptr(predicate),
+        cx.env.iter().map(|n| *n as *const Name).collect(),
+        cx.wenv.clone(),
+    );
+    if let Some(&hashed) = cx.predicates.get(&key) {
+        return hashed;
+    }
+    let hashed = hash_rel(predicate, cx);
+    cx.predicates.insert(key, hashed);
+    hashed
+}
+
 /// Hash one subtree under its positional binder environment and free-name policy.
 ///
 /// `for_each_scoped_item` supplies term references, key references and scoped children.
 /// Each child restores the environment depth after recursion. Record fields and
 /// disjoint-join operands are sorted locally; other children retain traversal order.
 /// See `src/ccl/design/diffing.md`, "Scoping comes from one place".
-fn hash_rel<'a>(
-    e: &'a TypedExpr,
-    env: &mut Vec<&'a Name>,
-    wenv: &mut Vec<crate::ccl::ty::WitnessId>,
-    free: FreeVars<'_>,
-) -> u64 {
+fn hash_rel<'a>(e: &'a TypedExpr, cx: &mut Hashing<'a, '_>) -> u64 {
     use TypedExprNode as N;
     let mut h = DefaultHasher::new();
     std::mem::discriminant(&e.node).hash(&mut h);
-    hash_payload(e, env, wenv, free, Fold::Whole, &mut h);
+    hash_payload(e, cx, Fold::Whole, &mut h);
 
     // Name occurrences fold as they are met; child hashes are collected in walk
     // order so the AC nodes below can canonicalize theirs first.
     let mut children: Vec<u64> = Vec::new();
     for_each_scoped_item(e, &mut |item| match item {
-        ScopedItem::VarRef(name) => hash_name_ref(name, env, free, &mut h),
+        ScopedItem::VarRef(name) => hash_name_ref(name, &cx.env, cx.free, &mut h),
         ScopedItem::KeyRef(name) => hash_key_ref(name, &mut h),
         // A binder's type is hashed with its binding (`hash_payload`).
         ScopedItem::TypeSlot { .. } => {}
@@ -818,10 +821,10 @@ fn hash_rel<'a>(
             expr: child,
             binders,
         } => {
-            let depth = env.len();
-            env.extend(binders.names());
-            let hashed = hash_rel(child, env, wenv, free);
-            env.truncate(depth);
+            let depth = cx.env.len();
+            cx.env.extend(binders.names());
+            let hashed = hash_rel(child, cx);
+            cx.env.truncate(depth);
             children.push(hashed);
         }
     });
@@ -854,9 +857,9 @@ fn hash_rel<'a>(
 
     // Inferred types and explicit annotations participate even before inference:
     // lowering can already construct non-Hole types and refinement predicates.
-    hash_type(&e.ty, env, wenv, free, &mut h);
-    hash_opt_type(e.user_annotation.as_ref(), env, wenv, free, &mut h);
-    hash_capabilities(&e.capabilities, env, free, &mut h);
+    hash_type(&e.ty, cx, &mut h);
+    hash_opt_type(e.user_annotation.as_ref(), cx, &mut h);
+    hash_capabilities(&e.capabilities, &cx.env, cx.free, &mut h);
     h.finish()
 }
 
@@ -888,6 +891,29 @@ mod tests {
     }
     fn h(e: &TypedExpr) -> ContentHash {
         content_hash(e)
+    }
+
+    /// A literal typed by `{Int | __elem == __elem}` with both reads typed by the level below, 64
+    /// levels deep: the innermost predicate is reached along 2⁶⁴ paths, one allocation shared by
+    /// all of them. A hash walks each predicate once per scope, so it finishes.
+    #[rstest::rstest]
+    #[timeout(std::time::Duration::from_secs(10))]
+    fn a_predicate_shared_along_many_paths_is_walked_once() {
+        let nest = |depth: usize| {
+            let mut ty = Type::Base(BaseType::Int);
+            for _ in 0..depth {
+                let read = || TypedExpr::var(Name::elem()).with_ty(ty.clone());
+                let predicate =
+                    TypedExpr::binop(read(), BinOpKind::Compare(CompareKind::Equals), read());
+                ty = Type::refined_one(
+                    Type::Base(BaseType::Int),
+                    Refinement::sharing(&Rc::new(predicate)),
+                );
+            }
+            ty
+        };
+        let typed = |depth: usize| int(0).with_ty(nest(depth));
+        assert_ne!(h(&typed(64)), h(&typed(63)));
     }
 
     /// Two versions of a program that declare one name with different constructors hash a
@@ -1232,15 +1258,10 @@ mod tests {
 
         let ty = witness_pair_type(false, |a, b, _| Type::Tuple(vec![a, b]));
         let outer = Witness::mint(TypeKind::Type);
-        let mut wenv = vec![*outer.id()];
-        hash_type(
-            &ty,
-            &mut Vec::new(),
-            &mut wenv,
-            FreeVars::BySpelling,
-            &mut DefaultHasher::new(),
-        );
-        assert_eq!(wenv, vec![*outer.id()]);
+        let mut cx = Hashing::new(FreeVars::BySpelling);
+        cx.wenv.push(*outer.id());
+        hash_type(&ty, &mut cx, &mut DefaultHasher::new());
+        assert_eq!(cx.wenv, vec![*outer.id()]);
     }
 
     #[test]

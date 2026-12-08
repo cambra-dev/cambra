@@ -3526,7 +3526,8 @@ fn test_list_of_filtered_comprehensions_passes_consistency_wall() {
 
 /// A `Case`'s type is the **join** of its arms: a refinement every arm establishes survives,
 /// and the others join by disjunction. Two arms that are the same literal are that literal;
-/// two different ones are either of them, at each component of a tuple.
+/// two different ones are either of them. Tuples join at each component, and the join keeps
+/// which components occurred together (`docs/chl-spec.md`, "Joining tuples and records").
 #[rstest]
 #[case::same_literal(indoc::indoc! {r#"
     c = 1 > 0
@@ -3536,12 +3537,19 @@ fn test_list_of_filtered_comprehensions_passes_consistency_wall() {
     1 if c else 2"#}, "{Int | __elem == 1 or __elem == 2}")]
 #[case::inside_a_tuple(indoc::indoc! {r#"
     c = 1 > 0
-    (1, 2) if c else (3, 4)"#}, "({Int | __elem == 1 or __elem == 3}, {Int | __elem == 2 or __elem == 4})")]
+    (1, 2) if c else (3, 4)"#},
+    "{({Int | __elem == 1 or __elem == 3}, {Int | __elem == 2 or __elem == 4}) \
+     | __elem.0 == 1 and __elem.1 == 2 or __elem.0 == 3 and __elem.1 == 4}"
+)]
 #[case::at_depth(
     indoc::indoc! {r#"
         c = 1 > 0
         ((1, 2), 3) if c else ((4, 5), 6)"#},
-    "(({Int | __elem == 1 or __elem == 4}, {Int | __elem == 2 or __elem == 5}), {Int | __elem == 3 or __elem == 6})"
+    "{({({Int | __elem == 1 or __elem == 4}, {Int | __elem == 2 or __elem == 5}) \
+     | __elem.0 == 1 and __elem.1 == 2 or __elem.0 == 4 and __elem.1 == 5}, \
+     {Int | __elem == 3 or __elem == 6}) \
+     | __elem.0.0 == 1 and __elem.0.1 == 2 and __elem.1 == 3 \
+     or __elem.0.0 == 4 and __elem.0.1 == 5 and __elem.1 == 6}"
 )]
 fn test_case_arms_join(#[case] code: &str, #[case] expected: &str) {
     assert_eq!(infer_and_check(code).to_string(), expected);

@@ -161,7 +161,7 @@ def conflicted : CompactTy → Bool
       || width == some .conflict
       || (match rec with
           | none => false
-          | some m => conflictedKeys m (m.map Prod.fst))
+          | some (m, _) => conflictedKeys m (m.map Prod.fst))
       || (match var with
           | none => false
           | some m => conflictedKeys m (m.map Prod.fst))
@@ -439,7 +439,8 @@ spelling rather than about the position. This says the multiplicity is exactly w
 hides, so a predicate phrased over membership alone is invariant by construction rather than
 by a proof of its own. -/
 theorem mem_atoms_congr {a1 a2 : List Atom}
-    {r1 r2 v1 v2 : Option (List (FieldKey × CompactTy))}
+    {r1 r2 : Option (List (FieldKey × CompactTy) × List (List Predicate))}
+    {v1 v2 : Option (List (FieldKey × CompactTy))}
     {f1 f2 : Option (KindMerge × CompactTy × CompactTy)}
     {c1 c2 : Option (List Predicate)}
     (h : CompactTy.equiv (.mk a1 r1 v1 f1 c1 wd1) (.mk a2 r2 v2 f2 c2 wd2) = true) :

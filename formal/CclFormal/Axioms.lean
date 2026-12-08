@@ -1,4 +1,4 @@
-import CclFormal.MaterializedMergeIsTheLeastBound
+import CclFormal.MergeIsExact
 import CclFormal.WellTypedTermsAreSafe
 import CclFormal.SigmaIsTheElementwiseReading
 import CclFormal.TypeKindIsALattice
@@ -53,9 +53,17 @@ than only in the build log.
 #guard_msgs in
 #print axioms CclFormal.CompactTy.merge_is_least_type
 
-/-- info: 'CclFormal.CompactTy.leastness_failures_eq_nil' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'CclFormal.CompactTy.merge_is_least_type_of_extends' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms CclFormal.CompactTy.leastness_failures_eq_nil
+#print axioms CclFormal.CompactTy.merge_is_least_type_of_extends
+
+/-- info: 'CclFormal.CompactTy.merge_is_least_type_of_keeps' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.CompactTy.merge_is_least_type_of_keeps
+
+/-- info: 'CclFormal.CompactTy.merge_is_least_type_of_local' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.CompactTy.merge_is_least_type_of_local
 
 /-- info: 'CclFormal.Admits.mono' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in

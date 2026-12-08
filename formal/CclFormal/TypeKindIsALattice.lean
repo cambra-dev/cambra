@@ -281,26 +281,22 @@ because `isBelow` is incomplete where this order's membership is subtyping.
 
 /-- **The greatest lower bound is associative**, from leastness alone. -/
 theorem kind_glb_assoc {a b c m₁ m₂ l r : TypeKind}
-    (hwa : a.WellFormed) (hwb : b.WellFormed) (hwc : c.WellFormed)
-    (hw1 : m₁.WellFormed) (hw2 : m₂.WellFormed) (hwl : l.WellFormed) (hwr : r.WellFormed)
     (h1 : IsKindGlb T a b m₁) (hl : IsKindGlb T m₁ c l)
     (h2 : IsKindGlb T b c m₂) (hr : IsKindGlb T a m₂ r) :
     ContainedIn T l r ∧ ContainedIn T r l :=
-  ⟨hr.2.2 l (ContainedIn.trans hwl hw1 hwa hl.1 h1.1)
-      (h2.2.2 l (ContainedIn.trans hwl hw1 hwb hl.1 h1.2.1) hl.2.1),
-   hl.2.2 r (h1.2.2 r hr.1 (ContainedIn.trans hwr hw2 hwb hr.2.1 h2.1))
-      (ContainedIn.trans hwr hw2 hwc hr.2.1 h2.2.1)⟩
+  ⟨hr.2.2 l (ContainedIn.trans hl.1 h1.1)
+      (h2.2.2 l (ContainedIn.trans hl.1 h1.2.1) hl.2.1),
+   hl.2.2 r (h1.2.2 r hr.1 (ContainedIn.trans hr.2.1 h2.1))
+      (ContainedIn.trans hr.2.1 h2.2.1)⟩
 
 /-- **The least upper bound is associative**, by the same argument upward. -/
 theorem kind_lub_assoc {a b c j₁ j₂ l r : TypeKind}
-    (hwa : a.WellFormed) (hwb : b.WellFormed) (hwc : c.WellFormed)
-    (hw1 : j₁.WellFormed) (hw2 : j₂.WellFormed) (hwl : l.WellFormed) (hwr : r.WellFormed)
     (h1 : IsKindLub T a b j₁) (hl : IsKindLub T j₁ c l)
     (h2 : IsKindLub T b c j₂) (hr : IsKindLub T a j₂ r) :
     ContainedIn T l r ∧ ContainedIn T r l :=
-  ⟨hl.2.2 r (h1.2.2 r hr.1 (ContainedIn.trans hwb hw2 hwr h2.1 hr.2.1))
-      (ContainedIn.trans hwc hw2 hwr h2.2.1 hr.2.1),
-   hr.2.2 l (ContainedIn.trans hwa hw1 hwl h1.1 hl.1)
-      (h2.2.2 l (ContainedIn.trans hwb hw1 hwl h1.2.1 hl.1) hl.2.1)⟩
+  ⟨hl.2.2 r (h1.2.2 r hr.1 (ContainedIn.trans h2.1 hr.2.1))
+      (ContainedIn.trans h2.2.1 hr.2.1),
+   hr.2.2 l (ContainedIn.trans h1.1 hl.1)
+      (h2.2.2 l (ContainedIn.trans h1.2.1 hl.1) hl.2.1)⟩
 
 end CclFormal
