@@ -28,7 +28,7 @@ import type {
   PlacedNode,
   Point,
 } from "./graph/layout";
-import { boxOf, chipText } from "./graph/box";
+import { BOX, boxOf, chipText } from "./graph/box";
 import { FAMILIES, type Family, familyOf, kindOf } from "./graph/family";
 import { type DrawEdge, type DrawGraph, type DrawNode, drawGraphOf, isBackEdge } from "./graph/model";
 import { type LiveFeed, OperatorDetailView } from "./operatorDetail";
@@ -45,8 +45,8 @@ const LAYER_GAP = 56;
 const PAD = 12;
 /** Height of a role label, in px. */
 const LABEL_HEIGHT = 12;
-/** A role label's font size against the box's, which `measure` is set at. */
-const LABEL_SCALE = 9.5 / 11;
+/** A role label's font size, in px. It is set like a box's lines otherwise. */
+const LABEL_SIZE = 9.5;
 /**
  * How far a back edge bows out below the lowest node in the layers it spans.
  *
@@ -61,13 +61,33 @@ const BOW = 26;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 /**
- * Width of a text in `font`.
+ * Width of a text in the face the custom property `face` names (`--mono` or
+ * `--ui`), at `weight` and `size` px.
  *
  * Canvas measurement where there is one, and `perChar` a character where there
  * is not. jsdom has no 2D context, and a layout that could not run under it
- * could not be asserted on.
+ * could not be asserted on. `style.css` owns the faces. A canvas font cannot
+ * read `var()`, so the face is read from the document at the first measure.
  */
-function measurer(font: string, perChar: number): (text: string) => number {
+function measurer(
+  face: string,
+  weight: number,
+  size: number,
+  perChar: number,
+): (text: string) => number {
+  let width: ((text: string) => number) | null = null;
+  return (text: string) => {
+    width ??= textWidth(face, weight, size, perChar);
+    return width(text);
+  };
+}
+
+function textWidth(
+  face: string,
+  weight: number,
+  size: number,
+  perChar: number,
+): (text: string) => number {
   let ctx: CanvasRenderingContext2D | null = null;
   try {
     ctx = document.createElement("canvas").getContext("2d");
@@ -77,14 +97,72 @@ function measurer(font: string, perChar: number): (text: string) => number {
     ctx = null;
   }
   if (!ctx) return (text: string) => text.length * perChar;
-  ctx.font = font;
+  const family = getComputedStyle(document.documentElement).getPropertyValue(face).trim();
+  // A canvas ignores a font it cannot parse and measures in its default, so
+  // an unset face would size every box wrong without a word.
+  if (family === "") throw new Error(`${face} is not set: the boxes cannot be measured`);
+  ctx.font = `${weight} ${size}px ${family}`;
   return (text: string) => ctx.measureText(text).width;
 }
 
-/** The pane's font: a box's lines and the role labels. */
-const measure = measurer("500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", 6.6);
-/** An operator's name, which a box's header sets in the UI face: `.graph-head .node-label`. */
-const measureName = measurer('600 12px system-ui, -apple-system, "Segoe UI", sans-serif', 7);
+/** A box's lines after the header, and its id. */
+const measure = measurer("--mono", BOX.lineWeight, BOX.lineSize, 6);
+/** An operator's name, which a box's header sets in the UI face. */
+const measureName = measurer("--ui", BOX.nameWeight, BOX.nameSize, 7);
+/** A role label beside an edge. */
+const measureLabel = measurer("--mono", BOX.lineWeight, LABEL_SIZE, 5.7);
+
+/**
+ * The sizes the layout measures the drawing at, as the custom properties
+ * `style.css` draws it with. The layout places every box and role label
+ * before anything is drawn, so a size CSS kept for itself would draw a box at
+ * one size and place it at another.
+ */
+export function layoutProperties(): Record<string, string> {
+  const px = (n: number) => `${n}px`;
+  return {
+    "--layout-border": px(BOX.border),
+    "--layout-pad-x": px(BOX.padX),
+    "--layout-pad-y": px(BOX.padY),
+    "--layout-head-line": px(BOX.headLine),
+    "--layout-line": px(BOX.line),
+    "--layout-head-gap": px(BOX.headGap),
+    "--layout-id-pad": px(BOX.idPad),
+    "--layout-swatch": px(BOX.swatch),
+    "--layout-indent": px(BOX.indent),
+    "--layout-name-size": px(BOX.nameSize),
+    "--layout-name-weight": String(BOX.nameWeight),
+    "--layout-line-size": px(BOX.lineSize),
+    "--layout-line-weight": String(BOX.lineWeight),
+    "--layout-label-size": px(LABEL_SIZE),
+  };
+}
+
+/**
+ * Mark each box that cuts a line it promises to show whole, as `data-overflow`,
+ * and warn once for the drawing.
+ *
+ * A box is drawn at the size `boxOf` gave it and clips what does not fit. A
+ * line it never cuts is its name or a line of its tiling; a constant's line is
+ * cut by design. Such a line is cut when the drawing differs from what `boxOf`
+ * assumed: CSS the `BOX` sizes do not cover, such as a margin or a gap, or a
+ * face drawn wider than it measured. The reads follow every write, so they
+ * cost one layout. jsdom lays nothing out, so nothing is marked there.
+ */
+function markCut(boxes: readonly HTMLElement[]): void {
+  // Sizes are fractional and the scroll sizes are rounded.
+  const over = (scroll: number, client: number) => scroll > client + 1;
+  const whole = ".graph-head .node-label, .graph-line:not(.graph-chip)";
+  const cut = boxes.filter(
+    (box) =>
+      over(box.scrollHeight, box.clientHeight) ||
+      [...box.querySelectorAll(whole)].some((line) => over(line.scrollWidth, line.clientWidth)),
+  );
+  for (const box of cut) box.dataset.overflow = "";
+  if (cut.length > 0) {
+    console.warn(`operator graph: ${cut.length} of ${boxes.length} boxes cut a line short`);
+  }
+}
 
 /** A box's first line: the operator's family, its kind and its id. */
 function headLine(label: string, id: number): HTMLElement {
@@ -168,6 +246,10 @@ export class OperatorView {
     // in view however far the reader has scrolled the graph.
     parent.classList.add("graph-body");
     const view = el("div", "graph-view");
+    // On the view, which holds the key's samples as well as the drawing.
+    for (const [name, value] of Object.entries(layoutProperties())) {
+      view.style.setProperty(name, value);
+    }
     this.scroller = el("div", "graph-scroll");
     view.appendChild(this.scroller);
     parent.appendChild(view);
@@ -312,6 +394,7 @@ export class OperatorView {
       .sort((a, b) => a.x - b.x || a.y - b.y)
       .forEach((n, i) => order.set(n.id, i));
 
+    const boxes: HTMLElement[] = [];
     for (const node of this.graph.nodes) {
       const box = at.get(String(node.id));
       if (!box) continue;
@@ -321,7 +404,9 @@ export class OperatorView {
       div.style.width = `${box.width}px`;
       div.style.height = `${box.height}px`;
       this.canvas.appendChild(div);
+      boxes.push(div);
     }
+    markCut(boxes);
 
     // A suppressed node draws as a glyph on the edge that replaced it. The edge
     // itself is a two-pixel target; the glyph is one a reader can hit.
@@ -571,7 +656,7 @@ export function layoutRequestOf(graph: DrawGraph, labelled: Set<string>): Layout
         target: String(e.to),
         port,
         label: labelled.has(e.id)
-          ? { text: e.role, width: measure(e.role) * LABEL_SCALE + 4, height: LABEL_HEIGHT }
+          ? { text: e.role, width: measureLabel(e.role) + 4, height: LABEL_HEIGHT }
           : undefined,
       };
     });

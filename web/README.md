@@ -227,7 +227,10 @@ The frontend is vanilla TypeScript (no framework), split into small modules:
   180px cap and never cut, and a line per constant it reads, prefixed by the
   input the constant fills and cut at the box's edge. The layout places boxes
   before any is drawn, so the pane draws exactly these lines and no line may
-  wrap in CSS.
+  wrap in CSS. Its `BOX` holds every size a box is drawn at: the pane writes
+  each as a `--layout-*` custom property, which `style.css` draws with, and
+  marks a drawn box that cuts a line short with `data-overflow` and a console
+  warning.
 - `graph/layout.ts`, `graph/elk.ts` — the layout contract and its one
   implementation, kept apart so replacing the engine replaces one module. A
   layout that rejects leaves the pane listing its operators in wire order

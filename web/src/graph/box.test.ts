@@ -3,12 +3,12 @@
 
 import { describe, expect, it } from "vitest";
 
-import { BOX_WIDTH, INDENT, LINE, boxOf, wrapText } from "./box";
+import { BOX, BOX_WIDTH, boxOf, wrapText } from "./box";
 import type { DrawNode } from "./model";
 
 /**
- * Six pixels a character, at either font size: the scaling is `boxOf`'s concern.
- * It measures the operator's name too, except where a test passes another.
+ * Six pixels a character. It measures the operator's name too, except where a
+ * test passes another.
  */
 const mono = (text: string) => text.length * 6;
 
@@ -20,11 +20,11 @@ function node(over: Partial<DrawNode>): DrawNode {
 
 describe("wrapText", () => {
   const width = 120;
-  const room = (i: number) => width - (i > 0 ? INDENT : 0);
+  const room = (i: number) => width - (i > 0 ? BOX.indent : 0);
   it.each([LONG, "SF(Int)", "a".repeat(50), "Store(UInt) ⤇ (Int, Int)", "x".repeat(19) + "(y)"])(
     "%s: every line fits, and the lines are the text",
     (text) => {
-      const lines = wrapText(text, width, INDENT, mono);
+      const lines = wrapText(text, width, BOX.indent, mono);
       expect(lines.join("")).toBe(text);
       lines.forEach((line, i) => expect(mono(line)).toBeLessThanOrEqual(room(i)));
       // A line ends after a space or an opening bracket, or is a run with no
@@ -38,7 +38,7 @@ describe("wrapText", () => {
   );
 
   it("keeps a text that fits on one line", () => {
-    expect(wrapText("SF(Int)", width, INDENT, mono)).toEqual(["SF(Int)"]);
+    expect(wrapText("SF(Int)", width, BOX.indent, mono)).toEqual(["SF(Int)"]);
   });
 });
 
@@ -74,6 +74,6 @@ describe("boxOf", () => {
     ];
     const box = boxOf(node({ tiling: LONG, chips }), mono, mono);
     expect(box.chips.map((c) => c.id)).toEqual([8, 9]);
-    expect(box.height - bare.height).toBe(LINE * (box.tiling.length + chips.length));
+    expect(box.height - bare.height).toBe(BOX.line * (box.tiling.length + chips.length));
   });
 });

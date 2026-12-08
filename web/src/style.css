@@ -513,60 +513,66 @@ body.resizing-column * {
 }
 /* A box is a column of fixed-height lines, which `web/src/graph/box.ts` decides
    and sizes: the layout needs each box's height before anything is drawn, so no
-   line here may wrap or change height. The padding and line heights are that
-   module's `PAD_X`, `PAD_Y`, `HEAD_LINE` and `LINE`. */
+   line here may wrap or change height. Every size and weight the layout
+   measures with is a `--layout-*` property, which `OperatorView` writes from
+   `box.ts`'s `BOX`; a rule here that sizes a box any other way draws it at a
+   size the layout did not place (`markCut` in `operatorView.ts` reports it).
+   The faces are `--mono` and `--ui`, which the measure reads. */
 .graph-node {
   position: absolute;
   display: flex;
   flex-direction: column;
-  padding: 5px 9px;
+  padding: var(--layout-pad-y) var(--layout-pad-x);
   background: var(--bg);
-  border: 1px solid var(--border);
+  border: var(--layout-border) solid var(--border);
   border-radius: 6px;
   box-shadow: 0 1px 2px rgba(19, 32, 43, 0.06);
   white-space: pre;
   overflow: hidden;
-  font-size: 11px;
+  font-family: var(--mono);
+  font-size: var(--layout-line-size);
+  font-weight: var(--layout-line-weight);
   cursor: default;
 }
 /* The family's square, the operator's name in the UI face, and its id at the
-   right edge. The square, the gap and the id's padding are `box.ts`'s `SWATCH`
-   and `HEAD_GAP`. */
+   right edge. */
 .graph-head {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex: 0 0 18px;
-  line-height: 18px;
+  gap: var(--layout-head-gap);
+  flex: 0 0 var(--layout-head-line);
+  line-height: var(--layout-head-line);
 }
 .graph-head .node-label {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  font: 600 12px var(--ui);
+  font-family: var(--ui);
+  font-size: var(--layout-name-size);
+  font-weight: var(--layout-name-weight);
 }
 .graph-head .node-id {
   margin-left: auto;
-  padding-left: 8px;
-  font-size: 10px;
+  padding-left: var(--layout-id-pad);
+  font-size: var(--layout-line-size);
 }
 .graph-line {
-  flex: 0 0 14px;
-  line-height: 14px;
-  font-size: 10px;
+  flex: 0 0 var(--layout-line);
+  line-height: var(--layout-line);
+  font-size: var(--layout-line-size);
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* A wrapped tiling's continuation, set in by `INDENT`. */
+/* A wrapped tiling's continuation, set in. */
 .graph-line.graph-cont {
-  padding-left: 8px;
+  padding-left: var(--layout-indent);
 }
 /* An operator's family (`graph/family.ts`). The family a kind has no place
    for is hollow. */
 .graph-swatch {
-  flex: 0 0 8px;
-  width: 8px;
-  height: 8px;
+  flex: 0 0 var(--layout-swatch);
+  width: var(--layout-swatch);
+  height: var(--layout-swatch);
   border-radius: 2px;
   box-shadow: inset 0 0 0 1.5px var(--family-other);
 }
@@ -597,7 +603,8 @@ body.resizing-column * {
    not cut the text. */
 .graph-role {
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: var(--layout-label-size);
+  font-weight: var(--layout-line-weight);
   fill: var(--role);
   paint-order: stroke;
   stroke: var(--bg-panel);

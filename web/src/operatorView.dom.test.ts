@@ -12,7 +12,10 @@
 // here would assert the engine rather than the pane; what matters is that every
 // node it returns is drawn and every id stays addressable.
 
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   GRAPH_KEY_OPEN_KEY,
@@ -20,10 +23,11 @@ import {
   curveMidpoint,
   curvePath,
   labelledEdges,
+  layoutProperties,
   layoutRequestOf,
   serializeOperatorGraph,
 } from "./operatorView";
-import { LINE } from "./graph/box";
+import { BOX } from "./graph/box";
 import { FAMILIES, familyOf } from "./graph/family";
 import { drawGraphOf, isBackEdge } from "./graph/model";
 import { Store } from "./store";
@@ -338,7 +342,7 @@ describe("every gallery program", () => {
         const tiling = [...box.querySelectorAll(":scope > .graph-line.node-type")];
         expect(tiling.map((l) => l.textContent).join("")).toBe(node.tiling ?? "");
         const lines = box.querySelectorAll(":scope > .graph-line").length;
-        fixed.add(parseFloat(box.style.height) - LINE * lines);
+        fixed.add(parseFloat(box.style.height) - BOX.line * lines);
       }
       expect(fixed.size).toBe(1);
     },
@@ -711,5 +715,64 @@ describe("a constant behind a lone branch", () => {
     const graph = drawGraphOf(pane);
     expect(graph.viewItem(1)).toEqual({ kind: "node", id: 1 });
     expect(graph.viewItem(2)?.kind).toBe("glyph");
+  });
+});
+
+describe("the sizes the layout measures with", () => {
+  // A name on one side only draws nothing: `var()` of an unset property drops
+  // its declaration without an error, and jsdom lays nothing out to show it.
+  it("are the properties style.css reads, and no others", () => {
+    const css = readFileSync(resolve(__dirname, "style.css"), "utf8");
+    const read = new Set([...css.matchAll(/var\((--layout-[a-z-]+)\)/g)].map((m) => m[1]));
+    expect([...read].sort()).toEqual(Object.keys(layoutProperties()).sort());
+  });
+
+  it("are written around both the drawing and the key", async () => {
+    const { body } = await mountGraph(polymorphic, "post-conversion");
+    const view = body.querySelector<HTMLElement>(".graph-view")!;
+    expect(view.querySelector(".graph-canvas")).not.toBeNull();
+    expect(view.querySelector(".graph-key")).not.toBeNull();
+    for (const [name, value] of Object.entries(layoutProperties())) {
+      expect(view.style.getPropertyValue(name)).toBe(value);
+    }
+  });
+});
+
+describe("a box that cuts a line short", () => {
+  // jsdom lays nothing out, so each test sets the sizes a browser would read.
+  const withChips = withOperators.find(([, snap]) =>
+    drawGraphOf(operatorPaneById(snap, "post-conversion")).nodes.some((n) => n.chips.length > 0),
+  )![1];
+  const marked = (body: HTMLElement) => body.querySelectorAll(".graph-node[data-overflow]").length;
+  const scrollWidth = (selector: string) =>
+    vi.spyOn(Element.prototype, "scrollWidth", "get").mockImplementation(function (this: Element) {
+      return this.matches(selector) ? 200 : 0;
+    });
+  let warn: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("is marked when its lines are taller than the box, with one warning", async () => {
+    vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(100);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(50);
+    const { body } = await mountGraph(polymorphic, "post-conversion");
+    expect(marked(body)).toBe(body.querySelectorAll(".graph-canvas .graph-node").length);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("is marked when its name or a line of its tiling is cut", async () => {
+    scrollWidth(".node-label");
+    const { body } = await mountGraph(polymorphic, "post-conversion");
+    expect(marked(body)).toBe(body.querySelectorAll(".graph-canvas .graph-node").length);
+  });
+
+  it("is not marked for a constant's line, which is cut by design", async () => {
+    scrollWidth(".graph-chip");
+    const { body } = await mountGraph(withChips, "post-conversion");
+    expect(body.querySelectorAll(".graph-chip").length).toBeGreaterThan(0);
+    expect(marked(body)).toBe(0);
+    expect(warn).not.toHaveBeenCalled();
   });
 });
