@@ -195,10 +195,9 @@ pub(crate) fn tag_test(scrut: &Expr, tag: Label) -> Expr {
 /// declared type. `feeds` are `(field, value, fire)` in tap order, each fed at its
 /// [`FeedValue`]'s row type `𝑉`. Each entry holds `` {`fired{𝑉} | `idle} ``
 /// ([`V_FIRED`](crate::ccl::V_FIRED)): the value at the positions its `fire` path admits, and
-/// `` `idle `` elsewhere, so a write holds a value only where the decision writes it and a reply
-/// only where it is sent. A decision that fires
-/// nothing writes nothing: a transaction that denies, or an induction position that carries
-/// every accumulator. An empty write set is the empty product, `unit`.
+/// `` `idle `` elsewhere. A map delta fires on every path. On a path without a write its
+/// replacement is idle and its puts are empty, so the engine records no change.
+/// An empty write set is the empty product, `unit`.
 ///
 /// The tag rather than a companion `Bool` is what lets a value be domain-restricted. A gate
 /// beside a same-position value obliges the value to answer wherever the record exists, and
