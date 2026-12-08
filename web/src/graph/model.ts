@@ -137,8 +137,9 @@ export function drawGraphOf(pane: OperatorPane): DrawGraph {
     const box = nodeById.get(reader.nodeId);
     if (!box) continue;
     for (const e of reader.inputs) {
+      // A chip's one reader holds one edge to it (`outDegree` counts edges),
+      // so each chip is pushed once.
       if (chipOf.get(e.subscribed) !== reader.nodeId) continue;
-      if (box.chips.some((c) => c.id === e.subscribed)) continue;
       box.chips.push({
         id: e.subscribed,
         role: roleLabel(e.role),

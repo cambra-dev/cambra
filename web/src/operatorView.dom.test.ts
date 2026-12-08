@@ -12,7 +12,7 @@
 // here would assert the engine rather than the pane; what matters is that every
 // node it returns is drawn and every id stays addressable.
 
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   GRAPH_KEY_OPEN_KEY,
@@ -133,12 +133,13 @@ function settled(): Promise<void> {
 async function mountGraph(
   snap: Snapshot,
   paneId: string,
+  storage: Pick<Storage, "getItem" | "setItem"> | null = null,
 ): Promise<{ store: Store; body: HTMLElement; pane: OperatorPane; view: OperatorView }> {
   const body = document.createElement("div");
   document.body.appendChild(body);
   const store = new Store(snap);
   const pane = operatorPaneById(snap, paneId);
-  const view = new OperatorView(body, store, pane, new RowLayout());
+  const view = new OperatorView(body, store, pane, new RowLayout(), storage);
   await view.draw();
   return { store, body, pane, view };
 }
@@ -237,7 +238,7 @@ describe("OperatorView", () => {
     document.body.appendChild(body);
     const store = new Store(polymorphic);
     const pane = operatorPaneById(polymorphic, "post-conversion");
-    const view = new OperatorView(body, store, pane, new RowLayout());
+    const view = new OperatorView(body, store, pane, new RowLayout(), null);
     await view.draw();
 
     const treeHost = document.createElement("div");
@@ -267,7 +268,7 @@ describe("OperatorView", () => {
     const body = document.createElement("div");
     document.body.appendChild(body);
     const pane = operatorPaneById(listMin, "post-conversion");
-    const view = new OperatorView(body, new Store(listMin), pane, held);
+    const view = new OperatorView(body, new Store(listMin), pane, held, null);
     const second = view.draw();
     const request = drawGraphOf(pane).nodes.map((n) => ({ id: String(n.id), width: 80, height: 22 }));
     const placed = (width: number): Placed => ({
@@ -408,14 +409,9 @@ describe("an operator's constants", () => {
           c.querySelector(".graph-chip-role")?.textContent,
         ]);
         const chips = new Set(drawn.map(([id]) => id));
-        // A constant read under two roles is drawn once, at its first.
-        const first = new Map<number, string>();
-        for (const e of reader.inputs) {
-          if (chips.has(e.subscribed) && !first.has(e.subscribed)) {
-            first.set(e.subscribed, `${roleLabel(e.role)}: `);
-          }
-        }
-        const expected = [...first];
+        const expected = reader.inputs
+          .filter((e) => chips.has(e.subscribed))
+          .map((e) => [e.subscribed, `${roleLabel(e.role)}: `]);
         expect(drawn).toEqual(expected);
       }
     },
@@ -443,7 +439,7 @@ describe("a layout that fails", () => {
     const pane = operatorPaneById(polymorphic, "post-conversion");
     const reported = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    new OperatorView(body, store, pane, new FailingLayout());
+    new OperatorView(body, store, pane, new FailingLayout(), null);
     // Selected while the layout was still in flight, so this also pins that the
     // held selection is released by the fallback and not only by a drawing.
     const sink = pane.nodes.find((n) => n.role === "sink")!;
@@ -528,7 +524,7 @@ describe("a back edge and a late one", () => {
     document.body.appendChild(body);
     const snap = { ...listMin, panes: listMin.panes.map((p) => (p.id === pane.id ? pane : p)) };
     const layout = new RecordingLayout();
-    const view = new OperatorView(body, new Store(snap as Snapshot), pane, layout);
+    const view = new OperatorView(body, new Store(snap as Snapshot), pane, layout, null);
     await view.draw();
     const laidOut = layout.requests.flatMap((r) => r.edges.map((e) => `${e.source}>${e.target}`));
     return { body, laidOut };
@@ -608,20 +604,6 @@ describe("a back edge and a late one", () => {
 });
 
 describe("the graph's key", () => {
-  let entries: Map<string, string>;
-  beforeEach(() => {
-    entries = new Map();
-    Object.defineProperty(window, "localStorage", {
-      value: {
-        getItem: (key: string) => entries.get(key) ?? null,
-        setItem: (key: string, value: string) => void entries.set(key, value),
-      },
-      configurable: true,
-    });
-  });
-  afterEach(() => {
-    Reflect.deleteProperty(window, "localStorage");
-  });
 
   const keyTexts = (body: HTMLElement): string[] =>
     [...body.querySelectorAll(".graph-key-text")].map((t) => t.textContent ?? "");
@@ -665,7 +647,12 @@ describe("the graph's key", () => {
   });
 
   it("folds to its title, and stays folded across a reload", async () => {
-    const first = await mountGraph(polymorphic, "post-conversion");
+    const entries = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => entries.get(key) ?? null,
+      setItem: (key: string, value: string) => void entries.set(key, value),
+    };
+    const first = await mountGraph(polymorphic, "post-conversion", storage);
     const toggle = first.body.querySelector<HTMLButtonElement>(".graph-key-toggle")!;
     const keyBody = () => first.body.querySelector<HTMLElement>(".graph-key-body")!;
     expect(keyBody().hidden).toBe(false);
@@ -674,7 +661,7 @@ describe("the graph's key", () => {
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(entries.get(GRAPH_KEY_OPEN_KEY)).toBe("closed");
 
-    const second = await mountGraph(polymorphic, "post-conversion");
+    const second = await mountGraph(polymorphic, "post-conversion", storage);
     expect(second.body.querySelector<HTMLElement>(".graph-key-body")!.hidden).toBe(true);
     second.body.querySelector<HTMLButtonElement>(".graph-key-toggle")!.click();
     expect(entries.get(GRAPH_KEY_OPEN_KEY)).toBe("open");

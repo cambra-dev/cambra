@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 
 import { allDumped, fixture } from "../__fixtures__/helpers";
-import { FAMILIES, FAMILY_OF_KIND, familyOf, kindOf } from "./family";
+import { FAMILY_OF_KIND, familyOf, kindOf } from "./family";
 import { drawGraphOf } from "./model";
 
 const drawnKinds = new Set(
@@ -21,12 +21,6 @@ describe("the family table", () => {
     expect(drawnKinds.size).toBeGreaterThan(0);
     const unplaced = [...drawnKinds].filter((k) => !(k in FAMILY_OF_KIND));
     expect(unplaced).toEqual([]);
-  });
-
-  it("names only families the key lists", () => {
-    const listed = new Set(FAMILIES.map(([family]) => family));
-    expect(listed.size).toBe(FAMILIES.length);
-    for (const family of Object.values(FAMILY_OF_KIND)) expect(listed.has(family)).toBe(true);
   });
 
   it("puts a kind it does not list in other", () => {

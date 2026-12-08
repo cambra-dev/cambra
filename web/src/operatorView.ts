@@ -29,14 +29,13 @@ import type {
   Point,
 } from "./graph/layout";
 import { boxOf, chipText } from "./graph/box";
-import { FAMILIES, familyOf, kindOf } from "./graph/family";
+import { FAMILIES, type Family, familyOf, kindOf } from "./graph/family";
 import { type DrawEdge, type DrawGraph, type DrawNode, drawGraphOf, isBackEdge } from "./graph/model";
 import { type LiveFeed, OperatorDetailView } from "./operatorDetail";
 import type { Resolved, Store } from "./store";
 import type { OperatorEdge, OperatorNode, OperatorPane } from "./types";
 import { isChildEdge, roleLabel, walkStarts } from "./types";
 import { el, scrollWithin } from "./dom";
-import { browserStorage } from "./paneVisibility";
 
 const INDENT = "    ";
 // An edge curves in the gap between two layers, so the gap is wider than a
@@ -97,7 +96,7 @@ function headLine(label: string, id: number): HTMLElement {
 }
 
 /** A family's square: `.graph-swatch` in `style.css`. */
-function swatchOf(family: string): HTMLElement {
+function swatchOf(family: Family): HTMLElement {
   const swatch = el("span", "graph-swatch");
   swatch.dataset.family = family;
   return swatch;
@@ -133,7 +132,7 @@ export class OperatorView {
   /** What scrolls the graph, above or beside the detail panel. */
   private readonly scroller: HTMLElement;
   /** The selected operator's details, beside or under the graph. */
-  readonly detail: OperatorDetailView;
+  private readonly detail: OperatorDetailView;
   /** What the drawing's lines, marks and highlights mean, under the graph. */
   private readonly key: HTMLElement;
   private readonly handles = new Map<number, Handle>();
@@ -144,16 +143,19 @@ export class OperatorView {
   private drawn = false;
   /** Bumped per `draw`, so a layout that resolves after a later one is dropped. */
   private generation = 0;
+  private readonly unsubscribe: () => void;
 
   /**
    * The engine is injected rather than chosen here, which is what confines it
-   * to the one module that names it — see `./graph/NOTICE`.
+   * to the one module that names it — see `./graph/NOTICE`. `storage` keeps
+   * whether the key is folded; null keeps it for the pane's life.
    */
   constructor(
     parent: HTMLElement,
     store: Store,
     pane: OperatorPane,
     layout: GraphLayout,
+    storage: Pick<Storage, "getItem" | "setItem"> | null,
     live?: LiveFeed,
   ) {
     this.store = store;
@@ -171,14 +173,14 @@ export class OperatorView {
     parent.appendChild(view);
     this.canvas = el("div", "graph-canvas");
     this.scroller.appendChild(this.canvas);
-    this.key = graphKey(this.graph, this.labelled, this.paneId);
+    this.key = graphKey(this.graph, this.labelled, this.paneId, storage);
     view.appendChild(this.key);
     this.detail = new OperatorDetailView(parent, store, pane, live);
     // On the canvas, which outlives every drawing: a listener bound per draw
     // accumulates one handler per paint.
     this.canvas.addEventListener("click", (event) => this.onClick(event));
 
-    store.subscribe((resolved) => {
+    this.unsubscribe = store.subscribe((resolved) => {
       // A selection can land before the first layout resolves. Hold the last
       // one: a highlight for a node with no element yet is not a highlight
       // that should be dropped.
@@ -187,6 +189,12 @@ export class OperatorView {
     });
 
     void this.draw().catch((error: unknown) => this.drawAsList(error));
+  }
+
+  /** Release what outlives the pane's DOM: the store and `live` subscriptions. */
+  dispose(): void {
+    this.unsubscribe();
+    this.detail.dispose();
   }
 
   /** Lay the graph out and draw it. Resolves when the pane is on screen. */
@@ -623,8 +631,12 @@ export const GRAPH_KEY_OPEN_KEY = "cambra-inspector:graph-key-open:v1";
  * samples carry class names of their own, so a query for the drawing's edges
  * or boxes never finds the key's.
  */
-function graphKey(graph: DrawGraph, labelled: Set<string>, paneId: string): HTMLElement {
-  const storage = browserStorage();
+function graphKey(
+  graph: DrawGraph,
+  labelled: Set<string>,
+  paneId: string,
+  storage: Pick<Storage, "getItem" | "setItem"> | null,
+): HTMLElement {
   const key = el("div", "graph-key");
   key.setAttribute("aria-label", "Key to the operator graph");
   const toggle = el("button", "graph-key-toggle", "Key") as HTMLButtonElement;
@@ -680,7 +692,7 @@ function graphKey(graph: DrawGraph, labelled: Set<string>, paneId: string): HTML
   const operators = group("Operators");
   // Each family's drawn kinds. `other` names its own, since the word alone
   // says nothing about them.
-  const kinds = new Map<string, Set<string>>();
+  const kinds = new Map<Family, Set<string>>();
   for (const n of graph.nodes) {
     const family = familyOf(n.label);
     kinds.set(family, (kinds.get(family) ?? new Set()).add(kindOf(n.label)));

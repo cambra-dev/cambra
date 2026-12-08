@@ -39,7 +39,7 @@ export function loadTopHeight(storage: Pick<Storage, "getItem"> | null): number 
 }
 
 /** The stored layout; `below` when none is stored or it is unreadable. */
-export function loadLayoutMode(storage: Pick<Storage, "getItem"> | null): LayoutMode {
+function loadLayoutMode(storage: Pick<Storage, "getItem"> | null): LayoutMode {
   try {
     return storage?.getItem(LAYOUT_KEY) === "row" ? "row" : "below";
   } catch {
@@ -61,6 +61,9 @@ export interface LaidPane {
 const TOP = "top";
 const BOTTOM = "bottom";
 
+/** Where the panes' sizes persist. Every row of panes shares one `PaneSizes`. */
+const ROW_SIZES_KEY = paneSizesKey("row");
+
 export class PaneLayout {
   /** The region every pane is mounted into, which holds the row of panes. */
   readonly top: HTMLElement;
@@ -80,9 +83,8 @@ export class PaneLayout {
     private readonly visibility: PaneVisibility,
     private readonly storage: Storage | null,
     ids: readonly string[],
-    mode: LayoutMode,
   ) {
-    this.mode = mode;
+    this.mode = loadLayoutMode(storage);
     this.top = el("div", "panes-region panes-top");
     this.bottom = el("div", "panes-region panes-bottom");
     this.edge = this.edgeDivider();
@@ -92,7 +94,7 @@ export class PaneLayout {
     this.gutter.title = "Scroll the page";
     this.gutter.setAttribute("aria-hidden", "true");
     root.append(this.top, this.edge, this.bottom, this.gutter);
-    this.rowSizes = new PaneSizes(ids, this.stored("row"));
+    this.rowSizes = new PaneSizes(ids, storage ? loadPaneSizes(storage, ROW_SIZES_KEY) : undefined);
     this.topHeight = loadTopHeight(storage);
     this.applyTopHeight();
   }
@@ -152,7 +154,7 @@ export class PaneLayout {
     this.edge.hidden = !both;
     this.root.classList.toggle("page-scrolls", both);
     for (const split of this.rows) split.apply();
-    if (lent) this.save("row", this.rowSizes);
+    if (lent) this.saveRowSizes();
   }
 
   private regionPanes(region: string): LaidPane[] {
@@ -183,18 +185,16 @@ export class PaneLayout {
       isVisible: (id) => this.visibility.isVisible(id),
       canClose: (id) => this.visibility.canHide(id),
       close: (id) => this.visibility.setVisible(id, false),
-      changed: () => this.changed("row", this.rowSizes),
+      changed: () => {
+        this.saveRowSizes();
+        this.measure();
+      },
     };
     const item = (p: LaidPane): SplitItem => ({ id: p.id, label: p.label, element: p.panel });
     this.rows = [TOP, BOTTOM]
       .map((region) => this.regionPanes(region).map(item))
       .filter((items) => items.length > 0)
-      .map((items) => new Split(items, this.rowSizes, "row", host));
-  }
-
-  private changed(name: string, sizes: PaneSizes): void {
-    this.save(name, sizes);
-    this.measure();
+      .map((items) => new Split(items, this.rowSizes, host));
   }
 
   /**
@@ -278,11 +278,7 @@ export class PaneLayout {
     }
   }
 
-  private stored(name: string) {
-    return this.storage ? loadPaneSizes(this.storage, paneSizesKey(name)) : undefined;
-  }
-
-  private save(name: string, sizes: PaneSizes): void {
-    if (this.storage) savePaneSizes(this.storage, paneSizesKey(name), sizes);
+  private saveRowSizes(): void {
+    if (this.storage) savePaneSizes(this.storage, ROW_SIZES_KEY, this.rowSizes);
   }
 }

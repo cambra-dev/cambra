@@ -8,7 +8,7 @@
 // `family.test.ts` holds the table against every kind the gallery programs draw.
 
 /** The families, in the key's order, with what the key says each is. */
-export const FAMILIES: readonly (readonly [string, string])[] = [
+export const FAMILIES = [
   ["source", "source"],
   ["map", "map"],
   ["reshape", "reshape (zip, wrap, re-key)"],
@@ -16,10 +16,12 @@ export const FAMILIES: readonly (readonly [string, string])[] = [
   ["store", "store, loop or transaction"],
   ["sink", "sink"],
   ["other", "other"],
-];
+] as const;
+
+export type Family = (typeof FAMILIES)[number][0];
 
 /** Each kind's family, `other` included where that is the kind's place. */
-export const FAMILY_OF_KIND: Readonly<Record<string, string>> = {
+export const FAMILY_OF_KIND: Readonly<Record<string, Family>> = {
   IterateExtent: "source",
   Constant: "source",
   MapResultWithSource: "source",
@@ -29,6 +31,9 @@ export const FAMILY_OF_KIND: Readonly<Record<string, string>> = {
   Filter: "map",
   Restrict: "map",
   VariantProject: "map",
+  VariantIs: "map",
+  Lookup: "map",
+  CheckedLookup: "map",
   Zip: "reshape",
   Converse: "reshape",
   Uncurry: "reshape",
@@ -38,10 +43,14 @@ export const FAMILY_OF_KIND: Readonly<Record<string, string>> = {
   MakeRecord: "reshape",
   UnionOperator: "reshape",
   RekeySorted: "reshape",
+  FlattenTupleDomain: "reshape",
+  PermuteRecordDomain: "reshape",
+  Product: "reshape",
   Aggregate: "aggregate",
   ExtractAggregate: "aggregate",
   MapAggregate: "aggregate",
   MapExtractAggregate: "aggregate",
+  ExtractFinal: "aggregate",
   InductionDriver: "store",
   InductionStore: "store",
   StoreFinalRead: "store",
@@ -58,6 +67,6 @@ export const FAMILY_OF_KIND: Readonly<Record<string, string>> = {
 export const kindOf = (label: string): string => label.split("(")[0];
 
 /** The family of the operator a box labels `label`. */
-export function familyOf(label: string): string {
+export function familyOf(label: string): Family {
   return FAMILY_OF_KIND[kindOf(label)] ?? "other";
 }

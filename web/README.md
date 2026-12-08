@@ -46,7 +46,7 @@ See [Running it](../docs/inspector.md#running-it). No `cargo`? After `npm run bu
 | **Mod-Enter** in an edited source pane | Reloads `main` with the pane's text. Accepted, the panes redraw on the new version and the strip reports how many operators it kept. Refused, the errors are underlined where they are and the running version keeps running. See [Editing the program](#editing-the-program). |
 | **Hover a squiggle** in the source | The diagnostic message. Type errors underline the offending span — and still render even when the program fails to compile, since the source panel always loads. |
 | **Open the ☰ Panes menu** in the header | A checkbox per pane. Unchecking one hides it and widens the rest; the hidden set persists across reloads. Every pane is listed, Source included — the invariant is that the layout is never empty, so the last visible pane's checkbox is disabled rather than Source being pinned. Panes cannot be reordered. |
-| **Drag the divider** between two panes | Moves width between those two panes and no other; double-click resets them, and a focused divider moves 16px per arrow key. A pane dragged under 20px is tinted, and closes on release as if unchecked in the Panes menu; checking it again restores the width it had before the drag. Widths persist across reloads. |
+| **Drag the divider** between two panes | Moves width between those two panes and no other; double-click resets them, and a focused divider moves 16px per arrow key, stopping a pane at 20px rather than closing it. A pane dragged under 20px is tinted, and closes on release as if unchecked in the Panes menu; checking it again restores the width it had before the drag. Widths persist across reloads. |
 | **Toggle Graph below** in the header | Pressed (the default), the operator graph takes the full width under a row of the other panes, with its detail panel at its right end. The row and the graph are a screen tall each, and the page scrolls between them. Released, the graph goes back in the row at its own position, and the page fits the window. The choice persists across reloads. |
 | **Drag the divider** under the row of panes, with the graph below | Sets the row's height, which may be more than a screen; the page grows or shrinks and the graph keeps its screen. The row stops at 20px rather than closing. Double-click returns it to one screen, a focused divider moves 16px per arrow key, and the height persists across reloads. |
 | **Scroll** with the pointer on the strip down the right edge, or on the header | Scrolls the page. Over a pane, the wheel scrolls that pane until its end. The strip and the header stay put while the page moves, so a pane never slides under the pointer and takes the scroll over. A selection scrolls the panes that show it and never the page. |
@@ -173,7 +173,8 @@ explicitly tracks `dist/index.html`. After changing anything under `src/`, rerun
 
 The frontend is vanilla TypeScript (no framework), split into small modules:
 
-- `offsets.ts` — the **byte↔char bridge** (correctness-critical, see below).
+- `offsets.ts` — the **byte↔char bridge** (correctness-critical, see below),
+  and what a byte offset names in the source: a span's text and its line.
 - `dom.ts` — element construction, and `scrollWithin`, which scrolls a pane to
   what it shows. `Element.scrollIntoView` also scrolls the page, so no pane
   calls it; the source pane's editor takes the same rule through a CodeMirror
@@ -212,7 +213,7 @@ The frontend is vanilla TypeScript (no framework), split into small modules:
   selected in that pane: its full tiling, its source line, its inputs and
   consumers by role, and the rows the live frame last carried for it. The frame
   carries every probed operator, so the panel needs no pin; it draws the rows
-  with the Values pane's line model.
+  with the Values pane's `liveLinesOf` and `lineElement`.
 - `graph/model.ts` — what that pane draws, derived from the wire. A
   `FanOutSlot` and a single-consumer `Constant` are suppressed, the first onto
   the edge that replaced it and the second into the operator that reads it.

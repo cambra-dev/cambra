@@ -128,11 +128,28 @@ export function livePanelState(
 }
 
 /**
- * One operator's group as this pane would draw it, whether or not a tag pinned
- * it: the operator pane's detail panel reads the cache through this.
+ * What the run says about one operator, whether or not a tag pinned it: the
+ * lines this pane would draw for its group, or the sentence that stands in for
+ * them. The operator pane's detail panel draws this, so the two panes say the
+ * same thing about one producer.
  */
-export function liveGroupOf(state: LiveState, nodeId: number, label?: string): LiveGroup {
-  return group(nodeId, state.nodes.get(nodeId), state.sources.get(nodeId), [], label);
+export function liveLinesOf(
+  state: LiveState,
+  nodeId: number,
+  label: string,
+): { note: string | null; lines: BodyLine[] } {
+  switch (state.status.kind) {
+    case "not-run":
+    case "connecting":
+      return { note: unpublishedText(state.status.kind), lines: [] };
+    case "live":
+    case "finished":
+    case "lost": {
+      const g = group(nodeId, state.nodes.get(nodeId), state.sources.get(nodeId), [], label);
+      const lines = bodyLines(g, publishedOf(state.status));
+      return { note: lines.length === 0 ? metaText(g) : null, lines };
+    }
+  }
 }
 
 function group(
@@ -252,7 +269,7 @@ export interface BodyLine {
   stale: boolean;
 }
 
-export type BodyRole = "producer" | "dropped" | "row";
+type BodyRole = "producer" | "dropped" | "row";
 
 const LINE_CLASS: Record<BodyRole, string> = {
   producer: "live-producer",
@@ -261,7 +278,7 @@ const LINE_CLASS: Record<BodyRole, string> = {
 };
 
 /** A group's body, in the order it draws. */
-export function bodyLines(group: LiveGroup, published: number): BodyLine[] {
+function bodyLines(group: LiveGroup, published: number): BodyLine[] {
   switch (group.kind) {
     case "silent":
       return [];
@@ -578,17 +595,7 @@ export class LiveView {
     const seen = new Set<string>();
     for (const line of lines) {
       seen.add(line.id);
-      const row = this.lineHandle(handle, line.id, LINE_CLASS[line.role]);
-      row.key.textContent = line.key;
-      row.value.textContent = line.value;
-      // Three channels for one bit, not colour alone: the class carries the
-      // dimming, the glyph is visible, and the word is readable.
-      row.row.classList.toggle("deleted", line.deleted);
-      row.row.dataset["deleted"] = line.deleted ? "deleted" : "";
-      // A stale producer's rows are dimmed, and the producer's own line says
-      // how many frames behind — the same two channels.
-      row.row.classList.toggle("stale", line.stale);
-      row.row.dataset["stale"] = line.stale ? "stale" : "";
+      drawLine(this.lineHandle(handle, line), line);
     }
     for (const [id, row] of handle.lines) {
       if (!seen.has(id)) {
@@ -602,18 +609,43 @@ export class LiveView {
     for (const line of lines) handle.body.appendChild(handle.lines.get(line.id)!.row);
   }
 
-  private lineHandle(handle: GroupHandle, id: string, className: string): LineHandle {
-    const existing = handle.lines.get(id);
+  private lineHandle(handle: GroupHandle, line: BodyLine): LineHandle {
+    const existing = handle.lines.get(line.id);
     if (existing) return existing;
-    const row = el("div", className);
-    const keyCell = el("span", "live-key");
-    const valueCell = el("span", "live-value");
-    row.append(keyCell, valueCell);
-    handle.body.appendChild(row);
-    const created = { row, key: keyCell, value: valueCell };
-    handle.lines.set(id, created);
+    const created = newLine(line.role);
+    handle.body.appendChild(created.row);
+    handle.lines.set(line.id, created);
     return created;
   }
+}
+
+/** `line` as a new row, for a body redrawn whole: the operator pane's detail panel. */
+export function lineElement(line: BodyLine): HTMLElement {
+  const handle = newLine(line.role);
+  drawLine(handle, line);
+  return handle.row;
+}
+
+function newLine(role: BodyRole): LineHandle {
+  const row = el("div", LINE_CLASS[role]);
+  const key = el("span", "live-key");
+  const value = el("span", "live-value");
+  row.append(key, value);
+  return { row, key, value };
+}
+
+/** Write `line` into its row: the text, and whether it is deleted or stale. */
+function drawLine(handle: LineHandle, line: BodyLine): void {
+  handle.key.textContent = line.key;
+  handle.value.textContent = line.value;
+  // Three channels for one bit, not colour alone: the class carries the
+  // dimming, the glyph is visible, and the word is readable.
+  handle.row.classList.toggle("deleted", line.deleted);
+  handle.row.dataset["deleted"] = line.deleted ? "deleted" : "";
+  // A stale producer's rows are dimmed, and the producer's own line says how
+  // many frames behind — the same two channels.
+  handle.row.classList.toggle("stale", line.stale);
+  handle.row.dataset["stale"] = line.stale ? "stale" : "";
 }
 
 function headText(group: LiveGroup): string {
@@ -624,7 +656,7 @@ function headText(group: LiveGroup): string {
   return group.label === undefined ? `#${group.nodeId}` : `#${group.nodeId} ${group.label}`;
 }
 
-export function metaText(group: LiveGroup): string | null {
+function metaText(group: LiveGroup): string | null {
   switch (group.kind) {
     case "silent":
       // What the pane knows is that no row has reached this node, not why or
@@ -651,13 +683,19 @@ function emptyText(panel: LivePanelState): string {
     case "all-hidden":
       return "Every tag is hidden. Check one in the ☰ menu to show its values.";
     case "connecting":
-      return "waiting for values — the run has not published its first frame yet.";
     case "not-run":
-      return "static (no values) — this program was compiled, not run.";
+      return unpublishedText(panel.kind);
     case "lost":
       return panel.clean ? "connection closed" : "connection lost";
     case "groups":
       // `render` never reaches this: a groups panel draws groups.
       return "";
   }
+}
+
+/** Why a run has no values: it was compiled and not run, or has published nothing yet. */
+function unpublishedText(kind: "connecting" | "not-run"): string {
+  return kind === "not-run"
+    ? "static (no values) — this program was compiled, not run."
+    : "waiting for values — the run has not published its first frame yet.";
 }

@@ -1,6 +1,7 @@
-// The dividers between the panes of one split. Dragging one shares the length
+// The dividers between the panes of one row. Dragging one shares the length
 // of the two panes beside it between them (`paneSizes.ts`); a pane dragged under
-// `CLOSE_BELOW` is tinted, and closes when the drag ends.
+// `CLOSE_BELOW` is tinted, and closes when the drag ends. An arrow key moves a
+// focused divider by `KEY_STEP` and stops a pane at `CLOSE_BELOW`.
 //
 // A divider follows each item, and shows only while its item and a later one
 // are both visible. It divides its item from the next visible one, so hiding a
@@ -28,10 +29,7 @@ export interface SplitHost {
 /** How far an arrow key moves a focused divider, in px. */
 export const KEY_STEP = 16;
 
-/**
- * `row` lays its items out left to right and drags horizontally; `column` lays
- * them out top to bottom.
- */
+/** The direction a divider drags: `row` horizontally, `column` vertically. */
 export type Axis = "row" | "column";
 
 /** How far `key` moves a focused divider on `axis`: `KEY_STEP` either way, or 0. */
@@ -43,7 +41,9 @@ export function arrowDelta(axis: Axis, key: string): number {
 /**
  * Follow a drag of `divider` along `axis` from the press `e`. `move` gets the
  * distance from the press at most once a frame, and `end` gets it on release.
- * A press that did not move ends with no call to `end`.
+ * `end` is not called when no `move` ran and the release is where the press
+ * was. A drag that moved and came back to the press ends with 0, which undoes
+ * its moves.
  *
  * The distance is from where the pointer was pressed, so the divider moves as
  * far as the pointer does rather than jumping to put its edge under it.
@@ -63,11 +63,13 @@ export function trackDrag(
   const origin = at(e);
   let latest = origin;
   let frame = 0;
+  let drawn = false;
   const moved = (ev: PointerEvent) => {
     latest = at(ev);
     if (frame !== 0) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
+      drawn = true;
       move(latest - origin);
     });
   };
@@ -78,20 +80,20 @@ export function trackDrag(
     divider.removeEventListener("pointercancel", release);
     divider.classList.remove("dragging");
     document.body.classList.remove(`resizing-${axis}`);
-    if (latest !== origin) end(latest - origin);
+    if (drawn || latest !== origin) end(latest - origin);
   };
   divider.addEventListener("pointermove", moved);
   divider.addEventListener("pointerup", release);
   divider.addEventListener("pointercancel", release);
 }
 
+/** One row of panes, left to right, with a divider after each. */
 export class Split {
   private readonly dividers: HTMLElement[];
 
   constructor(
     private readonly items: readonly SplitItem[],
     private readonly sizes: PaneSizes,
-    private readonly axis: Axis,
     private readonly host: SplitHost,
   ) {
     this.dividers = items.map((item, i) => {
@@ -126,11 +128,11 @@ export class Split {
   }
 
   private divider(i: number): HTMLElement {
-    const d = el("div", `splitter splitter-${this.axis}`);
+    const d = el("div", "splitter splitter-row");
     d.setAttribute("role", "separator");
     // A separator's orientation is its own line's: a divider between columns
     // is a vertical line.
-    d.setAttribute("aria-orientation", this.axis === "row" ? "vertical" : "horizontal");
+    d.setAttribute("aria-orientation", "vertical");
     d.setAttribute("aria-valuemin", "0");
     d.setAttribute("aria-valuemax", "100");
     d.tabIndex = 0;
@@ -143,10 +145,12 @@ export class Split {
       this.host.changed();
     });
     d.addEventListener("keydown", (e) => {
-      const delta = arrowDelta(this.axis, e.key);
+      const delta = arrowDelta("row", e.key);
       if (delta === 0) return;
       e.preventDefault();
-      const drag = this.begin(i);
+      // No pane closes under a key: closing hides this divider, and the focus
+      // with it. The Panes menu closes a pane from the keyboard.
+      const drag = this.begin(i, false);
       if (!drag) return;
       this.show(drag.moveTo(delta));
       this.finish(drag);
@@ -154,30 +158,30 @@ export class Split {
     return d;
   }
 
-  /** A drag of divider `i`, measured now, or null when it divides nothing. */
-  private begin(i: number): Drag | null {
+  /**
+   * A drag of divider `i`, measured now, or null when it divides nothing.
+   * Unless `closes`, neither pane beside it closes.
+   */
+  private begin(i: number, closes: boolean): Drag | null {
     const before = this.items[i];
     const after = this.nextVisible(i);
     if (!after) return null;
-    const length = (item: SplitItem) => {
-      const r = item.element.getBoundingClientRect();
-      return this.axis === "row" ? r.width : r.height;
-    };
-    return this.sizes.begin(before.id, after.id, length(before), length(after), {
-      before: this.host.canClose(before.id),
-      after: this.host.canClose(after.id),
+    const width = (item: SplitItem) => item.element.getBoundingClientRect().width;
+    return this.sizes.begin(before.id, after.id, width(before), width(after), {
+      before: closes && this.host.canClose(before.id),
+      after: closes && this.host.canClose(after.id),
     });
   }
 
   private press(i: number, divider: HTMLElement, e: PointerEvent): void {
     if (e.button !== 0) return;
-    const drag = this.begin(i);
+    const drag = this.begin(i, true);
     if (!drag) return;
     // A press that did not move changes nothing, even beside a pane already
     // under `CLOSE_BELOW` in a small window.
     trackDrag(
       divider,
-      this.axis,
+      "row",
       e,
       (delta) => this.show(drag.moveTo(delta)),
       (delta) => {

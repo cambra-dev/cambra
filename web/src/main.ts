@@ -24,7 +24,7 @@
 import "./style.css";
 import { copyToClipboard } from "./clipboard";
 import { renderPaneMenu } from "./paneMenu";
-import { type LayoutMode, PaneLayout, loadLayoutMode } from "./paneLayout";
+import { PaneLayout } from "./paneLayout";
 import {
   PaneVisibility,
   browserStorage,
@@ -44,6 +44,7 @@ import { EditSession, finishWithRun, postReload, serverReloads } from "./reload"
 import { isIrPane } from "./types";
 import type { Diagnostic, Snapshot, Span } from "./types";
 import { el } from "./dom";
+import { byteLineStarts, lineIndexOf, spanText } from "./offsets";
 
 // Cambra `Span`s are UTF-8 *byte* offsets; for the diagnostics list we show
 // ariadne-style `line:col` positions computed against the encoded byte stream.
@@ -63,14 +64,7 @@ export function tagLabel(store: Store, nodeId: number, lineStarts: number[]): st
   if (start === undefined) return label;
   // The line alone, not `line:col`: two gestures on one line are the same
   // construct often enough that a column would split one tag into several.
-  let line = 0;
-  for (let i = 0; i < lineStarts.length && (lineStarts[i] ?? 0) <= start; i++) line = i;
-  return `${label}: L${line + 1}`;
-}
-
-/** The source bytes `[start, end)`, as text. Spans are byte offsets. */
-function spanText(source: string, start: number, end: number): string {
-  return new TextDecoder().decode(new TextEncoder().encode(source).slice(start, end));
+  return `${label}: L${lineIndexOf(start, lineStarts) + 1}`;
 }
 
 /** A tag's construct in `store`'s payload: its span, and the text under it. */
@@ -111,20 +105,8 @@ export function resolveTag(store: Store, tag: LiveTag): Omit<LiveTag, "shown"> |
   return null;
 }
 
-export function byteLineStarts(text: string): number[] {
-  const enc = new TextEncoder();
-  const starts = [0];
-  let byte = 0;
-  for (const ch of text) {
-    byte += enc.encode(ch).length;
-    if (ch === "\n") starts.push(byte);
-  }
-  return starts;
-}
-
 export function lineCol(offset: number, starts: number[]): string {
-  let line = 0;
-  for (let i = 0; i < starts.length && starts[i] <= offset; i++) line = i;
+  const line = lineIndexOf(offset, starts);
   return `${line + 1}:${offset - starts[line] + 1}`;
 }
 
@@ -272,6 +254,8 @@ export function describePanes(
   // Present when the server takes a reload, which makes the source pane
   // editable (reload.ts).
   session?: EditSession,
+  // Where a pane persists its own preferences; null keeps them for its life.
+  storage: Storage | null = null,
 ): PaneDescriptor[] {
   const snap = store.snapshot;
   let source: SourceView | undefined;
@@ -328,8 +312,8 @@ export function describePanes(
           // contract, so the engine reaches the pane from here and from nowhere
           // else — see `graph/NOTICE`.
           if (pane.nodes.length === 0) return;
-          const view = new OperatorView(body, store, pane, new ElkLayout(), live);
-          disposers.push(() => view.detail.dispose());
+          const view = new OperatorView(body, store, pane, new ElkLayout(), storage, live);
+          disposers.push(() => view.dispose());
         },
       });
       continue;
@@ -429,18 +413,15 @@ function renderCopyButton(copyText: () => string): HTMLButtonElement {
  * The header's switch between the two layouts: pressed, the operator graph is
  * drawn full width under the other panes.
  */
-function renderLayoutToggle(
-  initial: LayoutMode,
-  set: (mode: LayoutMode) => void,
-): HTMLButtonElement {
+function renderLayoutToggle(layout: PaneLayout): HTMLButtonElement {
   const button = el("button", "layout-toggle", "Graph below") as HTMLButtonElement;
   button.type = "button";
   button.title = "Draw the operator graph full width under the other panes";
-  button.setAttribute("aria-pressed", String(initial === "below"));
+  const show = () => button.setAttribute("aria-pressed", String(layout.layout === "below"));
+  show();
   button.addEventListener("click", () => {
-    const below = button.getAttribute("aria-pressed") !== "true";
-    button.setAttribute("aria-pressed", String(below));
-    set(below ? "below" : "row");
+    layout.setLayout(layout.layout === "below" ? "row" : "below");
+    show();
   });
   return button;
 }
@@ -499,38 +480,27 @@ export function renderApp(
         reveal?.("values");
       }
     : undefined;
-  const panes = describePanes(store, live, onInspect, disposers, session);
-
   // A storage that throws on access degrades the filter to one session.
   const storage = browserStorage();
+  const panes = describePanes(store, live, onInspect, disposers, session, storage);
   const visibility = new PaneVisibility(
     panes.map((pane) => pane.id),
     storage ? loadHiddenPanes(storage) : [],
   );
 
   root.replaceChildren();
-  // Built before the panes, so the header can hold its toggle; it reaches the
-  // layout once that exists.
-  let layout: PaneLayout | null = null;
-  const toggle = panes.some((p) => p.wide)
-    ? renderLayoutToggle(loadLayoutMode(storage), (mode) => layout?.setLayout(mode))
-    : undefined;
-  renderHeader(root, store.snapshot, panes, visibility, disposers, live, toggle);
-
+  // The layout exists before the header, which holds the layout's toggle, and
+  // its panels go under the header.
   const panels = el("div", "panels");
+  const layout = new PaneLayout(panels, visibility, storage, panes.map((pane) => pane.id));
+  const toggle = panes.some((p) => p.wide) ? renderLayoutToggle(layout) : undefined;
+  renderHeader(root, store.snapshot, panes, visibility, disposers, live, toggle);
   root.appendChild(panels);
-  layout = new PaneLayout(
-    panels,
-    visibility,
-    storage,
-    panes.map((pane) => pane.id),
-    loadLayoutMode(storage),
-  );
 
   // Mounted in order into the row, each panel appended before the next is
   // built — the source editor measures itself against a panel that is briefly
   // the whole row. The layout then moves the wide panes where they go.
-  const mounted = panes.map((pane) => renderPane(layout!.top, pane));
+  const mounted = panes.map((pane) => renderPane(layout.top, pane));
   layout.adopt(
     panes.map((pane, i) => ({
       id: pane.id,
@@ -545,7 +515,7 @@ export function renderApp(
   // subscription (neither view keeps the unsubscribe handle), lose every
   // expand/collapse in a tree, and come back blank — the views react to
   // selection *changes*, and `setSelection` early-returns on an equal one.
-  const applyVisibility = (): void => layout!.apply();
+  const applyVisibility = (): void => layout.apply();
 
   // Pinning reveals the pane: an affordance that produced no visible result
   // would read as having done nothing.

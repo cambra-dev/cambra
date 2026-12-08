@@ -38,8 +38,6 @@ const arithmetic = fixture(arithmeticJson);
 // operatorView.dom.test.ts.
 const treePanes = listMin.panes.filter(isIrPane);
 
-// Mount the source view and one tree pane per tree-shaped pane entry into a
-// fresh container, returning the store and the per-pane tree-pane DOM roots.
 /** Where `placeRowsBelow` puts every row, in px below its pane's top. */
 const ROW_TOP = 100;
 
@@ -54,6 +52,8 @@ function placeRowsBelow(body: HTMLElement): void {
   }
 }
 
+// Mount the source view and one tree pane per tree-shaped pane entry into a
+// fresh container, returning the store and the per-pane tree-pane DOM roots.
 function mountApp(snap: Snapshot): {
   store: Store;
   source: HTMLElement;

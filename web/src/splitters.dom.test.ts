@@ -128,6 +128,18 @@ describe("the pane dividers", () => {
     expect(weightOf(next)).toBe(1);
   });
 
+  it("undo a drag the pointer brings back to where it was pressed", async () => {
+    const divider = dividerAfter("source");
+    await drag(divider, -(WIDTH - CLOSE_BELOW + 5), true);
+    expect(panelFor("source").classList.contains("split-closing")).toBe(true);
+    // Back to the press point, released before the next frame.
+    divider.dispatchEvent(pointer("pointermove", 500));
+    divider.dispatchEvent(pointer("pointerup", 500));
+    expect(panelFor("source").classList.contains("split-closing")).toBe(false);
+    expect(panelFor("source").classList.contains("hidden")).toBe(false);
+    expect(weightOf("source")).toBe(1);
+  });
+
   it("close nothing on a press that does not move", () => {
     const divider = dividerAfter("source");
     divider.dispatchEvent(pointer("pointerdown", 500));
@@ -145,6 +157,19 @@ describe("the pane dividers", () => {
   it("move by a step on an arrow key", () => {
     dividerAfter("source").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight" }));
     expect(weightOf("source")).toBe((2 * (WIDTH + KEY_STEP)) / (2 * WIDTH));
+  });
+
+  it(`stop a pane at ${CLOSE_BELOW}px under an arrow key, and keep the divider focused`, () => {
+    const narrow = CLOSE_BELOW + KEY_STEP - 2;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, narrow, 400),
+    );
+    const divider = dividerAfter("source");
+    divider.focus();
+    divider.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft" }));
+    expect(panelFor("source").classList.contains("hidden")).toBe(false);
+    expect(weightOf("source")).toBe((2 * CLOSE_BELOW) / (2 * narrow));
+    expect(document.activeElement).toBe(divider);
   });
 
   it("keep the sizes across a redraw", async () => {
@@ -213,6 +238,16 @@ describe("the graph-below layout", () => {
     document.body.appendChild(root);
     renderApp(root, new Store(listMin));
     expect(topHeight()).toBe(`${HEIGHT + 300}px`);
+  });
+
+  it("sets the row's height back where a drag brought back to its press began", async () => {
+    await drag(columnDivider(), 300, true);
+    expect(topHeight()).toBe(`${HEIGHT + 300}px`);
+    // Back to the press point, released before the next frame.
+    columnDivider().dispatchEvent(pointer("pointermove", 500));
+    columnDivider().dispatchEvent(pointer("pointerup", 500));
+    expect(topHeight()).toBe(`${HEIGHT}px`);
+    expect(window.localStorage.getItem(TOP_HEIGHT_KEY)).toBe(String(HEIGHT));
   });
 
   it("moves the row's edge by a step on an arrow key, and resets it on a double-click", () => {

@@ -7,13 +7,14 @@
 // became, and the panel describes one operator.
 //
 // The values are the live frame's, which already carries every probed
-// operator's latest rows whether or not a tag pinned it; the panel draws them
-// with the values pane's own line model, so the two say the same thing about
-// one producer.
+// operator's latest rows whether or not a tag pinned it. The values pane's
+// `liveLinesOf` says what they are and `lineElement` draws each line, so the two
+// panes say the same thing about one producer.
 
 import { el } from "./dom";
 import type { LiveState } from "./liveStore";
-import { type BodyLine, bodyLines, liveGroupOf, metaText, publishedOf } from "./liveView";
+import { lineElement, liveLinesOf, publishedOf } from "./liveView";
+import { byteLineStarts, lineIndexOf, spanText } from "./offsets";
 import type { Resolved, Store } from "./store";
 import type { OperatorEdge, OperatorNode, OperatorPane } from "./types";
 import { roleLabel } from "./types";
@@ -33,7 +34,6 @@ export interface DetailEdge {
 export interface OperatorDetail {
   id: number;
   label: string;
-  role: string;
   tiling: string | null;
   /** The narrowest source span the operator traces to: its line and its text. */
   source: { line: number; text: string } | null;
@@ -43,7 +43,8 @@ export interface OperatorDetail {
   feeds: DetailEdge[];
 }
 
-const kindOf = (edge: OperatorEdge): string => (edge.deferred ? `${edge.kind}, late` : edge.kind);
+const edgeKindText = (edge: OperatorEdge): string =>
+  edge.deferred ? `${edge.kind}, late` : edge.kind;
 
 /** The static half of the panel for `nodeId`, or `null` when the pane has no such operator. */
 export function operatorDetailOf(
@@ -61,7 +62,7 @@ export function operatorDetailOf(
       if (edge.subscribed !== nodeId) continue;
       feeds.push({
         role: roleLabel(edge.role),
-        kind: kindOf(edge),
+        kind: edgeKindText(edge),
         id: consumer.nodeId,
         label: consumer.label,
       });
@@ -70,12 +71,11 @@ export function operatorDetailOf(
   return {
     id: node.nodeId,
     label: node.label,
-    role: node.role,
     tiling: node.tiling,
     source: sourceOf(node, source),
     inputs: node.inputs.map((edge) => ({
       role: roleLabel(edge.role),
-      kind: kindOf(edge),
+      kind: edgeKindText(edge),
       id: edge.subscribed,
       label: labelOf(edge.subscribed),
     })),
@@ -87,47 +87,16 @@ export function operatorDetailOf(
 function sourceOf(node: OperatorNode, source: string): OperatorDetail["source"] {
   const span = node.spans[0];
   if (!span) return null;
-  // Spans are UTF-8 byte offsets.
-  const bytes = new TextEncoder().encode(source);
-  let line = 1;
-  for (let i = 0; i < span.start && i < bytes.length; i++) if (bytes[i] === 0x0a) line++;
-  const text = new TextDecoder().decode(bytes.slice(span.start, span.end));
-  return { line, text };
+  return {
+    line: lineIndexOf(span.start, byteLineStarts(source)) + 1,
+    text: spanText(source, span.start, span.end),
+  };
 }
 
 /** The live store, as far as the panel reads it. */
 export interface LiveFeed {
   get(): LiveState;
   subscribe(fn: (state: LiveState) => void): () => void;
-}
-
-/**
- * What the run says about one operator, or why it says nothing.
- *
- * The values pane's sentences, for the states that draw no rows, so a reader
- * moving between the two panes reads one vocabulary.
- */
-export function liveLinesOf(
-  state: LiveState,
-  nodeId: number,
-  label: string,
-): { note: string | null; lines: BodyLine[] } {
-  switch (state.status.kind) {
-    case "not-run":
-      return { note: "static (no values) — this program was compiled, not run.", lines: [] };
-    case "connecting":
-      return {
-        note: "waiting for values — the run has not published its first frame yet.",
-        lines: [],
-      };
-    case "live":
-    case "finished":
-    case "lost": {
-      const group = liveGroupOf(state, nodeId, label);
-      const lines = bodyLines(group, publishedOf(state.status));
-      return { note: lines.length === 0 ? metaText(group) : null, lines };
-    }
-  }
 }
 
 /** The panel. Owned by the operator pane, which hands it its container. */
@@ -275,16 +244,7 @@ export class OperatorDetailView {
     if (key.length === this.drawnLive.length && key.every((k, i) => k === this.drawnLive[i])) return;
     this.drawnLive = key;
     const { note, lines } = liveLinesOf(state, detail.id, detail.label);
-    box.replaceChildren();
-    if (note !== null) box.appendChild(el("span", "detail-missing", note));
-    for (const line of lines) {
-      const row = el("div", line.role === "producer" ? "live-producer" : "live-row");
-      if (line.role === "dropped") row.classList.add("live-dropped");
-      row.classList.toggle("deleted", line.deleted);
-      row.classList.toggle("stale", line.stale);
-      row.appendChild(el("span", "live-key", line.key));
-      row.appendChild(el("span", "live-value", line.value));
-      box.appendChild(row);
-    }
+    box.replaceChildren(...lines.map(lineElement));
+    if (note !== null) box.prepend(el("span", "detail-missing", note));
   }
 }

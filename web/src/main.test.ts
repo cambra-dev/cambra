@@ -12,7 +12,6 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 
 import {
   attachLive,
-  byteLineStarts,
   describePanes,
   diagnosticLines,
   formatSpan,
@@ -25,6 +24,7 @@ import {
   tagSpan,
 } from "./main";
 import { LiveStore } from "./liveStore";
+import { byteLineStarts } from "./offsets";
 import type { Snapshot } from "./types";
 import { Store } from "./store";
 import { isIrPane } from "./types";
