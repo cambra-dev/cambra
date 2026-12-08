@@ -726,12 +726,9 @@ impl Subst {
     /// **unconditionally**: the species is the caller's declared intent, even
     /// when `term` happens to be a bare variable reference. `[x ↦ k0]` from a
     /// dependent application `g(k0)` is fiber *selection* — inverting it
-    /// would be fiber→family generalization, an overclaim in general. The one
-    /// consumer permitted to read a Var-target discharge as a correspondence
-    /// is the closure bridge, through the explicitly licensed
-    /// [`Subst::licensed_correspondence_view`]; everywhere else the species
-    /// is honest, and a caller that *means* a frame correspondence
-    /// (relabeling, inversion-safe with no license) must say so with
+    /// would be fiber→family generalization, an overclaim in general, so no
+    /// consumer reads a discharge as a correspondence. A caller that *means*
+    /// a frame correspondence (relabeling, inversion-safe) says so with
     /// [`Subst::rename`].
     ///
     /// `term` is shared where the caller holds it in an `Rc`: a template is read, never
@@ -970,27 +967,7 @@ impl Subst {
         {
             return Type::Infer(Rc::clone(held));
         }
-        let reads: Vec<Name> = self
-            .binders
-            .values()
-            .flat_map(Mapping::image)
-            .chain(
-                self.elims
-                    .iter()
-                    .filter_map(Elim::term)
-                    .flat_map(|t| crate::ccl::ccl_utils::free_names(t)),
-            )
-            .chain(self.witness_mappings().flat_map(|(_, m)| match m {
-                // A discharged witness's domain is a type, and a projection in it holds a
-                // term whose names the suspension's content then reads.
-                WitnessMapping::Discharge(t) => type_free_vars(t).into_iter().collect(),
-                WitnessMapping::Rename(_) => Vec::new(),
-            }))
-            .filter(is_read_name)
-            .collect();
-        let telescope = v
-            .telescope
-            .rescoped(|n| self.binders.contains_key(n), reads);
+        let telescope = self.instance_telescope(v);
         // A substitution leaves what kind of function a type is alone, so the suspension shares
         // `v`'s kind. An elimination is the exception: it reads the sum out, and what is left
         // is a plain collection whatever `v` turns out to be, so it has a data kind of its own.
@@ -1059,22 +1036,118 @@ impl Subst {
         self.binders.keys()
     }
 
+    /// Whether `v[self]` is an instance of `v` rather than `v` respelled: an entry other than a
+    /// rename acts on `v` ([`Self::acting_on`]). That is a discharge or join of a binder in `v`'s
+    /// telescope, a discharge of a witness `v` may name, or an elimination of the sum `v` may
+    /// resolve to. As the variable side of an edge, such a substitution makes the edge a fact about
+    /// the instance (`src/ccl/design/type-inference.md`, "An edge through a discharge is a fact
+    /// about an instance"). A rename only respells `v`, and the edge's bound is `v`'s own once the
+    /// rename is undone.
+    pub(crate) fn states_an_instance_of(
+        &self,
+        solver: &mut Solver,
+        v: &crate::ccl::infer_var::InferVar,
+    ) -> bool {
+        self.binders
+            .iter()
+            .any(|(k, m)| !matches!(m, Mapping::Rename(_)) && binder_acts_on(k, v))
+            || self.witnesses.iter().any(|(w, m)| {
+                matches!(m, WitnessMapping::Discharge(_)) && v.may_name_witness(solver, w)
+            })
+            || self.elims.iter().any(|e| elim_acts_on(solver, e, v))
+    }
+
+    /// The free names introduced by the substitution's images, including its witness half.
+    fn instance_reads(&self) -> impl Iterator<Item = Name> + '_ {
+        self.binders
+            .values()
+            .flat_map(Mapping::image)
+            .chain(
+                self.elims
+                    .iter()
+                    .filter_map(Elim::term)
+                    .flat_map(|t| crate::ccl::ccl_utils::free_names(t)),
+            )
+            .chain(self.witness_mappings().flat_map(|(_, m)| match m {
+                WitnessMapping::Discharge(t) => type_free_vars(t).into_iter().collect(),
+                WitnessMapping::Rename(_) => Vec::new(),
+            }))
+            .filter(is_read_name)
+    }
+
+    /// The witnesses this substitution's witness half puts where it maps one: a rename's target,
+    /// and the witnesses a discharged witness's type names free.
+    fn instance_witness_reads(&self) -> BTreeSet<crate::ccl::ty::WitnessId> {
+        self.witness_mappings()
+            .flat_map(|(_, m)| match m {
+                WitnessMapping::Rename(to) => vec![*to],
+                WitnessMapping::Discharge(t) => crate::ccl::ty::free_witness_refs(t, &[]),
+            })
+            .collect()
+    }
+
+    /// The context of `v[self]`: the variable's telescope with the substituted binders removed
+    /// and the free names of the substitution's images added.
+    pub(crate) fn instance_telescope(
+        &self,
+        v: &crate::ccl::infer_var::InferVar,
+    ) -> crate::ccl::infer_var::Telescope {
+        v.telescope
+            .rescoped(|n| self.binders.contains_key(n), self.instance_reads())
+    }
+
+    /// The context of `v[self]`, read name by name: [`Self::instance_telescope`] without building
+    /// the telescope, and the witnesses the instance may name.
+    pub(crate) fn instance_context<'a>(
+        &'a self,
+        v: &'a crate::ccl::infer_var::InferVar,
+    ) -> InstanceContext<'a> {
+        InstanceContext {
+            subst: self,
+            holder: v,
+            reads: self.instance_reads().collect(),
+        }
+    }
+
     /// Whether this substitution renames or discharges any of `names`.
     pub fn maps_any(&self, names: &BTreeSet<Binder>) -> bool {
         self.binders.keys().any(|k| names.contains(k))
     }
 
-    /// Whether applying this substitution and `other` in either order gives the same result:
-    /// neither has a witness half, and neither maps a binder the other maps or names in what
-    /// it maps to.
-    pub fn commutes_with(&self, other: &Subst) -> bool {
+    /// The common instance of two instances of one variable, `𝑉[self]` and `𝑉[other]`: the pair
+    /// `(τ_self, τ_other)` with `self; τ_self` and `other; τ_other` the same substitution, where
+    /// one exists that this reads off the two directly.
+    ///
+    /// The two must map disjoint binders and have no witness half. Each then takes the other's
+    /// entries with its own applied to their terms: `τ_self` is `other; self` restricted to
+    /// `other`'s binders, and `τ_other` is `self; other` restricted to `self`'s. Both
+    /// composites map each binder of either to its term with the other's entries applied
+    /// there, which is one substitution as long as at most one of the two names the other's
+    /// binders in its terms. Where neither does, the two commute and each takes the other as it
+    /// is. Where each does, a term of each reads what the other maps, and no such pair is read
+    /// off them (`None`).
+    pub fn common_instance(&self, vars: &mut dyn Vars, other: &Subst) -> Option<(Subst, Subst)> {
         let mine: BTreeSet<Binder> = self.binders.keys().cloned().collect();
         let theirs: BTreeSet<Binder> = other.binders.keys().cloned().collect();
-        !self.has_witnesses()
-            && !other.has_witnesses()
-            && mine.is_disjoint(&theirs)
-            && self.image_of(&mine).is_disjoint(&theirs)
-            && other.image_of(&theirs).is_disjoint(&mine)
+        if self.has_witnesses() || other.has_witnesses() || !mine.is_disjoint(&theirs) {
+            return None;
+        }
+        let mine_read_theirs = !self.image_of(&mine).is_disjoint(&theirs);
+        let theirs_read_mine = !other.image_of(&theirs).is_disjoint(&mine);
+        if mine_read_theirs && theirs_read_mine {
+            return None;
+        }
+        let for_self = if theirs_read_mine {
+            Subst::then(vars, other, self).restricted_to(&theirs)
+        } else {
+            other.clone()
+        };
+        let for_other = if mine_read_theirs {
+            Subst::then(vars, self, other).restricted_to(&mine)
+        } else {
+            self.clone()
+        };
+        Some((for_self, for_other))
     }
 
     /// Every witness mapping this substitution performs: its own witness half's, then those of
@@ -1237,16 +1310,6 @@ impl Subst {
             elims,
             ids: self.ids,
         }
-    }
-
-    /// Whether this discharges a binder to a value: a term whose type is no place, a mutable
-    /// variable's or feed's. A place lent to a parameter is the parameter, which a closure may
-    /// read as a correspondence; a value is not.
-    pub fn discharges_a_value(&self) -> bool {
-        self.binders.values().any(|m| {
-            matches!(m, Mapping::Discharge(term)
-                if term.ty.peel_refinements().history_parts().is_none() && !term.ty.is_place())
-        })
     }
 
     /// Split into the rename entries and the discharge entries — a variant
@@ -1639,56 +1702,6 @@ impl Subst {
         }
     }
 
-    /// The **licensed correspondence view** of this substitution: every
-    /// `Rename` entry kept, and every discharge whose argument is a bare
-    /// variable reference (`[x ↦ k0]`, the dependent application at a
-    /// variable) *read as if* it were a correspondence into the outer scope.
-    /// Non-variable discharges are unchanged.
-    ///
-    /// This view is the **only** place a discharge's species is overridden,
-    /// and it exists for exactly one consumer: the closure bridge, when
-    /// reconciling two holder views of one variable. The reading is a license
-    /// with two terms, both currently held by **monomorphic determinism**
-    /// (every inference variable inhabits one fiber) and both expiring at the
-    /// polymorphism boundary (O1/O4/O2):
-    /// 1. Inverting `[x ↦ k0]` is fiber→family *generalization* — re-stating
-    ///    a fact about the fiber at `k0` over the open binder `x`. Sound only
-    ///    while the family is inhabited at exactly one index.
-    /// 2. `k0` is a program variable, not a globally fresh correspondence
-    ///    binder, so the inverse rewrites *incidental* free occurrences of
-    ///    `k0` along with fiber-index ones; the two roles coincide under the
-    ///    same monomorphic license.
-    ///
-    /// When polymorphic fibers land, delete this view: the bridge then sees
-    /// the honest `Discharge` species and its tripwire reports exactly the
-    /// sites that demanded the no-longer-licensed transport. The retirement
-    /// plan — observability probes first, then γ\[σ\] suspensions-on-uses for
-    /// first-class dependent functions — is tracked in the vault issue
-    /// `type-checker-first-class-dependent-functions`.
-    pub fn licensed_correspondence_view(&self) -> Subst {
-        let m = self
-            .binders
-            .iter()
-            .map(|(k, v)| {
-                let v = match v {
-                    Mapping::Discharge(_) => match v.var_target() {
-                        Some(n) => Mapping::Rename(n),
-                        None => v.clone(),
-                    },
-                    Mapping::Rename(_) | Mapping::Join(..) => v.clone(),
-                };
-                (k.clone(), v)
-            })
-            .collect();
-        // The license reads term discharges only; the witness half is carried as it is.
-        Subst {
-            binders: m,
-            witnesses: self.witnesses.clone(),
-            elims: self.elims.clone(),
-            ids: self.ids,
-        }
-    }
-
     /// Invert a **rename** (every entry a [`Mapping::Rename`], distinct
     /// targets). Returns `None` if any entry is a discharge or the map is not
     /// injective — the discipline that keeps only renames on bidirectional
@@ -1701,9 +1714,10 @@ impl Subst {
     /// discharged binder), but silently destroys the discharge when
     /// *transporting* bounds across an edge — and one lenient helper serving
     /// both roles cannot tell them apart. Rendering applies the fallback
-    /// explicitly at its call sites ([`crate::ccl::Bound::render_subst`]);
-    /// transport never inverts a discharge — the closure bridge panics on the
-    /// unbridgeable corner instead.
+    /// explicitly at its call sites ([`crate::ccl::Bound::render_subst`]).
+    /// Transport never inverts a discharge: where two views of one variable
+    /// have no common instance, the closure bridge draws no edge between them
+    /// ([`Subst::common_instance`]).
     pub fn invert(&self) -> Option<Subst> {
         if !self.elims.is_empty() {
             return None; // an elimination has no inverse
@@ -2111,6 +2125,11 @@ impl Subst {
     /// Whether this substitution eliminates the sum of whatever it reaches ([`Elim::Top`]).
     pub(crate) fn eliminates_top(&self) -> bool {
         self.elims.iter().any(|e| matches!(e, Elim::Top(_)))
+    }
+
+    /// Whether this maps a binder or a witness: whether it has an entry besides its eliminations.
+    pub(crate) fn maps_a_binder_or_witness(&self) -> bool {
+        !self.binders.is_empty() || !self.witnesses.is_empty()
     }
 
     /// Whether the witness half maps `w`.
@@ -3468,6 +3487,40 @@ impl Subst {
             .acting_on_type(vars, codomain);
         binder.names().for_each(|b| restricted.assert_no_capture(b));
         restricted.apply_type_in(vars, codomain)
+    }
+}
+
+/// The context of an instance `𝑣[σ]` ([`Subst::instance_context`]): the names and witnesses a
+/// fact about the instance may name. `𝑣`'s telescope loses the binders `σ` maps and gains the names
+/// `σ`'s images read, as [`Subst::instance_telescope`] builds it. The witnesses follow the same
+/// rule: those `𝑣` may name that `σ` leaves alone, and those `σ`'s witness half puts in.
+pub(crate) struct InstanceContext<'a> {
+    subst: &'a Subst,
+    holder: &'a crate::ccl::infer_var::InferVar,
+    reads: BTreeSet<Name>,
+}
+
+impl InstanceContext<'_> {
+    /// Whether the instance may name `name`. A binder `σ` maps leaves the context unless it is
+    /// opaque, since [`crate::ccl::infer_var::Telescope::rescoped`] keeps the opaque set.
+    pub(crate) fn contains(&self, name: &Name) -> bool {
+        self.reads.contains(name)
+            || if self.subst.binders.contains_key(name) {
+                self.holder.telescope.is_opaque(name)
+            } else {
+                self.holder.telescope.contains(name)
+            }
+    }
+
+    /// Whether the instance may name the witness `w`.
+    pub(crate) fn may_name_witness(&self, solver: &Solver, w: &crate::ccl::ty::WitnessId) -> bool {
+        (!self.subst.maps_witness(w) && self.holder.may_name_witness(solver, w))
+            || self.subst.instance_witness_reads().contains(w)
+    }
+
+    /// The context as a telescope, for a message.
+    pub(crate) fn telescope(&self) -> crate::ccl::infer_var::Telescope {
+        self.subst.instance_telescope(self.holder)
     }
 }
 
@@ -5445,6 +5498,75 @@ mod capture_assert_probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `{Int | __elem == 𝑛}`.
+    fn singleton_of(n: &Name) -> Type {
+        Type::refined_one(
+            Type::Base(crate::ccl::BaseType::Int),
+            Refinement::born(Rc::new(TypedExpr::binop(
+                TypedExpr::var(Name::elem()),
+                BinOpKind::Compare(CompareKind::Equals),
+                TypedExpr::var(n.clone()),
+            ))),
+        )
+    }
+
+    /// A call's discharge of a definition's parameters and a body's discharge of a function
+    /// parameter's own parameter to one of them map different binders, and the second's term reads
+    /// a binder the first maps: each takes the other's entries, the second with the first applied
+    /// to its terms, and the two composites agree.
+    #[test]
+    fn instances_at_different_binders_meet_where_each_takes_the_other_s_entries() {
+        let solver = &mut Solver::new();
+        let (lo, y, a) = (Name::raw("lo"), Name::raw("y"), Name::raw("a"));
+        let call = Subst::then(
+            solver,
+            &Subst::discharge(lo.clone(), TypedExpr::lit(Lit::Int(0))),
+            &Subst::discharge(y.clone(), TypedExpr::lit(Lit::Int(1))),
+        );
+        let body = Subst::discharge(a.clone(), TypedExpr::var(y.clone()));
+        let (for_call, for_body) = call
+            .common_instance(solver, &body)
+            .expect("disjoint binders, one reading the other's");
+        let ty = Type::Tuple(vec![singleton_of(&a), singleton_of(&lo), singleton_of(&y)]);
+        let through_call = Subst::then(solver, &call, &for_call).apply_type_in(solver, &ty);
+        let through_body = Subst::then(solver, &body, &for_body).apply_type_in(solver, &ty);
+        assert_eq!(through_call.to_string(), through_body.to_string());
+        assert_eq!(through_call.to_string(), "(Int@1, Int@0, Int@1)");
+    }
+
+    /// Two substitutions that each read a binder the other maps, or that map one binder, have
+    /// no common instance read off them.
+    #[test]
+    fn no_common_instance_is_read_off_crossed_or_shared_binders() {
+        let solver = &mut Solver::new();
+        let (x, z) = (Name::raw("x"), Name::raw("z"));
+        let one = Subst::discharge(x.clone(), TypedExpr::var(z.clone()));
+        let other = Subst::discharge(z, TypedExpr::var(x.clone()));
+        assert!(one.common_instance(solver, &other).is_none());
+        let at_zero = Subst::discharge(x.clone(), TypedExpr::lit(Lit::Int(0)));
+        let at_one = Subst::discharge(x, TypedExpr::lit(Lit::Int(1)));
+        assert!(at_zero.common_instance(solver, &at_one).is_none());
+    }
+
+    #[test]
+    fn an_instance_context_includes_witness_discharge_reads() {
+        let solver = &mut Solver::new();
+        let x = Name::raw("x");
+        let y = Name::raw("y");
+        let w = crate::ccl::ty::WitnessId(crate::ccl::infer_var::fresh_witness_binder_id());
+        let telescope = crate::ccl::infer_var::Telescope::empty().extended(x.clone());
+        let v = crate::ccl::infer_var::InferVar::fresh_in(solver, 0, &telescope);
+        let projection = Type::WitnessProjection(crate::ccl::ty::WitnessProjection::new(
+            Rc::new(TypedExpr::var(y.clone())),
+            0,
+        ));
+        let subst = Subst::discharge(x.clone(), TypedExpr::lit(Lit::Int(1)))
+            .extended_witness_discharge(&w, &projection);
+        let context = subst.instance_telescope(&v);
+        assert!(context.contains(&y));
+        assert!(!context.contains(&x));
+    }
 
     /// A read keeps the suspensions it mints to itself: applying a substitution to a variable
     /// inside a read suspends on it for the rest of the read, and leaves nothing on the

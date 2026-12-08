@@ -2693,26 +2693,28 @@ any substitution names it, and a witness entry or respelling reaches a variable 
 edge that puts its witness or kind in the variable's scope. Debug builds record every dropped entry
 and assert, when the run's solver drops, that none acts on its variable then.
 
-When lower and upper entries meet at one holder, `bridge_holder_gap` reconciles their holder views:
+When lower and upper entries meet at one holder, `bridge_holder_gap` reconciles their holder views
+at a common instance: it returns `τ_L` and `τ_U` such that `lo; τ_L` and `hi; τ_U` act alike on
+the holder, and applies each to both sides of its edge. Each rule reads a common instance off the
+two views:
 
 1. Identical views need no bridge.
 2. Views that differ only in entries the holder cannot name act alike on it, so
    `L <: 𝑉‹lo›` and `𝑉‹hi› <: 𝑈` meet at one type and need no bridge. The entries compared are
    the ones `Subst::acting_on` keeps.
-3. The bridge applies `licensed_correspondence_view`, which treats variable-target discharges as
-   renames at this site. This is an existing restricted transport assumption, not general
-   invertibility of discharge.
-4. If either view is invertible, compose its inverse forward with the other view.
+3. If either view is invertible, compose its inverse forward with the other view. A discharge is
+   not invertible, including one whose term is a bare variable
+   ([An edge through a discharge is a fact about an instance](#an-edge-through-a-discharge-is-a-fact-about-an-instance)).
+4. Two views that map disjoint binders meet where each takes the other's entries, with its own
+   applied to their terms (`Subst::common_instance`). A call's `[lo ↦ 0, y ↦ 0]` and a body's
+   `[𝑎 ↦ y]` meet at `[lo ↦ 0, y ↦ 0, 𝑎 ↦ 0]`. This holds while at most one of the two reads
+   a binder the other maps.
 5. Otherwise, split rename and discharge parts. Equal discharge parts, compared modulo term type
    slots, permit a bridge through an invertible rename part.
 6. Whole views equal modulo type slots also need no bridge.
-7. Distinct non-invertible views are two instances of `𝑉`: `L <: 𝑉[𝑎]` and `𝑉[𝑏] <: 𝑈` relate
-   nothing, and the closure draws no edge (`bridge_holder_gap` answers `None`).
-
-The licensed view is required by existing extrusion and per-occurrence dependent uses.
-Removing it without another representation reactivates those failures. Its source contract is
-limited to the current monomorphic treatment of the indexed family; first-class polymorphic
-dependent uses require a separate design.
+7. Views with no common instance read off them are two instances of `𝑉` that nothing relates:
+   `L <: 𝑉[𝑥 ↦ 𝑎]` and `𝑉[𝑥 ↦ 𝑏] <: 𝑈` say nothing about `L` and `U`, and the closure draws no
+   edge (`bridge_holder_gap` answers `None`).
 
 `ConstrainCache` records the side-substitution pairs seen for each `(lhs, rhs)` type pair.
 Two applications such as `g(0)` and `g(1)` must not collapse solely because the underlying variable
@@ -2728,14 +2730,9 @@ substitution leaves it. Both sides of a dependent application discharge the para
 naming it is in the post-discharge context once its own substitution has acted.
 Dropping the whole mixed substitution would also drop useful renames.
 
-A bound under a discharge states a fact about an instance `𝑉[σ]`. Compaction reads it as `𝑉`'s
-own content exactly where `σ` leaves `𝑉`'s content unchanged: its binders are outside `𝑉`'s scope,
-or `𝑉`'s own content does not name them. `content_mentions` decides the second by walking `𝑉`'s
-bounds that are its own, mapping the queried names back through each bound's rendering
-substitution; it applies nothing, so it mints no suspension. An elimination
-([An elimination reads a sum through a term](#an-elimination-reads-a-sum-through-a-term)) acts on
-`𝑉` unless `𝑉`'s funkind settled plain. A fact about `𝑉[σ]` stays out of `𝑉`'s answer and reaches
-the variable that stands for the instance.
+A bound under a discharge is a fact about an instance of its holder, which compaction reads as
+[An edge through a discharge is a fact about an instance](#an-edge-through-a-discharge-is-a-fact-about-an-instance)
+states.
 
 Bound eligibility depends on the holder's own content and the bound's holder substitution.
 The graph is fixed during a compaction walk, so `CompactState::own_bounds` caches this decision
@@ -2746,6 +2743,52 @@ eligible bound under their own accumulated substitution. A later walk checks eli
 composite at refinement leaves. `RefinementScope` then closes references against the functions
 enclosing that position. Identity transport preserves an unchanged predicate.
 
+#### An edge through a discharge is a fact about an instance
+
+An edge `𝐿‹ℓ› <: 𝑉‹σ›` states `𝐿[ℓ] <: 𝑉[σ]`, a fact about the instance `𝑉[σ]`, where an entry of
+`σ` other than a rename acts on `𝑉` (`Subst::states_an_instance_of`): a discharge or join of a
+binder in `𝑉`'s telescope, a discharge of a witness `𝑉` may name, or an elimination of the sum `𝑉`
+may resolve to. The same holds for an upper edge. A rename only respells `𝑉`. The instance's
+context (`Subst::instance_context`) is `𝑉`'s telescope with `σ`'s binders removed and the names
+their images read added, as a suspension's telescope is
+([A substitution reaching a variable suspends on it](#a-substitution-reaching-a-variable-suspends-on-it)).
+The witnesses it may name are those `𝑉` may name that `σ` does not map, and those `σ`'s witness
+half puts in. Each reader of a variable's bounds treats such an edge as follows:
+
+- **Closure** uses it like any other edge. Substitution preserves subtyping, so `𝐿 <: 𝑉` and
+  `𝑉[σ] <: 𝑈` give `𝐿[σ] <: 𝑈`, and two instances meet at a common instance where one exists
+  ([Native bound edges and closure](#native-bound-edges-and-closure)). The edge is recorded on `𝑉`,
+  so a bound that reaches `𝑉` later closes against it.
+- **The record-time scope check** reads the bound's names in the edge's frame
+  (`Bound::content_names`) against the instance's context (`Bound::scope_gaps`). The readers that
+  measure a bound's gaps before it is recorded read them the same way: `codomain_binder_gap`,
+  `param_reads_binder`, and `crossed_codomain_binders` (`Bound::reachable_gaps`). The witness half
+  of the check runs only under `debug_assertions`.
+- **Compaction** reads it as `𝑉`'s own content only where `𝑉[σ]` is `𝑉` on it. Its content, read
+  back into `𝑉`'s frame, names nothing outside `𝑉`'s telescope: its own names
+  (`Bound::rendered_names`) and what each variable it holds reads (`ContentWalk::reads_of`), less
+  the names a function type in the content binds around that variable. And `𝑉`'s own content does
+  not name what `σ` replaces: `content_mentions` walks `𝑉`'s own bounds and maps the queried names
+  back through each bound's rendering substitution. It applies nothing, so it mints no
+  suspension. An elimination
+  ([An elimination reads a sum through a term](#an-elimination-reads-a-sum-through-a-term)) acts
+  on `𝑉` unless `𝑉`'s funkind settled plain. A fact about `𝑉[σ]` that compaction does not read
+  stays out of `𝑉`'s answer and reaches the variable that stands for the instance.
+- **The domain join** over `𝑉`'s lower bounds (`distinct_data_domains`) compares two collections
+  where they bound one type: both on `𝑉`, both on one instance, or one on `𝑉` and one on an
+  instance, with the instance's substitution applied to the first's domain. Collections on two
+  different instances bound two types and do not conflict.
+
+No reader treats a discharge as a rename. Inverting `[𝑥 ↦ 𝑦]` restates a fact at the value `𝑦`
+takes as a fact at every value of `𝑥`. It also gives the renamed occurrence the type it had as
+`𝑦` (`Mapping::as_expr`), where a call's argument carries a witness binder the parameter's type
+does not.
+
+One program breaks this today: a join of a family parameter's values at two keys,
+`sum(g(a) if c else g(b))`, records a fact about the instance at `a` on the instance at `b`, and
+the record-time check panics on it (`a_join_of_a_family_parameter_s_values_at_two_keys`, in
+`tests/it/compilation_pipeline/family_parameters.rs`).
+
 #### Discharge is application
 
 A discharge-bearing bound represents applying a dependent type to a term argument. Its substitution
@@ -2753,9 +2796,8 @@ domain accounts for names permitted in the stored type before that application i
 `Subst::invert` does not invert a discharge; it accepts only injective rename mappings.
 
 Pi indices do not eliminate every name-based transport operation. Live bounds still name
-telescope entries, and the closure bridge still uses `Subst::aligned` and the restricted
-`licensed_correspondence_view` where appropriate. The cases and failure mode are specified under
-[Native bound edges and closure](#native-bound-edges-and-closure).
+telescope entries, and the closure bridge still uses `Subst::aligned`. The cases and failure mode
+are specified under [Native bound edges and closure](#native-bound-edges-and-closure).
 
 #### A substitution reaching a variable suspends on it
 
@@ -2839,9 +2881,12 @@ Two checks hold it, because no single point sees the whole of what a variable re
 - **At record time**, `bound_scope_gaps` reads a bound as its edge leaves it: each free term name
   of the bound's type, with a name the edge discharges replaced by its term's names and one it
   renames by the target (`Bound::rendered_names`). Every name read that way must be in the
-  holder's telescope. `enforce_bound_scope` panics on a gap in every build, naming the holder,
-  bound side, and escaping reference. A bound's type can hold variables whose content is not
-  known yet, so this sees the names the bound states, not what those variables bring.
+  holder's telescope. A bound on an instance of its holder is read against the instance's
+  context instead
+  ([An edge through a discharge is a fact about an instance](#an-edge-through-a-discharge-is-a-fact-about-an-instance)).
+  `enforce_bound_scope` panics on a gap in every build, naming the holder, bound side, and
+  escaping reference. A bound's type can hold variables whose content is not known yet, so this
+  sees the names the bound states, not what those variables bring.
 - **At resolution**, a debug build checks the type each variable resolves to against its
   telescope (`assert_resolves_in_scope`).
 
@@ -3712,13 +3757,12 @@ projections through different binders that each discharge to one term are then o
 A reference must remain under a binder that classifies it. A sum binds its witnesses within its
 own type and nowhere else, so a node's type names only witnesses its own sums bind
 ([Every stored type is well-scoped](ir.md#every-stored-type-is-well-scoped)). Reference equality
-alone does not check this: a free ID compares equal to itself. `check_scope_valid` checks witness references
-in node types after coalescing and returns `ScopeViolation` in every build. Bound recording's
-`enforce_bound_scope` checks term names only, not witnesses. The debug-only
-`debug_assert_no_free_witness` also checks boundaries after inference, lambda elimination
-and planning, including type
-slots inside refinement predicates. `CCL_SHOW_BINDERS=1` includes witness IDs in rendered
-types; otherwise references render as `σ`.
+alone does not check this: a free ID compares equal to itself. `check_scope_valid` checks witness
+references in node types after coalescing and returns `ScopeViolation` in every build. Bound
+recording's `enforce_bound_scope` checks term names in every build and witnesses only under
+`debug_assertions`. The debug-only `debug_assert_no_free_witness` also checks boundaries after
+inference, lambda elimination and planning, including type slots inside refinement predicates.
+`CCL_SHOW_BINDERS=1` includes witness IDs in rendered types; otherwise references render as `σ`.
 
 Substitution must preserve the receiving position's witness names. For example,
 `at_own_witnesses` in `src/ccl/subst.rs` aligns the domain of a recomputed composition

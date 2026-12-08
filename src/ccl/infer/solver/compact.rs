@@ -614,8 +614,7 @@ fn own_bounds(solver: &mut Solver, v: &crate::ccl::infer_var::InferVar) -> Vec<O
     };
     let mut out = Vec::new();
     for b in lower.iter().chain(upper.iter()) {
-        let (_, discharged) = b.self_subst.split_renames();
-        if !discharged.acting_on(solver, v).is_id() {
+        if b.self_subst.states_an_instance_of(solver, v) {
             continue;
         }
         let mut reached = Vec::new();
@@ -4635,29 +4634,53 @@ fn expand_variable(
     // pass)").
     let opposite_bounds = Rc::clone(if pol { s.upper() } else { s.lower() });
     let type_kinds = s.type_kinds.clone();
-    // **A bound under a discharge states a fact about an instance.** `𝐿 <: 𝑉‹[𝑘 ↦ 𝑎]›` is a
-    // fact about `𝑉[𝑘 ↦ 𝑎]`, already checked at the edge that recorded it, and it is a
-    // fact about `𝑉` exactly where the discharge leaves `𝑉`'s content unchanged: where
-    // the binder is outside `𝑉`'s scope, or `𝑉`'s own content does not name it
-    // ([`content_mentions`]). Elsewhere it stays out of `𝑉`'s answer; the variable that
-    // stands for the instance reads it.
+    // **A bound on an instance states a fact about the instance.** `𝐿 <: 𝑉‹[𝑘 ↦ 𝑎]›` is a fact
+    // about `𝑉[𝑘 ↦ 𝑎]`, already checked at the edge that recorded it. It is a fact about `𝑉`
+    // exactly where the instance is `𝑉` on this bound: where its content names nothing outside
+    // `𝑉`'s telescope, and where `𝑉`'s own content does not name what the instance replaces
+    // ([`content_mentions`]). Elsewhere it stays out of `𝑉`'s answer; the variable that stands for
+    // the instance reads it.
     let holder = solver.lookup(&uid);
     let own_content = Rc::clone(&st.own_content);
     let renders_as_own = |solver: &mut Solver, b: &crate::ccl::Bound| -> bool {
-        if b.self_subst.invert().is_some() {
-            return true;
-        }
         let Some(v) = holder.as_ref() else {
             return true;
         };
-        let (_, discharged) = b.self_subst.split_renames();
-        let acting = discharged.acting_on(solver, v);
-        if acting.is_id() {
+        if !b.self_subst.states_an_instance_of(solver, v) {
             return true;
         }
+        let acting = b
+            .self_subst
+            .split_renames()
+            .1
+            .acting_on(solver, v)
+            .into_owned();
         // An elimination acts on `𝑉` exactly where `𝑉` is a sum, which its kind says once
         // the graph is closed: on a plain collection it eliminates nothing.
         if acting.eliminates_top() && !matches!(v.fun_kind().resolved_in(solver), KindPin::Plain) {
+            return false;
+        }
+        if !acting.maps_a_binder_or_witness() {
+            return !content_mentions(solver, v, &acting, &mut own_content.borrow_mut());
+        }
+        // The content's names in `𝑉`'s frame ([`crate::ccl::Bound::rendered_names`]): its own,
+        // and what each variable it holds reads, less the names a function type around that
+        // variable inside the content binds.
+        let mut names = b.rendered_names(solver);
+        let mut held = Vec::new();
+        b.ty.walk_infer_vars_under_binders(&mut |u, bound| {
+            held.push((Rc::clone(u), bound.to_vec()))
+        });
+        if !held.is_empty() {
+            let render = b.render_subst(solver);
+            for (u, bound) in &held {
+                let reads = own_content.borrow_mut().reads_of(solver, u);
+                names.extend(
+                    render.names_after(reads.names.iter().filter(|n| !bound.contains(n)).cloned()),
+                );
+            }
+        }
+        if !names.iter().all(|n| v.telescope.contains(n)) {
             return false;
         }
         !content_mentions(solver, v, &acting, &mut own_content.borrow_mut())
@@ -6784,5 +6807,78 @@ mod refinement_slot_tests {
             ..CompactType::value()
         };
         assert!(!refinement_slot_present(&outer));
+    }
+}
+
+#[cfg(test)]
+mod instance_bound_tests {
+    use super::*;
+    use crate::ccl::infer::solver::coalesce_compact;
+    use crate::ccl::infer::solver::test_helpers::dep_pred;
+    use crate::ccl::infer_var::{Bound, InferVar, Telescope};
+    use crate::ccl::{Lit, Refinement, TypedExpr};
+
+    fn resolve(solver: &mut Solver, v: &Rc<InferVar>) -> String {
+        let graph = compact_type(solver, &Type::Infer(Rc::clone(v)));
+        match coalesce_compact(solver, &graph) {
+            Ok(t) => t.to_string(),
+            Err(e) => format!("coalesce error: {e:?}"),
+        }
+    }
+
+    /// A bound on an instance is its holder's own when its content, read back through the
+    /// holder side's renames, names only the holder's binders: `{Int | __elem == k}` under
+    /// `[j → k, x ↦ 0]` is the holder's `{Int | __elem == j}`.
+    #[test]
+    fn an_instance_bound_under_a_rename_is_the_holder_s_own() {
+        let solver = &mut Solver::new();
+        let (j, k, x) = (Name::raw("j"), Name::raw("k"), Name::raw("x"));
+        let v = InferVar::fresh_in(
+            solver,
+            0,
+            &Telescope::empty().extended(j.clone()).extended(x.clone()),
+        );
+        let holder_side = Subst::then(
+            solver,
+            &Subst::rename(j, k),
+            &Subst::discharge(x, TypedExpr::lit(Lit::Int(0))),
+        );
+        let bound = Bound::edge(
+            solver,
+            holder_side,
+            Type::refined_one(Type::Base(BaseType::Int), Refinement::born(dep_pred("k"))),
+            Subst::id(),
+        );
+        v.bounds_mut(solver).lower_mut().push(bound);
+        let resolved = resolve(solver, &v);
+        assert!(resolved.contains("== j"), "{resolved}");
+    }
+
+    /// A name a function type inside an instance bound binds is not a name the bound reads from
+    /// outside: `(k: Int) ⇒ ?c` with `?c :> {Int | __elem == k}` under `[x ↦ 0]` is the holder's
+    /// own.
+    #[test]
+    fn an_instance_bound_s_dependent_function_is_the_holder_s_own() {
+        let solver = &mut Solver::new();
+        let (k, x) = (Name::raw("k"), Name::raw("x"));
+        let v = InferVar::fresh_in(solver, 0, &Telescope::empty().extended(x.clone()));
+        let codomain = InferVar::fresh_in(solver, 0, &Telescope::empty().extended(k.clone()));
+        codomain
+            .bounds_mut(solver)
+            .lower_mut()
+            .push(Bound::conc(Type::refined_one(
+                Type::Base(BaseType::Int),
+                Refinement::born(dep_pred("k")),
+            )));
+        let f = Type::pi(k, Type::Base(BaseType::Int), Type::Infer(codomain));
+        let bound = Bound::edge(
+            solver,
+            Subst::discharge(x, TypedExpr::lit(Lit::Int(0))),
+            f,
+            Subst::id(),
+        );
+        v.bounds_mut(solver).lower_mut().push(bound);
+        let resolved = resolve(solver, &v);
+        assert!(resolved.contains("__elem =="), "{resolved}");
     }
 }
