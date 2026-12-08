@@ -1173,9 +1173,10 @@ A mode (`Transport`) decides what stands for each variable, name and held term. 
 (`Copying`) copies each handle above the cutoff by the rule above, renames the binders its
 definition binds, and reads no side. Extrusion (`Extruding`) relates each variable deeper than its
 target to its proxy there on the position's side (`proxy_of`) and keeps every name, since a proxy
-is its original read at a shallower level. Both modes reach a type through `freshen_level`, so
-both walk a refinement's predicate, a projection's term and a known capability set's raised types
-and requirements. The walk carries a capability set the same way in both modes
+is its original read at a shallower level. Freshening copies the held terms' solver state for each
+use. Extrusion checks the bound's level and keeps the same predicate and projection expressions.
+Their expression types describe values in their original scope. Both modes walk a known capability
+set's raised types and requirements. The walk carries a capability set the same way in both modes
 (`transport_capabilities`): a raised type at the set's side, since `Raise` is covariant, and a trait
 requirement's types on both sides. A mode decides only what stands for a capability variable, for
 an ordering requirement, which it copies or keeps whole, and for a raised exception at its new

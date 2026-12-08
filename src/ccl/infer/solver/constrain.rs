@@ -3491,11 +3491,14 @@ impl Transport for Extruding {
         true
     }
 
-    // What a type holds is read where a copy reads it ([`super::scheme`]'s `freshen_level`): a
-    // refinement's predicate and a projection's term hold type slots whose variables stand where
-    // the type does.
+    fn copies_held_terms(&self) -> bool {
+        false
+    }
+
+    // A predicate or projection is a value read in its original scope. Its expression slots
+    // do not set the level of a bound carrying that value.
     fn reaches(&mut self, solver: &mut Solver, ty: &Type) -> bool {
-        super::scheme::freshen_level(solver, ty) > self.level
+        type_level(solver, ty) > self.level
     }
 
     fn var(&mut self, solver: &mut Solver, v: &Rc<InferVar>, side: Side) -> Type {
