@@ -1019,6 +1019,17 @@ holds the rows covered by a release that still waits for the pass. The run's obs
 committer's refusal, and a quiescent run waits while a commit or a pass is pending
 (`DurableRun::settling`) instead of reporting a pipeline that may finish.
 
+The CLI starts or resumes a run with `cambra --durable FILE program.cambra`. It refuses a program
+that reads `stdin()` because each process numbers its lines from zero. The CLI currently accepts
+`std::http::serve`, `time::now()` and `random::next()` without recording their observations. After
+a restart a new HTTP request can take a position the previous process already released, and a
+fresh clock or random reading can change an answer the program already printed. Recovery requires
+preserving their observations across processes ([The observation log](#the-observation-log)).
+
+Resume a checkpoint with the same compiler build. The CLI checks the program text and checkpoint
+format. Breaker records also carry their kind, tiling and input roles, but another compiler build
+can place two breakers with those same properties in a different order.
+
 ##### The committer and the storage
 
 The run writes its records through a `CheckpointCommitter`. The committer takes records in batches,
@@ -1230,7 +1241,9 @@ store keeps each key's carry source. A row an input deleted is stated complete o
 input's answer, so a consumer's release names it (`compact_answer`). A non-breaker's release from
 state it built on a pull has no record: a `Converse` group by value. A recovered holder can
 therefore keep a region its gate passed on before the crash, until a later release covers it. A
-`Converse` releases such a region again at its first release after a pull that reads it.
+`Converse` releases such a region again at its first release after a pull that reads it. The module
+documentation of `src/interpreter/durability/mod.rs` names a run where no breaker's or root's
+release covers a `Converse` release.
 
 A breaker's record can be older than its reader's, since each breaker's record is copied on its own.
 A `RekeySorted` recovered from such a record reads a row again under a key that its reader's
@@ -1267,6 +1280,17 @@ prefix of the queue seen there. With one worker the steps repeat, and
 step with a different queue or finish before that step. With every row in one pull, a retaining
 source and one worker, the test also copies a redb file while the committer is quiet and starts
 a fresh run over the copy.
+
+The command-line test (`tests/it/durable_cli.rs`) runs each program as its own process,
+`cambra --durable=FILE`, which aborts after `CAMBRA_ABORT_AFTER_POINTS` abort points
+(`durability::abort_point`). An abort point is a package's acknowledgement or a pipeline's finish,
+on any worker, including a worker running the body of a loop over a literal list. A second process
+over the same file recovers the run and must print the answer of an uncrashed run, and print
+nothing where an earlier process recorded sending it. The default suite
+tries the early abort points at one worker and at four, and one deterministic case recovers from a
+transaction's committed record before the answer. `CAMBRA_EVERY_CRASH_POINT=1` tries every early
+point rather than a sample, and the ignored `a_crash_at_every_step_recovers_the_answer` tries every
+point through each run's end.
 
 
 ### Sinks persist their release

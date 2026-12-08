@@ -39,6 +39,7 @@ pub(crate) mod outside;
 mod plan;
 mod workers;
 
+pub(crate) use plan::run_program_durably;
 pub use plan::{
     Ended, Planned, Refused, Run, RunObserver, Targets, run_program, run_program_into,
     run_program_polling, run_program_with_workers,
@@ -1262,6 +1263,8 @@ impl Dispatcher {
             return;
         }
         let p = package.pipeline.0;
+        #[cfg(debug_assertions)]
+        crate::interpreter::durability::abort_point::pass();
         let state = self.state(package.pipeline);
         let mut acknowledged = 0;
         let freed_head = state.queue.acknowledge(&package, || {
@@ -1414,6 +1417,8 @@ impl Dispatcher {
         }
         self.unfinished.fetch_sub(1, Ordering::AcqRel);
         self.advance();
+        #[cfg(debug_assertions)]
+        crate::interpreter::durability::abort_point::pass();
     }
 
     /// Every pipeline with a claim in flight, and what the claim took: a package no acknowledgement

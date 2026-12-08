@@ -177,6 +177,82 @@ fn run_into(
     main: Arc<dyn DataSink>,
     on_idle: &mut dyn FnMut(),
 ) -> Result<Vec<Planned>, Refused> {
+    run_outputs(program, main, |targets| {
+        run_targets(targets, morsel_rows, workers, &mut Idle(on_idle))
+    })
+}
+
+/// [`run_program_into`] as a durable run over `committer`, whose storage holds the checkpoints of
+/// the program whose text digests to `text`. The run restores the graph from the storage's records,
+/// goes on from there, and writes each breaker's record as its operations end
+/// (`crate::interpreter::durability`). The commit thread passes on what each commit makes durable.
+///
+/// # Errors
+///
+/// Where the committer refuses the run (another program) or a write during it, and where
+/// the run itself is refused.
+pub(crate) fn run_program_durably(
+    program: &mut CompiledProgram,
+    morsel_rows: usize,
+    main: Arc<dyn DataSink>,
+    committer: Arc<crate::interpreter::durability::CheckpointCommitter>,
+    text: u64,
+    on_idle: &mut dyn FnMut(),
+) -> Result<Vec<Planned>, Refused> {
+    let planned = run_outputs(program, main, |targets| {
+        let roots: Vec<_> = targets.iter().map(|(slot, ..)| slot.clone()).collect();
+        let durable_run =
+            crate::interpreter::durability::DurableRun::start(committer.clone(), text, &roots)
+                .map_err(|refused| {
+                    Refused(format!("the checkpoint storage refuses the run: {refused}"))
+                })?;
+        let mut observer = Durable {
+            durable_run,
+            on_idle,
+        };
+        run_targets(targets, morsel_rows, default_workers(), &mut observer)
+    })?;
+    // The run's last records, the sink's among them, are written as it ends. The process may exit
+    // once this returns, so it waits for the commit thread to make them durable.
+    committer
+        .wait_until_committed()
+        .map_err(|failed| Refused(format!("the durable run's last records failed: {failed}")))?;
+    Ok(planned)
+}
+
+/// The checkpoint committer can release a waiting pipeline or report a storage error at a
+/// drained boundary. The last write of a completed run is checked by `run_program_durably`.
+struct Durable<'a> {
+    durable_run: crate::interpreter::durability::DurableRun,
+    on_idle: &'a mut dyn FnMut(),
+}
+
+impl RunObserver for Durable<'_> {
+    fn drained(&mut self, changed: bool) -> ControlFlow<()> {
+        if !changed {
+            (self.on_idle)();
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn failure(&self) -> Option<String> {
+        self.durable_run
+            .failure()
+            .map(|why| format!("the durable run stopped: {why}"))
+    }
+
+    fn settling(&mut self) -> bool {
+        self.durable_run.settling()
+    }
+}
+
+/// Give the compiled outputs to a run that drives them to completion. The main producer returns
+/// to the program when the run ends or unwinds.
+fn run_outputs(
+    program: &mut CompiledProgram,
+    main: Arc<dyn DataSink>,
+    run: impl FnOnce(&[RunTarget]) -> Result<Ended, Refused>,
+) -> Result<Vec<Planned>, Refused> {
     // A `main` output's producer is the driver's to pull; the run takes it into a slot, as a
     // sink's sits in one, and hands it back after. A program has at most one.
     let mut taken = None;
@@ -207,16 +283,12 @@ fn run_into(
         outputs: &mut program.outputs,
         taken: taken.clone(),
     };
-    let result =
-        run_targets(&targets, morsel_rows, workers, &mut Idle(on_idle)).map(|ended| match ended {
-            Ended::Done(planned) => planned,
-            Ended::Paused(_) => unreachable!("an observer that never breaks pauses no run"),
-        });
+    let result = run(&targets);
     drop(returned);
     if let Some((at, slot)) = &taken {
         let producer = slot.write().unwrap_or_else(PoisonError::into_inner).take();
         debug_assert!(
-            result.is_err()
+            !matches!(result, Ok(Ended::Done(_)))
                 || producer
                     .as_ref()
                     .is_some_and(|producer| producer.obsolete_guard().is_universal()),
@@ -225,7 +297,9 @@ fn run_into(
         );
         program.outputs[*at].producer = producer;
     }
-    let planned = result?;
+    let Ended::Done(planned) = result? else {
+        unreachable!("a run to completion uses an observer that continues at every boundary")
+    };
     complete_sinks(&targets)?;
     Ok(planned)
 }
@@ -276,12 +350,14 @@ pub trait RunObserver {
     fn polled(&mut self) {}
     /// No package or finish is claimed and incomplete, and none is claimable. `changed` says
     /// whether the pass notified a pipeline or closed one. `Break` ends the run here.
-    ///
-    /// A durable run's observer reads the committer's refusal here (`DurableRun::failure`).
     fn drained(&mut self, changed: bool) -> ControlFlow<()>;
     /// The coordinator has released the operator after running a package or finish. Workers may
     /// still hold operators. A crash test can interrupt the run here.
     fn stepped(&mut self) {}
+    /// A failure outside a claimed package that ends the run at a drained boundary.
+    fn failure(&self) -> Option<String> {
+        None
+    }
     /// Whether the run, quiescent with no work the dispatcher hands out, may still be given some:
     /// a durable run's commit thread can pass a release on that wakes a pipeline
     /// (`DurableRun::settling`). The run then waits instead of reporting a pipeline that may
@@ -725,6 +801,16 @@ pub(super) fn worker_pool(
     workers
 }
 
+/// Start a finite source with the part of its input that its breaker still reads after recovery.
+fn start_finite_source(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: PipelineId) {
+    let mut input = None;
+    reach(pipeline, &mut |breaker, at| {
+        input = Some((breaker.input_tiling(at), breaker.input_released(at)));
+    });
+    let (input, released) = input.expect("a planned source has a breaker input");
+    dispatcher.start_source(pipeline, &input, &released);
+}
+
 fn drive(
     dispatcher: &Dispatcher,
     reach: &mut Reach<'_>,
@@ -733,24 +819,19 @@ fn drive(
 ) {
     for pipeline in 0..dispatcher.infos.len() {
         if dispatcher.is_source(PipelineId(pipeline)) {
-            let mut input = None;
-            reach(PipelineId(pipeline), &mut |breaker, at| {
-                input = Some(breaker.input_tiling(at))
-            });
-            let input = input.expect("a planned source has a breaker input");
-            dispatcher.start_source(PipelineId(pipeline), &input, &input.empty_guard());
+            start_finite_source(dispatcher, reach, PipelineId(pipeline));
         }
     }
     loop {
-        let settling = observer.settling();
-        match claim_until_quiescent(dispatcher, reach, workers, &mut || observer.stepped()) {
+        match claim_until_quiescent(dispatcher, reach, workers, observer) {
             Claimed::Done | Claimed::Failed => return,
-            Claimed::Quiescent(generation)
-                if settling || observer.settling() || dispatcher.changed_since(&generation) =>
-            {
+            Claimed::Quiescent {
+                generation,
+                settling,
+            } if settling || dispatcher.changed_since(&generation) => {
                 thread::sleep(std::time::Duration::from_millis(1));
             }
-            Claimed::Quiescent(_) => {
+            Claimed::Quiescent { .. } => {
                 panic!("a finite run reached quiescence with unfinished pipelines")
             }
         }
@@ -766,8 +847,9 @@ fn claim_until_quiescent(
     dispatcher: &Dispatcher,
     reach: &mut Reach<'_>,
     workers: &WorkerPool,
-    stepped: &mut dyn FnMut(),
+    observer: &mut dyn RunObserver,
 ) -> Claimed {
+    let was_settling = observer.settling();
     loop {
         let (next, (mut reserved, _activity)) = workers.next(dispatcher, None, &|_| true);
         let mut claim_reach = |id: PipelineId, call: &mut Call<'_>| {
@@ -780,7 +862,7 @@ fn claim_until_quiescent(
         match next {
             Next::Package(package) => {
                 workers.consume_on_coordinator(dispatcher, package, &mut claim_reach);
-                stepped();
+                observer.stepped();
             }
             Next::Finish { pipeline } => {
                 if workers.admits(pipeline) {
@@ -789,13 +871,21 @@ fn claim_until_quiescent(
                     workers.finishing(pipeline, &mut claim_reach);
                     finish_with(dispatcher, &mut claim_reach, pipeline);
                 }
-                stepped();
+                observer.stepped();
             }
             Next::Wait(generation) => {
                 // A release after this check wakes the generation sampled by the claim.
                 workers.admit_ready_inputs(dispatcher);
                 if workers.drained(dispatcher, &generation) {
-                    return Claimed::Quiescent(generation);
+                    let settling = was_settling || observer.settling();
+                    if let Some(reason) = observer.failure() {
+                        dispatcher.fail_with(reason);
+                        return Claimed::Failed;
+                    }
+                    return Claimed::Quiescent {
+                        generation,
+                        settling,
+                    };
                 }
                 dispatcher.wait(generation);
             }
@@ -812,7 +902,10 @@ enum Claimed {
     /// The run failed.
     Failed,
     /// Nothing is claimable and nothing has changed since the last claim.
-    Quiescent(Generation),
+    Quiescent {
+        generation: Generation,
+        settling: bool,
+    },
 }
 
 /// The sink consumers of a run's `targets`, which it unplaces when the run unwinds, as
@@ -1884,12 +1977,7 @@ fn drive_live(
 ) -> bool {
     for (pipeline, info) in dispatcher.infos.iter().enumerate() {
         if info.reads.is_empty() && !live.iter().any(|at| at.pipeline.0 == pipeline) {
-            let mut input = None;
-            reach(PipelineId(pipeline), &mut |breaker, at| {
-                input = Some((breaker.input_tiling(at), breaker.input_released(at)));
-            });
-            let (input, released) = input.expect("a reach calls the breaker it reaches");
-            dispatcher.start_source(PipelineId(pipeline), &input, &released);
+            start_finite_source(dispatcher, reach, PipelineId(pipeline));
         }
     }
     loop {
@@ -1914,14 +2002,15 @@ fn drive_live(
                 changed = true;
             }
         }
-        let settling = observer.settling();
-        match claim_until_quiescent(dispatcher, reach, workers, &mut || observer.stepped()) {
+        match claim_until_quiescent(dispatcher, reach, workers, observer) {
             Claimed::Done => return true,
             Claimed::Failed => return false,
-            Claimed::Quiescent(generation) => assert!(
+            Claimed::Quiescent {
+                generation,
+                settling,
+            } => assert!(
                 live.iter().any(|at| !at.closed)
                     || settling
-                    || observer.settling()
                     || dispatcher.changed_since(&generation),
                 "a run whose live pipelines have all closed has a pipeline that may finish"
             ),
@@ -1942,6 +2031,44 @@ fn drive_live(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_completed_finite_source_seeds_no_morsels_on_recovery() {
+        use crate::ccl::{
+            context::{GlobalContext, compile_program},
+            load::LoadedProgram,
+        };
+        use crate::interpreter::durability::{CheckpointCommitter, RedbStorage, TempFile};
+
+        let file = TempFile::new();
+        let run = || {
+            let mut ctx = GlobalContext::default();
+            let loaded = LoadedProgram::test("[x * 2 for x in [1, 2, 3, 4]]");
+            let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap();
+            let storage = RedbStorage::create(&file.0).unwrap();
+            let committer = Arc::new(CheckpointCommitter::new(Arc::new(storage)));
+            let before = MORSELS_SEEDED.with(Cell::get);
+            run_program_durably(
+                &mut program,
+                1,
+                Arc::new(Collected::default()),
+                committer,
+                0,
+                &mut || {},
+            )
+            .unwrap();
+            MORSELS_SEEDED.with(Cell::get) - before
+        };
+        assert!(
+            run() >= 4,
+            "the fresh run cuts a morsel for each of the four source keys"
+        );
+        assert_eq!(
+            run(),
+            0,
+            "a completed source seeds no morsels for the keys it released"
+        );
+    }
 
     #[rstest::rstest]
     #[case(1)]

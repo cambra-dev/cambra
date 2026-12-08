@@ -1382,6 +1382,12 @@ impl Checkpointed for CommitProducer {
             self.name()
         );
         let engine = engines.pop().map(|(_, engine)| engine);
+        if let Some(engine) = &engine {
+            log::debug!(
+                "restored transaction store at commit tick {}",
+                engine.watermark()
+            );
+        }
         let mut guard = self
             .state
             .lock()
