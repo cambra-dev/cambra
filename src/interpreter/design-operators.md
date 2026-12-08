@@ -1472,15 +1472,18 @@ covers its path, and the output holds only final groups, each with its terminal 
 at any enclosing level can complete the group; the whole outer collection need not be complete.
 Output levels retain their respective input completion predicates. Paths are sorted
 lexicographically to rebuild contiguous child runs, and incomparable keys at the same level cause a
-panic. An extremum group without an identity is omitted until it receives an element; completion of
-such an empty group panics. A key above the groups' level with nothing beneath it holds an empty
-collection of groups, so no accumulator's path reaches it; the output keeps it by path as a key with
-nothing beneath.
+panic. A closed group whose fold has no identity and no element panics: an extremum before its first
+element, or a `Sole` group with no member. A key above the groups' level with nothing beneath it
+holds an empty collection of groups, so no accumulator's path reaches it; the output keeps it by
+path as a key with nothing beneath.
 
-A release removes every accumulator whose complete path it covers. Unreleased ancestor keys remain
-in the output even when they no longer contain an accumulator. Input release is restated through
-the unchanged enclosing levels with `through_shared_levels`, since an output accumulator replaces
-an input collection. A universal release clears the accumulators and retained ancestor keys and
+A release removes every accumulator whose complete path it covers. An unreleased ancestor key stays
+in the output with nothing beneath once no accumulator remains beneath it. A key whose remaining
+groups all still fold is held back, as a key whose only groups fold is.
+`complete` takes the guard of the output's keys and statements and copies no accumulator, and a pull
+copies only the groups under the outermost keys it touches. Input release is restated through the
+unchanged enclosing levels with `through_shared_levels`, since an output accumulator replaces an
+input collection. A universal release clears the accumulators and retained ancestor keys and
 releases the input universally.
 
 `ExtractAggregate` emits `AggregateKind::extract` only when its input has a terminal flag and that
