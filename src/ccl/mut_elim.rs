@@ -1609,12 +1609,14 @@ pub(crate) fn view_at(e: &mut Expr, target: Type) {
 /// other mutable variable, so a write replaces the whole collection. Every phase below
 /// therefore sees one kind of `MutWrite` and needs no notion of a key.
 ///
-/// **The whole collection is what commits.** The mutable variable's collection goes to one store
-/// key, and the rewritten value reads `m`, so the mutable variable is in its writer's read
-/// footprint as well as its write set even where the source only wrote one key. Two
-/// transactions touching one map therefore conflict whatever keys they touch. Narrowing
-/// either footprint to the key is unbuilt and is scoped in
-/// `src/ccl/design/mutability.md`, "Future work".
+/// The mutable variable is one store key, and the rewritten value reads `m`, so the mutable
+/// variable is in its writer's read footprint as well as its write set even where the source only
+/// wrote one key. Two transactions touching one map therefore conflict whatever keys they touch.
+/// Narrowing either footprint to the key is unbuilt and is scoped in
+/// `src/ccl/design/mutability.md`, "Future work". A transaction commits its keyed writes rather
+/// than the collection: `crate::ccl::map_delta` recognizes the `insert` this phase builds as a
+/// keyed write and puts it into the transaction's delta of the map
+/// (`src/ccl/design/mutability.md`, "A keyed write commits its delta").
 ///
 /// Runs after inference, so it stamps the types it builds and the CHECK-mode `typecheck`
 /// behind it validates them.
@@ -1692,7 +1694,13 @@ fn rewrite_keyed_writes(expr: &mut Expr, value_tys: &HashMap<Name, Type>) {
              target is rejected before this phase"
         )
     });
-    let arg_ty = Type::Tuple(vec![map_ty.clone(), key.ty.clone(), value.ty.clone()]);
+    // A read of a mutable variable is typed at its place until a later phase resolves it to the
+    // value it holds, which is what `insert` receives.
+    let arg_ty = Type::Tuple(vec![
+        map_ty.clone(),
+        key.ty.read_value_type().clone(),
+        value.ty.read_value_type().clone(),
+    ]);
     let mut arg = Expr::tuple(vec![
         tvar(name, map_ty.clone()),
         *key,
@@ -2947,6 +2955,14 @@ impl Declared {
         Declared(tys)
     }
 
+    /// These declarations and `parts`, variables the tree does not declare: the parts of the
+    /// maps a transaction keeps a delta of (`crate::ccl::map_delta`).
+    pub(crate) fn with(&self, parts: Vec<(Name, Type)>) -> Self {
+        let mut declared = self.0.clone();
+        declared.extend(parts);
+        Declared(declared)
+    }
+
     /// Record `to` as the variable `from` advanced to, which later writes name.
     pub(crate) fn advance(&mut self, from: &Name, to: &Name) {
         let ty = self.value_ty(from).clone();
@@ -3469,6 +3485,9 @@ pub(crate) struct WriterWalk<'a> {
     named_at: HashMap<Name, NodeId>,
     /// Each mutable variable's value type, which an inner loop's fold reads.
     declared: &'a Declared,
+    /// The map variables the block keeps deltas of. The decision states each one's write
+    /// from its parts ([`body`](Self::body)).
+    deltas: &'a [crate::ccl::map_delta::DeltaVars],
 }
 
 impl<'a> WriterWalk<'a> {
@@ -3490,7 +3509,14 @@ impl<'a> WriterWalk<'a> {
             channels: HashSet::new(),
             named_at: HashMap::new(),
             declared,
+            deltas: &[],
         }
+    }
+
+    /// This walk, over a block that keeps `deltas` ([`crate::ccl::map_delta`]).
+    pub(crate) fn keeping_deltas(mut self, deltas: &'a [crate::ccl::map_delta::DeltaVars]) -> Self {
+        self.deltas = deltas;
+        self
     }
 
     /// Walk `block`, a chain of statements, keeping its bindings in `kept`.
@@ -4384,13 +4410,27 @@ impl<'a> WriterWalk<'a> {
                     let unit = unit_expr();
                     return (name.field_key(), unit, bool_lit(false), declared.clone());
                 };
-                let value = self
-                    .env
-                    .get(name)
-                    .map(Duplicate::duplicate)
-                    .unwrap_or_else(|| {
-                        panic!("writer walk: `{name}`, which the writer writes, holds no value")
-                    });
+                let held = |name: &Name| {
+                    self.env
+                        .get(name)
+                        .map(Duplicate::duplicate)
+                        .unwrap_or_else(|| {
+                            panic!("writer walk: `{name}`, which the writer writes, holds no value")
+                        })
+                };
+                // A delta fires on every path, with parts that are empty where the variable's
+                // write does not fire (`crate::ccl::map_delta::DeltaVars::decided`).
+                let (value, fire) = match self.deltas.iter().find(|d| d.var == *name) {
+                    Some(d) => {
+                        debug_assert!(
+                            !self.held_as_taps.contains(name),
+                            "a delta's variable is read, so a snapshot stands in for it"
+                        );
+                        let parts = [&d.snapshot, &d.over, &d.puts].map(held);
+                        (d.decided(fire.duplicate(), parts), bool_lit(true))
+                    }
+                    None => (held(name), fire.duplicate()),
+                };
                 // A tap holds the written value where the write fires, which is where its
                 // projection is read.
                 let value = if self.held_as_taps.contains(name) {
@@ -4402,7 +4442,7 @@ impl<'a> WriterWalk<'a> {
                 } else {
                     value
                 };
-                (name.field_key(), value, fire.duplicate(), declared.clone())
+                (name.field_key(), value, fire, declared.clone())
             })
             .collect();
         let taps: Vec<(Label, FeedValue, Expr)> = self

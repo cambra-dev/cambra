@@ -59,6 +59,9 @@ pub const F_WRITE_TARGETS: Label = Label::fixed("write_targets");
 /// `{writes, __to_<defer>*}` decision, applied to the mutable variable snapshot at the
 /// commit time. Recognition lifts the writer body out of it.
 pub const F_DECISION: Label = Label::fixed("decision");
+/// The field of a transaction's commit record naming the write keys its writer keeps a delta of
+/// ([`WriterSite::delta_keys`]). A record holds it only where that set is not empty.
+pub const F_DELTA_TARGETS: Label = Label::fixed("delta_targets");
 /// The `write` field of a **per-key commit view** — the value a site's transaction writes
 /// to one mutable variable key (``decision ▷ .writes ▷ .k ▷ variant_project(`fired)``). A
 /// key's history binding searches the `⧺`-merged per-key views of every site writing it:
@@ -1805,6 +1808,7 @@ impl Duplicate for WriterSite {
                 .iter()
                 .map(|(b, l)| (b.copied(ids), l.clone()))
                 .collect(),
+            delta_keys: self.delta_keys.clone(),
         }
     }
 }
@@ -3778,6 +3782,10 @@ pub struct WriterSite {
     /// another block's value"). Its value at an item is final at that writer's commit for the
     /// item. Empty for every other writer.
     pub fed_back: Vec<(TypedBinding, Label)>,
+    /// The write keys the writer keeps a delta of: maps it writes by key, whose write in
+    /// [`Self::body`] is the delta's patch (`src/ccl/design/mutability.md`, "A keyed write
+    /// commits its delta"). Empty for every other writer.
+    pub delta_keys: Vec<Name>,
 }
 
 /// A single branch in a [`TypedExprNode::Case`] expression.

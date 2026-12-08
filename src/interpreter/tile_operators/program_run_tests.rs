@@ -3953,6 +3953,36 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
             pool := pool + y
     await_final(pool)
 "}, "100")]
+// A keyed write commits its delta, the puts alone, and a recovered store rebuilds every value
+// from the stored deltas (`src/ccl/design/mutability.md`, "A keyed write commits its delta").
+#[case::map_delta_recovery(indoc! {"
+    balances: Mut(Map(Int, Int), Txn) := box(map([(0, 99), (1, 0)]))
+    for k in source1():
+        with begin():
+            balances[k] := k * 100
+    await_final(balances)
+"}, "[0: 99, 1: 100, 2: 200, 3: 300, 4: 400, 5: 500]")]
+#[case::computed_map_delta_recovery(indoc! {"
+    balances: Mut(Map(Int, Int), Txn) := box(map([(0, 99), (1, 0)]))
+    count: Mut(Int, Txn) := 0
+    for k in source1():
+        with begin():
+            count := count + 1
+            if k > 1:
+                balances[k] := k
+            balances[1] := count * 100
+    await_final(balances)
+"}, "[0: 99, 1: 500, 2: 2, 3: 3, 4: 4, 5: 5]")]
+// A whole write replaces the map, and the deltas after it apply to the replacement.
+#[case::map_overwrite_delta_recovery(indoc! {"
+    balances: Mut(Map(Int, Int), Txn) := box(map([(0, 99), (1, 0)]))
+    for k in source1():
+        with begin():
+            if k == 3:
+                balances := box(map([(7, 70)]))
+            balances[k] := k
+    await_final(balances)
+"}, "[3: 3, 4: 4, 5: 5, 7: 70]")]
 #[case::a_second_writer_that_never_writes(indoc! {"
     pool: Mut(Int, Txn) := 100
     for x in source1():

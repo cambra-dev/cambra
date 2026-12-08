@@ -1179,10 +1179,15 @@ stores:
   the engine tree, the transaction store's one store at the empty path and an induction store's
   store per row, holds a part for its seed and a part for its decided frontier under its row path.
   Under its row path and a position, it holds a part for each position that is in its domain or at
-  which it keeps a change: whether the position is in the domain, and the changes there. A commit or
-  a step changes the store's frontier part and the part at its position. Only the store's opening
-  writes its seed part, so a decision does not copy the seed again. A reclaim changes the part at
-  each reclaimed position that still holds a carry source and drops the rest. A row the release names
+  which it keeps a change: whether the position is in the domain, and the changes there. A change is
+  a whole value or a delta (`StoredChange`), so the part at a transaction that wrote a map by key
+  holds the keys it wrote and not the map
+  ([A change is a whole value or a delta](../src/interpreter/design-operators.md#a-change-is-a-whole-value-or-a-delta)).
+  A commit or a step changes the store's frontier part and the part at its position. Only the
+  store's opening writes its seed part, so a decision does not copy the seed again. A reclaim changes
+  the part at each reclaimed position that still holds a carry source and drops the rest. It also
+  changes the part at the first position above the reclaim where that position's delta absorbs the
+  changes the reclaim drops. A row the release names
   whole drops every part of its store. The unkeyed part holds the rest of the store's state, which
   changes at nearly every step, so every copy rewrites it. That rest grows with the writers and the
   levels, not with the keys or the positions: per writer its stale item, its last commit, how far

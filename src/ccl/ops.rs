@@ -500,6 +500,17 @@ pub enum Builtin {
     /// therefore decided as `UIntRanges`, while zero rows witness no kind at all. A
     /// type-kind variable retires this term.
     EmptyMap,
+    /// `empty_map_value : 𝑀`, where `𝑀` is `Σ (𝐷 : SubtypesOf(𝐾)). 𝐷 ⤇ 𝑉` — the map with no
+    /// entries as one value, where [`Self::EmptyMap`] is the collection a reader iterates. It is
+    /// the initial `puts` of a map a transaction keeps a delta of (`crate::ccl::map_delta`),
+    /// which only map operands read (`insert`, `lookup?`, `map_patch`), one value per row, in
+    /// every position the rewrite builds and the planner moves it to: under `const`, as a
+    /// partially applied lookup's collection, or in a tuple of operands. Op-conversion compiles
+    /// it to a cell holding the empty bindings table.
+    ///
+    /// Minted after inference, so it carries no [`crate::ccl::infer::OperatorSchemes`] scheme:
+    /// its type is stamped on the node.
+    EmptyMapValue,
     /// `curry : ((A, B) → C) → (A → (B → C))`.
     Curry,
     /// `curry_over : (𝐹 : (𝑥 : 𝐴) ⇒ (𝐷(𝑥) ⤇ 𝐷(𝑥)), ((𝑥 : 𝐴) × 𝐷(𝑥)) ⇒ 𝑉) ⇒ ((𝑥 : 𝐴) ⇒
@@ -895,7 +906,8 @@ pub enum Builtin {
     ///
     /// This is what a keyed write `m[k] := v` denotes; the mutable variable's history stays
     /// `Txn ⇒ Map(𝐾, 𝑉)` under the overwrite law and the value written is the whole
-    /// collection ([`crate::ccl::mut_elim::desugar_keyed_writes`]).
+    /// collection ([`crate::ccl::mut_elim::desugar_keyed_writes`]). Inside a transaction the
+    /// write inserts into the map's delta instead ([`Self::MapPatch`]).
     ///
     /// The result's key domain is the argument's with `𝐾`'s key adjoined — the same domain
     /// where the key was already present, which is the read-modify-write shape. Both are
@@ -908,6 +920,22 @@ pub enum Builtin {
     /// stamped on the node at emission and the post-phase CHECK-mode `typecheck`
     /// validates it directly, as [`Self::BeginTxn`]'s is.
     Insert,
+    /// ``map_patch : (𝑀, {`fired{𝑀} | `idle}, 𝑀) ⇒ 𝑀``, where `𝑀` is
+    /// `Σ (𝐷 : SubtypesOf(𝐾)). 𝐷 ⤇ 𝑉`. `(base, over, puts) ▷ map_patch` starts from `over`'s
+    /// map where `over` is `` `fired `` and from `base` where it is `` `idle ``, then writes
+    /// each binding of `puts` into it in `puts`' order, as [`Self::Insert`] writes one. A key
+    /// the map holds keeps its position, and a new key appends.
+    ///
+    /// It is the whole value of a map that a transaction keeps a delta of: the snapshot, the
+    /// map a whole write replaced it with, and the keyed writes since. A decision states such
+    /// a variable's write as this application, and op-conversion commits the `over` and `puts`
+    /// operands without applying them (`src/ccl/design/mutability.md`, "A keyed write commits
+    /// its delta").
+    ///
+    /// Applied as a tupled argument, the convention [`Self::Insert`] shares. Minted after
+    /// inference by `transact_phase`, so it carries no [`crate::ccl::infer::OperatorSchemes`]
+    /// scheme: its type is stamped on the node.
+    MapPatch,
     /// ``variant_is(c) : Union({cᵢ: Pᵢ}) ⇒ Bool`` — whether a union value carries
     /// the arm named `c`. **Total** where [`Self::VariantProject`] restricts:
     /// every position of the scrutinee's domain gets an answer, `true` on the
@@ -1091,6 +1119,7 @@ impl Builtin {
             Self::Box => "box",
             Self::Unbox => "unbox",
             Self::EmptyMap => "empty_map",
+            Self::EmptyMapValue => "empty_map_value",
             Self::Curry => "curry",
             Self::CurryOver => "curry_over",
             Self::StrengthOver => "strength_over",
@@ -1129,6 +1158,7 @@ impl Builtin {
             Self::CollectionContains => "collection_contains",
             Self::LookupChecked => "lookup?",
             Self::Insert => "insert",
+            Self::MapPatch => "map_patch",
             Self::VariantIs(_) => "variant_is",
             Self::IntToUint => "int_to_uint",
             Self::IntEqUint => "int_eq_uint",

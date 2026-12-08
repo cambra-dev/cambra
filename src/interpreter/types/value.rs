@@ -35,6 +35,11 @@ pub enum FunctionDef {
     /// where it was absent. Applied to a `Records` column of the tupled argument
     /// ([`crate::ccl::Builtin::Insert`]), pointwise: one map in, one map out.
     Insert,
+    /// `map_patch(base, over, puts)` — `over`'s map where it is `` `fired `` and `base` where it
+    /// is `` `idle ``, with every binding of `puts` inserted in order
+    /// ([`crate::ccl::Builtin::MapPatch`]). Pointwise over the tupled argument, as
+    /// [`Self::Insert`] is.
+    MapPatch,
 }
 
 /// A record's field names in the order its values compare and its rows enumerate: a tuple's,
@@ -171,7 +176,7 @@ impl FunctionDef {
                     };
                 }
             }
-            Self::Insert => {
+            Self::Insert | Self::MapPatch => {
                 let operands = [tuple_field(0), tuple_field(1), tuple_field(2)];
                 for (row, present) in keep.iter_mut().enumerate() {
                     *present = operands.iter().enumerate().all(|(i, field)| {
@@ -225,6 +230,21 @@ impl FunctionDef {
                         .collect(),
                 ))
             }
+            (FunctionDef::MapPatch, Tile::Record { mut fields, .. }) => {
+                let mut operand = |i: usize| {
+                    materialize_collections(
+                        fields
+                            .remove(&tuple_field(i))
+                            .unwrap_or_else(|| panic!("map_patch: no operand {i}")),
+                    )
+                };
+                let (bases, overs, puts) = (operand(0), operand(1), operand(2));
+                Tile::Scalar(ColumnValue::Variants(
+                    (0..bases.len())
+                        .map(|i| map_patch(bases.index_at(i), overs.index_at(i), puts.index_at(i)))
+                        .collect(),
+                ))
+            }
             _ => panic!("Invalid function application"),
         }
     }
@@ -233,13 +253,38 @@ impl FunctionDef {
     /// a level — which a column has nowhere to put, so [`Self::apply`] cannot be handed one.
     /// `argument_extent` is the argument's extent, which types the written values.
     ///
-    /// Only [`Self::Insert`] has a level-shaped argument: a keyed write's collection operand
-    /// reaches it opened when the store read that produced it was. The rest read columns,
-    /// and a level arriving at one is a defect rather than a case to cover.
+    /// Only [`Self::Insert`] and [`Self::MapPatch`] take a level-shaped argument: a keyed
+    /// write's collection operand reaches it opened when the store read that produced it was,
+    /// and a written value may be a collection. The rest read columns, and a level arriving at
+    /// one is a defect rather than a case to cover.
     pub fn apply_tile(&self, input: Tile, argument_extent: &Extent) -> Tile {
-        let FunctionDef::Insert = self else {
+        if !matches!(self, FunctionDef::Insert | FunctionDef::MapPatch) {
             panic!("{self} takes a column argument; a level reaching it is a shape error")
-        };
+        }
+        let opened = matches!(
+            &input,
+            Tile::Record { fields, .. }
+                if fields.get(&tuple_field(0)).is_some_and(Tile::is_data_function)
+        );
+        // A level among the operands makes the result a level, one group per row. `map_patch`
+        // computes each row's map whole, from every operand read as a cell, and so does
+        // `insert` into a map held as a cell, such as the puts of a map a transaction keeps a
+        // delta of (`crate::ccl::map_delta`); each then reopens its result. The caller has
+        // kept the rows whose operands it can read (`Self::input_selection`).
+        if matches!(self, FunctionDef::MapPatch) || !opened {
+            let Tile::Record { absent, .. } = &input else {
+                panic!("{self} takes a tupled argument, got {input:?}")
+            };
+            crate::interpreter::tile_operators::assert_no_absent_cells(absent);
+            let cells = self.apply_selected(materialize_collections(input));
+            let Some(extent) = argument_extent
+                .record_fields()
+                .and_then(|f| f.get(&tuple_field(0)))
+            else {
+                panic!("{self}'s argument is a tuple led by a map, got {argument_extent}")
+            };
+            return open_collections(&cells, extent);
+        }
         let Tile::Record { mut fields, absent } = input else {
             panic!("insert takes the tupled `(collection, key, value)`, got {input:?}")
         };
@@ -319,6 +364,50 @@ impl FunctionDef {
     }
 }
 
+/// `base`, or the map `over` holds where it is `` `fired ``, with each binding of `puts` written
+/// into it in order ([`FunctionDef::MapPatch`]).
+pub(crate) fn map_patch(base: Value, over: Value, puts: Value) -> Value {
+    let Value::Union { tag, inner } = over else {
+        panic!("map_patch: `over` is a tap, got {over:?}")
+    };
+    let start = match tag {
+        FieldKey::Name(name) if name == crate::ccl::V_FIRED => *inner,
+        _ => base,
+    };
+    let Value::Function(puts) = puts else {
+        panic!("map_patch: the puts operand is not a function value, got {puts:?}");
+    };
+    put_bindings(start, &puts)
+}
+
+/// `m` with each of `puts` written into it: a key `m` holds keeps its position and takes the
+/// value of its last put, and a new key appends at its first put with the value of its last.
+pub(crate) fn put_bindings(m: Value, puts: &[FuncBinding]) -> Value {
+    if puts.is_empty() {
+        return m;
+    }
+    let Value::Function(mut bindings) = m else {
+        panic!("put_bindings: the collection operand is not a function value, got {m:?}");
+    };
+    // The last put of each key, by key: the value that key ends with.
+    let mut last: HashMap<&Value, &Value> = puts.iter().map(|p| (&p.input, &p.output)).collect();
+    for binding in bindings.iter_mut() {
+        if let Some(value) = last.remove(&binding.input) {
+            binding.output = value.clone();
+        }
+    }
+    // The keys `m` lacked append in the order of their first put.
+    for put in puts {
+        if let Some(value) = last.remove(&put.input) {
+            bindings.push(FuncBinding {
+                input: put.input.clone(),
+                output: value.clone(),
+            });
+        }
+    }
+    Value::Function(bindings)
+}
+
 /// `m` with `key` bound to `value` — replacing an existing binding, appending a new one.
 ///
 /// A map value is a [`Value::Function`] binding list, so a key is present at most once and
@@ -346,6 +435,7 @@ impl std::fmt::Display for FunctionDef {
             FunctionDef::Scalar(program) => write!(f, "Scalar({program})"),
             FunctionDef::RecordField(field) => write!(f, ".{field}"),
             FunctionDef::Insert => write!(f, "insert"),
+            FunctionDef::MapPatch => write!(f, "map_patch"),
         }
     }
 }
