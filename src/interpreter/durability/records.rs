@@ -6,12 +6,6 @@ use std::collections::HashMap;
 
 use crate::interpreter::tile_operators::{KeyFilter, Part};
 
-/// Which open of the storage a committer's batches come from. A committer refuses its batches once
-/// another committer's open of the same storage has replaced its fence, so a process that another
-/// one has replaced writes nothing.
-#[derive(Clone, Copy)]
-pub(crate) struct Fence(pub(super) u64);
-
 /// Which file of the storage holds a record. A breaker's records are in the file of its group: the
 /// file of the store it sits beneath, named by the store's position in the durable run's walk of
 /// the graph, or its own where it is in no group (`crate::interpreter::durability::capture`). Each
@@ -111,8 +105,6 @@ impl Removal {
 /// Why a committer or its storage refuses an open or a batch.
 #[derive(Clone, Debug)]
 pub(crate) enum CheckpointError {
-    /// A later open has fenced the committer out.
-    Fenced,
     /// The storage holds the checkpoints of another program text.
     OtherProgram,
     /// The storage's records do not fit the graph the program compiled to, as the message says: a
@@ -131,10 +123,6 @@ pub(crate) enum CheckpointError {
 impl std::fmt::Display for CheckpointError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Fenced => write!(
-                f,
-                "a later open of the checkpoint storage fenced this run out"
-            ),
             Self::OtherProgram => {
                 write!(
                     f,

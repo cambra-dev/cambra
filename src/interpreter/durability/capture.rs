@@ -1577,17 +1577,13 @@ mod tests {
     #[test]
     fn a_refused_write_leaves_every_token_it_would_have_covered_held() {
         let group = Group::of(1);
-        group
-            .committer
-            .another_process()
-            .open(0)
-            .expect("the same program opens again");
+        group.committer.fail_commits();
         group.bump(0);
         let refused_at_commit = group.idle_borrow();
         group.committer.flush();
         assert!(matches!(
             group.recorder.failure(),
-            Some(super::CheckpointError::Fenced)
+            Some(super::CheckpointError::Storage(_))
         ));
         assert!(!group.recorder.covered(refused_at_commit));
         group.bump(0);
@@ -1598,7 +1594,7 @@ mod tests {
         );
     }
 
-    /// A storage failure refuses the write that follows it, as a fence does.
+    /// A storage failure refuses the write that follows it.
     #[test]
     fn a_write_after_a_storage_failure_leaves_its_token_uncovered() {
         let committer = Arc::new(CheckpointCommitter::held(Arc::new(
@@ -1646,10 +1642,7 @@ mod tests {
         };
         change(&counters[0]);
         committer.flush();
-        committer
-            .another_process()
-            .open(0)
-            .expect("the same program opens again");
+        committer.fail_commits();
         change(&counters[1]);
         assert!(
             matches!(counters[0].1.wait_durable(), Ok(true)),
@@ -1657,12 +1650,12 @@ mod tests {
         );
         assert!(matches!(
             counters[1].1.wait_durable(),
-            Err(super::CheckpointError::Fenced)
+            Err(super::CheckpointError::Storage(_))
         ));
         assert!(
             matches!(
                 counters[2].1.wait_durable(),
-                Err(super::CheckpointError::Fenced)
+                Err(super::CheckpointError::Storage(_))
             ),
             "the start state is no durable record once the records stopped"
         );

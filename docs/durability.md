@@ -1026,9 +1026,9 @@ The run writes its records through a `CheckpointCommitter`. The committer takes 
 each with the tokens of the operations it covers ([Records and tokens](#records-and-tokens)), and
 makes each batch durable whole. Once a commit has made a batch durable, the committer covers the
 batch's tokens (`Tokens`). It commits the batches of one file in the order it takes them, so a batch
-is durable only once every earlier batch of its file is. A committer opens once, and every batch it takes carries the fence its
-open answered. A later open of the same storage replaces the fence, and the committer then refuses
-every batch of the earlier open.
+is durable only once every earlier batch of its file is. A committer opens once, and it is the only
+committer over its storage: the redb storage's file lock keeps a second process from opening the
+same files.
 
 The committer writes to a `CheckpointStorage`, which holds its records in files
 (`CheckpointFile`). A store's group writes to one file, named by the store's position in the walk,
@@ -1049,10 +1049,8 @@ commit is slow delays only the releases that rest on its own batches.
 The storage on disk is a `RedbStorage`: a directory that holds `run.redb` and one redb file per
 `CheckpointFile`, `group-<n>.redb` or `sink-<i>.redb`. Each record file keeps the latest record of
 each key and commits the batches of one commit in one write transaction with immediate durability.
-The run's file holds the program's digest and the fence and no records, and an open reads the
-records of every file in the directory. redb locks each file for the process that opens it, so the
-fence excludes only a `CheckpointCommitter` whose storage another `CheckpointCommitter` in the same
-process opened later.
+The run's file holds the program's digest and no records, and an open reads the records of every
+file in the directory.
 
 ##### Release gates
 

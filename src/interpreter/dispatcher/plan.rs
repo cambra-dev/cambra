@@ -199,7 +199,7 @@ fn run_into(
 ///
 /// # Errors
 ///
-/// Where the committer refuses the run (another program, a fence) or a write during it, and where
+/// Where the committer refuses the run (another program) or a write during it, and where
 /// the run itself is refused.
 pub(crate) fn run_program_durably(
     program: &mut CompiledProgram,

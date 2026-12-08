@@ -8,8 +8,7 @@
 //! file's batches queue in a lane of their own. A commit thread commits a lane when a caller waits
 //! for one of its batches, when a quiescent run asks for the queued batches, or once the lane's
 //! oldest queued batch has waited [`COMMIT_INTERVAL`]. It then takes every batch queued in the lane
-//! since the lane's last commit and commits them to the file in one commit, under the fence the
-//! committer's open answered. Then it marks each batch durable, covers the tokens each batch
+//! since the lane's last commit and commits them to the file in one commit. Then it marks each batch durable, covers the tokens each batch
 //! carries ([`Tokens`]), and runs the durable run's pass, which passes on what the durable records
 //! cover ([`CheckpointCommitter::after_commit`]). [`COMMIT_THREADS`] threads commit lanes beside
 //! each other, and at most one commits a lane at a time, so a lane's commits follow the order its
@@ -21,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::records::{Batch, CheckpointError, CheckpointFile, CheckpointKey, Fence, check_batch};
+use super::records::{Batch, CheckpointError, CheckpointFile, CheckpointKey, check_batch};
 
 /// Storage that keeps records in files and makes the batches committed to one file durable in the
 /// order committed: a crash keeps, of each file, a prefix of the batches committed to it, each
@@ -33,21 +32,12 @@ pub(crate) trait CheckpointStorage: Send + Sync {
     /// and answer the records of every file. Answers [`CheckpointError::OtherProgram`] where the
     /// storage holds another program's records, and [`CheckpointError::Storage`] where the storage
     /// fails.
-    fn open(
-        &self,
-        program: u64,
-    ) -> Result<(Fence, HashMap<CheckpointKey, Vec<u8>>), CheckpointError>;
+    fn open(&self, program: u64) -> Result<HashMap<CheckpointKey, Vec<u8>>, CheckpointError>;
 
-    /// Write `batches` to `file`, in order, and return once every one of them is durable. Refuses
-    /// the batches of a fence an open has replaced ([`CheckpointError::Fenced`]), and answers
+    /// Write `batches` to `file`, in order, and return once every one of them is durable. Answers
     /// [`CheckpointError::Storage`] where the storage fails. Commits to different files may run
     /// beside each other.
-    fn commit(
-        &self,
-        fence: Fence,
-        file: CheckpointFile,
-        batches: Vec<Batch>,
-    ) -> Result<(), CheckpointError>;
+    fn commit(&self, file: CheckpointFile, batches: Vec<Batch>) -> Result<(), CheckpointError>;
 }
 
 /// Where a run's checkpoints are written, through threads of its own (the module doc), as batches
@@ -56,12 +46,10 @@ pub(crate) trait CheckpointStorage: Send + Sync {
 /// tokens their commits cover ([`Tokens`]). The storage keeps, per key, only the latest durable
 /// record, and none for a key whose latest durable write deletes it.
 ///
-/// A committer opens once, and a process that opens the storage again makes a new committer over
-/// it, so every batch a committer takes carries the one fence its open answered. An open by another
-/// committer of the same storage replaces that fence. From then on the committer refuses every
-/// batch, at the write or at the commit that would have made it durable, and a batch refused at its
-/// commit never becomes durable. No batch of the committer becomes durable after a refused one, so
-/// no token a refused batch carries is covered.
+/// A committer opens once, and is the only committer over its storage: the caller opens no other
+/// committer over the same storage while this one runs. The redb storage's file lock holds this
+/// across processes. Once the storage fails a commit, the committer refuses every batch, and no
+/// token a refused batch carries is covered.
 pub(crate) struct CheckpointCommitter {
     state: Arc<CheckpointCommitterState>,
     threads: Vec<JoinHandle<()>>,
@@ -191,12 +179,8 @@ struct Queue {
     last: u64,
     /// Whether the committer is dropping: the threads stop once every lane is empty.
     closed: bool,
-    /// The fence the committer's one open answered, which every write carries. `None` before it.
-    fence: Option<Fence>,
-    /// Whether the storage refused a commit under the fence: another committer's open of the
-    /// storage replaced it. Every write after it is refused, and the threads drop the queued
-    /// batches.
-    fenced: bool,
+    /// Whether the committer's one open has succeeded. It takes writes only after.
+    opened: bool,
     /// Whether a thread has stopped: a commit panicked. Every write and wait after it is refused
     /// with [`CheckpointError::Stopped`].
     stopped: bool,
@@ -253,10 +237,7 @@ impl Queue {
         if self.stopped {
             return Some(CheckpointError::Stopped);
         }
-        if let Some(failed) = &self.failed {
-            return Some(failed.clone());
-        }
-        self.fenced.then_some(CheckpointError::Fenced)
+        self.failed.clone()
     }
 
     /// Whether a thread commits `lane`'s queued batches at `now`: a caller waits for one or for
@@ -336,8 +317,7 @@ impl CheckpointCommitter {
                 lanes: BTreeMap::new(),
                 last: 0,
                 closed: false,
-                fence: None,
-                fenced: false,
+                opened: false,
                 stopped: false,
                 failed: None,
                 #[cfg(test)]
@@ -408,13 +388,13 @@ impl CheckpointCommitter {
     }
 
     /// Wait until the storage has committed or refused every batch written so far. Answers
-    /// [`CheckpointError::Stopped`] where a thread has stopped, and the refusal where a later open
-    /// fenced the committer or the storage failed: the batches it refused never become durable.
+    /// [`CheckpointError::Stopped`] where a thread has stopped, and the storage's failure where it
+    /// failed: the batches it refused never become durable.
     pub(crate) fn wait_until_committed(&self) -> Result<(), CheckpointError> {
         let mut queue = self.state.queue();
         queue.waiting_all += 1;
         self.state.queued.notify_all();
-        while !queue.stopped && !queue.fenced && queue.failed.is_none() && !queue.drained() {
+        while !queue.stopped && queue.failed.is_none() && !queue.drained() {
             queue = self
                 .state
                 .committed
@@ -424,9 +404,6 @@ impl CheckpointCommitter {
         queue.waiting_all -= 1;
         if queue.stopped {
             return Err(CheckpointError::Stopped);
-        }
-        if queue.fenced {
-            return Err(CheckpointError::Fenced);
         }
         queue.failed.clone().map_or(Ok(()), Err)
     }
@@ -476,6 +453,12 @@ impl CheckpointCommitter {
         Self::over_memory(Arc::new(self.memory().crashed()))
     }
 
+    /// Fail every commit of the in-memory storage from now on ([`MemoryStorage::fail_commits`]).
+    #[cfg(test)]
+    pub(crate) fn fail_commits(&self) {
+        self.memory().fail_commits();
+    }
+
     /// A committer of another process over the same in-memory storage, while this one still runs.
     #[cfg(test)]
     pub(crate) fn another_process(&self) -> Self {
@@ -500,7 +483,7 @@ impl CheckpointCommitter {
     /// are one commit. A commit the storage refuses drops them.
     #[cfg(test)]
     pub(crate) fn flush_first(&self, count: usize) {
-        let (fence, taken) = {
+        let taken = {
             let mut queue = self.quiet();
             if queue.refusal().is_some() || count == 0 {
                 return;
@@ -531,14 +514,11 @@ impl CheckpointCommitter {
                     }
                 }
             }
-            let fence = queue
-                .fence
-                .expect("a committer takes writes only after its open");
-            (fence, taken)
+            taken
         };
         let mut pass = false;
         for (file, batches) in taken {
-            let committed = self.state.commit(fence, file, batches);
+            let committed = self.state.commit(file, batches);
             let (_, run_pass) = self.state.committed(file, committed);
             pass |= run_pass;
         }
@@ -638,7 +618,7 @@ impl CheckpointCommitterState {
     fn run(&self) {
         let _stop = StopOnUnwind(self);
         loop {
-            let (fence, file, taken) = {
+            let (file, taken) = {
                 let mut queue = self.queue();
                 let file = loop {
                     let now = Instant::now();
@@ -693,17 +673,14 @@ impl CheckpointCommitterState {
                             .unwrap_or_else(PoisonError::into_inner),
                     };
                 };
-                let fence = queue
-                    .fence
-                    .expect("a committer takes writes only after its open");
                 let lane = queue.lanes.get_mut(&file).expect("a ready lane is queued");
                 lane.committing = true;
                 lane.in_flight = lane.batches.len();
                 lane.oldest = None;
                 lane.hurried = false;
-                (fence, file, std::mem::take(&mut lane.batches))
+                (file, std::mem::take(&mut lane.batches))
             };
-            let committed = self.commit(fence, file, taken);
+            let committed = self.commit(file, taken);
             let (stop, pass) = self.committed(file, committed);
             if stop {
                 return;
@@ -742,7 +719,7 @@ impl CheckpointCommitterState {
     fn committed(
         &self,
         file: CheckpointFile,
-        committed: Result<bool, CheckpointError>,
+        committed: Result<(), CheckpointError>,
     ) -> (bool, bool) {
         let mut queue = self.queue();
         let lane = queue
@@ -753,7 +730,7 @@ impl CheckpointCommitterState {
         lane.in_flight = 0;
         let mut pass = false;
         let stop = match committed {
-            Ok(true) => {
+            Ok(()) => {
                 if self.after_commit.get().is_some() {
                     if queue.forwarding {
                         queue.pass_due = true;
@@ -762,11 +739,6 @@ impl CheckpointCommitterState {
                         pass = true;
                     }
                 }
-                false
-            }
-            Ok(false) => {
-                queue.fenced = true;
-                queue.drop_queued();
                 false
             }
             Err(failed) => {
@@ -782,19 +754,17 @@ impl CheckpointCommitterState {
         (stop, pass)
     }
 
-    /// Commit `batches` to `file` in one commit under `fence`, then mark each durable and cover the
-    /// tokens it carries. Answers whether the storage committed them, `false` where the storage
-    /// refused the fence, or the storage failure after which the threads commit nothing more.
+    /// Commit `batches` to `file` in one commit, then mark each durable and cover the tokens it
+    /// carries. Answers the storage failure after which the threads commit nothing more.
     ///
     /// # Panics
     ///
-    /// Where the storage refuses a commit for a reason other than a fence or a storage failure.
+    /// Where the storage refuses a commit for a reason other than a storage failure.
     fn commit(
         &self,
-        fence: Fence,
         file: CheckpointFile,
         batches: Vec<(Arc<Written>, Batch)>,
-    ) -> Result<bool, CheckpointError> {
+    ) -> Result<(), CheckpointError> {
         let (written, batches): (Vec<Arc<Written>>, Vec<Batch>) = batches.into_iter().unzip();
         debug_assert!(
             !written.is_empty(),
@@ -806,16 +776,15 @@ impl CheckpointCommitterState {
                 .all(|pair| pair[0].seq < pair[1].seq && pair[0].file == pair[1].file),
             "a commit takes one file's batches in the order written"
         );
-        match self.storage.commit(fence, file, batches) {
+        match self.storage.commit(file, batches) {
             Ok(()) => {
                 for written in written {
                     let tokens = written.waiting().take();
                     self.tokens
                         .cover(tokens.expect("a batch becomes durable once"));
                 }
-                Ok(true)
+                Ok(())
             }
-            Err(CheckpointError::Fenced) => Ok(false),
             Err(failed @ CheckpointError::Storage(_)) => Err(failed),
             Err(other) => panic!("the storage refuses a commit with {other:?}"),
         }
@@ -824,9 +793,8 @@ impl CheckpointCommitterState {
 
 impl CheckpointCommitter {
     /// Take the storage for one process running `program`, a digest of the program's text, and
-    /// answer the latest durable record of each key. Records the open's fence, which every write of
-    /// this committer carries. The first open of the storage records `program`, and every later
-    /// open refuses another.
+    /// answer the latest durable record of each key. The first open of the storage records
+    /// `program`, and every later open refuses another.
     ///
     /// # Panics
     ///
@@ -837,11 +805,11 @@ impl CheckpointCommitter {
     ) -> Result<HashMap<CheckpointKey, Vec<u8>>, CheckpointError> {
         let mut queue = self.state.queue();
         assert!(
-            queue.fence.is_none(),
+            !queue.opened,
             "a committer opens once; a later open makes a new committer"
         );
-        let (fence, records) = self.state.storage.open(program)?;
-        queue.fence = Some(fence);
+        let records = self.state.storage.open(program)?;
+        queue.opened = true;
         Ok(records)
     }
 
@@ -850,8 +818,7 @@ impl CheckpointCommitter {
     /// as its key's latest checkpoint and deletes each record it deletes, all of them durable
     /// together, and then covers `tokens`. The caller passes a batch that holds at least one
     /// removal or write and names each key once in its writes, and writes each key to one file.
-    /// Refuses every batch once the storage has refused the committer's fence, and once a thread
-    /// has stopped.
+    /// Refuses every batch once the storage has failed a commit, and once a thread has stopped.
     ///
     /// # Panics
     ///
@@ -864,10 +831,7 @@ impl CheckpointCommitter {
     ) -> Result<Arc<Written>, CheckpointError> {
         check_batch(&batch);
         let mut queue = self.state.queue();
-        assert!(
-            queue.fence.is_some(),
-            "a committer takes writes only after its open"
-        );
+        assert!(queue.opened, "a committer takes writes only after its open");
         if let Some(refusal) = queue.refusal() {
             return Err(refusal);
         }
@@ -943,8 +907,8 @@ impl CheckpointCommitter {
         waited
     }
 
-    /// Why the committer refuses every write from now on, where it does: a later open fenced it
-    /// out, or its storage failed.
+    /// Why the committer refuses every write from now on, where it does: its storage failed, or a
+    /// thread stopped.
     pub(crate) fn failure(&self) -> Option<CheckpointError> {
         self.state.queue().refusal()
     }
@@ -987,7 +951,8 @@ pub(crate) struct MemoryStorage {
 #[derive(Default, Clone)]
 struct MemoryStorageState {
     program: Option<u64>,
-    fence: u64,
+    /// Whether every commit fails from now on ([`fail_commits`](MemoryStorage::fail_commits)).
+    failing: bool,
     durable: HashMap<CheckpointKey, Vec<u8>>,
     /// The file each breaker's records were committed to, by the breaker's position.
     files: HashMap<usize, CheckpointFile>,
@@ -1014,6 +979,11 @@ impl MemoryStorage {
         self.state().durable.get(key).cloned()
     }
 
+    /// Fail every commit from now on, as a disk that fills up does.
+    pub(crate) fn fail_commits(&self) {
+        self.state().failing = true;
+    }
+
     /// How many commits the storage has taken, and how many batches they held.
     pub(crate) fn commits(&self) -> (usize, usize) {
         let state = self.state();
@@ -1023,28 +993,19 @@ impl MemoryStorage {
 
 #[cfg(test)]
 impl CheckpointStorage for MemoryStorage {
-    fn open(
-        &self,
-        program: u64,
-    ) -> Result<(Fence, HashMap<CheckpointKey, Vec<u8>>), CheckpointError> {
+    fn open(&self, program: u64) -> Result<HashMap<CheckpointKey, Vec<u8>>, CheckpointError> {
         let mut state = self.state();
         if state.program.is_some_and(|recorded| recorded != program) {
             return Err(CheckpointError::OtherProgram);
         }
         state.program = Some(program);
-        state.fence += 1;
-        Ok((Fence(state.fence), state.durable.clone()))
+        Ok(state.durable.clone())
     }
 
-    fn commit(
-        &self,
-        fence: Fence,
-        file: CheckpointFile,
-        batches: Vec<Batch>,
-    ) -> Result<(), CheckpointError> {
+    fn commit(&self, file: CheckpointFile, batches: Vec<Batch>) -> Result<(), CheckpointError> {
         let mut state = self.state();
-        if fence.0 != state.fence {
-            return Err(CheckpointError::Fenced);
+        if state.failing {
+            return Err(CheckpointError::Storage("the disk is full".into()));
         }
         for batch in &batches {
             for (key, _) in &batch.writes {
@@ -1083,9 +1044,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{COMMIT_INTERVAL, CheckpointCommitter, CheckpointStorage, MemoryStorage};
-    use crate::interpreter::durability::records::{
-        CheckpointError, CheckpointFile, CheckpointKey, Fence,
-    };
+    use crate::interpreter::durability::records::{CheckpointError, CheckpointFile, CheckpointKey};
 
     /// The file every test batch goes to.
     const FILE: CheckpointFile = CheckpointFile::Group(0);
@@ -1114,14 +1073,12 @@ mod tests {
         fn open(
             &self,
             program: u64,
-        ) -> Result<(Fence, std::collections::HashMap<CheckpointKey, Vec<u8>>), CheckpointError>
-        {
+        ) -> Result<std::collections::HashMap<CheckpointKey, Vec<u8>>, CheckpointError> {
             self.storage.open(program)
         }
 
         fn commit(
             &self,
-            fence: Fence,
             file: CheckpointFile,
             batches: Vec<super::Batch>,
         ) -> Result<(), CheckpointError> {
@@ -1130,7 +1087,7 @@ mod tests {
                 open = self.opened.wait(open).expect("no test panics");
             }
             drop(open);
-            self.storage.commit(fence, file, batches)
+            self.storage.commit(file, batches)
         }
     }
 
@@ -1163,14 +1120,14 @@ mod tests {
         let _ = writer.open(7).expect("empty storage opens");
         let first = writer
             .write(FILE, record(0, 1), vec![])
-            .expect("the fence writes");
+            .expect("the committer takes the write");
         committing(&writer);
         let second = writer
             .write(FILE, record(1, 2), vec![])
-            .expect("the fence writes");
+            .expect("the committer takes the write");
         let third = writer
             .write(FILE, record(0, 3), vec![])
-            .expect("the fence writes");
+            .expect("the committer takes the write");
         assert!(
             Arc::ptr_eq(super::Written::later(&first, &third), &third)
                 && Arc::ptr_eq(super::Written::later(&second, &first), &second),
@@ -1185,7 +1142,7 @@ mod tests {
             (2, 3),
             "the batches queued behind the first commit commit together"
         );
-        let (_, records) = held
+        let records = held
             .storage
             .crashed()
             .open(7)
@@ -1198,32 +1155,6 @@ mod tests {
             ]),
             "each key keeps its latest record"
         );
-    }
-
-    #[test]
-    fn a_commit_refused_as_fenced_refuses_every_later_write() {
-        let storage = Arc::new(MemoryStorage::default());
-        let writer = CheckpointCommitter::new(storage.clone());
-        let _ = writer.open(7).expect("empty storage opens");
-        storage.open(7).expect("another process opens the storage");
-        let token = writer.tokens().mint();
-        let written = writer
-            .write(FILE, record(0, 1), vec![token])
-            .expect("the write is queued");
-        assert!(
-            matches!(writer.wait_until_committed(), Err(CheckpointError::Fenced)),
-            "a refused batch is dropped, and the wait answers the refusal"
-        );
-        assert!(!written.durable());
-        assert!(
-            !writer.tokens().covered(token),
-            "a refused batch covers nothing"
-        );
-        assert!(matches!(writer.failure(), Some(CheckpointError::Fenced)));
-        assert!(matches!(
-            writer.write(FILE, record(0, 2), vec![]),
-            Err(CheckpointError::Fenced)
-        ));
     }
 
     /// Wait until `done` holds, failing the test after a bound loose enough for a loaded machine.
@@ -1260,55 +1191,6 @@ mod tests {
     }
 
     #[test]
-    fn a_later_writer_writes_after_an_earlier_writers_fence_is_refused() {
-        let held = Arc::new(Held::default());
-        let _let_through = LetThrough(held.clone());
-        let earlier_writer = CheckpointCommitter::new(held.clone());
-        let _ = earlier_writer.open(7).expect("empty storage opens");
-        let refused = earlier_writer
-            .write(FILE, record(0, 1), vec![])
-            .expect("the write is queued");
-        let later_writer = CheckpointCommitter::new(held.clone());
-        let _ = later_writer.open(7).expect("the same program opens again");
-        let first = later_writer
-            .write(FILE, record(1, 2), vec![])
-            .expect("the later fence writes");
-        held.let_through();
-        assert!(
-            matches!(
-                earlier_writer.wait_until_committed(),
-                Err(CheckpointError::Fenced)
-            ),
-            "the storage refuses the earlier fence's batch"
-        );
-        later_writer
-            .wait_until_committed()
-            .expect("the later fence's batch commits");
-        assert!(
-            !refused.durable(),
-            "the earlier writer's refused batch is never durable"
-        );
-        assert!(
-            matches!(
-                earlier_writer.write(FILE, record(0, 9), vec![]),
-                Err(CheckpointError::Fenced)
-            ),
-            "the earlier writer refuses every write after its fence's refusal"
-        );
-        assert!(first.durable());
-        let (_, records) = held
-            .storage
-            .crashed()
-            .open(7)
-            .expect("the same program opens");
-        assert_eq!(
-            records,
-            std::collections::HashMap::from([(CheckpointKey::unkeyed(1), vec![2])]),
-            "the earlier fence's batch never became durable"
-        );
-    }
-
-    #[test]
     #[should_panic(expected = "a committer opens once")]
     fn a_writer_thread_refuses_a_second_open() {
         let writer = CheckpointCommitter::new(Arc::new(MemoryStorage::default()));
@@ -1323,17 +1205,11 @@ mod tests {
         fn open(
             &self,
             _: u64,
-        ) -> Result<(Fence, std::collections::HashMap<CheckpointKey, Vec<u8>>), CheckpointError>
-        {
-            Ok((Fence(1), std::collections::HashMap::new()))
+        ) -> Result<std::collections::HashMap<CheckpointKey, Vec<u8>>, CheckpointError> {
+            Ok(std::collections::HashMap::new())
         }
 
-        fn commit(
-            &self,
-            _: Fence,
-            _: CheckpointFile,
-            _: Vec<super::Batch>,
-        ) -> Result<(), CheckpointError> {
+        fn commit(&self, _: CheckpointFile, _: Vec<super::Batch>) -> Result<(), CheckpointError> {
             panic!("the storage fails");
         }
     }
@@ -1365,10 +1241,10 @@ mod tests {
         for value in 0..5 {
             writer
                 .write(FILE, record(0, value), vec![])
-                .expect("the fence writes");
+                .expect("the committer takes the write");
         }
         drop(writer);
-        let (_, records) = storage.crashed().open(7).expect("the same program opens");
+        let records = storage.crashed().open(7).expect("the same program opens");
         assert_eq!(records.get(&CheckpointKey::unkeyed(0)), Some(&vec![4]));
     }
 
@@ -1381,13 +1257,13 @@ mod tests {
         assert!(records.is_empty());
         let first = committer
             .write(FILE, record(0, 1), vec![])
-            .expect("the open's fence writes");
+            .expect("the committer takes the write");
         assert!(!first.durable());
         committer.flush();
         assert!(first.durable());
         let second = committer
             .write(FILE, record(0, 2), vec![])
-            .expect("the open's fence writes");
+            .expect("the committer takes the write");
         assert!(!second.durable());
         let records = committer.crashed().open(7).expect("the same program opens");
         assert_eq!(
@@ -1411,10 +1287,10 @@ mod tests {
         };
         committer
             .write(FILE, batch(1), vec![])
-            .expect("the open's fence writes");
+            .expect("the committer takes the write");
         committer
             .write(FILE, batch(2), vec![])
-            .expect("the open's fence writes");
+            .expect("the committer takes the write");
         committer.flush_first(1);
         assert_eq!(committer.uncommitted(), 1);
         let records = committer.crashed().open(7).expect("the same program opens");
@@ -1436,14 +1312,14 @@ mod tests {
             .expect("a committer over empty storage opens");
         let written = committer
             .write(FILE, record(0, 1), vec![])
-            .expect("the open's fence writes");
+            .expect("the committer takes the write");
         committer
             .wait_durable(&written)
             .expect("the wait lets the commit through");
         assert!(written.durable());
         committer
             .write(FILE, record(0, 2), vec![])
-            .expect("the open's fence writes");
+            .expect("the committer takes the write");
         assert_eq!(
             committer.uncommitted(),
             1,
@@ -1463,31 +1339,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_batch_written_before_another_process_opens_is_refused_at_its_commit() {
-        let committer = CheckpointCommitter::in_memory();
-        let _ = committer
-            .open(7)
-            .expect("a committer over empty storage opens");
-        let written = committer
-            .write(FILE, record(0, 1), vec![])
-            .expect("the open's fence writes");
-        let other = committer.another_process();
-        other.open(7).expect("the same program opens again");
-        committer.flush();
-        assert!(!written.durable(), "the refused batch is never durable");
-        assert!(matches!(
-            committer.wait_durable(&written),
-            Err(CheckpointError::Fenced)
-        ));
-        assert!(matches!(
-            committer.write(FILE, record(0, 2), vec![]),
-            Err(CheckpointError::Fenced)
-        ));
-        let records = committer.crashed().open(7).expect("the same program opens");
-        assert!(records.is_empty(), "the refused batch left no record");
-    }
-
     /// A batch that no caller waits for becomes durable once it has waited the commit interval,
     /// with no step or wait to ask for it.
     #[test]
@@ -1496,7 +1347,7 @@ mod tests {
         let _ = writer.open(7).expect("empty storage opens");
         let written = writer
             .write(FILE, record(0, 1), vec![])
-            .expect("the fence writes");
+            .expect("the committer takes the write");
         // The claim is that the batch becomes durable with no waiter; the bound only keeps a
         // broken thread from hanging the test, and is loose for a loaded machine.
         let deadline = Instant::now() + 1000 * COMMIT_INTERVAL;
@@ -1520,21 +1371,19 @@ mod tests {
         fn open(
             &self,
             program: u64,
-        ) -> Result<(Fence, std::collections::HashMap<CheckpointKey, Vec<u8>>), CheckpointError>
-        {
+        ) -> Result<std::collections::HashMap<CheckpointKey, Vec<u8>>, CheckpointError> {
             self.held.storage.open(program)
         }
 
         fn commit(
             &self,
-            fence: Fence,
             file: CheckpointFile,
             batches: Vec<super::Batch>,
         ) -> Result<(), CheckpointError> {
             if file == self.slow {
-                self.held.commit(fence, file, batches)
+                self.held.commit(file, batches)
             } else {
-                self.held.storage.commit(fence, file, batches)
+                self.held.storage.commit(file, batches)
             }
         }
     }
@@ -1553,11 +1402,11 @@ mod tests {
         let slow_token = writer.tokens().mint();
         let slow_batch = writer
             .write(slow, record(1, 1), vec![slow_token])
-            .expect("the fence writes");
+            .expect("the committer takes the write");
         let fast_token = writer.tokens().mint();
         let fast_batch = writer
             .write(CheckpointFile::Group(2), record(2, 2), vec![fast_token])
-            .expect("the fence writes");
+            .expect("the committer takes the write");
         writer
             .wait_durable(&fast_batch)
             .expect("the other file commits beside the slow one");

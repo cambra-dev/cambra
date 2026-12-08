@@ -4,9 +4,9 @@
 //!
 //! A [`CheckpointCommitter`] writes to a [`committer::CheckpointStorage`] through threads of its
 //! own: a write queues its batch in its file's lane and returns, and a thread commits the batches
-//! queued in a lane since its last commit in one commit, under the fence the committer's open
-//! answered. Each store's group, each breaker in no group, and each root writes to a file of its
-//! own ([`records::CheckpointFile`]), and threads commit different files at the same time. The
+//! queued in a lane since its last commit in one commit. Each store's group, each breaker in no
+//! group, and each root writes to a file of its own ([`records::CheckpointFile`]), and threads
+//! commit different files at the same time. The
 //! storage on disk is a [`redb_storage::RedbStorage`], a directory of redb files that each keep the
 //! latest record of each of their keys and make each commit one durable write transaction.
 //!
@@ -1274,7 +1274,7 @@ mod tests {
                     super::records::Batch::of(vec![(key, Some(bytes))]),
                     vec![],
                 )
-                .expect("the open's fence writes");
+                .expect("the committer takes the write");
             committer.flush();
             Arc::new(committer.crashed())
         };
@@ -1352,7 +1352,7 @@ mod tests {
         for (file, writes) in files {
             committer
                 .write(file, super::records::Batch::of(writes), vec![])
-                .expect("the open's fence writes");
+                .expect("the committer takes the write");
         }
         committer.flush();
         Arc::new(committer.crashed())
@@ -1817,10 +1817,7 @@ mod tests {
             durable_run.forwarder.pass(),
             "a pass that finds the store borrowed leaves work"
         );
-        committer
-            .another_process()
-            .open(0)
-            .expect("the same program opens again");
+        committer.fail_commits();
         let tiling = {
             let slot = root.read().expect("no test panics");
             slot.as_ref()
@@ -1832,7 +1829,7 @@ mod tests {
         committer.flush();
         assert!(matches!(
             durable_run.failure(),
-            Some(super::CheckpointError::Fenced)
+            Some(super::CheckpointError::Storage(_))
         ));
         assert!(
             !durable_run.forwarder.pass(),
@@ -1848,19 +1845,13 @@ mod tests {
         fn open(
             &self,
             _: u64,
-        ) -> Result<
-            (
-                super::records::Fence,
-                std::collections::HashMap<super::CheckpointKey, Vec<u8>>,
-            ),
-            super::CheckpointError,
-        > {
-            Ok((super::records::Fence(1), std::collections::HashMap::new()))
+        ) -> Result<std::collections::HashMap<super::CheckpointKey, Vec<u8>>, super::CheckpointError>
+        {
+            Ok(std::collections::HashMap::new())
         }
 
         fn commit(
             &self,
-            _: super::records::Fence,
             _: super::records::CheckpointFile,
             _: Vec<super::records::Batch>,
         ) -> Result<(), super::CheckpointError> {
@@ -2271,31 +2262,23 @@ mod tests {
         );
     }
 
-    /// Storage that commits its first `after` commits and refuses every later one, as fenced out
-    /// by another process or as failed.
+    /// Storage that commits its first `after` commits and fails every later one.
     struct RefusesAfter {
         commits: std::sync::atomic::AtomicUsize,
         after: usize,
-        fenced: bool,
     }
 
     impl super::committer::CheckpointStorage for RefusesAfter {
         fn open(
             &self,
             _: u64,
-        ) -> Result<
-            (
-                super::records::Fence,
-                std::collections::HashMap<super::CheckpointKey, Vec<u8>>,
-            ),
-            super::CheckpointError,
-        > {
-            Ok((super::records::Fence(1), std::collections::HashMap::new()))
+        ) -> Result<std::collections::HashMap<super::CheckpointKey, Vec<u8>>, super::CheckpointError>
+        {
+            Ok(std::collections::HashMap::new())
         }
 
         fn commit(
             &self,
-            _: super::records::Fence,
             _: super::records::CheckpointFile,
             _: Vec<super::records::Batch>,
         ) -> Result<(), super::CheckpointError> {
@@ -2306,10 +2289,7 @@ mod tests {
             {
                 return Ok(());
             }
-            Err(match self.fenced {
-                true => super::CheckpointError::Fenced,
-                false => super::CheckpointError::Storage("the disk is full".into()),
-            })
+            Err(super::CheckpointError::Storage("the disk is full".into()))
         }
     }
 
@@ -2336,10 +2316,7 @@ mod tests {
             total += x
         total
     "})]
-    fn a_refusal_mid_run_ends_the_run(
-        #[case] source: &'static str,
-        #[values(false, true)] fenced: bool,
-    ) {
+    fn a_refusal_mid_run_ends_the_run(#[case] source: &'static str) {
         for after in 0..24 {
             let (sent, received) = std::sync::mpsc::channel();
             std::thread::Builder::new()
@@ -2353,7 +2330,6 @@ mod tests {
                     let committer = Arc::new(CheckpointCommitter::new(Arc::new(RefusesAfter {
                         commits: Default::default(),
                         after,
-                        fenced,
                     })));
                     let ran = crate::interpreter::dispatcher::run_program_durably(
                         &mut program,
@@ -2368,10 +2344,7 @@ mod tests {
                 .expect("the run's thread starts");
             match received.recv_timeout(std::time::Duration::from_secs(60)) {
                 Ok(Some(refused)) => assert!(
-                    refused.contains(match fenced {
-                        true => "fenced this run out",
-                        false => "the disk is full",
-                    }),
+                    refused.contains("the disk is full"),
                     "the error names the refusal: {refused}"
                 ),
                 Ok(None) => {}
@@ -2582,38 +2555,6 @@ mod tests {
             sink.0.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "a run after the recorded send sends the sink nothing"
-        );
-    }
-
-    #[test]
-    fn a_run_a_later_open_fenced_out_commits_nothing_and_reports_the_fence() {
-        let root = memo_root();
-        let committer = Arc::new(CheckpointCommitter::in_memory());
-        let durable_run = DurableRun::start(committer.clone(), 0, std::slice::from_ref(&root))
-            .expect("a committer over empty storage opens");
-        committer
-            .another_process()
-            .open(0)
-            .expect("the same program opens again");
-        release_root(&root, first_row());
-        committer.flush();
-        assert_eq!(
-            committer.uncommitted(),
-            0,
-            "the storage refuses the fenced run's record and drops it"
-        );
-        let mut records = committer.crashed().open(0).expect("the same program opens");
-        assert!(
-            records.drain().next().is_none(),
-            "the fenced run commits nothing"
-        );
-        assert!(matches!(
-            durable_run.failure(),
-            Some(super::CheckpointError::Fenced)
-        ));
-        assert!(
-            memo_reclaimed(&root).is_empty(),
-            "the gate holds the release the refused record would have covered"
         );
     }
 }
