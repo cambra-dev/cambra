@@ -2418,24 +2418,52 @@ impl Tile {
         self.complete_paths_at(CurryLevel::OUTERMOST)
     }
 
-    /// The paths at `level` whose subtrees are complete: the paths the levels down to `level`
-    /// state ([`Self::completion_at`]), and the held paths whose values are complete
-    /// ([`Self::held_values_complete_at`]). A held path's value can be complete although no
-    /// statement names the path, as when its parts arrived in separate deliveries
-    /// (`src/interpreter/design-operators.md`, "The completeness contract").
+    /// The paths at `level` whose subtrees are complete. Where the level's values hold a level,
+    /// these are the paths the levels down to `level` state ([`Self::completion_at`]): the
+    /// completeness contract has the answer state every held path whose value is complete
+    /// there. Elsewhere they also take the held keys whose values are complete by their own
+    /// shape: a scalar once held, an accumulator once terminal, a store once closed, a record
+    /// once every field has arrived (`src/interpreter/design-operators.md`, "The completeness
+    /// contract").
     ///
     /// # Panics
     ///
-    /// When the tile has no collection at `level`.
+    /// When the tile has no collection at `level`. In a debug build, when the tile leaves a held
+    /// complete path unstated where the level's values hold a level.
     pub(crate) fn complete_paths_at(&self, level: CurryLevel) -> Predicate {
-        let complete = self.held_values_complete_at(level);
-        self.completion_at(level)
-            .union(&self.paths_predicate_where(level, Some(&complete)))
+        let stated = self.completion_at(level);
+        match self.held_shape_complete_at(level) {
+            Some(complete) => stated.union(&self.paths_predicate_where(level, Some(&complete))),
+            None => stated,
+        }
+    }
+
+    /// One flag per key of `level` where the level's values hold no level: whether the key's
+    /// value is complete by its own shape ([`Self::rows_complete`]). `None` where the values hold
+    /// a level, whose complete held paths the completeness contract has the tile state.
+    ///
+    /// # Panics
+    ///
+    /// When the tile has no collection at `level`. In a debug build, when the values hold a level
+    /// and the tile leaves a held complete path unstated (`Tile::unstated_complete_paths`).
+    fn held_shape_complete_at(&self, level: CurryLevel) -> Option<Vec<bool>> {
+        let Tile::DataFunction { codomain, .. } = self.values_at(level) else {
+            panic!("a completeness read reads a collection at {level}: {self:?}");
+        };
+        if !codomain.holds_a_level() {
+            return Some(self.held_values_complete_at(level));
+        }
+        debug_assert!(
+            self.unstated_complete_keys(level)
+                .is_none_or(|unstated| !unstated.contains(&true)),
+            "a tile read for completeness states its held complete paths at {level}: {self:?}"
+        );
+        None
     }
 
     /// One flag per key of `level`, deleted keys included: whether the key's value is complete
-    /// by [`Self::rows_complete`]. This is the part of [`Self::complete_paths_at`] that no
-    /// statement need name.
+    /// by [`Self::rows_complete`]. The lifts that state held complete paths read it
+    /// ([`Self::state_held_complete`], [`Self::state_touched_rows_whole`]).
     ///
     /// # Panics
     ///
@@ -2552,13 +2580,16 @@ impl Tile {
         let Tile::DataFunction { domain, .. } = self else {
             panic!("complete_key_set reads a collection")
         };
-        let complete = self.held_values_complete_at(CurryLevel::OUTERMOST);
-        CompleteKeys {
-            stated: self.level_statement(),
-            held_whole: (0..domain.len())
+        let held_whole = match self.held_shape_complete_at(CurryLevel::OUTERMOST) {
+            Some(complete) => (0..domain.len())
                 .filter(|&row| complete[row])
                 .map(|row| domain.index_at(row))
                 .collect(),
+            None => HashSet::new(),
+        };
+        CompleteKeys {
+            stated: self.level_statement(),
+            held_whole,
         }
     }
 
@@ -8712,9 +8743,20 @@ mod tests {
         Value::UInt(v)
     }
 
-    /// Whether `key` is a complete key of `tile`, asserting that the membership test and the
-    /// predicate agree.
+    /// `tile` as a producer answers it: stating every held path whose value holds a level and
+    /// is complete, which the completeness reads assume (`Tile::state_held_complete`). The
+    /// tiles these tests build by hand leave those paths to their held values, so a test of
+    /// what the held values complete reads them through this.
+    fn lifted(tile: &Tile) -> Tile {
+        let mut lifted = tile.clone();
+        lifted.state_held_complete();
+        lifted
+    }
+
+    /// Whether `key` is a complete key of `tile` as a producer answers it, asserting that the
+    /// predicate and the membership test agree.
     fn is_complete(tile: &Tile, key: u64) -> bool {
+        let tile = &lifted(tile);
         let stated = tile.complete_keys().contains(&uint(key));
         assert_eq!(
             tile.complete_key_set().contains(&uint(key)),
@@ -8780,7 +8822,7 @@ mod tests {
             Predicate::point(uint(9)),
             BitSet::new(),
         );
-        let complete = tile.complete_keys();
+        let complete = lifted(&tile).complete_keys();
         assert!(is_complete(&tile, 0), "row 0 is whole: {complete:?}");
         assert!(
             !is_complete(&tile, 1),
@@ -8813,7 +8855,7 @@ mod tests {
             Predicate::False,
             BitSet::new(),
         );
-        let complete = tile.complete_keys();
+        let complete = lifted(&tile).complete_keys();
         assert!(is_complete(&tile, 0), "{complete:?}");
         assert!(
             !is_complete(&tile, 5),
@@ -8847,7 +8889,7 @@ mod tests {
             Predicate::False,
             BitSet::new(),
         );
-        let complete = tile.complete_keys();
+        let complete = lifted(&tile).complete_keys();
         assert_eq!(is_complete(&tile, 0), inner_closed, "{complete:?}");
     }
 
@@ -8861,7 +8903,7 @@ mod tests {
             Predicate::False,
             BitSet::new(),
         );
-        let complete = tile.complete_keys();
+        let complete = lifted(&tile).complete_keys();
         assert_eq!(is_complete(&tile, 0), whole, "{complete:?}");
         assert!(
             is_complete(&tile, 1),
@@ -8869,7 +8911,7 @@ mod tests {
         );
     }
 
-    // ── Tile::complete_paths_at ───────────────────────────────────────────────
+    // ── Tile::complete_paths_at over answers, held values lifted ─────────────
 
     /// `K ⤇ J ⤇ {a: Int, items: L ⤇ Int}` with one outer key 0, the inner keys `inner` beneath
     /// it, each record holding the item 0, and `items` stating `stated(j)` beneath `[0, j]`.
@@ -8955,12 +8997,12 @@ mod tests {
             0 => Predicate::True,
             _ => Predicate::False,
         });
-        let complete = tile.complete_paths_at(CurryLevel::new(1));
+        let complete = lifted(&tile).complete_paths_at(CurryLevel::new(1));
         let at = |j| complete.contains_path(&[Value::UInt(0), Value::UInt(j)]);
         assert!(at(0), "[0, 0]'s items are complete: {complete:?}");
         assert!(!at(1), "[0, 1]'s items are open: {complete:?}");
         assert!(
-            !tile.complete_keys().contains(&Value::UInt(0)),
+            !lifted(&tile).complete_keys().contains(&Value::UInt(0)),
             "key 0 can still gain inner keys: {tile:?}"
         );
     }
@@ -8980,7 +9022,7 @@ mod tests {
             unreachable!("items is a collection")
         };
         *domain_predicate = Predicate::True;
-        let complete = tile.complete_paths_at(CurryLevel::new(1));
+        let complete = lifted(&tile).complete_paths_at(CurryLevel::new(1));
         assert!(
             complete.contains_path(&[Value::UInt(0), Value::UInt(0)]),
             "{complete:?}"
@@ -9052,7 +9094,8 @@ mod tests {
     fn a_statement_at_a_deeper_level_leaves_a_held_ancestor_open() {
         let tile = a_chain_of_one_key(Predicate::True);
         let at = |level: usize, path: &[Value]| {
-            tile.complete_paths_at(CurryLevel::new(level))
+            lifted(&tile)
+                .complete_paths_at(CurryLevel::new(level))
                 .contains_path(path)
         };
         let zeros = |n: usize| vec![Value::UInt(0); n];
@@ -9103,6 +9146,22 @@ mod tests {
         let once = tile.clone();
         tile.state_held_complete();
         assert_eq!(tile, once);
+    }
+
+    /// A completeness read trusts the contract where the level's values hold a level: a debug
+    /// build refuses a tile that leaves a held complete path unstated, and a release build answers
+    /// the statements alone.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "states its held complete paths")
+    )]
+    fn a_completeness_read_answers_the_statements_where_values_hold_a_level() {
+        let tile = two_keys_with_the_first_group_stated(BitSet::new());
+        assert!(
+            !tile.complete_keys().contains(&Value::UInt(0)),
+            "only what the tile states: {tile:?}"
+        );
     }
 
     /// A deleted key is never stated, whatever its value holds.
@@ -9249,13 +9308,13 @@ mod tests {
             Predicate::point(Value::UInt(0)),
         );
         let tile = a_chain_of_one_key(Predicate::qualified(path, Predicate::True));
-        let complete = tile.complete_paths_at(CurryLevel::new(2));
+        let complete = lifted(&tile).complete_paths_at(CurryLevel::new(2));
         let at =
             |last| complete.contains_path(&[Value::UInt(0), Value::UInt(0), Value::UInt(last)]);
         assert!(at(0), "[0, 0, 0]'s group is complete: {complete:?}");
         assert!(!at(1), "[0, 0, 1] has not arrived: {complete:?}");
         assert!(
-            !tile
+            !lifted(&tile)
                 .complete_paths_at(CurryLevel::new(1))
                 .contains_path(&[Value::UInt(0), Value::UInt(0)]),
             "[0, 0] can still gain keys: {tile:?}"
