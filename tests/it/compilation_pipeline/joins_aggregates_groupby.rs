@@ -1323,20 +1323,21 @@ fn record_types_in_two_field_orders_compare(#[case] right: &str) {
     check_scalar(&code, Value::Int(1));
 }
 
-/// The checked lookup types its collection-valued payload but conversion still lacks
-/// a lookup operator that carries a nested tile as the some arm.
 #[test]
-fn a_group_valued_lookup_is_not_converted() {
-    check_compile_error(
+fn a_group_valued_lookup_returns_its_group() {
+    check_sink(
         indoc! {r#"
             g = groupby([1, 1, 2], \x -> x)
-            match g[1]:
-                case Option::some(grp):
-                    sum(grp)
-                case Option::none:
-                    0
+            def read(key):
+                match g[key]:
+                    case Option::some(grp):
+                        sum(grp)
+                    case Option::none:
+                        0
+            out = test_sink()
+            out << read(1)
         "#},
-        "A collection-valued codomain is the usual reason",
+        "[(): 2]",
     );
 }
 

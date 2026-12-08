@@ -3081,3 +3081,68 @@ fn a_chain_of_extracts_on_a_deeply_nested_value() {
         start.elapsed()
     );
 }
+
+/// The declaration can hold a value without an equality instance.
+#[test]
+fn option_identity_without_equality() {
+    check_scalar(
+        indoc! {r#"
+            type Opaque = Int
+            o = Option::some(Opaque::new(4))
+            Opaque::extract(o!)
+        "#},
+        Value::Int(4),
+    );
+}
+
+/// An actual comparison still owes the instance's requirement.
+#[test]
+fn option_identity_does_not_supply_equality() {
+    check_compile_error(
+        indoc! {r#"
+            type Opaque = Int
+            o = Option::some(Opaque::new(4))
+            o == o
+        "#},
+        "No Equatable instance",
+    );
+}
+
+#[test]
+fn option_identity_lookup_with_opaque_payload() {
+    check_scalar(
+        indoc! {r#"
+            type Opaque = Int
+            xs = [Opaque::new(4)]
+            o = xs[int_to_uint(0)]
+            Opaque::extract(o!)
+        "#},
+        Value::Int(4),
+    );
+}
+
+#[test]
+fn option_identity_unwrap_or_without_equality() {
+    check_scalar(
+        indoc! {r#"
+            type Opaque = Int
+            def get(o: Option(Opaque)) => Int:
+                Opaque::extract(o.unwrap_or(Opaque::new(9)))
+            (get(Option::none), get(Option::some(Opaque::new(4))))
+        "#},
+        make_tuple(&[Value::Int(9), Value::Int(4)]),
+    );
+}
+
+#[test]
+fn option_identity_checked_result_comparison_requires_equality() {
+    check_compile_error(
+        indoc! {r#"
+            type Opaque = Int
+            xs = [Opaque::new(4)]
+            o = xs[int_to_uint(0)]
+            o == o
+        "#},
+        "No Equatable instance",
+    );
+}

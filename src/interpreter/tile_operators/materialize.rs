@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::*;
 use crate::interpreter::{
     Consumer, Projection, SubscribeContext, Tile, Value, operator_graph::value,
@@ -140,10 +142,9 @@ fn materialize_ready(mut input: Tile, level: CurryLevel, output: &Tiling) -> Til
     let mut keep = Vec::with_capacity(paths.len());
     let mut values: Vec<Value> = Vec::new();
     for row in 0..paths.len() {
-        let value = input.group_at(level, row).and_then(|group| {
-            (group.is_terminal() && group.has_materializable_row(0))
-                .then(|| materialized_row(group.into_owned()))
-        });
+        let value = input
+            .group_at(level, row)
+            .and_then(materialize_complete_value);
         keep.push(value.is_some());
         values.extend(value);
     }
@@ -158,6 +159,12 @@ fn materialize_ready(mut input: Tile, level: CurryLevel, output: &Tiling) -> Til
     *input.values_at_mut(level) = Tile::from_values(values, &extent);
     input.state_held_values_complete();
     input
+}
+
+/// Read a complete one-row group whose predicates are relative to that group.
+pub(super) fn materialize_complete_value(group: Cow<'_, Tile>) -> Option<Value> {
+    (group.is_terminal() && group.has_materializable_row(0))
+        .then(|| materialized_row(group.into_owned()))
 }
 
 #[cfg(test)]

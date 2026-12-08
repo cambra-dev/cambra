@@ -562,6 +562,24 @@ pub enum TypedExprNode {
         target: Type,
     },
 
+    /// The judgment `key : domain` that a key is among a collection's keys, as a `Bool`.
+    /// It appears only in a refinement predicate: the checked lookup's answer
+    /// (`src/ccl/design/collections.md`, "The checked lookup's refinement").
+    ///
+    /// `domain` describes the actual positions, projecting any hidden key witness
+    /// through the collection value. It may be an inference variable; constructing
+    /// this judgment does not read its bounds.
+    Member {
+        /// The key the judgment is about.
+        key: Box<TypedExpr>,
+        /// The projected domain's inference position, where proofs draw edges.
+        domain: Type,
+        /// The eliminated entries type during inference, so the stamp reads
+        /// the producer's actual domain rather than the proof's demands on it.
+        /// Discarded after materialization.
+        source: Option<Type>,
+    },
+
     /// A comprehension kept in surface form: `[element for … if …]`, one
     /// [`Generator`] per `for` clause, each holding the guards that follow it.
     ///
@@ -1303,6 +1321,7 @@ impl TypedExprNode {
             TypedExprNode::Builtin(_) => "Builtin",
             TypedExprNode::Apply { .. } => "Apply",
             TypedExprNode::Cast { .. } => "Cast",
+            TypedExprNode::Member { .. } => "Member",
             TypedExprNode::Comprehension { .. } => "Comprehension",
             TypedExprNode::BinOp { .. } => "BinOp",
             TypedExprNode::UnaryOp { .. } => "UnaryOp",
@@ -1520,6 +1539,15 @@ impl Duplicate for TypedExprNode {
             N::Cast { value, target } => N::Cast {
                 value: value.copied(ids),
                 target: target.clone(),
+            },
+            N::Member {
+                key,
+                domain,
+                source,
+            } => N::Member {
+                key: key.copied(ids),
+                domain: domain.clone(),
+                source: source.clone(),
             },
             N::Comprehension {
                 generators,
@@ -2806,6 +2834,7 @@ impl TypedExpr {
                 f(argument.as_ref());
             }
             TypedExprNode::Cast { value, .. } => f(value.as_ref()),
+            TypedExprNode::Member { key, .. } => f(key.as_ref()),
             TypedExprNode::BinOp { left, right, .. } => {
                 f(left.as_ref());
                 f(right.as_ref());
@@ -3028,6 +3057,7 @@ impl TypedExpr {
             // Only `value` is an expression child; `target` is a type (its
             // refinement predicate is reached via type walks, not here).
             TypedExprNode::Cast { value, .. } => f(value.as_mut()),
+            TypedExprNode::Member { key, .. } => f(key.as_mut()),
             TypedExprNode::BinOp { left, right, .. } => {
                 f(left.as_mut());
                 f(right.as_mut());
@@ -3176,6 +3206,7 @@ impl TypedExpr {
             | TypedExprNode::Error
             | TypedExprNode::Apply { .. }
             | TypedExprNode::Cast { .. }
+            | TypedExprNode::Member { .. }
             | TypedExprNode::Raise { .. }
             | TypedExprNode::BinOp { .. }
             | TypedExprNode::UnaryOp(..)
@@ -3265,6 +3296,7 @@ impl TypedExpr {
             | TypedExprNode::Error
             | TypedExprNode::Apply { .. }
             | TypedExprNode::Cast { .. }
+            | TypedExprNode::Member { .. }
             | TypedExprNode::Realized { .. }
             | TypedExprNode::Comprehension { .. }
             | TypedExprNode::BinOp { .. }
@@ -3340,6 +3372,7 @@ impl TypedExpr {
             | TypedExprNode::Error
             | TypedExprNode::Apply { .. }
             | TypedExprNode::Cast { .. }
+            | TypedExprNode::Member { .. }
             | TypedExprNode::Raise { .. }
             | TypedExprNode::BinOp { .. }
             | TypedExprNode::UnaryOp(..)
@@ -3455,6 +3488,12 @@ impl TypedExpr {
             TypedExprNode::Cast { target, .. } | TypedExprNode::Feed { row: target, .. } => {
                 f(target)
             }
+            TypedExprNode::Member { domain, source, .. } => {
+                f(domain);
+                if let Some(source) = source {
+                    f(source);
+                }
+            }
             TypedExprNode::LetType { ty, .. } => ty.walk_types(&mut f),
             TypedExprNode::Run { types, .. } => types.iter().for_each(|(_, _, ty)| f(ty)),
             TypedExprNode::Try { handlers, .. } => handlers.iter().for_each(|h| f(&h.catches)),
@@ -3550,6 +3589,12 @@ impl TypedExpr {
         match &mut self.node {
             TypedExprNode::Cast { target, .. } | TypedExprNode::Feed { row: target, .. } => {
                 f(target)
+            }
+            TypedExprNode::Member { domain, source, .. } => {
+                f(domain);
+                if let Some(source) = source {
+                    f(source);
+                }
             }
             TypedExprNode::LetType { ty, .. } => ty.walk_types_mut(&mut f),
             TypedExprNode::Run { types, .. } => types.iter_mut().for_each(|(_, _, ty)| f(ty)),

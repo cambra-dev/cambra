@@ -394,10 +394,19 @@ fn a_region_crosses_a_fan_out_slot_and_a_tagged_union() {
     );
 }
 
+fn option_of_int() -> Extent {
+    use crate::ccl::{FieldKey, TagMap, V_NONE, V_SOME};
+
+    Extent::Union(TagMap::from_arms(vec![
+        (FieldKey::Name(V_NONE), Extent::Base(BaseType::Unit)),
+        (FieldKey::Name(V_SOME), int()),
+    ]))
+}
+
 fn lookup(keys: Tiling) -> Built {
     let (collection, table) = feed(ints());
     let (keys, stream) = feed(keys);
-    let op = CheckedLookup::split(collection, keys, int());
+    let op = CheckedLookup::split(collection, keys, &option_of_int()).expect("a shared collection");
     (Arc::new(op), vec![table, stream])
 }
 
@@ -445,7 +454,7 @@ fn paired_lookup() -> Built {
         ),
     );
     let (input, consumer) = feed(pairs);
-    let op = CheckedLookup::paired(input, int()).expect("a stream of pairs");
+    let op = CheckedLookup::paired(input, &option_of_int()).expect("a stream of pairs");
     (Arc::new(op), vec![consumer])
 }
 

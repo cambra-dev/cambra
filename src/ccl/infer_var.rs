@@ -571,6 +571,11 @@ impl InferBounds {
     pub fn set_upper(&mut self, bounds: Vec<Bound>) {
         self.upper = Rc::new(bounds);
     }
+
+    pub(crate) fn set_bound_lists(&mut self, lower: Rc<Vec<Bound>>, upper: Rc<Vec<Bound>>) {
+        self.lower = lower;
+        self.upper = upper;
+    }
 }
 
 /// The binders a bound recorded on an inference variable may close against:

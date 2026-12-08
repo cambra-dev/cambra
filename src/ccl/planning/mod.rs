@@ -170,7 +170,65 @@ pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result
     // chain reads. It follows the point-free chain heads planning leaves, so it needs the
     // identities and nested compositions the last `simplify` removes.
     projection_pruning::run(&mut expr);
+    realize_value_identities(&mut expr, instances)?;
     Ok(expr)
+}
+
+/// An identity fact can remain in the types after refinement erasure. Only
+/// the instances that planning lifts into the executable term need a
+/// comparison implementation. Do not ask for one of a held predicate.
+fn realize_value_identities(expr: &mut Expr, instances: &InstanceTable) -> Result<(), String> {
+    crate::util::ensure_sufficient_stack(|| realize_value_identity_node(expr, instances))
+}
+
+fn realize_value_identity_node(expr: &mut Expr, instances: &InstanceTable) -> Result<(), String> {
+    use crate::ccl::infer::solver::{
+        Solver,
+        traits::{StdTrait, entailed},
+    };
+    use crate::ccl::{BinOpKind, CompareKind, ty::TraitRequirement};
+    let mut children = Ok(());
+    expr.walk_children_mut(|child| {
+        if children.is_ok() {
+            children = realize_value_identities(child, instances);
+        }
+    });
+    children?;
+    let same = BinOpKind::Compare(CompareKind::SameValue);
+    let args = match &expr.node {
+        TypedExprNode::Builtin(Builtin::BinOp(op)) if *op == same => {
+            match expr.ty.domain().map(|t| t.peel_refinements().clone()) {
+                Some(Type::Tuple(args)) if args.len() == 2 => args,
+                _ => return Err("a value identity lifted to execution has no operand pair".into()),
+            }
+        }
+        TypedExprNode::BinOp {
+            left, op, right, ..
+        } if *op == same => vec![left.ty.clone(), right.ty.clone()],
+        _ => return Ok(()),
+    };
+    let requirement = TraitRequirement {
+        trait_: instances.std_trait(StdTrait::Equatable),
+        args,
+        terms: Vec::new(),
+        effect_assoc: Vec::new(),
+        assoc: Vec::new(),
+        binders: Vec::new(),
+        at: None,
+    };
+    if !entailed(&mut Solver::new(), &requirement, &[], instances) {
+        return Err(format!(
+            "an identity predicate used as a runtime filter needs Equatable({}, {})",
+            requirement.args[0], requirement.args[1]
+        ));
+    }
+    match &mut expr.node {
+        TypedExprNode::Builtin(Builtin::BinOp(op)) | TypedExprNode::BinOp { op, .. } => {
+            *op = same.logical_form()
+        }
+        _ => unreachable!("matched a value identity"),
+    }
+    Ok(())
 }
 
 /// The phases of planning, in the order [`run`] runs them on the program.
@@ -657,6 +715,46 @@ mod tests {
     // test-helper `compose` (`Expr::compose`) explicitly so it wins over the
     // glob and the two don't clash.
     use super::test_helpers::compose;
+
+    #[test]
+    fn a_runtime_identity_requires_comparable_operands() {
+        let same = BinOpKind::Compare(CompareKind::SameValue);
+        let eq = BinOpKind::Compare(CompareKind::Equals);
+        let bool_ty = Type::Base(BaseType::Bool);
+        let applied = |ty: Type| {
+            Expr::builtin(Builtin::BinOp(same)).with_ty(Type::fun(
+                Type::Tuple(vec![ty.clone(), ty]),
+                bool_ty.clone(),
+            ))
+        };
+        let table = InstanceTable::std();
+        let mut scalar = applied(int_ty());
+        realize_value_identities(&mut scalar, &table).unwrap();
+        assert!(matches!(scalar.node, TypedExprNode::Builtin(Builtin::BinOp(op)) if op == eq));
+        let mut function = applied(fun_ty(int_ty(), int_ty()));
+        let error = realize_value_identities(&mut function, &table).unwrap_err();
+        assert!(error.contains("needs Equatable"), "{error}");
+        assert!(matches!(function.node, TypedExprNode::Builtin(Builtin::BinOp(op)) if op == same));
+    }
+
+    #[test]
+    fn a_held_identity_does_not_require_runtime_equality() {
+        use crate::ccl::Refinement;
+        let ty = fun_ty(int_ty(), int_ty());
+        let same = BinOpKind::Compare(CompareKind::SameValue);
+        let predicate = Expr::binop(
+            Expr::var(Name::elem()).with_ty(ty.clone()),
+            same,
+            Expr::var("f").with_ty(ty.clone()),
+        )
+        .with_ty(Type::Base(BaseType::Bool));
+        let mut holder =
+            Expr::var("f").with_ty(Type::refined_one(ty, Refinement::born(Rc::new(predicate))));
+        realize_value_identities(&mut holder, &InstanceTable::std()).unwrap();
+        assert!(
+            matches!(holder.ty.refinements()[0].predicate.node, TypedExprNode::BinOp { op, .. } if op == same)
+        );
+    }
 
     #[test]
     fn test_is_function_of_single_tuple_arm_on_projection() {

@@ -1249,13 +1249,13 @@ For a record key, the field sets must agree.
 Checked lookup `c[k]` returns `Option::some` with the value when the key is present and `Option::none`
 when absent. For a set, the value is unit. Presence can be established before the domain is final;
 absence requires the final domain. A live feed with no final domain may never answer an absent-key
-lookup.
+lookup. The checked result carries a refinement that relates `some` to membership in the
+collection's actual key domain. A proof that the key belongs to that domain also permits
+unwrapping the checked result after binding it to a name.
 
-The `!` operator can be used with lookup (as `c[k]!`) to return a non-option-wrapped value,
-requiring a proof that `k` is in the domain of `c`.  A `FullMap(K, V)` accepts a key of type `K`; a
-refined present-key domain instead requires membership in that refinement. Proven lookup does not
-define an absent-key runtime result. `!` can be used generally as a postfix operator to unwrap
-`Option` when it can be proven that it is an `Option::some`.
+`c[k]!` unwraps the `Option` returned by `c[k]`. This requires proof that `k` is in the domain of
+`c`. A `FullMap(K, V)` accepts a key of type `K`. A refined present-key domain requires membership
+in that refinement. Postfix `!` can unwrap any `Option` proven to be `Option::some`.
 
 #### Subscript and unwrap syntax [Decided]
 
@@ -1264,18 +1264,18 @@ postfix `!` takes an `Option` refined to exclude `none`:
 
 ```
 _[_] : (m: Map(K, V), k: K) => {Option(V) where _.is_none() == (k not in m.keys())}
-_!   : (o: {Option(T) where not _.is_none()}) => {T where _ == o.value()}
+_!   : (o: {Option(T) where not _.is_none()}) => {T where _ ≡ o.value()}
 ```
 
 `x!` calls the method `Option::value`.
 
 `Option` is a nominal type ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)),
 so presence is stated by a term predicate over it rather than by a subtype naming one constructor.
-`is_none` is a method of `Option` declared with it, and the predicate calls it because a nominal
-type has no `==`. A lookup into a `Set` has the same type at `Option(unit)`. A lookup into an
+`is_none` tests a constructor without comparing its payload. A lookup into a `Set` has the same type at `Option(unit)`. A lookup into an
 `Array(n, T)` states presence as `i < n`, and a `FullMap` lookup's result is
-`{Option(V) where not _.is_none()}` for every key. **[Open]** — the predicate a `List(T)` lookup
-states presence by. An index drawn from iterating `xs` is present.
+`{Option(V) where not _.is_none()}` for every key. A `List(T)` lookup states membership in its
+actual index domain (the hidden range witness), not just membership in `UInt`.
+An index drawn from iterating `xs` is present.
 
 #### Constructors state what they build
 
@@ -1287,15 +1287,16 @@ The constructors state which one built a value and what it took:
 
 ```
 Option::none    : {Option(T) where _.is_none()}
-Option::some(v) : {Option(T) where not _.is_none() and _.value() == v}
+Option::some(v) : {Option(T) where not _.is_none() and _.value() ≡ v}
 ```
 
-The payload's statement is an equality, so `Option(T)` requires `Equatable(T, T)`:
-`type Option(T) requires Equatable(T, T)`. A constructor states its declaration's `requires`
-clause, so `Option::some(v)` is a type error where `v`'s type has no `Equatable` instance. The lookup
-`c[k]` answers an `Option(V)` and requires `Equatable(V, V)` of the collection's values. `unit` is
-`Equatable`, so a lookup into a `Set` is well-typed. **[Open]** — a statement of the payload that
-requires no instance, which would lift the requirement from `Option` and from lookup.
+The judgment `≡` states the identity established by construction. It has no CHL operator spelling.
+It does not require `Equatable`: construction stores the argument without comparing it.
+`Option(T)` therefore imposes no trait requirement on `T`, and checked lookup does not require
+equality of the payload. Its key comparison still requires `Equatable` of the key and positions.
+The instance `Equatable(Option(T), Option(T))` requires `Equatable(T, T)` where an operation
+compares Options. User-written `==` and identity facts that must be evaluated as runtime
+comparisons require a comparison instance.
 
 In a refinement predicate, `Option::is_none(o)` and `Option::value(o)` name the same functions as
 `o.is_none()` and `o.value()`, and mean the same.
@@ -1304,7 +1305,7 @@ What the solver uses of a constructor's type is up to the compiler. The method `
 the payload of `o`, or `w` when `o` is `Option::none`:
 
 ```
-unwrap_or : (o: Option(T), w: T) => {T where (o.is_none() and _ == w) or (not o.is_none() and _ == o.value())}
+unwrap_or : (o: Option(T), w: T) => {T where (o.is_none() and _ ≡ w) or (not o.is_none() and _ ≡ o.value())}
 ```
 
 `c[k]!` is accepted exactly where the refinement on `c[k]` entails `not _.is_none()`: under an
@@ -2446,10 +2447,8 @@ marked one carries its status per "How to read this document".)
   entry pairs that `map([…])` re-keys.
 - `FullMap(K, V)` — *total*-map type (§6.3): every value of `K` is a key. `K` is the finite domain
   of keys present in what built the map, and only `groupby` builds one, so a lookup always finds
-  its key. Today the proven lookup `m[k]!` answers `V`, and the key's type is its proof. Under
-  [Subscript and unwrap syntax [Decided]](#subscript-and-unwrap-syntax-decided) the checked
-  lookup `m[k]` answers `{Option(V) where not _.is_none()}`, which `!` unwraps without a proof at
-  the call.
+  its key. The checked lookup `m[k]` answers `{Option(V) where not _.is_none()}`, so `m[k]!`
+  unwraps it using the key's type as evidence.
 - `Time` — a position in the commit order (**[Tentative]**). A transaction's time is one, which
   `txn::now()` answers for a transaction named `txn` (**[Decided]**, §8.7).
 - `{(i: T₀), (j: T₁(i)), …}` — a tuple whose later components read the earlier ones by name

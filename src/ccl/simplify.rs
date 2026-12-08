@@ -1582,29 +1582,49 @@ fn try_partial_lookup(expr: &mut Expr) -> bool {
             is_builtin(right, Builtin::LookupChecked)
                 && as_zip(left).is_some_and(|(l, _)| as_const(l).is_some())
         },
-        |left, lookup, mint_kind| {
+        |left, mut lookup, mint_kind| {
             let (const_c, keys) = into_zip(left);
             let c = into_argument(const_c);
-            // `curry(lookup?) : 𝐶 ⇒ (𝐾 ⇒ Option(𝑉))`, and applying it at `𝑐` leaves the
-            // morphism the keys compose into. Both types are read off `lookup?`'s own
-            // stamped pair type, which inference made concrete.
-            let lookup_ty = lookup.ty.clone();
-            let option_ty = lookup_ty.codomain().unwrap_or(Type::Hole);
+            let option_ty = lookup.ty.codomain().unwrap_or(Type::Hole);
             let key_ty = keys.ty.codomain().unwrap_or(Type::Hole);
-            let at_key = Type::Fun {
-                binder: crate::ccl::FunBinder::None,
-                fun_kind: mint_kind.clone(),
-                domain: Box::new(key_ty),
-                codomain: Box::new(option_ty),
-                capabilities: crate::ccl::capabilities::Capabilities::none(),
+            let at_key = if let Type::Fun {
+                binder, codomain, ..
+            } = c.ty.peel_refinements()
+                && crate::ccl::subst::is_dependent(c.ty.peel_refinements())
+                && let Type::Nominal(option, _) = option_ty.peel_refinements()
+            {
+                // Each result type reads the key supplied to that function. The original
+                // application reads its key in the caller's scope.
+                let result = |key: &Expr| {
+                    Type::option_of(
+                        option,
+                        crate::ccl::subst::discharge_at_binder(binder, key, codomain),
+                    )
+                };
+                let pair = Name::fresh("__lookup_pair");
+                let pair_ty = Type::Tuple(vec![c.ty.clone(), key_ty.clone()]);
+                let pair_key =
+                    TypedExpr::projection_of(&Expr::var(pair.clone()).with_ty(pair_ty.clone()), 1);
+                lookup.ty = Type::fun_over(pair, pair_ty, result(&pair_key), FunKind::Compute);
+                let key = Name::fresh("__lookup_key");
+                let key_read = Expr::var(key.clone()).with_ty(key_ty.clone());
+                Type::fun_over(key, key_ty, result(&key_read), mint_kind.clone())
+            } else {
+                Type::Fun {
+                    binder: crate::ccl::FunBinder::None,
+                    fun_kind: mint_kind.clone(),
+                    domain: Box::new(key_ty),
+                    codomain: Box::new(option_ty),
+                    capabilities: crate::ccl::capabilities::Capabilities::none(),
+                }
             };
             // `curry(lookup?) : ((𝐶, 𝐾) ⇒ Option(𝑉)) ⇒ (𝐶 ⇒ (𝐾 ⇒ Option(𝑉)))`, applied at
             // the collection to leave the morphism the keys compose into.
             let curry_ty = Type::fun(c.ty.clone(), at_key.clone());
+            let lookup_ty = lookup.ty.clone();
             let curry_of_lookup = Expr::apply(
                 lookup,
-                Expr::builtin(Builtin::Curry)
-                    .with_ty(Type::fun(lookup_ty.clone(), curry_ty.clone())),
+                Expr::builtin(Builtin::Curry).with_ty(Type::fun(lookup_ty, curry_ty.clone())),
             )
             .with_ty(curry_ty);
             let partial = Expr::apply(c, curry_of_lookup).with_ty(at_key);

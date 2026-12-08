@@ -433,6 +433,7 @@ const MAX_FOLDED_STRING: usize = 64 * 1024;
 /// implementations being kept in step. What belongs to the fold is the exclusion list, and
 /// that is what [`runtime_answers`] is.
 pub(crate) fn eval_binop(op: BinOpKind, left: &Lit, right: &Lit) -> Option<Lit> {
+    let op = op.logical_form();
     let rt = crate::scalar_ops::BinOpKind::from(op);
     if !runtime_answers(rt, left, right) {
         return None;

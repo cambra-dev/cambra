@@ -1528,9 +1528,9 @@ fn product_keying_hint(expected: &Type, found: &Type) -> Option<&'static str> {
 /// exactly the application `c(k)`, so the diagnosis has to be type-directed to cover both
 /// spellings.
 ///
-/// The proven/checked operator pair this points at is specified in `docs/chl-spec.md`,
-/// "3.9 Subscript and attribute access"; the discharge it rests on is
-/// `src/ccl/design/collections.md`, "Lookup: membership discharge".
+/// The checked subscript is specified in `docs/chl-spec.md`, "3.9 Subscript and attribute
+/// access". The proof for unwrapping its result is described in `src/ccl/design/collections.md`,
+/// "The checked lookup's refinement".
 fn undischarged_index_hint(
     type_a: &Type,
     type_b: &Type,
@@ -1570,9 +1570,8 @@ fn undischarged_index_hint(
     }
     Some(format!(
         "hint: `{}` is not known to lie in the collection's domain `{}`, so this lookup is \
-         not provably total. A proven lookup needs an index whose type carries that proof \
-         (one drawn from the collection itself); write `c[k]` for the checked form, which \
-         answers `some(v)`/`none` for any key.",
+         not provably total. The key's type or an enclosing guard can establish membership. \
+         Write `c[k]` to get `some(v)` or `none` for any key.",
         w.ty(index),
         w.ty(domain)
     ))
@@ -6865,7 +6864,7 @@ mod tests {
             undischarged_index_hint(&key_domain, &Type::Base(BaseType::Int), &Default::default())
                 .expect("a bare index against a present-key domain is an undischarged lookup");
         assert!(
-            hint.contains("write `c[k]` for the checked"),
+            hint.contains("Write `c[k]` to get `some(v)` or `none`"),
             "the hint names the checked form: {hint}"
         );
 

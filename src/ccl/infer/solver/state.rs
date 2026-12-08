@@ -335,9 +335,8 @@ pub struct Solver {
     /// ([`crate::ccl::subst::check_dropped_entries`]).
     #[cfg(debug_assertions)]
     pub(crate) dropped: crate::ccl::subst::Dropped,
-    /// Every obligation holding an answer from a quantified assumption about a bounded family
-    /// ([`crate::ccl::infer::solver::traits::Held`]), which
-    /// [`crate::ccl::infer::solver::traits::settle_held_answers`] deposits.
+    /// Obligations waiting for all contributions before
+    /// [`crate::ccl::infer::solver::traits::settle_held_answers`] can check them.
     pub(crate) held_answers: Vec<Rc<crate::ccl::infer::solver::traits::TraitObligation>>,
     /// While an edge sets bounds aside ([`Self::set_aside_bounds`]), each variable's bounds as
     /// they stood before the edge first wrote them.

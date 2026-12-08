@@ -148,6 +148,7 @@ impl fmt::Display for Assoc {
 pub enum StructuralReading {
     CollectionIdentity,
     LookupKey,
+    LookupPresence,
     PlaceValue,
 }
 
@@ -327,12 +328,60 @@ thread_local! {
         method: false,
         prelude_shadowed: false,
     });
+    static LOOKUP_PRESENT: Trait = lookup_presence_trait();
     static CONTEXT_TRAITS: ContextTraits = ContextTraits {
         transaction: context_trait("Transaction", &[], Supplier::Transaction),
         observe_world: context_trait("ObserveWorld", &[], Supplier::Run),
         read_txn: context_trait("ReadTxn", &["x"], Supplier::Run),
         read: context_trait("Read", &["x"], Supplier::Scope),
     };
+}
+
+fn lookup_presence_trait() -> Trait {
+    Trait::compiler(TraitDecl {
+        module: vec![SmolStr::new_static(STD_MODULE)],
+        name: "__LookupPresent".into(),
+        span: Span::new(chl_parser::FileId::ROOT, 0, 0),
+        operands: vec![TypeParam::declared("D"), TypeParam::declared("K")],
+        term_params: Vec::new(),
+        supplied_by: Supplier::Instances,
+        effect_assocs: Vec::new(),
+        assocs: Vec::new(),
+        assoc_bounds: Vec::new(),
+        functions: Vec::new(),
+        requires: Vec::new(),
+        named: Vec::new(),
+        products: ProductReading::None,
+        structural_reading: Some(StructuralReading::LookupPresence),
+        method: false,
+        prelude_shadowed: false,
+    })
+}
+
+fn refined_open_carrier(domain: &Type) -> Option<&crate::ccl::RefinementSet> {
+    match domain {
+        Type::Refinement(base, refinements) if matches!(&**base, Type::Infer(_)) => {
+            Some(refinements)
+        }
+        _ => None,
+    }
+}
+
+fn prove_lookup_membership(
+    solver: &mut Solver,
+    proof: &super::smt::LookupProof,
+    domain: &Type,
+) -> Result<bool, ConstrainError> {
+    if proof.facts.is_empty() {
+        return Ok(false);
+    }
+    super::smt::proves_membership(solver, &proof.key, domain, proof).map_err(|error| {
+        ConstrainError::SmtError {
+            lhs: Box::new(proof.key.ty.clone()),
+            rhs: Box::new(domain.clone()),
+            error: Box::new(error),
+        }
+    })
 }
 
 /// `Iterable`'s function, the collection a loop walks.
@@ -543,6 +592,10 @@ impl Trait {
 
     pub(crate) fn reads_lookup_key(&self) -> bool {
         self.0.structural_reading == Some(StructuralReading::LookupKey)
+    }
+
+    fn reads_lookup_presence(&self) -> bool {
+        self.0.structural_reading == Some(StructuralReading::LookupPresence)
     }
 
     pub(crate) fn compares_collections(&self) -> bool {
@@ -1364,6 +1417,7 @@ impl OperatorCall {
                 ArithmeticKind::Pow => StdTrait::Exponentiable,
                 refined => unreachable!("`unrefined` answers no `{refined:?}`"),
             },
+            BinOpKind::Compare(CompareKind::SameValue) => return None,
             BinOpKind::Compare(CompareKind::Equals | CompareKind::NotEquals) => StdTrait::Equatable,
             BinOpKind::Compare(_) => StdTrait::Orderable,
             BinOpKind::BoolLogic(_) | BinOpKind::Concat => return None,
@@ -1801,6 +1855,7 @@ pub struct TraitObligation {
     structural_rule: Cell<StructuralRule>,
     /// The position types for which a lookup has emitted its comparison requirement.
     lookup_carriers: RefCell<Vec<Type>>,
+    pub(super) lookup_proof: RefCell<Option<Rc<super::smt::LookupProof>>>,
     /// Each operand's independently delivered position and value comparison types.
     collection_views: RefCell<[Vec<Type>; 2]>,
     /// The type positions this obligation associates, one per name the trait
@@ -1940,7 +1995,10 @@ enum StructuralRule {
 
 impl StructuralRule {
     fn for_trait(trait_: &Trait) -> Self {
-        if trait_.reads_collection_shape() || trait_.reads_places() {
+        if trait_.reads_collection_shape()
+            || trait_.reads_places()
+            || trait_.reads_lookup_presence()
+        {
             StructuralRule::Open
         } else {
             StructuralRule::Absent
@@ -2019,6 +2077,26 @@ impl TraitObligation {
             operator_node_id,
             required_at,
         )
+    }
+
+    /// A proof requirement reads only structural domains. It has no declared rows
+    /// and does not consult program instances.
+    pub(super) fn lookup_presence(
+        node: provenance::NodeId,
+        origin: crate::ccl::infer_var::Origin,
+        proof: Option<super::smt::LookupProof>,
+    ) -> Rc<Self> {
+        let obligation = Self::with_candidates(
+            &Rc::default(),
+            LOOKUP_PRESENT.with(Clone::clone),
+            Vec::new(),
+            Vec::new(),
+            None,
+            node,
+            origin,
+        );
+        *obligation.lookup_proof.borrow_mut() = proof.map(Rc::new);
+        obligation
     }
 
     /// Record the method call `call` of the method `name`, whose function stands at
@@ -2102,6 +2180,7 @@ impl TraitObligation {
             }),
             structural_rule: Cell::new(StructuralRule::for_trait(&trait_)),
             lookup_carriers: RefCell::default(),
+            lookup_proof: RefCell::default(),
             collection_views: RefCell::default(),
             assoc: assoc
                 .into_iter()
@@ -2157,6 +2236,7 @@ impl TraitObligation {
             product_rule: RefCell::new(original.product_rule.borrow().clone()),
             structural_rule: Cell::new(original.structural_rule.get()),
             lookup_carriers: RefCell::default(),
+            lookup_proof: RefCell::default(),
             collection_views: RefCell::default(),
             assoc: original
                 .assoc
@@ -2535,7 +2615,9 @@ impl TraitObligation {
                     match &bound.ty {
                         Type::Infer(below) => stack.push((Rc::clone(below), into)),
                         ty => {
-                            if let Type::Infer(below) = ty.peel_refinements() {
+                            if self.follows_bound(ty)
+                                && let Type::Infer(below) = ty.peel_refinements()
+                            {
                                 stack.push((Rc::clone(below), into.clone()));
                             }
                             let at = into
@@ -2747,7 +2829,7 @@ impl TraitObligation {
                             .collect();
                     for (bound, into) in lower {
                         match &bound {
-                            Type::Infer(below) => link_watches(solver, below, var, &into, cache)?,
+                            Type::Infer(_) => link_watches(solver, &bound, var, &into, cache)?,
                             other => deliver(solver, self, slot, other, None, cache)?,
                         }
                     }
@@ -2937,6 +3019,12 @@ impl TraitObligation {
         solver: &mut Solver,
         cache: &mut ConstrainCache,
     ) -> Result<(), ConstrainError> {
+        if self.trait_.reads_lookup_presence() {
+            return self.settle_lookup_presence(solver, cache).inspect_err(|_| {
+                self.failed.set(true);
+                cache.note_failure_with(None, Some(self.required_at()));
+            });
+        }
         let held = self.held.borrow().clone();
         for (pos, held) in held {
             let Held::AtOneKey { app } = held else {
@@ -2964,10 +3052,17 @@ impl TraitObligation {
 
     /// Whether every held family's declaration is among `params`.
     fn held_families_are(&self, params: &[TypeParamId]) -> bool {
-        self.held.borrow().values().all(|h| match h {
-            Held::AtOneKey { app } => params.contains(&app.param.id),
-            _ => true,
-        })
+        !self.trait_.reads_lookup_presence()
+            && self.held.borrow().values().all(|h| match h {
+                Held::AtOneKey { app } => params.contains(&app.param.id),
+                _ => true,
+            })
+    }
+
+    /// An observer of a head can read the carrier of a refined bound. A proof of
+    /// membership reads the entire bound, with its carrier joined before the check.
+    fn follows_bound(&self, bound: &Type) -> bool {
+        !self.trait_.reads_lookup_presence() || matches!(bound, Type::Infer(_))
     }
 
     /// Read `to` at operand `pos` in the frame `original` reads `from` in ([`frames`](Self::frames)):
@@ -3596,6 +3691,141 @@ impl TraitObligation {
         Ok(())
     }
 
+    /// The domain arrived along the collection's domain equation. It supplies
+    /// the proof without receiving a bound from the key.
+    fn narrow_lookup_presence(
+        self: &Rc<Self>,
+        solver: &mut Solver,
+        domain: &Type,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
+        if matches!(domain, Type::Infer(_)) {
+            return Ok(());
+        }
+        let open_refinements = refined_open_carrier(domain);
+        if open_refinements.is_none()
+            && domain.holds_type(&|t| {
+                t.is_unresolved_variable()
+                    || matches!(
+                        t,
+                        Type::Hole
+                            | Type::Fun {
+                                fun_kind: FunKind::Var(_),
+                                ..
+                            }
+                    )
+                    || matches!(t, Type::WitnessProjection(p)
+                    if p.witness().is_some_and(|w| w.children()
+                        .any(crate::ccl::subst::type_contains_infer)))
+            })
+        {
+            let domain = crate::ccl::chl_print::chl_type_in_run(solver, domain);
+            return Err(ConstrainError::NotCompiledYet(format!(
+                "proving lookup membership in `{domain}` while its structure is open"
+            )));
+        }
+        {
+            let mut seen = self.lookup_carriers.borrow_mut();
+            if seen.iter().any(|d| d.same_with_witnesses(domain)) {
+                return Ok(());
+            }
+            if seen.is_empty() {
+                hold(solver, self);
+            }
+            seen.push(domain.clone());
+        }
+        let key = self.operands.borrow()[1]
+            .clone()
+            .expect("lookup presence has a key operand");
+        let proof = self.lookup_proof.borrow().clone();
+        if let Some(proof) = &proof
+            && !proof.facts.is_empty()
+        {
+            // While the carrier is open, the key's carrier can type a query about
+            // the domain predicate. The whole domain still needs settlement.
+            let predicate_domain = open_refinements.and_then(|refinements| {
+                let ty = crate::ccl::infer::solve::value_type(solver, &proof.key.ty)?;
+                Some(Type::refined(
+                    ty.peel_refinements().clone(),
+                    refinements.clone(),
+                ))
+            });
+            let goal = predicate_domain.as_ref().unwrap_or(domain);
+            if prove_lookup_membership(solver, proof, goal)? {
+                if open_refinements.is_none() {
+                    self.structural_rule.set(StructuralRule::Applied);
+                }
+                return Ok(());
+            }
+        }
+        let expected = if let Some(refinements) = open_refinements {
+            let Type::Infer(v) = &key else {
+                unreachable!("lookup presence watches a key variable")
+            };
+            let carrier = Type::Infer(InferVar::fresh_in(solver, v.level(solver), &v.telescope));
+            // A private carrier lets the predicate constrain the key during inference.
+            // Settlement checks the actual carrier after all of its contributions arrive.
+            Type::refined(carrier, refinements.clone())
+        } else {
+            self.structural_rule.set(StructuralRule::Applied);
+            domain.clone()
+        };
+        let scope: &dyn super::smt::ScopeEnv = match &proof {
+            Some(proof) => proof.as_ref(),
+            None => &super::smt::NoScope,
+        };
+        super::constrain::constrain_subtype_in(solver, &key, &expected, cache, scope)
+    }
+
+    /// Check membership with the types later passes will see. The carrier is
+    /// the join of its producers, and a join on the key side can lose a
+    /// predicate that each key contribution established separately.
+    fn settle_lookup_presence(
+        &self,
+        solver: &mut Solver,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
+        let key = self.operands.borrow()[1]
+            .clone()
+            .expect("lookup presence has a key operand");
+        let key = crate::ccl::infer::solve::value_type(solver, &key).unwrap_or(key);
+        let proof = self.lookup_proof.borrow().clone();
+        let scope: &dyn super::smt::ScopeEnv = match &proof {
+            Some(proof) => proof.as_ref(),
+            None => &super::smt::NoScope,
+        };
+        let domains = self.lookup_carriers.borrow().clone();
+        for domain in domains {
+            let Some(actual) = crate::ccl::infer::solve::value_type(solver, &domain) else {
+                continue;
+            };
+            if refined_open_carrier(&actual).is_some() {
+                continue;
+            }
+            if let Some(proof) = &proof
+                && prove_lookup_membership(solver, proof, &actual)?
+            {
+                self.structural_rule.set(StructuralRule::Applied);
+                continue;
+            }
+            super::constrain::constrain_subtype_in(solver, &key, &actual, cache, scope)?;
+            self.structural_rule.set(StructuralRule::Applied);
+        }
+        Ok(())
+    }
+
+    /// Watch the domain itself and replay the original contributions that
+    /// reached it before the proof was requested.
+    pub(crate) fn watch_lookup_domain(
+        self: &Rc<Self>,
+        solver: &mut Solver,
+        domain: &Rc<InferVar>,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
+        self.watch(solver, &Type::Infer(Rc::clone(domain)), 0);
+        replay_watches(solver, domain, &[(Rc::clone(self), 0)], cache)
+    }
+
     /// Answer the obligation by the collection rule: `contribution`, arriving at `pos`, is a
     /// structural collection, so the operand is its own associated collection.
     ///
@@ -4200,8 +4430,8 @@ pub(crate) fn discard_held_answers(solver: &mut Solver, params: &[TypeParamId]) 
     solver.held_answers.retain(|o| !o.held_families_are(params));
 }
 
-/// Deposit every answer held at one set of terms of a family `params` names, or of any family
-/// where `params` is `None` ([`Held`]).
+/// Deposit answers held at one set of terms of a family `params` names ([`Held`]).
+/// With no parameter filter, also settle lookup membership against the joined types.
 ///
 /// Every application of a family parameter reaches an obligation inside the definition
 /// declaring it, so the definition settles its families' answers when it closes, before the
@@ -5342,11 +5572,14 @@ pub fn offered_head(ty: &Type) -> Option<InstanceHead> {
 /// application `lower` carries reads terms, which the obligation reads where `upper` stands.
 pub(super) fn link_watches(
     solver: &mut Solver,
-    lower: &Rc<InferVar>,
+    bound: &Type,
     upper: &Rc<InferVar>,
     into: &crate::ccl::subst::Subst,
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
+    let Type::Infer(lower) = bound.peel_refinements() else {
+        unreachable!("a watch follows a variable bound");
+    };
     let incoming = {
         let watches = upper.watches(solver);
         if watches.is_empty() {
@@ -5358,6 +5591,7 @@ pub(super) fn link_watches(
         let watches = lower.watches_mut(solver);
         incoming
             .into_iter()
+            .filter(|(ob, _)| ob.follows_bound(bound))
             .filter(|(ob, pos)| {
                 let fresh = !watches.iter().any(|(o, p)| o.uid == ob.uid && p == pos);
                 if fresh {
@@ -5380,11 +5614,20 @@ pub(super) fn link_watches(
         }
     }
 
+    replay_watches(solver, lower, &added, cache)
+}
+
+fn replay_watches(
+    solver: &mut Solver,
+    lower: &Rc<InferVar>,
+    added: &[(Rc<TraitObligation>, u8)],
+    cache: &mut ConstrainCache,
+) -> Result<(), ConstrainError> {
     // Whatever `lower` already carries is information the obligation has not been
     // offered — it arrived before the edge existed. A type parameter is replayed
     // with the bases: missing one would leave an operator on an unbounded parameter
     // unchecked.
-    let (known, params, products, collections, nominal_above, below, barriers_below) = {
+    let (known, params, products, collections, nominal_above, domains, below, barriers_below) = {
         let (lowers, uppers) = {
             let bounds = lower.bounds(solver);
             (Rc::clone(bounds.lower()), Rc::clone(bounds.upper()))
@@ -5433,17 +5676,29 @@ pub(super) fn link_watches(
             .filter(|b| matches!(b.ty.peel_refinements(), Type::Nominal(..)))
             .map(|b| (rendered(solver, b), b.origin))
             .collect();
-        let below: Vec<(Rc<InferVar>, crate::ccl::subst::Subst)> = lowers
+        let domains: Vec<_> = if added
+            .iter()
+            .any(|(o, p)| *p == 0 && o.trait_.reads_lookup_presence())
+        {
+            lowers
+                .iter()
+                .filter(|b| !matches!(b.ty, Type::Infer(_)))
+                .map(|b| (rendered(solver, b), b.origin))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let below: Vec<(Type, crate::ccl::subst::Subst)> = lowers
             .iter()
             .filter_map(|b| match b.ty.peel_refinements() {
-                Type::Infer(v) if !v.is_barrier() => Some((Rc::clone(v), b.render_subst(solver))),
+                Type::Infer(v) if !v.is_barrier() => Some((b.ty.clone(), b.render_subst(solver))),
                 _ => None,
             })
             .collect();
-        let barriers_below: Vec<Rc<InferVar>> = lowers
+        let barriers_below: Vec<Type> = lowers
             .iter()
             .filter_map(|b| match b.ty.peel_refinements() {
-                Type::Infer(barrier) if barrier.is_barrier() => Some(Rc::clone(barrier)),
+                Type::Infer(barrier) if barrier.is_barrier() => Some(b.ty.clone()),
                 _ => None,
             })
             .collect();
@@ -5453,11 +5708,20 @@ pub(super) fn link_watches(
             products,
             collections,
             nominal_above,
+            domains,
             below,
             barriers_below,
         )
     };
-    for (obligation, pos) in &added {
+    for (obligation, pos) in added {
+        if obligation.trait_.reads_lookup_presence() {
+            if *pos == 0 {
+                for (domain, origin) in &domains {
+                    deliver_in_frame(solver, obligation, *pos, lower, domain, *origin, cache)?;
+                }
+            }
+            continue;
+        }
         for (known, origin) in &known {
             deliver_in_frame(solver, obligation, *pos, lower, known, *origin, cache)?;
         }
@@ -5503,15 +5767,19 @@ pub(super) fn link_watches(
 /// [`notify_barrier_lower`].
 pub(super) fn link_barrier_watches(
     solver: &mut Solver,
-    lower: &Rc<InferVar>,
+    bound: &Type,
     upper: &Rc<InferVar>,
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
+    let Type::Infer(lower) = bound.peel_refinements() else {
+        unreachable!("a barrier watch follows a variable bound");
+    };
     let incoming = upper.watches(solver).to_vec();
     let added: Vec<(Rc<TraitObligation>, u8)> = {
         let watches = lower.watches_mut(solver);
         incoming
             .into_iter()
+            .filter(|(ob, _)| ob.follows_bound(bound))
             .filter(|(ob, pos)| {
                 let fresh = !watches.iter().any(|(o, p)| o.uid == ob.uid && p == pos);
                 if fresh {
@@ -5659,6 +5927,13 @@ fn offer(
     contribution: &Type,
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
+    if obligation.trait_.reads_lookup_presence() {
+        return if pos == 0 {
+            obligation.narrow_lookup_presence(solver, contribution, cache)
+        } else {
+            Ok(())
+        };
+    }
     if obligation.trait_.reads_lookup_key() {
         // The second operand is the key; the comparison conditions link to it.
         // The collection supplies each condition when its position kind arrives.
@@ -6464,6 +6739,145 @@ mod tests {
             &*lookup.lookup_carriers.borrow(),
             &[Type::Base(BaseType::UInt)]
         );
+    }
+
+    #[rstest::rstest]
+    #[case::domain_first(true)]
+    #[case::proof_first(false)]
+    fn lookup_presence_delivers_only_to_the_key(#[case] domain_first: bool) {
+        let solver = &mut Solver::new();
+        let cache = &mut ConstrainCache::new();
+        let domain = fresh_var(solver, 0);
+        let key = fresh_var(solver, 0);
+        let actual = Type::UIntRange(3);
+        if domain_first {
+            constrain_subtype(solver, &actual, &domain, cache).unwrap();
+        }
+        let node = provenance::NodeId::fresh();
+        let proof =
+            TraitObligation::lookup_presence(node, crate::ccl::infer_var::Origin::Node(node), None);
+        proof.watch(solver, &key, 1);
+        let Type::Infer(domain_var) = &domain else {
+            unreachable!()
+        };
+        proof
+            .watch_lookup_domain(solver, domain_var, cache)
+            .unwrap();
+        if !domain_first {
+            constrain_subtype(solver, &actual, &domain, cache).unwrap();
+        }
+        let Type::Infer(key_var) = key else {
+            unreachable!()
+        };
+        assert!(proof.answered_structurally());
+        assert_eq!(key_var.bounds(solver).upper()[0].ty, actual);
+        let bounds = domain_var.bounds(solver);
+        assert_eq!(bounds.lower().len(), 1);
+        assert_eq!(bounds.lower()[0].ty, actual);
+        assert!(bounds.upper().is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::domain_first(true)]
+    #[case::proof_first(false)]
+    fn lookup_presence_replays_lexical_facts(#[case] domain_first: bool) {
+        use crate::ccl::{BinOpKind, CompareKind, Lit};
+
+        let solver = &mut Solver::new();
+        let cache = &mut ConstrainCache::new();
+        let domain = fresh_var(solver, 0);
+        let key_slot = fresh_var(solver, 0);
+        let actual = Type::UIntRange(3);
+        let uint = Type::Base(BaseType::UInt);
+        let key = TypedExpr::var(Name::fresh("key")).with_ty(uint.clone());
+        let guard = TypedExpr::binop(
+            key.clone_preserving_ids(),
+            BinOpKind::Compare(CompareKind::Less),
+            TypedExpr::lit(Lit::Int(3)).with_ty(uint.clone()),
+        )
+        .with_ty(Type::Base(BaseType::Bool));
+        let scope = super::super::smt::WithFacts {
+            inner: &super::super::smt::NoScope,
+            facts: std::slice::from_ref(&guard),
+        };
+        let evidence = super::super::smt::LookupProof::capture(solver, &key, &scope);
+        if domain_first {
+            constrain_subtype(solver, &actual, &domain, cache).unwrap();
+        }
+        let node = provenance::NodeId::fresh();
+        let proof = TraitObligation::lookup_presence(
+            node,
+            crate::ccl::infer_var::Origin::Node(node),
+            Some(evidence),
+        );
+        proof.watch(solver, &key_slot, 1);
+        constrain_subtype(solver, &uint, &key_slot, cache).unwrap();
+        let (Type::Infer(domain_var), Type::Infer(key_var)) = (&domain, &key_slot) else {
+            unreachable!()
+        };
+        proof
+            .watch_lookup_domain(solver, domain_var, cache)
+            .unwrap();
+        if !domain_first {
+            constrain_subtype(solver, &actual, &domain, cache).unwrap();
+        }
+        assert!(proof.answered_structurally());
+        assert!(key_var.bounds(solver).upper().is_empty());
+        assert!(domain_var.bounds(solver).upper().is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::domain_first(true)]
+    #[case::proof_first(false)]
+    fn lookup_presence_follows_a_refined_open_carrier(#[case] domain_first: bool) {
+        let solver = &mut Solver::new();
+        let cache = &mut ConstrainCache::new();
+        let domain = fresh_var(solver, 0);
+        let carrier = fresh_var(solver, 0);
+        let key = fresh_var(solver, 0);
+        let refinement = Refinement::born(Rc::new(TypedExpr::lit(crate::ccl::Lit::Bool(true))));
+        let actual = Type::refined_one(carrier.clone(), refinement.clone());
+        if domain_first {
+            constrain_subtype(solver, &actual, &domain, cache).unwrap();
+        }
+        let node = provenance::NodeId::fresh();
+        let proof =
+            TraitObligation::lookup_presence(node, crate::ccl::infer_var::Origin::Node(node), None);
+        proof.watch(solver, &key, 1);
+        let (Type::Infer(domain_var), Type::Infer(carrier_var), Type::Infer(key_var)) =
+            (&domain, &carrier, &key)
+        else {
+            unreachable!()
+        };
+        proof
+            .watch_lookup_domain(solver, domain_var, cache)
+            .unwrap();
+        if !domain_first {
+            constrain_subtype(solver, &actual, &domain, cache).unwrap();
+        }
+        assert!(key_var.bounds(solver).upper().iter().any(|bound| {
+            bound.ty.refinements().contains(&refinement) && bound.ty.peel_refinements() != &carrier
+        }));
+        assert!(carrier_var.bounds(solver).lower().is_empty());
+        assert!(!proof.answered_structurally());
+
+        let range = Type::UIntRange(3);
+        constrain_subtype(solver, &range, &carrier, cache).unwrap();
+        assert!(!proof.answered_structurally());
+        settle_held_answers(solver, None, cache).unwrap();
+        assert!(proof.answered_structurally());
+        let resolved = Type::refined_one(range.clone(), refinement);
+        assert!(
+            key_var
+                .bounds(solver)
+                .upper()
+                .iter()
+                .any(|b| b.ty == resolved)
+        );
+        let bounds = carrier_var.bounds(solver);
+        assert_eq!(bounds.lower().len(), 1);
+        assert_eq!(bounds.lower()[0].ty, range);
+        assert!(bounds.upper().is_empty());
     }
 
     /// A shape the table has no row for offers nothing rather than failing — see

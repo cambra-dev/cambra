@@ -89,7 +89,7 @@ use crate::ccl::{
 };
 
 use crate::ccl::Duplicate;
-use crate::ccl::infer::solver::smt::{BinderScope, ScopeEnv, SmtError, smt_sub};
+use crate::ccl::infer::solver::smt::{BinderScope, ScopeEnv, SmtError, guard_facts, smt_sub};
 use std::collections::HashSet;
 
 // ---------------------------------------------------------------------------
@@ -1035,6 +1035,24 @@ fn inline_impl(expr: Expr, scope: &mut BinderScope) -> Expr {
     crate::util::ensure_sufficient_stack(|| inline_node(expr, scope))
 }
 
+fn inline_children(
+    expr: &mut Expr,
+    scope: &mut BinderScope,
+    mut visit: impl FnMut(Expr, &mut BinderScope) -> Expr,
+) {
+    if let TypedExprNode::Apply { function, argument } = &mut expr.node
+        && let Some(fact) =
+            crate::ccl::infer::solver::smt::application_argument_fact(function, argument)
+    {
+        **function = scope.assuming(vec![fact], |scope| {
+            visit(std::mem::take(function.as_mut()), scope)
+        });
+        **argument = visit(std::mem::take(argument.as_mut()), scope);
+    } else {
+        expr.map_children(|child| visit(child, scope));
+    }
+}
+
 fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
     // Carry `node_id` through every rebuild: reconstructing a node with
     // inlined children is a Preserve (the same node, same identity), so the
@@ -1070,10 +1088,17 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 .into_iter()
                 .zip(facts)
                 .map(|(b, facts)| {
-                    scope.assuming(facts, |scope| crate::ccl::Branch {
-                        pattern: b.pattern,
-                        guard: inline_impl(b.guard, scope),
-                        body: inline_impl(b.body, scope),
+                    scope.assuming(facts, |scope| {
+                        let guard = inline_impl(b.guard, scope);
+                        let body = scope
+                            .assuming(guard_facts(&mut Closed::default(), &guard), |scope| {
+                                inline_impl(b.body, scope)
+                            });
+                        crate::ccl::Branch {
+                            pattern: b.pattern,
+                            guard,
+                            body,
+                        }
                     })
                 })
                 .collect();
@@ -1370,7 +1395,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 capabilities,
                 own_capabilities,
             };
-            expr.map_children(|child| inline_impl(child, scope));
+            inline_children(&mut expr, scope, inline_impl);
             let expr = expr.absorbing_children_capabilities();
             // A lambda of a parameter list called where it stands is a compiler instance's
             // function (`InstanceBody::build`); it is reduced at its call as a `def` is, since
@@ -1600,10 +1625,17 @@ fn inline_and_beta_reduce(
                 .into_iter()
                 .zip(facts)
                 .map(|(b, facts)| {
-                    scope.assuming(facts, |scope| crate::ccl::Branch {
-                        pattern: b.pattern,
-                        guard: inline_and_beta_reduce(b.guard, name, lambda, scope, memo),
-                        body: inline_and_beta_reduce(b.body, name, lambda, scope, memo),
+                    scope.assuming(facts, |scope| {
+                        let guard = inline_and_beta_reduce(b.guard, name, lambda, scope, memo);
+                        let body = scope
+                            .assuming(guard_facts(&mut Closed::default(), &guard), |scope| {
+                                inline_and_beta_reduce(b.body, name, lambda, scope, memo)
+                            });
+                        crate::ccl::Branch {
+                            pattern: b.pattern,
+                            guard,
+                            body,
+                        }
                     })
                 })
                 .collect();
@@ -1703,7 +1735,9 @@ fn inline_and_beta_reduce(
                 capabilities,
                 own_capabilities,
             };
-            expr.map_children(|child| inline_and_beta_reduce(child, name, lambda, scope, memo));
+            inline_children(&mut expr, scope, |child, scope| {
+                inline_and_beta_reduce(child, name, lambda, scope, memo)
+            });
             return expr.absorbing_children_capabilities();
         }
     };
@@ -2092,6 +2126,19 @@ fn refinement_discharged_by(argument: &Expr, param_ty: &Type, scope: &dyn ScopeE
     // The base the query runs over is the argument's value, so the `Mut` stamp comes
     // off here for the reason it does above.
     let base = arg_ty.mut_value_type().unwrap_or(arg_ty).peel_refinements();
+    if supplied
+        .iter()
+        .any(|r| crate::ccl::nominal::presence_judgment(r).is_some())
+    {
+        use crate::ccl::infer::solver::constrain::{ConstrainCache, constrain_subtype_in};
+        let mut solver = Solver::new();
+        let lhs = Type::refined(base.clone(), supplied.iter().cloned().collect());
+        let rhs = Type::refined(base.clone(), demanded.iter().cloned().collect());
+        if constrain_subtype_in(&mut solver, &lhs, &rhs, &mut ConstrainCache::new(), scope).is_ok()
+        {
+            return true;
+        }
+    }
     match smt_sub(&mut Solver::new(), base, &supplied, &demanded, scope) {
         Ok(entailed) => entailed,
         // A predicate the encoder cannot read leaves the entailment undecided, which

@@ -1251,18 +1251,10 @@ fn a_record_equality_in_a_refinement_predicate_is_not_discharged() {
     )
 }
 
-/// A refinement in a `Map` key type that no key satisfies, reported by the plain annotation and
-/// by the `Mut` form.
-///
-/// Neither program is well-typed today: a literal key carries `__elem == "a"`, and a
-/// refinement is discharged by matching the predicate rather than by proving it, so
-/// `__elem != ""` is not satisfied. The plain annotation is an `Annotation mismatch`
-/// against the whole `Σ`, which names the annotation the program wrote. The mutable one
-/// boxes the map, so the key domain is a candidate of the box's binder, and the report is
-/// that candidate's membership in the annotated kind, decided where the position
-/// materializes.
+/// The written `Map` annotation expects a dependent sum. An unboxed map has its exact key
+/// domain, so the mismatch names the whole annotation.
 #[test]
-fn a_refined_map_key_no_key_satisfies() {
+fn an_unboxed_map_is_rejected_by_a_refined_map_annotation() {
     check_compile_error(
         indoc::indoc! {r#"
 
@@ -1274,14 +1266,20 @@ fn a_refined_map_key_no_key_satisfies() {
 }
 
 #[test]
-fn a_refined_map_key_in_a_mut_annotation_is_reported() {
-    check_compile_error(
-        indoc::indoc! {r#"
-
+fn a_mut_map_checks_its_string_key_refinement() {
+    check_scalar(
+        indoc! {r#"
             m: Mut(Map({String where _ != ""}, Int)) := box(map([("a", 1), ("z", 2)]))
+            m["a"].unwrap_or(0)
+        "#},
+        Value::Int(1),
+    );
+    check_compile_error(
+        indoc! {r#"
+            m: Mut(Map({String where _ != ""}, Int)) := box(map([("", 1), ("z", 2)]))
             m
             "#},
-        r#"Type mismatch for collection annotation: expected Map({String where _ != ""}, _), found {String where _ in ["a", "z"]}"#,
+        r#"Type mismatch for collection annotation: expected Map({String where _ != ""}, _), found {String where _ in ["", "z"]}"#,
     )
 }
 
@@ -2962,7 +2960,7 @@ fn an_option_meets_a_predicate_written_with_its_methods(
         x: {Int where _ == 5} = Option::some(1).unwrap_or(2)
         x
     "},
-    "not Option::some(1).is_none() and _ == Option::some(1).value()",
+    "not Option::some(1).is_none() and _ ≡ Option::some(1).value()",
 )]
 fn an_option_violating_a_predicate_written_with_its_methods(
     #[case] code: &str,
@@ -2973,7 +2971,7 @@ fn an_option_violating_a_predicate_written_with_its_methods(
 
 /// `unwrap_or` of an `Option::some` whose payload is computed. The result's refinement reads
 /// `Option::some(a + 1)`, which `lambda_elim` rewrites to `Option::some((a, 1) ▷ add)`; the
-/// constructor rule still reads `__elem ▷ ctor_payload(Option::some) == (a, 1) ▷ add` off it, so
+/// constructor rule still reads `__elem ▷ ctor_payload(Option::some) ≡ (a, 1) ▷ add` off it, so
 /// the re-derived type matches the recorded one.
 #[test]
 fn unwrap_or_of_some_of_a_computed_value() {
@@ -3134,24 +3132,19 @@ fn a_payload_outside_the_encoding(#[case] code: &str) {
     check_scalar(code, Value::Bool(false));
 }
 
-#[test]
-fn option_accepts_an_equatable_collection_payload() {
-    check_scalar("Option::some([1, 2]).is_none()", Value::Bool(false));
-}
-
-/// `Option(T)` requires `Equatable(T, T)`, which a constructor states, so `Option::some` of a
-/// payload with no `Equatable` instance is rejected where it is called.
+/// Construction and constructor tests impose no equality requirement on the payload.
 #[rstest]
+#[case::list("Option::some([1, 2]).is_none()")]
 #[case::nominal(indoc! {"
     type W:
         w(Int)
     Option::some(W::w(1)).is_none()
 "})]
-fn a_payload_with_no_equatable_instance(#[case] code: &str) {
-    check_compile_error(code, "No Equatable instance for this call");
+fn option_identity_constructor_test_without_equality(#[case] code: &str) {
+    check_scalar(code, Value::Bool(false));
 }
 
-/// `unit` is `Equatable`, which `Option(unit)`, a `Set`'s checked lookup, requires.
+/// `unit` is `Equatable`, including when it is compared as an Option payload.
 #[test]
 fn unit_equals_unit() {
     check_scalar("() == ()", Value::Bool(true));

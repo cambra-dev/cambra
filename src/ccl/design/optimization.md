@@ -228,6 +228,10 @@ binders. Everywhere else it relates a refined type by its base, and a `UInt` or 
 (`ccl/context.rs`) passes it at every boundary. `planning::run` takes it too, and its
 `FragmentChecker` checks every term a rewrite builds in it.
 
+Proven lookup keeps its option extraction through refinement erasure. The earlier type check
+establishes presence, and the runtime projects the same `some` payload that checked lookup
+supplies. See [The checked lookup's refinement](collections.md#the-checked-lookups-refinement).
+
 ---
 
 ## Lambda Elimination (`ccl/lambda_elim.rs`)

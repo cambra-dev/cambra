@@ -356,8 +356,8 @@ names no method.
 ### `Option` in `std`
 
 `Option(T)` is the `type` that `stdlib/src/std.cambra` declares, with the constructors `none`
-and `some(T)`, the clause `requires Equatable(T, T)`, the methods `is_none`, `value` and
-`unwrap_or`, and an instance of `Equatable`. The prelude imports it, so every module outside the
+and `some(T)`, the methods `is_none`, `value` and `unwrap_or`, and a conditional instance of
+`Equatable`. The prelude imports it, so every module outside the
 std root names it bare, and `NominalDecl::spelled` writes it bare. A message spells a member the
 prelude reaches the same way, `Option::some`, not `std::Option::some` (`chl_print`'s `spelling`).
 
@@ -401,7 +401,7 @@ and as the path to its payload (`type-inference.md`,
 
 `emit_nominal_ctor` refines each value it builds of a type that states its constructors
 (`nominal::states_constructors`) by `__elem ▷ ctor_is(N::c)` and, for a constructor that takes an
-argument, `(__elem ▷ ctor_payload(N::c)) == 𝑎` (`nominal::ctor_refinements`). `std`'s `Option`
+argument, `(__elem ▷ ctor_payload(N::c)) ≡ 𝑎` (`nominal::ctor_refinements`). `std`'s `Option`
 alone states its constructors (`NominalDecl::is_option`). The encoding, the arm facts and the
 coverage proof of a `match` hold for every nominal type (`type-inference.md`,
 [Arm facts](type-inference.md#arm-facts)). Trait
@@ -410,14 +410,18 @@ argument `𝑎` is stated only when it is a term (`smt::is_term`), as the arm fa
 derived refinement state only terms: any other argument would copy a program into the type. The
 solver drops what it cannot read of a term, as it drops any antecedent outside its fragment.
 
-The payload is stated with `==`, which is `Equatable`'s, and a predicate can become a term
-(`compile_refinement_predicates`). `Option(T)` therefore requires `Equatable(T, T)`, which `std`
-states on the declaration: `type Option(T) requires Equatable(T, T)`. A constructor states
-its declaration's clause, so every call of `Option::some` is checked against it. A checked lookup
-builds an `Option(V)` without a constructor, and `emit_lookup_checked` requires `Equatable(V, V)`.
-`Unit` has an `Equatable` instance, which a `Set`'s lookup, answering `Option(Unit)`, needs. The
-requirement ties lookup to `Equatable`; a statement of the payload that needs no instance would lift
-it.
+The identity judgment `≡` is `CompareKind::SameValue`, a compiler-generated proposition.
+The constructor's argument and the stored payload denote one value, so the typing rule adds no
+trait requirement. Arm facts and the result refinement of a value `match` use the same judgment.
+Predicate equality and the SMT encoding read it as logical equality; neither authorizes a
+runtime comparison. `Option(T)` requires no instance of its payload, including when a checked
+lookup constructs it. The conditional `Equatable` instance requires equality only when an
+operation compares Options.
+
+A predicate that planning lifts into an executable term can need a runtime comparison.
+`realize_value_identities` checks the two operand types against the program's
+`Equatable` instances and realizes the judgment as `==`. An identity that remains in a type
+slot requires no such realization.
 
 In a refinement predicate, `Option`'s methods `is_none` and `value` read as `ctor_is(Option::none)`
 and `ctor_payload(Option::some)` (`predicate_reading`). The reading takes the place of the method's
