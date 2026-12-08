@@ -4478,8 +4478,11 @@ one's proxy at its own level instead (`FunKindVar::record_under`, `proxy_of`). A
 original is such an edge. The proxy starts with what the original knows on the link's side: its
 lowers for a positive proxy and concrete uppers for a negative one. The receiver records each
 incoming route and how many bounds it has read. A new bound or a move to a shallower level delivers
-the remaining bounds under their substitutions. Lowering delivers after the walk settles the
-levels, since a source can move with its receiver.
+the remaining bounds to its proxy in its own binder frame. Other kinds read those ranges through
+the substitutions on their edges to the proxy. Lowering delivers after the walk settles the
+levels, since a source can move with its receiver. Copying delivers once the copy installs its
+type-variable bounds and renames its binders. A kind's range can mention a copied type variable,
+and extrusion reads that variable's bounds when it makes the range available to the receiver.
 
 Kinds an edge relates are one kind, so what they resolve to and which binder each position is are
 facts of a class, held by the solver (`KindClasses`), and not walked for. A pin class, over kind

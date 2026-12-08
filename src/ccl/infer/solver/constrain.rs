@@ -4006,6 +4006,37 @@ fn extrude_kind_part(
     )
 }
 
+pub(super) struct KindRangeDelivery {
+    source: Rc<crate::ccl::ty::FunKindVar>,
+    receiver: Rc<crate::ccl::ty::FunKindVar>,
+    lower: bool,
+}
+
+/// Install a scheme's copied bounds before extrusion reads any of its copied variables.
+pub(in crate::ccl::infer) fn with_deferred_kind_delivery<T>(
+    solver: &mut Solver,
+    install: impl FnOnce(&mut Solver) -> T,
+) -> T {
+    if solver.deferred_kind_deliveries.is_some() {
+        return install(solver);
+    }
+    solver.deferred_kind_deliveries = Some(Default::default());
+    let result = install(solver);
+    let pending = solver
+        .deferred_kind_deliveries
+        .take()
+        .expect("the copy owns its pending deliveries");
+    for KindRangeDelivery {
+        source,
+        receiver,
+        lower,
+    } in pending
+    {
+        deliver_kind_bounds(solver, &source, &receiver, lower);
+    }
+    result
+}
+
 /// Deliver the still-unread bounds on one side of a deeper kind to the receiver.
 pub(crate) fn deliver_kind_bounds(
     solver: &mut Solver,
@@ -4014,7 +4045,19 @@ pub(crate) fn deliver_kind_bounds(
     lower: bool,
 ) {
     let level = receiver.level(solver);
-    if source.level(solver) <= level {
+    // A range arrives in its source's frame. The source's proxy can accept it as-is;
+    // another kind reads the proxy through its own edge and that edge's substitution.
+    if source.level(solver) <= level
+        || !Rc::ptr_eq(source.binders_owner(), receiver.binders_owner())
+    {
+        return;
+    }
+    if let Some(pending) = &mut solver.deferred_kind_deliveries {
+        pending.push(KindRangeDelivery {
+            source: Rc::clone(source),
+            receiver: Rc::clone(receiver),
+            lower,
+        });
         return;
     }
     for (kind, frame) in receiver.take_kind_range_bounds(solver, source, lower) {

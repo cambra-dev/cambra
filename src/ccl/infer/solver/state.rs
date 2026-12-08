@@ -288,6 +288,8 @@ pub struct Solver {
     /// Each deeper variable's proxies at shallower levels, and the scopes they stand in
     /// ([`super::proxies::Proxies`]).
     pub(crate) proxies: super::proxies::Proxies,
+    /// Range deliveries requested while a scheme copy is still installing its bounds.
+    pub(super) deferred_kind_deliveries: Option<Vec<super::constrain::KindRangeDelivery>>,
     /// How many facts the run has recorded, by what holds them ([`Revisions`]).
     revisions: Revisions,
     /// The memberships recorded on suspensions ([`crate::ccl::infer_var::SuspendedMembership`]).
@@ -486,6 +488,7 @@ impl Solver {
             partly_reported: Default::default(),
             kind_classes: Default::default(),
             proxies: Default::default(),
+            deferred_kind_deliveries: None,
             revisions: Revisions::default(),
             suspended_memberships: SuspendedMemberships::default(),
             derivations: Default::default(),
