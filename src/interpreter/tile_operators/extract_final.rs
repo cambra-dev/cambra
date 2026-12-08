@@ -138,7 +138,7 @@ struct FinalValueState {
     final_tile: Option<Tile>,
     /// Completion survives reclamation of the extracted value.
     complete: bool,
-    /// The source rows [`Breaker::consume_impl`] merged, kept to the row at the
+    /// The compacted source rows [`Breaker::consume_impl`] merged, kept to the row at the
     /// greatest key where the values are a column, and empty before the first consume.
     merged: Tile,
 }
@@ -442,13 +442,12 @@ impl ExtractFinalProducer {
     /// once it is, extract the row at the greatest key, or read the default where the source held
     /// nothing.
     fn extract_once_released(&self, state: &mut FinalValueState) {
+        let Tile::DataFunction { domain, .. } = &state.merged else {
+            panic!("ExtractFinal source must be a collection tile");
+        };
         if !self.source.obsolete_guard().is_universal() {
-            let greatest = state
-                .merged
-                .live_keys()
-                .into_iter()
-                .flatten()
-                .filter_map(|(_, key)| match key {
+            let greatest = (0..domain.len())
+                .filter_map(|row| match domain.index_at(row) {
                     Value::UInt(position) => Some(position),
                     _ => None,
                 })
@@ -461,13 +460,7 @@ impl ExtractFinalProducer {
             }
             return;
         }
-        let Tile::DataFunction {
-            domain, deleted, ..
-        } = &mut state.merged
-        else {
-            panic!("ExtractFinal source must be a collection tile");
-        };
-        state.final_tile = match greatest_live_key(domain, deleted) {
+        state.final_tile = match greatest_key_row(domain) {
             Some(final_idx) => Some(self.value_at(&state.merged, final_idx)),
             None => self.pull_default(),
         };
@@ -498,10 +491,7 @@ impl ExtractFinalProducer {
     /// value keeps every merged row.
     fn keep_greatest_key(&self, state: &mut FinalValueState) {
         let Tile::DataFunction {
-            domain,
-            codomain,
-            deleted,
-            ..
+            domain, codomain, ..
         } = &state.merged
         else {
             return;
@@ -509,7 +499,7 @@ impl ExtractFinalProducer {
         let values @ Tile::Scalar(_) = &**codomain else {
             return;
         };
-        let Some(idx) = greatest_live_key(domain, deleted) else {
+        let Some(idx) = greatest_key_row(domain) else {
             return;
         };
         let Tile::DataFunction {
@@ -527,17 +517,14 @@ impl ExtractFinalProducer {
     }
 }
 
-/// The row at the greatest key among the rows `deleted` does not name. Merged rows are in the
-/// order they arrived, which is not the order of their keys.
-fn greatest_live_key(domain: &Tile, deleted: &bit_set::BitSet) -> Option<usize> {
-    (0..domain.len())
-        .filter(|row| !deleted.contains(*row))
-        .max_by(|a, b| {
-            domain
-                .index_at(*a)
-                .partial_cmp(&domain.index_at(*b))
-                .expect("the keys of one collection compare")
-        })
+/// The row at the greatest key in the compacted domain. Rows can arrive out of key order.
+fn greatest_key_row(domain: &Tile) -> Option<usize> {
+    (0..domain.len()).max_by(|a, b| {
+        domain
+            .index_at(*a)
+            .partial_cmp(&domain.index_at(*b))
+            .expect("the keys of one collection compare")
+    })
 }
 
 #[cfg(test)]
