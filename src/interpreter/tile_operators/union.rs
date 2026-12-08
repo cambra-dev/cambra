@@ -658,12 +658,38 @@ impl FlatDomains {
                     );
                 }
                 ArmDomains {
-                    covered: paths.iter().cloned().collect(),
+                    covered: Self::covered(&paths, bound),
                     arms: paths.clone(),
                 }
             })
             .collect();
         Some(Self { levels })
+    }
+
+    /// Combine tagged masks by tag so a release covering every declared tag can close.
+    /// Paths qualified by an enclosing key must keep that qualification.
+    fn covered(paths: &[Predicate], bound: &Extent) -> Predicate {
+        if paths.iter().any(Predicate::is_true) {
+            return Predicate::True;
+        }
+        if let Extent::Union(tags) = bound {
+            let per_tag = tags
+                .keys()
+                .map(|tag| {
+                    let under = paths
+                        .iter()
+                        .map(|path| path.under_tag(tag))
+                        .collect::<Option<Predicate>>()?;
+                    Some((tag.clone(), under))
+                })
+                .collect::<Option<_>>();
+            if let Some(per_tag) = per_tag {
+                // Keep the tag boundary when subtracting unreleased paths. The final guard
+                // closes over the output tiling once those paths have been subtracted.
+                return Predicate::tagged(per_tag, false);
+            }
+        }
+        paths.iter().cloned().collect()
     }
 
     /// The arm's static key space inside the declared bound. Dynamic sources and
