@@ -768,7 +768,7 @@ Each operator answers a projection as its row of this table states.
 | `Aggregate` | Admits `Everything` and `Nothing`: the accumulator has no keys, and the input is read whole whatever the consumer asks. A key projection panics. |
 | `ExtractAggregate` | Admits `Everything` and `Nothing`: one extracted value has no keys. A key projection panics. |
 | `MapAggregate` | Pulls the input at the projection, at any level (`Restates::Every`), and cuts the answer to it: the answer is built from every accumulator held, including those of keys pulled earlier, and from what every pull's answer stated, and each group beneath a key is whole. |
-| `MapExtractAggregate` | Pulls the input at the projection, at any level of the input (`Restates::Above`). The answer keeps the input's keys, and only unfinished groups drop. The terminal mask applies at the input's innermost level. Extraction can expose collection levels inside the accumulator; their completion statements are qualified by the finished groups' paths, preserving the input's enclosing statements. |
+| `MapExtractAggregate` | Pulls the input at the projection, at any level of the input (`Restates::Above`). The answer keeps the input's keys. Extraction can expose collection levels inside the accumulator; their completion statements are qualified by the finished groups' paths, preserving the input's enclosing statements. |
 
 ### Producer attribution and probes
 
@@ -1160,18 +1160,19 @@ until the consumer releases the output.
 
 A consuming `MapAggregate` folds each group the input answers at the guard into the group's
 accumulator and keeps what the answers state about completeness, united across consumes. A group is
-final per key once the input states it complete, at a level on its path or at the folded level
-under its key. An answer of a pull beneath the groups' keys states only the elements it reads, so
-the folded level's statements are united too, and a group is final once they cover every element
-under its key (`Stated::settled`). The input releases a complete group whole and an open one only
-beneath its key, so a group that arrives later in a region already consumed is still the input's to
-answer. Present enclosing keys whose children are empty are retained alongside the accumulators:
-no accumulator path names such a key, but a later fold still needs its empty group and completeness.
-Each dispatched consume records which group keys and enclosing rows became final in that fold.
-After releasing its input, it queues the newly final region for its readers. An input that closes
-a group can publish its result even when it adds no element. The pipeline's finish covers the
-remaining output once the input closes. Releasing output drops the accumulators it covers and
-forwards the release to the input.
+final per key once the input states it complete, at a level on its path or at the folded level under
+its key. An answer of a pull beneath the groups' keys states only the elements it reads, so the
+folded level's statements are united too, and a group is final once they cover every element under
+its key (`Stated::settled`). The output holds only final groups: a group still folding holds no
+decided value, so it is held back, and every accumulator under the output's keys is terminal. The
+input releases a complete group whole and an open one only beneath its key, so a group that arrives
+later in a region already consumed is still the input's to answer. Present enclosing keys whose
+children are empty are retained alongside the accumulators: no accumulator path names such a key,
+but a later fold still needs its empty group and completeness. Each dispatched consume records which
+group keys and enclosing rows became final in that fold. After releasing its input, it queues the
+newly final region for its readers. An input that closes a group can publish its result even when it
+adds no element. The pipeline's finish covers the remaining output once the input closes. Releasing
+output drops the accumulators it covers and forwards the release to the input.
 
 ### Converse
 
@@ -1492,7 +1493,7 @@ recorded by the producer and do not discard fields another consumer still needs.
 | `Aggregate` | Collection with values supported by the aggregate kind | `Aggregation` | Folds the collection's values into one accumulator; see [Aggregation and extraction](#aggregation-and-extraction). |
 | `ExtractAggregate` | `Aggregation` | `Scalar` | Extracts a terminal result. Partial-result extraction is unsupported. |
 | `MapAggregate` | Collection chain of at least two levels | Enclosing levels ending in `Aggregation` | Folds the innermost collection, preserving the levels above it. |
-| `MapExtractAggregate` | Collection chain ending in `Aggregation` | Enclosing levels ending in the accumulator tiling | Extracts terminal results and removes innermost keys whose aggregates are not terminal. |
+| `MapExtractAggregate` | Collection chain ending in `Aggregation` | Enclosing levels ending in the accumulator tiling | Extracts the results, every one terminal. |
 | `FanOut` | `*` | Same as input | Allows multiple operators to consume the output of the same operator. Each consumer subscribes via a `FanOut::slot()` handle; the fan-out forwards `get` requests and tracks the intersection of release guards across slots. Constructed via either `FanOut::new` (no cyclic-mode overhead — the common case) or `FanOut::new_cyclic` (for fan-outs whose slots feed back into their own input, e.g. a commit/induction store whose writer reads the store back before proposing, or a mutation-loop body whose other slot is wired to the cyclic prev-accumulator stream). Cyclic mode adds a per-pull tile-cache and a subscribe-in-progress flag so re-entrant subscribes / pulls skip redundant inner work and serve from the cached snapshot instead of re-entering the inner producer. |
 | `Memo` | `*` | Same as input | Caches input tiles and releases the regions consumed. Every pull answers its cache. See [Memo](#memo). |
 | `ExtractFinal` | Collection source and optional default | Source codomain | Extracts the last live position's value after source completion; see [Final-value extraction](#final-value-extraction). |
@@ -1518,14 +1519,15 @@ tiles and releases the input universally. Empty releases have no effect; partial
 keyless aggregation are rejected.
 
 `MapAggregate` stores one accumulator per complete parent path, not per final key alone: equal keys
-under different parents identify different groups. A group's terminal flag is set when
-`Tile::completion_at` covers its path. Completion at any enclosing level can complete the group;
-the whole outer collection need not be complete. Output levels retain their respective input
-completion predicates. Paths are sorted lexicographically to rebuild contiguous child runs, and
-incomparable keys at the same level cause a panic. An extremum group without an identity is omitted
-until it receives an element; completion of such an empty group panics. A key above the groups'
-level with nothing beneath it holds an empty collection of groups, so no accumulator's path reaches
-it; the output keeps it by path as a key with nothing beneath.
+under different parents identify different groups. A group is final when `Tile::completion_at`
+covers its path, and the output holds only final groups, each with its terminal flag set. Completion
+at any enclosing level can complete the group; the whole outer collection need not be complete.
+Output levels retain their respective input completion predicates. Paths are sorted
+lexicographically to rebuild contiguous child runs, and incomparable keys at the same level cause a
+panic. An extremum group without an identity is omitted until it receives an element; completion of
+such an empty group panics. A key above the groups' level with nothing beneath it holds an empty
+collection of groups, so no accumulator's path reaches it; the output keeps it by path as a key with
+nothing beneath.
 
 A release removes every accumulator whose complete path it covers. Unreleased ancestor keys remain
 in the output even when they no longer contain an accumulator. Input release is restated through
@@ -1538,10 +1540,11 @@ flag is true. An empty aggregation tile is not a completed fold of an empty coll
 Construction with `only_terminal: false` is unsupported and panics. A universal output release
 releases its input universally; an empty release has no effect.
 
-`MapExtractAggregate` accepts a collection chain of any positive depth ending in an aggregation.
-It replaces that aggregation with the extracted value and retains only the innermost keys whose
-terminal flags are true. The enclosing levels remain intact. Releases pass through those shared
-levels; a partial release of an extracted value does not release its input aggregation.
+`MapExtractAggregate` accepts a collection chain of any positive depth ending in an aggregation. It
+replaces that aggregation with the extracted value. Every accumulator it reads is terminal, since
+`MapAggregate` holds a group back while it folds. The enclosing levels remain intact. Releases pass
+through those shared levels; a partial release of an extracted value does not release its input
+aggregation.
 
 ### Final-value extraction
 

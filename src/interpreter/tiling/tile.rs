@@ -379,9 +379,20 @@ impl Tile {
     /// Whether every held key has a value that the guard can name by its key alone.
     /// A keyed accumulator or store is released as one slot. A materialized value
     /// needs all its cells, including record fields that have yet to arrive.
+    ///
+    /// An accumulator under a key is terminal: a producer holds a group back while it still folds
+    /// (`src/interpreter/design-operators.md`, "MapAggregate"), so a held accumulator is final.
     fn whole_at_every_key(&self, keys: usize) -> bool {
         match self {
-            Tile::Aggregation { .. } | Tile::Store { .. } => true,
+            Tile::Aggregation { terminal, .. } => {
+                debug_assert!(
+                    terminal.len() == keys && terminal.iter().all(|&done| done),
+                    "an aggregation under a collection's keys holds only terminal accumulators: \
+                     {self:?}"
+                );
+                true
+            }
+            Tile::Store { .. } => true,
             _ => self.is_complete_column() && self.rows() == keys,
         }
     }
@@ -6716,6 +6727,26 @@ mod tests {
             "an aggregation carries its own completeness, so it answers for what it holds"
         );
     }
+    /// An accumulator under a collection's keys is terminal: a producer holds a group back while it
+    /// folds, so the guard names every held key whole, and a tile holding a group still folding
+    /// is refused.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "holds only terminal accumulators")]
+    fn a_folding_aggregation_under_a_key_is_refused() {
+        Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::Aggregation {
+                kind: AggregateKind::Sum,
+                accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![3, 4]))),
+                terminal: vec![true, false],
+            }),
+            Predicate::False,
+            BitSet::new(),
+        )
+        .to_guard();
+    }
+
     /// A release names the level it is about, and what it names is physically gone after
     /// a compaction. For a nested collection that level is **below** the top, so
     /// compacting has to reach it — otherwise the key stays present-but-deleted, and the
