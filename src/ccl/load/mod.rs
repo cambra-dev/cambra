@@ -46,6 +46,10 @@ const STD_MODULES: &[(&str, &str)] = &[
         "std::string",
         include_str!("../../../stdlib/src/std/string.cambra"),
     ),
+    (
+        "std::encoding",
+        include_str!("../../../stdlib/src/std/encoding.cambra"),
+    ),
 ];
 
 /// The prelude's source: the `import` statements whose `use` items every module outside

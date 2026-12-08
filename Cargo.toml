@@ -80,6 +80,11 @@ serde_json = "1"
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 # Full Unicode case folding for `std::string::casefold` (`src/primitive.rs`).
 unicase = "2.10"
+# `std::encoding`'s base64 and URL percent-encoding (`src/primitive.rs`). `base64`'s default
+# `simd-unsafe` feature adds SIMD engines, the crate's only `unsafe` code, and `src/primitive.rs`
+# uses the scalar `STANDARD` engine, so the feature is off.
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+percent-encoding = "2.3"
 
 # Line tables only: backtraces, profilers and line breakpoints keep `file.rs:line`,
 # and a debugger loses variables, arguments and types. Full debug info is ~80% of
