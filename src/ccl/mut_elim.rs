@@ -1807,7 +1807,7 @@ fn update_component(
     }
 }
 
-fn insert_at_key(collection: Expr, key: Expr, written: Expr) -> Expr {
+pub(crate) fn insert_at_key(collection: Expr, key: Expr, written: Expr) -> Expr {
     let ty = collection.ty.clone();
     let arg_ty = Type::tuple(vec![ty.clone(), key.ty.clone(), written.ty.clone()]);
     let arg = Expr::tuple(vec![collection, key, written]).with_ty(arg_ty.clone());
@@ -3060,6 +3060,14 @@ impl Declared {
         Declared(tys)
     }
 
+    /// These declarations and `parts`, variables the tree does not declare: the parts of the
+    /// maps a transaction keeps a delta of (`crate::ccl::map_delta`).
+    pub(crate) fn with(&self, parts: Vec<(Name, Type)>) -> Self {
+        let mut declared = self.0.clone();
+        declared.extend(parts);
+        Declared(declared)
+    }
+
     /// Record `to` as the variable `from` advanced to, which later writes name.
     pub(crate) fn advance(&mut self, from: &Name, to: &Name) {
         let ty = self.value_ty(from).clone();
@@ -3589,6 +3597,9 @@ pub(crate) struct WriterWalk<'a> {
     named_at: HashMap<Name, NodeId>,
     /// Each mutable variable's value type, which an inner loop's fold reads.
     declared: &'a Declared,
+    /// The map variables the block keeps deltas of. The decision states each one's write
+    /// from its parts ([`body`](Self::body)).
+    deltas: &'a [crate::ccl::map_delta::DeltaVars],
 }
 
 impl<'a> WriterWalk<'a> {
@@ -3610,7 +3621,14 @@ impl<'a> WriterWalk<'a> {
             channels: HashSet::new(),
             named_at: HashMap::new(),
             declared,
+            deltas: &[],
         }
+    }
+
+    /// This walk, over a block that keeps `deltas` ([`crate::ccl::map_delta`]).
+    pub(crate) fn keeping_deltas(mut self, deltas: &'a [crate::ccl::map_delta::DeltaVars]) -> Self {
+        self.deltas = deltas;
+        self
     }
 
     /// Walk `block`, a chain of statements, keeping its bindings in `kept`.
@@ -4512,13 +4530,27 @@ impl<'a> WriterWalk<'a> {
                     let unit = unit_expr();
                     return (name.field_key(), unit, bool_lit(false), declared.clone());
                 };
-                let value = self
-                    .env
-                    .get(name)
-                    .map(Duplicate::duplicate)
-                    .unwrap_or_else(|| {
-                        panic!("writer walk: `{name}`, which the writer writes, holds no value")
-                    });
+                let held = |name: &Name| {
+                    self.env
+                        .get(name)
+                        .map(Duplicate::duplicate)
+                        .unwrap_or_else(|| {
+                            panic!("writer walk: `{name}`, which the writer writes, holds no value")
+                        })
+                };
+                // A delta fires on every path, with parts that are empty where the variable's
+                // write does not fire (`crate::ccl::map_delta::DeltaVars::decided`).
+                let (value, fire) = match self.deltas.iter().find(|d| d.var == *name) {
+                    Some(d) => {
+                        debug_assert!(
+                            !self.held_as_taps.contains(name),
+                            "a delta's variable is read, so a snapshot stands in for it"
+                        );
+                        let parts = [&d.snapshot, &d.over, &d.puts].map(held);
+                        (d.decided(fire.duplicate(), parts), bool_lit(true))
+                    }
+                    None => (held(name), fire.duplicate()),
+                };
                 // A tap holds the written value where the write fires, which is where its
                 // projection is read.
                 let value = if self.held_as_taps.contains(name) {
@@ -4530,7 +4562,7 @@ impl<'a> WriterWalk<'a> {
                 } else {
                     value
                 };
-                (name.field_key(), value, fire.duplicate(), declared.clone())
+                (name.field_key(), value, fire, declared.clone())
             })
             .collect();
         let taps: Vec<(Label, FeedValue, Expr)> = self

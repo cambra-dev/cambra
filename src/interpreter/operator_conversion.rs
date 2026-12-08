@@ -1,6 +1,8 @@
+use crate::ccl::Duplicate as _;
 use crate::ccl::Label;
 use crate::ccl::RecordEntry;
 use crate::ccl::infer::solver::Closed;
+use crate::interpreter::commit_operator::{F_OVER, F_PUTS};
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
@@ -3025,6 +3027,16 @@ fn convert_impl_inner(
             }
         }
 
+        // The empty map as one value (`map_delta`'s initial puts): a cell holding the empty
+        // bindings table, which a reader of rows takes per row rather than iterating
+        // (`Constant::from_bindings` states the difference).
+        TypedExprNode::Builtin(Builtin::EmptyMapValue) => {
+            expect_no_input(input, "empty_map_value")?;
+            Ok(Arc::new(Constant::new(
+                Value::Function(Vec::new()),
+                ctx.extent_of(&expr.ty)?,
+            )))
+        }
         // The empty map is a **producer**, so it takes no input to compose with — unlike
         // every other standalone builtin below, which transforms one.
         //
@@ -3134,10 +3146,14 @@ fn convert_impl_inner(
                 // pair. The output extent is the node's own codomain: a keyed sum's extent
                 // is its key type mapped to its value type, so the cell it describes is the
                 // map this produces.
-                Builtin::Insert => {
+                Builtin::Insert | Builtin::MapPatch => {
+                    let kernel = match b {
+                        Builtin::Insert => FunctionDef::Insert,
+                        _ => FunctionDef::MapPatch,
+                    };
                     let out_extent = expr.ty.codomain().ok_or_else(|| {
                         ConversionError::TypeError(format!(
-                            "insert must have function type, got {}",
+                            "{kernel} must have function type, got {}",
                             expr.ty
                         ))
                     })?;
@@ -3147,10 +3163,7 @@ fn convert_impl_inner(
                     };
                     Ok(Arc::new(MapResult::new_at(
                         input,
-                        Arc::new(Constant::new(
-                            Value::ComputableFunction(FunctionDef::Insert),
-                            fn_extent,
-                        )),
+                        Arc::new(Constant::new(Value::ComputableFunction(kernel), fn_extent)),
                         ctx.level(),
                     )))
                 }
@@ -3988,6 +4001,247 @@ fn body_tap_fields(body_ty: &Type) -> Vec<(Label, Type)> {
         .collect()
 }
 
+/// Writer `w`'s body with the write of each of its [`WriterSite::delta_keys`] committing the
+/// delta's parts, and those keys' labels.
+///
+/// A delta's write is ``(s, over, puts) ▷ zip ≫ map_patch ≫ variant_wrap(`fired)``. The
+/// projection `s` selects the variable's snapshot through any tuples the planner built for
+/// captured inputs ([`snapshot_index`]). The write becomes
+/// ``(over: over, puts: puts) ▷ zip ≫ variant_wrap(`fired)``, so the store receives the parts and
+/// the patch is never evaluated. The engine applies them at commit, where validation keeps the
+/// snapshot current (`src/ccl/design/mutability.md`, "A keyed write commits its delta").
+///
+/// The writer's delta keys are exactly the writes rewritten: a delta key whose write has another
+/// shape, or that has no decision record to find its write in, is a conversion error. Another
+/// key's write may still apply `map_patch`, where it reads a delta's whole value, and converts as
+/// written.
+fn commit_deltas(w: &WriterSite) -> Result<(Option<Expr>, Vec<Label>), ConversionError> {
+    if w.delta_keys.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    let deltas: Vec<Label> = w.delta_keys.iter().map(Name::field_key).collect();
+    let mut body = w.body.clone_preserving_ids();
+    let mut rewritten = Vec::new();
+    commit_deltas_in(&mut body, &[], &w.read_keys, &deltas, &mut rewritten)?;
+    if rewritten.len() != deltas.len() {
+        return Err(ConversionError::Unsupported(format!(
+            "the writer keeps a delta of {deltas:?}, but its decision commits {rewritten:?} as \
+             deltas: {}",
+            symbolic(&w.body)
+        )));
+    }
+    Ok((Some(body), deltas))
+}
+
+/// [`commit_deltas`] over `decision`, the decision record under the `let`s around it, collecting
+/// the labels of the writes it rewrites in `rewritten`.
+fn commit_deltas_in(
+    decision: &mut Expr,
+    prefix: &[&Expr],
+    read_keys: &[Name],
+    deltas: &[Label],
+    rewritten: &mut Vec<Label>,
+) -> Result<(), ConversionError> {
+    if let TypedExprNode::Let { body, .. } = &mut decision.node {
+        commit_deltas_in(body, prefix, read_keys, deltas, rewritten)?;
+        decision.ty = body.ty.clone();
+        return Ok(());
+    }
+    if let TypedExprNode::Compose(steps) = &mut decision.node {
+        let (last, inputs) = steps
+            .split_last_mut()
+            .expect("a composition has a final step");
+        let mut path = prefix.to_vec();
+        path.extend(inputs.iter());
+        commit_deltas_in(last, &path, read_keys, deltas, rewritten)?;
+        if let (Some(domain), Some(output)) = (decision.ty.domain(), last.ty.codomain()) {
+            decision.ty = Type::fun(domain, output);
+        }
+        return Ok(());
+    }
+    let Some(writes) = record_zip_fields(decision).and_then(|fields| {
+        fields
+            .iter_mut()
+            .find(|entry| entry.label == F_WRITES)
+            .map(|entry| &mut entry.value)
+    }) else {
+        return Ok(());
+    };
+    // Another write may patch a map as well: `c := m` reads a delta's whole value.
+    for entry in record_zip_fields(writes).into_iter().flatten() {
+        if !deltas.contains(&entry.label) {
+            continue;
+        }
+        match commit_delta_write(&mut entry.value, &entry.label, prefix, read_keys) {
+            Some(()) => rewritten.push(entry.label.clone()),
+            None => return Err(unsupported_delta(&entry.label)),
+        }
+    }
+    if !rewritten.is_empty() {
+        // The record zips around a rewritten write state its new payload type.
+        retype_record_zip(writes)?;
+        retype_record_zip(decision)?;
+    }
+    Ok(())
+}
+
+/// Follow a snapshot projection back through the tuples that factor a writer's inputs.
+/// Each projection selects one operand of the preceding zip. At the writer boundary
+/// exactly one projection must remain, the index of the cell in the read set.
+fn snapshot_index(prefix: &[&Expr], snapshot: &Expr) -> Option<usize> {
+    fn trace(step: &Expr, path: &mut Vec<usize>) -> Option<()> {
+        match &step.node {
+            TypedExprNode::Proj(ProjKey::Index(i)) => path.push(*i),
+            TypedExprNode::Builtin(Builtin::Id) => {}
+            TypedExprNode::Compose(steps) => {
+                for part in steps.iter().rev() {
+                    trace(part, path)?;
+                }
+            }
+            TypedExprNode::Apply { argument, function }
+                if as_builtin(function) == Some(Builtin::Zip) =>
+            {
+                let TypedExprNode::Tuple(fields) = &argument.node else {
+                    return None;
+                };
+                let selected = fields.get(path.pop()?)?;
+                trace(selected, path)?;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    let mut path = Vec::new();
+    trace(snapshot, &mut path)?;
+    for step in prefix.iter().rev() {
+        trace(step, &mut path)?;
+    }
+    match path.as_slice() {
+        [i] => Some(*i),
+        _ => None,
+    }
+}
+
+/// Rewrite `slot`, the write of the delta key labelled `label`, to commit the delta's parts, or
+/// answer `None` where it does not have a delta's shape over that variable's snapshot.
+fn commit_delta_write(
+    slot: &mut Expr,
+    label: &Label,
+    prefix: &[&Expr],
+    read_keys: &[Name],
+) -> Option<()> {
+    let fired = || Builtin::VariantWrap(FieldKey::Name(crate::ccl::V_FIRED));
+    let TypedExprNode::Compose(steps) = &mut slot.node else {
+        return None;
+    };
+    let [parts, patch, fire] = steps.as_mut_slice() else {
+        return None;
+    };
+    if as_builtin(patch) != Some(Builtin::MapPatch) {
+        return None;
+    }
+    let snapshot = match &parts.node {
+        TypedExprNode::Apply { argument, function }
+            if as_builtin(function) == Some(Builtin::Zip) =>
+        {
+            match &argument.node {
+                TypedExprNode::Tuple(operands) => match operands.as_slice() {
+                    [snapshot, _, _] => read_keys.get(snapshot_index(prefix, snapshot)?),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    if snapshot.is_none_or(|var| var.field_key() != *label) || as_builtin(fire) != Some(fired()) {
+        return None;
+    }
+    let param = parts.ty.domain()?;
+    let TypedExprNode::Apply { argument, .. } = &mut parts.node else {
+        unreachable!("matched the parts' zip")
+    };
+    let TypedExprNode::Tuple(operands) = &mut argument.node else {
+        unreachable!("matched the parts' tuple")
+    };
+    let puts = operands.pop().expect("matched three operands");
+    let over = operands.pop().expect("matched three operands");
+    let (over_value, puts_value) = (over.ty.codomain()?, puts.ty.codomain()?);
+    let payload_ty = Type::Record(vec![
+        (Label::fixed(F_OVER), over_value),
+        (Label::fixed(F_PUTS), puts_value),
+    ]);
+    let record_ty = Type::Record(vec![
+        (Label::fixed(F_OVER), over.ty.clone()),
+        (Label::fixed(F_PUTS), puts.ty.clone()),
+    ]);
+    let record = Expr::new(TypedExprNode::Record(RecordEntry::minted([
+        (Label::fixed(F_OVER), over),
+        (Label::fixed(F_PUTS), puts),
+    ])))
+    .with_ty(record_ty.clone());
+    let tap_ty = crate::ccl::ccl_utils::tap_variant_ty(payload_ty.clone());
+    let morphism = Type::fun(param.clone(), payload_ty.clone());
+    let zip = Expr::builtin(Builtin::Zip).with_ty(Type::fun(record_ty, morphism.clone()));
+    let parts = Expr::apply(record, zip).with_ty(morphism);
+    let fire = Expr::builtin(fired()).with_ty(Type::fun(payload_ty, tap_ty.clone()));
+    *slot = Expr::new(TypedExprNode::Compose(vec![parts, fire])).with_ty(Type::fun(param, tap_ty));
+    Some(())
+}
+
+/// The error for the write of the delta key `label` in a shape [`commit_delta_write`] does not
+/// read. `transact_phase` builds only the one shape, so another is a planning rewrite that this
+/// does not follow.
+fn unsupported_delta(label: &Label) -> ConversionError {
+    ConversionError::Unsupported(format!(
+        "the delta write of `{label}` is not ``(s, over, puts) ▷ zip ≫ map_patch ≫ \
+         variant_wrap(`fired)`` over its own snapshot `s`"
+    ))
+}
+
+/// The fields of `expr` where it is the record zip `(𝑓₁: 𝑒₁, …) ▷ zip`.
+fn record_zip_fields(expr: &mut Expr) -> Option<&mut Vec<RecordEntry>> {
+    let TypedExprNode::Apply { argument, function } = &mut expr.node else {
+        return None;
+    };
+    if as_builtin(function) != Some(Builtin::Zip) {
+        return None;
+    }
+    match &mut argument.node {
+        TypedExprNode::Record(fields) => Some(fields),
+        _ => None,
+    }
+}
+
+/// Restate the type of `expr`, a record zip `(𝑓₁: 𝑒₁, …) ▷ zip`, from its fields' types.
+fn retype_record_zip(expr: &mut Expr) -> Result<(), ConversionError> {
+    let invalid = || {
+        ConversionError::TypeError(
+            "a decision record zip takes a record of functions over one input".into(),
+        )
+    };
+    let param = expr.ty.domain().ok_or_else(invalid)?;
+    let TypedExprNode::Apply { argument, function } = &mut expr.node else {
+        return Err(invalid());
+    };
+    let TypedExprNode::Record(fields) = &argument.node else {
+        return Err(invalid());
+    };
+    let mut inputs = Vec::with_capacity(fields.len());
+    let mut outputs = Vec::with_capacity(fields.len());
+    for entry in fields {
+        inputs.push((entry.label.clone(), entry.value.ty.clone()));
+        outputs.push((
+            entry.label.clone(),
+            entry.value.ty.codomain().ok_or_else(invalid)?,
+        ));
+    }
+    argument.ty = Type::Record(inputs);
+    expr.ty = Type::fun(param, Type::Record(outputs));
+    function.ty = Type::fun(argument.ty.clone(), expr.ty.clone());
+    Ok(())
+}
+
 /// The extent of the value a commit store holds for writer `w`'s reply tap, of type `tap_ty`: the
 /// pair of the item's source position and the tap's value, which the writer commits and
 /// `RekeySorted` re-keys. A transaction's tap is keyed by the item it ran for
@@ -4043,8 +4297,9 @@ fn key_value_types(transact: &Expr) -> HashMap<Label, Type> {
 
 /// The store key of mutable variable `reg`: `` `reg(unit) ``.
 ///
-/// A store holds one changelog per mutable variable, a keyed one included, since a keyed
-/// write commits the whole collection (`mut_elim::desugar_keyed_writes`). The tag names the
+/// A store holds one changelog per mutable variable, a keyed one included: a keyed write commits
+/// to the variable's changelog, as the delta its transaction keeps
+/// (`src/ccl/design/mutability.md`, "A keyed write commits its delta"). The tag names the
 /// variable, and the `unit` payload is the one key a variable occupies.
 ///
 /// The tag is also the name a decision's write set is keyed by, which `body_decision_at`
@@ -4078,10 +4333,10 @@ pub(crate) fn store_key_name(key: &Value) -> Option<SmolStr> {
 /// The extent of a store's key space — one arm per mutable variable, plus one per reply tap (a tap
 /// occupies a write-only arm of its own).
 ///
-/// Every arm is `Unit`, a keyed mutable variable included: `desugar_keyed_writes` rewrites `m[k] :=
-/// v` into the whole-value write `m := insert(m, k, v)`, so a mutable variable holds its whole
-/// collection at the single key `` `reg(unit) `` and the data key never reaches this key
-/// space. The tag is what would keep two mutable variables' keys disjoint if one ever did.
+/// Every arm is `Unit`, a keyed mutable variable included: a mutable variable holds its whole
+/// collection at the single key `` `reg(unit) ``, whose changelog holds a transaction's keyed
+/// writes as one change, and the data key never reaches this key space. The tag is what would
+/// keep two mutable variables' keys disjoint if one ever did.
 fn store_key_extent(arms: Vec<(Label, Extent)>) -> Extent {
     Extent::Union(TagMap::from_arms(
         arms.into_iter()
@@ -4117,6 +4372,12 @@ fn build_commit_store(
         .iter()
         .map(|w| body_tap_fields(&w.body.ty))
         .collect();
+    // Each writer's body as op-conversion compiles it, committing a delta's parts, and the
+    // variables it writes as deltas.
+    let committed: Vec<_> = writers
+        .iter()
+        .map(commit_deltas)
+        .collect::<Result<_, _>>()?;
     let mut key_arms: Vec<(Label, Extent)> = keys
         .iter()
         .map(|k| (k.name.field_key(), Extent::Base(BaseType::Unit)))
@@ -4181,6 +4442,21 @@ fn build_commit_store(
              carries no uid, so distinctness is by spelling",
         );
     }
+    // A delta write's cell holds its parts `{over, puts}` rather than the variable's value.
+    for label in committed.iter().flat_map(|(_, deltas)| deltas) {
+        let map = &value_tys[label];
+        let payload = Type::Record(vec![
+            (
+                Label::fixed(F_OVER),
+                crate::ccl::ccl_utils::tap_variant_ty(map.clone()),
+            ),
+            (Label::fixed(F_PUTS), crate::ccl::map_delta::puts_type(map)),
+        ]);
+        let extent = ctx.extent_of(&payload)?;
+        if !value_extents.contains(&extent) {
+            value_extents.push(extent);
+        }
+    }
     let value_extent = match value_extents.len() {
         0 => Extent::Base(BaseType::Unit),
         1 => value_extents.pop().expect("len == 1"),
@@ -4230,13 +4506,23 @@ fn build_commit_store(
         }
     }
 
-    let commit = CommitOperator::with_seed_ops(seed_ops, store_values, writer_write_keys);
+    let writer_delta_keys = committed
+        .iter()
+        .map(|(_, deltas)| deltas.iter().map(store_key).collect())
+        .collect();
+    let commit = CommitOperator::with_seed_ops(seed_ops, store_values, writer_write_keys)
+        .with_delta_writes(writer_delta_keys);
     let setters: Vec<_> = (0..writers.len())
         .map(|k| commit.writer_input_setter(k))
         .collect();
     let store_fan = Arc::new(FanOut::new_cyclic(Arc::new(commit)));
 
-    for ((set_writer, w), taps) in setters.into_iter().zip(writers.iter()).zip(per_writer_taps) {
+    for (((set_writer, w), taps), (body, _)) in setters
+        .into_iter()
+        .zip(writers.iter())
+        .zip(per_writer_taps)
+        .zip(&committed)
+    {
         // Attribute this writer's operators to the writer, not to the binding
         // the whole store hangs off. Without this every operator of a
         // transaction resolves to one span, since each is minted after its
@@ -4337,7 +4623,12 @@ fn build_commit_store(
         // decisions for the attempts it supersedes and for the item it finishes
         // (`TransactWriterProducer`), and the body passes the release down to this slot. The
         // body runs over the store's own domain, whatever the `Transact` sits in.
-        let body_op = convert_at(&w.body, Some(driver_fan.slot()), CurryLevel::new(1), ctx)?;
+        let body_op = convert_at(
+            body.as_ref().unwrap_or(&w.body),
+            Some(driver_fan.slot()),
+            CurryLevel::new(1),
+            ctx,
+        )?;
         // A reply (`out << e`) rides this writer body as `__to_<defer>` decision
         // taps. Each commits as a write-only key (appended after the mutable variable write
         // keys), so the reply rides this transaction's commit and is read back as a
@@ -6687,6 +6978,67 @@ fn convert_flatten_domain(
 /// a collection.
 fn is_a_union(tiling: &Tiling) -> bool {
     matches!(tiling, Tiling::Union(_))
+}
+
+#[test]
+fn a_delta_rejects_another_maps_snapshot_through_nested_captures() {
+    let project = |i| Expr::new(TypedExprNode::Proj(ProjKey::Index(i)));
+    let zip = |parts| Expr::apply(Expr::tuple(parts), Expr::builtin(Builtin::Zip));
+    let maps = [Name::raw("left"), Name::raw("right")];
+    let input = zip(vec![zip(vec![project(1), project(0)]), project(2)]);
+    let snapshot = Expr::compose(vec![project(0), project(0)]);
+    assert_eq!(
+        snapshot_index(&[&input], &snapshot),
+        Some(1),
+        "the first nested capture selects the right map"
+    );
+    let int = Type::Base(BaseType::Int);
+    let map = Type::map_of(int.clone(), int.clone());
+    let part = |ty| Expr::builtin(Builtin::Id).with_ty(Type::fun(int.clone(), ty));
+    let over = part(crate::ccl::ccl_utils::tap_variant_ty(map.clone()));
+    let parts = zip(vec![snapshot, over, part(map)]).with_ty(Type::fun(int.clone(), int));
+    let mut slot = Expr::compose(vec![
+        parts,
+        Expr::builtin(Builtin::MapPatch),
+        Expr::builtin(Builtin::VariantWrap(FieldKey::Name(crate::ccl::V_FIRED))),
+    ]);
+    assert!(
+        commit_delta_write(&mut slot, &maps[0].field_key(), &[&input], &maps).is_none(),
+        "a delta cannot apply to the other map even when their types agree"
+    );
+    assert!(
+        commit_delta_write(&mut slot, &maps[1].field_key(), &[&input], &maps).is_some(),
+        "the same projection is valid for the right map"
+    );
+}
+
+#[test]
+fn a_delta_record_zip_types_the_argument_function_and_result_together() {
+    let input = Type::Base(BaseType::Int);
+    let id_ty = Type::fun(input.clone(), input.clone());
+    let field = Label::fixed(F_PUTS);
+    let id = Expr::builtin(Builtin::Id).with_ty(id_ty.clone());
+    let record = Expr::new(TypedExprNode::Record(RecordEntry::minted([(
+        field.clone(),
+        id,
+    )])));
+    let mut zip = Expr::apply(record, Expr::builtin(Builtin::Zip)).with_ty(id_ty.clone());
+    retype_record_zip(&mut zip).unwrap();
+    let TypedExprNode::Apply { argument, function } = &zip.node else {
+        unreachable!()
+    };
+    let expected = Type::fun(input.clone(), Type::Record(vec![(field.clone(), input)]));
+    let operands = Type::Record(vec![(field, id_ty)]);
+    assert_eq!(
+        argument.ty, operands,
+        "the zip argument holds the field functions"
+    );
+    assert_eq!(zip.ty, expected, "the zip result holds the field results");
+    assert_eq!(
+        function.ty,
+        Type::fun(operands, expected),
+        "zip maps the new argument to the new result"
+    );
 }
 
 #[cfg(test)]

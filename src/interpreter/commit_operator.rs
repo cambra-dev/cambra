@@ -54,9 +54,9 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use crate::ccl::{F_WRITES, Label};
 use crate::interpreter::{
-    BaseType, ColumnValue, Consumer, CurryLevel, Extent, FunctionGuard, Path, Position, Predicate,
-    Projection, Restates, SharedConsumer, SubscribeContext, Tile, TileGuard, Tiling, Value,
-    forwarding_consumer_keeping_keys, shared_consumer,
+    BaseType, ColumnValue, Consumer, CurryLevel, Extent, FuncBinding, FunctionGuard, Path,
+    Position, Predicate, Projection, Restates, SharedConsumer, SubscribeContext, Tile, TileGuard,
+    Tiling, Value, forwarding_consumer_keeping_keys, shared_consumer,
     tile_operators::{
         Breaker, BreakingProducer, Checkpointed, Cycle, CycleSlot, Memo, ProducerBase,
         TileOperator, TileProducer, guard_minus, materialize_collections, materialized_row,
@@ -115,6 +115,116 @@ pub struct Proposal {
     pub writes: HashMap<Value, Value>,
 }
 
+/// One key's change at one position: the value that replaces the key's earlier value, if any,
+/// then the bindings written into the result.
+///
+/// A whole write holds the value it writes and no bindings. The change of a map a transaction
+/// keeps a delta of holds the map its whole write replaced the snapshot with, if it ran one, and
+/// the keyed writes after it (`src/ccl/design/mutability.md`, "A keyed write commits its
+/// delta"). A delta that holds no replacement applies to the key's value at the position before
+/// it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct StoredChange {
+    over: Option<Value>,
+    puts: Vec<FuncBinding>,
+}
+
+/// The fields of a delta write's payload in a proposal: the replacement as a tap, and the map
+/// of keyed writes (`map_delta::DeltaVars`).
+pub(crate) const F_OVER: &str = "over";
+pub(crate) const F_PUTS: &str = "puts";
+
+impl StoredChange {
+    /// A write of the whole value `value`.
+    fn whole(value: Value) -> Self {
+        StoredChange {
+            over: Some(value),
+            puts: Vec::new(),
+        }
+    }
+
+    /// The change a delta write's payload `{over, puts}` makes, or `None` for an empty delta: a
+    /// transaction that took no path writing the variable (`map_delta::DeltaVars::decided`).
+    fn delta(payload: Value) -> Option<Self> {
+        let Value::Record(mut fields) = payload else {
+            panic!("a delta write is the record {{over, puts}}, got {payload:?}")
+        };
+        let over = match fields.remove(F_OVER) {
+            Some(Value::Union { tag, inner }) => is_fired_tag(&tag).then_some(*inner),
+            other => panic!("a delta's `over` is a tap, got {other:?}"),
+        };
+        let puts = match fields.remove(F_PUTS) {
+            Some(Value::Function(puts)) => puts,
+            other => panic!("a delta's `puts` is a map, got {other:?}"),
+        };
+        (over.is_some() || !puts.is_empty()).then_some(StoredChange { over, puts })
+    }
+
+    /// Whether the value after this write is independent of the value before it.
+    fn replaces(&self) -> bool {
+        self.over.is_some()
+    }
+
+    /// The value after this write, over `before`, the key's value before it.
+    fn apply(&self, before: impl FnOnce() -> Option<Value>) -> Value {
+        let start = match &self.over {
+            Some(value) => value.clone(),
+            None => before().expect("a delta write follows a value"),
+        };
+        crate::interpreter::types::put_bindings(start, &self.puts)
+    }
+}
+
+/// The value of a key whose seed is `seed` and whose changelog is `log`, at `t`: the latest
+/// replacing write at or below `t`, or the seed, with each later delta at or below `t` applied.
+fn value_at(
+    seed: Option<&Value>,
+    log: &BTreeMap<Position, StoredChange>,
+    t: &Position,
+) -> Option<Value> {
+    let mut after = Vec::new();
+    for (_, write) in log.range(..=t).rev() {
+        after.push(write);
+        if write.replaces() {
+            break;
+        }
+    }
+    let mut value = match after.last() {
+        Some(first) if first.replaces() => None,
+        _ => seed.cloned(),
+    };
+    for write in after.into_iter().rev() {
+        value = Some(write.apply(|| value));
+    }
+    value
+}
+
+/// The one write that the writes in `log` up to and including the one at `at` make together,
+/// from the latest replacing write at or below `at`, or else from the seed.
+fn absorbed_through(log: &BTreeMap<Position, StoredChange>, at: &Position) -> StoredChange {
+    let mut writes = Vec::new();
+    for (_, write) in log.range(..=at).rev() {
+        writes.push(write);
+        if write.replaces() {
+            break;
+        }
+    }
+    let over = writes.last().and_then(|write| write.over.clone());
+    // Merge once in commit order. Rebuilding the accumulated map at every position
+    // would rescan the entire prefix for each new key.
+    let all: Vec<_> = writes
+        .into_iter()
+        .rev()
+        .flat_map(|w| w.puts.iter().cloned())
+        .collect();
+    let Value::Function(puts) =
+        crate::interpreter::types::put_bindings(Value::Function(Vec::new()), &all)
+    else {
+        unreachable!("merging puts into an empty map returns a map")
+    };
+    StoredChange { over, puts }
+}
+
 /// The outcome of a commit attempt under **allocate-on-validate**: a valid
 /// proposal consumes the next tick and writes; a stale one consumes nothing and
 /// the writer retries by re-reading and re-proposing.
@@ -146,7 +256,7 @@ pub struct CommitEngine {
     /// commit's staleness check, which versions a reclaim keeps — and the rendered store
     /// is one changelog per key too. A write set spanning several keys lands at one
     /// position in each of their changelogs.
-    changes: HashMap<Value, BTreeMap<Position, Value>>,
+    changes: HashMap<Value, BTreeMap<Position, StoredChange>>,
     /// The decided frontier: every position `≤ decided` is decided. `None` before
     /// anything is decided.
     ///
@@ -304,11 +414,16 @@ impl CommitEngine {
     /// Land `writes` at `position`, one entry in each key's changelog.
     fn write_at(&mut self, position: &Position, writes: HashMap<Value, Value>) {
         for (key, value) in writes {
-            self.changes
-                .entry(key)
-                .or_default()
-                .insert(position.clone(), value);
+            self.change_at(key, position, StoredChange::whole(value));
         }
+    }
+
+    /// Record `change` as `key`'s change at `position`.
+    fn change_at(&mut self, key: Value, position: &Position, change: StoredChange) {
+        self.changes
+            .entry(key)
+            .or_default()
+            .insert(position.clone(), change);
     }
 
     /// The position `key` was last written at, or `None` where it stands at its seed.
@@ -381,6 +496,13 @@ impl CommitEngine {
     /// consumes no tick and returns [`CommitOutcome::Stale`], leaving the writer
     /// to retry.
     pub fn attempt(&mut self, p: Proposal) -> CommitOutcome {
+        self.attempt_with_deltas(p, &[])
+    }
+
+    /// [`attempt`](Self::attempt) for a proposal that writes each of `deltas` as a delta: its
+    /// write is the payload `{over, puts}` ([`StoredChange::delta`]), and an empty one changes
+    /// nothing.
+    fn attempt_with_deltas(&mut self, p: Proposal, deltas: &[Value]) -> CommitOutcome {
         debug_assert!(
             p.snapshot <= *self.watermark(),
             "proposal snapshot {} is beyond the watermark {}",
@@ -408,7 +530,25 @@ impl CommitEngine {
         let c = next_commit_tick(self.watermark());
         self.decided = Some(c.clone());
         self.decided_positions.push(c.clone());
-        self.write_at(&c, p.writes);
+        for (key, value) in p.writes {
+            let write = match deltas.contains(&key) {
+                false => StoredChange::whole(value),
+                true => match StoredChange::delta(value) {
+                    Some(write) => {
+                        // Validation leaves the snapshot the delta was computed from current
+                        // only for a key the proposal read.
+                        debug_assert!(
+                            write.replaces() || p.reads.contains_key(&key),
+                            "a delta that replaces nothing applies to the snapshot of a key \
+                             the proposal read, but {key} is not in its read set"
+                        );
+                        write
+                    }
+                    None => continue,
+                },
+            };
+            self.change_at(key, &c, write);
+        }
         self.debug_check();
         CommitOutcome::Committed { ts: c }
     }
@@ -421,11 +561,10 @@ impl CommitEngine {
         if self.decided.as_ref().is_none_or(|w| t > w) {
             return None;
         }
-        self.changes
-            .get(key)
-            .and_then(|log| log.range(..=t).next_back())
-            .map(|(_, value)| value.clone())
-            .or_else(|| self.seed.get(key).cloned())
+        match self.changes.get(key) {
+            Some(log) => value_at(self.seed.get(key), log, t),
+            None => self.seed.get(key).cloned(),
+        }
     }
 
     /// Read-side commit-log GC: reclaim the committed versions at positions `≤ through`,
@@ -440,11 +579,22 @@ impl CommitEngine {
     /// write at 1. At most one entry per key survives from the prefix, whichever reason
     /// keeps it.
     ///
+    /// The first write a key keeps, the carry source or its first write above `through`, may
+    /// be a delta, whose value depends on the writes the reclaim drops. That write absorbs
+    /// them ([`absorbed_through`]): the writes from the latest replacing one at or below it,
+    /// or else from the seed, which no write changes.
+    ///
     /// The decided domain loses the released positions and the frontier stays: see
     /// `src/interpreter/design-operators.md`, "Reclaiming the changelog". Soundness rests
     /// on the caller passing only a region every consumer has released (the `FanOut`'s
     /// meet), so nothing dropped here is read again.
     pub fn gc_released_prefix(&mut self, through: &Position) {
+        self.reclaim_through(through);
+    }
+
+    /// [`gc_released_prefix`](Self::gc_released_prefix), answering the positions above the
+    /// released prefix whose write it rewrote.
+    fn reclaim_through(&mut self, through: &Position) -> BTreeSet<Position> {
         #[cfg(debug_assertions)]
         let (keys, live) = (
             self.changes
@@ -472,6 +622,7 @@ impl CommitEngine {
         // release leaves alone: it says a position will not be read at again, not that the
         // store never ran it.
         self.decided_positions.retain(|p| p > through);
+        let mut rewritten = BTreeSet::new();
         for log in self.changes.values_mut() {
             // The latest write in the prefix is the carry source of every position below
             // the key's next write above the boundary. A write of its own supersedes it from
@@ -485,11 +636,23 @@ impl CommitEngine {
             let carry_source = reachable
                 .then(|| log.range(..=through).next_back())
                 .flatten()
-                .map(|(p, v)| (p.clone(), v.clone()));
-            log.retain(|p, _| p > through);
-            if let Some((p, v)) = carry_source {
-                log.insert(p, v);
+                .map(|(p, _)| p.clone());
+            let first_kept = carry_source.clone().or_else(|| {
+                log.range((Excluded(through), Unbounded))
+                    .next()
+                    .map(|(p, _)| p.clone())
+            });
+            if let Some(first) = first_kept
+                && !log[&first].replaces()
+                && log.range(..&first).next_back().is_some()
+            {
+                let compacted = absorbed_through(log, &first);
+                if first > *through {
+                    rewritten.insert(first.clone());
+                }
+                log.insert(first, compacted);
             }
+            log.retain(|p, _| p > through || carry_source.as_ref() == Some(p));
         }
         self.changes.retain(|_, log| !log.is_empty());
         self.debug_check();
@@ -499,6 +662,7 @@ impl CommitEngine {
             "a reclaim changes no fold still reachable: reclaiming through {through} changed \
              the value of some key at a live position or the frontier ({live:?})"
         );
+        rewritten
     }
 
     /// Every key's value at every one of `positions`, for the check that a reclaim leaves
@@ -770,7 +934,10 @@ fn store_tile(
             let mut written: Vec<Value> = Vec::new();
             for (_, engine) in engines {
                 starts.push(positions.len());
-                for (pos, v) in
+                // A changelog renders each position's value, so a delta is applied to the
+                // value before it: the previous position's, or the seed.
+                let mut value = engine.seed.get(&runtime);
+                for (pos, write) in
                     engine
                         .changes
                         .get(&runtime)
@@ -780,8 +947,10 @@ fn store_tile(
                             None => log.range(..),
                         })
                 {
+                    let after = write.apply(|| value.cloned());
                     positions.push(pos.value().clone());
-                    written.push(v.clone());
+                    written.push(after);
+                    value = written.last();
                 }
             }
             // A seed column is read **per row**, so it holds one value per row — or none
@@ -1802,7 +1971,7 @@ enum EnginePart {
     /// domain, so either can hold without the other.
     At {
         decided: bool,
-        writes: HashMap<Value, Value>,
+        writes: HashMap<Value, StoredChange>,
     },
 }
 
@@ -1846,10 +2015,10 @@ impl CommitEngine {
     /// The part at `at`, or `None` where the engine holds nothing there.
     fn part_at(&self, at: &Position) -> Option<EnginePart> {
         let decided = self.decided_positions.binary_search(at).is_ok();
-        let writes: HashMap<Value, Value> = self
+        let writes: HashMap<Value, StoredChange> = self
             .changes
             .iter()
-            .filter_map(|(key, log)| log.get(at).map(|value| (key.clone(), value.clone())))
+            .filter_map(|(key, log)| log.get(at).map(|write| (key.clone(), write.clone())))
             .collect();
         (decided || !writes.is_empty()).then_some(EnginePart::At { decided, writes })
     }
@@ -1882,7 +2051,9 @@ impl CommitEngine {
             if decided {
                 engine.decided_positions.push(position.clone());
             }
-            engine.write_at(&position, writes);
+            for (key, write) in writes {
+                engine.change_at(key, &position, write);
+            }
         }
         engine.debug_check();
         engine
@@ -1926,7 +2097,8 @@ fn record_decided(changes: &mut Option<KeyChanges<EngineKey>>, row: &Path, at: &
 
 /// [`CommitEngine::gc_released_prefix`] of `engine`, the store at `row`, recording each position
 /// at or below `through` as changed where the engine still holds a part there, and as removed
-/// where it holds none.
+/// where it holds none. A position above `through` whose delta absorbed the released writes is
+/// recorded as changed too.
 fn reclaim(
     changes: &mut Option<KeyChanges<EngineKey>>,
     row: &Path,
@@ -1937,7 +2109,7 @@ fn reclaim(
         engine.gc_released_prefix(through);
         return;
     };
-    let reclaimed: BTreeSet<Position> = engine
+    let mut reclaimed: BTreeSet<Position> = engine
         .decided_positions
         .iter()
         .take_while(|at| *at <= through)
@@ -1949,7 +2121,8 @@ fn reclaim(
         )
         .cloned()
         .collect();
-    engine.gc_released_prefix(through);
+    // A delta above the released prefix that absorbed the writes below it is rewritten.
+    reclaimed.extend(engine.reclaim_through(through));
     for at in reclaimed {
         let held = engine.part_at(&at).is_some();
         let key = EngineKey::At(row.clone(), at);
@@ -2390,7 +2563,7 @@ pub(crate) fn read_tile(
 pub fn map_to_value(map: &HashMap<Value, Value>) -> Value {
     Value::Function(
         map.iter()
-            .map(|(k, v)| crate::interpreter::FuncBinding {
+            .map(|(k, v)| FuncBinding {
                 input: k.clone(),
                 output: v.clone(),
             })
@@ -2742,6 +2915,9 @@ pub struct CommitOperator {
     /// every writer does: a key nobody can still write is final even while the
     /// store keeps committing other keys.
     writer_write_keys: Vec<Vec<Value>>,
+    /// Per writer, the keys it writes as deltas ([`StoredChange::delta`]), a subset of its
+    /// write keys.
+    writer_delta_keys: Vec<Vec<Value>>,
 }
 
 /// Graph edges for a store's per-key tick-0 operators, keyed by the store key.
@@ -2765,6 +2941,7 @@ impl CommitOperator {
             writer_inputs: (0..writer_write_keys.len())
                 .map(|_| CycleSlot::new())
                 .collect(),
+            writer_delta_keys: vec![Vec::new(); writer_write_keys.len()],
             writer_write_keys,
         }
     }
@@ -2787,8 +2964,29 @@ impl CommitOperator {
             writer_inputs: (0..writer_write_keys.len())
                 .map(|_| CycleSlot::new())
                 .collect(),
+            writer_delta_keys: vec![Vec::new(); writer_write_keys.len()],
             writer_write_keys,
         }
+    }
+
+    /// This operator, with writer `k` writing each of `writer_delta_keys[k]` as a delta: the
+    /// payload `{over, puts}` of a map a transaction keeps a delta of
+    /// (`src/ccl/design/mutability.md`, "A keyed write commits its delta").
+    pub(crate) fn with_delta_writes(mut self, writer_delta_keys: Vec<Vec<Value>>) -> Self {
+        assert_eq!(
+            writer_delta_keys.len(),
+            self.writer_write_keys.len(),
+            "one set of delta keys per writer"
+        );
+        debug_assert!(
+            writer_delta_keys
+                .iter()
+                .zip(&self.writer_write_keys)
+                .all(|(deltas, writes)| deltas.iter().all(|k| writes.contains(k))),
+            "a writer writes each of its delta keys"
+        );
+        self.writer_delta_keys = writer_delta_keys;
+        self
     }
 
     /// Wire writer `k`'s input. Call after the operator is shared, so the writer
@@ -2891,6 +3089,7 @@ impl TileOperator for CommitOperator {
             retries,
             writer_placements: placements,
             writer_write_keys: self.writer_write_keys.clone(),
+            writer_delta_keys: self.writer_delta_keys.clone(),
             state: std::sync::Mutex::new(CommitState {
                 pushed_closed: Vec::new(),
                 writer_producers,
@@ -2945,6 +3144,8 @@ pub struct CommitProducer {
     /// aligned with [`Self::writer_terminal`]. The two together give per-key
     /// closure: a key is closed once every writer listing it is terminal.
     writer_write_keys: Vec<Vec<Value>>,
+    /// Per writer, the keys it writes as deltas ([`CommitOperator::with_delta_writes`]).
+    writer_delta_keys: Vec<Vec<Value>>,
     state: std::sync::Mutex<CommitState>,
 }
 struct CommitState {
@@ -3444,7 +3645,10 @@ impl CommitProducer {
             );
             #[cfg(debug_assertions)]
             let written: Vec<Value> = proposal.writes.keys().cloned().collect();
-            match self.open_engine(state).attempt(proposal) {
+            match self
+                .open_engine(state)
+                .attempt_with_deltas(proposal, &self.writer_delta_keys[k])
+            {
                 CommitOutcome::Committed { ts } => {
                     record_decided(&mut state.changes, &Path::default(), &ts);
                     #[cfg(debug_assertions)]
@@ -8390,9 +8594,9 @@ fn decision_at_index(
     // The write set is keyed by the variable written, so it is read back by name, in
     // `write_keys` order — the order the caller aligns with. A store key is the variable's
     // name as a tag over the data key it holds (`store_key`), so the name is the tag; the
-    // write set never keys by the data key, because a keyed write commits the whole
-    // collection at `` `reg(unit) ``. `write_keys` is carry keys ++ tap keys (the layout
-    // `build_induction_store_single` and `build_commit_store` both set).
+    // write set never keys by the data key, because a keyed write commits to its variable's
+    // changelog at `` `reg(unit) ``, as a delta (`StoredChange`). `write_keys` is carry keys ++
+    // tap keys (the layout `build_induction_store_single` and `build_commit_store` both set).
     assert!(
         write_keys.len() >= tap_fields.len(),
         "write keys are the carry keys followed by one per tap: {} keys, {} taps",
@@ -8743,8 +8947,8 @@ impl TransactWriterProducer {
     }
 
     /// The write set a decision at driver position `pos` proposes: each carry key and each
-    /// tap it fires, a tap paired with the item it answers. A decision that fires nothing, a
-    /// deny or a read that replies nothing, proposes an empty write set.
+    /// tap it fires, a tap paired with the item it answers. A denied map write proposes
+    /// an empty delta, which the engine discards.
     fn proposal_writes(
         &self,
         writes: Vec<Option<Value>>,
@@ -10851,7 +11055,7 @@ mod tests {
             engine.part_at(&pos(2)),
             Some(EnginePart::At {
                 decided: false,
-                writes: balances(&[("b", 2)]),
+                writes: HashMap::from([(acct("b"), StoredChange::whole(int(2)))]),
             })
         );
     }
@@ -15519,5 +15723,525 @@ mod tests {
         };
         assert!(decode_row_seeds(&seeds(vec![]), 1).is_empty());
         assert_eq!(decode_row_seeds(&seeds(vec![3, 4]), 1).len(), 2);
+    }
+
+    // ── Map deltas ───────────────────────────────────────────────────────────
+
+    /// A map value of `(key, value)` bindings, in order.
+    fn int_map(bindings: &[(i64, i64)]) -> Value {
+        Value::Function(
+            bindings
+                .iter()
+                .map(|&(k, v)| FuncBinding {
+                    input: int(k),
+                    output: int(v),
+                })
+                .collect(),
+        )
+    }
+
+    /// The stored delta that replaces the value with `over`, where given, and puts `puts`.
+    fn stored(over: Option<&[(i64, i64)]>, puts: &[(i64, i64)]) -> StoredChange {
+        let Value::Function(puts) = int_map(puts) else {
+            unreachable!("int_map builds a map")
+        };
+        StoredChange {
+            over: over.map(int_map),
+            puts,
+        }
+    }
+
+    /// A delta write's payload in a proposal, `{over, puts}`.
+    fn delta_payload(over: Option<&[(i64, i64)]>, puts: &[(i64, i64)]) -> Value {
+        let over = match over {
+            Some(map) => Value::Union {
+                tag: FieldKey::Name(V_FIRED),
+                inner: Box::new(int_map(map)),
+            },
+            None => Value::Union {
+                tag: FieldKey::Name(V_IDLE),
+                inner: Box::new(Value::Unit),
+            },
+        };
+        Value::Record(HashMap::from([
+            (SmolStr::from(F_OVER), over),
+            (SmolStr::from(F_PUTS), int_map(puts)),
+        ]))
+    }
+
+    /// A proposal reading `m` at `at` and writing it as a delta.
+    fn delta_proposal(
+        engine: &CommitEngine,
+        at: u64,
+        over: Option<&[(i64, i64)]>,
+        puts: &[(i64, i64)],
+    ) -> Proposal {
+        let m = acct("m");
+        Proposal {
+            snapshot: pos(at),
+            reads: HashMap::from([(
+                m.clone(),
+                engine.read_as_of(&pos(at), &m).expect("m has a value"),
+            )]),
+            writes: HashMap::from([(m, delta_payload(over, puts))]),
+        }
+    }
+
+    /// The engine of the one store a program declares, once the program has run.
+    fn engine_after_run(source: &str) -> CommitEngine {
+        let mut store = DispatchedStore::new(source);
+        let tile = store.snapshot();
+        assert!(tile.is_terminal(), "the program runs to its end: {tile:?}");
+        let cell = store.fan.store().expect("the store is subscribed");
+        let parts = cell
+            .read()
+            .as_breaking()
+            .expect("a store is a breaker")
+            .keyed_parts();
+        let (_, engine) = engines_from_parts("store", parts)
+            .expect("the parts decode")
+            .pop()
+            .expect("a transaction store holds one engine");
+        engine
+    }
+
+    /// The acceptance case of a transaction that writes a map by key, reads a write back,
+    /// replaces the map and writes it by key again. The replacement and the puts after it are
+    /// one change of `m`, at the tick where the values read inside the transaction commit too.
+    #[test]
+    fn a_delta_and_the_values_its_transaction_read_commit_at_one_tick() {
+        let engine = engine_after_run(indoc::indoc! {r#"
+            out = test_sink()
+            def or_zero(o: Option(Int)) => Int:
+                match o:
+                    case Option::some(v):
+                        v
+                    case Option::none:
+                        0
+            m: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+            seen: Cell(Int) := 0
+            gone: Cell(Int) := 1
+            for r in [1]:
+                with begin():
+                    m[1] := 11
+                    seen := or_zero(m[1])
+                    m := box(map([(2, 200), (3, 300)]))
+                    gone := or_zero(m[1])
+                    m[3] := 301
+                    m[4] := 400
+            out << await_final(m)
+        "#});
+        let m = acct("m");
+        assert_eq!(
+            engine.changes[&m],
+            BTreeMap::from([(
+                pos(1),
+                stored(Some(&[(2, 200), (3, 300)]), &[(3, 301), (4, 400)])
+            )])
+        );
+        assert_eq!(
+            engine.changes[&acct("seen")],
+            BTreeMap::from([(pos(1), StoredChange::whole(int(11)))])
+        );
+        assert_eq!(
+            engine.changes[&acct("gone")],
+            BTreeMap::from([(pos(1), StoredChange::whole(int(0)))])
+        );
+        assert_eq!(
+            engine.read_as_of(&pos(1), &m),
+            Some(int_map(&[(2, 200), (3, 301), (4, 400)]))
+        );
+    }
+
+    #[test]
+    fn updating_one_field_stores_only_its_array_entry() {
+        let engine = engine_after_run(indoc::indoc! {r#"
+            out = test_sink()
+            r: Cell(Array(2, {x: Int, y: Int})) := [(x=1,y=2), (x=3,y=4)]
+            with begin():
+                r[int_to_uint(1)]!.x := 7
+            out << await_final(r)
+        "#});
+        let change = &engine.changes[&acct("r")][&pos(1)];
+        assert!(change.over.is_none(), "a field update keeps the array base");
+        let [put] = change.puts.as_slice() else {
+            panic!("one changed entry produces one put")
+        };
+        assert_eq!(
+            put.input,
+            Value::UInt(1),
+            "the put keeps the selected index"
+        );
+        let Value::Record(fields) = &put.output else {
+            panic!("an array entry holds the whole record")
+        };
+        assert_eq!(fields["x"], int(7), "the written field takes the new value");
+        assert_eq!(fields["y"], int(4), "the sibling field keeps its old value");
+    }
+
+    #[test]
+    fn a_borrowed_key_in_a_named_realm_commits_only_its_put() {
+        let engine = engine_after_run(indoc::indoc! {r#"
+            import std::txn
+            type Billing = {}
+            instance txn::Realm(Billing)
+            out = test_sink()
+            m: Cell(Map(Int, Int), Billing) := box(map([(1, 10)]))
+            k: Cell(Int, Billing) := 2
+            def put(key: Mut(Int)) requires Transaction(Billing):
+                m[key] := 20
+            with begin(Billing):
+                put(&k)
+            out << await_final(m)
+        "#});
+        assert_eq!(
+            engine.changes[&acct("m")][&pos(1)],
+            stored(None, &[(2, 20)]),
+            "a borrowed key commits a single put against the named realm's snapshot"
+        );
+    }
+
+    /// A transaction that writes a map only by key stores its puts alone, in first-write order
+    /// with each key's last value, and one whose path writes no key stores nothing.
+    #[test]
+    fn a_keyed_only_transaction_stores_its_puts() {
+        let engine = engine_after_run(indoc::indoc! {r#"
+            out = test_sink()
+            m: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+            for r in [3, 1, 4]:
+                with begin():
+                    if r > 2:
+                        m[r] := r
+                        m[1] := r * 10
+                        m[r] := r * 100
+            out << await_final(m)
+        "#});
+        let m = acct("m");
+        assert_eq!(
+            engine.changes[&m],
+            BTreeMap::from([
+                (pos(1), stored(None, &[(3, 300), (1, 30)])),
+                (pos(3), stored(None, &[(4, 400), (1, 40)])),
+            ])
+        );
+        assert_eq!(engine.decided_watermark(), Some(&pos(3)));
+        assert_eq!(
+            engine.read_as_of(&pos(3), &m),
+            Some(int_map(&[(1, 40), (2, 20), (3, 300), (4, 400)]))
+        );
+    }
+
+    /// Two maps and a scalar in one transaction, a key written twice, a branch, and a read of an
+    /// earlier write: each changed variable takes one change at the transaction's tick, and a
+    /// map the branch leaves alone takes none.
+    #[test]
+    fn a_mixed_transaction_writes_each_changed_variable_at_one_tick() {
+        let engine = engine_after_run(indoc::indoc! {r#"
+            out = test_sink()
+            balances: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20), (3, 30)]))
+            limits: Cell(Map(Int, Int)) := box(map([(1, 50), (2, 60)]))
+            count: Cell(Int) := 0
+            for k in [1, 2]:
+                with begin():
+                    count := count + 1
+                    balances[k] := k * 100
+                    balances[k] := k * 100 + count
+                    if k == 1:
+                        limits[k] := match balances[k]:
+                            case Option::some(v): v
+                            case Option::none: 0
+                        balances[3] := k + 100
+            out << (await_final(balances), await_final(limits), await_final(count))
+        "#});
+        let (balances, limits) = (acct("balances"), acct("limits"));
+        assert_eq!(
+            engine.changes[&balances],
+            BTreeMap::from([
+                (pos(1), stored(None, &[(1, 101), (3, 101)])),
+                (pos(2), stored(None, &[(2, 202)])),
+            ])
+        );
+        assert_eq!(
+            engine.changes[&limits],
+            BTreeMap::from([(pos(1), stored(None, &[(1, 101)]))])
+        );
+        assert_eq!(
+            engine.changes[&acct("count")],
+            BTreeMap::from([
+                (pos(1), StoredChange::whole(int(1))),
+                (pos(2), StoredChange::whole(int(2))),
+            ])
+        );
+        assert_eq!(
+            engine.read_as_of(&pos(2), &balances),
+            Some(int_map(&[(1, 101), (2, 202), (3, 101)]))
+        );
+        assert_eq!(
+            engine.read_as_of(&pos(2), &limits),
+            Some(int_map(&[(1, 101), (2, 60)]))
+        );
+    }
+
+    /// A transaction an exception aborts after it wrote `m` by key commits no change of `m`: the
+    /// delta is empty where the block does not commit (`map_delta::DeltaVars::decided`).
+    #[test]
+    fn an_aborted_keyed_write_leaves_no_change() {
+        let engine = engine_after_run(indoc::indoc! {r#"
+            out = test_sink()
+            m: Cell(Map(Int, Int)) := box(map([(0, 0)]))
+            try:
+                with begin():
+                    m[1] := 1
+                    if m[0] == Option::some(0):
+                        raise 7
+                out << 2
+            except Int as e:
+                out << e
+        "#});
+        assert!(
+            !engine.changes.contains_key(&acct("m")),
+            "{:?}",
+            engine.changes
+        );
+        assert_eq!(engine.decided_watermark(), Some(&pos(1)));
+    }
+
+    /// A delta computed from a snapshot that a later commit has passed goes stale, and the retry
+    /// from the new snapshot applies to the value that commit left.
+    #[test]
+    fn a_stale_delta_retries_from_the_new_snapshot() {
+        let m = acct("m");
+        let mut engine = CommitEngine::new(HashMap::from([(m.clone(), int_map(&[(1, 10)]))]));
+        let first = delta_proposal(&engine, 0, None, &[(1, 11)]);
+        let second = delta_proposal(&engine, 0, None, &[(1, 11), (2, 20)]);
+        assert_eq!(
+            engine.attempt_with_deltas(first, std::slice::from_ref(&m)),
+            CommitOutcome::Committed { ts: pos(1) }
+        );
+        assert_eq!(
+            engine.attempt_with_deltas(second, std::slice::from_ref(&m)),
+            CommitOutcome::Stale
+        );
+        let retry = delta_proposal(&engine, 1, None, &[(1, 12), (2, 20)]);
+        assert_eq!(
+            engine.attempt_with_deltas(retry, std::slice::from_ref(&m)),
+            CommitOutcome::Committed { ts: pos(2) }
+        );
+        assert_eq!(
+            engine.read_as_of(&pos(2), &m),
+            Some(int_map(&[(1, 12), (2, 20)]))
+        );
+    }
+
+    /// An empty delta, from a transaction that took no path writing the map, takes the tick and
+    /// changes nothing.
+    #[test]
+    fn an_empty_delta_changes_nothing() {
+        let m = acct("m");
+        let mut engine = CommitEngine::new(HashMap::from([(m.clone(), int_map(&[(1, 10)]))]));
+        let empty = delta_proposal(&engine, 0, None, &[]);
+        assert_eq!(
+            engine.attempt_with_deltas(empty, std::slice::from_ref(&m)),
+            CommitOutcome::Committed { ts: pos(1) }
+        );
+        assert!(!engine.changes.contains_key(&m));
+        assert_eq!(engine.read_as_of(&pos(1), &m), Some(int_map(&[(1, 10)])));
+    }
+
+    /// The versions of a map that `delta_history` writes: the seed, then one per commit.
+    const DELTA_VERSIONS: [&[(i64, i64)]; 6] = [
+        &[(1, 10)],
+        &[(1, 10), (2, 20)],
+        &[(1, 11), (2, 20)],
+        &[(5, 50), (6, 60)],
+        &[(5, 55), (6, 60), (7, 70)],
+        &[(5, 55), (6, 60), (7, 70), (8, 80)],
+    ];
+
+    /// An engine whose map `m` takes [`DELTA_VERSIONS`] at ticks 1 to 5: two deltas, a
+    /// replacement with a put after it, and two more deltas.
+    fn delta_history() -> CommitEngine {
+        let m = acct("m");
+        let mut engine =
+            CommitEngine::new(HashMap::from([(m.clone(), int_map(DELTA_VERSIONS[0]))]));
+        type Bindings<'a> = &'a [(i64, i64)];
+        let writes: [(Option<Bindings>, Bindings); 5] = [
+            (None, &[(2, 20)]),
+            (None, &[(1, 11)]),
+            (Some(&[(5, 50)]), &[(6, 60)]),
+            (None, &[(5, 55), (7, 70)]),
+            (None, &[(8, 80)]),
+        ];
+        for (at, (over, puts)) in writes.into_iter().enumerate() {
+            let proposal = delta_proposal(&engine, at as u64, over, puts);
+            let committed = engine.attempt_with_deltas(proposal, std::slice::from_ref(&m));
+            let ts = pos(at as u64 + 1);
+            assert_eq!(committed, CommitOutcome::Committed { ts });
+        }
+        engine
+    }
+
+    /// Reclaim `engine` through `through`, and apply the parts the reclaim changes and removes
+    /// to `persisted`, as a copy does.
+    fn reclaim_into(
+        engine: &mut CommitEngine,
+        persisted: &mut HashMap<Vec<u8>, Vec<u8>>,
+        through: u64,
+    ) {
+        let mut changes = None;
+        let _ = KeyChanges::<EngineKey>::take(&mut changes, |_| Vec::new());
+        reclaim(&mut changes, &Path::default(), engine, &pos(through));
+        let Changes::Since {
+            changed, removed, ..
+        } = KeyChanges::take(&mut changes, |key| {
+            encode_engine_part("store", key, |_| Some(&*engine))
+        })
+        else {
+            panic!("a reclaim names the parts it changes")
+        };
+        for key in removed {
+            persisted.remove(&key);
+        }
+        persisted.extend(changed);
+    }
+
+    /// The engine a copy holding `persisted` restores.
+    fn restore(persisted: &HashMap<Vec<u8>, Vec<u8>>) -> CommitEngine {
+        let parts = persisted
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let (_, restored) = engines_from_parts("store", parts)
+            .expect("the parts decode")
+            .pop()
+            .expect("the store holds its engine");
+        restored
+    }
+
+    /// Check that `engine`, reclaimed through `through`, and the engine `persisted` restores,
+    /// are one engine, and that each answers every version above `through`, and the frontier,
+    /// as [`DELTA_VERSIONS`] states.
+    fn assert_versions_above(
+        engine: &CommitEngine,
+        persisted: &HashMap<Vec<u8>, Vec<u8>>,
+        through: u64,
+    ) {
+        let m = acct("m");
+        let restored = restore(persisted);
+        assert!(
+            restored == *engine,
+            "the copy restores the reclaimed engine"
+        );
+        for at in (through + 1..=5).chain((through == 5).then_some(5)) {
+            let expected = Some(int_map(DELTA_VERSIONS[at as usize]));
+            assert_eq!(engine.read_as_of(&pos(at), &m), expected, "at {at}");
+        }
+    }
+
+    /// Reclaiming the history of a map written by deltas and by a replacement leaves every
+    /// version above the reclaimed prefix as it was, in the engine and in the engine a copy
+    /// restores after applying the reclaim's changes. A surviving delta whose predecessors the
+    /// reclaim drops absorbs them.
+    #[rstest]
+    #[case::through_1(1)]
+    #[case::through_2(2)]
+    #[case::through_3(3)]
+    #[case::through_4(4)]
+    #[case::through_5(5)]
+    fn a_reclaim_keeps_every_version_a_delta_rebuilds(#[case] through: u64) {
+        let mut engine = delta_history();
+        let mut persisted: HashMap<Vec<u8>, Vec<u8>> =
+            parts_of_engines(&Engines::Store(Some(engine.clone())))
+                .into_iter()
+                .collect();
+        reclaim_into(&mut engine, &mut persisted, through);
+        assert_versions_above(&engine, &persisted, through);
+    }
+
+    /// Reclaim through 1 folds the first delta into tick 2. Reclaim through 3 drops both
+    /// and folds the replacement at tick 3 into tick 4.
+    #[test]
+    fn a_second_reclaim_keeps_every_version_a_delta_rebuilds() {
+        let mut engine = delta_history();
+        let mut persisted: HashMap<Vec<u8>, Vec<u8>> =
+            parts_of_engines(&Engines::Store(Some(engine.clone())))
+                .into_iter()
+                .collect();
+        reclaim_into(&mut engine, &mut persisted, 1);
+        assert_versions_above(&engine, &persisted, 1);
+        reclaim_into(&mut engine, &mut persisted, 3);
+        assert_versions_above(&engine, &persisted, 3);
+        assert_eq!(
+            engine.changes[&acct("m")],
+            BTreeMap::from([
+                (
+                    pos(4),
+                    stored(Some(&[(5, 50)]), &[(6, 60), (5, 55), (7, 70)])
+                ),
+                (pos(5), stored(None, &[(8, 80)])),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_long_delta_prefix_keeps_first_key_order_and_last_values() {
+        let log = (0..512)
+            .map(|i| (pos(i + 1), stored(None, &[(i as i64 % 256, i as i64)])))
+            .collect();
+        let expected: Vec<_> = (0..256).map(|key| (key, key + 256)).collect();
+        assert_eq!(
+            absorbed_through(&log, &pos(512)),
+            stored(None, &expected),
+            "reclaim keeps each key once at its first position with its last value"
+        );
+    }
+
+    #[test]
+    fn successive_delta_reclaims_keep_the_order_after_restore() {
+        let m = acct("m");
+        let mut engine = CommitEngine::new(HashMap::from([(m.clone(), int_map(&[]))]));
+        for (at, puts) in [&[(2, 20)][..], &[(1, 10)][..], &[(2, 21), (3, 30)][..]]
+            .into_iter()
+            .enumerate()
+        {
+            let proposal = delta_proposal(&engine, at as u64, None, puts);
+            engine.attempt_with_deltas(proposal, std::slice::from_ref(&m));
+        }
+        let mut persisted = parts_of_engines(&Engines::Store(Some(engine.clone())))
+            .into_iter()
+            .collect();
+        reclaim_into(&mut engine, &mut persisted, 1);
+        let mut recovered = restore(&persisted);
+        reclaim_into(&mut recovered, &mut persisted, 2);
+        let after = restore(&persisted);
+        assert_eq!(
+            after.changes[&m][&pos(3)],
+            stored(None, &[(2, 21), (1, 10), (3, 30)]),
+            "a second reclaim keeps the first insertion order and the latest values"
+        );
+    }
+
+    /// The first delta a reclaim keeps absorbs the writes below it: reclaimed through 1, the
+    /// write at 2 holds the puts at 1 and 2, against the seed.
+    #[test]
+    fn a_surviving_delta_absorbs_the_writes_a_reclaim_drops() {
+        let m = acct("m");
+        let mut engine = CommitEngine::new(HashMap::from([(m.clone(), int_map(&[(1, 10)]))]));
+        for (at, puts) in [&[(2, 20)][..], &[(1, 11)][..], &[(3, 30)][..]]
+            .into_iter()
+            .enumerate()
+        {
+            let proposal = delta_proposal(&engine, at as u64, None, puts);
+            engine.attempt_with_deltas(proposal, std::slice::from_ref(&m));
+        }
+        let rewritten = engine.reclaim_through(&pos(1));
+        assert_eq!(rewritten, BTreeSet::from([pos(2)]));
+        assert_eq!(
+            engine.changes[&m],
+            BTreeMap::from([
+                (pos(2), stored(None, &[(2, 20), (1, 11)])),
+                (pos(3), stored(None, &[(3, 30)])),
+            ])
+        );
     }
 }
