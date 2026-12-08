@@ -721,13 +721,15 @@ impl Tile {
     /// State every held path whose value holds a level and is complete ([`Self::rows_complete`]),
     /// at each level of the outermost chain of collections ([`Self::values_at`]), outermost first.
     ///
-    /// An operator that places a value holding a collection beneath a key of its own calls this
-    /// on its answer: the value's own level can state it complete while the key above stays
-    /// unstated, and the completeness contract asks the answer to state the key
+    /// An operator that writes values beneath keys it holds reaches this through
+    /// [`Self::replace_values_at`]: the value's own level can state it complete while the key
+    /// above stays unstated, and the completeness contract asks the answer to state the key
     /// (`src/interpreter/design-operators.md`, "The completeness contract"). A collection inside
     /// a record field or a variant arm is not read. Statements beneath a newly stated path stay,
     /// as in [`Self::state_touched_rows_whole`].
     pub(crate) fn state_held_complete(&mut self) {
+        #[cfg(debug_assertions)]
+        let before = self.chain_statements();
         let mut level = CurryLevel::OUTERMOST;
         while let Some(unstated) = self.unstated_complete_keys(level) {
             if unstated.contains(&true) {
@@ -740,10 +742,51 @@ impl Tile {
                 }
             }
             if !self.lift_descends_beneath(level) {
-                return;
+                break;
             }
             level = CurryLevel::new(level.index() + 1);
         }
+        #[cfg(debug_assertions)]
+        {
+            for (level, (before, after)) in before.iter().zip(self.chain_statements()).enumerate() {
+                debug_assert!(
+                    after.subsumes(before),
+                    "stating held complete paths keeps what level {level} stated: {before:?} \
+                     is not within {after:?}"
+                );
+            }
+            debug_assert_eq!(
+                self.unstated_complete_paths(),
+                None,
+                "stating held complete paths leaves none unstated: {self:?}"
+            );
+        }
+    }
+
+    /// Each level's own statement down the outermost chain of collections, outermost first.
+    #[cfg(debug_assertions)]
+    fn chain_statements(&self) -> Vec<Predicate> {
+        let mut statements = Vec::new();
+        let mut node = self;
+        while let Tile::DataFunction {
+            domain_predicate,
+            codomain,
+            ..
+        } = node
+        {
+            statements.push(domain_predicate.clone());
+            node = codomain;
+        }
+        statements
+    }
+
+    /// Put `values` in place of the values at `level` ([`Self::values_at`]), and state every held
+    /// path whose value holds a level and is complete ([`Self::state_held_complete`]). A
+    /// projection that later cuts part of a stated key's value takes back the key's statement
+    /// ([`Projection::apply`](crate::interpreter::Projection::apply)).
+    pub(crate) fn replace_values_at(&mut self, level: CurryLevel, values: Tile) {
+        *self.values_at_mut(level) = values;
+        self.state_held_complete();
     }
 
     /// The first level, and the held paths at it, that [`Self::state_held_complete`] would
@@ -9198,6 +9241,57 @@ mod tests {
             !tile.complete_keys().contains(&Value::UInt(0)),
             "only what the tile states: {tile:?}"
         );
+    }
+
+    /// A cut that keeps part of a lifted key's group takes back the key's statement: the
+    /// answer states complete only the paths it keeps beneath the key, so the lift may run
+    /// before the cut.
+    #[test]
+    fn a_cut_keeping_part_of_a_lifted_group_states_only_the_paths_kept() {
+        use crate::ccl::BaseType;
+        use crate::interpreter::Projection;
+        let uint = Extent::Base(BaseType::UInt);
+        let tiling = Tiling::data_function(
+            uint.clone(),
+            Tiling::data_function(uint, Tiling::cells(Extent::Base(BaseType::Int))),
+        );
+        let mut tile = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::from_uints(vec![5, 6]),
+                Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+                Predicate::qualified(Predicate::point(Value::UInt(0)), Predicate::True),
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        tile.state_held_complete();
+        assert!(
+            tile.completion_at(CurryLevel::OUTERMOST)
+                .contains_path(&[Value::UInt(0)]),
+            "the lift states key 0: {tile:?}"
+        );
+        let kept = Predicate::qualified(
+            Predicate::point(Value::UInt(0)),
+            Predicate::point(Value::UInt(5)),
+        );
+        tile.restrict_to(&Projection::keys_at(CurryLevel::new(1), kept), &tiling);
+        let path = |keys: &[u64]| keys.iter().map(|&k| Value::UInt(k)).collect::<Vec<_>>();
+        assert!(
+            !tile
+                .completion_at(CurryLevel::OUTERMOST)
+                .contains_path(&path(&[0])),
+            "key 0 holds part of its group: {tile:?}"
+        );
+        let beneath = tile.completion_at(CurryLevel::new(1));
+        assert!(beneath.contains_path(&path(&[0, 5])), "{tile:?}");
+        assert!(
+            !beneath.contains_path(&path(&[0, 6])),
+            "the cut path is not stated: {tile:?}"
+        );
+        assert_eq!(tile.unstated_complete_paths(), None, "{tile:?}");
     }
 
     /// A deleted key is never stated, whatever its value holds.
