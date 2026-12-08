@@ -1123,7 +1123,7 @@ mod tests {
     /// `{ _0: { _0: [10,20], _1: [30,40] }, _1: { _0: [50,60] } }`, the first under row 0 and the
     /// second under row 1, and the producer flattening the inner level.
     fn flatten_beneath_a_standing_level() -> FlattenTupleDomainProducer {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let input_tiling = Tiling::data_function(uint(), nested_outer_tiling());
         let flat_tiling = Tiling::data_function(uint(), flat_three_int_tiling());
         let groups = Tile::grouped(
@@ -1726,7 +1726,7 @@ mod projection_tests {
     use intervalsets::{Interval, IntervalSet};
 
     fn uint() -> Extent {
-        Extent::Base(BaseType::UInt)
+        Extent::UInt
     }
 
     fn record_of<T>(fields: Vec<T>) -> HashMap<SmolStr, T> {

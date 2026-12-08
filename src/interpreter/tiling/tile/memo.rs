@@ -1208,7 +1208,7 @@ mod tests {
     }
 
     fn keyed(values: Tiling) -> Tiling {
-        Tiling::data_function(Extent::Base(crate::interpreter::BaseType::UInt), values)
+        Tiling::data_function(Extent::UInt, values)
     }
 
     fn integer() -> Tiling {

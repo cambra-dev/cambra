@@ -418,7 +418,7 @@ fn a_lookup_of_a_stream_carries_no_region_between_notifications() {
 /// One key has no keys to project.
 #[test]
 fn a_lookup_of_one_key_sends_everything_for_any_region() {
-    let one_key = || lookup(Tiling::cells(Extent::Base(BaseType::UInt)));
+    let one_key = || lookup(Tiling::cells(Extent::UInt));
     assert_widens(&one_key, 1);
 }
 
@@ -431,13 +431,13 @@ fn paired_lookup() -> Built {
                 (
                     crate::interpreter::tuple_field(0),
                     Tiling::cells(Extent::Function {
-                        domain: Box::new(Extent::Base(BaseType::UInt)),
+                        domain: Box::new(Extent::UInt),
                         codomain: Box::new(int()),
                     }),
                 ),
                 (
                     crate::interpreter::tuple_field(1),
-                    Tiling::cells(Extent::Base(BaseType::UInt)),
+                    Tiling::cells(Extent::UInt),
                 ),
             ]
             .into_iter()

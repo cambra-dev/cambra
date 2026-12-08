@@ -1347,20 +1347,6 @@ f(1)
     )
 }
 
-/// Test the UInt trait instance of ^+. Currently pins the fact that a
-/// numeric literal can only be inferred as an Int.
-#[test]
-fn refined_add_uint_row() {
-    check_compile_error(
-        indoc! {r#"
-def f(p) => {UInt where _ == p + p}:
-    p ^+ p
-f(1)
-        "#},
-        "Type mismatch for this call: expected UInt, found Int",
-    )
-}
-
 /// Type error messages show the original code the user wrote, despite
 /// the pre-inference ANF phase.
 #[test]
@@ -2791,7 +2777,7 @@ fn a_written_domain_admits_a_plain_collection(#[case] code: &str, #[case] expect
             sum(a) + sum(b)
         both([1, 2], [3, 4, 5])
     "},
-    "Type mismatch for this call: expected {UInt where _ < 2}, found {UInt where _ < 3}",
+    "Type mismatch for this call: expected {Int where _ >= 0 and _ < 2}, found {Int where _ >= 0 and _ < 3}",
 )]
 #[case::a_sum_in_a_nominal_type(
     indoc! {"

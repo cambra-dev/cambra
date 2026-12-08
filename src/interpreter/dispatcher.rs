@@ -2615,11 +2615,7 @@ pub(super) fn cut_positions(
             .sum();
         stride = stride.max(positions.div_ceil(limit as u128));
     }
-    cut_before(
-        region,
-        &cuts_every(runs, stride),
-        &Extent::Base(crate::interpreter::BaseType::UInt),
-    )
+    cut_before(region, &cuts_every(runs, stride), &Extent::UInt)
 }
 
 /// The runs of `runs` as closed `(first, last)` pairs of positions, in ascending order. `at` reads

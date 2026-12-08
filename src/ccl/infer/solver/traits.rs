@@ -409,9 +409,9 @@ impl StdTrait {
     /// The primitive a `@Builtin` instance of this trait runs for its function `function`
     /// at the base types `bases`, or `None` where the compiler has none.
     pub fn primitive(self, function: &str, bases: &[BaseType]) -> Option<InstanceBody> {
-        use BaseType::{Int, String, UInt};
+        use BaseType::{Int, String};
         let numeric = |kind| match bases {
-            [Int, Int] | [UInt, UInt] => Some(InstanceBody::Binary(BinOpKind::Arithmetic(kind))),
+            [Int, Int] => Some(InstanceBody::Binary(BinOpKind::Arithmetic(kind))),
             _ => None,
         };
         match (self, function) {

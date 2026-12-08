@@ -1403,10 +1403,7 @@ mod tests {
         }
         assert!(remaining.minus(&b).is_false());
         let tag_zero = a.minus(&batch(&[1, 3], &[1, 0]));
-        let site = Extent::Record(HashMap::from([(
-            "site".into(),
-            Extent::Base(BaseType::UInt),
-        )]));
+        let site = Extent::Record(HashMap::from([("site".into(), Extent::UInt)]));
         let narrowed = Extent::Record(HashMap::from([
             (
                 "customer".into(),

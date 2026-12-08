@@ -728,7 +728,7 @@ fn a_source_opens_collection_fields(#[case] code: &str, #[case] expected: Vec<i6
         Extent::Record(HashMap::from([(
             "headers".into(),
             Extent::Function {
-                domain: Box::new(Extent::Base(BaseType::UInt)),
+                domain: Box::new(Extent::all_indices()),
                 codomain: Box::new(Extent::Base(BaseType::String)),
             },
         )])),

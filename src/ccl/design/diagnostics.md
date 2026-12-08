@@ -96,18 +96,18 @@ holds.
 | Inferred | Written | Lowers back |
 | --- | --- | --- |
 | a list literal, or a comprehension over one | `Array(3, Int)` | yes |
-| a filtered comprehension | `{UInt where _ < 3 and xs[_]! > 1} \|=> Int` | no |
+| a filtered comprehension | `{Int where _ >= 0 and _ < 3 and xs[_]! > 1} \|=> Int` | no |
 | a map or set literal | `{String where _ in ["a", "b"]} \|=> Int` | no |
-| `groupby(xs, key)` | `(k: {Bool where _ in [key(x) for x in xs]}) \|=> {UInt where _ < 3 and key(xs[_]!) == k} \|=> Int` | no |
+| `groupby(xs, key)` | `(k: {Bool where _ in [key(x) for x in xs]}) \|=> {Int where _ >= 0 and _ < 3 and key(xs[_]!) == k} \|=> Int` | no |
 | a `List`, `Map`, `Set` or `Collection` | `List(Int)`, `Map(String, Int)`, … | yes |
 | `box(a) if c else box(b)` | `Box(Array(2, Int) \| Array(3, Int))` | no |
 | `stdin()` | `Source(stdin, String)` | no |
 | a feed | `Feed(Int)` | no |
-| a nominal type's family argument | `\k: Bool -> {UInt where _ < 3 and key(xs[_]) == k} \|=> Int`, or `T` where the body reads no binder | no |
+| a nominal type's family argument | `\k: Bool -> {Int where _ >= 0 and _ < 3 and key(xs[_]) == k} \|=> Int`, or `T` where the body reads no binder | no |
 
 - **A collection over an index range is an `Array`.** A collection over any other domain is a
-  data-function type `𝐷 |=> 𝑉` over that domain. An index range alone is `{UInt where _ < 𝑛}`,
-  the bound an array's index carries
+  data-function type `𝐷 |=> 𝑉` over that domain. An index range alone is
+  `{Int where _ >= 0 and _ < 𝑛}`, the bound an array's index carries
   ([chl-spec.md, "3.9 Subscript and attribute access"](../../../docs/chl-spec.md#39-subscript-and-attribute-access)).
 - **A key the value depends on is named.** `(k: 𝐾) |=> 𝑉` is a data function whose value type
   mentions its key `k`, as a group-by's groups do. A function whose result type mentions its
@@ -126,8 +126,7 @@ holds.
   holding `p and q` is a different refinement from the two.
 - **A point-free predicate is read at its argument.** `λ` elimination writes `_ == 1` as
   `__elem ▷ ((id, 1 ▷ const) ▷ zip ≫ eq)`, and `Printer::point` reads the combinators back to
-  `_ == 1`. `nand`, `nor` and `xnor` are written as negations, `not (p and q)`, and
-  `int_eq_uint((x, _))`, which relates an `Int` and a `UInt`, as `x == _`.
+  `_ == 1`. `nand`, `nor` and `xnor` are written as negations, `not (p and q)`.
 - **A function's parameters are written by their names.** A function of several parameters takes
   their list, whose type binds each parameter by its name (`Type::fun_of_params`,
   `FunBinder::Parameters`). Its domain is written as the list, each parameter its result or a

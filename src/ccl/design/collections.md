@@ -16,9 +16,9 @@ specifies how the collection constructors use them.
 
 ## Index range notation
 
-`Type::UIntRange(n)` renders as `0..n`: the unsigned indices from zero up to, but not including,
-`n`. The empty domain is `0..0`, and the domain holding only zero is `0..1`. The rendering has no
-brackets, so a range domain never reads as a list literal: `0..3 ⤇ Int` is a collection of three
+`Type::UIntRange(n)` renders as `0..n`: the integers from zero up to, but not including, `n`. The
+empty domain is `0..0`, and the domain holding only zero is `0..1`. The rendering has no brackets,
+so a range domain never reads as a list literal: `0..3 ⤇ Int` is a collection of three
 integers, and `[0, 3]` is a two-element list. These are rendered types, not CHL expressions; a
 source annotation writes `Array(n, T)` for a collection over `0..n`.
 
@@ -34,7 +34,7 @@ The annotation forms lower through `lower_type_application` in `lower/stmts.rs`:
 | Annotation | CCL representation | Domain information |
 |---|---|---|
 | `Array(n, T)` | `UIntRange(n) ⤇ T` | A statically written length. `n` must be a non-negative integer literal representable as `usize`. |
-| `List(T)` | `Σ (D : UIntRanges). D ⤇ T` | Some unsigned index range; the annotation does not name its length. |
+| `List(T)` | `Σ (D : UIntRanges). D ⤇ T` | Some index range; the annotation does not name its length. |
 | `Set(K)` | `Σ (D : SubtypesOf(K)). D ⤇ unit` | A subset of key type `K`, with unit values. |
 | `Map(K, V)` | `Σ (D : SubtypesOf(K)). D ⤇ V` | A subset of key type `K` with values of type `V`. |
 | `FullMap(K, V)` | `K ⤇ V` | The domain is `K` itself, not a sum witness. |
@@ -435,8 +435,8 @@ presence at runtime and returns `Option`. The
 A `FullMap(K, V)` parameter with a key of type `K` satisfies ordinary application.
 That typing rule does not construct a value at such a domain. A concrete keyed domain requires
 its own membership evidence; a known source element does not currently acquire it automatically.
-A list's proven lookup accepts a `UInt` key whose refinement entails the range bound, such as
-`xs[int_to_uint(1)]!` over `0..3` (see
+A list's proven lookup accepts an `Int` key whose refinement entails the range bound, such as
+`xs[1]!` over `0..3` (see
 [Semantic entailment as a fallback](type-inference.md#semantic-entailment-as-a-fallback)).
 
 ### The checked lookup `𝑐[𝑘]`
@@ -449,8 +449,8 @@ Lowering emits `(c, k) ▷ lookup?`. `emit_apply` intercepts that builtin applic
    A concrete function supplies its own domain.
 2. `Typing::keyed_value_at` substitutes the key term into a dependent codomain.
 3. `keyed_access_value` constrains the key below the domain's base, peeling refinements. The
-   base of a range `0..𝑛` is `UInt`, so a list's checked lookup at a key outside the range types
-   and answers `none`.
+   base of a range `0..𝑛` is `Int`, so a list's checked lookup at a key outside the range,
+   negative or past the end, types and answers `none`.
 4. The rule returns `Option` of the value type and stamps the builtin with the concrete
    pair-to-Option function type.
 
@@ -460,7 +460,7 @@ supertype would admit a wrong-base key by widening instead of rejecting it.
 An exact `Map(K, V)` parameter exposes a usable type at emission. A bounded parameter can
 still be unresolved there and is rejected; binding the collection locally or giving the
 parameter an exact annotation can avoid that boundary. `checked_lookup_boundaries` also
-covers tuple targets and range domains. A tuple is a product, not a collection lookup target.
+covers tuple targets. A tuple is a product, not a collection lookup target.
 
 Emission computes the dependent result once. Later type checks recover the payload from the
 stamped operator type rather than substituting again into predicates that planning may have
@@ -472,6 +472,10 @@ converted to point-free form. A second discharge could produce a different embed
 a streamed collection's domain for each key. A present key can yield `some(value)` before the
 whole collection terminates. A missing key yields `none` only when the collection tile is
 terminal; otherwise the operator emits no answer for that key yet.
+
+A list's keys are held as `Value::UInt`s and its key values as `Value::Int`s
+(`src/interpreter/design-operators.md`, "List indices as keys and as values"). A negative key
+names no list index, so it answers `none` at once, whatever the collection has delivered.
 
 An empty nonterminal tile is not proof of absence. A bare live domain can therefore leave a
 missing key unanswered indefinitely. A materialized `Value::Function` differs: its binding

@@ -570,15 +570,15 @@ fn coalesce_type_kind(
     }
 }
 
-/// Settle a scalar position where `UInt` and ranges meet, by `0..𝑚 <: 0..𝑛 <: UInt` for
+/// Settle a scalar position where `Int` and ranges meet, by `0..𝑚 <: 0..𝑛 <: Int` for
 /// `𝑚 ≤ 𝑛`: the atoms form a chain, so a join keeps its greatest member and a meet its least.
 /// A data domain's atoms are alternatives rather than bounds ([`super::compact::denoted_domains`])
 /// and never reach here.
 fn absorb_uint_ranges(atoms: &mut Vec<Type>, polarity: bool) {
-    // A range ranks by its bound, and `UInt` above every range.
+    // A range ranks by its bound, and `Int` above every range.
     let rank = |a: &Type| match a {
         Type::UIntRange(n) => Some(u128::from(*n)),
-        Type::Base(crate::ccl::BaseType::UInt) => Some(u128::MAX),
+        Type::Base(crate::ccl::BaseType::Int) => Some(u128::MAX),
         _ => None,
     };
     let chain = atoms.iter().filter_map(rank);
@@ -1818,12 +1818,12 @@ mod tests {
         );
     }
 
-    /// `UInt` and ranges meeting settle by `0..𝑚 <: 0..𝑛 <: UInt` for `𝑚 ≤ 𝑛`: the meet is the
+    /// `Int` and ranges meeting settle by `0..𝑚 <: 0..𝑛 <: Int` for `𝑚 ≤ 𝑛`: the meet is the
     /// narrowest range and the join the widest member.
     #[test]
-    fn uint_and_ranges_settle_by_inclusion() {
+    fn int_and_ranges_settle_by_inclusion() {
         let solver = &mut Solver::new();
-        let uint = prim(BaseType::UInt);
+        let int = prim(BaseType::Int);
         let (narrow, wide) = (Type::UIntRange(3), Type::UIntRange(4));
         let mut settle = |polarity: bool, atoms: &[Type]| {
             {
@@ -1832,15 +1832,15 @@ mod tests {
             }
             .unwrap()
         };
-        assert_eq!(settle(false, &[uint.clone(), narrow.clone()]), narrow);
-        assert_eq!(settle(true, &[uint.clone(), narrow.clone()]), uint);
+        assert_eq!(settle(false, &[int.clone(), narrow.clone()]), narrow);
+        assert_eq!(settle(true, &[int.clone(), narrow.clone()]), int);
         assert_eq!(settle(false, &[wide.clone(), narrow.clone()]), narrow);
         assert_eq!(settle(true, &[narrow.clone(), wide.clone()]), wide);
         assert_eq!(
-            settle(false, &[wide.clone(), uint.clone(), narrow.clone()]),
+            settle(false, &[wide.clone(), int.clone(), narrow.clone()]),
             narrow
         );
-        assert_eq!(settle(true, &[wide, uint.clone(), narrow]), uint);
+        assert_eq!(settle(true, &[wide, int.clone(), narrow]), int);
     }
 
     /// An unbounded parameter has no common type with anything else.

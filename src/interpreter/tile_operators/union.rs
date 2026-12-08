@@ -1162,7 +1162,7 @@ mod tests {
     fn a_pull_past_a_rows_last_position_answers_it_complete() {
         let positions = Extent::uint_range(3);
         let arm_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::data_function(
                 positions.clone(),
                 Tiling::cells(Extent::Base(BaseType::Int)),
@@ -1226,7 +1226,7 @@ mod tests {
             }
         }
 
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let inner = Tiling::data_function(uint.clone(), Tiling::cells(uint.clone()));
         let arm_tiling = Tiling::data_function(uint.clone(), inner.clone());
         let tile = Tile::data_function(
@@ -1413,7 +1413,7 @@ mod tests {
 
     fn function_with_codomain(codomain: Extent) -> std::sync::Arc<dyn TileOperator> {
         std::sync::Arc::new(TilingOnly(Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::cells(codomain),
         )))
     }
@@ -1519,7 +1519,7 @@ mod tests {
     #[should_panic(expected = "arms with differing codomains merge into one column")]
     fn differing_non_scalar_codomains_are_rejected_at_construction() {
         let nested = std::sync::Arc::new(TilingOnly(Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             int_function_tiling(),
         ))) as std::sync::Arc<dyn TileOperator>;
         let _ = UnionOperator::new(
@@ -1553,7 +1553,7 @@ mod tests {
     #[test]
     fn arms_that_lay_out_a_nested_record_differently_merge_into_one_column() {
         let tiles = std::sync::Arc::new(TilingOnly(Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             nested_record_of_tiles(),
         ))) as std::sync::Arc<dyn TileOperator>;
         let op = UnionOperator::new(
@@ -1576,10 +1576,8 @@ mod tests {
                 Tiling::Record(HashMap::from([("c".into(), int_function_tiling())])),
             ),
         ]));
-        let arm = std::sync::Arc::new(TilingOnly(Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            holding,
-        ))) as std::sync::Arc<dyn TileOperator>;
+        let arm = std::sync::Arc::new(TilingOnly(Tiling::data_function(Extent::UInt, holding)))
+            as std::sync::Arc<dyn TileOperator>;
         let _ = UnionOperator::new(
             vec![function_with_codomain(nested_record()), arm],
             nested_record(),
@@ -1670,14 +1668,14 @@ mod tests {
     fn a_flat_merge_over_a_declared_domain_keys_arms_over_different_domains() {
         let op = UnionOperator::new_flat_over(
             vec![uint_range_arm(2), uint_range_arm(3)],
-            Some(Extent::Base(BaseType::UInt)),
+            Some(Extent::all_indices()),
             Extent::Base(BaseType::Int),
             CurryLevel::OUTERMOST,
         );
         assert_eq!(
             *op.tiling(),
             Tiling::data_function(
-                Extent::Base(BaseType::UInt),
+                Extent::all_indices(),
                 Tiling::Scalar(Extent::Base(BaseType::Int)),
             )
         );
@@ -2222,7 +2220,7 @@ mod tests {
     #[test]
     fn flat_merge_states_beneath_each_key_what_its_own_arm_does() {
         use bit_set::BitSet;
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let arm = |key: u64, inner: u64, inner_pred: Predicate, outer: Predicate| {
             Tile::data_function(
                 Tile::Scalar(ColumnValue::UInts(vec![key])),
@@ -2263,7 +2261,7 @@ mod tests {
     fn a_tagged_union_restates_nested_completion_under_its_site_tag() {
         use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
 
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let tag = FieldKey::Name("site".into());
         let nested = Tiling::data_function(uint.clone(), Tiling::cells(uint.clone()));
         let input_tiling = Tiling::data_function(uint.clone(), nested.clone());
@@ -2361,7 +2359,7 @@ mod tests {
     #[test]
     fn a_missing_union_group_is_complete_only_where_its_arm_closes_the_parent() {
         use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let tiling = Tiling::data_function(
             uint(),
             Tiling::data_function(uint(), Tiling::cells(Extent::Base(BaseType::Int))),

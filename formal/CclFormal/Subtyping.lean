@@ -258,12 +258,12 @@ requires a refinement layer on at least one side. -/
 inductive Subtyping : Ty → Ty → Prop where
   /-- Leaves match by equality — `(Base(a), Base(b)) if a == b`. -/
   | base (b : BaseTy) : Subtyping (.base b) (.base b)
-  /-- A range is below every range that includes it: `0..𝑚` is the `UInt`s below `𝑚` —
+  /-- A range is below every range that includes it: `0..𝑚` is the `Int`s from 0 below `𝑚` —
   `(Type::UIntRange(a), Type::UIntRange(b)) if a <= b`. -/
   | uintRange {m n : Nat} (h : m ≤ n) : Subtyping (.uintRange m) (.uintRange n)
-  /-- Every range is below `UInt`: `0..𝑛` is the `UInt`s below `𝑛` —
-  `(Type::UIntRange(_), Type::Base(BaseType::UInt))`. -/
-  | uintRangeUInt (n : Nat) : Subtyping (.uintRange n) (.base .uint)
+  /-- Every range is below `Int`: `0..𝑛` is the `Int`s from 0 below `𝑛` —
+  `(Type::UIntRange(_), Type::Base(BaseType::Int))`. -/
+  | uintRangeInt (n : Nat) : Subtyping (.uintRange n) (.base .int)
   | dataSource (s : String) : Subtyping (.dataSource s) (.dataSource s)
   | txn : Subtyping .txn .txn
   /-- Function edge, non-`data`-`data` kinds: the two kinds are equal (so both
@@ -342,7 +342,7 @@ theorem subtyping_peel_inv {x y : Ty} (h : Subtyping x y) :
   cases h with
   | base b => exact ⟨rfl, .base b⟩
   | uintRange h => exact ⟨rfl, .uintRange h⟩
-  | uintRangeUInt n => exact ⟨rfl, .uintRangeUInt n⟩
+  | uintRangeInt n => exact ⟨rfl, .uintRangeInt n⟩
   | dataSource s => exact ⟨rfl, .dataSource s⟩
   | txn => exact ⟨rfl, .txn⟩
   | fnCompute h1 h2 h3 h4 => exact ⟨rfl, .fnCompute h1 h2 h3 h4⟩

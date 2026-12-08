@@ -46,7 +46,6 @@ pub trait Equatable(A, B)
 pub trait Orderable(A, B) requires Equatable(A, B)
 
 instance Equatable(Int, Int)
-instance Equatable(UInt, UInt)
 instance Equatable(String, String)
 instance Equatable(Bool, Bool)
 # A `Set`'s checked lookup answers `Option(Unit)`, which `Option`'s clause requires this of. `Unit`
@@ -54,7 +53,6 @@ instance Equatable(Bool, Bool)
 instance Equatable(Unit, Unit)
 
 instance Orderable(Int, Int)
-instance Orderable(UInt, UInt)
 instance Orderable(String, String)
 instance Orderable(Bool, Bool)
 
@@ -149,37 +147,23 @@ pub trait Negatable(A):
 instance Addable(Int, Int):
     Output = Int
 @Builtin
-instance Addable(UInt, UInt):
-    Output = UInt
-@Builtin
 instance Addable(String, String):
     Output = String
 
 instance AddableRefined(Int, Int):
     Output = Int
-instance AddableRefined(UInt, UInt):
-    Output = UInt
 
 @Builtin
 instance Subtractable(Int, Int):
-    Output = Int
-@Builtin
-instance Subtractable(UInt, UInt):
     Output = Int
 
 @Builtin
 instance Multipliable(Int, Int):
     Output = Int
-@Builtin
-instance Multipliable(UInt, UInt):
-    Output = UInt
 
 @Builtin
 instance Divisible(Int, Int):
     Output = Int
-@Builtin
-instance Divisible(UInt, UInt):
-    Output = UInt
 
 @Builtin
 instance Exponentiable(Int, Int):

@@ -2164,16 +2164,16 @@ fn footprint_written_key_scopes(#[case] code: &str) {
 #[case::array_lookup(indoc! {r#"
     stock: Cell(Array(2, Int)) := [1, 2]
     with begin():
-        stock[int_to_uint(1)] := stock[int_to_uint(0)]!
+        stock[1] := stock[0]!
     await_final(stock)
-"#}, &["ReadCell(stock[*])"], &["ReadCell(stock)"])]
+"#}, &["ReadCell(stock[0])"], &["ReadCell(stock)"])]
 #[case::entry_field(indoc! {r#"
     stock: Cell(Array(2, {a: Int, b: Int})) := [(a=1, b=2), (a=3, b=4)]
     out: Feed(Int)
     with begin():
-        out << stock[int_to_uint(0)]!.b
+        out << stock[0]!.b
     out
-"#}, &["ReadCell(stock[*].b)"], &["ReadCell(stock[*])", "ReadCell(stock)"])]
+"#}, &["ReadCell(stock[0].b)"], &["ReadCell(stock[0])", "ReadCell(stock)"])]
 #[case::stored_function(indoc! {r#"
     stock: Cell(Int => Int) := \x -> x + 1
     out: Feed(Int)

@@ -88,7 +88,7 @@ fn request_extent() -> Extent {
         (
             tuple_field(2),
             Extent::Function {
-                domain: Box::new(Extent::Base(BaseType::UInt)),
+                domain: Box::new(Extent::all_indices()),
                 codomain: Box::new(header),
             },
         ),
@@ -446,7 +446,7 @@ impl DataSourceDomainExtentImpl for UnopenedRoute {
     }
 
     fn element_extent(&self) -> Extent {
-        Extent::Base(BaseType::UInt)
+        Extent::UInt
     }
 
     fn output_value_extent(&self) -> Extent {
@@ -972,7 +972,7 @@ impl DataSourceDomainExtentImpl for HttpServerDataSource {
     }
 
     fn element_extent(&self) -> Extent {
-        Extent::Base(BaseType::UInt)
+        Extent::UInt
     }
 
     fn get(&self, key: Tile) -> Tile {
@@ -1068,7 +1068,7 @@ mod tests {
         let tag = FieldKey::Name("new".into());
         let nominal = |payload| Extent::Union(TagMap::from_arms(vec![(tag.clone(), payload)]));
         let string = || Extent::Base(BaseType::String);
-        let uint = || Extent::Base(BaseType::UInt);
+        let indices = Extent::all_indices;
         let header = nominal(Extent::Record(HashMap::from([
             (tuple_field(0), string()),
             (tuple_field(1), string()),
@@ -1078,7 +1078,7 @@ mod tests {
             (
                 tuple_field(1),
                 Extent::Function {
-                    domain: Box::new(uint()),
+                    domain: Box::new(indices()),
                     codomain: Box::new(header),
                 },
             ),
@@ -1123,7 +1123,7 @@ mod tests {
         use crate::interpreter::dispatcher::{Landing, PipelineId};
         use crate::interpreter::sinks::{DoneNotifier, SinkConsumer};
         use crate::interpreter::{Consumer, CurryLevel, Projection};
-        let tiling = Tiling::data_function(uint(), tiling);
+        let tiling = Tiling::data_function(indices(), tiling);
         let (source, held) = ScriptedProducer::new(rows(payload.clone(), key(1)), tiling.clone());
         let (mut done, _finished) = DoneNotifier::create(1);
         let (entry, slot) = SinkConsumer::new(sink.clone(), done.pop().unwrap());

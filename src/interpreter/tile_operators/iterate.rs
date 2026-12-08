@@ -22,20 +22,21 @@ use crate::interpreter::{
     SubscribeContext, UnionArm, Value, notifications::shared_consumer,
 };
 
-/// Produces a function tile whose domain and codomain both equal `extent`.
+/// Produces a function tile keyed by `extent` whose values are its keys.
 ///
 /// Used to enumerate all values in an extent: the resulting tile maps each
-/// element to itself (`identity`)
+/// element to itself (`identity`), read as a value ([`Tile::keys_as_values`]).
 pub struct IterateExtent {
     /// The extent to iterate over.
     pub extent: Extent,
-    /// The tiling — always the one-level `extent → extent`.
+    /// The tiling — always the one-level `extent → extent`, its values read as values
+    /// ([`Extent::as_values`]).
     base: OperatorBase,
 }
 
 impl IterateExtent {
     pub fn new(extent: Extent) -> Self {
-        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.clone()));
+        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.as_values()));
         Self {
             base: OperatorBase::new(tiling),
             extent,
@@ -344,14 +345,10 @@ impl TileProducer for IterateExtentProducer {
             ) => Extent::UIntRange(remaining.intersection(&predicate_intervals_to_u64(admitted))),
             (extent, _) => extent.clone(),
         };
-        let values = iterate_extent(&extent, &self.name());
+        let keys = iterate_extent(&extent, &self.name());
+        let values = keys.clone().keys_as_values(&extent);
         let domain_predicate = extent.complete_region();
-        let mut tile = Tile::data_function(
-            values.clone(),
-            Box::new(values),
-            domain_predicate,
-            BitSet::new(),
-        );
+        let mut tile = Tile::data_function(keys, Box::new(values), domain_predicate, BitSet::new());
         tile.restrict_to(&projection, self.tiling());
         // A release reaches the base before it can take the extent lock and reclaim keys.
         self.base().remove_locally_released(&mut tile);
@@ -393,8 +390,8 @@ mod tests {
     ) {
         let source = crate::interpreter::TestDataSource::new(
             "retirement",
-            crate::ccl::Type::Base(BaseType::UInt),
-            Extent::Base(BaseType::UInt),
+            crate::ccl::Type::Base(BaseType::Int),
+            Extent::Base(BaseType::Int),
         );
         source
             .write()
@@ -590,7 +587,7 @@ mod tests {
             let to_remove = IntervalSet::from(Interval::closed(1u64, 3u64));
             *set = set.difference(&to_remove);
         }
-        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.clone()));
+        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.as_values()));
         let mut producer = IterateExtentProducer {
             base: ProducerBase::unowned(0, &tiling),
             _retirements: Vec::new(),
@@ -611,7 +608,7 @@ mod tests {
         // A record is decided where every field is decided.
         let extent = Extent::Record(
             [
-                (tuple_field(0), Extent::Base(BaseType::UInt)),
+                (tuple_field(0), Extent::UInt),
                 (tuple_field(1), Extent::Base(BaseType::Int)),
             ]
             .into_iter()
@@ -663,7 +660,7 @@ mod projection_tests {
     use crate::interpreter::{DataSourceDomainExtentImpl, test_source::TestDataSource};
 
     fn head(extent: Extent) -> IterateExtentProducer {
-        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.clone()));
+        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.as_values()));
         IterateExtentProducer {
             base: ProducerBase::unowned(0, &tiling),
             _retirements: Vec::new(),

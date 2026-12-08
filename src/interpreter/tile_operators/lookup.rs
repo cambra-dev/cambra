@@ -1,8 +1,6 @@
 #[cfg(test)]
-use crate::interpreter::ColumnValue;
-use crate::interpreter::Tile;
-#[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
+use crate::interpreter::{ColumnValue, Tile};
 #[cfg(test)]
 use std::sync::PoisonError;
 
@@ -250,6 +248,40 @@ enum ProducerSource {
     Paired(Box<dyn TileProducer>),
 }
 
+/// `keys`, values of a collection's key type at their innermost level, as the keys of the
+/// collection whose keys have the extent `collection`: a list index is an `Int` where it is a
+/// value and a `UInt` where it keys a collection ([`Tile::values_as_keys`]).
+fn as_keys_of(mut keys: Tile, collection: &Extent) -> Tile {
+    if collection.holds_list_indices() {
+        let slot = keys.deepest_values_mut();
+        let values = std::mem::replace(slot, Tile::Scalar(ColumnValue::Units(0)));
+        *slot = values.values_as_keys(collection);
+    }
+    keys
+}
+
+/// The answer for `value`, a value of the key type of a collection keyed by `keys`, which
+/// `answer` gives for the key it is: `none` at once where no key is that value, as no list
+/// holds a negative index ([`Value::key_of`]), and otherwise `answer`'s, `None` while the
+/// collection is still deciding.
+fn answer_at(
+    value: Value,
+    keys: &Extent,
+    answer: impl FnOnce(&Value) -> Option<Value>,
+) -> Option<Value> {
+    match value.key_of(keys) {
+        Some(key) => answer(&key),
+        None => Some(none()),
+    }
+}
+
+/// The extent of the keys of the collection `tiling` tiles: a level, or a map value per row.
+fn collection_keys(tiling: &Tiling) -> Extent {
+    tiling
+        .domain_extent()
+        .unwrap_or_else(|| panic!("a lookup reads a collection, which tiles as {tiling}"))
+}
+
 /// `` `some(v) `` — the tag a present key answers with.
 fn some_of(v: Value) -> Value {
     Value::Union {
@@ -332,13 +364,17 @@ fn answer_in_run(
 /// groups re-offset, the levels above keep their rows, and no level calls the key's path
 /// complete, since a row missing a key will gain it. A consumer releases what it has taken by path (`Tile::to_guard`), so a row
 /// delivered in part is released in part and the rest arrives beneath it later.
-fn answer_key_stream(keys: &Tile, coll: &Tile, out_extent: &Extent) -> Tile {
+fn answer_key_stream(keys: &Tile, coll: &Tile, coll_keys: &Extent, out_extent: &Extent) -> Tile {
     let depth = keys
         .innermost_depth()
         .unwrap_or_else(|| unreachable!("a key stream is a collection: {keys:?}"));
     let key_col = keys.deepest_values();
     let answers: Vec<Option<Value>> = (0..key_col.len())
-        .map(|i| key_col.value_at(i).and_then(|key| answer_for(&key, coll)))
+        .map(|i| {
+            key_col
+                .value_at(i)
+                .and_then(|key| answer_at(key, coll_keys, |key| answer_for(key, coll)))
+        })
         .collect();
     let mut out = keys.clone();
     let decided = (0..answers.len())
@@ -399,19 +435,18 @@ impl CheckedLookupProducer {
         domain: &Tile,
         keys: &Tile,
         collection: &RowCollection<'_>,
+        coll_keys: &Extent,
     ) -> (Vec<Value>, Vec<Value>) {
         let mut kept = Vec::with_capacity(domain.len());
         let mut answers = Vec::with_capacity(domain.len());
         for i in 0..domain.len() {
-            let answer = match collection {
-                RowCollection::Shared(tile) => answer_for(&keys.index_at(i), tile),
+            let answer = answer_at(keys.index_at(i), coll_keys, |key| match collection {
+                RowCollection::Shared(tile) => answer_for(key, tile),
                 RowCollection::Level { tile, complete } => {
-                    answer_in_row(&domain.index_at(i), &keys.index_at(i), tile, i, complete)
+                    answer_in_row(&domain.index_at(i), key, tile, i, complete)
                 }
-                RowCollection::PerRow(col) => {
-                    Some(answer_in_value(&keys.index_at(i), &col.index_at(i)))
-                }
-            };
+                RowCollection::PerRow(col) => Some(answer_in_value(key, &col.index_at(i))),
+            });
             if let Some(v) = answer {
                 kept.push(domain.index_at(i));
                 answers.push(v);
@@ -518,6 +553,7 @@ impl CheckedLookupProducer {
             ProducerSource::Split { collection, keys } => {
                 let mut key_tile = keys.get(projection.guard(keys.tiling()));
                 compact_answer(&mut key_tile, || keys.withheld_guard());
+                let keys_extent = collection_keys(collection.tiling());
                 let mut coll = collection.get(collection.tiling().universal_guard());
                 compact_answer(&mut coll, || collection.withheld_guard());
                 match key_tile {
@@ -526,14 +562,14 @@ impl CheckedLookupProducer {
                     // there is nothing to answer.
                     Tile::Scalar(_) | Tile::Record { .. } | Tile::Union(_) => key_tile
                         .value_at(0)
-                        .and_then(|key| answer_for(&key, &coll))
+                        .and_then(|key| answer_at(key, &keys_extent, |key| answer_for(key, &coll)))
                         .map_or(empty, |value| Tile::from_values(vec![value], &out_extent)),
                     // A stream of keys, each answered against the same collection — read
                     // once, not lifted into every row. One key per row at one level, and a
                     // group of keys per row deeper, which is what a correlated
                     // comprehension's key binder is.
                     ref tile @ Tile::DataFunction { .. } => {
-                        answer_key_stream(tile, &coll, &out_extent)
+                        answer_key_stream(tile, &coll, &keys_extent, &out_extent)
                     }
                     other => {
                         panic!("CheckedLookup keys tile as a scalar or a stream, got {other:?}")
@@ -569,6 +605,10 @@ impl CheckedLookupProducer {
                         "CheckedLookup: input rows carry a collection at .0 and one key at .1; got {codomain:?}"
                     )
                 };
+                let Some(Tiling::Record(pair)) = pairs.tiling().codomain() else {
+                    unreachable!("`Self::paired` checked the rows are pairs")
+                };
+                let keys_extent = collection_keys(&pair[&tuple_field(0)]);
                 let collection = match coll_tile {
                     col @ Tile::Scalar(_) => RowCollection::PerRow(col),
                     // One run per row is a collection per row: answering a key against the
@@ -597,7 +637,8 @@ impl CheckedLookupProducer {
                         RowCollection::Shared(shared)
                     }
                 };
-                let (kept, answers) = Self::answer_rows(domain, key_tile, &collection);
+                let (kept, answers) =
+                    Self::answer_rows(domain, key_tile, &collection, &keys_extent);
                 self.stream_tile(kept, answers, domain, domain_predicate, &out_extent)
             }
         }
@@ -804,7 +845,10 @@ impl TileProducer for LookupProducer {
             else {
                 panic!("Lookup: rows carry a key at .0 and a collection at .1; got {fields:?}")
             };
-            let keys = key_tile;
+            let Tiling::Record(pair) = self.input.tiling().values_at(self.level) else {
+                unreachable!("`Lookup::new_at` checked the rows are pairs")
+            };
+            let keys = &as_keys_of(key_tile.clone(), &collection_keys(&pair[&tuple_field(1)]));
             let Tile::DataFunction {
                 domain, codomain, ..
             } = collection
@@ -951,7 +995,7 @@ mod tests {
     }
 
     fn uint() -> Extent {
-        Extent::Base(BaseType::UInt)
+        Extent::UInt
     }
 
     fn option_of_int() -> Extent {
@@ -1136,7 +1180,7 @@ mod tests {
         keys.reject_keys(&[true, false, true]);
         (
             keys,
-            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(int())),
+            Tiling::data_function(Extent::UInt, Tiling::cells(int())),
         )
     }
 
@@ -1174,7 +1218,7 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::assert_release_replays;
         let collection_tiling = Tiling::data_function(int(), Tiling::cells(int()));
         let pairs_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::Record(HashMap::from([
                 (tuple_field(0), collection_tiling),
                 (tuple_field(1), Tiling::cells(int())),
@@ -1200,7 +1244,7 @@ mod tests {
             );
             pairs.reject_keys(&[true, false, true]);
             let tiling = answer_tiling(
-                &Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(int())),
+                &Tiling::data_function(Extent::UInt, Tiling::cells(int())),
                 option_of_int(),
             );
             let (pairs, pairs_log) = ReleaseSpy::new(pairs, pairs_tiling.clone());
