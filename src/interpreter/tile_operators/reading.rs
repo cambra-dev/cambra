@@ -317,6 +317,10 @@ pub struct Readings {
     source: Arc<RwLock<ReadingSource>>,
     /// The level whose values the reading replaces.
     level: CurryLevel,
+    /// The extent of a position as the keys of the loops it is the position in. A position is
+    /// those keys read as values, and the source holds it as the keys
+    /// ([`Value::into_key_of`]).
+    positions: Extent,
 }
 
 impl Readings {
@@ -327,14 +331,18 @@ impl Readings {
             input: None,
             source,
             level: CurryLevel::OUTERMOST,
+            // The one position outside every loop has no keys.
+            positions: Extent::Record(HashMap::new()),
         }
     }
 
-    /// The reading at the position of each of `input`'s values at `level`.
+    /// The reading at the position of each of `input`'s values at `level`, of the extent
+    /// `positions` as keys.
     pub fn at(
         input: std::sync::Arc<dyn TileOperator>,
         source: Arc<RwLock<ReadingSource>>,
         level: CurryLevel,
+        positions: Extent,
     ) -> Self {
         let tiling = with_values_at(
             input.tiling(),
@@ -346,6 +354,7 @@ impl Readings {
             input: Some(input),
             source,
             level,
+            positions,
         }
     }
 }
@@ -386,6 +395,7 @@ impl TileOperator for Readings {
             source: Arc::clone(&self.source),
             reader,
             level: self.level,
+            positions: self.positions.clone(),
         })
     }
 }
@@ -397,6 +407,8 @@ struct ReadingsProducer {
     /// This producer's index among the source's readers.
     reader: usize,
     level: CurryLevel,
+    /// See [`Readings::positions`].
+    positions: Extent,
 }
 
 impl Drop for ReadingsProducer {
@@ -461,7 +473,8 @@ impl TileProducer for ReadingsProducer {
                     return 0;
                 }
                 let mut position = Vec::new();
-                components(&operands.index_at(row), &mut position);
+                let key = operands.index_at(row).into_key_of(&self.positions);
+                components(&key, &mut position);
                 source.at(self.reader, position, path)
             })
             .collect();

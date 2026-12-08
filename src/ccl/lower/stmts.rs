@@ -4028,7 +4028,7 @@ pub(super) fn lower_try_over(
 ///
 /// Recognised forms:
 /// - Capitalized primitive names (`Caps` means type — `docs/chl-spec.md`):
-///   `Int`, `UInt`, `String`, `Bool` → [`Type::Base`].
+///   `Int`, `String`, `Bool` → [`Type::Base`].
 /// - A type alias declared by an enclosing block ([`pre_declare_type_aliases`]),
 ///   which resolves to the type it names.
 /// - The wildcard `_` → [`Type::Hole`] ("infer this slot" — inference

@@ -3,7 +3,7 @@ use super::*;
 use crate::interpreter::ColumnValue;
 use crate::interpreter::Tile;
 use crate::interpreter::operator_graph::value;
-use crate::interpreter::{BaseType, Consumer, Extent, Value, tuple_field};
+use crate::interpreter::{Consumer, Extent, Value, tuple_field};
 #[cfg(test)]
 use std::sync::PoisonError;
 
@@ -60,7 +60,7 @@ impl KeyOrder {
     /// collection's keys, a group-by's say, arrive as their groups complete.
     pub fn of_items(positions: &Extent) -> KeyOrder {
         match positions {
-            Extent::Base(BaseType::UInt) | Extent::UIntRange(_) => KeyOrder::Rising,
+            Extent::UInt | Extent::UIntRange(_) => KeyOrder::Rising,
             _ => KeyOrder::Any,
         }
     }
@@ -557,9 +557,9 @@ mod tests {
 
     fn pair_tiling() -> Tiling {
         Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::cells(Extent::Record(HashMap::from([
-                (tuple_field(0), Extent::Base(BaseType::UInt)),
+                (tuple_field(0), Extent::UInt),
                 (tuple_field(1), Extent::Base(BaseType::Int)),
             ]))),
         )
@@ -733,15 +733,12 @@ mod tests {
         let tag = FieldKey::Name("payload".into());
         let value_tiling = Tiling::Union(TagMap::from_arms(vec![(
             tag.clone(),
-            Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
-            ),
+            Tiling::data_function(Extent::UInt, Tiling::Scalar(Extent::Base(BaseType::Int))),
         )]));
         let input_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::Record(HashMap::from([
-                (tuple_field(0), Tiling::cells(Extent::Base(BaseType::UInt))),
+                (tuple_field(0), Tiling::cells(Extent::UInt)),
                 (tuple_field(1), value_tiling),
             ])),
         );

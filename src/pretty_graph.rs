@@ -115,7 +115,7 @@ pub fn fmt_extent(extent: &Extent) -> String {
             parts.sort();
             format!("{{{}}}", parts.join(", "))
         }
-        Extent::UIntRange(_) => extent.to_string(),
+        Extent::UInt | Extent::UIntRange(_) => extent.to_string(),
         Extent::DataSourceDomain(_) => "DataSource".to_string(),
         Extent::Union(arms) => {
             // Render the tag, since a union's arms are identified by name.

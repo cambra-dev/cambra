@@ -164,7 +164,7 @@ impl OrderableIfRequiredBy {
         });
         match kind {
             Some(TypeKind::SubtypesOf(key)) => *key,
-            Some(TypeKind::UIntRanges) => Type::Base(crate::ccl::BaseType::UInt),
+            Some(TypeKind::UIntRanges) => Type::Base(crate::ccl::BaseType::Int),
             Some(TypeKind::Enumerated(types)) if types.len() == 1 => types[0].clone(),
             _ => positions,
         }
@@ -694,9 +694,9 @@ pub(crate) fn covers(
 /// common, say, since a record with both fields has both types.
 pub(crate) fn excludes(vars: &mut dyn Vars, a: &crate::ccl::Type, b: &crate::ccl::Type) -> bool {
     use crate::ccl::{BaseType, Type};
-    // An index range is a refined `UInt`, and the empty tuple is the unit.
+    // An index range is a refined `Int`, and the empty tuple is the unit.
     let unrefined = |ty: &Type| match ty.peel_refinements() {
-        Type::UIntRange(_) => Type::Base(BaseType::UInt),
+        Type::UIntRange(_) => Type::Base(BaseType::Int),
         Type::Tuple(ts) if ts.is_empty() => Type::Base(BaseType::Unit),
         other => other.clone(),
     };

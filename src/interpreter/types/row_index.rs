@@ -14,7 +14,7 @@ pub fn row_index(uint: u64) -> RowIndex {
         .unwrap_or_else(|_| panic!("UInt {uint} exceeds the host's row index range"))
 }
 
-/// The CCL `UInt` carrying the number of `row`. Lossless: `usize` is at most 64 bits on every
+/// The list key carrying the number of `row`. Lossless: `usize` is at most 64 bits on every
 /// supported host.
 pub fn uint_of_row(row: RowIndex) -> u64 {
     row as u64

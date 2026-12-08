@@ -33,7 +33,7 @@ rule.
 | `xs: List[int] = [1, 2]` | `xs: List(Int) = box([1, 2])`; a literal is an `Array` until boxed (spec [7.4 `box`](../../../../docs/chl-spec.md#74-box)) | `Annotation mismatch: annotated as List(Int), but inferred as Array(2, Int)` |
 | `m: dict = {…}` as a `Map` | `box(map([k: v, …]))`; `map(…)` re-keys a list of pairs, `box` makes it a `Map` | ``(a plain collection reached a sum — a collection becomes a sum only through `box`)`` |
 | `m = {}` as an empty map | `m: Map(String, Int) = empty_map()`, or `counts: Cell(Map(String, Int)) := empty_map()`. The annotation gives the key and value types, which `map([])` has none of | `Nothing determines the type of this expression` |
-| `m.get(k)`, `m.get(k, d)` | `m[k]` is an `Option(V)`: `m[k].unwrap_or(d)` is the value, or `d` where the key is absent, and `match` arms `case Option::some(v):` and `case Option::none:` tell the two apart; on a list, `xs[i]!` unwraps where `i` is a `UInt` proven below the list's length, as in `xs[int_to_uint(1)]!` (spec [3.9 Subscript and attribute access](../../../../docs/chl-spec.md#39-subscript-and-attribute-access)) | ``no type this module declares or reaches has a method `get` `` |
+| `m.get(k)`, `m.get(k, d)` | `m[k]` is an `Option(V)`: `m[k].unwrap_or(d)` is the value, or `d` where the key is absent, and `match` arms `case Option::some(v):` and `case Option::none:` tell the two apart; on a list, `xs[i]!` unwraps where `i` is an `Int` proven inside the list's range, at least 0 and below its length, as in `xs[1]!` (spec [3.9 Subscript and attribute access](../../../../docs/chl-spec.md#39-subscript-and-attribute-access)) | ``no type this module declares or reaches has a method `get` `` |
 | `` `some(v) `` as an `Option` | `Option` is a nominal type: build `Option::some(1)`, `Option::none`; the variant `` `some(1) `` is a different type (spec [3.15 Variant constructors](../../../../docs/chl-spec.md#315-variant-constructors)) | `Type mismatch for the matched value: expected Option(…)` with a hint |
 | `m[k]` where `m` is a parameter | bind the collection with `=` in the scope that looks it up, or iterate it | ``Unsupported: checked lookup `c[k]` needs the collection's type at this point…`` |
 
@@ -87,16 +87,16 @@ rule.
 ## Missing builtins and statements
 
 The builtin functions are `sum`, `max`, `min`, `groupby`, `set`, `map`, `box`, `empty_map`,
-`int_to_uint`, `await_final`, `begin`, `stdin` and `summon`; any other name is unbound. `Option`
-and the operator traits come from `std` and need no import. `std::http` is the one std module a
-program runs, `std::string` holds the string functions, `std::encoding` the encodings, `std::hash`
-the hashes, and `std::math` the integer functions
+`await_final`, `begin`, `stdin` and `summon`; any other name is unbound. `Option` and the operator
+traits come from `std` and need no import. `std::http` is the one std module a program runs,
+`std::string` holds the string functions, `std::encoding` the encodings, `std::hash` the hashes, and
+`std::math` the integer functions
 ([9.16 The std root](../../../../docs/chl-spec.md#916-the-std-root)).
 
 | Python habit | CHL | Diagnostic for the habit |
 | --- | --- | --- |
 | `len(xs)`, `count(xs)` | `sum([1 for x in xs])` | `Unbound variable: 'len'` |
-| `s.split(" ")`, `s.startswith(p)`, `int(s)` | `import std::string`, then `string::starts_with(s, p)`, and `string::parse_int(s)`, an `Option(Int)`. Nothing splits a string: take each value on its own route or input ([7.7 Strings](../../../../docs/chl-spec.md#77-strings)) | ``no type this module declares or reaches has a method `split` `` / `Unbound variable: 'int'` |
+| `s.split(" ")`, `s.startswith(p)`, `int(s)` | `import std::string`, then `string::starts_with(s, p)`, and `string::parse_int(s)`, an `Option(Int)`. Nothing splits a string: take each value on its own route or input ([7.6 Strings](../../../../docs/chl-spec.md#76-strings)) | ``no type this module declares or reaches has a method `split` `` / `Unbound variable: 'int'` |
 | `s.find(p)`, `s * n`, `ord(c)`, `chr(n)`, `s.isdigit()` | `string::find(s, p)`, an `Option(Int)` where Python answers `-1`; `string::repeat(s, n)`; `string::code_point(c)` and `string::from_code_point(n)`, each an `Option`; `string::is_digit(s)`, which accepts ASCII digits only | ``no type this module declares or reaches has a method `find` `` / ``No Multipliable instance for `*`: operand 1 is String, …`` / `Unbound variable: 'ord'` |
 | `base64.b64encode(s)`, `urllib.parse.quote(s)`, `html.escape(s)`, `json.dumps(s)` | `import std::encoding`, then `encoding::base64_encode(s)`; `encoding::url_encode(s)`, which encodes `/` too; `encoding::html_escape(s)`; and `encoding::json_quote(s)`, which leaves characters outside ASCII as they are; `encoding::base64_decode(s)` and `encoding::url_decode(s)` are each an `Option(String)` | ``no module `base64`: there is no file `base64.cambra` `` |
 | `hashlib.sha256(s.encode()).hexdigest()`, `hmac.new(key, msg, sha256).hexdigest()`, `hash(s)` | `import std::hash`, then `hash::sha256_hex(s)`, `hash::hmac_sha256(hash::hmac_key_utf8(key), msg)` with `hash::hmac_tag_to_hex` or `hash::hmac_tag_to_base64` for its text, `hash::hmac_verify_hex(key, msg, tag)` or `hash::hmac_verify_base64(key, msg, tag)` in place of `hmac.compare_digest`, and `hash::sha256_int(s)`, which is the same in every run where Python's `hash` is not. No function answers a digest's bytes, so `base64.b64encode(hashlib.sha256(s).digest())` has no equivalent | ``no type this module declares or reaches has a method `sha256` `` / `Unbound variable: 'hash'` |

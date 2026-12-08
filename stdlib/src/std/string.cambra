@@ -23,7 +23,7 @@
 #         for r in server::requests
 #     ])
 #
-# Status: implemented (docs/chl-spec.md, "7.7 Strings").
+# Status: implemented (docs/chl-spec.md, "7.6 Strings").
 
 import std use Option
 

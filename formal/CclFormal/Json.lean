@@ -22,14 +22,12 @@ open Lean (Json ToJson FromJson toJson fromJson?)
 
 def BaseTy.toWire : BaseTy → String
   | .int => "Int"
-  | .uint => "UInt"
   | .string => "String"
   | .bool => "Bool"
   | .unit => "Unit"
 
 def BaseTy.fromWire : String → Except String BaseTy
   | "Int" => .ok .int
-  | "UInt" => .ok .uint
   | "String" => .ok .string
   | "Bool" => .ok .bool
   | "Unit" => .ok .unit

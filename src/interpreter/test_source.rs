@@ -10,8 +10,8 @@ use log::trace;
 use crate::{
     ccl::Type,
     interpreter::{
-        BaseType, DataSourceDomainExtentImpl, Extent, FieldPath, Value,
-        producer_releases::ProducerReleases, tiling::Predicate,
+        DataSourceDomainExtentImpl, Extent, FieldPath, Value, producer_releases::ProducerReleases,
+        tiling::Predicate,
     },
 };
 
@@ -105,7 +105,7 @@ impl DataSourceDomainExtentImpl for TestDataSource {
     }
 
     fn element_extent(&self) -> Extent {
-        Extent::Base(BaseType::UInt)
+        Extent::UInt
     }
 
     fn morsels(&self, region: &Predicate, rows: usize) -> Vec<Predicate> {

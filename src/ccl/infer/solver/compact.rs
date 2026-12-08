@@ -46,7 +46,7 @@ pub use crate::ccl::ty::KindPin;
 /// `Int` and `String` either match or don't, no field-level subtyping).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AtomKey {
-    /// Primitive (Int, UInt, String, Bool, Unit).
+    /// Primitive (Int, String, Bool, Unit).
     Prim(BaseType),
     /// Finite index range `0..n`.
     UIntRange(u64),

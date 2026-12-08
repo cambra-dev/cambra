@@ -117,8 +117,8 @@ use super::modules::{compile_errors, program, report_count};
         0
     calls: Mut(Int) := 0
     r: Mut(Array(2, Counter)) := [Counter::new(4), Counter::new(5)]
-    &r[int_to_uint(pick(&calls))].inc()
-    calls * 100 + r[int_to_uint(0)]!.extract() * 10 + r[int_to_uint(1)]!.extract()
+    &r[pick(&calls)].inc()
+    calls * 100 + r[0]!.extract() * 10 + r[1]!.extract()
 "#}, 155)]
 #[case::transaction(indoc! {r#"
     type Counter = Int

@@ -870,7 +870,7 @@ runs only where no part written before it raised, so the first exception in writ
 ### Partiality is not yet defined [Open]
 
 CHL has not defined the result of partial operations such as out-of-range indexing, missing-key
-lookup, division by zero, or `UInt` overflow. `Int` arithmetic has no overflow: an `Int` holds
+lookup, or division by zero. `Int` arithmetic has no overflow: an `Int` holds
 every integer ([6. Types](#6-types-informal-sketch)). A runtime trap, divergence, or static
 rejection by refinement types remain possible decisions. None permits C-style undefined
 behaviour: an implementation cannot assign arbitrary behaviour to an accepted program.
@@ -920,7 +920,7 @@ not supported. Mutual recursion between top-level functions is **[Planned]**.
 
 | Operator | Meaning |
 |---|---|
-| `a + b`, `a - b`, `a * b` | Integer addition, subtraction, and multiplication, exact at every size on `Int`s. The difference of two `UInt`s is an `Int`, negative where the right is larger. A `UInt` sum or product above the largest `UInt` is not defined (see [Partiality](#3-expression-semantics)). `+` also joins two strings. |
+| `a + b`, `a - b`, `a * b` | Integer addition, subtraction, and multiplication, exact at every size on `Int`s. `+` also joins two strings. |
 | `a // b` | Integer division rounded toward negative infinity: `-7 // 3` is `-3`, not `-2`. This matches [Python's floor division](https://docs.python.org/3/reference/expressions.html#binary-arithmetic-operations), so the shared syntax retains its meaning. Division by zero is not defined (see [Partiality](#3-expression-semantics)). |
 | `a ** b` | Integer exponentiation. The exponent must be provably non-negative. |
 | `-a` | Signed integer negation. |
@@ -1323,9 +1323,9 @@ _!   : (o: {Option(T) where not _.is_none()}) => {T where _ == o.value()}
 so presence is stated by a term predicate over it rather than by a subtype naming one constructor.
 `is_none` is a method of `Option` declared with it, and the predicate calls it because a nominal
 type has no `==`. A lookup into a `Set` has the same type at `Option(unit)`. A lookup into an
-`Array(n, T)` states presence as `i < n`, and a `FullMap` lookup's result is
-`{Option(V) where not _.is_none()}` for every key. **[Open]** — the predicate a `List(T)` lookup
-states presence by. An index drawn from iterating `xs` is present.
+`Array(n, T)` at an `Int` `i` states presence as `0 <= i and i < n`, and a `FullMap` lookup's
+result is `{Option(V) where not _.is_none()}` for every key. **[Open]** — the predicate a `List(T)`
+lookup states presence by. An index drawn from iterating `xs` is present.
 
 #### Constructors state what they build
 
@@ -2463,7 +2463,6 @@ an **unmarked** entry is accepted in annotation position today; a
 marked one carries its status per "How to read this document".)
 
 - `Int` — an integer, of any size: no arithmetic on `Int`s overflows.
-- `UInt` — unsigned 64-bit integer.
 - `Real` — a fractional number (**[Tentative]**, §3.3). The checker has no
   fractional type, there is no fractional literal (§1.7), and `/` is not
   even lexed (§1.8, §13).
@@ -3182,9 +3181,9 @@ The rules, and what each one is doing:
   capitalized binder and names this one. A `def` name is not yet checked; a
   capitalized one binds a value the type language cannot see. A capitalized
   parameter is a type parameter ([Type parameters](#type-parameters)).
-- **The type language's own names are reserved.** `Int`, `UInt`, `String`,
-  `Bool` and `Unit`, and the constructors `Array`, `Cell`, `Collection`, `Feed`, `FullMap`, `List`,
-  `Map`, `Mut` and `Set`, are refused as alias targets. The unit type is written `{}` (§6.6).
+- **The type language's own names are reserved.** `Int`, `String`, `Bool` and `Unit`, and the
+  constructors `Array`, `Cell`, `Collection`, `Feed`, `FullMap`, `List`, `Map`, `Mut` and `Set`,
+  are refused as alias targets. The unit type is written `{}` (§6.6).
 - **An alias is block-scoped** (§5), and each block declares a given name once.
   An alias in an inner block shadows a same-named outer one from its statement
   to the end of that block, and the outer one is back after it.
@@ -3382,7 +3381,7 @@ gs = Groups::new(groupby([1, 2, 3], \x -> x > 1))
 # gs's type, as a diagnostic writes it:
 #   Groups({Bool where _ in [1 > 1, 2 > 1, 3 > 1]},
 #          \k: {Bool where _ in [1 > 1, 2 > 1, 3 > 1]} ->
-#              {UInt where _ < 3 and ([1, 2, 3][_]! > 1) == k} |=> Int)
+#              {Int where _ >= 0 and _ < 3 and ([1, 2, 3][_]! > 1) == k} |=> Int)
 ```
 
 - **A family is indexed by values.** `V: {K₁, K₂} => Type` takes a type for each pair of
@@ -4405,21 +4404,21 @@ trait requirement names one as it names these, which `std` declares and the prel
 
 | Trait | Required by | Operands | Associated type | Function | Satisfied by |
 | --- | --- | --- | --- | --- | --- |
-| `Addable` | `+` | 2 | `Output` | `add` | `Int`, `UInt`, `String` |
-| `Subtractable` | `-` | 2 | `Output` | `sub` | `Int`, `UInt` |
-| `Multipliable` | `*` | 2 | `Output` | `mul` | `Int`, `UInt` |
-| `Divisible` | `//` | 2 | `Output` | `div` | `Int`, `UInt` |
+| `Addable` | `+` | 2 | `Output` | `add` | `Int`, `String` |
+| `Subtractable` | `-` | 2 | `Output` | `sub` | `Int` |
+| `Multipliable` | `*` | 2 | `Output` | `mul` | `Int` |
+| `Divisible` | `//` | 2 | `Output` | `div` | `Int` |
 | `Exponentiable` | `**` | 2 | `Output` | `pow` | `Int` |
 | `Negatable` | unary `-` | 1 | `Output` | `neg` | `Int` |
-| `Equatable` | `==`, `!=`, `in`, `not in` | 2 | none | none | `Int`, `UInt`, `String`, `Bool`, and a tuple or record whose fields are `Equatable` |
-| `Orderable` | `<`, `<=`, `>`, `>=`, `max`, `min` | 2 | none | none | `Int`, `UInt`, `String`, `Bool`, and a tuple whose components are `Orderable` |
+| `Equatable` | `==`, `!=`, `in`, `not in` | 2 | none | none | `Int`, `String`, `Bool`, and a tuple or record whose fields are `Equatable` |
+| `Orderable` | `<`, `<=`, `>`, `>=`, `max`, `min` | 2 | none | none | `Int`, `String`, `Bool`, and a tuple whose components are `Orderable` |
 | `Iterable` | `for`-in, a comprehension's `for` clause | 1 | `Elements` | `elements` | every collection, as its own `Elements` |
 
 `max` and `min` place `Orderable(T, T)` on their element type `T`. A binary trait is satisfied by
 two operands of one listed type. A tuple or record satisfies `Equatable` only against the same
 product, and a tuple satisfies `Orderable` only against a tuple of the same length
 ([3.4 Comparisons](#34-comparisons)). A listed instance's `Output` is its operand type, so the sum
-of two `Int`s is an `Int`, except `Subtractable(UInt, UInt)`, whose `Output` is `Int`. A nominal
+of two `Int`s is an `Int`. A nominal
 type satisfies these traits where its module declares an
 instance ([Equality and order](#equality-and-order)).
 
@@ -5288,27 +5287,7 @@ arrives on the source once the clock reads at or after the row's `time::at` fiel
   and name. A reload that keeps the run keeps its held rows. Durable state is **[Tentative]**
   ([8.8 `@LoadFrom`](#88-loadfrom)).
 
-### 7.6 `int_to_uint` (temporary)
-
-This operation has been added as temporary support for the development of proven and checked
-lookups. It will be removed when `Int`s can be used directly for list lookups.
-
-```
-int_to_uint(x)
-```
-
-The `UInt` equal to the `Int` `x`. Its type is `(x: Int) => {UInt where int_eq_uint(x, _)}`, where
-`int_eq_uint` holds of an `Int` and a `UInt` that are the same integer. A refinement checked against
-the result can use that equality, so `int_to_uint(1)` checks against `{UInt where _ == z}` for
-`z = int_to_uint(1)` and `int_to_uint(2)` does not. CHL has no `UInt` literal, so a `UInt` constant
-is written as `int_to_uint` of an `Int` literal.
-
-`int_eq_uint` appears only in this type; a program cannot write it in a refinement.
-
-The argument must be between 0 and 2⁶⁴ − 1, inclusive. An argument outside this range causes a
-runtime error.
-
-### 7.7 Strings
+### 7.6 Strings
 
 `std::string` holds the functions on `String`s beyond concatenation with `+` and comparison. A
 module imports it, `import std::string`, and calls each function qualified: `string::len(s)`.
@@ -5417,7 +5396,7 @@ def label(raw: String) => String:
     string::to_upper(word) + " (" + string::from_int(string::len(word)) + ")"
 ```
 
-### 7.8 Encoding
+### 7.7 Encoding
 
 `std::encoding` holds the encodings of strings that requests and responses use. A module imports
 it, `import std::encoding`, and calls each function qualified: `encoding::url_encode(s)`.
@@ -5465,7 +5444,7 @@ def json_member(name: String, value: String) => String:
     encoding::json_quote(name) + ": " + encoding::json_quote(value)
 ```
 
-### 7.9 Hashing
+### 7.8 Hashing
 
 `std::hash` holds hashes of strings. A module imports it, `import std::hash`, and calls each
 function qualified: `hash::sha256_hex(s)`.
@@ -5524,7 +5503,7 @@ def partition(key: String) => Int:
     hash::sha256_int(key) // 2 ** 252
 ```
 
-### 7.10 Math
+### 7.9 Math
 
 `std::math` holds functions of `Int`s beyond the operators. A module imports it,
 `import std::math`, and calls each function qualified: `math::abs(n)`. Each function answers every
@@ -7008,11 +6987,11 @@ that answer an `Option`, the lookup `c[k]` and the unwrap `e!`
 in every module, a module that declares its own `Option` included.
 
 `std::http` is embedded and importable; it declares nominal HTTP values and pure helpers.
-`std::string` is embedded and importable; it declares the functions of [7.7 Strings](#77-strings).
+`std::string` is embedded and importable; it declares the functions of [7.6 Strings](#76-strings).
 `std::encoding` is embedded and importable; it declares the functions of
-[7.8 Encoding](#78-encoding). `std::hash` is embedded and importable; it declares the functions of
-[7.9 Hashing](#79-hashing). `std::math` is embedded and importable; it declares the functions of
-[7.10 Math](#710-math).
+[7.7 Encoding](#77-encoding). `std::hash` is embedded and importable; it declares the functions of
+[7.8 Hashing](#78-hashing). `std::math` is embedded and importable; it declares the functions of
+[7.9 Math](#79-math).
 `run std::http::serve(…) as server` exposes `server::requests` and `server::respond(values)`
 ([7.3 Sources](#73-sources)). The module `std::http::serve` declares state and IO, so it is run.
 Its address arguments are constants ([9.19 Constants](#919-constants)), and each run serves its
@@ -7387,7 +7366,7 @@ with parser-level support that lowering rejects:
   not carry Python's general context-manager meaning.
 - **Float arithmetic** — no `f64` type at the surface.
 - **String operations** beyond `+` concatenation and the functions of
-  [7.7 Strings](#77-strings): subscripting a string, splitting, joining and formatting.
+  [7.6 Strings](#76-strings): subscripting a string, splitting, joining and formatting.
 - **Surface refinement type syntax** — refinement types (§6) are
   inferred today only via built-ins like `groupby`; the decided
   surface form is `{T where p(_)}` (**[Decided]**, §6.4), not yet in

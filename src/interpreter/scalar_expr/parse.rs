@@ -298,11 +298,8 @@ impl<'t> Parser<'t> {
     fn operation(&mut self, op: InterpreterBinOp, a: &Val, b: &Val) -> Option<(Slot, Extent)> {
         let InterpreterBinOp::Compare(kind @ (CompareKind::Equals | CompareKind::NotEquals)) = op
         else {
-            let ((a, left), (b, _)) = (self.column(a)?, self.column(b)?);
-            return Some((
-                self.emit(Instr::Bin(op, a, b)),
-                binop_output_extent(op, &left),
-            ));
+            let ((a, _), (b, _)) = (self.column(a)?, self.column(b)?);
+            return Some((self.emit(Instr::Bin(op, a, b)), binop_output_extent(op)));
         };
         match self.comparison(kind, a, b)? {
             Comparison::Computed(slot) => Some((slot, Extent::Base(BaseType::Bool))),
@@ -441,12 +438,11 @@ impl<'t> Parser<'t> {
                 let result = (self.extent_of)(&e.ty.codomain()?)?;
                 self.primitive(*p, result, &cur)
             }
-            TypedExprNode::Builtin(b @ (Builtin::Neg | Builtin::NotFn | Builtin::IntToUint)) => {
+            TypedExprNode::Builtin(b @ (Builtin::Neg | Builtin::NotFn)) => {
                 let (a, operand) = self.column(&cur)?;
                 let op = match b {
                     Builtin::Neg => UnaryOpKind::Neg,
-                    Builtin::NotFn => UnaryOpKind::Not,
-                    _ => UnaryOpKind::IntToUint,
+                    _ => UnaryOpKind::Not,
                 };
                 let extent = op.output_extent(&operand);
                 Some(Val::Slot(self.emit(Instr::Un(op, a)), extent))

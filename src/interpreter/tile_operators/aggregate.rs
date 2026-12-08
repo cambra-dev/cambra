@@ -1577,11 +1577,8 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
         let point = |k: u64| Predicate::point(Value::UInt(k));
         let input_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(Extent::Base(BaseType::Int)),
-            ),
+            Extent::UInt,
+            Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int))),
         );
         let through_two = Predicate::at_or_below(Value::UInt(2));
         // Group 0's elements, stated complete through `stated` beneath it.
@@ -1604,7 +1601,7 @@ mod tests {
             input_tiling,
         );
         let output = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::Aggregation {
                 kind: AggregateKind::Sum,
                 accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
@@ -1634,7 +1631,7 @@ mod tests {
     fn a_folding_group_beneath_a_level_is_not_held_decided() {
         use crate::interpreter::dispatcher::{Dispatcher, Entry, PipelineId};
         use crate::interpreter::tile_operators::test_helpers::ProjectionSpy;
-        let uints = || Extent::Base(BaseType::UInt);
+        let uints = || Extent::UInt;
         let input_tiling = Tiling::data_function(
             uints(),
             Tiling::data_function(
@@ -1720,11 +1717,8 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::{ProjectionSpy, paths_guard};
         let point = |k: u64| Predicate::point(Value::UInt(k));
         let input_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(Extent::Base(BaseType::Int)),
-            ),
+            Extent::UInt,
+            Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int))),
         );
         // The second claim covers every position past element 2, including an empty tail.
         let whole = Tile::data_function(
@@ -1738,7 +1732,7 @@ mod tests {
         );
         let (input, _, _) = ProjectionSpy::new(whole, input_tiling);
         let output = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::Aggregation {
                 kind: AggregateKind::Sum,
                 accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
@@ -2035,7 +2029,7 @@ mod tests {
     /// so a second consume adds nothing.
     #[test]
     fn a_sum_over_a_group_held_out_of_order_counts_each_element_once() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let in_tiling =
             Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
@@ -2148,7 +2142,7 @@ mod tests {
     #[test]
     fn groups_following_the_level_beneath_settle_once_their_parts_cover_it() {
         use crate::interpreter::tile_operators::test_helpers::ProjectionSpy;
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let in_tiling =
             Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
@@ -2208,7 +2202,7 @@ mod tests {
     /// the output, which holds the input's keys there.
     #[test]
     fn map_aggregate_states_a_settled_group_at_its_own_level() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let in_tiling = Tiling::data_function(
             uint(),
@@ -2279,7 +2273,7 @@ mod tests {
     /// holds no group and outer key 1 holds the group `(1, 0) -> [10, 20]`.
     #[test]
     fn map_aggregate_keeps_a_key_with_nothing_beneath() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let in_tiling = Tiling::data_function(
             uint(),
@@ -2810,7 +2804,7 @@ mod map_aggregate_projection_tests {
     /// `{k: sum(group) for k, group in groups}` over the groups `0: [1, 2]`, `1: [3]`,
     /// `2: [4, 5]`, `3: [6]`, each stated whole, with the pulls of the groups logged.
     fn sums_of_groups() -> (MapAggregateProducer, GuardLog) {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let int = || Extent::Base(BaseType::Int);
         let in_tiling = Tiling::data_function(
             Extent::uint_range(GROUPS),

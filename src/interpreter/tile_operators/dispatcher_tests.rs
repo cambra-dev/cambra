@@ -1429,7 +1429,7 @@ fn gated_entry(input: &Tiling) -> SharedConsumer {
 /// The tiling of a collection keyed by a tagged union of `UInt` keys under tags `0` and `1`.
 fn keyed_by_two_tags() -> Tiling {
     use crate::ccl::{FieldKey, TagMap};
-    let uint = || Extent::Base(BaseType::UInt);
+    let uint = || Extent::UInt;
     Tiling::data_function(
         Extent::Union(TagMap::from_arms(vec![
             (FieldKey::Index(0), uint()),

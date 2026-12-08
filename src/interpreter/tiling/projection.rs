@@ -1142,7 +1142,7 @@ pub(crate) fn skeleton(guards: &[&TileGuard]) -> Option<Tiling> {
             }
             TileGuard::Function(FunctionGuard::Domain(_)) => match shape {
                 None => Some(Tiling::DataFunction {
-                    domain: Extent::Base(crate::interpreter::BaseType::UInt),
+                    domain: Extent::Base(crate::interpreter::BaseType::Int),
                     codomain: Box::new(placeholder()),
                 }),
                 Some(Tiling::DataFunction { .. }) => shape,
@@ -1150,7 +1150,7 @@ pub(crate) fn skeleton(guards: &[&TileGuard]) -> Option<Tiling> {
             },
             TileGuard::Function(FunctionGuard::Codomain(inner)) => match shape {
                 None => Some(Tiling::DataFunction {
-                    domain: Extent::Base(crate::interpreter::BaseType::UInt),
+                    domain: Extent::Base(crate::interpreter::BaseType::Int),
                     codomain: Box::new(merge(None, inner)?.unwrap_or_else(placeholder)),
                 }),
                 Some(Tiling::DataFunction { domain, codomain }) => {
@@ -2509,10 +2509,7 @@ mod tests {
     fn a_tagged_collection_delta_lands_only_its_completed_keys() {
         let groups = FieldKey::Name("groups".into());
         let other = FieldKey::Index(0);
-        let ints = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        );
+        let ints = Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let ty = Tiling::Union(TagMap::from_arms(vec![
             (groups.clone(), ints.clone()),
             (other.clone(), ints.clone()),
@@ -2784,7 +2781,7 @@ mod tests {
             ]
             .into(),
         );
-        let uint = Tiling::cells(Extent::Base(BaseType::UInt));
+        let uint = Tiling::cells(Extent::UInt);
         let ty = Tiling::Record([("keep".into(), uint.clone()), ("skip".into(), uint)].into());
         let projection = Projection::of_field("keep", Projection::Everything);
         let borrowed = projection.apply(&tile, &ty);
@@ -2831,7 +2828,7 @@ mod tests {
                     "tag".into(),
                     Tiling::Union(TagMap::from_positional(vec![int.clone(); 3])),
                 ),
-                ("extra".into(), Tiling::cells(Extent::Base(BaseType::UInt))),
+                ("extra".into(), Tiling::cells(Extent::UInt)),
             ]
             .into(),
         );
@@ -2860,7 +2857,7 @@ mod tests {
 
     #[test]
     fn a_borrowed_key_read_withholds_released_rows_and_packed_record_fields() {
-        let int = Tiling::cells(Extent::Base(BaseType::UInt));
+        let int = Tiling::cells(Extent::UInt);
         let ty = Tiling::data_function(
             Extent::uint_range(16),
             Tiling::Record([("id".into(), int.clone()), ("qty".into(), int)].into()),
@@ -3601,7 +3598,7 @@ mod tests {
             Extent::uint_range(2),
             Tiling::data_function(
                 Extent::uint_range(2),
-                Tiling::data_function(Extent::Base(BaseType::UInt), ints()),
+                Tiling::data_function(Extent::UInt, ints()),
             ),
         );
         let past_the_end =

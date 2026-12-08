@@ -323,7 +323,7 @@ fn an_annotation_mismatch_writes_the_inferred_family() {
                     {then}"#
             ),
             "inferred as Groups({Bool where _ in [1 > 1, 2 > 1, 3 > 1]}, \\k: {Bool where _ in \
-             [1 > 1, 2 > 1, 3 > 1]} -> {UInt where _ < 3 and ([1, 2, 3][_]! > 1) == k} |=> Int)",
+             [1 > 1, 2 > 1, 3 > 1]} -> {Int where _ >= 0 and _ < 3 and ([1, 2, 3][_]! > 1) == k} |=> Int)",
         );
     }
 }
@@ -1360,7 +1360,7 @@ fn a_type_declaration_s_requirements_hold_at_every_application(
         type Box = Int
     "},
     indoc! {r"
-        def f(gs: Groups(UInt, \k -> Box)) => Int:
+        def f(gs: Groups(Int, \k -> Box)) => Int:
             1
     "},
     "no instance of `Iterable` accepts (Box)"
@@ -1383,10 +1383,10 @@ fn a_type_declaration_s_requirements_hold_at_every_application(
                 w.extract()
     "},
     indoc! {r"
-        def f(gs: Groups(UInt, \k -> Words)) => Int:
+        def f(gs: Groups(Int, \k -> Words)) => Int:
             1
     "},
-    "`Groups(UInt, Words)` passes types whose `Iterable` instance at (Words) associates a type not below"
+    "`Groups(Int, Words)` passes types whose `Iterable` instance at (Words) associates a type not below"
 )]
 fn a_type_declaration_s_requirements_refuse_an_application(
     #[case] decl: &str,

@@ -3703,30 +3703,30 @@ mod tests {
     #[test]
     fn operation_abstraction_reaches_a_quoted_cast_target() {
         let limit = Name::fresh("limit");
-        let uint = Type::Base(BaseType::UInt);
-        let operand = Expr::var(&limit).with_ty(uint.clone());
+        let index = Type::Base(BaseType::Int);
+        let operand = Expr::var(&limit).with_ty(index.clone());
         let guard = Expr::binop(
-            Expr::var(Name::elem()).with_ty(uint.clone()),
+            Expr::var(Name::elem()).with_ty(index.clone()),
             BinOpKind::Compare(CompareKind::Greater),
             operand.duplicate(),
         )
         .with_ty(bool_ty());
         let domain = Type::refined_one(Type::UIntRange(3), Refinement::born(Rc::new(guard)));
-        let collection_ty = Type::data_fun(domain, uint.clone());
+        let collection_ty = Type::data_fun(domain, index.clone());
         let identity =
-            Expr::builtin(Builtin::Id).with_ty(Type::data_fun(Type::UIntRange(3), uint.clone()));
+            Expr::builtin(Builtin::Id).with_ty(Type::data_fun(Type::UIntRange(3), index.clone()));
         let filtered = Expr::cast(identity, collection_ty.clone());
-        let contains_ty = Type::fun(uint.clone(), bool_ty());
+        let contains_ty = Type::fun(index.clone(), bool_ty());
         let contains = Expr::apply(
             filtered,
             Expr::builtin(Builtin::CollectionContains)
                 .with_ty(Type::fun(collection_ty, contains_ty.clone())),
         )
         .with_ty(contains_ty);
-        let predicate =
-            Expr::apply(Expr::var(Name::elem()).with_ty(uint.clone()), contains).with_ty(bool_ty());
-        let result = Type::refined_one(uint.clone(), Refinement::born(Rc::new(predicate)));
-        let ty = operation_type(&[&operand], &uint, &result);
+        let predicate = Expr::apply(Expr::var(Name::elem()).with_ty(index.clone()), contains)
+            .with_ty(bool_ty());
+        let result = Type::refined_one(index.clone(), Refinement::born(Rc::new(predicate)));
+        let ty = operation_type(&[&operand], &index, &result);
         assert!(
             crate::ccl::subst::type_free_vars(&ty).is_empty(),
             "an operand in a quoted cast's target is bound by the operation: {ty}",

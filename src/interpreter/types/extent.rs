@@ -18,6 +18,11 @@ use crate::util::fmt_record;
 pub enum Extent {
     /// A base type (e.g., integer, string, boolean)
     Base(BaseType),
+    /// The runtime's own counter: the commit clock's ticks and a source's stream indices, held
+    /// as [`Value::UInt`](super::Value::UInt). No CHL value has this type: `Type::Txn` and
+    /// `Type::DataSource` are subtypes only of themselves, so their keys never meet a number,
+    /// and a guard over them keeps the clamp at 0 that the value type gives it.
+    UInt,
     /// A function type: domain -> codomain
     Function {
         domain: Box<Extent>,
@@ -27,10 +32,14 @@ pub enum Extent {
     Record(HashMap<SmolStr, Extent>),
     /// A union type: one of several possible extents
     Union(TagMap<Extent>),
-    /// A finite set of unsigned integer indices, represented as an interval set.
+    /// A set of list indices, represented as an interval set. Its keys are held as
+    /// [`Value::UInt`](super::Value::UInt)s and its values as `Int`s
+    /// (`src/interpreter/design-operators.md`, "List indices as keys and as values"), so the
+    /// extent of a value of a range type is `Int` ([`Extent::as_values`]).
     ///
     /// Created from a CCL `UIntRange(n)` type as the full set `0..n`, and
-    /// shrunk directly as individual elements or sub-intervals are released.
+    /// shrunk directly as individual elements or sub-intervals are released. The bound of a
+    /// range whose length each value carries is the unbounded set `0..` ([`Extent::all_indices`]).
     UIntRange(IntervalSet<u64>),
     DataSourceDomain(Arc<RwLock<dyn DataSourceDomainExtentImpl>>),
     /// A restricted extent: wraps another extent with a restriction predicate.
@@ -46,6 +55,7 @@ impl PartialEq for Extent {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Extent::Base(t1), Extent::Base(t2)) => t1 == t2,
+            (Extent::UInt, Extent::UInt) => true,
             (
                 Extent::Function {
                     domain: d1,
@@ -183,7 +193,7 @@ impl Extent {
             // Restricted extents behave like their base, which also sets up the
             // restriction producer so it can compute correlation vectors at runtime.
             Extent::Restricted { base, .. } => base.iteration_is_ready(),
-            Extent::Base(_) | Extent::Function { .. } => false,
+            Extent::Base(_) | Extent::UInt | Extent::Function { .. } => false,
         }
     }
 
@@ -219,7 +229,7 @@ impl Extent {
                 }
             }
             Extent::Restricted { base, .. } => base.for_each_source(f),
-            Extent::Base(_) | Extent::Function { .. } | Extent::UIntRange(_) => {}
+            Extent::Base(_) | Extent::UInt | Extent::Function { .. } | Extent::UIntRange(_) => {}
         }
     }
 
@@ -229,6 +239,7 @@ impl Extent {
         match (self, other) {
             // Base types include only the same base type.
             (Extent::Base(t1), Extent::Base(t2)) => t1 == t2,
+            (Extent::UInt, Extent::UInt) => true,
 
             // Function types: self.domain must include other.domain, and the codomains must be equal.
             (
@@ -272,9 +283,8 @@ impl Extent {
             // rejected at a conformance check is the signal.
             (Extent::Union(_), _) | (_, Extent::Union(_)) => false,
 
-            (Extent::Base(BaseType::UInt), Extent::UIntRange(..)) => true,
-
-            // UIntRange: s1 includes s2 iff s2 is a subset of s1.
+            // UIntRange: s1 includes s2 iff s2 is a subset of s1, so the unbounded `0..` includes
+            // every range.
             (Extent::UIntRange(s1), Extent::UIntRange(s2)) => !s2.has_difference(s1),
 
             // DataSourceDomain: identity check
@@ -573,6 +583,7 @@ impl std::fmt::Display for Extent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Extent::Base(base) => write!(f, "{base}"),
+            Extent::UInt => write!(f, "UInt"),
             Extent::Function { domain, codomain } => write!(f, "({domain} -> {codomain})"),
             Extent::Record(fields) => fmt_record(f, fields),
             // CHL's surface spelling, matching `Type::Variant` — see
@@ -607,8 +618,9 @@ impl std::fmt::Display for Extent {
 
 /// Renders an index set in the notation `Display for Type` gives `Type::UIntRange`: each
 /// interval as the half-open `start..end`, disjoint intervals joined by ` ∪ `, and the empty set
-/// as `0..0`. An interval holding `u64::MAX` has no exclusive end in `u64`, so it renders the
-/// inclusive `start..=end` instead. See `src/ccl/design/collections.md`, "Index range notation".
+/// as `0..0`. An interval with no upper end renders `start..`, and one holding `u64::MAX` has no
+/// exclusive end in `u64`, so it renders the inclusive `start..=end` instead. See
+/// `src/ccl/design/collections.md`, "Index range notation".
 fn fmt_uint_ranges(f: &mut std::fmt::Formatter<'_>, set: &IntervalSet<u64>) -> std::fmt::Result {
     let mut ranges = set
         .intervals()
@@ -620,11 +632,11 @@ fn fmt_uint_ranges(f: &mut std::fmt::Formatter<'_>, set: &IntervalSet<u64>) -> s
                 Some(bound) => *bound.value(),
             };
             let end = match interval.right() {
-                None => u64::MAX,
-                Some(bound) if bound.is_open() => bound.value().checked_sub(1)?,
-                Some(bound) => *bound.value(),
+                None => None,
+                Some(bound) if bound.is_open() => Some(bound.value().checked_sub(1)?),
+                Some(bound) => Some(*bound.value()),
             };
-            (start <= end).then_some((start, end))
+            end.is_none_or(|end| start <= end).then_some((start, end))
         })
         .peekable();
     if ranges.peek().is_none() {
@@ -634,9 +646,10 @@ fn fmt_uint_ranges(f: &mut std::fmt::Formatter<'_>, set: &IntervalSet<u64>) -> s
         if i != 0 {
             write!(f, " ∪ ")?;
         }
-        match end.checked_add(1) {
-            Some(exclusive) => write!(f, "{start}..{exclusive}")?,
-            None => write!(f, "{start}..={end}")?,
+        match end.map(|end| (end, end.checked_add(1))) {
+            None => write!(f, "{start}..")?,
+            Some((_, Some(exclusive))) => write!(f, "{start}..{exclusive}")?,
+            Some((end, None)) => write!(f, "{start}..={end}")?,
         }
     }
     Ok(())
@@ -655,6 +668,81 @@ impl Extent {
     /// For `n == 0`, the set is empty.
     pub fn uint_range(n: u64) -> Self {
         Self::uint_range_interval(0, n)
+    }
+
+    /// The `UIntRange` extent holding every list index, `0..`: the bound of a range whose length
+    /// each value carries.
+    pub fn all_indices() -> Self {
+        Extent::UIntRange(IntervalSet::from(Interval::closed_unbound(0)))
+    }
+
+    /// Whether a key of this extent holds a list index: a range, or a record or variant with
+    /// one in a field or arm. Such a key read as a value, and a value used as one, crosses
+    /// between the two representations ([`Tile::keys_as_values`], [`Tile::values_as_keys`]).
+    pub fn holds_list_indices(&self) -> bool {
+        match self {
+            Extent::UIntRange(_) => true,
+            Extent::Record(fields) => fields.values().any(Extent::holds_list_indices),
+            Extent::Union(arms) => arms.values().any(Extent::holds_list_indices),
+            Extent::Restricted { base, .. } => base.holds_list_indices(),
+            Extent::Base(_)
+            | Extent::UInt
+            | Extent::Function { .. }
+            | Extent::DataSourceDomain(_) => false,
+        }
+    }
+
+    /// This extent, of an argument, with only the record fields `domain` declares, at every
+    /// depth: what a computed function of domain `domain` reads of the argument. Unlike
+    /// `domain`, it holds each list index as the argument does: a value's as `Int`, and a key's
+    /// the runtime carries, such as a transaction's item position, as a range.
+    pub fn declared_by(&self, domain: &Extent) -> Extent {
+        match (self, domain) {
+            (Extent::Restricted { base, .. }, domain) => base.declared_by(domain),
+            (argument, Extent::Restricted { base, .. }) => argument.declared_by(base),
+            (Extent::Record(fields), Extent::Record(declared)) => Extent::Record(
+                fields
+                    .iter()
+                    .filter_map(|(name, field)| {
+                        let declared = declared.get(name)?;
+                        Some((name.clone(), field.declared_by(declared)))
+                    })
+                    .collect(),
+            ),
+            (Extent::Union(arms), Extent::Union(declared)) => {
+                Extent::Union(arms.map(|tag, arm| match declared.get(tag) {
+                    Some(declared) => arm.declared_by(declared),
+                    None => arm.clone(),
+                }))
+            }
+            (argument, _) => argument.clone(),
+        }
+    }
+
+    /// The extent of this extent's keys read as values: each range is `Int`
+    /// (`src/interpreter/design-operators.md`, "List indices as keys and as values").
+    pub fn as_values(&self) -> Extent {
+        match self {
+            _ if !self.holds_list_indices() => self.clone(),
+            Extent::UIntRange(_) => Extent::Base(BaseType::Int),
+            Extent::Record(fields) => Extent::Record(
+                fields
+                    .iter()
+                    .map(|(name, field)| (name.clone(), field.as_values()))
+                    .collect(),
+            ),
+            Extent::Union(arms) => Extent::Union(arms.map(|_, arm| arm.as_values())),
+            Extent::Restricted { base, restriction } => Extent::Restricted {
+                base: Box::new(base.as_values()),
+                restriction: restriction.clone(),
+            },
+            Extent::Base(_)
+            | Extent::UInt
+            | Extent::Function { .. }
+            | Extent::DataSourceDomain(_) => {
+                unreachable!("{self:?} holds no list index")
+            }
+        }
     }
 
     /// Construct a `UIntRange` extent covering `start..end`.
@@ -735,7 +823,7 @@ mod tests {
     #[test]
     fn test_extent_display_base() {
         assert_eq!(Extent::Base(BaseType::Int).to_string(), "Int");
-        assert_eq!(Extent::Base(BaseType::UInt).to_string(), "UInt");
+        assert_eq!(Extent::UInt.to_string(), "UInt");
         assert_eq!(Extent::Base(BaseType::String).to_string(), "String");
         assert_eq!(Extent::Base(BaseType::Bool).to_string(), "Bool");
         assert_eq!(Extent::Base(BaseType::Unit).to_string(), "Unit");
@@ -827,8 +915,9 @@ mod tests {
         );
         assert_eq!(
             Extent::UIntRange(Interval::unbounded().into()).to_string(),
-            format!("0..={}", u64::MAX)
+            "0.."
         );
+        assert_eq!(Extent::all_indices().to_string(), "0..");
         assert_eq!(
             Extent::UIntRange(Interval::closed_open(1, 3).union(&Interval::closed_open(5, 8)))
                 .to_string(),

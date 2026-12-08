@@ -1516,7 +1516,7 @@ mod tests {
     #[test]
     fn released_fields_keep_every_arm_of_a_store_fields_or() {
         let store = Tiling::Store {
-            domain: Extent::Base(BaseType::UInt),
+            domain: Extent::UInt,
             codomain: Box::new(Tiling::Record(HashMap::new())),
         };
         let tiling = Tiling::data_function(
@@ -2175,11 +2175,8 @@ mod tests {
     fn guard_intersect_domain_with_codomain_checks_from_its_tiling() {
         let met = upto(0).intersect(&inner_upto(1));
         let tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(Extent::Base(BaseType::Int)),
-            ),
+            Extent::UInt,
+            Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int))),
         );
         assert!(met.check_from(&tiling), "{met:?} against {tiling}");
     }

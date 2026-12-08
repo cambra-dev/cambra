@@ -1,5 +1,5 @@
 //! `std::string` as a program imports it: its primitives, applied to constants, to a collection's
-//! elements and inside a guard (`docs/chl-spec.md`, "7.7 Strings").
+//! elements and inside a guard (`docs/chl-spec.md`, "7.6 Strings").
 
 use std::time::Duration;
 

@@ -2379,10 +2379,7 @@ mod tests {
 
     /// The positions of a stream: `UInt` keys over `Int` values.
     fn positions() -> Tiling {
-        Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        )
+        Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)))
     }
 
     fn released_points(points: &[u64]) -> TileGuard {
@@ -2851,7 +2848,7 @@ mod tests {
     fn an_announcement_names_the_keys_a_release_of_cells_leaves_whole() {
         let int = || Tiling::cells(Extent::Base(BaseType::Int));
         let tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::Record(HashMap::from([("_0".into(), int()), ("_1".into(), int())])),
         );
         let (input, _, _) = test_helpers::ProjectionSpyOp::new(tiling.empty_tile(), tiling.clone());
@@ -3495,10 +3492,7 @@ mod tests {
 
     /// An open tiling whose cached answer remains partial between notifications.
     fn partial_tiling() -> Tiling {
-        Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        )
+        Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)))
     }
 
     /// One row at `key`, under a domain predicate that claims only the prefix up to

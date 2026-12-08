@@ -220,7 +220,7 @@ impl Scratch<'_> {
         }
         match instr {
             Instr::Un(op, a) => unaryop_result_column(*op, &self.view(program, *a as usize)),
-            Instr::Bin(op, a, _) => binop_result_column(*op, &self.view(program, *a as usize)),
+            Instr::Bin(op, ..) => binop_result_column(*op),
             Instr::Prim(p, _) => primitive_result_column(*p),
             Instr::Input { .. }
             | Instr::Const(_)
@@ -439,10 +439,10 @@ impl ScalarProgram {
                     unaryop_result_column(*op, &operand)
                 }
                 Instr::Bin(op, a, _) => {
-                    let operand = empties[*a as usize]
+                    empties[*a as usize]
                         .view()
                         .expect("an operand is a column of a base type");
-                    binop_result_column(*op, &operand)
+                    binop_result_column(*op)
                 }
                 Instr::Prim(p, _) => primitive_result_column(*p),
                 Instr::Record(fields) => Tile::record(

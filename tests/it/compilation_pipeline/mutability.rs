@@ -62,16 +62,16 @@ fn nested_whole_borrowed_writes_reach_the_continuation() {
     def bump(x: Mut(Int)):
         x += 1
     r: Mut(Array(2, Int)) := [4, 5]
-    bump(&r[int_to_uint(0)])
-    r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+    bump(&r[0])
+    r[0]! * 10 + r[1]!
 "#}, 55)]
 #[case::disjoint_indices(indoc! {r#"
     def f(a: Mut(Int), b: Mut(Int)):
         a += 1
         b += 3
     r: Mut(Array(2, Int)) := [4, 5]
-    f(&r[int_to_uint(0)], &r[int_to_uint(1)])
-    r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+    f(&r[0], &r[1])
+    r[0]! * 10 + r[1]!
 "#}, 58)]
 #[case::guarded_distinct_indices(indoc! {r#"
     def f(a: Mut(Int), b: Mut(Int)):
@@ -79,11 +79,11 @@ fn nested_whole_borrowed_writes_reach_the_continuation() {
         b += 3
     def edit_indices(i: {Int where 0 <= _ and _ < 2}, j: {Int where 0 <= _ and _ < 2}):
         r: Mut(Array(2, Int)) := [4, 5]
-        a = int_to_uint(i)
-        b = int_to_uint(j)
+        a = i
+        b = j
         if a != b:
             f(&r[a], &r[b])
-        r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+        r[0]! * 10 + r[1]!
     edit_indices(0, 1)
 "#}, 58)]
 #[case::else_of_equal_indices(indoc! {r#"
@@ -92,13 +92,13 @@ fn nested_whole_borrowed_writes_reach_the_continuation() {
         b += 3
     def edit_indices(i: {Int where 0 <= _ and _ < 2}, j: {Int where 0 <= _ and _ < 2}):
         r: Mut(Array(2, Int)) := [4, 5]
-        a = int_to_uint(i)
-        b = int_to_uint(j)
+        a = i
+        b = j
         if a == b:
             r[a]! += 100
         else:
             f(&r[a], &r[b])
-        r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+        r[0]! * 10 + r[1]!
     edit_indices(0, 1)
 "#}, 58)]
 #[case::index_evaluated_once(indoc! {r#"
@@ -110,8 +110,8 @@ fn nested_whole_borrowed_writes_reach_the_continuation() {
         a += 2
     calls: Mut(Int) := 0
     r: Mut(Array(2, Int)) := [4, 5]
-    bump(&r[int_to_uint(pick(&calls))])
-    calls * 100 + r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+    bump(&r[pick(&calls)])
+    calls * 100 + r[0]! * 10 + r[1]!
 "#}, 175)]
 #[case::transaction(indoc! {r#"
     def bump(x: Mut(Int)):
@@ -148,7 +148,7 @@ fn projected_loans(#[case] program: &str, #[case] expected: i64) {
         a += 1
         b += 2
     r: Mut(Array(2, Int)) := [4, 5]
-    f(&r[int_to_uint(0)], &r[int_to_uint(0)])
+    f(&r[0], &r[0])
     r
 "#}, "reached twice")]
 #[case::unproven_indices(indoc! {r#"
@@ -157,7 +157,7 @@ fn projected_loans(#[case] program: &str, #[case] expected: i64) {
         b += 2
     def edit_indices(i: {Int where 0 <= _ and _ < 2}, j: {Int where 0 <= _ and _ < 2}):
         r: Mut(Array(2, Int)) := [4, 5]
-        f(&r[int_to_uint(i)], &r[int_to_uint(j)])
+        f(&r[i], &r[j])
         r
     edit_indices(0, 1)
 "#}, "reached twice")]
@@ -172,7 +172,7 @@ fn projected_loans(#[case] program: &str, #[case] expected: i64) {
     def bump(a: Mut(Int)):
         a += 1
     r: Mut(Array(2, Int)) := [4, 5]
-    bump(&r[int_to_uint(3)])
+    bump(&r[3])
     r
 "#}, "keyed loan key")]
 fn projected_loans_reject_invalid_places(#[case] program: &str, #[case] message: &str) {
@@ -209,8 +209,8 @@ fn projected_loans_reject_invalid_places(#[case] program: &str, #[case] message:
 "#}, 55)]
 #[case::indexed_compound(indoc! {r#"
     r: Mut(Array(2, Int)) := [4, 5]
-    r[int_to_uint(0)]! += 3
-    r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+    r[0]! += 3
+    r[0]! * 10 + r[1]!
 "#}, 75)]
 #[case::key_evaluated_once(indoc! {r#"
     def pick(c: Mut(Int)) => {Int where _ == 0}:
@@ -218,8 +218,8 @@ fn projected_loans_reject_invalid_places(#[case] program: &str, #[case] message:
         0
     calls: Mut(Int) := 0
     r: Mut(Array(2, Int)) := [4, 5]
-    r[int_to_uint(pick(&calls))]! += 3
-    calls * 100 + r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+    r[pick(&calls)]! += 3
+    calls * 100 + r[0]! * 10 + r[1]!
 "#}, 175)]
 #[case::inferred_field_types(indoc! {r#"
     r: Mut({a: _, b: _}) := (a=0, b=5)
@@ -228,8 +228,8 @@ fn projected_loans_reject_invalid_places(#[case] program: &str, #[case] message:
 "#}, 75)]
 #[case::total_collection_entry(indoc! {r#"
     r: Mut(Array(2, {x: Int, y: Int})) := [(x=1,y=2), (x=3,y=4)]
-    r[int_to_uint(0)]!.x := 7
-    r[int_to_uint(0)]!.x * 10 + r[int_to_uint(0)]!.y
+    r[0]!.x := 7
+    r[0]!.x * 10 + r[0]!.y
 "#}, 72)]
 #[case::transaction(indoc! {r#"
     r: Cell({a: {x: Int, y: Int}, b: Int}) := (a=(x=1, y=2), b=3)
@@ -266,8 +266,8 @@ fn projected_loans_reject_invalid_places(#[case] program: &str, #[case] message:
     def bump(c: Mut(Int)) => Int:
         c += 10
         1
-    a = int_to_uint(0)
-    b = int_to_uint(1)
+    a = 0
+    b = 1
     r: Mut(Array(2, Int)) := [1, 2]
     r[a]! += bump(&r[b])
     r[a]! * 1000 + r[b]!
@@ -281,15 +281,15 @@ fn projected_writes(#[case] program: &str, #[case] expected: i64) {
 /// `:=` makes the key present and takes none (`docs/chl-spec.md`, "Projected writes").
 #[rstest]
 #[case::path_past_an_index(
-    "r: Mut(Array(2, {x: Int, y: Int})) := [(x=1,y=2), (x=3,y=4)]\nr[int_to_uint(0)].x := 7\nr[int_to_uint(0)]!.x",
+    "r: Mut(Array(2, {x: Int, y: Int})) := [(x=1,y=2), (x=3,y=4)]\nr[0].x := 7\nr[0]!.x",
     "written with `!` after the index"
 )]
 #[case::compound_without_proof(
-    "r: Mut(Array(2, Int)) := [4, 5]\nr[int_to_uint(0)] += 3\nr[int_to_uint(0)]!",
+    "r: Mut(Array(2, Int)) := [4, 5]\nr[0] += 3\nr[0]!",
     "its last index is written with `!`"
 )]
 #[case::assign_with_proof(
-    "r: Mut(Array(2, Int)) := [4, 5]\nr[int_to_uint(0)]! := 3\nr[int_to_uint(0)]!",
+    "r: Mut(Array(2, Int)) := [4, 5]\nr[0]! := 3\nr[0]!",
     "its last index takes no `!`"
 )]
 fn an_index_spells_its_presence_by_the_statement(#[case] program: &str, #[case] needle: &str) {
@@ -398,7 +398,7 @@ fn an_index_spells_its_presence_by_the_statement(#[case] program: &str, #[case] 
         0
     calls: Mut(Int) := 0
     r: Mut(Array(2, Int)) := [4, 5]
-    r[int_to_uint(pick(&calls))]! += calls
+    r[pick(&calls)]! += calls
     calls
 "#})]
 // Two tops name no place to compare: one may write a cell the other may read.
@@ -417,16 +417,16 @@ fn an_index_spells_its_presence_by_the_statement(#[case] program: &str, #[case] 
     def bump(c: Mut(Int)) => Int:
         c += 10
         1
-    a = int_to_uint(0)
-    b = int_to_uint(0)
+    a = 0
+    b = 0
     r: Mut(Array(2, Int)) := [1, 2]
     r[a]! += bump(&r[b])
     r[a]!
 "#})]
 #[case::compound_write_beside_a_captured_write_at_an_equal_key(indoc! {r#"
     stock: Cell(Array(2, Int)) := [6, 2]
-    a = int_to_uint(0)
-    b = int_to_uint(0)
+    a = 0
+    b = 0
     def set_b() => Int:
         stock[b] := 9
         1
@@ -436,8 +436,8 @@ fn an_index_spells_its_presence_by_the_statement(#[case] program: &str, #[case] 
 "#})]
 #[case::compound_write_beside_a_write_at_an_equal_formal_key(indoc! {r#"
     stock: Cell(Array(2, Int)) := [6, 2]
-    a = int_to_uint(0)
-    b = int_to_uint(0)
+    a = 0
+    b = 0
     def set_at(k) => Int:
         stock[k] := 9
         1
@@ -505,7 +505,7 @@ fn ordered_parts_of_a_statement_share_a_written_place(
 "#}, "not a mutable variable")]
 #[case::outside_array_domain(indoc! {r#"
     r: Mut(Array(2, Int)) := [1, 2]
-    r[int_to_uint(3)] := 7
+    r[3] := 7
     r
 "#}, "keyed write key")]
 #[case::partial_map_entry(indoc! {r#"
