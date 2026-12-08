@@ -557,18 +557,22 @@ made it available. For example:
 
 - **`len(𝑐)` is available once the parts of its domain determine `|𝐷|`.** That can be before any
   element of `𝑐` is available.
-- **A threshold on an aggregate can be available before the aggregate.** `len(stdin::lines) > 10` is
-  true once position 10 is known to be in the domain, which is when the eleventh line arrives. Over
-  non-negative elements, `sum(xs) >= 100` is true once the available elements sum to at least 100.
-  [Early Termination](operational-semantics/semantics.md#early-termination) gives the operational
-  form.
 - **A lookup of an absent element is available once the element's tag is known to be `None`.** It
   does not wait for the other mappings.
 
-**[Open]** — how a threshold follows from the rule. The comparison in `len(𝑐) > 10` takes the scalar
-`len(𝑐)`, which is one part. The comparison is available early only if it and the aggregate count as
-one operation over the aggregate's input, or if an aggregate's result has parts of its own, such as
-bounds.
+**[Tentative]** A result is available before the whole of its input only through operations that are
+homomorphisms
+([Streaming via Homomorphisms](operational-semantics/semantics.md#streaming-via-homomorphisms)).
+Each of them makes a part of its result from particular parts of its input. Per-element computation
+is one: a comprehension's element at `𝑘` waits only for the parts of its input at `𝑘`. `len` over a
+collection whose domain is known only at run time is another, because it reads only the domain. A
+threshold on an aggregate, such as `sum(xs) >= 100`, is not a homomorphism, so it waits for the
+aggregate.
+
+**[Open]** — the API for thresholds that end early. A threshold can end early only where every
+operation between the input and the threshold stays in a homomorphic closure for that threshold. A
+threshold over a collection known to be monotonic is an example. A type states such a threshold as
+an API contract, and a program opts into it. The design is deferred.
 
 #### What a computation uses
 
@@ -1017,7 +1021,8 @@ may not end where a writer of `x` may not end.
 - **A transaction can read a cell's snapshot while writers of the cell are live.** The snapshot
   waits for nothing that may not end.
 - **A consumer of a whole live collection waits for its end.** A sum in a balance reply waits for
-  every deposit. So the sum is written `await sum(deposits)`. A filtered sum can end earlier. See
+  every deposit. So the sum is written `await sum(deposits)`. A filtered sum can end earlier only
+  through the API for thresholds that end early. See
   [When a group in an unbounded collection ends](#when-a-group-in-an-unbounded-collection-ends).
 - **A transaction that stores a whole collection consumes the collection's final value.** It waits
   for the end of the collection, like any other consumer of the final value. The wait cannot be in
@@ -1060,9 +1065,13 @@ loop.
 
 #### When a group in an unbounded collection ends
 
-**[Tentative]** The compiler infers from filters which inputs can contribute to a requested group.
-This includes filters inside a helper. The inference applies the membership rule under
-[Bounded and unbounded collections](#bounded-and-unbounded-collections) to a group.
+**[Open]** — deferred to the API for thresholds that end early, under
+[What a computation waits for](#what-a-computation-waits-for). The inference below is a threshold
+over a monotonic collection.
+
+**[Tentative]** Under that API, the compiler infers from filters which inputs can contribute to a
+requested group. This includes filters inside a helper. The inference applies the membership rule
+under [Bounded and unbounded collections](#bounded-and-unbounded-collections) to a group.
 
 Take a ledger importer. It assigns each finite batch a receipt day at intake, and it keeps that day
 on retry. The ledger accepts a posting until two days after its posting day, inclusive.
@@ -1217,10 +1226,9 @@ is lost.
 9. **Limits on concurrent contexts.** Whether a nested concurrent context draws from the enclosing
    limit. Whether a program can take a reading of the available parallelism. See
    [Limits on a concurrent context](#limits-on-a-concurrent-context).
-10. **Waits that may not end.** Which thresholds on an aggregate the language guarantees to end
-    early. The compiler can show that such a threshold ends only where the language promises it.
-    Whether `await_final(x)` becomes `await final(x)`. See
-    [Marking what may not end](#marking-what-may-not-end).
+10. **Waits that may not end.** The API for thresholds that end early. See
+    [What a computation waits for](#what-a-computation-waits-for). Whether `await_final(x)` becomes
+    `await final(x)`. See [Marking what may not end](#marking-what-may-not-end).
 
 ## Prior art
 
