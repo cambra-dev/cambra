@@ -1231,6 +1231,10 @@ impl MapAggregateState {
                 *domain_predicate = stated.predicate.clone();
             }
         }
+        // States each enclosing key whose value the level beneath states complete
+        // (`Tile::state_held_complete`): a group settles at its own level, and no statement names
+        // the key above it.
+        out.state_held_complete();
         projection.apply(out, tiling)
     }
 }
@@ -2256,6 +2260,10 @@ mod tests {
         let Tile::Aggregation { terminal, .. } = out.values_at(CurryLevel::new(2)) else {
             panic!("the fold sits beneath two levels, got {out:?}")
         };
+        assert!(
+            out.level_statement().contains(&Value::UInt(0)),
+            "key 0's one group settles, so the answer states key 0: {out:?}"
+        );
         assert_eq!(
             terminal.as_slice(),
             &[true],

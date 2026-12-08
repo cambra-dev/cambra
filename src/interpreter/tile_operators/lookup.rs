@@ -880,6 +880,9 @@ impl TileProducer for LookupProducer {
         }
         *tile.values_at_mut(self.level) = value;
         tile.restrict_to(&projection, self.tiling());
+        // Each row now holds its group, which the group's own level can state complete while the
+        // row's key stays unstated (`Tile::state_held_complete`).
+        tile.state_held_complete();
         tile
     }
 
@@ -1602,6 +1605,15 @@ mod tests {
         assert!(
             !at(2, 0),
             "nothing calls row 2's group complete: {domain_predicate:?}"
+        );
+        let rows = out.completion_at(CurryLevel::OUTERMOST);
+        assert!(
+            rows.contains_path(&[Value::UInt(0)]) && rows.contains_path(&[Value::UInt(1)]),
+            "rows 0 and 1 hold complete groups, so the answer states them: {rows:?}"
+        );
+        assert!(
+            !rows.contains_path(&[Value::UInt(2)]),
+            "row 2's group is open: {rows:?}"
         );
     }
 
