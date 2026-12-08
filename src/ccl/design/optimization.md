@@ -226,7 +226,13 @@ binders. Everywhere else it relates a refined type by its base, and a `UInt` or 
 `UInt` a range `0..𝑛` refines. A proven lookup's key, erased to `UInt`, meets its list's domain
 `0..𝑛` this way. Each check entry point takes the mode as a parameter, and the pipeline
 (`ccl/context.rs`) passes it at every boundary. `planning::run` takes it too, and its
-`FragmentChecker` checks every term a rewrite builds in it.
+`FragmentChecker` checks every term a rewrite builds in it. A rewrite's term stands inside the
+program and can read binders around it, as a group-by key reads a collection bound before it. The
+fragment check puts every name read free in its term or type slots in the telescope
+(`check_fragment_located`). This checks the fragment's typing under its outer binders; it does
+not supply facts about their values or verify the fragment's placement in the program. The closed
+post-planning check verifies placement: a name that escaped its binder into a type trips
+`enforce_bound_scope`, and `assert_well_scoped` audits it in debug builds.
 
 ---
 
