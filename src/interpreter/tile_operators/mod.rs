@@ -92,7 +92,7 @@ pub use reading::*;
 pub use rekey_sorted::*;
 pub use reshape::*;
 pub use scalar::*;
-pub(crate) use sink_breaker::SinkBreaker;
+pub(crate) use sink_breaker::{SinkBreaker, SinkOutput};
 pub use union::*;
 
 /// Static descriptor of a computation node in the tile dataflow graph.
@@ -1700,25 +1700,6 @@ fn names_whole_keys(guard: &TileGuard) -> bool {
     Projection::of(guard).is_ok_and(|projection| !projection.names_part_of_values())
 }
 
-/// `guard`, a guard of `tiling`, closed over it ([`TileGuard::closed_over`]) one `Or` arm at a
-/// time, keeping each arm whose closure names nothing as it is. Such an arm lies wholly past the
-/// positions `tiling` ranges over: it is a row's remainder, and it states the row's end, which a
-/// push carries to the readers.
-pub(crate) fn closed_keeping_row_ends(guard: TileGuard, tiling: &Tiling) -> TileGuard {
-    if let TileGuard::Or(arms) = guard {
-        return TileGuard::flatten_or(
-            arms.into_iter()
-                .map(|arm| closed_keeping_row_ends(arm, tiling))
-                .collect(),
-        );
-    }
-    let closed = guard.clone().closed_over(tiling);
-    match closed.is_empty() {
-        true => guard,
-        false => closed,
-    }
-}
-
 /// [`BreakingProducer::final_guard`]'s default.
 fn held_final_guard<P: BreakingProducer + ?Sized>(producer: &P) -> TileGuard {
     held_after_release(
@@ -1737,7 +1718,7 @@ fn held_after_release(held: TileGuard, obsolete: &TileGuard, tiling: &Tiling) ->
         },
         false => guard_minus(&held, obsolete),
     };
-    closed_keeping_row_ends(left, tiling)
+    left.closed_keeping_row_ends(tiling)
 }
 
 /// Whether `guard` is spelled of a collection's keys: a domain or a codomain guard, or an `Or` of
@@ -2014,7 +1995,7 @@ pub trait BreakingProducer: TileProducer + Breaker {
     /// The keys under which the producer holds a cell, and the ends of the rows it completed:
     /// [`complete`](Self::complete) less the keys its readers have released whole
     /// ([`keys_released_whole`]), closed over the producer's tiling
-    /// ([`closed_keeping_row_ends`]). A row released through its last position holds no cell, and
+    /// ([`TileGuard::closed_keeping_row_ends`]). A row released through its last position holds no cell, and
     /// its remainder past the positions stays, so a push names the row's end. A key some of whose
     /// cells a reader released, as a selector releases the fields it does not read, is still held,
     /// so a push of the final guard names it. A release of a record, a scalar or an aggregation is

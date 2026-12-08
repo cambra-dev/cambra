@@ -196,6 +196,7 @@ EXPECTED_EXCEPTIONS = [
     # A sink breaker's own state at the I/O boundary, which each consume changes through `&self`;
     # nothing reads it back into the graph.
     ("src/interpreter/tile_operators/sink_breaker.rs", "cell of `Hands`"),
+    ("src/interpreter/tile_operators/sink_breaker.rs", "shared cell of `HashMap<EntryKey, DeliveredIdentity>`"),
     # A Cartesian iteration's state, twice: the producer's field and the field of its own leaf
     # consumer (`CartesianSource`), which ingests arrivals from data sources at the I/O boundary into
     # it. No other operator reaches the cell.

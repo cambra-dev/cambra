@@ -26,11 +26,11 @@ use std::thread;
 
 use intervalsets::Bounding;
 
+use crate::interpreter::tile_operators::InputId;
 use crate::interpreter::tile_operators::{
     Breaker, BreakingProducer, FunctionGuard, Tiling, cut_before, guard_covers, guard_minus,
     partition_gap, spelled_part,
 };
-use crate::interpreter::tile_operators::{InputId, closed_keeping_row_ends};
 use crate::interpreter::{
     Consumer, Extent, Predicate, Projection, SharedConsumer, TileGuard, Value,
 };
@@ -2478,13 +2478,14 @@ pub(crate) fn rows_named_in(input: &Tiling, guard: &TileGuard) -> TileGuard {
 /// universal guard, as a pull of every arm is.
 pub(crate) fn pushed_guard(region: &Projection, input: &Tiling) -> Option<TileGuard> {
     match region {
-        Projection::Within { .. } | Projection::Or(_) => {
-            Some(region.guard(input).closed_over(input))
-        }
+        Projection::Within { .. } => Some(region.guard(input).closed_over(input)),
         Projection::Nothing => None,
         Projection::Everything => Some(input.universal_guard()),
-        // A push of a row's remainder lands as itself: it states the row's end.
-        Projection::Keys { .. } => Some(closed_keeping_row_ends(region.guard(input), input)),
+        // Keys past the last position state the enclosing row's end. Keep that statement
+        // both on its own and beside the final values of a field in a combined notification.
+        Projection::Keys { .. } | Projection::Or(_) => {
+            Some(region.guard(input).closed_keeping_row_ends(input))
+        }
         // A tagged delta closes only the selected parts of each payload.
         Projection::Arms(parts) => {
             let Tiling::Union(arms) = input else {
@@ -2910,6 +2911,69 @@ fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: Pipelin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_row_end_lands_alongside_the_last_field_delivery() {
+        use crate::interpreter::CurryLevel;
+
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let input = Tiling::data_function(
+            Extent::Base(BaseType::Unit),
+            Tiling::data_function(
+                Extent::uint_range(2),
+                Tiling::Record([("x".into(), int.clone()), ("y".into(), int)].into()),
+            ),
+        );
+        let level = CurryLevel::new(1);
+        let rows = Predicate::at_or_below(Value::UInt(1));
+        let end = Projection::keys_at(level, Predicate::True.minus(&rows));
+        let field = Projection::within(
+            level,
+            rows,
+            Projection::fields(
+                [("x".into(), Projection::Everything)].into(),
+                Projection::Nothing,
+            ),
+        );
+        let both = end.union(&field);
+        assert_eq!(
+            pushed_guard(&both, &input).unwrap(),
+            end.guard(&input).union(&field.guard(&input))
+        );
+    }
+
+    #[test]
+    fn an_absent_nested_tag_drops_when_a_field_update_lands() {
+        use crate::ccl::{FieldKey, TagMap};
+        use crate::interpreter::CurryLevel;
+        let present = FieldKey::Name("present".into());
+        let absent = FieldKey::Name("absent".into());
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let input = Tiling::data_function(
+            Extent::Base(BaseType::Unit),
+            Tiling::data_function(
+                Extent::Union(TagMap::from_arms(vec![(
+                    present.clone(),
+                    Extent::Base(BaseType::Unit),
+                )])),
+                Tiling::Record([("x".into(), int.clone()), ("y".into(), int)].into()),
+            ),
+        );
+        let tag = |name| Predicate::tagged(TagMap::from_arms(vec![(name, Predicate::True)]), false);
+        let level = CurryLevel::new(1);
+        let field = Projection::within(
+            level,
+            tag(present),
+            Projection::fields(
+                [("x".into(), Projection::Everything)].into(),
+                Projection::Nothing,
+            ),
+        );
+        let missing = Projection::keys_at(level, tag(absent));
+        let landed = pushed_guard(&missing.union(&field), &input).unwrap();
+        assert!(landed.check_from(&input));
+        assert_eq!(landed, field.guard(&input));
+    }
+
     #[test]
     fn a_read_counts_as_finished_for_intake_only_after_its_last_push_lands() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;

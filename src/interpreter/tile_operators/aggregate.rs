@@ -1269,7 +1269,7 @@ impl Stated {
         let levels = self.levels.iter().enumerate().map(|(level, stated)| {
             Projection::keys_at(CurryLevel::new(level), stated.predicate.clone()).collection_guard()
         });
-        closed_keeping_row_ends(TileGuard::flatten_or(levels.collect()), tiling)
+        TileGuard::flatten_or(levels.collect()).closed_keeping_row_ends(tiling)
     }
 
     /// What two answers state together.

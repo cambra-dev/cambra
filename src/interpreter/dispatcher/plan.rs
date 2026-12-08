@@ -17,6 +17,7 @@ use super::*;
 use crate::ccl::context::CompiledProgram;
 use crate::interpreter::CurryLevel;
 use crate::interpreter::sinks::ProducerSlot;
+use crate::interpreter::tile_operators::SinkOutput;
 use crate::interpreter::tile_operators::StoreCell;
 use crate::interpreter::tiling::Tile;
 use crate::interpreter::{BaseType, DataSink, DataSourceDomainExtentImpl, Extent};
@@ -201,7 +202,11 @@ fn run_into(
                 .expect("a `main` output keeps the placement of the entry before its consumer");
             let slot: ProducerSlot = Arc::new(RwLock::new(Some(producer)));
             taken = Some((at, slot.clone()));
-            targets.push((slot, main.clone(), TargetEntry::Main(placement)));
+            targets.push((
+                slot,
+                SinkOutput::new(main.clone()),
+                TargetEntry::Main(placement),
+            ));
         }
     }
     let returned = MainGivenBackOnUnwind {
@@ -331,7 +336,8 @@ impl Targets {
             .main()
             .and_then(|output| output.main_entry.clone())
             .expect("a `main` output keeps the placement of the entry before its consumer");
-        self.0.push((slot, sink, TargetEntry::Main(placement)));
+        self.0
+            .push((slot, SinkOutput::new(sink), TargetEntry::Main(placement)));
     }
 
     /// Run the pipelines under every root until `observer` breaks or every live source yields
@@ -624,19 +630,6 @@ fn run_targets(
         &mut reach,
         &mut end_of,
     );
-    // A `main` output merges its packages' answers under its own lock, so its pipeline consumes
-    // them in any order.
-    for ((_, _, entry), (pipeline, breaker)) in targets
-        .iter()
-        .zip(sink_pipelines.iter().zip(&sink_breakers))
-    {
-        if let TargetEntry::Main(_) = entry {
-            let local = planner.local[*pipeline];
-            if reads_a_scope(&members.located, &members.reads, local) {
-                breaker.reads_a_loop();
-            }
-        }
-    }
     let mut live = Vec::new();
     for (pipeline, (own, inherited)) in members.live.iter().zip(&inherited).enumerate() {
         let inherits = own.is_empty() && !inherited.is_empty();
@@ -1425,22 +1418,6 @@ enum Claimed {
     Quiescent,
 }
 
-/// Whether `pipeline` reads a loop's scope, directly or through the pipelines it reads.
-fn reads_a_scope(located: &[&Located], reads: &[Vec<usize>], pipeline: usize) -> bool {
-    let mut seen = vec![false; reads.len()];
-    let mut stack = vec![pipeline];
-    while let Some(at) = stack.pop() {
-        if std::mem::replace(&mut seen[at], true) {
-            continue;
-        }
-        if matches!(located[at], Located::Scope { .. }) {
-            return true;
-        }
-        stack.extend(reads[at].iter().copied());
-    }
-    false
-}
-
 /// The sink consumers of a run's `targets`, which it unplaces when the run unwinds, as
 /// [`Planner`]'s `Drop` unplaces the entries: a run that panics leaves no consumer claiming a
 /// pipeline of a dispatcher that is gone. A run that returns keeps its placements.
@@ -1791,7 +1768,7 @@ type SinkTarget = Arc<crate::interpreter::sinks::SinkConsumer>;
 
 /// A root of the run: the slot of the producer its sink breaker pulls, the `DataSink` the breaker
 /// hands each answer to, and what the planner places in the root's pipeline.
-type RunTarget = (ProducerSlot, Arc<dyn DataSink>, TargetEntry);
+type RunTarget = (ProducerSlot, SinkOutput, TargetEntry);
 
 /// What the planner places in a root's pipeline, so a push that climbs to the root queues there.
 enum TargetEntry {
@@ -3624,7 +3601,7 @@ mod tests {
         let sink = Arc::new(Collected::default());
         let target: RunTarget = (
             Arc::new(RwLock::new(Some(producer))),
-            sink.clone(),
+            sink.clone().into(),
             TargetEntry::Main(placement),
         );
         assert!(matches!(
