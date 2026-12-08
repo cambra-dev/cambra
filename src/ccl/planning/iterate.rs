@@ -330,6 +330,10 @@ fn mark_component_source(
     ctx: &mut PlanningCtx,
     memo: &PredMemo<Type>,
 ) -> Result<(), String> {
+    // A delta's empty puts hold one map value that the writer broadcasts.
+    if is_builtin(component, Builtin::EmptyMapValue) {
+        return Ok(());
+    }
     if let TypedExprNode::Apply { argument, function } = &mut component.node
         && matches!(
             function.node,
@@ -1840,6 +1844,7 @@ mod tests {
                 source: list_123().with_ty(list_ty.clone()),
                 body,
                 fed_back: Vec::new(),
+                delta_keys: Vec::new(),
             }],
             domain: Type::UIntRange(3),
             parameter: None,
