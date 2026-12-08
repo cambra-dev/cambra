@@ -1035,8 +1035,10 @@ beneath a key of its own states the key:
 
 - `MapAggregate` calls `Tile::state_held_complete` on each answer it assembles from the statements
   it keeps.
-- `Lookup`, `MapResultWithSource` and `MapResultToConst` call `Tile::state_held_complete` on each
-  answer.
+- `Lookup`, `MapResultWithSource` and `MapResultToConst` write the values they place beneath their
+  keys through `Tile::replace_values_at`, which states each key whose new value is complete
+  (`Tile::state_held_complete`). A projection that later cuts part of such a key's value takes
+  back the key's statement and states the paths kept beneath it.
 - `Tile::merge` states the rows a merge completes in parts. A merge unites the two sides'
   statements level by level, so it never states a row whose parts each stated only themselves.
   After the union, it adds the held paths at and beneath each outermost key the merged part states
