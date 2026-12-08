@@ -52,10 +52,17 @@
 //! Recovery releases a holder only through the replayed releases of breakers and roots, which reach
 //! it through non-breakers that have read nothing. A non-breaker can also release a region from
 //! state it built on a pull, which recovery does not rebuild: the rows its input deleted
-//! (`DroppedRows`), or a `Converse` group by value. No record holds such a release. In every case
-//! of the recovery test, a breaker's or a root's release covers it, and the test checks that each
-//! recovered holder has released what its gate had passed on. Conjecture: a consumer releases
-//! ranges of keys, which cover the rows a non-breaker released on its own.
+//! (`DroppedRows`), or a `Converse` group by value. No record holds such a release, so a recovered
+//! holder can keep a region its gate passed on before the crash.
+//! `sum([1 for g in groupby(source1(), \x -> x // 2)])`, crashed after its second step over a
+//! committer that makes each step's batch durable, is such a run: the holder beneath the
+//! `Converse` passed on source positions 0 through 2, and the recovered holder has released none
+//! of them. Each release of a `Converse` releases every held input row under a group its consumer
+//! has released, so the recovered `Converse` releases the region again at its first release after
+//! a pull that reads it. Conjecture, from one run outside the test suite: that run answers as one
+//! run and releases every source position. For `DroppedRows`, no argument shows that a breaker's or
+//! a root's release covers the region. In each of its cases in the recovery test one does, and the
+//! test checks that each recovered holder has released what its gate had passed on.
 //!
 //! A holder that only the releases of acknowledging breakers reach has no gate
 //! ([`BreakingProducer::releases_acknowledge`]). Such a breaker's inputs need the release within
@@ -143,7 +150,11 @@
 //! transactions over a held committer ([`CheckpointCommitter::held`]), which commits only at the
 //! crash points the test names and while a writer waits, and with each prefix of the batches not
 //! yet durable kept
-//! (`program_run_tests::a_run_recovered_from_a_checkpoint_answers_as_one_run`).
+//! (`program_run_tests::a_run_recovered_from_a_checkpoint_answers_as_one_run`). That test runs
+//! only programs over a live source, and crashes only where the coordinator steps the run. The
+//! command-line test (`tests/it/durable_cli.rs`) aborts a `cambra --durable` process at any abort
+//! point (`abort_point`, in a build with debug assertions), including inside a loop over a literal
+//! list, and recovers it in a new process.
 //!
 //! A copy runs while no operation on the breaker is in flight and holds the count of them, so no
 //! operation runs between the copy of its releases and of its state ([`Capture`]). A group's copy
@@ -161,7 +172,7 @@
 //!   batches durable slowly grows what each holder keeps instead of slowing the source.
 //! - No record holds a release that a non-breaker decides from state it built on a pull. Where no
 //!   breaker's or root's release covers it, a recovered holder keeps the region until a later
-//!   release does.
+//!   release does: for a `Converse`, its first release after a pull that reads the region.
 //! - A store's drop copies its group without waiting for a member's operations. Where one is in
 //!   flight at that moment, the tokens waiting on the group stay uncovered, and a gate holding a
 //!   release that rests on one holds it for good.
@@ -187,15 +198,9 @@
 //!   outside the program. No observation log records such a reading, and nothing holds the output
 //!   until one does.
 
-// Only tests start a durable run: no command line or server opens a store yet.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "only tests start a durable run until the runtime opens a store"
-    )
-)]
-
+// The abort hook ships only in builds with debug assertions: a release binary carries none.
+#[cfg(debug_assertions)]
+pub(crate) mod abort_point;
 mod capture;
 mod committer;
 mod gate;
@@ -215,8 +220,9 @@ pub(crate) use capture::{Capture, Operation, Recovery, as_issued, begin, current
 pub(crate) use committer::CheckpointCommitter;
 pub(crate) use gate::ReleaseGate;
 pub(crate) use records::{CheckpointError, CheckpointKey};
+pub(crate) use redb_storage::RedbStorage;
 #[cfg(test)]
-pub(crate) use redb_storage::{RedbStorage, TempFile};
+pub(crate) use redb_storage::TempFile;
 
 use crate::interpreter::TileGuard;
 use crate::interpreter::sinks::ProducerSlot;
@@ -483,6 +489,13 @@ impl DurableRun {
                 records.keys().collect::<Vec<_>>()
             )));
         }
+        log::info!(
+            "durable run starts from {} of {} breaker records and {} of {} sink records",
+            breakers.iter().flatten().count(),
+            breakers.len(),
+            roots_written.iter().flatten().count(),
+            roots_written.len()
+        );
         // A fan-out a replayed release reaches marks itself recovered (`FanOutShared::recovered`).
         let recovery = Recovery::enter();
         // Every walk below visits the breakers in the order of the identity walk above, so a
@@ -559,10 +572,20 @@ impl DurableRun {
             walk_roots(roots, &mut |breaker| breaker.recovered()),
             "{complete}"
         );
-        for (root, record) in roots.iter().zip(&roots_written) {
+        for (root_at, (root, record)) in roots.iter().zip(&roots_written).enumerate() {
             let Some(record) = record else {
                 continue;
             };
+            // `tests/it/durable_cli.rs` matches "an earlier run already sent its answer" in this
+            // line to tell a recovered run that prints nothing from one that drops the answer.
+            log::info!(
+                "durable run recovers root {root_at}, whose output {}",
+                if record.sent_terminal {
+                    "an earlier run already sent its answer"
+                } else {
+                    "no earlier run sent its answer"
+                }
+            );
             if !record.released.is_empty() {
                 root_producer(root, &mut |producer| {
                     producer.release(record.released.clone())
@@ -2190,6 +2213,133 @@ mod tests {
             "the second commit releases the input at both: {:?}",
             input_releases()
         );
+    }
+
+    /// Storage that refuses its commits ends a run with no live source with the refusal: a loop,
+    /// whose run goes on with every release held, and a transaction, whose writer waits on a
+    /// commit that never becomes durable.
+    #[rstest::rstest]
+    #[case::a_loop(indoc::indoc! {"
+        total := 0
+        for x in [1, 2, 3]:
+            total += x
+        total
+    "})]
+    #[case::a_transaction(indoc::indoc! {"
+        pool: Mut(Int, Txn) := 100
+        for x in [1, 2, 3]:
+            with begin():
+                pool := pool - x
+        await_final(pool)
+    "})]
+    fn a_refused_commit_ends_a_run_with_no_live_source(#[case] source: &str) {
+        let mut ctx = crate::ccl::context::GlobalContext::default();
+        let loaded = crate::ccl::load::LoadedProgram::test(source);
+        let mut program = crate::ccl::context::compile_program(&mut ctx, &loaded, Box::new(|| {}))
+            .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
+        let committer = Arc::new(CheckpointCommitter::new(Arc::new(FailsCommits)));
+        let ran = crate::interpreter::dispatcher::run_program_durably(
+            &mut program,
+            64,
+            Arc::new(Counting::default()),
+            committer,
+            0,
+            &mut || {},
+        );
+        let Err(refused) = ran else {
+            panic!("a run whose storage refuses its commits ends with an error: {source}");
+        };
+        assert!(
+            refused.to_string().contains("the disk is full"),
+            "the error names the refusal: {refused}"
+        );
+    }
+
+    /// Storage that commits its first `after` commits and fails every later one.
+    struct RefusesAfter {
+        commits: std::sync::atomic::AtomicUsize,
+        after: usize,
+    }
+
+    impl super::committer::CheckpointStorage for RefusesAfter {
+        fn open(
+            &self,
+            _: u64,
+        ) -> Result<std::collections::HashMap<super::CheckpointKey, Vec<u8>>, super::CheckpointError>
+        {
+            Ok(std::collections::HashMap::new())
+        }
+
+        fn commit(&self, _: Vec<super::records::Batch>) -> Result<(), super::CheckpointError> {
+            if self
+                .commits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                < self.after
+            {
+                return Ok(());
+            }
+            Err(super::CheckpointError::Storage("the disk is full".into()))
+        }
+    }
+
+    /// A refusal in the middle of a run ends it, with the refusal or with its answer where the
+    /// run needed no later commit, and never leaves it waiting. Probes each commit count through
+    /// 24 under the workers `CAMBRA_LOCAL_DOP` names.
+    #[rstest::rstest]
+    #[case::two_writers_replying(indoc::indoc! {"
+        out: Feed(_)
+        pool: Mut(Int, Txn) := 100
+        for x in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]:
+            with begin():
+                pool := pool - x
+                out << pool
+        for y in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]:
+            with begin():
+                pool := pool + 10 * y
+                out << pool
+        out
+    "})]
+    #[case::a_loop(indoc::indoc! {"
+        total := 0
+        for x in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]:
+            total += x
+        total
+    "})]
+    fn a_refusal_mid_run_ends_the_run(#[case] source: &'static str) {
+        for after in 0..24 {
+            let (sent, received) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn(move || {
+                    let mut ctx = crate::ccl::context::GlobalContext::default();
+                    let loaded = crate::ccl::load::LoadedProgram::test(source);
+                    let mut program =
+                        crate::ccl::context::compile_program(&mut ctx, &loaded, Box::new(|| {}))
+                            .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
+                    let committer = Arc::new(CheckpointCommitter::new(Arc::new(RefusesAfter {
+                        commits: Default::default(),
+                        after,
+                    })));
+                    let ran = crate::interpreter::dispatcher::run_program_durably(
+                        &mut program,
+                        1,
+                        Arc::new(Counting::default()),
+                        committer,
+                        0,
+                        &mut || {},
+                    );
+                    let _ = sent.send(ran.err().map(|refused| refused.to_string()));
+                })
+                .expect("the run's thread starts");
+            match received.recv_timeout(std::time::Duration::from_secs(60)) {
+                Ok(Some(refused)) => assert!(
+                    refused.contains("the disk is full"),
+                    "the error names the refusal: {refused}"
+                ),
+                Ok(None) => {}
+                Err(_) => panic!("a run refused after {after} commits ends: {source}"),
+            }
+        }
     }
 
     /// A sink that counts the answers it is sent.
