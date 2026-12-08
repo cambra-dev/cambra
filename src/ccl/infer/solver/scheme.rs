@@ -165,75 +165,79 @@ impl PolyScheme {
         cache.param_telescope = Some(telescope.clone());
         cache.use_telescope = Some(telescope.clone());
         cache.definition_site = Some(self.definition_scope.clone());
-        let at = FreshenLevel::At(current_level);
-        let ty = freshen_above(solver, self.level, &self.body, at, &mut cache);
-        let requires: Vec<TraitRequirement> = self
-            .requires
-            .iter()
-            .map(|r| r.map_types(|t| freshen_above(solver, self.level, t, at, &mut cache)))
-            .collect();
-        // A bound can name a parameter nothing freshened yet, which the bound's own
-        // freshening then maps, so the parameters are drained until none is new.
-        let mut bounds = Vec::new();
-        let mut done = std::collections::HashSet::new();
-        loop {
-            let mut pending: Vec<_> = cache
-                .params
-                .values()
-                .filter(|(param, _)| !done.contains(&param.id))
-                .cloned()
-                .collect();
-            if pending.is_empty() {
-                break;
-            }
-            pending.sort_by(|a, b| a.0.cmp(&b.0));
-            for (param, instantiation) in pending {
-                done.insert(param.id);
-                // A family parameter this freshening re-opens carries its bound on its own.
-                if param.arity > 0 {
-                    continue;
-                }
-                if let Some(bound) = &param.bound {
-                    let bound = freshen_above(solver, self.level, bound, at, &mut cache);
-                    bounds.push((instantiation, bound, param.bound_at));
-                }
-            }
-        }
-        // An instantiated family parameter's variable is below its bound at the variable's own
-        // binders ([`FreshenCache::family_params`]).
-        let mut families: Vec<_> = cache.family_params.values().cloned().collect();
-        families.sort_by(|a, b| a.0.cmp(&b.0));
-        for (param, names, var) in families {
-            if let Some(bound) = &param.bound {
-                let fresh = freshen_above(solver, self.level, bound, at, &mut cache);
-                let bound = crate::ccl::subst::family_at_names(solver, &fresh, &names);
-                bounds.push((var, bound, param.bound_at));
-            }
-        }
-        let (ty, requires, bounds) = if cache.binders.is_empty() {
-            (ty, requires, bounds)
-        } else {
-            rename_instance_binders(solver, &cache);
-            let _f = crate::ccl::provenance::copy_frame("infer.instance_binders");
-            let renames: crate::ccl::scope::Renames = cache.binders.clone().into_iter().collect();
-            (
-                instance_type(solver, &ty, &renames),
-                requires
+        let (ty, requires, bounds) =
+            super::constrain::with_deferred_kind_delivery(solver, |solver| {
+                let at = FreshenLevel::At(current_level);
+                let ty = freshen_above(solver, self.level, &self.body, at, &mut cache);
+                let requires: Vec<TraitRequirement> = self
+                    .requires
                     .iter()
-                    .map(|r| instance_requirement(solver, r, &renames))
-                    .collect(),
-                bounds
-                    .iter()
-                    .map(|(v, b, at)| {
-                        (
-                            instance_type(solver, v, &renames),
-                            instance_type(solver, b, &renames),
-                            *at,
-                        )
-                    })
-                    .collect(),
-            )
-        };
+                    .map(|r| r.map_types(|t| freshen_above(solver, self.level, t, at, &mut cache)))
+                    .collect();
+                // A bound can name a parameter nothing freshened yet, which the bound's own
+                // freshening then maps, so the parameters are drained until none is new.
+                let mut bounds = Vec::new();
+                let mut done = std::collections::HashSet::new();
+                loop {
+                    let mut pending: Vec<_> = cache
+                        .params
+                        .values()
+                        .filter(|(param, _)| !done.contains(&param.id))
+                        .cloned()
+                        .collect();
+                    if pending.is_empty() {
+                        break;
+                    }
+                    pending.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (param, instantiation) in pending {
+                        done.insert(param.id);
+                        // A family parameter this freshening re-opens carries its bound on its own.
+                        if param.arity > 0 {
+                            continue;
+                        }
+                        if let Some(bound) = &param.bound {
+                            let bound = freshen_above(solver, self.level, bound, at, &mut cache);
+                            bounds.push((instantiation, bound, param.bound_at));
+                        }
+                    }
+                }
+                // An instantiated family parameter's variable is below its bound at the variable's own
+                // binders ([`FreshenCache::family_params`]).
+                let mut families: Vec<_> = cache.family_params.values().cloned().collect();
+                families.sort_by(|a, b| a.0.cmp(&b.0));
+                for (param, names, var) in families {
+                    if let Some(bound) = &param.bound {
+                        let fresh = freshen_above(solver, self.level, bound, at, &mut cache);
+                        let bound = crate::ccl::subst::family_at_names(solver, &fresh, &names);
+                        bounds.push((var, bound, param.bound_at));
+                    }
+                }
+                if cache.binders.is_empty() {
+                    (ty, requires, bounds)
+                } else {
+                    rename_instance_binders(solver, &cache);
+                    let _f = crate::ccl::provenance::copy_frame("infer.instance_binders");
+                    let renames: crate::ccl::scope::Renames =
+                        cache.binders.clone().into_iter().collect();
+                    (
+                        instance_type(solver, &ty, &renames),
+                        requires
+                            .iter()
+                            .map(|r| instance_requirement(solver, r, &renames))
+                            .collect(),
+                        bounds
+                            .iter()
+                            .map(|(v, b, at)| {
+                                (
+                                    instance_type(solver, v, &renames),
+                                    instance_type(solver, b, &renames),
+                                    *at,
+                                )
+                            })
+                            .collect(),
+                    )
+                }
+            });
         // The instance is the body, each bound with its instantiation, and each requirement.
         #[cfg(debug_assertions)]
         assert_copied_apart_from(solver, self.level, &cache, before, &mut |visit| {
@@ -1399,8 +1403,17 @@ fn copy_var<V: Copied>(
 where
     Rc<SolverVar<V>>: HeldKind,
 {
-    let outermost = !cache.installing;
-    cache.installing = true;
+    if !cache.installing {
+        return super::constrain::with_deferred_kind_delivery(solver, |solver| {
+            cache.installing = true;
+            let copy = copy_var(solver, lim, original, target, cache);
+            while let Some(pending) = cache.deferred_installation.pop_front() {
+                install_held(solver, lim, &pending, target, cache);
+            }
+            cache.installing = false;
+            copy
+        });
+    }
     let ahead = cache.pending_installation.len();
     let copy = mint_copy(solver, lim, original, target, cache);
     // The holder is registered before any of its fixed-field dependencies' records may reach
@@ -1414,12 +1427,6 @@ where
         cache
             .deferred_installation
             .push_back(original.clone().into_held());
-    }
-    if outermost {
-        while let Some(pending) = cache.deferred_installation.pop_front() {
-            install_held(solver, lim, &pending, target, cache);
-        }
-        cache.installing = false;
     }
     copy
 }
@@ -2318,8 +2325,8 @@ impl Copied for Type {
         cache: &mut FreshenCache,
     ) -> crate::ccl::infer_var::TypeVarFixed {
         debug_assert!(
-            original.fun_kind().level(solver) > lim,
-            "a quantified type variable's own funkind is quantified at the same cutoff"
+            original.fun_kind().level(solver) <= original.level(solver),
+            "a type variable's funkind is available at its level"
         );
         // Each field of the original, and what the copy makes of it.
         let crate::ccl::infer_var::InferVarFields {
@@ -2335,8 +2342,7 @@ impl Copied for Type {
             opaque: (),
             // Freshened in `copy_recorded`, lower, upper and type kinds.
             bounds: (),
-            // A copy of the original's funkind variable, minted below and recorded on in
-            // `copy_recorded`.
+            // The original's funkind variable, copied below when it is above the cutoff.
             fun_kind: (),
             // Freshened, each obligation's frames copied (`freshen_watches`).
             watches: (),
@@ -2353,11 +2359,9 @@ impl Copied for Type {
             // `copy_recorded`, and the copy is checked afresh.
             barrier: (),
         } = original.fields(solver);
-        // **The copy stands over a copy of the original's kind**, registered in the same cache
-        // as the bounds. A variable's kind carries the edges to the kinds of the function types
-        // that reached it; over a kind the cache does not know, the copied bounds arrive spelled
-        // in *their* copies' binders with nothing relating those to the copy's own, and a Σ then
-        // materializes declaring one name and referencing another.
+        // Freshen the kind through the same cache as the bounds, so both retain their witness
+        // correspondences. A type and its suspension share one kind. Lowering one of the type
+        // variables into a monomorphic binding can leave that kind below the copy's cutoff.
         let fun_kind = mint_dependency(solver, lim, original.fun_kind(), target, cache);
         // A barrier variable's copy is one, standing under the copies of its opaque binders: an
         // instance binds its own copy of each binder its definition binds. The copied telescope
