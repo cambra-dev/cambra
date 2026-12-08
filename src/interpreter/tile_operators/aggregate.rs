@@ -572,7 +572,7 @@ impl BreakingProducer for ExtractAggregateProducer {
 
 /// Extracts terminal results beneath a chain of collection levels.
 ///
-/// Preserves the enclosing levels and removes innermost keys whose aggregation is not terminal.
+/// Preserves the enclosing levels. Its input, a `MapAggregate`, holds only terminal accumulators.
 /// See `src/interpreter/design-operators.md`, "Aggregation and extraction".
 pub struct MapExtractAggregate {
     input: Arc<dyn TileOperator>,
@@ -693,7 +693,7 @@ impl TileProducer for MapExtractAggregateProducer {
             "MapExtractAggregate reads only terminal accumulators: {terminal:?}"
         );
         *slot = self.kind.extract(*accumulator);
-        // Extracted collections are a column over the groups kept, so their statements name
+        // Extracted collections are a column over the groups held, so their statements name
         // only those paths. The input's enclosing completion statements remain unchanged.
         let values = CurryLevel::new(self.input.tiling().levels());
         let keys = CurryLevel::new(self.input.tiling().levels() - 1);
@@ -1162,22 +1162,22 @@ impl MapAggregateState {
         // Sorted so the outermost column stays ordered and a parent's children sit
         // contiguously, which is what rebuilding the offsets assumes.
         entries.sort_by(|a, b| compare_paths(a.0, b.0));
-        // A Sole group can be present before its member arrives. An empty accumulator
-        // contributes no value row, so it cannot contribute a key or terminal flag either.
         // A group still folding holds no decided value, so the output holds it back until the
-        // input's statements close it, and every accumulator the output holds is terminal.
+        // input's statements close it, and every accumulator the output holds is terminal. A Sole
+        // group can be present before its member arrives; an empty accumulator contributes no
+        // value row, so it contributes no key or terminal flag either. A closed extremum group
+        // with no element has no value.
         entries.retain(|(path, acc)| {
             if kind.is_partial() && acc.rows() == 0 {
                 return false;
             }
-            let closed = complete.contains_path(path);
-            if kind.awaits_first_element(acc) {
-                if closed {
-                    kind.no_value_of_nothing();
-                }
+            if !complete.contains_path(path) {
                 return false;
             }
-            closed
+            if kind.awaits_first_element(acc) {
+                kind.no_value_of_nothing();
+            }
+            true
         });
 
         let terminal = vec![true; entries.len()];
@@ -1451,7 +1451,7 @@ impl Breaker for MapAggregateProducer {
     /// Every input pipeline is closed and every claim is integrated, so no element reaches a
     /// group any more: every group is complete, whatever the answers stated of it. An answer
     /// beneath the groups' keys states only the members it reached, so without this a group
-    /// whose last statement was partial would stay open, held back as undecided above.
+    /// whose last statement was partial would stay open, and the output would hold it back.
     fn finish(&self, _: InputId, pushes: &mut Pushes<'_>) {
         debug_assert!(
             self.obsolete_guard().is_universal() || self.input.obsolete_guard().is_universal(),
@@ -1488,9 +1488,8 @@ impl Breaker for MapAggregateProducer {
 
 impl BreakingProducer for MapAggregateProducer {
     /// The guard of the output the accumulators build; empty before the first consume. The output
-    /// holds only groups whose accumulator is terminal, so a group still folding is named once its
-    /// input is complete, and a reader that read the output before reads it again then
-    /// (`Pushes::push_final` pushes each region once).
+    /// holds only groups whose accumulator is terminal, so a group still folding is named once the
+    /// input's statements close it (`Stated::settled`).
     fn complete(&self) -> TileGuard {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         match &state.stated {
@@ -1501,18 +1500,26 @@ impl BreakingProducer for MapAggregateProducer {
         }
     }
 
-    /// Cut at the groups the accumulators hold.
+    /// Cut at the groups the output holds: the closed ones.
     fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        if state.accumulators.len() + state.keys_with_nothing_beneath.len() <= rows {
+        let Some(stated) = &state.stated else {
+            return vec![guard.clone()];
+        };
+        let held: Vec<&Vec<Value>> = state
+            .accumulators
+            .iter()
+            .filter(|(path, acc)| {
+                stated.complete.contains_path(path) && !state.kind.awaits_first_element(acc.tile())
+            })
+            .map(|(path, _)| path)
+            .collect();
+        if held.len() + state.keys_with_nothing_beneath.len() <= rows {
             return vec![guard.clone()];
         }
         // Only outer keys determine the cuts. Several nested groups can share one outer key.
-        let outer: HashSet<&Value> = state
-            .accumulators
-            .iter()
-            .filter(|(_, acc)| !state.kind.awaits_first_element(acc.tile()))
-            .map(|(path, _)| path)
+        let outer: HashSet<&Value> = held
+            .into_iter()
             .chain(&state.keys_with_nothing_beneath)
             .map(|path| &path[0])
             .collect();
@@ -1523,7 +1530,9 @@ impl BreakingProducer for MapAggregateProducer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::interpreter::tile_operators::test_helpers::{QuietSpy, ReleaseSpy};
+    use crate::interpreter::tile_operators::test_helpers::{
+        QuietSpy, ReleaseSpy, ScriptedProducer,
+    };
     use crate::interpreter::tiling::KeysFollow;
     use crate::interpreter::{BaseType, Extent, Predicate, Tile};
     fn int_function(domain: Vec<u64>, values: Vec<i64>) -> Tile {
@@ -1997,26 +2006,30 @@ mod tests {
 
     /// An input holding the group `[0, 2, 1]` under an open outer key, the order `Tile::merge`
     /// gives two interleaving deliveries. The first consume sums 330 and releases what it read,
-    /// so a second consume adds nothing.
+    /// so a second consume adds nothing, and the sum the output holds once the input closes the
+    /// group is 330.
     #[test]
     fn a_sum_over_a_group_held_out_of_order_counts_each_element_once() {
         let uint = || Extent::Base(BaseType::UInt);
         let int = || Extent::Base(BaseType::Int);
         let in_tiling =
             Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
-        let tile = Tile::data_function(
-            Tile::from_uints(vec![0]),
-            Box::new(Tile::grouped(
-                vec![0],
-                Tile::from_uints(vec![0, 2, 1]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 120, 110]))),
+        // The group under key 0, which the input states complete beneath that key or not.
+        let group = |closed: Predicate| {
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(vec![0, 2, 1]),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 120, 110]))),
+                    closed,
+                    BitSet::new(),
+                )),
                 Predicate::False,
                 BitSet::new(),
-            )),
-            Predicate::False,
-            BitSet::new(),
-        );
-        let (spy, _) = QuietSpy::new(tile, in_tiling.clone());
+            )
+        };
+        let (input, script) = ScriptedProducer::new(group(Predicate::False), in_tiling.clone());
         let out_tiling = Tiling::data_function(
             uint(),
             Tiling::Aggregation {
@@ -2026,20 +2039,23 @@ mod tests {
         );
         let producer = MapAggregateProducer::new(
             ProducerBase::unowned(MapAggregateProducer::alloc_id(), &out_tiling),
-            Box::new(spy),
+            Box::new(input),
             AggregateKind::Sum,
         );
         producer.begin_run();
         producer.consume_in_pipeline(InputId::ONLY, in_tiling.universal_guard());
         producer.consume_in_pipeline(InputId::ONLY, in_tiling.universal_guard());
-        // The group is still open, so the output holds it back: the accumulator is read from the
-        // producer's state.
-        let state = producer
-            .state
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        *script.write().unwrap_or_else(PoisonError::into_inner) = group(Predicate::qualified(
+            Predicate::point(Value::UInt(0)),
+            Predicate::True,
+        ));
+        producer.consume_in_pipeline(InputId::ONLY, in_tiling.universal_guard());
+        let sums = producer.get(out_tiling.universal_guard());
+        let Tile::Aggregation { accumulator, .. } = sums.values_at(CurryLevel::new(1)) else {
+            panic!("the fold sits beneath one level, got {sums:?}")
+        };
         assert_eq!(
-            *state.accumulators[&vec![Value::UInt(0)]].tile(),
+            **accumulator,
             Tile::Scalar(ColumnValue::Ints(vec![330])),
             "each element counted once"
         );
@@ -2241,37 +2257,14 @@ mod tests {
         );
     }
 
-    /// A key above the groups with nothing beneath it maps to the empty collection, so the
-    /// output keeps it, after the consume that delivers it and after later ones. Outer key 0
-    /// holds no group and outer key 1 holds the group `(1, 0) -> [10, 20]`, which no statement
-    /// closes, so the output holds key 1 back while its group folds.
-    #[test]
-    fn map_aggregate_keeps_a_key_with_nothing_beneath() {
+    /// `K ⤇ J ⤇ L ⤇ Int`, keyed by `uint`s, folded with `Sum` over `L`, and the output's tiling.
+    fn three_level_sums() -> (Tiling, Tiling) {
         let uint = || Extent::Base(BaseType::UInt);
         let int = || Extent::Base(BaseType::Int);
         let in_tiling = Tiling::data_function(
             uint(),
             Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int()))),
         );
-        let tile = Tile::data_function(
-            Tile::from_uints(vec![0, 1]),
-            Box::new(Tile::grouped(
-                vec![0, 0],
-                Tile::from_uints(vec![0]),
-                Box::new(Tile::grouped(
-                    vec![0],
-                    Tile::from_uints(vec![0, 1]),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
-                    Predicate::False,
-                    BitSet::new(),
-                )),
-                Predicate::False,
-                BitSet::new(),
-            )),
-            Predicate::False,
-            BitSet::new(),
-        );
-        let (spy, _released) = QuietSpy::new(tile, in_tiling.clone());
         let out_tiling = Tiling::data_function(
             uint(),
             Tiling::data_function(
@@ -2282,12 +2275,54 @@ mod tests {
                 },
             ),
         );
+        (in_tiling, out_tiling)
+    }
+
+    /// A map aggregate summing `L` over a scripted input, and the input's script.
+    fn summing(
+        tile: Tile,
+        in_tiling: &Tiling,
+        out_tiling: &Tiling,
+    ) -> (MapAggregateProducer, Arc<RwLock<Tile>>) {
+        let (input, script) = ScriptedProducer::new(tile, in_tiling.clone());
         let producer = MapAggregateProducer::new(
-            ProducerBase::unowned(MapAggregateProducer::alloc_id(), &out_tiling),
-            Box::new(spy),
+            ProducerBase::unowned(MapAggregateProducer::alloc_id(), out_tiling),
+            Box::new(input),
             AggregateKind::Sum,
         );
         producer.begin_run();
+        (producer, script)
+    }
+
+    /// A key above the groups with nothing beneath it maps to the empty collection, so the
+    /// output keeps it, after the consume that delivers it and after later ones. Outer key 0
+    /// holds no group and outer key 1 holds the group `(1, 0) -> [10, 20]`. The output holds key 1
+    /// back while its group folds, and holds it with its group once the input closes the group.
+    #[test]
+    fn map_aggregate_keeps_a_key_with_nothing_beneath() {
+        let (in_tiling, out_tiling) = three_level_sums();
+        // Group `(1, 0)` is closed where `closed` names `J` key 0 beneath `K` key 1.
+        let input = |closed: Predicate| {
+            Tile::data_function(
+                Tile::from_uints(vec![0, 1]),
+                Box::new(Tile::grouped(
+                    vec![0, 0],
+                    Tile::from_uints(vec![0]),
+                    Box::new(Tile::grouped(
+                        vec![0],
+                        Tile::from_uints(vec![0, 1]),
+                        Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+                        Predicate::False,
+                        BitSet::new(),
+                    )),
+                    closed,
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let (producer, script) = summing(input(Predicate::False), &in_tiling, &out_tiling);
         for consume in ["first", "second"] {
             producer.consume_in_pipeline(InputId::ONLY, in_tiling.universal_guard());
             let out = producer.get(out_tiling.universal_guard());
@@ -2302,6 +2337,85 @@ mod tests {
             let groups = out.values_at(CurryLevel::new(1));
             assert_eq!(groups.row_run(0), (0, 0), "key 0 holds nothing: {out:?}");
         }
+        *script.write().unwrap_or_else(PoisonError::into_inner) = input(Predicate::qualified(
+            Predicate::point(Value::UInt(1)),
+            Predicate::point(Value::UInt(0)),
+        ));
+        producer.consume_in_pipeline(InputId::ONLY, in_tiling.universal_guard());
+        let out = producer.get(out_tiling.universal_guard());
+        let Tile::DataFunction { domain, .. } = &out else {
+            panic!("the output is a collection, got {out:?}")
+        };
+        assert_eq!(
+            domain.as_ref(),
+            &Tile::from_uints(vec![0, 1]),
+            "both outer keys stand once group (1, 0) closes: {out:?}"
+        );
+        let groups = out.values_at(CurryLevel::new(1));
+        assert_eq!(groups.row_run(0), (0, 0), "key 0 holds nothing: {out:?}");
+        assert_eq!(groups.row_run(1), (0, 1), "key 1 holds its group: {out:?}");
+    }
+
+    /// Outer key 0 holds the closed group `(0, 1)` and the group `(0, 0)` still folding. Once a
+    /// reader releases `(0, 1)`, key 0 holds nothing the output may show, so the output answers
+    /// it as a key with nothing beneath, and states nothing of it.
+    #[test]
+    fn a_key_whose_closed_group_is_released_stands_with_nothing_beneath() {
+        let (in_tiling, out_tiling) = three_level_sums();
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::from_uints(vec![0, 1]),
+                Box::new(Tile::grouped(
+                    vec![0, 1],
+                    Tile::from_uints(vec![0, 0]),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+                    Predicate::False,
+                    BitSet::new(),
+                )),
+                Predicate::qualified(
+                    Predicate::point(Value::UInt(0)),
+                    Predicate::point(Value::UInt(1)),
+                ),
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let (producer, _) = summing(tile, &in_tiling, &out_tiling);
+        producer.consume_in_pipeline(InputId::ONLY, in_tiling.universal_guard());
+        let first = producer.get(out_tiling.universal_guard());
+        assert_eq!(
+            first.paths_at(CurryLevel::new(1)),
+            vec![vec![Value::UInt(0), Value::UInt(1)]],
+            "only the closed group is held: {first:?}"
+        );
+        producer.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::qualified(
+                Predicate::point(Value::UInt(0)),
+                Predicate::point(Value::UInt(1)),
+            ))),
+        ))));
+        let after = producer.get(out_tiling.universal_guard());
+        let Tile::DataFunction {
+            domain,
+            domain_predicate,
+            ..
+        } = &after
+        else {
+            panic!("the output is a collection, got {after:?}")
+        };
+        assert_eq!(domain.as_ref(), &Tile::from_uints(vec![0]), "{after:?}");
+        assert_eq!(
+            after.values_at(CurryLevel::new(1)).row_run(0),
+            (0, 0),
+            "key 0 holds nothing the output may show: {after:?}"
+        );
+        assert!(
+            !domain_predicate.contains(&Value::UInt(0)),
+            "group (0, 0) still folds: {after:?}"
+        );
     }
 }
 
@@ -2998,8 +3112,8 @@ mod map_aggregate_projection_tests {
                 Predicate::False,
                 BitSet::new(),
             )),
-            // Group 1 is closed, so the output holds it. Group 0 is not.
-            Predicate::point(Value::UInt(1)),
+            // Both groups are closed, so only the missing member keeps group 0 out.
+            Predicate::True,
             BitSet::new(),
         );
         let mut state = MapAggregateState::new(AggregateKind::Sole);
@@ -3430,12 +3544,11 @@ mod map_extract_aggregate_projection_tests {
         );
     }
 
-    /// Group 2 is still open, so the map aggregate holds it back, and the statement, the input's,
-    /// does not name it. Group 3 is finished and emitted though the input has not stated it
-    /// settled. A consumer releases what the tile holds and states complete, which does not reach
-    /// group 2.
+    /// The extraction keeps the input's statement and forwards a release of what it emitted to
+    /// the input. Group 3 is finished and emitted though the input has not stated it settled. The
+    /// map aggregate holds group 2 back, so neither the answer nor the release names it.
     #[test]
-    fn an_open_group_is_not_emitted_stated_complete_or_released() {
+    fn a_release_of_the_extracted_groups_reaches_the_input() {
         let (mut extract, _) = finished_sums();
         let tile = extract.read_in_pipeline(extract.tiling().universal_guard());
         let Tile::DataFunction {
@@ -4601,7 +4714,9 @@ mod map_aggregate_consuming_tests {
     }
 
     /// Groups stated open fold into their accumulators and are not terminal, so the offer holds
-    /// none of them and states no key complete.
+    /// none of them and states no key complete. A reader releases what the offer's guard names,
+    /// which reaches no open group: each keeps its accumulator, and the input releases no key
+    /// whole.
     #[test]
     fn open_groups_are_folded_and_held_back() {
         let consuming = sums_over_input(Box::new(NestedInput::open_over(&source(0..6))));
@@ -4620,6 +4735,16 @@ mod map_aggregate_consuming_tests {
         };
         assert!(domain_predicate.is_false(), "{offer:?}");
         assert_eq!(held(&consuming), sums_of(0..6));
+        let named = offer.to_guard();
+        assert!(named.whole_keys().is_false(), "{named:?}");
+        consuming.release(named);
+        assert_eq!(held(&consuming), sums_of(0..6));
+        // The consume released the elements it folded beneath each open key, and no key whole.
+        let released = consuming.input.obsolete_guard().whole_keys();
+        assert!(
+            released.is_false(),
+            "no open group is released whole: {released:?}"
+        );
     }
 
     /// A map aggregate over a memo consumes the final guard of the memo.
