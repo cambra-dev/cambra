@@ -18,8 +18,8 @@ use crate::ccl::provenance;
 use crate::ccl::provenance::NodeId;
 use crate::ccl::symbolic::symbolic;
 use crate::ccl::{
-    AggregateKind, Aggregation, BaseType, BindingTransparency, Builtin, Expr, FieldKey, Level,
-    Name, Type, TypedBinding, TypedExpr, TypedExprNode,
+    AggregateKind, Aggregation, BaseType, BindingTransparency, Builtin, Contribution, Expr,
+    FieldKey, Level, Name, Type, TypedBinding, TypedExpr, TypedExprNode,
 };
 
 use super::emit::{
@@ -1125,10 +1125,10 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
             check_unbox(&expr.ty, &label, ctx);
             expr.ty.clone()
         }
-        // A keyed fold is minted by planning with a type stamped by hand
-        // (`crate::ccl::planning::keyed_fold`), so its rule is checked rather than trusted.
-        TypedExprNode::Builtin(Builtin::KeyedFold(fold)) => {
-            check_keyed_fold(*fold, &expr.ty, &label, ctx);
+        // A keyed aggregate is minted by planning with a type stamped by hand
+        // (`crate::ccl::planning::keyed_aggregate`), so its rule is checked rather than trusted.
+        TypedExprNode::Builtin(Builtin::KeyedAggregate(fold)) => {
+            check_keyed_aggregate(*fold, &expr.ty, &label, ctx);
             expr.ty.clone()
         }
 
@@ -1676,11 +1676,12 @@ fn check_unbox(ty: &Type, label: &str, ctx: &mut CheckCtx) {
     let _ = ctx.require_sub(&recorded, &expected, &at);
 }
 
-/// The rule for [`Builtin::KeyedFold`]: `(𝐷 ⤇ (𝐾, 𝐶)) ⇒ (𝐾′ ⤇ 𝑅)`. `𝐾′` is `𝐾` refined to the keys
-/// the groups have, and `𝑅` is what the fold's kind folds a value `𝑉` to: `Int` for `sum`,
-/// `Unit` for `drain`, and `𝑉` itself otherwise. The contribution `𝐶` is `𝑉`, or with `filtered`
-/// the option ``{`none | `some{𝑉}}``. Recorded into `ctx.errors`, as `require_sub` records.
-fn check_keyed_fold(fold: Aggregation, ty: &Type, label: &str, ctx: &mut CheckCtx) {
+/// The rule for [`Builtin::KeyedAggregate`]: `(𝐷 ⤇ (𝐾, 𝐶)) ⇒ (𝐾′ ⤇ 𝑅)`. `𝐾′` is `𝐾` refined to
+/// the keys the groups have, and `𝑅` is what the fold's kind folds a value `𝑉` to: `Int` for
+/// `sum`, `Unit` for `drain`, and `𝑉` itself otherwise. The contribution `𝐶` is `𝑉`, or with
+/// [`Contribution::Optional`] the option ``{`none | `some{𝑉}}``. Recorded into `ctx.errors`, as
+/// `require_sub` records.
+fn check_keyed_aggregate(fold: Aggregation, ty: &Type, label: &str, ctx: &mut CheckCtx) {
     let parts = (|| {
         let row = ty.domain()?.peel_refinements().codomain()?;
         let Type::Tuple(pair) = row.peel_refinements() else {
@@ -1689,9 +1690,9 @@ fn check_keyed_fold(fold: Aggregation, ty: &Type, label: &str, ctx: &mut CheckCt
         let [key, contribution] = pair.as_slice() else {
             return None;
         };
-        let value = match fold.filtered {
-            false => contribution.clone(),
-            true => {
+        let value = match fold.contribution {
+            Contribution::Value => contribution.clone(),
+            Contribution::Optional => {
                 let Type::Variant(arms, _) = contribution.peel_refinements() else {
                     return None;
                 };
@@ -1718,16 +1719,17 @@ fn check_keyed_fold(fold: Aggregation, ty: &Type, label: &str, ctx: &mut CheckCt
             found: Box::new(ty.clone()),
             expected: None,
             ctx: format!(
-                "{label}: a keyed fold takes a collection of (key, contribution) pairs to a \
+                "{label}: a keyed aggregate takes a collection of (key, contribution) pairs to a \
                  collection keyed by the groups"
             ),
         });
         ctx.errors.push(error);
         return;
     };
-    let at = || format!("{label}: a keyed fold's groups are the keys its rows carry");
+    let at = || format!("{label}: a keyed aggregate's groups are the keys its rows carry");
     let _ = ctx.require_sub(&groups, &key, &at);
-    let at = || format!("{label}: a keyed fold yields what its kind folds a group's values to");
+    let at =
+        || format!("{label}: a keyed aggregate yields what its kind folds a group's values to");
     // Both directions: the result is the fold's own value, not a sub- or supertype.
     let _ = ctx.require_sub(&folded, &recorded, &at);
     let _ = ctx.require_sub(&recorded, &folded, &at);

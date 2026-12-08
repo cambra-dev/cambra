@@ -14,7 +14,7 @@ use super::*;
 use crate::interpreter::nest_levels;
 use crate::interpreter::operator_graph::value;
 use crate::{
-    ccl::{AggregateKind, Aggregation, FieldKey, V_SOME},
+    ccl::{AggregateKind, Aggregation, Contribution, FieldKey, V_SOME},
     interpreter::{Consumer, Projection, SubscribeContext, Value, tuple_field},
 };
 
@@ -871,9 +871,10 @@ enum Grouping {
     ByPath,
     /// The row's enclosing path followed by the key the row carries, beneath any number of
     /// enclosing levels: each row is a pair of a key and a contribution,
-    /// `𝑃₁ ⤇ … ⤇ (𝐷 ⤇ (𝐾, 𝐶))` to `𝑃₁ ⤇ … ⤇ (𝐾 ⤇ Aggregation)`. With `filtered`, `𝐶` is an option
-    /// and only its `some` payloads fold; a `none` row still makes its key a group.
-    ByKey { filtered: bool },
+    /// `𝑃₁ ⤇ … ⤇ (𝐷 ⤇ (𝐾, 𝐶))` to `𝑃₁ ⤇ … ⤇ (𝐾 ⤇ Aggregation)`. With
+    /// [`Contribution::Optional`], `𝐶` is an option and only its `some` payloads fold; a `none` row
+    /// still makes its key a group.
+    ByKey { contribution: Contribution },
 }
 
 impl MapAggregate {
@@ -911,7 +912,7 @@ impl MapAggregate {
     /// beneath its enclosing path.
     ///
     /// Panics unless `input` is a collection, beneath any number of enclosing collections, of
-    /// pairs whose contribution `fold.kind` folds, an option where `fold.filtered`.
+    /// pairs whose contribution `fold.kind` folds, read as `fold.contribution` says.
     pub fn by_key(input: Arc<dyn TileOperator>, fold: Aggregation) -> Self {
         let tiling = keyed_tiling(input.tiling(), fold);
         Self {
@@ -919,7 +920,7 @@ impl MapAggregate {
             input,
             kind: fold.kind,
             grouping: Grouping::ByKey {
-                filtered: fold.filtered,
+                contribution: fold.contribution,
             },
         }
     }
@@ -947,13 +948,15 @@ fn keyed_tiling(input: &Tiling, fold: Aggregation) -> Tiling {
             })
             .clone()
     };
-    let values = match (fold.filtered, field(1)) {
-        (false, values) => values,
-        (true, Tiling::Union(arms)) => arms
+    let values = match (fold.contribution, field(1)) {
+        (Contribution::Value, values) => values,
+        (Contribution::Optional, Tiling::Union(arms)) => arms
             .get(&FieldKey::Name(V_SOME))
             .unwrap_or_else(|| panic!("an optional contribution has a `some` arm: {codomain}"))
             .clone(),
-        (true, other) => panic!("an optional contribution is a union, got {other}"),
+        (Contribution::Optional, other) => {
+            panic!("an optional contribution is a union, got {other}")
+        }
     };
     let accumulator = fold
         .kind
@@ -1233,10 +1236,10 @@ impl MapAggregateState {
         };
         match self.grouping {
             Grouping::ByPath => self.fold_by_path(input_tile, depth, &output_tiling, obsolete),
-            Grouping::ByKey { filtered } => self.fold_by_key(
+            Grouping::ByKey { contribution } => self.fold_by_key(
                 input_tile,
                 depth,
-                filtered,
+                contribution,
                 &output_tiling,
                 obsolete,
                 released,
@@ -1307,13 +1310,13 @@ impl MapAggregateState {
     }
 
     /// Fold each row of `input_tile`'s folded collection into the group of its key beneath its
-    /// enclosing path. A row contributes its value, or with `filtered` its `some` payload. A row
-    /// of a released group is skipped.
+    /// enclosing path. A row contributes its value, or with [`Contribution::Optional`] its `some`
+    /// payload. A row of a released group is skipped.
     fn fold_by_key(
         &mut self,
         input_tile: &Tile,
         depth: usize,
-        filtered: bool,
+        contribution: Contribution,
         output_tiling: &Tiling,
         obsolete: &TileGuard,
         released: Option<&TileGuard>,
@@ -1330,11 +1333,12 @@ impl MapAggregateState {
         let Tile::Record { fields, .. } = codomain.as_ref() else {
             panic!("a fold by key's rows are (key, contribution) pairs, got {codomain:?}")
         };
-        // The contributions' column, and with `filtered` its `some` arm and the rows it holds.
+        // The contributions' column, and for an optional contribution its `some` arm and the rows
+        // it holds.
         let column = &fields[&tuple_field(1)];
-        let (values, some_rows): (&Tile, Option<&[usize]>) = match filtered {
-            false => (column, None),
-            true => {
+        let (values, some_rows): (&Tile, Option<&[usize]>) = match contribution {
+            Contribution::Value => (column, None),
+            Contribution::Optional => {
                 let Tile::Union(arms) = column else {
                     panic!("an optional contribution is a union, got {column:?}")
                 };
@@ -3277,7 +3281,7 @@ mod by_key_tests {
 
     const SUM: Aggregation = Aggregation {
         kind: AggregateKind::Sum,
-        filtered: false,
+        contribution: Contribution::Value,
     };
 
     /// A map aggregate by key over a scripted input of tiling `in_tiling`, and the input's
@@ -3294,7 +3298,7 @@ mod by_key_tests {
             Box::new(input),
             fold.kind,
             Grouping::ByKey {
-                filtered: fold.filtered,
+                contribution: fold.contribution,
             },
         );
         producer.begin_run();
@@ -3362,7 +3366,7 @@ mod by_key_tests {
         let in_tiling = Tiling::data_function(uint(), pair_tiling(option_tiling()));
         let fold = Aggregation {
             kind: AggregateKind::Sum,
-            filtered: true,
+            contribution: Contribution::Optional,
         };
         let (producer, out_tiling, _) = keyed(rows, in_tiling.clone(), fold);
         producer.consume_in_pipeline(InputId::ONLY, in_tiling.universal_guard());

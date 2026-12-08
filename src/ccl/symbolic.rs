@@ -13,8 +13,9 @@
 use crate::ccl::module_type::AliasType;
 use crate::ccl::ty::RenderCtx;
 use crate::ccl::{
-    ArithmeticKind, BinOpKind, BindingTransparency, Branch, Builtin, Expr, Lit, LogicKind, Type,
-    TypedExprNode, UnaryOpKind, ccl_utils::is_trivially_true_predicate, source_projection_label,
+    ArithmeticKind, BinOpKind, BindingTransparency, Branch, Builtin, Contribution, Expr, Lit,
+    LogicKind, Type, TypedExprNode, UnaryOpKind, ccl_utils::is_trivially_true_predicate,
+    source_projection_label,
 };
 
 // ---------------------------------------------------------------------------
@@ -441,12 +442,11 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
             (Precedence::Atom, format!("variant_wrap(`{tag})"))
         }
 
-        TypedExprNode::Builtin(Builtin::KeyedFold(fold)) => {
+        TypedExprNode::Builtin(Builtin::KeyedAggregate(fold)) => {
             let kind = Builtin::for_aggregate(fold.kind).name();
-            let flags = if fold.filtered {
-                "keyed, filtered"
-            } else {
-                "keyed"
+            let flags = match fold.contribution {
+                Contribution::Value => "keyed",
+                Contribution::Optional => "keyed, filtered",
             };
             (Precedence::Atom, format!("{kind}{{{flags}}}"))
         }

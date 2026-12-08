@@ -43,7 +43,7 @@ mod correlated;
 mod groupby;
 mod iterate;
 mod join;
-mod keyed_fold;
+mod keyed_aggregate;
 mod loops;
 mod per_group_filter;
 mod predicates;
@@ -237,7 +237,7 @@ pub(super) enum PlanningPhase {
     /// reduction of a marker-free subtree fire here.
     Cleanup,
     /// Fold each group-by's aggregation from the rows into the groups their keys name
-    /// ([`keyed_fold::fold_group_bys`]). It runs last, on the chain the group-by rewrite and
+    /// ([`keyed_aggregate::fold_group_bys`]). It runs last, on the chain the group-by rewrite and
     /// `simplify` leave, and reads the steps between the group-by and the aggregation as they
     /// are spelled there.
     FoldGroupBys,
@@ -352,7 +352,7 @@ fn run_phases(
                 per_group_filter::insert_per_group_filters(&mut term, ctx)?;
                 per_group_filter::reject_unmaterialized_narrowings(&term)?;
             }
-            PlanningPhase::FoldGroupBys => keyed_fold::fold_group_bys(&mut term),
+            PlanningPhase::FoldGroupBys => keyed_aggregate::fold_group_bys(&mut term),
         }
     }
     Ok(term)

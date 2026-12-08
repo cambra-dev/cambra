@@ -1081,7 +1081,7 @@ fn builtin_preserves_domain(builtin: &Builtin) -> bool {
         | Builtin::Min
         | Builtin::Drain
         | Builtin::Sole
-        | Builtin::KeyedFold(_)
+        | Builtin::KeyedAggregate(_)
         | Builtin::FinalOrDefault
         | Builtin::GetPrevSeq
         | Builtin::GetPrevTxn

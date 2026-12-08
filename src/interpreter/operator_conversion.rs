@@ -2636,12 +2636,12 @@ fn convert_impl_inner(
         // value-level inert.
         TypedExprNode::Cast { value, .. } => convert_impl(value, input, ctx),
 
-        // A keyed fold folds each row into the group its key names, and the groups' values are
+        // A keyed aggregate folds each row into the group its key names, and the groups' values are
         // extracted as a group-by's per-group aggregation's are. Its rows are closed, as an
         // applied `converse`'s are, so under an input the collection of groups is applied to
         // each input value, as a function is.
         TypedExprNode::Apply { argument, function }
-            if let Some(Builtin::KeyedFold(fold)) = as_builtin(function) =>
+            if let Some(Builtin::KeyedAggregate(fold)) = as_builtin(function) =>
         {
             let rows = convert_impl(argument, None, ctx)?;
             let groups = Arc::new(MapAggregate::by_key(rows, fold));
@@ -3292,9 +3292,9 @@ fn convert_impl_inner(
                 b if let Some(op) = builtin_to_unaryop(b.clone()) => {
                     apply_unaryop(input, op, ctx.level())
                 }
-                // Composed, a keyed fold folds the rows beneath each enclosing path: the levels
-                // above the rows are the input's.
-                Builtin::KeyedFold(fold) => Ok(Arc::new(MapExtractAggregate::new(
+                // Composed, a keyed aggregate folds the rows beneath each enclosing path: the
+                // levels above the rows are the input's.
+                Builtin::KeyedAggregate(fold) => Ok(Arc::new(MapExtractAggregate::new(
                     Arc::new(MapAggregate::by_key(input, *fold)),
                     fold.kind,
                 ))),

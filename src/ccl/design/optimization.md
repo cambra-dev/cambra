@@ -636,7 +636,7 @@ performs its narrowing.
 
 ### A group-by's aggregation folds the rows
 
-`keyed_fold::fold_group_bys`, the last planning phase, folds a group-by's aggregation from the
+`keyed_aggregate::fold_group_bys`, the last planning phase, folds a group-by's aggregation from the
 rows into the groups their keys name, without building the groups:
 
 ```text
@@ -645,10 +645,10 @@ rows into the groups their keys name, without building the groups:
 ```
 
 Over a let-bound collection `𝐶`, the keys are `𝐶 ≫ 𝑘` and the rows `𝐶 ≫ (𝑘, 𝑐) ▷ zip`, with no
-`iterate`. `agg{keyed}` is `Builtin::KeyedFold`, which converts to a `MapAggregate` by key
+`iterate`. `agg{keyed}` is `Builtin::KeyedAggregate`, which converts to a `MapAggregate` by key
 ([design-operators.md](../../interpreter/design-operators.md#mapaggregate-by-key)). Its type is
-stamped by hand and checked by `check_keyed_fold`. The contribution `𝑐` is the steps between the
-group-by and the aggregation, read as a function of one element:
+stamped by hand and checked by `check_keyed_aggregate`. The contribution `𝑐` is the steps between
+the group-by and the aggregation, read as a function of one element:
 
 | Step | Contribution |
 |---|---|
@@ -667,6 +667,21 @@ key and folds nothing. A filter `𝑞` followed by the steps `𝑐′` contribut
 
 The conditional fuses into one scalar program, which computes `𝑐′` only on the rows `𝑞` keeps, so
 a step that faults on a dropped row does not run there. Several filters nest in their order.
+
+The aggregation can sit inside a function of the group that reads the group through it alone, as
+`sum(g) * 2` and `(s=sum(g))` do. The group reaches the head of a chain and every arm of a `zip`.
+Each arm other than the aggregation's is a `const`. The fold then keeps that function, with the
+aggregation replaced by `id`, after the keyed aggregate:
+
+```text
+… ≫ C ▷ map ≫ s1 ≫ … ≫ (agg, 2 ▷ const) ▷ zip ≫ mul
+    ⟹  (iterate ≫ C ≫ (k, c) ▷ zip) ▷ agg{keyed} ≫ (id, 2 ▷ const) ▷ zip ≫ mul
+```
+
+A function reading two aggregations of the group is a product of aggregations, which is not
+folded. Where the phase finds a group-by and does not fold it, it logs at the `trace` level whether
+no aggregation follows, the function after the steps reads the group other than through one
+aggregation, or a step reads something other than one element.
 
 The group-by and its aggregation are folded only where they are one term. A group-by bound by a
 `let` and read in another binding is not folded: each `let` is a reuse unit a reload keeps on its

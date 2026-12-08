@@ -7150,7 +7150,7 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
             B::CtorIs(_) => 44,
             B::CtorPayload(_) => 45,
             B::Primitive(_) => 46,
-            B::KeyedFold(_) => 47,
+            B::KeyedAggregate(_) => 47,
         }
     }
     match (a, b) {
@@ -7161,7 +7161,7 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
         | (B::VariantIs(x), B::VariantIs(y)) => x.cmp(y),
         (B::Reading(x), B::Reading(y)) => x.cmp(y),
         (B::Primitive(x), B::Primitive(y)) => x.cmp(y),
-        (B::KeyedFold(x), B::KeyedFold(y)) => x.cmp(y),
+        (B::KeyedAggregate(x), B::KeyedAggregate(y)) => x.cmp(y),
         (B::CtorIs(x), B::CtorIs(y)) | (B::CtorPayload(x), B::CtorPayload(y)) => x.cmp(y),
         _ => rank(a).cmp(&rank(b)),
     }

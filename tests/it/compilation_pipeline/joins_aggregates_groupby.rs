@@ -2122,6 +2122,30 @@ fn a_set_of_key_dependent_elements(#[case] code: &str) {
     r"[sum([x for x in g if x > 1 if x < 4]) for g in groupby([1, 2, 3, 4, 5], \x -> x // 2)]",
     "[(): [0, 5, 0]]"
 )]
+#[case::an_aggregation_in_arithmetic(
+    r"[sum([x for x in g]) * 2 for g in groupby([1, 2, 3, 4, 7], \x -> x // 2)]",
+    "[(): [2, 10, 8, 14]]"
+)]
+#[case::an_aggregation_in_a_record(
+    r"[(s=sum([x for x in g if x > 1])) for g in groupby([1, 2, 3, 4], \x -> x // 2)]",
+    "[(): [(s: 0), (s: 5), (s: 4)]]"
+)]
+#[case::a_constant_tuple_beside_the_aggregation(
+    r"[(s=sum([x for x in g]), t=(1, 2)) for g in groupby([1, 2, 3, 4], \x -> x // 2)]",
+    "[(): [(s: 1, t: (_0: 1, _1: 2)), (s: 5, t: (_0: 1, _1: 2)), (s: 4, t: (_0: 1, _1: 2))]]"
+)]
+#[case::a_constant_record_beside_the_aggregation(
+    r"[(s=sum([x for x in g]), t=(a=1)) for g in groupby([1, 2, 3, 4], \x -> x // 2)]",
+    "[(): [(s: 1, t: (a: 1)), (s: 5, t: (a: 1)), (s: 4, t: (a: 1))]]"
+)]
+#[case::a_chain_in_an_arm(
+    r"[(s=sum([x for x in g]) * 2, t=1) for g in groupby([1, 2, 3, 4], \x -> x // 2)]",
+    "[(): [(s: 2, t: 1), (s: 10, t: 1), (s: 8, t: 1)]]"
+)]
+#[case::the_group_beside_its_aggregation(
+    r"[(s=sum(g), n=[x for x in g]) for g in groupby([1, 2, 3], \x -> x // 2)]",
+    "[(): [(n: [1], s: 1), (n: [1: 2, 2: 3], s: 5)]]"
+)]
 fn a_group_by_folds_its_rows_by_key(#[case] code: &str, #[case] expected: &str) {
     // `lines` is a join of two lists, let-bound, which a group-by reads from the collection
     // itself rather than through an `iterate`.
@@ -2143,6 +2167,22 @@ fn a_group_by_folds_its_rows_by_key(#[case] code: &str, #[case] expected: &str) 
 #[case::filtered(
     r"[sum([10 // x for x in g if x != 0]) for g in groupby(source1(), \x -> x // 2)]",
     true
+)]
+#[case::an_aggregation_in_arithmetic(
+    r"[sum([x for x in g]) * 2 for g in groupby(source1(), \x -> x // 2)]",
+    true
+)]
+#[case::an_aggregation_in_a_record(
+    r"[(s=sum([x for x in g]), t=1) for g in groupby(source1(), \x -> x // 2)]",
+    true
+)]
+#[case::the_group_beside_its_aggregation(
+    r"[(s=sum(g), n=[x for x in g]) for g in groupby(source1(), \x -> x // 2)]",
+    false
+)]
+#[case::two_aggregations(
+    r"[sum([x for x in g]) + max([x for x in g]) for g in groupby(source1(), \x -> x // 2)]",
+    false
 )]
 #[case::over_a_let_bound_collection(
     indoc! {r"

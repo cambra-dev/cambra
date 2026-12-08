@@ -27,11 +27,19 @@
 //! conditional computes `𝑐′` only on the rows `𝑞` keeps, so a step that faults on a dropped row
 //! does not run there.
 //!
+//! The aggregation can sit inside a function of the group that reads the group through it alone,
+//! as `(agg, 2 ▷ const) ▷ zip ≫ mul` does. That function stays after the keyed aggregate, with the
+//! aggregation replaced by `id` ([`retarget`]).
+//!
 //! The design is in `src/ccl/design/optimization.md`, "A group-by's aggregation folds the rows".
 
 use super::*;
 use crate::ccl::expr::Occurrence;
-use crate::ccl::{AggregateKind, Aggregation, Duplicate, FieldKey, V_NONE, V_SOME};
+use crate::ccl::symbolic::symbolic;
+use crate::ccl::{
+    AggregateKind, Aggregation, Contribution, Duplicate, FieldKey, FunBinder, V_NONE, V_SOME,
+};
+use log::trace;
 
 /// Fold every group-by's aggregation that is not lifted over an enclosing level.
 pub(super) fn fold_group_bys(expr: &mut Expr) {
@@ -59,20 +67,20 @@ fn fold_in(expr: &mut Expr) {
     let TypedExprNode::Compose(elems) = &expr.node else {
         return;
     };
-    // Recorded as the group-by rewrite's: the keyed fold is what the user's `groupby` and the
+    // Recorded as the group-by rewrite's: the keyed aggregate is what the user's `groupby` and the
     // aggregation over its groups denote, as the bucketize chain is.
     let _g = provenance::enter(
         expr.node_id(),
         "planning.groupby",
         provenance::Nature::Expansion,
     );
-    let Some((fused, consumed)) = folded(elems, &expr.ty) else {
+    let Some((replacement, consumed)) = folded(elems, &expr.ty) else {
         return;
     };
     let TypedExprNode::Compose(elems) = &mut expr.node else {
         unreachable!("matched above")
     };
-    elems.splice(..consumed, [fused]);
+    elems.splice(..consumed, replacement);
     if elems.len() == 1 {
         let ty = expr.ty.clone();
         let TypedExprNode::Compose(mut elems) =
@@ -98,9 +106,10 @@ enum Step<'a> {
     Constant(&'a Expr),
 }
 
-/// The keyed fold of the group-by heading `elems`, a chain of type `chain`, and how many of
-/// `elems` it replaces.
-fn folded(elems: &[Expr], chain: &Type) -> Option<(Expr, usize)> {
+/// The elements that replace the group-by heading `elems`, a chain of type `chain`, and how many of
+/// `elems` they replace: the keyed aggregate, followed by what the chain computes from each
+/// group's aggregation where it computes more than the aggregation.
+fn folded(elems: &[Expr], chain: &Type) -> Option<(Vec<Expr>, usize)> {
     let [head, read, rest @ ..] = elems else {
         return None;
     };
@@ -143,26 +152,52 @@ fn folded(elems: &[Expr], chain: &Type) -> Option<(Expr, usize)> {
     {
         return None;
     }
-    let aggregation = rest.iter().position(|e| as_aggregation(e).is_some())?;
-    let kind = as_aggregation(&rest[aggregation])?;
-    let steps: Vec<Step> = rest[..aggregation]
-        .iter()
-        .map(step)
-        .collect::<Option<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect();
+    // The steps on one element, then the function of a group that aggregates it.
+    let mut steps = Vec::new();
+    let mut at = None;
+    for (i, e) in rest.iter().enumerate() {
+        match step(e) {
+            Some(Some(s)) => steps.push(s),
+            Some(None) => {}
+            None => {
+                at = Some(i);
+                break;
+            }
+        }
+    }
+    let Some(at) = at else {
+        trace!(
+            "fold_group_bys: no aggregation follows the group-by in {}",
+            symbolic(&elems[0])
+        );
+        return None;
+    };
+    let per_group = &rest[at];
+    let Some(Reads::Aggregation(aggregation)) = reads(per_group) else {
+        trace!(
+            "fold_group_bys: `{}` reads a group other than through one aggregation",
+            symbolic(per_group)
+        );
+        return None;
+    };
+    let kind = as_aggregation(aggregation)?;
     let element = collection.ty.codomain()?;
-    let (contribution, filtered) = contribution(&element, &steps)?;
+    let Some((contributed, contribution)) = contribution(&element, &steps) else {
+        trace!(
+            "fold_group_bys: a step before `{}` reads something other than one element",
+            symbolic(per_group)
+        );
+        return None;
+    };
     let key = match key {
         [one] => one.duplicate(),
         many => typed_compose(many.iter().map(Duplicate::duplicate).collect()),
     };
     let key_ty = key.ty.codomain()?;
-    let row_ty = Type::Tuple(vec![key_ty, contribution.ty.codomain()?]);
-    let pair_ty = Type::Tuple(vec![key.ty.clone(), contribution.ty.clone()]);
+    let row_ty = Type::Tuple(vec![key_ty, contributed.ty.codomain()?]);
+    let pair_ty = Type::Tuple(vec![key.ty.clone(), contributed.ty.clone()]);
     let zip = apply_primitive(
-        Expr::tuple(vec![key, contribution]).with_ty(pair_ty),
+        Expr::tuple(vec![key, contributed]).with_ty(pair_ty),
         Builtin::Zip,
         Type::fun(element, row_ty),
     );
@@ -174,17 +209,136 @@ fn folded(elems: &[Expr], chain: &Type) -> Option<(Expr, usize)> {
             .chain([zip])
             .collect(),
     );
-    let consumed = 2 + aggregation + 1;
-    let result_ty = match consumed == elems.len() {
+    let consumed = 2 + at + 1;
+    let bare = std::ptr::eq(aggregation, per_group);
+    let result_ty = match bare && consumed == elems.len() {
         true => chain.clone(),
-        false => typed_compose(elems[..consumed].iter().map(Duplicate::duplicate).collect()).ty,
+        false => {
+            typed_compose(
+                elems[..consumed - 1]
+                    .iter()
+                    .chain([aggregation])
+                    .map(Duplicate::duplicate)
+                    .collect(),
+            )
+            .ty
+        }
     };
     let fused = apply_primitive(
         rows,
-        Builtin::KeyedFold(Aggregation { kind, filtered }),
+        Builtin::KeyedAggregate(Aggregation { kind, contribution }),
         result_ty,
     );
-    Some((fused, consumed))
+    if bare {
+        return Some((vec![fused], consumed));
+    }
+    // What the chain computes from each group, now from its aggregation's value.
+    let mut of_value = per_group.duplicate();
+    retarget(&mut of_value, &aggregation.ty.codomain()?);
+    Some((vec![fused, of_value], consumed))
+}
+
+/// How a function of one group reads the group.
+enum Reads<'a> {
+    /// Not at all: every part of it that takes the group is a `const`.
+    Nothing,
+    /// Through this one aggregation, and otherwise not at all.
+    Aggregation(&'a Expr),
+}
+
+/// How `per_group`, a function of one group, reads it, or `None` where it reads it any other way.
+/// The group reaches the head of a chain and every arm of a `zip`; an aggregation and a `const`
+/// are where it stops.
+fn reads(per_group: &Expr) -> Option<Reads<'_>> {
+    match &per_group.node {
+        TypedExprNode::Builtin(_) => {
+            as_aggregation(per_group).map(|_| Reads::Aggregation(per_group))
+        }
+        TypedExprNode::Compose(elems) => reads(elems.first()?),
+        TypedExprNode::Apply { function, .. } if is_builtin(function, Builtin::Const) => {
+            Some(Reads::Nothing)
+        }
+        TypedExprNode::Apply { argument, function } if is_builtin(function, Builtin::Zip) => {
+            let arms: Vec<&Expr> = match &argument.node {
+                TypedExprNode::Tuple(arms) => arms.iter().collect(),
+                TypedExprNode::Record(entries) => entries.iter().map(|e| &e.value).collect(),
+                _ => return None,
+            };
+            let mut found = Reads::Nothing;
+            for arm in arms {
+                match (reads(arm)?, &found) {
+                    (Reads::Nothing, _) => {}
+                    (Reads::Aggregation(aggregation), Reads::Nothing) => {
+                        found = Reads::Aggregation(aggregation)
+                    }
+                    // A second aggregation of the group is a product of aggregations.
+                    (Reads::Aggregation(_), Reads::Aggregation(_)) => return None,
+                }
+            }
+            Some(found)
+        }
+        _ => None,
+    }
+}
+
+/// `per_group`, a function of one group that [`reads`] it through one aggregation, retyped to take
+/// that aggregation's value, `value`, in place of the group: the aggregation becomes `id`, and
+/// every node the group reaches takes `value` instead.
+fn retarget(per_group: &mut Expr, value: &Type) {
+    let codomain = per_group
+        .ty
+        .codomain()
+        .expect("a function of a group has a codomain");
+    // The codomain names no group: a binder read there would now name the aggregation's value.
+    debug_assert!(
+        matches!(
+            crate::ccl::generalize::opened(&per_group.ty),
+            Type::Fun {
+                binder: FunBinder::None,
+                ..
+            }
+        ),
+        "a function of a group read through one aggregation has an independent codomain: {}",
+        per_group.ty
+    );
+    let ty = Type::fun_like(&per_group.ty, value.clone(), codomain);
+    match &mut per_group.node {
+        TypedExprNode::Builtin(_) => {
+            *per_group =
+                Expr::builtin(Builtin::Id).with_ty(Type::fun(value.clone(), value.clone()));
+            return;
+        }
+        TypedExprNode::Compose(elems) => retarget(&mut elems[0], value),
+        // A `const`'s argument is the value it answers, which reads no group.
+        TypedExprNode::Apply { argument, function } if is_builtin(function, Builtin::Const) => {
+            function.ty = Type::fun(argument.ty.clone(), ty.clone());
+        }
+        TypedExprNode::Apply { argument, function } if is_builtin(function, Builtin::Zip) => {
+            match &mut argument.node {
+                TypedExprNode::Tuple(arms) => {
+                    arms.iter_mut().for_each(|arm| retarget(arm, value));
+                    argument.ty = Type::Tuple(arms.iter().map(|arm| arm.ty.clone()).collect());
+                }
+                TypedExprNode::Record(entries) => {
+                    entries
+                        .iter_mut()
+                        .for_each(|e| retarget(&mut e.value, value));
+                    argument.ty = Type::record(
+                        entries
+                            .iter()
+                            .map(|e| (e.label.clone(), e.value.ty.clone()))
+                            .collect(),
+                    );
+                }
+                other => {
+                    unreachable!("`reads` admits a `zip` of a tuple or a record, not {other:?}")
+                }
+            }
+            function.ty = Type::fun(argument.ty.clone(), ty.clone());
+        }
+        other => unreachable!("`reads` admits no {other:?}"),
+    }
+    per_group.ty = ty;
 }
 
 /// The aggregation `expr` composes after the groups, if it is one.
@@ -239,14 +393,12 @@ fn step(expr: &Expr) -> Option<Option<Step<'_>>> {
 }
 
 /// The contribution of an element of type `element` after `steps`, a function of the element,
-/// and whether it is an option.
-fn contribution(element: &Type, steps: &[Step]) -> Option<(Expr, bool)> {
-    let filtered = steps.iter().any(|s| matches!(s, Step::Filter { .. }));
-    let chain = match filtered {
-        false => plain(element, steps)?,
-        true => optional(element, steps)?,
-    };
-    Some((chain, filtered))
+/// and how it is read: an option where a step filters.
+fn contribution(element: &Type, steps: &[Step]) -> Option<(Expr, Contribution)> {
+    match steps.iter().any(|s| matches!(s, Step::Filter { .. })) {
+        false => Some((plain(element, steps)?, Contribution::Value)),
+        true => Some((optional(element, steps)?, Contribution::Optional)),
+    }
 }
 
 /// `steps`, none of them a filter, as a function of an element of type `element`.

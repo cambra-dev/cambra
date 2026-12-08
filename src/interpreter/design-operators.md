@@ -1181,8 +1181,8 @@ a group per enclosing path and key ([MapAggregate by key](#mapaggregate-by-key))
 each row carries (`Grouping::ByKey`). Each row is a pair of a key and a contribution, and the fold
 keeps one accumulator per enclosing path and key: `𝑃₁ ⤇ … ⤇ (𝐷 ⤇ (𝐾, 𝐶))` folds to
 `𝑃₁ ⤇ … ⤇ (𝐾 ⤇ Aggregation)`. Every row makes its key a group beneath its enclosing path. With
-`filtered`, the contribution is an option, and only its `some` payloads fold, so a `none` row makes
-a group that folds nothing.
+`Contribution::Optional`, the contribution is an option, and only its `some` payloads fold, so a
+`none` row makes a group that folds nothing.
 
 A row of any key can arrive beneath an enclosing path until the input states that path's rows
 complete. A group closes when its enclosing path closes, so every group beneath the path is final at
