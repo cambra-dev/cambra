@@ -653,30 +653,11 @@ A function body waits for a parameter only where it uses the parameter:
 
 ```python
 def notify(user, msg):
-    http::post(user.url, msg)    # anchored by the call's position, or by user
+    http::post(user.url, msg)    # anchored by the call's position, by user or by msg
 
 def ping(user):
     http::post("/ping", "")      # anchored only by the call's position
 ```
-
-**[Tentative]** The checker proves `Temporal` for each effect on every path on which the effect
-runs. It tracks temporality in at least two ways:
-
-1. **Through domains.** Each iteration over a collection whose domain is temporal is anchored, as
-   under [The `Temporal` trait and capability](#the-temporal-trait-and-capability).
-2. **Within a body.** The checker follows the waits in a function body, and records whether each
-   value and statement is anchored on every path. Where branches merge, a value is anchored where
-   the condition is anchored, or where the value of every branch is anchored. A function's signature
-   records which parameters its result and each of its effects wait for. The checker infers these
-   parameters, as it infers a `causes` clause.
-
-**[Open]** — how a signature names the parameters that a function waits for. `Temporal` asks only
-whether at least one event anchors a computation, so a type need not say which events. Scheduling
-needs the events themselves, and the compiler derives them from the waits. A function's result and
-effects can wait for some of its parameters. Where such a parameter is anchored, it anchors them.
-One option names the parameters in the capability, as in `{x: X, y: Y} => Z causes Temporal(y)`.
-Without such a form, a signature that states a contract cannot say that an argument anchors the
-function's effects or its result.
 
 #### Positions are domains
 
@@ -704,8 +685,9 @@ trait Temporal(D)    # at least one event anchors every key of D
 ```
 
 - **A collection `D |=> V` provides time where `Temporal(D)` holds.**
-- **The capability `Temporal` is `Temporal` of the current position.** `requires Temporal`, with no
-  argument, says that the caller's position must be temporal.
+- **The capability `Temporal` holds where a computation waits for an event.** A computation at a
+  temporal position does. `requires Temporal`, with no argument, says that the call must wait for an
+  event. See [How the compiler checks `Temporal`](#how-the-compiler-checks-temporal).
 
 Signatures use forms that the spec already has. A domain is a type parameter, as in
 `def both(D, a: D |=> Int, b: D |=> Int)`. See
@@ -735,9 +717,72 @@ The compiler derives the instances from the structure of a domain:
 | A group-by's domain, the group keys present in its input | If the input's domain is temporal; the events that anchor its group's elements anchor a key |
 | `()`, a literal range, a base type such as `String` | No |
 
-**[Open]** — whether the property is a trait. Instances on literal ranges and nominal types may be
-hard to keep out. The compiler can track the property itself instead. The capability, which
-signatures show, is the same either way.
+**[Tentative]** The compiler derives `Temporal(𝐷)` from the structure of `𝐷`, by the table above. No
+program declares an instance. std declares one for each source's domain, and a signature writes
+`Temporal(𝐷)` only as a requirement on a domain parameter. So no instance on a literal range or a
+nominal type can exist.
+
+#### How the compiler checks `Temporal`
+
+**[Tentative]** The compiler proves `Temporal` for each effect on every path on which the effect
+runs. The check is exact within a module. At a module's boundary, it uses only what signatures
+state.
+
+- **Within a module, the check treats a call to the module's own function as if the call were
+  inlined.** It follows every wait, through closures and polymorphic functions too. Where branches
+  merge, a value is anchored where the condition is anchored, or where the value of every branch is
+  anchored. So moving code into a function of the same module never changes which programs the check
+  accepts. Inference already runs on the linked program ([docs/modules.md](modules.md)), so this
+  precision adds nothing to any type.
+- **At a module's boundary, the check uses the callee's signature.** This covers a call to a
+  function of another module and a call through a module parameter. A call through a function value
+  that inlining does not resolve uses the requirements in the value's function type in the same way.
+  `cambra check` on one module and a run both use the signature at a boundary, so the two accept the
+  same programs.
+- **Domains carry temporality across every boundary.** An iteration over a collection whose domain
+  is temporal is anchored in any module, because the domain is part of the collection's type.
+- **`requires Temporal` holds at a call that waits for an event.** A call at a temporal position
+  waits for the events that anchor the position's keys. In a sequential context, a call after a
+  statement that waits for an event waits for that event too.
+
+A signature states temporality in the forms below. The compiler infers each one, as it infers a
+`causes` clause. Writing one states a contract.
+
+| Form | Meaning |
+| --- | --- |
+| `Temporal(𝐷)` on a domain parameter | The domain is temporal |
+| `requires Temporal` | Each effect of the function is anchored only where the call waits for an event |
+| `requires Temporal(𝑦₁, …, 𝑦ₙ)` | Each effect of the function is anchored where the call waits for an event, or where any one of the listed arguments is anchored |
+
+- **The compiler lists a parameter only where an anchored argument for it anchors every effect of
+  the function.** In the example under [Temporality propagates](#temporality-propagates), `notify`
+  infers `requires Temporal(user, msg)`, and `ping` infers `requires Temporal`.
+- **An argument is anchored only where every part of it is anchored.**
+- **A signature also lists the parameters that anchor the function's result.** Each listed
+  parameter, where its argument is anchored, anchors the result. The compiler infers this list in
+  the same way.
+- **Nothing else about temporality crosses a module's boundary.**
+
+**[Open]** — the spelling of the list of parameters that anchor a result. It is a guarantee about
+the result, not a requirement on the caller, so it may not belong in `requires`.
+
+At a boundary, the check refuses two shapes of program that the exact check accepts. Both matter
+only at a position that is not temporal. Moving a function to another module can change which
+programs the check accepts in these two shapes:
+
+- **Anchoring that needs a conjunction.** No one parameter of `either`, below, anchors both of its
+  effects, so it infers `requires Temporal`. Within its own module, `either(flag, a, b)` is accepted
+  where `a` and `b` are both anchored. From another module, the same call must wait for an event.
+- **An argument that is anchored in part.** A record with one field from a request and one literal
+  field is not anchored. This holds even where the callee uses only the field from the request.
+
+```python
+def either(c, x, y):          # infers requires Temporal
+    if c:
+        http::post(x, "")
+    else:
+        http::post(y, "")
+```
 
 #### Declaring a source or a sink
 
@@ -997,11 +1042,11 @@ statement that nothing waits for.
 
 **[Open]** — how a generic function states that its call may not end only for some arguments.
 `sum(xs)` waits for every part of `xs`, so it may not end only where `xs` is unbounded.
-[Temporality propagates](#temporality-propagates) asks the same question about anchoring: how a
-signature names the parameters that a function waits for. One form is a requirement
-`requires Completes(xs)`. A call whose argument is bounded satisfies it. A call written with `await`
-discharges it, and so does a call that nothing waits for. The requirement could first be inferred.
-It would gain a spelling if callers need to state it in a public contract.
+[How the compiler checks `Temporal`](#how-the-compiler-checks-temporal) names such parameters for
+anchoring, as in `requires Temporal(y)`. One form is a requirement `requires Completes(xs)`. A call
+whose argument is bounded satisfies it. A call written with `await` discharges it, and so does a
+call that nothing waits for. The requirement could first be inferred. It would gain a spelling if
+callers need to state it in a public contract.
 
 **[Open]** — whether `await_final(x)` becomes `await final(x)`. `await_final(x)` may not end, so
 under the rules above a wait on it would be written with `await`. `final(x)` would be a call that
@@ -1207,10 +1252,10 @@ is lost.
    The name of the command that runs a script.
 3. **The std audit.** Which std APIs require `InOrder`. The table under
    [Which functions require `InOrder`](#which-functions-require-inorder) is the starting point.
-4. **How signatures show temporality and waits.** Whether `Temporal` is a trait on domains or a
-   property that the compiler tracks. How a signature names the parameters that a function's result
-   and effects wait for, as in `causes Temporal(y)`. The same form would state that `sum(xs)` may
-   not end only where `xs` is unbounded. See [Temporality propagates](#temporality-propagates).
+4. **How signatures show temporality and waits.** The spelling of the list of parameters that anchor
+   a function's result. Whether the lists that state temporality also state where a call may not
+   end, as `sum(xs)` may not end only where `xs` is unbounded. See
+   [How the compiler checks `Temporal`](#how-the-compiler-checks-temporal).
 5. **The name `Temporal`.** Temporal is also the name of a durable-execution product. A reader may
    take `requires Temporal` for an integration with it. "Time-anchored" was also proposed.
 6. **Boxed collections.** `List`, `Collection` and boxed values put their domain in a sum witness.
