@@ -4,6 +4,7 @@
 //! Execution proceeds via the tile producer/consumer protocol using guards and tilings.
 
 mod binop;
+mod collection_equality;
 pub mod commit_operator;
 pub mod dispatcher;
 pub mod http_server;

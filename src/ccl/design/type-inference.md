@@ -4348,9 +4348,11 @@ Data-domain disagreement is retained separately from function-kind disagreement.
 Materialization reports `DomainJoinConflict` for incompatible domains and `KindConflict`
 for incompatible function kinds. A single surviving sum preserves its binder IDs.
 
-Nested joins of boxed conditionals flatten their enumerated candidates. A candidate is a
-domain, not itself a sum; `Witness::formed` asserts this. This does not permit nested
-introduction through `box(box(xs))`, since the outer call requires a plain collection.
+Nested joins of boxed conditionals flatten the alternatives of the binder for that collection.
+A candidate is the type of a domain, which can itself be a sum. For a boxed map with list keys,
+the outer witness selects the key type. Each key carries its own list witness within that
+type. Opening the outer sum preserves the key type's binders. The input to `box` is a plain
+collection.
 
 #### Which `Case` a site realizes, and what a leg instantiates
 
@@ -5054,6 +5056,24 @@ The call's type is a variable, so the annotation names its own binder. A depende
 codomain reads the source's binder, and the annotation's codomain variable is minted in the scope
 of the binder it names, which the codomain edge renames the source's to.
 
+### Collection equality reads two independent comparison types
+
+`Equatable` admits two data functions when their respective position types and value types
+satisfy `Equatable`. The collection rule waits for data-function shapes at both operand
+positions. Each contribution supplies a pair of comparison carriers for its positions and its
+values. A witness kind supplies the carriers of each admissible alternative. The obligation
+compares the two pairs componentwise, through ordinary trait obligations. It does not draw
+a subtype edge between the collections' actual domains.
+
+Function kinds remain part of this comparison view: a nested data function must remain a data
+function. A compute function cannot answer the structural rule. The product and base rules
+remain disjoint from the collection rule. An explicit requirement over two collection types
+decomposes through the same pairs.
+
+A nominal instance with a repeated type parameter compares the type arguments with bound
+witness ids aligned (`Type::same_with_witnesses`). The kinds and free witness
+references still have to agree.
+
 ### A lookup compares the positions at their own types
 
 The checked-lookup rule emits the compiler-internal structural requirement
@@ -5091,7 +5111,7 @@ A contribution arriving at a position is one of six things, and each has its own
 | a **base** or a **nominal type** | `Int`, `Two(Int)` | narrows the candidate set by its head, and by a nominal type's arguments where the instances differ below it ([An instance's arguments](#an-instances-arguments)) |
 | **not determined yet** | a variable, a hole, a `Feed` place whose payload arrives separately, to every trait but `Iterable` | nothing to say |
 | a **product** | a tuple, a record | answered componentwise by a structural trait, rejected by every other ([A product is answered off the table](#a-product-is-answered-off-the-table)) |
-| a **collection** | a function, a sum; a feed, to `Iterable` | answered as itself by `Iterable` or `Indexable`, rejected by every other trait ([A collection is answered off the table](#a-collection-is-answered-off-the-table)) |
+| a **collection** | a function, a sum; a feed, to `Iterable` | answered as itself by `Iterable` or `Indexable`; for `Equatable`, compared through positions and values ([A collection is answered off the table](#a-collection-is-answered-off-the-table)) |
 | **determined, and none of these** | a variant | rejected — no instance accepts it ([What the tables hold](#what-the-tables-hold)) |
 | a **type parameter** | `T` in `def f(T, x: T)` | answered by a `requires` assumption naming it; otherwise its bound is offered in its place, and with no bound, `MissingRequirement` ([type-parameters.md, "Obligations under assumptions"](type-parameters.md#obligations-under-assumptions)) |
 

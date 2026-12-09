@@ -1050,7 +1050,12 @@ fn a_guard_naming_part_of_what_is_held_is_cut_at_the_keys_it_names() {
 #[test]
 #[should_panic(expected = "a collection is cut into morsels in key order, which the key")]
 fn keys_without_an_order_are_refused_a_cut() {
-    let keys = vec![Value::Function(vec![]); 3];
+    let keys = vec![
+        Value::ComputableFunction(crate::interpreter::FunctionDef::UnaryOp(
+            crate::interpreter::UnaryOpKind::Not,
+        ));
+        3
+    ];
     cut_at_keys(&ints().universal_guard(), keys, 1, &ints());
 }
 

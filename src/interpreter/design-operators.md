@@ -742,6 +742,7 @@ Each operator answers a projection as its row of this table states.
 | `IterateExtent` | A finite range is cut to the admitted interval before it is rendered. Live record extents form the requested product from retained dimension keys. Other extents render whole and are cut after. |
 | `Constant` | A collection constant answers the admitted keys at any level (`Restates::Every`), since it holds its whole tile. A scalar constant answers the whole value or nothing. |
 | `MapResult` | A keyed input is pulled at the projection; a scalar input is read whole. A collection function is read at the outermost keys named by the actual arguments, including arguments beneath nested input levels. Where the input's values are its keys and the arguments stand at the first level, the projection reaches the function directly and those keys are released with the input's. Other lookups retain function keys because later input rows may reference them again. A scalar function is read whole. Beneath the outermost keys the input projection must be above the level the function applies at (`Restates::Above`). |
+| `MaterializeValue` | Pulls the enclosing rows whole, materializes complete values, and cuts its answer to the projection. Restates the levels above the materialized value. |
 | `MapResultToConst` | A collection input is pulled at the projection where the constant applies one level in or deeper. At the outermost level the constant replaces the whole input, so the input is read whole. The constant is read whole, since every row reads all of it. A projection beneath the outermost keys is answered above the constant's level (`Restates::Above`), and one at or beneath it panics. |
 | `MapResultWithSource` | The input is pulled at the projection through its value level (`Restates::Above`). Levels opened inside a source value have no corresponding input level. A morsel reads only its own source keys. |
 | `RecordWrap` | The input is pulled at the projection, which beneath the outermost keys is one above the wrapped level (`Restates::Above`). |
@@ -1031,6 +1032,7 @@ pulls.
 | Operator | Input | Notification | Reason |
 | --- | --- | --- | --- |
 | `MapResult` | the input | keeps if applied one level in to a collection, else widens | A keyed input is pulled at the projection; applied at the outermost level or to a scalar, the function's keys are the result's. |
+| `MaterializeValue` | the input | restates to enclosing rows | A changed part of a value requires another whole-row read. |
 | `MapResult` | the function operand | widens, but keeps for a lookup at its rows' own keys | Its keys are the values looked up, not the result's keys. Where the input's values equal the keys of the level above the one the function applies at, a key of the operand names the rows whose last key it is. The input states that equality (`TileOperator::result_correlation`), and a field of record values states it field by field (`TileOperator::field_correlation`), as a `Product` pair's second field equals the key it pairs. |
 | `MapResultToConst` | the input | keeps where the constant applies one level in or deeper to a collection, widens at the outermost level or for a scalar | At the outermost level the constant replaces the whole input, so the output's keys are the constant's. |
 | `MapResultToConst` | the constant | widens | Every row reads all of it. |
@@ -1463,6 +1465,7 @@ recorded by the producer and do not discard fields another consumer still needs.
 | `Zip` | `N` inputs of `DataFunction(shared_extent → *)` tilings |  `DataFunction(shared_domain → Record(_0, … _N))` | Merges N function operators that share a domain into one function whose codomain is a Record Tiling of all their codomains. Prefer the free `zip_arms_at` factory at op-conversion call sites: it dispatches to `Zip` (function-tiled arms) or `MakeRecord` (scalar arms) based on the compiled arms' tilings, since the same CCL-level `zip` maps to either tile shape depending on upstream `input`. A row stands where every arm holds it, and a level beneath the pair is complete only beneath the rows the pair holds or calls complete: an arm may call its own collection under a row complete before another arm reaches that row ([qualified predicates](#qualified-predicates)). |
 | `MakeRecord` | `N` inputs at any tilings | `Record(name: input's own tiling, …)` | Builds a product value ([A product value is a record of tiles](#a-product-value-is-a-record-of-tiles)). Pulls each operand at its field's part of the projection, and forwards each field's release to that field's operand. |
 | `MapResult` | Arguments at a specified level and a function | The argument levels above the application, with the function's values at that level | Applies one shared function to each argument. A collection-valued result contributes its own levels. See [Applying a collection at a key](#applying-a-collection-at-a-key). |
+| `MaterializeValue` | Values at a specified level | The enclosing levels with cells at that level | Withholds values until complete. See [Materialization of a value used as a key](#materialization-of-a-value-used-as-a-key). |
 | `MapResultToConst` | `DataFunction(extent → *)` | `DataFunction(extent → C)`, `C` the constant's tiling | Replaces each value of a function input at the level op-conversion states with the same constant (or zips it in, per its mode), preserving the levels above it. A value at that level may itself be a collection, which the constant replaces or pairs with whole. A scalar constant must be present (terminal) before it can be broadcast: a still-absent one (e.g. a scalar read from a sibling induction loop that has not yet converged) yields an empty, non-terminal output rather than fabricating a value for the unknown positions. A collection constant streams: each row holds what has arrived of it and is left open until it is complete, and the constant is released once everything is. |
 | `Readings` | `DataFunction(extent → *)`, or none | `DataFunction(extent → Int)`, or `Int` | Replaces each value of a function input at the level op-conversion states with the reading at that value's position, the key path above it; with no input, the reading at the one position with no keys. Every `Readings` of one call path reads one `ReadingSource`, boundary state like a data source's arrival state, which holds the value taken the first time any of them asks for a position and returns it to each after, so copies of one call agree and a position's value never changes (`docs/chl-spec.md`, "Inputs from outside the program"). The source drops a position once every reader has released it, a reader whose producer is gone counting as having released everything, and a row the input marks deleted takes no reading. The input's values are not read. |
 | `RecordWrap` | `DataFunction(… → T)` | `DataFunction(… → Record(name: T))` | The values of the input at one level as a one-field record, keeping the input's keys: `Zip` with one arm. `zip_arms_named_at` builds it for a record literal with one field over a collection; a lone scalar field is a `MakeRecord`. Forwards a release to the input, naming the field's part at its level. |
@@ -1483,6 +1486,37 @@ recorded by the producer and do not discard fields another consumer still needs.
 | `VariantWrap` | Payload: `Scalar(Pₜ)` or `DataFunction(D → Scalar(Pₜ))`, or a collection | `Scalar(Union(P₀,…,Pₙ))` or `DataFunction(D → Scalar(Union))`, or `Union(arms)` where a payload holds a collection | **Sum introduction — dual of `VariantProject`.** Wraps the payload under tag `tag`, so that arm holds the payload and every other arm is empty. Arms are keyed by [`FieldKey`], not by position: a tag's *position* is not stable under width subtyping (``{`b} <: {`a | `b}`` renumbers `b`), and an arm set is part of a union column's layout, so a position-keyed arm would need a renumbering coercion at every subsumption. A bare `Scalar` payload (a scalar `VariantCtor`) yields `Scalar(Union)`; a collection of payloads is wrapped element-wise **preserving the domain** `D`, so the constructor composes as the RHS of a `≫`. Because the domain is preserved, a domain release forwards to the payload verbatim. A payload that holds a collection is the wrapped arm's tile, a level that grows as the payload arrives ([A variant's payload stays a tile](#a-variants-payload-stays-a-tile)). |
 | `VariantIs` | Scrutinee: a union, bare or under any number of collection levels | The scrutinee's shape with `Bool` in place of the union | **Total tag test.** Answers whether each union value carries `tag`, at every position, so the scrutinee's levels, keys and deletions pass through. A bare scrutinee gets a scalar answer. A release restates the region over the union: an answer's cell is the whole union value at its row. |
 | `VariantProject` | Scrutinee: `Scalar(Union(P₀,…,Pₙ))` or `DataFunction(D → Scalar(Union))`, or `Union(arms)` in place of `Scalar(Union)` | `Pᵢ` itself for a bare scrutinee, one variant value, or `DataFunction(D → Scalar(Pᵢ))` for a collection of scrutinees over `D` | **Sum elimination — the read-dual of `VariantWrap`.** Projects the arm named `tag` out of a collection of variants, *restricting to the sub-domain of rows carrying that tag* and yielding that arm's payload column, keyed by the scrutinee's keys. A bare scrutinee's projection is its payload, with no position: a collection payload is handed out as the collection. A bare scrutinee known to carry another tag projects a collection payload to the empty collection, complete, and a scalar payload to no value. A tag the scrutinee does not carry yields an **empty** projection rather than an error — that is what makes a width-subtype scrutinee, and so a `match` arm the scrutinee can never reach, inert instead of ill-formed. An arm held as a tile is handed out as the projected keys' values ([A variant's payload stays a tile](#a-variants-payload-stays-a-tile)). **Restrict and project are one op**: a [`UnionArm`] stores its rows alongside its payloads, so reading the arm *is* the tag restriction — there is no separate boolean `Restrict` step and no tag-discriminating `Predicate` (a domain-`Restrict` could not express it: the tag lives in the scrutinee's codomain, not its domain). Emitted by `lambda_elim` for a scrutinee-`Case`; consumed as a bare `Builtin::VariantProject(tag)` composed onto the fed scrutinee. |
+
+### Collection equality
+
+A comparison of data functions is a binary operation over two partial values. The
+`MapResult` kernel reads each row's pair of operands (`collection_equality::compare_rows`).
+A materialized function value supplies all its bindings. A collection tile supplies its known
+bindings and the position region its predicate states complete, qualified by the enclosing
+row.
+
+A missing key proves inequality only if the other operand has decided that key. A matched key
+proves inequality when its two values differ, including a mismatch within a nested collection.
+A match at every held key proves equality once both domains and all values there are decided.
+An unanswered row is withheld from the output and its completion statement. A decided row
+holds one Boolean and states it complete. Releasing the output row releases that row's operands
+through the existing `MapResult` release rule.
+
+Materialized binding tables compare and hash independently of arrival order. The runtime uses
+an internal canonical position comparison to index a collection-valued key. This comparison
+does not grant the language's `Orderable` trait.
+
+### Materialization of a value used as a key
+
+`MaterializeValue` converts a collection-valued row to its cell layout once the row's whole
+value is known. It retains the levels above the value. An unfinished row is withheld, not
+represented by a binding table over a prefix of its keys. A complete empty collection is a
+value rather than an unanswered row.
+
+`Converse` reads materialized keys at the codomain of its input. A split checked lookup reads
+its key value at the level where the lookup occurs. Materialization keeps a notification or a
+pull at the enclosing rows, and a release of a whole output row releases the same input row.
+A release of part of a value does not release its input row.
 
 ### Aggregation and extraction
 

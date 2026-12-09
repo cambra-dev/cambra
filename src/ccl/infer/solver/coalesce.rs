@@ -548,7 +548,7 @@ fn coalesce_type_kind(
             let mut out: Vec<Type> = Vec::new();
             for c in candidates {
                 let t = coalesce_compact_go(solver, c, polarity, scope)?;
-                if !out.contains(&t) {
+                if !out.iter().any(|held| held.same_with_witnesses(&t)) {
                     out.push(t);
                 }
             }
