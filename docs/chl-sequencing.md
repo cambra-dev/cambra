@@ -39,8 +39,13 @@ Three other rules make order hard to see in the program text:
 
 ## Overview
 
-The proposal adds five mechanisms:
+The proposal adds six mechanisms:
 
+- **A computation waits only for the parts of values that it uses.** A value becomes available in
+  parts, such as the elements of a collection, and different parts become available at different
+  times. So a computation can use one element of a feed before the others arrive. In a sequential
+  context, a statement also waits for the effects of the statement before it. Temporality and
+  termination are both defined on these waits. See [Waits](#waits).
 - **Temporality anchors data and computation in time.** A computation or a part of a value is
   anchored when it waits, directly or through other computations, for an event from outside the
   program. The arrival of an element at a source is such an event, and so is the end of a source's
@@ -59,10 +64,9 @@ The proposal adds five mechanisms:
   when the order of its calls matters to its callers. `with concurrency::sequential():` creates an
   `InOrder`. `with concurrency::unlimited():` removes it. A concurrent context holds no `InOrder`.
   See [Which functions require `InOrder`](#which-functions-require-inorder).
-- **`await` marks where a program can wait forever.** In a sequential context, a statement waits for
-  the statement before it. In every context, a computation waits for the values that it uses. Where
-  the statement or value may never end, for example because it iterates a source that never ends,
-  the program text shows the wait with `await`. A deadline ends a block that may not end. See
+- **`await` marks where a program can wait forever.** Where a computation waits for a statement or a
+  value that may never end, for example because it iterates a source that never ends, the program
+  text shows the wait with `await`. A deadline ends a block that may not end. See
   [Termination](#termination).
 - **An external transaction runs a block of external calls to its end.** The block runs to its end
   across crashes and reloads. It acquires the locks that its calls require. The design is deferred
@@ -245,7 +249,7 @@ needs it only to choose a concurrency limit. It changes when a deployment scales
 value computed from it differs between runs. Like a clock reading, it would require `ObserveWorld`
 and `Temporal`.
 
-#### Two effects in one statement
+#### Interacting sub-expressions in one statement
 
 **[Tentative]** In a sequential context, two sub-expressions of one statement that interact must be
 ordered. The constructs in the next paragraph order them.
