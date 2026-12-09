@@ -2239,3 +2239,105 @@ fn a_filtered_generator_over_a_group_pairs_the_groups_values(
     assert!(planned.contains(planned_site), "{planned}");
     assert!(!planned.contains(absent), "{planned}");
 }
+
+/// A filter may read a constant of the program besides its element and the group: the filtered
+/// group then still reads only the group, and is paired as an unfiltered one is. A name bound
+/// inside a comprehension or a loop body may read the enclosing value, so a filter reading one
+/// keeps the correlated site, and so does an element that reads only constants besides the
+/// group (`src/ccl/design/optimization.md`, "A filtered generator over a group composes with the
+/// group").
+#[rstest]
+#[case::a_filter_reading_a_constant(
+    indoc! {r"
+        t = 2
+        out << [[sum([x + y for x in g if x > t]) for g in GROUPS] for y in [10, 20]]"},
+    "[(): [[0, 13, 29, 16], [0, 23, 49, 26]]]",
+    "▷ filter_values ▷ map",
+    "curry_over"
+)]
+#[case::an_element_reading_only_a_constant(
+    indoc! {r"
+        t = 1
+        out << [sum([x + t for x in g if x > 2]) for g in GROUPS]"},
+    "[(): [0, 4, 11, 7]]",
+    "▷ filter_values ▷ map",
+    "strength_over"
+)]
+#[case::a_filter_reading_a_name_a_loop_body_binds(
+    indoc! {r"
+        for y in [10, 20]:
+            t = y // 5
+            out << [sum([x + y for x in g if x > t]) for g in GROUPS]"},
+    "[[0, 13, 29, 16], [0, 0, 25, 26]]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+#[case::a_filter_reading_a_match_payload(
+    indoc! {r"
+        o = `some(2)
+        r = match o:
+            case `some(t):
+                sum([sum([sum([x + y for x in g if x > t]) for g in GROUPS]) for y in [10, 20]])
+            case `none:
+                0
+        out << r"},
+    "[(): 156]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+#[case::a_filter_reading_a_let_in_a_match_arm(
+    indoc! {r"
+        o = `some(2)
+        r = match o:
+            case `some(t):
+                u = t + 0
+                sum([sum([sum([x + y for x in g if x > u]) for g in GROUPS]) for y in [10, 20]])
+            case `none:
+                0
+        out << r"},
+    "[(): 156]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+#[case::a_filter_reading_a_let_of_constants(
+    indoc! {r"
+        s = 1
+        t = s + 1
+        out << [[sum([x + y for x in g if x > t]) for g in GROUPS] for y in [10, 20]]"},
+    "[(): [[0, 13, 29, 16], [0, 23, 49, 26]]]",
+    "▷ filter_values ▷ map",
+    "curry_over"
+)]
+#[case::a_filter_reading_a_loop_carried_variable(
+    indoc! {r"
+        t := 0
+        acc := 0
+        for y in [10, 20]:
+            acc := acc + sum([sum([x + y for x in g if x > t]) for g in GROUPS])
+            t := y // 5
+        out << acc"},
+    "[(): 179]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+fn a_filtered_generator_reading_a_constant(
+    #[case] code: &str,
+    #[case] expected: &str,
+    #[case] planned_site: &str,
+    #[case] absent: &str,
+) {
+    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    use cambra::interpreter::Consumer;
+    let code = code.replace("GROUPS", r"groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)");
+    let code = format!("out = test_sink()\n{code}\n");
+    check_sink(&code, expected);
+    let program = LoadedProgram::test(&code);
+    let mut ctx = GlobalContext::default();
+    ctx.register_test_sink("out");
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let compiled = compile_program(&mut ctx, &program, consumer).unwrap_or_render(&program);
+    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    assert!(planned.contains(planned_site), "{planned}");
+    assert!(!planned.contains(absent), "{planned}");
+}
