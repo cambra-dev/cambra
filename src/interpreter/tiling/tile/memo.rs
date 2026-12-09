@@ -1180,12 +1180,23 @@ fn position_closure(tile: &Tile, tiling: &Tiling) -> Option<Predicate> {
     if domain_predicate.is_true() {
         return None;
     }
-    let beneath_whole = matches!(
-        codomain.as_ref(),
-        Tile::DataFunction { domain_predicate, .. } if domain_predicate.is_true()
-    );
-    let whole_rows =
-        beneath_whole.then(|| domain_predicate.union(&Predicate::from_column_value(domain)));
+    // A held row is whole where the levels down to the one beneath state its group whole: the
+    // level beneath states nothing of a row its own level states once a merge dropped it
+    // (`Tile::drop_covered_completion`), so it is read through `Tile::completion_at`.
+    let whole_held: Vec<usize> = match codomain.as_ref() {
+        Tile::DataFunction { .. } => {
+            let beneath = tile.completion_at(CurryLevel::new(1));
+            (0..domain.len())
+                .filter(|&row| beneath.within(&[domain.index_at(row)], 0).is_true())
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let whole_rows = (!whole_held.is_empty()).then(|| {
+        domain_predicate.union(&Predicate::from_column_value(
+            &domain.select_indices(whole_held.iter().copied(), whole_held.len()),
+        ))
+    });
     if covers_domain(
         whole_rows.as_ref().unwrap_or(domain_predicate),
         tiling.domain_extent().as_ref(),
@@ -1947,6 +1958,30 @@ mod tests {
                 .is_some()
         );
         assert_eq!(cache, reference);
+    }
+
+    /// A collection over a finite range closes once every position is stated or holds a group
+    /// the levels down to its own state whole, although the level beneath states only some
+    /// rows' groups on its own: a merge drops a statement beneath a key its level states.
+    #[test]
+    fn a_range_whose_rows_are_whole_through_either_level_closes() {
+        let tiling = Tiling::data_function(
+            Extent::uint_range(2),
+            Tiling::data_function(Extent::uint_range(3), integer()),
+        );
+        let tile = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Box::new(Tile::grouped(
+                vec![0, 1],
+                Tile::Scalar(ColumnValue::UInts(vec![0, 0])),
+                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11]))),
+                Predicate::qualified(Predicate::point(Value::UInt(1)), Predicate::True),
+                Default::default(),
+            )),
+            Predicate::point(Value::UInt(0)),
+            Default::default(),
+        );
+        assert_eq!(position_closure(&tile, &tiling), Some(Predicate::True));
     }
 
     #[test]

@@ -1436,19 +1436,49 @@ impl Tile {
     /// entries this tile no longer holds, and a consumer releases by the keys it holds
     /// ([`Self::to_guard`]), so nothing reads them.
     pub(crate) fn withhold(&mut self, level: CurryLevel, keep: &[bool], withheld: &[&[Value]]) {
-        for depth in 0..=level.index() {
-            let prefixes = Predicate::union_all(
-                withheld
-                    .iter()
-                    .map(|path| Predicate::exactly(&path[..=depth]))
-                    .collect(),
-            );
-            if prefixes.is_false() {
+        let regions: Vec<Predicate> = (0..=level.index())
+            .map(|depth| {
+                Predicate::union_all(
+                    withheld
+                        .iter()
+                        .map(|path| Predicate::exactly(&path[..=depth]))
+                        .collect(),
+                )
+            })
+            .collect();
+        self.unstate_down(&regions);
+        self.values_at_mut(level).retain_keys(keep);
+    }
+
+    /// Take `regions[d]` out of what the collection at level `d` states, for each `d` from the
+    /// outermost ([`Self::unstate_at`]), and keep the paths beneath an unstated path complete
+    /// where `regions[d + 1]` does not name them. Before it unstates level `d`, this states at
+    /// level `d + 1` what level `d` stated of `regions[d]`, so a path the level beneath no
+    /// longer states on its own ([`Self::drop_covered_completion`]) stays complete unless a
+    /// deeper region takes it out too. The last region pushes nothing down: the levels beneath
+    /// it hold whatever the caller placed there, which this does not speak for.
+    ///
+    /// # Panics
+    ///
+    /// When some `values_at(d)` is no collection.
+    pub(crate) fn unstate_down(&mut self, regions: &[Predicate]) {
+        for (depth, region) in regions.iter().enumerate() {
+            if region.is_false() {
                 continue;
             }
-            self.unstate_at(CurryLevel::new(depth), &prefixes);
+            let level = CurryLevel::new(depth);
+            if depth + 1 < regions.len() {
+                let covered = self.values_at(level).level_statement().intersect(region);
+                if !covered.is_false()
+                    && let Tile::DataFunction {
+                        domain_predicate, ..
+                    } = self.values_at_mut(CurryLevel::new(depth + 1))
+                {
+                    *domain_predicate = domain_predicate.union(&covered.descend(1));
+                }
+            }
+            self.unstate_at(level, region);
         }
-        self.values_at_mut(level).retain_keys(keep);
     }
 
     /// `self` with the collection at `level` stating `follows` of its keys, for a test that
@@ -9924,6 +9954,40 @@ mod tests {
         open.unfollow_values_at(CurryLevel::new(1));
         assert!(!follows(&open), "{open:?}");
         assert!(open.level_statement().is_false(), "{open:?}");
+    }
+
+    /// Withholding a path beneath a key its level states complete keeps every other path beneath
+    /// that key complete, although the level beneath states nothing of its own: a merge drops a
+    /// statement beneath a path an enclosing level states ([`Tile::drop_covered_completion`]).
+    #[test]
+    fn withholding_one_path_beneath_a_stated_key_keeps_its_siblings_complete() {
+        let mut tile = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::from_uints(vec![1, 2]),
+                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+                Predicate::False,
+                BitSet::new(),
+            )),
+            Predicate::point(Value::UInt(0)),
+            BitSet::new(),
+        );
+        let withheld: &[Value] = &[Value::UInt(0), Value::UInt(1)];
+        tile.withhold(CurryLevel::new(1), &[false, true], &[withheld]);
+        let path = |keys: &[u64]| keys.iter().map(|&k| Value::UInt(k)).collect::<Vec<_>>();
+        assert!(
+            !tile
+                .completion_at(CurryLevel::OUTERMOST)
+                .contains_path(&path(&[0])),
+            "key 0 waits for its withheld path: {tile:?}"
+        );
+        let beneath = tile.completion_at(CurryLevel::new(1));
+        assert!(!beneath.contains_path(&path(&[0, 1])), "{tile:?}");
+        assert!(
+            beneath.contains_path(&path(&[0, 2])) && beneath.contains_path(&path(&[0, 3])),
+            "the held sibling and the absent key stay complete: {tile:?}"
+        );
     }
 
     /// A withheld key's prefix is stated incomplete, and the level stops following the level

@@ -483,6 +483,19 @@ fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling
             let held = Predicate::from_column_value(
                 &domain.select_indices(live.iter().copied(), live.len()),
             );
+            // A key the arm states at its root keeps the paths beneath it complete: the merged
+            // root states the key only where every arm does, and the arm's level beneath states
+            // nothing of the key's paths on its own once a merge dropped them
+            // (`Tile::drop_covered_completion`).
+            let stated_held = dp.intersect(&held);
+            if !stated_held.is_false()
+                && let Tile::DataFunction {
+                    domain_predicate: beneath,
+                    ..
+                } = &mut codomain
+            {
+                *beneath = beneath.union(&stated_held.descend(1));
+            }
             codomain.map_level_predicates(&mut |depth, stated| {
                 stated.intersect(&Predicate::True.qualified_by(&held, depth))
             });
@@ -2256,6 +2269,47 @@ mod tests {
         assert!(
             !domain_predicate.contains_path(&[Value::UInt(1), Value::UInt(8)]),
             "arm B's row 1 is open, yet the merged inner level calls [1, 8] complete: {merged:?}"
+        );
+    }
+
+    /// A key its arm states at the root keeps every path beneath it complete in the merge,
+    /// although the arm's level beneath states nothing of its own (a merge drops a statement
+    /// beneath a path an enclosing level states) and the merged root does not state the key
+    /// while a sibling arm is open.
+    #[test]
+    fn flat_merge_keeps_the_paths_beneath_a_key_its_arm_states() {
+        use bit_set::BitSet;
+        let uint = || Extent::Base(BaseType::UInt);
+        let arm = |key: u64, inner: u64, outer: Predicate| {
+            Tile::data_function(
+                Tile::Scalar(ColumnValue::UInts(vec![key])),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::Scalar(ColumnValue::UInts(vec![inner])),
+                    Box::new(Tile::Scalar(ColumnValue::UInts(vec![inner]))),
+                    Predicate::False,
+                    BitSet::new(),
+                )),
+                outer,
+                BitSet::new(),
+            )
+        };
+        let a = arm(0, 7, Predicate::point(Value::UInt(0)));
+        let b = arm(1, 8, Predicate::False);
+        let merged = flat_merge(
+            vec![a, b],
+            &uint(),
+            &Tiling::data_function(uint(), Tiling::cells(uint())),
+        );
+        let beneath = merged.completion_at(CurryLevel::new(1));
+        assert!(
+            beneath.contains_path(&[Value::UInt(0), Value::UInt(7)])
+                && beneath.contains_path(&[Value::UInt(0), Value::UInt(9)]),
+            "arm A states key 0, so its held and absent paths stay complete: {merged:?}"
+        );
+        assert!(
+            !beneath.contains_path(&[Value::UInt(1), Value::UInt(8)]),
+            "arm B's key 1 is open: {merged:?}"
         );
     }
 
