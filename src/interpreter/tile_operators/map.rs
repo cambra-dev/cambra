@@ -1139,11 +1139,7 @@ impl MapResultToConstProducer {
     /// collection constant adds levels of its own beneath those, and nothing in the input
     /// names them.
     fn open_live_rows(&self, live: &[Predicate], out: &mut Tile) {
-        for (depth, held) in live.iter().enumerate() {
-            if *held != Predicate::False {
-                out.unstate_at(CurryLevel::new(depth), held);
-            }
-        }
+        out.unstate_down(live);
     }
 }
 
