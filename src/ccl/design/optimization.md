@@ -338,12 +338,13 @@ contains `binding`, `bound_expr`, and `body`; it has no `bound_ty` field.
 ### A generator over a sum composes with its source
 
 A comprehension over a Σ-typed collection lowers to a lambda whose key ranges over the source's
-witness, `λ k : σ → (k ▷ 𝑆) ▷ 𝑓`. The witness is a reference `σ` where the lambda is itself a sum, and
-a projection `σ₁(𝑐)` where `𝑆` is the unboxed source `unbox(𝑐)`. Before elimination,
-`compose_sum_generators` rewrites each such generator to `𝑆 ≫ 𝑓` when `k` is free in neither `𝑆`
-nor `𝑓`. The composite takes its kind from `𝑆`, retaining its sum and using `𝑓`'s codomain.
-A filtered
-generator is left to the cast-wrapped arm, since the filter's refinement reads the key.
+witness, `λ k : σ → (k ▷ 𝑆) ▷ 𝑓`. The witness is a reference `σ` where the lambda is itself a sum,
+and a projection `σ₁(𝑐)` where `𝑆` is the unboxed source `unbox(𝑐)`. Before elimination,
+`compose_sum_generators` rewrites each such generator to `𝑆 ≫ 𝑓` when `k` is free in neither `𝑆` nor
+`𝑓`. The composite takes its kind from `𝑆`, retaining its sum and using `𝑓`'s codomain. A filtered
+generator is left to the cast-wrapped arm, since the filter's refinement reads the key. The one
+exception is a filtered generator over its source's own domain ([A filtered generator over a group
+composes with the group](#a-filtered-generator-over-a-group-composes-with-the-group)).
 
 The rewrite keeps the witness out of the nested-lambda rule. That rule turns `λ 𝑥 → λ 𝑦 → body`
 into `curry(λ __pair → body)` with `__pair : (𝑋, 𝑌)`. For a Σ-typed inner lambda, `𝑌` is `σ`. Its
@@ -388,6 +389,40 @@ collection constant: planning rewrites its `curry(𝑔)` to `const(𝐾) ▷ str
 `𝐾` is the collection the inner comprehension ranges over (`src/ccl/planning/correlated.rs`). A site
 whose type is dependent stays one node, `(const(𝐾), 𝑔) ▷ curry_over`, since the chain has no
 spelling for a domain narrowed by its input (`src/ccl/ops.rs`, `Builtin::CurryOver`).
+
+#### A filtered generator over a group composes with the group
+
+A filtered generator over a group, `[𝑓(x) for x in g if 𝑝(x)]`, lowers to a lambda under a cast to
+the filtered domain: `cast(λ k → (k ▷ g) ▷ 𝑓, {𝐷 | __elem ▷ g ▷ 𝑝} ⤇ 𝑉)`.
+`lambda_elim::split_filtered_generator` splits it into the filtered group and the element function:
+
+```text
+cast(λ k → (k ▷ g) ▷ f, {D | r} ⤇ V)   ⟹   cast(λ k → k ▷ g, {D | r} ⤇ W) ≫ f
+```
+
+`𝑊` is `g`'s value type. The split applies where `over_its_source` holds of the generator, as for
+[an unfiltered generator over a group](#a-generator-over-a-sum-composes-with-its-source), and three
+more conditions hold:
+- each refinement reads `g` only at its own element, `__elem ▷ g ▷ 𝑞`, and the filter function `𝑞`
+  reads no other name;
+- `g` reads the parameter of the innermost lambda around the generator;
+- the element function reads a name that `g` does not, as `y` in `x + y`.
+
+Under these conditions elimination leaves the filtered group a read of `g` followed by `id ▷ map`,
+whose codomain carries the filter. `a_generator_source` admits a read followed by that `map`, so the
+strength pairs each `(y, group)` with the values the filter keeps. Planning then materializes the
+filter as `filter_values` under the `map` (`src/ccl/planning/per_group_filter.rs`).
+
+Each other filtered generator keeps its correlated site. A filter reading the enclosing value, as
+`x > y` in a comprehension over `y`, would make the filtered group read that value, a correlated
+site of its own. A filter that aggregates the group, as `x >= max(g)`, reads the whole group rather
+than one value, and planning cannot materialize it as a filter on the values. A group bound outside
+the innermost lambda, as `g` in `[[sum([x + z for x in g if x > 2]) for z in 𝑍] for g in 𝐺]`, is
+paired with that lambda's parameter, so its filtered group would be a correlated site too. A
+generator over a collection built from the group, as `[z * 2 for z in g]`, is refused by the
+read-not-built condition. An element reading only the group, as `sum(g)` in
+`[sum(g) for x in g if x > 2]`, has no value for a strength to pair, and keeps the per-group filter
+that planning materializes (`src/ccl/planning/per_group_filter.rs`).
 
 #### A pair naming a sum's witness is refused
 

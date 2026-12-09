@@ -185,16 +185,37 @@ fn run_memoized(mut expr: Expr) -> Result<Expr, LambdaElimError> {
 ///
 /// Bottom-up, so a generator nested in another's element function is composed first.
 ///
-/// A filtered generator is left as it is: it is the lambda under a `Cast` whose refinement
-/// reads the key, and the cast-wrapped arm of elimination is what compiles it.
+/// A filtered generator is the lambda under a `Cast` whose refinement reads the key. One over
+/// its source's own domain splits into the filtered source and the element function
+/// ([`split_filtered_generator`]). The cast-wrapped arm of elimination compiles every other
+/// filtered generator.
 fn compose_sum_generators(expr: &mut Expr) {
+    compose_generators_under(expr, &mut Vec::new());
+}
+
+/// [`compose_sum_generators`] under the lambdas whose parameters `binders` holds, innermost
+/// last.
+fn compose_generators_under(expr: &mut Expr, binders: &mut Vec<Name>) {
+    let bound: Vec<Name> = match &expr.node {
+        TypedExprNode::Lambda { params, .. } => params.iter().map(|p| p.name.clone()).collect(),
+        TypedExprNode::Cast { value, .. } => match &value.node {
+            TypedExprNode::Lambda { params, .. } => params.iter().map(|p| p.name.clone()).collect(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    let depth = binders.len();
+    binders.extend(bound);
     if let TypedExprNode::Cast { value, .. } = &mut expr.node
         && matches!(value.node, TypedExprNode::Lambda { .. })
     {
-        value.walk_children_mut(compose_sum_generators);
+        value.walk_children_mut(|child| compose_generators_under(child, binders));
+        binders.truncate(depth);
+        split_filtered_generator(expr, binders.last());
         return;
     }
-    expr.walk_children_mut(compose_sum_generators);
+    expr.walk_children_mut(|child| compose_generators_under(child, binders));
+    binders.truncate(depth);
     let TypedExprNode::Lambda { params, body } = &expr.node else {
         return;
     };
@@ -205,39 +226,10 @@ fn compose_sum_generators(expr: &mut Expr) {
         param.ty.peel_refinements(),
         Type::WitnessRef(_) | Type::WitnessProjection(_)
     );
-    let TypedExprNode::Apply {
-        argument: indexed,
-        function: element,
-    } = &body.node
-    else {
+    let Some((source, _)) = indexed_source(param, body) else {
         return;
     };
-    let TypedExprNode::Apply {
-        argument: key,
-        function: source,
-    } = &indexed.node
-    else {
-        return;
-    };
-    // A key over its source's own domain ranges over exactly the keys the source holds, so reading
-    // the source at it is reading the source's values. The domain must be refined by a binding
-    // outside the refinement, as a group's is by the group's key. Where a closed filter refines
-    // the domain, the generator keeps the iterate-and-restrict site that elimination compiles.
-    //
-    // The source must be read, not built: a variable or a field of one, as `g` or `r.a`. A source
-    // the term builds, as a filtered comprehension reading the enclosing value, is a correlated
-    // site planning compiles, and `simplify` leaves the composite it would make alone
-    // (`simplify::a_generator_source`).
-    let over_its_source = crate::ccl::ccl_utils::refinement_reads_its_scope(&param.ty)
-        && source.ty.domain().is_some_and(|domain| domain == param.ty)
-        && reads_a_collection(source);
-    if !over_a_witness && !over_its_source {
-        return;
-    }
-    if !matches!(&key.node, TypedExprNode::Var(k) if *k == param.name)
-        || is_free(&param.name, source)
-        || is_free(&param.name, element)
-    {
+    if !over_a_witness && !over_its_source(param, source) {
         return;
     }
     let _g = provenance::enter(
@@ -265,6 +257,204 @@ fn compose_sum_generators(expr: &mut Expr) {
     // `typed_compose` takes the chain's kind from its head, so the composite is the
     // source's own sum with the element function's codomain.
     *expr = typed_compose(vec![*source, *element]);
+}
+
+/// Split a filtered generator over its source's own domain into the filtered source and the
+/// element function:
+/// `cast(λ k → (k ▷ 𝑆) ▷ 𝑓, {𝐷 | 𝑝} ⤇ 𝑉)  ⟹  cast(λ k → k ▷ 𝑆, {𝐷 | 𝑝} ⤇ 𝑊) ≫ 𝑓`, where `𝑊`
+/// is `𝑆`'s value type (`src/ccl/design/optimization.md`, "A filtered generator over a group
+/// composes with the group"). `innermost` is the parameter of the innermost lambda enclosing
+/// the generator.
+///
+/// The filter reads `𝑆` only at its own element, and `𝑆` reads `innermost`, so elimination leaves
+/// the filtered source a read of `𝑆` followed by `id ▷ map`, whose codomain carries the filter.
+/// `simplify` then composes it with `𝑓` as it does `𝑆`. Each other generator is left whole:
+/// - A filter reading another name would make the filtered source read the enclosing value, a
+///   correlated site of its own. A filter reading `𝑆` other than at its own element, as
+///   `x >= max(g)`, aggregates the whole source, which planning does not materialize per value.
+/// - A source bound outside the innermost lambda is paired with that lambda's parameter, so its
+///   filtered source would be a correlated site too.
+/// - An element reading only `𝑆`'s names has no value for a strength to pair. Planning compiles
+///   that generator as a per-group filter (`src/ccl/planning/per_group_filter.rs`).
+fn split_filtered_generator(expr: &mut Expr, innermost: Option<&Name>) {
+    let TypedExprNode::Cast { value, target } = &expr.node else {
+        return;
+    };
+    let TypedExprNode::Lambda { params, body } = &value.node else {
+        return;
+    };
+    let param = crate::ccl::one_param(params);
+    let Some((source, element)) = indexed_source(param, body) else {
+        return;
+    };
+    if !over_its_source(param, source) {
+        return;
+    }
+    let source_reads = crate::ccl::ccl_utils::free_names(source);
+    let reads_the_innermost_binder = innermost.is_some_and(|name| source_reads.contains(name));
+    // Each refinement filters the source's value at its own element and reads nothing else.
+    let filter_reads_only_its_element = cast_target_refinement(target).is_some_and(|refinements| {
+        refinements.iter().all(|r| {
+            element_filter(&r.predicate, source)
+                .is_some_and(|filter| crate::ccl::ccl_utils::free_names(filter).is_empty())
+        })
+    });
+    let element_reads_beyond_the_source = crate::ccl::ccl_utils::free_names(element)
+        .iter()
+        .any(|name| !source_reads.contains(name));
+    if !reads_the_innermost_binder
+        || !filter_reads_only_its_element
+        || !element_reads_beyond_the_source
+    {
+        return;
+    }
+    let TypedExprNode::Apply {
+        argument: indexed, ..
+    } = &body.node
+    else {
+        unreachable!("an indexed source is an application")
+    };
+    let held = indexed.ty.clone();
+    debug_assert!(
+        !crate::ccl::subst::type_free_vars(&held).contains(&param.name),
+        "a source read at its own domain holds values whose type does not name the key: {held}"
+    );
+    let (Some(narrowed), Some(domain)) = (target.domain(), value.ty.domain()) else {
+        return;
+    };
+    let lambda_ty = Type::fun_like(&value.ty, domain, held.clone());
+    let target_ty = Type::fun_like(target, narrowed.clone(), held.clone());
+    let cast_ty = Type::fun_like(&expr.ty, expr.ty.domain().unwrap_or(narrowed), held);
+    let _g = provenance::enter(
+        expr.node_id(),
+        "lambda_elim.split_filtered_generator",
+        provenance::Nature::Machinery,
+    );
+    let TypedExprNode::Cast { value, .. } = std::mem::take(expr).node else {
+        unreachable!("matched as a cast above")
+    };
+    let TypedExprNode::Lambda { params, body } = value.node else {
+        unreachable!("matched as a lambda above")
+    };
+    let TypedExprNode::Apply {
+        argument: indexed,
+        function: element,
+    } = body.node
+    else {
+        unreachable!("matched as an application above")
+    };
+    let lambda = Expr::new(TypedExprNode::Lambda {
+        params,
+        body: indexed,
+    })
+    .with_ty(lambda_ty);
+    let filtered = Expr::cast(lambda, target_ty).with_ty(cast_ty);
+    *expr = typed_compose(vec![filtered, *element]);
+}
+
+/// The filter function `𝑞` of a filtered generator's refinement `__elem ▷ 𝑆 ▷ 𝑞`: `source` read
+/// at the refinement's own element, then `𝑞`. `None` for any other predicate. A predicate that
+/// reads the source any other way, as `max(g)` in `x >= max(g)`, aggregates the whole source, and
+/// a filter of that kind is not one planning materializes per value.
+fn element_filter<'a>(predicate: &'a Expr, source: &Expr) -> Option<&'a Expr> {
+    let TypedExprNode::Apply {
+        argument: indexed,
+        function: filter,
+    } = &predicate.node
+    else {
+        return None;
+    };
+    let TypedExprNode::Apply {
+        argument: element,
+        function: read,
+    } = &indexed.node
+    else {
+        return None;
+    };
+    (matches!(&element.node, TypedExprNode::Var(name) if name.is_elem()) && same_read(read, source))
+        .then_some(filter)
+}
+
+/// Whether `a` and `b` read the same collection: one variable, through the same fields, either
+/// one possibly `unbox`ed.
+fn same_read(a: &Expr, b: &Expr) -> bool {
+    fn unboxed(e: &Expr) -> Option<&Expr> {
+        match &e.node {
+            TypedExprNode::Apply { argument, function }
+                if crate::ccl::ccl_utils::is_builtin(function, Builtin::Unbox) =>
+            {
+                Some(argument.as_ref())
+            }
+            _ => None,
+        }
+    }
+    if let Some(inner) = unboxed(a) {
+        return same_read(inner, b);
+    }
+    if let Some(inner) = unboxed(b) {
+        return same_read(a, inner);
+    }
+    match (&a.node, &b.node) {
+        (TypedExprNode::Var(x), TypedExprNode::Var(y)) => x == y,
+        (
+            TypedExprNode::Apply {
+                argument: a_arg,
+                function: a_fn,
+            },
+            TypedExprNode::Apply {
+                argument: b_arg,
+                function: b_fn,
+            },
+        ) => match (&a_fn.node, &b_fn.node) {
+            (TypedExprNode::Proj(x), TypedExprNode::Proj(y)) => x == y && same_read(a_arg, b_arg),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The source `𝑆` and the element function `𝑓` of a generator's body `(k ▷ 𝑆) ▷ 𝑓`, where `k`
+/// is the generator's key and is free in neither `𝑆` nor `𝑓`.
+fn indexed_source<'a>(
+    param: &crate::ccl::expr::TypedBinding,
+    body: &'a Expr,
+) -> Option<(&'a Expr, &'a Expr)> {
+    let TypedExprNode::Apply {
+        argument: indexed,
+        function: element,
+    } = &body.node
+    else {
+        return None;
+    };
+    let TypedExprNode::Apply {
+        argument: key,
+        function: source,
+    } = &indexed.node
+    else {
+        return None;
+    };
+    (matches!(&key.node, TypedExprNode::Var(k) if *k == param.name)
+        && !is_free(&param.name, source)
+        && !is_free(&param.name, element))
+    .then_some((source, element))
+}
+
+/// Whether a generator's key `param` ranges over `source`'s own domain, a domain that a
+/// refinement reading a binding outside it narrows, with `source` read rather than built.
+///
+/// A key over its source's own domain ranges over exactly the keys the source holds, so reading
+/// the source at it is reading the source's values. The domain must be refined by a binding
+/// outside the refinement, as a group's is by the group's key. Where a closed filter refines the
+/// domain, the generator keeps the iterate-and-restrict site that elimination compiles.
+///
+/// The source must be read, not built: a variable or a field of one, as `g` or `r.a`. A source
+/// the term builds, as a filtered comprehension reading the enclosing value, is a correlated site
+/// planning compiles, and `simplify` leaves the composite it would make alone
+/// (`simplify::a_generator_source`).
+fn over_its_source(param: &crate::ccl::expr::TypedBinding, source: &Expr) -> bool {
+    crate::ccl::ccl_utils::refinement_reads_its_scope(&param.ty)
+        && source.ty.domain().is_some_and(|domain| domain == param.ty)
+        && reads_a_collection(source)
 }
 
 /// Whether `source` reads a collection rather than building one: a variable, or a field of

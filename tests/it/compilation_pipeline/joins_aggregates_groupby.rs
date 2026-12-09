@@ -2167,3 +2167,78 @@ fn a_generator_over_a_collection_its_scope_narrows(
     assert!(planned.contains(planned_site), "{planned}");
     assert!(!planned.contains("curry_over ▷ strength_over"), "{planned}");
 }
+
+/// A filtered generator over a group splits into the filtered group and the element function, so
+/// the filtered group's values are paired, `▷ filter_values ▷ map` under the strength, rather
+/// than every source row ranged over and found again by its key. A filter reading the enclosing
+/// value, a group bound outside the innermost comprehension, and a generator over a collection
+/// built from the group keep the correlated site (`src/ccl/design/optimization.md`, "A filtered
+/// generator over a group composes with the group").
+#[rstest]
+#[case::a_filter_on_the_group(
+    "[[sum([x + y for x in g if x > 2]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[0, 13, 29, 16], [0, 23, 49, 26]]]",
+    "▷ filter_values ▷ map",
+    "curry_over"
+)]
+#[case::two_filters_on_the_group(
+    "[[sum([x + y for x in g if x > 1 if x < 6]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[0, 25, 29, 0], [0, 45, 49, 0]]]",
+    "▷ filter_values ▷ map",
+    "curry_over"
+)]
+#[case::a_filter_reading_the_enclosing_value(
+    "[[sum([x + y for x in g if x > y // 10]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[0, 25, 29, 16], [0, 23, 49, 26]]]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+#[case::a_filter_aggregating_the_group(
+    "[[sum([x + y for x in g if x >= max(g)]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[11, 13, 15, 16], [21, 23, 25, 26]]]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+#[case::a_filter_reading_a_comprehension_over_the_group(
+    "[[sum([x + y for x in g if x * sum([1 for z in g]) > 4]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[0, 13, 29, 16], [0, 23, 49, 26]]]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+#[case::an_element_reading_a_value_bound_inside_the_group_loop(
+    "[[sum([x + z for x in g if x > 2]) for z in [1, 2]] for g in GROUPS]",
+    "[(): [[0, 0], [4, 5], [11, 13], [7, 8]]]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+#[case::three_levels_with_the_group_between(
+    "[[[sum([x + y + z for x in g if x > 2]) for z in [1, 2]] for g in GROUPS] for y in [10, 20]]",
+    "[(): [[[0, 0], [14, 15], [31, 33], [17, 18]], [[0, 0], [24, 25], [51, 53], [27, 28]]]]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+#[case::a_generator_over_a_mapped_group(
+    "[[sum([x + y for x in [z * 2 for z in g]]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[12, 30, 38, 22], [22, 50, 58, 32]]]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+fn a_filtered_generator_over_a_group_pairs_the_groups_values(
+    #[case] result: &str,
+    #[case] expected: &str,
+    #[case] planned_site: &str,
+    #[case] absent: &str,
+) {
+    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    use cambra::interpreter::Consumer;
+    let result = result.replace("GROUPS", r"groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)");
+    check_sink(&format!("out = test_sink()\nout << {result}\n"), expected);
+    let program = LoadedProgram::test(&result);
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let compiled = compile_program(&mut GlobalContext::default(), &program, consumer)
+        .unwrap_or_render(&program);
+    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    assert!(planned.contains(planned_site), "{planned}");
+    assert!(!planned.contains(absent), "{planned}");
+}
