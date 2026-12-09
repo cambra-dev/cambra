@@ -905,8 +905,10 @@ fn a_generator_source(source: &Expr) -> bool {
 /// Whether `source` is a collection `compose_sum_generators` composes a generator with where the
 /// generator's key ranges over the source's own domain: one whose domain a refinement reading the
 /// enclosing scope narrows, as a group's is by the group's key, and that the term reads rather
-/// than builds. A variable, a projection, `id`, or a `const` of one is read; a correlated site,
-/// a `map` or any other combinator builds its collection, and keeps the form planning reads.
+/// than builds. A variable, a projection, `id`, or a `const` of one is read. A read followed by
+/// `id ▷ map` is a source too: a filter on the generator leaves that `map` after the read, with
+/// the filter on its codomain (`lambda_elim::split_filtered_generator`). A correlated site or any
+/// other combinator builds its collection, and keeps the form planning reads.
 fn over_a_refined_domain(source: &Expr) -> bool {
     fn read(e: &Expr) -> bool {
         match &e.node {
@@ -919,7 +921,18 @@ fn over_a_refined_domain(source: &Expr) -> bool {
             _ => false,
         }
     }
-    read(source)
+    let filter_map = |e: &Expr| {
+        matches!(&e.node, TypedExprNode::Apply { argument, function }
+            if is_builtin(function, Builtin::Map) && is_builtin(argument, Builtin::Id))
+    };
+    let read_then_filter = match &source.node {
+        TypedExprNode::Compose(elems) => match elems.split_last() {
+            Some((last, rest)) if filter_map(last) => !rest.is_empty() && rest.iter().all(read),
+            _ => read(source),
+        },
+        _ => read(source),
+    };
+    read_then_filter
         && source
             .ty
             .codomain()
