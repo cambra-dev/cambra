@@ -175,9 +175,6 @@
 //! - No record holds a release that a non-breaker decides from state it built on a pull. Where no
 //!   breaker's or root's release covers it, a recovered holder keeps the region until a later
 //!   release does: for a `Converse`, its first release after a pull that reads the region.
-//! - A store's drop copies its group without waiting for a member's operations. Where one is in
-//!   flight at that moment, the tokens waiting on the group stay uncovered, and a gate holding a
-//!   release that rests on one holds it for good.
 //! - A whole-state breaker rewrites its one part at every copy after something touched it, and a
 //!   group member that another producer owns is copied at every copy of its group. A touch does not
 //!   mean a change: every operation's begin touches its breaker, and any use of the store's borrow
@@ -347,7 +344,9 @@ impl Forwarder {
             if capture.deferred() {
                 // A store with deferred tokens copies its group at a borrow's end or at a retry.
                 // A dropped store does neither, so every pass would report its copy as left work.
-                // No such store reaches a pass: the roots own every store a pass retries, and
+                // `Store`'s drop asserts that it leaves no token deferred, and a member's
+                // operation that ends after the drop would still defer one with no store left to
+                // copy it. No such operation runs: the roots own every store a pass retries, and
                 // `run_observed` drops the run, and with it the forwarder's hold on the roots,
                 // before it takes a root's producer back.
                 debug_assert!(

@@ -1102,8 +1102,14 @@ count, and the recovered store would skip the proposal as attempted. So an opera
 member leaves its token with the store, and the end of the store's next borrow copies the store and
 every member as one batch. Where an operation on a member is in flight at that end, the copy waits
 for the next borrow or the next pass. A store the run drops while tokens wait on its group ends one
-last borrow as it drops. That copy does not wait for a member's operations, so a member with one in
-flight at the drop leaves the tokens uncovered.
+last borrow as it drops. That copy takes every member lock without waiting, so it covers the waiting
+tokens only where no member operation is in flight and no other thread holds a member or an input
+beneath the store. A store drops only after every thread of its run has stopped. The run's roots own
+every store for the whole run, so no store drops while a worker runs. Every worker operation ends
+inside the run's thread scope, so none is in flight once the run returns. A commit thread's pass
+holds the roots, so no store drops during a pass. The run stops its passes before it hands the graph
+back, so no pass holds a member's lock at the drop. `Store`'s drop asserts that the copy left no
+token waiting.
 
 Every copy skips a breaker that nothing has touched since its last copy (`Capture::touch`): an
 operation's end, the retry of a deferred copy, and the group's copy. A use of a borrow of the store

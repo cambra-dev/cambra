@@ -496,9 +496,11 @@ impl Store {
 
 /// A durable run's store holds its group members' deferred tokens until a borrow's end copies the
 /// group (`crate::interpreter::durability::Operation::end_group`). A store the run drops ends one
-/// last borrow where tokens wait, since no later step can borrow it. That copy waits for no member
-/// lock, so a member whose lock is held at the drop leaves the tokens uncovered (the gaps in the
-/// `durability` module docs). An unwind skips the borrow, as it skips a borrow's end.
+/// last borrow where tokens wait, since no later step can borrow it. That copy takes every member
+/// lock without waiting. A store drops only after every thread of its run has stopped
+/// (`docs/durability.md`, "Groups"). So no operation on a member is in flight, no other thread
+/// holds a member or an input beneath the store, and the copy covers every waiting token. The drop
+/// asserts it. An unwind skips the borrow, as it skips a borrow's end.
 impl Drop for Store {
     fn drop(&mut self) {
         if std::thread::panicking() {
@@ -508,14 +510,23 @@ impl Drop for Store {
             .producer
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
-        if producer
+        let Some(capture) = producer
             .base()
             .capture
             .get()
-            .is_some_and(|capture| capture.deferred())
-        {
-            drop(self.try_write());
-        }
+            .filter(|capture| capture.deferred())
+            .cloned()
+        else {
+            return;
+        };
+        drop(self.try_write());
+        assert!(
+            !capture.deferred(),
+            "a store drops only after every thread of its run has stopped, so no operation on a \
+             member of its group is in flight and no other thread holds a member or an input \
+             beneath the store; its last borrow copies the group and covers every token deferred \
+             on it"
+        );
     }
 }
 

@@ -1094,8 +1094,12 @@ fn copy_group(
         if group.iter().any(|(seen, _)| Arc::ptr_eq(seen, &capture)) {
             return true;
         }
-        let Ok(operations) = capture.operations.try_lock() else {
-            return false;
+        // A poisoned count is a count all the same: the operation that panicked holding it left
+        // its token uncovered, and the copy reads the count as it stands.
+        let operations = match capture.operations.try_lock() {
+            Ok(operations) => operations,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
         };
         if *operations > 0 {
             return false;
@@ -1732,8 +1736,8 @@ mod tests {
         Reads(BreakerHandle),
         /// A recurrence slot, which reads the store the copy came from.
         Recurrence(Box<dyn TileProducer>),
-        /// A fan-out whose input another thread holds.
-        Held(Box<dyn TileProducer>),
+        /// A fan-out whose input another thread holds while the flag is set.
+        Held(Box<dyn TileProducer>, Arc<std::sync::atomic::AtomicBool>),
     }
 
     impl Edge {
@@ -1758,7 +1762,7 @@ mod tests {
         fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
             match &self.kind {
                 EdgeKind::Reads(handle) => visit("breaker", &**handle),
-                EdgeKind::Recurrence(input) | EdgeKind::Held(input) => visit("input", &**input),
+                EdgeKind::Recurrence(input) | EdgeKind::Held(input, _) => visit("input", &**input),
             }
         }
 
@@ -1766,7 +1770,9 @@ mod tests {
             &self,
             visit: &mut dyn FnMut(&str, &dyn TileProducer),
         ) -> bool {
-            if matches!(self.kind, EdgeKind::Held(_)) {
+            if let EdgeKind::Held(_, held) = &self.kind
+                && held.load(Ordering::SeqCst)
+            {
                 return false;
             }
             self.visit_input_producers(visit);
@@ -1828,16 +1834,44 @@ mod tests {
     }
 
     /// A copy that cannot take an input's lock discards the group's copy and leaves its tokens on
-    /// the store, so a gate holds what rests on them.
+    /// the store, so a gate holds what rests on them until a borrow's end finds the input free.
     #[test]
     fn a_group_copy_that_finds_an_input_held_waits() {
         let (reader, handle, value) = shared_counter();
-        let held = Edge::boxed(EdgeKind::Held(reader));
-        let group = Group::over(vec![held], vec![(handle, value)]);
+        let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let edge = Edge::boxed(EdgeKind::Held(reader, held.clone()));
+        let group = Group::over(vec![edge], vec![(handle, value)]);
         group.bump(0);
         let token = group.idle_borrow();
         assert!(group.head().deferred());
         assert!(!group.recorder.covered(token));
+        held.store(false, Ordering::SeqCst);
+        group.idle_borrow();
+        assert!(!group.head().deferred(), "the next borrow copies the group");
+        group.committer.flush();
+        assert!(group.recorder.covered(token));
+    }
+
+    /// A member's count of operations that a panicking thread poisoned still counts: the group's
+    /// copy reads it rather than waiting on it for good.
+    #[test]
+    fn a_group_copy_reads_a_poisoned_count_of_operations() {
+        let group = Group::of(1);
+        let member = group.member(0);
+        let poisoner = std::thread::spawn(move || {
+            let _counted = member.operations();
+            panic!("a thread panics holding a member's count of operations");
+        });
+        assert!(poisoner.join().is_err());
+        group.bump(0);
+        let token = group.idle_borrow();
+        assert!(
+            !group.head().deferred(),
+            "the copy reads the poisoned count"
+        );
+        assert_eq!(recorded(&group, 0), 1);
+        group.committer.flush();
+        assert!(group.recorder.covered(token));
     }
 
     /// A member the store owns, rather than reads through a handle, has no operations of its own:
@@ -1910,13 +1944,13 @@ mod tests {
         assert!(group.recorder.covered(token));
     }
 
-    /// A store dropped while an operation on a member is in flight cannot copy its group, so the
-    /// tokens deferred on it stay uncovered: no gate passes on a release that rests on a change
-    /// no record holds.
+    /// A store drops only after every thread of its run has stopped. A drop with an operation on a
+    /// member in flight would leave the tokens deferred on the group uncovered for good, so it
+    /// panics.
     #[test]
-    fn a_store_dropped_while_a_member_operation_is_in_flight_leaves_its_tokens_held() {
+    #[should_panic(expected = "a store drops only after every thread of its run has stopped")]
+    fn a_store_dropped_while_a_member_operation_is_in_flight_panics() {
         let Group {
-            recorder,
             cell,
             handles,
             values,
@@ -1924,23 +1958,14 @@ mod tests {
         } = Group::of(1);
         let head = cell.read().base().capture.get().cloned().unwrap();
         let operation = super::begin(&*handles[0]);
-        let member_token = operation
-            .as_ref()
-            .expect("the run captures the member")
-            .token;
         values[0].fetch_add(1, Ordering::SeqCst);
-        let borrow = cell.write();
-        let borrow_token = *current().last().expect("a borrow runs as an operation");
-        drop(borrow);
+        drop(cell.write());
         assert!(
             head.deferred(),
             "the member's operation keeps the copy waiting"
         );
         drop(cell);
         super::end(operation, Some(&*handles[0]));
-        head.retry();
-        assert!(!recorder.covered(borrow_token));
-        assert!(!recorder.covered(member_token));
     }
 
     /// A forwarder over no roots whose passes retry `captures`. A run's forwarder holds the roots
@@ -1989,7 +2014,8 @@ mod tests {
     }
 
     /// A pass that reaches a store's capture with deferred tokens after the store dropped would
-    /// report left work at every pass, so a debug build refuses it.
+    /// report left work at every pass, so a debug build refuses it. The store's drop leaves no
+    /// token deferred, so the token here comes from a member's operation that ends after the drop.
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "outlives the forwarder's hold on the roots that own it")]
@@ -2002,9 +2028,8 @@ mod tests {
         } = Group::of(1);
         let head = cell.read().base().capture.get().cloned().unwrap();
         let forwarder = forwarder_over(&recorder, vec![head]);
-        let operation = super::begin(&*handles[0]);
-        drop(cell.write());
         drop(cell);
+        let operation = super::begin(&*handles[0]);
         super::end(operation, Some(&*handles[0]));
         forwarder.pass();
     }
