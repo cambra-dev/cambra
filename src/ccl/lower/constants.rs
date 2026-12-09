@@ -583,6 +583,13 @@ impl LoweringContext {
     ) -> Result<ConstTerm, Refused> {
         let span = expr.span;
         let no_value = |e: crate::ccl::constant::NoValue| Refused::from(refused(span, e.0));
+        let not_constant = || {
+            Refused::from(refused(
+                span,
+                "this is not a constant: a constant is built from literals, constants, \
+                 operators, and tuples, records and lists of them",
+            ))
+        };
         match &expr.node {
             ChlExpr::Lit(lit) => Ok(ConstTerm::Lit(match lit {
                 ChlLit::Int(n) => Lit::Int(*n),
@@ -744,11 +751,10 @@ impl LoweringContext {
                     .normalized()
                     .map_err(no_value)
             }
-            ChlExpr::Subscript {
-                target,
-                index,
-                checked: false,
-            } => {
+            ChlExpr::Unwrap(operand) => {
+                let ChlExpr::Subscript { target, index } = &operand.node else {
+                    return Err(not_constant());
+                };
                 let target = self.const_term(target, at)?;
                 let index = self.const_term(index, at)?;
                 ConstTerm::Element(Box::new(target), Box::new(index))
@@ -802,12 +808,7 @@ impl LoweringContext {
                  function by name",
             )
             .into()),
-            _ => Err(refused(
-                span,
-                "this is not a constant: a constant is built from literals, constants, \
-                 operators, and tuples, records and lists of them",
-            )
-            .into()),
+            _ => Err(not_constant()),
         }
     }
 

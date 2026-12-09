@@ -170,6 +170,81 @@ pub fn ctor_is(
     )
 }
 
+/// The checked answer is present exactly when the key inhabits the actual domain.
+/// Keep this as a proof term, not an eagerly evaluated test of inference bounds.
+pub fn lookup_checked_refinement(
+    key: crate::ccl::TypedExpr,
+    domain: Type,
+    source: Type,
+    option: &Rc<NominalDecl>,
+    payload: &Type,
+) -> Refinement {
+    use crate::ccl::{BinOpKind, CompareKind, TypedExpr, TypedExprNode, UnaryOpKind};
+    let bool_ty = Type::Base(BaseType::Bool);
+    let member = TypedExpr::new(TypedExprNode::Member {
+        key: Box::new(key),
+        domain,
+        source: Some(source),
+    })
+    .with_ty(bool_ty.clone());
+    let elem = TypedExpr::var(Name::elem()).with_ty(Type::option_of(option, payload.clone()));
+    let ctor = CtorRef {
+        decl: option.clone(),
+        ctor: crate::ccl::ty::V_NONE.name().into(),
+    };
+    let is_none = ctor_is(elem, &ctor, std::slice::from_ref(payload));
+    let present = TypedExpr::unary(UnaryOpKind::Not, is_none).with_ty(bool_ty.clone());
+    Refinement::born(Rc::new(
+        TypedExpr::binop(member, BinOpKind::Compare(CompareKind::Equals), present).with_ty(bool_ty),
+    ))
+}
+
+/// Recognize the exact compiler-generated presence equivalence.
+pub fn presence_judgment(r: &Refinement) -> Option<&crate::ccl::TypedExpr> {
+    use crate::ccl::{BinOpKind, CompareKind, TypedExprNode};
+    let TypedExprNode::BinOp {
+        left, op, right, ..
+    } = &r.predicate.node
+    else {
+        return None;
+    };
+    if op.unrefined() != BinOpKind::Compare(CompareKind::Equals) {
+        return None;
+    }
+    [
+        (left.as_ref(), right.as_ref()),
+        (right.as_ref(), left.as_ref()),
+    ]
+    .into_iter()
+    .find_map(|(member, present)| {
+        (matches!(member.node, TypedExprNode::Member { .. }) && excludes_none(present))
+            .then_some(member)
+    })
+}
+
+/// The refinement demanded by extracting an Option's payload.
+pub fn excludes_none(e: &crate::ccl::TypedExpr) -> bool {
+    use crate::ccl::{TypedExprNode, UnaryOpKind};
+    let TypedExprNode::UnaryOp(op, inner, _) = &e.node else {
+        return false;
+    };
+    if op.unrefined() != UnaryOpKind::Not {
+        return false;
+    }
+    tests_elem_is_none(inner)
+}
+
+/// The refinement that the answer was built by Option::none.
+pub(crate) fn tests_elem_is_none(e: &crate::ccl::TypedExpr) -> bool {
+    use crate::ccl::{Builtin, TypedExprNode};
+    let TypedExprNode::Apply { function, argument } = &e.node else {
+        return false;
+    };
+    matches!(&argument.node, TypedExprNode::Var(n) if *n == Name::elem())
+        && matches!(&function.node, TypedExprNode::Builtin(Builtin::CtorIs(c))
+            if c.decl.is_option() && c.ctor == crate::ccl::ty::V_NONE.name())
+}
+
 /// `value ▷ ctor_payload(N::c)`: the payload of `value`, an `N(args)` built by `ctor`
 /// ([`crate::ccl::Builtin::CtorPayload`]).
 pub fn ctor_payload(
@@ -206,7 +281,7 @@ fn observe(
 }
 
 /// The refinements of the `N(args)` that `ctor` builds from `argument`:
-/// `__elem ▷ ctor_is(N::c)`, and `(__elem ▷ ctor_payload(N::c)) == argument` for a constructor
+/// `__elem ▷ ctor_is(N::c)`, and `(__elem ▷ ctor_payload(N::c)) ≡ argument` for a constructor
 /// that takes an argument (`docs/chl-spec.md`, "Constructors state what they build").
 ///
 /// The argument is stated only where it is a term ([`is_term`]), as [`arm_facts`] states the
@@ -235,7 +310,7 @@ pub fn ctor_refinements(
         refinements.push(born(
             TypedExpr::binop(
                 ctor_payload(solver, elem(), ctor, args),
-                BinOpKind::Compare(CompareKind::Equals),
+                BinOpKind::Compare(CompareKind::SameValue),
                 argument,
             )
             .with_ty(Type::Base(BaseType::Bool)),
@@ -258,7 +333,7 @@ pub fn states_constructors(decl: &NominalDecl) -> bool {
 
 /// What an arm of a `match` over `scrutinee`, a value of `decl` at `args`, knows of the
 /// value it matched: that `ctor` built it, `scrutinee ▷ ctor_is(N::c)`, and that its payload is
-/// what the arm binds, `(scrutinee ▷ ctor_payload(N::c)) == 𝑣` for `payload`'s binder `𝑣`
+/// what the arm binds, `(scrutinee ▷ ctor_payload(N::c)) ≡ 𝑣` for `payload`'s binder `𝑣`
 /// (`src/ccl/design/type-inference.md`, "Arm facts").
 ///
 /// `None` when `scrutinee` is not a term ([`is_term`]): a fact restates the scrutinee, and only a
@@ -291,7 +366,7 @@ pub fn arm_facts(
         facts.push(
             TypedExpr::binop(
                 ctor_payload(vars, read(), &ctor, args),
-                BinOpKind::Compare(CompareKind::Equals),
+                BinOpKind::Compare(CompareKind::SameValue),
                 bound,
             )
             .with_ty(Type::Base(BaseType::Bool)),

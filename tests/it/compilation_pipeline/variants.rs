@@ -2132,7 +2132,7 @@ fn a_collection_payload_per_row_is_one_variant_per_row() {
 /// the store reads its seed and each decision once the payload is complete, as one value
 /// (`src/interpreter/design-operators.md`, "A variant's payload stays a tile"). The written
 /// payload is a list over its own positions, where the declared `List(Int)` bounds them. The
-/// type is the module's own: `Option(List(Int))` requires `Equatable` of a list, which it has not.
+/// type is the module's own `Held`.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::overwritten(

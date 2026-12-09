@@ -651,8 +651,8 @@ fn products_are_equatable_componentwise() {
     );
 }
 
-/// `unit` is `Equatable`, since a `Set`'s checked lookup answers `Option(unit)`, and `Option(T)`
-/// requires `Equatable(T, T)`. It has no order, an out-of-table base for `Orderable`, rejected by
+/// `unit` is `Equatable`, including as the payload of a compared `Option(unit)`.
+/// It has no order, an out-of-table base for `Orderable`, rejected by
 /// ordinary narrowing rather than by the composite rule above.
 #[test]
 fn a_base_outside_the_table_is_rejected() {
@@ -1929,16 +1929,15 @@ fn full_map_lookup_needs_no_presence_proof() {
         "((Int ⤇ Int) ⇒ (Int ⤇ Int))",
         "the annotation is a data function, not a sum"
     );
-    // The lookup yields the value type outright. An `Option` here would mean the
-    // membership question was asked, which is exactly what totality removes.
+    // The lookup yields the payload, refined by the extraction, not an Option.
+    let found = infer_program(&indoc::formatdoc!(
+        r#"
+        {f}    m[1]!
+        f"#
+    ));
     assert_eq!(
-        infer_program(&indoc::formatdoc!(
-            r#"
-            {f}    m[1]!
-            f"#
-        ))
-        .to_string(),
-        "((Int ⤇ Int) ⇒ Int)"
+        found.codomain().expect("function").peel_refinements(),
+        &Type::Base(BaseType::Int)
     );
     // Total does not mean unchecked: the key still has to be a key.
     assert!(
@@ -1993,56 +1992,32 @@ fn full_map_annotations_are_satisfiable() {
     );
 }
 
-/// Source elements, key-function applications and projected source fields all lack the
-/// membership evidence required by proven lookup. This records missing functionality.
-/// See `src/ccl/design/collections.md`,
-/// "Prerequisite: the proof has to survive being consumed".
-#[test]
-fn a_key_from_the_source_does_not_yet_carry_its_key_domain() {
-    for program in [
-        indoc::indoc! {r#"
-            c = [1,1,2]
-            g = groupby(c, \v -> v)
-            sum([sum(g[x]!) for x in c])"#},
-        indoc::indoc! {r#"
-            k = \v -> v
-            c = [1,1,2]
-            g = groupby(c, k)
-            sum([sum(g[k(x)]!) for x in c])"#},
-        indoc::indoc! {r#"
-            c = [(a=1,b=2),(a=2,b=3)]
-            g = groupby(c, \r -> r.a)
-            sum([sum([y.b for y in g[r.a]!]) for r in c])"#},
-    ] {
-        let errs = infer_program_err(program);
-        assert!(
-            errs.iter()
-                .map(|e| format!("{e:?}"))
-                .any(|m| m.contains("where _ in ")),
-            "the rejection must name the present-key domain the key fails to carry, \
-             got {errs:?} for {program}"
-        );
-    }
-}
-
-/// A bare key does not establish membership in a group-by's present-key domain.
-/// A checked lookup does not demand that a bare key already prove membership.
+/// A literal image can establish a group's presence for a key in that image.
 /// See `src/ccl/design/collections.md`, "Lookup: membership discharge".
 #[test]
-fn a_bare_key_lookup_on_a_groupby_is_refused() {
+fn literal_group_keys_are_proven_present() {
     for program in [
         indoc::indoc! {r#"
             g = groupby([1,1,2,2,3], \x -> x)
             sum(g(1))"#},
         indoc::indoc! {r#"
             g = groupby([1,1,2,2,3], \x -> x)
-            sum(g(9))"#},
-        indoc::indoc! {r#"
-            g = groupby([1,1,2,2,3], \x -> x)
             sum(g(1)) + sum(g(2)) + sum(g(3))"#},
         indoc::indoc! {r#"
             g = groupby([1,1,2,2,3], \x -> x)
             sum([sum(x) for x in g]) + sum(g(2))"#},
+    ] {
+        assert_eq!(infer_program(program), int(), "{program}");
+    }
+}
+
+/// A key outside the finite image cannot prove the group present.
+#[test]
+fn absent_group_keys_are_rejected() {
+    for program in [
+        indoc::indoc! {r#"
+            g = groupby([1,1,2,2,3], \x -> x)
+            sum(g(9))"#},
         indoc::indoc! {r#"
             groups = groupby([1, 2, 3], \x -> x)
             groups(0)"#},
@@ -3029,7 +3004,7 @@ fn assert_predicate_discharged(ty: &Type, binder: &str) {
 fn set_infers_deduped_keyed_unit_collection() {
     assert_eq!(
         infer_program("set([1,2,3])").to_string(),
-        "({Int | __elem ▷ ((λ __iter_record : 0..3 → __iter_record ▷ [1, 2, 3] ▷ (λ __set_key : Int → __set_key)) ▷ collection_contains)} ⤇ Unit)"
+        "({Int | __elem ▷ ([1, 2, 3] ▷ collection_contains)} ⤇ Unit)"
     );
 }
 
@@ -3052,7 +3027,7 @@ fn set_injects_into_nominal_set_annotation() {
             x <: Set(Int) = box(set([1,2,3]))
             x"#})
         .to_string(),
-        "Σ (σ : [{Int | __elem ▷ ((λ __iter_record : 0..3 → __iter_record ▷ [1, 2, 3] ▷ (λ __set_key : Int → __set_key)) ▷ collection_contains)}]). (σ ⤇ Unit)"
+        "Σ (σ : [{Int | __elem ▷ ([1, 2, 3] ▷ collection_contains)}]). (σ ⤇ Unit)"
     );
     // The **key type** flows too: it is a kind *parameter*, so the edge relates it
     // rather than ignoring it — and it survives the `box`, which reaches the annotation
@@ -3074,15 +3049,14 @@ fn set_injects_into_nominal_set_annotation() {
     );
 }
 
-/// `map(kvs)` infers `{K | __elem ▷ (𝑚 ▷ collection_contains)} ⤇ V` — this site's key
-/// domain, each key mapped to its entry's second component. The key morphism is `.0`,
-/// where `set`'s is the identity, and that is the whole difference in the type: both
-/// constructors are one re-keying shape at two collapses ([`lower_rekeyed`]).
+/// A map's key domain is the image of the first component of each entry. Its
+/// codomain comes from the second component. For literal rows the membership
+/// predicate stores the exact projected keys in a list.
 #[test]
 fn map_infers_a_key_domain_over_the_value() {
     assert_eq!(
         infer_program("map([(1, 10), (2, 20)])").to_string(),
-        "({Int | __elem ▷ ((λ __iter_record : 0..2 → __iter_record ▷ [(1, 10), (2, 20)] ▷ (λ __map_kv : (Int, Int) → __map_kv.0)) ▷ collection_contains)} ⤇ Int)"
+        "({Int | __elem ▷ ([1, 2] ▷ collection_contains)} ⤇ Int)"
     );
 }
 
@@ -6328,7 +6302,9 @@ fn a_checked_lookup_is_not_an_application() {
     let m = "m = map([(1, 10), (2, 20)])\n";
     // A key that is certainly absent still type-checks: presence is not a typing question.
     assert_eq!(
-        infer_program(&format!("{m}m[9]")).to_string(),
+        infer_program(&format!("{m}m[9]"))
+            .peel_refinements()
+            .to_string(),
         "Option(Int)"
     );
     // The proven form is the pair to it, and it still demands the membership its domain
@@ -6419,6 +6395,7 @@ fn checked_lookup_on_a_set_is_membership_as_a_value() {
         infer_program(indoc::indoc! {r#"
             s = set([1, 2, 3])
             s[1]"#})
+        .peel_refinements()
         .to_string(),
         "Option(Unit)"
     );
@@ -6447,6 +6424,7 @@ fn a_product_keys_a_collection() {
             m = map([((1, 2), 10), ((3, 4), 20)])
             m[(1, 2)]
         "#})
+        .peel_refinements()
         .to_string(),
         "Option(Int)"
     );
@@ -6455,6 +6433,7 @@ fn a_product_keys_a_collection() {
             m = map([((a=1, b=2), 10), ((a=3, b=4), 20)])
             m[(a=1, b=2)]
         "#})
+        .peel_refinements()
         .to_string(),
         "Option(Int)"
     );
@@ -6463,6 +6442,7 @@ fn a_product_keys_a_collection() {
             s = set([(1, 2), (3, 4)])
             s[(1, 2)]
         "#})
+        .peel_refinements()
         .to_string(),
         "Option(Unit)"
     );
@@ -6498,6 +6478,7 @@ fn checked_lookup_on_a_map_answers_an_option_of_the_value() {
         infer_program(indoc::indoc! {r#"
             m = map([(1, 10), (2, 20)])
             m[1]"#})
+        .peel_refinements()
         .to_string(),
         "Option(Int)"
     );
@@ -6642,5 +6623,128 @@ fn collection_equality_rejects_incompatible_types(#[case] program: &str) {
             |e| matches!(e, InferError::NoTraitInstance { trait_, .. } if trait_ == "Equatable")
         ),
         "{errors:?}"
+    );
+}
+
+#[test]
+fn lookup_presence_type_preserves_actual_domain() {
+    let ty = infer_program(indoc! {r#"
+        xs = [1, 2, 3]
+        xs[int_to_uint(1)]
+    "#});
+    let member = ty
+        .refinements()
+        .iter()
+        .find_map(crate::ccl::nominal::presence_judgment)
+        .expect("lookup states presence equivalence");
+    let TypedExprNode::Member { domain, .. } = &member.node else {
+        unreachable!()
+    };
+    assert_eq!(*domain, Type::UIntRange(3));
+}
+
+#[test]
+fn lookup_presence_unwrap_preserves_the_domain() {
+    let ty = infer_program(indoc! {r#"
+        xs = [1, 2, 3]
+        answer = xs[int_to_uint(1)]
+        (answer, answer!)
+    "#});
+    let Type::Tuple(ts) = ty.peel_refinements() else {
+        panic!("expected tuple: {ty}")
+    };
+    let member = ts[0]
+        .refinements()
+        .iter()
+        .find_map(crate::ccl::nominal::presence_judgment)
+        .expect("lookup states presence equivalence");
+    let TypedExprNode::Member { domain, .. } = &member.node else {
+        unreachable!()
+    };
+    assert_eq!(*domain, Type::UIntRange(3));
+}
+
+#[test]
+fn lookup_presence_does_not_treat_an_abstract_list_as_total() {
+    assert!(
+        !infer_program_err(indoc! {r#"
+        def f(xs: List(Int)):
+            (xs[int_to_uint(0)])!
+        f
+    "#})
+        .is_empty()
+    );
+}
+
+#[test]
+fn lookup_presence_full_map_has_a_total_domain() {
+    let ty = infer_program(indoc! {r#"
+        def f(m: FullMap(Int, Int)):
+            (m[1])!
+        f
+    "#});
+    assert_eq!(
+        ty.codomain().expect("function").peel_refinements(),
+        &Type::Base(BaseType::Int)
+    );
+}
+
+#[test]
+fn lookup_absence_preserves_actual_domain() {
+    let ty = infer_program(indoc! {r#"
+        xs = [1, 2, 3]
+        k = int_to_uint(3)
+        answer = xs[k]
+        none: {Option(Int) where _.is_none()} = answer
+        (answer, none)
+    "#});
+    let Type::Tuple(ts) = ty.peel_refinements() else {
+        panic!("expected tuple: {ty}")
+    };
+    let member = ts[0]
+        .refinements()
+        .iter()
+        .find_map(crate::ccl::nominal::presence_judgment)
+        .expect("lookup states presence equivalence");
+    let TypedExprNode::Member { domain, .. } = &member.node else {
+        unreachable!()
+    };
+    assert_eq!(*domain, Type::UIntRange(3));
+}
+
+#[test]
+fn lookup_absence_cannot_narrow_an_abstract_list() {
+    assert!(
+        !infer_program_err(indoc! {r#"
+        def f(xs: List(Int)):
+            r: {Option(Int) where _.is_none()} = xs[int_to_uint(0)]
+            r
+        f
+    "#})
+        .is_empty()
+    );
+}
+
+#[test]
+fn lookup_presence_inside_list_elements_stays_in_scope() {
+    let ty = infer_program(indoc! {r#"
+        xs = [1, 2]
+        a = xs[int_to_uint(0)]
+        rs = [a]
+        rs[int_to_uint(0)]
+    "#});
+    assert!(ty.option_payload().and_then(Type::option_payload).is_some());
+}
+
+#[test]
+fn lookup_absence_refuses_a_later_present_domain() {
+    assert!(
+        !infer_program_err(indoc! {r#"
+        def f(xs):
+            r: {Option(Int) where _.is_none()} = xs[int_to_uint(0)]
+            r
+        f([1, 2])
+    "#})
+        .is_empty()
     );
 }

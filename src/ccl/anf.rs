@@ -150,7 +150,8 @@
 //! binders. Naming the scrutinee makes lifting the `match`'s type past that
 //! binder discharge the definiens into it, which carries those binders into a
 //! type that then passes under them (`crate::ccl::subst`'s Barendregt check).
-//! The scrutinee has one reader, so naming it buys nothing. A
+//! The scrutinee has one reader. The operand bindings it introduces sit outside
+//! the `Case`, where its arms can refer to the same read snapshot. A
 //! *statement*-position `Case` is the separate case above: its scrutinee is
 //! atomized, with the binding threaded past the `ExprStmt` so `mut_elim` still
 //! meets the `Case` directly.
@@ -646,6 +647,12 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
             })
         }
 
+        TypedExprNode::Member { .. } => {
+            unreachable!(
+                "a Member reached A-normalization; it stands only in a refinement predicate"
+            )
+        }
+
         TypedExprNode::Cast { value, target } => {
             // **The third recognition contract: a refined cast's value is
             // copied into its own target.** `groupby(c, key)` lowers to
@@ -936,15 +943,16 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
             branches,
             refuted,
         } => {
-            // The scrutinee is **not** named. A `match` on a dependent result
-            // — `match c[k]:` — carries the key's discharge in its own type,
-            // and lifting that type past a binder discharges the definiens into
-            // it, putting the collection's own binders in a type that then
-            // passes under them (`crate::ccl::subst`'s Barendregt check). The
-            // scrutinee is a single position with one reader, so naming it buys
-            // nothing here anyway.
+            // Keep the scrutinee itself in place. Move the operand bindings
+            // normalization introduced in front of the case, where the arms can
+            // read the same snapshot as the scrutinee's type. The writer's
+            // tag-to-guard rewrite copies the scrutinee into the arms, which can
+            // first write to the collection it read.
             let (binds, scrutinee) = match scrutinee {
-                Some(scrutinee) => (Vec::new(), Some(Box::new(normalize(*scrutinee, muts)))),
+                Some(scrutinee) => {
+                    let (binds, scrutinee) = peel(normalize(*scrutinee, muts));
+                    (binds, Some(Box::new(scrutinee)))
+                }
                 None => (Vec::new(), None),
             };
             let branches = branches

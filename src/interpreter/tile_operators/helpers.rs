@@ -12,6 +12,7 @@ use smol_str::SmolStr;
 use std::collections::HashMap;
 
 use super::{Predicate, Tile, TilePathStep, Tiling};
+use crate::ccl::TagMap;
 use crate::interpreter::{
     ColumnValue, Extent, FuncBinding, UnionArm, Value, bindings_are_list, transform_hashmap_values,
 };
@@ -379,8 +380,9 @@ pub(crate) fn materialized_row(tile: Tile) -> Value {
 /// - `Tiling::Scalar` → `Tile::Scalar(cv)`
 /// - `Tiling::Record` → a [`Tile::Record`] whose fields are each rebuilt recursively
 ///
-/// Open a fully materialized value. Nested collections are complete for every supplied row;
-/// a caller fetching only some source rows qualifies their completion by those fetched rows.
+/// Open boxed values into the requested layout. A tiled collection keeps its runs and
+/// completion predicates while its codomain is fitted to the declared layout. An opened
+/// boxed collection is complete in each supplied row.
 pub(crate) fn column_value_to_tile(mut cv: Tile, tiling: &Tiling) -> Tile {
     if let (Tile::Scalar(ColumnValue::Variants(rows)), Tiling::Record(_) | Tiling::Union(_)) =
         (&mut cv, tiling)
@@ -418,18 +420,41 @@ pub(crate) fn column_value_to_tile(mut cv: Tile, tiling: &Tiling) -> Tile {
                     "column_value_to_tile: expected a union column for a union tiling, got {cv:?}"
                 );
             };
-            Tile::Union(arm_tilings.map(|tag, tiling| match arms.get(tag) {
-                Some(arm) => UnionArm {
-                    rows: arm.rows().to_vec(),
-                    tile: column_value_to_tile(arm.values().clone(), tiling),
-                },
-                None => UnionArm {
-                    rows: Vec::new(),
-                    tile: tiling.empty_at_no_rows(),
-                },
-            }))
+            let mut arms: TagMap<_> = arms
+                .into_iter()
+                .filter_map(|(tag, arm)| {
+                    let layout = arm_tilings.get(&tag)?;
+                    let tile = column_value_to_tile(arm.tile, layout);
+                    Some((tag, UnionArm::new(arm.rows, tile)))
+                })
+                .collect();
+            for (tag, layout) in arm_tilings.iter() {
+                arms.get_or_insert_with(tag.clone(), || {
+                    UnionArm::new(Vec::new(), layout.empty_at_no_rows())
+                });
+            }
+            Tile::Union(arms)
         }
-        Tiling::DataFunction { .. } => open_collections(&cv, &tiling.extent()),
+        Tiling::DataFunction {
+            codomain: layout, ..
+        } => match cv {
+            Tile::DataFunction {
+                row_starts,
+                domain,
+                codomain,
+                domain_predicate,
+                deleted,
+                keys_follow_beneath,
+            } => Tile::DataFunction {
+                row_starts,
+                domain,
+                codomain: Box::new(column_value_to_tile(*codomain, layout)),
+                domain_predicate,
+                deleted,
+                keys_follow_beneath,
+            },
+            cells => open_collections(&cells, &tiling.extent()),
+        },
         other => panic!("column_value_to_tile: unsupported tiling {other:?}"),
     }
 }

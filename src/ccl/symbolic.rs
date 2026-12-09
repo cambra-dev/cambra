@@ -546,6 +546,14 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
             (Precedence::Atom, text)
         }
 
+        TypedExprNode::Member { key, domain, .. } => (
+            Precedence::Atom,
+            format!(
+                "({}: {})",
+                fmt(key, Precedence::Lowest, opts),
+                ty_at(domain, opts)
+            ),
+        ),
         TypedExprNode::Lambda { params, body } => {
             // Domain refinements ride the type lattice, so they render as part
             // of each param's `ty` (a `Type::Refinement`) via `Display for Type`.

@@ -260,6 +260,9 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// node-annotation predicate handling in [`emit_node`](super::emit::emit_node).
     fn type_annotation_predicates(&mut self, ty: &mut Type) -> Result<(), LocatedInferError>;
 
+    /// Capture an exact literal collection image in a typed membership predicate.
+    fn materialize_literal_image(&mut self, _pred: &mut Expr) {}
+
     /// Run `f`, which types a refinement predicate of a written type. What the predicate requires
     /// is required wherever the type stands, and it causes nothing
     /// (`src/ccl/design/type-inference.md`, "Capabilities on every expression"). Check records
@@ -836,6 +839,17 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
         at: &dyn Fn() -> String,
     ) -> Result<(Type, Type), LocatedInferError>;
 
+    /// Read an eliminated collection's domain invariantly, even when its
+    /// entries type has not arrived yet.
+    fn as_data_function_at(
+        &mut self,
+        t: &Type,
+        binder: &Name,
+        at: &dyn Fn() -> String,
+    ) -> Result<(Type, Type), LocatedInferError> {
+        self.as_function_at(t, binder, at)
+    }
+
     /// Dual of [`Typing::as_function`], for a node that *provides* a function
     /// shape rather than being consumed at one. Emit records the one-way
     /// `domain ⇒ codomain <: t`, depositing the shape as a lower bound on the
@@ -980,4 +994,18 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
         key: &Expr,
         stamped: &Type,
     ) -> Type;
+
+    /// A lookup proof holds the key term in its canonical predicate spelling.
+    fn lookup_key_term(&mut self, key: &Expr, ty: &Type) -> Expr {
+        use crate::ccl::Duplicate;
+        crate::ccl::ccl_utils::predicate_term(self.solver(), key)
+            .duplicate()
+            .with_ty(ty.clone())
+    }
+
+    /// Check reads the complete answer, including its presence predicate, since
+    /// subsequent passes may have rewritten the recorded predicate term.
+    fn recorded_lookup_answer(&self, _stamped: &Type) -> Option<Type> {
+        None
+    }
 }

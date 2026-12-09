@@ -5,7 +5,7 @@
 use crate::ccl::ccl_utils::{TermMemo, strip_refinements_in};
 use crate::ccl::expr::CallObligation;
 use crate::ccl::infer::solver::Solver;
-use crate::ccl::infer::solver::smt::ScopeEnv;
+use crate::ccl::infer::solver::smt::BinderScope;
 use crate::ccl::infer::solver::{
     ConstrainCache, Derivation, PolyScheme,
     constrain::admits_in_context,
@@ -35,7 +35,6 @@ use crate::ccl::Duplicate;
 use crate::ccl::infer::solver::traits::{
     Assoc, InstanceHead, InstanceTable, StdTrait, Trait, compares_by_value, offered_head,
 };
-use crate::util::ScopeStack;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -56,7 +55,7 @@ use std::rc::Rc;
 /// Refinement handling: Check is refinement-*aware* — it constrains the real
 /// (un-stripped) types via [`Typing::require_sub`], so the lattice's
 /// restriction-refinement subsetting (`unrefined ⊀ refined`) is enforced. Every edge it
-/// draws carries [`CheckCtx::scopes`], so a deficit between two predicates that state
+/// draws carries [`CheckCtx::proof_scope`], so a deficit between two predicates that state
 /// one restriction differently is decided by entailment rather than by structural
 /// matching. The explicit cast operator canonicalizes restriction *acquisition*, so the
 /// long-standing deep strip is gone, and the check runs both after inference *and*
@@ -106,32 +105,8 @@ pub(super) struct CheckCtx {
     /// telescope and the record-time closure observation stays meaningful in
     /// both modes.
     telescope: Telescope,
-    /// **Γ — the type each name in lexical scope is bound at**, built from the
-    /// tree as the walk enters each binder and read by one rule: the refinement
-    /// deficit's semantic fallback, which decides `Γ ⊢ ⋀S₁ ⇒ ⋀S₂` against what Γ
-    /// says about the free names the two sides' predicates read
-    /// (`src/ccl/design/type-inference.md`, "The scope a query runs in").
-    ///
-    /// A binder is bound at the type its own rule hands [`Typing::scoped`] —
-    /// what emission bound it at, resolved. That is a fact about every value
-    /// reaching the binder, which is what makes it an assumption: the binding
-    /// site is held to it by the edge its own rule draws (a `let`'s definiens
-    /// against the binder, an application's argument against the domain).
-    ///
-    /// Not the same environment as name *resolution*, which Check still does
-    /// not do — a `Var` node's recorded type is trusted, and a name this scope
-    /// does not bind is a query with one fewer assumption rather than an error.
-    scopes: ScopeStack<Name, Type>,
-    /// What each [opaque](crate::ccl::BindingTransparency::Opaque) binder was
-    /// bound at, kept past the binder's scope, exactly as
-    /// [`InferCtx`](super::context::InferCtx) keeps it: a type lifted past such a
-    /// binder keeps the name ([`Typing::close_let_type`]), so a query about that
-    /// type outside the scope needs the binder's own refinements to decide it.
-    /// Entries accumulate and are never removed — a uniquified name denotes one
-    /// binding, so the fact it records stays true.
-    opaque_binders: HashMap<Name, Type>,
-    /// The facts in scope at the current position ([`Typing::assuming`]).
-    facts: Vec<Expr>,
+    /// The lexical binder types and facts available to refinement queries.
+    proof_scope: BinderScope,
     /// The refinement predicates already typed by [`check_slot_predicates`], by address. A
     /// predicate shared across type slots is one term and is typed once.
     checked_predicates: std::collections::HashSet<crate::ccl::ty::PredicateId>,
@@ -176,32 +151,6 @@ impl CheckMode {
     }
 }
 
-/// The environment a Check query runs in: the lexical scope at the query, plus
-/// every opaque binder recorded so far.
-///
-/// Built per query from [`CheckCtx`]'s two fields so the borrow stays disjoint from
-/// the errors the same rule pushes, mirroring emission's `SolverScope`.
-struct CheckScope<'a> {
-    scopes: &'a ScopeStack<Name, Type>,
-    opaque_binders: &'a HashMap<Name, Type>,
-    facts: &'a [Expr],
-}
-
-impl ScopeEnv for CheckScope<'_> {
-    fn binder_type(&self, _solver: &mut Solver, name: &Name) -> Option<Type> {
-        self.scopes
-            .lookup(name)
-            .or_else(|| self.opaque_binders.get(name))
-            .cloned()
-    }
-    fn facts(&self) -> Vec<Expr> {
-        self.facts.iter().map(Expr::clone_preserving_ids).collect()
-    }
-    fn is_skip_smt(&self) -> bool {
-        false
-    }
-}
-
 impl CheckCtx {
     fn new(
         mut solver: Solver,
@@ -223,9 +172,7 @@ impl CheckCtx {
             witness_ctx: Default::default(),
             current_node: root,
             telescope: Telescope::empty(),
-            scopes: ScopeStack::default(),
-            opaque_binders: HashMap::new(),
-            facts: Vec::new(),
+            proof_scope: BinderScope::default(),
             checked_predicates: Default::default(),
             opened_types: Vec::new(),
             scratch_lambdas: Vec::new(),
@@ -655,17 +602,8 @@ impl Typing for CheckCtx {
         let (sub, sup) = crate::ccl::generalize::align(sub, sup);
         let (sub, sup) = (&sub, &sup);
         let mut cache = self.cache();
-        let outcome = constrain_subtype_in(
-            &mut self.solver,
-            sub,
-            sup,
-            &mut cache,
-            &CheckScope {
-                scopes: &self.scopes,
-                opaque_binders: &self.opaque_binders,
-                facts: &self.facts,
-            },
-        );
+        let outcome =
+            constrain_subtype_in(&mut self.solver, sub, sup, &mut cache, &self.proof_scope);
         if let Err(e) = outcome {
             let located = {
                 let error = map_constrain_err(&mut self.solver, e, &at());
@@ -679,19 +617,18 @@ impl Typing for CheckCtx {
     fn scoped<R>(&mut self, name: &Name, ty: &Type, f: impl FnOnce(&mut Self) -> R) -> R {
         // Check trusts each `Var`/binder node's recorded `Type` rather than resolving
         // names, so the scope entry is not here to answer a use — it is the assumption
-        // a query under this binder runs with ([`CheckCtx::scopes`]).
-        self.scopes.push_scope();
-        self.scopes.bind(name, ty.clone());
+        // a query under this binder runs with ([`CheckCtx::proof_scope`]).
+        self.proof_scope.push(name, ty.clone());
         let r = self.under_binder(name, f);
-        self.scopes.pop_scope();
+        self.proof_scope.pop();
         r
     }
 
     fn assuming<R>(&mut self, facts: Vec<Expr>, f: impl FnOnce(&mut Self) -> R) -> R {
-        let depth = self.facts.len();
-        self.facts.extend(facts);
+        let depth = self.proof_scope.facts_len();
+        self.proof_scope.extend_facts(facts);
         let r = f(self);
-        self.facts.truncate(depth);
+        self.proof_scope.truncate_facts(depth);
         r
     }
 
@@ -701,13 +638,8 @@ impl Typing for CheckCtx {
         if matches!(self.mode, CheckMode::RefinementBlind) {
             return recorded;
         }
-        let scope = CheckScope {
-            scopes: &self.scopes,
-            opaque_binders: &self.opaque_binders,
-            facts: &self.facts,
-        };
         let scope = crate::ccl::infer::solver::smt::WithFacts {
-            inner: &scope,
+            inner: &self.proof_scope,
             facts: &facts,
         };
         crate::ccl::infer::solver::smt::refuted(&mut self.solver, &scope).unwrap_or(false)
@@ -780,26 +712,10 @@ impl Typing for CheckCtx {
         _scheme: LetScheme,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        // The opaque binder's type, recorded as emission records it (`InferCtx::scoped_let`).
-        if binding.transparency == BindingTransparency::Opaque {
-            self.opaque_binders
-                .insert(binding.name.clone(), binding.ty.clone());
-        }
-        // See `scoped`. No generalization either: Check never generalizes
-        // (`is_generalizable` is `false`), so the binder stands for the one type its
-        // definiens has, which is the fact the body's queries assume. A transparent
-        // binder also equals its definiens there, as emission's scope states it.
-        let assumed = match definition {
-            Some(definition) if binding.transparency == BindingTransparency::Transparent => {
-                crate::ccl::infer::solver::smt::defined_as(
-                    &mut self.solver,
-                    binding.ty.clone(),
-                    definition,
-                )
-            }
-            _ => binding.ty.clone(),
-        };
-        self.scoped(&binding.name, &assumed, f)
+        self.proof_scope.push_let(binding, definition);
+        let r = self.under_binder(&binding.name, f);
+        self.proof_scope.pop();
+        r
     }
 
     fn close_let_type(&mut self, binding: &TypedBinding, bound_expr: &Expr, body_ty: Type) -> Type {
@@ -808,7 +724,7 @@ impl Typing for CheckCtx {
         // node type has the binding discharged, so the reconstruction re-runs the same
         // substitution to reconcile under structural predicate equality. An opaque binder's
         // name stays in the lifted type, and what it means there, the type it was bound at,
-        // outlives the scope ([`CheckCtx::opaque_binders`], recorded by `scoped_let` on the
+        // outlives the scope ([`CheckCtx::proof_scope`], recorded by `scoped_let` on the
         // way in).
         crate::ccl::ccl_utils::closed_let_type(&mut self.solver, binding, bound_expr, body_ty)
     }
@@ -937,11 +853,7 @@ impl Typing for CheckCtx {
             sub_binders,
             sup_binders,
             &mut cache,
-            &CheckScope {
-                scopes: &self.scopes,
-                opaque_binders: &self.opaque_binders,
-                facts: &self.facts,
-            },
+            &self.proof_scope,
         );
         if let Err(e) = outcome {
             let located = {
@@ -1059,6 +971,10 @@ impl Typing for CheckCtx {
             None => result,
         };
         Ok(result)
+    }
+
+    fn recorded_lookup_answer(&self, stamped: &Type) -> Option<Type> {
+        Some(stamped.codomain().expect("checked lookup's stamped answer"))
     }
 
     /// Read the payload emission recorded rather than discharging again.
@@ -1233,6 +1149,10 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
         }
 
         TypedExprNode::Cast { value, target } => emit_cast(value, target, ctx)?,
+        TypedExprNode::Member { key, .. } => {
+            ctx.subexpr(key)?;
+            Type::Base(BaseType::Bool)
+        }
         TypedExprNode::Apply { function, argument } => emit_apply(function, argument, ctx)?,
 
         TypedExprNode::BinOp {
@@ -1492,12 +1412,13 @@ fn check_realized_domain_membership(
             }
         }
         let candidate = Type::refined(leg_dom.peel_refinements().clone(), domain_refinements);
-        let scope = CheckScope {
-            scopes: &ctx.scopes,
-            opaque_binders: &ctx.opaque_binders,
-            facts: &ctx.facts,
-        };
-        if !admits_in_context(&mut ctx.solver, &candidate, &kind, &ctx.witness_ctx, &scope) {
+        if !admits_in_context(
+            &mut ctx.solver,
+            &candidate,
+            &kind,
+            &ctx.witness_ctx,
+            &ctx.proof_scope,
+        ) {
             return Err(ctx.raise(bug(format!(
                 "a realized leg's domain `{candidate}` is not in `{recorded}`'s kind"
             ))));
