@@ -2248,10 +2248,10 @@ mod tests {
         );
     }
 
-    /// A key its arm states at the root keeps every path beneath it complete in the merge,
-    /// although the arm's level beneath states nothing of its own (a merge drops a statement
-    /// beneath a path an enclosing level states) and the merged root does not state the key
-    /// while a sibling arm is open.
+    /// A key one arm holds and states is complete in the merge, with every path beneath it,
+    /// while a sibling arm is open: the arms are disjoint, so no sibling can add to it. The arm's
+    /// level beneath states nothing of its own (a merge drops a statement beneath a path an
+    /// enclosing level states).
     #[test]
     fn flat_merge_keeps_the_paths_beneath_a_key_its_arm_states() {
         use bit_set::BitSet;
@@ -2277,6 +2277,11 @@ mod tests {
             &uint(),
             &Tiling::data_function(uint(), Tiling::cells(uint())),
         );
+        assert!(
+            merged.level_statement().contains(&Value::UInt(0)),
+            "key 0 is arm A's alone, so A's statement of it is the merged one: {merged:?}"
+        );
+        assert_eq!(merged.unstated_complete_paths(), None, "{merged:?}");
         let beneath = merged.completion_at(CurryLevel::new(1));
         assert!(
             beneath.contains_path(&[Value::UInt(0), Value::UInt(7)])
@@ -2688,6 +2693,8 @@ mod projection_tests {
         else {
             panic!("a collection, got {first:?}")
         };
+        // The odd arm's decided prefix, and the keys the even arm holds: the arms are disjoint,
+        // so the odd arm can add nothing at an even key. `5` and `7` stay open.
         assert_eq!(
             *domain_predicate,
             through_3
