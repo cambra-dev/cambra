@@ -258,7 +258,7 @@ short-circuit `or` and conditional expressions. No other construct orders them. 
 
 **[Open]** — whether a statement may hold two calls that can raise and cause nothing else.
 [Exceptions](chl-spec.md#exceptions) lets the first one written escape, which orders the calls.
-Under this document, an exception orders nothing.
+Under this document, an effect causes no order.
 
 ### Consequences of the context model
 
@@ -477,9 +477,10 @@ error there in the same way. A comprehension whose element lets an exception esc
 rule. The rule does not apply to an exception that the body catches.
 
 **[Tentative]** No exception escapes a statement in a concurrent context. In `𝑠₁ | 𝑠₂`, each
-statement catches every exception that it can raise. The rule above is the case where the statements
-are the iterations of a loop. So a concurrent context needs no rule for which of two exceptions
-escapes, or for whether the effects of `𝑠₂` happen when `𝑠₁` raises.
+statement catches every exception that it can raise. So `Raise` is used only in a sequential
+context. The context orders it, not the effect. The rule above is the case where the statements are
+the iterations of a loop. So a concurrent context needs no rule for which of two exceptions escapes,
+or for whether the effects of `𝑠₂` happen when `𝑠₁` raises.
 
 ### Consequences of the exception model
 
@@ -590,8 +591,10 @@ or a sum would need an LVar of its own, in another lattice, and its type would s
 **[Tentative]**
 
 - **Use is defined on the program after inlining, and before optimization.** So a call does not wait
-  for a pure argument that the function's body does not use. An optimization that removes a use,
-  such as rewriting `x - x` to `0`, does not remove the wait.
+  for an argument that the function's body does not use, even one that causes an effect. An
+  optimization that removes a use, such as rewriting `x - x` to `0`, does not remove the wait.
+- **An effect causes no order.** Effects are ordered only by a sequential context, by data
+  dependence, and by short-circuit `and`, `or` and conditional expressions.
 - **A computation waits only for what it uses on the path that it takes.** A branch that is not
   taken adds no wait.
 - **The computation that stores an element of a collection makes the element's parts available.**
@@ -602,14 +605,10 @@ These computations wait as follows:
 | --- | --- |
 | An iteration of a `for` loop or a comprehension at key `𝑘`, including everything in its body | The part that says `𝑘` is in the domain, whether or not the body uses the element at `𝑘` |
 | An `if`, `match`, `and` or `or` | The condition, matched value or operands that select the path |
-| A call | Each argument that causes an effect, whether or not the body uses it |
 | A call through a function value that inlining does not resolve | The function value, as a `match` waits for the value that it matches |
 | The body of a closure | Each captured value that the body uses. The body runs at the position of the call |
 | A read of a `Mut` or a cell | The writes that it reads |
 | `await_final(x)` ([8.6 `await_final`](chl-spec.md#86-await_final)) | The end of every writer of `x` |
-
-Effects are strict: a call waits for each argument that causes an effect to end, whether or not the
-body uses the argument.
 
 ## Temporal positions
 
@@ -1240,7 +1239,8 @@ is lost.
   [7.3 Sources](chl-spec.md#73-sources): opening a source and binding a sink are declarations. They
   require no `Temporal`.
 - [Exceptions](chl-spec.md#exceptions): a call that can raise is written with `try`. An exception
-  orders nothing, and no exception escapes a statement in a concurrent context.
+  causes no order. No exception escapes a statement in a concurrent context, so `Raise` is used only
+  in a sequential context, which orders it.
 - [6.9 Capabilities](chl-spec.md#69-capabilities): the table of effects gains `Hang`, which a
   computation that may not end causes. The grammar for `effect` gains `"Hang"`. The tables of
   capabilities gain `Concurrency`, `InOrder`, `Temporal`, `WriteLock(𝑙)` and `ReadLock(𝑙)`, and the
