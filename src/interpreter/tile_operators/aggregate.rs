@@ -1231,10 +1231,6 @@ impl MapAggregateState {
                 *domain_predicate = stated.predicate.clone();
             }
         }
-        // States each enclosing key whose value the level beneath states complete
-        // (`Tile::state_held_complete`): a group settles at its own level, and no statement names
-        // the key above it.
-        out.state_held_complete();
         projection.apply(out, tiling)
     }
 }
@@ -1358,6 +1354,13 @@ impl Stated {
 }
 
 impl TileProducer for MapAggregateProducer {
+    /// A group settles at its own level, and no statement names the key above it, so its
+    /// answer states each enclosing key whose groups are all stated
+    /// (`Tile::state_held_complete`).
+    fn states_held_completeness(&self) -> bool {
+        true
+    }
+
     fn state_info(&self) -> ProducerStateInfo {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         let accumulators: usize = state

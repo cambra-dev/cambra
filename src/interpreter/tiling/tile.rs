@@ -722,9 +722,10 @@ impl Tile {
     /// State every held path whose value holds a level and is complete ([`Self::rows_complete`]),
     /// at each level of the outermost chain of collections ([`Self::values_at`]), outermost first.
     ///
-    /// An operator that writes values beneath keys it holds reaches this through
-    /// [`Self::replace_values_at`]: the value's own level can state it complete while the key
-    /// above stays unstated, and the completeness contract asks the answer to state the key
+    /// `TileProducer::get` runs this on the answer of a producer that places values holding a
+    /// collection beneath keys of its own (`TileProducer::states_held_completeness`): the
+    /// value's own level can state it complete while the key above stays unstated, and the
+    /// completeness contract asks the answer to state the key
     /// (`src/interpreter/design-operators.md`, "The completeness contract"). A collection inside
     /// a record field or a variant arm is not read. Statements beneath a newly stated path stay,
     /// as in [`Self::state_touched_rows_whole`].
@@ -791,15 +792,6 @@ impl Tile {
             node = codomain;
         }
         statements
-    }
-
-    /// Put `values` in place of the values at `level` ([`Self::values_at`]), and state every held
-    /// path whose value holds a level and is complete ([`Self::state_held_complete`]). A
-    /// projection that later cuts part of a stated key's value takes back the key's statement
-    /// ([`Projection::apply`](crate::interpreter::Projection::apply)).
-    pub(crate) fn replace_values_at(&mut self, level: CurryLevel, values: Tile) {
-        *self.values_at_mut(level) = values;
-        self.state_held_complete();
     }
 
     /// The first level, and the held paths at it, that [`Self::state_held_complete`] would

@@ -2235,6 +2235,16 @@ pub trait TileProducer: Send + Sync {
         producer_name::<Self>(self.producer_id())
     }
 
+    /// Whether this producer's answers place values holding a collection beneath keys of its
+    /// own. The value's own level can state it complete while the key above it stays
+    /// unstated, so `get` states each such key ([`Tile::state_held_complete`]) before the
+    /// answer's checks run (`src/interpreter/design-operators.md`, "The completeness
+    /// contract"). An operator whose answers keep their input's keys above its values keeps
+    /// the input's statements there, and answers `false`.
+    fn states_held_completeness(&self) -> bool {
+        false
+    }
+
     /// Whole keys this subscription inherits as complete, with the reader to announce them to
     /// at plan startup. A later plan can retry until the reader releases them.
     fn inherited_completion(&self) -> Option<(SharedConsumer, Projection)> {
@@ -2331,6 +2341,9 @@ pub trait TileProducer: Send + Sync {
                 .load(std::sync::atomic::Ordering::SeqCst)
         });
         let mut result = read(projection_guard);
+        if self.states_held_completeness() {
+            result.state_held_complete();
+        }
         // A forwarded release is already reflected in the input tile. Only local
         // releases can require removing fields from a newly assembled record here.
         if let Some(record) = self.base().local_release.get() {
@@ -3047,6 +3060,11 @@ pub(crate) mod test_helpers {
     }
 
     impl TileProducer for ProjectionSpy {
+        /// A test double answers a tile built by hand, so it states what a producer would.
+        fn states_held_completeness(&self) -> bool {
+            true
+        }
+
         impl_producer_base!();
 
         fn add_inspect_children(
@@ -3082,7 +3100,6 @@ pub(crate) mod test_helpers {
             tile.compact();
             let projection = projection_guard.projection_for(self);
             tile.restrict_to(&projection, self.tiling());
-            tile.state_held_complete();
             tile
         }
 
@@ -3194,6 +3211,11 @@ pub(crate) mod test_helpers {
     }
 
     impl TileProducer for ScriptedProducer {
+        /// A test double answers a tile built by hand, so it states what a producer would.
+        fn states_held_completeness(&self) -> bool {
+            true
+        }
+
         impl_producer_base!();
 
         fn add_inspect_children(
@@ -3214,7 +3236,6 @@ pub(crate) mod test_helpers {
             tile.compact();
             let projection = projection_guard.projection("ScriptedProducer");
             tile.restrict_to(&projection, self.tiling());
-            tile.state_held_complete();
             tile
         }
 
@@ -3709,6 +3730,11 @@ pub(crate) mod test_helpers {
     }
 
     impl TileProducer for ReleaseSpy {
+        /// A test double answers a tile built by hand, so it states what a producer would.
+        fn states_held_completeness(&self) -> bool {
+            true
+        }
+
         impl_producer_base!();
 
         fn add_inspect_children(
@@ -3720,9 +3746,7 @@ pub(crate) mod test_helpers {
         }
 
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
-            let mut tile = self.tile.clone();
-            tile.state_held_complete();
-            tile
+            self.tile.clone()
         }
 
         fn release_impl(&self, obsolete_guard: TileGuard) {
@@ -3734,6 +3758,11 @@ pub(crate) mod test_helpers {
     }
 
     impl TileProducer for TestTileProducer {
+        /// A test double answers a tile built by hand, so it states what a producer would.
+        fn states_held_completeness(&self) -> bool {
+            true
+        }
+
         impl_producer_base!();
 
         fn add_inspect_children(
@@ -3745,9 +3774,7 @@ pub(crate) mod test_helpers {
         }
 
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
-            let mut tile = self.tile.clone();
-            tile.state_held_complete();
-            tile
+            self.tile.clone()
         }
 
         fn release_impl(&self, _obsolete_guard: TileGuard) {}
@@ -3785,6 +3812,11 @@ pub(crate) mod test_helpers {
     }
 
     impl TileProducer for QuietSpy {
+        /// A test double answers a tile built by hand, so it states what a producer would.
+        fn states_held_completeness(&self) -> bool {
+            true
+        }
+
         impl_producer_base!();
 
         fn add_inspect_children(
@@ -3799,7 +3831,6 @@ pub(crate) mod test_helpers {
             let mut tile = self.tile.clone();
             tile.remove_guarded(self.obsolete_guard().clone());
             tile.compact();
-            tile.state_held_complete();
             tile
         }
 
