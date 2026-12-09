@@ -5472,7 +5472,19 @@ impl Typing for InferCtx {
     ) -> Type {
         match key_binder {
             Some(binder) => {
-                crate::ccl::subst::discharge_codomain_in(&mut self.solver, binder, key, codomain)
+                let passed = crate::ccl::ccl_utils::predicate_term(&mut self.solver, key);
+                let result = self.fresh();
+                let Type::Infer(v) = &result else {
+                    unreachable!("fresh() yields an inference variable");
+                };
+                let bound = Bound::with_subst(
+                    &mut self.solver,
+                    codomain.clone(),
+                    Subst::discharge(binder, passed),
+                );
+                enforce_bound_scope(&mut self.solver, v, "lower", &bound);
+                v.bounds_mut(&mut self.solver).lower_mut().push(bound);
+                result
             }
             None => codomain.clone(),
         }

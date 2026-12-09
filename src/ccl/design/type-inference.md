@@ -5054,6 +5054,24 @@ The call's type is a variable, so the annotation names its own binder. A depende
 codomain reads the source's binder, and the annotation's codomain variable is minted in the scope
 of the binder it names, which the codomain edge renames the source's to.
 
+### A lookup compares the positions at their own types
+
+The checked-lookup rule emits the compiler-internal structural requirement
+`__LookupKey(Entries, K)`. It watches the first operand for data functions, including
+structural upper bounds, by the same delivery route as the collection rule. A function kind
+variable is not a concrete position kind. When a data function arrives, the structural rule
+reads each distinct comparison carrier permitted by its domain and witness kinds. The same
+classifier query supplies the carrier for extent conversion. It tests every conjunction on a
+single candidate. Lookup forms one comparison requirement per carrier the query reports.
+
+A carrier removes refinements, not product fields. `RefinementsOf(B)` guarantees that a
+witness keeps the carrier of `B`; `UIntRanges` keeps the carrier `UInt`.
+For enumerated alternatives the rule checks each carrier, rather than joining the alternatives.
+The resulting `Equatable(K, P)` requirements have independent operands and use ordinary
+trait delivery. Later arrivals can require additional comparisons, so a successful first
+contribution does not settle every possible position type. No requirement bounds `K` by the
+actual domain: that is evidence of presence, not compatibility.
+
 ### Refinements are transparent
 
 `{𝑇 | 𝑝}` satisfies a trait exactly when `𝑇` does. This holds by construction: satisfaction is judged on each bound contribution as it arrives, and refinements are peeled at that moment, when the base exists. Peeling at emission instead would have nothing to work on, an operand usually being still a variable there.

@@ -1471,6 +1471,18 @@ pub(crate) fn kind_carrier(
     super::type_kinds::Query::new(&mut solver, &mut below).carrier_in(kind, witnesses)
 }
 
+pub(super) fn kind_comparison_choices(
+    solver: &mut Solver,
+    kind: &TypeKind,
+    witnesses: &[crate::ccl::Witness],
+) -> Option<Vec<Type>> {
+    let cache = ConstrainCache::for_derivation(Derivation::PostPass);
+    let mut below = |solver: &mut Solver, a: &Type, b: &Type| {
+        check_kind_subtype(solver, a, b, &cache, &SkipSmtScope)
+    };
+    super::type_kinds::Query::new(solver, &mut below).comparison_choices_in(kind, witnesses)
+}
+
 /// The common carrier of a settled kind, for the differential oracle.
 #[cfg(any(test, feature = "test-helpers"))]
 pub fn kind_carrier_for_oracle(kind: &TypeKind) -> Option<Type> {
@@ -3237,7 +3249,17 @@ fn constrain_go_impl(
             };
             // A collection above a watched operand answers a trait that reads collections,
             // and a nominal type above a receiver answers a method call.
-            notify_upper(solver, lv, rhs, cache)?;
+            if !lv.watches(solver).is_empty() {
+                let into = edge_into_holder(solver, sr, sl);
+                if into.is_id() {
+                    notify_upper(solver, lv, rhs, cache)?;
+                } else {
+                    let at = into
+                        .copying(crate::ccl::Ids::Kept)
+                        .apply_type_in(solver, rhs);
+                    notify_upper(solver, lv, &at, cache)?;
+                }
+            }
             // **No join here.** A variable's lower bounds are joined where every other
             // join is: at compaction, off these same bounds. Assembling one here as well
             // would compute it twice, by two rules, and — because this arm runs again on
@@ -3366,16 +3388,17 @@ fn constrain_go_impl(
             // land the concrete type here. The one path that bypasses the closure is
             // `extrude`, which seeds a proxy's bounds by direct writes; it copies the
             // watch list instead.
-            // A family application's terms are read where the variable stands, so the edge's
-            // substitution on its side reaches them before it is delivered.
-            if let Type::FamilyApp(_) = lhs.peel_refinements() {
+            // Watches read a contribution in their operand's frame.
+            if !rv.watches(solver).is_empty() {
                 let into = edge_into_holder(solver, sl, sr);
-                let at = into
-                    .copying(crate::ccl::Ids::Kept)
-                    .apply_type_in(solver, lhs);
-                notify_lower(solver, rv, &at, cache)?;
-            } else {
-                notify_lower(solver, rv, lhs, cache)?;
+                if into.is_id() {
+                    notify_lower(solver, rv, lhs, cache)?;
+                } else {
+                    let at = into
+                        .copying(crate::ccl::Ids::Kept)
+                        .apply_type_in(solver, lhs);
+                    notify_lower(solver, rv, &at, cache)?;
+                }
             }
             match lhs {
                 Type::Infer(barrier) if barrier.is_barrier() => {
