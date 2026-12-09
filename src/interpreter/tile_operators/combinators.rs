@@ -5439,7 +5439,7 @@ mod uncurry_projection_tests {
         let reader = op.subscribe(whole.clone(), Box::new(|| {}), &mut SubscribeContext::new());
         let slot: ProducerSlot = Arc::new(RwLock::new(Some(reader)));
         let deliveries = Arc::new(Deliveries::default());
-        let sink = SinkBreaker::new(slot, deliveries.clone());
+        let sink = SinkBreaker::new(slot, deliveries.clone()).unwrap();
         let point = |n| Predicate::point(Value::UInt(n));
         let pair = |c, o| {
             Value::Record(

@@ -337,8 +337,8 @@ impl Restriction {
 /// domain/codomain extraction and deduplication logic.
 pub trait DataSink: Send + Sync {
     /// Deliver the live rows of a package. A sink that cannot take them answers why: the run
-    /// ends with the error, and the tile's rows stay unreleased, so a recovered run sends them
-    /// again.
+    /// ends with the error, and no durable record holds the tile's release, so a recovered run
+    /// sends them again.
     fn process(&self, tile: &Tile) -> Result<(), SinkError>;
 
     /// Read and consume complete outer rows, retaining all fields of unfinished rows.
@@ -355,16 +355,25 @@ pub trait DataSink: Send + Sync {
     /// sink, across the breakers of successive runs. While a breaker runs, it is the only caller
     /// of `process`.
     ///
-    /// The sink breaker (`SinkBreaker`) releases a tile's guard only once the tile is durable
-    /// (`docs/durability.md`, "Sinks persist their release"). It numbers its tiles in the order it
-    /// calls `process`, on from the count it reads at its first call.
+    /// Outside a durable run, the sink breaker (`SinkBreaker`) holds the release of a tile's guard
+    /// until the count reaches the tile. In a durable run, it releases the guard as it sends
+    /// the tile, and the gates hold the reclaim of the tile's rows until a durable root record
+    /// holds the release, which the record does only once the count reaches the tile
+    /// (`docs/durability.md`, "A sink that batches its writes"). The breaker numbers its tiles in
+    /// the order it calls `process`, on from the count it reads at its first call.
     fn durable_through(&self) -> Option<u64> {
         None
     }
 
+    /// Identity of the counter returned by [`durable_through`](Self::durable_through).
+    /// A wrapper that forwards the count forwards this identity too.
+    fn batch_identity(&self) -> usize {
+        std::ptr::from_ref(self).cast::<()>().addr()
+    }
+
     /// Block until every tile sent to [`process`](Self::process) so far is durable. A write
-    /// that cannot be made durable answers why: the run ends with the error, and the tiles stay
-    /// unreleased, so a recovered run sends them again.
+    /// that cannot be made durable answers why: the run ends with the error, and no durable
+    /// record holds the tiles' release, so a recovered run sends them again.
     fn flush(&self) -> Result<(), SinkError> {
         Ok(())
     }

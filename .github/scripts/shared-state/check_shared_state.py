@@ -236,6 +236,9 @@ EXPECTED_EXCEPTIONS = [
     # The gate is the durable run's record of this producer's pending release, which its consumer's
     # release and the commit thread's pass reach; no operator reads it.
     ("src/interpreter/tile_operators/mod.rs", "cell of `Arc<crate::interpreter::durability::ReleaseGate>`"),
+    # Independently planned runs can share one batching sink. Its counter admits a single
+    # sender across runs. Only counter identities cross the registry, never rows or guards.
+    ("src/interpreter/tile_operators/sink_breaker.rs", "ambient mutable state"),
     # As `sends`; the sink's first failure, which ends the breaker's sends.
     ("src/interpreter/tile_operators/sink_breaker.rs", "cell of `Option<SinkError>`"),
     # As `sends`. Locked inside `sends` where both are held, so the breaker numbers its sends in the

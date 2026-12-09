@@ -1156,7 +1156,9 @@ they decode to, for a part that holds a map. A whole-state breaker keeps the def
 `Part::Unkeyed`, changed at every copy ([Parts](../../docs/durability.md#parts)).
 
 `Breaker::input_released` answers the guard a breaker has released of an input. For a sink it
-includes what the sink holds until it is durably sent, which the sink's releases to its producer lag
+includes what the sink holds until it is durably sent. In both run kinds, that is the regions a
+`main` output's merged answer holds until its finish sends it and the sink holds the answer. Outside
+a durable run, it is also the sends a batching sink has not made durable
 ([Sinks persist their release](../../docs/durability.md#sinks-persist-their-release)).
 
 | Call | What it does |

@@ -2800,7 +2800,7 @@ mod variant_projection_tests {
         });
         let slot: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(tag))));
         let (send, received) = mpsc::channel();
-        let sink = SinkBreaker::new(slot.clone(), Arc::new(Deliveries(send)));
+        let sink = SinkBreaker::new(slot.clone(), Arc::new(Deliveries(send))).unwrap();
         let reader = PipelineId(0);
         let dispatcher = Dispatcher::new(vec![vec![]], 1);
         for key in [7, 6] {

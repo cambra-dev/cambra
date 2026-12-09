@@ -4851,6 +4851,10 @@ impl crate::interpreter::DataSink for UntilCrash {
         self.recipient.consumes_whole_rows()
     }
 
+    fn batch_identity(&self) -> usize {
+        self.recipient.batch_identity()
+    }
+
     fn durable_through(&self) -> Option<u64> {
         self.recipient.durable_through()
     }
@@ -5177,8 +5181,8 @@ fn recovers(run: &Run<'_>, durable: Durable, crash: Option<Crash>) -> Option<usi
 /// crash loses the tiles not yet durable: the recovered process builds a new sink over the same
 /// recipient.
 ///
-/// Each count it answers checks that the root has released no key of a tile not yet durable
-/// (`DataSink::durable_through`).
+/// Each count it answers checks that the root's record holds no release of a key of a tile not yet
+/// durable (`DataSink::durable_through`). The root itself releases each answer at once.
 struct LagsDurable {
     recipient: std::sync::Arc<dyn crate::interpreter::DataSink>,
     /// The `main` output's root, whose release the sink checks.
@@ -5222,8 +5226,8 @@ impl LagsDurable {
         }
     }
 
-    /// Check that the root has released no key of a tile not yet durable. The breaker's finish
-    /// holds the root exclusively while it sends, and the check skips that send.
+    /// Check that the root's latest record holds no release of a key of a tile not yet durable.
+    /// The check skips a call made while the root's slot is locked for writing.
     fn check_released(&self, state: &LagsState) {
         let Some(root) = self.root.get() else {
             return;
@@ -5231,11 +5235,17 @@ impl LagsDurable {
         let Ok(root) = root.try_read() else {
             return;
         };
-        let released = root
+        let Some(capture) = root
             .as_ref()
             .expect("the root holds its producer")
-            .obsolete_guard()
-            .clone();
+            .base()
+            .capture
+            .get()
+            .cloned()
+        else {
+            return;
+        };
+        let released = capture.recorded_release();
         for tile in &state.buffered {
             let crate::interpreter::Tile::DataFunction { domain, .. } = tile else {
                 continue;
@@ -5249,7 +5259,8 @@ impl LagsDurable {
                 );
                 assert!(
                     !released.subsumes(&guard),
-                    "the root releases key {key:?} before the sink makes it durable: {released:?}"
+                    "the root's record releases key {key:?} before the sink makes it durable: \
+                     {released:?}"
                 );
             }
         }
@@ -5281,9 +5292,28 @@ impl crate::interpreter::DataSink for LagsDurable {
     }
 }
 
+#[test]
+fn two_wrappers_of_a_batching_sink_share_one_sender_claim() {
+    use crate::interpreter::tile_operators::SinkBreaker;
+    use std::sync::Arc;
+
+    let sink = Arc::new(LagsDurable::new(Arc::new(KeepsFirst::default())));
+    let wrapper = || {
+        Arc::new(UntilCrash {
+            recipient: sink.clone(),
+            crashed: Arc::default(),
+        })
+    };
+    let _first = SinkBreaker::new(Arc::default(), wrapper()).unwrap();
+    let Err(error) = SinkBreaker::new(Arc::default(), wrapper()) else {
+        panic!("two wrappers cannot number sends against the same counter")
+    };
+    assert!(error.0.contains("already has a live sender"));
+}
+
 /// A `main` output over a sink that makes its tiles durable one tile after `process` returns
-/// ([`LagsDurable`]) loses no row across a crash at any crash point, and the root releases no key
-/// before the sink makes it durable. The run crashes as
+/// ([`LagsDurable`]) loses no row across a crash at any crash point, and the root's record releases
+/// no key before the sink makes it durable. The run crashes as
 /// [`a_run_recovered_from_a_checkpoint_answers_as_one_run`]'s does, over storage in memory, and the
 /// recovered process sends to a new sink in front of the same recipient.
 #[rstest_log::rstest]
@@ -5309,10 +5339,13 @@ fn batching_sink_recovers(source: &str, workers: usize, step: usize) -> bool {
             ..KeepsFirst::default()
         });
     let batches = two_batches();
-    let sink = |recipient: &std::sync::Arc<dyn crate::interpreter::DataSink>| {
-        std::sync::Arc::new(LagsDurable::new(recipient.clone()))
-    };
-    let first = sink(&recipient);
+    // A worker can finish a flush during unwind. Cut off the recipient so recovery
+    // has to supply every row that was still buffered when the process crashed.
+    let sends_end = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+    let first = std::sync::Arc::new(LagsDurable::new(std::sync::Arc::new(UntilCrash {
+        recipient: recipient.clone(),
+        crashed: sends_end.clone(),
+    })));
     let first_sink: std::sync::Arc<dyn crate::interpreter::DataSink> = first.clone();
     let (_ctx, feed, slot, targets) =
         compiled_over_source1(source, &batches[0].0, batches[0].1.clone(), &first_sink);
@@ -5326,6 +5359,7 @@ fn batching_sink_recovers(source: &str, workers: usize, step: usize) -> bool {
         TestCommitter::new(Durable::memory(LAG)),
         Some(Crash::after(step)),
     );
+    observer.sends_end = sends_end;
     let run = |observer: &mut Persisting| match targets
         .run_with_workers(1, workers, observer)
         .unwrap_or_else(|refused| panic!("{refused}"))
@@ -5366,7 +5400,7 @@ fn batching_sink_recovers(source: &str, workers: usize, step: usize) -> bool {
         .iter()
         .flat_map(|(entries, _)| entries.iter().cloned())
         .collect();
-    let second = sink(&recipient);
+    let second = std::sync::Arc::new(LagsDurable::new(recipient));
     let second_sink: std::sync::Arc<dyn crate::interpreter::DataSink> = second.clone();
     let (_ctx, _feed, slot, targets) = compiled_over_source1(
         source,
@@ -5494,6 +5528,13 @@ fn a_batching_sink_is_sent_each_key_once_across_a_pause() {
     );
     let first: Vec<Value> = (0..3).map(Value::UInt).collect();
     assert_eq!(sink.keys(), first, "the first delivery's rows");
+    {
+        let state = sink.state.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            state.durable, state.sent,
+            "the pause flushes the sink outside a durable run too"
+        );
+    }
     let mut written = feed.write().unwrap_or_else(PoisonError::into_inner);
     written.add_data(&batches[1].0);
     written.set_yield_predicate(batches[1].1.clone());

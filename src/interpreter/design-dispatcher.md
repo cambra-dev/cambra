@@ -301,8 +301,8 @@ Four records are authoritative:
   reserved and acknowledged. It keeps no region history and refuses no package as a repeat. In a
   debug build it also records the union of the acknowledged guards for the finish check.
 - **Release.** `Breaker::input_released` names what the breaker has released of its input. For a
-  sink it includes what the sink holds until it is durably sent, which the sink's releases to its
-  producer lag (`SinkBreaker`). A breaker releases what its input stated complete. In a debug
+  sink it includes pending sends held outside a durable run and any merged answer held until
+  finish. In a durable run a batching sink releases each package when it sends it. In a debug
   build, a pipeline's finish fails unless that release covers every guard the pipeline acknowledged
   (`finish_pipeline`): a region acknowledged and not released holds cells that never arrived.
 

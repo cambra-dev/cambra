@@ -54,7 +54,9 @@ use crate::interpreter::{BaseType, DataSink, DataSourceDomainExtentImpl, Extent}
 /// Where planning encounters an unsupported program shape, before execution and with no entry or
 /// sink left placed: live ranges whose arrivals cannot be routed to
 /// a supported input projection; incompatible direct shared reads; a breaker with no consuming
-/// mode; or a store refused by [`Planner::store_pipeline`].
+/// mode; or a store refused by [`Planner::store_pipeline`]. Planning also refuses a second
+/// sender to a batching sink. A send or flush can fail after delivery has begun. In either
+/// case the run clears its placements.
 ///
 /// # Panics
 ///
@@ -225,9 +227,7 @@ fn run_into(
         );
         program.outputs[*at].producer = producer;
     }
-    let planned = result?;
-    complete_sinks(&targets)?;
-    Ok(planned)
+    result
 }
 
 /// The `main` producer [`run_program_into`] takes out of its output into the slot the run reads it
@@ -310,7 +310,8 @@ pub enum Ended {
     /// last pull of each sink.
     Done(Vec<Planned>),
     /// The observer broke at a drained boundary. The run left nothing placed and pulled no sink. A
-    /// sink that batches its writes made every send durable, and the run released what they state
+    /// sink that batches its writes made every send durable. Outside a durable run the run released
+    /// what the sends state, and in a durable run each root's record holds it
     /// (`SinkBreaker::settle_at_pause`).
     Paused(Vec<Planned>),
 }
@@ -345,12 +346,22 @@ impl Targets {
         slot: ProducerSlot,
         sink: Arc<dyn DataSink>,
     ) {
+        self.add_main_output(program, slot, SinkOutput::new(sink));
+    }
+
+    /// A live branch keeps the output's terminal flag across the run, so it can tell
+    /// whether to retry its own answer when another output fails.
+    pub(crate) fn add_main_output(
+        &mut self,
+        program: &CompiledProgram,
+        slot: ProducerSlot,
+        output: SinkOutput,
+    ) {
         let placement = program
             .main()
             .and_then(|output| output.main_entry.clone())
             .expect("a `main` output keeps the placement of the entry before its consumer");
-        self.0
-            .push((slot, SinkOutput::new(sink), TargetEntry::Main(placement)));
+        self.0.push((slot, output, TargetEntry::Main(placement)));
     }
 
     /// Run the pipelines under every root until `observer` breaks or every live source yields
@@ -378,11 +389,7 @@ impl Targets {
         workers: usize,
         observer: &mut dyn RunObserver,
     ) -> Result<Ended, Refused> {
-        let ended = run_targets(&self.0, morsel_rows, workers, observer)?;
-        if let Ended::Done(_) = ended {
-            complete_sinks(&self.0)?;
-        }
-        Ok(ended)
+        run_targets(&self.0, morsel_rows, workers, observer)
     }
 }
 
@@ -450,6 +457,10 @@ fn run_targets(
                 crate::interpreter::tile_operators::SinkBreaker::main(root.clone(), sink.clone())
             }
         };
+        let breaker = breaker.map_err(|failed| {
+            unplace(&planner.placements, targets);
+            Refused(format!("sink {at}: {failed}"))
+        })?;
         let under = {
             let root = root.read().unwrap_or_else(PoisonError::into_inner);
             let producer = root.as_ref().expect("a root holds the producer it pulls");
@@ -676,11 +687,17 @@ fn run_targets(
     workers.report(&mut planned);
     drop(workers);
     Ok(match done {
-        true => Ended::Done(planned),
+        true => {
+            // Terminal sends still use the same counters. Keep the sender claims until
+            // every sink has flushed its terminal tile.
+            complete_sinks(targets).inspect_err(|_| unplace(&planner.placements, targets))?;
+            Ended::Done(planned)
+        }
         false => {
             // The next run plans the graph afresh and places what it reaches.
             unplace(&planner.placements, targets);
-            // The next run builds new sink breakers, so each releases its sends here.
+            // The next run builds new sink breakers, so each flushes its sink here and releases or
+            // records the sends the flush makes durable.
             for breaker in &sink_breakers {
                 breaker
                     .settle_at_pause()
@@ -1944,6 +1961,60 @@ fn drive_live(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_failed_terminal_flush_unplaces_the_other_outputs() {
+        use crate::interpreter::sinks::{DoneNotifier, SinkConsumer};
+        use crate::interpreter::tile_operators::{Constant, TileOperator};
+        use crate::interpreter::{DataSink, SinkError, SubscribeContext};
+
+        struct Failing;
+        impl DataSink for Failing {
+            fn process(&self, _: &Tile) -> Result<(), SinkError> {
+                Ok(())
+            }
+            fn flush(&self) -> Result<(), SinkError> {
+                Err(SinkError("terminal flush".into()))
+            }
+        }
+
+        let int = Extent::Base(BaseType::Int);
+        let source = Arc::new(Constant::collection(
+            Tile::data_function(
+                Tile::from_ints(vec![1]),
+                Box::new(Tile::from_ints(vec![2])),
+                Predicate::True,
+                Default::default(),
+            ),
+            Tiling::data_function(int.clone(), Tiling::cells(int)),
+        ));
+        let mut cx = SubscribeContext::new();
+        let (entry, placement) = Entry::unplaced(source.tiling().clone());
+        let mut subscribe = |entry| {
+            source
+                .clone()
+                .subscribe(source.tiling().universal_guard(), entry, &mut cx)
+        };
+        let main: RunTarget = (
+            Arc::new(RwLock::new(Some(subscribe(Box::new(entry))))),
+            Arc::new(Collected::default()).into(),
+            TargetEntry::Main(placement.clone()),
+        );
+        let (mut done, _) = DoneNotifier::create(1);
+        let (consumer, slot) = SinkConsumer::new(Arc::new(Failing), done.pop().unwrap());
+        let consumer = Arc::new(consumer);
+        *slot.write().unwrap() = Some(subscribe(Box::new(|| {})));
+        let sink = (slot, consumer.sink(), TargetEntry::Sink(consumer));
+        let result = run_targets(&[main, sink], 1, 1, &mut Idle(&mut || {}));
+        assert!(
+            matches!(result, Err(Refused(message)) if message.contains("terminal flush")),
+            "the terminal flush fails the run"
+        );
+        assert_eq!(
+            placement.get(),
+            None,
+            "a failed terminal flush leaves no main entry placed"
+        );
+    }
 
     #[rstest::rstest]
     #[case(1)]
@@ -2142,10 +2213,13 @@ mod tests {
         let reader = share_breaker(memo);
         let chain = first_breaker(&*reader).unwrap();
         let (sent, received) = mpsc::channel();
-        let output = Arc::new(SinkBreaker::new(
-            Arc::new(RwLock::new(Some(reader))),
-            Arc::new(SendTile(sent)),
-        ));
+        let output = Arc::new(
+            SinkBreaker::new(
+                Arc::new(RwLock::new(Some(reader))),
+                Arc::new(SendTile(sent)),
+            )
+            .unwrap(),
+        );
         let mut dispatcher = Dispatcher::new(vec![vec![], vec![source.0]], 1);
         let workers = worker_pool(&mut dispatcher, dop, |id| {
             worker_breaker(if id == source.0 {

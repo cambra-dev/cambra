@@ -684,17 +684,21 @@ mod tests {
                 let chain =
                     crate::interpreter::tile_operators::test_helpers::first_breaker(&*producer)
                         .unwrap();
-                aggregate_sink = Some(SinkBreaker::new(
-                    Arc::new(RwLock::new(Some(producer))),
-                    Arc::new(Sink(delivered.clone())),
-                ));
+                aggregate_sink = Some(
+                    SinkBreaker::new(
+                        Arc::new(RwLock::new(Some(producer))),
+                        Arc::new(Sink(delivered.clone())),
+                    )
+                    .unwrap(),
+                );
                 chain
             }
             TestBreaker::Sink => {
                 let sink = SinkBreaker::new(
                     Arc::new(RwLock::new(Some(input))),
                     Arc::new(Sink(delivered)),
-                );
+                )
+                .unwrap();
                 Arc::new(sink)
             }
         };
@@ -1485,10 +1489,9 @@ mod tests {
         let reader = share_breaker(memo);
         let chain = first_breaker(&*reader).unwrap();
         let (sent, tiles) = mpsc::channel();
-        let output = Arc::new(SinkBreaker::new(
-            Arc::new(RwLock::new(Some(reader))),
-            Arc::new(Output(sent)),
-        ));
+        let output = Arc::new(
+            SinkBreaker::new(Arc::new(RwLock::new(Some(reader))), Arc::new(Output(sent))).unwrap(),
+        );
         let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], 16);
         let workers = plan::worker_pool(&mut dispatcher, 2, |id| {
             plan::worker_breaker(if id == source.0 {
@@ -1516,8 +1519,7 @@ mod tests {
                 consume(sink, ready_field.clone());
             });
             let first = tiles.recv_timeout(timeout);
-            // The sink releases what it was handed once its hand returns, so the release is read
-            // once the ready package's consume has ended.
+            // The sink releases the package after the send returns. Wait for the consume.
             if first.is_ok() {
                 worker_b.join().unwrap();
             }

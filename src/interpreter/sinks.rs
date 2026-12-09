@@ -134,7 +134,7 @@ impl SinkConsumer {
         let operation = crate::interpreter::durability::begin(&**producer);
         // Every package was consumed, so the finish answers an empty tile that closes the
         // collection levels ([`terminal_at_finish`]).
-        let tile = terminal_at_finish(&**producer, &self.sink);
+        let tile = terminal_at_finish(&**producer, &self.sink, None);
         let release = sink_release(self.sink.target.as_ref(), &tile);
         // In a durable run, the root's record says whether a run sent the terminal tile, this one
         // or the one the record is of. A recovered run whose record holds it sends nothing more.
@@ -149,18 +149,23 @@ impl SinkConsumer {
                 "a finished sink reconciles a terminal tile"
             );
             // A failed send leaves the consumer to complete again, so a later call sends the tile.
+            let expected = self.sink.target.durable_through().map(|n| n + 1);
             let sent = self
                 .sink
                 .target
                 .process(&tile)
-                .and_then(|()| self.sink.target.flush());
+                .and_then(|()| flush_through(&*self.sink.target, expected));
             if let Err(failed) = sent {
                 self.completed.store(false, Ordering::Release);
                 return Err(failed);
             }
-            if let Some(capture) = capture {
+            if let Some(capture) = &capture {
                 capture.send_terminal();
             }
+        }
+        // The sink holds the terminal tile, so the root's record holds its release.
+        if let Some(capture) = &capture {
+            capture.acknowledge_release(&release);
         }
         producer.release(release);
         if let Some(operation) = operation {
@@ -190,6 +195,22 @@ impl SinkConsumer {
     pub(crate) fn place(&self, pipeline: PipelineId, input: Tiling) {
         *self.placed.write().unwrap_or_else(PoisonError::into_inner) = Some((pipeline, input));
     }
+}
+
+/// A successful flush covers every send, including a terminal tile. A batching
+/// sink that inherits the default no-op flush must still confirm that count.
+pub(super) fn flush_through(
+    sink: &dyn DataSink,
+    expected: Option<u64>,
+) -> Result<(), crate::interpreter::SinkError> {
+    sink.flush()?;
+    let actual = sink.durable_through();
+    if actual != expected {
+        return Err(crate::interpreter::SinkError(format!(
+            "a flush reported durable count {actual:?}, expected {expected:?}"
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn sink_release(sink: &dyn DataSink, tile: &Tile) -> TileGuard {
@@ -225,7 +246,7 @@ impl Consumer for SinkConsumer {
 ///
 /// Removing the marked rows leaves whether the tile is terminal unchanged, which a debug build
 /// checks. `Tile::is_terminal` counts held keys toward closing a collection over a finite key
-/// type, and `MainOutput` reads it from the tile it is sent. A filter and `Restrict` state
+/// type, and the sink breaker checks it after compaction. A filter and `Restrict` state
 /// each key they reject complete (`Tile::reject_keys`), and a tagged union carries each arm's
 /// statement under the arm's tag, so a removed key stays stated.
 ///
@@ -247,11 +268,21 @@ pub(crate) fn live_rows(mut tile: Tile) -> Tile {
 
 /// The empty tile that closes collection levels after every sink package has been consumed.
 /// A scalar main already received its value in a package, so this tile adds nothing to it.
-pub(crate) fn terminal_at_finish(producer: &dyn TileProducer, _output: &SinkOutput) -> Tile {
+/// `_sending` is a region the caller sends with this tile and releases after it, which a debug
+/// build's check of the undelivered rows counts as released.
+pub(crate) fn terminal_at_finish(
+    producer: &dyn TileProducer,
+    _output: &SinkOutput,
+    _sending: Option<&TileGuard>,
+) -> Tile {
     let tiling = producer.tiling();
     #[cfg(debug_assertions)]
     {
-        let released = producer.obsolete_guard().whole_keys();
+        let released = match _sending {
+            Some(sending) => producer.obsolete_guard().union(sending),
+            None => producer.obsolete_guard(),
+        }
+        .whole_keys();
         let remaining = Predicate::True.minus(&released);
         if !remaining.is_false() {
             let rest = producer.get(Projection::admitting(remaining).guard(tiling));
