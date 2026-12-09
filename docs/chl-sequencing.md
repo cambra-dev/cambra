@@ -247,12 +247,28 @@ and `Temporal`.
 
 #### Two effects in one statement
 
-**[Tentative]** In a sequential context, a statement holds no two unordered sub-expressions of these
-kinds: a write to a `Mut`, a call to a function that causes `AffectWorld`, and a call to a function
-that requires `ObserveWorld`. The constructs in the next paragraph order them. Suppose `f` and `g`
-both write `&total`, or both call out. Then `f(g(x))` is allowed: `f` waits for its argument, so `g`
-runs first. `h(f(x), g(x))` is an error, because nothing orders the two sibling calls. Write sibling
-calls as separate statements.
+**[Tentative]** In a sequential context, two sub-expressions of one statement that interact must be
+ordered. The constructs in the next paragraph order them.
+
+- **Two sub-expressions interact where the footprint of one writes what the footprint of the other
+  reads or writes.** A footprint is a computation's read requirements and write effects
+  ([Footprints](../src/ccl/design/mutability-model.md#footprints-are-requirements-and-effects)). The
+  table below lists what each footprint reads and writes.
+- **Two calls that hold the same `InOrder` interact.** The author of each function declared that its
+  calls need an order.
+- **Reads do not interact with each other.** Contributions to a feed commute, so they interact with
+  nothing.
+
+| Place | Read | Write |
+| --- | --- | --- |
+| A `Mut` `x` | `Read(x)` | `Write(x)` |
+| A cell at the place `𝑝` | `ReadCell(𝑝)` | `WriteCell(𝑝)` |
+| The world | `ObserveWorld` | `AffectWorld` |
+
+Two cell places interact only where they overlap. Suppose `f` and `g` both write `&total`, or both
+call out. Then `f(g(x))` is allowed: `f` waits for its argument, so `g` runs first. `h(f(x), g(x))`
+is an error, because the two sibling calls interact and nothing orders them. Write sibling calls as
+separate statements.
 
 Within a statement, four constructs order sub-expressions that have effects: short-circuit `and`,
 short-circuit `or`, conditional expressions, and a call, which waits for each argument that causes
@@ -1179,8 +1195,8 @@ deferred until reloads need them.
 - **An external transaction sets `sequential` for its body and supplies a new `InOrder`.**
 - **Locks are capabilities.** `WriteLock(𝑙)` gives exclusive use of the lock `𝑙`. The dedicated
   capability `ReadLock(𝑙)` gives shared use. A function that needs exclusion requires the
-  capability. In the same way, a function that reads a transactional variable requires `ReadTxn(x)`.
-  Both lock names are placeholders.
+  capability. In the same way, a function that reads a cell requires `ReadCell(𝑝)`. Both lock names
+  are placeholders.
 - **A lock is named by a path, like a transactional variable.** The tops apply as they do for cells.
   `WriteLock(*)` covers every lock. `WriteLock(inv::*)` covers every lock of the run `inv`. See
   [6.9 Capabilities](chl-spec.md#69-capabilities).
@@ -1240,8 +1256,8 @@ is lost.
   [8.5 Ordering and concurrency](chl-spec.md#85-ordering-and-concurrency): program start is not an
   event. In a sequential context, juxtaposed statements run in written order. In a concurrent
   context, they run concurrently. A module's top level is concurrent. A sequential context also
-  orders effects that share no data. Within a statement, a construct must order any two effects that
-  a sequential context orders.
+  orders effects that share no data. Within a statement, a construct must order any two
+  sub-expressions that interact.
 - [Inputs from outside the program](chl-spec.md#inputs-from-outside-the-program): a reading requires
   `Temporal`. So the top-level `t = time::now()` example is an error.
 - [Output outside the program](chl-spec.md#output-outside-the-program) and
