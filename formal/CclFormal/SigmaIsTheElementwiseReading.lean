@@ -46,13 +46,8 @@ theorem sigma_below_iff_elementwise {ds : List Ty} {v0 v1 : Ty} {k1 : TypeKind}
       ∧ Subtyping v0 v1 := by
   constructor
   · intro ⟨hc, hv⟩
-    cases hc with
-    | everyType =>
-        exact ⟨⟨fun _ _ => .everyType, fun d hd =>
-          .fnData (Subtyping.refl d (hds d hd)) (Subtyping.refl d (hds d hd)) hv⟩, hv⟩
-    | candidates hall =>
-        exact ⟨⟨hall, fun d hd =>
-          .fnData (Subtyping.refl d (hds d hd)) (Subtyping.refl d (hds d hd)) hv⟩, hv⟩
+    exact ⟨⟨fun d hd => hc d (.candidates hd), fun d hd =>
+      .fnData (Subtyping.refl d (hds d hd)) (Subtyping.refl d (hds d hd)) hv⟩, hv⟩
   · intro ⟨⟨hadm, _⟩, hv⟩
     exact ⟨.candidates hadm, hv⟩
 
@@ -70,21 +65,18 @@ theorem swapped_premise_is_unsound :
   · simp only [List.mem_singleton] at hd
     exact .candidates (by simp [hd])
   · intro h
-    cases h with
-    | candidates hall =>
-        have h2 := hall (.uintRange 2) (by simp)
-        cases h2 with
-        | candidates hmem => simp at hmem
+    have h2 := h (.uintRange 2) (.candidates (by simp))
+    cases h2 with
+    | candidates hmem => simp at hmem
 
 /-- Σ edges compose, which is [`ContainedIn.trans`] on the kind premise and subtyping's own
 transitivity on the element premise. Recorded because a chain of consumers is the shape every
 conditional collection reaches: an arm below a join below a consumer. -/
 theorem SigmaBelow.trans {ds : List Ty} {v0 v1 v2 : Ty} {k1 k2 : TypeKind}
-    (hds : ∀ d ∈ ds, Ty.WellFormed d) (hk1 : k1.WellFormed) (hk2 : k2.WellFormed)
     (hv0 : Ty.WellFormed v0) (hv1 : Ty.WellFormed v1) (hv2 : Ty.WellFormed v2)
     (h1 : SigmaBelow ds v0 k1 v1) (h2 : ContainedIn k1 k2 ∧ Subtyping v1 v2) :
     SigmaBelow ds v0 k2 v2 :=
-  ⟨ContainedIn.trans (.candidates hds) hk1 hk2 h1.1 h2.1,
+  ⟨ContainedIn.trans h1.1 h2.1,
    subtyping_trans hv0 hv1 hv2 h1.2 h2.2⟩
 
 end CclFormal

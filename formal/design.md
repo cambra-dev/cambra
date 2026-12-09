@@ -12,7 +12,9 @@ The planned term-typing oracle checks admissibility: a type inferred by Rust mus
 for the term by the declarative typing judgment. It need not reproduce Rust's choice among
 several valid types. This oracle is not implemented; see [The typing oracle](#the-typing-oracle).
 
-The implemented oracles compare subtyping, polar merge, kind membership, kind merge and coalescing.
+The implemented oracles compare subtyping, polar merge, kind membership, kind merge, finite
+kind queries, dense-range containment, witness comparison, dependent witness membership,
+scheme transformation and coalescing.
 They compare each operation's verdict or result using its wire representation and model
 equivalence, rather than comparing complete inference runs.
 [The differential oracles](#the-differential-oracles) describes their inputs and exclusions.
@@ -24,11 +26,16 @@ equivalence, rather than comparing complete inference runs.
 | `constrain_subtype` | `Subtyping` / `subtypeCheck`; generated pairs in the modeled concrete fragment. | Reflexivity and transitivity for well-formed types; checker soundness and completeness. |
 | The Σ subtyping premise | `SigmaBelow` relates a candidate list, element types and a kind. No differential of the full Σ rule. | `sigma_below_iff_elementwise` and `swapped_premise_is_unsound` specify the kind-premise direction. Binder correspondence and sums nested in types are not modeled. |
 | `CompactType::merge` | `CompactTy.merge`, including the tuple width; each generated fold step is compared. | Commutativity, idempotence, associativity and congruence; leastness and uniqueness for the induced absorption order. |
-| `admits_resolved` | `admitsCheck`; generated concrete types and kinds. | `admitsCheck_iff_admits`: the check decides `Admits`. |
-| `CompactTypeKind::merge` | `mergeTypeKind`; encodable generated fold steps are compared. | Commutativity, idempotence and join associativity. Meet associativity is checked over a finite universe, not proved generally. |
+| `admits_resolved` | `admitsCheck`; generated concrete types and kinds. | `admitsCheck_iff_admits` decides membership. |
+| `CompactTypeKind::merge` | Membership of the Rust result versus union or intersection membership on concrete probes at each materialized fold step. | `TypeKind.union_is_least_upper_bound` and `TypeKind.intersection_is_greatest_lower_bound` over semantic containment. |
+| `contains_resolved` and the common comparison carrier | The source has a finite cover. The oracle checks each admitted member and derives the carrier from those members. | `TypeKind.finiteContainment_iff` and `TypeKind.finiteCarrier_iff` decide the semantic judgments on the cover. |
+| Dense-range kind containment | A dense-range guard restricts the source. The oracle tests representative lengths, including integer-width boundaries in the Rust sample. | `TypeKind.rangeContainment_iff` proves that the verdict holds over every length in the modeled source. |
+| Equality of candidates with Σ binders | A separate wire fragment carries pairs, references and Σ binders with concrete classifiers. | `witnessComparison_iff` decides lexical correspondence in that grammar. |
+| Scoped kind judgments | `scopedAdmits` compares Rust with membership over every assignment admitted by a dependent scope with a finite cover at each step. | Respectful substitution preserves membership and containment for arbitrary modeled classifiers. `ClassifierScope.finiteAdmission_iff` connects the executable test to membership. |
+| Scheme instantiation and requantification | `scopedScheme` compares bodies and dependent classifiers up to parameter names. | Admissible arguments induce respectful substitutions. Requantification retains transitive dependencies and preserves universal kind judgments when all retained assignments extend. |
 | `coalesce_compact` | `coalesce`; generated compact bounds are materialized and compared. | Total result computation, well-formedness of successful results, and the conditional bound/leastness results described under [Materialization](#materialization-the-merge-is-a-bound-and-the-least-one). |
 | Term typing | `Term` / `HasTy`; no Rust term-typing differential yet. | Progress, preservation and refinement soundness for the pure-core fragment below. |
-| Bound recording, sweeping, `extrude`, traits, `simplify_type` and schemes | Not modeled or differentially checked here. | None here. |
+| Bound recording, sweeping, `extrude`, traits and `simplify_type` | Outside the model and differential tests. | None here. |
 | `compact_go` | Produces operands for the merge/coalesce differentials; its output shape is modeled by `CompactTy`. | The operation itself is not checked. |
 
 A defect in `compact_go` can affect the shared operands before comparison and therefore escape
@@ -94,6 +101,11 @@ directions. A refined `UInt` or wider range below a range is decided by the solv
 (`smt_sub_at`), and the model, which has no solver, rejects it as a refinement deficit.
 `absorbUIntRanges` mirrors coalesce's `absorb_uint_ranges`: where `UInt` and ranges meet at a
 position, a join keeps the greatest and a meet the least.
+
+A membership in a subtype-bound kind invokes the Rust refinement solver. The membership
+generator removes literal true predicates from its subtype-bound cases, whose entailment
+requires no syntactic predicate in the supplied type. Enumerated membership retains them
+because it compares predicate identity.
 
 The relation differs from the Rust implementation in three recorded ways: it has no trivial-equality
 shortcut, compares closed function codomains without binder correspondence, and has no
@@ -377,6 +389,41 @@ replay instructions. [The harness](../tests/differential_oracle.rs) uses the see
 [`tests/type_gen/mod.rs`](../tests/type_gen/mod.rs). The `test-helpers` feature exposes the compact
 operations needed by this integration target.
 
+Signed branch expansion preserves membership at each candidate type.
+`containment_iff_no_counterexample_branch` connects those branches to semantic containment.
+The Rust query also needs a decision procedure for each branch. The proofs cover a finite source
+and the dense-range fragment. The range oracle samples one length per interval defined by a
+bound or a named length. The proof establishes that admission is constant on each interval.
+
+For a finite witness kind, applying a read to the named candidates gives exactly the domains of
+that read. A dependent singleton witness inherits the carrier of an enclosing witness whenever
+its sole candidate is the domain chosen by that witness. The model proves both properties with
+concrete `Ty` domains. The active solver graph, live substitutions, SMT answers and runtime
+extent conversion require a model of their state and operations.
+
+`ScopedTypeKinds.lean` indexes references by the depth of their lexical scope. Each classifier
+reads only its predecessors. A type expression may use a reference, a concrete type, a refinement
+with fixed predicates, a pair, a record field, or a function without a term binder. Membership and
+containment quantify over every assignment satisfying the scope. Substitution preserves these
+judgments whenever it maps satisfying assignments of the result scope to satisfying assignments
+of the original scope. This argument allows infinite classifiers such as `Type` and `SubtypesOf`.
+A singleton witness read evaluates to the declaration's candidate under every valid assignment.
+Filters remain on that read after substitution.
+
+`SchemeInstantiationPreservesKinds.lean` derives this mapping for a mixture of retained
+parameters and admissible arguments. `GeneralizationPreservesClassifierDependencies.lean`
+proves that selection retains all parameters read by the body and the classifiers it keeps.
+Preservation in both directions requires completing each retained assignment to an original
+assignment. Inhabited dropped classifiers under every valid preceding assignment suffice.
+Dropping an unused empty classifier illustrates the failure of this condition.
+
+The scoped membership driver enumerates finite dependent scopes, including conjunctions with
+subtype bounds and filtered reads. The scheme driver compares classifier and body syntax with
+lexical indices, exercising transitive dependency retention and reminting through partial
+instantiation. The scheme wire carries ordinary type parameters, compound classifiers,
+references, concrete domains, refinements, pairs and binder-free functions. It excludes families,
+trait requirements and the types held inside predicates.
+
 The compared fragment is bounded by the encoders, not just by whether Rust accepts a type:
 
 - `ty_json` encodes closed variant arm sets and functions without sum binders. It has no
@@ -397,7 +444,7 @@ The compared fragment is bounded by the encoders, not just by whether Rust accep
   application, predicate-local lambdas and cast-domain refinements. Expression nodes without a
   corresponding predicate constructor, such as let-bindings and aggregates, are outside it.
 
-All five drivers panic when a generated case unexpectedly falls outside their wire schema.
+The drivers panic when a generated case unexpectedly falls outside their wire schema.
 The generators target the modeled fragment; encoding failures are not omitted from comparisons.
 The drivers check the number of returned verdicts as well as their agreement.
 
@@ -427,15 +474,20 @@ fuel. The intended proof obligations are:
   and fresh variables introduced by extrusion.
 - Scope preservation, including levels, extrusion and escaping references.
 
+For kind queries, a solver-state proof would track each pending membership or containment
+premise through substitution, generalization and instantiation. A reported decision would
+carry evidence for the branch premises that justify it. Refinement proofs would need a checked
+SMT certificate or an explicit assumption about the solver's answer.
+
 Termination is the priority of the three: it is the property with live field bugs, and a hanging
 build in this repo is, as a working rule, solver non-termination.
 
 ### Σ types and `FunKind` inference
 
-The current kind definitions and `SigmaBelow` predicate do not put dependent sums into `Ty`
-or sum binders into `CompactTy`. Extending the grammar and wire format would require modeling
-binder correspondence, witness scope, candidate-kind constraints and their materialization.
-The current kind-merge differential is not a substitute for that extension.
+The `WitnessType` fragment defines lexical comparison for sums with concrete classifiers.
+Dependent sums in `Ty` would also need kinds that read earlier binders and a subtyping rule
+that preserves their scope. Modeling sum binders in `CompactTy` would extend those rules to
+kind merge and materialization.
 
 The relevant Rust contracts are owned by
 [What checks each premise](../src/ccl/design/type-inference.md#what-checks-each-premise) and

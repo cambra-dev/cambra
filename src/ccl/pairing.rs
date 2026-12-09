@@ -102,11 +102,11 @@ pub(crate) fn paired_parts<'a>(left: &'a Type, right: &'a Type) -> Option<Pairin
             exact &= lcap == rcap;
             for (w, (a, b)) in lk.witnesses().iter().zip(rk.witnesses()).enumerate() {
                 let (at, bt) = (a.types(), b.types());
-                if at.len() != bt.len() {
+                if a.types().count() != b.types().count() {
                     exact = false;
                     continue;
                 }
-                for (index, (x, y)) in at.iter().zip(bt).enumerate() {
+                for (index, (x, y)) in at.zip(bt).enumerate() {
                     pair(PartAt::Candidate { witness: w, index }, x, y, Vec::new());
                 }
             }
@@ -317,9 +317,11 @@ fn part_mut<'t>(ty: &'t mut Type, at: &PartAt) -> &'t mut Type {
     match (ty, at) {
         (Type::Fun { domain, .. }, PartAt::Domain) => domain,
         (Type::Fun { codomain, .. }, PartAt::Codomain) => codomain,
-        (Type::Fun { fun_kind, .. }, PartAt::Candidate { witness, index }) => {
-            &mut fun_kind.witnesses_mut()[*witness].types_mut()[*index]
-        }
+        (Type::Fun { fun_kind, .. }, PartAt::Candidate { witness, index }) => fun_kind
+            .witnesses_mut()[*witness]
+            .types_mut()
+            .nth(*index)
+            .unwrap(),
         (Type::Tuple(ts) | Type::OpenTuple(ts), PartAt::Component(k)) => &mut ts[*k],
         (Type::DepTuple(cs), PartAt::Component(k)) => &mut cs[*k].1,
         (Type::Record(fs), PartAt::Field(label)) => fs
@@ -414,7 +416,7 @@ mod tests {
         let Some([w]) = rebuilt.sum() else {
             panic!("a rebuilt sum is a sum: {rebuilt}")
         };
-        assert_eq!(w.types(), &[Type::UIntRange(4), Type::UIntRange(5)]);
+        assert!(w.types().eq([&Type::UIntRange(4), &Type::UIntRange(5)]));
         let fewer = sum(vec![Type::UIntRange(4)]);
         assert!(!paired_parts(&left, &fewer).expect("two sums pair").exact);
     }

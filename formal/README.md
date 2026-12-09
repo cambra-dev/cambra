@@ -17,21 +17,26 @@ The proof families have distinct scopes:
 
 - Subtyping, term safety, compact merging and materialization are summarized in
   [the coverage table](design.md#what-is-pinned-today-and-what-is-not).
-- [`TypeKind.lean`](CclFormal/TypeKind.lean) defines membership, containment and the membership
-  check. Containment transports membership; the check decides membership.
-- [`TypeKindIsALattice.lean`](CclFormal/TypeKindIsALattice.lean) states kind bounds by cases.
-  Cases that require a bound in the underlying type order assume that bound exists. Associativity
-  follows from the corresponding leastness/greatestness premises, not from an unconditional
-  executable lattice operation.
-- [`TypeKindMerge.lean`](CclFormal/TypeKindMerge.lean) proves laws up to `equivTypeKind`.
-  Join associativity is proved; meet associativity is exhaustively checked only over its finite
-  `checkTys` universe. A `subtypesOf` parameter must denote one shape; parameters with no shape or
-  conflicting shapes contribute no candidates to a meet. The file also states the range-test and
-  atom-membership invariance lemmas on which those cases depend.
+- [`TypeKind.lean`](CclFormal/TypeKind.lean) defines type classifiers, their membership check,
+  and their comparison carriers. Containment preserves membership.
+- [`TypeKindIsALattice.lean`](CclFormal/TypeKindIsALattice.lean) proves that union and intersection
+  are the least upper and greatest lower bounds in the containment order.
+- The kind query proofs cover signed branch search, exact finite containment and carriers,
+  and dense-range containment over all lengths.
+  [Kind queries](CclFormal/KindQueriesAreSound.lean)
+  [Dense ranges](CclFormal/RangeKindQueriesAreSound.lean)
+- The witness comparison proof covers lexical references, pairs and Σ binders with concrete
+  classifiers. [Witness comparison](CclFormal/WitnessComparisonRespectsScope.lean)
+- Scoped kind judgments quantify over the assignments admitted by a telescope of classifiers.
+  Substitution and admissible scheme instantiation preserve membership and containment.
+  Generalization retains transitive classifier dependencies and preserves universal judgments
+  when every retained assignment extends to the original scope.
+  [Scoped kinds](CclFormal/ScopedTypeKinds.lean)
+  [Instantiation](CclFormal/SchemeInstantiationPreservesKinds.lean)
+  [Generalization](CclFormal/GeneralizationPreservesClassifierDependencies.lean)
 
-[The axiom gate](CclFormal/Axioms.lean) checks named headline results for unexpected axioms.
-A successful proof build validates those Lean declarations, not their correspondence to every
-Rust execution. Differential tests separately sample that correspondence.
+The axiom gate checks named Lean results. Differential tests sample correspondence with Rust.
+[`Axioms.lean`](CclFormal/Axioms.lean)
 
 ## Record-width subtyping in the model and implementation
 
@@ -64,16 +69,21 @@ of equal width only. An open tuple is above every tuple listing at least its pos
 | --- | --- | --- |
 | `sub` | `constrain_subtype` versus `subtypeCheck` | `true` or `false` |
 | `merge` | `CompactType::merge` versus `CompactTy.merge` | `ok` or a mismatch with the model result |
-| `mergeKind` | `CompactTypeKind::merge` versus `mergeTypeKind` | `ok` or a mismatch with the model result |
+| `mergeKind` | The resulting witness kind versus membership in the operands' union or intersection | `ok` or a mismatch with a witness type |
 | `admits` | `admits_resolved` versus `admitsCheck` | `ok` or a mismatch with the model verdict |
+| `finiteKind` | Containment and carrier derivation for a source kind with a finite cover | `ok` or the model verdicts |
+| `rangeKind` | Containment of a dense-range source in a classifier with a range test | `ok` or the model verdict |
+| `witnessEq` | Candidate equality for types containing scoped witnesses | `ok` or the model verdict |
+| `scopedAdmits` | Witness membership under dependent classifiers with finite covers | `ok` or the model verdict |
+| `scopedScheme` | Classifiers and body after Rust generalization or instantiation | `ok` or a description of the mismatch |
 | `coalesce` | Materialization versus `CompactTy.coalesce` | `ok` or a mismatch with the model outcome |
 
-Merge comparisons use `equiv` or `equivTypeKind` rather than bytewise JSON equality.
+Type merge compares with `equiv`. Kind merge compares membership at concrete witness probes.
 Coalescing compares successful types, unresolved results and error kinds. The kind-merge oracle
 is separate because the compact-type wire has no Σ binder slot.
 
 Coverage is limited by both the generators and encoders.
-[The design reference](design.md#the-differential-oracles) owns these exclusions. All five drivers
+[The design reference](design.md#the-differential-oracles) owns these exclusions. The drivers
 fail on unexpected unencodable cases or steps; a passing run establishes agreement only for the
 generated fragment.
 
@@ -99,15 +109,15 @@ CAMBRA_DIFF_N=20000 CAMBRA_DIFF_SEED=7 cargo test --features test-helpers --test
 ```
 
 `Cargo.toml` sets `test = false` for this target, so a plain `cargo test` does not run it.
-The harness expects `formal/.lake/build/bin/subverdict`. Without that binary, the five
+The harness expects `formal/.lake/build/bin/subverdict`. Without that binary, the
 differentials print skips locally and fail if the `CI` environment variable exists.
 The shell gate separately skips a missing `lake` locally and fails when `CI` is nonempty.
 Running the Rust target directly does not rebuild a stale oracle; use the full gate after edits.
 
-`CAMBRA_DIFF_SEED` overrides each driver's default seed; `CAMBRA_DIFF_N` defaults to 4,000.
-The count applies to accepted cases or fold steps, not raw generator attempts. A complete merge
-fold can take its step count past the requested threshold. The membership test also requires both
-admitted and refused samples, so very small counts are not useful smoke tests.
+`CAMBRA_DIFF_SEED` and `CAMBRA_DIFF_N` configure the subtype, merge, membership and
+coalescing generators. The default count of 4,000 applies to accepted cases or fold steps.
+A complete merge fold can take its step count past that threshold. The finite-kind, range-kind
+and scoped witness checks use fixed cases.
 
 ### Reading a mismatch
 
@@ -140,7 +150,7 @@ definition/proof family relevant to the operation being changed.
 | `Merge.lean` | Compact representation, polar merge, absorption order and algebraic laws. |
 | `Coalesce.lean` | Total computation of a type, unresolved outcome or error. |
 | `MaterializedMergeIsABound.lean`, `MaterializedMergeIsTheLeastBound.lean` | Materialized bound and leastness statements with their hypotheses. |
-| `TypeKind.lean`, `TypeKindIsALattice.lean`, `TypeKindMerge.lean` | Kind membership, bounds and compact-kind merging. |
+| `TypeKind.lean`, `TypeKindIsALattice.lean` | Kind membership, containment and bounds. |
 | `SigmaIsTheElementwiseReading.lean` | The kind-premise direction for the separate Σ rule. |
 | `Json.lean`, `Axioms.lean` | Codec and named-result axiom checks. |
 

@@ -2562,7 +2562,7 @@ pub(super) fn declare_type_params(
             ctx.type_params_in_scope.push(name.to_string());
             declared.push(crate::ccl::ty::PolyParam {
                 param,
-                kind: crate::ccl::ty::TypeKind::family(domains, None),
+                kind: crate::ccl::ty::TypeParamKind::family(domains, None),
                 bound_at: None,
             });
             continue;
@@ -2598,7 +2598,7 @@ pub(super) fn declare_type_params(
         ctx.type_params_in_scope.push(name.to_string());
         declared.push(crate::ccl::ty::PolyParam {
             param,
-            kind,
+            kind: kind.into(),
             bound_at: tp.annotation.as_ref().map(|a| match a {
                 KindAnnotation::Kind(k) | KindAnnotation::Bound(k) => k.span,
             }),
@@ -2983,7 +2983,8 @@ fn lower_requirement_item(
                         kind: crate::ccl::ty::TypeKind::SubtypesOf(Box::new(Type::Nominal(
                             bound,
                             Vec::new(),
-                        ))),
+                        )))
+                        .into(),
                         bound_at: None,
                     });
                     ctx.clause_params.insert(param.id, p.of_causes);
@@ -3039,7 +3040,7 @@ fn lower_requirement_item(
                     );
                     members.push(crate::ccl::ty::PolyParam {
                         param: Rc::clone(&param),
-                        kind: crate::ccl::ty::TypeKind::Type,
+                        kind: crate::ccl::ty::TypeKind::Type.into(),
                         bound_at: None,
                     });
                     stated.assoc.push((assoc, Type::Param(param)));
@@ -3139,7 +3140,7 @@ fn lower_requirement_item(
                 .iter_mut()
                 .find(|d| d.param.id == param.id)
                 .expect("the member is still declared");
-            slot.kind = crate::ccl::ty::TypeKind::SubtypesOf(Box::new(ty));
+            slot.kind = crate::ccl::ty::TypeKind::SubtypesOf(Box::new(ty)).into();
             slot.bound_at = Some(bound.span);
             Ok(())
         }
@@ -3349,7 +3350,7 @@ fn lower_quantified_trait(
         );
         members.push(crate::ccl::ty::PolyParam {
             param: Rc::clone(&param),
-            kind: crate::ccl::ty::TypeKind::family(domains.clone(), None),
+            kind: crate::ccl::ty::TypeParamKind::family(domains.clone(), None),
             bound_at: None,
         });
         stated.assoc.push((
@@ -3373,7 +3374,7 @@ fn lower_quantified_trait(
             .iter_mut()
             .find(|m| m.param.id == param.id)
             .expect("the member was just declared");
-        slot.kind = crate::ccl::ty::TypeKind::family(
+        slot.kind = crate::ccl::ty::TypeParamKind::family(
             domains.clone(),
             Some(Type::family(
                 &mut Closed::default(),
@@ -3505,7 +3506,7 @@ fn bound_quantified_member(
         .map(|(n, t)| (Name::raw(n.node.clone()), t.clone()))
         .collect();
     let domains: Vec<Type> = binders.iter().map(|(_, t)| t.clone()).collect();
-    slot.kind = crate::ccl::ty::TypeKind::family(
+    slot.kind = crate::ccl::ty::TypeParamKind::family(
         domains,
         Some(Type::family(&mut Closed::default(), binders, lowered)),
     );
@@ -3627,7 +3628,7 @@ fn bound_family_value(
     }
     let bound = lower_type_expr(sup, ctx)?;
     refuse_reading_binders(scope, &bound, sup.span)?;
-    members[at].kind = crate::ccl::ty::TypeKind::family(
+    members[at].kind = crate::ccl::ty::TypeParamKind::family(
         domains,
         Some(Type::family(&mut Closed::default(), applied_to, bound)),
     );
@@ -3734,7 +3735,7 @@ fn holes_to_params(
             let param = crate::ccl::ty::TypeParam::anonymous(spelling.as_str());
             fresh.push(crate::ccl::ty::PolyParam {
                 param: Rc::clone(&param),
-                kind: crate::ccl::ty::TypeKind::Type,
+                kind: crate::ccl::ty::TypeKind::Type.into(),
                 bound_at: None,
             });
             return Type::Param(param);
@@ -3775,7 +3776,7 @@ fn bound_members_by_their_trait(
             .iter()
             .position(|d| d.param.id == member.id)
             .expect("the bounded member is still declared");
-        members[i].kind = TypeKind::SubtypesOf(Box::new(bound));
+        members[i].kind = TypeKind::SubtypesOf(Box::new(bound)).into();
     }
 }
 
@@ -5583,7 +5584,9 @@ fn application_may_satisfy(
         };
         let member = stated.params.iter().find(|m| m.param.id == id)?;
         match &member.kind {
-            crate::ccl::ty::TypeKind::SubtypesOf(bound) => Some(at_args(bound)),
+            crate::ccl::ty::TypeParamKind::Type(crate::ccl::ty::TypeKind::SubtypesOf(bound)) => {
+                Some(at_args(bound))
+            }
             kind => match kind.family_bound()? {
                 Type::Family { body, .. } => Some(at_args(body)),
                 constant => Some(at_args(constant)),

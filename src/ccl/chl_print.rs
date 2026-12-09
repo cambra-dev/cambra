@@ -778,7 +778,7 @@ impl Printer<'_, '_> {
         self.binders.pop();
         match w.type_kind() {
             TypeKind::UIntRanges => format!("List({cod})"),
-            TypeKind::SubtypesOf(key) => {
+            TypeKind::RefinementsOf(key) => {
                 let key = self.ty(&key);
                 match codomain {
                     Type::Base(BaseType::Unit) => format!("Set({key})"),
@@ -786,9 +786,10 @@ impl Printer<'_, '_> {
                 }
             }
             TypeKind::Type => format!("Collection({cod})"),
-            TypeKind::Family { .. } => unreachable!(
-                "a family's kind is a family parameter's, and no witness ranges over it"
-            ),
+            TypeKind::SubtypesOf(_)
+            | TypeKind::SameCarrierAs(_)
+            | TypeKind::Union(_)
+            | TypeKind::Intersection(_) => NOT_PRINTABLE.to_string(),
             TypeKind::Enumerated(_) => {
                 unreachable!("an enumerated sum is written as a `Box` above")
             }

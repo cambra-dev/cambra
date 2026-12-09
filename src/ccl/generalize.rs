@@ -10,7 +10,7 @@
 //! `∀ (D, D1(_)). ((k : D) ⤇ (D1(k) ⤇ Int)) ⇒ …`.
 
 use crate::ccl::infer::solver::Closed;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ccl::Duplicate;
@@ -68,15 +68,20 @@ impl Instance {
 
 /// `body` quantified over those of `params` it reads; `body` itself where it reads none.
 pub(crate) fn requantify(params: &[crate::ccl::ty::PolyParam], body: Type) -> Type {
-    let reads = free_params(&body);
-    let kept: Vec<_> = params
-        .iter()
-        .filter(|p| reads.iter().any(|q| q.id == p.param.id))
-        .cloned()
-        .collect();
+    let mut reads: HashSet<_> = free_params(&body).into_iter().map(|p| p.id).collect();
+    let mut kept = Vec::new();
+    for param in params.iter().rev() {
+        if reads.contains(&param.param.id) {
+            for ty in param.kind.children().chain(&param.param.bound) {
+                reads.extend(free_params(ty).into_iter().map(|p| p.id));
+            }
+            kept.push(param.clone());
+        }
+    }
     if kept.is_empty() {
         return body;
     }
+    kept.reverse();
     Type::Poly(Rc::new(crate::ccl::ty::PolyType {
         params: kept,
         requires: Vec::new(),
@@ -89,22 +94,35 @@ fn instantiate_with(
     poly: &crate::ccl::ty::PolyType,
     bound: &HashMap<TypeParamId, Instance>,
 ) -> Type {
-    let body = substitute(&poly.body, bound);
-    let reads = free_params(&body);
+    if bound.is_empty() {
+        return requantify(&poly.params, poly.body.clone());
+    }
+    let mut instances = bound.clone();
     let unbound: Vec<_> = poly
         .params
         .iter()
-        .filter(|p| !bound.contains_key(&p.param.id) && reads.iter().any(|q| q.id == p.param.id))
-        .cloned()
+        .filter(|p| !bound.contains_key(&p.param.id))
+        .map(|p| {
+            let kind = p.kind.map_children(|ty| substitute(ty, &instances));
+            let bound = p.param.bound.as_ref().map(|ty| substitute(ty, &instances));
+            if kind == p.kind && bound == p.param.bound {
+                return p.clone();
+            }
+            let param = crate::ccl::ty::TypeParam::generalized_family(
+                p.param.spelling.clone(),
+                bound,
+                p.param.arity,
+            )
+            .with_type_kind(kind.type_kind().cloned());
+            instances.insert(p.param.id, Instance::Param(Rc::clone(&param)));
+            crate::ccl::ty::PolyParam {
+                param,
+                kind,
+                bound_at: p.bound_at,
+            }
+        })
         .collect();
-    if unbound.is_empty() {
-        return body;
-    }
-    Type::Poly(Rc::new(crate::ccl::ty::PolyType {
-        params: unbound,
-        requires: Vec::new(),
-        body,
-    }))
+    requantify(&unbound, substitute(&poly.body, &instances))
 }
 
 /// The two sides of a subtyping edge with their generalized types opened for the comparison: a
@@ -325,8 +343,10 @@ fn align_sub(sub: &Type, sup: &Type) -> Type {
                 .unwrap_or_default()
             {
                 if let crate::ccl::pairing::PartAt::Candidate { witness, index } = part.at {
-                    fun_kind.witnesses_mut()[witness].types_mut()[index] =
-                        align_sub(part.left, part.right);
+                    *fun_kind.witnesses_mut()[witness]
+                        .types_mut()
+                        .nth(index)
+                        .unwrap() = align_sub(part.left, part.right);
                 }
             }
             let fun_kind = &fun_kind;
@@ -594,7 +614,10 @@ fn match_direct(
     // candidate at its recorded position.
     if let (Type::Fun { fun_kind: pk, .. }, Type::Fun { fun_kind: ak, .. }) = (pattern, actual) {
         for (pw, aw) in pk.witnesses().iter().zip(ak.witnesses()) {
-            let (generic, actual) = (pw.types(), aw.types());
+            let (generic, actual) = (
+                pw.types().collect::<Vec<_>>(),
+                aw.types().collect::<Vec<_>>(),
+            );
             if actual.is_empty() || generic.len() <= actual.len() {
                 continue;
             }
@@ -607,7 +630,7 @@ fn match_direct(
                 generic.len()
             );
             for p in generic {
-                match_direct(p, &actual[0], params, pairs, out, met);
+                match_direct(p, actual[0], params, pairs, out, met);
             }
         }
     }
@@ -1312,7 +1335,8 @@ fn quantified(
             }
         }
         let param =
-            crate::ccl::ty::TypeParam::generalized_family(spelling(i), bound, indices.len());
+            crate::ccl::ty::TypeParam::generalized_family(spelling(i), bound, indices.len())
+                .with_type_kind(Some(kind.clone()));
         let d = if indices.is_empty() {
             Type::Param(Rc::clone(&param))
         } else {
@@ -1353,7 +1377,7 @@ fn quantified(
         }
         params.push(crate::ccl::ty::PolyParam {
             param,
-            kind,
+            kind: kind.into(),
             bound_at: None,
         });
     }
@@ -1554,13 +1578,11 @@ fn part_range(
                 }
                 crate::ccl::ty::TypeKind::Enumerated(kept)
             }
-            crate::ccl::ty::TypeKind::SubtypesOf(b) => {
-                crate::ccl::ty::TypeKind::SubtypesOf(Box::new(in_scope(&b)?))
-            }
-            other => other,
+            other => other.try_map_children(&mut |ty| in_scope(ty))?,
         };
         let bound = match &kind {
-            crate::ccl::ty::TypeKind::SubtypesOf(b) => Some((**b).clone()),
+            crate::ccl::ty::TypeKind::SubtypesOf(b)
+            | crate::ccl::ty::TypeKind::RefinementsOf(b) => Some((**b).clone()),
             _ => None,
         };
         return Ok((kind, bound));
@@ -1885,31 +1907,62 @@ fn close_go(e: &mut crate::ccl::Expr, declared: &HashMap<TypeParamId, crate::ccl
 
 /// `ty` quantified over the generalized parameters it reads that no `Poly` in it binds.
 fn close_type(ty: &mut Type, declared: &HashMap<TypeParamId, crate::ccl::ty::PolyParam>) {
+    use crate::ccl::ty::{PolyParam, TypeKind, TypeParam};
+
+    fn declare(
+        param: &Rc<TypeParam>,
+        local: &[PolyParam],
+        declared: &HashMap<TypeParamId, PolyParam>,
+        seen: &mut HashSet<TypeParamId>,
+        out: &mut Vec<PolyParam>,
+    ) {
+        if !seen.insert(param.id) {
+            return;
+        }
+        let declaration = local
+            .iter()
+            .find(|q| q.param.id == param.id)
+            .or_else(|| declared.get(&param.id))
+            .cloned()
+            .unwrap_or_else(|| PolyParam {
+                param: Rc::clone(param),
+                kind: param
+                    .type_kind
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        param.bound.clone().map_or(TypeKind::Type, |bound| {
+                            TypeKind::SubtypesOf(Box::new(bound))
+                        })
+                    })
+                    .into(),
+                bound_at: None,
+            });
+        for ty in declaration.kind.children().chain(&declaration.param.bound) {
+            for dependency in free_params(ty) {
+                declare(&dependency, local, declared, seen, out);
+            }
+        }
+        out.push(declaration);
+    }
+
     let free = free_params(ty);
     if free.is_empty() {
         return;
     }
-    // A parameter whose `Poly` a pass replaced is declared again from its own bound.
-    let params: Vec<_> = free
-        .iter()
-        .map(|p| {
-            declared
-                .get(&p.id)
-                .cloned()
-                .unwrap_or_else(|| crate::ccl::ty::PolyParam {
-                    param: Rc::clone(p),
-                    kind: match &p.bound {
-                        Some(b) => crate::ccl::ty::TypeKind::SubtypesOf(Box::new(b.clone())),
-                        None => crate::ccl::ty::TypeKind::Type,
-                    },
-                    bound_at: None,
-                })
-        })
-        .collect();
+    let local = match &*ty {
+        Type::Poly(p) if p.is_generalized() => p.params.as_slice(),
+        _ => &[],
+    };
+    let mut params = Vec::new();
+    let mut seen = HashSet::new();
+    for param in local.iter().map(|q| &q.param).chain(&free) {
+        declare(param, local, declared, &mut seen, &mut params);
+    }
     *ty = match &*ty {
         Type::Poly(p) if p.is_generalized() => {
             let mut inner = (**p).clone();
-            inner.params.extend(params);
+            inner.params = params;
             Type::Poly(Rc::new(inner))
         }
         other => Type::Poly(Rc::new(crate::ccl::ty::PolyType {
@@ -1935,18 +1988,17 @@ fn params_renamed_apart(
         .iter()
         .map(|q| {
             let bound = q.param.bound.as_ref().map(|b| substitute(b, &fresh));
+            let kind = q.kind.map_children(|ty| substitute(ty, &fresh));
             let param = crate::ccl::ty::TypeParam::generalized_family(
                 q.param.spelling.clone(),
-                bound.clone(),
+                bound,
                 q.param.arity,
-            );
+            )
+            .with_type_kind(kind.type_kind().cloned());
             fresh.insert(q.param.id, Instance::Param(Rc::clone(&param)));
             crate::ccl::ty::PolyParam {
                 param,
-                kind: match bound {
-                    Some(b) => crate::ccl::ty::TypeKind::SubtypesOf(Box::new(b)),
-                    None => q.kind.clone(),
-                },
+                kind,
                 bound_at: q.bound_at,
             }
         })
@@ -1974,7 +2026,12 @@ pub(crate) fn free_params(ty: &Type) -> Vec<Rc<crate::ccl::ty::TypeParam>> {
             }
             Type::Poly(p) => {
                 let depth = bound.len();
-                bound.extend(p.params.iter().map(|q| q.param.id));
+                for param in &p.params {
+                    for ty in param.kind.children() {
+                        go(ty, bound, out);
+                    }
+                    bound.push(param.param.id);
+                }
                 go(&p.body, bound, out);
                 bound.truncate(depth);
             }
@@ -1992,6 +2049,53 @@ mod tests {
     use crate::ccl::{
         BaseType, BinOpKind, CompareKind, Expr, FunKind, Lit, LogicKind, Name, Refinement,
     };
+
+    #[test]
+    fn generalization_retains_and_instantiates_classifier_dependencies() {
+        use crate::ccl::{PolyParam, TypeKind, TypeParam};
+        let a = TypeParam::generalized("A", None);
+        let b = TypeParam::generalized("B", None);
+        let kind = TypeKind::Enumerated(vec![Type::Param(Rc::clone(&a))]);
+        let params = [
+            PolyParam::with_bound(Rc::clone(&a), None, None),
+            PolyParam {
+                param: Rc::clone(&b),
+                kind: kind.into(),
+                bound_at: None,
+            },
+        ];
+        let body = Type::Param(Rc::clone(&b));
+        let declarations = HashMap::from([(a.id, params[0].clone()), (b.id, params[1].clone())]);
+        let mut lifted = body.clone();
+        close_type(&mut lifted, &declarations);
+        let Type::Poly(closed) = &lifted else {
+            unreachable!()
+        };
+        assert_eq!(closed.params, params);
+        assert!(free_params(&lifted).is_empty());
+
+        let Type::Poly(poly) = requantify(&params, body) else {
+            unreachable!()
+        };
+        assert_eq!(poly.params.len(), 2);
+        let int = Type::Base(BaseType::Int);
+        let instances = HashMap::from([(
+            a.id,
+            Instance::Type {
+                binders: Vec::new(),
+                ty: int.clone(),
+            },
+        )]);
+        let Type::Poly(partial) = instantiate_with(&poly, &instances) else {
+            unreachable!()
+        };
+        let [remaining] = partial.params.as_slice() else {
+            unreachable!()
+        };
+        assert_eq!(remaining.kind, TypeKind::Enumerated(vec![int]).into());
+        assert_eq!(partial.body, Type::Param(Rc::clone(&remaining.param)));
+        assert!(free_params(&Type::Poly(partial)).is_empty());
+    }
 
     #[rstest::rstest]
     #[case(1)]

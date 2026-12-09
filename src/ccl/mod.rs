@@ -21,6 +21,18 @@ pub mod exceptions;
 pub mod feed_nest;
 pub(crate) mod free_names;
 pub(crate) mod generalize;
+#[cfg(feature = "test-helpers")]
+pub mod scheme_oracle {
+    use super::{PolyParam, Type, generalize};
+
+    pub fn instantiate(scheme: &Type, input: &Type) -> Type {
+        generalize::instantiate(scheme, input)
+    }
+
+    pub fn requantify(params: &[PolyParam], body: Type) -> Type {
+        generalize::requantify(params, body)
+    }
+}
 pub mod infer;
 pub mod inline;
 pub mod lambda_elim;

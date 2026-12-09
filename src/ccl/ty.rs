@@ -2117,6 +2117,8 @@ pub struct TypeParam {
     /// ([`PolyParam::bound`]), normalized at its level. A declared parameter's kind is
     /// its [`PolyParam::kind`], where the passes before inference rewrite it.
     pub bound: Option<Type>,
+    /// The classifier of a parameter used outside its declaration.
+    pub(crate) type_kind: Option<Rc<TypeKind>>,
     /// For an opened parameter, where its bound was written: the secondary label of a
     /// use that fails it.
     pub bound_at: Option<chl_parser::ast::Span>,
@@ -2171,6 +2173,7 @@ impl TypeParam {
             spelling: spelling.into(),
             opened_at: None,
             bound: None,
+            type_kind: None,
             bound_at,
             generalized: false,
             arity: 0,
@@ -2198,6 +2201,7 @@ impl TypeParam {
             spelling: spelling.into(),
             opened_at: None,
             bound,
+            type_kind: None,
             bound_at: None,
             generalized: true,
             arity,
@@ -2214,6 +2218,7 @@ impl TypeParam {
             spelling: spelling.into(),
             opened_at: None,
             bound: None,
+            type_kind: None,
             bound_at: None,
             generalized: false,
             arity,
@@ -2246,6 +2251,7 @@ impl TypeParam {
             spelling: spelling.into(),
             opened_at: Some(level),
             bound,
+            type_kind: None,
             bound_at,
             generalized: false,
             arity,
@@ -2269,12 +2275,20 @@ impl TypeParam {
             spelling: self.spelling.clone(),
             opened_at: self.opened_at,
             bound: self.bound.clone(),
+            type_kind: self.type_kind.clone(),
             bound_at: self.bound_at,
             generalized: self.generalized,
             arity: self.arity,
             clause_except: except,
             anonymous: self.anonymous,
         })
+    }
+
+    pub(crate) fn with_type_kind(mut self: Rc<Self>, kind: Option<TypeKind>) -> Rc<Self> {
+        Rc::get_mut(&mut self)
+            .expect("a parameter being introduced has one owner")
+            .type_kind = kind.map(Rc::new);
+        self
     }
 
     /// The level an opened parameter sits at.
@@ -2877,9 +2891,9 @@ pub struct PolyParam {
     /// annotations of the definition the `Poly` annotates name.
     pub param: Rc<TypeParam>,
     /// [`TypeKind::Type`], [`TypeKind::SubtypesOf`] for a bounded parameter, or
-    /// [`TypeKind::Family`] for a family parameter; lowering writes no other
+    /// [`TypeParamKind::Family`] for a family parameter; lowering writes no other
     /// (`docs/chl-spec.md`, "Kinds and bounds").
-    pub kind: TypeKind,
+    pub kind: TypeParamKind,
     /// Where the bound was written.
     pub bound_at: Option<chl_parser::ast::Span>,
 }
@@ -2906,26 +2920,18 @@ impl PolyParam {
     ) -> PolyParam {
         PolyParam {
             param,
-            kind: bound.map_or(TypeKind::Type, |b| TypeKind::SubtypesOf(Box::new(b))),
+            kind: bound
+                .map_or(TypeKind::Type, |b| TypeKind::SubtypesOf(Box::new(b)))
+                .into(),
             bound_at,
         }
     }
 
-    /// The upper bound the parameter's kind gives it: `𝐵` for `SubtypesOf(𝐵)`, and
-    /// none for `Type`.
-    ///
-    /// # Panics
-    ///
-    /// On any other kind, which lowering refuses.
+    /// The principal bound directly stated by the parameter's kind.
     pub fn bound(&self) -> Option<&Type> {
-        match &self.kind {
-            TypeKind::Type | TypeKind::Family { .. } => None,
-            TypeKind::SubtypesOf(bound) => Some(bound),
-            other => panic!(
-                "type parameter `{}` has kind {other}, which lowering refuses: a type \
-                 parameter's kind is `Type`, `SubtypesOf` or a family's",
-                self.param.spelling
-            ),
+        match self.kind.type_kind()? {
+            TypeKind::SubtypesOf(bound) | TypeKind::RefinementsOf(bound) => Some(bound),
+            _ => None,
         }
     }
 }
@@ -3065,44 +3071,229 @@ impl fmt::Debug for Witness {
     }
 }
 
-/// A **classifier of types** — which types it admits.
-///
-/// It classifies a Σ's type-witness ([`Witness`]) and a declared type parameter
-/// ([`PolyParam::kind`]). Since a Σ's witness is a data function's domain, every type a
-/// witness's kind classifies happens to be a domain. That is a fact about current usage, not
-/// part of the notion: nothing in the membership judgment (`constrain::admits`) is
-/// domain-specific. A family parameter's kind, [`Family`](TypeKind::Family), classifies
-/// families rather than types, and no witness ranges over it.
-///
-/// Note the direction: a kind admits many types and a type is admitted by many kinds, so
-/// there is no "kind of a type" to read off. What a type determines is the *minimal* kind
-/// containing it, the singleton [`Enumerated`](TypeKind::Enumerated).
+/// A classifier of types. Its leaves carry either written or compacted types.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum TypeKind {
-    /// Finitely many types, named one by one.
-    Enumerated(Vec<Type>),
-    /// Every **`UIntRange`**, which is the kind a `List`'s domain has. Not a finite
-    /// candidate set (there is one range per length), and not a down-set of any
-    /// single range either: the down-set of a large range would admit *sparse*
-    /// subsets, whereas membership here is exactly "is a `Type::UIntRange`", i.e. a
-    /// dense prefix. That distinction is load-bearing — it is what stops a
-    /// *filtered* range `{0..k | p}` (a `Refinement`, not a `UIntRange`) passing
-    /// as a `List`, which would supply a length witness for a domain that has holes.
+pub enum TypeKind<T = Type> {
+    Enumerated(Vec<T>),
     UIntRanges,
-    /// Every type **below** a given one — the kind a `Map(K, V)`'s witness is summed
-    /// over, written `SubtypesOf(K)`.
-    SubtypesOf(Box<Type>),
-    /// **Every** type — the kind a `Collection(T)`'s witness is summed over. It names no
-    /// candidates, so nothing reads an extent off it. Named for the standard
-    /// dependent-type-theory reading (the type of types) rather than for a subtyping ⊤:
-    /// it is the top of the *kind* order, and says nothing about values.
+    SubtypesOf(Box<T>),
+    RefinementsOf(Box<T>),
+    SameCarrierAs(Box<T>),
     Type,
-    /// A family's kind, `K => Type`: a type for each value of the index types, which a family
-    /// parameter's [`PolyParam::kind`] states (`docs/chl-spec.md`, "Family parameters"). Its
-    /// `types` are the `indices` index types, then the bound on the family's values where it
-    /// states one, `requires forall (k: K) V(k) <: U` ([`TypeKind::family_bound`]). All are children, as
-    /// `SubtypesOf`'s key is.
-    Family { types: Vec<Type>, indices: usize },
+    Union(Vec<Self>),
+    Intersection(Vec<Self>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KindConnective {
+    Union,
+    Intersection,
+}
+
+type KindChildren<'a, T> =
+    itertools::Either<std::slice::Iter<'a, T>, Box<dyn Iterator<Item = &'a T> + 'a>>;
+type KindChildrenMut<'a, T> =
+    itertools::Either<std::slice::IterMut<'a, T>, Box<dyn Iterator<Item = &'a mut T> + 'a>>;
+
+impl<T> TypeKind<T> {
+    /// The types held as candidates and bounds, in tree order.
+    pub fn children(&self) -> KindChildren<'_, T> {
+        use itertools::Either::{Left, Right};
+        match self {
+            Self::Enumerated(types) => Left(types.iter()),
+            Self::SubtypesOf(ty) | Self::RefinementsOf(ty) | Self::SameCarrierAs(ty) => {
+                Left(std::slice::from_ref(&**ty).iter())
+            }
+            Self::Type | Self::UIntRanges => Left([].iter()),
+            Self::Union(arms) | Self::Intersection(arms) => {
+                Right(Box::new(arms.iter().flat_map(Self::children)))
+            }
+        }
+    }
+
+    pub fn children_mut(&mut self) -> KindChildrenMut<'_, T> {
+        use itertools::Either::{Left, Right};
+        match self {
+            Self::Enumerated(types) => Left(types.iter_mut()),
+            Self::SubtypesOf(ty) | Self::RefinementsOf(ty) | Self::SameCarrierAs(ty) => {
+                Left(std::slice::from_mut(&mut **ty).iter_mut())
+            }
+            Self::Type | Self::UIntRanges => Left([].iter_mut()),
+            Self::Union(arms) | Self::Intersection(arms) => {
+                Right(Box::new(arms.iter_mut().flat_map(Self::children_mut)))
+            }
+        }
+    }
+
+    pub fn map_children<U>(&self, mut f: impl FnMut(&T) -> U) -> TypeKind<U> {
+        self.try_map_children(&mut |t| Ok::<U, std::convert::Infallible>(f(t)))
+            .unwrap()
+    }
+
+    pub(crate) fn try_map_children<U, E>(
+        &self,
+        f: &mut impl FnMut(&T) -> Result<U, E>,
+    ) -> Result<TypeKind<U>, E> {
+        Ok(match self {
+            Self::Enumerated(types) => {
+                TypeKind::Enumerated(types.iter().map(f).collect::<Result<_, _>>()?)
+            }
+            Self::SubtypesOf(ty) => TypeKind::SubtypesOf(Box::new(f(ty)?)),
+            Self::RefinementsOf(ty) => TypeKind::RefinementsOf(Box::new(f(ty)?)),
+            Self::SameCarrierAs(ty) => TypeKind::SameCarrierAs(Box::new(f(ty)?)),
+            Self::Type => TypeKind::Type,
+            Self::UIntRanges => TypeKind::UIntRanges,
+            Self::Union(arms) => TypeKind::Union(
+                arms.iter()
+                    .map(|arm| arm.try_map_children(f))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Self::Intersection(arms) => TypeKind::Intersection(
+                arms.iter()
+                    .map(|arm| arm.try_map_children(f))
+                    .collect::<Result<_, _>>()?,
+            ),
+        })
+    }
+
+    pub(crate) fn connective(&self) -> Option<(KindConnective, &[Self])> {
+        match self {
+            Self::Union(arms) => Some((KindConnective::Union, arms)),
+            Self::Intersection(arms) => Some((KindConnective::Intersection, arms)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn combine_by(
+        connective: KindConnective,
+        arms: impl IntoIterator<Item = Self>,
+        equivalent: impl Fn(&Self, &Self) -> bool,
+    ) -> Self {
+        let mut terms = Vec::new();
+        for arm in arms {
+            match (connective, arm) {
+                (KindConnective::Union, Self::Union(arms))
+                | (KindConnective::Intersection, Self::Intersection(arms)) => terms.extend(arms),
+                (_, arm) => terms.push(arm),
+            }
+        }
+        let mut kept = Vec::new();
+        for term in terms {
+            match (connective, &term) {
+                (KindConnective::Union, Self::Type) => return Self::Type,
+                (KindConnective::Intersection, Self::Enumerated(ds)) if ds.is_empty() => {
+                    return term;
+                }
+                (KindConnective::Intersection, Self::Type) => continue,
+                (KindConnective::Union, Self::Enumerated(ds)) if ds.is_empty() => continue,
+                _ => {}
+            }
+            if !kept.iter().any(|old| equivalent(old, &term)) {
+                kept.push(term);
+            }
+        }
+        match (connective, kept.len()) {
+            (KindConnective::Union, 0) => Self::Enumerated(Vec::new()),
+            (KindConnective::Intersection, 0) => Self::Type,
+            (_, 1) => kept.pop().unwrap(),
+            (KindConnective::Union, _) => Self::Union(kept),
+            (KindConnective::Intersection, _) => Self::Intersection(kept),
+        }
+    }
+}
+
+/// The kind of a declared parameter. A family supplies a type at each value of its indices.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TypeParamKind {
+    Type(TypeKind),
+    Family {
+        domains: Vec<Type>,
+        bound: Option<Box<Type>>,
+    },
+}
+
+impl TypeParamKind {
+    pub fn family(domains: Vec<Type>, bound: Option<Type>) -> Self {
+        Self::Family {
+            domains,
+            bound: bound.map(Box::new),
+        }
+    }
+
+    pub fn family_domains(&self) -> Option<&[Type]> {
+        match self {
+            Self::Family { domains, .. } => Some(domains),
+            Self::Type(_) => None,
+        }
+    }
+
+    pub fn family_bound(&self) -> Option<&Type> {
+        match self {
+            Self::Family { bound, .. } => bound.as_deref(),
+            Self::Type(_) => None,
+        }
+    }
+
+    pub fn children(&self) -> impl Iterator<Item = &Type> {
+        use itertools::Either::{Left, Right};
+        match self {
+            Self::Type(kind) => Left(kind.children()),
+            Self::Family { domains, bound } => Right(domains.iter().chain(bound.as_deref())),
+        }
+    }
+
+    pub fn children_mut(&mut self) -> impl Iterator<Item = &mut Type> {
+        use itertools::Either::{Left, Right};
+        match self {
+            Self::Type(kind) => Left(kind.children_mut()),
+            Self::Family { domains, bound } => {
+                Right(domains.iter_mut().chain(bound.as_deref_mut()))
+            }
+        }
+    }
+
+    pub fn map_children(&self, mut f: impl FnMut(&Type) -> Type) -> Self {
+        match self {
+            Self::Type(kind) => Self::Type(kind.map_children(f)),
+            Self::Family { domains, bound } => Self::Family {
+                domains: domains.iter().map(&mut f).collect(),
+                bound: bound.as_deref().map(f).map(Box::new),
+            },
+        }
+    }
+
+    pub fn type_kind(&self) -> Option<&TypeKind> {
+        match self {
+            Self::Type(kind) => Some(kind),
+            Self::Family { .. } => None,
+        }
+    }
+}
+
+impl From<TypeKind> for TypeParamKind {
+    fn from(kind: TypeKind) -> Self {
+        Self::Type(kind)
+    }
+}
+
+impl fmt::Display for TypeParamKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Type(kind) => kind.fmt(f),
+            Self::Family { domains, bound } => {
+                let values = bound
+                    .as_deref()
+                    .map_or_else(|| "Type".to_string(), |b| format!("SubtypesOf({b})"));
+                match domains.as_slice() {
+                    [one] => write!(f, "{one} => {values}"),
+                    many => {
+                        let ds: Vec<_> = many.iter().map(ToString::to_string).collect();
+                        write!(f, "{{{}}} => {values}", ds.join(", "))
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The name of `Option`'s constructor of a present value, `Option::some`.
@@ -3125,106 +3316,130 @@ impl fmt::Display for TypeKind {
                 write!(f, "[{}]", cs.join(", "))
             }
             TypeKind::SubtypesOf(k) => write!(f, "SubtypesOf({k})"),
+            TypeKind::RefinementsOf(k) => write!(f, "RefinementsOf({k})"),
+            TypeKind::SameCarrierAs(k) => write!(f, "SameCarrierAs({k})"),
+            TypeKind::Union(arms) | TypeKind::Intersection(arms) => {
+                let separator = if matches!(self, TypeKind::Union(_)) {
+                    " ∨ "
+                } else {
+                    " ∧ "
+                };
+                let operands: Vec<_> = arms.iter().map(ToString::to_string).collect();
+                write!(f, "({})", operands.join(separator))
+            }
             TypeKind::UIntRanges => write!(f, "UIntRanges"),
             TypeKind::Type => write!(f, "Type"),
-            TypeKind::Family { .. } => {
-                let domains = self.family_domains().unwrap_or_default();
-                let values = self
-                    .family_bound()
-                    .map_or_else(|| "Type".to_string(), |b| format!("SubtypesOf({b})"));
-                match domains {
-                    [one] => write!(f, "{one} => {values}"),
-                    many => {
-                        let ds: Vec<_> = many.iter().map(|t| t.to_string()).collect();
-                        write!(f, "{{{}}} => {values}", ds.join(", "))
-                    }
-                }
-            }
         }
     }
 }
 
-impl TypeKind {}
-
 impl TypeKind {
-    /// The types this kind carries as **children** — every `Type` inside it, which
-    /// substitution, freshening, extrusion and structural comparison must reach.
-    ///
-    /// A *superset* of an [`Enumerated`](Self::Enumerated) kind's candidates, and the
-    /// distinction is not cosmetic. Candidates are the kind's *members*, compared by value
-    /// and placed in the type lattice. A kind that names no members may still be
-    /// **parameterized** by a type that is not one of them: a parameter is a child to be
-    /// traversed and never a member to be matched, and conflating the two silently drops
-    /// such a type from every traversal. [`SubtypesOf`](Self::SubtypesOf) is
-    /// the standing example: its members are the types below its key type, not the key
-    /// type itself, so the key is a child to be traversed and never a member to be matched.
-    /// Reading it as a member would put it in the lattice; skipping it as a child would
-    /// drop it from substitution, freshening, extrusion and structural comparison.
-    pub fn children(&self) -> &[Type] {
-        match self {
-            // A variable carries kinds, never types, so a type traversal finds nothing.
-            TypeKind::Enumerated(domains) => domains,
-            // The **parameter**, not a domain: traversals must reach it, and the domain
-            // lattice must never match against it.
-            TypeKind::SubtypesOf(k) => std::slice::from_ref(k),
-            TypeKind::Family { types, .. } => types,
-            TypeKind::UIntRanges | TypeKind::Type => &[],
-        }
+    pub(crate) fn same_classifier(&self, other: &Self) -> bool {
+        self.same_classifier_in(other, &mut Vec::new())
     }
 
-    /// Mutable analog of [`children`](Self::children).
-    pub fn children_mut(&mut self) -> &mut [Type] {
-        match self {
-            TypeKind::Enumerated(domains) => domains,
-            TypeKind::SubtypesOf(k) => std::slice::from_mut(k),
-            TypeKind::Family { types, .. } => types,
-            TypeKind::UIntRanges | TypeKind::Type => &mut [],
+    fn same_classifier_in(&self, other: &Self, scope: &mut Vec<(WitnessId, WitnessId)>) -> bool {
+        use itertools::{EitherOrBoth::Both, Itertools};
+        if std::mem::discriminant(self) != std::mem::discriminant(other) {
+            return false;
         }
+        if let (Some((_, left)), Some((_, right))) = (self.connective(), other.connective()) {
+            return left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(a, b)| a.same_classifier_in(b, scope));
+        }
+        self.children()
+            .zip_longest(other.children())
+            .all(|pair| matches!(pair, Both(a, b) if a.same_type_in(b, scope)))
     }
 
-    /// Rebuild with `f` applied to each child (see [`children`](Self::children)),
-    /// preserving which kind this is. A kind with no children is returned unchanged,
-    /// which is why traversals need no per-kind arm of their own.
-    pub fn map_children(&self, mut f: impl FnMut(&Type) -> Type) -> TypeKind {
-        match self {
-            TypeKind::Enumerated(domains) => {
-                TypeKind::Enumerated(domains.iter().map(&mut f).collect())
-            }
-            TypeKind::SubtypesOf(k) => TypeKind::SubtypesOf(Box::new(f(k))),
-            TypeKind::Family { types, indices } => TypeKind::Family {
-                types: types.iter().map(&mut f).collect(),
-                indices: *indices,
-            },
-            TypeKind::UIntRanges | TypeKind::Type => self.clone(),
+    pub fn combine(connective: KindConnective, arms: Vec<Self>) -> Self {
+        let mut kind = Self::combine_by(connective, arms, Self::same_classifier);
+        if let Self::Union(arms) | Self::Intersection(arms) = &mut kind {
+            arms.sort_by(cmp_kind_for_term);
         }
-    }
-
-    /// A family's kind, over `domains`, with `bound` on its values where it states one.
-    pub fn family(domains: Vec<Type>, bound: Option<Type>) -> TypeKind {
-        let indices = domains.len();
-        let mut types = domains;
-        types.extend(bound);
-        TypeKind::Family { types, indices }
-    }
-
-    /// A family's index types, or `None` for any other kind.
-    pub fn family_domains(&self) -> Option<&[Type]> {
-        match self {
-            TypeKind::Family { types, indices } => Some(&types[..*indices]),
-            _ => None,
-        }
-    }
-
-    /// The bound a family's kind states on its values, `U` in `forall (k: K) V(k) <: U`.
-    pub fn family_bound(&self) -> Option<&Type> {
-        match self {
-            TypeKind::Family { types, indices } => types.get(*indices),
-            _ => None,
-        }
+        kind
     }
 }
 
 impl Type {
+    /// Compare Σ binders by their position in scope and free witnesses by identity.
+    pub(crate) fn same_with_witnesses(&self, other: &Self) -> bool {
+        self.same_type_in(other, &mut Vec::new())
+    }
+
+    fn same_type_in(&self, other: &Self, scope: &mut Vec<(WitnessId, WitnessId)>) -> bool {
+        if let (Type::WitnessRef(a), Type::WitnessRef(b)) = (self, other) {
+            let left = scope.iter().rposition(|(id, _)| id == a);
+            let right = scope.iter().rposition(|(_, id)| id == b);
+            return match (left, right) {
+                (None, None) => a == b,
+                _ => left == right,
+            };
+        }
+        if let (
+            Type::Fun {
+                binder: lb,
+                fun_kind: FunKind::Data(Some(lw)),
+                domain: ld,
+                codomain: lc,
+                capabilities: lcap,
+            },
+            Type::Fun {
+                binder: rb,
+                fun_kind: FunKind::Data(Some(rw)),
+                domain: rd,
+                codomain: rc,
+                capabilities: rcap,
+            },
+        ) = (self, other)
+        {
+            if lb != rb || lcap != rcap || lw.len() != rw.len() {
+                return false;
+            }
+            let outer = scope.len();
+            let kinds_equal = lw.iter().zip(rw.iter()).all(|(a, b)| {
+                let same = a.range.same_classifier_in(&b.range, scope);
+                scope.push((*a.id(), *b.id()));
+                same
+            });
+            let equal = kinds_equal && ld.same_type_in(rd, scope) && lc.same_type_in(rc, scope);
+            scope.truncate(outer);
+            return equal;
+        }
+        let reads_witness = |ty: &Type| {
+            matches!(
+                ty,
+                Type::WitnessRef(_)
+                    | Type::Fun {
+                        fun_kind: FunKind::Data(Some(_)),
+                        ..
+                    }
+            )
+        };
+        if !self.holds_type(&reads_witness) && !other.holds_type(&reads_witness) {
+            return self == other;
+        }
+        let mut left = self.clone();
+        let mut right = other.clone();
+        left.walk_children_mut(|ty| *ty = Type::Hole);
+        right.walk_children_mut(|ty| *ty = Type::Hole);
+        if left != right {
+            return false;
+        }
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        self.walk_children(|ty| left.push(ty));
+        other.walk_children(|ty| right.push(ty));
+        left.len() == right.len()
+            && left
+                .into_iter()
+                .zip(right)
+                .all(|(a, b)| a.same_type_in(b, scope))
+    }
+
     /// `Σ (𝑤: kind). 𝑤 ⤇ codomain` — the shape every data-function sum has: a **new**
     /// witness, riding the function that binds it ([`FunKind::Data`]'s slot), and a domain
     /// that is the reference to it.
@@ -3463,18 +3678,18 @@ impl Witness {
     /// The type children this binder carries, **borrowed** — for a walk whose lifetime ties
     /// what it collects to the type it is walking. A settled binder's kind is written, so
     /// there is something to borrow; an unsettled one's lives on its kind variable.
-    pub fn children(&self) -> &[Type] {
+    pub fn children(&self) -> impl Iterator<Item = &Type> {
         self.range.children()
     }
 
     /// The type children this binder carries — its kind's candidates and bounds.
-    pub fn types(&self) -> &[Type] {
+    pub fn types(&self) -> impl Iterator<Item = &Type> {
         self.range.children()
     }
 
     /// Mutable analog of [`types`](Self::types). Copy-on-write through the `Rc`, which keeps
     /// the identity: a binder whose candidates were rewritten is the same binder.
-    pub fn types_mut(&mut self) -> &mut [Type] {
+    pub fn types_mut(&mut self) -> impl Iterator<Item = &mut Type> {
         Rc::make_mut(&mut self.range).children_mut()
     }
 
@@ -3948,8 +4163,8 @@ fn fmt_type(
                         n => format!("{}({})", p.param.spelling, vec!["_"; n].join(", ")),
                     };
                     match &p.kind {
-                        TypeKind::Type => name,
-                        TypeKind::SubtypesOf(bound) => format!(
+                        TypeParamKind::Type(TypeKind::Type) => name,
+                        TypeParamKind::Type(TypeKind::SubtypesOf(bound)) => format!(
                             "{name} <: {}{}",
                             at(ctx, bound, binders),
                             ctx.except_text(&p.param.clause_except)
@@ -5111,12 +5326,12 @@ impl Type {
         Type::sum_over(TypeKind::UIntRanges, None, elem)
     }
 
-    /// The type of a **map**: the dependent sum `Σ (𝜎 : SubtypesOf(key)). 𝜎 ⤇ value`.
+    /// The type of a **map**: the dependent sum `Σ (𝜎 : RefinementsOf(key)). 𝜎 ⤇ value`.
     ///
     /// Its domain is whichever set of keys the map turned out to hold, and the kind bounds
     /// that set by a type rather than naming its members — so a map keyed by a refined `Int`
     /// satisfies a demand for one keyed by `Int`, and not conversely
-    /// ([`TypeKind::SubtypesOf`]). Contrast [`list_of`](Self::list_of), whose
+    /// ([`TypeKind::RefinementsOf`]). Contrast [`list_of`](Self::list_of), whose
     /// [`UIntRanges`](TypeKind::UIntRanges) takes no parameter, and a conditional collection,
     /// whose candidates are named.
     ///
@@ -5131,7 +5346,7 @@ impl Type {
     /// `𝜎 ⤇ 𝑉` either way.
     pub fn map_of(key: Type, value: Type) -> Self {
         Type::sum_over(
-            TypeKind::SubtypesOf(Box::new(key)),
+            TypeKind::RefinementsOf(Box::new(key)),
             Some(crate::ccl::Name::fresh("__map_k")),
             value,
         )
@@ -6590,7 +6805,7 @@ pub(crate) fn cmp_type_for_term(a: &Type, b: &Type) -> std::cmp::Ordering {
                 first_unequal(a.params.iter().zip(&b.params).map(|(x, y)| {
                     x.param
                         .cmp(&y.param)
-                        .then_with(|| cmp_kind_for_term(&x.kind, &y.kind))
+                        .then_with(|| cmp_param_kind_for_term(&x.kind, &y.kind))
                 }))
             })
             .then_with(|| a.requires.len().cmp(&b.requires.len()))
@@ -6642,24 +6857,45 @@ fn cmp_kind_for_term(a: &TypeKind, b: &TypeKind) -> std::cmp::Ordering {
         Enumerated(_) => 0,
         UIntRanges => 1,
         SubtypesOf(_) => 2,
-        Type => 3,
-        Family { .. } => 4,
+        RefinementsOf(_) => 3,
+        Type => 4,
+        Union(_) => 5,
+        Intersection(_) => 6,
+        SameCarrierAs(_) => 7,
     };
     match (a, b) {
         (Enumerated(a), Enumerated(b)) => cmp_type_lists_for_term(a, b),
         (UIntRanges, UIntRanges) | (Type, Type) => Equal,
-        (SubtypesOf(a), SubtypesOf(b)) => cmp_type_for_term(a, b),
+        (Union(a), Union(b)) | (Intersection(a), Intersection(b)) => a
+            .len()
+            .cmp(&b.len())
+            .then_with(|| first_unequal(a.iter().zip(b).map(|(a, b)| cmp_kind_for_term(a, b)))),
+        (SubtypesOf(a), SubtypesOf(b))
+        | (RefinementsOf(a), RefinementsOf(b))
+        | (SameCarrierAs(a), SameCarrierAs(b)) => cmp_type_for_term(a, b),
+        _ => rank(a).cmp(&rank(b)),
+    }
+}
+
+fn cmp_param_kind_for_term(a: &TypeParamKind, b: &TypeParamKind) -> std::cmp::Ordering {
+    use TypeParamKind::{Family, Type};
+    match (a, b) {
+        (Type(a), Type(b)) => cmp_kind_for_term(a, b),
         (
             Family {
-                types: a,
-                indices: ai,
+                domains: a,
+                bound: ab,
             },
             Family {
-                types: b,
-                indices: bi,
+                domains: b,
+                bound: bb,
             },
-        ) => ai.cmp(bi).then_with(|| cmp_type_lists_for_term(a, b)),
-        _ => rank(a).cmp(&rank(b)),
+        ) => cmp_type_lists_for_term(a, b).then_with(|| match (ab, bb) {
+            (Some(a), Some(b)) => cmp_type_for_term(a, b),
+            _ => ab.is_some().cmp(&bb.is_some()),
+        }),
+        (Type(_), Family { .. }) => std::cmp::Ordering::Less,
+        (Family { .. }, Type(_)) => std::cmp::Ordering::Greater,
     }
 }
 

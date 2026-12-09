@@ -594,7 +594,14 @@ fn arm_choices(
         let (arm, dom) = match arm_domain(&b.body.ty) {
             Some(dom) => (discharge_determined_witnesses(b.body), dom),
             None => match &kind {
-                Some(TypeKind::UIntRanges | TypeKind::SubtypesOf(_)) => unboxed_arm(b.body)?,
+                Some(
+                    TypeKind::UIntRanges
+                    | TypeKind::SubtypesOf(_)
+                    | TypeKind::RefinementsOf(_)
+                    | TypeKind::SameCarrierAs(_)
+                    | TypeKind::Union(_)
+                    | TypeKind::Intersection(_),
+                ) => unboxed_arm(b.body)?,
                 _ => return None,
             },
         };
@@ -928,6 +935,10 @@ fn erase_determined_boxes(
         Some(
             crate::ccl::ty::TypeKind::UIntRanges
                 | crate::ccl::ty::TypeKind::SubtypesOf(_)
+                | crate::ccl::ty::TypeKind::RefinementsOf(_)
+                | crate::ccl::ty::TypeKind::SameCarrierAs(_)
+                | crate::ccl::ty::TypeKind::Union(_)
+                | crate::ccl::ty::TypeKind::Intersection(_)
                 | crate::ccl::ty::TypeKind::Type
         )
     );
