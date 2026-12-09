@@ -353,7 +353,6 @@ impl TileOperator for MapResult {
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), input_consumer, cx);
         forwarding_subscription(MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::new(
                 MapResultProducer::alloc_id(),
                 self.tiling(),
@@ -386,7 +385,6 @@ impl TileOperator for MapResult {
 }
 
 struct MapResultProducer {
-    dropped_rows: DroppedRows,
     base: ProducerBase,
     input: Box<dyn TileProducer>,
     function: Box<dyn TileProducer>,
@@ -474,19 +472,8 @@ impl MapResultProducer {
         // yields a domain and codomain of different lengths, which is not a valid
         // tile. `Restrict` upstream produces the same shape. Mapping a filtered row
         // could evaluate the partial expression the filter guards, so the rows are
-        // dropped rather than carried; retain their guard for native release handling.
-        let dropped = input_tile.deleted_keys_guard();
-        input_tile.compact();
-        if let Some(dropped) = dropped {
-            #[cfg(debug_assertions)]
-            self.base
-                .authorize_release(&crate::interpreter::tiling::through_shared_levels(
-                    dropped.clone(),
-                    self.level.index(),
-                    self.tiling(),
-                ));
-            self.dropped_rows.remember(dropped);
-        }
+        // dropped rather than carried ([`compact_answer`]).
+        compact_answer(&mut input_tile, || self.input.withheld_guard());
         // The function's deleted keys are keys it does not hold: `Restrict` marks the keys its
         // predicate rejects deleted rather than dropping them, and an argument at one of them
         // finds nothing. Every path below indexes the function's domain whole, so they go
@@ -880,7 +867,6 @@ impl TileProducer for MapResultProducer {
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
-        self.dropped_rows.release_to(&*self.input);
         // A guard is shaped by the tiling it is handed to, so the input's is built
         // from the input's tiling — never from the function's, whose tiling is
         // unrelated (a function tiling, against the input's stream).
@@ -1082,7 +1068,6 @@ impl TileOperator for MapResultToConst {
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), input_consumer, cx);
         Box::new(MapResultToConstProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::new(
                 MapResultToConstProducer::alloc_id(),
                 self.tiling(),
@@ -1098,7 +1083,6 @@ impl TileOperator for MapResultToConst {
 }
 
 struct MapResultToConstProducer {
-    dropped_rows: DroppedRows,
     base: ProducerBase,
     input: Box<dyn TileProducer>,
     constant: Box<dyn TileProducer>,
@@ -1137,13 +1121,15 @@ impl MapResultToConstProducer {
         out
     }
 
-    /// The path of every live row of `input` at each level above `level`, as one predicate
-    /// per level.
+    /// The path of every row of `input`, which holds no deleted rows, at each level above
+    /// `level`, as one predicate per level.
     fn live_paths(input: &Tile, level: CurryLevel) -> Vec<Predicate> {
-        let mut live = input.clone();
-        live.compact();
+        debug_assert!(
+            !input.holds_deleted_rows(),
+            "the input is compacted before its rows are read: {input:?}"
+        );
         (0..level.index())
-            .map(|depth| live.paths_predicate(CurryLevel::new(depth)))
+            .map(|depth| input.paths_predicate(CurryLevel::new(depth)))
             .collect()
     }
 
@@ -1207,7 +1193,6 @@ impl TileProducer for MapResultToConstProducer {
     /// every pull, and a row the input gave back could not be rebuilt for what of it is still
     /// held here.
     fn release_impl(&self, obsolete_guard: TileGuard) {
-        self.dropped_rows.release_to(&*self.input);
         let upstream = crate::interpreter::tiling::through_shared_levels(
             obsolete_guard,
             self.level.index(),
@@ -1240,7 +1225,10 @@ impl MapResultToConstProducer {
             true => projection.above(self.level).guard(&i_tiling),
             false => i_tiling.universal_guard(),
         };
-        let input_tile = self.input.get(input_guard);
+        let mut input_tile = self.input.get(input_guard);
+        // The input's deleted rows reach no consumer, and need no release of their own
+        // ([`compact_answer`]).
+        compact_answer(&mut input_tile, || self.input.withheld_guard());
         // **Laziness — do not evaluate an off-path arm.** In the scalar value-`Case`
         // C-form a false first-match gate empties this arm's `Units(1)` driver — the
         // `Restrict` marks the driver row *deleted* rather than dropping it. When
@@ -1251,12 +1239,6 @@ impl MapResultToConstProducer {
         // The data-collection fan-out is lazy the same way (an emptied restrict is never
         // iterated); this brings the scalar form in line.
         if input_tile.is_data_function() && input_tile.is_empty() {
-            // The empty tile below drops the input's deleted rows, which no consumer then
-            // sees, so retain their guard for native release handling.
-            if let Some(dropped) = input_tile.deleted_keys_guard() {
-                self.dropped_rows.remember(dropped);
-            }
-
             return self.empty_beneath_live_rows(&input_tile);
         }
 
@@ -1903,7 +1885,6 @@ mod tests {
         level: usize,
     ) -> Tile {
         let mut map = MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), output),
             input: Box::new(TestTileProducer::new(input, input_tiling)),
             function: Box::new(ProjectionSpy::new(function, fn_tiling).0),
@@ -2320,7 +2301,6 @@ mod tests {
             in_tiling.clone(),
         );
         let producer = MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), &in_tiling),
             input: Box::new(input),
             function: Box::new(fn_spy),
@@ -2489,7 +2469,6 @@ mod tests {
         );
 
         let mut map_result = MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), &output_tiling),
             input: Box::new(input_producer),
             function: Box::new(function_producer),
@@ -2614,7 +2593,6 @@ mod tests {
             ),
         );
         let mut map_result = MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), &output_tiling),
             input: Box::new(TestTileProducer::new(one_level_fn_tile, input_tiling)),
             function: Box::new(TestTileProducer::new(two_level_fn_tile, function_tiling)),
@@ -2688,7 +2666,6 @@ mod tests {
             ),
         );
         let mut map_result = MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), &output_tiling),
             input: Box::new(TestTileProducer::new(one_level_fn_tile, input_tiling)),
             function: Box::new(ProjectionSpy::new(two_level_fn_tile, function_tiling).0),
@@ -2825,7 +2802,6 @@ mod tests {
         };
         let (input, next) = ScriptedProducer::new(input_at(vec![0], 0), in_tiling);
         let mut producer = MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
             input: Box::new(input),
             function: Box::new(ProjectionSpy::new(f, fn_tiling).0),
@@ -2872,7 +2848,6 @@ mod tests {
             BitSet::new(),
         );
         let mut producer = MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
             input: Box::new(TestTileProducer::new(input, in_tiling)),
             function: Box::new(TestTileProducer::new(f, fn_tiling)),
@@ -2914,7 +2889,6 @@ mod tests {
             BitSet::new(),
         );
         let mut map = MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), &mapping),
             input: Box::new(TestTileProducer::new(
                 input,
@@ -3175,7 +3149,6 @@ mod tests {
         };
         let (function, next) = ScriptedProducer::new(f_at(vec![5]), fn_tiling);
         let mut producer = MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
             input: Box::new(TestTileProducer::new(input, in_tiling)),
             function: Box::new(function),
@@ -3242,7 +3215,6 @@ mod tests {
             function: Box::new(TestTileProducer::new(function, fn_tiling)),
             values_are_keys: false,
             level: CurryLevel::new(2),
-            dropped_rows: Default::default(),
         };
         let out = producer.get(producer.tiling().universal_guard());
         let paths = out.row_paths_at(3);
@@ -3330,7 +3302,6 @@ mod tests {
             ),
             values_are_keys: false,
             level: CurryLevel::new(2),
-            dropped_rows: Default::default(),
         };
         let out = producer.get(producer.tiling().universal_guard());
         assert!(
@@ -3371,7 +3342,6 @@ mod tests {
             &Tiling::data_function(uint(), Tiling::Scalar(int()))
         );
         let mut producer = MapResultToConstProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultToConstProducer::alloc_id(), operator.tiling()),
             input: Box::new(TestTileProducer::new(groups, in_tiling)),
             constant: Box::new(TestTileProducer::new(
@@ -3431,7 +3401,6 @@ mod tests {
         let fn_tiling = operator.function.tiling().clone();
         let fn_tile = Tile::single(Value::Function(Vec::new()));
         let mut producer = MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), operator.tiling()),
             input: Box::new(TestTileProducer::new(
                 in_tiling.empty_at_no_rows(),
@@ -3475,7 +3444,6 @@ mod tests {
         // Pull 1: only the filtered key, so the constant is not pulled.
         let (input, next) = ScriptedProducer::new(input_at(vec![0], vec![1], 0), in_tiling);
         let mut producer = MapResultToConstProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultToConstProducer::alloc_id(), &out_tiling),
             input: Box::new(input),
             constant: Box::new(TestTileProducer::new(
@@ -3869,6 +3837,41 @@ mod projection_tests {
         );
     }
 
+    /// A row the input rejected is dropped from what the map reads and stays stated complete,
+    /// so a release of the answer reaches the input there, and a fresh map releases it the same.
+    #[test]
+    fn a_map_releases_a_row_its_input_rejects() {
+        use crate::interpreter::tile_operators::test_helpers::{
+            ReleaseSpy, assert_release_replays,
+        };
+        let released = assert_release_replays(|| {
+            let (mut input, input_tiling) = stream(vec![1, 2, 3]);
+            let Tile::DataFunction {
+                domain_predicate, ..
+            } = &mut input
+            else {
+                unreachable!("a stream is a collection")
+            };
+            *domain_predicate = Predicate::False;
+            input.reject_keys(&[true, false, true]);
+            let (input, input_log) = ReleaseSpy::new(input, input_tiling);
+            let (table, table_tiling) = table();
+            let (function, _, function_log) = ProjectionSpy::new(table, table_tiling);
+            let map: Box<dyn TileProducer> = Box::new(MapResultProducer {
+                base: ProducerBase::unowned(MapResultProducer::alloc_id(), &output_tiling()),
+                input: Box::new(input),
+                function: Box::new(function),
+                values_are_keys: false,
+                level: CurryLevel::new(1),
+            });
+            (map, vec![input_log, function_log])
+        });
+        assert!(
+            released[0].iter().any(|g| g.covers_path(&[Value::UInt(1)])),
+            "the input's row 1 is released: {released:?}"
+        );
+    }
+
     /// The logs of a `MapResult` over two spies: the guards its input and its function operand
     /// were pulled with, and the guards released to each.
     struct Logs {
@@ -3890,7 +3893,6 @@ mod projection_tests {
             ProjectionSpy::new(function.0, function.1);
         (
             MapResultProducer {
-                dropped_rows: Default::default(),
                 base: ProducerBase::unowned(MapResultProducer::alloc_id(), &out),
                 input: Box::new(input),
                 function: Box::new(function),
@@ -4306,7 +4308,6 @@ mod const_projection_tests {
         };
         (
             MapResultToConstProducer {
-                dropped_rows: Default::default(),
                 base: ProducerBase::unowned(MapResultToConstProducer::alloc_id(), &out),
                 input: Box::new(input),
                 constant: Box::new(constant),
@@ -4316,6 +4317,49 @@ mod const_projection_tests {
             input_pulled,
             constant_pulled,
         )
+    }
+
+    /// An input whose every row a gate rejected leaves the constant unread, and its rows stay
+    /// stated complete, so a release of the answer reaches the input there, and a fresh
+    /// producer releases it the same.
+    #[test]
+    fn a_wholly_rejected_input_is_released_through_its_statement() {
+        use crate::interpreter::tile_operators::test_helpers::{
+            ReleaseSpy, assert_release_replays,
+        };
+        let released = assert_release_replays(|| {
+            let mut input = ints_by_position(&[0, 3, 6], false);
+            let Tile::DataFunction {
+                domain_predicate, ..
+            } = &mut input
+            else {
+                unreachable!("a stream is a collection")
+            };
+            *domain_predicate = Predicate::False;
+            input.reject_keys(&[false, false, false]);
+            let (input, input_log) = ReleaseSpy::new(input, int_stream_tiling());
+            let (constant, constant_tiling) = seven(true);
+            let (constant, constant_log) = ReleaseSpy::new(constant, constant_tiling);
+            let map: Box<dyn TileProducer> = Box::new(MapResultToConstProducer {
+                base: ProducerBase::unowned(
+                    MapResultToConstProducer::alloc_id(),
+                    &int_stream_tiling(),
+                ),
+                input: Box::new(input),
+                constant: Box::new(constant),
+                mode: MapResultToConstMode::Replace,
+                level: CurryLevel::new(1),
+            });
+            (map, vec![input_log, constant_log])
+        });
+        for row in 0..3 {
+            assert!(
+                released[0]
+                    .iter()
+                    .any(|g| g.covers_path(&[Value::UInt(row)])),
+                "the input's row {row} is released: {released:?}"
+            );
+        }
     }
 
     /// Each worker's morsel of `[7 for x in xs]`: the stream is read at the morsel and the

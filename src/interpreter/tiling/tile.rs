@@ -1438,24 +1438,15 @@ impl Tile {
         codomain.retain_rows(mask);
     }
 
-    /// Logically remove the keys `mask` does **not** name, by setting bits in `deleted`.
+    /// Mark the keys `mask` does **not** name deleted, and state them complete in
+    /// `domain_predicate`: a rejected key holds no element, now or in a later answer, so it is
+    /// absent. This and [`remove_guarded`](Self::remove_guarded) are the only operations that
+    /// originate a deleted key in an answer; every other operator carries a deleted key with its
+    /// statement or withheld region (`src/interpreter/design-operators.md`, "A deleted row is
+    /// stated complete or withheld").
     ///
     /// Physical arrays are untouched, so `to_guard` still reports every key that was ever
-    /// present. Call [`Tile::compact`] to drop them for real.
-    pub fn mark_deleted(&mut self, mask: &[bool]) {
-        let Tile::DataFunction { deleted, .. } = self else {
-            panic!("mark_deleted is a collection's: {self:?}")
-        };
-        for (key, keep) in mask.iter().enumerate() {
-            if !keep {
-                deleted.insert(key);
-            }
-        }
-    }
-
-    /// Mark the keys `mask` does **not** name deleted, as [`mark_deleted`](Self::mark_deleted)
-    /// does, and state them complete in `domain_predicate`: a rejected key holds no element, now
-    /// or in a later answer, so it is absent.
+    /// present. [`compact`](Self::compact) drops the keys.
     ///
     /// The statement keeps the collection's completeness once [`compact`](Self::compact) removes
     /// the keys. [`is_terminal`](Self::is_terminal) counts a held key with a whole value toward
@@ -1490,7 +1481,10 @@ impl Tile {
             );
             *domain_predicate = domain_predicate.union(&keys);
         }
-        self.mark_deleted(mask);
+        let Tile::DataFunction { deleted, .. } = self else {
+            unreachable!("a rejecting tile is a collection")
+        };
+        deleted.extend(rejected);
     }
 
     /// Physically remove every logically-deleted key and clear `deleted`, at **every**
@@ -3028,7 +3022,7 @@ impl Tile {
     /// paths states keys complete under the rows it names and no other; a part unqualified at a
     /// level above states them under every row there, those not yet delivered included, so the
     /// guard names it there too.
-    fn statements_guard(&self, level: usize) -> TileGuard {
+    pub(crate) fn statements_guard(&self, level: usize) -> TileGuard {
         match self {
             Tile::DataFunction { codomain, .. } => {
                 let complete = self.level_statement();
@@ -3490,6 +3484,50 @@ impl Tile {
             }
             Tile::Scalar(_) | Tile::Store { .. } => None,
         }
+    }
+
+    /// The keys of `level` this tile marks deleted that the level's statement calls complete and
+    /// `released` does not cover, as a predicate over the level's paths: bare keys at the
+    /// outermost level, and below it one [`Predicate::exactly`] per key. Such a key was rejected
+    /// rather than released: the statement calls it complete while [`compact`](Self::compact)
+    /// removes it, so this tile states the key absent.
+    ///
+    /// At the outermost level the keys are read as a column, as [`reject_keys`](Self::reject_keys)
+    /// states them, and `released` is read through its whole keys
+    /// ([`TileGuard::whole_keys`]). Below it only the deleted keys' paths are built.
+    pub(crate) fn rejected_at(&self, level: CurryLevel, released: &TileGuard) -> Predicate {
+        let node = self.values_at(level);
+        let Tile::DataFunction {
+            domain, deleted, ..
+        } = node
+        else {
+            panic!("rejected_at reads a collection: {self:?}")
+        };
+        if deleted.is_empty() {
+            return Predicate::False;
+        }
+        let stated = node.level_statement();
+        if level == CurryLevel::OUTERMOST {
+            let keys =
+                Predicate::from_column_value(&domain.select_indices(deleted.iter(), deleted.len()));
+            return keys.intersect(&stated).minus(&released.whole_keys());
+        }
+        let rows = self.row_paths_at(level.index());
+        let mut row = 0;
+        Predicate::union_all(
+            deleted
+                .iter()
+                .filter_map(|key| {
+                    while node.row_run(row).1 <= key {
+                        row += 1;
+                    }
+                    let mut path = rows[row].clone();
+                    path.push(domain.index_at(key));
+                    (stated.contains_path(&path) && !released.covers_path(&path))
+                        .then(|| Predicate::exactly(&path))
+                })
+                .collect(),
+        )
     }
 
     /// Whether any collection in this tile, at any level, marks a row deleted.
@@ -4866,6 +4904,59 @@ mod tests {
     #[should_panic(expected = "a `Domain` guard would release that key under every row")]
     fn deleted_keys_guard_refuses_a_key_deleted_under_one_of_several_rows() {
         two_rows_of_two_keys(&[1]).deleted_keys_guard();
+    }
+
+    /// A key deleted inside a variant arm's collection is named by its path through the record
+    /// row that holds it, beneath the arm's tag.
+    #[test]
+    fn deleted_keys_guard_names_a_deleted_variant_item_under_its_logical_record_row() {
+        use crate::{ccl::TagMap, interpreter::UnionArm};
+        let mut missing = BitSet::new();
+        missing.insert(0);
+        let mut deleted = BitSet::new();
+        deleted.insert(0);
+        let tile = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![7, 8])),
+            Box::new(Tile::Record {
+                fields: [
+                    ("id".into(), Tile::Scalar(ColumnValue::Ints(vec![70, 80]))),
+                    (
+                        "variant".into(),
+                        Tile::Union(TagMap::from_positional(vec![UnionArm {
+                            rows: vec![0],
+                            tile: Tile::data_function(
+                                Tile::Scalar(ColumnValue::UInts(vec![3])),
+                                Box::new(Tile::Scalar(ColumnValue::Ints(vec![30]))),
+                                Predicate::False,
+                                deleted,
+                            ),
+                        }])),
+                    ),
+                ]
+                .into(),
+                absent: [("variant".into(), missing)].into(),
+            }),
+            Predicate::False,
+            BitSet::new(),
+        );
+        assert!(validate_tile(&tile));
+        let path = Predicate::qualified(
+            Predicate::point(Value::UInt(8)),
+            Predicate::point(Value::UInt(3)),
+        );
+        let expected = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+            [
+                ("id".into(), TileGuard::Scalar(Predicate::False)),
+                (
+                    "variant".into(),
+                    TileGuard::Union(TagMap::from_positional(vec![TileGuard::Function(
+                        FunctionGuard::Domain(path),
+                    )])),
+                ),
+            ]
+            .into(),
+        ))));
+        assert_eq!(tile.deleted_keys_guard(), Some(expected));
     }
 
     /// A key deleted inside one group is named by its path, so the same key under the
