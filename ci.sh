@@ -324,16 +324,10 @@ ci_compiler_scaling() {
     --output "${target}/compiler-scaling.tsv"
 }
 
-# Fast inner-loop gate for local iteration: format, lint (debug, lib+bins only),
-# the frontend's typecheck and tests, and the Rust suite. Skips the phases whose
-# cost is compile-bound and rarely relevant mid-iteration — the release clippy
-# pass (~2x the debug one; only catches `cfg(debug_assertions)`-gated
-# breakage), the doc build, shellcheck, and the doc-ref check — and drops
-# clippy's `--all-targets` (see `ci_clippy`: it doubles the debug clippy time to
-# check test targets `cargo test` then rebuilds anyway). Roughly a third of a
-# full `./ci.sh` after a one-file edit. Run the full `./ci.sh` before pushing —
-# CI gates on everything, and the release clippy pass in particular fails there
-# if skipped locally. `--fix` still applies.
+# Optional broad local check. It runs formatting, debug Clippy for lib and bins,
+# the Rust suite, and the frontend's typecheck and tests. Debug Clippy avoids
+# compiling test targets here because `cargo test` compiles them again.
+# See `CLAUDE.md`, "Validation", for choosing local checks.
 #
 # The web half is `ci_web_tests` rather than `ci_web`: the bundle-freshness
 # check rewrites `dist/index.html` in place, and in a colocated jj repo the

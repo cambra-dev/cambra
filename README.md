@@ -104,9 +104,11 @@ release pinned in [.github/workflows/ci.yml](.github/workflows/ci.yml).
 ```bash
 cargo build          # build
 cargo test           # run tests
-./ci.sh fast         # local gate (fmt + debug clippy + tests + the frontend checks)
-./ci.sh              # full CI suite (fmt + clippy in debug & release + doc + tests)
+./ci.sh fast         # optional broad local check (fmt + debug Clippy + tests + frontend checks)
+./ci.sh              # full local suite
 ```
+
+See [Validation](CLAUDE.md#validation) for choosing checks and using GitHub CI.
 
 Debug builds carry line tables only, so backtraces and profilers name `file.rs:line` but a
 debugger cannot show variables. For a debugging session, build with full debug info:

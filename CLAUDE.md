@@ -11,18 +11,18 @@ cargo fmt        # Run formatter
 cargo build      # Build the project
 cargo clippy --all-targets -- -D warnings            # Lint (debug) — fast inner-loop check, NOT the full gate
 cargo clippy --release --all-targets -- -D warnings  # Lint (release) — CI runs this too; catches debug-only (cfg(debug_assertions)) breakage the debug pass misses
-./ci.sh fast     # Inner-loop gate: fmt + debug clippy (lib/bins) + the `z3` check + tests over every workspace member, plus the frontend's typecheck and vitest. Skips the release clippy pass, doc, shellcheck, doc-refs, formal, the editor grammars, and the vendored-bundle freshness check. ~1/3 the time of the full gate — use this while iterating.
+./ci.sh fast     # Optional broad local check: format, debug Clippy (lib/bins), Rust tests and frontend checks
 ./ci.sh formal   # The Lean model (formal/): `lake build` — which elaborates every theorem and evaluates every #guard — then the differential oracles. Skips loudly with no `lake` on PATH; fails instead under CI.
 ./ci.sh compiler_scaling  # Release compiler peak RSS budgets; see tools/compiler-scaling/README.md.
 ./ci.sh solver   # Checks for `z3` on PATH. Refinement subtyping runs queries against it, so without it the suite is red; this reports it once instead of as dozens of unrelated failures. Runs inside `fast` and the full gate.
 ./ci.sh editors  # The editor grammars (`editors/`) against the lexer: the TextMate grammar under Node, the Vim syntax file under headless Neovim, and the inspector's source-pane highlighting (`web/src/cambraSyntax.ts`) under Node, over every `.cambra` file, each editor's indentation against `editors/indent-cases.json`, and the language server through Neovim's client. Skips loudly per editor with no `node` or `nvim` on PATH; fails instead under CI. Part of the full gate, not of `fast`.
 ./ci.sh vscode   # The language server through VS Code's client and the extension in `editors/vscode/`, in a headless VS Code that the first run downloads (about 1 GB). Runs in CI's `editors` job, not in the local full gate. Pins the VS Code version (`CAMBRA_VSCODE_VERSION`, default in `ci_vscode`).
-./ci.sh --fix    # Authoritative gate: fmt + ALL THREE clippy passes + doc + formal + tests + the frontend, auto-formatting first. Run when asked; GitHub CI runs the same gates on every push.
+./ci.sh --fix    # Full local suite with auto-formatting. Run when asked.
 cargo test -q --no-fail-fast      # Run all tests
 cargo test <name>  # Run a specific test by name
 ```
 
-The local default is `./ci.sh fast` (or a bare `cargo test <name>`), including before pushing. Run the full `./ci.sh` when asked.
+See [Validation](#validation) for choosing local checks and verifying a push.
 
 GitHub's `test` job runs `./ci.sh test` with debug assertions on, and `test_no_assertions` runs
 the suite with them off. Both build at `opt-level=1` with `lto = "off"`, as every local build does:
@@ -296,9 +296,26 @@ Do not render type information as Rust struct syntax (e.g., `Fun { name: Some("k
 
 ### Workflow
 
-After making code changes, run the formatter before running the code; prefer running the linter after ensuring the project builds. **Before creating or pushing a PR, run `./ci.sh fast` and confirm it is clean** (fmt + debug clippy + the frontend's typecheck and tests + the Rust suite, roughly a third of the full gate's time). Run the full `./ci.sh` only when asked. GitHub CI runs every gate on each push, including the parts `fast` skips: the release and lib-only clippy configurations, the doc build, the suite with `debug_assertions` off, the vendored-bundle freshness check in `ci_web`, and the `formal` gate (the Lean model plus its differential oracles). A green `fast` does not guarantee a green CI run; read the PR's checks after pushing.
-
 When planning, include updates to the appropriate docs to reflect the changes; validate the docs are up to date before creating a PR. This includes `docs/design.md` and other `*/design-*.md` files close to source files that were changed.
+
+### Validation
+
+Choose local checks that can catch a failure introduced by the diff.
+
+- For prose, inspect the diff and run `./ci.sh doc_refs`. For an ordinary comment edit, inspect
+  the diff and run `git diff --check`. Run `doc_refs` if the comment changes a doc citation.
+- Format edited code. Use a focused check for changes to code, runnable examples, test fixtures,
+  or configuration. For a test built into a library target, use
+  `cargo test -p <crate> --lib <name>` to select that target and test.
+- Use `./ci.sh fast` when the work calls for broad local coverage, such as reproducing regressions
+  across several crates on a private candidate. Run the full local suite when requested. Apply
+  the local build and test resource limits to every build, test, and probe.
+
+GitHub CI runs the applicable checks on each pushed PR head. Push when authorized and let broad
+validation run on GitHub. After pushing, check the run for each exact head SHA once and report
+its status. When the task requires green CI, follow the runs to completion and fix failures at
+the PR that introduces them. Verify the required checks on the current heads before marking a
+stack ready for review or merging it.
 
 ### Keeping the cambra-coding skill current
 
@@ -391,10 +408,8 @@ gh pr create --base dmills/<name> --head dmills/<next> --fill
 has. 0.44 has no `--allow-new`. Branch names carry the `dmills/` prefix, applied by hand. A PR
 stacked on a draft stays a draft: take the flag from the base rather than from this recipe.
 
-**Before pushing:** run `./ci.sh fast` at the tip and confirm it passes; run the full `./ci.sh`
-when asked. The release clippy pass is the gate `fast` skips that fails CI most often, so read the
-PR's checks after pushing. Do not sweep a gate down the stack head by head; every PR gets its own CI
-job, so pushing runs them all in parallel.
+Use [Validation](#validation) to choose local checks. GitHub CI checks the pushed heads in
+parallel.
 
 #### Following main
 
