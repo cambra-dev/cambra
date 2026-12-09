@@ -410,7 +410,8 @@ pub enum Ended {
     /// last pull of each sink.
     Done(Vec<Planned>),
     /// The observer broke at a drained boundary. The run left nothing placed and pulled no sink. A
-    /// sink that batches its writes made every send durable, and the run released what they state
+    /// sink that batches its writes made every send durable. Outside a durable run the run released
+    /// what the sends state, and in a durable run each root's record holds it
     /// (`SinkBreaker::settle_at_pause`).
     Paused(Vec<Planned>),
 }
@@ -1041,7 +1042,8 @@ fn run_targets(
         false => {
             // The next run plans the graph afresh and places what it reaches.
             unplace(&planner.placements, targets);
-            // The next run builds new sink breakers, so each releases its sends here.
+            // The next run builds new sink breakers, so each flushes its sink here and releases or
+            // records the sends the flush makes durable.
             for breaker in &sink_breakers {
                 breaker
                     .settle_at_pause()

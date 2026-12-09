@@ -5161,8 +5161,8 @@ fn recovers(run: &Run<'_>, durable: Durable, crash: Option<Crash>) -> Option<usi
 /// crash loses the tiles not yet durable: the recovered process builds a new sink over the same
 /// recipient.
 ///
-/// Each count it answers checks that the root has released no key of a tile not yet durable
-/// (`DataSink::durable_through`).
+/// Each count it answers checks that the root's record holds no release of a key of a tile not yet
+/// durable (`DataSink::durable_through`). The root itself releases each answer at once.
 struct LagsDurable {
     recipient: std::sync::Arc<dyn crate::interpreter::DataSink>,
     /// The `main` output's root, whose release the sink checks.
@@ -5206,8 +5206,8 @@ impl LagsDurable {
         }
     }
 
-    /// Check that the root has released no key of a tile not yet durable. The breaker's finish
-    /// holds the root exclusively while it sends, and the check skips that send.
+    /// Check that the root's latest record holds no release of a key of a tile not yet durable.
+    /// The check skips a call made while the root's slot is locked for writing.
     fn check_released(&self, state: &LagsState) {
         let Some(root) = self.root.get() else {
             return;
@@ -5215,11 +5215,17 @@ impl LagsDurable {
         let Ok(root) = root.try_read() else {
             return;
         };
-        let released = root
+        let Some(capture) = root
             .as_ref()
             .expect("the root holds its producer")
-            .obsolete_guard()
-            .clone();
+            .base()
+            .capture
+            .get()
+            .cloned()
+        else {
+            return;
+        };
+        let released = capture.recorded_release();
         for tile in &state.buffered {
             let crate::interpreter::Tile::DataFunction { domain, .. } = tile else {
                 continue;
@@ -5233,7 +5239,8 @@ impl LagsDurable {
                 );
                 assert!(
                     !released.subsumes(&guard),
-                    "the root releases key {key:?} before the sink makes it durable: {released:?}"
+                    "the root's record releases key {key:?} before the sink makes it durable: \
+                     {released:?}"
                 );
             }
         }
@@ -5266,8 +5273,8 @@ impl crate::interpreter::DataSink for LagsDurable {
 }
 
 /// A `main` output over a sink that makes its tiles durable one tile after `process` returns
-/// ([`LagsDurable`]) loses no row across a crash at any crash point, and the root releases no key
-/// before the sink makes it durable. The run crashes as
+/// ([`LagsDurable`]) loses no row across a crash at any crash point, and the root's record releases
+/// no key before the sink makes it durable. The run crashes as
 /// [`a_run_recovered_from_a_checkpoint_answers_as_one_run`]'s does, over storage in memory, and the
 /// recovered process sends to a new sink in front of the same recipient.
 #[rstest_log::rstest]
@@ -5478,6 +5485,13 @@ fn a_batching_sink_is_sent_each_key_once_across_a_pause() {
     );
     let first: Vec<Value> = (0..3).map(Value::UInt).collect();
     assert_eq!(sink.keys(), first, "the first delivery's rows");
+    {
+        let state = sink.state.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            state.durable, state.sent,
+            "the pause flushes the sink outside a durable run too"
+        );
+    }
     let mut written = feed.write().unwrap_or_else(PoisonError::into_inner);
     written.add_data(&batches[1].0);
     written.set_yield_predicate(batches[1].1.clone());

@@ -91,15 +91,17 @@
 //! A checkpoint record holds, per breaker, its identity, the guard it released to each input it
 //! visits, or a part of its state ([`Checkpointed::encode_unkeyed`],
 //! [`Checkpointed::keyed_parts`]), each under its own key. Per root it holds the guard its sink
-//! released and whether the run sent the output its terminal answer. A sink's breaker releases only
-//! the tiles the sink has made durable (`SinkBreaker`, `docs/durability.md`, "Sinks persist their
-//! release"), so a sink's record covers no row that is not durable. Nothing else crosses. A copy
-//! writes the parts a breaker changed and deletes the parts it dropped
-//! ([`Checkpointed::take_changes`]), so the storage holds one record per part the breaker holds
-//! (`docs/durability.md`, "Parts"). Recovery decodes every breaker's parts, then installs them
-//! ([`Checkpointed::decode_parts`], [`Checkpointed::install_parts`]). The first run's plan rebuilds the dispatcher and every queue.
-//! The releases the start issues rebuild every other producer's `obsolete_guard`, every fan-out's
-//! slot guards and the releases each source records per reader.
+//! released and whether the run sent the output its terminal answer. A sink's breaker releases each
+//! tile as it sends it, except a `main` output's merged answer, which it releases at its finish.
+//! The sink's record holds the release only once the sink has made the tile durable (`SinkBreaker`,
+//! `docs/durability.md`, "A sink that batches its writes"), so a sink's record covers no row that
+//! is not durable. Nothing else crosses. A copy writes the parts a breaker changed and deletes the
+//! parts it dropped ([`Checkpointed::take_changes`]), so the storage holds one record per part the
+//! breaker holds (`docs/durability.md`, "Parts"). Recovery decodes every breaker's parts, then
+//! installs them ([`Checkpointed::decode_parts`], [`Checkpointed::install_parts`]). The first run's
+//! plan rebuilds the dispatcher and every queue. The releases the start issues rebuild every other
+//! producer's `obsolete_guard`, every fan-out's slot guards and the releases each source records
+//! per reader.
 //!
 //! The replay rebuilds a reader's position on a fan-out from the slot's whole release, which can
 //! name a lower position than the run reached (`FanOutShared::recovered`). Only a reload's handover
@@ -1212,6 +1214,7 @@ mod tests {
     use crate::interpreter::tile_operators::test_helpers::{
         ConsumeInPipeline, TestTileProducer, two_levels_of_ints,
     };
+    use crate::interpreter::tile_operators::test_sinks::{Batching, finish};
     use crate::interpreter::tile_operators::{InputId, MemoProducer, share_breaker};
     use crate::interpreter::{FunctionGuard, Predicate, TileGuard, Value};
 
@@ -1245,8 +1248,20 @@ mod tests {
         let slot = root.read().expect("no test panics");
         let producer = slot.as_ref().expect("the root holds its producer");
         let operation = super::begin(&**producer).expect("a durable run captures its root");
+        root_capture_of(&**producer).acknowledge_release(&guard);
         producer.release(guard);
         operation.end_root(&**producer);
+    }
+
+    fn root_capture_of(
+        producer: &dyn crate::interpreter::tile_operators::TileProducer,
+    ) -> Arc<super::Capture> {
+        producer
+            .base()
+            .capture
+            .get()
+            .cloned()
+            .expect("a durable run captures its root")
     }
 
     /// The universal guard of the producer `root` holds.
@@ -2497,6 +2512,269 @@ mod tests {
             0,
             "a run after the recorded send sends nothing"
         );
+    }
+
+    /// What the producer `root` holds has released: the logical release its consumer and the
+    /// dispatcher read.
+    fn root_released(root: &ProducerSlot) -> TileGuard {
+        let slot = root.read().expect("no test panics");
+        slot.as_ref()
+            .expect("the root holds its producer")
+            .obsolete_guard()
+    }
+
+    /// The release the latest record of `root` holds.
+    fn root_recorded(root: &ProducerSlot) -> TileGuard {
+        let slot = root.read().expect("no test panics");
+        slot.as_ref()
+            .and_then(|producer| producer.base().capture.get().cloned())
+            .expect("a durable run captures its root")
+            .recorded_release()
+    }
+
+    /// A batching sink's breaker releases each answer at once: the root reads it as released.
+    /// The memo beneath reclaims the answer's rows only once the sink acknowledges the send and a
+    /// durable record holds the release: neither the commit of the consume's record nor the
+    /// acknowledgement alone passes the release on.
+    #[test]
+    fn a_batching_sink_releases_at_once_and_its_holder_reclaims_after_commit_and_acknowledgement() {
+        use crate::interpreter::tile_operators::SinkBreaker;
+        let root = memo_root();
+        let committer = Arc::new(CheckpointCommitter::in_memory());
+        let durable_run = DurableRun::start(committer.clone(), 0, std::slice::from_ref(&root))
+            .expect("a committer over empty storage opens");
+        let sink = Arc::new(Batching::default());
+        let breaker = SinkBreaker::new(root.clone(), sink.clone());
+        breaker.consume_in_pipeline(InputId::ONLY, first_row());
+        assert!(
+            root_released(&root).subsumes(&first_row()),
+            "the consume releases its answer at once"
+        );
+        committer.flush();
+        assert!(durable_run.failure().is_none());
+        assert!(
+            !root_recorded(&root).subsumes(&first_row()),
+            "the record holds no release the sink has not acknowledged"
+        );
+        assert!(
+            !memo_reclaimed(&root).subsumes(&first_row()),
+            "the commit alone passes nothing on"
+        );
+
+        // The sink acknowledges the first send. The breaker reads the count at its next send.
+        sink.acknowledge_through(1);
+        breaker.consume_in_pipeline(InputId::ONLY, second_row());
+        assert!(
+            root_recorded(&root).subsumes(&first_row()),
+            "the record written after the acknowledgement holds the release"
+        );
+        assert!(
+            !memo_reclaimed(&root).subsumes(&first_row()),
+            "the acknowledgement alone passes nothing on"
+        );
+        committer.flush();
+        assert!(
+            memo_reclaimed(&root).subsumes(&first_row()),
+            "a durable record holds the acknowledged release"
+        );
+        assert!(
+            !memo_reclaimed(&root).subsumes(&second_row()),
+            "the second send is not acknowledged"
+        );
+
+        // The finish flushes the sink, so its record holds every send.
+        finish(&breaker);
+        committer.flush();
+        assert!(
+            memo_reclaimed(&root).subsumes(&second_row()),
+            "the finish's record holds every send"
+        );
+    }
+
+    /// A crash after the commit of the root's record and before the sink acknowledges the send
+    /// leaves the send's release out of the record. The recovered run sends the answer's rows
+    /// again, and the memo still holds them.
+    #[test]
+    fn a_crash_before_the_acknowledgement_sends_the_answer_again() {
+        use crate::interpreter::tile_operators::SinkBreaker;
+        let root = memo_root();
+        let committer = Arc::new(CheckpointCommitter::in_memory());
+        let durable_run = DurableRun::start(committer.clone(), 0, std::slice::from_ref(&root))
+            .expect("a committer over empty storage opens");
+        let lost = Arc::new(Batching::default());
+        let breaker = SinkBreaker::new(root.clone(), lost.clone());
+        breaker.consume_in_pipeline(InputId::ONLY, first_row());
+        assert_eq!(lost.keys(), [Value::UInt(0)]);
+        committer.flush();
+        assert!(durable_run.failure().is_none());
+        // The crash: the sink loses its batch, and the process its graph.
+        drop((breaker, durable_run, root));
+
+        let recovered = memo_root();
+        let _durable_run = DurableRun::start(
+            Arc::new(committer.crashed()),
+            0,
+            std::slice::from_ref(&recovered),
+        )
+        .expect("the storage opens again");
+        assert!(
+            !root_released(&recovered).subsumes(&first_row()),
+            "recovery replays no release the sink did not acknowledge"
+        );
+        let sink = Arc::new(Batching::default());
+        let breaker = SinkBreaker::new(recovered.clone(), sink.clone());
+        breaker.consume_in_pipeline(InputId::ONLY, universal(&recovered));
+        finish(&breaker);
+        let sent = sink.keys();
+        assert!(
+            sent.len() == 2 && sent.contains(&Value::UInt(0)) && sent.contains(&Value::UInt(1)),
+            "the recovered run sends the unacknowledged row again, and each row once: {sent:?}"
+        );
+    }
+
+    /// The capture of `root`'s producer.
+    fn root_capture(root: &ProducerSlot) -> Arc<super::Capture> {
+        let slot = root.read().expect("no test panics");
+        slot.as_ref()
+            .and_then(|producer| producer.base().capture.get().cloned())
+            .expect("a durable run captures its root")
+    }
+
+    /// A `main` output over a batching sink that sends each package's answer releases each answer
+    /// at once and records it at the acknowledgement. Its finish releases the region that closes
+    /// the output, and the finish's record holds that release with every send.
+    #[test]
+    fn a_main_output_sending_each_package_over_a_batching_sink_records_everything_at_its_finish() {
+        use crate::interpreter::tile_operators::SinkBreaker;
+        let root = memo_root();
+        let committer = Arc::new(CheckpointCommitter::in_memory());
+        let _durable_run = DurableRun::start(committer.clone(), 0, std::slice::from_ref(&root))
+            .expect("a committer over empty storage opens");
+        let sink = Arc::new(Batching::default());
+        let breaker = SinkBreaker::main(root.clone(), sink.clone());
+        breaker.send_each_package();
+        breaker.consume_in_pipeline(InputId::ONLY, first_row());
+        breaker.consume_in_pipeline(InputId::ONLY, second_row());
+        assert!(
+            root_released(&root).subsumes(&second_row()),
+            "a consume releases its answer at once"
+        );
+        assert!(
+            !root_recorded(&root).subsumes(&first_row()),
+            "the record holds no send the sink has not acknowledged"
+        );
+        committer.flush();
+        assert!(!memo_reclaimed(&root).subsumes(&first_row()));
+        finish(&breaker);
+        let mut keys = sink.keys();
+        keys.dedup();
+        assert!(keys.contains(&Value::UInt(0)) && keys.contains(&Value::UInt(1)));
+        assert!(
+            root_recorded(&root).is_universal(),
+            "the finish's record holds every send and the region that closes the output: {:?}",
+            root_recorded(&root)
+        );
+        committer.flush();
+        assert!(
+            memo_reclaimed(&root).subsumes(&first_row())
+                && memo_reclaimed(&root).subsumes(&second_row())
+        );
+    }
+
+    /// A pause flushes a batching sink and records the sends it leaves unacknowledged, so the
+    /// holders reclaim their rows though the next run's breaker holds none of the sends' tokens.
+    #[test]
+    fn a_pause_records_an_unacknowledged_send() {
+        use crate::interpreter::tile_operators::SinkBreaker;
+        let root = memo_root();
+        let committer = Arc::new(CheckpointCommitter::in_memory());
+        let _durable_run = DurableRun::start(committer.clone(), 0, std::slice::from_ref(&root))
+            .expect("a committer over empty storage opens");
+        let sink = Arc::new(Batching::default());
+        let breaker = SinkBreaker::new(root.clone(), sink.clone());
+        breaker.consume_in_pipeline(InputId::ONLY, first_row());
+        assert!(!root_recorded(&root).subsumes(&first_row()));
+        breaker.settle_at_pause().expect("the sink takes the flush");
+        committer.flush();
+        assert!(
+            root_recorded(&root).subsumes(&first_row()),
+            "the pause's record holds the send"
+        );
+        assert!(
+            memo_reclaimed(&root).subsumes(&first_row()),
+            "the pause's record covers the send's token"
+        );
+    }
+
+    /// A sink's completion after its breaker withheld sends records the terminal tile's release
+    /// with the sends', so the root's record holds the whole release.
+    #[test]
+    fn a_completion_after_withheld_sends_records_the_whole_release() {
+        use crate::interpreter::sinks::{DoneNotifier, SinkConsumer};
+        use crate::interpreter::tile_operators::SinkBreaker;
+        let sink = Arc::new(Batching::default());
+        let (mut done, _signalled) = DoneNotifier::create(1);
+        let (consumer, root) = SinkConsumer::new(sink.clone(), done.remove(0));
+        let producer = memo_root()
+            .write()
+            .expect("no test panics")
+            .take()
+            .expect("the root holds its producer");
+        *root.write().expect("no test panics") = Some(producer);
+        let committer = Arc::new(CheckpointCommitter::in_memory());
+        let _durable_run = DurableRun::start(committer.clone(), 0, std::slice::from_ref(&root))
+            .expect("a committer over empty storage opens");
+        let breaker = SinkBreaker::new(root.clone(), consumer.sink());
+        breaker.consume_in_pipeline(InputId::ONLY, first_row());
+        breaker.consume_in_pipeline(InputId::ONLY, second_row());
+        finish(&breaker);
+        consumer
+            .complete()
+            .expect("the sink takes the terminal tile");
+        assert!(root_capture(&root).sent_terminal());
+        assert!(
+            root_recorded(&root).is_universal(),
+            "the completion's record holds the terminal tile's release: {:?}",
+            root_recorded(&root)
+        );
+    }
+
+    /// A send acknowledged before its consume issues the release is in every record written from
+    /// then on, so the record whose commit covers the send's token holds the release, and so does
+    /// every later one, whatever another consume withholds in between.
+    #[test]
+    fn a_send_acknowledged_before_its_release_is_issued_stays_in_the_record() {
+        let root = memo_root();
+        let committer = Arc::new(CheckpointCommitter::in_memory());
+        let _durable_run = DurableRun::start(committer.clone(), 0, std::slice::from_ref(&root))
+            .expect("a committer over empty storage opens");
+        let capture = root_capture(&root);
+        let slot = root.read().expect("no test panics");
+        let producer = slot.as_ref().expect("the root holds its producer");
+        // Consume A sends key 0, and the sink acknowledges the send at once.
+        let a = super::begin(&**producer).expect("a durable run captures its root");
+        let token = capture.withhold(&first_row());
+        capture.acknowledge(&[token]);
+        // Another operation on the root ends before A issues its release.
+        let other = super::begin(&**producer).expect("a durable run captures its root");
+        other.end_root(&**producer);
+        assert!(
+            root_recorded(&root).subsumes(&first_row()),
+            "the record that covers A's send token holds A's release"
+        );
+        // Consume B withholds key 1 before A issues its release.
+        capture.withhold(&second_row());
+        let mut tokens = super::current();
+        tokens.push(token);
+        super::as_issued(tokens, || producer.release(first_row()));
+        a.end_root(&**producer);
+        drop(slot);
+        assert!(
+            root_recorded(&root).subsumes(&first_row()),
+            "A's own record holds its release"
+        );
+        committer.flush();
+        assert!(memo_reclaimed(&root).subsumes(&first_row()));
     }
 
     /// A holder the start did not gate reclaims a release at once, before any record covers it.

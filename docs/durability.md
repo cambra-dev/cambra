@@ -1081,7 +1081,9 @@ that batch is durable or the breaker has none (`CheckpointCommitter::cover`).
 
 A gate tags each release with the tokens of the operations it rests on: the operation that issued
 it, and for a fan-out's release upstream, the latest release through every slot and the store's
-latest publication that released a slot. Each pass passes on to each holder the releases whose
+latest publication that released a slot. A durable run's release of an answer sent to a sink that
+batches its writes also rests on the send's token ([A sink that batches its
+writes](#a-sink-that-batches-its-writes)). Each pass passes on to each holder the releases whose
 tokens are all covered, which is when the holder reclaims. Every release to a gated holder rests on
 at least one token: `accumulate_release` asserts that a release arrives inside an operation.
 
@@ -1322,37 +1324,27 @@ every point through each run's end.
 
 ### Sinks persist their release
 
-A sink checkpoints the guard it releases upon each release, after sending the outputs in the
-region and before the release reaches the sink's input. A "client-like" sink making a call outside
-the program is a sink for its requests and an observation point for its replies, so it does not
-release a request until the reply's entry is durable
-([A call made outside the program](#a-call-made-outside-the-program)).
+A sink checkpoints the guard it releases once the sink holds the outputs in the region, and its
+input reclaims the region only once that checkpoint is durable. A "client-like" sink making a call
+outside the program is a sink for its requests and an observation point for its replies, so it does
+not release a request until the reply's entry is durable ([A call made outside the
+program](#a-call-made-outside-the-program)).
 
-The sink breaker (`SinkBreaker`) releases its producer only at answers that are
-durable, and the sink's record holds that release with whether the output was sent its terminal
-answer. An answer is durable once the sink's `process` returns, unless the sink batches its writes.
-So a sink, and a `main` output that sends each package's answer, release what an answer states at
-the consume that sends it. A `main` output that sends its merged answer once, at its finish,
-releases at the finish in a durable run: its consumes record the regions they pulled and release
-nothing, and the finish pulls those regions again, sends the answer, and releases everything inside
-the operation whose record it writes after the send. Until the finish, the holders beneath keep
-every row of the output, and the breaker keeps no copy of it. Outside a durable run no record holds
-the release, so each consume releases what it merges.
+Outside a durable run, the sink breaker (`SinkBreaker`) holds the release of an answer until the
+sink has made the answer durable. In a durable run, it releases what an answer states at the
+consume that sends it, and the gates hold the reclaim of the answer's rows until a durable record
+holds the release. A release is logical once issued: the producer's consumer and the dispatcher read
+the region as released, and a pull answers nothing of it. The sink's record holds a release only
+once the sink holds the answer, with whether the output was sent its terminal answer.
 
-A sink that batches its writes makes a tile durable later than `process` returns, for example at an
-`fsync` or at an upload's confirmation. It reports how many of the tiles it was sent are durable,
-counted from the first (`DataSink::durable_through`). The count runs across the breakers of
-successive runs over the sink. The breaker numbers its tiles in the order it calls `process`, on
-from the count it reads at its first call. The numbers match the count only while one breaker at a
-time sends to the sink. It holds each tile's guard until the count reaches the
-tile. Each consume releases the guards of every tile the count has reached. A tile made durable
-after the last consume is released at the breaker's finish. The finish blocks until every tile is
-durable (`DataSink::flush`) and releases the rest. A `main` output records its terminal answer sent
-only once the sink has flushed that tile. A sink is sent its terminal tile once the run ends
-(`SinkConsumer::complete`), as an operation on the root, and records it the same way. A run whose
-sink record holds the flag sends that output nothing more. A write or a flush that fails ends the
-run with the sink's error (`SinkError`): its tiles stay unreleased, and a recovered run sends them
-again.
+An answer is durable once the sink's `process` returns, unless the sink batches its writes. So a
+sink that does not batch, and a `main` output over one that sends each package's answer, put the
+release in the record the consume writes. A `main` output that sends its merged answer once, at its
+finish, releases at the finish in a durable run: its consumes record the regions they pulled and
+release nothing, and the finish pulls those regions again, sends the answer, and releases
+everything inside the operation whose record it writes after the send. Until the finish, the
+holders beneath keep every row of the output, and the breaker keeps no copy of it. Outside a
+durable run no record holds the release, so each consume releases what it merges.
 
 Recovery starts each sink from its latest persisted release, which is what
 [recovery catch-up](#recovery-catch-up) compares against the sink's recovery set. Under the release
@@ -1367,6 +1359,55 @@ and their entries are dropped only once every consumer of their observation poin
 them ([The observation log](#the-observation-log)). A request whose reply was sent is still
 recomputed when its transaction feeds a counter that later requests read, and only its reply is
 skipped.
+
+#### A sink that batches its writes
+
+A sink that batches its writes makes a tile durable later than `process` returns, for example at an
+`fsync` or at an upload's confirmation. It reports how many of the tiles it was sent are durable,
+counted from the first (`DataSink::durable_through`). The count runs across the breakers of
+successive runs over the sink.
+
+The breaker numbers its tiles in the order it calls `process`, on from the count it reads at its
+first call. The numbers match the count only while one breaker at a time sends to the sink.
+
+In a durable run, each send carries a token from the root's capture (`Capture::withhold`). The
+consume's release rests on that token and on the consume's own token, so a gate passes the release
+on only once both are covered. The root's record holds the release of the record the run starts
+from, every release acknowledged before it is issued, and the release of each send the breaker has
+read the count reach (`Capture::acknowledge`). The breaker reads the count only when it acts, so the
+token is covered by the commit of the first root record written after the breaker reads a count that
+reaches the send, not by the count reaching it. A crash before that commit leaves the release out of
+every durable record, and the holders still hold the answer's rows, so the recovered run sends them
+again.
+
+For example, a sink buffers the answer of key 7 and reports `durable_through = 6`:
+
+| Event | Root's release | Root's record | Memo beneath |
+|---|---|---|---|
+| send 7, consume ends | holds key 7 | lacks key 7 | holds key 7 |
+| commit | holds key 7 | lacks key 7, durable | holds key 7: token 7 uncovered |
+| crash | | recovery replays the record | recovered run sends key 7 again |
+
+Without the crash, the next consume reads `durable_through = 7`, and its record holds key 7. That
+record's commit covers token 7, and the pass after the commit lets the memo reclaim key 7.
+
+The breaker reads the count only when it acts: after each send, at a terminal answer's flush, at its
+finish, and at a pause. Nothing polls the sink in between, so a send the sink makes durable after
+the breaker's last consume stays out of the record until the finish. The finish blocks until every
+tile is durable (`DataSink::flush`), and its record holds every send. A pause flushes the same way
+(`SinkBreaker::settle_at_pause`), since the next run's breaker holds none of this breaker's tokens.
+
+Outside a durable run, the breaker holds each send's guard and releases it once the count reaches
+the send. Until then the guard counts as released of the breaker's input, and a later consume of
+this breaker does not pull the region again. A run that fails before the sink makes a send durable,
+for example at a failed flush, leaves its rows unreleased, so the same producers run again pull and
+send them again. The finish and a pause flush the sink and release every send.
+
+A `main` output records its terminal answer sent only once the sink has flushed that tile. A sink
+is sent its terminal tile once the run ends (`SinkConsumer::complete`), as an operation on the root,
+and records it the same way. A run whose sink record holds the flag sends that output nothing more.
+A write or a flush that fails ends the run with the sink's error (`SinkError`): the operation ends
+unrecorded, its tokens stay uncovered, and a recovered run sends the tiles again.
 
 ### Recovery catch-up
 

@@ -94,6 +94,8 @@ pub use reading::*;
 pub use rekey_sorted::*;
 pub use reshape::*;
 pub use scalar::*;
+#[cfg(test)]
+pub(crate) use sink_breaker::test_sinks;
 pub(crate) use sink_breaker::{SinkBreaker, SinkOutput};
 pub use union::*;
 
