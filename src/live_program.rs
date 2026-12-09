@@ -334,6 +334,12 @@ pub enum BranchError {
     /// The version a reload or a creation installs is refused. The control
     /// port answers 400.
     Reload(ReloadError),
+    /// A durable run has served the named branch's version, and a reload of it, a
+    /// creation from it and a diff against it are refused
+    /// ([`OperatorMap::refuse_durable_run`],
+    /// [`served_by_a_durable_run`](crate::interpreter::durability::served_by_a_durable_run)).
+    /// The control port answers 400.
+    DurableRun(String),
 }
 
 impl From<ReloadError> for BranchError {
@@ -838,7 +844,9 @@ impl LiveProgram {
         loaded: &LoadedProgram,
         phase: Phase,
     ) -> Result<DiffReport, BranchError> {
-        let branch = &self.branches[self.index_of(name)?];
+        let at = self.index_of(name)?;
+        self.refuse_durable_run(at)?;
+        let branch = &self.branches[at];
         // A version identical to the running one declares the same variables, so
         // none of them is new and the report is empty without being asked.
         let Some(diff) = difference(ctx, &branch.program.loaded, loaded, phase)? else {
@@ -953,6 +961,9 @@ impl LiveProgram {
     /// and a variable moving to another loop, which seeds with the value it held
     /// and counts positions in whatever it now iterates.
     ///
+    /// Refused where a durable run has served the branch's version
+    /// ([`BranchError::DurableRun`]).
+    ///
     /// On `Err` every branch is untouched and still serving: both the compile to
     /// [`Phase::Planning`] and the guard run before anything is torn down. That
     /// compile binds the ports the new version adds, so an address it cannot
@@ -986,6 +997,7 @@ impl LiveProgram {
         main_consumer: MainConsumerFactory<'_>,
     ) -> Result<ReloadReport, BranchError> {
         let at = self.index_of(name)?;
+        self.refuse_durable_run(at)?;
         let checked = {
             let branch = &self.branches[at];
             Self::check(
@@ -1009,7 +1021,8 @@ impl LiveProgram {
         // single program's reload always has; the entry takes the new operator
         // map once the compile is done.
         let previous = std::mem::take(&mut branch.operator_map);
-        ctx.offer_predecessor(&previous);
+        ctx.offer_predecessor(&previous)
+            .expect("the reload refused a version a durable run has served before the teardown");
         drop(previous);
         // The tree the torn-down graph was built from is still here — a teardown
         // drops the producers, not the program — so the compile below can be
@@ -1077,6 +1090,7 @@ impl LiveProgram {
             )));
         }
         let from = self.index_of(parent)?;
+        self.refuse_durable_run(from)?;
         let checked = {
             let p = &self.branches[from];
             Self::check(
@@ -1091,7 +1105,8 @@ impl LiveProgram {
         let bound_elsewhere = self.routes_bound_except(None);
         let p = &self.branches[from];
         ctx.carry_release_from(&p.source_producers());
-        ctx.offer_predecessor(&p.operator_map);
+        ctx.offer_predecessor(&p.operator_map)
+            .expect("the creation refused a parent a durable run has served before the compile");
         let program = compile_replacement(
             ctx,
             loaded,
@@ -1128,6 +1143,42 @@ impl LiveProgram {
                 unreadable: checked.unreadable,
             },
         })
+    }
+
+    /// Refuse a reload of the branch at `at`, a creation from it or a diff
+    /// against it, where a durable run has served its version: its operator map
+    /// holds a marked fan-out, or one of its outputs holds a producer the run
+    /// captured as a root. A version whose map holds no fan-out is caught by the
+    /// second. Checked before anything changes, so a refusal leaves every branch
+    /// serving.
+    fn refuse_durable_run(&self, at: usize) -> Result<(), BranchError> {
+        let branch = &self.branches[at];
+        let refused = || BranchError::DurableRun(branch.name.clone());
+        branch
+            .operator_map
+            .refuse_durable_run()
+            .map_err(|_| refused())?;
+        let served = |producer: &dyn TileProducer| {
+            crate::interpreter::durability::served_by_a_durable_run(producer)
+        };
+        let main = branch.main_producer.as_deref().is_some_and(served);
+        let sinks = branch
+            .program
+            .outputs
+            .iter()
+            .filter_map(|output| output.sink_consumer.as_ref())
+            .any(|consumer| {
+                consumer
+                    .producer_slot()
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_deref()
+                    .is_some_and(served)
+            });
+        match main || sinks {
+            true => Err(refused()),
+            false => Ok(()),
+        }
     }
 
     /// Delete branch `name`'s entry and leave its tombstone
@@ -1228,6 +1279,127 @@ mod tests {
         })
         .unwrap_or_else(|errors| panic!("the program compiles: {errors:?}"));
         (ctx, live)
+    }
+
+    /// A branch whose version a durable run has served refuses a reload, a branch created from it
+    /// and a diff against it before anything changes, and goes on serving its version. The
+    /// refusal holds for a version whose operator map holds a marked fan-out, one whose map holds
+    /// none and whose root the run captured, and one with a loop, whose diff against a version
+    /// adding a variable to the loop reads where the loop begins.
+    #[rstest::rstest]
+    #[case::over_a_binding(
+        indoc::indoc! {"
+            out = test_sink()
+            xs = [1, 2, 3]
+            out << [x + 1 for x in xs]
+        "},
+        indoc::indoc! {"
+            out = test_sink()
+            xs = [1, 2, 3]
+            out << [x + 2 for x in xs]
+        "},
+        Some("Function [ 2, 3, 4 ]"),
+        true
+    )]
+    #[case::with_no_marked_fan_out("[1, 2, 3]", "[1, 2, 4]", None, false)]
+    #[case::over_a_loop(
+        indoc::indoc! {"
+            out = test_sink()
+            xs = [1, 2, 3]
+            total := 0
+            for x in xs:
+                total += x
+            out << total
+        "},
+        indoc::indoc! {"
+            out = test_sink()
+            xs = [1, 2, 3]
+            total := 0
+            count := 0
+            for x in xs:
+                total += x
+                count += 1
+            out << total + count
+        "},
+        Some("6"),
+        true
+    )]
+    fn a_branch_a_durable_run_has_served_refuses_a_reload_a_creation_and_a_diff(
+        #[case] text: &str,
+        #[case] next: &str,
+        #[case] sink_answer: Option<&str>,
+        #[case] marked_fan_out: bool,
+    ) {
+        use crate::interpreter::durability::{CheckpointCommitter, DurableRun};
+        let mut ctx = GlobalContext::default();
+        let out = ctx.register_test_sink("out");
+        let no_main: MainConsumerFactory<'_> = &|| Box::new(|| {});
+        let mut live = LiveProgram::start(&mut ctx, &LoadedProgram::test(text), no_main)
+            .unwrap_or_else(|errors| panic!("the program compiles: {errors:?}"));
+        // The run's roots: each sink's producer slot, and the `main` producer, which the branch
+        // holds outside a slot and takes back once the start has captured it.
+        let main: ProducerSlot = Arc::new(RwLock::new(live.branches[0].main_producer.take()));
+        let mut roots: Vec<ProducerSlot> = live.branches[0]
+            .program
+            .outputs
+            .iter()
+            .filter_map(|output| output.sink_consumer.as_ref())
+            .map(|consumer| consumer.producer_slot().clone())
+            .collect();
+        if main.read().expect("no test panics").is_some() {
+            roots.push(main.clone());
+        }
+        let committer = Arc::new(CheckpointCommitter::in_memory());
+        let durable_run =
+            DurableRun::start(committer.clone(), 0, &roots).expect("empty storage starts a run");
+        live.branches[0].main_producer = main.write().expect("no test panics").take();
+        assert_eq!(
+            live.held_operators(MAIN_BRANCH)
+                .expect("the table holds `main`")
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .any(|fan| fan.in_durable_run()),
+            marked_fan_out,
+            "the map holds a marked fan-out"
+        );
+        let next = LoadedProgram::test(next);
+        let refused = |result: Result<(), BranchError>| match result {
+            Err(BranchError::DurableRun(name)) => name == MAIN_BRANCH,
+            _ => false,
+        };
+        assert!(refused(
+            live.diff_against(&ctx, MAIN_BRANCH, &next, Phase::Planning)
+                .map(drop)
+        ));
+        assert!(refused(
+            live.reload(&mut ctx, MAIN_BRANCH, &next, no_main).map(drop)
+        ));
+        assert!(refused(
+            live.create_branch(&mut ctx, "copy", MAIN_BRANCH, &next, no_main)
+                .map(drop)
+        ));
+        assert_eq!(live.branches().len(), 1, "the creation left no entry");
+        assert_eq!(
+            live.program(MAIN_BRANCH).map(|(version, _)| version),
+            Some(1),
+            "the branch runs the version it ran"
+        );
+        // The run's passes read its roots, and the `main` slot is empty again.
+        drop(durable_run);
+        let print = Arc::new(Printer::default());
+        live.run(1, &|_| print.clone(), &mut ToTheEnd)
+            .unwrap_or_else(|refused| panic!("{refused}"));
+        committer.flush();
+        match sink_answer {
+            Some(answer) => {
+                let written = out.value().expect("the branch serves its sink");
+                let [binding] = written.as_function().as_slice() else {
+                    panic!("the program writes one value to `out`: {written:?}")
+                };
+                assert_eq!(format!("{:?}", binding.output), answer);
+            }
+            None => assert_eq!(print.counts(), (1, 1), "the branch answers `main`"),
+        }
     }
 
     /// A `main` output counts its printer's durable answers and flushes the printer.

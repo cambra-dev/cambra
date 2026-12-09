@@ -101,10 +101,14 @@
 //! The releases the start issues rebuild every other producer's `obsolete_guard`, every fan-out's
 //! slot guards and the releases each source records per reader.
 //!
-//! The replay rebuilds a reader's position on a fan-out from the slot's whole release, which can
-//! name a lower position than the run reached (`FanOutShared::recovered`). Only a reload's handover
-//! reads that position, and a durable run never reloads: only tests start one, and none of them
-//! reloads. A build with debug assertions checks that nothing reads a position the replay rebuilt.
+//! The replay rebuilds a reader's position on a fan-out from the slot's whole release. The position
+//! is missing where that release is no prefix, until a later release makes the accumulated release
+//! a prefix again (`docs/durability.md`, "A recovered fan-out slot's position"). A reload, the
+//! check before it and a diff against a branch read the position (`FanOut::released_position_of`),
+//! so each refuses a version a durable run has served. The start marks every fan-out it reaches
+//! before the replay ([`TileProducer::join_durable_run`]) and captures each root. `LiveProgram`
+//! refuses a branch whose operator map holds a marked fan-out (`OperatorMap::refuse_durable_run`)
+//! or whose outputs hold a captured producer ([`served_by_a_durable_run`]).
 //!
 //! A breaker recovered from an older checkpoint may have emitted output after it that its readers
 //! took and released. Recovery replays those releases. A breaker whose output is a function of its
@@ -216,9 +220,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(debug_assertions)]
-pub(crate) use capture::recovering;
-pub(crate) use capture::{Capture, Operation, Recovery, as_issued, begin, current, end};
+pub(crate) use capture::{Capture, Operation, as_issued, begin, current, end};
 pub(crate) use committer::CheckpointCommitter;
 pub(crate) use gate::ReleaseGate;
 pub(crate) use records::{CheckpointError, CheckpointKey};
@@ -428,6 +430,12 @@ impl DurableRun {
         program: u64,
         roots: &[ProducerSlot],
     ) -> Result<Self, CheckpointError> {
+        // The replay below rests on no operation's token, and a wait inside an operation for what
+        // the start writes would never end.
+        assert!(
+            current().is_empty(),
+            "a durable run starts outside every operation"
+        );
         let mut records = committer.open(program)?;
         let mut identities = Vec::new();
         assert!(
@@ -502,8 +510,6 @@ impl DurableRun {
             roots_written.iter().flatten().count(),
             roots_written.len()
         );
-        // A fan-out a replayed release reaches marks itself recovered (`FanOutShared::recovered`).
-        let recovery = Recovery::enter();
         // Every walk below visits the breakers in the order of the identity walk above, so a
         // record's index names one breaker throughout. A graph that has not run borrows no store,
         // so each walk reaches every breaker.
@@ -528,6 +534,13 @@ impl DurableRun {
             .map(Option::transpose)
             .collect::<Result<Vec<_>, String>>()
             .map_err(mismatch)?;
+        // Nothing below refuses the start. The replay rebuilds a fan-out's positions from whole
+        // releases, which a reload must not read, so every fan-out is marked before the install and
+        // the replay (`FanOutShared::durable`), and a refused start marks none.
+        assert!(
+            walk_all(roots, &mut Pass::Mark(&mut HashSet::new())),
+            "{complete}"
+        );
         let mut recovered: Vec<Option<Recovered>> = Vec::new();
         let mut decoded = decoded.into_iter();
         assert!(
@@ -598,7 +611,6 @@ impl DurableRun {
                 });
             }
         }
-        drop(recovery);
         // Each breaker's and root's capture starts from its record, or, with none, from what it
         // had issued and its state at the start, which recovery needs no record of.
         let recorder = Arc::new(capture::Recorder::new(committer.clone()));
@@ -767,6 +779,14 @@ fn parts_by_breaker(records: &mut HashMap<CheckpointKey, Vec<u8>>) -> HashMap<us
     parts
 }
 
+/// Whether a durable run has served `producer` as a root or a breaker: [`DurableRun::start`]
+/// gave it a capture, which it keeps for its life. A version holding such a root refuses a reload,
+/// as one holding a marked fan-out does (`OperatorMap::refuse_durable_run`), so a version whose
+/// operator map holds no fan-out is refused too.
+pub(crate) fn served_by_a_durable_run(producer: &dyn TileProducer) -> bool {
+    producer.base().capture.get().is_some()
+}
+
 /// Mark that the record of the producer whose base is `base` may have changed, where a durable
 /// run captures it ([`Capture::touch`]). An operation's begin touches its breaker, and a use of a
 /// store's borrow touches the store. The walks take the store without touching it ([`walk`]), so a
@@ -805,7 +825,8 @@ fn gate_publication(breaker: &dyn BreakingProducer) {
 /// after its start. `name` names it in the panic.
 ///
 /// A durable run creates every producer before its start: each `TileOperator::subscribe` runs
-/// while the program compiles, and a durable run refuses a reload. A release to a holder with no
+/// while the program compiles, and a reload of a version the run has served is refused
+/// (`OperatorMap::refuse_durable_run`). A release to a holder with no
 /// gate reclaims before a durable batch covers the breaker that issued it. A store with no gate
 /// publishes a commit before a durable batch covers the commit.
 ///
@@ -945,14 +966,20 @@ fn root_producer(root: &ProducerSlot, visit: &mut dyn FnMut(&dyn TileProducer)) 
 /// passed to reach `producer`, outermost first, and `head` says whether `producer` is the last of
 /// them.
 ///
-/// [`Pass::Enclosing`] gathers which stores enclose every path to each producer, and
-/// [`Pass::Visit`] calls `visit` with each breaker's place in a store's group ([`Group`]).
+/// [`Pass::Enclosing`] gathers which stores enclose every path to each producer,
+/// [`Pass::Visit`] calls `visit` with each breaker's place in a store's group ([`Group`]), and
+/// [`Pass::Mark`] marks every producer.
 fn walk(
     producer: &dyn TileProducer,
     stores: &[&StoreCell],
     head: bool,
     pass: &mut Pass<'_>,
 ) -> bool {
+    // The mark comes before the cases below because a recurrence slot and a store read are fan-out
+    // slots, and the walk goes beneath neither by its own address.
+    if let Pass::Mark(_) = pass {
+        producer.join_durable_run();
+    }
     if producer.recurrence_of().is_some() {
         return true;
     }
@@ -1006,6 +1033,10 @@ fn walk(
 
 /// What a [`walk`] does at each producer and store it reaches.
 enum Pass<'p> {
+    /// Mark every producer the walk reaches as one the durable run has served
+    /// ([`TileProducer::join_durable_run`]). The set holds the addresses of the producers and
+    /// stores the walk has gone beneath.
+    Mark(&'p mut HashSet<usize>),
     /// Gather, per producer and store address, the stores that enclose every path the walk
     /// reaches it by, outermost first. A breaker joins the group of the innermost of them. A
     /// breaker of a loop's body that a nested loop's body also reads, such as the loop's position,
@@ -1041,7 +1072,7 @@ impl Pass<'_> {
                     }
                 }
             }
-            Pass::Visit { seen, .. } => seen.insert(address),
+            Pass::Visit { seen, .. } | Pass::Mark(seen) => seen.insert(address),
         }
     }
 }
@@ -1269,6 +1300,71 @@ mod tests {
 
     fn first_row() -> TileGuard {
         TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(0))))
+    }
+
+    /// A start that a record of the breaker's unkeyed part refuses marks no fan-out, and a start
+    /// over storage it fits marks the fan-out beneath the root.
+    #[test]
+    fn a_refused_start_marks_no_fan_out() {
+        use crate::interpreter::tile_operators::FanOut;
+        use crate::interpreter::tile_operators::checkpoint::encode;
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpyOp;
+        let (tile, tiling) = two_levels_of_ints();
+        let (input, _, _) = ProjectionSpyOp::new(tile, tiling.clone());
+        let fan = Arc::new(FanOut::new(Arc::new(input)));
+        let slot = fan.slot().subscribe(
+            tiling.empty_guard(),
+            Box::new(|| {}),
+            &mut crate::interpreter::SubscribeContext::new(),
+        );
+        let root: ProducerSlot = Arc::new(RwLock::new(Some(share_breaker(MemoProducer::over(
+            slot, &tiling,
+        )))));
+        let mut identity = None;
+        assert!(super::walk_roots(
+            std::slice::from_ref(&root),
+            &mut |breaker| identity = Some(super::identity_of(breaker))
+        ));
+        let identity = identity.expect("the graph holds a breaker");
+        let records = vec![
+            (
+                super::CheckpointKey::Identity(0),
+                encode("a test", &identity),
+            ),
+            (
+                super::CheckpointKey::Released(0),
+                encode("a test", &vec![first_row(); identity.roles.len()]),
+            ),
+            (super::CheckpointKey::unkeyed(0), vec![0xff, 0xff, 0xff]),
+        ];
+        let refused =
+            DurableRun::start(holding_records(records), 0, std::slice::from_ref(&root)).err();
+        assert!(
+            matches!(refused, Some(super::CheckpointError::Mismatch(_))),
+            "{refused:?}"
+        );
+        assert!(!fan.in_durable_run(), "a refused start marks nothing");
+        let _durable_run = DurableRun::start(
+            Arc::new(CheckpointCommitter::in_memory()),
+            0,
+            std::slice::from_ref(&root),
+        )
+        .expect("empty storage starts a run");
+        assert!(fan.in_durable_run());
+    }
+
+    /// A durable run starts outside every operation, so its replay rests on no operation's token.
+    #[test]
+    #[should_panic(expected = "a durable run starts outside every operation")]
+    fn a_start_inside_an_operation_panics() {
+        let root = memo_root();
+        super::as_issued(vec![3], || {
+            let _ = DurableRun::start(
+                Arc::new(CheckpointCommitter::in_memory()),
+                0,
+                std::slice::from_ref(&root),
+            );
+        });
     }
 
     /// Storage whose records do not fit the compiled graph refuses the start: a record of another

@@ -577,6 +577,11 @@ pub struct OperatorMap {
     version: Version,
 }
 
+/// The refusal of a handover from a version that a durable run has served
+/// ([`OperatorMap::refuse_durable_run`]).
+#[derive(Debug)]
+pub struct DurableRunServed;
+
 /// What a compilation is offered by the version it replaces: that version's
 /// operator map with every fan reopened, and the value each mutable variable
 /// held at handover. Built only by [`OperatorMap::handover`].
@@ -615,13 +620,31 @@ impl OperatorMap {
     ///
     /// By reference, because the map offered to branch-and-reload is the
     /// parent's, which stays the parent's.
-    pub fn handover(&self) -> Offer {
+    ///
+    /// Refused, before any fan is reopened, where a durable run has served the
+    /// version ([`refuse_durable_run`](Self::refuse_durable_run)).
+    pub fn handover(&self) -> Result<Offer, DurableRunServed> {
+        self.refuse_durable_run()?;
         for entry in self.entries.values() {
             entry.fan().reopen();
         }
-        Offer {
+        Ok(Offer {
             operators: self.clone(),
             mutable_state: self.live_state(),
+        })
+    }
+
+    /// Refuse a version that a durable run has served, as far as this map shows:
+    /// one whose map holds a fan-out the run marked ([`FanOut::in_durable_run`]).
+    /// A handover reads each kept reader's position, and the run's recovery
+    /// rebuilds a position from the slot's whole release, which leaves it missing
+    /// where that release is no prefix (`docs/durability.md`, "A recovered fan-out
+    /// slot's position"). A version whose map holds no fan-out shows nothing
+    /// here; `LiveProgram` also checks its outputs.
+    pub fn refuse_durable_run(&self) -> Result<(), DurableRunServed> {
+        match self.operators().iter().any(|fan| fan.in_durable_run()) {
+            true => Err(DurableRunServed),
+            false => Ok(()),
         }
     }
 

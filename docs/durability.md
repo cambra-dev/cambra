@@ -41,12 +41,14 @@ This document separates what the model requires ([The model](#the-model)) from h
 it ([Runtime obligations](#runtime-obligations), [Implementation](#implementation)).
 
 **Status.** Breaker checkpoints, the release gate and recovery are implemented for one process
-([The implementation](#the-implementation)). The model is **[Tentative]** except where a section
-marks a point **[Decided]**. Sites are on main for feeds, yields and calls.
-The effects work, in pull requests #656 and #691 and not yet merged, adds readings (`__now`,
-`__random`), the spec's position, and sites for stores and loops. This document uses
-those terms provisionally, as [Terms](#terms) defines them, until their definitions land on main. A
-transaction has no site in either.
+([The implementation](#the-implementation)). A durable run refuses a reload of a version it has
+served, a diff against it, and the creation of a branch from it ([Release gates](#release-gates)).
+The reload design in [Checkpoints](#checkpoints) and [Recovery catch-up](#recovery-catch-up) is not
+implemented. The model is **[Tentative]** except where a section marks a point **[Decided]**. Sites
+are on main for feeds, yields and calls. The effects work, in pull requests #656 and #691 and not
+yet merged, adds readings (`__now`, `__random`), the spec's position, and sites for stores and
+loops. This document uses those terms provisionally, as [Terms](#terms) defines them, until their
+definitions land on main. A transaction has no site in either.
 
 ## Terms
 
@@ -989,16 +991,17 @@ domino effect. The induction loop, `InductionDriver` and `InductionStore` throug
 `FanOut`, has no observation point to hold its steps, and checkpoints before each release inside
 the loop ([Open questions](#open-questions)).
 
-At a reload, the runtime appends the reload's entry to the observation log, and each term the reload
-pairs persists its state at its boundary guard, in the same write as the entry or before it. The
-boundary guard covers what the term holds and what its consumers have released to it, so the write
-holds the term's unreleased values inside the guard, and a rebuilt store's seed. An output of the
-new version waits for that write as for any entry ([The observation log](#the-observation-log)).
-Recovery installs the version the latest reload entry of each branch names, and recovers each
-producer from a state persisted under that version, so it never runs a retired version's
-operators. Without that write, a producer whose latest persisted state predates the boundary would
-need the retired version's operators to compute again what that version decided after the state was
-written.
+This paragraph is design that is not implemented: a durable run refuses a reload
+([Release gates](#release-gates)). At a reload, the runtime appends the reload's entry to the
+observation log, and each term the reload pairs persists its state at its boundary guard, in the
+same write as the entry or before it. The boundary guard covers what the term holds and what its
+consumers have released to it, so the write holds the term's unreleased values inside the guard, and
+a rebuilt store's seed. An output of the new version waits for that write as for any entry
+([The observation log](#the-observation-log)). Recovery installs the version the latest reload entry
+of each branch names, and recovers each producer from a state persisted under that version, so it
+never runs a retired version's operators. Without that write, a producer whose latest persisted
+state predates the boundary would need the retired version's operators to compute again what that
+version decided after the state was written.
 
 Recovery starts each producer from its latest checkpoint, or from `⊥` where it has none, and each
 observation point from the observation log. Each recovered consumer issues its
@@ -1064,9 +1067,13 @@ Only a holder's reclaim waits for a gate. The one producer whose progress waits 
 transaction drive, has no gate.
 
 Only the run's start installs a gate, the publication gates of its transaction stores included. A
-run subscribes each producer while its program compiles, and a durable run refuses a reload, so it
-creates no holder and no store after its start. Each pass asserts that every holder and store it
-reaches has a gate (`assert_gated_at_start` in `src/interpreter/durability/mod.rs`).
+run subscribes each producer while its program compiles. The start marks every fan-out it reaches
+(`TileProducer::join_durable_run`) and captures each root. A reload of a version holding a marked
+fan-out or a captured root is refused before anything is torn down, as are a diff against it and a
+branch created from it (`OperatorMap::refuse_durable_run`, `served_by_a_durable_run`,
+`BranchError::DurableRun`). The marks are permanent. So the run creates no holder and no store after
+its start. Each pass asserts that every holder and store it reaches has a gate
+(`assert_gated_at_start` in `src/interpreter/durability/mod.rs`).
 
 ##### Records and tokens
 
@@ -1293,6 +1300,20 @@ write. Lowering refuses a `for` in a `with begin():` block, and the transaction 
 write that a call in the block reaches where the block cannot order it, which includes a write in a
 called function's loop (`src/ccl/transact_phase.rs`).
 
+###### A recovered fan-out slot's position
+
+A reload places a rebuilt recurrence over a kept iteration at its predecessor's position
+(`FanOut::released_position_of`), and a diff reports where a kept loop begins from it. A durable run
+refuses both ([Release gates](#release-gates)). Recovery hands each fan-out slot its whole recorded
+release in one call (`DurableRun::start`). The slot's position is then that release's last position
+where the release is a prefix, which is the position the run had reached. It is missing where the
+release is no prefix, as a release with holes above the drive's cursor is. A later release raises it
+as during the run: once the accumulated release is a prefix again, or where the release itself is
+one. A universal release over an unbounded domain names no position, and every later release of the
+slot is universal, so a slot recovered from one has no position for good. The test
+`a_recovered_slots_position_returns_once_its_release_is_a_prefix` in
+`src/interpreter/tile_operators/fanout.rs` pins each case.
+
 ##### Tests
 
 The recovery test (`a_run_recovered_from_a_checkpoint_answers_as_one_run` in `program_run_tests.rs`)
@@ -1370,6 +1391,11 @@ skipped.
 
 ### Recovery catch-up
 
+This section is design that is not implemented: a durable run refuses a reload
+([Release gates](#release-gates)), so nothing waits for catch-up. What the replay leaves of a
+fan-out slot's position is implemented and described under
+[A recovered fan-out slot's position](#a-recovered-fan-out-slots-position).
+
 A reload after recovery waits until each sink's release covers its recovery set
 ([Runtime obligations](#runtime-obligations)). The recovery set is what `𝐹(𝑂ᵣ)` decides at the
 sink, and no producer holds it as a value, so the runtime checks it edge by edge from the
@@ -1404,6 +1430,15 @@ on its inputs it has produced every tick `𝑂ᵣ` decides.
 
 Each term records in memory the guard of what it had produced when it caught up on its inputs.
 Intake and outputs continue during the check, and only a reload waits for it.
+
+Catch-up repairs a recovered fan-out slot's position
+([A recovered fan-out slot's position](#a-recovered-fan-out-slots-position)) only where it fills
+the holes. A caught-up consumer's release covers every position its input had produced, so a hole
+at such a position closes. A hole at a position the input had not produced stays open until a later
+release covers it. This follows from that subsection's rule and the definition of catch-up; no test
+covers it, since catch-up is not implemented. A slot recovered from a universal release over an
+unbounded domain has no position after catch-up either, so a reload after recovery needs that
+position from somewhere other than the slot.
 
 **A reload can replace the version catch-up runs under.** A version that crashes deterministically
 during catch-up crashes again after each recovery, so a reload that waits for catch-up never
@@ -1604,11 +1639,11 @@ element, and between steps 1 and 2 process memory holds the only copy
 | `𝑂ᵣ` is well-formed and `𝑂ᵣ ≤ 𝑂₁`                                | `𝑂ᵣ` is the durable prefix                                                                                                 |
 | Recovered producer states stand for tiles below `𝐹(𝑂ᵣ)`           | A producer checkpoints only once the observation log is durable through the entries its state was computed from             |
 | A released region is not needed again                               | A consumer releases only once its checkpoint, or the observation log, holds what it needs of the region                     |
-| A reload's boundary is kept                                         | The reload's entry, and each paired term's state at its boundary, are persisted before an output of the new version escapes |
+| A reload's boundary is kept                                         | Not implemented, since a durable run refuses a reload: the reload's entry, and each paired term's state at its boundary, are persisted before an output of the new version escapes |
 | Determined values only are recomputed                               | Recovered producers pull from inputs recovered from checkpoints and the observation log                                     |
 | Outputs are recognizable when re-emitted                            | Sinks receive each output's key                                                                                             |
-| A kept key keeps its meaning across reloads                         | A rebuilt term mints its keys in a new generation, and a rebuilt store's clock is a new clock                               |
-| Every escaped output lies inside each later reload's boundary guard | After recovery, a reload waits for recovery catch-up unless set to replace the recovering version                            
+| A kept key keeps its meaning across reloads                         | Not implemented, since a durable run refuses a reload: a rebuilt term mints its keys in a new generation, and a rebuilt store's clock is a new clock |
+| Every escaped output lies inside each later reload's boundary guard | Not implemented, since a durable run refuses a reload: after recovery, a reload waits for recovery catch-up unless set to replace the recovering version |
 | A row handed from a feed to a source arrives once                   | The source records the row's feed key, and recovery drops held rows whose feed key has an entry                             |
 | A call's reply is kept or its request is sent again                 | A call releases a request only once the reply's entry is durable                                                            |
 
