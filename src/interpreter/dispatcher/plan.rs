@@ -1378,7 +1378,9 @@ impl Execution {
         let pipeline = package.pipeline;
         match &self.handlers[pipeline.0] {
             Handler::Request(scope) => scope.begin(dispatcher, package),
-            Handler::Step(id) => self.request_scope(*id).step(dispatcher, package),
+            Handler::Step(id) => {
+                outside::step(self.request_scope(*id), dispatcher, package);
+            }
             Handler::Root | Handler::Body(_) | Handler::Seed(..) => {
                 consume_with(dispatcher, reach, package);
                 self.queue_scope_requests(dispatcher, pipeline);

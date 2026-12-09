@@ -220,7 +220,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) use capture::{Capture, Operation, as_issued, begin, current, end};
+pub(crate) use capture::{
+    Capture, Operation, as_issued, begin, current, end, outside_every_operation,
+};
 pub(crate) use committer::CheckpointCommitter;
 pub(crate) use gate::ReleaseGate;
 pub(crate) use records::{CheckpointError, CheckpointKey};

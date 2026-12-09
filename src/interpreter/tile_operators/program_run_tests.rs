@@ -4218,8 +4218,9 @@ fn recovers_at_crash_points(run: &Run<'_>, every: bool) {
 
 /// A durable run with no live source ends in one pass with the answer one run gives, over a storage
 /// in memory and over a redb file, while each writer's step waits for the durable record of its
-/// commit (`WriterPhase::publish_durable`). At one worker it takes steps. At four, the workers can
-/// claim every package, and the coordinator then steps nowhere.
+/// commit (`WriterPhase::publish_durable`). The test asserts that a writer's step reaches that wait
+/// (`DURABLE_WAITS`). At one worker it takes steps. At four, the workers can claim every package,
+/// and the coordinator then steps nowhere.
 #[rstest_log::rstest]
 fn a_durable_run_with_no_live_source_publishes_its_commits(
     #[values(false, true)] through_redb: bool,
@@ -4248,6 +4249,8 @@ fn a_durable_run_with_no_live_source_publishes_its_commits(
         },
     };
     let mut observer = Persisting::start(source, vec![slot], TestCommitter::new(durable), None);
+    use crate::interpreter::dispatcher::transaction_scope::DURABLE_WAITS;
+    DURABLE_WAITS.with(|waits| waits.set(0));
     assert!(
         matches!(
             targets
@@ -4260,6 +4263,10 @@ fn a_durable_run_with_no_live_source_publishes_its_commits(
     assert!(
         workers > 1 || observer.steps > 0,
         "a run with no live source takes steps at one worker: {source}"
+    );
+    assert!(
+        DURABLE_WAITS.with(std::cell::Cell::get) > 0,
+        "a writer's step waits for its store's durable record: {source}"
     );
     let value = main.kept.value().expect("the `main` output's value");
     assert_eq!(rendered_in_key_order(&value), "94");

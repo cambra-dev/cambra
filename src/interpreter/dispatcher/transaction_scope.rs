@@ -33,6 +33,9 @@ thread_local! {
     /// A run's worker threads add their counts to the thread that runs it once they join
     /// (`WorkerPool::hand_over_counters`).
     pub(crate) static STALLS: Cell<usize> = const { Cell::new(0) };
+    /// The waits for a store's durable record that writers' steps on this thread completed
+    /// ([`WriterPhase::publish_durable`]), handed over as `STALLS` is.
+    pub(crate) static DURABLE_WAITS: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(crate) struct TransactionRun {
@@ -114,6 +117,7 @@ impl WriterPhase {
         writer: usize,
         dispatcher: &Dispatcher,
         package: WorkPackage,
+        outside: &OutsideOperations,
     ) {
         let pipeline = package.pipeline;
         dispatcher.acknowledge(package);
@@ -134,6 +138,7 @@ impl WriterPhase {
                 dispatcher,
                 through,
                 done.is_none().then_some(pipeline),
+                outside,
             );
         }
         if self.open() {
@@ -162,14 +167,18 @@ impl WriterPhase {
         dispatcher: &Dispatcher,
         mut through: crate::interpreter::Position,
         push: Option<PipelineId>,
+        outside: &OutsideOperations,
     ) {
         loop {
             // A refused wait ends the run with the committer's refusal: no later record can become
-            // durable, so the writer would wait for good.
-            if let Err(refused) = store.wait_durable() {
+            // durable, so the writer would wait for good. The step's borrow has ended, and each
+            // borrow below ends before the next wait.
+            if let Err(refused) = store.wait_durable(outside) {
                 dispatcher.fail_with(format!("the checkpoint storage refuses the run: {refused}"));
                 return;
             }
+            #[cfg(test)]
+            DURABLE_WAITS.with(|waits| waits.set(waits.get() + 1));
             let mut transaction = transaction(store);
             if transaction.publish_through(through) {
                 transaction.wake_writers();

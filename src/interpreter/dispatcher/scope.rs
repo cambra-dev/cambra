@@ -96,8 +96,14 @@ impl Scope {
     }
 
     /// End the round or attempt whose step claimed `package`, and start the next or complete
-    /// the request.
-    pub(super) fn step(&self, dispatcher: &Dispatcher, package: WorkPackage) {
+    /// the request. A writer's step may wait for its store's durable record, which `outside`
+    /// permits.
+    pub(super) fn step(
+        &self,
+        dispatcher: &Dispatcher,
+        package: WorkPackage,
+        outside: &OutsideOperations,
+    ) {
         match self {
             Scope::Loop { store, schedule } => {
                 scope_state(schedule).step(store, dispatcher, package)
@@ -106,7 +112,7 @@ impl Scope {
                 store,
                 writer,
                 phase,
-            } => scope_state(phase).step(store, *writer, dispatcher, package),
+            } => scope_state(phase).step(store, *writer, dispatcher, package, outside),
         }
     }
 
@@ -249,7 +255,7 @@ impl ScopePipeline {
     ) {
         match self {
             Self::Request(scope) => scope.begin(dispatcher, package),
-            Self::Step(scope) => scope.step(dispatcher, package),
+            Self::Step(scope) => outside::step(scope, dispatcher, package),
             Self::Seed(..) => consume_with(dispatcher, reach, package),
         }
     }

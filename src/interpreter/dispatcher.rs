@@ -37,6 +37,8 @@ use crate::interpreter::{
 
 pub(crate) mod loop_scope;
 pub use loop_scope::{Offered, Offers};
+mod outside;
+pub(crate) use outside::OutsideOperations;
 mod plan;
 mod scope;
 pub(crate) mod transaction_scope;

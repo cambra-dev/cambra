@@ -455,8 +455,17 @@ impl Store {
     /// left it. A store outside a durable run waits for nothing. Where a borrow's copy of the group
     /// was deferred, this borrows the store again until a borrow's copy is not. Answers the
     /// refusal of the durable run's committer where it has refused a write.
+    ///
+    /// An operation on a member of the group, run by the waiting thread, would keep the group's
+    /// copy deferred and the wait would not end. `_outside` makes a wait reachable only from a
+    /// package handler's scope step, where no operation is open on entry; the step ends each of its
+    /// borrows before the wait ([`OutsideOperations`]). A build with debug assertions also checks
+    /// that no operation is on this thread's stack.
+    ///
+    /// [`OutsideOperations`]: crate::interpreter::dispatcher::OutsideOperations
     pub(crate) fn wait_durable(
         &self,
+        _outside: &crate::interpreter::dispatcher::OutsideOperations,
     ) -> Result<(), crate::interpreter::durability::CheckpointError> {
         let Some(capture) = self
             .producer
@@ -469,10 +478,8 @@ impl Store {
         else {
             return Ok(());
         };
-        // The loop below waits for operations on the group's members to end, so the waiting
-        // thread runs none of its own: one it ran would keep the copy deferred for good.
         debug_assert!(
-            crate::interpreter::durability::current().is_empty(),
+            crate::interpreter::durability::outside_every_operation(),
             "a writer waits for its store's record outside every operation"
         );
         while !capture.wait_durable()? {

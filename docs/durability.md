@@ -1227,11 +1227,18 @@ commit, and the recovered store acknowledges it once it publishes it.
 A writer's step that leaves a commit unpublished waits until the store's record is durable, then
 publishes through the tick its borrow decided (`WriterPhase::publish_durable`). The wait is outside
 every borrow of the store, and blocks the step's worker until the commit thread commits the record.
-The writer's batch is queued before the wait, and the wait commits at once every batch queued since
-the last commit, so the batches the writer's step wrote before its own go out with it in one storage
-commit. The redb storage makes that commit durable with one fsync. The batches queued after the
-wait, such as the store's record of the publication, go out with the next writer's wait or once they
-have waited the commit interval.
+The wait runs outside every operation. An operation on a member of the store's group, run by the
+waiting thread, would keep the group's copy deferred, and the wait would not end.
+`Store::wait_durable` therefore takes an `OutsideOperations`, which only a package handler's scope
+step constructs (`dispatcher/outside.rs`), so a wait is reachable only from that step. No operation
+is open when the step begins. Within the step, each store borrow and each landing of pushes ends
+before the wait, and `publish_durable` keeps that order by the scope of its borrows. The type does
+not reject a wait placed inside a borrow in the step's own frame, and a build with debug assertions
+checks at the wait that no operation is on the thread's stack. The writer's batch is queued before
+the wait, and the wait commits at once every batch queued since the last commit, so the batches the
+writer's step wrote before its own go out with it in one storage commit. The redb storage makes that
+commit durable with one fsync. The batches queued after the wait, such as the store's record of the
+publication, go out with the next writer's wait or once they have waited the commit interval.
 
 A store that publishes more wakes its writers and pushes what it states complete to its readers. A
 writer whose final attempt leaves a commit unacknowledged, or a stale item that only a commit not

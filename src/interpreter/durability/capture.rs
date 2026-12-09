@@ -783,6 +783,12 @@ thread_local! {
     static OPERATIONS: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Whether no entry is on this thread's stack of operations: no operation runs here, and no
+/// release is being applied under another's tokens ([`as_issued`]), however few tokens it names.
+pub(crate) fn outside_every_operation() -> bool {
+    OPERATIONS.with(|operations| operations.borrow().is_empty())
+}
+
 /// The tokens a release a gate holds now rests on: those of the innermost entry on this thread.
 /// Empty outside every operation.
 pub(crate) fn current() -> Vec<u64> {
