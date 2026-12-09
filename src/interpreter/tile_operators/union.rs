@@ -442,9 +442,12 @@ fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling
     // any other; materializing each row into a value could not carry one.
     let mut pairs: Vec<(Value, usize)> = Vec::new();
     let mut codomains: Option<Tile> = None;
-    // A key comes from whichever arm holds it, so it is complete once every arm calls it
-    // complete: an arm finished with a key it never held says nothing about its siblings.
+    // A key no arm holds is complete once every arm calls it complete: an arm finished with a
+    // key it never held says nothing about its siblings. A key one arm holds live is that
+    // arm's alone, since the arms are disjoint (checked below), so the arm's statement of it
+    // is the merged one.
     let mut domain_predicate = Predicate::True;
+    let mut owned = Vec::new();
     let mut offset = 0usize;
     for tile in tiles {
         let Tile::DataFunction {
@@ -460,6 +463,11 @@ fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling
         domain_predicate = domain_predicate.intersect(&dp);
         let pairs_before = pairs.len();
         let live: Vec<usize> = live_keys(&domain, &deleted).map(|(row, _)| row).collect();
+        if !live.is_empty() && !dp.is_false() {
+            owned.push(dp.intersect(&Predicate::from_column_value(
+                &domain.select_indices(live.iter().copied(), live.len()),
+            )));
+        }
         for &row in &live {
             pairs.push((domain.index_at(row), offset + row));
         }
@@ -483,19 +491,6 @@ fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling
             let held = Predicate::from_column_value(
                 &domain.select_indices(live.iter().copied(), live.len()),
             );
-            // A key the arm states at its root keeps the paths beneath it complete: the merged
-            // root states the key only where every arm does, and the arm's level beneath states
-            // nothing of the key's paths on its own once a merge dropped them
-            // (`Tile::drop_covered_completion`).
-            let stated_held = dp.intersect(&held);
-            if !stated_held.is_false()
-                && let Tile::DataFunction {
-                    domain_predicate: beneath,
-                    ..
-                } = &mut codomain
-            {
-                *beneath = beneath.union(&stated_held.descend(1));
-            }
             codomain.map_level_predicates(&mut |depth, stated| {
                 stated.intersect(&Predicate::True.qualified_by(&held, depth))
             });
@@ -540,6 +535,7 @@ fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling
             w[0].0
         );
     }
+    let domain_predicate = domain_predicate.union(&Predicate::union_all(owned));
     let keys: Vec<Value> = pairs.iter().map(|(k, _)| k.clone()).collect();
     let picked: Vec<usize> = pairs.iter().map(|(_, row)| *row).collect();
     let codomain = match codomains {
@@ -2272,10 +2268,10 @@ mod tests {
         );
     }
 
-    /// A key its arm states at the root keeps every path beneath it complete in the merge,
-    /// although the arm's level beneath states nothing of its own (a merge drops a statement
-    /// beneath a path an enclosing level states) and the merged root does not state the key
-    /// while a sibling arm is open.
+    /// A key one arm holds and states is complete in the merge, with every path beneath it,
+    /// while a sibling arm is open: the arms are disjoint, so no sibling can add to it. The arm's
+    /// level beneath states nothing of its own (a merge drops a statement beneath a path an
+    /// enclosing level states).
     #[test]
     fn flat_merge_keeps_the_paths_beneath_a_key_its_arm_states() {
         use bit_set::BitSet;
@@ -2301,6 +2297,11 @@ mod tests {
             &uint(),
             &Tiling::data_function(uint(), Tiling::cells(uint())),
         );
+        assert!(
+            merged.level_statement().contains(&Value::UInt(0)),
+            "key 0 is arm A's alone, so A's statement of it is the merged one: {merged:?}"
+        );
+        assert_eq!(merged.unstated_complete_paths(), None, "{merged:?}");
         let beneath = merged.completion_at(CurryLevel::new(1));
         assert!(
             beneath.contains_path(&[Value::UInt(0), Value::UInt(7)])
@@ -2681,8 +2682,8 @@ mod projection_tests {
     }
 
     /// One pull of `0..=7` while the odd arm has decided only `0..=3`. The merge answers what
-    /// both arms hold and states completeness for `0..=3` alone, so the consumer can tell that
-    /// `4..=7` is still open. The odd arm then grows over the rest, and the same ask answers the
+    /// both arms hold and states completeness for `0..=3` and the even arm's `4` and `6`, so the
+    /// consumer can tell that `5` and `7` are still open. The odd arm then grows over the rest, and the same ask answers the
     /// whole range: the rows the arm held back appear in the second answer.
     #[test]
     fn an_arm_that_grows_after_the_ask_is_merged_on_the_next_pull() {
@@ -2714,9 +2715,14 @@ mod projection_tests {
         else {
             panic!("a collection, got {first:?}")
         };
+        // The odd arm's decided prefix, and the keys the even arm holds: the arms are disjoint,
+        // so the odd arm can add nothing at an even key. `5` and `7` stay open.
         assert_eq!(
-            *domain_predicate, through_3,
-            "only the odd arm's decided prefix is complete"
+            *domain_predicate,
+            through_3
+                .union(&Predicate::point(Value::UInt(4)))
+                .union(&Predicate::point(Value::UInt(6))),
+            "the odd arm's decided prefix, and the keys the even arm holds"
         );
 
         *odd_cell.write().unwrap_or_else(PoisonError::into_inner) =

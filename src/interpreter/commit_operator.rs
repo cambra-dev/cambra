@@ -6444,7 +6444,8 @@ impl InductionDriverProducer {
             // The rows of one level the source will gain no more items beneath — one of the
             // two halves of a row being answerable as a whole, `rows_folded_at` below being
             // the other. Read at the level itself: a standing level's rows are not the level
-            // beneath's, and each level's completion is its own statement.
+            // beneath's. The level is read through the levels above it (`Tile::completion_at`),
+            // because a merge drops a statement beneath a path an enclosing level states.
             for level in 0..state.source_producer.tiling().levels() {
                 let level_at = CurryLevel::new(level);
                 if let Tile::DataFunction { .. } = src.values_at(level_at) {

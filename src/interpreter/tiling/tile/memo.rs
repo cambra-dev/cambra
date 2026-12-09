@@ -153,7 +153,7 @@ impl Tile {
         let arrived = incoming.to_guard();
         let known = self.memo_coverage_for(&arrived, tiling).union(released);
         let nested = nested_answer(&incoming, &arrived, projection);
-        self.merge_unlifted(incoming);
+        self.merge_without_stating_rows(incoming);
         if let Some(nested) = nested {
             nested.merge_into(self, tiling);
         }
@@ -1922,7 +1922,7 @@ mod tests {
         let mut reference = cache.clone();
         // `insert_memo_items` places items as a merge does; stating the rows they complete is the
         // append's step after it, which this test does not take.
-        reference.merge_unlifted(batch.clone());
+        reference.merge_without_stating_rows(batch.clone());
         assert!(
             cache
                 .insert_memo_items(&mut batch, &histories(), &customers_tiling(integer()))
@@ -1951,7 +1951,7 @@ mod tests {
             unreachable!()
         };
         *domain_predicate = Predicate::qualified(Predicate::point(Value::UInt(9)), Predicate::True);
-        reference.merge_unlifted(close.clone());
+        reference.merge_without_stating_rows(close.clone());
         assert!(
             cache
                 .insert_memo_items(&mut close, &histories(), &customers_tiling(integer()))
