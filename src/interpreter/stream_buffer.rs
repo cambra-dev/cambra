@@ -384,6 +384,21 @@ mod tests {
         assert!(buf.buffer.is_empty());
     }
 
+    /// A producer whose release names every index, indices not yet buffered
+    /// included, does not close the buffer while another producer holds indices
+    /// back. A value pushed afterwards stays for that producer.
+    #[test]
+    fn a_universal_release_waits_for_the_other_producers() {
+        let mut buf = buffer_with(4);
+        buf.release("iter", Predicate::False);
+        buf.release("map", Predicate::True);
+        assert_eq!(buf.start_idx, 0, "`iter` has released nothing");
+        assert_eq!(buf.buffer.len(), 4);
+
+        buf.push(SmolStr::new("e4"));
+        assert!(buf.get_opt(4).is_some(), "index 4 stays for `iter`");
+    }
+
     /// A universal release frees the buffer rather than only marking the source
     /// closed, and a value pushed afterwards is not retained either.
     #[test]
