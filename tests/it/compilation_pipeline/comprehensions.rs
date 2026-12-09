@@ -2128,3 +2128,35 @@ fn a_bound_fused_product_is_read_by_field() {
         Tile::Scalar(ColumnValue::Ints(vec![21])),
     );
 }
+
+/// A correlated inner comprehension whose body reads fields of the outer row pairs its values
+/// with those fields alone: the strength takes the path its body reads, or the `zip` of the paths
+/// (`src/ccl/design/optimization.md`, "A strength pairs only what its body reads").
+#[rstest]
+#[case::one_path(
+    "sum([sum([x + r.a.b for x in [10, 20]]) for r in ROWS])",
+    66,
+    ", .a ≫ .b) ▷ strength_over"
+)]
+#[case::two_paths(
+    "sum([sum([x * r.a.b * r.d for x in [10, 20]]) for r in ROWS])",
+    240,
+    ", (.a ≫ .b, .d) ▷ zip) ▷ strength_over"
+)]
+fn a_strength_pairs_the_fields_its_body_reads(
+    #[case] code: &str,
+    #[case] total: i64,
+    #[case] paired: &str,
+) {
+    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    use cambra::interpreter::Consumer;
+    let code = code.replace("ROWS", "[(a=(b=1, c=5), d=2), (a=(b=2, c=6), d=3)]");
+    check_scalar(&code, Value::Int(total));
+    let program = LoadedProgram::test(&code);
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let compiled = compile_program(&mut GlobalContext::default(), &program, consumer)
+        .unwrap_or_render(&program);
+    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    assert!(planned.contains(paired), "{code}: {planned}");
+}

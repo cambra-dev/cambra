@@ -449,15 +449,36 @@ pub(crate) fn zip_pair(f: Expr, g: Expr, fun_kind: &FunKind) -> Expr {
 /// over the same keys with `(𝑥, 𝑣)` for each value `𝑣`. Where `f` is not a function to a
 /// collection the type is [`Type::Hole`].
 pub(crate) fn strength_over(f: Expr, fun_kind: &FunKind) -> Expr {
-    let result_ty = strength_over_ty(&f, fun_kind);
+    let result_ty = strength_over_ty(&f, None, fun_kind);
     let strength_ty = Type::compute_fun_or_hole(&f.ty, &result_ty);
     let strength = Expr::builtin(Builtin::StrengthOver).with_ty(strength_ty);
     Expr::apply(f, strength).with_ty(result_ty)
 }
 
+/// Build `(f, p) ▷ strength_over` ([`Builtin::StrengthOver`]): each input's `p`-part beside each
+/// value of the collection `f` gives for it, under that value's key. The result's type is
+/// [`strength_over`]'s with `p`'s codomain paired in place of the input.
+pub(crate) fn strength_over_part(f: Expr, p: Expr, fun_kind: &FunKind) -> Expr {
+    debug_assert_eq!(
+        f.ty.domain(),
+        p.ty.domain(),
+        "a strength's part reads the input its collection does"
+    );
+    let paired =
+        p.ty.codomain()
+            .expect("the part a strength pairs is a function");
+    let result_ty = strength_over_ty(&f, Some(paired), fun_kind);
+    let operands_ty = Type::Tuple(vec![f.ty.clone(), p.ty.clone()]);
+    let operands = Expr::tuple(vec![f, p]).with_ty(operands_ty);
+    let strength_ty = Type::fun(operands.ty.clone(), result_ty.clone());
+    let strength = Expr::builtin(Builtin::StrengthOver).with_ty(strength_ty);
+    Expr::apply(operands, strength).with_ty(result_ty)
+}
+
 /// The type of [`strength_over`]: `f`'s function type with the collection its codomain names
-/// replaced by the same collection holding `(𝐴, 𝑣)` for each value `𝑣`.
-fn strength_over_ty(f: &Expr, fun_kind: &FunKind) -> Type {
+/// replaced by the same collection holding `(𝑃, 𝑣)` for each value `𝑣`, where `𝑃` is `paired`,
+/// or `f`'s domain `𝐴` without one.
+fn strength_over_ty(f: &Expr, paired: Option<Type>, fun_kind: &FunKind) -> Type {
     let Type::Fun {
         binder,
         domain,
@@ -470,11 +491,8 @@ fn strength_over_ty(f: &Expr, fun_kind: &FunKind) -> Type {
     let (Some(keys), Some(values)) = (codomain.domain(), codomain.codomain()) else {
         return Type::Hole;
     };
-    let strengthened = Type::fun_like(
-        codomain,
-        keys.clone(),
-        Type::Tuple(vec![(**domain).clone(), values.clone()]),
-    );
+    let paired = paired.unwrap_or_else(|| (**domain).clone());
+    let strengthened = Type::fun_like(codomain, keys.clone(), Type::Tuple(vec![paired, values]));
     Type::Fun {
         binder: binder.clone(),
         fun_kind: fun_kind.clone(),

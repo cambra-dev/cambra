@@ -168,8 +168,9 @@ pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result
     // Projection pruning runs on the planned program, after the final `simplify`
     // ([`PlanningPhase::Cleanup`]). Every phase matches a source in the shape it has when the
     // source is read whole, and pruning retypes the source from the record to the leaves its
-    // chain reads. It follows the point-free chain heads planning leaves, so it needs the
-    // identities and nested compositions the last `simplify` removes.
+    // chain reads, and pairs each strength with only what its mapped body reads. It follows the
+    // point-free chain heads planning leaves, so it needs the identities and nested compositions
+    // the last `simplify` removes.
     projection_pruning::run(&mut expr);
     Ok(expr)
 }

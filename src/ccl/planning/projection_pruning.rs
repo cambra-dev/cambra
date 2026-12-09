@@ -20,11 +20,18 @@
 //! The paths of the node depend only on which leaves the head reads. They are sorted, so
 //! `b.2 - b.0` and `b.0 + b.2` give the same `source(𝑆, [0, 2])`. No path lies inside another:
 //! where the head reads `.1` whole and `.1 ≫ .0`, the source reads `[1]` and the longer read
-//! becomes `.𝑘 ≫ .0` on the leaf. A path goes through tuples and records only; the step that
-//! crosses anything else stays in the head.
+//! becomes `.𝑘 ≫ .0` on the leaf. A path goes through tuples, records and dependent tuples only,
+//! and ends before a projection whose type is dependent; the step that crosses anything else
+//! stays in the head.
 //!
 //! A head that is the projection itself, or a zip of the projections `.0 … .𝑛−1` in order, is
 //! the identity on what the source now yields, and the pass drops it.
+//!
+//! A strength is pruned the same way. Its paired value is the source, and the body its `map`
+//! applies is the head, reading the paired value as the first component of each row:
+//! `𝐹 ▷ strength_over ≫ 𝑏 ▷ map` becomes `(𝐹, 𝑝) ▷ strength_over ≫ 𝑏′ ▷ map`, where `𝑝` is
+//! the paths `𝑏` reads after `.0` (`src/ccl/design/optimization.md`, "A strength pairs only
+//! what its body reads").
 //!
 //! It runs on the planned, point-free tree, where the head of the chain is built from a few
 //! shapes: a projection, a composition (whose leading projections are a path and whose first
@@ -35,13 +42,25 @@
 use crate::ccl::Duplicate;
 use crate::ccl::ccl_utils::{apply_primitive, is_builtin};
 use crate::ccl::infer::solver::Closed;
-use crate::ccl::lambda_elim::id;
+use crate::ccl::lambda_elim::{id, strength_over_part};
 use crate::ccl::planning::{replace_constant_domain_type, set_domain_ty};
 use crate::ccl::provenance;
+use crate::ccl::subst::open_codomain;
+use crate::ccl::ty::FunKind;
 use crate::ccl::{Builtin, Expr, ProjKey, Type, TypedExprNode};
 
 /// One projection step of a path: its key, and the type of what it yields.
 type Step = (ProjKey, Type);
+
+/// Where a function's reads of a producer's values start.
+#[derive(Clone, Copy)]
+enum Reach {
+    /// The function takes the value itself: the head of a source's chain.
+    Whole,
+    /// The function takes a pair whose first component is the value, and whose second it may
+    /// read but nothing prunes: the body a strength's `map` applies, `(𝑥, 𝑣)`.
+    First,
+}
 
 /// The leaves a source is pruned to, and the value the source then yields.
 struct Plan {
@@ -125,7 +144,10 @@ fn prune_source_projections(elts: &mut Vec<Expr>) {
         let (source, head) = (&mut before[i], &mut after[0]);
         let drop_head = match prune(source, head) {
             Some(plan) => is_identity(head, &plan),
-            None => false,
+            None => {
+                pair_strength_part(source, head);
+                false
+            }
         };
         if drop_head {
             elts.remove(i + 1);
@@ -141,7 +163,7 @@ fn prune(source: &mut Expr, head: &mut Expr) -> Option<Plan> {
         return None;
     }
     let mut reads = Vec::new();
-    if !collect_reads(head, &mut reads) || reads.is_empty() {
+    if !collect_reads(head, Reach::Whole, &mut reads) || reads.is_empty() {
         return None;
     }
     let plan = Plan::serving(&reads)?;
@@ -150,7 +172,8 @@ fn prune(source: &mut Expr, head: &mut Expr) -> Option<Plan> {
     if ty.is_unresolved() {
         return None;
     }
-    retarget(head, &plan);
+    let value = plan.value.clone();
+    retarget(head, &plan, Reach::Whole, &value);
     if let TypedExprNode::Source(_, paths) = &mut source.node {
         paths.clone_from(&plan.paths);
     }
@@ -158,14 +181,136 @@ fn prune(source: &mut Expr, head: &mut Expr) -> Option<Plan> {
     Some(plan)
 }
 
-/// Does the projection `proj` read a tuple or a record, the only values a path goes through?
-fn reads_a_product(proj: &Expr) -> bool {
-    proj.ty
-        .domain()
-        .is_some_and(|d| matches!(d.peel_refinements(), Type::Tuple(_) | Type::Record(_)))
+/// Pair a strength with only the part of its paired value that the `map` after it reads:
+/// `𝐹 ▷ strength_over ≫ 𝑏 ▷ map  ⟹  (𝐹, 𝑝) ▷ strength_over ≫ 𝑏′ ▷ map`, where `𝑝` is the
+/// path `𝑏` reads after `.0`, or the `zip` of the paths it reads, and `𝑏′` reads `.0`, or
+/// `.0 ≫ .𝑖`, in their place (`src/ccl/design/optimization.md`, "A strength pairs only what its
+/// body reads").
+///
+/// The strength is natural in the value it pairs, so selecting `𝑝` of each row's paired value
+/// after pairing is selecting it before.
+fn pair_strength_part(strength: &mut Expr, map: &mut Expr) {
+    let TypedExprNode::Apply {
+        argument: source,
+        function,
+    } = &strength.node
+    else {
+        return;
+    };
+    // A strength that already has a part pairs a tuple of operands.
+    if !is_builtin(function, Builtin::StrengthOver)
+        || matches!(source.node, TypedExprNode::Tuple(_))
+    {
+        return;
+    }
+    let TypedExprNode::Apply {
+        argument: body,
+        function,
+    } = &map.node
+    else {
+        return;
+    };
+    let opened = crate::ccl::generalize::opened(&body.ty);
+    if !is_builtin(function, Builtin::Map)
+        || !std::ptr::eq(opened, &body.ty)
+        || crate::ccl::subst::is_dependent(opened)
+    {
+        return;
+    }
+    let Some(Type::Tuple(pair)) = body.ty.domain().map(|d| d.peel_refinements().clone()) else {
+        return;
+    };
+    let [enclosing, value] = pair.as_slice() else {
+        return;
+    };
+    let mut reads = Vec::new();
+    if !collect_reads(body, Reach::First, &mut reads) || reads.is_empty() {
+        return;
+    }
+    let Some(plan) = Plan::serving(&reads) else {
+        return;
+    };
+    let Some(map_codomain) = map.ty.codomain() else {
+        return;
+    };
+    // Each kept path as projections of the enclosing value, typed by the steps of a read it
+    // serves.
+    let path_of = |kept: &[ProjKey]| {
+        // The first read of exactly this path, the one `Plan::serving` takes the leaf from.
+        let steps = reads
+            .iter()
+            .find(|read| keys_of(read) == kept)
+            .expect("a kept path is a path some read reads");
+        let mut domain = enclosing.clone();
+        let projections: Vec<Expr> = steps[..kept.len()]
+            .iter()
+            .map(|(key, yields)| {
+                let projection = Expr::new(TypedExprNode::Proj(key.clone()))
+                    .with_ty(Type::fun(domain.clone(), yields.clone()));
+                domain = yields.clone();
+                projection
+            })
+            .collect();
+        match <[Expr; 1]>::try_from(projections) {
+            Ok([only]) => only,
+            Err(projections) => {
+                Expr::compose(projections).with_ty(Type::fun(enclosing.clone(), domain))
+            }
+        }
+    };
+    let part = match plan.paths.as_slice() {
+        [only] => path_of(only),
+        kept => {
+            let parts: Vec<Expr> = kept.iter().map(|path| path_of(path)).collect();
+            let parts_ty = Type::Tuple(parts.iter().map(|part| part.ty.clone()).collect());
+            apply_primitive(
+                Expr::tuple(parts).with_ty(parts_ty),
+                Builtin::Zip,
+                Type::fun(enclosing.clone(), plan.value.clone()),
+            )
+        }
+    };
+    let fun_kind = strength.ty.fun_kind().cloned().unwrap_or(FunKind::Compute);
+    let paired = strength_over_part(source.as_ref().duplicate(), part, &fun_kind);
+    let Some(collection) = paired.ty.codomain() else {
+        return;
+    };
+    let Some(row) = collection
+        .codomain()
+        .map(|row| row.peel_refinements().clone())
+    else {
+        return;
+    };
+    debug_assert!(
+        matches!(&row, Type::Tuple(parts) if parts.len() == 2
+            && parts[0] == plan.value && parts[1] == *value),
+        "a strength with a part pairs what the part yields with each value: {row}"
+    );
+    let mut body = body.as_ref().duplicate();
+    retarget(&mut body, &plan, Reach::First, &row);
+    debug_assert_eq!(
+        body.ty.domain().as_ref(),
+        Some(&row),
+        "a retargeted body takes the row the strength now pairs"
+    );
+    let strengthened = open_codomain(&paired.ty, &collection);
+    *map = apply_primitive(body, Builtin::Map, Type::fun(strengthened, map_codomain));
+    *strength = paired;
 }
 
-/// The projection steps at the front of `elts`, while each reads a tuple or a record.
+/// Does the projection `proj` read a tuple, a record or a dependent tuple, the only values a
+/// path goes through, at a component whose type names no other? A dependent projection's
+/// codomain reads its input, which a pruned value's type would leave unbound.
+fn reads_a_product(proj: &Expr) -> bool {
+    proj.ty.domain().is_some_and(|d| {
+        matches!(
+            d.peel_refinements(),
+            Type::Tuple(_) | Type::Record(_) | Type::DepTuple(..)
+        )
+    }) && !crate::ccl::subst::is_dependent(crate::ccl::generalize::opened(&proj.ty))
+}
+
+/// The projection steps at the front of `elts`, while each reads a product ([`reads_a_product`]).
 fn leading_path(elts: &[Expr]) -> Vec<Step> {
     elts.iter()
         .map_while(|e| match &e.node {
@@ -176,77 +321,135 @@ fn leading_path(elts: &[Expr]) -> Vec<Step> {
 }
 
 /// Collect the leaves the function `e` reads off its input, each as the path of projections
-/// that reaches it. `false` where `e` may read the input whole.
+/// that reaches it, from where `reach` says the reads start. `false` where `e` may read the
+/// value whole.
 ///
 /// A literal and a `const` ignore their input, and the argument of a `const` is a closed value
 /// whose own projections are not reads of the input.
-fn collect_reads(e: &Expr, reads: &mut Vec<Vec<Step>>) -> bool {
+fn collect_reads(e: &Expr, reach: Reach, reads: &mut Vec<Vec<Step>>) -> bool {
     match &e.node {
         TypedExprNode::Lit(_) => true,
-        TypedExprNode::Proj(_) => read_path(std::slice::from_ref(e), reads),
+        TypedExprNode::Proj(_) => read_path(std::slice::from_ref(e), reach, reads),
         TypedExprNode::Compose(elts) => {
-            read_path(elts, reads)
+            read_path(elts, reach, reads)
                 || elts
                     .first()
-                    .is_some_and(|first| collect_reads(first, reads))
+                    .is_some_and(|first| collect_reads(first, reach, reads))
         }
         TypedExprNode::Apply { function, .. } if is_builtin(function, Builtin::Const) => true,
         TypedExprNode::Apply { function, argument } if is_builtin(function, Builtin::Zip) => {
-            collect_reads(argument, reads)
+            collect_reads(argument, reach, reads)
         }
-        TypedExprNode::Tuple(elts) => elts.iter().all(|elt| collect_reads(elt, reads)),
+        TypedExprNode::Tuple(elts) => elts.iter().all(|elt| collect_reads(elt, reach, reads)),
         TypedExprNode::Record(entries) => entries
             .iter()
-            .all(|entry| collect_reads(&entry.value, reads)),
+            .all(|entry| collect_reads(&entry.value, reach, reads)),
         _ => false,
     }
 }
 
 /// Record the path at the front of `elts` as a read. `false` where there is none.
-fn read_path(elts: &[Expr], reads: &mut Vec<Vec<Step>>) -> bool {
+///
+/// Under [`Reach::First`] the read is the path after a leading `.0`, a `.0` alone reads the
+/// value whole, and a path starting with `.1` reads the second component, which is no read of
+/// the value.
+fn read_path(elts: &[Expr], reach: Reach, reads: &mut Vec<Vec<Step>>) -> bool {
     let path = leading_path(elts);
-    if path.is_empty() {
+    let read = match reach {
+        Reach::Whole => path,
+        Reach::First => match path.split_first() {
+            Some(((ProjKey::Index(0), _), rest)) => rest.to_vec(),
+            Some(((ProjKey::Index(1), _), _)) => return true,
+            _ => return false,
+        },
+    };
+    if read.is_empty() {
         return false;
     }
-    reads.push(path);
+    reads.push(read);
     true
 }
 
-/// Retarget the head `e`, a function of the record, to a function of what the source now
-/// yields: each path it reads becomes the step to that leaf's position, followed by the steps
-/// of the read that lie beyond the kept path.
-fn retarget(e: &mut Expr, plan: &Plan) {
-    let value = &plan.value;
+/// Retarget the function `e` to take `input`, what its input now is: each path it reads becomes
+/// the step to that leaf's position, followed by the steps of the read that lie beyond the kept
+/// path. Under [`Reach::First`] the step follows the leading `.0`, and a read of `.1` only
+/// takes the new input.
+fn retarget(e: &mut Expr, plan: &Plan, reach: Reach, input: &Type) {
     match &mut e.node {
         // Ignores its input, so nothing to retarget.
         TypedExprNode::Lit(_) => {}
         TypedExprNode::Proj(_) => {
             let path = leading_path(std::slice::from_ref(e));
-            let position = plan.position_of(&keys_of(&path));
-            *e = plan.step(position, path[0].1.clone());
+            match reach {
+                Reach::Whole => {
+                    let position = plan.position_of(&keys_of(&path));
+                    *e = plan.step(position, path[0].1.clone());
+                }
+                Reach::First => {
+                    debug_assert!(
+                        matches!(path[0].0, ProjKey::Index(1)),
+                        "collect_reads admits a lone projection of the pair only at `.1`"
+                    );
+                    set_domain_ty(&mut e.ty, input);
+                }
+            }
         }
         TypedExprNode::Compose(elts) => {
-            set_domain_ty(&mut e.ty, value);
+            set_domain_ty(&mut e.ty, input);
             let path = leading_path(elts);
-            if path.is_empty() {
+            let (head, read) = match reach {
+                Reach::Whole => (0, path.as_slice()),
+                Reach::First => match path.first() {
+                    Some((ProjKey::Index(0), _)) => (1, &path[1..]),
+                    Some((ProjKey::Index(1), _)) => {
+                        set_domain_ty(&mut elts[0].ty, input);
+                        return;
+                    }
+                    _ => (0, &path[..0]),
+                },
+            };
+            if read.is_empty() {
                 if let Some(first) = elts.first_mut() {
-                    retarget(first, plan);
+                    retarget(first, plan, reach, input);
                 }
                 return;
             }
-            let position = plan.position_of(&keys_of(&path));
+            let position = plan.position_of(&keys_of(read));
             let kept = plan.paths[position].len();
-            let step = plan.step(position, path[kept - 1].1.clone());
-            elts.splice(..kept, [step]);
+            let step = plan.step(position, read[kept - 1].1.clone());
+            let replacement = match reach {
+                Reach::Whole => vec![step],
+                // The first component is now what the part yields, under the function kind of
+                // the `.0` it replaces; the step to the leaf's position follows it, where the part
+                // yields several leaves.
+                Reach::First => {
+                    let first = Expr::proj_index(0).with_ty(Type::fun_like(
+                        &elts[0].ty,
+                        input.clone(),
+                        plan.value.clone(),
+                    ));
+                    match plan.paths.len() {
+                        1 => vec![first],
+                        _ => vec![first, step],
+                    }
+                }
+            };
+            elts.splice(..head + kept, replacement);
             if elts.len() > 1 && is_builtin(&elts[0], Builtin::Id) {
                 elts.remove(0);
             }
             if elts.len() == 1 {
+                // Under `Reach::First` the lone element stands for the whole read, whose slot in
+                // an enclosing tuple or record is typed by the chain's own type.
+                let chain_ty = e.ty.clone();
                 *e = elts.remove(0);
+                if let Reach::First = reach {
+                    e.ty = chain_ty;
+                }
             }
         }
         TypedExprNode::Apply { function, .. } if is_builtin(function, Builtin::Const) => {
-            replace_constant_domain_type(e, value);
+            replace_constant_domain_type(e, input);
         }
         TypedExprNode::Apply { function, argument } => {
             debug_assert!(
@@ -254,8 +457,8 @@ fn retarget(e: &mut Expr, plan: &Plan) {
                 "collect_reads admitted a zip"
             );
             let mut output = e.ty.clone();
-            set_domain_ty(&mut output, value);
-            retarget(argument, plan);
+            set_domain_ty(&mut output, input);
+            retarget(argument, plan, reach, input);
             *e = apply_primitive(argument.as_ref().duplicate(), Builtin::Zip, output);
         }
         TypedExprNode::Tuple(elts) => {
@@ -264,11 +467,11 @@ fn retarget(e: &mut Expr, plan: &Plan) {
                     .iter_mut()
                     .filter(|ty| matches!(crate::ccl::generalize::opened(ty), Type::Fun { .. }))
                 {
-                    set_domain_ty(ty, value);
+                    set_domain_ty(ty, input);
                 }
             }
             for elt in elts {
-                retarget(elt, plan);
+                retarget(elt, plan, reach, input);
             }
         }
         TypedExprNode::Record(entries) => {
@@ -276,11 +479,11 @@ fn retarget(e: &mut Expr, plan: &Plan) {
                 for (_, ty) in tys.iter_mut().filter(|(_, ty)| {
                     matches!(crate::ccl::generalize::opened(ty), Type::Fun { .. })
                 }) {
-                    set_domain_ty(ty, value);
+                    set_domain_ty(ty, input);
                 }
             }
             for entry in entries {
-                retarget(&mut entry.value, plan);
+                retarget(&mut entry.value, plan, reach, input);
             }
         }
         other => unreachable!("collect_reads admitted {other:?}"),
@@ -641,6 +844,41 @@ mod tests {
         );
     }
 
+    /// A dependent projection names its input in its type, which no pruned value can stand
+    /// for, so a head reading one keeps its source whole.
+    #[test]
+    fn a_dependent_projection_keeps_the_source_whole() {
+        let t = crate::ccl::Name::fresh("t");
+        let dependent = Type::Fun {
+            binder: crate::ccl::FunBinder::Whole(t.clone()),
+            fun_kind: FunKind::Compute,
+            domain: Box::new(pair_ty()),
+            codomain: Box::new(Type::refined_one(
+                int_ty(),
+                crate::ccl::Refinement::born(std::rc::Rc::new(Expr::var(t))),
+            )),
+            capabilities: crate::ccl::capabilities::Capabilities::none(),
+        };
+        let term = compose(vec![source(vec![], pair_ty()), {
+            let arms = vec![
+                project(0, pair_ty()),
+                Expr::proj_index(1).with_ty(dependent),
+            ];
+            let arms_ty = Type::Tuple(arms.iter().map(|arm| arm.ty.clone()).collect());
+            let yields = Type::Tuple(
+                arms.iter()
+                    .map(|arm| arm.ty.codomain().expect("a function"))
+                    .collect(),
+            );
+            apply_primitive(
+                Expr::tuple(arms).with_ty(arms_ty),
+                Builtin::Zip,
+                fun_ty(pair_ty(), yields),
+            )
+        }]);
+        assert_eq!(pruned(term.duplicate()), term);
+    }
+
     /// A record of functions of the record, as `(x=b.1, y=b.3)` plans, is read through to its
     /// projections.
     #[test]
@@ -682,6 +920,7 @@ mod tests {
         let mut reads = Vec::new();
         assert!(collect_reads(
             &Expr::lit(Lit::Int(7)).with_ty(int_ty()),
+            Reach::Whole,
             &mut reads
         ));
 
@@ -696,7 +935,7 @@ mod tests {
             Expr::builtin(Builtin::Const).with_ty(fun_ty(int_ty(), fun_ty(record_ty(), int_ty()))),
         )
         .with_ty(fun_ty(record_ty(), int_ty()));
-        assert!(collect_reads(&constant, &mut reads));
+        assert!(collect_reads(&constant, Reach::Whole, &mut reads));
         assert!(
             reads.is_empty(),
             "no field of the record is read: {reads:?}"
@@ -725,5 +964,413 @@ mod tests {
         ]);
         let want = compose(vec![keys(), source(vec![vec![1]], int_ty()), double()]);
         assert_eq!(pruned(term), want);
+    }
+}
+
+#[cfg(test)]
+mod strength_part_tests {
+    use super::*;
+    use crate::ccl::RecordEntry;
+    use crate::ccl::lambda_elim::strength_over;
+    use crate::ccl::planning::test_helpers::{data_fun_ty, fun_ty, int_ty, tuple_ty};
+    use crate::ccl::{Label, Lit, Name};
+
+    /// One read a strength's mapped body makes of its row `(𝑥, 𝑣)`.
+    #[derive(Clone, Copy, Debug)]
+    enum Read {
+        /// A path of `𝑥` after `.0`.
+        Path(&'static [usize]),
+        /// `𝑣`, `.1`.
+        Value,
+        /// A path of `𝑥`, then `neg`.
+        PathThenNeg(&'static [usize]),
+        /// `𝑣`, then `neg`.
+        ValueThenNeg,
+        /// `(path, .1) ▷ zip ≫ add`: a zip inside the body's zip.
+        PathPlusValue(&'static [usize]),
+    }
+
+    fn pair_ty() -> Type {
+        tuple_ty(vec![int_ty(), int_ty()])
+    }
+
+    /// The enclosing value `((Int, Int), (Int, Int), 0..3 ⤇ Int)`: two pairs to read paths of,
+    /// and the collection the strength iterates.
+    fn enclosing() -> Type {
+        tuple_ty(vec![
+            pair_ty(),
+            pair_ty(),
+            data_fun_ty(Type::UIntRange(3), int_ty()),
+        ])
+    }
+
+    /// The row the body takes: the enclosing value and one value of the collection.
+    fn row() -> Type {
+        tuple_ty(vec![enclosing(), int_ty()])
+    }
+
+    /// The type a path of the enclosing value reaches.
+    fn reached(path: &[usize]) -> Type {
+        match path.len() {
+            1 => pair_ty(),
+            _ => int_ty(),
+        }
+    }
+
+    fn neg() -> Expr {
+        Expr::builtin(Builtin::Neg).with_ty(fun_ty(int_ty(), int_ty()))
+    }
+
+    /// `read` as a function of the row.
+    fn arm(read: Read) -> Expr {
+        let then_neg =
+            |read: Expr| Expr::compose(vec![read, neg()]).with_ty(fun_ty(row(), int_ty()));
+        match read {
+            Read::PathThenNeg(path) => then_neg(arm(Read::Path(path))),
+            Read::ValueThenNeg => then_neg(arm(Read::Value)),
+            Read::PathPlusValue(path) => {
+                let add = Expr::builtin(Builtin::BinOp(crate::ccl::BinOpKind::Arithmetic(
+                    crate::ccl::ArithmeticKind::Add,
+                )))
+                .with_ty(fun_ty(pair_ty(), int_ty()));
+                Expr::compose(vec![
+                    zip_of(vec![arm(Read::Path(path)), arm(Read::Value)]),
+                    add,
+                ])
+                .with_ty(fun_ty(row(), int_ty()))
+            }
+            Read::Value => Expr::proj_index(1).with_ty(fun_ty(row(), int_ty())),
+            Read::Path(path) => {
+                let mut domain = enclosing();
+                let mut elts = vec![Expr::proj_index(0).with_ty(fun_ty(row(), enclosing()))];
+                for (depth, &k) in path.iter().enumerate() {
+                    let yields = reached(&path[..=depth]);
+                    elts.push(Expr::proj_index(k).with_ty(fun_ty(domain, yields.clone())));
+                    domain = yields;
+                }
+                Expr::compose(elts).with_ty(fun_ty(row(), reached(path)))
+            }
+        }
+    }
+
+    /// `(𝑓₁, …, 𝑓ₙ) ▷ zip` over the row.
+    fn zip_of(arms: Vec<Expr>) -> Expr {
+        let tys: Vec<Type> = arms.iter().map(|arm| arm.ty.clone()).collect();
+        let yields = Type::Tuple(
+            tys.iter()
+                .map(|ty| ty.codomain().expect("a function"))
+                .collect(),
+        );
+        apply_primitive(
+            Expr::tuple(arms).with_ty(Type::Tuple(tys)),
+            Builtin::Zip,
+            fun_ty(row(), yields),
+        )
+    }
+
+    /// `.2 ▷ strength_over ≫ body ▷ map` over [`enclosing`].
+    fn chain(body: Expr) -> Expr {
+        let source = Expr::proj_index(2).with_ty(fun_ty(
+            enclosing(),
+            data_fun_ty(Type::UIntRange(3), int_ty()),
+        ));
+        let strength = strength_over(source, &FunKind::Compute);
+        let strengthened = strength.ty.codomain().expect("a function");
+        let mapped = data_fun_ty(Type::UIntRange(3), body.ty.codomain().expect("a function"));
+        let map = apply_primitive(body, Builtin::Map, Type::fun(strengthened, mapped.clone()));
+        Expr::compose(vec![strength, map]).with_ty(Type::fun(enclosing(), mapped))
+    }
+
+    /// `expr` pruned, rendered, after planning's own check accepts its types.
+    fn pruned(mut expr: Expr) -> String {
+        run(&mut expr);
+        let rendered = crate::ccl::symbolic::symbolic(&expr);
+        if let Err(errors) = crate::ccl::planning::FragmentChecker::default().check(&expr) {
+            panic!("the pruned term {rendered} is ill-typed: {errors:?}");
+        }
+        rendered
+    }
+
+    /// Every order of `items`.
+    fn orders<T: Copy>(items: &[T]) -> Vec<Vec<T>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut out = Vec::new();
+        for (i, &first) in items.iter().enumerate() {
+            let mut rest = items.to_vec();
+            rest.remove(i);
+            for mut tail in orders(&rest) {
+                tail.insert(0, first);
+                out.push(tail);
+            }
+        }
+        out
+    }
+
+    /// For every order of `reads`, the body zipping them pairs `part`, and each read becomes
+    /// the expression the table gives it. The part depends only on which paths are read.
+    fn check_every_order(reads: &[(Read, &str)], part: &str) {
+        for order in orders(reads) {
+            let body = zip_of(order.iter().map(|(read, _)| arm(*read)).collect());
+            let arms: Vec<&str> = order.iter().map(|(_, want)| *want).collect();
+            assert_eq!(
+                pruned(chain(body)),
+                format!(
+                    "(.2, {part}) ▷ strength_over ≫ ({}) ▷ zip ▷ map",
+                    arms.join(", ")
+                ),
+                "reads in the order {:?}",
+                order.iter().map(|(read, _)| *read).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// Two disjoint paths and the value: the part zips the paths in path order.
+    #[test]
+    fn two_disjoint_paths_in_every_order() {
+        check_every_order(
+            &[
+                (Read::Path(&[0, 0]), ".0 ≫ .0"),
+                (Read::Path(&[1, 1]), ".0 ≫ .1"),
+                (Read::Value, ".1"),
+            ],
+            "(.0 ≫ .0, .1 ≫ .1) ▷ zip",
+        );
+    }
+
+    /// The same keys in the opposite order within a path are another path.
+    #[test]
+    fn paths_with_their_keys_swapped_in_every_order() {
+        check_every_order(
+            &[
+                (Read::Path(&[1, 0]), ".0 ≫ .1"),
+                (Read::Path(&[0, 1]), ".0 ≫ .0"),
+                (Read::Value, ".1"),
+            ],
+            "(.0 ≫ .1, .1 ≫ .0) ▷ zip",
+        );
+    }
+
+    /// Three paths of two depths: each read takes the position of its path in path order.
+    #[test]
+    fn three_paths_of_two_depths_in_every_order() {
+        check_every_order(
+            &[
+                (Read::Path(&[1]), ".0 ≫ .2"),
+                (Read::Path(&[0, 1]), ".0 ≫ .1"),
+                (Read::Path(&[0, 0]), ".0 ≫ .0"),
+                (Read::Value, ".1"),
+            ],
+            "(.0 ≫ .0, .0 ≫ .1, .1) ▷ zip",
+        );
+    }
+
+    /// A path inside another is served by the shorter one: the part pairs it alone, and the
+    /// longer read keeps its steps beyond it.
+    #[test]
+    fn a_path_inside_another_in_every_order() {
+        check_every_order(
+            &[
+                (Read::Path(&[0]), ".0"),
+                (Read::Path(&[0, 1]), ".0 ≫ .1"),
+                (Read::Value, ".1"),
+            ],
+            ".0",
+        );
+        check_every_order(
+            &[
+                (Read::Path(&[1, 0]), ".0 ≫ .0"),
+                (Read::Path(&[1]), ".0"),
+                (Read::Path(&[1, 1]), ".0 ≫ .1"),
+            ],
+            ".1",
+        );
+    }
+
+    /// A path inside one kept path, beside a disjoint one: the inner read steps to its kept
+    /// path's position and then on.
+    #[test]
+    fn a_path_inside_another_beside_a_disjoint_one_in_every_order() {
+        check_every_order(
+            &[
+                (Read::Path(&[0, 0]), ".0 ≫ .0 ≫ .0"),
+                (Read::Path(&[0]), ".0 ≫ .0"),
+                (Read::Path(&[1, 1]), ".0 ≫ .1"),
+            ],
+            "(.0, .1 ≫ .1) ▷ zip",
+        );
+    }
+
+    /// A path read twice is paired once.
+    #[test]
+    fn a_path_read_twice_in_every_order() {
+        check_every_order(
+            &[
+                (Read::Path(&[1, 0]), ".0"),
+                (Read::Path(&[1, 0]), ".0"),
+                (Read::Value, ".1"),
+            ],
+            ".1 ≫ .0",
+        );
+    }
+
+    /// A zip inside a zip is read through, in every nesting order.
+    #[test]
+    fn a_zip_inside_a_zip_in_every_order() {
+        let inner = [(Read::Path(&[0, 0]), ".0 ≫ .0"), (Read::Value, ".1")];
+        let outer = (Read::Path(&[1, 1]), ".0 ≫ .1");
+        for inner_order in orders(&inner) {
+            let inner_body = || zip_of(inner_order.iter().map(|(read, _)| arm(*read)).collect());
+            let inner_want = format!(
+                "({}) ▷ zip",
+                inner_order
+                    .iter()
+                    .map(|(_, want)| *want)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            for inner_first in [true, false] {
+                let (body, arms) = match inner_first {
+                    true => (
+                        zip_of(vec![inner_body(), arm(outer.0)]),
+                        format!("{inner_want}, {}", outer.1),
+                    ),
+                    false => (
+                        zip_of(vec![arm(outer.0), inner_body()]),
+                        format!("{}, {inner_want}", outer.1),
+                    ),
+                };
+                assert_eq!(
+                    pruned(chain(body)),
+                    format!(
+                        "(.2, (.0 ≫ .0, .1 ≫ .1) ▷ zip) ▷ strength_over ≫ ({arms}) ▷ zip ▷ map"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Reads followed by a step, and a zip inside the body's zip: each read is retargeted and
+    /// the step after it stays.
+    #[test]
+    fn reads_followed_by_steps_in_every_order() {
+        check_every_order(
+            &[
+                (Read::PathThenNeg(&[0, 1]), ".0 ≫ .0 ≫ neg"),
+                (Read::ValueThenNeg, ".1 ≫ neg"),
+                (Read::PathPlusValue(&[1, 0]), "(.0 ≫ .1, .1) ▷ zip ≫ add"),
+            ],
+            "(.0 ≫ .1, .1 ≫ .0) ▷ zip",
+        );
+    }
+
+    /// A strength inside another's body: the outer body reads its row's `.0` whole, as the
+    /// inner strength's input, so the outer strength stays whole and the inner one pairs its
+    /// part.
+    #[test]
+    fn a_strength_inside_another_pairs_only_its_own_part() {
+        let inner = chain(arm(Read::Path(&[0, 0])));
+        let inner_ty = inner.ty.codomain().expect("a function");
+        let body = Expr::compose(vec![
+            Expr::proj_index(0).with_ty(fun_ty(row(), enclosing())),
+            inner,
+        ])
+        .with_ty(fun_ty(row(), inner_ty));
+        assert_eq!(
+            pruned(chain(body)),
+            ".2 ▷ strength_over ≫ (.0 ≫ ((.2, .0 ≫ .0) ▷ strength_over ≫ .0 ▷ map)) ▷ map"
+        );
+    }
+
+    /// A single path read alone is the part, and the read becomes `.0`.
+    #[test]
+    fn a_single_path_is_the_part() {
+        let body = arm(Read::Path(&[1, 1]));
+        assert_eq!(
+            pruned(chain(body)),
+            "(.2, .1 ≫ .1) ▷ strength_over ≫ .0 ▷ map"
+        );
+    }
+
+    /// A record of reads is read through to its fields.
+    #[test]
+    fn a_record_of_reads_is_read_through() {
+        let fields: Vec<(Label, Expr)> = vec![
+            ("v".into(), arm(Read::Value)),
+            ("p".into(), arm(Read::Path(&[0, 1]))),
+        ];
+        let ty = Type::Record(
+            fields
+                .iter()
+                .map(|(name, f)| (name.clone(), f.ty.clone()))
+                .collect(),
+        );
+        let yields = Type::Record(vec![("v".into(), int_ty()), ("p".into(), int_ty())]);
+        let body = apply_primitive(
+            Expr::new(TypedExprNode::Record(RecordEntry::minted(fields))).with_ty(ty),
+            Builtin::Zip,
+            fun_ty(row(), yields),
+        );
+        assert_eq!(
+            pruned(chain(body)),
+            "(.2, .0 ≫ .1) ▷ strength_over ≫ (v: .1, p: .0) ▷ zip ▷ map"
+        );
+    }
+
+    /// A `const` arm reads nothing of the row.
+    #[test]
+    fn a_const_arm_reads_nothing() {
+        let seven = Expr::lit(Lit::Int(7)).with_ty(int_ty());
+        let constant = apply_primitive(seven, Builtin::Const, fun_ty(row(), int_ty()));
+        let body = zip_of(vec![constant, arm(Read::Path(&[0, 0]))]);
+        assert_eq!(
+            pruned(chain(body)),
+            "(.2, .0 ≫ .0) ▷ strength_over ≫ (7 ▷ const, .0) ▷ zip ▷ map"
+        );
+    }
+
+    /// A body that reads the enclosing value whole, or none of it, leaves the strength as it is.
+    #[test]
+    fn a_body_reading_the_value_whole_or_not_at_all_is_left_alone() {
+        let whole = Expr::proj_index(0).with_ty(fun_ty(row(), enclosing()));
+        for body in [
+            zip_of(vec![whole, arm(Read::Path(&[0, 0]))]),
+            arm(Read::Value),
+        ] {
+            let term = chain(body);
+            let before = crate::ccl::symbolic::symbolic(&term);
+            assert_eq!(pruned(term), before);
+        }
+    }
+
+    /// A path ends before a dependent projection, whose type names its input: the part is the
+    /// path up to it, and the dependent projection stays in the body. The hand-built dependent
+    /// type has an untyped predicate, so the term is rendered without the fragment check.
+    #[test]
+    fn a_dependent_projection_ends_the_path() {
+        let t = Name::fresh("t");
+        let dependent = Type::Fun {
+            binder: crate::ccl::FunBinder::Whole(t.clone()),
+            fun_kind: FunKind::Compute,
+            domain: Box::new(pair_ty()),
+            codomain: Box::new(Type::refined_one(
+                int_ty(),
+                crate::ccl::Refinement::born(std::rc::Rc::new(Expr::var(t))),
+            )),
+            capabilities: crate::ccl::capabilities::Capabilities::none(),
+        };
+        let read = Expr::compose(vec![
+            Expr::proj_index(0).with_ty(fun_ty(row(), enclosing())),
+            Expr::proj_index(0).with_ty(fun_ty(enclosing(), pair_ty())),
+            Expr::proj_index(1).with_ty(dependent),
+        ])
+        .with_ty(fun_ty(row(), int_ty()));
+        let mut term = chain(read);
+        run(&mut term);
+        assert_eq!(
+            crate::ccl::symbolic::symbolic(&term),
+            "(.2, .0) ▷ strength_over ≫ (.0 ≫ .1) ▷ map"
+        );
     }
 }
