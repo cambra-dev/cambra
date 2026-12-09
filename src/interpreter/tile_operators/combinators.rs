@@ -2767,6 +2767,27 @@ mod tests {
         assert!(!stated.contains(&Value::UInt(2)));
     }
 
+    /// State at level 1 every key beneath `row` but `withheld`: what a filter keeps stated
+    /// beneath a row the input stated complete while some of its entries wait.
+    fn state_beneath(tile: &mut Tile, row: u64, withheld: &[u64]) {
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = tile.values_at_mut(CurryLevel::new(1))
+        else {
+            unreachable!("a level beneath the rows")
+        };
+        let waiting = Predicate::union_all(
+            withheld
+                .iter()
+                .map(|&key| Predicate::point(Value::UInt(key)))
+                .collect(),
+        );
+        *domain_predicate = Predicate::qualified(
+            Predicate::point(Value::UInt(row)),
+            Predicate::True.minus(&waiting),
+        );
+    }
+
     #[test]
     fn a_filter_withholds_the_rows_its_predicate_has_not_answered() {
         let rows = |codomain: Tile, complete: Predicate| {
@@ -2786,16 +2807,17 @@ mod tests {
             Predicate::True,
         );
         let unanswered = Predicate::flatten_or(vec![Predicate::exactly(&[Value::UInt(3)])]);
-        assert_eq!(
-            filter(input, 2),
-            // The filter narrows both levels' statements, which states their keys do not follow.
-            rows(
-                level(&[0, 1, 2], &[10, 30], uints(&[100, 400])),
-                Predicate::True.minus(&unanswered),
-            )
-            .with_keys_follow(CurryLevel::new(0), KeysFollow::DoesNot)
-            .with_keys_follow(CurryLevel::new(1), KeysFollow::DoesNot),
-        );
+        // The filter narrows both levels' statements, which states their keys do not follow.
+        // Row 3 stays open while its entries wait, and the keys the input never held beneath
+        // it stay decided absent: the outer level stated them, and the level beneath takes them.
+        let mut expected = rows(
+            level(&[0, 1, 2], &[10, 30], uints(&[100, 400])),
+            Predicate::True.minus(&unanswered),
+        )
+        .with_keys_follow(CurryLevel::new(0), KeysFollow::DoesNot)
+        .with_keys_follow(CurryLevel::new(1), KeysFollow::DoesNot);
+        state_beneath(&mut expected, 3, &[10, 40]);
+        assert_eq!(filter(input, 2), expected);
     }
 
     /// A predicate a row ahead of the input, over a product: both sides hold four entries
@@ -2830,17 +2852,17 @@ mod tests {
             level(&[0, 2], &[10, 20, 10, 20], uints(&[100, 200, 300, 400])),
         );
         let row_1 = Predicate::flatten_or(vec![Predicate::exactly(&[Value::UInt(1)])]);
-        assert_eq!(
-            filter_by(predicate, input, 2),
-            Tile::data_function(
-                uints(&[1, 2]),
-                Box::new(level(&[0, 0], &[10], uints(&[300]))),
-                Predicate::True.minus(&row_1),
-                BitSet::new(),
-            )
-            .with_keys_follow(CurryLevel::new(0), KeysFollow::DoesNot)
-            .with_keys_follow(CurryLevel::new(1), KeysFollow::DoesNot),
-        );
+        let mut expected = Tile::data_function(
+            uints(&[1, 2]),
+            Box::new(level(&[0, 0], &[10], uints(&[300]))),
+            Predicate::True.minus(&row_1),
+            BitSet::new(),
+        )
+        .with_keys_follow(CurryLevel::new(0), KeysFollow::DoesNot)
+        .with_keys_follow(CurryLevel::new(1), KeysFollow::DoesNot);
+        // Row 1 waits for its entries; the keys beneath it the input never held stay absent.
+        state_beneath(&mut expected, 1, &[10, 20]);
+        assert_eq!(filter_by(predicate, input, 2), expected);
     }
 
     /// An inner level that states its own completeness stops stating the paths of the entries
