@@ -505,9 +505,10 @@ impl MapResultProducer {
         let mut function_tile = self.function.get(function_guard);
         function_tile.compact();
         // The keys the function has settled: the keys it states complete, absent ones included,
-        // and the held keys whose values are complete (`Tile::complete_keys`). A held value can
-        // be complete without its key being stated: a held scalar, or a value whose parts
-        // arrived in separate deliveries, none of which states the key.
+        // and the held keys whose values are complete by their own shape (`Tile::complete_keys`).
+        // A held scalar can be complete without its key being stated. A held value holding a
+        // collection is stated once complete (`src/interpreter/design-operators.md`, "The
+        // completeness contract").
         let answered = match &function_tile {
             Tile::DataFunction { .. } => function_tile.complete_key_set(),
             _ => CompleteKeys::nothing(),
