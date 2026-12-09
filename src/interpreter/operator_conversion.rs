@@ -2319,12 +2319,27 @@ fn convert_impl_inner(
         // `𝐹 ▷ strength_over`: each input beside each value of the collection `𝐹` gives for
         // it, under that value's key. The input is fanned to the row side and to `𝐹`, and both
         // feed the product directly: no pair is built between them to be taken apart again.
+        //
+        // With a part, `(𝐹, 𝑝) ▷ strength_over`, the row side is `𝑝` of the input: only the
+        // part the values are paired with.
         TypedExprNode::Apply { argument, function }
             if as_builtin(function) == Some(Builtin::StrengthOver) =>
         {
             let input = expect_input(input, "strength_over")?;
-            strength_over_at(input, ctx, |slot, ctx| {
-                convert_impl(argument, Some(slot), ctx)
+            let (source, part) = match &argument.node {
+                TypedExprNode::Tuple(operands) => match operands.as_slice() {
+                    [source, part] => (source, Some(part)),
+                    _ => {
+                        return Err(ConversionError::Unsupported(format!(
+                            "a `strength_over` with a part takes a source and the part, got `{}`",
+                            symbolic(argument)
+                        )));
+                    }
+                },
+                _ => (argument.as_ref(), None),
+            };
+            strength_over_at(input, part, ctx, |slot, ctx| {
+                convert_impl(source, Some(slot), ctx)
             })
         }
 
@@ -2859,7 +2874,7 @@ fn convert_impl_inner(
             // dependent tuple's second component (`src/ccl/planning/correlated.rs`,
             // `keys_family`), or `const(𝐾)` where every row reads one collection. Each row
             // goes beside its own collection, `𝐹 ▷ strength_over`.
-            let pairs = strength_over_at(outer, ctx, |slot, ctx| {
+            let pairs = strength_over_at(outer, None, ctx, |slot, ctx| {
                 convert_impl(source, Some(slot), ctx)
             })?;
             // The morphism runs once per pair, over the iteration `strength_over` appends.
@@ -5823,10 +5838,11 @@ fn selects_a_tile(tiling: &Tiling, name: &str) -> bool {
 /// `strength_over` over `input`, one row per position of the level it is converted at: each row
 /// beside each value of the collection `collections` makes from it, under that value's key.
 ///
-/// The row side is `input` itself. `collections` reads it too, so it is fanned to both and the
-/// product takes the two sides directly.
+/// The row side is `input` itself, or `part` of it for a strength with a part. `collections` reads
+/// the input too, so it is fanned to both and the product takes the two sides directly.
 fn strength_over_at(
     input: Arc<dyn TileOperator>,
+    part: Option<&Expr>,
     ctx: &mut OpConversionContext,
     collections: impl FnOnce(
         Arc<dyn TileOperator>,
@@ -5836,8 +5852,12 @@ fn strength_over_at(
     let level = ctx.level();
     let fan_out = Arc::new(FanOut::new(Arc::new(Memo::new(input))));
     let collections = collections(fan_out.slot(), ctx)?;
+    let rows = match part {
+        Some(part) => convert_impl(part, Some(fan_out.slot()), ctx)?,
+        None => fan_out.slot(),
+    };
     Ok(Arc::new(Product::per_row_values_at(
-        fan_out.slot(),
+        rows,
         collections,
         level,
     )))

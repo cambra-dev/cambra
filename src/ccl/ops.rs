@@ -536,6 +536,11 @@ pub enum Builtin {
     /// check holds to the rule above (`check_strength_over` in `src/ccl/infer/check.rs`).
     /// Compiles to `Product::per_row_values_at` over the input and `𝐹` applied to it, with no
     /// pair built between them.
+    ///
+    /// **With a part**, `strength_over : (𝐴 ⇒ Σ (𝐷 : 𝐾). 𝐷 ⤇ 𝑉, 𝐴 ⇒ 𝐵) ⇒
+    /// (𝐴 ⇒ Σ (𝐷 : 𝐾). 𝐷 ⤇ (𝐵, 𝑉))`: `(𝐹, 𝑝) ▷ strength_over` pairs each value with `𝑝` of the
+    /// input rather than the input whole. Projection pruning mints it from what the mapped body reads
+    /// (`src/ccl/planning/projection_pruning.rs`).
     StrengthOver,
     /// `const : A → (B → A)` — lift a value to a constant function.
     Const,

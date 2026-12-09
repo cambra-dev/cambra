@@ -2082,7 +2082,7 @@ fn a_set_of_key_dependent_elements(#[case] code: &str) {
 }
 
 /// A comprehension over a group that reads an outer value pairs the outer value with the group's
-/// own values, `.1 ▷ strength_over`, rather than ranging over every source row and finding the
+/// own values, a strength over `.1`, rather than ranging over every source row and finding the
 /// group's rows again by their key (`src/ccl/design/optimization.md`, "A generator over a sum
 /// composes with its source").
 #[test]
@@ -2100,7 +2100,12 @@ fn a_comprehension_over_a_group_reading_an_outer_value_pairs_the_groups_values()
     let compiled = compile_program(&mut GlobalContext::default(), &program, consumer)
         .unwrap_or_render(&program);
     let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
-    assert!(planned.contains(".1 ▷ strength_over"), "{planned}");
+    // The body reads only `y` of the enclosing value, so the strength pairs that part
+    // (`src/ccl/design/optimization.md`, "A strength pairs only what its body reads").
+    assert!(
+        planned.contains("(.1, .0 ≫ .0) ▷ strength_over"),
+        "{planned}"
+    );
     assert!(!planned.contains("curry_over"), "{planned}");
 }
 
@@ -2133,7 +2138,7 @@ fn a_comprehension_over_a_group_reading_an_outer_value_pairs_the_groups_values()
             acc := acc + sum([x + acc for x in xs])"},
     "acc",
     "[(): 28]",
-    "xs ▷ const ▷ strength_over"
+    "(xs ▷ const, .0) ▷ strength_over"
 )]
 #[case::a_built_collection_its_scope_filters(
     "ys = [1, 2, 3]",
