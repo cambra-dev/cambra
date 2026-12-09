@@ -443,8 +443,8 @@ impl MapResultProducer {
         let complete = input_tile.completion_at(innermost);
         let mut applied = gather_applied(f_groups, &groups);
         applied.map_level_predicates(&mut |depth, _| complete.descend(depth + 1));
-        // No lift: the applied values state the input's completion, so a key they complete
-        // is one the input states already.
+        // A plain assignment, not `Tile::replace_values_at`: the applied values state the
+        // input's completion, so a key they complete is one the input states already.
         *input_tile.values_at_mut(self.level) = applied;
         input_tile
     }
@@ -739,7 +739,8 @@ impl MapResultProducer {
                 }
             }
             input_tile.unfollow_values_at(self.level);
-            // No lift: the gathered values state no more than the input's completion.
+            // A plain assignment, not `Tile::replace_values_at`: the gathered values state no
+            // more than the input's completion.
             *input_tile.values_at_mut(self.level) = gathered;
             return input_tile;
         }
@@ -807,7 +808,8 @@ impl MapResultProducer {
                 "one kernel result per selected row"
             );
         }
-        // No lift: the kernel's statements are cut to the rows the input states complete.
+        // A plain assignment, not `Tile::replace_values_at`: the kernel's statements are cut
+        // to the rows the input states complete.
         *input_tile.values_at_mut(level) = result;
         input_tile
     }
