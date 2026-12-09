@@ -1413,12 +1413,6 @@ impl InferCtx {
             let item = capability.item.rendered(solver);
             Some((capability, item))
         };
-        let located = |error, node_id| LocatedInferError {
-            error,
-            node_id,
-            also: Box::default(),
-            related: crate::ccl::infer::api::RelatedPositions::default(),
-        };
         // The error is at the value returned, with the function returning it beside it.
         let returned: Vec<LocatedInferError> = self
             .results
@@ -1427,7 +1421,7 @@ impl InferCtx {
                 let capabilities = type_capabilities(&mut self.solver, &r.ty);
                 let (capability, item) =
                     beyond(&mut self.solver, capabilities, &r.outlived_by, r.declares)?;
-                let mut error = located(
+                let mut error = LocatedInferError::new(
                     InferError::EscapesItsVariable {
                         item,
                         every: matches!(capability.item, Capability::Every(_)),
@@ -1451,7 +1445,7 @@ impl InferCtx {
                 // The place rule comes first: a writer is refused even where it would not outlive
                 // what it writes, and reporting its scope would misstate why.
                 if let Some(effect) = capabilities.iter().find_map(|l| l.item.effect_on_a_place()) {
-                    return Some(located(
+                    return Some(LocatedInferError::new(
                         InferError::HandsOutAWriter {
                             effect: effect.to_string(),
                             target: h.target.to_string(),
@@ -1462,7 +1456,7 @@ impl InferCtx {
                 }
                 let (capability, item) =
                     beyond(&mut self.solver, capabilities, &h.outlived_by, h.declares)?;
-                Some(located(
+                Some(LocatedInferError::new(
                     InferError::HandsOutItsVariable {
                         item,
                         every: matches!(capability.item, Capability::Every(_)),
@@ -1541,14 +1535,12 @@ impl InferCtx {
             }
             .requires_text(crate::ccl::chl_print::chl_type);
             out.push(
-                LocatedInferError {
-                    error: InferError::CapabilityBeyondClause {
+                LocatedInferError::new(
+                    InferError::CapabilityBeyondClause {
                         item: shown.join(", "),
                     },
-                    node_id: bounded.node,
-                    also: Box::default(),
-                    related: crate::ccl::infer::api::RelatedPositions::default(),
-                }
+                    bounded.node,
+                )
                 .with_failure((None, Some(Origin::Written(bounded.at)))),
             );
         }

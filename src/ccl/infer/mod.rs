@@ -916,12 +916,10 @@ fn push_capability_failures(errors: &mut Vec<LocatedInferError>, expr: &Expr, ct
             }
         };
         errors.push(
-            LocatedInferError {
+            LocatedInferError::new(
                 error,
-                node_id: failure.capability.at.unwrap_or_else(|| expr.node_id()),
-                also: Box::default(),
-                related: RelatedPositions::default(),
-            }
+                failure.capability.at.unwrap_or_else(|| expr.node_id()),
+            )
             .with_failure((None, written.map(Origin::Written))),
         );
     }
@@ -1599,11 +1597,11 @@ fn attempt_run(
             None,
             &mut solver::ConstrainCache::new(),
         )
-        .map_err(|e| LocatedInferError {
-            error: map_constrain_err(&mut sub_ctx.solver, e, "a requirement under `forall`"),
-            node_id: expr.node_id(),
-            also: Box::default(),
-            related: RelatedPositions::default(),
+        .map_err(|e| {
+            LocatedInferError::new(
+                map_constrain_err(&mut sub_ctx.solver, e, "a requirement under `forall`"),
+                expr.node_id(),
+            )
         })?;
         Ok(ty)
     });
