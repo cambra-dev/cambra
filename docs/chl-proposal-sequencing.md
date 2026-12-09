@@ -143,10 +143,10 @@ world.
 **[Decided]**
 
 - **`cambra run` gives a module's top level `concurrent`.**
-- **A function body starts with `sequential`, unless the function requires `Concurrency`.**
-- **A function that requires `Concurrency` takes its caller's value.** The requirement is always
-  written. It is never inferred. A trait requirement on a type parameter follows the same rule,
-  except `Temporal(𝐷)`, which the compiler infers. See
+- **A function body starts with `sequential`.**
+- **A function that requires `Concurrency` takes its caller's value in a `with` block.** The
+  requirement is always written. It is never inferred. A trait requirement on a type parameter
+  follows the same rule, except `Temporal(𝐷)`, which the compiler infers. See
   [Writing requirements and effects](chl-spec.md#writing-requirements-and-effects) and
   [How the compiler checks `Temporal`](#how-the-compiler-checks-temporal).
 - **A `with` block sets `Concurrency` for its body.** It also supplies and removes capabilities. It
@@ -158,9 +158,43 @@ world.
 | `with concurrency::unlimited():` | `concurrent` | nothing | `InOrder`, `WriteLock(*)`, and writes to `Mut`s declared outside it |
 | `with txn::begin():` | `sequential` | `Transaction` and a new `InOrder` | `RunTransaction` |
 | `with external::begin():` | `sequential` | a new `InOrder`, and the locks its body requires | nothing |
+| `with 𝑐:`, where the function `requires 𝑐: Concurrency` | the caller's value | nothing | nothing |
 
-- **Every other block takes the `Concurrency` of the block around it.** Loop bodies take it. The
-  branches of an `if` or a `match` take it too.
+- **Every other block takes the `Concurrency` of the block around it, except a `try:` block.** Loop
+  bodies take it. The branches of an `if` or a `match` take it too.
+
+**[Tentative]** **A function that requires `Concurrency` names the capability and sets it with a
+`with` block.** It writes `requires 𝑐: Concurrency`. A `with 𝑐:` block in its body sets the
+caller's value for that block's body. The rest of the body is sequential, as in any function body.
+So a reader sees in the body, not only in the signature, where the body takes its caller's
+`Concurrency`:
+
+```python
+def each(xs, f) requires c: Concurrency:
+    with c:
+        for x in xs:          # concurrent where the caller is concurrent
+            f(x)
+```
+
+**[Decided]** **A `try:` block sets `sequential` for its body and its `except` handlers, and
+supplies a new `InOrder` to them.** The body and the handlers share that `InOrder`. So the
+statements and loop iterations in its body run in written order in every context, and an exception
+stops the ones after it. A handler around a loop sees every iteration before the one that raised,
+and none after it, even where the `try:` block is in a concurrent context. A step can be called in
+the block in a concurrent context:
+
+```python
+for e in events:              # concurrent
+    try:
+        try step1(e)          # step1 and step2 require InOrder
+        try step2(e)
+    except Failed:
+        handle(e)
+```
+
+So a function that calls its steps only inside `try:` blocks is a job, as one that calls them inside
+`with concurrency::sequential():` is. Two `try:` blocks in a concurrent context each supply their
+own `InOrder`, so the steps in one are not ordered with the steps in the other.
 
 #### Which functions require `InOrder`
 
@@ -168,7 +202,8 @@ world.
 
 - **`InOrder` is a capability.** `with concurrency::sequential():` supplies a new `InOrder` to its
   body. `with txn::begin():` and `with external::begin():` also supply a new `InOrder` to their
-  bodies. `with concurrency::unlimited():` removes `InOrder` from its body. `cambra run` supplies no
+  bodies. A `try:` block supplies a new `InOrder` to its body and its handlers.
+  `with concurrency::unlimited():` removes `InOrder` from its body. `cambra run` supplies no
   `InOrder` to a module's top level.
 - **`requires InOrder` marks a function as meant to be called from a sequential context.** It is
   part of the function's contract. The function's author chooses it. Neither `AffectWorld` nor
@@ -297,7 +332,8 @@ Under this document, an effect causes no order.
   whether or not the function requires `InOrder`. The compiler cannot prove that another order
   leaves the world in the same state.
 - **A function's meaning does not depend on its caller, unless the function requires
-  `Concurrency`.** Its body starts with `sequential` wherever it is called.
+  `Concurrency`.** Its body starts with `sequential` wherever it is called. Only a `with 𝑐:` block
+  in it takes the caller's value.
 
 The opening example orders its calls with a block in the loop body:
 
@@ -369,9 +405,9 @@ records whether its callers must order its calls:
 - **A step requires `InOrder`.** Its caller calls it where an `InOrder` holds. The call is ordered
   with the other calls that hold the same `InOrder`.
 - **A job does not require `InOrder`.** A job calls its steps inside
-  `with concurrency::sequential():` or inside a transaction. Each of them creates a new `InOrder`
-  for the steps. The job's author declares that callers need not order the job against their other
-  effects.
+  `with concurrency::sequential():`, inside a `try:` block or inside a transaction. Each of them
+  creates a new `InOrder` for the steps. The job's author declares that callers need not order the
+  job against their other effects.
 
 ```python
 def pay(o: Order):             # a step: requires InOrder, inferred from bank::debit
@@ -455,9 +491,9 @@ for sku -> reqs in groupby(requests, \r -> r.sku):   # SKUs run concurrently
   [Marking what may not end](#marking-what-may-not-end). A loop moved from a module's top level into
   a function body can need an `await` that it did not need before. The compiler reports the missing
   `await`.
-- **A function that requires `Concurrency` keeps the meaning of the statements moved into it.** Its
-  body takes its caller's `Concurrency`. So statements moved out of a concurrent context stay
-  concurrent.
+- **A function that requires `Concurrency` keeps the meaning of the statements moved into it.** The
+  statements go inside its `with 𝑐:` block, which takes its caller's `Concurrency`. So statements
+  moved out of a concurrent context stay concurrent.
 - **A concurrent context shows the change.** Statements moved from a block in a concurrent context
   into one function become one call. That call is one statement of the block. See
   [A concurrent context](#a-concurrent-context).
@@ -466,8 +502,8 @@ for sku -> reqs in groupby(requests, \r -> r.sku):   # SKUs run concurrently
   concurrently, and the jobs' contracts allow that. See [Steps and jobs](#steps-and-jobs).
 
 **[Decided]** The language server has an action that extracts selected statements into a function.
-When the statements are in a concurrent context, the action writes `requires Concurrency` on the new
-function.
+When the statements are in a concurrent context, the action writes `requires c: Concurrency` on the
+new function and puts its body in a `with c:` block.
 
 ## Exceptions
 
@@ -503,7 +539,8 @@ rule. The rule does not apply to an exception that the body catches.
 statement catches every exception that it can raise. So `Raise` is used only in a sequential
 context. The context orders it, not the effect. The rule above is the case where the statements are
 the iterations of a loop. So a concurrent context needs no rule for which of two exceptions escapes,
-or for whether the effects of `𝑠₂` happen when `𝑠₁` raises.
+or for whether the effects of `𝑠₂` happen when `𝑠₁` raises. To catch the exceptions of several
+statements in a concurrent context, a program puts them in a `try:` block, whose body is sequential.
 
 ### Consequences of the exception model
 
@@ -1268,12 +1305,14 @@ is lost.
   [7.3 Sources](chl-spec.md#73-sources): opening a source and binding a sink are declarations. They
   require no `Temporal`.
 - [Exceptions](chl-spec.md#exceptions): a call that can raise is written with `try`. An exception
-  causes no order. No exception escapes a statement in a concurrent context, so `Raise` is used only
-  in a sequential context, which orders it.
+  causes no order. A `try:` block sets `sequential` for its body and its handlers, and supplies a
+  new `InOrder` to them. No exception escapes a statement in a concurrent context, so `Raise` is
+  used only in a sequential context, which orders it.
 - [6.9 Capabilities](chl-spec.md#69-capabilities): the table of effects gains `Hang`, which a
   computation that may not end causes. The grammar for `effect` gains `"Hang"`. The tables of
   capabilities gain `Concurrency`, `InOrder`, `Temporal`, `WriteLock(𝑙)` and `ReadLock(𝑙)`, and the
-  requirement grammar gains `Temporal(𝑦₁, …, 𝑦ₙ)`.
+  requirement grammar gains `Temporal(𝑦₁, …, 𝑦ₙ)`. A requirement can name `Concurrency`, as in
+  `requires 𝑐: Concurrency`, and `with 𝑐:` sets the named value for a block.
   [Discharging requirements and effects](chl-spec.md#discharging-requirements-and-effects) gains
   `with deadline(𝑡):`, which discharges `Hang`. See [Termination](#termination).
 - [8.2 Transactions](chl-spec.md#82-transactions-with-begin): `with begin():` is spelled
