@@ -561,6 +561,7 @@ impl fmt::Display for ConstTerm {
             ConstTerm::If(c, t, e) => write!(f, "({t} if {c} else {e})"),
             ConstTerm::Field(t, ProjKey::Index(i)) => write!(f, "{t}.{i}"),
             ConstTerm::Field(t, ProjKey::Field(l)) => write!(f, "{t}.{}", l.name()),
+            ConstTerm::Field(t, key @ ProjKey::Path(_)) => write!(f, "{t}.{key}"),
             ConstTerm::Element(t, i) => write!(f, "{t}[{i}]!"),
             ConstTerm::Primitive(p, args) => {
                 write!(f, "{}(", p.operation().spelling())?;

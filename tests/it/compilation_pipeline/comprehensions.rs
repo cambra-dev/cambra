@@ -2136,12 +2136,12 @@ fn a_bound_fused_product_is_read_by_field() {
 #[case::one_path(
     "sum([sum([x + r.a.b for x in [10, 20]]) for r in ROWS])",
     66,
-    ", .a ≫ .b) ▷ strength_over"
+    ", .a.b) ▷ strength_over"
 )]
 #[case::two_paths(
     "sum([sum([x * r.a.b * r.d for x in [10, 20]]) for r in ROWS])",
     240,
-    ", (.a ≫ .b, .d) ▷ zip) ▷ strength_over"
+    ", (.a.b, .d) ▷ zip) ▷ strength_over"
 )]
 fn a_strength_pairs_the_fields_its_body_reads(
     #[case] code: &str,

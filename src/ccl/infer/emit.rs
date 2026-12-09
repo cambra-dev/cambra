@@ -3664,6 +3664,11 @@ fn proj_requirement<C: Typing>(key: &ProjKey, field_ty: Type, ctx: &mut C) -> Ty
             Type::OpenTuple(positions)
         }
         ProjKey::Field(name) => Type::Record(vec![(name.clone(), field_ty)]),
+        // The last key's requirement, inside each earlier key's in turn.
+        ProjKey::Path(keys) => keys
+            .iter()
+            .rev()
+            .fold(field_ty, |inner, key| proj_requirement(key, inner, ctx)),
     }
 }
 
@@ -5628,6 +5633,11 @@ pub(super) fn projected_source_type(
 
 /// The type of the field `key` of a tuple or a record of type `ty`.
 fn field_of(ty: &Type, key: &ProjKey) -> Result<Type, (FieldKey, Type)> {
+    if let ProjKey::Path(keys) = key {
+        return keys
+            .iter()
+            .try_fold(ty.clone(), |within, key| field_of(&within, key));
+    }
     let found = match (ty.peel_refinements(), key) {
         (Type::Tuple(fields), ProjKey::Index(i)) => fields.get(*i),
         (Type::Record(fields), ProjKey::Field(name)) => {
@@ -5644,6 +5654,7 @@ fn field_of(ty: &Type, key: &ProjKey) -> Result<Type, (FieldKey, Type)> {
         let key = match key {
             ProjKey::Index(i) => FieldKey::Index(*i),
             ProjKey::Field(name) => FieldKey::Name(name.clone()),
+            ProjKey::Path(_) => unreachable!("a path is read key by key above"),
         };
         (key, ty.clone())
     })

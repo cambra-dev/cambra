@@ -702,6 +702,23 @@ keeps its strength as it is. A correlated group's enclosing value is a dependent
 `(key : 𝐾) × (g : …)`, so a path goes through a dependent tuple too, and ends before a projection
 whose type is dependent.
 
+### Adjacent projections merge into a path
+
+`simplify::merge_projection_paths` merges each run of adjacent projections in a chain into one
+projection path, `ProjKey::Path`: `.0 ≫ .0 ≫ .1 ⟹ .0.0.1`. It runs once, at the end of
+`planning::run`. It follows planning, which matches single projections in the chains it builds, and
+projection pruning, so the part a strength pairs, `.0 ≫ .0`, becomes the path `.0.0` too. The path
+is typed from the first projection's domain to the last one's codomain, as those projections are
+typed.
+
+Three kinds of projection keep their own nodes. A projection whose type is generalized or refined
+would lose its quantifier or refinement in the path's type. A projection of a dependent tuple names
+its input in its codomain, which the path would read by another binder. A projection right after a
+store, a name a `let` binds to a `Transact`, heads a store read, `__hist ≫ .𝑘`, which op-conversion
+recognizes by those two elements of the chain. A type that reads a chain position through a path, as
+`unbox`'s witness does, reads the path's keys applied in turn (`ccl_utils::reduce_application`), so
+both spellings normalize to one term. Op-conversion selects the path's keys in turn.
+
 ---
 
 ## Compilation

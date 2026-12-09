@@ -229,6 +229,7 @@ Vocabulary, matching `src/ccl/symbolic.rs`:
 
 - **Apply**: `arg ▷ func` (left-assoc; `a ▷ f ▷ g` means `(a ▷ f) ▷ g`).
 - **Apply with `Proj` as function**: postfix dot-access. `t ▷ .0` → `t.0`, `rec ▷ .name` → `rec.name`.
+- **Projection path** (`ProjKey::Path`, the merge of adjacent projections after planning): the keys joined by `.`. `.0 ≫ .1` → `.0.1`.
 - **Compose**: `f ≫ g ≫ h`.
 - **Arguments**: `args(a, b)` passes an explicit parameter list; `args()` passes none.
 - **Lambda**: `λ x → body`. A list of parameters: `λ (x, y) → body`, and `λ () → body` for none. With annotated param: `λ x : T → body`. With refinement: `λ x : {T | predicate} → body` (an unresolved refined base renders by its own type form: `{_ | predicate}` for a `Hole`, `{?N | predicate}` for an `Infer`). The refinement rides the param *type* — there is no separate lambda refinement slot — and the predicate appears bare inside the braces; do not write `{T | Refined(p)}`.

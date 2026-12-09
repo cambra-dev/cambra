@@ -1113,6 +1113,17 @@ fn reduce_application(
                 .map(|entry| entry.value.clone_preserving_ids()),
             _ => None,
         },
+        // A projection path reads as its keys applied in turn, the form a chain of single
+        // projections normalizes to, so both spell one term.
+        TypedExprNode::Proj(ProjKey::Path(keys)) => {
+            debug_assert!(keys.len() >= 2, "a projection path holds two or more keys");
+            let last = keys.len() - 1;
+            Some(keys.iter().enumerate().fold(a(), |within, (i, key)| {
+                let key = Expr::throwaway(TypedExprNode::Proj(key.clone())).with_ty(Type::Hole);
+                let at = if i == last { ty.clone() } else { Type::Hole };
+                applied(vars, within, key, at, fuel)
+            }))
+        }
         _ => None,
     }
 }

@@ -382,12 +382,16 @@ impl<'t> Parser<'t> {
     /// Extend an input field path. Projections of computed products are not recognized here;
     /// any such projection left after simplification ends the prefix.
     fn project(v: Val, key: &ProjKey) -> Option<Val> {
+        if let ProjKey::Path(keys) = key {
+            return keys.iter().try_fold(v, Self::project);
+        }
         let Val::Read(mut path, extent) = v else {
             return None;
         };
         let name = match key {
             ProjKey::Index(i) => tuple_field(*i),
             ProjKey::Field(name) => name.runtime_key(),
+            ProjKey::Path(_) => unreachable!("a path is read key by key above"),
         };
         let field = extent.record_fields()?.get(&name)?.clone();
         path.push(name);

@@ -172,6 +172,7 @@ pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result
     // point-free chain heads planning leaves, so it needs the identities and nested compositions
     // the last `simplify` removes.
     projection_pruning::run(&mut expr);
+    crate::ccl::simplify::merge_projection_paths(&mut expr);
     Ok(expr)
 }
 

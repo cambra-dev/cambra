@@ -1261,16 +1261,43 @@ pub enum ProjKey {
     Index(usize),
     /// Named record-field projection: `.fieldname`.
     Field(Label),
+    /// Two or more projections applied in order, `.0.1`: the merge of a chain of projections,
+    /// which `simplify::merge_projection_paths` forms after planning. Every key is an `Index` or
+    /// a `Field`; [`ProjKey::path`] builds one so.
+    Path(Vec<ProjKey>),
 }
 
 /// Renders bare — `0`, `name` — with the leading dot supplied by the caller, the
 /// convention [`FieldKey`](crate::ccl::ty::FieldKey) follows for the dual keys of
 /// a sum.
+impl ProjKey {
+    /// The projection along `keys` in turn: the one key itself, or a [`ProjKey::Path`] of two or
+    /// more, a path among them spliced in. `keys` is non-empty.
+    pub fn path(keys: impl IntoIterator<Item = ProjKey>) -> ProjKey {
+        let mut flat: Vec<ProjKey> = Vec::new();
+        for key in keys {
+            match key {
+                ProjKey::Path(inner) => flat.extend(inner),
+                single => flat.push(single),
+            }
+        }
+        match flat.len() {
+            0 => panic!("a projection reads at least one key"),
+            1 => flat.pop().expect("one key"),
+            _ => ProjKey::Path(flat),
+        }
+    }
+}
+
 impl fmt::Display for ProjKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ProjKey::Index(n) => write!(f, "{n}"),
             ProjKey::Field(name) => write!(f, "{name}"),
+            ProjKey::Path(keys) => {
+                let keys: Vec<String> = keys.iter().map(ProjKey::to_string).collect();
+                write!(f, "{}", keys.join("."))
+            }
         }
     }
 }

@@ -2102,10 +2102,7 @@ fn a_comprehension_over_a_group_reading_an_outer_value_pairs_the_groups_values()
     let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
     // The body reads only `y` of the enclosing value, so the strength pairs that part
     // (`src/ccl/design/optimization.md`, "A strength pairs only what its body reads").
-    assert!(
-        planned.contains("(.1, .0 ≫ .0) ▷ strength_over"),
-        "{planned}"
-    );
+    assert!(planned.contains("(.1, .0.0) ▷ strength_over"), "{planned}");
     assert!(!planned.contains("curry_over"), "{planned}");
 }
 

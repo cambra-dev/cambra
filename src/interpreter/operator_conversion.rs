@@ -2953,6 +2953,19 @@ fn convert_impl_inner(
             ctx.level(),
         ),
 
+        // A projection path selects each of its keys in turn.
+        TypedExprNode::Proj(ProjKey::Path(keys)) => {
+            let input = expect_input(input, &format!("Proj({})", ProjKey::Path(keys.clone())))?;
+            keys.iter().try_fold(input, |within, key| {
+                let name = match key {
+                    ProjKey::Index(n) => tuple_field(*n),
+                    ProjKey::Field(name) => name.runtime_key(),
+                    ProjKey::Path(_) => unreachable!("a projection path holds single keys"),
+                };
+                proj_named_field(within, &name, ctx.level())
+            })
+        }
+
         TypedExprNode::Var(name) => {
             let Some(binding) = ctx.lookup(name) else {
                 return Err(ConversionError::Unsupported(format!(
@@ -3461,6 +3474,7 @@ fn convert_impl_inner(
             let field = |key: &ProjKey| match key {
                 ProjKey::Index(n) => tuple_field(*n),
                 ProjKey::Field(name) => name.runtime_key(),
+                ProjKey::Path(_) => unreachable!("a source's path is a list of single keys"),
             };
             let fields = projection
                 .iter()

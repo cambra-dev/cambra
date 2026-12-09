@@ -139,6 +139,125 @@ pub fn simplify(mut expr: Expr) -> Expr {
     expr
 }
 
+/// Merge every run of adjacent projections in a chain into one projection path:
+/// `.𝑎 ≫ .𝑏  ⟹  .𝑎.𝑏`.
+///
+/// Planning matches single projections (`.0`, `.1`) in the chains it builds, so this runs once,
+/// after planning and projection pruning (`crate::ccl::planning::run`), not in [`simplify`]'s
+/// rule set. The path has the chain's type: the first projection's domain and the last one's
+/// codomain. A projection with a generalized type or a dependent one keeps its own node, and so
+/// does a projection right after a store, a name a `let` binds to a `Transact`
+/// (`src/ccl/design/optimization.md`, "Adjacent projections merge into a path").
+pub(crate) fn merge_projection_paths(expr: &mut Expr) {
+    merge_paths_under(expr, &mut Vec::new());
+}
+
+/// [`merge_projection_paths`] where `stores` holds the names that a `let` in scope binds to a
+/// `Transact`.
+fn merge_paths_under(expr: &mut Expr, stores: &mut Vec<Name>) {
+    let depth = stores.len();
+    if let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        ..
+    } = &expr.node
+        && matches!(bound_expr.node, TypedExprNode::Transact { .. })
+    {
+        stores.push(binding.name.clone());
+    }
+    // `__hist ▷ (.𝑘 ≫ …)`, a store read applied to a chain: the chain's input is the store.
+    if let TypedExprNode::Apply { argument, function } = &mut expr.node
+        && matches!(&argument.node, TypedExprNode::Var(name) if stores.contains(name))
+        && matches!(function.node, TypedExprNode::Compose(_))
+    {
+        function.walk_children_mut(|child| merge_paths_under(child, stores));
+        merge_chain(function, stores, true);
+        return;
+    }
+    expr.walk_children_mut(|child| merge_paths_under(child, stores));
+    stores.truncate(depth);
+    merge_chain(expr, stores, false);
+}
+
+/// Merge the runs of adjacent projections in `expr`, if it is a chain. `reads_a_store` says
+/// whether the chain's input is a store, whose first projection then keeps its own node.
+fn merge_chain(expr: &mut Expr, stores: &[Name], reads_a_store: bool) {
+    let TypedExprNode::Compose(elems) = &mut expr.node else {
+        return;
+    };
+    // A projection keeps its own node where its type is generalized or refined, which `opened`
+    // peels and the path's type would lose, or where its codomain names its input, a dependent
+    // tuple's, which the path would read by another binder.
+    let is_proj = |e: &Expr| {
+        let opened = crate::ccl::generalize::opened(&e.ty);
+        matches!(e.node, TypedExprNode::Proj(_))
+            && std::ptr::eq(opened, &e.ty)
+            && !crate::ccl::subst::is_dependent(opened)
+    };
+    if !elems
+        .windows(2)
+        .any(|pair| is_proj(&pair[0]) && is_proj(&pair[1]))
+    {
+        return;
+    }
+    let _g = crate::ccl::provenance::enter(
+        expr.node_id(),
+        "simplify.projection_path",
+        crate::ccl::provenance::Nature::Machinery,
+    );
+    let TypedExprNode::Compose(elems) = &mut expr.node else {
+        unreachable!("matched as a chain above")
+    };
+    let mut merged: Vec<Expr> = Vec::with_capacity(elems.len());
+    let mut run: Vec<Expr> = Vec::new();
+    let flush = |run: &mut Vec<Expr>, merged: &mut Vec<Expr>| match run.len() {
+        0 => {}
+        1 => merged.append(run),
+        _ => {
+            let key = ProjKey::path(run.iter().map(|e| match &e.node {
+                TypedExprNode::Proj(key) => key.clone(),
+                _ => unreachable!("a run holds projections only"),
+            }));
+            // The first projection's domain and the last one's codomain, as they are typed: a
+            // recomputed chain type would rebuild the refinements they carry.
+            let (first, last) = (&run[0].ty, &run[run.len() - 1].ty);
+            let (Some(domain), Some(codomain)) = (first.domain(), last.codomain()) else {
+                unreachable!("a projection is a function")
+            };
+            let ty = Type::fun_like(first, domain, codomain);
+            run.clear();
+            merged.push(Expr::new(TypedExprNode::Proj(key)).with_ty(ty));
+        }
+    };
+    for e in std::mem::take(elems) {
+        // A projection right after a store stays its own node: a store read is the chain head
+        // `__hist ≫ .𝑘`, and op-conversion recognizes it by those two elements.
+        let after_a_store = run.is_empty()
+            && match merged.last() {
+                Some(prev) => {
+                    matches!(&prev.node, TypedExprNode::Var(name) if stores.contains(name))
+                }
+                None => reads_a_store,
+            };
+        match is_proj(&e) && !after_a_store {
+            true => run.push(e),
+            false => {
+                flush(&mut run, &mut merged);
+                merged.push(e);
+            }
+        }
+    }
+    flush(&mut run, &mut merged);
+    match merged.len() {
+        // The whole chain was one run: the path stands for it, under the chain's own type.
+        1 => {
+            let ty = expr.ty.clone();
+            *expr = merged.pop().expect("one element").with_ty(ty);
+        }
+        _ => *elems = merged,
+    }
+}
+
 /// One bottom-up simplification pass over the subtree at `expr`.
 ///
 /// Returns `(changed, contains_iteration)`:
@@ -2208,6 +2327,128 @@ fn try_flatten_compose(expr: &mut Expr) -> bool {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod projection_path_tests {
+    use super::*;
+    use crate::ccl::BaseType;
+
+    fn int() -> Type {
+        Type::Base(BaseType::Int)
+    }
+
+    /// `.𝑘` from `from` to `to`.
+    fn proj(k: usize, from: Type, to: Type) -> Expr {
+        Expr::proj_index(k).with_ty(Type::fun(from, to))
+    }
+
+    fn render(e: &Expr) -> String {
+        crate::ccl::symbolic::symbolic(e)
+    }
+
+    /// `((Int, Int), Int)`, `(Int, Int)` and the chain `.0 ≫ .1 ≫ neg` over the first.
+    fn nested_chain() -> Expr {
+        let inner = Type::Tuple(vec![int(), int()]);
+        let outer = Type::Tuple(vec![inner.clone(), int()]);
+        let neg = Expr::builtin(Builtin::Neg).with_ty(Type::fun(int(), int()));
+        Expr::compose(vec![
+            proj(0, outer.clone(), inner.clone()),
+            proj(1, inner, int()),
+            neg,
+        ])
+        .with_ty(Type::fun(outer, int()))
+    }
+
+    /// Adjacent projections become one path, typed from the first one's domain to the last
+    /// one's codomain, and the rest of the chain stays.
+    #[test]
+    fn adjacent_projections_merge_into_a_path() {
+        let mut chain = nested_chain();
+        merge_projection_paths(&mut chain);
+        assert_eq!(render(&chain), ".0.1 ≫ neg");
+        let TypedExprNode::Compose(elems) = &chain.node else {
+            panic!("a chain stays a chain: {}", render(&chain))
+        };
+        let outer = Type::Tuple(vec![Type::Tuple(vec![int(), int()]), int()]);
+        assert_eq!(elems[0].ty, Type::fun(outer, int()));
+    }
+
+    /// A chain that is one run of projections becomes the path itself, under the chain's type.
+    #[test]
+    fn a_chain_of_projections_becomes_the_path() {
+        let inner = Type::Tuple(vec![int(), int()]);
+        let outer = Type::Tuple(vec![inner.clone(), int()]);
+        let ty = Type::fun(outer.clone(), int());
+        let mut chain = Expr::compose(vec![proj(0, outer, inner.clone()), proj(1, inner, int())])
+            .with_ty(ty.clone());
+        merge_projection_paths(&mut chain);
+        assert_eq!(render(&chain), ".0.1");
+        assert_eq!(chain.ty, ty);
+    }
+
+    /// A projection right after a store keeps its own node, so the store read `__hist ≫ .𝑘`
+    /// still heads the chain whole, also where the store is applied to the chain. A projection
+    /// after any other variable merges.
+    #[test]
+    fn a_projection_of_a_store_stays() {
+        let inner = Type::Tuple(vec![int(), int()]);
+        let outer = Type::Tuple(vec![inner.clone(), int()]);
+        let read = |name: &str| {
+            Expr::compose(vec![
+                Expr::var(name).with_ty(outer.clone()),
+                proj(0, outer.clone(), inner.clone()),
+                proj(1, inner.clone(), int()),
+            ])
+            .with_ty(int())
+        };
+        // `name ▷ (.0 ≫ .1)`, the read applied to the chain.
+        let applied = |name: &str| {
+            let chain = Expr::compose(vec![
+                proj(0, outer.clone(), inner.clone()),
+                proj(1, inner.clone(), int()),
+            ])
+            .with_ty(Type::fun(outer.clone(), int()));
+            Expr::apply(Expr::var(name).with_ty(outer.clone()), chain).with_ty(int())
+        };
+        let store = Expr::new(TypedExprNode::Transact {
+            keys: Vec::new(),
+            writers: Vec::new(),
+            domain: Type::UIntRange(2),
+            parameter: None,
+        })
+        .with_ty(outer.clone());
+        let mut term = Expr::let_bind(
+            "__hist",
+            crate::ccl::Occurrence::mint(),
+            store,
+            Expr::tuple(vec![
+                read("__hist"),
+                read("x"),
+                applied("__hist"),
+                applied("x"),
+            ]),
+        );
+        merge_projection_paths(&mut term);
+        let TypedExprNode::Let { body, .. } = &term.node else {
+            panic!("a let stays a let")
+        };
+        assert_eq!(
+            render(body),
+            "(__hist ≫ .0 ≫ .1, x ≫ .0.1, __hist ▷ (.0 ≫ .1), x.0.1)"
+        );
+    }
+
+    /// A lone projection between other elements has nothing to merge with.
+    #[test]
+    fn a_lone_projection_stays() {
+        let pair = Type::Tuple(vec![int(), int()]);
+        let neg = || Expr::builtin(Builtin::Neg).with_ty(Type::fun(int(), int()));
+        let mut chain = Expr::compose(vec![proj(0, pair.clone(), int()), neg(), neg()])
+            .with_ty(Type::fun(pair, int()));
+        merge_projection_paths(&mut chain);
+        assert_eq!(render(&chain), ".0 ≫ neg ≫ neg");
+    }
+}
 
 #[cfg(test)]
 mod tests {

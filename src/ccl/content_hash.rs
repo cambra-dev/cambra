@@ -574,6 +574,7 @@ fn hash_payload<'a>(
         N::Begin { commits_on, .. } => commits_on.hash(h),
         N::Proj(ProjKey::Index(i)) => i.hash(h),
         N::Proj(ProjKey::Field(f)) => f.hash(h),
+        N::Proj(ProjKey::Path(keys)) => keys.hash(h),
 
         // Fully described by their children and/or name occurrences.
         N::Var(_)

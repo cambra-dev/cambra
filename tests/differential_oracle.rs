@@ -313,6 +313,9 @@ fn proj_field_key(k: &ProjKey) -> FieldKey {
     match k {
         ProjKey::Field(f) => FieldKey::Name(f.clone()),
         ProjKey::Index(i) => FieldKey::Index(*i),
+        // Paths are merged in planned terms only, and the oracle encodes generated types,
+        // which are never planned.
+        ProjKey::Path(_) => unreachable!("a generated predicate holds no projection path"),
     }
 }
 
