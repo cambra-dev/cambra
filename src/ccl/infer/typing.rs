@@ -4,7 +4,6 @@
 
 use crate::ccl::ccl_utils::TermMemo;
 use crate::ccl::expr::CallObligation;
-use crate::ccl::infer::api::RelatedPositions;
 use crate::ccl::infer::solver::PolyScheme;
 use crate::ccl::infer::solver::Solver;
 use crate::ccl::infer::solver::traits::{Assoc, StdTrait, Trait};
@@ -81,12 +80,7 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// being fail-fast — an accumulating pass gets the same per-error blame for
     /// free (this is how the coalesce walk and Check mode both get theirs).
     fn raise(&self, error: InferError) -> LocatedInferError {
-        LocatedInferError {
-            error,
-            node_id: self.current_node(),
-            also: Box::default(),
-            related: RelatedPositions::default(),
-        }
+        LocatedInferError::new(error, self.current_node())
     }
 
     /// Record `error` and continue past the statement that raised it, or return
