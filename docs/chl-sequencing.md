@@ -252,8 +252,9 @@ kinds: a write to a `Mut`, a call to a function that causes `AffectWorld`, and a
 that requires `ObserveWorld`. Suppose `f` and `g` both write `&total`, or both call out. Then
 `h(f(x), g(x))` is an error. Write the two calls as separate statements.
 
-Within a statement, three constructs order sub-expressions that have effects: short-circuit `and`,
-short-circuit `or` and conditional expressions. No other construct orders them. In
+Within a statement, four constructs order sub-expressions that have effects: short-circuit `and`,
+short-circuit `or`, conditional expressions, and a call, which waits for each argument that causes
+an effect ([What a computation uses](#what-a-computation-uses)). No other construct orders them. In
 `k in m.keys() and m[k]! > 0`, the guard makes the lookup valid.
 
 **[Open]** — whether a statement may hold two calls that can raise and cause nothing else.
@@ -591,10 +592,12 @@ or a sum would need an LVar of its own, in another lattice, and its type would s
 **[Tentative]**
 
 - **Use is defined on the program after inlining, and before optimization.** So a call does not wait
-  for an argument that the function's body does not use, even one that causes an effect. An
-  optimization that removes a use, such as rewriting `x - x` to `0`, does not remove the wait.
+  for a pure argument that the function's body does not use. An optimization that removes a use,
+  such as rewriting `x - x` to `0`, does not remove the wait.
 - **An effect causes no order.** Effects are ordered only by a sequential context, by data
-  dependence, and by short-circuit `and`, `or` and conditional expressions.
+  dependence, by short-circuit `and`, `or` and conditional expressions, and by a call, which waits
+  for each argument that causes an effect. In each case a construct orders the effects. An effect
+  does not order itself or anything else.
 - **A computation waits only for what it uses on the path that it takes.** A branch that is not
   taken adds no wait.
 - **The computation that stores an element of a collection makes the element's parts available.**
@@ -605,10 +608,14 @@ These computations wait as follows:
 | --- | --- |
 | An iteration of a `for` loop or a comprehension at key `𝑘`, including everything in its body | The part that says `𝑘` is in the domain, whether or not the body uses the element at `𝑘` |
 | An `if`, `match`, `and` or `or` | The condition, matched value or operands that select the path |
+| A call | Each argument that causes an effect, whether or not the body uses it |
 | A call through a function value that inlining does not resolve | The function value, as a `match` waits for the value that it matches |
 | The body of a closure | Each captured value that the body uses. The body runs at the position of the call |
 | A read of a `Mut` or a cell | The writes that it reads |
 | `await_final(x)` ([8.6 `await_final`](chl-spec.md#86-await_final)) | The end of every writer of `x` |
+
+Effects are strict: a call waits for each argument that causes an effect to end, whether or not the
+body uses the argument. The call orders the argument's effect before its body.
 
 ## Temporal positions
 
