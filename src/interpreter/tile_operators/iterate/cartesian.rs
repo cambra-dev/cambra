@@ -55,15 +55,11 @@ pub(super) fn subscribe(
         });
         for source in sources {
             let producer = format!("IterateExtent#{}:{side}", base.id);
-            source
+            let retirement = source
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
-                .release(&producer, Predicate::False);
+                .register_reader(&producer);
             cx.note_source_producer(producer.clone());
-            let retirement = source
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .producer_retirement(&producer);
             holds.push(SourceHold {
                 _retirement: retirement,
                 source,
