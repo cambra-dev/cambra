@@ -1030,8 +1030,7 @@ outermost chain of collections. A key whose value is a record with a collection 
 path. The paths of a collection inside a record field or a variant arm are exempt. A statement
 survives a release of the values it was read from, which completeness read off held values does
 not. In a debug build, `TileProducer::get` panics on a pulled answer that leaves such a path
-unstated (`Tile::unstated_complete_paths`). The step that places a value holding a collection
-beneath a key of its own states the key:
+unstated (`Tile::unstated_complete_paths`). Three steps state such paths:
 
 - `Lookup`, `MapResultWithSource`, `MapResultToConst` and `MapAggregate` place values holding a
   collection beneath keys of their own. Each answers `true` to
@@ -1041,10 +1040,13 @@ beneath a key of its own states the key:
   key's statement and states the paths kept beneath it.
 - `Tile::merge` states the rows a merge completes in parts. A merge unites the two sides'
   statements level by level, so it never states a row whose parts each stated only themselves.
-  After the union, it reads the outermost keys the merged part states. Where the values have
-  absent fields or record state, it reads every key the part holds. It adds what
-  `Tile::state_held_complete` states over those rows alone, less what the tile already states. A
-  `Memo`'s appends that insert items without merging take the same step (`Tile::append`).
+  After the union, it reads the outermost keys the merged part states or holds: a held item,
+  field or aggregation is complete without a statement. It adds what `Tile::state_held_complete`
+  states over those rows alone, less what the tile already states, and drops the statements
+  beneath a newly stated row. A `Memo`'s appends that insert items without merging take the same
+  step (`Tile::append`).
+- A disjoint union's `flat_merge` states a key the arms do not all state where the arm holding it
+  states it: no sibling arm can hold the same key.
 
 At a level whose values hold no level, a held key's value is complete by its own shape, and no
 statement need name it. A consumer reads which paths are complete through

@@ -611,7 +611,7 @@ impl Tile {
     /// they are rows, because a key of the level above is a row of the level below.
     pub fn merge(&mut self, other: Tile) {
         let touched = self.whole_row_candidates(&other);
-        self.merge_unlifted(other);
+        self.merge_without_stating_rows(other);
         if let Some(touched) = touched {
             self.state_touched_rows_whole(&touched);
         }
@@ -619,17 +619,16 @@ impl Tile {
 
     /// [`Self::merge`] without stating the rows the merge completes in parts: for a caller that
     /// states them itself, once, after its own steps.
-    fn merge_unlifted(&mut self, other: Tile) {
+    fn merge_without_stating_rows(&mut self, other: Tile) {
         self.merge_part(other, true);
         self.drop_covered_completion();
     }
 
     /// The outermost keys whose rows merging `part` into this collection can complete in parts,
     /// read from `part` alone; `None` where none can. A row completes where a statement of
-    /// `part` closes a level beneath it, or where `part` brings a scalar field or an aggregation
-    /// the row lacked. The first needs a statement, so a part's statements name those keys; the
-    /// second needs no statement, so where this collection's values have absent fields or
-    /// record state, every key `part` holds is a candidate.
+    /// `part` closes a level beneath it, or where `part` brings a value the row lacked: an item,
+    /// a scalar field or an aggregation, none of which needs a statement to be complete. So the
+    /// candidates are the keys `part` states and the keys it holds.
     fn whole_row_candidates(&self, part: &Tile) -> Option<Predicate> {
         let Tile::DataFunction { codomain, .. } = self else {
             return None;
@@ -640,10 +639,10 @@ impl Tile {
         if !codomain.holds_a_level() {
             return None;
         }
-        let mut touched = part.statements_guard(0).touched_keys();
-        if codomain.has_absent_fields() || codomain.has_record_state() {
-            touched = touched.union(&Predicate::from_column_value(domain));
-        }
+        let touched = part
+            .statements_guard(0)
+            .touched_keys()
+            .union(&Predicate::from_column_value(domain));
         (!touched.is_false()).then_some(touched)
     }
 
@@ -716,8 +715,8 @@ impl Tile {
     /// value's own level can state it complete while the key above stays unstated, and the
     /// completeness contract asks the answer to state the key
     /// (`src/interpreter/design-operators.md`, "The completeness contract"). A collection inside
-    /// a record field or a variant arm is not read. Statements beneath a newly stated path stay,
-    /// as in [`Self::state_touched_rows_whole`].
+    /// a record field or a variant arm is not read. Statements beneath a newly stated path stay;
+    /// the merge step ([`Self::state_touched_rows_whole`]) drops them.
     pub(crate) fn state_held_complete(&mut self) {
         self.state_held_complete_paths();
     }
@@ -1596,6 +1595,14 @@ impl Tile {
     ///
     /// When some `values_at(d)` is no collection.
     pub(crate) fn unstate_down(&mut self, regions: &[Predicate]) {
+        // A region skipped at one depth pushes nothing down, so a deeper region beneath it would
+        // stay stated by the level above.
+        debug_assert!(
+            regions
+                .windows(2)
+                .all(|pair| !pair[0].is_false() || pair[1].is_false()),
+            "unstate_down takes regions that are not false above a region that is not: {regions:?}"
+        );
         for (depth, region) in regions.iter().enumerate() {
             if region.is_false() {
                 continue;
@@ -10298,6 +10305,42 @@ mod tests {
             beneath.contains_path(&path(&[0, 2])) && beneath.contains_path(&path(&[0, 3])),
             "the held sibling and the absent key stay complete: {tile:?}"
         );
+    }
+
+    /// A part that completes a row by bringing its last item, with no statement of its own,
+    /// states the row: the held item is complete by its value, which needs no statement.
+    #[test]
+    fn merging_a_rows_last_item_without_a_statement_states_the_row() {
+        let row = |items: Vec<u64>, values: Vec<i64>, beneath: Predicate| {
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(items),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+                    beneath,
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let mut cache = row(
+            vec![0, 1, 2, 3],
+            vec![10, 11, 12, 13],
+            Predicate::qualified(
+                Predicate::point(Value::UInt(0)),
+                Predicate::True.minus(&Predicate::point(Value::UInt(4))),
+            ),
+        );
+        cache.merge(row(vec![4], vec![14], Predicate::False));
+        assert!(
+            cache
+                .completion_at(CurryLevel::OUTERMOST)
+                .contains(&Value::UInt(0)),
+            "item 4 was the last open one, so row 0 is complete: {cache:?}"
+        );
+        assert_eq!(cache.unstated_complete_paths(), None, "{cache:?}");
     }
 
     /// A withheld key's prefix is stated incomplete, and the level stops following the level
