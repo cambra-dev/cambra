@@ -2248,6 +2248,47 @@ mod tests {
         );
     }
 
+    /// A key its arm states at the root keeps every path beneath it complete in the merge,
+    /// although the arm's level beneath states nothing of its own (a merge drops a statement
+    /// beneath a path an enclosing level states) and the merged root does not state the key
+    /// while a sibling arm is open.
+    #[test]
+    fn flat_merge_keeps_the_paths_beneath_a_key_its_arm_states() {
+        use bit_set::BitSet;
+        let uint = || Extent::Base(BaseType::UInt);
+        let arm = |key: u64, inner: u64, outer: Predicate| {
+            Tile::data_function(
+                Tile::Scalar(ColumnValue::UInts(vec![key])),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::Scalar(ColumnValue::UInts(vec![inner])),
+                    Box::new(Tile::Scalar(ColumnValue::UInts(vec![inner]))),
+                    Predicate::False,
+                    BitSet::new(),
+                )),
+                outer,
+                BitSet::new(),
+            )
+        };
+        let a = arm(0, 7, Predicate::point(Value::UInt(0)));
+        let b = arm(1, 8, Predicate::False);
+        let merged = flat_merge(
+            vec![a, b],
+            &uint(),
+            &Tiling::data_function(uint(), Tiling::cells(uint())),
+        );
+        let beneath = merged.completion_at(CurryLevel::new(1));
+        assert!(
+            beneath.contains_path(&[Value::UInt(0), Value::UInt(7)])
+                && beneath.contains_path(&[Value::UInt(0), Value::UInt(9)]),
+            "arm A states key 0, so its held and absent paths stay complete: {merged:?}"
+        );
+        assert!(
+            !beneath.contains_path(&[Value::UInt(1), Value::UInt(8)]),
+            "arm B's key 1 is open: {merged:?}"
+        );
+    }
+
     #[test]
     fn a_tagged_union_restates_nested_completion_under_its_site_tag() {
         use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
