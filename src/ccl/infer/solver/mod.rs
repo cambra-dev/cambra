@@ -50,6 +50,7 @@ pub(crate) mod containment;
 pub mod display;
 pub mod held;
 mod levels;
+mod operands;
 pub(crate) mod rows;
 pub mod scheme;
 pub mod simplify_type;

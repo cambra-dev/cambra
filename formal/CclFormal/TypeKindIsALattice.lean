@@ -49,7 +49,7 @@ theorem admits_of_containedIn_candidates {ds : List Ty} {K : TypeKind}
 parameter is above. -/
 theorem containedIn_subtypesOf_cases {k : Ty} {K : TypeKind}
     (h : ContainedIn T (.subtypesOf k) K) :
-    K = .everyType ∨ ∃ b, K = .subtypesOf b ∧ Subtyping T k b := by
+    K = .everyType ∨ ∃ b, K = .subtypesOf b ∧ Subtyping T [] k b := by
   cases h with
   | everyType => exact Or.inl rfl
   | subtypesOf hkb => exact Or.inr ⟨_, rfl, hkb⟩
@@ -118,8 +118,8 @@ theorem lub_subtypesOf_uintRanges (k : Ty) :
 
 /-- Two bounds join by joining their parameters. -/
 theorem lub_subtypesOf_subtypesOf {a b j : Ty}
-    (haj : Subtyping T a j) (hbj : Subtyping T b j)
-    (hleast : ∀ c, Subtyping T a c → Subtyping T b c → Subtyping T j c) :
+    (haj : Subtyping T [] a j) (hbj : Subtyping T [] b j)
+    (hleast : ∀ c, Subtyping T [] a c → Subtyping T [] b c → Subtyping T [] j c) :
     IsKindLub T (.subtypesOf a) (.subtypesOf b) (.subtypesOf j) := by
   refine ⟨.subtypesOf haj, .subtypesOf hbj, fun K ha hb => ?_⟩
   rcases containedIn_subtypesOf_cases ha with rfl | ⟨c, rfl, hac⟩
@@ -140,8 +140,8 @@ Note what the hypothesis does *not* ask: nothing decides whether a candidate is 
 The join of the candidates with `k` dominates them all whatever their relation to `k` is, so
 this row needs joins only, unlike its meet. -/
 theorem lub_candidates_subtypesOf {xs : List Ty} {k j : Ty}
-    (hkj : Subtyping T k j) (hxj : ∀ x ∈ xs, Subtyping T x j)
-    (hleast : ∀ c, Subtyping T k c → (∀ x ∈ xs, Subtyping T x c) → Subtyping T j c) :
+    (hkj : Subtyping T [] k j) (hxj : ∀ x ∈ xs, Subtyping T [] x j)
+    (hleast : ∀ c, Subtyping T [] k c → (∀ x ∈ xs, Subtyping T [] x c) → Subtyping T [] j c) :
     IsKindLub T (.candidates xs) (.subtypesOf k) (.subtypesOf j) := by
   refine ⟨.candidates fun d hd => .subtypesOf (hxj d hd), .subtypesOf hkj, fun K hc hs => ?_⟩
   rcases containedIn_subtypesOf_cases hs with rfl | ⟨b, rfl, hkb⟩
@@ -174,8 +174,8 @@ theorem containedIn_candidates_right {ds : List Ty} {M : TypeKind}
 or another bound whose parameter is. -/
 theorem containedIn_subtypesOf_right {k : Ty} {M : TypeKind}
     (h : ContainedIn T M (.subtypesOf k)) :
-    (∃ ds, M = .candidates ds ∧ ∀ d ∈ ds, Subtyping T d k) ∨
-      (∃ a, M = .subtypesOf a ∧ Subtyping T a k) := by
+    (∃ ds, M = .candidates ds ∧ ∀ d ∈ ds, Subtyping T [] d k) ∨
+      (∃ a, M = .subtypesOf a ∧ Subtyping T [] a k) := by
   cases h with
   | candidates hall =>
       refine Or.inl ⟨_, rfl, fun d hd => ?_⟩
@@ -225,7 +225,7 @@ theorem glb_candidates_uintRanges {xs es : List Ty}
 those are is a subtyping question. The join's counterpart needs no such question, which is
 why one row of the merge can be computed where the other must be deferred. -/
 theorem glb_candidates_subtypesOf {xs es : List Ty} {k : Ty}
-    (hes : ∀ e, e ∈ es ↔ (e ∈ xs ∧ Subtyping T e k)) :
+    (hes : ∀ e, e ∈ es ↔ (e ∈ xs ∧ Subtyping T [] e k)) :
     IsKindGlb T (.candidates xs) (.subtypesOf k) (.candidates es) := by
   refine ⟨.candidates fun e he => .candidates ((hes e).mp he).1,
     .candidates fun e he => .subtypesOf ((hes e).mp he).2, fun M hx hs => ?_⟩
@@ -238,7 +238,7 @@ theorem glb_candidates_subtypesOf {xs es : List Ty} {k : Ty}
 /-- A bound meets `uintRanges` at the ranges below its parameter — a candidate list, not
 either operand, which is the meet's half of "nothing spells every range below a type". -/
 theorem glb_subtypesOf_uintRanges {k : Ty} {es : List Ty}
-    (hes : ∀ e, e ∈ es ↔ (Admits T .uintRanges e ∧ Subtyping T e k)) :
+    (hes : ∀ e, e ∈ es ↔ (Admits T .uintRanges e ∧ Subtyping T [] e k)) :
     IsKindGlb T (.subtypesOf k) .uintRanges (.candidates es) := by
   refine ⟨.candidates fun e he => .subtypesOf ((hes e).mp he).2,
     .candidates fun e he => ((hes e).mp he).1, fun M hs hu => ?_⟩
@@ -252,8 +252,8 @@ theorem glb_subtypesOf_uintRanges {k : Ty} {es : List Ty}
 
 /-- Two bounds meet by meeting their parameters. -/
 theorem glb_subtypesOf_subtypesOf {a b m : Ty}
-    (hma : Subtyping T m a) (hmb : Subtyping T m b)
-    (hgreatest : ∀ c, Subtyping T c a → Subtyping T c b → Subtyping T c m) :
+    (hma : Subtyping T [] m a) (hmb : Subtyping T [] m b)
+    (hgreatest : ∀ c, Subtyping T [] c a → Subtyping T [] c b → Subtyping T [] c m) :
     IsKindGlb T (.subtypesOf a) (.subtypesOf b) (.subtypesOf m) := by
   refine ⟨.subtypesOf hma, .subtypesOf hmb, fun M ha hb => ?_⟩
   rcases containedIn_subtypesOf_right ha with ⟨ds, rfl, hda⟩ | ⟨c, rfl, hca⟩

@@ -19,10 +19,13 @@ use cambra::ccl::infer::solver::compact::{
     AtomKey, CompactType, CompactTypeKind, KindPin, TupleWidth, compact_type,
 };
 use cambra::ccl::infer::solver::constrain::{SkipSmtScope, admits_resolved};
-use cambra::ccl::infer::solver::{CoalesceError, ConstrainCache, Solver, constrain_subtype};
+use cambra::ccl::infer::solver::{
+    Closed, CoalesceError, ConstrainCache, Solver, constrain_subtype,
+};
+use cambra::ccl::subst::weaken_pi_binders_to_compare;
 use cambra::ccl::{
     BaseType, BinOpKind, CompareKind, FieldKey, FunKind, Lit, LogicKind, Name, Openness, ProjKey,
-    Refinement, Type, TypeKind, TypedExpr, TypedExprNode, ccl_utils,
+    Refinement, Type, TypeKind, TypedExpr, TypedExprNode, UnaryOpKind, ccl_utils,
 };
 use type_gen::{Fragment, Rng, edit, env_or, gen_leaf, gen_pred, gen_ty, maybe_kind_var};
 
@@ -344,6 +347,123 @@ fn gen_path_pair(rng: &mut Rng) -> (Type, Type) {
     if rng.chance(1, 2) { (a, b) } else { (b, a) }
 }
 
+/// The ways a pair's side states one relation between a tuple's positions.
+#[derive(Clone, Copy)]
+enum Stated {
+    /// A dependent tuple: the later component compares itself with the earlier one by name.
+    Component,
+    /// A plain tuple refined at its root, comparing the two positions through `.𝑘`.
+    Root,
+    /// The plain tuple, unrefined.
+    Neither,
+}
+
+/// A pair of tuples that state a relation between two positions in one of three ways
+/// ([`Stated`]). A dependent tuple's component reads the earlier positions as the tuple's root
+/// does, so the two stated forms are one type unless the pair is a near miss. The later position
+/// is sometimes itself a pair whose second position carries the relation, and some pairs sit in a
+/// function's codomain, where the relation may read the function's binder `x` instead.
+fn gen_dep_pair(rng: &mut Rng) -> (Type, Type) {
+    let width = 2 + rng.below(2) as usize;
+    let names = ["a", "b", "c"];
+    let leaf = |rng: &mut Rng| {
+        if rng.chance(1, 4) {
+            Type::UIntRange(2 + rng.below(2))
+        } else {
+            Type::Base(BaseType::Int)
+        }
+    };
+    let bases: Vec<Type> = (0..width).map(|_| leaf(rng)).collect();
+    let later = 1 + rng.below(width as u64 - 1) as usize;
+    let earlier = rng.below(later as u64) as usize;
+    let nested = rng.chance(1, 4);
+    let in_codomain = rng.chance(1, 4);
+    let reads_binder = in_codomain && rng.chance(1, 3);
+    let kinds = [
+        CompareKind::Equals,
+        CompareKind::Less,
+        CompareKind::GreaterOrEq,
+    ];
+    let i = rng.below(3) as usize;
+    let kind = kinds[i];
+    let missed = kinds[(i + 1 + rng.below(2) as usize) % 3];
+    let side = |stated: Stated, kind: CompareKind| -> Type {
+        let compared = |subject: TypedExpr, other: TypedExpr| {
+            Refinement::born(Rc::new(TypedExpr::binop(
+                subject,
+                BinOpKind::Compare(kind),
+                other,
+            )))
+        };
+        let at_later = |t: Type| {
+            if nested {
+                Type::Tuple(vec![Type::Base(BaseType::Int), t])
+            } else {
+                t
+            }
+        };
+        let plain = |later_part: Type| -> Vec<Type> {
+            let mut parts = bases.clone();
+            parts[later] = at_later(later_part);
+            parts
+        };
+        match stated {
+            Stated::Component => {
+                let other =
+                    TypedExpr::var(Name::raw(if reads_binder { "x" } else { names[earlier] }));
+                let refined = Type::refined_one(
+                    bases[later].clone(),
+                    compared(TypedExpr::var(Name::elem()), other),
+                );
+                Type::dep_tuple(
+                    plain(refined)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(k, t)| (Some(Name::raw(names[k])), t))
+                        .collect(),
+                )
+            }
+            Stated::Root => {
+                let mut path = vec![ProjKey::Index(later)];
+                if nested {
+                    path.push(ProjKey::Index(1));
+                }
+                let other = if reads_binder {
+                    TypedExpr::var(Name::raw("x"))
+                } else {
+                    elem_at(&[ProjKey::Index(earlier)])
+                };
+                Type::refined_one(
+                    Type::Tuple(plain(bases[later].clone())),
+                    compared(elem_at(&path), other),
+                )
+            }
+            Stated::Neither => Type::Tuple(plain(bases[later].clone())),
+        }
+    };
+    let stated = |rng: &mut Rng| match rng.below(5) {
+        0 | 1 => Stated::Component,
+        2 | 3 => Stated::Root,
+        _ => Stated::Neither,
+    };
+    let lhs = side(stated(rng), kind);
+    let rhs = side(stated(rng), if rng.chance(1, 4) { missed } else { kind });
+    let wrap = |codomain: Type| {
+        if in_codomain {
+            Type::Fun {
+                binder: Some(Name::raw("x")).into(),
+                fun_kind: FunKind::Compute,
+                domain: Box::new(Type::Base(BaseType::Int)),
+                codomain: Box::new(codomain),
+                capabilities: cambra::ccl::capabilities::Capabilities::none(),
+            }
+        } else {
+            codomain
+        }
+    };
+    (wrap(lhs), wrap(rhs))
+}
+
 /// Serialize a predicate into the model's `Predicate` wire schema. `None` means
 /// "outside the modeled vocabulary" — the case is refused rather than
 /// serialized wrongly (the generator never produces such a predicate, so a
@@ -382,10 +502,12 @@ fn pred_json(e: &TypedExpr, scope: &mut Vec<Name>) -> Option<String> {
     match &e.node {
         TypedExprNode::Var(n) if *n == Name::elem() => Some(r#"{"k":"elem"}"#.to_string()),
         // The index alone: the reference's spelling hint is display metadata the
-        // oracle must not see, since identity ignores it (`PiRef`).
-        TypedExprNode::Var(Name::PiBound(r)) => {
+        // oracle must not see, since identity ignores it (`PiRef`). The model's binders take
+        // one parameter, so a read of a parameter list's parameter is outside it.
+        TypedExprNode::Var(Name::PiBound(r)) if r.component.is_none() => {
             Some(format!(r#"{{"k":"piBound","i":{}}}"#, r.index))
         }
+        TypedExprNode::Var(Name::PiBound(_)) => None,
         TypedExprNode::Var(n) => Some(match scope.iter().rposition(|b| b == n) {
             Some(i) => format!(r#"{{"k":"boundVar","i":{}}}"#, scope.len() - 1 - i),
             None => format!(r#"{{"k":"var","x":"{}"}}"#, name_identity(n)),
@@ -455,10 +577,18 @@ fn pred_json(e: &TypedExpr, scope: &mut Vec<Name>) -> Option<String> {
                 pred_json(right, scope)?
             ))
         }
-        TypedExprNode::UnaryOp(op, inner, _) => Some(format!(
-            r#"{{"k":"unop","op":"{op:?}","a":{}}}"#,
-            pred_json(inner, scope)?
-        )),
+        // `not` is spelled as the model spells the negation it reads (`Predicate.holds`); every
+        // other operation is an atom compared by its spelling.
+        TypedExprNode::UnaryOp(op, inner, _) => {
+            let op = match op {
+                UnaryOpKind::Not => "not".to_string(),
+                op => format!("{op:?}"),
+            };
+            Some(format!(
+                r#"{{"k":"unop","op":"{op}","a":{}}}"#,
+                pred_json(inner, scope)?
+            ))
+        }
         // Field and index access is an `Apply` of a `Proj` morphism, and the
         // model carries it as one node (`Predicate.proj`); a general `Apply` is
         // `Predicate.app`. Splitting on the function's shape is what keeps the two
@@ -533,6 +663,11 @@ fn close_all(solver: &mut Solver, ty: &Type) -> Type {
         Type::Refinement(base, r) => Type::Refinement(Box::new(close_all(solver, base)), r.clone()),
         Type::Tuple(ts) => Type::Tuple(ts.iter().map(|t| close_all(solver, t)).collect()),
         Type::OpenTuple(ts) => Type::OpenTuple(ts.iter().map(|t| close_all(solver, t)).collect()),
+        Type::DepTuple(cs) => Type::DepTuple(
+            cs.iter()
+                .map(|(n, t)| (n.clone(), close_all(solver, t)))
+                .collect(),
+        ),
         Type::Record(fs) => Type::Record(
             fs.iter()
                 .map(|(n, t)| (n.clone(), close_all(solver, t)))
@@ -583,13 +718,26 @@ fn ty_json(t: &Type) -> Option<String> {
                 ty_json(codomain)?
             )
         }
-        Type::Tuple(ts) => {
-            let ts: Option<Vec<_>> = ts.iter().map(ty_json).collect();
-            format!(r#"{{"k":"tuple","ts":[{}]}}"#, ts?.join(","))
+        Type::Tuple(_) | Type::OpenTuple(_) | Type::DepTuple(_)
+            if cast_reads_earlier_position(t, 0) =>
+        {
+            return None;
         }
+        // The model numbers every tuple's positions as a dependent tuple's components: position
+        // `𝑘` sits under the `𝑘` positions before it (`Loc.telescope`). A plain tuple's positions
+        // read the binders around the tuple where the tuple is, so each is raised past the
+        // positions before it.
+        Type::Tuple(ts) => format!(r#"{{"k":"tuple","ts":[{}]}}"#, raised_positions_json(ts)?),
         Type::OpenTuple(ts) => {
-            let ts: Option<Vec<_>> = ts.iter().map(ty_json).collect();
-            format!(r#"{{"k":"openTuple","ts":[{}]}}"#, ts?.join(","))
+            format!(
+                r#"{{"k":"openTuple","ts":[{}]}}"#,
+                raised_positions_json(ts)?
+            )
+        }
+        // A dependent tuple's components already sit under the components before them.
+        Type::DepTuple(cs) => {
+            let ts: Option<Vec<_>> = cs.iter().map(|(_, t)| ty_json(t)).collect();
+            format!(r#"{{"k":"tuple","ts":[{}]}}"#, ts?.join(","))
         }
         Type::Record(fields) => {
             let fs: Option<Vec<_>> = fields
@@ -623,6 +771,72 @@ fn ty_json(t: &Type) -> Option<String> {
         }
         _ => return None,
     })
+}
+
+/// A plain tuple's positions in the model's numbering, each raised past the positions before it.
+fn raised_positions_json(ts: &[Type]) -> Option<String> {
+    let ts: Option<Vec<_>> = ts
+        .iter()
+        .enumerate()
+        .map(|(k, t)| {
+            let by = u32::try_from(k).expect("a tuple's width fits u32");
+            ty_json(&weaken_pi_binders_to_compare(&mut Closed::default(), t, by))
+        })
+        .collect();
+    Some(ts?.join(","))
+}
+
+/// Whether a cast's target, in a refinement the model reads at the root of `t`'s frame, reads a
+/// tuple position before the one it sits in. `earlier` counts the positions in scope, nearest
+/// first. The model reads such a position at a path of the root, which a cast's target has no
+/// spelling for (`formal/design.md`, "Binder contexts"), so the encoder refuses the type.
+fn cast_reads_earlier_position(t: &Type, earlier: u32) -> bool {
+    match t {
+        Type::Refinement(base, rs) => {
+            rs.iter()
+                .any(|r| cast_target_reads_within(&r.predicate, earlier, false))
+                || cast_reads_earlier_position(base, earlier)
+        }
+        // A plain tuple's positions read no position of their own tuple.
+        Type::Tuple(ts) | Type::OpenTuple(ts) => {
+            ts.iter().any(|t| cast_reads_earlier_position(t, earlier))
+        }
+        Type::DepTuple(cs) => cs.iter().enumerate().any(|(k, (_, t))| {
+            let k = u32::try_from(k).expect("a tuple's width fits u32");
+            cast_reads_earlier_position(t, earlier + k)
+        }),
+        Type::Record(fs) => fs
+            .iter()
+            .any(|(_, t)| cast_reads_earlier_position(t, earlier)),
+        // A function's parts and a variant's payloads are frames, read at their own roots.
+        _ => false,
+    }
+}
+
+/// Whether `e` reads one of the `within` binders nearest it from inside a cast's target, or
+/// anywhere where `in_target` says `e` is inside one.
+fn cast_target_reads_within(e: &TypedExpr, within: u32, in_target: bool) -> bool {
+    match &e.node {
+        TypedExprNode::Var(Name::PiBound(r)) => in_target && r.index < within,
+        TypedExprNode::Cast { value, target } => {
+            cast_target_reads_within(value, within, in_target)
+                || ccl_utils::cast_target_refinement(target).is_some_and(|set| {
+                    set.iter()
+                        .any(|r| cast_target_reads_within(&r.predicate, within, true))
+                })
+        }
+        TypedExprNode::Lambda { body, .. } => cast_target_reads_within(body, within, in_target),
+        TypedExprNode::BinOp { left, right, .. } => {
+            cast_target_reads_within(left, within, in_target)
+                || cast_target_reads_within(right, within, in_target)
+        }
+        TypedExprNode::UnaryOp(_, inner, _) => cast_target_reads_within(inner, within, in_target),
+        TypedExprNode::Apply { function, argument } => {
+            cast_target_reads_within(function, within, in_target)
+                || cast_target_reads_within(argument, within, in_target)
+        }
+        _ => false,
+    }
 }
 
 /// The oracle binary, or `None` when it is not built (`cd formal && lake build`) —
@@ -731,12 +945,12 @@ fn atom_json(a: &AtomKey) -> Option<String> {
 /// - `Openness` has no field. Nothing is hidden inside the generated fragment:
 ///   every generated arm set is closed and `meet_openness` keeps it closed.
 ///
-/// `None` for a contribution outside the fragment — a history slot, a dependent
-/// tuple, a `ChanDom` atom, or a predicate outside the modeled `Predicate` vocabulary.
+/// `None` for a contribution outside the fragment — a history slot, a `ChanDom` atom, or a
+/// predicate outside the modeled `Predicate` vocabulary. A tuple's positions, plain or dependent,
+/// sit in `rec` under the positions before them, as the model's do, so they go on the wire as
+/// they are.
 fn cty_json(ct: &CompactType) -> Option<String> {
-    // A dependent tuple's components read one another by name, and the model has no
-    // binders.
-    if ct.history_slot.is_some() || ct.dep_tuple.is_some() {
+    if ct.history_slot.is_some() {
         return None;
     }
     let atoms: Option<Vec<String>> = ct.atoms.iter().map(atom_json).collect();
@@ -790,14 +1004,20 @@ fn cty_json(ct: &CompactType) -> Option<String> {
                 KindPin::Unpinned => "unknown",
                 KindPin::Sum(_) => return None,
             };
-            // Encode the one domain but omit the disagreement flag and diagnostic pair.
-            // The model cannot reconstruct every conflict from this output alone.
-            // See `formal/design.md`, "The fn slot holds one domain".
-            format!(
-                r#"{{"kind":"{kind}","dom":{},"cod":{}}}"#,
-                cty_json(&cf.domain)?,
-                cty_json(&cf.codomain)?
-            )
+            // The operands in the order the merges met them, which the model reads as a
+            // left-leaning tree, the order coalesce folds them in.
+            let ops: Option<Vec<String>> = cf
+                .operands
+                .iter()
+                .map(|o| {
+                    Some(format!(
+                        r#"{{"dom":{},"cod":{}}}"#,
+                        cty_json(&o.domain)?,
+                        cty_json(&o.codomain)?
+                    ))
+                })
+                .collect();
+            format!(r#"{{"kind":"{kind}","ops":[{}]}}"#, ops?.join(","))
         }
     };
     // `null` for no refinement contribution and `[]` for a value that carries none:
@@ -868,6 +1088,26 @@ fn gen_bound(solver: &mut Solver, rng: &mut Rng) -> CompactType {
     compact_type(solver, &ty).term
 }
 
+/// The bounds one case folds: at least `fewest` drawn by [`gen_bound`], or a [`gen_dep_pair`]'s
+/// two sides, which state one relation between positions through a dependent tuple, a root
+/// refinement, or neither. Their join keeps which positions came from one side.
+fn gen_bounds(solver: &mut Solver, rng: &mut Rng, fewest: u64) -> Vec<CompactType> {
+    if rng.chance(1, 6) {
+        let (lhs, rhs) = gen_dep_pair(rng);
+        return [lhs, rhs]
+            .iter()
+            .map(|t| {
+                let t = close_all(solver, t);
+                let t = open_some_tuples(rng, t);
+                compact_type(solver, &t).term
+            })
+            .collect();
+    }
+    (0..fewest + rng.below(3))
+        .map(|_| gen_bound(solver, rng))
+        .collect()
+}
+
 /// Reopen some of a generated type's non-empty tuples, so the bounds carry open widths too. A
 /// bound stands for a demand as well as a value's type, and an open tuple is only ever a demand,
 /// so `gen_ty` (which stands for values) never builds one.
@@ -931,6 +1171,11 @@ fn strip_binders(t: &Type) -> Type {
         },
         Type::Tuple(ts) => Type::Tuple(ts.iter().map(strip_binders).collect()),
         Type::OpenTuple(ts) => Type::OpenTuple(ts.iter().map(strip_binders).collect()),
+        Type::DepTuple(cs) => Type::DepTuple(
+            cs.iter()
+                .map(|(n, t)| (n.clone(), strip_binders(t)))
+                .collect(),
+        ),
         Type::Record(fs) => Type::Record(
             fs.iter()
                 .map(|(n, t)| (n.clone(), strip_binders(t)))
@@ -967,6 +1212,7 @@ fn coalesce_outcome(r: &Result<Type, CoalesceError>) -> Option<String> {
                 CoalesceError::RecursiveType { .. } => "RecursiveType",
                 CoalesceError::DomainJoinConflict { .. } => "DomainJoinConflict",
                 CoalesceError::KindConflict { .. } => "KindConflict",
+                CoalesceError::OpenDependentTuple { .. } => "OpenDependentTuple",
                 // Three rejections the model has no counterpart for: a kind edge whose two
                 // sides state incomparable kinds, a witness whose binder is not in scope
                 // where the reference materialized, and a domain naming a binder a
@@ -1008,9 +1254,7 @@ fn differential_coalesce_vs_lean_model() {
     let mut cases: Vec<String> = Vec::new();
     while cases.len() < n {
         let pol = rng.chance(1, 2);
-        let bounds: Vec<CompactType> = (0..1 + rng.below(3))
-            .map(|_| gen_bound(solver, &mut rng))
-            .collect();
+        let bounds = gen_bounds(solver, &mut rng, 1);
         let mut acc = bounds[0].clone();
         for b in &bounds[1..] {
             acc = CompactType::merge_bounds(solver, pol, acc, b.clone());
@@ -1330,9 +1574,7 @@ fn differential_polar_merge_vs_lean_model() {
     let mut cases: Vec<String> = Vec::new();
     while cases.len() < n {
         let pol = rng.chance(1, 2);
-        let bounds: Vec<CompactType> = (0..2 + rng.below(3))
-            .map(|_| gen_bound(solver, &mut rng))
-            .collect();
+        let bounds = gen_bounds(solver, &mut rng, 2);
         let stepwise = fold_steps(solver, &bounds, |solver, acc, b| {
             CompactType::merge_bounds(solver, pol, acc, b)
         });
@@ -1415,6 +1657,7 @@ fn differential_concrete_subtype_vs_lean_model() {
                 (t, e)
             }
             3 | 4 => gen_path_pair(&mut rng),
+            5 => gen_dep_pair(&mut rng),
             _ => gen_pair(&mut rng, 3),
         };
         // Enter the model's concrete fragment, which is closed — what

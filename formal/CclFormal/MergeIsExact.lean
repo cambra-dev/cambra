@@ -3,23 +3,35 @@ import CclFormal.MaterializedMergeIsTheLeastBound
 /-!
 # Where the merge is exact
 
-`merge_is_least_type` asks the merge to be exact at its root and at every frame it reaches
-(`MergeExact`). A negative merge is exact wherever its operands are well-formed (`meetAt`): the meet
-keeps the narrower leaf and both refinement sets, unites the fields, and pairs the rows, so a value
-of both operands at a path is a value of the meet there.
+`merge_is_least_type` asks the merge to be exact at its root and at every frame it reaches, in
+every binder context (`MergeExact`). A value of a type in a context is a value at the root of the
+point reading each binder reference where the context holds it (`inTypeIn_iff_holds`), so a fact
+about every value at the root holds in every context (`meetExact_of_holds`, `joinCovers_of_holds`).
+
+A negative merge is exact wherever its operands are well-formed (`meetAt`): the meet keeps the
+narrower leaf and both refinement sets, unites the fields, and pairs the rows, so a value of both
+operands at a path is a value of the meet there.
 
 At a positive merge, atoms and the refinement slots of variants and functions join by `or`, so a
 value of the join is one of an operand at the same point (`joinCovers_root`). A product join keeps
 the fields both operands carry and each side's rows restricted to them, and a value of the join is
-one of a side only where it extends to one (`Extends`). `merge_is_least_type_of_extends` takes that
-hypothesis at every positive product merge the merge reaches.
+one of a side only where it extends to one (`Extends`). `Extends` is stated in each context: a fact
+about values at the root names a value of the side at the point the context rereads, and no point of
+the context need reread to it. `merge_is_least_type_of_extends` takes `Extends` at every positive
+product merge the merge reaches, beside `MergeExact`'s requirement that each such merge join only
+parts holding no function or variant (`JoinsFrameFree`).
 
 Two sufficient conditions discharge `Extends`, both on faithful rows (`RowsFaithful`), which
 `rowsFaithfulCheck` decides a sufficient condition for. Where the join keeps every path of a side,
 faithful rows suffice (`merge_is_least_type_of_keeps`). Where it drops paths, a local theory
 (`Theory.Local`) suffices if no conjunct reads both a kept and a dropped path and each row's dropped
-conjuncts are satisfiable (`merge_is_least_type_of_local`). The free theory is local
-(`free_local`).
+conjuncts, read in each context, are satisfiable (`merge_is_least_type_of_local`). The free theory
+is local (`free_local`).
+
+`MergeExact` also asks a negative merge of two `compute` slots to carry each side's codomain from
+the side's domain to the merged domain (`CarriesThrough`). It does where no operand's codomain holds
+a function or variant, and each operand's domain description holds at a point of the merged domain
+only where the point lies in its side's domain (`carriesThrough_of_codomainsCarry`).
 -/
 
 namespace CclFormal
@@ -29,162 +41,7 @@ variable {T : Theory}
 
 /-! ## A type's values at a path -/
 
-/-- `t`, sitting at `π`, holds at `p`: `p` is in each of `t`'s leaves and satisfies its lifted
-refinements. `Holds` is the root's. -/
-def HoldsAt (T : Theory) (p : T.Point) (π : Path) (t : Ty) : Prop :=
-  (∀ e ∈ t.leaves π, T.inLeaf p e.1 e.2) ∧
-    Predicate.allHold (T.atom p) (t.liftedRefinements π) = true
-
 theorem holds_iff_holdsAt {p : T.Point} {t : Ty} : Holds T p t ↔ HoldsAt T p [] t := Iff.rfl
-
-/-- A layer of refinements holds where its base does and its refinements, read at `π`, do. -/
-theorem holdsAt_attach {p : T.Point} {π : Path} {base : Ty} (hnr : base.isRefined = false)
-    (c : Option (List Predicate)) :
-    HoldsAt T p π (attachRefinements base c) ↔
-      HoldsAt T p π base ∧ Predicate.allHold (readAtPath T p π) (c.getD []) = true := by
-  unfold HoldsAt
-  rw [leaves_attachRefinements, liftedRefinements_attachRefinements π hnr, Predicate.allHold_append,
-    allHold_lifted, Bool.and_eq_true]
-  constructor
-  · rintro ⟨hl, hc, hr⟩
-    exact ⟨⟨hl, hr⟩, hc⟩
-  · rintro ⟨⟨hl, hr⟩, hc⟩
-    exact ⟨hl, hc, hr⟩
-
-/-- A product holds where each of its fields holds, each at its own path. -/
-theorem holdsAt_product {p : T.Point} {π : Path} {base : Ty}
-    (hk : (productKind base).isSome = true)
-    (hnd : ∀ gs : List (String × Ty), base = .record gs → (gs.map (·.1)).Nodup) :
-    HoldsAt T p π base ↔ ∀ k t, productAt base k = some t → HoldsAt T p (π ++ [k]) t := by
-  cases base with
-  | tuple ts | openTuple ts =>
-    simp only [HoldsAt, Ty.leaves, Ty.liftedRefinements, Predicate.allHold_iff]
-    constructor
-    · rintro ⟨hl, hr⟩ k t hkt
-      cases k with
-      | name n => cases hkt
-      | idx i =>
-        refine ⟨fun e he => hl e (Ty.mem_leavesSeq.mpr ⟨i, t, hkt, by simpa using he⟩),
-          fun q hq => hr q (Ty.mem_liftedRefinementsSeq.mpr ⟨i, t, hkt, by simpa using hq⟩)⟩
-    · intro h
-      refine ⟨fun e he => ?_, fun q hq => ?_⟩
-      · obtain ⟨j, t, hj, he⟩ := Ty.mem_leavesSeq.mp he
-        exact (h (.idx j) t hj).1 e (by simpa using he)
-      · obtain ⟨j, t, hj, hq⟩ := Ty.mem_liftedRefinementsSeq.mp hq
-        exact (h (.idx j) t hj).2 q (by simpa using hq)
-  | record fs =>
-    have hn := hnd fs rfl
-    simp only [HoldsAt, Ty.leaves, Ty.liftedRefinements, Predicate.allHold_iff]
-    constructor
-    · rintro ⟨hl, hr⟩ k t hkt
-      cases k with
-      | idx i => cases hkt
-      | name n =>
-        have hmem := mem_of_lookup (show fs.lookup n = some t from hkt)
-        exact ⟨fun e he => hl e (Ty.mem_leavesFields.mpr ⟨n, t, hmem, he⟩),
-          fun q hq => hr q (Ty.mem_liftedRefinementsFields.mpr ⟨n, t, hmem, hq⟩)⟩
-    · intro h
-      have hlk : ∀ n t, (n, t) ∈ fs → productAt (.record fs) (.name n) = some t := by
-        intro n t hmem
-        show fs.lookup n = some t
-        rw [← lookupBy_eq_lookup]
-        exact lookupBy_of_mem_nodup hn hmem
-      refine ⟨fun e he => ?_, fun q hq => ?_⟩
-      · obtain ⟨n, t, hmem, he⟩ := Ty.mem_leavesFields.mp he
-        exact (h (.name n) t (hlk n t hmem)).1 e he
-      · obtain ⟨n, t, hmem, hq⟩ := Ty.mem_liftedRefinementsFields.mp hq
-        exact (h (.name n) t (hlk n t hmem)).2 q hq
-  | _ => simp [productKind] at hk
-
-/-! ## A materialized product's tree is its record slot's
-
-`coalesce` presents each key of the record slot as a position or field carrying the payload's
-materialization, and every other shape is a leaf, so the materialized type has exactly the compact
-position's paths. -/
-
-theorem Ty.hasPath_cons_productAt {base : Ty} (hnr : base.isRefined = false) (k : FieldKey)
-    (σ : Path) :
-    base.hasPath (k :: σ) = match productAt base k with
-      | some t => t.hasPath σ
-      | none => false := by
-  cases base with
-  | tuple ts =>
-    cases k with
-    | idx i => rw [Ty.hasPath_tuple]; rfl
-    | name n => simp [Ty.hasPath, productAt]
-  | openTuple ts =>
-    cases k with
-    | idx i => rw [Ty.hasPath_openTuple]; rfl
-    | name n => simp [Ty.hasPath, productAt]
-  | record fs =>
-    cases k with
-    | idx i => simp [Ty.hasPath, productAt]
-    | name n => rw [Ty.hasPath_record, lookupBy_eq_lookup]; rfl
-  | refined b ps => simp [Ty.isRefined] at hnr
-  | _ => simp [Ty.hasPath, productAt]
-
-theorem hasPath_attachRefinements (t : Ty) (c : Option (List Predicate)) :
-    (attachRefinements t c).hasPath = t.hasPath := by
-  funext σ
-  rcases c with _ | _ | ⟨q, qs⟩
-  · rfl
-  · rfl
-  · cases t <;> simp [attachRefinements, Ty.hasPath_refined]
-
-theorem coalesce_hasPath : ∀ (n : Nat) (pol : Bool) (t : CompactTy) (ty : Ty), depth t < n →
-    wellFormed t = true → coalesce pol t = .ok (some ty) → ty.hasPath = t.hasPath := by
-  intro n
-  induction n with
-  | zero => intro _ _ _ h; exact absurd h (by omega)
-  | succ n ih =>
-    intro pol t ty hd hwt hct
-    obtain ⟨as, r, v, f, c, wd⟩ := t
-    funext σ
-    rcases σ with _ | ⟨k, σ⟩
-    · rw [Ty.hasPath_nil, hasPath_nil]
-    rcases coalesce_shape pol hct with ⟨hane, rfl, rfl, rfl⟩ | ⟨rfl, ⟨⟨m, L⟩, rfl⟩, rfl, rfl⟩
-        | ⟨rfl, rfl, ⟨m, rfl⟩, rfl⟩ | ⟨rfl, rfl, rfl, ⟨g, rfl⟩⟩
-    · obtain ⟨s, hs, rfl, hnr, -⟩ := coalesce_atoms_ok pol hct
-      obtain ⟨⟨α, -, rfl⟩, -⟩ := atomShapes_singleton hs
-      rw [hasPath_attachRefinements, hasPath_cons_none]
-      cases α <;> simp [atomTy, Ty.hasPath]
-    · obtain ⟨-, hnd, -⟩ := wellFormed_record_parts hwt
-      obtain ⟨base, rfl, hnr, -, -, hfw, hbw, -, -⟩ := coalesce_record_view pol hnd hct
-      rw [hasPath_attachRefinements, withRows, hasPath_attachRefinements,
-        Ty.hasPath_cons_productAt hnr, hasPath_record, mapHasPath_cons]
-      rcases hpk : productAt base k with _ | t
-      · rcases hl : m.lookup k with _ | w
-        · rfl
-        · obtain ⟨t, ht, -⟩ := hfw k w hl
-          rw [hpk] at ht
-          cases ht
-      · obtain ⟨w, hl, hcw⟩ := hbw k t hpk
-        rw [hl]
-        dsimp only
-        have hwk := (wellFormed_record_parts hwt).1
-        have hww := wfKeys_iff.mp hwk k (mem_keys_of_lookup hl) w hl
-        have hdw := depth_recordPayload_lt (wd := wd) (a := []) (L := L) (v := none) (f := none)
-          (c := c) (mem_of_lookup hl)
-        rw [ih pol w t (by simp only at hdw; omega) hww hcw]
-    · obtain ⟨-, hnd⟩ := wellFormed_variant_parts hwt
-      obtain ⟨base, rfl, hnr, hvar, -⟩ := coalesce_variant_view pol hnd hct
-      rw [hasPath_attachRefinements, hasPath_cons_none]
-      obtain ⟨tags, rfl⟩ := isVariant_ex hvar
-      simp [Ty.hasPath]
-    · obtain ⟨kf, d, cod⟩ := g
-      have hk := (wellFormed_fn_parts hwt).1
-      rw [hasPath_cons_none]
-      cases kf with
-      | data =>
-        obtain ⟨-, -, -, -, rfl⟩ := coalesce_fun_data_ok pol hct
-        rw [hasPath_attachRefinements]; simp [Ty.hasPath]
-      | compute =>
-        obtain ⟨-, -, -, -, rfl⟩ := coalesce_fun_compute_ok pol hct
-        rw [hasPath_attachRefinements]; simp [Ty.hasPath]
-      | unknown =>
-        obtain ⟨-, -, -, -, rfl⟩ := coalesce_fun_unknown_ok pol hct
-        rw [hasPath_attachRefinements]; simp [Ty.hasPath]
-      | conflict => exact absurd rfl hk
 
 /-! ## Atoms
 
@@ -314,22 +171,12 @@ theorem holdsAt_fn (x : T.Point) (π : Path) (n : Option String) (k : FunKind) (
   simp [HoldsAt, Ty.leaves, Ty.liftedRefinements, Theory.inLeaf, Predicate.allHold]
 
 /-- A function position materializes to a function carrying its refinement slot. -/
-theorem coalesce_fn_view (pol : Bool) {g : KindMerge × CompactTy × CompactTy}
+theorem coalesce_fn_view (pol : Bool) {g : KindMerge × MergeTree (CompactTy × CompactTy)}
     {c : Option (List Predicate)} {ty : Ty}
     (h : coalesce pol (.mk [] none none (some g) c wd) = .ok (some ty)) :
     ∃ n k d e, ty = attachRefinements (.fn n k d e) c := by
-  obtain ⟨kf, d, cod⟩ := g
-  cases kf with
-  | data =>
-    obtain ⟨dt, ct, -, -, rfl⟩ := coalesce_fun_data_ok pol h
-    exact ⟨_, _, _, _, rfl⟩
-  | compute =>
-    obtain ⟨dt, ct, -, -, rfl⟩ := coalesce_fun_compute_ok pol h
-    exact ⟨_, _, _, _, rfl⟩
-  | unknown =>
-    obtain ⟨dt, ct, -, -, rfl⟩ := coalesce_fun_unknown_ok pol h
-    exact ⟨_, _, _, _, rfl⟩
-  | conflict => exact (coalesce_fun_conflict pol h).elim
+  obtain ⟨kf, dt, ct, rfl⟩ := coalesce_fun_isFn pol h
+  exact ⟨_, _, _, _, rfl⟩
 
 /-! ## Rows read at a path -/
 
@@ -358,13 +205,6 @@ theorem product_tree {pol : Bool} {m : List (FieldKey × CompactTy)} {L : List (
   have := coalesce_hasPath (depth (CompactTy.mk [] (some (m, L)) none none c wd) + 1) pol _ _
     (by omega) hw h
   rwa [hasPath_attachRefinements, withRows, hasPath_attachRefinements, hasPath_record] at this
-
-theorem productKind_isSome_of_keys {B : Ty} {m : List (FieldKey × CompactTy)} (hne : m ≠ [])
-    (hk : ∀ k ∈ m.map Prod.fst, productKind B = some (keyKind k)) :
-    (productKind B).isSome = true := by
-  obtain ⟨k, hk'⟩ := exists_mem_keys hne
-  rw [hk k hk']
-  rfl
 
 /-- A product's value at `π` satisfies its rows read at `π`: they hold under the product's own
 description, which the value satisfies, and they read only the product's paths. -/
@@ -465,8 +305,8 @@ theorem meetAt : ∀ (n : Nat) (a b : CompactTy), depth a + depth b < n →
             (f := none) (c := some Q) (mem_of_lookup hv')
           exact ih v v' (by simp only at hsv hsv'; omega)
             (wfKeys_iff.mp hwka k (mem_keys_of_lookup hv) v hv)
-            (wfKeys_iff.mp hwkb k (mem_keys_of_lookup hv') v' hv') hcv hcv' hcw x (π ++ [k])
-            (hpa k tv htv) (hpb k tv' htv')
+            (wfKeys_iff.mp hwkb k (mem_keys_of_lookup hv') v' hv') hcv hcv' hcw
+            (partPoint T x π k) (π ++ [k]) (hpa k tv htv) (hpb k tv' htv')
       · -- The paired rows hold where both sides' rows do, restriction only forgetting.
         refine rowsRefinements_of_rowsHold (rowsHold_mono (keepingAt_ge _ _) ?_)
         simp only [mergeRows, Bool.false_eq_true, if_false, rowsHold_conjProd, Bool.and_eq_true]
@@ -522,18 +362,17 @@ join drops are given values the side allows, which a theory need not offer (`doc
 slots of variants and functions join by `or`, so there a value of the join is one of an operand at
 the same point. -/
 
-/-- Every value of the join `tm` that satisfies the side's rows `L`, each atom reading a path `tm`
-lacks counted as true, reads at `tm`'s paths as a value of the side `t`. -/
+/-- In every context, every value of the join `tm` that satisfies the side's rows `L`, read in the
+context and with each atom reading a path `tm` lacks counted as true, reads at `tm`'s paths and its
+binders as a value of the side `t`. -/
 def Extends (T : Theory) (tm t : Ty) (L : List (List Predicate)) : Prop :=
-  ∀ p, Holds T p tm → rowsHold (keepingAt tm.hasPath (T.atom p)) L = true →
-    ∃ p', AgreeOn T tm.hasPath p p' ∧ Holds T p' t
+  ∀ (Δ : List Binder) p, T.inBinders p Δ → T.inTypeIn p Δ tm →
+    rowsHold (keepingAt tm.hasPath (T.atom (T.reread p (ctxLoc Δ)))) L = true →
+    ∃ p', AgreeOn T tm.hasPath p p' ∧ T.inTypeIn p' Δ t
 
 theorem readAtPath_nil (p : T.Point) : readAtPath T p [] = T.atom p := by
   funext q
   simp only [readAtPath, Predicate.lift_nil]
-
-theorem AgreeOn.refl (keep : Path → Bool) (p : T.Point) : AgreeOn T keep p p :=
-  ⟨fun _ _ => rfl, fun _ _ => ⟨fun _ => Iff.rfl, rfl⟩⟩
 
 /-- Rows reading only `own`'s paths read alike restricted to `own ∧ keep` and to `keep`. -/
 theorem rowsHold_keepingAt_and {own keep : Path → Bool} {v : Predicate → Bool}
@@ -574,19 +413,19 @@ theorem joinCovers_record {ma mb : List (FieldKey × CompactTy)} {La Lb : List (
       (mergeRefinements true (some P) (some Q))).hasPath =
         mapHasPath (intersectMap true ma mb) := by
     rw [hasPath_attachRefinements, withRows, hasPath_attachRefinements, htree]
-  intro x hx
+  intro Δ x hΔ hx
   have hx0 := hx
-  rw [holds_iff_holdsAt, withRows, attachRefinements_attachRefinements hnrm, holdsAt_attach hnrm,
-    Option.getD_some, Predicate.allHold_append, Bool.and_eq_true] at hx
+  rw [inTypeIn_iff_holds, holds_iff_holdsAt, withRows, attachRefinements_attachRefinements hnrm,
+    holdsAt_attach hnrm, Option.getD_some, Predicate.allHold_append, Bool.and_eq_true] at hx
   have hrows := rowsHold_of_holdsAt hLm hrm htree hx.1 hx.2.1
   rw [readAtPath_nil, rowsHold_mergeRows] at hrows
   simp only [↓reduceIte, Bool.or_eq_true] at hrows
   rcases hrows with h | h
   · rw [rowsHold_keepingAt_and (keep := mapHasPath (intersectMap true ma mb)) hra, ← hpath] at h
-    obtain ⟨p', hag, hp'⟩ := hea x hx0 h
+    obtain ⟨p', hag, hp'⟩ := hea Δ x hΔ hx0 h
     exact ⟨p', hag, .inl hp'⟩
   · rw [rowsHold_keepingAt_and (keep := mapHasPath (intersectMap true ma mb)) hrb, ← hpath] at h
-    obtain ⟨p', hag, hp'⟩ := heb x hx0 h
+    obtain ⟨p', hag, hp'⟩ := heb Δ x hΔ hx0 h
     exact ⟨p', hag, .inr hp'⟩
 
 /-- Option 1's hypothesis at a merge's root: at a positive merge of two products, each side
@@ -612,8 +451,7 @@ theorem joinCovers_root {a b : CompactTy} (hwa : wellFormed a = true) (hwb : wel
   -- atoms / atoms
   · obtain ⟨P, rfl⟩ := wellFormed_refs hwa (Or.inl hane)
     obtain ⟨Q, rfl⟩ := wellFormed_refs hwb (Or.inl hbne)
-    intro x hx
-    exact ⟨x, AgreeOn.refl _ x, joinAt_atoms (π := []) hane hbne ha hb hm hx⟩
+    exact joinCovers_of_holds fun x hx => joinAt_atoms (π := []) hane hbne ha hb hm hx
   · exact absurd (merge_shape_agrees true hm) (by simp_all)
   · exact absurd (merge_shape_agrees true hm) (by simp_all)
   · exact absurd (merge_shape_agrees true hm) (by simp_all)
@@ -639,10 +477,9 @@ theorem joinCovers_root {a b : CompactTy} (hwa : wellFormed a = true) (hwb : wel
     rw [merge_variant_slot] at hm
     obtain ⟨Bm, rfl, hnrm, -⟩ := coalesce_variant_view true
       (by simpa using nodupKeys_unionMap hnda hndb) hm
-    intro x hx
+    refine joinCovers_of_holds fun x hx => ?_
     rw [holds_iff_holdsAt, holdsAt_attach hnrm, allHold_mergeRefinements] at hx
     simp only [↓reduceIte, Bool.or_eq_true] at hx
-    refine ⟨x, AgreeOn.refl _ x, ?_⟩
     rw [holds_iff_holdsAt, holdsAt_attach hnra, Option.getD_some, holds_iff_holdsAt,
       holdsAt_attach hnrb, Option.getD_some]
     rcases hx.2 with h | h
@@ -659,10 +496,9 @@ theorem joinCovers_root {a b : CompactTy} (hwa : wellFormed a = true) (hwb : wel
     obtain ⟨n2, k2, d2, e2, rfl⟩ := coalesce_fn_view true hb
     rw [merge_fn_slot] at hm
     obtain ⟨nm, km, dm, em, rfl⟩ := coalesce_fn_view true hm
-    intro x hx
+    refine joinCovers_of_holds fun x hx => ?_
     rw [holds_iff_holdsAt, holdsAt_attach rfl, allHold_mergeRefinements] at hx
     simp only [↓reduceIte, Bool.or_eq_true] at hx
-    refine ⟨x, AgreeOn.refl _ x, ?_⟩
     rw [holds_iff_holdsAt, holdsAt_attach rfl, Option.getD_some, holds_iff_holdsAt,
       holdsAt_attach rfl, Option.getD_some]
     rcases hx.2 with h | h
@@ -676,57 +512,70 @@ theorem exactAt_of_rootExtends {pol : Bool} {a b : CompactTy} (hwa : wellFormed 
   intro ta tb tm ha hb hm
   cases pol
   · show MeetExact T tm ta tb
-    exact fun x h1 h2 => meetAt (depth a + depth b + 1) a b (by omega) hwa hwb ha hb hm x [] h1 h2
+    exact meetExact_of_holds fun x h1 h2 =>
+      meetAt (depth a + depth b + 1) a b (by omega) hwa hwb ha hb hm x [] h1 h2
   · exact joinCovers_root hwa hwb hext ha hb hm
 
 /-- Option 1's hypothesis at a merge's root and at every frame it reaches. -/
 def MergeExtends (T : Theory) (pol : Bool) (a b : CompactTy) : Prop :=
   RootExtends T pol a b ∧ ∀ pol' a' b', Reaches pol a b pol' a' b' → RootExtends T pol' a' b'
 
-/-- The frames a merge of well-formed operands reaches are well-formed. -/
-theorem Reaches.wellFormed {pol pol' : Bool} {a b a' b' : CompactTy}
+/-- A keyed payload of a concrete position is concrete. -/
+theorem concreteAt_of_keys {pol : Bool} {m : List (FieldKey × CompactTy)} {k : FieldKey}
+    {v : CompactTy} (hw : wellFormedKeys m (m.map Prod.fst) = true)
+    (hk : kindResolvedKeys pol m (m.map Prod.fst) = true) (hv : m.lookup k = some v) :
+    concreteAt pol v = true := by
+  simp only [concreteAt, Bool.and_eq_true]
+  exact ⟨wfKeys_iff.mp hw k (mem_keys_of_lookup hv) v hv,
+    kindResolvedKeys_iff.mp hk k (mem_keys_of_lookup hv) v hv⟩
+
+/-- The frames a merge of concrete operands reaches are concrete. -/
+theorem Reaches.concreteAt {pol pol' : Bool} {a b a' b' : CompactTy}
     (h : Reaches pol a b pol' a' b') :
-    wellFormed a = true → wellFormed b = true → wellFormed a' = true ∧ wellFormed b' = true := by
+    concreteAt pol a = true → concreteAt pol b = true →
+      concreteAt pol' a' = true ∧ concreteAt pol' b' = true := by
   induction h with
   | payload hv hw =>
-    intro hwa hwb
-    exact ⟨wfKeys_iff.mp (wellFormed_variant_parts hwa).1 _ (mem_keys_of_lookup hv) _ hv,
-      wfKeys_iff.mp (wellFormed_variant_parts hwb).1 _ (mem_keys_of_lookup hw) _ hw⟩
+    intro hga hgb
+    exact ⟨concreteAt_of_keys (concrete_variant_keys hga).1 (concrete_variant_keys hga).2 hv,
+      concreteAt_of_keys (concrete_variant_keys hgb).1 (concrete_variant_keys hgb).2 hw⟩
   | dom =>
-    intro hwa hwb
-    exact ⟨(wellFormed_fn_parts hwa).2.1, (wellFormed_fn_parts hwb).2.1⟩
+    intro hga hgb
+    exact ⟨(concrete_fun hga).1, (concrete_fun hgb).1⟩
   | cod =>
-    intro hwa hwb
-    exact ⟨(wellFormed_fn_parts hwa).2.2, (wellFormed_fn_parts hwb).2.2⟩
+    intro hga hgb
+    exact ⟨(concrete_fun hga).2.1, (concrete_fun hgb).2.1⟩
   | field hv hw _ ih =>
-    intro hwa hwb
-    exact ih (wfKeys_iff.mp (wellFormed_record_parts hwa).1 _ (mem_keys_of_lookup hv) _ hv)
-      (wfKeys_iff.mp (wellFormed_record_parts hwb).1 _ (mem_keys_of_lookup hw) _ hw)
+    intro hga hgb
+    exact ih (concreteAt_of_keys (concrete_record_keys hga).1 (concrete_record_keys hga).2 hv)
+      (concreteAt_of_keys (concrete_record_keys hgb).1 (concrete_record_keys hgb).2 hw)
   | trans _ _ ih1 ih2 =>
-    intro hwa hwb
-    obtain ⟨h1, h2⟩ := ih1 hwa hwb
+    intro hga hgb
+    obtain ⟨h1, h2⟩ := ih1 hga hgb
     exact ih2 h1 h2
 
-theorem mergeExact_of_mergeExtends {pol : Bool} {a b : CompactTy} (hwa : wellFormed a = true)
-    (hwb : wellFormed b = true) (hext : MergeExtends T pol a b) : MergeExact T pol a b :=
-  ⟨exactAt_of_rootExtends hwa hwb hext.1, fun pol' a' b' hr =>
-    exactAt_of_rootExtends (hr.wellFormed hwa hwb).1 (hr.wellFormed hwa hwb).2
-      (hext.2 pol' a' b' hr)⟩
-
-theorem wellFormed_of_concrete {a : CompactTy} (h : concrete a = true) : wellFormed a = true := by
-  simp only [concrete, Bool.and_eq_true] at h
-  exact h.1
+theorem mergeExact_of_mergeExtends {pol : Bool} {a b : CompactTy}
+    (hga : concreteAt pol a = true) (hgb : concreteAt pol b = true)
+    (hext : MergeExtends T pol a b) (hcar : CarriesThrough T pol a b)
+    (hjoin : JoinsFrameFree pol a b) : MergeExact T pol a b :=
+  ⟨exactAt_of_rootExtends (wellFormed_of_concreteAt hga) (wellFormed_of_concreteAt hgb) hext.1,
+    fun pol' a' b' hr =>
+      exactAt_of_rootExtends (wellFormed_of_concreteAt (hr.concreteAt hga hgb).1)
+        (wellFormed_of_concreteAt (hr.concreteAt hga hgb).2) (hext.2 pol' a' b' hr),
+    hcar, hjoin⟩
 
 /-- **The merge is the least type** where its products extend: at every positive merge of two
-products the merge reaches, each side extends from the join through its own rows (`Extends`). -/
-theorem merge_is_least_type_of_extends (pol : Bool) {a b : CompactTy} {u ta tb tm : Ty}
-    (hga : concrete a = true) (hgb : concrete b = true) (hwu : u.WellFormed) (hou : OwnReads u)
-    (hext : MergeExtends T pol a b)
+products the merge reaches, each side extends from the join through its own rows (`Extends`) and
+the parts both sides carry hold no function or variant (`JoinsFrameFree`), and at every negative
+`compute` function merge it reaches, each side's codomain carries (`CarriesThrough`). -/
+theorem merge_is_least_type_of_extends (pol : Bool) {Δ : List Binder} {a b : CompactTy}
+    {u ta tb tm : Ty} (hga : concreteAt pol a = true) (hgb : concreteAt pol b = true)
+    (hwu : u.WellFormed) (hou : OwnReads u) (hext : MergeExtends T pol a b)
+    (hcar : CarriesThrough T pol a b) (hjoin : JoinsFrameFree pol a b)
     (ha : coalesce pol a = .ok (some ta)) (hb : coalesce pol b = .ok (some tb))
     (hm : coalesce pol (merge pol a b) = .ok (some tm))
-    (h1 : bounds T pol u ta) (h2 : bounds T pol u tb) : bounds T pol u tm :=
-  merge_is_least_type pol hga hgb hwu hou
-    (mergeExact_of_mergeExtends (wellFormed_of_concrete hga) (wellFormed_of_concrete hgb) hext)
+    (h1 : bounds T Δ pol u ta) (h2 : bounds T Δ pol u tb) : bounds T Δ pol u tm :=
+  merge_is_least_type pol hga hgb hwu hou (mergeExact_of_mergeExtends hga hgb hext hcar hjoin)
     ha hb hm h1 h2
 
 /-! ## Faithful rows
@@ -753,6 +602,13 @@ def RowsFaithful (T : Theory) (L : List (List Predicate)) (t : Ty) : Prop :=
 theorem kindAt_congr {p p' : T.Point} {π : Path} (h : ∀ b, T.prim p π b ↔ T.prim p' π b)
     (l : Ty) : KindAt T p π l ↔ KindAt T p' π l := by
   cases l <;> simp only [KindAt, h]
+
+/-- A point reread through `ρ` has the primitive kinds at the element's paths that the point has. -/
+theorem kindAt_reread (p : T.Point) (ρ : Nat → Loc) (π : Path) (l : Ty) :
+    KindAt T (T.reread p ρ) π l ↔ KindAt T p π l := by
+  have hp := fun b => T.prim_reread p ρ (0, π) b
+  simp only [iterBinder, Loc.relocate] at hp
+  exact kindAt_congr hp l
 
 theorem kindAt_of_inLeaf {p : T.Point} {π : Path} {l : Ty} (h : T.inLeaf p π l) :
     KindAt T p π l := by
@@ -904,17 +760,19 @@ theorem extends_of_keeps {ta tm : Ty} {L : List (List Predicate)} (hw : ta.WellF
     (hs : ShapeBelow ta tm) (hkeep : ∀ σ, ta.hasPath σ = true → tm.hasPath σ = true)
     (hreads : ∀ r ∈ L, ∀ q ∈ r, q.readsOnly ta.hasPath = true) (hf : RowsFaithful T L ta) :
     Extends T tm ta L := by
-  intro p hp hrows
-  refine ⟨p, AgreeOn.refl _ p, hf p (fun e he => ?_) ?_⟩
+  intro Δ p _ hp hrows
+  have hp' := inTypeIn_iff_holds.mp hp
+  refine ⟨p, AgreeOn.refl _ p, inTypeIn_iff_holds.mpr (hf _ (fun e he => ?_) ?_)⟩
   · obtain ⟨σ, hσ, hpath⟩ := Ty.hasPath_of_mem_leaves hw he
-    exact kindAt_of_shapeBelow hs hw [] hp.1 e he σ hσ (hkeep σ hpath)
+    exact kindAt_of_shapeBelow hs hw [] hp'.1 e he σ hσ (hkeep σ hpath)
   · rwa [rowsHold_keepingAt_of_readsOnly
       (fun r hr q hq => Predicate.readsOnly_mono hkeep (hreads r hr q hq))] at hrows
 
 /-- A coalesced position whose record slot is present is a product and nothing else. -/
 theorem coalesce_record_shape {pol : Bool} {as : List Atom}
     {x : List (FieldKey × CompactTy) × List (List Predicate)}
-    {va : Option (List (FieldKey × CompactTy))} {fa : Option (KindMerge × CompactTy × CompactTy)}
+    {va : Option (List (FieldKey × CompactTy))}
+    {fa : Option (KindMerge × MergeTree (CompactTy × CompactTy))}
     {ca : Option (List Predicate)} {ty : Ty}
     (h : coalesce pol (.mk as (some x) va fa ca wd) = .ok (some ty)) :
     as = [] ∧ va = none ∧ fa = none := by
@@ -977,30 +835,33 @@ theorem rootExtends_of_rootKeeps {pol : Bool} {a b : CompactTy} (hwa : wellForme
 def MergeKeeps (T : Theory) (pol : Bool) (a b : CompactTy) : Prop :=
   RootKeeps T pol a b ∧ ∀ pol' a' b', Reaches pol a b pol' a' b' → RootKeeps T pol' a' b'
 
-theorem mergeExtends_of_mergeKeeps {pol : Bool} {a b : CompactTy} (hwa : wellFormed a = true)
-    (hwb : wellFormed b = true) (h : MergeKeeps T pol a b) : MergeExtends T pol a b :=
-  ⟨rootExtends_of_rootKeeps hwa hwb h.1, fun pol' a' b' hr =>
-    rootExtends_of_rootKeeps (hr.wellFormed hwa hwb).1 (hr.wellFormed hwa hwb).2
-      (h.2 pol' a' b' hr)⟩
+theorem mergeExtends_of_mergeKeeps {pol : Bool} {a b : CompactTy}
+    (hga : concreteAt pol a = true) (hgb : concreteAt pol b = true) (h : MergeKeeps T pol a b) :
+    MergeExtends T pol a b :=
+  ⟨rootExtends_of_rootKeeps (wellFormed_of_concreteAt hga) (wellFormed_of_concreteAt hgb) h.1,
+    fun pol' a' b' hr =>
+      rootExtends_of_rootKeeps (wellFormed_of_concreteAt (hr.concreteAt hga hgb).1)
+        (wellFormed_of_concreteAt (hr.concreteAt hga hgb).2) (h.2 pol' a' b' hr)⟩
 
 /-- **The merge is the least type** where it drops no path of a product and each product's rows
 are faithful. -/
-theorem merge_is_least_type_of_keeps (pol : Bool) {a b : CompactTy} {u ta tb tm : Ty}
-    (hga : concrete a = true) (hgb : concrete b = true) (hwu : u.WellFormed) (hou : OwnReads u)
-    (hkeeps : MergeKeeps T pol a b)
+theorem merge_is_least_type_of_keeps (pol : Bool) {Δ : List Binder} {a b : CompactTy}
+    {u ta tb tm : Ty} (hga : concreteAt pol a = true) (hgb : concreteAt pol b = true)
+    (hwu : u.WellFormed) (hou : OwnReads u) (hkeeps : MergeKeeps T pol a b)
+    (hcar : CarriesThrough T pol a b) (hjoin : JoinsFrameFree pol a b)
     (ha : coalesce pol a = .ok (some ta)) (hb : coalesce pol b = .ok (some tb))
     (hm : coalesce pol (merge pol a b) = .ok (some tm))
-    (h1 : bounds T pol u ta) (h2 : bounds T pol u tb) : bounds T pol u tm :=
+    (h1 : bounds T Δ pol u ta) (h2 : bounds T Δ pol u tb) : bounds T Δ pol u tm :=
   merge_is_least_type_of_extends pol hga hgb hwu hou
-    (mergeExtends_of_mergeKeeps (wellFormed_of_concrete hga) (wellFormed_of_concrete hgb) hkeeps)
-    ha hb hm h1 h2
+    (mergeExtends_of_mergeKeeps hga hgb hkeeps) hcar hjoin ha hb hm h1 h2
 
 /-! ## A decidable check of faithful rows -/
 
 /-- Each row entails `t`'s range bounds and lifted refinements wherever every `Int` leaf of `t`
 holds an integer. -/
 def rowsFaithfulCheck (L : List (List Predicate)) (t : Ty) : Bool :=
-  L.all fun r => pathBoundEntails t.intLeafPaths r (t.leafBounds ++ t.liftedRefinements [])
+  L.all fun r => locBoundEntails (t.intLeafPaths.map (0, ·)) r
+    (t.leafBounds ++ t.liftedRefinements [])
 
 /-- A point of `t`'s primitive kinds satisfying its range bounds is in its leaves. -/
 theorem inBase_of_kindIn {p : T.Point} {t : Ty} (hk : KindIn T p t)
@@ -1022,21 +883,26 @@ theorem rowsFaithful_of_check {L : List (List Predicate)} {t : Ty}
   intro p hk hrows
   simp only [rowsHold, List.any_eq_true] at hrows
   obtain ⟨r, hr, hall⟩ := hrows
-  have hent := pathBoundEntails_iff.mp (List.all_eq_true.mp h r hr)
-  have hR : ∀ π ∈ t.intLeafPaths, (T.numsOf p π).isSome = true := by
-    intro π hπ
+  have hent := locBoundEntails_iff.mp (List.all_eq_true.mp h r hr)
+  have hR : ∀ l ∈ t.intLeafPaths.map (0, ·), (T.numsOf p l).isSome = true := by
+    intro l hl
+    obtain ⟨π, hπ, rfl⟩ := List.mem_map.mp hl
     obtain ⟨⟨σ, l⟩, he, hl⟩ := List.mem_filterMap.mp hπ
     by_cases hc : inIntChain l = true
     · simp only [hc, if_true, Option.some.injEq] at hl
       subst hl
       have hint := prim_int_of_kindAt hc (hk _ he)
-      simp [Theory.numsOf, hint]
+      simp [Theory.numsOf, Theory.binders, hint]
     · simp [hc] at hl
-  have hcoh : PathCoherent (Predicate.readIn (T.atom p) (T.numsOf p)) := by
+  have hcl : Predicate.classical (Predicate.readIn (T.atom p) (T.numsOf p)) = T.atom p := by
     rw [← T.atom_eq_readIn p]
-    exact T.atom_coherent p
-  have hD := hent (T.atom p) (T.numsOf p) hcoh hR (by rw [← T.atom_eq_readIn p]; exact hall)
-  rw [← T.atom_eq_readIn p, Predicate.allHold_append, Bool.and_eq_true] at hD
+    funext a
+    exact T.classical_atom p a
+  have hcoh : LocCoherent (Predicate.readIn (T.atom p) (T.numsOf p)) := by
+    rw [← T.atom_eq_readIn p]
+    exact T.locCoherent p
+  have hD := hent (T.atom p) (T.numsOf p) hcoh hR (by rw [hcl]; exact hall)
+  rw [hcl, Predicate.allHold_append, Bool.and_eq_true] at hD
   exact ⟨inBase_of_kindIn hk hD.1, hD.2⟩
 
 /-! ## Locality
@@ -1047,12 +913,23 @@ that does. -/
 
 theorem AgreeOn.symm {keep : Path → Bool} {p p' : T.Point} (h : AgreeOn T keep p p') :
     AgreeOn T keep p' p :=
-  ⟨fun a ha => (h.1 a ha).symm, fun π hπ => ⟨fun b => ((h.2 π hπ).1 b).symm, (h.2 π hπ).2.symm⟩⟩
+  ⟨fun a ha => (h.1 a ha).symm, fun π hπ => ⟨fun b => ((h.2 π hπ).1 b).symm, (h.2 π hπ).2.symm⟩,
+    h.binder.symm⟩
+
+/-- Two points that read the kept paths alike read an atom reading only kept paths alike once both
+are reread through the same binder locations. -/
+theorem AgreeOn.atom_reread {keep : Path → Bool} {p p' : T.Point} (h : AgreeOn T keep p p')
+    {ρ : Nat → Loc} (hρ : Loc.AtBinders ρ) (a : Predicate) (ha : a.readsOnly keep = true) :
+    T.atom (T.reread p ρ) a = T.atom (T.reread p' ρ) a := by
+  rw [T.atom_reread, T.atom_reread]
+  refine h.atoms _ ?_
+  simp only [Predicate.readsOnly, (Predicate.paths_relocate hρ a).2] at ha ⊢
+  exact ha
 
 /-- **Locality**: some point reads the paths `keep` holds as `p` does and the others as `q` does,
-where `p` and `q` read every atom that reads no path alike. -/
+where `p` and `q` have the same binder point and read every atom that reads no path alike. -/
 def _root_.CclFormal.Theory.Local (T : Theory) : Prop :=
-  ∀ (keep : Path → Bool) (p q : T.Point),
+  ∀ (keep : Path → Bool) (p q : T.Point), T.binder p = T.binder q →
     (∀ a : Predicate, a.readPaths = [] → T.atom p a = T.atom q a) →
     ∃ r : T.Point, AgreeOn T keep r p ∧ AgreeOn T (fun π => !keep π) r q
 
@@ -1076,35 +953,53 @@ theorem Predicate.mem_readPaths_of_asPath : {e : Predicate} → {π : Path} → 
       simp [Predicate.readPaths, ha]
   | _ => intro π h; simp [Predicate.asPath] at h
 
-theorem Predicate.mem_readPaths_of_boundPath {a : Predicate} {π : Path} {n : Int}
-    (h : a.boundPath = some (π, n)) : π ∈ a.readPaths := by
+theorem Predicate.asPath_of_asLoc : {e : Predicate} → {π : Path} → e.asLoc = some (0, π) →
+    e.asPath = some π
+  | .elem, π, h => by
+    simp only [Predicate.asLoc, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨-, rfl⟩ := h
+    rfl
+  | .proj a k, π, h => by
+    simp only [Predicate.asLoc, Option.map_eq_some_iff, Prod.mk.injEq] at h
+    obtain ⟨⟨r, σ⟩, hl, hr, rfl⟩ := h
+    simp only at hr
+    subst hr
+    simp [Predicate.asPath, Predicate.asPath_of_asLoc hl]
+  | .piBound _, _, h => by simp [Predicate.asLoc] at h
+  | .var _, _, h | .litInt _, _, h | .litBool _, _, h | .litStr _, _, h | .litUnit, _, h
+  | .unop _ _, _, h | .binop _ _ _, _, h | .app _ _, _, h | .lam _, _, h | .boundVar _, _, h
+  | .cast _ _, _, h => by simp [Predicate.asLoc] at h
+
+/-- A comparison atom about the element reads the path of its location. -/
+theorem Predicate.mem_readPaths_of_boundLoc {a : Predicate} {π : Path} {n : Int}
+    (h : a.boundLoc = some ((0, π), n)) : π ∈ a.readPaths := by
   match a, h with
   | .binop op x y, h =>
-      dsimp only [Predicate.boundPath] at h
+      dsimp only [Predicate.boundLoc] at h
       simp only [Predicate.readPaths, List.mem_append]
       by_cases hlg : op = "lt" ∨ op = "ge"
       · rw [if_pos hlg] at h
         obtain ⟨k, rfl⟩ : ∃ k, y = .litInt k := by
           cases y <;> first | exact ⟨_, rfl⟩ | exact nomatch h
-        cases hx : x.asPath with
+        cases hx : x.asLoc with
         | none => rw [hx] at h; exact nomatch h
-        | some σ =>
+        | some l =>
             rw [hx] at h
             simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
             obtain ⟨rfl, rfl⟩ := h
-            exact .inl (Predicate.mem_readPaths_of_asPath hx)
+            exact .inl (Predicate.mem_readPaths_of_asPath (Predicate.asPath_of_asLoc hx))
       · rw [if_neg hlg] at h
         by_cases hg : op = "gt"
         · rw [if_pos hg] at h
           obtain ⟨k, rfl⟩ : ∃ k, x = .litInt k := by
             cases x <;> first | exact ⟨_, rfl⟩ | exact nomatch h
-          cases hy : y.asPath with
+          cases hy : y.asLoc with
           | none => rw [hy] at h; exact nomatch h
-          | some σ =>
+          | some l =>
               rw [hy] at h
               simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
               obtain ⟨rfl, rfl⟩ := h
-              exact .inr (Predicate.mem_readPaths_of_asPath hy)
+              exact .inr (Predicate.mem_readPaths_of_asPath (Predicate.asPath_of_asLoc hy))
         · rw [if_neg hg] at h
           exact nomatch h
 
@@ -1199,85 +1094,189 @@ theorem Predicate.readsOnly_lift_of_root {a : Predicate} (h : a.readPaths = [[]]
     (keep : Path → Bool) (π : Path) : (a.lift π).readsOnly keep = keep π := by
   simp [Predicate.readsOnly, Predicate.readPaths_lift, h]
 
-/-- A comparison atom reads its integer only at the paths it reads. -/
-theorem Predicate.boundIn_congr_readPaths {ns ns' : Path → Option Int} (a : Predicate)
-    (h : ∀ π ∈ a.readPaths, ns π = ns' π) : a.boundIn ns = a.boundIn ns' := by
+/-- A predicate reading only kept paths has the same truth under two readings that agree on every
+atom other than a `not` that reads only kept paths. -/
+theorem Predicate.truth_congr_readsOnly {keep : Path → Bool} {v w : Predicate → Bool}
+    (hvw : ∀ a : Predicate, (∀ x, a ≠ .unop "not" x) → a.readsOnly keep = true → v a = w a) :
+    (q : Predicate) → q.readsOnly keep = true → q.truth v = q.truth w
+  | .binop op a b, h => by
+    have hab : a.readsOnly keep = true ∧ b.readsOnly keep = true := by
+      simpa [Predicate.readsOnly, Predicate.readPaths, List.all_append] using h
+    have ha := Predicate.truth_congr_readsOnly hvw a hab.1
+    have hb := Predicate.truth_congr_readsOnly hvw b hab.2
+    unfold Predicate.truth
+    split
+    · rw [ha, hb]
+    · split
+      · rw [ha, hb]
+      · exact hvw _ (fun _ hx => by cases hx) h
+  | .unop op a, h => by
+    have ha : a.readsOnly keep = true := by
+      simpa [Predicate.readsOnly, Predicate.readPaths] using h
+    by_cases hop : op = "not"
+    · simp only [Predicate.truth, if_pos hop]
+      rw [Predicate.truth_congr_readsOnly hvw a ha]
+    · simp only [Predicate.truth, if_neg hop]
+      exact hvw _ (fun _ hx => by injection hx with h1; exact hop h1) h
+  | .elem, h | .var _, h | .piBound _, h | .litInt _, h | .litBool _, h | .litStr _, h
+  | .litUnit, h | .proj _ _, h | .app _ _, h | .lam _, h | .boundVar _, h
+  | .cast _ _, h => by
+    simp only [Predicate.truth]
+    exact hvw _ (fun _ hx => by cases hx) h
+
+/-- The classical readings of two readings agree where they agree on every atom other than a
+`not` that reads only kept paths. -/
+theorem Predicate.classical_congr_readsOnly {keep : Path → Bool} {v w : Predicate → Bool}
+    (hvw : ∀ a : Predicate, (∀ x, a ≠ .unop "not" x) → a.readsOnly keep = true → v a = w a)
+    (q : Predicate) (h : q.readsOnly keep = true) :
+    Predicate.classical v q = Predicate.classical w q := by
+  cases q with
+  | unop op a =>
+    have ha : a.readsOnly keep = true := by
+      simpa [Predicate.readsOnly, Predicate.readPaths] using h
+    by_cases hop : op = "not"
+    · simp only [Predicate.classical, if_pos hop]
+      rw [Predicate.truth_congr_readsOnly hvw a ha]
+    · simp only [Predicate.classical, if_neg hop]
+      exact hvw _ (fun _ hx => by injection hx with h1; exact hop h1) h
+  | _ => exact hvw _ (fun _ hx => by cases hx) h
+
+/-- Two integer readings read a comparison atom alike where they agree at every location of the
+element at a path the atom reads, and at every binder location. -/
+theorem Predicate.boundIn_congr_readPaths {ns ns' : Loc → Option Int} (a : Predicate)
+    (h0 : ∀ π ∈ a.readPaths, ns (0, π) = ns' (0, π)) (hb : ∀ k σ, ns (k + 1, σ) = ns' (k + 1, σ)) :
+    a.boundIn ns = a.boundIn ns' := by
   apply Predicate.boundIn_congr
-  intro π n hb
-  rw [h π (Predicate.mem_readPaths_of_boundPath hb)]
+  rintro ⟨k, σ⟩ n hl
+  have heq : ns (k, σ) = ns' (k, σ) := by
+    cases k with
+    | zero => exact h0 σ (Predicate.mem_readPaths_of_boundLoc hl)
+    | succ k => exact hb k σ
+  rw [heq]
   exact ⟨rfl, fun m m' h1 h2 => by rw [h1] at h2; cases h2; exact Iff.rfl⟩
 
-/-- The free theory is local: a point's atoms, integers and primitive bases are independent. -/
+/-- The free theory is local: a point's atoms, and its integers and primitive bases at the element's
+paths, are independent. -/
 theorem free_local : Theory.free.Local := by
-  intro keep p q hpq
+  intro keep p q hbin hpq
   rcases p with ⟨⟨vp, np, pp⟩, hcp⟩
   rcases q with ⟨⟨vq, nq, pq⟩, hcq⟩
-  have hpq' : ∀ a : Predicate, a.readPaths = [] →
-      Predicate.readIn vp np a = Predicate.readIn vq nq a := hpq
-  let nr : Path → Option Int := fun π => if keep π then np π else nq π
+  have hnb' : ∀ k σ, np (k + 1, σ) = nq (k + 1, σ) := fun k σ =>
+    congrArg (fun x : Theory.free.Point => x.1.2.1 (k, σ)) hbin
+  let nr : Loc → Option Int := fun l => if l.1 = 0 ∧ keep l.2 = false then nq l else np l
+  let pr : Loc → BaseTy → Bool := fun l => if l.1 = 0 ∧ keep l.2 = false then pq l else pp l
   let vr : Predicate → Bool := fun a => if a.readsOnly keep then vp a else vq a
-  let pr : Path → BaseTy → Bool := fun π b => if keep π then pp π b else pq π b
+  have hnrp : ∀ k σ, nr (k + 1, σ) = np (k + 1, σ) := fun k σ => by simp [nr]
+  have hprp : ∀ k σ, pr (k + 1, σ) = pp (k + 1, σ) := fun k σ => by simp [pr]
   have hkeepPaths : ∀ a : Predicate, a.readsOnly keep = true → ∀ π ∈ a.readPaths,
       keep π = true := by
     intro a ha π hπ
     simp only [Predicate.readsOnly, List.all_eq_true] at ha
     exact ha π hπ
+  have hdropPaths : ∀ a : Predicate, a.readsOnly (fun π => !keep π) = true → ∀ π ∈ a.readPaths,
+      keep π = false := by
+    intro a ha π hπ
+    simp only [Predicate.readsOnly, List.all_eq_true] at ha
+    simpa using ha π hπ
+  -- An atom reading only kept paths reads as at `p`.
   have hp : ∀ a : Predicate, a.readsOnly keep = true →
       Predicate.readIn vr nr a = Predicate.readIn vp np a := by
     intro a ha
     simp only [Predicate.readIn, vr, ha, if_true]
     rw [Predicate.boundIn_congr_readPaths a (ns' := np)
-      (fun π hπ => by simp [nr, hkeepPaths a ha π hπ])]
-  have hq : ∀ a : Predicate, a.readsOnly (fun π => !keep π) = true →
+      (fun π hπ => by simp [nr, hkeepPaths a ha π hπ]) hnrp]
+  -- An atom other than a `not` that reads no path reads alike at `p` and `q`.
+  have hpq' : ∀ a : Predicate, (∀ x, a ≠ .unop "not" x) → a.readPaths = [] →
+      Predicate.readIn vp np a = Predicate.readIn vq nq a := by
+    intro a hn ha
+    have h : Predicate.classical (Predicate.readIn vp np) a =
+        Predicate.classical (Predicate.readIn vq nq) a := hpq a ha
+    rwa [Predicate.classical_eq _ hn, Predicate.classical_eq _ hn] at h
+  -- An atom other than a `not` reading only dropped paths reads as at `q`.
+  have hq : ∀ a : Predicate, (∀ x, a ≠ .unop "not" x) →
+      a.readsOnly (fun π => !keep π) = true →
       Predicate.readIn vr nr a = Predicate.readIn vq nq a := by
-    intro a ha
-    have hdrop : ∀ π ∈ a.readPaths, keep π = false := by
-      intro π hπ
-      simp only [Predicate.readsOnly, List.all_eq_true] at ha
-      simpa using ha π hπ
+    intro a hn ha
     by_cases hk : a.readsOnly keep = true
     · have hnil : a.readPaths = [] := by
         apply List.eq_nil_iff_forall_not_mem.mpr
         intro π hπ
         have h1 := hkeepPaths a hk π hπ
-        rw [hdrop π hπ] at h1
+        rw [hdropPaths a ha π hπ] at h1
         cases h1
       rw [hp a hk]
-      exact hpq' a hnil
+      exact hpq' a hn hnil
     · simp only [Predicate.readIn, vr, hk, Bool.false_eq_true, if_false]
       rw [Predicate.boundIn_congr_readPaths a (ns' := nq)
-        (fun π hπ => by simp [nr, hdrop π hπ])]
-  -- The `==` atoms and the bounds at a path read that path alone, so each path's are `p`'s or
-  -- `q`'s.
+        (fun π hπ => by simp [nr, hdropPaths a ha π hπ])
+        (fun k σ => (hnrp k σ).trans (hnb' k σ))]
+  -- The `==` atoms and the bounds at a path read that path alone, and read at a binder they read no
+  -- path, so each location's are `p`'s or `q`'s.
   have hroot : ∀ a : Predicate, (∃ l, a.elemEquals = some l) ∨ (∃ n, a.elemBelow = some n) →
       a.readPaths = [[]] := by
     rintro a (⟨l, hl⟩ | ⟨n, hn⟩)
     · exact Predicate.readPaths_of_elemEquals hl
     · exact Predicate.readPaths_of_elemBelow hn
-  have hcoh : PathCoherent (Predicate.readIn vr nr) := fun π => by
-    by_cases hk : keep π = true
-    · refine (hcp π).congr fun a ha => ?_
-      exact hp _ (by rw [Predicate.readsOnly_lift_of_root (hroot a ha)]; exact hk)
-    · refine (hcq π).congr fun a ha => ?_
-      exact hq _ (by rw [Predicate.readsOnly_lift_of_root (hroot a ha)]; simpa using hk)
-  refine ⟨⟨(vr, nr, pr), hcoh⟩, ⟨fun a ha => hp a ha, fun π hπ => ?_⟩,
-    ⟨fun a ha => hq a ha, fun π hπ => ?_⟩⟩
+  have hnot : ∀ a : Predicate, (∃ l, a.elemEquals = some l) ∨ (∃ n, a.elemBelow = some n) →
+      ∀ (loc : Loc) (x : Predicate), a.liftLoc loc ≠ .unop "not" x := by
+    rintro a (⟨l, hl⟩ | ⟨n, hn⟩) loc x hx
+    · rcases (Predicate.elemEquals_cases hl).2 with rfl | rfl <;>
+        rw [Predicate.liftLoc_binop] at hx <;> cases hx
+    · rcases Predicate.elemBelow_cases hn with rfl | rfl <;>
+        rw [Predicate.liftLoc_binop] at hx <;> cases hx
+  have hcoh : LocCoherent (Predicate.readIn vr nr) := by
+    rintro ⟨k, π⟩
+    cases k with
+    | zero =>
+        by_cases hk : keep π = true
+        · refine (hcp (0, π)).congr fun a ha => ?_
+          refine hp _ ?_
+          show (a.lift π).readsOnly keep = true
+          rw [Predicate.readsOnly_lift_of_root (hroot a ha)]
+          exact hk
+        · refine (hcq (0, π)).congr fun a ha => ?_
+          refine hq _ (hnot a ha (0, π)) ?_
+          show (a.lift π).readsOnly (fun σ => !keep σ) = true
+          rw [Predicate.readsOnly_lift_of_root (hroot a ha)]
+          simpa using hk
+    | succ k =>
+        refine (hcp (k + 1, π)).congr fun a _ => ?_
+        refine hp _ ?_
+        show (Predicate.atBinders k (a.lift π)).atBinder.readsOnly keep = true
+        simp [Predicate.readsOnly, Predicate.readPaths_atBinder]
+  have hbr : Theory.free.binder ⟨(vr, nr, pr), hcoh⟩ =
+      Theory.free.binder ⟨(vp, np, pp), hcp⟩ := by
+    rw [free_binder, free_binder]
+    apply Subtype.ext
+    dsimp only
+    refine Prod.ext (funext fun a => ?_) (Prod.ext (funext fun l => hnrp l.1 l.2)
+      (funext fun l => hprp l.1 l.2))
+    have : a.atBinder.readsOnly keep = true := by
+      simp [Predicate.readsOnly, Predicate.readPaths_atBinder]
+    simp only [vr, this, if_true]
+  refine ⟨⟨(vr, nr, pr), hcoh⟩, ⟨fun a ha => ?_, fun π hπ => ?_, hbr⟩,
+    ⟨fun a ha => ?_, fun π hπ => ?_, hbr.trans hbin⟩⟩
+  · exact Predicate.classical_congr_readsOnly (fun b _ hb => hp b hb) a ha
   · refine ⟨fun b => ?_, ?_⟩ <;> simp [Theory.free, nr, pr, hπ]
+  · exact Predicate.classical_congr_readsOnly (fun b hn hb => hq b hn hb) a ha
   · have hk : keep π = false := by simpa using hπ
     refine ⟨fun b => ?_, ?_⟩ <;> simp [Theory.free, nr, pr, hk]
 
 /-- The hypothesis of one side of a positive merge of products in a local theory: the side's rows
-are faithful, no conjunct of a row reads both a path the join `tm` keeps and one it drops, and each
-row's dropped conjuncts hold at some point that gives the side's dropped leaves their kinds and
-reads the atoms that read no path as any given point does. -/
+are faithful, no conjunct of a row reads both a path the join `tm` keeps and one it drops, and in
+every context each row's dropped conjuncts, read in the context, hold at some point. Given a point
+whose binders hold values of the context, that point has its binder point, reads the atoms that read
+no path as it does, and gives the side's dropped leaves their kinds. -/
 def SideLocal (T : Theory) (L : List (List Predicate)) (t tm : Ty) : Prop :=
   RowsFaithful T L t ∧
     (∀ r ∈ L, ∀ c ∈ r,
       c.readsOnly tm.hasPath = true ∨ c.readsOnly (fun π => !tm.hasPath π) = true) ∧
-    ∀ r ∈ L, ∀ p : T.Point, ∃ q : T.Point,
-      (∀ a : Predicate, a.readPaths = [] → T.atom p a = T.atom q a) ∧
-      (∀ e ∈ t.leaves [], tm.hasPath e.1 = false → KindAt T q e.1 e.2) ∧
-      ∀ c ∈ r, c.readsOnly tm.hasPath = false → c.holds (T.atom q) = true
+    ∀ r ∈ L, ∀ (Δ : List Binder) (p : T.Point), T.inBinders p Δ →
+      ∃ q : T.Point, T.binder p = T.binder q ∧
+        (∀ a : Predicate, a.readPaths = [] → T.atom p a = T.atom q a) ∧
+        (∀ e ∈ t.leaves [], tm.hasPath e.1 = false → KindAt T q e.1 e.2) ∧
+        ∀ c ∈ r, c.readsOnly tm.hasPath = false →
+          c.holds (T.atom (T.reread q (ctxLoc Δ))) = true
 
 /-- In a local theory, a side extends from the join where its hypothesis holds: a value of the join
 satisfying a row's kept conjuncts is read at the kept paths, and the point satisfying the row's
@@ -1285,13 +1284,15 @@ dropped conjuncts at the dropped ones. -/
 theorem extends_of_local {ta tm : Ty} {L : List (List Predicate)} (hloc : T.Local)
     (hw : ta.WellFormed) (hs : ShapeBelow ta tm) (h : SideLocal T L ta tm) : Extends T tm ta L := by
   obtain ⟨hf, hcross, hsat⟩ := h
-  intro p hp hrows
+  intro Δ p hΔ hp hrows
+  have hρ := ctxLoc_atBinders Δ
   simp only [rowsHold, List.any_eq_true] at hrows
   obtain ⟨r0, hr0, hall⟩ := hrows
-  obtain ⟨q, hpq, hkq, hdq⟩ := hsat r0 hr0 p
-  obtain ⟨r, hrp, hrq⟩ := hloc tm.hasPath p q hpq
-  refine ⟨r, hrp.symm, hf r (fun e he => ?_) ?_⟩
-  · cases hkeep : tm.hasPath e.1
+  obtain ⟨q, hbq, hpq, hkq, hdq⟩ := hsat r0 hr0 Δ p hΔ
+  obtain ⟨r, hrp, hrq⟩ := hloc tm.hasPath p q hbq hpq
+  refine ⟨r, hrp.symm, inTypeIn_iff_holds.mpr (hf _ (fun e he => ?_) ?_)⟩
+  · rw [kindAt_reread]
+    cases hkeep : tm.hasPath e.1
     · exact (kindAt_congr (hrq.2 e.1 (by simp [hkeep])).1 e.2).mpr (hkq e he hkeep)
     · obtain ⟨σ, hσ, -⟩ := Ty.hasPath_of_mem_leaves hw he
       have hσ' : tm.hasPath σ = true := by rw [hσ, List.nil_append] at hkeep; exact hkeep
@@ -1303,12 +1304,13 @@ theorem extends_of_local {ta tm : Ty} {L : List (List Predicate)} (hloc : T.Loca
     intro c hc
     by_cases hk : c.readsOnly tm.hasPath = true
     · have h1 := hall c hc
-      rw [Predicate.holds_congr_readsOnly (v := keepingAt tm.hasPath (T.atom p)) (w := T.atom p)
-        (fun a ha => by simp [keepingAt, ha]) c hk] at h1
-      rw [Predicate.holds_congr_readsOnly (fun a ha => hrp.1 a ha) c hk]
+      rw [Predicate.holds_congr_readsOnly
+        (v := keepingAt tm.hasPath (T.atom (T.reread p (ctxLoc Δ))))
+        (w := T.atom (T.reread p (ctxLoc Δ))) (fun a ha => by simp [keepingAt, ha]) c hk] at h1
+      rw [Predicate.holds_congr_readsOnly (fun a ha => hrp.atom_reread hρ a ha) c hk]
       exact h1
     · have hd := (hcross r0 hr0 c hc).resolve_left hk
-      rw [Predicate.holds_congr_readsOnly (fun a ha => hrq.1 a ha) c hd]
+      rw [Predicate.holds_congr_readsOnly (fun a ha => hrq.atom_reread hρ a ha) c hd]
       exact hdq c hc (by simpa using hk)
 
 /-- The hypothesis of the merge in a local theory at its root: at a positive merge of two products,
@@ -1347,18 +1349,515 @@ def MergeLocal (T : Theory) (pol : Bool) (a b : CompactTy) : Prop :=
 
 /-- **The merge is the least type in a local theory** where each product's rows are faithful, read
 no path the join keeps beside one it drops, and can satisfy their dropped conjuncts. -/
-theorem merge_is_least_type_of_local (pol : Bool) {a b : CompactTy} {u ta tb tm : Ty}
-    (hloc : T.Local) (hga : concrete a = true) (hgb : concrete b = true) (hwu : u.WellFormed)
-    (hou : OwnReads u) (hlocal : MergeLocal T pol a b)
+theorem merge_is_least_type_of_local (pol : Bool) {Δ : List Binder} {a b : CompactTy}
+    {u ta tb tm : Ty} (hloc : T.Local) (hga : concreteAt pol a = true)
+    (hgb : concreteAt pol b = true) (hwu : u.WellFormed) (hou : OwnReads u)
+    (hlocal : MergeLocal T pol a b) (hcar : CarriesThrough T pol a b)
+    (hjoin : JoinsFrameFree pol a b)
     (ha : coalesce pol a = .ok (some ta)) (hb : coalesce pol b = .ok (some tb))
     (hm : coalesce pol (merge pol a b) = .ok (some tm))
-    (h1 : bounds T pol u ta) (h2 : bounds T pol u tb) : bounds T pol u tm := by
-  have hwa := wellFormed_of_concrete hga
-  have hwb := wellFormed_of_concrete hgb
-  refine merge_is_least_type_of_extends pol hga hgb hwu hou ⟨rootExtends_of_rootLocal hloc hwa hwb
-    hlocal.1, fun pol' a' b' hr => ?_⟩ ha hb hm h1 h2
-  exact rootExtends_of_rootLocal hloc (hr.wellFormed hwa hwb).1 (hr.wellFormed hwa hwb).2
-    (hlocal.2 pol' a' b' hr)
+    (h1 : bounds T Δ pol u ta) (h2 : bounds T Δ pol u tb) : bounds T Δ pol u tm := by
+  refine merge_is_least_type_of_extends pol hga hgb hwu hou
+    ⟨rootExtends_of_rootLocal hloc (wellFormed_of_concreteAt hga) (wellFormed_of_concreteAt hgb)
+      hlocal.1, fun pol' a' b' hr => ?_⟩ hcar hjoin ha hb hm h1 h2
+  exact rootExtends_of_rootLocal hloc (wellFormed_of_concreteAt (hr.concreteAt hga hgb).1)
+    (wellFormed_of_concreteAt (hr.concreteAt hga hgb).2) (hlocal.2 pol' a' b' hr)
+
+/-! ## Where a negative `compute` merge carries its codomains
+
+At a negative merge of two `compute` slots, each side's codomain is the meet of its operands'
+codomains, each conditioned on its own domain's description (`conditionedOperand`). A bound below
+that codomain with the binder in the side's domain `D` is one with the binder in the merged domain
+`Dm` (`Carries`) where the side satisfies two conditions (`SideCarries`):
+
+- Each operand's codomain holds no function or variant (`FrameFree`). The structural part of the
+  bound then reads no binder context (`StructurallyBelow.reframe`).
+- Where an operand's domain description holds at a point of `Dm`, the point lies in `D`.
+
+Where the binder lies in `D`, the bound holds as given. Elsewhere in `Dm`, the second condition
+holds of the binder's value reread where the context holds the binder references outside it, and
+makes every operand's condition false there, so each conditioned refinement holds
+(`RefinementsHoldAt`).
+`conditioned` releases every range to `Int`, so the codomain has no range leaf, and the bound's
+leaves lie in the codomain's (`StructurallyBelow.inLeaves`). -/
+
+/-- Conditioning a frame-free position releases its ranges. -/
+theorem frameFree_conditioned (g : Predicate) {c : CompactTy} (h : FrameFree true c) :
+    FrameFree false (conditioned g c) := by
+  induction h generalizing g with
+  | @mk as r cc wd _ _ ih =>
+    simp only [conditioned, conditionedVariant, conditionedFn]
+    refine .mk ?_ ?_
+    · intro _ α hα n
+      obtain ⟨β, -, rfl⟩ := List.mem_map.mp hα
+      cases β <;> simp [releaseRange]
+    · intro m L hm k v hv
+      rcases r with _ | ⟨m0, L0⟩
+      · simp [conditionedRecord] at hm
+      · simp only [conditionedRecord, Option.some.injEq, Prod.mk.injEq] at hm
+        obtain ⟨rfl, -⟩ := hm
+        rw [lookup_conditionedFields] at hv
+        obtain ⟨v0, hv0, rfl⟩ := Option.map_eq_some_iff.mp hv
+        exact ih m0 L0 rfl k v0 hv0 _
+
+theorem frameFree_foldOps {ranges : Bool} (pol : Bool) (f : CompactTy × CompactTy → CompactTy) :
+    (t : MergeTree (CompactTy × CompactTy)) → (∀ x ∈ t.leaves, FrameFree ranges (f x)) →
+      FrameFree ranges (foldOps pol f t)
+  | .leaf x, h => by
+    rw [foldOps]
+    exact h x (by simp [MergeTree.leaves])
+  | .node l r, h => by
+    rw [foldOps]
+    exact frameFree_merge pol
+      (frameFree_foldOps pol f l fun x hx => h x (by simp [MergeTree.leaves, hx]))
+      (frameFree_foldOps pol f r fun x hx => h x (by simp [MergeTree.leaves, hx]))
+
+theorem prim_int_of_inLeaf_chain {p : T.Point} {π : Path} {x : Ty} (hc : inIntChain x = true)
+    (h : T.inLeaf p π x) : T.prim p π .int := by
+  cases x with
+  | base b => cases b <;> simp_all [inIntChain, Theory.inLeaf]
+  | uintRange n => exact h.1
+  | _ => simp [inIntChain] at hc
+
+/-- A value in the leaves of a type is in the leaves of a type structurally above it that has no
+function, variant or range leaf: the two relate leaf by leaf, an `Int`-chain leaf above any leaf of
+the chain. -/
+theorem _root_.CclFormal.StructurallyBelow.inLeaves {Δ : List Binder} {m : Option Path} {x y : Ty}
+    (h : StructurallyBelow T Δ m x y) (p : T.Point) :
+    Ty.FrameFree false y → ∀ π, (∀ e ∈ x.leaves π, T.inLeaf p e.1 e.2) →
+      ∀ e ∈ y.leaves π, T.inLeaf p e.1 e.2 := by
+  induction h with
+  | base b => intro _ _ hx; exact hx
+  | @chain Δ m x y hx' hy' =>
+    intro hy π hx e he
+    rw [Ty.leaves_of_inIntChain hx'] at hx
+    rw [Ty.leaves_of_inIntChain hy', List.mem_singleton] at he
+    subst he
+    have hpx := prim_int_of_inLeaf_chain hx' (hx (π, x) (by simp))
+    cases y with
+    | base b => cases b <;> simp_all [inIntChain, Theory.inLeaf]
+    | uintRange n => cases hy with | uintRange _ hn => cases hn
+    | _ => simp [inIntChain] at hy'
+  | dataSource s => intro _ _ hx; exact hx
+  | txn => intro _ _ hx; exact hx
+  | fnCompute => intro hy; cases hy
+  | fnData => intro hy; cases hy
+  | @tuple Δ m x y a b hx' hy' hlen _ ih =>
+    intro hy π hx e he
+    have hb := hy.peel_fst
+    rw [hy'] at hb
+    rw [Ty.leaves_peel π x, hx'] at hx
+    rw [Ty.leaves_peel π y, hy'] at he
+    cases hb with
+    | tuple hts =>
+      obtain ⟨j, t1, hj, he'⟩ := Ty.mem_leavesSeq.mp he
+      have hja : j < a.length := by
+        rw [hlen]
+        exact (List.getElem?_eq_some_iff.mp hj).1
+      exact ih j a[j] t1 (List.getElem?_eq_getElem hja) hj (hts t1 (List.mem_of_getElem? hj)) _
+        (fun e' he'' => hx e' (Ty.mem_leavesSeq.mpr ⟨j, a[j], List.getElem?_eq_getElem hja, he''⟩))
+        e he'
+  | @tupleOpen Δ m x y a b hx' hy' hlen _ ih =>
+    intro hy π hx e he
+    have hb := hy.peel_fst
+    rw [hy'] at hb
+    rw [Ty.leaves_peel π x, hx'] at hx
+    rw [Ty.leaves_peel π y, hy'] at he
+    cases hb with
+    | openTuple hts =>
+      obtain ⟨j, t1, hj, he'⟩ := Ty.mem_leavesSeq.mp he
+      have hja : j < a.length :=
+        Nat.lt_of_lt_of_le (List.getElem?_eq_some_iff.mp hj).1 hlen
+      exact ih j a[j] t1 (List.getElem?_eq_getElem hja) hj (hts t1 (List.mem_of_getElem? hj)) _
+        (fun e' he'' => hx e' (Ty.mem_leavesSeq.mpr ⟨j, a[j], List.getElem?_eq_getElem hja, he''⟩))
+        e he'
+  | @openTuple Δ m x y a b hx' hy' hlen _ ih =>
+    intro hy π hx e he
+    have hb := hy.peel_fst
+    rw [hy'] at hb
+    rw [Ty.leaves_peel π x, hx'] at hx
+    rw [Ty.leaves_peel π y, hy'] at he
+    cases hb with
+    | openTuple hts =>
+      obtain ⟨j, t1, hj, he'⟩ := Ty.mem_leavesSeq.mp he
+      have hja : j < a.length :=
+        Nat.lt_of_lt_of_le (List.getElem?_eq_some_iff.mp hj).1 hlen
+      exact ih j a[j] t1 (List.getElem?_eq_getElem hja) hj (hts t1 (List.mem_of_getElem? hj)) _
+        (fun e' he'' => hx e' (Ty.mem_leavesSeq.mpr ⟨j, a[j], List.getElem?_eq_getElem hja, he''⟩))
+        e he'
+  | @record Δ m x y a b hx' hy' hsome _ ih =>
+    intro hy π hx e he
+    have hb := hy.peel_fst
+    rw [hy'] at hb
+    rw [Ty.leaves_peel π x, hx'] at hx
+    rw [Ty.leaves_peel π y, hy'] at he
+    cases hb with
+    | record hfs =>
+      obtain ⟨n, t1, hmem, he'⟩ := Ty.mem_leavesFields.mp he
+      obtain ⟨t0, ht0⟩ := Option.isSome_iff_exists.mp (hsome n t1 hmem)
+      exact ih n t0 t1 hmem ht0 (hfs (n, t1) hmem) _
+        (fun e' he'' => hx e' (Ty.mem_leavesFields.mpr ⟨n, t0, lookupBy_mem ht0, he''⟩)) e he'
+  | variant => intro hy; cases hy
+  | refinedL _ _ ih => intro hy π hx; exact ih hy π hx
+  | refinedR _ _ ih =>
+    intro hy π hx
+    cases hy with
+    | refined hb => exact ih hb π hx
+
+/-- The point satisfies, at `π`, every refinement a position states: its refinement slot, one of
+its rows, and its fields' refinements, each at the field's path and its part's point. -/
+inductive RefinementsHoldAt (T : Theory) : T.Point → Path → CompactTy → Prop where
+  | mk {p : T.Point} {π : Path} {as : List Atom}
+      {r : Option (List (FieldKey × CompactTy) × List (List Predicate))}
+      {v : Option (List (FieldKey × CompactTy))}
+      {f : Option (KindMerge × MergeTree (CompactTy × CompactTy))} {c : Option (List Predicate)}
+      {wd : Option TupleWidth} :
+      Predicate.allHold (readAtPath T p π) (c.getD []) = true →
+      (∀ m L, r = some (m, L) → rowsHold (readAtPath T p π) L = true) →
+      (∀ m L, r = some (m, L) → ∀ k w, m.lookup k = some w →
+        RefinementsHoldAt T (partPoint T p π k) (π ++ [k]) w) →
+      RefinementsHoldAt T p π (.mk as r v f c wd)
+
+/-- A part's point holds the product's values in its leaves. -/
+theorem inLeaf_partPoint {p : T.Point} {π : Path} {k : FieldKey} {σ : Path} {l : Ty} :
+    T.inLeaf (partPoint T p π k) σ l ↔ T.inLeaf p σ l := by
+  cases k with
+  | idx i => exact Theory.inLeaf_reread _ _ _ _
+  | name _ => exact Iff.rfl
+
+/-- A predicate weakened for a product's part at `k` holds at the part's point as the predicate
+does at the product's point. -/
+theorem holds_weakenAt_partPoint (p : T.Point) (π : Path) (k : FieldKey) (g : Predicate) :
+    (g.weakenAt k).holds (T.atom (partPoint T p π k)) = g.holds (T.atom p) := by
+  cases k with
+  | name _ => rfl
+  | idx i =>
+    have hv : T.atom (T.reread p (Loc.telescope π i)) =
+        fun a => T.atom p (a.relocate (Loc.telescope π i)) := funext (T.atom_reread p _)
+    simp only [partPoint, Predicate.weakenAt]
+    rw [hv, ← Predicate.holds_relocate, Predicate.relocate_telescope_weakenBy]
+
+theorem Predicate.readPaths_weakenAt (k : FieldKey) (g : Predicate) :
+    (g.weakenAt k).readPaths = g.readPaths := by
+  cases k with
+  | idx i => exact Predicate.readPaths_weakenBy i g
+  | name _ => rfl
+
+/-- `not g or q` holds at a point where `g`, which reads no path of the value, fails. -/
+theorem holds_implies_of_not {p : T.Point} {g : Predicate} (hg : g.holds (T.atom p) = false)
+    (hgr : g.readPaths = []) (π : Path) (q : Predicate) :
+    (Predicate.implies g q).holds (readAtPath T p π) = true := by
+  have hn : readAtPath T p π (.unop "not" g) = true := by
+    simp only [readAtPath]
+    rw [Predicate.lift_of_readPaths_nil π (.unop "not" g)
+      (by simpa [Predicate.readPaths] using hgr), T.atom_not, hg]
+    rfl
+  simp only [Predicate.implies, Predicate.holds]
+  simp [hn]
+
+/-- A conditioned position's refinements hold wherever its condition fails. -/
+theorem refinementsHoldAt_conditioned {p : T.Point} {g : Predicate}
+    (hg : g.holds (T.atom p) = false) (hgr : g.readPaths = []) {c : CompactTy}
+    (h : FrameFree true c) :
+    wellFormed c = true → ∀ π, RefinementsHoldAt T p π (conditioned g c) := by
+  induction h generalizing p g with
+  | @mk as r cc wd _ _ ih =>
+    intro hw π
+    simp only [conditioned, conditionedVariant, conditionedFn]
+    refine .mk ?_ ?_ ?_
+    · rcases cc with _ | ps
+      · rfl
+      · simp only [Option.map_some, Option.getD_some]
+        rw [Predicate.allHold_iff]
+        intro q hq
+        obtain ⟨q', -, rfl⟩ := List.mem_map.mp hq
+        exact holds_implies_of_not hg hgr π q'
+    · intro m L hm
+      rcases r with _ | ⟨m0, L0⟩
+      · simp [conditionedRecord] at hm
+      · simp only [conditionedRecord, Option.some.injEq, Prod.mk.injEq] at hm
+        obtain ⟨rfl, rfl⟩ := hm
+        obtain ⟨-, -, hLne, -⟩ := wellFormed_record_parts hw
+        obtain ⟨r0, hr0⟩ := List.exists_mem_of_ne_nil L0 hLne
+        refine rowsHold_iff.mpr ⟨r0.map (Predicate.implies g), List.mem_map.mpr ⟨r0, hr0, rfl⟩, ?_⟩
+        rw [Predicate.allHold_iff]
+        intro q hq
+        obtain ⟨q', -, rfl⟩ := List.mem_map.mp hq
+        exact holds_implies_of_not hg hgr π q'
+    · intro m L hm k w hkw
+      rcases r with _ | ⟨m0, L0⟩
+      · simp [conditionedRecord] at hm
+      · simp only [conditionedRecord, Option.some.injEq, Prod.mk.injEq] at hm
+        obtain ⟨rfl, -⟩ := hm
+        rw [lookup_conditionedFields] at hkw
+        obtain ⟨w0, hw0, rfl⟩ := Option.map_eq_some_iff.mp hkw
+        obtain ⟨hwk, -, -, -⟩ := wellFormed_record_parts hw
+        exact ih m0 L0 rfl k w0 hw0 ((holds_weakenAt_partPoint p π k g).trans hg)
+          ((Predicate.readPaths_weakenAt k g).trans hgr)
+          (wfKeys_iff.mp hwk k (mem_keys_of_lookup hw0) w0 hw0) (π ++ [k])
+
+/-- A negative merge's refinement slot is its operands' slots united. -/
+theorem mergeSlot_neg (s1 : Bool) (w1 : Option ChainRank) (c1 : Option (List Predicate))
+    (s2 : Bool) (w2 : Option ChainRank) (c2 : Option (List Predicate)) :
+    mergeSlot false s1 w1 c1 s2 w2 c2 = mergeRefinements false c1 c2 := by
+  have hw : ∀ (own other : Option ChainRank) (c : Option (List Predicate)),
+      widenSlot false own other c = c := by
+    intro own other c
+    rcases c with _ | q
+    · rfl
+    · rcases own with _ | _ | n <;> rcases other with _ | _ | m <;> rfl
+  simp only [mergeSlot, contributed, Bool.and_false, Bool.false_and, Bool.false_eq_true,
+    if_false, hw]
+
+/-- A negative merge's refinements hold where both operands' do. -/
+theorem refinementsHoldAt_merge {p : T.Point} {π : Path} {a : CompactTy}
+    (ha : RefinementsHoldAt T p π a) :
+    ∀ {b : CompactTy}, RefinementsHoldAt T p π b → RefinementsHoldAt T p π (merge false a b) := by
+  induction ha with
+  | @mk p π as1 r1 v1 f1 c1 wd1 hc1 hrows1 hf1 ih =>
+    intro b hb
+    cases hb with
+    | @mk _ _ as2 r2 v2 f2 c2 wd2 hc2 hrows2 hf2 =>
+      rw [merge.eq_def]
+      refine .mk ?_ ?_ ?_
+      · rw [mergeSlot_neg]
+        rcases c1 with _ | P <;> rcases c2 with _ | Q
+        · rfl
+        · exact hc2
+        · exact hc1
+        · rw [allHold_mergeRefinements]
+          simp only [Option.getD_some] at hc1 hc2
+          simp [hc1, hc2]
+      · intro m L hm
+        rcases r1 with _ | ⟨m1, L1⟩ <;> rcases r2 with _ | ⟨m2, L2⟩
+        · cases hm
+        · exact hrows2 m L hm
+        · exact hrows1 m L hm
+        · simp only [Option.some.injEq, Prod.mk.injEq] at hm
+          obtain ⟨-, rfl⟩ := hm
+          rw [rowsHold_mergeRows]
+          simp only [Bool.false_eq_true, if_false, Bool.and_eq_true]
+          exact ⟨rowsHold_mono (keepingAt_ge _ _) (hrows1 _ _ rfl),
+            rowsHold_mono (keepingAt_ge _ _) (hrows2 _ _ rfl)⟩
+      · intro m L hm k w hkw
+        rcases r1 with _ | ⟨m1, L1⟩ <;> rcases r2 with _ | ⟨m2, L2⟩
+        · cases hm
+        · exact hf2 m L hm k w hkw
+        · exact hf1 m L hm k w hkw
+        · simp only [Option.some.injEq, Prod.mk.injEq] at hm
+          obtain ⟨rfl, -⟩ := hm
+          have hk : (mergeKeyed false false m1 m2).lookup k = some w := hkw
+          rw [mergeKeyed_lookup] at hk
+          rcases h1 : m1.lookup k with _ | w1 <;> rcases h2 : m2.lookup k with _ | w2 <;>
+            rw [h1, h2] at hk
+          · cases hk
+          · simp only [Bool.false_eq_true, if_false, Option.some.injEq] at hk
+            subst hk
+            exact hf2 _ _ rfl k _ h2
+          · simp only [Bool.false_eq_true, if_false, Option.some.injEq] at hk
+            subst hk
+            exact hf1 _ _ rfl k _ h1
+          · simp only [Option.some.injEq] at hk
+            subst hk
+            exact ih _ _ rfl k w1 h1 (hf2 _ _ rfl k w2 h2)
+
+theorem refinementsHoldAt_foldOps {p : T.Point} {π : Path} (f : CompactTy × CompactTy → CompactTy) :
+    (t : MergeTree (CompactTy × CompactTy)) → (∀ x ∈ t.leaves, RefinementsHoldAt T p π (f x)) →
+      RefinementsHoldAt T p π (foldOps false f t)
+  | .leaf x, h => by
+    rw [foldOps]
+    exact h x (by simp [MergeTree.leaves])
+  | .node l r, h => by
+    rw [foldOps]
+    exact refinementsHoldAt_merge
+      (refinementsHoldAt_foldOps f l fun x hx => h x (by simp [MergeTree.leaves, hx]))
+      (refinementsHoldAt_foldOps f r fun x hx => h x (by simp [MergeTree.leaves, hx]))
+
+/-- A product's field at `k` has its leaves among the product's, at `π ++ [k]`. -/
+theorem leaves_productAt {p : T.Point} {π : Path} {base : Ty}
+    (hl : ∀ e ∈ base.leaves π, T.inLeaf p e.1 e.2) {k : FieldKey} {t : Ty}
+    (hkt : productAt base k = some t) : ∀ e ∈ t.leaves (π ++ [k]), T.inLeaf p e.1 e.2 := by
+  intro e he
+  cases base with
+  | tuple ts | openTuple ts =>
+    cases k with
+    | name n => cases hkt
+    | idx i => exact hl e (Ty.mem_leavesSeq.mpr ⟨i, t, hkt, by simpa using he⟩)
+  | record fs =>
+    cases k with
+    | idx i => cases hkt
+    | name n =>
+      exact hl e (Ty.mem_leavesFields.mpr ⟨n, t, lookupBy_mem ((lookupBy_eq_lookup fs n).trans hkt),
+        he⟩)
+  | _ => cases hkt
+
+/-- A materialization's values are those in its leaves that satisfy the position's refinements. -/
+theorem holdsAt_of_refinementsHoldAt {p : T.Point} {π : Path} {c : CompactTy}
+    (h : RefinementsHoldAt T p π c) :
+    ∀ {pol : Bool} {ty : Ty}, keysUnique c = true → coalesce pol c = .ok (some ty) →
+      (∀ e ∈ ty.leaves π, T.inLeaf p e.1 e.2) → HoldsAt T p π ty := by
+  induction h with
+  | @mk p π as r v f c wd hc hrows _ ih =>
+    intro pol ty hku hco hl
+    rcases coalesce_shape pol hco with ⟨-, rfl, rfl, rfl⟩ | ⟨rfl, ⟨⟨m, L⟩, rfl⟩, rfl, rfl⟩
+      | ⟨rfl, rfl, ⟨m, rfl⟩, rfl⟩ | ⟨rfl, rfl, rfl, ⟨g, rfl⟩⟩
+    · obtain ⟨t, hs, rfl, hnr, -⟩ := coalesce_atoms_ok pol hco
+      rw [leaves_attachRefinements] at hl
+      refine (holdsAt_attach hnr c).mpr ⟨⟨hl, ?_⟩, hc⟩
+      obtain ⟨⟨α, -, rfl⟩, -⟩ := atomShapes_singleton hs
+      cases α <;> rfl
+    · obtain ⟨hnd, hkf⟩ := (keysUnique_iff.mp hku).1 m L rfl
+      obtain ⟨base, rfl, hnr, hne, hkind, -, hbw, hnp, -⟩ := coalesce_record_view pol hnd hco
+      rw [withRows, attachRefinements_attachRefinements hnr] at hl ⊢
+      rw [leaves_attachRefinements] at hl
+      refine (holdsAt_attach hnr _).mpr ⟨?_, ?_⟩
+      · refine (holdsAt_product (productKind_isSome_of_keys hne hkind) hnp).mpr fun k t hkt => ?_
+        obtain ⟨w, hw, hcw⟩ := hbw k t hkt
+        exact ih m L rfl k w hw ((keysUniqueFields_iff m).mp hkf (k, w) (mem_of_lookup hw)) hcw
+          fun e he => inLeaf_partPoint.mpr (leaves_productAt hl hkt e he)
+      · simp only [Option.getD_some, Predicate.allHold_append, Bool.and_eq_true]
+        exact ⟨rowsRefinements_of_rowsHold (rowsHold_mono (keepingAt_ge _ _) (hrows m L rfl)), hc⟩
+    · obtain ⟨hnd, -⟩ := (keysUnique_iff.mp hku).2.1 m rfl
+      obtain ⟨base, rfl, hnr, hvar, -⟩ := coalesce_variant_view pol hnd hco
+      obtain ⟨tags, rfl⟩ := isVariant_ex hvar
+      exact (holdsAt_attach hnr c).mpr ⟨holdsAt_variant p π tags, hc⟩
+    · obtain ⟨n, k, d, e, rfl⟩ := coalesce_fn_view pol hco
+      exact (holdsAt_attach rfl c).mpr ⟨holdsAt_fn p π n k d e, hc⟩
+
+/-- The conditions under which one side of a negative merge of two `compute` slots carries its
+codomain, with the side's operands `t`, its domain `d` and the merged domain `dm`: each operand's
+codomain holds no function or variant, and where an operand's domain description holds at a point
+of `dm`, the point lies in `d`. -/
+def SideCarries (T : Theory) (t : MergeTree (CompactTy × CompactTy)) (d dm : Ty) : Prop :=
+  ∀ x ∈ t.leaves, FrameFree true x.2 ∧
+    ∀ q : T.Point, T.inType q dm → Predicate.allHold (T.atom q) (description x.1) = true →
+      T.inType q d
+
+/-- **A side carries its codomain** from its domain to the merged domain where `SideCarries`
+holds. -/
+theorem carries_of_sideCarries {t : MergeTree (CompactTy × CompactTy)} {D Dm C : Ty}
+    (hw : ∀ x ∈ t.leaves, wellFormed x.1 = true ∧ wellFormed x.2 = true)
+    (hside : SideCarries T t D Dm)
+    (hC : coalesce false (opsCodomain false .compute t) = .ok (some C)) : Carries T D Dm C := by
+  rw [opsCodomain_eq_foldOps] at hC
+  have hop : ∀ x, codomainOperand false .compute x = conditionedOperand x.1 x.2 := fun x => by
+    simp [codomainOperand]
+  have hku : keysUnique (foldOps false (codomainOperand false .compute) t) = true :=
+    keysUnique_foldOps false _ t fun x hx => keysUnique_codomainOperand false .compute
+      (keysUnique_of_wellFormed _ _ (Nat.lt_succ_self _) (hw x hx).2)
+  have hffC : Ty.FrameFree true C := by
+    refine frameFree_coalesce (frameFree_foldOps false _ t fun x hx => ?_) hku hC
+    rw [hop]
+    unfold conditionedOperand
+    split
+    · exact (hside x hx).1
+    · exact (frameFree_conditioned _ (hside x hx).1).ranges
+  intro Δ u _ hsub
+  refine ⟨hsub.1.reframe hffC _ _, fun p hp hu hur => ?_⟩
+  -- A function binder's type does not change where the context reads a binder reference.
+  have hre : ∀ d d' s : Ty, s.refinementsIn (.dom d :: Δ) = s.refinementsIn (.dom d' :: Δ) :=
+    fun d d' s => by simp only [Ty.refinementsIn, ctxLoc_dom]
+  by_cases hin : T.inTypeIn (T.binder p) Δ D
+  · obtain ⟨hC, hCr⟩ := hsub.2 p ⟨hin, hp.2⟩ hu (by rw [hre D Dm]; exact hur)
+    exact ⟨hC, by rw [hre Dm D]; exact hCr⟩
+  -- Outside `D`, every operand's condition fails at the point reading the binder references where
+  -- the context holds them, whose binder reads the context outside the function binder.
+  let p' := T.reread p (Loc.cons (ctxLoc Δ))
+  let q := T.reread (T.binder p) (ctxLoc Δ)
+  have hag := Theory.agree_binder_reread (ctxLoc_atBinders Δ) p
+  have hq : T.inType q Dm := inTypeIn_iff_holds.mp hp.1
+  have hnq : ¬ T.inType q D := fun h => hin (inTypeIn_iff_holds.mpr h)
+  have hfail : ∀ x ∈ t.leaves, binderFacts x.1 ≠ [] ∧
+      (andAll (binderFacts x.1)).holds (T.atom p') = false := by
+    intro x hx
+    have hd : Predicate.allHold (T.atom q) (description x.1) = false := by
+      cases h : Predicate.allHold (T.atom q) (description x.1)
+      · rfl
+      · exact absurd ((hside x hx).2 _ hq h) hnq
+    have hne : binderFacts x.1 ≠ [] := by
+      intro h0
+      rw [binderFacts, List.map_eq_nil_iff] at h0
+      rw [h0] at hd
+      simp [Predicate.allHold] at hd
+    refine ⟨hne, ?_⟩
+    have hv : (fun a => T.atom p' a.atBinder) = T.atom q :=
+      funext fun a => (T.atom_binder p' a).symm.trans (hag.1 a)
+    rw [holds_andAll _ _ hne, binderFacts, Predicate.allHold_atBinder, hv]
+    exact hd
+  have hcond : ∀ x ∈ t.leaves,
+      codomainOperand false .compute x = conditioned (andAll (binderFacts x.1)) x.2 := by
+    intro x hx
+    rw [hop]
+    unfold conditionedOperand
+    split
+    · rename_i h
+      exact absurd h (hfail x hx).1
+    · rfl
+  have hffC' : Ty.FrameFree false C := by
+    refine frameFree_coalesce (frameFree_foldOps false _ t fun x hx => ?_) hku hC
+    rw [hcond x hx]
+    exact frameFree_conditioned _ (hside x hx).1
+  have hrh : RefinementsHoldAt T p' [] (foldOps false (codomainOperand false .compute) t) :=
+    refinementsHoldAt_foldOps _ t fun x hx => by
+      rw [hcond x hx]
+      exact refinementsHoldAt_conditioned (hfail x hx).2
+        (readPaths_andAll _ (readPaths_binderFacts x.1)) (hside x hx).1 (hw x hx).2 []
+  have hC' := holdsAt_of_refinementsHoldAt hrh hku hC
+    (hsub.1.inLeaves p' hffC' [] ((Theory.inBase_reread p _ u).mpr hu))
+  refine ⟨(Theory.inBase_reread p _ C).mp hC'.1, ?_⟩
+  rw [Ty.refinementsIn, ctxLoc_dom, ← Theory.allHold_reread]
+  exact hC'.2
+
+/-- The conditions under which a merge carries its codomains at its root: at a negative merge of
+two `compute` slots, each side's (`SideCarries`). Every other merge asks nothing. -/
+def CodomainsCarry (T : Theory) (pol : Bool) (a b : CompactTy) : Prop :=
+  match a, b with
+  | .mk _ _ _ (some (.compute, t₁)) _ _, .mk _ _ _ (some (.compute, t₂)) _ _ =>
+    pol = false → ∀ D₁ D₂ Dm : Ty,
+      coalesce true (opsDomain true t₁) = .ok (some D₁) →
+      coalesce true (opsDomain true t₂) = .ok (some D₂) →
+      coalesce true (merge true (opsDomain true t₁) (opsDomain true t₂)) = .ok (some Dm) →
+      SideCarries T t₁ D₁ Dm ∧ SideCarries T t₂ D₂ Dm
+  | _, _ => True
+
+theorem carriesAt_of_codomainsCarry {pol : Bool} {a b : CompactTy} (hwa : wellFormed a = true)
+    (hwb : wellFormed b = true) (h : CodomainsCarry T pol a b) : CarriesAt T pol a b := by
+  obtain ⟨as, ra, va, fa, ca, wda⟩ := a
+  obtain ⟨bs, rb, vb, fb, cb, wdb⟩ := b
+  rcases fa with _ | ⟨ka, t₁⟩
+  · trivial
+  rcases fb with _ | ⟨kb, t₂⟩
+  · cases ka <;> trivial
+  cases ka <;> cases kb <;> try trivial
+  intro hpol D₁ C₁ D₂ C₂ Dm hD₁ hC₁ hD₂ hC₂ hDm
+  obtain ⟨hs₁, hs₂⟩ := h hpol D₁ D₂ Dm hD₁ hD₂ hDm
+  exact ⟨carries_of_sideCarries (wellFormed_fn_slot hwa).2 hs₁ hC₁,
+    carries_of_sideCarries (wellFormed_fn_slot hwb).2 hs₂ hC₂⟩
+
+/-- The positions a merge of concrete operands reaches are concrete. -/
+theorem Inside.concreteAt {pol pol' : Bool} {a b a' b' : CompactTy}
+    (h : Inside pol a b pol' a' b') :
+    concreteAt pol a = true → concreteAt pol b = true →
+      concreteAt pol' a' = true ∧ concreteAt pol' b' = true := by
+  induction h with
+  | refl => exact fun hga hgb => ⟨hga, hgb⟩
+  | field hv hw _ ih =>
+    intro hga hgb
+    exact ih (concreteAt_of_keys (concrete_record_keys hga).1 (concrete_record_keys hga).2 hv)
+      (concreteAt_of_keys (concrete_record_keys hgb).1 (concrete_record_keys hgb).2 hw)
+  | frame hr _ ih =>
+    intro hga hgb
+    obtain ⟨h1, h2⟩ := hr.concreteAt hga hgb
+    exact ih h1 h2
+
+/-- **The merge carries its codomains** wherever `CodomainsCarry` holds at every position it
+reaches. -/
+theorem carriesThrough_of_codomainsCarry {pol : Bool} {a b : CompactTy}
+    (hga : concreteAt pol a = true) (hgb : concreteAt pol b = true)
+    (h : ∀ pol' a' b', Inside pol a b pol' a' b' → CodomainsCarry T pol' a' b') :
+    CarriesThrough T pol a b := fun _ _ _ hi =>
+  carriesAt_of_codomainsCarry (wellFormed_of_concreteAt (hi.concreteAt hga hgb).1)
+    (wellFormed_of_concreteAt (hi.concreteAt hga hgb).2) (h _ _ _ hi)
 
 end CompactTy
 end CclFormal

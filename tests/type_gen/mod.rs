@@ -31,8 +31,14 @@ pub fn env_or<T: std::str::FromStr>(key: &str, default: T) -> T {
 pub struct Rng(pub u64);
 
 impl Rng {
+    /// The seed is the state, so distinct nonzero seeds start distinct streams. Zero, the one
+    /// state xorshift never leaves, starts from a fixed nonzero state instead.
     pub fn new(seed: u64) -> Self {
-        Rng(seed | 1)
+        Rng(if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        })
     }
     pub fn next(&mut self) -> u64 {
         let mut x = self.0;

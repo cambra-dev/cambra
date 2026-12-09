@@ -869,22 +869,169 @@ theorem mergeWidth_assoc (pol : Bool) (a b c : Option TupleWidth) :
   rcases a with _ | a <;> rcases b with _ | b <;> rcases c with _ | c <;>
     simp [mergeWidth, TupleWidth.merge_assoc]
 
+/-! ## The operands of a function slot -/
+
+/-- The operands a merge met, in the shape it met them: a leaf is one operand, and a node is the
+merge of its two subtrees. A function slot keeps its operands' domains and codomains rather than
+merging them (`formal/design.md`, "The function slot keeps its operands"). -/
+inductive MergeTree (α : Type) where
+  | leaf (a : α)
+  | node (l r : MergeTree α)
+deriving Repr
+
+namespace MergeTree
+
+/-- The operands, left to right. -/
+def leaves {α : Type} : MergeTree α → List α
+  | .leaf a => [a]
+  | .node l r => l.leaves ++ r.leaves
+
+theorem leaves_ne_nil {α : Type} : (t : MergeTree α) → t.leaves ≠ []
+  | .leaf _ => by simp [leaves]
+  | .node l _ => by simp [leaves, leaves_ne_nil l]
+
+theorem sizeOf_lt_of_mem {α : Type} [SizeOf α] :
+    {t : MergeTree α} → {x : α} → x ∈ t.leaves → sizeOf x < sizeOf t
+  | .leaf a, x, h => by
+    simp only [leaves, List.mem_singleton] at h
+    subst h
+    simp
+  | .node l r, x, h => by
+    simp only [leaves, List.mem_append] at h
+    rcases h with h | h
+    · have := sizeOf_lt_of_mem h
+      simp
+      omega
+    · have := sizeOf_lt_of_mem h
+      simp
+      omega
+
+end MergeTree
+
 /-- Compact atoms, optional keyed shapes, an optional function, a refinement contribution and a
 tuple width.
-A function contains one domain and one codomain. In optional slots, `none` is absence,
-not a populated slot with empty content. The record slot carries its fields and its rows: the
-description of each value the product was joined from, read at the product's paths
-(`Formula.lean`, "Rows"). See `formal/design.md`, "The polar merge". -/
+A function slot holds its kind and the domains and codomains of the operands its merges met
+(`MergeTree`). In optional slots, `none` is absence, not a populated slot with empty content. The
+record slot carries its fields and its rows: the description of each value the product was joined
+from, read at the product's paths (`Formula.lean`, "Rows"). See `formal/design.md`, "The polar
+merge". -/
 inductive CompactTy where
   | mk (atoms : List Atom)
        (recF : Option (List (FieldKey × CompactTy) × List (List Predicate)))
        (varT : Option (List (FieldKey × CompactTy)))
-       (fn : Option (KindMerge × CompactTy × CompactTy))
+       (fn : Option (KindMerge × MergeTree (CompactTy × CompactTy)))
        (refinements : Option (List Predicate))
        (width : Option TupleWidth)
 deriving Repr
 
 namespace CompactTy
+
+mutual
+
+/-- Structural equality, hand-written for the reason `Ty.beq` is: `CompactTy` is a nested
+inductive, and no `DecidableEq` deriving handler applies. `beq_iff` proves it equivalent to
+propositional equality. -/
+def beq : CompactTy → CompactTy → Bool
+  | .mk a1 r1 v1 f1 c1 w1, .mk a2 r2 v2 f2 c2 w2 =>
+    a1 == a2 && beqRecord r1 r2 && beqVariant v1 v2 && beqFn f1 f2 && c1 == c2 && w1 == w2
+termination_by a b => sizeOf a + sizeOf b
+decreasing_by all_goals (simp_wf; omega)
+
+def beqRecord : Option (List (FieldKey × CompactTy) × List (List Predicate)) →
+    Option (List (FieldKey × CompactTy) × List (List Predicate)) → Bool
+  | none, none => true
+  | some (m1, L1), some (m2, L2) => beqFields m1 m2 && L1 == L2
+  | _, _ => false
+termination_by a b => sizeOf a + sizeOf b
+decreasing_by all_goals (simp_wf; omega)
+
+def beqVariant : Option (List (FieldKey × CompactTy)) → Option (List (FieldKey × CompactTy)) → Bool
+  | none, none => true
+  | some m1, some m2 => beqFields m1 m2
+  | _, _ => false
+termination_by a b => sizeOf a + sizeOf b
+decreasing_by all_goals (simp_wf; omega)
+
+def beqFields : List (FieldKey × CompactTy) → List (FieldKey × CompactTy) → Bool
+  | [], [] => true
+  | (k1, v1) :: m1, (k2, v2) :: m2 => k1 == k2 && beq v1 v2 && beqFields m1 m2
+  | _, _ => false
+termination_by a b => sizeOf a + sizeOf b
+decreasing_by all_goals (simp_wf; omega)
+
+def beqFn : Option (KindMerge × MergeTree (CompactTy × CompactTy)) →
+    Option (KindMerge × MergeTree (CompactTy × CompactTy)) → Bool
+  | none, none => true
+  | some (k1, t1), some (k2, t2) => k1 == k2 && beqOps t1 t2
+  | _, _ => false
+termination_by a b => sizeOf a + sizeOf b
+decreasing_by all_goals (simp_wf; omega)
+
+def beqOps : MergeTree (CompactTy × CompactTy) → MergeTree (CompactTy × CompactTy) → Bool
+  | .leaf (d1, c1), .leaf (d2, c2) => beq d1 d2 && beq c1 c2
+  | .node l1 r1, .node l2 r2 => beqOps l1 l2 && beqOps r1 r2
+  | _, _ => false
+termination_by a b => sizeOf a + sizeOf b
+decreasing_by all_goals (simp_wf; omega)
+
+end
+
+mutual
+
+theorem beq_iff : (a b : CompactTy) → (beq a b = true ↔ a = b)
+  | .mk a1 r1 v1 f1 c1 w1, .mk a2 r2 v2 f2 c2 w2 => by
+    simp only [beq, Bool.and_eq_true, beqRecord_iff r1 r2, beqVariant_iff v1 v2, beqFn_iff f1 f2,
+      beq_iff_eq, CompactTy.mk.injEq, and_assoc]
+termination_by a b => sizeOf a + sizeOf b
+decreasing_by all_goals (simp_wf; omega)
+
+theorem beqRecord_iff : (a b : Option (List (FieldKey × CompactTy) × List (List Predicate))) →
+    (beqRecord a b = true ↔ a = b)
+  | none, none => by simp [beqRecord]
+  | none, some _ => by simp [beqRecord]
+  | some _, none => by simp [beqRecord]
+  | some (m1, L1), some (m2, L2) => by simp [beqRecord, beqFields_iff m1 m2]
+termination_by a b => sizeOf a + sizeOf b
+decreasing_by all_goals (simp_wf; omega)
+
+theorem beqVariant_iff : (a b : Option (List (FieldKey × CompactTy))) →
+    (beqVariant a b = true ↔ a = b)
+  | none, none => by simp [beqVariant]
+  | none, some _ => by simp [beqVariant]
+  | some _, none => by simp [beqVariant]
+  | some m1, some m2 => by simp [beqVariant, beqFields_iff m1 m2]
+termination_by a b => sizeOf a + sizeOf b
+decreasing_by all_goals (simp_wf; omega)
+
+theorem beqFields_iff : (a b : List (FieldKey × CompactTy)) → (beqFields a b = true ↔ a = b)
+  | [], [] => by simp [beqFields]
+  | [], _ :: _ => by simp [beqFields]
+  | _ :: _, [] => by simp [beqFields]
+  | (k1, v1) :: m1, (k2, v2) :: m2 => by
+    simp [beqFields, beq_iff v1 v2, beqFields_iff m1 m2, and_assoc]
+termination_by a b => sizeOf a + sizeOf b
+decreasing_by all_goals (simp_wf; omega)
+
+theorem beqFn_iff : (a b : Option (KindMerge × MergeTree (CompactTy × CompactTy))) →
+    (beqFn a b = true ↔ a = b)
+  | none, none => by simp [beqFn]
+  | none, some _ => by simp [beqFn]
+  | some _, none => by simp [beqFn]
+  | some (k1, t1), some (k2, t2) => by simp [beqFn, beqOps_iff t1 t2]
+termination_by a b => sizeOf a + sizeOf b
+decreasing_by all_goals (simp_wf; omega)
+
+theorem beqOps_iff : (a b : MergeTree (CompactTy × CompactTy)) → (beqOps a b = true ↔ a = b)
+  | .leaf (d1, c1), .leaf (d2, c2) => by simp [beqOps, beq_iff d1 d2, beq_iff c1 c2]
+  | .leaf _, .node _ _ => by simp [beqOps]
+  | .node _ _, .leaf _ => by simp [beqOps]
+  | .node l1 r1, .node l2 r2 => by simp [beqOps, beqOps_iff l1 l2, beqOps_iff r1 r2]
+termination_by a b => sizeOf a + sizeOf b
+decreasing_by all_goals (simp_wf; omega)
+
+end
+
+instance : DecidableEq CompactTy := fun a b => decidable_of_iff (beq a b = true) (beq_iff a b)
 
 /-- Whether a position names a shape (`CompactType::shapes` is not zero): an atom, a record, a
 variant or a function. A position naming none stands for variables alone. -/
@@ -964,7 +1111,7 @@ end
 
 theorem hasPath_record {a : List Atom} {m : List (FieldKey × CompactTy)}
     {L : List (List Predicate)} {v : Option (List (FieldKey × CompactTy))}
-    {f : Option (KindMerge × CompactTy × CompactTy)} {c : Option (List Predicate)}
+    {f : Option (KindMerge × MergeTree (CompactTy × CompactTy))} {c : Option (List Predicate)}
     {wd : Option TupleWidth} : (CompactTy.mk a (some (m, L)) v f c wd).hasPath = mapHasPath m := by
   funext π
   rw [hasPath]
@@ -975,7 +1122,7 @@ theorem hasPath_nil (t : CompactTy) : t.hasPath [] = true := by
   · rw [hasPath, mapHasPath]
 
 theorem hasPath_cons_none {a : List Atom} {v : Option (List (FieldKey × CompactTy))}
-    {f : Option (KindMerge × CompactTy × CompactTy)} {c : Option (List Predicate)}
+    {f : Option (KindMerge × MergeTree (CompactTy × CompactTy))} {c : Option (List Predicate)}
     {wd : Option TupleWidth} (k : FieldKey) (π : Path) :
     (CompactTy.mk a none v f c wd).hasPath (k :: π) = false := by
   rw [hasPath]; rfl
@@ -1009,11 +1156,28 @@ theorem mapHasPath_congr {m m' : List (FieldKey × CompactTy)}
 Compare modeled fields only; see `formal/design.md`, "Why the model carries `CompactTy` at all".
 -/
 
+/-- Every operand of `t₁` is an operand of `t₂`. Operands compare syntactically, not up to
+`equiv`: coalesce conditions each codomain on its own domain's description (`Coalesce.lean`,
+`conditionedOperand`), which reads the domain's spelling, and the merge only copies operands, so
+no law needs two differently spelled operands to match. -/
+def covers (t₁ t₂ : MergeTree (CompactTy × CompactTy)) : Bool :=
+  t₁.leaves.all fun x => decide (x ∈ t₂.leaves)
+
+/-- Pointwise reading of `covers`. -/
+theorem covers_iff (t₁ t₂ : MergeTree (CompactTy × CompactTy)) :
+    covers t₁ t₂ = true ↔ ∀ x ∈ t₁.leaves, x ∈ t₂.leaves := by
+  simp [covers, List.all_eq_true]
+
+theorem covers_trans {t₁ t₂ t₃ : MergeTree (CompactTy × CompactTy)} (h12 : covers t₁ t₂ = true)
+    (h23 : covers t₂ t₃ = true) : covers t₁ t₃ = true := by
+  rw [covers_iff] at h12 h23 ⊢
+  exact fun x hx => h23 x (h12 x hx)
+
 mutual
 
-/-- Atoms compare by membership; maps compare by lookup;
-function kind, domain and codomain compare componentwise; the tuple width, which belongs to the
-record slot, compares by equality alongside it. The refinement slots compare by
+/-- Atoms compare by membership; maps compare by lookup; function slots compare their kinds, and
+their operands as sets (`covers`); the tuple width, which belongs to the record slot, compares by
+equality alongside it. The refinement slots compare by
 `refinementsEquiv`, as integers at a position holding an atom of the `Int` chain. The slot is not
 compared where an atom of the chain meets other content (`chainBesideOther`): coalesce refuses that
 position whatever its slot holds. This is
@@ -1035,8 +1199,7 @@ def equiv : CompactTy → CompactTy → Bool
           | _, _ => false)
       && (match f1, f2 with
           | none, none => true
-          | some (k1, d1, c1), some (k2, d2, c2) =>
-            k1 == k2 && equiv d1 d2 && equiv c1 c2
+          | some (k1, t1), some (k2, t2) => k1 == k2 && covers t1 t2 && covers t2 t1
           | _, _ => false)
       && ((CompactTy.mk a1 r1 v1 f1 c1 wd1).chainBesideOther
         || refinementsEquiv (CompactTy.mk a1 r1 v1 f1 c1 wd1).chainRank.isSome c1 c2)
@@ -1065,13 +1228,14 @@ decreasing_by
 
 end
 
-/-! ## Function domains
-
-The function slot contains one recursively merged domain. There is no separate
-domain-alternative list or domain-deduplication operation in this model.
--/
-
 /-! ## The merge -/
+
+/-- The function slot's merge, at either polarity: the kinds join, and the operands are kept as the
+two subtrees of one node. Coalesce merges the operands' domains and codomains
+(`Coalesce.lean`, `funShapes`). -/
+def mergeFun (s1 s2 : KindMerge × MergeTree (CompactTy × CompactTy)) :
+    KindMerge × MergeTree (CompactTy × CompactTy) :=
+  (joinKind s1.1 s2.1, .node s1.2 s2.2)
 
 mutual
 
@@ -1101,7 +1265,7 @@ def merge (pol : Bool) : CompactTy → CompactTy → CompactTy
               else intersectMap pol m1 m2))
         (match f1, f2 with
          | none, f | f, none => f
-         | some s1, some s2 => some (mergeFun pol s1 s2))
+         | some s1, some s2 => some (mergeFun s1 s2))
         (mergeSlot pol (CompactTy.mk a1 r1 v1 f1 c1 wd1).namesShape (widestRank a1) c1
           (CompactTy.mk a2 r2 v2 f2 c2 wd2).namesShape (widestRank a2) c2)
         (mergeWidth pol wd1 wd2)
@@ -1148,20 +1312,6 @@ decreasing_by
     omega
   · simp
     omega
-
-/-- Merge kinds, domains at opposite polarity, and codomains at the current polarity.
-The kind does not select the domain operation. A conflicting kind retains its merged children.
-Rust's disagreement and diagnostic fields are omitted; see `formal/design.md`,
-"The fn slot holds one domain". -/
-def mergeFun (pol : Bool) :
-    KindMerge × CompactTy × CompactTy → KindMerge × CompactTy × CompactTy → KindMerge ×
-      CompactTy × CompactTy
-  | (k1, d1, c1), (k2, d2, c2) =>
-    (joinKind k1 k2, merge (!pol) d1 d2, merge pol c1 c2)
-termination_by a b => sizeOf a + sizeOf b
-decreasing_by all_goals (simp; omega)
-
-
 
 end
 
@@ -1360,15 +1510,10 @@ theorem equiv_refl : (t : CompactTy) → equiv t t = true
           simp
           omega
         simp [hmap m hm]
-    · rcases f with _ | ⟨k, d, cod⟩
+    · rcases f with _ | ⟨k, t⟩
       · rfl
-      · have hszd : sizeOf d < sizeOf (CompactTy.mk a r v (some (k, d, cod)) c wd) := by
-          simp
-          omega
-        have hszc : sizeOf cod < sizeOf (CompactTy.mk a r v (some (k, d, cod)) c wd) := by
-          simp
-          omega
-        simp [equiv_refl d, equiv_refl cod]
+      · have hcov : covers t t = true := (covers_iff t t).mpr fun _ h => h
+        simp [hcov]
     · simp [refinementsEquiv_refl _ c]
 termination_by t => sizeOf t
 decreasing_by all_goals omega
@@ -1511,28 +1656,15 @@ theorem equiv_symm : (a b : CompactTy) → equiv a b = true → equiv b a = true
       · simp only [Bool.and_eq_true] at hr ⊢
         exact ⟨⟨⟨hr.1.1.2, hr.1.1.1⟩, rowsEquiv_symm hr.1.2⟩, by simp_all⟩
     · rcases v1 with _ | m1 <;> rcases v2 with _ | m2 <;> simp_all
-    · rcases f1 with _ | ⟨k1, d1, cod1⟩ <;> rcases f2 with _ | ⟨k2, d2, cod2⟩
+    · rcases f1 with _ | ⟨k1, t1⟩ <;> rcases f2 with _ | ⟨k2, t2⟩
       · rfl
       · simp at hf
       · simp at hf
-      · simp only [Bool.and_eq_true] at hf
-        obtain ⟨⟨hk, hd⟩, hcod⟩ := hf
-        simp only [Bool.and_eq_true]
-        have hszc : sizeOf cod2 + sizeOf cod1 <
-            sizeOf (CompactTy.mk a2 r2 v2 (some (k2, d2, cod2)) c2 wd2) +
-              sizeOf (CompactTy.mk a1 r1 v1 (some (k1, d1, cod1)) c1 wd1) := by
-          simp
-          omega
-        have hszd : sizeOf d2 + sizeOf d1 <
-            sizeOf (CompactTy.mk a2 r2 v2 (some (k2, d2, cod2)) c2 wd2) +
-              sizeOf (CompactTy.mk a1 r1 v1 (some (k1, d1, cod1)) c1 wd1) := by
-          simp
-          omega
-        refine ⟨⟨?_, equiv_symm d1 d2 hd⟩, equiv_symm cod1 cod2 hcod⟩
-        · simp at hk
-          simp [hk]
-termination_by a b => sizeOf a + sizeOf b
-decreasing_by all_goals omega
+      · simp only [Bool.and_eq_true] at hf ⊢
+        obtain ⟨⟨hk, h12⟩, h21⟩ := hf
+        refine ⟨⟨?_, h21⟩, h12⟩
+        simp at hk
+        simp [hk]
 
 theorem equiv_trans : (a b c : CompactTy) → equiv a b = true → equiv b c = true → equiv a c = true
   | .mk a1 r1 v1 f1 c1 wd1, .mk a2 r2 v2 f2 c2 wd2, .mk a3 r3 v3 f3 c3 wd3 => by
@@ -1613,30 +1745,19 @@ theorem equiv_trans : (a b c : CompactTy) → equiv a b = true → equiv b c = t
         | (simp at habv; done)
         | (simp at hbcv; done)
         | (exact hmapTrans m1 m2 m3 (by simp; omega) (by simp; omega) habv hbcv)
-    · rcases f1 with _ | ⟨k1, d1, cod1⟩ <;> rcases f2 with _ | ⟨k2, d2, cod2⟩ <;>
-        rcases f3 with _ | ⟨k3, d3, cod3⟩ <;>
+    · rcases f1 with _ | ⟨k1, t1⟩ <;> rcases f2 with _ | ⟨k2, t2⟩ <;>
+        rcases f3 with _ | ⟨k3, t3⟩ <;>
         first
         | rfl
         | (simp at habf; done)
         | (simp at hbcf; done)
         | skip
-      simp only [Bool.and_eq_true] at habf hbcf
-      obtain ⟨⟨habk, habd⟩, habcod⟩ := habf
-      obtain ⟨⟨hbck, hbcd⟩, hbccod⟩ := hbcf
-      simp only [Bool.and_eq_true]
-      have hszc : sizeOf cod1 + sizeOf cod3 <
-          sizeOf (CompactTy.mk a1 r1 v1 (some (k1, d1, cod1)) c1 wd1) +
-            sizeOf (CompactTy.mk a3 r3 v3 (some (k3, d3, cod3)) c3 wd3) := by
-        simp
-        omega
-      have hszd : sizeOf d1 + sizeOf d3 <
-          sizeOf (CompactTy.mk a1 r1 v1 (some (k1, d1, cod1)) c1 wd1) +
-            sizeOf (CompactTy.mk a3 r3 v3 (some (k3, d3, cod3)) c3 wd3) := by
-        simp
-        omega
-      refine ⟨⟨?_, equiv_trans d1 d2 d3 habd hbcd⟩, equiv_trans cod1 cod2 cod3 habcod hbccod⟩
-      · simp at habk hbck
-        simp [habk, hbck]
+      simp only [Bool.and_eq_true] at habf hbcf ⊢
+      obtain ⟨⟨habk, hab12⟩, hab21⟩ := habf
+      obtain ⟨⟨hbck, hbc23⟩, hbc32⟩ := hbcf
+      refine ⟨⟨?_, covers_trans hab12 hbc23⟩, covers_trans hbc32 hab21⟩
+      simp at habk hbck
+      simp [habk, hbck]
 termination_by a _ c => sizeOf a + sizeOf c
 decreasing_by all_goals omega
 
@@ -1837,7 +1958,7 @@ it is populated at all is not. -/
 theorem merge_slots (pol : Bool) (a1 a2 : List Atom)
     (r1 r2 : Option (List (FieldKey × CompactTy) × List (List Predicate)))
     (v1 v2 : Option (List (FieldKey × CompactTy)))
-    (f1 f2 : Option (KindMerge × CompactTy × CompactTy)) (c1 c2 : Option (List Predicate)) :
+    (f1 f2 : Option (KindMerge × MergeTree (CompactTy × CompactTy))) (c1 c2 : Option (List Predicate)) :
     ∃ r v f, merge pol (.mk a1 r1 v1 f1 c1 wd1) (.mk a2 r2 v2 f2 c2 wd2)
         = .mk (a1 ++ a2) r v f
           (mergeSlot pol (CompactTy.mk a1 r1 v1 f1 c1 wd1).namesShape (widestRank a1) c1
@@ -1870,28 +1991,42 @@ theorem subtypeKeys_self (m : List (FieldKey × CompactTy)) : subtypeKeys m m (m
   obtain ⟨v, hv⟩ := Option.isSome_iff_exists.mp (lookup_of_mem_keys hk)
   exact ⟨v, v, hv, hv, equiv_refl v⟩
 
-/-- The function-slot equivalence, as a `Prop` (the shape `equiv`'s fn clause
-checks, lifted off the Bool so case analyses stay readable). -/
-def FunEquiv : KindMerge × CompactTy × CompactTy → KindMerge × CompactTy × CompactTy →
-    Prop
-  | (k1, d1, c1), (k2, d2, c2) =>
-    k1 = k2
-      ∧ equiv d1 d2 = true
-      ∧ equiv c1 c2 = true
+/-- The function-slot equivalence, as a `Prop`: equal kinds, and each slot's operands `covers` the
+other's. -/
+def FunEquiv (s1 s2 : KindMerge × MergeTree (CompactTy × CompactTy)) : Prop :=
+  s1.1 = s2.1 ∧ covers s1.2 s2.2 = true ∧ covers s2.2 s1.2 = true
 
 /-- `FunEquiv` is exactly `equiv`'s fn clause. -/
-theorem funClause_of_funEquiv {s1 s2 : KindMerge × CompactTy × CompactTy}
-    (h : FunEquiv s1 s2) :
-    (s1.1 == s2.1
-      && equiv s1.2.1 s2.2.1
-      && equiv s1.2.2 s2.2.2) = true := by
-  obtain ⟨k1, d1, c1⟩ := s1
-  obtain ⟨k2, d2, c2⟩ := s2
-  obtain ⟨hk, hd, hc⟩ := h
-  subst hk
-  simp only [Bool.and_eq_true]
-  refine ⟨⟨by simp, ?_⟩, hc⟩
-  rcases d1 with _ | x <;> rcases d2 with _ | y <;> simp_all
+theorem funClause_of_funEquiv {s1 s2 : KindMerge × MergeTree (CompactTy × CompactTy)}
+    (h : FunEquiv s1 s2) : (s1.1 == s2.1 && covers s1.2 s2.2 && covers s2.2 s1.2) = true := by
+  obtain ⟨hk, h12, h21⟩ := h
+  simp [hk, h12, h21]
+
+/-- A tree covers any tree holding each of its operands. -/
+theorem covers_of_subset {t₁ t₂ : MergeTree (CompactTy × CompactTy)}
+    (h : ∀ x ∈ t₁.leaves, x ∈ t₂.leaves) : covers t₁ t₂ = true :=
+  (covers_iff t₁ t₂).mpr h
+
+/-- Two slots of one kind holding the same operands are equivalent. -/
+theorem funEquiv_of_leaves {s1 s2 : KindMerge × MergeTree (CompactTy × CompactTy)}
+    (hk : s1.1 = s2.1) (h12 : ∀ x ∈ s1.2.leaves, x ∈ s2.2.leaves)
+    (h21 : ∀ x ∈ s2.2.leaves, x ∈ s1.2.leaves) : FunEquiv s1 s2 :=
+  ⟨hk, covers_of_subset h12, covers_of_subset h21⟩
+
+/-- `FunEquiv` is reflexive. -/
+theorem funEquiv_refl (s : KindMerge × MergeTree (CompactTy × CompactTy)) : FunEquiv s s :=
+  funEquiv_of_leaves rfl (fun _ h => h) (fun _ h => h)
+
+/-- The slot merge keeps both operands' trees, so swapping them keeps the operands. -/
+theorem mergeFun_comm (s1 s2 : KindMerge × MergeTree (CompactTy × CompactTy)) :
+    FunEquiv (mergeFun s1 s2) (mergeFun s2 s1) :=
+  funEquiv_of_leaves (joinKind_comm _ _)
+    (fun x hx => by
+      simp only [mergeFun, MergeTree.leaves, List.mem_append] at hx ⊢
+      exact hx.symm)
+    (fun x hx => by
+      simp only [mergeFun, MergeTree.leaves, List.mem_append] at hx ⊢
+      exact hx.symm)
 
 mutual
 
@@ -2010,41 +2145,15 @@ theorem merge_comm (pol : Bool) : (a b : CompactTy) → equiv (merge pol a b) (m
         cases pol
         · simpa [unionMap] using hinter false m1 m2 hpay
         · simpa [unionMap] using hunion true m1 m2 hpay
-    · rcases f1 with _ | ⟨k1, d1, cod1⟩ <;> rcases f2 with _ | ⟨k2, d2, cod2⟩
+    · rcases f1 with _ | s1 <;> rcases f2 with _ | s2
       · rfl
-      · simpa using funClause_of_funEquiv (s1 := (k2, d2, cod2)) (s2 := (k2, d2, cod2))
-          ⟨rfl, equiv_refl d2, equiv_refl cod2⟩
-      · simpa using funClause_of_funEquiv (s1 := (k1, d1, cod1)) (s2 := (k1, d1, cod1))
-          ⟨rfl, equiv_refl d1, equiv_refl cod1⟩
-      · have hsz : sizeOf (k1, d1, cod1) + sizeOf (k2, d2, cod2) <
-            sizeOf (CompactTy.mk a1 r1 v1 (some (k1, d1, cod1)) c1 wd1) +
-              sizeOf (CompactTy.mk a2 r2 v2 (some (k2, d2, cod2)) c2 wd2) := by
-          simp
-          omega
-        simpa using funClause_of_funEquiv
-          (mergeFun_comm pol (k1, d1, cod1) (k2, d2, cod2))
+      · simpa using funClause_of_funEquiv (funEquiv_refl s2)
+      · simpa using funClause_of_funEquiv (funEquiv_refl s1)
+      · simpa using funClause_of_funEquiv (mergeFun_comm s1 s2)
     · exact gated_of_slot (mergeSlot_comm _ pol _ _ c1 _ _ c2)
 termination_by a b => (sizeOf a + sizeOf b, 1)
 decreasing_by all_goals
   first
-  | (apply Prod.Lex.left; simp; omega)
-  | (apply Prod.Lex.right; simp; omega)
-
-theorem mergeFun_comm (pol : Bool) : (s1 s2 : KindMerge × CompactTy × CompactTy) →
-    FunEquiv (mergeFun pol s1 s2) (mergeFun pol s2 s1)
-  | (k1, d1, c1), (k2, d2, c2) => by
-    have hszd : sizeOf d1 + sizeOf d2 < sizeOf (k1, d1, c1) + sizeOf (k2, d2, c2) := by
-      simp
-      omega
-    have hszc : sizeOf c1 + sizeOf c2 < sizeOf (k1, d1, c1) + sizeOf (k2, d2, c2) := by
-      simp
-      omega
-    rw [mergeFun, mergeFun]
-    exact ⟨joinKind_comm k1 k2, merge_comm (!pol) d1 d2, merge_comm pol c1 c2⟩
-termination_by a b => (sizeOf a + sizeOf b, 0)
-decreasing_by all_goals
-  first
-  | (apply Prod.Lex.left; omega)
   | (apply Prod.Lex.left; simp; omega)
   | (apply Prod.Lex.right; simp; omega)
 
@@ -2053,8 +2162,10 @@ end
 /-! ## Depth
 
 `depth` bounds the child recursion used by materialization. Independently,
-`merge_depth_le` proves that merging cannot exceed the larger operand depth.
-The current materializer recurses into one function domain, not a folded alternative list.
+`merge_depth_le` proves that merging cannot exceed the larger operand depth. A function slot is as
+deep as its deepest operand's domain or codomain, so the domain and codomain coalesce merges from
+the operands are no deeper either (`Coalesce.lean`, `depth_opsDomain_le` and
+`depth_opsCodomain_le`).
 -/
 
 mutual
@@ -2077,9 +2188,14 @@ def mapDepth : List (FieldKey × CompactTy) → Nat
   | [] => 0
   | (_, w) :: rest => Nat.max (depth w) (mapDepth rest)
 
-def optFnDepth : Option (KindMerge × CompactTy × CompactTy) → Nat
+def optFnDepth : Option (KindMerge × MergeTree (CompactTy × CompactTy)) → Nat
   | none => 0
-  | some (_, d, cod) => Nat.max (depth d) (depth cod)
+  | some (_, t) => opsDepth t
+
+/-- The deepest domain or codomain among a slot's operands. -/
+def opsDepth : MergeTree (CompactTy × CompactTy) → Nat
+  | .leaf (d, cod) => Nat.max (depth d) (depth cod)
+  | .node l r => Nat.max (opsDepth l) (opsDepth r)
 
 end
 
@@ -2166,24 +2282,6 @@ theorem mem_unionMapGo {pol : Bool} {m1 m2 : List (FieldKey × CompactTy)} {p : 
     · obtain ⟨v', hv', hrest⟩ := ih h'
       exact ⟨v', List.mem_cons.mpr (Or.inr hv'), hrest⟩
 
-/-- The codomain is merged whatever else the slots do. -/
-theorem mergeFun_cod (pol : Bool) (s1 s2 : KindMerge × CompactTy × CompactTy) :
-    (mergeFun pol s1 s2).2.2 = merge pol s1.2.2 s2.2.2 := by
-  obtain ⟨k1, d1, c1⟩ := s1
-  obtain ⟨k2, d2, c2⟩ := s2
-  rw [mergeFun]
-
-/-- A slot whose kinds join to a conflict merges to the conflicted slot, at either polarity. Its
-domain is merged like any other, since `CompactFun::merge` computes the domain before the kinds
-join. -/
-theorem mergeFun_of_conflict (pol : Bool) (s1 s2 : KindMerge × CompactTy × CompactTy)
-    (h : joinKind s1.1 s2.1 = .conflict) :
-    mergeFun pol s1 s2
-      = (.conflict, merge (!pol) s1.2.1 s2.2.1, merge pol s1.2.2 s2.2.2) := by
-  obtain ⟨k1, d1, c1⟩ := s1
-  obtain ⟨k2, d2, c2⟩ := s2
-  rw [mergeFun, h]
-
 /-! ### `merge` does not deepen a position
 
 Each component of the merged position is built from components of the inputs, so the whole is no
@@ -2222,19 +2320,12 @@ theorem unionMap_depth_le {pol : Bool} {m1 m2 : List (FieldKey × CompactTy)} {b
           Nat.le_trans (le_mapDepth (p := (p.1, w)) hw) h2⟩)
   · exact Nat.le_trans (le_mapDepth (List.mem_filter.mp hp).1) h2
 
-theorem mergeFun_depth_le {pol : Bool} {k1 k2 : KindMerge} {d1 d2 c1 c2 : CompactTy}
-    (hdom : depth (merge (!pol) d1 d2) ≤ Nat.max (depth d1) (depth d2))
-    (hcod : depth (merge pol c1 c2) ≤ Nat.max (depth c1) (depth c2)) :
-    optFnDepth (some (mergeFun pol (k1, d1, c1) (k2, d2, c2)))
-      ≤ Nat.max (optFnDepth (some (k1, d1, c1))) (optFnDepth (some (k2, d2, c2))) := by
-  rw [mergeFun, optFnDepth, optFnDepth, optFnDepth]
-  refine Nat.max_le.mpr ⟨?_, ?_⟩
-  · refine Nat.le_trans hdom (Nat.max_le.mpr ⟨?_, ?_⟩)
-    · exact Nat.le_trans (Nat.le_max_left _ _) (Nat.le_max_left _ _)
-    · exact Nat.le_trans (Nat.le_max_left _ _) (Nat.le_max_right _ _)
-  · refine Nat.le_trans hcod (Nat.max_le.mpr ⟨?_, ?_⟩)
-    · exact Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_left _ _)
-    · exact Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)
+/-- The slot merge is exactly as deep as its deeper operand tree. -/
+theorem optFnDepth_mergeFun (s1 s2 : KindMerge × MergeTree (CompactTy × CompactTy)) :
+    optFnDepth (some (mergeFun s1 s2)) = Nat.max (optFnDepth (some s1)) (optFnDepth (some s2)) := by
+  obtain ⟨k1, t1⟩ := s1
+  obtain ⟨k2, t2⟩ := s2
+  simp only [mergeFun, optFnDepth, opsDepth]
 
 theorem succ_max_le (A B : Nat) : 1 + Nat.max A B ≤ Nat.max (1 + A) (1 + B) := by
   simp only [Nat.max_def]
@@ -2244,7 +2335,7 @@ theorem succ_max_le (A B : Nat) : 1 + Nat.max A B ≤ Nat.max (1 + A) (1 + B) :=
 theorem depth_mk_le {a1 : List Atom}
     {r : Option (List (FieldKey × CompactTy) × List (List Predicate))}
     {v : Option (List (FieldKey × CompactTy))}
-    {f : Option (KindMerge × CompactTy × CompactTy)} {c : Option (List Predicate)} {bnd : Nat}
+    {f : Option (KindMerge × MergeTree (CompactTy × CompactTy))} {c : Option (List Predicate)} {bnd : Nat}
     (hr : optRecDepth r ≤ bnd) (hv : optMapDepth v ≤ bnd) (hf : optFnDepth f ≤ bnd) :
     depth (CompactTy.mk a1 r v f c wd) ≤ 1 + bnd := by
   rw [depth]
@@ -2278,19 +2369,6 @@ theorem merge_depth_le_bounded : ∀ (n : Nat) (pol : Bool) (a b : CompactTy),
         rw [depth] at hb
         omega
       exact ih pol x y (Nat.le_trans hx hA) (Nat.le_trans hy hB)
-    -- The domain merges **contravariantly**, so the child bound is needed at `!pol` too.
-    have hchild' : ∀ x y : CompactTy,
-        depth x ≤ Nat.max (optRecDepth r1) (Nat.max (optMapDepth v1) (optFnDepth f1)) →
-        depth y ≤ Nat.max (optRecDepth r2) (Nat.max (optMapDepth v2) (optFnDepth f2)) →
-        depth (merge (!pol) x y) ≤ Nat.max (depth x) (depth y) := by
-      intro x y hx hy
-      have hA : Nat.max (optRecDepth r1) (Nat.max (optMapDepth v1) (optFnDepth f1)) ≤ n := by
-        rw [depth] at ha
-        omega
-      have hB : Nat.max (optRecDepth r2) (Nat.max (optMapDepth v2) (optFnDepth f2)) ≤ n := by
-        rw [depth] at hb
-        omega
-      exact ih (!pol) x y (Nat.le_trans hx hA) (Nat.le_trans hy hB)
     -- The three components, each bounded by the deeper input's deepest component.
     have hB1 := Nat.le_max_left
       (Nat.max (optRecDepth r1) (Nat.max (optMapDepth v1) (optFnDepth f1)))
@@ -2341,30 +2419,16 @@ theorem merge_depth_le_bounded : ∀ (n : Nat) (pol : Bool) (a b : CompactTy),
           · simpa [optMapDepth] using intersectMap_depth_le h1 h2 hr
           · simpa [optMapDepth] using unionMap_depth_le h1 h2 hr
     · -- The function slot.
-      rcases f1 with _ | ⟨k1, d1, cod1⟩
+      rcases f1 with _ | s1
       · rcases f2 with _ | s2
         · simp [optFnDepth]
         · exact Nat.le_trans (Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)) hB2
-      · rcases f2 with _ | ⟨k2, d2, cod2⟩
+      · rcases f2 with _ | s2
         · exact Nat.le_trans (Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)) hB1
-        · have hin1 : optFnDepth (some (k1, d1, cod1)) ≤ _ :=
-            Nat.le_trans (Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)) hB1
-          have hin2 : optFnDepth (some (k2, d2, cod2)) ≤ _ :=
-            Nat.le_trans (Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)) hB2
-          have hdom : depth (merge (!pol) d1 d2) ≤ Nat.max (depth d1) (depth d2) :=
-            hchild' d1 d2
-              (Nat.le_trans (Nat.le_max_left _ _)
-                (Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)))
-              (Nat.le_trans (Nat.le_max_left _ _)
-                (Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)))
-          have hcodb : depth (merge pol cod1 cod2) ≤ Nat.max (depth cod1) (depth cod2) :=
-            hchild cod1 cod2
-              (Nat.le_trans (Nat.le_max_right _ _)
-                (Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)))
-              (Nat.le_trans (Nat.le_max_right _ _)
-                (Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)))
-          exact Nat.le_trans (mergeFun_depth_le hdom hcodb)
-            (Nat.max_le.mpr ⟨hin1, hin2⟩)
+        · rw [optFnDepth_mergeFun]
+          exact Nat.max_le.mpr
+            ⟨Nat.le_trans (Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)) hB1,
+              Nat.le_trans (Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)) hB2⟩
     · rw [depth, depth]
       exact succ_max_le _ _
 
@@ -2379,7 +2443,7 @@ theorem merge_depth_le (pol : Bool) (a b : CompactTy) :
 `wellFormed` requires unique map keys, recursively well-formed children, non-conflicting
 function kinds, and a refinement slot whenever content is present. A product has at least one row,
 and its rows read only paths of its own tree (`hasPath`). It permits `unknown` kinds;
-`kindResolved` adds the concrete-kind requirement.
+`kindResolvedAt` (`MaterializedMergeIsABound.lean`) adds the concrete-kind requirement.
 
 Idempotence and duplicate-invariance assume this invariant. Their hypotheses do not establish
 that every Rust intermediate compact value satisfies it.
@@ -2408,10 +2472,7 @@ def wellFormed : CompactTy → Bool
           | some m => wellFormedKeys m (m.map Prod.fst) && nodupKeys (m.map Prod.fst))
       && (match f with
           | none => true
-          | some (k, d, cod) =>
-            -- One domain is the slot's *type*, so well-formedness only asks that it be
-            -- well-formed.
-            (k != .conflict) && wellFormed d && wellFormed cod)
+          | some (k, t) => (k != .conflict) && wellFormedOps t)
       -- The refinement slot's `none` is the merge identity, and `compact_go` gives it
       -- only to the two contributions that are not values: a hole and a bare
       -- variable, neither of which carries content. A position with content and
@@ -2422,6 +2483,16 @@ def wellFormed : CompactTy → Bool
           | none => atoms.isEmpty && r.isNone && v.isNone && f.isNone
           | some _ => true)
 termination_by t => (sizeOf t, 0)
+
+/-- Every operand's domain and codomain is `wellFormed`. -/
+def wellFormedOps : MergeTree (CompactTy × CompactTy) → Bool
+  | .leaf (d, cod) => wellFormed d && wellFormed cod
+  | .node l r => wellFormedOps l && wellFormedOps r
+termination_by t => (sizeOf t, 0)
+decreasing_by
+  all_goals apply Prod.Lex.left
+  all_goals simp
+  all_goals omega
 
 /-- All payloads of a map are `wellFormed` (worklist form, like `subtypeKeys`). -/
 def wellFormedKeys (m : List (FieldKey × CompactTy)) : List FieldKey → Bool
@@ -2470,7 +2541,7 @@ theorem merge_idem (pol : Bool) : (a : CompactTy) → wellFormed a = true → eq
     intro hwf
     rw [wellFormed.eq_def] at hwf
     simp only [Bool.and_eq_true] at hwf
-    obtain ⟨⟨⟨hwr, hwv⟩, hwfn⟩, _hwc⟩ := hwf
+    obtain ⟨⟨⟨hwr, hwv⟩, _hwfn⟩, _hwc⟩ := hwf
     -- Both keyed self-merges are pointwise `merge pol v v`, closed by the
     -- recursive call on the (wellFormed) payload.
     have hmap : ∀ (p : Bool) (m : List (FieldKey × CompactTy)),
@@ -2571,24 +2642,18 @@ theorem merge_idem (pol : Bool) : (a : CompactTy) → wellFormed a = true → eq
             (fun k => by
               rw [unionMap_lookup]
               rcases m.lookup k with _ | v <;> rfl)
-    · rcases f1 with _ | ⟨k1, d1, cod1⟩
+    · rcases f1 with _ | ⟨k1, t1⟩
       · rfl
-      · simp only [Bool.and_eq_true, bne_iff_ne, ne_eq] at hwfn
-        obtain ⟨⟨_, hwd⟩, hwcod⟩ := hwfn
-        have hszd : sizeOf d1 < sizeOf (CompactTy.mk a1 r1 v1 (some (k1, d1, cod1)) c1 wd1) := by
-          simp
-          omega
-        have hszc : sizeOf cod1 <
-            sizeOf (CompactTy.mk a1 r1 v1 (some (k1, d1, cod1)) c1 wd1) := by
-          simp
-          omega
-        have hd : equiv (merge (!pol) d1 d1) d1 = true := merge_idem (!pol) d1 hwd
-        have hcod : equiv (merge pol cod1 cod1) cod1 = true := merge_idem pol cod1 hwcod
-        dsimp only
-        rw [mergeFun]
-        simpa [joinKind_idem] using funClause_of_funEquiv
-          (s1 := (k1, merge (!pol) d1 d1, merge pol cod1 cod1))
-          (s2 := (k1, d1, cod1)) ⟨rfl, hd, hcod⟩
+      · dsimp only
+        have h := funClause_of_funEquiv (s1 := mergeFun (k1, t1) (k1, t1)) (s2 := (k1, t1))
+          (funEquiv_of_leaves (joinKind_idem k1)
+            (fun x hx => by
+              simp only [mergeFun, MergeTree.leaves, List.mem_append, or_self] at hx
+              exact hx)
+            (fun x hx => by
+              simp only [mergeFun, MergeTree.leaves, List.mem_append]
+              exact .inl hx))
+        simpa [mergeFun] using h
     · exact gated_of_slot (mergeSlot_idem _ pol _ _ c1)
 termination_by a => sizeOf a
 decreasing_by all_goals (simp; omega)
@@ -2609,10 +2674,19 @@ theorem equiv_congr_bool {x x' : CompactTy} (h : equiv x x' = true) (y : Compact
       exact hg
   · exact equiv_trans x x' y h hg
 
-/-- `FunEquiv` is reflexive. -/
-theorem funEquiv_refl (s : KindMerge × CompactTy × CompactTy) : FunEquiv s s := by
-  obtain ⟨k, d, c⟩ := s
-  exact ⟨rfl, equiv_refl d, equiv_refl c⟩
+/-- Replacing the left slot with an equivalent one keeps the merged slot's operands equivalent. -/
+theorem mergeFun_congr_left {s1 s1' : KindMerge × MergeTree (CompactTy × CompactTy)}
+    (sb : KindMerge × MergeTree (CompactTy × CompactTy)) (h : FunEquiv s1 s1') :
+    FunEquiv (mergeFun s1 sb) (mergeFun s1' sb) := by
+  obtain ⟨hk, h12, h21⟩ := h
+  have side : ∀ {u u' : MergeTree (CompactTy × CompactTy)}, covers u u' = true →
+      covers (MergeTree.node u sb.2) (MergeTree.node u' sb.2) = true := by
+    intro u u' huu
+    rw [covers_iff] at huu ⊢
+    intro x hx
+    simp only [MergeTree.leaves, List.mem_append] at hx ⊢
+    exact hx.imp (huu x) id
+  exact ⟨by simp [mergeFun, hk], side h12, side h21⟩
 
 mutual
 
@@ -2875,48 +2949,16 @@ theorem merge_congr_left (pol : Bool) :
         · simpa using funClause_of_funEquiv (funEquiv_refl sb)
       · rcases fb with _ | sb
         · simpa using hf
-        · obtain ⟨k1, d1, cod1⟩ := s1
-          obtain ⟨k1', d1', cod1'⟩ := s1'
+        · obtain ⟨k1, t1⟩ := s1
+          obtain ⟨k1', t1'⟩ := s1'
           simp only [Bool.and_eq_true] at hf
-          obtain ⟨⟨hk, hd⟩, hcod⟩ := hf
-          have hk' : k1 = k1' := by simpa using hk
-          have hsz : sizeOf (k1, d1, cod1) + sizeOf (k1', d1', cod1') + sizeOf sb <
-              sizeOf (CompactTy.mk a1 r1 v1 (some (k1, d1, cod1)) c1 wd1) +
-                sizeOf (CompactTy.mk a1' r1' v1' (some (k1', d1', cod1')) c1' wd1') +
-                sizeOf (CompactTy.mk b1 rb vb (some sb) cb wdb) := by
-            simp
-            omega
-          have hde : FunEquiv (k1, d1, cod1) (k1', d1', cod1') := ⟨hk', hd, hcod⟩
-          simpa using funClause_of_funEquiv
-            (mergeFun_congr_left pol (k1, d1, cod1) (k1', d1', cod1') sb hde)
+          obtain ⟨⟨hk, h12⟩, h21⟩ := hf
+          have hde : FunEquiv (k1, t1) (k1', t1') := ⟨by simpa using hk, h12, h21⟩
+          simpa using funClause_of_funEquiv (mergeFun_congr_left sb hde)
     · exact hslot
 termination_by a a' b => (sizeOf a + sizeOf a' + sizeOf b, 1)
 decreasing_by all_goals
   first
-  | (apply Prod.Lex.left; omega)
-  | (apply Prod.Lex.left; simp; omega)
-  | (apply Prod.Lex.right; simp; omega)
-
-theorem mergeFun_congr_left (pol : Bool) :
-    (s1 s1' sb : KindMerge × CompactTy × CompactTy) → FunEquiv s1 s1' →
-      FunEquiv (mergeFun pol s1 sb) (mergeFun pol s1' sb)
-  | (k1, d1, c1), (k1', d1', c1'), (kb, db, cb) => by
-    intro ⟨hk, hd, hc⟩
-    subst hk
-    have hszd : sizeOf d1 + sizeOf d1' + sizeOf db <
-        sizeOf (k1, d1, c1) + sizeOf (k1, d1', c1') + sizeOf (kb, db, cb) := by
-      simp
-      omega
-    have hszc : sizeOf c1 + sizeOf c1' + sizeOf cb <
-        sizeOf (k1, d1, c1) + sizeOf (k1, d1', c1') + sizeOf (kb, db, cb) := by
-      simp
-      omega
-    rw [mergeFun, mergeFun]
-    exact ⟨rfl, merge_congr_left (!pol) d1 d1' db hd, merge_congr_left pol c1 c1' cb hc⟩
-termination_by s1 s1' sb => (sizeOf s1 + sizeOf s1' + sizeOf sb, 0)
-decreasing_by all_goals
-  first
-  | (apply Prod.Lex.left; assumption)
   | (apply Prod.Lex.left; omega)
   | (apply Prod.Lex.left; simp; omega)
   | (apply Prod.Lex.right; simp; omega)
@@ -3032,11 +3074,19 @@ defers that choice to `coalesce_compact_go`, where the kind is resolved
 
 /-- A merged slot's kind is the kinds' join. Nothing else can force a conflict: the domain
 merges like any other position, so it has no verdict of its own to contribute. -/
-theorem mergeFun_kind (pol : Bool) (s1 s2 : KindMerge × CompactTy × CompactTy) :
-    (mergeFun pol s1 s2).1 = joinKind s1.1 s2.1 := by
-  obtain ⟨k1, d1, c1⟩ := s1
-  obtain ⟨k2, d2, c2⟩ := s2
-  rw [mergeFun]
+theorem mergeFun_kind (s1 s2 : KindMerge × MergeTree (CompactTy × CompactTy)) :
+    (mergeFun s1 s2).1 = joinKind s1.1 s2.1 := rfl
+
+/-- Merging slots in either association keeps the same operands. -/
+theorem mergeFun_assoc (s1 s2 s3 : KindMerge × MergeTree (CompactTy × CompactTy)) :
+    FunEquiv (mergeFun (mergeFun s1 s2) s3) (mergeFun s1 (mergeFun s2 s3)) :=
+  funEquiv_of_leaves (joinKind_assoc _ _ _)
+    (fun x hx => by
+      simp only [mergeFun, MergeTree.leaves, List.append_assoc] at hx ⊢
+      exact hx)
+    (fun x hx => by
+      simp only [mergeFun, MergeTree.leaves, List.append_assoc] at hx ⊢
+      exact hx)
 
 /-- `joinKind` is absorbed by a conflict on either side. -/
 theorem joinKind_conflict_left (k : KindMerge) : joinKind .conflict k = .conflict := by
@@ -3217,40 +3267,9 @@ theorem merge_assoc (pol : Bool) :
         | rfl
         | (simpa using funClause_of_funEquiv (funEquiv_refl _))
         | skip
-      obtain ⟨k1, d1, cod1⟩ := s1
-      obtain ⟨k2, d2, cod2⟩ := s2
-      obtain ⟨k3, d3, cod3⟩ := s3
-      have hsz : sizeOf (k1, d1, cod1) + sizeOf (k2, d2, cod2) + sizeOf (k3, d3, cod3) <
-          sizeOf (CompactTy.mk a1 r1 v1 (some (k1, d1, cod1)) c1 wd1) +
-            sizeOf (CompactTy.mk a2 r2 v2 (some (k2, d2, cod2)) c2 wd2) +
-            sizeOf (CompactTy.mk a3 r3 v3 (some (k3, d3, cod3)) c3 wd3) := by
-        simp
-        omega
-      simpa using funClause_of_funEquiv
-        (mergeFun_assoc pol (k1, d1, cod1) (k2, d2, cod2) (k3, d3, cod3))
+      simpa using funClause_of_funEquiv (mergeFun_assoc s1 s2 s3)
     · exact hslot
 termination_by a b c => (sizeOf a + sizeOf b + sizeOf c, 1)
-decreasing_by all_goals
-  first
-  | (apply Prod.Lex.left; omega)
-  | (apply Prod.Lex.left; simp; omega)
-  | (apply Prod.Lex.right; simp; omega)
-
-theorem mergeFun_assoc (pol : Bool) :
-    (s1 s2 s3 : KindMerge × CompactTy × CompactTy) →
-      FunEquiv (mergeFun pol (mergeFun pol s1 s2) s3) (mergeFun pol s1 (mergeFun pol s2 s3))
-  | (k1, d1, c1), (k2, d2, c2), (k3, d3, c3) => by
-    have hszd : sizeOf d1 + sizeOf d2 + sizeOf d3 <
-        sizeOf (k1, d1, c1) + sizeOf (k2, d2, c2) + sizeOf (k3, d3, c3) := by
-      simp
-      omega
-    have hszc : sizeOf c1 + sizeOf c2 + sizeOf c3 <
-        sizeOf (k1, d1, c1) + sizeOf (k2, d2, c2) + sizeOf (k3, d3, c3) := by
-      simp
-      omega
-    rw [mergeFun, mergeFun, mergeFun, mergeFun]
-    exact ⟨joinKind_assoc k1 k2 k3, merge_assoc (!pol) d1 d2 d3, merge_assoc pol c1 c2 c3⟩
-termination_by s1 s2 s3 => (sizeOf s1 + sizeOf s2 + sizeOf s3, 0)
 decreasing_by all_goals
   first
   | (apply Prod.Lex.left; omega)
@@ -3369,6 +3388,11 @@ theorem absorbedBy_antisymm (pol : Bool) {a b : CompactTy} (hab : absorbedBy pol
     (hba : absorbedBy pol b a) :
     equiv a b = true :=
   equiv_trans _ _ _ (equiv_symm _ _ hba) (equiv_trans _ _ _ (merge_comm pol b a) hab)
+
+/-- Equivalent positions absorb each other. -/
+theorem absorbedBy_of_equiv (pol : Bool) {a b : CompactTy} (h : equiv a b = true)
+    (hb : wellFormed b = true) : absorbedBy pol a b :=
+  equiv_trans _ _ _ (merge_congr_left pol a b b h) (merge_idem pol b hb)
 
 /-- `merge pol a b` is an upper bound of `a`. -/
 theorem absorbedBy_merge_left (pol : Bool) (a b : CompactTy) (ha : wellFormed a = true) :

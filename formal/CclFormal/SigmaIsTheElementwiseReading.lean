@@ -28,35 +28,42 @@ domain. The Pi binder is `none` — a Σ's witness is not a Pi binder, and nothi
 one. -/
 def collectionOver (d v : Ty) : Ty := .fn none .data d v
 
-/-- The Σ rule's two premises, over a candidate list: the kind premise (unswapped) and the
-element premise. Stated for `candidates` because that is the kind whose members are named,
-and the elementwise reading quantifies over members. -/
-def SigmaBelow (T : Theory) (ds : List Ty) (v0 : Ty) (k1 : TypeKind) (v1 : Ty) : Prop :=
-  ContainedIn T (.candidates ds) k1 ∧ Subtyping T v0 v1
+/-- The Σ rule's two premises, over a candidate list, in the context `Δ`: the
+kind premise (unswapped) and the element premise, which relates the elements under the collection's
+key binder at each candidate of the lower Σ. Stated for `candidates` because that is the kind whose
+members are named, and the elementwise reading quantifies over members. -/
+def SigmaBelow (T : Theory) (Δ : List Binder) (ds : List Ty) (v0 : Ty) (k1 : TypeKind) (v1 : Ty) :
+    Prop :=
+  ContainedIn T (.candidates ds) k1 ∧ ∀ d ∈ ds, Subtyping T (.dom d :: Δ) v0 v1
 
 /-- **The premise is the elementwise reading.** Each candidate of the lower Σ is admitted by
-the upper kind and its collection lies below the upper Σ's collection at that same domain.
-
-The right-to-left direction needs a candidate to exist, since a Σ over no candidates
-constrains nothing elementwise while still owing the element premise — an empty candidate
-list is a kind nothing inhabits, which is why the Rust builds no sum for one
-(`Type::sum_over`). -/
-theorem sigma_below_iff_elementwise {ds : List Ty} {v0 v1 : Ty} {k1 : TypeKind}
+the upper kind and its collection lies below the upper Σ's collection at that same domain. A data
+function relates its elements under its key binder at its domain, so the element premise is the
+collections' codomain edge at each candidate. -/
+theorem sigma_below_iff_elementwise {Δ : List Binder} {ds : List Ty} {v0 v1 : Ty} {k1 : TypeKind}
     (hds : ∀ d ∈ ds, Ty.WellFormed d) :
-    SigmaBelow T ds v0 k1 v1 ↔
-      ((∀ d ∈ ds, Admits T k1 d) ∧ ∀ d ∈ ds, Subtyping T (collectionOver d v0) (collectionOver d v1))
-      ∧ Subtyping T v0 v1 := by
+    SigmaBelow T Δ ds v0 k1 v1 ↔
+      (∀ d ∈ ds, Admits T k1 d) ∧
+        ∀ d ∈ ds, Subtyping T Δ (collectionOver d v0) (collectionOver d v1) := by
   constructor
   · intro ⟨hc, hv⟩
+    refine ⟨?_, fun d hd => .fnData (Subtyping.refl (Δ := Δ) d (hds d hd))
+      (Subtyping.refl (Δ := Δ) d (hds d hd)) (hv d hd)⟩
     cases hc with
-    | everyType =>
-        exact ⟨⟨fun _ _ => .everyType, fun d hd =>
-          .fnData (Subtyping.refl d (hds d hd)) (Subtyping.refl d (hds d hd)) hv⟩, hv⟩
-    | candidates hall =>
-        exact ⟨⟨hall, fun d hd =>
-          .fnData (Subtyping.refl d (hds d hd)) (Subtyping.refl d (hds d hd)) hv⟩, hv⟩
-  · intro ⟨⟨hadm, _⟩, hv⟩
-    exact ⟨.candidates hadm, hv⟩
+    | everyType => exact fun _ _ => .everyType
+    | candidates hall => exact hall
+  · intro ⟨hadm, hcoll⟩
+    refine ⟨.candidates hadm, fun d hd => ?_⟩
+    have h := (hcoll d hd).1
+    simp only [collectionOver] at h
+    cases h with
+    | fnData _ _ _ _ hc hwc => exact ⟨hc, hwc⟩
+    | fnCompute _ hnd _ _ _ _ => exact absurd ⟨rfl, rfl⟩ hnd
+    | chain ha _ => simp [inIntChain] at ha
+    | tuple hx => simp [Ty.peel] at hx
+    | tupleOpen hx => simp [Ty.peel] at hx
+    | openTuple hx => simp [Ty.peel] at hx
+    | record hx => simp [Ty.peel] at hx
 
 /-- **The swapped premise is not the same relation.** A Σ over one candidate sits below a Σ
 over both, and not the other way round: the wider Σ has a candidate the narrower one cannot
@@ -79,11 +86,16 @@ theorem swapped_premise_is_unsound :
         | candidates hmem => simp at hmem
 
 /-- Σ edges compose, which is [`ContainedIn.trans`] on the kind premise and subtyping's own
-transitivity on the element premise. Recorded because a chain of consumers is the shape every
-conditional collection reaches: an arm below a join below a consumer. -/
-theorem SigmaBelow.trans {ds : List Ty} {v0 v1 v2 : Ty} {k1 k2 : TypeKind}
-    (h1 : SigmaBelow T ds v0 k1 v1) (h2 : ContainedIn T k1 k2 ∧ Subtyping T v1 v2) :
-    SigmaBelow T ds v0 k2 v2 :=
-  ⟨ContainedIn.trans h1.1 h2.1, subtyping_trans h1.2 h2.2⟩
+transitivity on the element premise, at each candidate the lower kind admits. Recorded because a
+chain of consumers is the shape every conditional collection reaches: an arm below a join below a
+consumer. -/
+theorem SigmaBelow.trans {Δ : List Binder} {ds : List Ty} {v0 v1 v2 : Ty} {k1 k2 : TypeKind}
+    (h1 : SigmaBelow T Δ ds v0 k1 v1)
+    (h2 : ContainedIn T k1 k2 ∧ ∀ d, Admits T k1 d → Subtyping T (.dom d :: Δ) v1 v2) :
+    SigmaBelow T Δ ds v0 k2 v2 := by
+  refine ⟨ContainedIn.trans h1.1 h2.1, fun d hd => subtyping_trans (h1.2 d hd) (h2.2 d ?_)⟩
+  cases h1.1 with
+  | everyType => exact .everyType
+  | candidates hall => exact hall d hd
 
 end CclFormal

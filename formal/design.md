@@ -91,26 +91,31 @@ at each leaf's path belongs to the leaf (`Theory.inBase`). `Subtyping T x y` hol
 structurally below `y` (`StructurallyBelow`) and every point in `x` that satisfies `x`'s lifted
 refinements is in `y` and satisfies `y`'s (`Theory.Within`).
 
-The checker asks one question per frame (`withinCheck`): whether `x`'s lifted refinements entail,
-at every point in `x` (`Theory.Entails`), what the deficit leaves of `y`'s lifted refinements and
-range demands. `constrain_refined` asks the solver the same question at a product's root
-(`smt_sub`); at a leaf it asks `smt_sub_guarded`, or `smt_sub_at` where the rhs is a narrower
+The checker asks one question per [frame](#frames) (`withinCheck`): whether `x`'s lifted refinements
+entail, at every point in `x` (`Theory.Entails`), what the deficit leaves of `y`'s lifted
+refinements and range demands. `constrain_refined` asks the solver the same question at a product's
+root (`smt_sub`); at a leaf it asks `smt_sub_guarded`, or `smt_sub_at` where the rhs is a narrower
 range. The checker takes an `ask` that answers it, and decides `Subtyping T` for every `ask` that
 decides `T` (`subtypeCheck_iff_subtyping`).
 
 Every point assigns its atoms coherently at every path (`Theory.atom_coherent`, `PathCoherent`). Of
 the atoms about the value at a path, at most one `==` with a literal holds, and a bound below `𝑚`
-that holds makes every bound below `𝑛 ≥ 𝑚` hold. At the root these are the two readings beside
-`and` and `or` that Rust's structural entailment relies on (`elem_equals`, `elem_below`), so every
-theory entails what holds under every coherent assignment (`Theory.Entails.of_coherent`). At a path
-whose value is an `Int`, the atoms comparing the value there with an integer literal read the
-point's integer at the path (`atom_boundAt`): `lt` is `< 𝑛` and `ge` is `>= 𝑛`, the two comparisons
-a widened range's bound uses, and `gt` with the literal first is `𝑛 >`. The free theory
-(`Theory.free`) fixes nothing else and entails least. `freeAsk` decides it by `pathBoundEntails`,
-under every reading of those atoms at an integer at each path holding an `Int` or a range, coherent
-at every path. Each range leaf contributes its own bound (`Ty.leafBounds`), so a `0..0` leaf entails
-everything. A derivation in the free theory is one in every theory (`Subtyping.of_free`), so a
-result proved with `freeAsk` holds in every theory.
+that holds makes every bound below `𝑛 ≥ 𝑚` hold. At the root these are the two readings beside `and`
+and `or` that Rust's structural entailment relies on (`elem_equals`, `elem_below`), so every theory
+entails what holds under every coherent assignment (`Theory.Entails.of_coherent`). A location
+(`Loc`) is a path into the element or into the value of one of the point's binders. A point's binder
+point is a point, so every point is coherent at every location (`Theory.locCoherent`,
+`LocCoherent`). At a path whose value is an `Int`, the atoms comparing the value there with an
+integer literal read the point's integer at the path (`atom_boundAt`): `lt` is `< 𝑛` and `ge` is
+`>= 𝑛`, the two comparisons a widened range's bound uses, and `gt` with the literal first is `𝑛 >`.
+The free theory (`Theory.free`) fixes nothing else and entails least: its points are the assignments
+coherent at every location. `freeAsk` decides it by `locBoundEntails`, under every reading of those
+atoms at an integer at each location holding an `Int` or a range. Under one reading, `entailsIn`
+joins each disjunct of the hypotheses' disjunctive normal form with the negation of each clause of
+the demand's conjunctive normal form, and requires that no assignment coherent at every location
+satisfies the result (`consistentIn`). Each range leaf contributes its own bound (`Ty.leafBounds`),
+so a `0..0` leaf entails everything. A derivation in the free theory is one in every theory
+(`Subtyping.of_free`), so a result proved with `freeAsk` holds in every theory.
 
 A tuple's width is part of its type
 ([Tuple width](../src/ccl/design/type-inference.md#tuple-width)). The `tuple` rule relates two
@@ -137,6 +142,47 @@ the equality shortcut exposes the need for unique field keys in the reflexivity 
 It adds no rename-environment premises. This is a theorem about the modeled grammar; it does not
 extend the fragment to inference variables or dependent sums.
 
+### Frames
+
+A **frame** of a type is a part the relation relates as an edge of its own: the type's root, each
+function's domain and codomain, and each variant's payloads. A product's positions and fields are
+paths of the frame that holds the product, and the semantic part reads them at that frame's root.
+`OwnReads`, `FramesExact`, `FrameFree` and `JoinsFrameFree` use the word in this sense.
+`constrain.rs` uses it for the coordinates a substitution reads a type in, a different sense.
+
+### Binder contexts
+
+The relation is judged in a context of binders, innermost first (`Binder`, `Theory.lean`). A
+codomain is related with its function's binder, whose value is in the rhs's domain, the arguments
+both functions accept, so a codomain's refinement may read the binder as that domain describes it.
+`constrain_go` judges the codomain edge in the same scope
+([A codomain is judged under its binder](../src/ccl/design/type-inference.md#a-codomain-is-judged-under-its-binder)).
+
+A product's parts are related with the product edge's lhs as a **root**. A tuple's position is also
+related with its earlier positions. Telescope numbering makes position `𝑖 - 1` the position's binder
+`piBound 0` (`Predicate.telescopeAt`), and the context names each earlier position as an **alias**,
+the root's value at the position's path (`positionContext`). A position of a dependent tuple
+therefore reads the earlier positions as the lhs holds them, as `constrain_go`'s `DepTuple` arm
+reads them ([4.8 Dependent tuples](../src/ccl/design/type-inference.md#48-dependent-tuples)). A
+point holds the value of each function binder and each root (`Theory.inBinders`), and `ctxLoc`
+sends each binder reference to its location: a binder of the point, or a path of the nearest root.
+
+A theory relates contexts by rereading a point (`Theory.reread`): the reread point has the point's
+element, and its binder `𝑗` holds the point's value at a chosen location. An atom holds at the
+reread point as it holds at the point with its binder references relocated (`atom_reread`). A
+relation judged in one context therefore holds in every context that reads it (`Within.reread`), and
+a relation judged with no context holds in every context. A relation judged in `Δ` holds in a
+context of the same shape whose every point is in `Δ` (`Subtyping.narrow`). Read relocated, an
+assignment coherent at every location stays coherent at every location (`LocCoherent.relocate`), so
+the free theory's reread point is one of its points.
+
+A cast's target refinements read their own element, and a predicate has no spelling for the element
+outside the cast. Relocating a cast's target therefore sends a binder reference it keeps to the
+cast's element (`Predicate.relocate`), and a cast target that reads an earlier position has no
+reading at the root. No theory the model stands for reads a cast's target: the SMT encoding
+abstracts a cast atom to a fresh constant, and evaluation gives a cast no value. The differential
+oracle's encoder refuses such a type.
+
 ## Terms, typing, and safety
 
 [`Term.lean`](CclFormal/Term.lean) defines literals, indexed variables, lambdas, application,
@@ -147,7 +193,10 @@ capture-free substitution, call-by-value stepping, a filter-blocked judgment and
 can use the refined element but not free names, enclosing Pi binders, predicate-local lambdas or
 embedded casts. `HasTy` enforces this restriction where a typing rule selects a type.
 
-`HasTy` is read in a theory, and subsumes along that theory's `Subtyping`.
+`HasTy` is read in a theory, and subsumes along that theory's `Subtyping`. `HasTy.sub` relates the
+two types in a binder context and takes a value for each function binder and each root the context
+holds (`Binder.boundTypes`), each typed at its binder's type. A context with no binders needs no
+values.
 [`WellTypedTermsAreSafe.lean`](CclFormal/WellTypedTermsAreSafe.lean) proves `progress` in every
 theory, and `preservation` and `refinement_soundness` in every theory with a reading of the values
 (`Theory.ValueReading`): a point for each value, which holds an atom exactly where the atom
@@ -172,14 +221,17 @@ requires checking the payload-binding rule; the existing tag-arm result provides
 
 `CclFormal/Merge.lean` defines a compact representation and a polarity-indexed merge.
 It models selected fields of Rust's `CompactType`, not the complete solver state.
-A function slot is `(KindMerge, CompactTy, CompactTy)`: kind, one domain and one codomain.
-There is no list or optional domain inside that slot.
+A function slot is `(KindMerge, MergeTree (CompactTy × CompactTy))`: a kind and the operands the
+merges met, each a domain and a codomain. A merge joins the kinds and puts the two slots' trees
+under one node. Two slots are `equiv` where their kinds are equal and each slot's operands are among
+the other's (`covers`), compared syntactically. Rust compares operands with `equiv` instead
+(`CompactType::equiv_in`). Materialization merges the domains at `!pol` and the codomains at `pol`
+([The function slot keeps its operands](#the-function-slot-keeps-its-operands)).
 
-The domain merges at `!pol` and the codomain at `pol`. Kind accumulation uses `joinKind`:
-`unknown` is its identity, `data` and `compute` are incomparable, and `conflict` absorbs
-either. The model's domain merge does not select a rule from the intermediate kind.
-The kind's domain rule depends on the completed accumulation. Applying it pairwise would let
-bound arrival order decide acceptance, so Rust defers it to `coalesce_compact_go`.
+Kind accumulation uses `joinKind`: `unknown` is its identity, `data` and `compute` are
+incomparable, and `conflict` absorbs either. The kind's domain rule depends on the completed
+accumulation. Applying it pairwise would let bound arrival order decide acceptance, so the model
+applies it in `funShapes` and Rust in `coalesce_compact_go`, after every merge.
 `undetermined_kinds_join_without_deciding_the_domain_rule` pins this behavior.
 
 The principal representation laws are:
@@ -275,14 +327,13 @@ materialized types. Fixed-polarity permutation and duplication laws are also rep
 properties. Agreement after materialization alone would not prove those laws.
 
 The comparison boundary matters. Rust carries inference-variable sets, kinding constraints,
-history and nominal slots, function names, sum binders, `domains_disagree`, a `combined`
-diagnostic snapshot and a width conflict's two widths, which this `CompactTy` does not model.
-The encoder also maps Rust's `Plain` and `Data` kinds to the model's `data`. Model equivalence
-is therefore not equality of complete Rust `CompactType` values.
+history and nominal slots, function names, sum binders and a width conflict's two widths, which
+this `CompactTy` does not model. The encoder also maps Rust's `Plain` and `Data` kinds to the
+model's `data`. Model equivalence is therefore not equality of complete Rust `CompactType` values.
 
-The absent domain-disagreement fields are particularly relevant to acceptance: Rust can retain
-evidence about the two pre-merge domains that is no longer recoverable from the merged domain.
-That gap is specified under [The fn slot holds one domain](#the-fn-slot-holds-one-domain).
+The data-domain test differs in where it reads the domains: Rust reads two operands' domains before
+they merge, and the model reads the merged domain. That gap is specified under
+[The function slot keeps its operands](#the-function-slot-keeps-its-operands).
 
 ## Materialization: the merge is a bound, and the least one
 
@@ -320,15 +371,17 @@ The slot rules are:
   width is read.
 - Variant payloads materialize recursively. An empty closed variant is distinct from an
   empty record slot.
-- A function first materializes its codomain. `conflict` then gives `conflictedSlot`.
-  A `data` function whose bare atom domain contains multiple distinct atoms gives `domainJoin`.
-  Otherwise its domain materializes at opposite polarity; both children must resolve to
-  produce a function type. An `unknown` kind uses the compute default.
+- A function slot materializes its operands as one function
+  ([The function slot keeps its operands](#the-function-slot-keeps-its-operands)). Its merged
+  codomain materializes first. `conflict` then gives `conflictedSlot`. A `data` function whose
+  merged domain holds several distinct bare atoms gives `domainJoin`. Otherwise the merged domain
+  materializes at opposite polarity; both children must resolve to produce a function type. An
+  `unknown` kind uses the compute default.
 
 Termination uses a lexicographic measure: `(depth t, 1)` for `coalesce` and `(depth t, 0)`
 for the shape helpers. Calls from `coalesce` to a helper keep the position and decrease the
-second component; recursive child calls decrease depth. There is no recursive materialization
-of a folded list of domain alternatives in the current implementation.
+second component; recursive child calls decrease depth. A slot's merged domain and merged
+codomain are each shallower than the slot (`depth_opsDomain_lt`, `depth_opsCodomain_lt`).
 
 Unit is a base type, not the result of width-subtyping a product down to zero fields; see
 [The empty product is unit](../docs/chl-spec.md#66-the-empty-product-is-unit).
@@ -337,16 +390,17 @@ Unit is a base type, not the result of width-subtyping a product down to zero fi
 
 `merge_is_a_bound` in `MaterializedMergeIsABound.lean` requires:
 
-1. `concrete a` and `concrete b`.
-2. `concrete (merge pol a b)`.
+1. `concreteAt pol a` and `concreteAt pol b`.
+2. `concreteAt pol (merge pol a b)`.
 3. `DataAgree pol a (merge pol a b)` and `DataAgree pol b (merge pol a b)`.
 
-`concrete` is `wellFormed && kindResolved`. The second condition requires every function kind
-to be `data` or `compute`; defaulting an unknown operand before merging can disagree with a
-kind resolved by another contribution.
+`concreteAt pol` is `wellFormed && kindResolvedAt pol`. The second condition requires every
+function kind to be `data` or `compute`, and each slot's merged domain and codomain to be concrete
+at the polarities coalesce reads them at. Defaulting an unknown operand before merging can disagree
+with a kind resolved by another contribution.
 
 `DataAgree` recursively checks shared fields and function components. When the left function
-kind is `data`, its domain must be `equiv` to the right domain, at either polarity.
+kind is `data`, its merged domain must be `equiv` to the right one's, at either polarity.
 Domain recursion checks both directions, and codomain recursion retains the current polarity.
 This is a structural sufficient hypothesis used by the proof, not a proved equivalence with
 existence of a subtype bound.
@@ -359,17 +413,31 @@ with the free theory's answers, and `merge_is_a_bound_in` states the same bound 
 
 `merge_is_least_type` in `MaterializedMergeIsTheLeastBound.lean` has different hypotheses:
 concrete operands, a well-formed candidate type `u`, successful materialization of both operands
-and the merge, and the two subtype bounds involving `u`. Two more are semantic: `u`'s refinements
-read only its own paths, at its root and at every frame (`OwnReads`), and the merge is exact at its
-root and at every frame it reaches (`MergeExact`). It does not require `DataAgree` or a concrete
-merged position. It proves that `u` also bounds the materialized result. That conditional
-leastness statement alone does not assert that the result bounds its operands.
+and the merge, and the two subtype bounds involving `u`, judged in any context. Two more are
+semantic: `u`'s refinements read only its own paths, at its root and at every frame (`OwnReads`).
+The merge is exact at its root and at every frame it reaches, carries its codomains at every
+position it reaches, and joins only frame-free parts of products (`MergeExact`). It does not require
+`DataAgree` or a concrete merged position. It proves that `u` also bounds the materialized result.
+That conditional leastness statement alone does not assert that the result bounds its operands.
 
-The theorem holds in every theory. At a negative merge, exactness is `MeetExact`: every value of
-both operands is a value of the meet. At a positive merge it is `JoinCovers`: every value of the
-join reads, at the join's paths, as a value of an operand. `MergeIsExact.lean` proves the negative
-half for every merge of well-formed operands (`meetAt`). The positive half holds at atoms and at
-the refinement slots of variants and functions for every merge (`joinCovers_root`).
+The theorem holds in every theory and every context. Exactness is read in every context: at a
+negative merge it is `MeetExact`, where every value of both operands is a value of the meet. At a
+positive merge it is `JoinCovers`, where every value of the join reads, at the join's paths and its
+binders, as a value of an operand. A value in a context is a value at the root of the reread point
+(`inTypeIn_iff_holds`), so a fact about every value at the root holds in every context.
+`MergeIsExact.lean` proves the negative half for every merge of well-formed operands (`meetAt`). The
+positive half holds at atoms and at the refinement slots of variants and functions for every merge
+(`joinCovers_root`).
+
+At a positive product merge, `MergeExact` asks that the parts both operands carry hold no function
+or variant (`JoinsFrameFree`). A frame inside a part is judged with the product's root in its
+context, so a bound above an operand can tie the frame to the operand's root. The join's rows read
+only paths, so they cannot keep that tie. `(Int@0, Int ⇒ Int@0)` and `(Int@1, Int ⇒ Int@1)` are
+each below `(a : Int) × (Int ⇒ {Int | __elem == a})`. Their join holds `1` beside a function
+answering `0`, so it is not below that bound. A part with no frame relates by the leaf and product
+rules alone, which read no context, so its bound holds at the join's root unchanged
+(`StructurallyBelow.reframe`). A negative merge needs no such condition: a value of the meet is a
+value of each operand.
 
 A positive merge keeps the wider of two leaves (`absorbUIntRanges`) and joins the refinement sets
 over it, a narrower range's set under the range's bound. `{Int | 𝑝}` and `{0..3 | 𝑞}` merge to
@@ -381,16 +449,18 @@ although both operands are; a `#guard` checks that the widened merge is.
 
 A positive product merge keeps the fields both operands carry and each side's rows restricted to
 them. A value of the join that satisfies one side's restricted rows is a value of that side once
-the fields the join drops hold values the side allows (`Extends`). A theory need not offer such
-values ([Dropping a field drops what reads it](../docs/chl-spec.md#dropping-a-field-drops-what-reads-it)).
-Three corollaries state leastness under a hypothesis at each positive product merge the merge
-reaches:
+the fields the join drops hold values the side allows (`Extends`). A theory need not offer
+such values
+([Dropping a field drops what reads it](../docs/chl-spec.md#dropping-a-field-drops-what-reads-it)).
+`Extends` is stated in each context, since the value of the side it names must read the context's
+binders as the join's value does. Three corollaries state leastness under a hypothesis at each
+positive product merge the merge reaches, beside `JoinsFrameFree`:
 
 | Theorem | Hypothesis at each positive product merge |
 |---|---|
 | `merge_is_least_type_of_extends` | Each side extends from the join (`Extends`). |
 | `merge_is_least_type_of_keeps` | Each side's rows are faithful, and the join keeps every path of each side. |
-| `merge_is_least_type_of_local` | The theory is local (`Theory.Local`). Each side's rows are faithful, no conjunct of a row reads both a kept and a dropped path, and each row's dropped conjuncts are satisfiable (`SideLocal`). |
+| `merge_is_least_type_of_local` | The theory is local (`Theory.Local`). Each side's rows are faithful, no conjunct of a row reads both a kept and a dropped path, and each row's dropped conjuncts, read in each context, are satisfiable (`SideLocal`). |
 
 A side's rows are faithful (`RowsFaithful`) where a point of the side's primitive kinds that
 satisfies them is a value of the side. `rowsFaithfulCheck` decides a sufficient condition in every
@@ -418,6 +488,9 @@ merged width (`TupleWidth.merge_eq_exactly`) and off a closed bound (`ClosedBelo
 ### Rust absorption checks
 
 `CompactType::is_below(a, b)` tests whether the positive merge of `a` and `b` is `equiv` to `b`.
+At a function slot the merge appends `a`'s operands to `b`'s, and `equiv` asks that each operand of
+one slot be `equiv` to an operand of the other. `is_below` therefore holds there only where each of
+`a`'s operands is one of `b`'s, not wherever `a`'s function is a subtype of `b`'s.
 Its debug assertion requires both operands to satisfy `denotes_a_type`. That predicate checks
 shape compatibility; it permits unresolved function kinds and does not establish the recursive
 data-domain agreement required by the [bound theorem](#bound-and-leastness-hypotheses).
@@ -435,18 +508,43 @@ A false result therefore does not establish recursive domain agreement. An incor
 answer from `is_below` can retain a candidate outside a kind bound or discard a parameter's
 incompatible companion constraint.
 
-### The fn slot holds one domain
+### The function slot keeps its operands
 
-Both model and Rust function slots contain one compact domain. Rust additionally records
-`domains_disagree` and `combined`. `data_domains_disagree` inspects input domains because a
-contravariant merge can erase their distinction by combining record keys or refinements.
-`coalesce_compact_go` uses the retained evidence to reject a data-domain conflict.
+A function slot keeps each function merged into it as an operand, a domain and a codomain. The
+model holds the operands as the tree of merges that met them (`MergeTree`, `Merge.lean`). Rust holds
+them as a list in merge order and skips an operand equal to one it holds (`FunOperands`, in
+`compact.rs`). A slot materializes as one function (`funShapes`):
 
-The model has neither field. `funShapes` recognizes the bare-multiple-atom domain case,
-but cannot reconstruct every operand-level disagreement from one merged domain.
-A generated sample with no reported differences does not establish agreement on these omitted
-cases. No domain-list fold, `widest` tie-break, or `Option CompactTy` domain encoding describes
-the current model.
+- The domain is the operands' domains merged at the domain's polarity (`opsDomain`).
+- At a positive slot, and at a `data` slot, the codomain is the operands' codomains merged.
+- At a negative `compute` slot, each operand's codomain is conditioned on its own domain's binder
+  facts (`conditionedOperand`), and the conditioned codomains meet (`opsCodomain`). The
+  materialized meet is read under the merged domain's binder facts (`codomainUnder`).
+
+[A function slot keeps its operands](../src/ccl/design/type-inference.md#a-function-slot-keeps-its-operands)
+states the Rust materialization, which follows the same rule, and gives an example where the
+unconditioned meet holds no value.
+
+The reading under the merged domain's facts changes no value where the binder lies in that domain:
+the type and its reading are each a subtype of the other (`subtyping_underFacts`, in
+`UnderFactsIsEquivalent.lean`). The bound proof removes the reading with that equivalence.
+
+Leastness needs one more hypothesis at a negative `compute` merge. Each side's codomain is judged
+under the side's domain, and the merged codomain under the merged domain, the join of the two.
+`CarriesAt` asks that a bound below a side's codomain under the side's domain remain one under the
+merged domain (`Carries`). `MergeExact` asks it at every position the merge reaches
+(`CarriesThrough`). `carriesThrough_of_codomainsCarry` (`MergeIsExact.lean`) proves it where each
+side satisfies `SideCarries` at every such position: no operand's codomain holds a function or a
+variant, and a point of the merged domain where an operand's domain description holds lies in the
+side's domain.
+
+The model and Rust differ in the data-domain test. Rust asks `data_domains_disagree` of the
+domains merged so far and each next operand's domain, before they merge, and reports the first
+disagreeing pair as a `DomainJoinConflict`. The model asks `denotesSeveralDomains` of the merged
+domain, which sees several distinct atoms only where nothing else, a refinement included, sits
+beside them, as Rust's `denoted_domains` reads a merged domain. Merging two domains that differ in
+their record keys or refinements erases the difference the Rust test reads. A generated sample with
+no reported differences does not establish agreement on these cases.
 
 A one-off measurement recorded on 2026-08-28 instrumented negative-position data-domain merges
 in `CompactFun::merge`. It counted 473 merges over the integration corpus and 48 over four
@@ -487,16 +585,27 @@ operations needed by this integration target.
 The compared fragment is bounded by the encoders, not just by whether Rust accepts a type:
 
 - `ty_json` encodes closed variant arm sets and functions without sum binders. It has no
-  representation for inference unknowns, histories, channel domains or witness references.
+  representation for inference unknowns, histories, channel domains or witness references. It
+  raises a plain tuple's position 𝑘 by 𝑘 into the model's telescope coordinates, and it refuses a
+  tuple holding a cast target that reads an earlier position ([Binder contexts](#binder-contexts)).
 - `cty_json` omits inference-variable identity, the Pi binder name, variant openness and
   diagnostic domain-conflict and width-conflict payloads. It rejects a history slot, a function
-  with binders, a sum-kind pin, and unsupported atoms or predicates.
+  with binders, a sum-kind pin, and unsupported atoms or predicates. Rust and the model keep a
+  tuple's positions, plain or dependent, in `rec` in telescope coordinates, rows included, so
+  `cty_json` writes them as they are.
 - `KindPin::Data` and `KindPin::Plain` both encode as the model's data kind. Their distinction
   is therefore not checked by that comparison. The active
   `bug_plain_and_data_pins_have_the_same_wire_encoding` test pins this missing distinction.
 - `gen_ty` builds no open tuple, since it stands for a value's type. The subtype and merge
   generators reopen some generated tuples (`open_some_tuples`, and the tuple arm of `gen_pair`)
   so every tuple arm of `constrain_go` and every width merge is reached.
+- `gen_dep_pair` draws two tuples, each stating one relation between two positions in a dependent
+  tuple's component, at a plain tuple's root, or not at all. The subtype driver relates the two.
+  The merge and coalesce drivers fold the two as bounds (`gen_bounds`), with some plain tuples
+  reopened, so a join keeps which positions came from one side, and a dependent tuple joined with
+  a shorter open one materializes as an open tuple whose position reads an earlier one. Rust
+  refuses that tuple (`OpenDependentTuple`), and the oracle accepts the refusal exactly where the
+  model's type holds one (`holdsOpenDependentTuple`, `Coalesce.lean`).
 - `gen_ty` refines a leaf only under a Pi binder. `gen_bound` also draws refined `Int` and range
   bounds, the operands a positive merge widens (`PendingJoin::mint`).
 - `gen_path_pair` compares the leaf at its chosen path only where that leaf is an `Int` or a range,

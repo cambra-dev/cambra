@@ -21,6 +21,7 @@ import CclFormal.TypeKindMerge
 -- merge's order carries back to the relation above.
 import CclFormal.Merge
 import CclFormal.Coalesce
+import CclFormal.UnderFactsIsEquivalent
 import CclFormal.MaterializedMergeIsABound
 import CclFormal.MaterializedMergeIsTheLeastBound
 import CclFormal.MergeIsExact

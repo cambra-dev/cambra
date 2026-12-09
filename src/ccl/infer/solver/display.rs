@@ -774,6 +774,7 @@ fn associated_slot(
 ) -> Option<&mut CompactType> {
     use crate::ccl::ty::FieldKey;
     let part = term.rec.as_mut()?.fields.get_mut(&FieldKey::Index(i + 1))?;
+    // The term is compacted from one written type, so its function slot holds one function.
     let slots = &mut part
         .rec
         .as_mut()?
@@ -781,6 +782,8 @@ fn associated_slot(
         .get_mut(&FieldKey::Index(args))?
         .fun
         .as_mut()?
+        .operands
+        .only_mut()?
         .domain;
     if slots.rec.is_none() {
         return (count == 1).then_some(slots);
@@ -797,7 +800,6 @@ fn bare_var(ct: &mut CompactType) -> Option<InferVarId> {
         && ct.var.is_none()
         && ct.nominal.is_empty()
         && ct.history_slot.is_none()
-        && ct.dep_tuple.is_none()
         && ct.family.is_none();
     alone.then(|| *ct.vars.iter().next().expect("one variable"))
 }
@@ -842,7 +844,9 @@ fn occurrences(ct: &mut CompactType, pol: bool, out: &mut HashMap<InferVarId, (b
     if let Some(cf) = &mut ct.fun
         && super::simplify_type::is_data(cf)
     {
-        occurrences(&mut cf.domain, pol, out);
+        for o in cf.operands.iter_mut() {
+            occurrences(&mut o.domain, pol, out);
+        }
     }
 }
 
@@ -889,7 +893,6 @@ impl Parametrize<'_> {
             || ct.var.is_some()
             || ct.fun.is_some()
             || ct.history_slot.is_some()
-            || ct.dep_tuple.is_some()
             || ct.family.is_some()
             || !ct.nominal.is_empty();
         if quantified.is_empty() {

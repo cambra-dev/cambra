@@ -86,7 +86,7 @@ pub fn simplify_type_pinning(cty: CompactGraph, pinned: &BTreeSet<InferVarId>) -
 
     // Phase 1: analysis — walk the term, collecting co-occurrence sets.
     simplify_analyze(
-        &cty.term,
+        &[&cty.term],
         true,
         &cty.rec_vars,
         &mut all_vars,
@@ -219,15 +219,20 @@ pub fn simplify_type_pinning(cty: CompactGraph, pinned: &BTreeSet<InferVarId>) -
     }
 }
 
-/// Walk a [`CompactType`], recording per-polarity co-occurrences for each variable.
+/// Walk a position, recording per-polarity co-occurrences for each variable.
 ///
 /// At each position, the co-occurrence set for variable `v` is intersected
 /// with the set of items present at that position. This implements the
 /// "always appears with" invariant: after a full walk, `co_occurrences[(pol,
 /// v)]` contains only items that appeared alongside `v` every time `v` was
 /// seen at polarity `pol`.
+///
+/// `parts` are what the position materializes from. A function slot's operands materialize as one
+/// domain and one codomain (`src/ccl/design/type-inference.md`, "A function slot keeps its
+/// operands"), so their domains are one position's parts, as are their codomains, and so are the
+/// children those parts hold at one key.
 fn simplify_analyze(
-    ct: &CompactType,
+    parts: &[&CompactType],
     pol: bool,
     input_rec_vars: &BTreeMap<InferVarId, CompactType>,
     all_vars: &mut BTreeSet<InferVarId>,
@@ -239,14 +244,18 @@ fn simplify_analyze(
     #[allow(clippy::mutable_key_type)]
     // `AtomKey::Witness` holds a `RefCell` kind; ordering reads its `uid` alone.
     let here: std::rc::Rc<HashSet<CoOccItem>> = std::rc::Rc::new(
-        ct.vars
+        parts
             .iter()
-            .map(|&v| CoOccItem::Var(v))
-            .chain(ct.atoms.iter().map(|a| CoOccItem::Atom(a.clone())))
+            .flat_map(|ct| {
+                ct.vars
+                    .iter()
+                    .map(|&v| CoOccItem::Var(v))
+                    .chain(ct.atoms.iter().map(|a| CoOccItem::Atom(a.clone())))
+            })
             .collect(),
     );
 
-    for &tv in &ct.vars {
+    for &tv in parts.iter().flat_map(|ct| &ct.vars) {
         all_vars.insert(tv);
         // Intersect existing co-occurrence set with items here, or initialize it.
         match co_occurrences.entry((pol, tv)) {
@@ -265,7 +274,7 @@ fn simplify_analyze(
             && rec_processed.insert(tv)
         {
             simplify_analyze(
-                bound,
+                &[bound],
                 pol,
                 input_rec_vars,
                 all_vars,
@@ -275,127 +284,130 @@ fn simplify_analyze(
             );
         }
     }
-
-    // Recurse into record fields (same polarity) and function (flip domain polarity).
-    if let Some(record) = &ct.rec {
-        for v in record.fields.values() {
-            simplify_analyze(
-                v,
-                pol,
-                input_rec_vars,
-                all_vars,
-                rec_processed,
-                co_occurrences,
-                invariant_sites,
-            );
-        }
-    }
-    // A dependent tuple's components recurse as a tuple's fields do.
-    if let Some(dep) = &ct.dep_tuple {
-        for v in &dep.components {
-            simplify_analyze(
-                v,
-                pol,
-                input_rec_vars,
-                all_vars,
-                rec_processed,
-                co_occurrences,
-                invariant_sites,
-            );
-        }
-    }
-    // A family's domains and body recurse as a dependent tuple's components do.
-    if let Some(family) = &ct.family {
-        for v in family.domains.iter().chain(std::iter::once(&*family.body)) {
-            simplify_analyze(
-                v,
-                pol,
-                input_rec_vars,
-                all_vars,
-                rec_processed,
-                co_occurrences,
-                invariant_sites,
-            );
-        }
-    }
-    // Variant payloads recurse at the same polarity (covariant depth),
-    // matching how records' payloads behave.
-    if let Some(tags) = &ct.var {
-        for v in tags.tags.values() {
-            simplify_analyze(
-                v,
-                pol,
-                input_rec_vars,
-                all_vars,
-                rec_processed,
-                co_occurrences,
-                invariant_sites,
-            );
-        }
-    }
-    if let Some(cf) = &ct.fun {
+    let mut go = |children: &[&CompactType], pol: bool| {
         simplify_analyze(
-            &cf.domain,
-            !pol,
-            input_rec_vars,
-            all_vars,
-            rec_processed,
-            co_occurrences,
-            invariant_sites,
-        );
-        // A data function's domain is invariant: the variables standing there are one type.
-        if is_data(cf) && !cf.domain.vars.is_empty() {
-            invariant_sites.push(cf.domain.vars.clone());
-        }
-        simplify_analyze(
-            &cf.codomain,
+            children,
             pol,
             input_rec_vars,
             all_vars,
             rec_processed,
             co_occurrences,
             invariant_sites,
-        );
+        )
+    };
+
+    // Children at one key are one position's parts. Records, tuples, families and variants keep
+    // the position's polarity; a function's domain flips it.
+    fn grouped<'c, K: Ord>(
+        children: impl Iterator<Item = (K, &'c CompactType)>,
+    ) -> BTreeMap<K, Vec<&'c CompactType>> {
+        let mut groups: BTreeMap<K, Vec<&'c CompactType>> = BTreeMap::new();
+        for (key, child) in children {
+            groups.entry(key).or_default().push(child);
+        }
+        groups
+    }
+    for group in grouped(
+        parts
+            .iter()
+            .filter_map(|ct| ct.rec.as_ref())
+            .flat_map(|r| r.fields.iter()),
+    )
+    .values()
+    {
+        go(group, pol);
+    }
+    // A family's domains and body recurse as a tuple's positions do, each index one group.
+    for group in grouped(
+        parts
+            .iter()
+            .filter_map(|ct| ct.family.as_ref())
+            .flat_map(|family| {
+                family
+                    .domains
+                    .iter()
+                    .map(Some)
+                    .chain(std::iter::once(None))
+                    .enumerate()
+                    .map(|(i, d)| (i, d.unwrap_or(&*family.body)))
+                    .collect::<Vec<_>>()
+            }),
+    )
+    .values()
+    {
+        go(group, pol);
+    }
+    // Variant payloads recurse at the same polarity (covariant depth),
+    // matching how records' payloads behave.
+    for group in grouped(
+        parts
+            .iter()
+            .filter_map(|ct| ct.var.as_ref())
+            .flat_map(|tags| tags.tags.iter()),
+    )
+    .values()
+    {
+        go(group, pol);
+    }
+    let funs: Vec<&CompactFun> = parts.iter().filter_map(|ct| ct.fun.as_ref()).collect();
+    let mut invariant_site = None;
+    if !funs.is_empty() {
+        let operands: Vec<_> = funs.iter().flat_map(|cf| cf.operands.iter()).collect();
+        let domains: Vec<&CompactType> = operands.iter().map(|o| &o.domain).collect();
+        let codomains: Vec<&CompactType> = operands.iter().map(|o| &o.codomain).collect();
+        go(&domains, !pol);
+        go(&codomains, pol);
+        // A data function's domain is invariant: the variables standing at it, in every
+        // operand's domain, are one type.
+        let domain_vars: BTreeSet<InferVarId> = domains
+            .iter()
+            .flat_map(|d| d.vars.iter().copied())
+            .collect();
+        if funs.iter().any(|cf| is_data(cf)) && !domain_vars.is_empty() {
+            invariant_site = Some(domain_vars);
+        }
     }
     // A history's children (value + domain) recurse at the same polarity
     // (invariant payload, materialization-only depth; see
     // `CompactType::history_slot`).
-    if let Some(super::compact::CompactHistory { value, domain, .. }) = &ct.history_slot {
-        simplify_analyze(
-            value,
-            pol,
-            input_rec_vars,
-            all_vars,
-            rec_processed,
-            co_occurrences,
-            invariant_sites,
-        );
-        simplify_analyze(
-            domain,
-            pol,
-            input_rec_vars,
-            all_vars,
-            rec_processed,
-            co_occurrences,
-            invariant_sites,
-        );
+    let histories: Vec<_> = parts
+        .iter()
+        .filter_map(|ct| ct.history_slot.as_ref())
+        .collect();
+    if !histories.is_empty() {
+        let values: Vec<&CompactType> = histories.iter().map(|h| &*h.value).collect();
+        let domains: Vec<&CompactType> = histories.iter().map(|h| &*h.domain).collect();
+        go(&values, pol);
+        go(&domains, pol);
     }
     // A nominal type's arguments recurse at the polarity their variance gives them
-    // (`CompactType::nominal`).
-    for (decl, args) in &ct.nominal {
-        for (arg, v) in args.iter().zip(decl.sided_variances()) {
-            let pol = v.polarity(pol);
-            simplify_analyze(
-                arg,
-                pol,
-                input_rec_vars,
-                all_vars,
-                rec_processed,
-                co_occurrences,
-                invariant_sites,
-            );
+    // (`CompactType::nominal`). Arguments of one declaration at one position are one
+    // position's parts.
+    let mut nominals: Vec<(
+        &std::rc::Rc<crate::ccl::nominal::NominalDecl>,
+        Vec<Vec<&CompactType>>,
+    )> = Vec::new();
+    for (decl, args) in parts.iter().flat_map(|ct| &ct.nominal) {
+        let at = match nominals
+            .iter()
+            .position(|(d, _)| std::rc::Rc::ptr_eq(d, decl))
+        {
+            Some(at) => at,
+            None => {
+                nominals.push((decl, vec![Vec::new(); args.len()]));
+                nominals.len() - 1
+            }
+        };
+        for (group, arg) in nominals[at].1.iter_mut().zip(args) {
+            group.push(arg);
         }
     }
+    for (decl, groups) in &nominals {
+        for (group, v) in groups.iter().zip(decl.sided_variances()) {
+            go(group, v.polarity(pol));
+        }
+    }
+    invariant_sites.extend(invariant_site);
 }
 
 /// Apply `var_subst` to a binder's kind — variant for variant, since every type a kind
@@ -446,6 +458,7 @@ fn simplify_reconstruct(
             .map(|(k, v)| (k, simplify_reconstruct(v, var_subst)))
             .collect(),
         rows: record.rows,
+        names: record.names,
     });
 
     // Rebuilding the payloads leaves the arm set's shape — and so its
@@ -474,30 +487,16 @@ fn simplify_reconstruct(
                 type_kind: reconstruct_type_kind(w.type_kind, var_subst),
             })
             .collect(),
-        // Carried for the reason `combined` is, below.
-        domains_disagree: cf.domains_disagree,
-        domain: Box::new(simplify_reconstruct(*cf.domain, var_subst)),
-        // Carried, not dropped: these are the two domains the diagnostic names, and they
-        // hold the same variables the position does.
-        combined: cf
-            .combined
-            .map(|c| c.map(|d| simplify_reconstruct(d, var_subst))),
-        codomain: Box::new(simplify_reconstruct(*cf.codomain, var_subst)),
+        operands: cf.operands.map(|o| super::compact::FunOperand {
+            domain: simplify_reconstruct(o.domain, var_subst),
+            codomain: simplify_reconstruct(o.codomain, var_subst),
+        }),
     });
 
     let new_history_slot = ct.history_slot.map(|h| super::compact::CompactHistory {
         value: Box::new(simplify_reconstruct(*h.value, var_subst)),
         domain: Box::new(simplify_reconstruct(*h.domain, var_subst)),
         ..h
-    });
-
-    let new_dep_tuple = ct.dep_tuple.map(|d| super::compact::CompactDepTuple {
-        names: d.names,
-        components: d
-            .components
-            .into_iter()
-            .map(|c| simplify_reconstruct(c, var_subst))
-            .collect(),
     });
 
     let new_family = ct.family.map(|f| super::compact::CompactFamily {
@@ -536,7 +535,6 @@ fn simplify_reconstruct(
         pending_join: ct.pending_join,
         combined_refinements: ct.combined_refinements,
         history_slot: new_history_slot,
-        dep_tuple: new_dep_tuple,
         family: new_family,
         nominal: new_nominal,
         origins: ct.origins,
@@ -586,7 +584,6 @@ fn stands_outside_invariant_sites(ct: &CompactType, v: InferVarId, invariant_sit
     }
     let below = |c: &CompactType| stands_outside_invariant_sites(c, v, false);
     ct.rec.iter().flat_map(|r| r.fields.values()).any(below)
-        || ct.dep_tuple.iter().flat_map(|d| &d.components).any(below)
         || ct
             .family
             .iter()
@@ -594,7 +591,9 @@ fn stands_outside_invariant_sites(ct: &CompactType, v: InferVarId, invariant_sit
             .any(below)
         || ct.var.iter().flat_map(|tags| tags.tags.values()).any(below)
         || ct.fun.as_ref().is_some_and(|cf| {
-            stands_outside_invariant_sites(&cf.domain, v, is_data(cf)) || below(&cf.codomain)
+            cf.operands.iter().any(|o| {
+                stands_outside_invariant_sites(&o.domain, v, is_data(cf)) || below(&o.codomain)
+            })
         })
         || ct
             .history_slot
@@ -626,10 +625,7 @@ mod tests {
             capabilities: Default::default(),
             binder: crate::ccl::FunBinder::None,
             kind: KindPin::Compute,
-            domains_disagree: false,
-            domain: Box::new(dom),
-            combined: None,
-            codomain: Box::new(cod),
+            operands: super::super::compact::FunOperands::one(dom, cod),
         })
     }
 
@@ -666,8 +662,8 @@ mod tests {
 
         let simplified = simplify_type(graph);
         let cf = simplified.term.fun.unwrap();
-        let dom_s = &*cf.domain;
-        let cod_s = &cf.codomain;
+        let only = cf.operands.only().expect("one function");
+        let (dom_s, cod_s) = (&only.domain, &only.codomain);
         assert!(dom_s.vars.contains(&uid_a), "a kept in dom");
         assert!(cod_s.vars.contains(&uid_a), "a kept in cod");
         assert!(!cod_s.vars.contains(&uid_b), "b eliminated from cod");
@@ -700,8 +696,8 @@ mod tests {
 
         let simplified = simplify_type(graph);
         let cf = simplified.term.fun.unwrap();
-        let dom_s = &*cf.domain;
-        let cod_s = &cf.codomain;
+        let only = cf.operands.only().expect("one function");
+        let (dom_s, cod_s) = (&only.domain, &only.codomain);
         assert!(dom_s.vars.is_empty(), "a absorbed in dom");
         assert!(cod_s.vars.is_empty(), "a absorbed in cod");
         assert!(dom_s.atoms.contains(&int_key), "Int remains in dom");
@@ -737,8 +733,8 @@ mod tests {
 
         let simplified = simplify_type(graph);
         let cf = simplified.term.fun.unwrap();
-        let dom_s = &*cf.domain;
-        let cod_s = &cf.codomain;
+        let only = cf.operands.only().expect("one function");
+        let (dom_s, cod_s) = (&only.domain, &only.codomain);
         assert_eq!(dom_s.vars.len(), 1, "one var after merge in dom");
         assert_eq!(cod_s.vars.len(), 1, "one var after merge in cod");
         assert_eq!(dom_s.vars, cod_s.vars, "same representative in dom and cod");
@@ -771,8 +767,8 @@ mod tests {
 
         let simplified = simplify_type(graph);
         let cf = simplified.term.fun.unwrap();
-        let dom_s = &*cf.domain;
-        let cod_s = &cf.codomain;
+        let only = cf.operands.only().expect("one function");
+        let (dom_s, cod_s) = (&only.domain, &only.codomain);
         assert!(dom_s.vars.contains(&uid_a), "a preserved in dom");
         assert!(cod_s.vars.contains(&uid_a), "a preserved in cod");
     }

@@ -890,8 +890,9 @@ impl InferError {
 
     /// Whether the errors describe the same failure. Source labels and bound-binder
     /// spellings are presentation; the variant, semantic payload, and free identities
-    /// distinguish failures. Callers compare source nodes or failing graph positions
-    /// separately, so independent sites remain independent.
+    /// distinguish failures. A domain conflict's domains compare as a set. Callers compare
+    /// source nodes or failing graph positions separately, so independent sites remain
+    /// independent.
     pub fn same_defect(&self, other: &InferError) -> bool {
         fn identity(error: &InferError) -> (InferError, Vec<Type>) {
             let mut error = error.clone();
@@ -975,12 +976,19 @@ impl InferError {
             a == &b && left.iter().zip(kinds).all(|((_, a), (_, b))| *a == b)
         }
         let ((left, left_types), (right, right_types)) = (identity(self), identity(other));
-        if left_types.len() != right_types.len()
-            || !left_types
+        // A domain conflict lists its domains in the order one merge met them, and another merge
+        // meets the same domains in another order.
+        let types_match = if matches!(left, InferError::DomainJoinConflict { .. }) {
+            let within =
+                |xs: &[Type], ys: &[Type]| xs.iter().all(|x| ys.iter().any(|y| same_type(x, y)));
+            within(&left_types, &right_types) && within(&right_types, &left_types)
+        } else {
+            left_types
                 .iter()
                 .zip(&right_types)
                 .all(|(a, b)| same_type(a, b))
-        {
+        };
+        if left_types.len() != right_types.len() || !types_match {
             return false;
         }
         match (&left, &right) {

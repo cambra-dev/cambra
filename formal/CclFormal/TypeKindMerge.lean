@@ -167,8 +167,18 @@ def conflicted : CompactTy → Bool
           | some m => conflictedKeys m (m.map Prod.fst))
       || (match fn with
           | none => false
-          | some (_, d, c) => conflicted d || conflicted c)
+          | some (_, t) => conflictedOps t)
 termination_by t => (sizeOf t, 0)
+
+/-- [`conflicted`] of any operand's domain or codomain. -/
+def conflictedOps : MergeTree (CompactTy × CompactTy) → Bool
+  | .leaf (d, c) => conflicted d || conflicted c
+  | .node l r => conflictedOps l || conflictedOps r
+termination_by t => (sizeOf t, 0)
+decreasing_by
+  all_goals apply Prod.Lex.left
+  all_goals simp
+  all_goals omega
 
 /-- [`conflicted`] of every payload a key list reaches — the recursion `Merge.lean`'s
 `wellFormedKeys` uses, for the same reason: a map's payloads are reached by `lookup`, so the
@@ -441,7 +451,7 @@ by a proof of its own. -/
 theorem mem_atoms_congr {a1 a2 : List Atom}
     {r1 r2 : Option (List (FieldKey × CompactTy) × List (List Predicate))}
     {v1 v2 : Option (List (FieldKey × CompactTy))}
-    {f1 f2 : Option (KindMerge × CompactTy × CompactTy)}
+    {f1 f2 : Option (KindMerge × MergeTree (CompactTy × CompactTy))}
     {c1 c2 : Option (List Predicate)}
     (h : CompactTy.equiv (.mk a1 r1 v1 f1 c1 wd1) (.mk a2 r2 v2 f2 c2 wd2) = true) :
     ∀ a, a ∈ a1 ↔ a ∈ a2 := by
