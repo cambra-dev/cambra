@@ -1085,6 +1085,14 @@ latest publication that released a slot. Each pass passes on to each holder the 
 tokens are all covered, which is when the holder reclaims. Every release to a gated holder rests on
 at least one token: `accumulate_release` asserts that a release arrives inside an operation.
 
+A pull of a shared breaker inside another breaker's consume nests one operation inside another on
+one thread. A release issued there rests on the innermost operation only (`durability::current`).
+Where the innermost operation's breaker issues the release, that breaker's record holds the input
+guards it released. Recovery then reproduces the release from that record alone, and no outer
+operation's record takes part. A non-breaker that releases during the inner pull decides the release
+from state that no record holds, which is a gap of its own (the gaps in
+`crate::interpreter::durability`).
+
 Operations on one breaker run beside each other, and the breaker's capture counts those in flight
 (`Capture::operations`). The operation whose end brings the count to zero copies the breaker while
 it holds the count's lock, so no operation begins during the copy, and the copy's batch carries the

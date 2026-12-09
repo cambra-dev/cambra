@@ -1905,8 +1905,11 @@ fn release_shared(shared_rc: &Arc<RwLock<FanOutShared>>) {
         Some(intersection)
     };
     let input = shared.producer.clone();
-    // The release rests on every counted subscriber's, so on the operations each one's latest
-    // release rests on.
+    // The release is the intersection of the release guards of every counted slot and of every
+    // slot an open handover holds. So it rests on the operations behind each of those guards, as
+    // `SlotTokens` records them, and on the operation running now, which changed one guard or the
+    // set of slots. Those operations need not be on this thread's stack, and `current()` names only
+    // the innermost operation on it (`durability::current`), so the union here is explicit.
     let mut tokens = crate::interpreter::durability::current();
     for slot in shared.counted_slots() {
         tokens.extend(slot.tokens.all());

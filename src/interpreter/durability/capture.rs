@@ -824,6 +824,15 @@ pub(crate) fn recovering() -> bool {
 
 /// The tokens a release a gate holds now rests on: those of the innermost entry on this thread.
 /// Empty outside every operation.
+///
+/// An operation running inside another, such as a pull of a shared breaker inside a consume of
+/// another breaker, issues releases that follow from its own breaker's state. That breaker's
+/// record, which its operation's end or its group's copy writes, holds the input guards it
+/// released. So that record alone reproduces those releases after recovery, and no outer
+/// operation's record holds any part of them. A release that rests on several operations' records
+/// names their tokens itself: a fan-out releases its input under every counted slot's tokens
+/// (`release_shared` in `tile_operators/fanout.rs`), and a store applies a queued release under the
+/// tokens it was issued with ([`as_issued`]).
 pub(crate) fn current() -> Vec<u64> {
     OPERATIONS.with(|operations| {
         operations
