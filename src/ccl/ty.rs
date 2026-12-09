@@ -5506,14 +5506,6 @@ impl Type {
         self.holds_type(&|ty| ty.is_unresolved() || matches!(ty, Type::Refinement(..)))
     }
 
-    /// Whether this type holds an inference slot at any depth: a type
-    /// [`is_unresolved`](Self::is_unresolved) accepts (`src/ccl/design/ir.md`, "Transient types
-    /// and inference slots"). [`holds_an_unresolved_position`](Self::holds_an_unresolved_position)
-    /// also counts a refinement.
-    pub fn holds_an_inference_slot(&self) -> bool {
-        self.holds_type(&Type::is_unresolved)
-    }
-
     /// Every term this type or any of its nested type children holds, in pre-order: each
     /// refinement's predicate and each witness projection's sum ([`HeldTerm`]), those at a
     /// level before that level's children.

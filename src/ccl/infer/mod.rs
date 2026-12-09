@@ -1083,7 +1083,7 @@ fn unavailable_contracts(tree: &Expr) -> HashSet<Name> {
                 let mut reads = declared_reads(body)?;
                 for param in params {
                     let annotation = param.annotation_ty().unwrap_or(&param.ty);
-                    if annotation.holds_an_inference_slot() {
+                    if annotation.holds_type(&Type::is_unresolved) {
                         return None;
                     }
                     reads.extend(crate::ccl::subst::type_free_vars(annotation));
@@ -1096,7 +1096,7 @@ fn unavailable_contracts(tree: &Expr) -> HashSet<Name> {
             _ => match crate::ccl::opaque_output::annotated_result(expr).map(|e| &e.node) {
                 Some(crate::ccl::TypedExprNode::Let { binding, .. }) => binding
                     .annotation_ty()
-                    .filter(|ty| !ty.holds_an_inference_slot())
+                    .filter(|ty| !ty.holds_type(&Type::is_unresolved))
                     .map(crate::ccl::subst::type_free_vars),
                 _ => None,
             },
@@ -1115,7 +1115,7 @@ fn unavailable_contracts(tree: &Expr) -> HashSet<Name> {
         {
             let declared = binding
                 .annotation_ty()
-                .filter(|ty| !ty.holds_an_inference_slot())
+                .filter(|ty| !ty.holds_type(&Type::is_unresolved))
                 .map(crate::ccl::subst::type_free_vars)
                 .or_else(|| declared_reads(bound_expr));
             if holds_stand_in(bound_expr) && declared.is_none() {
