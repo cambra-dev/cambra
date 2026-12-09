@@ -1520,15 +1520,15 @@ impl Predicate {
             }
             Tile::Scalar(ColumnValue::Ints(v)) => Predicate::intervals(single_interval_set(v)),
             Tile::Scalar(ColumnValue::UInts(v)) => Predicate::intervals(single_interval_set(v)),
+            // `Bool` has two values, so a column holding both admits every value.
             Tile::Scalar(ColumnValue::Bools(v)) => {
-                let mut vec = Vec::new();
-                if v.iter().any(|&b| b) {
-                    vec.push(true)
+                let (any_true, any_false) = (v.iter().any(|&b| b), v.iter().any(|&b| !b));
+                match (any_true, any_false) {
+                    (true, true) => Predicate::True,
+                    (true, false) => vec_to_predicate(&[true]),
+                    (false, true) => vec_to_predicate(&[false]),
+                    (false, false) => Predicate::False,
                 }
-                if v.iter().any(|&b| !b) {
-                    vec.push(false)
-                }
-                vec_to_predicate(&vec)
             }
             Tile::Scalar(ColumnValue::Strings(v)) => vec_to_predicate(v),
             Tile::Scalar(ColumnValue::Variants(v)) => vec_to_predicate(v),

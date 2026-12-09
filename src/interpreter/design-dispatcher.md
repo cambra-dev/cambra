@@ -350,9 +350,9 @@ spells is pushed once one does, at the latest once it is whole (`Pushes::push_fi
 that leaves one fails the run.
 
 A sink's release follows the release contract: a plain value held under a key is complete once
-there, so a read can release a row whole. A field selector states complete each row it holds where
-the field it selects is plain and its cells have arrived (`Tile::state_held_values_complete`). Its
-input states a row complete only once all its fields are, so without it `[p.0 for p in xs]` over
+there, so a read can release a row whole. A field selector states complete each row it holds whose
+selected value is complete (`TileProducer::states_held_completeness`). Its input states a row
+complete only once all its fields are, so without it `[p.0 for p in xs]` over
 rows whose collection field grows would answer no row complete.
 
 Collection rows reach a sink or `main` output in its packages. After the pipelines finish,

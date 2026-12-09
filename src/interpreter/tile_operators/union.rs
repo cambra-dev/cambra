@@ -2279,11 +2279,15 @@ mod tests {
         let arm = |key: u64, inner: u64, outer: Predicate| {
             Tile::data_function(
                 Tile::Scalar(ColumnValue::UInts(vec![key])),
+                // Each arm states the item it holds: a held scalar is complete.
                 Box::new(Tile::grouped(
                     vec![0],
                     Tile::Scalar(ColumnValue::UInts(vec![inner])),
                     Box::new(Tile::Scalar(ColumnValue::UInts(vec![inner]))),
-                    Predicate::False,
+                    Predicate::qualified(
+                        Predicate::point(Value::UInt(key)),
+                        Predicate::point(Value::UInt(inner)),
+                    ),
                     BitSet::new(),
                 )),
                 outer,
@@ -2309,8 +2313,8 @@ mod tests {
             "arm A states key 0, so its held and absent paths stay complete: {merged:?}"
         );
         assert!(
-            !beneath.contains_path(&[Value::UInt(1), Value::UInt(8)]),
-            "arm B's key 1 is open: {merged:?}"
+            !beneath.contains_path(&[Value::UInt(1), Value::UInt(9)]),
+            "arm B's key 1 is open, so an item it does not hold may still come: {merged:?}"
         );
     }
 
@@ -2474,12 +2478,12 @@ mod tests {
         };
         let one = union_of(false);
         assert!(
-            !one.complete_keys().contains(&Value::UInt(0)),
+            !one.level_statement().contains(&Value::UInt(0)),
             "the second arm can still add to row 0: {one:?}"
         );
         let both = union_of(true);
         assert!(
-            both.complete_keys().contains(&Value::UInt(0)),
+            both.level_statement().contains(&Value::UInt(0)),
             "both arms close row 0: {both:?}"
         );
     }

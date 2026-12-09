@@ -156,7 +156,7 @@ impl SinkConsumer {
 
 pub(super) fn sink_release(sink: &dyn DataSink, tile: &Tile) -> TileGuard {
     if sink.consumes_whole_rows() {
-        TileGuard::Function(FunctionGuard::Domain(tile.complete_keys()))
+        TileGuard::Function(FunctionGuard::Domain(tile.level_statement()))
     } else {
         tile.to_guard()
     }

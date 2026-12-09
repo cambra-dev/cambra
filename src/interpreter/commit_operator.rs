@@ -8023,12 +8023,22 @@ impl TransactWriterProducer {
         // momentarily drained, so the store (and any reply tap read off it) is
         // not prematurely declared complete.
         let terminal = state.driver_terminal && state.emitted.is_empty();
+        // Absolute positions: the live window is `[committed_base, …)`; the released prefix
+        // has been compacted away. Positions never renumber.
+        let positions = Tile::from_uints(
+            (state.committed_base..state.committed_base + uint_of_row(n)).collect(),
+        );
+        // A proposal in the window is provisional: one the commit operator finds stale leaves
+        // the window without a release, and its item is retried at a later position
+        // (`TileProducer::holds_provisional_values`). The positions below the window are
+        // decided, committed or dropped as superseded (`Self::drop_superseded`), and only those
+        // are stated.
+        let held = match state.committed_base {
+            0 => Predicate::False,
+            base => Predicate::at_or_below(Value::UInt(base - 1)),
+        };
         Tile::data_function(
-            // Absolute positions: the live window is `[committed_base, …)`; the
-            // released prefix has been compacted away. Positions never renumber.
-            Tile::from_uints(
-                (state.committed_base..state.committed_base + uint_of_row(n)).collect(),
-            ),
+            positions,
             Box::new(Tile::record(HashMap::from([
                 (
                     SmolStr::from(F_SNAP),
@@ -8061,11 +8071,7 @@ impl TransactWriterProducer {
                     ),
                 ),
             ]))),
-            if terminal {
-                Predicate::True
-            } else {
-                Predicate::False
-            },
+            if terminal { Predicate::True } else { held },
             BitSet::new(),
         )
     }
@@ -8447,6 +8453,12 @@ impl TransactWriterProducer {
 }
 
 impl TileProducer for TransactWriterProducer {
+    /// A proposal in the window is provisional: the commit operator can find it stale, and
+    /// it then leaves the window without a release.
+    fn holds_provisional_values(&self) -> bool {
+        true
+    }
+
     impl_producer_base!();
 
     fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
@@ -11290,6 +11302,13 @@ mod tests {
         writer.release(TileGuard::Function(FunctionGuard::Domain(
             Predicate::at_or_below(Value::UInt(0)),
         )));
+        // The acknowledged proposal is decided, so the writer states its position.
+        let after = writer.read_in_pipeline(writer.tiling().universal_guard());
+        let stated = after.completion_at(CurryLevel::OUTERMOST);
+        assert!(
+            stated.contains(&Value::UInt(0)) && !stated.contains(&Value::UInt(1)),
+            "the writer states its decided position only: {after:?}"
+        );
         let mut rows = None;
         drive_under_writer(&mut writer, &mut |drive| {
             rows = Some(advance_drive_in_place(drive));
@@ -12965,6 +12984,11 @@ mod tests {
         }
     }
     impl TileProducer for SharedSourceProducer {
+        /// A test double answers a tile built by hand, so it states what a producer would.
+        fn states_held_completeness(&self) -> bool {
+            true
+        }
+
         fn base(&self) -> &ProducerBase {
             &self.base
         }

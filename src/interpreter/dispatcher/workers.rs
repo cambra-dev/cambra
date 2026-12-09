@@ -1005,7 +1005,10 @@ mod tests {
         let (mut first, second, remaining) =
             deliver_sibling_packages(&row, &tiling, [field("a"), field("b")], on_release);
         first.merge(second);
-        assert_eq!(first, row);
+        // Merging the two field deliveries completes row 7, and the merge states it.
+        let mut whole = row.clone();
+        whole.state_held_complete();
+        assert_eq!(first, whole);
         assert!(
             remaining.is_empty(),
             "releasing both fields reclaims the row"
@@ -1544,7 +1547,10 @@ mod tests {
         let remaining = in_a_run(|| chain.get(tiling.universal_guard()));
         // Check physical reclamation in the original memo too. The other day and
         // customer have the same item key and must retain their cells.
+        // The memo states each row once all its fields have arrived, and a release takes the
+        // data and keeps the statement.
         let mut expected = row.clone();
+        expected.state_held_complete();
         expected.remove_guarded(paused_field.union(&ready_field));
         expected.compact();
         let cached = in_a_run(|| original.get(tiling.universal_guard()));

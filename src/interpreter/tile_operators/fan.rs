@@ -910,6 +910,12 @@ impl ZipProducer {
 }
 
 impl TileProducer for ZipProducer {
+    /// A pair's statement is the meet of its arms' statements, and a release that reaches one arm
+    /// without reaching this reader can take an arm's statement back.
+    fn keeps_its_statements(&self) -> bool {
+        true
+    }
+
     impl_producer_base!();
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
@@ -1626,6 +1632,13 @@ struct SelectFieldProducer {
 }
 
 impl TileProducer for SelectFieldProducer {
+    /// A row is complete for this field once the field's value is, where the input states a row
+    /// complete only once all its fields are. Its answer states each held row whose selected
+    /// value is complete (`Tile::state_held_complete`).
+    fn states_held_completeness(&self) -> bool {
+        true
+    }
+
     impl_producer_base!();
 
     /// A stream of records keeps its keys at every level above the record, so its input is pulled
@@ -1697,10 +1710,6 @@ impl TileProducer for SelectFieldProducer {
                 self.tiling(),
             )
         });
-        // A row is complete for this field once the field's value is, where the input states a
-        // row complete only once all its fields are. A plain field is complete once held, so each
-        // held row is; a field of any other value states nothing here.
-        tile.state_held_values_complete();
         tile.restrict_to(&projection, self.tiling());
         tile
     }
@@ -3393,9 +3402,22 @@ mod tests {
         base: ProducerBase,
         tile: Arc<RwLock<Tile>>,
         withheld: Arc<RwLock<Option<TileGuard>>>,
+        /// Whether it stands for an input that can take back a row it holds
+        /// ([`TileProducer::holds_provisional_values`]).
+        provisional: bool,
     }
 
     impl TileProducer for Scripted {
+        /// A test double answers a tile built by hand, so it states what a producer would,
+        /// unless it stands for an input that can take a held row back.
+        fn states_held_completeness(&self) -> bool {
+            !self.provisional
+        }
+
+        fn holds_provisional_values(&self) -> bool {
+            self.provisional
+        }
+
         impl_producer_base!();
 
         fn add_inspect_children(
@@ -3432,19 +3454,21 @@ mod tests {
         let uint = || Extent::Base(BaseType::UInt);
         let int = || Extent::Base(BaseType::Int);
         let arm_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
-        let rows = |keys: Vec<u64>, deleted: BitSet| {
+        let rows = |keys: Vec<u64>, deleted: BitSet, stated: Predicate| {
             let values = keys.iter().map(|k| *k as i64).collect();
             Tile::data_function(
                 Tile::from_uints(keys),
                 Box::new(Tile::Scalar(ColumnValue::Ints(values))),
-                Predicate::False,
+                stated,
                 deleted,
             )
         };
         let withheld = Arc::new(RwLock::new(None));
-        // Arm 0 holds rows 0 and 1, arm 1 row 0.
-        let arm0 = Arc::new(RwLock::new(rows(vec![0, 1], BitSet::new())));
-        let arm1 = Arc::new(RwLock::new(rows(vec![0], BitSet::new())));
+        // Arm 0 holds rows 0 and 1, arm 1 row 0. Arm 0 can take row 1 back, so it is
+        // provisional and states only row 0, which it has settled.
+        let settled = || Predicate::point(Value::UInt(0));
+        let arm0 = Arc::new(RwLock::new(rows(vec![0, 1], BitSet::new(), settled())));
+        let arm1 = Arc::new(RwLock::new(rows(vec![0], BitSet::new(), Predicate::False)));
         let out_tiling = Tiling::data_function(
             uint(),
             Tiling::Record(HashMap::from([
@@ -3452,17 +3476,18 @@ mod tests {
                 (tuple_field(1), Tiling::cells(int())),
             ])),
         );
-        let scripted = |tile: &Arc<RwLock<Tile>>| -> Box<dyn TileProducer> {
+        let scripted = |tile: &Arc<RwLock<Tile>>, provisional: bool| -> Box<dyn TileProducer> {
             Box::new(Scripted {
                 base: ProducerBase::unowned(Scripted::alloc_id(), &arm_tiling),
                 tile: Arc::clone(tile),
                 withheld: Arc::clone(&withheld),
+                provisional,
             })
         };
         let mut zip = ZipProducer {
             base: ProducerBase::unowned(ZipProducer::alloc_id(), &out_tiling),
             names: vec![tuple_field(0), tuple_field(1)],
-            inputs: vec![scripted(&arm0), scripted(&arm1)],
+            inputs: vec![scripted(&arm0, true), scripted(&arm1, false)],
             level: CurryLevel::new(1),
             state: Mutex::new(ZipState::new(2)),
         };
@@ -3480,7 +3505,7 @@ mod tests {
             FunctionGuard::Domain(Predicate::point(Value::UInt(1))),
         ));
         *arm0.write().unwrap_or_else(PoisonError::into_inner) =
-            rows(vec![0, 1], BitSet::from_iter([1]));
+            rows(vec![0, 1], BitSet::from_iter([1]), settled());
         zip.read_in_pipeline(out_tiling.universal_guard());
         zip.release(TileGuard::Function(FunctionGuard::Domain(
             Predicate::exactly(&[Value::UInt(0)]),
@@ -3502,7 +3527,8 @@ mod tests {
 
     /// A row an arm answers deleted because the zip released it a field of the row is no rejected
     /// row, though the arm states it complete: the pair keeps the row, which the other arm still
-    /// holds, and states nothing new of it.
+    /// holds, and states of it what the first answer stated. Each arm states the scalars it
+    /// holds, so the first answer states every row.
     #[test]
     fn a_row_an_arm_was_released_a_field_of_stays_paired_and_unstated() {
         let uint = || Extent::Base(BaseType::UInt);
@@ -3530,6 +3556,7 @@ mod tests {
                 base: ProducerBase::unowned(Scripted::alloc_id(), &arm_tiling),
                 tile: Arc::clone(tile),
                 withheld: Default::default(),
+                provisional: false,
             })
         };
         let mut zip = ZipProducer {
@@ -3539,7 +3566,8 @@ mod tests {
             level: CurryLevel::new(1),
             state: Mutex::new(ZipState::new(2)),
         };
-        zip.read_in_pipeline(out_tiling.universal_guard());
+        let first = zip.read_in_pipeline(out_tiling.universal_guard());
+        let stated_first = first.completion_at(CurryLevel::OUTERMOST);
         // The consumer takes field `a` of row 1, which reaches arm `a`, and the arm then answers
         // the row deleted and states it complete.
         zip.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
@@ -3570,9 +3598,11 @@ mod tests {
             Tile::from_uints(vec![0, 1, 2]),
             "the pair keeps row 1"
         );
-        assert!(
-            !domain_predicate.contains(&Value::UInt(1)),
-            "row 1 is not stated: {domain_predicate:?}"
+        assert_eq!(
+            domain_predicate.contains(&Value::UInt(1)),
+            stated_first.contains(&Value::UInt(1)),
+            "row 1 is stated as the first answer stated it: {domain_predicate:?} after \
+             {stated_first:?}"
         );
     }
 
@@ -3600,6 +3630,7 @@ mod tests {
                 base: ProducerBase::unowned(Scripted::alloc_id(), &arm_type),
                 tile,
                 withheld: Default::default(),
+                provisional: false,
             }) as Box<dyn TileProducer>
         };
         ZipProducer {
@@ -3747,6 +3778,11 @@ mod tests {
     }
 
     impl TileProducer for KeysAsked {
+        /// A test double answers a tile built by hand, so it states what a producer would.
+        fn states_held_completeness(&self) -> bool {
+            true
+        }
+
         impl_producer_base!();
 
         fn get_impl(&self, projection_guard: TileGuard) -> Tile {

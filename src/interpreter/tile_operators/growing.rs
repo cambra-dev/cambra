@@ -494,6 +494,11 @@ impl NestedInput {
 }
 
 impl TileProducer for NestedInput {
+    /// A test double answers a tile built by hand, so it states what a producer would.
+    fn states_held_completeness(&self) -> bool {
+        true
+    }
+
     impl_producer_base!();
 
     fn add_inspect_children(&self, node: InspectNode, _walk: &mut Inspection<'_>) -> InspectNode {

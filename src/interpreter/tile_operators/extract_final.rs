@@ -570,6 +570,11 @@ mod tests {
     }
 
     impl TileProducer for PartialSourceProducer {
+        /// A test double answers a tile built by hand, so it states what a producer would.
+        fn states_held_completeness(&self) -> bool {
+            true
+        }
+
         impl_producer_base!();
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
             Tile::data_function(

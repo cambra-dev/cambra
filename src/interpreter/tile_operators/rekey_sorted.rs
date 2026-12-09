@@ -599,7 +599,11 @@ mod tests {
     /// the output's keys forwards the positions that carry them
     /// (`RekeySortedProducer::release_impl`).
     fn consumed_unreleased(input: Tile) -> (RekeySortedProducer, Arc<RwLock<Vec<TileGuard>>>) {
-        let (spy, released) = ReleaseSpy::new(input, pair_tiling());
+        // An input holding rows it has not settled: only a provisional producer can, so the
+        // spy stands for one (`TileProducer::holds_provisional_values`). No plan reads a
+        // provisional producer into `RekeySorted` (`src/interpreter/design-operators.md`, "The
+        // completeness contract"); these tests exercise its handling of held rows left unstated.
+        let (spy, released) = ReleaseSpy::provisional(input, pair_tiling());
         let tiling = rekeyed_tiling(&pair_tiling());
         let producer = RekeySortedProducer {
             base: ProducerBase::unowned(RekeySortedProducer::alloc_id(), &tiling),
@@ -722,7 +726,9 @@ mod tests {
         };
         assert_eq!(domain, Box::new(Tile::from_uints(vec![0, 1, 2])));
         assert_eq!(*codomain, Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30])));
-        assert_eq!(domain_predicate, Predicate::at_or_below(uint(1)));
+        // The input states its rows through key 7 and holds the row at key 9, whose scalar
+        // value is complete, so it states that row too.
+        assert_eq!(domain_predicate, Predicate::at_or_below(uint(2)));
     }
 
     #[test]
@@ -1002,7 +1008,8 @@ mod tests {
         }
     }
 
-    /// Keys in any order are answered in key order, and each is complete where its row is.
+    /// Keys in any order are answered in key order, and each held row is complete: the input
+    /// states its rows through key 7 and the row at key 9 it holds.
     #[test]
     fn keys_in_any_order_are_complete_where_their_rows_are() {
         let (_, out, _) = pulled_in(
@@ -1025,10 +1032,7 @@ mod tests {
         };
         assert_eq!(domain, Box::new(Tile::from_uints(vec![0, 1, 2])));
         assert_eq!(*codomain, Tile::Scalar(ColumnValue::Ints(vec![10, 30, 20])));
-        assert_eq!(
-            domain_predicate,
-            Predicate::point(uint(0)).union(&Predicate::point(uint(2)))
-        );
+        assert_eq!(domain_predicate, Predicate::at_or_below(uint(2)));
     }
 
     #[test]

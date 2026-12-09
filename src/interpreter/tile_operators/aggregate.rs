@@ -3315,38 +3315,42 @@ mod map_aggregate_projection_tests {
         } else {
             element
         };
-        let record = |keys: Vec<u64>, items: Vec<i64>, code: Vec<i64>| {
-            let missing = code.is_empty();
-            let mut record = Tile::record(
-                [
-                    (
-                        "history".into(),
-                        Tile::data_function(
-                            Tile::Scalar(ColumnValue::UInts(keys)),
-                            Box::new(Tile::Scalar(ColumnValue::Ints(items))),
-                            Predicate::False,
-                            BitSet::new(),
+        let record_stating =
+            |keys: Vec<u64>, items: Vec<i64>, code: Vec<i64>, stated: Predicate| {
+                let missing = code.is_empty();
+                let mut record = Tile::record(
+                    [
+                        (
+                            "history".into(),
+                            Tile::data_function(
+                                Tile::Scalar(ColumnValue::UInts(keys)),
+                                Box::new(Tile::Scalar(ColumnValue::Ints(items))),
+                                stated,
+                                BitSet::new(),
+                            ),
                         ),
-                    ),
-                    ("code".into(), Tile::Scalar(ColumnValue::Ints(code))),
-                ]
-                .into(),
-            );
-            if let Tile::Record { absent, .. } = &mut record
-                && missing
-            {
-                absent.insert("code".into(), [0].into_iter().collect());
-            }
-            if tagged {
-                Tile::Union(crate::ccl::TagMap::from_positional(vec![
-                    crate::interpreter::UnionArm {
-                        rows: vec![0],
-                        tile: record,
-                    },
-                ]))
-            } else {
-                record
-            }
+                        ("code".into(), Tile::Scalar(ColumnValue::Ints(code))),
+                    ]
+                    .into(),
+                );
+                if let Tile::Record { absent, .. } = &mut record
+                    && missing
+                {
+                    absent.insert("code".into(), [0].into_iter().collect());
+                }
+                if tagged {
+                    Tile::Union(crate::ccl::TagMap::from_positional(vec![
+                        crate::interpreter::UnionArm {
+                            rows: vec![0],
+                            tile: record,
+                        },
+                    ]))
+                } else {
+                    record
+                }
+            };
+        let record = |keys: Vec<u64>, items: Vec<i64>, code: Vec<i64>| {
+            record_stating(keys, items, code, Predicate::False)
         };
         let output = Tiling::data_function(
             Extent::uint_range(2),
@@ -3387,7 +3391,17 @@ mod map_aggregate_projection_tests {
         let Tile::Aggregation { accumulator, .. } = answer.deepest_values() else {
             panic!("expected one Sole group")
         };
-        assert_eq!(**accumulator, record(vec![0, 1], vec![10, 20], vec![42]));
+        // Merging the second part states the item it brings, a held scalar; the answer step in
+        // `get` would state the first part's item too.
+        assert_eq!(
+            **accumulator,
+            record_stating(
+                vec![0, 1],
+                vec![10, 20],
+                vec![42],
+                Predicate::point(Value::UInt(1))
+            )
+        );
     }
 
     #[test]
@@ -3979,8 +3993,9 @@ mod map_extract_aggregate_projection_tests {
     }
 
     /// The extraction keeps the input's statement and forwards a release of what it emitted to
-    /// the input. Group 3 is finished and emitted though the input has not stated it settled. The
-    /// map aggregate holds group 2 back, so neither the answer nor the release names it.
+    /// the input. Group 3 is finished and emitted, and its accumulator is terminal, so the map
+    /// aggregate states it although its input has not stated it settled. The map aggregate holds
+    /// group 2 back, so neither the answer nor the release names it.
     #[test]
     fn a_release_of_the_extracted_groups_reaches_the_input() {
         let (mut extract, _) = finished_sums();
@@ -3991,7 +4006,10 @@ mod map_extract_aggregate_projection_tests {
         else {
             panic!("a collection, got {tile:?}")
         };
-        assert_eq!(*domain_predicate, Predicate::at_or_below(Value::UInt(1)));
+        assert_eq!(
+            *domain_predicate,
+            Predicate::at_or_below(Value::UInt(1)).union(&Predicate::point(Value::UInt(3)))
+        );
         assert_eq!(
             extracted(&tile),
             vec![

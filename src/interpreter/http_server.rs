@@ -804,7 +804,7 @@ impl DataSink for HttpServerSharedState {
             debug!("HttpServerSharedState::process: expected UInt keys, got {domain:?}");
             return;
         };
-        let complete = tile.complete_keys();
+        let complete = tile.level_statement();
         let ready: Vec<usize> = indices
             .iter()
             .enumerate()

@@ -293,6 +293,12 @@ fn iterate_record(fields: &HashMap<SmolStr, Extent>, producer: &str) -> Tile {
 }
 
 impl TileProducer for IterateExtentProducer {
+    /// The value at a position is the position, so a held position is complete whether or not
+    /// the source has stated it yet.
+    fn states_held_completeness(&self) -> bool {
+        true
+    }
+
     impl_producer_base!();
 
     fn state_info(&self) -> ProducerStateInfo {

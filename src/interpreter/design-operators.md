@@ -333,8 +333,8 @@ A collection level states one of three things about its keys through the level b
 
 A level that follows is complete at every key once the level beneath states every key under every
 path complete (`Tile::level_statement`). A level in either other state states only its
-`domain_predicate`. `completion_at`, `to_guard`, `complete_keys` and `is_terminal` read a level's
-statement through that rule.
+`domain_predicate`. `completion_at`, `to_guard` and `is_terminal` read a level's statement through
+that rule.
 
 A cut first writes each level's statement through the rule into its `domain_predicate`
 (`Tile::state_derived`), then narrows the statements to the region kept and keeps the flag: the cut
@@ -1006,12 +1006,11 @@ no further restriction.
 
 A record row is complete once all its fields are, so a field read alone can be complete earlier.
 A plain value, a scalar or a record of scalars, is complete once held, which is what the release
-contract releases (`Tile::to_guard`). Where the field `SelectField` selects is plain, the selector
-states complete each row it holds whose cells of that field have arrived
-(`Tile::state_held_values_complete`). A row stays open while the field's scalar column, or a column
-of a record field, has not arrived. The selector states only the rows it holds: that no further row
-arrives is the input's statement of its keys, so over an outer live source the selected collection
-stays open until that source's rows are complete.
+contract releases (`Tile::to_guard`). A row is complete for the field `SelectField` selects once
+that field's value is, so the selector states each row it holds whose selected value is complete,
+as the steps below describe. A row whose selected cells have not arrived stays open. The selector
+states only the rows it holds: that no further row arrives is the input's statement of its keys, so
+over an outer live source the selected collection stays open until that source's rows are complete.
 
 A held path is complete where its value is complete (`Tile::rows_complete`). A scalar is complete
 once held, an accumulator once terminal, and a store once its domain is closed. A record row is
@@ -1023,19 +1022,24 @@ level does not complete it: the collection can still gain a key whose group is e
 guard does not decide completeness. It names a value whole once everything beneath it is
 releasable ([Guard normalization](#guard-normalization)), and a releasable value can still grow.
 
-An answer states every held path whose value holds a level and is complete, at each level of its
-outermost chain of collections. A key whose value is a record with a collection field is such a
-path. The paths of a collection inside a record field or a variant arm are exempt. A statement
-survives a release of the values it was read from, which completeness read off held values does
-not. In a debug build, `TileProducer::get` panics on a pulled answer that leaves such a path
-unstated (`Tile::unstated_complete_paths`). Three steps state such paths:
+An answer states every held path whose value is complete, at each level of its outermost chain of
+collections. A level whose values hold no level is included: a held scalar, a terminal accumulator
+or a record whose fields have all arrived is stated. The paths of a collection inside a record field
+or a variant arm are exempt; the key that holds the record is not. A statement survives a release of
+the values it was read from, which completeness read off held values does not. In a debug build,
+`TileProducer::get` panics on a pulled answer that leaves such a path unstated
+(`Tile::unstated_complete_paths`). These steps state the paths:
 
-- `Lookup`, `MapResultWithSource`, `MapResultToConst` and `MapAggregate` place values holding a
-  collection beneath keys of their own. Each answers `true` to
-  `TileProducer::states_held_completeness`, and `TileProducer::get` then states each held key
-  whose new value is complete (`Tile::state_held_complete`) after the operator's own cuts and
-  before the answer's checks. A projection that cuts part of such a key's value takes back the
-  key's statement and states the paths kept beneath it.
+- `Lookup`, `MapResultToConst`, `MapAggregate`, `IterateExtent` and `SelectField` answer `true` to
+  `TileProducer::states_held_completeness`. `TileProducer::get` then states each held
+  path whose value is complete (`Tile::state_held_complete`), after the operator's own cuts and
+  before the answer's checks. It also states each path the producer's reader has released at
+  that path's own level, beneath an outermost key the reader has not released whole, cut to the
+  pull's projection: a key the step stated from a held value stays complete, and absent, once its
+  reader releases it. A released key is complete for that reader whether or not it was complete
+  upstream, since the release contract keeps it from reaching the reader again. An outermost key
+  released whole is not stated: its reader holds nothing beneath it. A projection that cuts part
+  of a key's value takes back the key's statement and states the paths kept beneath it.
 - `Tile::merge` states the rows a merge completes in parts. A merge unites the two sides'
   statements level by level, so it never states a row whose parts each stated only themselves.
   After the union, it reads the outermost keys the merged part states or holds: a held item,
@@ -1046,12 +1050,30 @@ unstated (`Tile::unstated_complete_paths`). Three steps state such paths:
 - A disjoint union's `flat_merge` states a key the arms do not all state where the arm holding it
   states it: no sibling arm can hold the same key.
 
-At a level whose values hold no level, a held key's value is complete by its own shape, and no
-statement need name it. A consumer reads which paths are complete through
-`Tile::complete_paths_at`. Where the level's values hold a level, it answers the paths
-`completion_at` states. Elsewhere it adds the held keys whose values are complete by their shape.
-`Tile::complete_keys` is its answer at the outermost level, and `Tile::complete_key_set` answers
-there one key at a time. A producer building its own statements reads `completion_at`.
+`Tile::state_held_complete` walks the levels deepest first, because whether a key's value is
+complete reads the statements beneath it.
+
+A producer keeps what its answers state until its own reader releases it. The debug history check
+in `TileProducer::get` reports a withdrawal. `Zip` and `Converse` build their statements from what
+their inputs hold when they answer, and a release that reaches an input without reaching their own
+reader can take an input's statement back. They answer `true` to
+`TileProducer::keeps_its_statements`, and `TileProducer::get` keeps every statement their answers
+make until their reader releases it.
+
+A producer may not remove a key it has stated complete except through a release. A producer whose
+held values can still change, or leave without a release, answers `true` to
+`TileProducer::holds_provisional_values`: it states only what is final, and the debug check of held
+paths skips it. `TransactWriter` is one: the commit operator can find a proposal stale, and the
+proposal then leaves its window unreleased. The writer states its decided positions, those
+committed and those dropped as superseded. Provisional values do not propagate. A producer reading
+a provisional producer's answer states the values it holds like any other, so a provisional
+producer's answer goes only to a reader that states nothing of the values it reads. The commit
+operator, the writer's only reader, is one. Nothing checks this limit: a plan that reads a
+provisional producer into any other operator breaks the contract without a report.
+
+A reader reads completeness from statements: `Tile::completion_at` at any level,
+`Tile::level_statement` at the outermost, and `Tile::is_terminal` for a whole collection. A producer
+building its own statements reads `completion_at` too.
 
 ## The notification contract
 
@@ -2284,17 +2306,17 @@ reconstruction"](../ccl/design/type-inference.md#dependent-application-and-recon
 Two operators apply a collection at keys. `MapResult` applies one shared function to every
 argument, and [`Lookup`] reads each row's key in that row's own collection.
 
-`MapResult` reads one shared function for its arguments. Construction asserts that the
-function's domain extent includes the arguments' value extent, with one exception: a `UInt` or
-range value extent at a `0..𝑛` domain, the erasure of a refined `UInt` or range that inference
-proved inside the range (`map.rs`, `MapResult::new_at`). The function is read with its deleted
-keys removed, which are the keys a gated leg's `Restrict` rejected. An entry is settled where the
-function's `complete_keys` contains its key, so a held scalar, or a held value whose parts are all
-complete, is settled whether or not the function states it. At one scalar key a settled
-absent entry yields a complete empty group. Under a collection of arguments, a settled absent
-entry omits its row. A pending entry is withheld: its row is dropped from the output, and answered
-on a later pull. Arguments beneath more than one level are looked up the same way. Each key's
-group stands in its place beneath the arguments' levels, an unanswered key is withheld
+`MapResult` reads one shared function for its arguments. Construction asserts that the function's
+domain extent includes the arguments' value extent, with one exception: a `UInt` or range value
+extent at a `0..𝑛` domain, the erasure of a refined `UInt` or range that inference proved inside the
+range (`map.rs`, `MapResult::new_at`). The function is read with its deleted keys removed, which are
+the keys a gated leg's `Restrict` rejected. An entry is settled where the function's statement
+(`Tile::level_statement`) contains its key. The function states each held key whose value is
+complete, so a held scalar, or a held value whose parts are all complete, is settled. At one scalar
+key a settled absent entry yields a complete empty group. Under a collection of arguments, a settled
+absent entry omits its row. A pending entry is withheld: its row is dropped from the output, and
+answered on a later pull. Arguments beneath more than one level are looked up the same way. Each
+key's group stands in its place beneath the arguments' levels, an unanswered key is withheld
 (`Tile::withhold`, so no level calls a prefix of its path complete), a key the function settled
 without holding is dropped, and each group is complete beneath a complete path. The argument input
 follows the output's release at the shared levels. The function is read again on each pull and

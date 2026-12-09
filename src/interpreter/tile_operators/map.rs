@@ -1,7 +1,6 @@
 use crate::interpreter::Tile;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
-use crate::interpreter::tiling::CompleteKeys;
 use bit_set::BitSet;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -119,7 +118,7 @@ impl MapResult {
 fn incomplete_lookups(
     lookups: impl Iterator<Item = (Vec<Value>, Value)>,
     complete: &Predicate,
-    answered: &CompleteKeys,
+    answered: &Predicate,
 ) -> Vec<ValueRead> {
     // Keys in the order they first appear, so the statement is spelled the same way each time.
     let mut by_key: Vec<(Value, Vec<Predicate>)> = Vec::new();
@@ -174,12 +173,7 @@ fn retain_readable_arguments(input: &mut Tile, level: CurryLevel, keep: &[bool])
 /// prefix of the path and no level may call that prefix complete ([`Tile::withhold`]). An
 /// argument the function answers without holding it in `defined`, its domain, is a key the
 /// function states absent: its row is dropped and its path stays complete.
-fn withhold_unanswered(
-    input: &mut Tile,
-    level: CurryLevel,
-    answered: &CompleteKeys,
-    defined: &Tile,
-) {
+fn withhold_unanswered(input: &mut Tile, level: CurryLevel, answered: &Predicate, defined: &Tile) {
     let arguments = input.values_at(level);
     // The arguments stand beneath the keys of the level above them, so their paths are the
     // rows at `level`.
@@ -419,7 +413,7 @@ impl MapResultProducer {
         mut input_tile: Tile,
         f_domain: &Tile,
         f_groups: &Tile,
-        answered: &CompleteKeys,
+        answered: &Predicate,
     ) -> Tile {
         let innermost = CurryLevel::new(
             self.level
@@ -504,14 +498,12 @@ impl MapResultProducer {
         };
         let mut function_tile = self.function.get(function_guard);
         function_tile.compact();
-        // The keys the function has settled: the keys it states complete, absent ones included,
-        // and the held keys whose values are complete by their own shape (`Tile::complete_keys`).
-        // A held scalar can be complete without its key being stated. A held value holding a
-        // collection is stated once complete (`src/interpreter/design-operators.md`, "The
-        // completeness contract").
+        // The keys the function has settled: the keys it states complete, absent ones included
+        // (`Tile::level_statement`). Every producer states each held key whose value is complete
+        // (`src/interpreter/design-operators.md`, "The completeness contract").
         let answered = match &function_tile {
-            Tile::DataFunction { .. } => function_tile.complete_key_set(),
-            _ => CompleteKeys::nothing(),
+            Tile::DataFunction { .. } => function_tile.level_statement(),
+            _ => Predicate::False,
         };
 
         // A function whose values are themselves a collection needs special-case handling:
@@ -1697,12 +1689,6 @@ impl MapResultWithSourceProducer {
 impl TileProducer for MapResultWithSourceProducer {
     impl_producer_base!();
 
-    /// It places a value holding a collection beneath keys of its own, so its answer states the
-    /// held keys whose new values are complete (`Tile::state_held_complete`).
-    fn states_held_completeness(&self) -> bool {
-        true
-    }
-
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("input", &*self.input);
     }
@@ -1771,6 +1757,9 @@ impl TileProducer for MapResultWithSourceProducer {
             held.as_mut().unwrap().reclaim(&self.obsolete_guard());
         }
         let values_at = CurryLevel::values_of(self.input.tiling());
+        // The values replaced are lookup keys, plain values the input states complete once held,
+        // so every key this producer holds is already stated: it does not opt in to stating held
+        // complete paths (`TileProducer::states_held_completeness`).
         let keys = input_tile.values_at_mut(values_at).take();
         let mut values = column_value_to_tile(
             source.get_fields(keys, &self.fields),
@@ -2164,8 +2153,8 @@ mod tests {
         let key = || Tile::record([("k".into(), Tile::from_ints(vec![7]))].into());
         let group = Tiling::data_function(uint.clone(), Tiling::cells(int));
         let fn_tiling = Tiling::data_function(key_extent.clone(), group.clone());
-        // An unsettled key's group is open: a group stated complete makes its held key whole,
-        // which settles it (`Tile::complete_keys`).
+        // An unsettled key's group is open: a group stated complete makes its held key complete,
+        // which the function states (`Tile::level_statement`).
         let make_fn = |settled: bool| {
             Tile::data_function(
                 key(),
@@ -2733,9 +2722,11 @@ mod tests {
         let fields =
             Tiling::Record([("orders".into(), child.clone()), ("returns".into(), child)].into());
         let result_type = collection(collection(fields));
+        // Row 9 has not arrived: a held row's scalar is complete, so the open row is one the
+        // input does not hold.
         let input = Tile::data_function(
-            Tile::from_uints(vec![6, 7, 8, 9]),
-            Box::new(Tile::from_uints(vec![100, 101, 101, 101])),
+            Tile::from_uints(vec![6, 7, 8]),
+            Box::new(Tile::from_uints(vec![100, 101, 101])),
             Predicate::at_or_below(Value::UInt(8)),
             BitSet::new(),
         );
@@ -2938,11 +2929,12 @@ mod tests {
         for (f, ready) in [(partial, false), (whole, true)] {
             let key = Value::UInt(5);
             assert_eq!(f.to_guard().whole_keys().contains(&key), ready);
-            assert_eq!(f.complete_keys().contains(&key), ready);
-            assert_eq!(f.complete_key_set().contains(&key), ready);
+            let mut answered = f.clone();
+            answered.state_held_complete();
+            assert_eq!(answered.level_statement().contains(&key), ready);
             *next.write().unwrap_or_else(PoisonError::into_inner) = f;
             let out = map.read_in_pipeline(mapping.universal_guard());
-            assert_eq!(out.complete_keys().contains(&Value::UInt(0)), ready);
+            assert_eq!(out.level_statement().contains(&Value::UInt(0)), ready);
             let Tile::DataFunction {
                 domain, codomain, ..
             } = out
@@ -3005,7 +2997,7 @@ mod tests {
         };
         assert_eq!(domain.len(), 1, "row 0 is gathered, not withheld: {out:?}");
         assert!(
-            out.complete_keys().contains(&Value::UInt(0)),
+            out.level_statement().contains(&Value::UInt(0)),
             "row 0 and its value are complete: {out:?}"
         );
     }
@@ -3464,6 +3456,51 @@ mod tests {
         let input = Tile::data_function(
             Tile::from_uints(vec![0, 1]),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let constant = Tile::data_function(
+            Tile::from_uints(vec![5]),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let mut producer = MapResultToConstProducer {
+            base: ProducerBase::unowned(MapResultToConstProducer::alloc_id(), &out_tiling),
+            input: Box::new(TestTileProducer::new(input, in_tiling)),
+            constant: Box::new(TestTileProducer::new(constant, c_tiling)),
+            mode: MapResultToConstMode::Replace,
+            level: CurryLevel::new(1),
+        };
+        let out = producer.read_in_pipeline(producer.tiling().universal_guard());
+        let stated = out.completion_at(CurryLevel::OUTERMOST);
+        for key in [0, 1] {
+            assert!(
+                stated.contains_path(&[Value::UInt(key)]),
+                "key {key} holds the complete constant: {out:?}"
+            );
+        }
+    }
+
+    /// A complete collection constant that replaces open values completes their keys, which the
+    /// input leaves unstated because the values it held were open: the answer states them.
+    #[test]
+    fn a_complete_constant_replacing_open_values_states_their_keys() {
+        let uint = Extent::Base(BaseType::UInt);
+        let inner = Tiling::data_function(uint.clone(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let in_tiling = Tiling::data_function(uint.clone(), inner.clone());
+        let c_tiling = inner;
+        let out_tiling = Tiling::data_function(uint, c_tiling.clone());
+        // Each key holds a collection that can still grow.
+        let input = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::grouped(
+                vec![0, 1],
+                Tile::from_uints(vec![7, 8]),
+                Box::new(Tile::Scalar(ColumnValue::Ints(vec![70, 80]))),
+                Predicate::False,
+                BitSet::new(),
+            )),
             Predicate::False,
             BitSet::new(),
         );

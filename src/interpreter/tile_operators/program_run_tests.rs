@@ -5309,14 +5309,20 @@ fn small_morsels_refresh_transaction_sources(
     assert_eq!(dispatched(source, rows).0, expected);
 }
 
-/// A selector of a plain field states each row it holds complete, though the record's other field
-/// still grows: over a list of two rows, the sink holds the final value from the first delivery.
-/// Over rows of an outer live source the selected collection stays open until that source's rows
-/// are complete, since the selector states only the rows it holds.
+/// A selector states each row it holds whose selected field is complete, though the record's other
+/// field still grows: over a list of two rows, the sink holds the final value from the first
+/// delivery, whether the field is plain or a complete collection. Over rows of an outer live source
+/// the selected collection stays open until that source's rows are complete, since the selector
+/// states only the rows it holds.
 #[rstest_log::rstest]
 #[case::rows_of_a_list(
     "xs = [(x, [y * x for y in source1()]) for x in [1, 2]]",
     "[u0: 1, u1: 2]",
+    true
+)]
+#[case::a_complete_collection_field(
+    "xs = [([z * x for z in [1, 2]], [y * x for y in source1()]) for x in [1, 2]]",
+    "[u0: [u0: 1, u1: 2], u1: [u0: 2, u1: 4]]",
     true
 )]
 #[case::rows_of_a_live_source(

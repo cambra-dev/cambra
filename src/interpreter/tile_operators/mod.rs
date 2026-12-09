@@ -1057,6 +1057,14 @@ pub struct ProducerBase {
     /// For a pipeline breaker, the pipeline the [`Entry`](crate::interpreter::dispatcher::Entry)
     /// at its input queues for, which a planner sets. `None` for every other producer.
     pub(crate) placement: Option<crate::interpreter::dispatcher::Placement>,
+    /// For a producer that keeps its statements ([`TileProducer::keeps_its_statements`]): the
+    /// paths its answers have stated, one predicate per level, less the outermost keys it has
+    /// released whole (`TileGuard::whole_keys`). A later answer states the recorded paths again,
+    /// so a statement an input takes back outlasts it (`src/interpreter/design-operators.md`,
+    /// "The completeness contract").
+    // shared-state-ok: this producer's own record of what its answers stated, which `get`
+    // changes through `&self` on any worker thread; no other operator holds it.
+    pub(crate) stated_held: Mutex<Vec<Predicate>>,
 }
 
 impl ProducerBase {
@@ -1126,6 +1134,7 @@ impl ProducerBase {
             answers_recorded: std::sync::atomic::AtomicU64::new(0),
             downstream: None,
             placement: None,
+            stated_held: Mutex::new(Vec::new()),
         }
     }
 
@@ -1172,6 +1181,7 @@ impl ProducerBase {
             answers_recorded: std::sync::atomic::AtomicU64::new(0),
             downstream: None,
             placement: Some(crate::interpreter::dispatcher::Placement::default()),
+            stated_held: Mutex::new(Vec::new()),
         }
     }
 }
@@ -2065,6 +2075,125 @@ pub trait BreakingProducer: TileProducer + Breaker {
     }
 }
 
+/// For a producer that states or keeps ([`TileProducer::states_held_completeness`],
+/// [`TileProducer::keeps_its_statements`]), cut to the projection `asked`.
+///
+/// A producer that states runs [`Tile::state_held_complete`] on `answer`, and states each path
+/// its reader released ([`released_whole_at`]). A statement it read off a held value would
+/// otherwise end with the value once its reader releases the key: the released key is complete
+/// for that reader, and absent.
+///
+/// A producer that keeps records every statement its answers make and states again each
+/// recorded path its reader has not released (`ProducerBase::stated_held`): a release that
+/// reaches its input without reaching its reader can take an input's statement back
+/// (`src/interpreter/design-operators.md`, "The completeness contract").
+fn state_held_and_kept<P: TileProducer + ?Sized>(
+    producer: &P,
+    answer: &mut Tile,
+    asked: &TileGuard,
+) {
+    let states = producer.states_held_completeness();
+    let keeps = producer.keeps_its_statements();
+    assert!(
+        states != keeps,
+        "{} states held complete paths or keeps its statements, one of the two",
+        producer.name()
+    );
+    let restated = match keeps {
+        false => {
+            answer.state_held_complete();
+            let released = producer.withheld_guard();
+            restate(answer, |level| released_whole_at(&released, level))
+        }
+        true => {
+            let released = producer.withheld_guard().whole_keys();
+            let mut record = producer
+                .base()
+                .stated_held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut node = &*answer;
+            let mut level = 0;
+            while let Tile::DataFunction {
+                domain_predicate,
+                codomain,
+                ..
+            } = node
+            {
+                if record.len() <= level {
+                    record.push(Predicate::False);
+                }
+                record[level] = record[level].union(domain_predicate);
+                node = codomain;
+                level += 1;
+            }
+            for (level, stated) in record.iter_mut().enumerate() {
+                *stated = stated.minus(&released.descend(level));
+            }
+            restate(answer, |level| {
+                record.get(level).cloned().unwrap_or(Predicate::False)
+            })
+        }
+    };
+    if restated && let Ok(projection) = Projection::of(asked) {
+        answer.restrict_to(&projection, producer.tiling());
+        if states {
+            answer.state_held_complete();
+        }
+    }
+}
+
+/// Add `stated(level)` to each level's statement down `answer`'s outermost chain of
+/// collections, and answer whether any level gained a path.
+fn restate(answer: &mut Tile, stated: impl Fn(usize) -> Predicate) -> bool {
+    let mut node = answer;
+    let mut level = 0;
+    let mut restated = false;
+    while let Tile::DataFunction {
+        domain_predicate,
+        codomain,
+        ..
+    } = node
+    {
+        let here = stated(level);
+        if !here.is_false() && !domain_predicate.subsumes(&here) {
+            *domain_predicate = domain_predicate.union(&here);
+            restated = true;
+        }
+        node = codomain;
+        level += 1;
+    }
+    restated
+}
+
+/// The paths of collection level `level` that `released` releases at that level, whole or by
+/// their keyless value, beneath an outermost key it does not release whole.
+///
+/// A release at a level above is left to that level, which a reader of completeness reads down
+/// through ([`Tile::completion_at`]), so no level repeats it. An outermost key released whole
+/// states nothing: its reader holds nothing beneath it, and naming it in every later answer would
+/// have the reader release it again on each pull ([`Tile::to_guard`]).
+fn released_whole_at(released: &TileGuard, level: usize) -> Predicate {
+    fn at_level(guard: &TileGuard, depth: usize, level: usize) -> Predicate {
+        match guard {
+            TileGuard::Or(arms) => arms
+                .iter()
+                .map(|arm| at_level(arm, depth, level))
+                .collect::<Predicate>(),
+            TileGuard::Function(FunctionGuard::Domain(keys)) if depth == level => keys.clone(),
+            TileGuard::Function(FunctionGuard::Codomain(inner)) if depth < level => {
+                at_level(inner, depth + 1, level)
+            }
+            // A keyless value under each key of the level: its rows' paths.
+            TileGuard::Function(FunctionGuard::Codomain(inner)) if depth == level => {
+                released_cells_at(inner, &[])
+            }
+            _ => Predicate::False,
+        }
+    }
+    at_level(released, 0, level).minus(&released.whole_keys().descend(level))
+}
+
 /// [`TileProducer::release`]'s body: check `guard`'s shape, normalize it, accumulate it
 /// in the producer's obsolete guard, and call [`TileProducer::release_impl`], with the universal
 /// guard where accumulation makes the stored guard universal.
@@ -2235,13 +2364,34 @@ pub trait TileProducer: Send + Sync {
         producer_name::<Self>(self.producer_id())
     }
 
-    /// Whether this producer's answers place values holding a collection beneath keys of its
-    /// own. The value's own level can state it complete while the key above it stays
-    /// unstated, so `get` states each such key ([`Tile::state_held_complete`]) before the
-    /// answer's checks run (`src/interpreter/design-operators.md`, "The completeness
-    /// contract"). An operator whose answers keep their input's keys above its values keeps
-    /// the input's statements there, and answers `false`.
+    /// Whether this producer's answers hold keys whose statements its inputs do not carry: keys
+    /// of its own above the values it builds, keys it gathers, or keys whose value it reads in
+    /// part, as a field selector over rows its input states only once every field is complete.
+    /// A level can hold a key whose value is complete while the level's statement leaves the key
+    /// out, so `get` states each such key ([`Tile::state_held_complete`]), and each key its reader
+    /// released (`state_held_and_kept`), before the answer's checks run
+    /// (`src/interpreter/design-operators.md`, "The completeness contract"). An operator whose
+    /// answers keep their input's keys and values keeps the input's statements there, and
+    /// answers `false`.
     fn states_held_completeness(&self) -> bool {
+        false
+    }
+
+    /// Whether this producer's answers hold values that can still change or leave without a
+    /// release, so a held value is not complete by holding it. The completeness contract does
+    /// not hold such a producer to stating its held keys (`src/interpreter/design-operators.md`,
+    /// "The completeness contract"); it states only what is final.
+    fn holds_provisional_values(&self) -> bool {
+        false
+    }
+
+    /// Whether this producer builds its statements from what its inputs hold when it answers,
+    /// so a release that reaches an input without reaching this producer's own reader could
+    /// make a later answer withdraw a statement. For such a producer `get` keeps every statement
+    /// its answers make until its own reader releases it (`state_held_and_kept`). Any
+    /// other producer keeps its own statements, and the debug history check in `get` reports
+    /// one it withdraws.
+    fn keeps_its_statements(&self) -> bool {
         false
     }
 
@@ -2340,9 +2490,12 @@ pub trait TileProducer: Send + Sync {
                 .answers_recorded
                 .load(std::sync::atomic::Ordering::SeqCst)
         });
+        // A producer that states or keeps adds statements to its answer, cut to what it was asked.
+        let asked_for = (self.states_held_completeness() || self.keeps_its_statements())
+            .then(|| projection_guard.clone());
         let mut result = read(projection_guard);
-        if self.states_held_completeness() {
-            result.state_held_complete();
+        if let Some(asked_for) = &asked_for {
+            state_held_and_kept(self, &mut result, asked_for);
         }
         // A forwarded release is already reflected in the input tile. Only local
         // releases can require removing fields from a newly assembled record here.
@@ -2379,10 +2532,13 @@ pub trait TileProducer: Send + Sync {
             "{} answered an invalid tile: {result:?}",
             self.name()
         );
-        // The completeness contract: an answer states every held path whose value holds a level
-        // and is complete. The operator that completes such a path states it.
+        // The completeness contract: an answer states every held path whose value is complete,
+        // at every level. The operator that completes such a path states it. A producer holding
+        // provisional values states only what is final, which this check cannot tell apart.
         #[cfg(debug_assertions)]
-        if let Some((level, paths)) = result.unstated_complete_paths() {
+        if !self.holds_provisional_values()
+            && let Some((level, paths)) = result.unstated_complete_paths()
+        {
             panic!(
                 "{} answered held paths at {level} whose values are complete without stating \
                  them: {paths:?} in {result:?}",
@@ -3591,14 +3747,147 @@ pub(crate) mod test_helpers {
     #[test]
     #[should_panic(expected = "withdrew completion")]
     fn a_producer_that_retracts_a_region_after_a_pull_of_another_is_reported() {
-        use crate::interpreter::tile_operators::test_helpers::{ScriptedProducer, keys_between};
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        use std::sync::RwLock;
+        /// Answers whatever tile it is given, cut to the pull, and states nothing of its own.
+        struct Retracting {
+            base: ProducerBase,
+            tile: RwLock<Tile>,
+        }
+        impl TileProducer for Retracting {
+            impl_producer_base!();
+            fn get_impl(&self, guard: TileGuard) -> Tile {
+                guard.projection_for(self).apply(
+                    &*self.tile.read().unwrap_or_else(PoisonError::into_inner),
+                    self.tiling(),
+                )
+            }
+            fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        }
         let (first, tiling) = answered(0, 3, (0, 3));
-        let (producer, answer) = ScriptedProducer::new(first, tiling);
+        let producer = Retracting {
+            base: ProducerBase::unowned(0, &tiling),
+            tile: RwLock::new(first),
+        };
         producer.get(keys_between(0, 3));
-        *answer.write().unwrap_or_else(PoisonError::into_inner) = answered(4, 7, (4, 7)).0;
+        *producer
+            .tile
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = answered(4, 7, (4, 7)).0;
         producer.get(keys_between(4, 7));
-        *answer.write().unwrap_or_else(PoisonError::into_inner) = answered(0, 3, (0, 1)).0;
+        // Keys 2 and 3 leave, unreleased, and their statement with them.
+        *producer
+            .tile
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = answered(0, 1, (0, 1)).0;
         producer.get(keys_between(0, 3));
+    }
+
+    /// Answers whatever tile it is given, cut to the pull, and states or keeps as its flags
+    /// say ([`TileProducer::states_held_completeness`], [`TileProducer::keeps_its_statements`]).
+    struct Recording {
+        base: ProducerBase,
+        tile: std::sync::RwLock<Tile>,
+        states: bool,
+        keeps: bool,
+    }
+
+    impl Recording {
+        fn new(tile: Tile, tiling: &Tiling, states: bool, keeps: bool) -> Self {
+            Self {
+                base: ProducerBase::unowned(0, tiling),
+                tile: std::sync::RwLock::new(tile),
+                states,
+                keeps,
+            }
+        }
+
+        fn answer_next(&self, tile: Tile) {
+            *self.tile.write().unwrap_or_else(PoisonError::into_inner) = tile;
+        }
+    }
+
+    impl TileProducer for Recording {
+        impl_producer_base!();
+        fn states_held_completeness(&self) -> bool {
+            self.states
+        }
+        fn keeps_its_statements(&self) -> bool {
+            self.keeps
+        }
+        fn get_impl(&self, guard: TileGuard) -> Tile {
+            guard.projection_for(self).apply(
+                &*self.tile.read().unwrap_or_else(PoisonError::into_inner),
+                self.tiling(),
+            )
+        }
+        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+    }
+
+    /// Whether `answer`'s outermost level states the key `key` complete.
+    fn states_key(answer: &Tile, key: u64) -> bool {
+        answer
+            .completion_at(crate::interpreter::tiling::CurryLevel::OUTERMOST)
+            .contains(&Value::UInt(key))
+    }
+
+    /// A producer that keeps its statements states again what its input took back: an answer
+    /// whose input stated keys `0..=3` and then states only `0..=1` of the same held keys still
+    /// states `0..=3`.
+    #[test]
+    fn a_producer_that_keeps_its_statements_restates_what_its_input_took_back() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let (first, tiling) = answered(0, 3, (0, 3));
+        let producer = Recording::new(first, &tiling, false, true);
+        producer.get(keys_between(0, 3));
+        producer.answer_next(answered(0, 3, (0, 1)).0);
+        let answer = producer.get(keys_between(0, 3));
+        assert!((0..=3).all(|key| states_key(&answer, key)), "{answer:?}");
+    }
+
+    /// A producer that states its held complete keys states a key its reader released whole
+    /// beneath an outer key that stays live, complete and absent, though it no longer holds the
+    /// key. The record this replaced kept the key's statement too.
+    #[test]
+    fn a_stating_producer_states_the_keys_its_reader_released() {
+        use crate::interpreter::{BaseType, ColumnValue, Extent};
+        use bit_set::BitSet;
+        // Outer key 0 holds inner keys 0 and 1 and stays open; the reader releases inner key 0.
+        let inner = |keys: Vec<u64>| {
+            let values = keys.iter().map(|&key| key as i64).collect();
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(keys),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+                    Predicate::False,
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let nested = Tiling::data_function(
+            Extent::uint_range(8),
+            Tiling::data_function(
+                Extent::uint_range(8),
+                Tiling::cells(Extent::Base(BaseType::Int)),
+            ),
+        );
+        let producer = Recording::new(inner(vec![0, 1]), &nested, true, false);
+        producer.get(nested.universal_guard());
+        let first_inner_key = Predicate::exactly(&[Value::UInt(0), Value::UInt(0)]);
+        producer.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
+            TileGuard::Function(FunctionGuard::Domain(first_inner_key.clone())),
+        ))));
+        producer.answer_next(inner(vec![1]));
+        let answer = producer.get(nested.universal_guard());
+        let stated = answer.completion_at(crate::interpreter::tiling::CurryLevel::new(1));
+        assert!(
+            stated.subsumes(&first_inner_key),
+            "the released inner key stays complete: {answer:?}"
+        );
     }
 
     #[test]
@@ -3710,6 +3999,9 @@ pub(crate) mod test_helpers {
         pub(crate) base: ProducerBase,
         pub(crate) tile: Tile,
         pub(crate) released: std::sync::Arc<std::sync::RwLock<Vec<TileGuard>>>,
+        /// Whether it stands for an input whose held rows can still change
+        /// ([`TileProducer::holds_provisional_values`]).
+        provisional: bool,
     }
 
     impl ReleaseSpy {
@@ -3723,16 +4015,33 @@ pub(crate) mod test_helpers {
                     base: ProducerBase::unowned(Self::alloc_id(), &tiling),
                     tile,
                     released: released.clone(),
+                    provisional: false,
                 },
                 released,
             )
         }
+
+        /// [`Self::new`] for an input that holds rows it has not settled, as a transaction
+        /// writer's window does: a held row is complete only where `tile` states it.
+        pub(crate) fn provisional(
+            tile: Tile,
+            tiling: Tiling,
+        ) -> (Self, std::sync::Arc<std::sync::RwLock<Vec<TileGuard>>>) {
+            let (mut spy, released) = Self::new(tile, tiling);
+            spy.provisional = true;
+            (spy, released)
+        }
     }
 
     impl TileProducer for ReleaseSpy {
-        /// A test double answers a tile built by hand, so it states what a producer would.
+        /// A test double answers a tile built by hand, so it states what a producer would,
+        /// unless it stands for an unsettled input.
         fn states_held_completeness(&self) -> bool {
-            true
+            !self.provisional
+        }
+
+        fn holds_provisional_values(&self) -> bool {
+            self.provisional
         }
 
         impl_producer_base!();

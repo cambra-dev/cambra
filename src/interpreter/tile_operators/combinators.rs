@@ -376,6 +376,12 @@ fn converse_collection(input_tile: Tile) -> (Tile, Vec<(Value, Value)>) {
 }
 
 impl TileProducer for ConverseProducer {
+    /// The inverted levels' statements are read off the input's held keys and statements, which
+    /// a release beneath a group can take back without reaching this reader.
+    fn keeps_its_statements(&self) -> bool {
+        true
+    }
+
     fn state_info(&self) -> ProducerStateInfo {
         ProducerStateInfo::holding(
             2 * self
@@ -1648,12 +1654,12 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
     // consumer releases what a statement calls complete, so that row's pairs are released
     // before they exist and never delivered. So the level is appended open: it calls
     // complete what both sides do and nothing more.
-    let outer_complete = outer.complete_keys();
+    let outer_complete = outer.level_statement();
     if let Tile::DataFunction {
         domain_predicate, ..
     } = &mut emitted
     {
-        *domain_predicate = outer_complete.intersect(&inner.complete_keys());
+        *domain_predicate = outer_complete.intersect(&inner.level_statement());
     }
     // A pair is complete where the inner side calls its key complete under the row, by the
     // group's statement or the row's (`Tile::completion_at`), and the outer row's value is whole.
@@ -2648,13 +2654,14 @@ mod tests {
         };
         assert_eq!(deleted.iter().collect::<Vec<_>>(), [1], "{answer:?}");
         assert!(domain_predicate.contains(&Value::Int(2)), "{answer:?}");
-        assert!(!domain_predicate.contains(&Value::Int(1)), "{answer:?}");
+        // The predicate states both answers it holds, so the kept key is complete too.
+        assert!(domain_predicate.contains(&Value::Int(1)), "{answer:?}");
     }
 
     /// A filter states the keys it rejects complete, so a terminal answer stays terminal once
     /// its marked keys are removed (`Tile::compact`). The input is a `Bool`-keyed collection of
-    /// whole collections that states nothing at its own level: it is terminal because it holds
-    /// both keys, and the filter rejects one of them.
+    /// whole collections: it states both keys it holds, which is every key, so it is terminal, and
+    /// the filter rejects one of them.
     #[test]
     fn a_filtered_bool_keyed_collection_stays_terminal_once_compacted() {
         let bool_to_bool = || Extent::Function {
@@ -2674,7 +2681,10 @@ mod tests {
             Predicate::False,
             BitSet::new(),
         );
-        assert!(input.is_terminal(), "both keys held whole: {input:?}");
+        // As its producer answers it, the input states both keys, so it is terminal.
+        let mut answered = input.clone();
+        answered.state_held_complete();
+        assert!(answered.is_terminal(), "both keys held whole: {answered:?}");
         let keep_false = Arc::new(Constant::new(
             Value::ComputableFunction(crate::interpreter::FunctionDef::UnaryOp(
                 crate::interpreter::unary_op::UnaryOpKind::Not,
@@ -3166,8 +3176,18 @@ mod tests {
                     _ => panic!("domain should be a Record"),
                 }
 
-                // No outer key is complete and no inner level says anything, so no pair is.
-                assert_eq!(domain_predicate, Predicate::False, "no pair is complete");
+                // The input states the items it holds, each a held scalar, so each pair it holds
+                // is complete and a pair it does not hold is not.
+                let pair = |outer: u64, inner: u64| {
+                    Value::Record(HashMap::from([
+                        (tuple_field(0), Value::UInt(outer)),
+                        (tuple_field(1), Value::UInt(inner)),
+                    ]))
+                };
+                for (outer, inner) in [(100, 10), (200, 20), (300, 30)] {
+                    assert!(domain_predicate.contains(&pair(outer, inner)));
+                }
+                assert!(!domain_predicate.contains(&pair(100, 20)));
             }
             _ => panic!("Expected a collection result"),
         }
@@ -3293,8 +3313,17 @@ mod tests {
             Tile::DataFunction {
                 domain_predicate, ..
             } => {
-                // Neither level calls anything complete, so no pair is.
-                assert_eq!(domain_predicate, Predicate::False, "no pair is complete");
+                // The input states the items it holds, each a held scalar, so each pair it holds
+                // is complete and a pair it does not hold is not.
+                let pair = |outer: u64, inner: u64| {
+                    Value::Record(HashMap::from([
+                        (tuple_field(0), Value::UInt(outer)),
+                        (tuple_field(1), Value::UInt(inner)),
+                    ]))
+                };
+                assert!(domain_predicate.contains(&pair(1, 10)));
+                assert!(domain_predicate.contains(&pair(2, 20)));
+                assert!(!domain_predicate.contains(&pair(1, 20)));
             }
             _ => panic!("Expected a collection result"),
         }
@@ -4513,10 +4542,11 @@ mod filter_projection_tests {
     }
 
     /// `[x for x in (evens ++ odds) if p(x)]` while the odd arm has decided only `0..=3`: the
-    /// union's tile holds the even rows and the odd rows so far, and states `0..=3` complete.
-    /// The predicate answers every position. The filter answers for the rows held and states
-    /// only `0..=3` complete. The consumer releases what it holds, `0..=3` and row 6, and the
-    /// rows that arrive afterwards are filtered by the predicate's answers for them.
+    /// union's tile holds the even rows and the odd rows so far, and states `0..=3` and the even
+    /// rows it holds complete. The predicate answers every position. The filter answers for the
+    /// rows held and states what the union states. The consumer releases what it holds, `0..=3`
+    /// and row 6, and the rows that arrive afterwards are filtered by the predicate's answers for
+    /// them.
     #[test]
     fn rows_a_union_delivers_late_are_filtered_and_complete_only_where_the_input_is() {
         use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
@@ -4588,9 +4618,14 @@ mod filter_projection_tests {
         else {
             panic!("a collection, got {first:?}")
         };
+        // The union states its decided prefix and the even rows it holds, whose values are
+        // final; positions 5 and 7 have not arrived.
         assert_eq!(
-            *domain_predicate, through_3,
-            "positions 5 and 7 have not arrived, so only the input's decided prefix is complete"
+            *domain_predicate,
+            through_3
+                .union(&Predicate::point(Value::UInt(4)))
+                .union(&Predicate::point(Value::UInt(6))),
+            "positions 5 and 7 have not arrived, so they are the open ones"
         );
 
         filter.release(first.to_guard());

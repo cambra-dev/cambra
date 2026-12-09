@@ -128,6 +128,11 @@ impl Scripted {
 }
 
 impl TileProducer for Scripted {
+    /// A test double answers a tile built by hand, so it states what a producer would.
+    fn states_held_completeness(&self) -> bool {
+        true
+    }
+
     impl_producer_base!();
 
     fn get_impl(&self, _guard: TileGuard) -> Tile {

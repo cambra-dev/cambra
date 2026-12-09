@@ -1659,13 +1659,62 @@ mod tests {
     }
 
     /// The collection `{0 ↦ 10}`, its key `1` still to come.
+    /// A collection still gaining keys: it states the key it holds, whose value is final, and
+    /// not the collection.
     fn growing_collection() -> Tile {
         Tile::data_function(
             Tile::from_uints(vec![0]),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![10]))),
-            Predicate::False,
+            Predicate::point(Value::UInt(0)),
             BitSet::new(),
         )
+    }
+
+    /// A payload row whose fields have all arrived is complete, so its producer states it, and
+    /// the wrap delivers it although the input's tile states nothing of its own: the operator
+    /// keeps no state, and a row it held back for a statement that never came would be lost.
+    #[test]
+    fn materialized_wrap_delivers_a_held_whole_payload() {
+        let tag = FieldKey::Name("Sale".into());
+        let int = Extent::Base(BaseType::Int);
+        let record = Extent::Record([("sku".into(), int.clone()), ("qty".into(), int)].into());
+        let input_tiling =
+            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(record.clone()));
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![8, 9]),
+            Box::new(Tile::Record {
+                fields: [
+                    ("sku".into(), Tile::from_ints(vec![15, 16])),
+                    ("qty".into(), Tile::from_ints(vec![3, 4])),
+                ]
+                .into(),
+                absent: Default::default(),
+            }),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let op = Arc::new(VariantWrap::new_at(
+            Arc::new(FixedOp {
+                tile,
+                tiling: input_tiling,
+            }),
+            tag.clone(),
+            TagMap::from_arms(vec![(tag, record)]),
+            CurryLevel::new(1),
+        ));
+        let reader = op.clone().subscribe(
+            op.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let Tile::DataFunction { domain, .. } = reader.get(op.tiling().universal_guard()) else {
+            panic!("expected keyed variant rows")
+        };
+        assert_eq!(
+            *domain,
+            Tile::from_uints(vec![8, 9]),
+            "both rows hold every field, so both are stated and wrapped"
+        );
     }
 
     #[test]
@@ -2314,8 +2363,20 @@ mod variant_projection_tests {
         };
         let arm = arms.get(&commit()).unwrap();
         assert_eq!(arm.rows, vec![0, 1]);
+        // The open row's held element is final, so it is stated; the row is not.
+        let mut stated_payload = payload.clone();
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = &mut stated_payload
+        else {
+            unreachable!("the payload is a collection")
+        };
+        *domain_predicate = Predicate::qualified(
+            Predicate::exactly(&[Value::UInt(1)]),
+            Predicate::point(Value::UInt(0)),
+        );
         assert_eq!(
-            arm.tile, payload,
+            arm.tile, stated_payload,
             "both payloads retain their known elements"
         );
     }

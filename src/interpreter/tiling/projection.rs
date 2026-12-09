@@ -2770,7 +2770,15 @@ mod tests {
         let mut rest = row.clone();
         rest.remove_guarded(id.to_guard());
         id.merge(rest);
-        assert_eq!(id, row);
+        // The merge completes row 7 from its two parts and states it.
+        let mut whole = row.clone();
+        if let Tile::DataFunction {
+            domain_predicate, ..
+        } = &mut whole
+        {
+            *domain_predicate = Predicate::point(Value::UInt(7));
+        }
+        assert_eq!(id, whole);
     }
 
     #[test]

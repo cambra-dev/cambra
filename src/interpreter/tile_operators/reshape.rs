@@ -1327,7 +1327,30 @@ mod tests {
 
     // ── PermuteRecordDomainProducer ───────────────────────────────────────────
 
-    /// Helper: build a three-field `DataFunction` tile and tiling with all-`Int` `Records` domain.
+    /// The tile of [`make_three_field_records_tile_and_tiling`] holding only the rows `keep`
+    /// names: a producer states every row it holds, so a fixture whose statement leaves a row
+    /// out does not hold it.
+    fn three_field_records_holding(keep: &[usize]) -> (Tile, Tiling) {
+        let (tile, tiling) = make_three_field_records_tile_and_tiling();
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            domain_predicate,
+            ..
+        } = tile
+        else {
+            unreachable!("the fixture is a collection")
+        };
+        let tile = Tile::data_function(
+            domain.select_rows(keep),
+            Box::new(codomain.select_rows(keep)),
+            domain_predicate,
+            BitSet::new(),
+        );
+        (tile, tiling)
+    }
+
+    /// A three-field `DataFunction` tile and tiling with an all-`Int` `Records` domain.
     fn make_three_field_records_tile_and_tiling() -> (Tile, Tiling) {
         let tiling = Tiling::data_function(
             Extent::Record(HashMap::from([
@@ -1426,7 +1449,7 @@ mod tests {
     /// `{_0: True, _1: True, _2: False}` (out_0 ← in_2 = True, out_1 ← in_0 = True, out_2 ← in_1 = False).
     #[test]
     fn permute_producer_get_permutes_record_predicate() {
-        let (mut input_tile, input_tiling) = make_three_field_records_tile_and_tiling();
+        let (mut input_tile, input_tiling) = three_field_records_holding(&[]);
         // Override the predicate on the input tile.
         if let Tile::DataFunction {
             ref mut domain_predicate,
@@ -1664,7 +1687,7 @@ mod tests {
     /// componentwise predicate at a time.
     #[test]
     fn permuting_a_record_domain_permutes_a_staircase_statement() {
-        let (mut input_tile, input_tiling) = make_three_field_records_tile_and_tiling();
+        let (mut input_tile, input_tiling) = three_field_records_holding(&[1]);
         let whole = Predicate::record(HashMap::from([
             (tuple_field(0), Predicate::at_or_below(Value::Int(3))),
             (tuple_field(1), Predicate::True),
