@@ -1030,15 +1030,15 @@ outermost chain of collections. A key whose value is a record with a collection 
 path. The paths of a collection inside a record field or a variant arm are exempt. A statement
 survives a release of the values it was read from, which completeness read off held values does
 not. In a debug build, `TileProducer::get` panics on a pulled answer that leaves such a path
-unstated (`Tile::unstated_complete_paths`). The operator that places a value holding a collection
+unstated (`Tile::unstated_complete_paths`). The step that places a value holding a collection
 beneath a key of its own states the key:
 
-- `MapAggregate` calls `Tile::state_held_complete` on each answer it assembles from the statements
-  it keeps.
-- `Lookup`, `MapResultWithSource` and `MapResultToConst` write the values they place beneath their
-  keys through `Tile::replace_values_at`, which states each key whose new value is complete
-  (`Tile::state_held_complete`). A projection that later cuts part of such a key's value takes
-  back the key's statement and states the paths kept beneath it.
+- `Lookup`, `MapResultWithSource`, `MapResultToConst` and `MapAggregate` place values holding a
+  collection beneath keys of their own. Each answers `true` to
+  `TileProducer::states_held_completeness`, and `TileProducer::get` then states each held key
+  whose new value is complete (`Tile::state_held_complete`) after the operator's own cuts and
+  before the answer's checks. A projection that cuts part of such a key's value takes back the
+  key's statement and states the paths kept beneath it.
 - `Tile::merge` states the rows a merge completes in parts. A merge unites the two sides'
   statements level by level, so it never states a row whose parts each stated only themselves.
   After the union, it reads the outermost keys the merged part states. Where the values have
