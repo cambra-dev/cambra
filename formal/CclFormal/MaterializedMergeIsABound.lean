@@ -1,5 +1,7 @@
 import CclFormal.Coalesce
 import CclFormal.SubtypeCheckDecidesSubtyping
+import CclFormal.SubtypingIsTransitive
+import CclFormal.UnderFactsIsEquivalent
 
 /-!
 # The materialized merge is a bound of both operands
@@ -22,61 +24,107 @@ in the polarity's direction. Otherwise return true without asserting materializa
 def MergeIsBoundAt (pol : Bool) (a b : CompactTy) : Bool :=
   match coalesce pol a, coalesce pol b, coalesce pol (merge pol a b) with
   | .ok (some ta), .ok (some tb), .ok (some tm) =>
-      if pol then subtypeCheck freeAsk ta tm && subtypeCheck freeAsk tb tm
-      else subtypeCheck freeAsk tm ta && subtypeCheck freeAsk tm tb
+      if pol then subtypeCheck freeAsk [] ta tm && subtypeCheck freeAsk [] tb tm
+      else subtypeCheck freeAsk [] tm ta && subtypeCheck freeAsk [] tm tb
   | _, _, _ => true
 
 /-! ## Concrete positions
 
-`concrete` combines `wellFormed` and recursive kind resolution. An `unknown` kind defaults
-to compute but can merge to data, so separately defaulted operand types need not describe
-the combined position.
+`concreteAt pol` combines `wellFormed` and recursive kind resolution, at the polarity coalesce reads
+the position at. An `unknown` kind defaults to compute but can merge to data, so separately
+defaulted operand types need not describe the combined position. A function slot materializes from
+two positions coalesce builds from its operands, the merged domain at the flipped polarity and the
+merged codomain (`opsDomain`, `opsCodomain`), so it is concrete where those two are.
 -/
+
+/-- A record slot's map is shallower than its position. -/
+theorem mapDepth_lt_record {a : List Atom} {m : List (FieldKey × CompactTy)}
+    {L : List (List Predicate)} {v : Option (List (FieldKey × CompactTy))}
+    {f : Option (KindMerge × MergeTree (CompactTy × CompactTy))} {c : Option (List Predicate)}
+    {wd : Option TupleWidth} : mapDepth m < depth (.mk a (some (m, L)) v f c wd) := by
+  have h : optRecDepth (some (m, L)) ≤
+      Nat.max (optRecDepth (some (m, L))) (Nat.max (optMapDepth v) (optFnDepth f)) :=
+    Nat.le_max_left _ _
+  rw [depth]
+  simp only [optRecDepth] at h ⊢
+  omega
+
+/-- A variant slot's map is shallower than its position. -/
+theorem mapDepth_lt_variant {a : List Atom} {m : List (FieldKey × CompactTy)}
+    {r : Option (List (FieldKey × CompactTy) × List (List Predicate))}
+    {f : Option (KindMerge × MergeTree (CompactTy × CompactTy))} {c : Option (List Predicate)}
+    {wd : Option TupleWidth} : mapDepth m < depth (.mk a r (some m) f c wd) := by
+  have h : optMapDepth (some m) ≤
+      Nat.max (optRecDepth r) (Nat.max (optMapDepth (some m)) (optFnDepth f)) :=
+    Nat.le_trans (Nat.le_max_left _ _) (Nat.le_max_right _ _)
+  rw [depth]
+  simp only [optMapDepth] at h ⊢
+  omega
+
+/-- A payload a map resolves is no deeper than the map. -/
+theorem depth_le_mapDepth_of_lookup {m : List (FieldKey × CompactTy)} {k : FieldKey}
+    {v : CompactTy} (h : m.lookup k = some v) : depth v ≤ mapDepth m :=
+  le_mapDepth (p := (k, v)) (mem_of_lookup h)
+
+/-- A worklist step: a payload no deeper than its map comes before the map's remaining worklist. -/
+theorem worklist_lt {d n len : Nat} (h : d ≤ n) :
+    Prod.Lex (· < ·) (· < ·) (d, 0) (n, len + 1) := by
+  rcases Nat.lt_or_ge d n with hlt | hge
+  · exact Prod.Lex.left _ _ hlt
+  · obtain rfl : d = n := by omega
+    exact Prod.Lex.right _ (Nat.succ_pos _)
 
 mutual
 
-def kindResolved : CompactTy → Bool
+/-- Every function slot has a resolved kind, and the merged domain and codomain it materializes from
+are concrete at the polarities coalesce reads them at. -/
+def kindResolvedAt (pol : Bool) : CompactTy → Bool
   | .mk _ r v f _ _ =>
     (match r with
      | none => true
-     | some (m, _) => kindResolvedKeys m (m.map Prod.fst))
+     | some (m, _) => kindResolvedKeys pol m (m.map Prod.fst))
       && (match v with
           | none => true
-          | some m => kindResolvedKeys m (m.map Prod.fst))
+          | some m => kindResolvedKeys pol m (m.map Prod.fst))
       && (match f with
           | none => true
-          | some (k, d, cod) =>
-            (k == .data || k == .compute) && kindResolved d && kindResolved cod)
-termination_by t => (sizeOf t, 0)
+          | some (k, t) =>
+            (k == .data || k == .compute)
+              && wellFormed (opsDomain (!pol) t) && kindResolvedAt (!pol) (opsDomain (!pol) t)
+              && wellFormed (opsCodomain pol k t) && kindResolvedAt pol (opsCodomain pol k t))
+termination_by t => (depth t, 0)
+decreasing_by
+  all_goals first
+    | exact Prod.Lex.left _ _ mapDepth_lt_record
+    | exact Prod.Lex.left _ _ mapDepth_lt_variant
+    | exact Prod.Lex.left _ _ (depth_opsDomain_lt _)
+    | exact Prod.Lex.left _ _ (depth_opsCodomain_lt _ _)
 
-/-- All payloads of a map are `kindResolved` (worklist form, as `wellFormedKeys`). -/
-def kindResolvedKeys (m : List (FieldKey × CompactTy)) : List FieldKey → Bool
+/-- All payloads of a map are `kindResolvedAt` (worklist form, as `wellFormedKeys`). -/
+def kindResolvedKeys (pol : Bool) (m : List (FieldKey × CompactTy)) : List FieldKey → Bool
   | [] => true
   | k :: ks =>
     (match h : m.lookup k with
-     | some v => kindResolved v
+     | some v => kindResolvedAt pol v
      | none => true)
-      && kindResolvedKeys m ks
-termination_by ks => (sizeOf m, ks.length)
+      && kindResolvedKeys pol m ks
+termination_by ks => (mapDepth m, ks.length)
 decreasing_by
-  · have := lookup_sizeOf h
-    apply Prod.Lex.left
-    omega
-  · apply Prod.Lex.right
-    simp
+  · exact worklist_lt (depth_le_mapDepth_of_lookup h)
+  · exact Prod.Lex.right _ (by simp)
 
 end
 
-/-- A *concrete position*: the input-bound invariant, plus a kind at every
-function slot that is neither `unknown` nor `conflict`. The compact-form analogue of a concrete
-`Ty`, and what `merge_is_a_bound` assumes of one
-position. -/
-def concrete (t : CompactTy) : Bool := wellFormed t && kindResolved t
+/-- A *concrete position* at polarity `pol`: the input-bound invariant, plus a kind at every
+function slot that is neither `unknown` nor `conflict`, read through the positions coalesce
+materializes at that polarity. The compact-form analogue of a concrete `Ty`, and what
+`merge_is_a_bound` assumes of one position. -/
+def concreteAt (pol : Bool) (t : CompactTy) : Bool := wellFormed t && kindResolvedAt pol t
 
 /-- Pointwise reading of `kindResolvedKeys`, as `wfKeys_iff`. -/
-theorem kindResolvedKeys_iff {m : List (FieldKey × CompactTy)} {ks : List FieldKey} :
-    kindResolvedKeys m ks = true ↔
-      ∀ k ∈ ks, ∀ v, m.lookup k = some v → kindResolved v = true := by
+theorem kindResolvedKeys_iff {pol : Bool} {m : List (FieldKey × CompactTy)} {ks : List FieldKey} :
+    kindResolvedKeys pol m ks = true ↔
+      ∀ k ∈ ks, ∀ v, m.lookup k = some v → kindResolvedAt pol v = true := by
   induction ks with
   | nil => simp [kindResolvedKeys]
   | cons k ks ih =>
@@ -101,7 +149,8 @@ proved separately, not by reflecting subtyping into absorption. -/
 def CoalesceMonotoneAt (pol : Bool) (a b : CompactTy) : Bool :=
   if equiv (merge pol a b) b then
     match coalesce pol a, coalesce pol b with
-    | .ok (some ta), .ok (some tb) => if pol then subtypeCheck freeAsk ta tb else subtypeCheck freeAsk tb ta
+    | .ok (some ta), .ok (some tb) =>
+        if pol then subtypeCheck freeAsk [] ta tb else subtypeCheck freeAsk [] tb ta
     | _, _ => true
   else true
 
@@ -144,7 +193,7 @@ theorem coalesce_variant_only (pol : Bool) (m : List (FieldKey × CompactTy))
     simp [combine]
     rfl
 
-theorem coalesce_fun_only (pol : Bool) (g : KindMerge × CompactTy × CompactTy)
+theorem coalesce_fun_only (pol : Bool) (g : KindMerge × MergeTree (CompactTy × CompactTy))
     (c : Option (List Predicate)) :
     coalesce pol (.mk [] none none (some g) c wd) =
       (do
@@ -179,11 +228,14 @@ theorem coalesce_atoms (pol : Bool) (as : List Atom) (c : Option (List Predicate
 
 /-! ## The relation the proof carries
 
-`Subtyping T x y` reads the values of `x` at the root. A product's positions and fields are read at
-their paths, so the proof carries the semantic part at every path (`Theory.WithinAt`): a
-component's relation, read at its path, is part of its product's. `BelowIn` is the structural part
-and the semantic part at every path; at the root it is `Subtyping` (`BelowIn.subtyping`). The proof
-holds in every theory `T`.
+`Subtyping T [] x y` reads the values of `x` at the root. A product's positions and fields are read
+at their paths, so the proof carries the semantic part at every path (`Theory.WithinAt`): a
+component's relation, read at its path, is part of its product's. A position's binder references
+read the earlier positions, so a tuple reads its position's relation at the point reread through
+the position's telescope (`Loc.telescope`). The structural part holds in every context and at every
+mode, because a part of a product is judged in its product's context (`positionContext`). `BelowIn`
+is the structural part and the semantic part at every path; in any context it is `Subtyping`
+(`BelowIn.subtyping`). The proof holds in every theory `T`.
 -/
 
 /-- Every point in `x`'s leaves at `π` satisfying `x`'s lifted refinements there is in `y`'s leaves
@@ -194,11 +246,21 @@ def _root_.CclFormal.Theory.WithinAt (T : Theory) (π : Path) (x y : Ty) : Prop 
     (∀ e ∈ y.leaves π, T.inLeaf p e.1 e.2) ∧
       Predicate.allHold (T.atom p) (y.liftedRefinements π) = true
 
-/-- `x` is structurally below `y`, and within it at every path. -/
-def BelowIn (T : Theory) (x y : Ty) : Prop := StructurallyBelow T x y ∧ ∀ π, T.WithinAt π x y
+/-- `x` is structurally below `y` in every context and at every mode, and within it at every
+path. -/
+def BelowIn (T : Theory) (x y : Ty) : Prop :=
+  (∀ Δ m, StructurallyBelow T Δ m x y) ∧ ∀ π, T.WithinAt π x y
 
-theorem BelowIn.subtyping {T : Theory} {x y : Ty} (h : BelowIn T x y) : Subtyping T x y :=
-  ⟨h.1, h.2 []⟩
+/-- At the root, a relation at every path is `Theory.Within` in any context. -/
+theorem _root_.CclFormal.Theory.WithinAt.within {T : Theory} {Δ : List Binder} {x y : Ty}
+    (h : T.WithinAt [] x y) : T.Within Δ x y := by
+  refine Theory.Within.of_nil fun p _ hx hxr => ?_
+  rw [Ty.refinementsIn_nil] at hxr ⊢
+  exact h p hx hxr
+
+theorem BelowIn.subtyping {T : Theory} {Δ : List Binder} {x y : Ty} (h : BelowIn T x y) :
+    Subtyping T Δ x y :=
+  ⟨h.1 Δ none, (h.2 []).within⟩
 
 /-- The polarity's direction: the lower operand's type below the upper's at a positive position,
 above it at a negative one. -/
@@ -206,9 +268,9 @@ def Bounded (T : Theory) (pol : Bool) (x y : Ty) : Prop :=
   if pol then BelowIn T x y else BelowIn T y x
 
 /-- A structural relation the product rules build: closed under the tuple and record rules, and
-passing over refinement layers. `StructurallyBelow T` is one; `ShapeBelow`, which compares the trees
-alone, is another. The product lemmas below are stated over any such relation, so the bound and the
-semantic part alone share them. -/
+under attaching refinement layers to unrefined sides. `StructurallyBelow T` in every context and at
+every mode is one; `ShapeBelow`, which compares the trees alone, is another. The product lemmas
+below are stated over any such relation, so the bound and the semantic part alone share them. -/
 structure ProductRel (S : Ty → Ty → Prop) : Prop where
   tuple : ∀ {a b : List Ty}, a.length = b.length →
     (∀ (i : Nat) t0 t1, a[i]? = some t0 → b[i]? = some t1 → S t0 t1) → S (.tuple a) (.tuple b)
@@ -221,18 +283,71 @@ structure ProductRel (S : Ty → Ty → Prop) : Prop where
   record : ∀ {a b : List (String × Ty)},
     (∀ n t1, (n, t1) ∈ b → (lookupBy a n).isSome) →
     (∀ n t0 t1, (n, t1) ∈ b → lookupBy a n = some t0 → S t0 t1) → S (.record a) (.record b)
-  peel_iff : ∀ {x y : Ty}, S x y ↔ S x.peel.1 y.peel.1
+  attach : ∀ {x y : Ty}, x.isRefined = false → y.isRefined = false → S x y →
+    ∀ P Q, S (attachRefinements x P) (attachRefinements y Q)
 
-/-- `x` is below `y` by `S`, and within it at every path. `BelowIn T` is `BelowBy
-(StructurallyBelow T) T`. -/
+/-- `x` is below `y` by `S`, and within it at every path. `BelowIn T` is `BelowBy` the structural
+part in every context and at every mode. -/
 def BelowBy (S : Ty → Ty → Prop) (T : Theory) (x y : Ty) : Prop := S x y ∧ ∀ π, T.WithinAt π x y
 
 /-- `BelowBy` in the polarity's direction. -/
 def BoundedBy (S : Ty → Ty → Prop) (T : Theory) (pol : Bool) (x y : Ty) : Prop :=
   if pol then BelowBy S T x y else BelowBy S T y x
 
-theorem structurallyBelow_productRel (T : Theory) : ProductRel (StructurallyBelow T) :=
-  ⟨.tuple, .tupleOpen, .openTuple, .record, StructurallyBelow.peel_iff⟩
+/-- A type with refinements attached is within the type. -/
+theorem _root_.CclFormal.Theory.within_attach_left {T : Theory} {Δ : List Binder} {t : Ty}
+    (ht : t.isRefined = false) (c : Option (List Predicate)) :
+    T.Within Δ (attachRefinements t c) t := by
+  intro p _ hb hr
+  refine ⟨fun e he => hb e (by rw [leaves_attachRefinements]; exact he), ?_⟩
+  rw [Ty.refinementsIn, liftedRefinements_attachRefinements [] ht, List.map_append,
+    Predicate.allHold_append, Bool.and_eq_true] at hr
+  exact hr.2
+
+/-- Refinements attached to the sides of a structural edge between unrefined types keep it: a
+product's parts are judged with the lhs as their root, and the attached lhs is within it. -/
+theorem _root_.CclFormal.StructurallyBelow.attach {T : Theory} {Δ : List Binder}
+    {m : Option Path} {x y : Ty} (hx : x.isRefined = false) (hy : y.isRefined = false)
+    (h : StructurallyBelow T Δ m x y) (P Q : Option (List Predicate)) :
+    StructurallyBelow T Δ m (attachRefinements x P) (attachRefinements y Q) := by
+  have hpx := peel_attachRefinements hx P
+  have hpy := peel_attachRefinements hy Q
+  have ex : x.peel.1 = x := by rw [Ty.peel_of_not_refined hx]
+  have ey : y.peel.1 = y := by rw [Ty.peel_of_not_refined hy]
+  have hw : m = none → T.Within Δ (attachRefinements x P) x :=
+    fun _ => Theory.within_attach_left hx P
+  cases hxp : x.isProduct
+  · have hyp : y.isProduct = false := by
+      have := h.isProduct_peel
+      rw [ex, ey, hxp] at this
+      exact this.symm
+    exact .of_peel_left (by rw [hpx]; exact hxp)
+      (.of_peel_right (by rw [hpy]; exact hyp) (by rw [hpx, hpy]; exact h))
+  · cases h with
+    | tuple hx' hy' hlen hpt =>
+        exact .tuple (hpx.trans (ex.symm.trans hx')) (hpy.trans (ey.symm.trans hy')) hlen
+          fun i t0 t1 h0 h1 => StructurallyBelow.narrow_position hw i (hpt i t0 t1 h0 h1)
+    | tupleOpen hx' hy' hlen hpt =>
+        exact .tupleOpen (hpx.trans (ex.symm.trans hx')) (hpy.trans (ey.symm.trans hy')) hlen
+          fun i t0 t1 h0 h1 => StructurallyBelow.narrow_position hw i (hpt i t0 t1 h0 h1)
+    | openTuple hx' hy' hlen hpt =>
+        exact .openTuple (hpx.trans (ex.symm.trans hx')) (hpy.trans (ey.symm.trans hy')) hlen
+          fun i t0 t1 h0 h1 => StructurallyBelow.narrow_position hw i (hpt i t0 t1 h0 h1)
+    | record hx' hy' hsome hpt =>
+        exact .record (hpx.trans (ex.symm.trans hx')) (hpy.trans (ey.symm.trans hy')) hsome
+          fun n t0 t1 hm hl => StructurallyBelow.narrow_parts hw (hpt n t0 t1 hm hl)
+    | refinedL => simp [Ty.isRefined] at hx
+    | refinedR => simp [Ty.isRefined] at hy
+    | chain ha => cases x <;> simp_all [inIntChain, Ty.isProduct]
+    | _ => simp [Ty.isProduct] at hxp
+
+theorem structurallyBelow_productRel (T : Theory) :
+    ProductRel (fun x y => ∀ Δ m, StructurallyBelow T Δ m x y) :=
+  ⟨fun hlen h _ _ => .tuple rfl rfl hlen fun i t0 t1 h0 h1 => h i t0 t1 h0 h1 _ _,
+    fun hlen h _ _ => .tupleOpen rfl rfl hlen fun i t0 t1 h0 h1 => h i t0 t1 h0 h1 _ _,
+    fun hlen h _ _ => .openTuple rfl rfl hlen fun i t0 t1 h0 h1 => h i t0 t1 h0 h1 _ _,
+    fun hsome h _ _ => .record rfl rfl hsome fun n t0 t1 hm hl => h n t0 t1 hm hl _ _,
+    fun hx hy h P Q Δ m => (h Δ m).attach hx hy P Q⟩
 
 /-- The trees of two types compared without their frames: the widths and keys of products and the
 kinds of their leaves, which is what a theory reads through paths. A function and a variant are
@@ -290,13 +405,13 @@ theorem ShapeBelow.peel {x y : Ty} (h : ShapeBelow x y) : ShapeBelow x.peel.1 y.
   | record h1 h2 => exact .record h1 h2
 
 theorem shapeBelow_productRel : ProductRel ShapeBelow :=
-  ⟨.tuple, .tupleOpen, .openTuple, .record,
-    ⟨ShapeBelow.peel, fun h => .of_peel_left (.of_peel_right h)⟩⟩
+  ⟨.tuple, .tupleOpen, .openTuple, .record, fun hx hy h P Q =>
+    .of_peel_left (.of_peel_right (by
+      rw [peel_attachRefinements hx, peel_attachRefinements hy]; exact h))⟩
 
 /-- A structural edge relates the trees: its frames are what `ShapeBelow` leaves out. -/
-theorem _root_.CclFormal.StructurallyBelow.toShape {T : Theory} {x y : Ty}
-    (h : StructurallyBelow T x y) :
-    ShapeBelow x y := by
+theorem _root_.CclFormal.StructurallyBelow.toShape {T : Theory} {Δ : List Binder}
+    {m : Option Path} {x y : Ty} (h : StructurallyBelow T Δ m x y) : ShapeBelow x y := by
   induction h with
   | base b => exact .base b
   | chain ha hb => exact .chain ha hb
@@ -304,16 +419,20 @@ theorem _root_.CclFormal.StructurallyBelow.toShape {T : Theory} {x y : Ty}
   | txn => exact .txn
   | fnCompute => exact .fn
   | fnData => exact .fn
-  | tuple hlen _ ih => exact .tuple hlen ih
-  | tupleOpen hlen _ ih => exact .tupleOpen hlen ih
-  | openTuple hlen _ ih => exact .openTuple hlen ih
-  | record hsome _ ih => exact .record hsome ih
+  | tuple hx hy hlen _ ih =>
+      exact .of_peel_left (.of_peel_right (by rw [hx, hy]; exact .tuple hlen ih))
+  | tupleOpen hx hy hlen _ ih =>
+      exact .of_peel_left (.of_peel_right (by rw [hx, hy]; exact .tupleOpen hlen ih))
+  | openTuple hx hy hlen _ ih =>
+      exact .of_peel_left (.of_peel_right (by rw [hx, hy]; exact .openTuple hlen ih))
+  | record hx hy hsome _ ih =>
+      exact .of_peel_left (.of_peel_right (by rw [hx, hy]; exact .record hsome ih))
   | variant => exact .variant
-  | refinedL _ ih => exact .refinedL ih
-  | refinedR _ ih => exact .refinedR ih
+  | refinedL _ _ ih => exact .refinedL ih
+  | refinedR _ _ ih => exact .refinedR ih
 
 theorem BelowIn.toShape {T : Theory} {x y : Ty} (h : BelowIn T x y) : BelowBy ShapeBelow T x y :=
-  ⟨h.1.toShape, h.2⟩
+  ⟨(h.1 [] none).toShape, h.2⟩
 
 /-- A relation every leaf and lifted refinement of `y` reads from a related part of `x`: the part
 `x'` at `σ` holds some of `x`'s leaves and lifted refinements, and the part `y'` of `y` it is
@@ -342,28 +461,6 @@ theorem Theory.withinAt_of_parts {T : Theory} {π : Path} {x y : Ty}
     exact (hpart x' y' σ hl hq hw).1 e he'
   · obtain ⟨σ, x', y', hl, hq', hw, hqy⟩ := hparts (.inr q) hq
     exact (Predicate.allHold_iff _ _).mp (hpart x' y' σ hl hq' hw).2 q hqy
-
-theorem leaves_attachRefinements (π : Path) (t : Ty) :
-    (c : Option (List Predicate)) → (attachRefinements t c).leaves π = t.leaves π
-  | none => rfl
-  | some [] => rfl
-  | some (_ :: _) => by cases t <;> simp [attachRefinements, Ty.leaves]
-
-theorem liftedRefinements_attachRefinements (π : Path) {t : Ty} (ht : t.isRefined = false) :
-    (c : Option (List Predicate)) →
-      (attachRefinements t c).liftedRefinements π =
-        (c.getD []).map (·.lift π) ++ t.liftedRefinements π
-  | none => by simp [attachRefinements]
-  | some [] => by simp [attachRefinements]
-  | some (q :: qs) => by
-    cases t <;> simp_all [attachRefinements, Ty.liftedRefinements, Ty.isRefined]
-
-theorem peel_attachRefinements {t : Ty} (ht : t.isRefined = false) :
-    (c : Option (List Predicate)) → (attachRefinements t c).peel.1 = t
-  | none => by simp [attachRefinements, Ty.peel_of_not_refined ht]
-  | some [] => by simp [attachRefinements, Ty.peel_of_not_refined ht]
-  | some (q :: qs) => by
-    cases t <;> simp_all [attachRefinements, Ty.peel, Ty.isRefined]
 
 /-- Two layers of refinements on an unrefined type are one layer holding both. -/
 theorem attachRefinements_attachRefinements {t : Ty} (ht : t.isRefined = false)
@@ -400,9 +497,7 @@ theorem BelowBy.attach {S : Ty → Ty → Prop} (hS : ProductRel S) {T : Theory}
       Predicate.allHold (readAtPath T p π) (P.getD []) = true →
       Predicate.allHold (readAtPath T p π) (Q.getD []) = true) :
     BelowBy S T (attachRefinements x P) (attachRefinements y Q) := by
-  refine ⟨hS.peel_iff.mpr ?_, fun π p hleaf hlift => ?_⟩
-  · rw [peel_attachRefinements hx, peel_attachRefinements hy]
-    exact h.1
+  refine ⟨hS.attach hx hy h.1 P Q, fun π p hleaf hlift => ?_⟩
   · rw [leaves_attachRefinements] at hleaf
     rw [liftedRefinements_attachRefinements π hx, Predicate.allHold_append,
       allHold_lifted, Bool.and_eq_true] at hlift
@@ -460,7 +555,7 @@ theorem Ty.hasPath_record (fs : List (String × Ty)) (n : String) (σ : Path) :
   split <;> simp_all
 
 /-- Of a tuple's positions, the path into one the other lists. -/
-theorem hasPath_seq {T : Theory} {a b : List Ty} (hlen : b.length ≤ a.length)
+theorem hasPath_seq {a b : List Ty} (hlen : b.length ≤ a.length)
     (ih : ∀ (i : Nat) t0 t1, a[i]? = some t0 → b[i]? = some t1 →
       ∀ σ, t1.hasPath σ = true → t0.hasPath σ = true)
     (i : Nat) (σ : Path) :
@@ -478,9 +573,9 @@ theorem hasPath_seq {T : Theory} {a b : List Ty} (hlen : b.length ≤ a.length)
   rw [ha]
   exact ih i _ t1 ha hb σ h
 
-/-- A type structurally below another has every path the other has: a product below another has
-its positions and fields, and every other type has only the root. -/
-theorem Ty.hasPath_of_structurallyBelow {T : Theory} {x y : Ty} (h : StructurallyBelow T x y) :
+/-- A type below another in the trees alone has every path the other has: a product below another
+has its positions and fields, and every other type has only the root. -/
+theorem Ty.hasPath_of_shapeBelow {x y : Ty} (h : ShapeBelow x y) :
     ∀ σ, y.hasPath σ = true → x.hasPath σ = true := by
   induction h with
   | @chain a b hx hy =>
@@ -496,7 +591,7 @@ theorem Ty.hasPath_of_structurallyBelow {T : Theory} {x y : Ty} (h : Structurall
     · exact Ty.hasPath_nil _
     rcases k with i | n
     · rw [Ty.hasPath_tuple] at hσ ⊢
-      exact hasPath_seq (T := T) (by omega) ih i σ hσ
+      exact hasPath_seq (by omega) ih i σ hσ
     · simp [Ty.hasPath] at hσ
   | tupleOpen hlen _ ih =>
     intro σ hσ
@@ -505,7 +600,7 @@ theorem Ty.hasPath_of_structurallyBelow {T : Theory} {x y : Ty} (h : Structurall
     rcases k with i | n
     · rw [Ty.hasPath_openTuple] at hσ
       rw [Ty.hasPath_tuple]
-      exact hasPath_seq (T := T) hlen ih i σ hσ
+      exact hasPath_seq hlen ih i σ hσ
     · simp [Ty.hasPath] at hσ
   | openTuple hlen _ ih =>
     intro σ hσ
@@ -513,7 +608,7 @@ theorem Ty.hasPath_of_structurallyBelow {T : Theory} {x y : Ty} (h : Structurall
     · exact Ty.hasPath_nil _
     rcases k with i | n
     · rw [Ty.hasPath_openTuple] at hσ ⊢
-      exact hasPath_seq (T := T) hlen ih i σ hσ
+      exact hasPath_seq hlen ih i σ hσ
     · simp [Ty.hasPath] at hσ
   | @record a b hkeys _ ih =>
     intro σ hσ
@@ -541,67 +636,11 @@ theorem Ty.hasPath_of_structurallyBelow {T : Theory} {x y : Ty} (h : Structurall
     intro σ hσ
     cases σ <;> simp_all [Ty.hasPath]
 
-/-- The same of the trees alone. -/
-theorem Ty.hasPath_of_shapeBelow {x y : Ty} (h : ShapeBelow x y) :
-    ∀ σ, y.hasPath σ = true → x.hasPath σ = true := by
-  induction h with
-  | @chain a b hx hy =>
-    intro σ hσ
-    cases σ with
-    | nil => exact Ty.hasPath_nil _
-    | cons k σ =>
-      exfalso
-      cases b <;> simp_all [inIntChain, Ty.hasPath]
-  | tuple hlen _ ih =>
-    intro σ hσ
-    rcases σ with _ | ⟨k, σ⟩
-    · exact Ty.hasPath_nil _
-    rcases k with i | n
-    · rw [Ty.hasPath_tuple] at hσ ⊢
-      exact hasPath_seq (T := Theory.free) (by omega) ih i σ hσ
-    · simp [Ty.hasPath] at hσ
-  | tupleOpen hlen _ ih =>
-    intro σ hσ
-    rcases σ with _ | ⟨k, σ⟩
-    · exact Ty.hasPath_nil _
-    rcases k with i | n
-    · rw [Ty.hasPath_openTuple] at hσ
-      rw [Ty.hasPath_tuple]
-      exact hasPath_seq (T := Theory.free) hlen ih i σ hσ
-    · simp [Ty.hasPath] at hσ
-  | openTuple hlen _ ih =>
-    intro σ hσ
-    rcases σ with _ | ⟨k, σ⟩
-    · exact Ty.hasPath_nil _
-    rcases k with i | n
-    · rw [Ty.hasPath_openTuple] at hσ ⊢
-      exact hasPath_seq (T := Theory.free) hlen ih i σ hσ
-    · simp [Ty.hasPath] at hσ
-  | @record a b hkeys _ ih =>
-    intro σ hσ
-    rcases σ with _ | ⟨k, σ⟩
-    · exact Ty.hasPath_nil _
-    rcases k with i | n
-    · simp [Ty.hasPath] at hσ
-    · rw [Ty.hasPath_record] at hσ ⊢
-      rcases hb : lookupBy b n with _ | t1
-      · rw [hb] at hσ; cases hσ
-      rw [hb] at hσ
-      have hmem := lookupBy_mem hb
-      obtain ⟨t0, ht0⟩ := Option.isSome_iff_exists.mp (hkeys n t1 hmem)
-      rw [ht0]
-      exact ih n t0 t1 hmem ht0 σ hσ
-  | refinedL _ ih =>
-    intro σ hσ
-    rw [Ty.hasPath_refined]
-    exact ih σ hσ
-  | refinedR _ ih =>
-    intro σ hσ
-    rw [Ty.hasPath_refined] at hσ
-    exact ih σ hσ
-  | _ =>
-    intro σ hσ
-    cases σ <;> simp_all [Ty.hasPath]
+/-- The same of a structural edge, which relates the trees. -/
+theorem Ty.hasPath_of_structurallyBelow {T : Theory} {Δ : List Binder} {m : Option Path}
+    {x y : Ty} (h : StructurallyBelow T Δ m x y) :
+    ∀ σ, y.hasPath σ = true → x.hasPath σ = true :=
+  Ty.hasPath_of_shapeBelow h.toShape
 
 /-- A point in a type's leaves at `π` satisfies the bounds of its range leaves, read at `π`. -/
 theorem allHold_leafBounds {T : Theory} {p : T.Point} {π : Path} {t : Ty}
@@ -664,7 +703,7 @@ theorem rankBound_readAtPath {T : Theory} {p : T.Point} {π : Path} {α : Atom} 
 /-- Two function types relate at every path wherever they relate structurally: a function is a
 leaf the theory does not read. -/
 theorem belowIn_fn {T : Theory} {n0 n1 : Option String} {k0 k1 : FunKind} {d0 c0 d1 c1 : Ty}
-    (h : StructurallyBelow T (.fn n0 k0 d0 c0) (.fn n1 k1 d1 c1)) :
+    (h : ∀ Δ m, StructurallyBelow T Δ m (.fn n0 k0 d0 c0) (.fn n1 k1 d1 c1)) :
     BelowIn T (.fn n0 k0 d0 c0) (.fn n1 k1 d1 c1) := by
   refine ⟨h, fun π p _ _ => ⟨fun e he => ?_, by simp [Ty.liftedRefinements, Predicate.allHold]⟩⟩
   simp only [Ty.leaves, List.mem_singleton] at he
@@ -922,18 +961,18 @@ theorem belowIn_of_intChainLe {T : Theory} {x y : Ty} (h : intChainLe x y = true
   unfold intChainLe at h
   split at h
   · rename_i a b
-    refine ⟨.chain rfl rfl, fun π p hl _ => ?_⟩
+    refine ⟨fun _ _ => .chain rfl rfl, fun π p hl _ => ?_⟩
     simp only [Ty.leaves, List.mem_singleton, forall_eq, Ty.liftedRefinements] at hl ⊢
     exact ⟨T.below_mono hl (by simpa using h), rfl⟩
-  · refine ⟨.chain rfl rfl, fun π p hl _ => ?_⟩
+  · refine ⟨fun _ _ => .chain rfl rfl, fun π p hl _ => ?_⟩
     simp only [Ty.leaves, List.mem_singleton, forall_eq, Ty.liftedRefinements] at hl ⊢
     exact ⟨T.below_int hl, rfl⟩
-  · exact ⟨.base .int, fun π => withinAt_refl π _⟩
+  · exact ⟨fun _ _ => .base .int, fun π => withinAt_refl π _⟩
   · cases h
 
 /-- An atom's type is below itself. -/
 theorem belowIn_atomTy_refl (T : Theory) (α : Atom) : BelowIn T (atomTy α) (atomTy α) := by
-  refine ⟨?_, fun π => withinAt_refl π _⟩
+  refine ⟨fun _ _ => ?_, fun π => withinAt_refl π _⟩
   rcases α with (b | n | s | _)
   · exact .base b
   · exact .chain rfl rfl
@@ -1038,7 +1077,7 @@ monotonicity lemma be about a single slot. -/
 theorem coalesce_shape (pol : Bool) {as : List Atom}
     {r : Option (List (FieldKey × CompactTy) × List (List Predicate))}
     {v : Option (List (FieldKey × CompactTy))}
-      {f : Option (KindMerge × CompactTy × CompactTy)}
+      {f : Option (KindMerge × MergeTree (CompactTy × CompactTy))}
     {c : Option (List Predicate)} {ty : Ty}
     (h : coalesce pol (.mk as r v f c wd) = .ok (some ty)) :
     (as ≠ [] ∧ r = none ∧ v = none ∧ f = none) ∨
@@ -1101,17 +1140,32 @@ def DataAgree (pol : Bool) : CompactTy → CompactTy → Bool
           | some m₁, some m₂ => DataAgreeKeys pol m₁ m₂ (m₁.map Prod.fst)
           | _, _ => true)
       && (match f₁, f₂ with
-          | some (k₁, d₁, cod₁), some (_, d₂, cod₂) =>
+          | some (k₁, t₁), some (k₂, t₂) =>
             -- **At both polarities**, because the domain merges contravariantly at both:
             -- a positive merge meets the domains too, so the evidence that two `data`
             -- domains disagreed is erased either way.
-            (if k₁ == KindMerge.data then equiv d₁ d₂ else true)
+            (if k₁ == KindMerge.data then equiv (opsDomain (!pol) t₁) (opsDomain (!pol) t₂)
+              else true)
               -- Both orders, because the function case reads its hypothesis in
               -- both: a `data` slot needs the domain edge each way.
-              && DataAgree (!pol) d₁ d₂ && DataAgree (!pol) d₂ d₁
-              && DataAgree pol cod₁ cod₂
+              && DataAgree (!pol) (opsDomain (!pol) t₁) (opsDomain (!pol) t₂)
+              && DataAgree (!pol) (opsDomain (!pol) t₂) (opsDomain (!pol) t₁)
+              && DataAgree pol (opsCodomain pol k₁ t₁) (opsCodomain pol k₂ t₂)
           | _, _ => true)
-termination_by a b => (sizeOf a + sizeOf b, 0)
+termination_by a b => (depth a + depth b, 0)
+decreasing_by
+  all_goals first
+    | (apply Prod.Lex.left
+       have := @mapDepth_lt_record
+       have := @mapDepth_lt_variant
+       first
+         | exact Nat.add_lt_add mapDepth_lt_record mapDepth_lt_record
+         | exact Nat.add_lt_add mapDepth_lt_variant mapDepth_lt_variant)
+    | (apply Prod.Lex.left
+       first
+         | exact Nat.add_lt_add (depth_opsDomain_lt _) (depth_opsDomain_lt _)
+         | (rw [Nat.add_comm]; exact Nat.add_lt_add (depth_opsDomain_lt _) (depth_opsDomain_lt _))
+         | exact Nat.add_lt_add (depth_opsCodomain_lt _ _) (depth_opsCodomain_lt _ _))
 
 /-- The condition on the payloads a pair of keyed slots share (worklist form, as
 `wellFormedKeys`). A key only one side carries imposes nothing: the merge cannot move a
@@ -1123,14 +1177,11 @@ def DataAgreeKeys (pol : Bool) (m₁ m₂ : List (FieldKey × CompactTy)) : List
      | some x, some y => DataAgree pol x y
      | _, _ => true)
       && DataAgreeKeys pol m₁ m₂ ks
-termination_by ks => (sizeOf m₁ + sizeOf m₂, ks.length)
+termination_by ks => (mapDepth m₁ + mapDepth m₂, ks.length)
 decreasing_by
-  · have h1 := lookup_sizeOf h₁
-    have h2 := lookup_sizeOf h₂
-    apply Prod.Lex.left
-    omega
-  · apply Prod.Lex.right
-    simp
+  · exact worklist_lt (Nat.add_le_add (depth_le_mapDepth_of_lookup h₁)
+      (depth_le_mapDepth_of_lookup h₂))
+  · exact Prod.Lex.right _ (by simp)
 
 end
 
@@ -1194,7 +1245,7 @@ theorem absorbedBy_variant_absurd {pol : Bool} {as bs : List Atom}
   simp at hvar
 
 theorem absorbedBy_fun_absurd {pol : Bool} {as bs : List Atom}
-    {g : KindMerge × CompactTy × CompactTy}
+    {g : KindMerge × MergeTree (CompactTy × CompactTy)}
     {r v c r' v' c'} (hle : absorbedBy pol (.mk as r v (some g) c wd) (.mk bs r' v' none c' wd')) : False
       := by
   rw [absorbedBy, merge.eq_def, equiv.eq_def] at hle
@@ -1365,7 +1416,8 @@ upper one, its payload below the upper one's. A variant is a leaf the theory rea
 theorem belowIn_variant_of_mem {T : Theory} {a b : List (FieldKey × Ty)}
     (h : ∀ e ∈ a, ∃ u, List.lookup e.1 b = some u ∧ BelowIn T e.2 u) :
     BelowIn T (.variant a) (.variant b) := by
-  refine ⟨.variant (fun k t0 hk => ?_) (fun k t0 t1 hk hl => ?_) (fun k t0 t1 hk hl => ?_),
+  refine ⟨fun Δ m => .variant (fun k t0 hk => ?_) (fun k t0 t1 hk hl => ?_)
+      (fun k t0 t1 hk hl => ?_),
     fun π p _ _ => ⟨fun e he => ?_, by simp [Ty.liftedRefinements, Predicate.allHold]⟩⟩
   · obtain ⟨u, hu, -⟩ := h (k, t0) hk
     simp [lookupBy_eq_lookup, hu]
@@ -1374,13 +1426,13 @@ theorem belowIn_variant_of_mem {T : Theory} {a b : List (FieldKey × Ty)}
     simp only at hu
     rw [hu] at hl
     cases hl
-    exact hb.1
+    exact hb.1 Δ none
   · obtain ⟨u, hu, hb⟩ := h (k, t0) hk
     rw [lookupBy_eq_lookup] at hl
     simp only at hu
     rw [hu] at hl
     cases hl
-    exact hb.2 []
+    exact (hb.2 []).within
   · simp only [Ty.leaves, List.mem_singleton] at he
     subst he
     trivial
@@ -1409,6 +1461,30 @@ theorem byIndex_get {n : Nat} {kvs : List (Nat × Ty)} {us : List Ty}
   refine ⟨by simpa using hlen, fun i y hi hy => ?_⟩
   exact hget i i y (by simp [hi]) hy
 
+/-- Positions related at every path relate the tuples listing them: position `𝑗` of the tuple at `π`
+is read at the point reread through the position's telescope (`holdsAtSeq_cons`), and the
+positions' relation holds at every point. -/
+theorem holdsAtSeq_of_positions {T : Theory} : {um us : List Ty} → us.length ≤ um.length →
+    (∀ (j : Nat) (x y : Ty), um[j]? = some x → us[j]? = some y → ∀ π, T.WithinAt π x y) →
+    ∀ (π : Path) (p : T.Point), HoldsAt T p π (.tuple um) → HoldsAt T p π (.tuple us)
+  | um, us, hlen, hpos, π, p, h => by
+    suffices key : ∀ (um us : List Ty), us.length ≤ um.length →
+        (∀ (j : Nat) (x y : Ty), um[j]? = some x → us[j]? = some y → ∀ π, T.WithinAt π x y) →
+        ∀ (i : Nat), HoldsAtSeq T p π i um → HoldsAtSeq T p π i us from
+      key um us hlen hpos 0 h
+    intro um us
+    induction us generalizing um with
+    | nil => intro _ _ i _; simp [HoldsAtSeq, Ty.leavesSeq, Ty.liftedRefinementsSeq,
+        Predicate.allHold]
+    | cons y us ih =>
+      intro hlen hpos i h
+      rcases um with _ | ⟨x, um⟩
+      · simp at hlen
+      rw [holdsAtSeq_cons] at h ⊢
+      have hw := hpos 0 x y rfl rfl (π ++ [.idx i]) _ h.1.1 h.1.2
+      exact ⟨hw, ih um (by simpa using hlen)
+        (fun j x' y' hx hy => hpos (j + 1) x' y' hx hy) (i + 1) h.2⟩
+
 /-- Two tuples, each closed or open, related position by position: the widths relate
 (`WidthBelow`) and the lower one lists every position the upper one does. -/
 theorem belowBy_tuples {S : Ty → Ty → Prop} (hS : ProductRel S) {T : Theory}
@@ -1420,38 +1496,8 @@ theorem belowBy_tuples {S : Ty → Ty → Prop} (hS : ProductRel S) {T : Theory}
     BelowBy S T tm tsub ∧ tm.isRefined = false ∧ tsub.isRefined = false := by
   have hsb : ∀ (i : Nat) t0 t1, um[i]? = some t0 → us[i]? = some t1 → S t0 t1 :=
     fun i t0 t1 h0 h1 => (hpos i t0 t1 h0 h1).1
-  -- The semantic part: each leaf and lifted refinement of the upper tuple is one of a position,
-  -- and the lower tuple's position there holds the lower's part of it.
-  have hwithin : ∀ π, T.WithinAt π (.tuple um) (.tuple us) := by
-    intro π
-    apply Theory.withinAt_of_parts
-    intro e he
-    have hpart : ∀ (j : Nat) (y : Ty), us[j]? = some y →
-        ∃ x, um[j]? = some x ∧
-          (∀ e' ∈ x.leaves (π ++ [.idx (0 + j)]), e' ∈ (Ty.tuple um).leaves π) ∧
-          (∀ q ∈ x.liftedRefinements (π ++ [.idx (0 + j)]),
-            q ∈ (Ty.tuple um).liftedRefinements π) := by
-      intro j y hy
-      have hj : j < us.length := by
-        rcases Nat.lt_or_ge j us.length with h | h
-        · exact h
-        · rw [List.getElem?_eq_none h] at hy; cases hy
-      obtain ⟨x, hx⟩ : ∃ x, um[j]? = some x :=
-        ⟨um[j]'(by omega), List.getElem?_eq_getElem (by omega)⟩
-      refine ⟨x, hx, fun e' he' => ?_, fun q hq => ?_⟩
-      · simp only [Ty.leaves]
-        exact Ty.mem_leavesSeq.mpr ⟨j, x, hx, he'⟩
-      · simp only [Ty.liftedRefinements]
-        exact Ty.mem_liftedRefinementsSeq.mpr ⟨j, x, hx, hq⟩
-    rcases e with e | q
-    · simp only [Ty.leaves] at he
-      obtain ⟨j, y, hy, hey⟩ := Ty.mem_leavesSeq.mp he
-      obtain ⟨x, hx, hl, hq⟩ := hpart j y hy
-      exact ⟨_, x, y, hl, hq, (hpos j x y hx hy).2 _, hey⟩
-    · simp only [Ty.liftedRefinements] at he
-      obtain ⟨j, y, hy, hqy⟩ := Ty.mem_liftedRefinementsSeq.mp he
-      obtain ⟨x, hx, hl, hq⟩ := hpart j y hy
-      exact ⟨_, x, y, hl, hq, (hpos j x y hx hy).2 _, hqy⟩
+  have hwithin : ∀ π, T.WithinAt π (.tuple um) (.tuple us) := fun π p hl hr =>
+    holdsAtSeq_of_positions hlen (fun j x y hx hy => (hpos j x y hx hy).2) π p ⟨hl, hr⟩
   -- An open tuple reads its positions as a closed one does.
   have hopen : ∀ (xs : List Ty) (π : Path),
       (Ty.openTuple xs).leaves π = (Ty.tuple xs).leaves π ∧
@@ -1801,7 +1847,8 @@ theorem coalesce_monotone_record (T : Theory) (pol : Bool) {m₁ m₂ : List (Fi
     (ha : coalesce pol (.mk [] (some (m₁, L₁)) none none ca wda) = .ok (some ta))
     (hb : coalesce pol (.mk [] (some (m₂, L₂)) none none cb wdb) = .ok (some tb)) :
     Bounded T pol ta tb :=
-  coalesce_monotone_record_by (structurallyBelow_productRel T) Ty.hasPath_of_structurallyBelow T pol
+  coalesce_monotone_record_by (structurallyBelow_productRel T)
+    (fun h => Ty.hasPath_of_structurallyBelow (h [] none)) T pol
     hwa hwb ih hle ha hb
 
 /-- The variant case of `CoalesceMonotoneAt`, taking the payloads' monotonicity as `ih`. A
@@ -1861,7 +1908,7 @@ theorem coalesce_monotone_variant (T : Theory) (pol : Bool) {m₁ m₂ : List (F
 
 /-- `Bounded` in the free theory is the checker's verdict, which `CoalesceMonotoneAt` reads. -/
 theorem subtypeCheck_of_bounded {pol : Bool} {ta tb : Ty} (h : Bounded Theory.free pol ta tb) :
-    (if pol then subtypeCheck freeAsk ta tb else subtypeCheck freeAsk tb ta) = true := by
+    (if pol then subtypeCheck freeAsk [] ta tb else subtypeCheck freeAsk [] tb ta) = true := by
   cases pol
   · exact subtypeCheck_of_subtyping freeAsk_decides (BelowIn.subtyping (by simpa [Bounded] using h))
   · exact subtypeCheck_of_subtyping freeAsk_decides (BelowIn.subtyping (by simpa [Bounded] using h))
@@ -2076,162 +2123,1618 @@ theorem coalesce_monotone_at_atoms (pol : Bool) {as bs : List Atom}
 
 /-! ## The function case
 
-Under `wellFormed` a function slot carries one domain, so both readings coincide: a `data` slot's
-single alternative survives dedup, and a `compute` slot's meet-fold over an
-empty tail is that alternative. -/
+A function slot materializes from two positions coalesce builds from its operands: the merged domain
+at the flipped polarity (`opsDomain`) and the merged codomain (`opsCodomain`), read under the merged
+domain's facts at a negative `compute` slot (`codomainUnder`). `absorbedBy` on two function slots
+says one's operands are among the other's, so the two merged positions are absorbed in turn. -/
 
-/-- `coalesce` on a position whose only content is a `data` function slot. -/
-theorem coalesce_fun_data_ok (pol : Bool) {d cod : CompactTy} {c : Option (List Predicate)}
-    {ty : Ty} (h : coalesce pol (.mk [] none none (some (.data, d, cod)) c wd) = .ok (some ty)) :
-    ∃ dt ct, coalesce (!pol) d = .ok (some dt) ∧ coalesce pol cod = .ok (some ct) ∧
-      ty = attachRefinements (.fn none .data dt ct) c := by
-  rcases hf : funShapes pol (.mk [] none none (some (KindMerge.data, d, cod)) c wd) with e | x <;>
-    rw [coalesce_fun_only, hf] at h
+/-- `coalesce` on a position whose only content is a function slot. -/
+theorem coalesce_fun_ok (pol : Bool) {k : KindMerge} {t : MergeTree (CompactTy × CompactTy)}
+    {c : Option (List Predicate)} {ty : Ty}
+    (h : coalesce pol (.mk [] none none (some (k, t)) c wd) = .ok (some ty)) :
+    k ≠ .conflict ∧ ∃ dt ct, coalesce (!pol) (opsDomain (!pol) t) = .ok (some dt) ∧
+      coalesce pol (opsCodomain pol k t) = .ok (some ct) ∧
+      ty = attachRefinements (.fn none (if k == .data then .data else .compute) dt
+        (codomainUnder pol k (opsDomain (!pol) t) ct)) c := by
+  rw [coalesce_fun_only] at h
+  rcases hf : funShapes pol (.mk [] none none (some (k, t)) c wd) with e | x <;>
+    rw [hf] at h
   · cases h
   rcases x with _ | base
   · cases h
-  cases h
+  replace h : attachRefinements base c = ty := by
+    simpa [Bind.bind, Except.bind] using h
+  subst h
   rw [funShapes] at hf
-  -- A `data` domain denoting several alternatives is the domain join, so it did not
-  -- materialize; the surviving branch is the single-domain one.
-  by_cases hs : denotesSeveralDomains d = true
-  · exfalso
-    revert hf
-    rcases hc : coalesce pol cod with e | oc <;> simp [hs, hc, Bind.bind, Except.bind]
-  simp [hs] at hf
-  rcases hc : coalesce pol cod with e | oc
-  · simp [hc] at hf
+  rcases hc : coalesce pol (opsCodomain pol k t) with e | oc <;>
+    simp only [hc, Bind.bind, Except.bind] at hf
+  · cases hf
+  have hk : k ≠ .conflict := by
+    rintro rfl
     cases hf
-  rcases hd : coalesce (!pol) d with e | od
-  · simp [hc, hd] at hf
-    cases hf
+  refine ⟨hk, ?_⟩
+  have hf' : (if (k == .data && denotesSeveralDomains (opsDomain (!pol) t)) = true then
+      (Except.error .domainJoin : Except CoalesceError (Option Ty)) else
+      (coalesce (!pol) (opsDomain (!pol) t)).bind fun dt =>
+        pure (funTy (if k == .data then .data else .compute) dt
+          (oc.map (codomainUnder pol k (opsDomain (!pol) t))))) = .ok (some base) := by
+    cases k <;> first | exact absurd rfl hk | exact hf
+  split at hf'
+  · cases hf'
+  rcases hd : coalesce (!pol) (opsDomain (!pol) t) with e | od <;>
+    simp only [hd, Except.bind] at hf'
+  · cases hf'
   rcases od with _ | dt
-  · simp [hc, hd, funTy, Functor.map, Except.map, List.eraseDups, List.eraseDupsBy,
-      List.eraseDupsBy.loop] at hf
-    cases hf
+  · simp [funTy, pure, Except.pure] at hf'
   rcases oc with _ | ct
-  · simp [hc, hd, funTy, Functor.map, Except.map, List.eraseDups, List.eraseDupsBy,
-      List.eraseDupsBy.loop] at hf
-    cases hf
-  refine ⟨dt, ct, rfl, rfl, ?_⟩
-  rw [hc, hd] at hf
-  replace hf : (Except.ok (some (Ty.fn none FunKind.data dt ct)) : Except CoalesceError (Option Ty))
-      = .ok (some base) := hf
-  cases hf
-  rfl
+  · simp [funTy, pure, Except.pure] at hf'
+  simp only [funTy, Option.map_some, pure, Except.pure, Except.ok.injEq,
+    Option.some.injEq] at hf'
+  exact ⟨dt, ct, rfl, rfl, by rw [hf']⟩
 
-/-- `coalesce` on a position whose only content is a `compute` function slot. -/
-theorem coalesce_fun_compute_ok (pol : Bool) {d cod : CompactTy} {c : Option (List Predicate)}
-    {ty : Ty}
-    (h : coalesce pol (.mk [] none none (some (.compute, d, cod)) c wd) = .ok (some ty)) :
-    ∃ dt ct, coalesce (!pol) d = .ok (some dt) ∧ coalesce pol cod = .ok (some ct) ∧
-      ty = attachRefinements (.fn none .compute dt ct) c := by
-  rcases hf : funShapes pol (.mk [] none none (some (KindMerge.compute, d, cod)) c wd) with e | x <;>
-    rw [coalesce_fun_only, hf] at h
-  · cases h
-  rcases x with _ | base
-  · cases h
-  cases h
-  rw [funShapes] at hf
-  -- A `compute` slot's guard is off whatever the domain denotes: only a `data` reading
-  -- takes several atoms for alternatives.
-  simp at hf
-  rcases hc : coalesce pol cod with e | oc
-  · simp [hc] at hf
-    cases hf
-  rcases hd : coalesce (!pol) d with e | od
-  · simp [hc, hd] at hf
-    cases hf
-  rcases od with _ | dt
-  · simp [hc, hd, funTy, Functor.map, Except.map] at hf
-    cases hf
-  rcases oc with _ | ct
-  · simp [hc, hd, funTy, Functor.map, Except.map] at hf
-    cases hf
-  refine ⟨dt, ct, rfl, rfl, ?_⟩
-  rw [hc, hd] at hf
-  replace hf :
-    (Except.ok (some (Ty.fn none FunKind.compute dt ct)) : Except CoalesceError (Option Ty))
-      = .ok (some base) := hf
-  cases hf
-  rfl
+/-- A function slot materializes to a function type with the position's refinements attached. -/
+theorem coalesce_fun_isFn (pol : Bool) {g : KindMerge × MergeTree (CompactTy × CompactTy)}
+    {c : Option (List Predicate)} {ty : Ty}
+    (h : coalesce pol (.mk [] none none (some g) c wd) = .ok (some ty)) :
+    ∃ kf dt ct, ty = attachRefinements (.fn none kf dt ct) c := by
+  obtain ⟨k, t⟩ := g
+  obtain ⟨-, dt, ct, -, -, rfl⟩ := coalesce_fun_ok pol h
+  exact ⟨_, _, _, rfl⟩
 
-/-- Equivalent positions are below each other, at either polarity. -/
-theorem absorbedBy_of_equiv (p : Bool) {x y : CompactTy} (h : equiv x y = true)
-    (hwy : wellFormed y = true) :
-    absorbedBy p x y :=
-  equiv_trans _ _ _ (merge_congr_left p x y y h) (merge_idem p y hwy)
+/-- Pointwise reading of `wellFormedOps`. -/
+theorem wellFormedOps_iff : (t : MergeTree (CompactTy × CompactTy)) →
+    wellFormedOps t = true ↔ ∀ x ∈ t.leaves, wellFormed x.1 = true ∧ wellFormed x.2 = true
+  | .leaf (d, c) => by
+    rw [wellFormedOps]
+    simp [MergeTree.leaves]
+  | .node l r => by
+    rw [wellFormedOps, Bool.and_eq_true, wellFormedOps_iff l, wellFormedOps_iff r]
+    simp only [MergeTree.leaves, List.mem_append]
+    exact ⟨fun ⟨hl, hr⟩ x hx => hx.elim (hl x) (hr x),
+      fun h => ⟨fun x hx => h x (.inl hx), fun x hx => h x (.inr hx)⟩⟩
 
-/-- `absorbedBy` on a function-slot position, read off slot by slot. The kinds must agree,
-because a mixed join is `conflict` and `wellFormed` excludes that; the codomains are related at the
-outer polarity; and the domains are equivalent at a positive position, where they accumulate, and
-related at the flipped polarity at a negative
-one, where they meet. -/
-theorem equiv_fun_slot {pol : Bool} {k₁ k₂ : KindMerge} {d₁ d₂ cod₁ cod₂ : CompactTy}
+/-- A function slot's kind and operands, read off `wellFormed`. -/
+theorem wellFormed_fn_slot {as : List Atom}
+    {r : Option (List (FieldKey × CompactTy) × List (List Predicate))}
+    {v : Option (List (FieldKey × CompactTy))} {k : KindMerge}
+    {t : MergeTree (CompactTy × CompactTy)} {c : Option (List Predicate)}
+    (h : wellFormed (.mk as r v (some (k, t)) c wd) = true) :
+    k ≠ .conflict ∧ ∀ x ∈ t.leaves, wellFormed x.1 = true ∧ wellFormed x.2 = true := by
+  rw [wellFormed.eq_def] at h
+  simp only [Bool.and_eq_true] at h
+  obtain ⟨hk, ht⟩ := h.1.2
+  exact ⟨by simpa using hk, (wellFormedOps_iff t).mp ht⟩
+
+/-! ### The merged positions, as folds over the operands -/
+
+/-- The merge, at polarity `pol`, of what `f` reads off each of a slot's operands. -/
+def foldOps (pol : Bool) (f : CompactTy × CompactTy → CompactTy) :
+    MergeTree (CompactTy × CompactTy) → CompactTy
+  | .leaf x => f x
+  | .node l r => merge pol (foldOps pol f l) (foldOps pol f r)
+
+/-- What `opsCodomain` reads off one operand. -/
+def codomainOperand (pol : Bool) (k : KindMerge) (x : CompactTy × CompactTy) : CompactTy :=
+  if pol || k == .data then x.2 else conditionedOperand x.1 x.2
+
+theorem opsDomain_eq_foldOps (pol : Bool) :
+    (t : MergeTree (CompactTy × CompactTy)) → opsDomain pol t = foldOps pol Prod.fst t
+  | .leaf (_, _) => rfl
+  | .node l r => by
+    rw [opsDomain, foldOps, opsDomain_eq_foldOps pol l, opsDomain_eq_foldOps pol r]
+
+theorem opsCodomain_eq_foldOps (pol : Bool) (k : KindMerge) :
+    (t : MergeTree (CompactTy × CompactTy)) →
+      opsCodomain pol k t = foldOps pol (codomainOperand pol k) t
+  | .leaf (_, _) => rfl
+  | .node l r => by
+    rw [opsCodomain, foldOps, opsCodomain_eq_foldOps pol k l, opsCodomain_eq_foldOps pol k r]
+
+/-- A fold absorbs what it reads off any of its operands. -/
+theorem absorbedBy_foldOps_leaf (pol : Bool) (f : CompactTy × CompactTy → CompactTy)
+    {x : CompactTy × CompactTy} (hw : wellFormed (f x) = true) :
+    (t : MergeTree (CompactTy × CompactTy)) → x ∈ t.leaves → absorbedBy pol (f x) (foldOps pol f t)
+  | .leaf y, h => by
+    simp only [MergeTree.leaves, List.mem_singleton] at h
+    subst h
+    exact merge_idem pol (f x) hw
+  | .node l r, h => by
+    simp only [MergeTree.leaves, List.mem_append] at h
+    rw [absorbedBy, foldOps]
+    rcases h with h | h
+    · have ih := absorbedBy_foldOps_leaf pol f hw l h
+      exact equiv_trans _ _ _ (equiv_symm _ _ (merge_assoc pol _ _ _))
+        (merge_congr_left pol _ _ _ ih)
+    · have ih := absorbedBy_foldOps_leaf pol f hw r h
+      refine equiv_trans _ _ _ (merge_congr_right pol _ _ _ (merge_comm pol _ _)) ?_
+      refine equiv_trans _ _ _ (equiv_symm _ _ (merge_assoc pol _ _ _)) ?_
+      exact equiv_trans _ _ _ (merge_congr_left pol _ _ _ ih) (merge_comm pol _ _)
+
+/-- A fold over operands that are all among another's is absorbed by the other's fold. -/
+theorem absorbedBy_foldOps (pol : Bool) (f : CompactTy × CompactTy → CompactTy)
+    {t₂ : MergeTree (CompactTy × CompactTy)} :
+    (t₁ : MergeTree (CompactTy × CompactTy)) → (∀ x ∈ t₁.leaves, x ∈ t₂.leaves) →
+      (∀ x ∈ t₁.leaves, wellFormed (f x) = true) →
+      absorbedBy pol (foldOps pol f t₁) (foldOps pol f t₂)
+  | .leaf x, hs, hw =>
+    absorbedBy_foldOps_leaf pol f (hw x (by simp [MergeTree.leaves])) t₂
+      (hs x (by simp [MergeTree.leaves]))
+  | .node l r, hs, hw => by
+    rw [foldOps]
+    exact merge_absorbedBy pol
+      (absorbedBy_foldOps pol f l (fun x hx => hs x (by simp [MergeTree.leaves, hx]))
+        (fun x hx => hw x (by simp [MergeTree.leaves, hx])))
+      (absorbedBy_foldOps pol f r (fun x hx => hs x (by simp [MergeTree.leaves, hx]))
+        (fun x hx => hw x (by simp [MergeTree.leaves, hx])))
+
+/-- `absorbedBy` on a function-slot position, read off the slot: the kinds agree, because a mixed
+join is `conflict`, and every operand of the lower slot is one of the upper's. -/
+theorem equiv_fun_slot {pol : Bool} {k₁ k₂ : KindMerge} {t₁ t₂ : MergeTree (CompactTy × CompactTy)}
     {ca cb : Option (List Predicate)}
-    (hk₁ : k₁ ≠ .conflict) (hk₂ : k₂ ≠ .conflict) (hu₁ : k₁ ≠ .unknown)
-    (hle : absorbedBy pol (.mk [] none none (some (k₁, d₁, cod₁)) ca wda)
-                  (.mk [] none none (some (k₂, d₂, cod₂)) cb wdb)) :
-    k₁ = k₂ ∧ absorbedBy pol cod₁ cod₂ ∧ absorbedBy (!pol) d₁ d₂ := by
+    (hk₁ : k₁ = .data ∨ k₁ = .compute) (hk₂ : k₂ = .data ∨ k₂ = .compute)
+    (hle : absorbedBy pol (.mk [] none none (some (k₁, t₁)) ca wda)
+                  (.mk [] none none (some (k₂, t₂)) cb wdb)) :
+    k₁ = k₂ ∧ ∀ x ∈ t₁.leaves, x ∈ t₂.leaves := by
   rw [absorbedBy, merge.eq_def, equiv.eq_def] at hle
   simp only [Bool.and_eq_true] at hle
-  obtain ⟨⟨⟨⟨⟨-, -⟩, -⟩, -⟩, ⟨⟨hkind, hsd⟩, hcod⟩⟩, -⟩ := hle
-  have hkk : k₁ = k₂ := by
-    rcases k₁ <;> rcases k₂ <;> simp_all [joinKind, mergeFun]
-  subst hkk
-  simp only [mergeFun] at hsd hcod
-  exact ⟨rfl, by simpa [absorbedBy] using hcod, by simpa [absorbedBy] using hsd⟩
+  obtain ⟨⟨⟨⟨⟨-, -⟩, -⟩, -⟩, ⟨⟨hkind, hcov⟩, -⟩⟩, -⟩ := hle
+  simp only [mergeFun] at hkind hcov
+  refine ⟨?_, fun x hx => (covers_iff _ _).mp hcov x (by simp [MergeTree.leaves, hx])⟩
+  rcases hk₁ with rfl | rfl <;> rcases hk₂ with rfl | rfl <;> simp_all [joinKind]
 
-/-- A function edge from its parts: the domain is contravariant, and invariant when
-both sides are `data`, because a collection's domain is its data. -/
+/-- A function edge from its parts: the domain is contravariant, and invariant when both sides are
+`data`, because a collection's domain is its data; the codomains relate with the binder in the
+upper domain. -/
 theorem belowIn_fn_of_parts (T : Theory) (kf : FunKind) {dt₁ dt₂ ct₁ ct₂ : Ty}
     (hdom : BelowIn T dt₂ dt₁) (hinv : kf = .data → BelowIn T dt₁ dt₂)
-    (hcod : BelowIn T ct₁ ct₂) :
+    (hcod : Subtyping T [.dom dt₂] ct₁ ct₂) :
     BelowIn T (.fn none kf dt₁ ct₁) (.fn none kf dt₂ ct₂) := by
-  refine belowIn_fn ?_
+  refine belowIn_fn fun Δ m => ?_
+  have hc : Subtyping T (.dom dt₂ :: Δ) ct₁ ct₂ := hcod.of_dom
   cases kf
-  · exact .fnCompute trivial (by simp) hdom.1 (hdom.2 []) hcod.1 (hcod.2 [])
-  · exact .fnData hdom.1 (hdom.2 []) (hinv rfl).1 ((hinv rfl).2 []) hcod.1 (hcod.2 [])
+  · exact .fnCompute trivial (by simp) (hdom.1 Δ none) (hdom.2 []).within hc.1 hc.2
+  · exact .fnData (hdom.1 Δ none) (hdom.2 []).within ((hinv rfl).1 Δ none)
+      ((hinv rfl).2 []).within hc.1 hc.2
 
-/-- The function case of `CoalesceMonotoneAt`. The domains merge at the flipped polarity, so
-the domain edge runs the other way — contravariance — and a `data` slot needs it in both directions,
-because a data domain is invariant. A positive merge accumulates the
-alternatives and `absorbedBy` collapses them to one, which supplies that agreement; a negative merge
-takes their meet and supplies only one direction, so it is assumed (`hagree`), and the shape it
-excludes is the one `Ty` gives no
-bound for. -/
+/-! ## Products, viewed by key
+
+A tuple and a record are the same shape read with two spellings of the key, and `coalesce`'s record
+slot materializes to whichever its map's keys call for. `StructurallyBelow`'s product rules differ
+in how the key is written and in one more fact, the closed tuple's width: a closed tuple is above
+only a closed tuple listing exactly its positions. So the statements below are about the
+key-indexed view plus that closure (`ClosedBelow`), and the rules are recovered from it. -/
+
+/-- A key's spelling: a tuple's position or a record's name. `coalesce` refuses a
+map that mixes them (`CoalesceError.partialRecord`, the Rust's `UnresolvedPartial`). -/
+inductive KeyKind where
+  | positional | named
+deriving DecidableEq, Repr
+
+/-- A key's own spelling. -/
+def keyKind : FieldKey → KeyKind
+  | .idx _ => .positional
+  | .name _ => .named
+
+/-- A product's spelling, and `none` for what is not a product. -/
+def productKind : Ty → Option KeyKind
+  | .tuple _ | .openTuple _ => some .positional
+  | .record _ => some .named
+  | _ => none
+
+/-- Whether a product's fields are all of the fields any subtype of it may carry: true of a closed
+tuple, whose width is part of its type, and of no other product. -/
+def productClosed : Ty → Bool
+  | .tuple _ => true
+  | _ => false
+
+/-- The field a product carries at a key: a tuple's position, a record's name. A
+key of the other spelling resolves nowhere. -/
+def productAt : Ty → FieldKey → Option Ty
+  | .tuple ts, .idx i | .openTuple ts, .idx i => ts[i]?
+  | .record fs, .name n => List.lookup n fs
+  | _, _ => none
+
+/-- The closure half of a product edge `x <: y`: when `y` is closed, so is `x`, and every field
+`x` carries `y` carries too. With the field half, that makes the widths equal. -/
+def ClosedBelow (x y : Ty) : Prop :=
+  productClosed y = true → productClosed x = true ∧
+    ∀ key s, productAt x key = some s → (productAt y key).isSome = true
+
+/-- The payload a variant accepts at a tag. -/
+def variantAt : Ty → FieldKey → Option Ty
+  | .variant tags, k => List.lookup k tags
+  | _, _ => none
+
+theorem nodupKeys_iff {l : List FieldKey} : nodupKeys l = true ↔ l.Nodup := by
+  induction l with
+  | nil => simp [nodupKeys]
+  | cons k ks ih => simp [nodupKeys, ih]
+
+/-! ## Products, read through the view -/
+
+theorem productKind_positional : ∀ {x : Ty}, productKind x = some .positional →
+    ∃ ts, x = .tuple ts ∨ x = .openTuple ts
+  | .tuple ts, _ => ⟨ts, .inl rfl⟩
+  | .openTuple ts, _ => ⟨ts, .inr rfl⟩
+  | .base _, h | .uintRange _, h | .dataSource _, h | .txn, h | .fn .., h
+  | .record _, h | .variant _, h | .refined .., h => by simp [productKind] at h
+
+theorem productKind_named : ∀ {x : Ty}, productKind x = some .named → ∃ fs, x = .record fs
+  | .record fs, _ => ⟨fs, rfl⟩
+  | .base _, h | .uintRange _, h | .dataSource _, h | .txn, h | .fn .., h
+  | .tuple _, h | .openTuple _, h | .variant _, h | .refined .., h => by simp [productKind] at h
+
+/-- A leaf of the `Int` chain is not a product. -/
+theorem productKind_of_inIntChain {x : Ty} (h : inIntChain x = true) : productKind x = none := by
+  cases x with
+  | base b => cases b <;> simp_all [inIntChain, productKind]
+  | _ => simp_all [inIntChain, productKind]
+
+
+def isVariant : Ty → Bool
+  | .variant _ => true
+  | _ => false
+
+theorem isVariant_ex : ∀ {x : Ty}, isVariant x = true → ∃ tags, x = .variant tags
+  | .variant tags, _ => ⟨tags, rfl⟩
+  | .base _, h | .uintRange _, h | .dataSource _, h | .txn, h | .fn .., h
+  | .tuple _, h | .openTuple _, h | .record _, h | .refined .., h => by simp [isVariant] at h
+
+
+/-! ## The merged maps keep their keys unique
+
+`coalesce` materializes every entry of a keyed slot and `Subtyping`'s two keyed rules read the first
+binding for a key, so a duplicate is observable in the type. The merge introduces none: an
+intersection is a sublist of the left map's keys, and a
+union is the left map's keys followed by the keys only the right map has. -/
+
+theorem intersectMap_keys_sublist (pol : Bool) :
+    ∀ (m1 m2 : List (FieldKey × CompactTy)),
+      ((intersectMap pol m1 m2).map Prod.fst).Sublist (m1.map Prod.fst)
+  | [], m2 => by rw [intersectMap]; simp
+  | (k, v) :: rest, m2 => by
+    rw [intersectMap]
+    rcases h : m2.lookup k with _ | w
+    · exact (intersectMap_keys_sublist pol rest m2).cons _
+    · exact (intersectMap_keys_sublist pol rest m2).cons_cons _
+
+theorem unionMapGo_keys (pol : Bool) :
+    ∀ (m1 m2 : List (FieldKey × CompactTy)),
+      (unionMapGo pol m1 m2).map Prod.fst = m1.map Prod.fst
+  | [], m2 => by rw [unionMapGo]
+  | (k, v) :: rest, m2 => by
+    rw [unionMapGo]
+    simpa using unionMapGo_keys pol rest m2
+
+theorem nodupKeys_intersectMap {pol : Bool} {m1 m2 : List (FieldKey × CompactTy)}
+    (h : nodupKeys (m1.map Prod.fst) = true) :
+    nodupKeys ((intersectMap pol m1 m2).map Prod.fst) = true :=
+  nodupKeys_iff.mpr ((nodupKeys_iff.mp h).sublist (intersectMap_keys_sublist pol m1 m2))
+
+theorem nodupKeys_unionMap {pol : Bool} {m1 m2 : List (FieldKey × CompactTy)}
+    (h1 : nodupKeys (m1.map Prod.fst) = true) (h2 : nodupKeys (m2.map Prod.fst) = true) :
+    nodupKeys ((unionMapGo pol m1 m2 ++ m2.filter
+      (fun kw => (m1.lookup kw.1).isNone)).map Prod.fst) = true := by
+  refine nodupKeys_iff.mpr ?_
+  rw [List.map_append, unionMapGo_keys]
+  refine List.nodup_append.mpr ⟨nodupKeys_iff.mp h1,
+    (nodupKeys_iff.mp h2).sublist (List.Sublist.map _ List.filter_sublist), ?_⟩
+  rintro k hk1 k' hk2 rfl
+  obtain ⟨e, hmem, rfl⟩ := List.mem_map.mp hk2
+  have hnone := (List.mem_filter.mp hmem).2
+  obtain ⟨v, hv⟩ := Option.isSome_iff_exists.mp (lookup_of_mem_keys hk1)
+  simp [hv] at hnone
+
+/-! ## What a materialized keyed slot presents
+
+`coalesce` walks a keyed slot's map and materializes each payload, so the type it returns presents
+exactly the map's keys carrying exactly those materializations. Stated once against the view, so the
+record and variant cases below never touch
+the tuple/record split or the association-list representation again. -/
+
+/-- A name-keyed association list resolves no index key. -/
+theorem lookup_idx_named_none {i : Nat} : ∀ (names : List String) (ts : List Ty),
+    List.lookup (FieldKey.idx i) ((names.map FieldKey.name).zip ts) = none
+  | [], _ => by simp
+  | _ :: _, [] => by simp
+  | n :: ns, _ :: ts => by
+    rw [List.map_cons, List.zip_cons_cons, List.lookup_cons,
+      show (FieldKey.idx i == FieldKey.name n) = false from rfl]
+    exact lookup_idx_named_none ns ts
+
+/-- An index-keyed association list resolves no name key. -/
+theorem lookup_name_idx_none {s : String} : ∀ (idxs : List Nat) (ts : List Ty),
+    List.lookup (FieldKey.name s) ((idxs.map FieldKey.idx).zip ts) = none
+  | [], _ => by simp
+  | _ :: _, [] => by simp
+  | i :: is, _ :: ts => by
+    rw [List.map_cons, List.zip_cons_cons, List.lookup_cons,
+      show (FieldKey.name s == FieldKey.idx i) = false from rfl]
+    exact lookup_name_idx_none is ts
+
+/-- A key absent from an association list resolves nowhere in it. -/
+theorem lookup_eq_none_of_not_mem {α β} [BEq α] [LawfulBEq α] {l : List (α × β)} {k : α}
+    (h : k ∉ l.map Prod.fst) : l.lookup k = none := by
+  rcases hl : l.lookup k with _ | v
+  · rfl
+  · exact absurd (List.mem_map_of_mem (mem_of_lookup hl)) h
+
+theorem nodup_map_idx : ∀ {l : List Nat}, l.Nodup → (l.map FieldKey.idx).Nodup
+  | [], _ => by simp
+  | i :: is, h => by
+    rw [List.nodup_cons] at h
+    refine List.nodup_cons.mpr ⟨fun hm => ?_, nodup_map_idx h.2⟩
+    obtain ⟨j, hj, hij⟩ := List.mem_map.mp hm
+    cases hij
+    exact h.1 hj
+
+/-- A dense index key list with unique keys and one entry per position holds only
+positions — the counting argument the tuple shape rests on. -/
+theorem dense_idxs_lt {idxs : List Nat} {n : Nat}
+    (hlen : idxs.length = n) (hall : ∀ i, i < n → i ∈ idxs) : ∀ i ∈ idxs, i < n := by
+  intro i hi
+  rcases Nat.lt_or_ge i n with hlt | hge
+  · exact hlt
+  exfalso
+  have hsub : ∀ x ∈ ((i :: List.range n).map FieldKey.idx), x ∈ idxs.map FieldKey.idx := by
+    intro x hx
+    obtain ⟨j, hj, rfl⟩ := List.mem_map.mp hx
+    refine List.mem_map_of_mem ?_
+    rcases List.mem_cons.mp hj with rfl | hj'
+    · exact hi
+    · exact hall j (List.mem_range.mp hj')
+  have hndc : nodupKeys ((i :: List.range n).map FieldKey.idx) = true :=
+    nodupKeys_iff.mpr (nodup_map_idx (List.nodup_cons.mpr
+      ⟨fun hm => absurd (List.mem_range.mp hm) (Nat.not_lt.mpr hge), List.nodup_range⟩))
+  have hle := nodupKeys_length_le hndc hsub
+  simp only [List.length_map, List.length_cons, List.length_range, hlen] at hle
+  omega
+
+/-- A zip's left components are a prefix of the left list. -/
+theorem zip_fst_sublist {α β} : ∀ (l₁ : List α) (l₂ : List β),
+    ((l₁.zip l₂).map Prod.fst).Sublist l₁
+  | [], _ => by simp
+  | _ :: _, [] => by simp
+  | x :: xs, _ :: ys => by simpa using (zip_fst_sublist xs ys).cons_cons x
+
+/-- The materialized record slot, keyed: the product presents the map's keys, each
+carrying its payload's materialization, and takes its spelling from the keys. Its rows' refinements
+sit on it beside the slot's (`withRows`). -/
+theorem coalesce_record_view (pol : Bool) {m : List (FieldKey × CompactTy)}
+    {L : List (List Predicate)} {c : Option (List Predicate)} {wd : Option TupleWidth}
+    {ty : Ty} (hnd : nodupKeys (m.map Prod.fst) = true)
+    (h : coalesce pol (.mk [] (some (m, L)) none none c wd) = .ok (some ty)) :
+    ∃ base, ty = attachRefinements (withRows L base) c ∧ base.isRefined = false ∧ m ≠ [] ∧
+      (∀ k ∈ m.map Prod.fst, productKind base = some (keyKind k)) ∧
+      (∀ k v, m.lookup k = some v → ∃ t, productAt base k = some t ∧
+        coalesce pol v = .ok (some t)) ∧
+      (∀ k t, productAt base k = some t → ∃ v, m.lookup k = some v ∧
+        coalesce pol v = .ok (some t)) ∧
+      (∀ gs : List (String × Ty), base = .record gs → (gs.map (·.1)).Nodup) ∧
+      (productKind base = some .positional →
+        ((productClosed base = true ∧ wd = some (.exactly m.length)) ∨
+          (productClosed base = false ∧ ∃ c', wd = some (.atLeast m.length c'))) ∧
+        ∀ i, (productAt base (.idx i)).isSome = true ↔ i < m.length) := by
+  obtain ⟨hne, ts, base, rfl, hrel, hshape⟩ := coalesce_record_ok pol h
+  -- The whole case rests on one equation: the product resolves a key exactly as
+  -- the map-keyed payload list does.
+  have hat : ∀ k, productAt base k = ((m.map Prod.fst).zip ts).lookup k ∧
+      (∀ k' ∈ m.map Prod.fst, productKind base = some (keyKind k')) ∧
+      base.isRefined = false := by
+    rcases hshape with ⟨idxs, ts', hi, hb, hof⟩ | ⟨names, hn, rfl⟩
+    · obtain ⟨hlen', hget⟩ := byIndex_get hb
+      have hkeys := indexKeys_keys hi
+      have hinj : ∀ a b : Nat, FieldKey.idx a = FieldKey.idx b → a = b := by
+        intro a b hab; cases hab; rfl
+      have hilen : idxs.length = m.length := by
+        have := congrArg List.length hkeys
+        simpa using this.symm
+      have hall : ∀ i, i < m.length → i ∈ idxs := by
+        intro i hi'
+        obtain ⟨z, hz⟩ : ∃ z, ts'[i]? = some z :=
+          ⟨_, List.getElem?_eq_getElem (by omega)⟩
+        exact (List.of_mem_zip (mem_of_lookup (hget i z hi' hz))).1
+      have hlt := dense_idxs_lt hilen hall
+      rcases hof with ⟨-, rfl⟩ | ⟨c', -, rfl⟩ <;>
+      refine fun k => ⟨?_, fun k' hk' => ?_, rfl⟩ <;>
+      first
+      | (cases k with
+          | name s =>
+            show (none : Option Ty) = _
+            rw [hkeys, lookup_name_idx_none]
+          | idx i =>
+            show ts'[i]? = _
+            rw [hkeys, lookup_zip_map_key FieldKey.idx hinj]
+            rcases Nat.lt_or_ge i m.length with hi' | hi'
+            · obtain ⟨z, hz⟩ : ∃ z, ts'[i]? = some z :=
+                ⟨_, List.getElem?_eq_getElem (by omega)⟩
+              rw [hz, hget i z hi' hz]
+            · rw [List.getElem?_eq_none (by omega),
+                lookup_eq_none_of_not_mem (fun hm => by
+                  obtain ⟨e, hem, he⟩ := List.mem_map.mp hm
+                  have hlti := hlt e.1 (List.of_mem_zip hem).1
+                  rw [he] at hlti
+                  omega)])
+      | (rw [hkeys] at hk'
+         obtain ⟨i, -, rfl⟩ := List.mem_map.mp hk'
+         rfl)
+    · have hkeys := nameKeys_keys hn
+      refine fun k => ⟨?_, fun k' hk' => ?_, rfl⟩
+      · cases k with
+        | idx i =>
+          show (none : Option Ty) = _
+          rw [hkeys, lookup_idx_named_none]
+        | name s =>
+          show List.lookup s (names.zip ts) = _
+          rw [hkeys, lookup_zip_map_key FieldKey.name (fun a b hab => by cases hab; rfl)]
+      · rw [hkeys] at hk'
+        obtain ⟨s, -, rfl⟩ := List.mem_map.mp hk'
+        rfl
+  refine ⟨base, rfl, (hat (.idx 0)).2.2, hne, (hat (.idx 0)).2.1, ?_, ?_, ?_, ?_⟩
+  · intro k v hv
+    obtain ⟨t, ht, hct⟩ := hrel.lookup hv
+    exact ⟨t, by rw [(hat k).1]; exact ht, hct⟩
+  · intro k t ht
+    rw [(hat k).1] at ht
+    exact hrel.lookup' ht
+  · rcases hshape with ⟨idxs, ts', hi, hb, hof⟩ | ⟨names, hn, rfl⟩
+    · intro gs hgs
+      rcases hof with ⟨-, rfl⟩ | ⟨c', -, rfl⟩ <;> cases hgs
+    · intro gs hgs
+      cases hgs
+      have hnames : names.Nodup := by
+        have := nodupKeys_iff.mp hnd
+        rw [nameKeys_keys hn] at this
+        exact List.Pairwise.of_map FieldKey.name (fun a b hne heq => hne (by rw [heq])) this
+      exact hnames.sublist (zip_fst_sublist names ts)
+  · intro hpos
+    rcases hshape with ⟨idxs, ts', hi, hb, hof⟩ | ⟨names, hn, rfl⟩
+    · obtain ⟨hlen', -⟩ := byIndex_get hb
+      have hget : ∀ i, (ts'[i]?).isSome = true ↔ i < m.length := by
+        intro i
+        rw [← hlen']
+        constructor
+        · intro hs
+          rcases Nat.lt_or_ge i ts'.length with hlt | hge
+          · exact hlt
+          · rw [List.getElem?_eq_none hge] at hs
+            cases hs
+        · intro hlt
+          rw [List.getElem?_eq_getElem hlt]
+          rfl
+      rcases hof with ⟨hw, rfl⟩ | ⟨c', hw, rfl⟩
+      · exact ⟨.inl ⟨rfl, hw⟩, hget⟩
+      · exact ⟨.inr ⟨rfl, c', hw⟩, hget⟩
+    · simp [productKind] at hpos
+
+/-- The materialized variant slot, keyed. -/
+theorem coalesce_variant_view (pol : Bool) {m : List (FieldKey × CompactTy)}
+    {c : Option (List Predicate)}
+    {ty : Ty} (hnd : nodupKeys (m.map Prod.fst) = true)
+    (h : coalesce pol (.mk [] none (some m) none c wd) = .ok (some ty)) :
+    ∃ base, ty = attachRefinements base c ∧ base.isRefined = false ∧ isVariant base = true ∧
+      (∀ k v, m.lookup k = some v → ∃ t, variantAt base k = some t ∧
+        coalesce pol v = .ok (some t)) ∧
+      (∀ k t, variantAt base k = some t → ∃ v, m.lookup k = some v ∧
+        coalesce pol v = .ok (some t)) ∧
+      (∀ tags : List (FieldKey × Ty), base = .variant tags → (tags.map (·.1)).Nodup) := by
+  obtain ⟨kvs, rfl, hrel⟩ := coalesce_variant_ok pol h
+  refine ⟨.variant kvs, rfl, rfl, rfl, fun k v hv => hrel.lookup hv,
+    fun k t ht => hrel.lookup' ht, fun tags htags => ?_⟩
+  cases htags
+  rw [← hrel.keys] at hnd
+  exact nodupKeys_iff.mp hnd
+
+
+/-- A non-empty map has a key. -/
+theorem exists_mem_keys {m : List (FieldKey × CompactTy)} (h : m ≠ []) : ∃ k, k ∈ m.map Prod.fst :=
+    by
+  rcases m with _ | ⟨⟨k, v⟩, rest⟩
+  · exact absurd rfl h
+  · exact ⟨k, by simp⟩
+
+
+theorem atomTy_wellFormed (α : Atom) : (atomTy α).WellFormed := by
+  cases α <;> constructor
+
+theorem coalesce_atoms_ok (pol : Bool) {as : List Atom} {c : Option (List Predicate)} {ty : Ty}
+    (h : coalesce pol (.mk as none none none c wd) = .ok (some ty)) :
+    ∃ t, atomShapes pol as = [t] ∧ ty = attachRefinements t c ∧
+      t.isRefined = false ∧ t.WellFormed := by
+  rw [coalesce_atoms] at h
+  rcases he : atomShapes pol as with _ | ⟨t, rest⟩ <;> rw [he] at h
+  · cases h
+  rcases rest with _ | ⟨_, _⟩
+  · cases h
+    refine ⟨t, rfl, rfl, ?_⟩
+    obtain ⟨⟨α, -, rfl⟩, -⟩ := atomShapes_singleton he
+    exact ⟨(atomTy_leaf α).1, atomTy_wellFormed α⟩
+  · cases h
+
+
+/-! ## Unique keys at every depth
+
+`Ty.WellFormed` asks for unique record names and variant tags, and `coalesce` materializes every
+entry of a keyed slot. A materialization is therefore well-formed where the position has unique
+keys in every keyed slot at every depth, its function slots' operands included (`keysUnique`). A
+function slot materializes merges of its operands' domains and codomains. A merge keeps
+`keysUnique` whatever kinds it joins (`keysUnique_merge`), and it does not keep `wellFormed`, which
+excludes the `conflict` kind a merge can produce. -/
+
+mutual
+
+/-- Every keyed slot of the position, at every depth, has unique keys. -/
+def keysUnique : CompactTy → Bool
+  | .mk _ r v f _ _ =>
+    (match r with
+     | none => true
+     | some (m, _) => nodupKeys (m.map Prod.fst) && keysUniqueFields m)
+      && (match v with
+          | none => true
+          | some m => nodupKeys (m.map Prod.fst) && keysUniqueFields m)
+      && (match f with
+          | none => true
+          | some (_, t) => keysUniqueOps t)
+termination_by t => sizeOf t
+
+/-- `keysUnique` of every payload of a map. -/
+def keysUniqueFields : List (FieldKey × CompactTy) → Bool
+  | [] => true
+  | (_, v) :: m => keysUnique v && keysUniqueFields m
+termination_by m => sizeOf m
+
+/-- `keysUnique` of every operand's domain and codomain. -/
+def keysUniqueOps : MergeTree (CompactTy × CompactTy) → Bool
+  | .leaf (d, c) => keysUnique d && keysUnique c
+  | .node l r => keysUniqueOps l && keysUniqueOps r
+termination_by t => sizeOf t
+
+end
+
+theorem keysUniqueFields_iff : (m : List (FieldKey × CompactTy)) →
+    keysUniqueFields m = true ↔ ∀ e ∈ m, keysUnique e.2 = true
+  | [] => by simp [keysUniqueFields]
+  | (k, v) :: m => by
+    rw [keysUniqueFields, Bool.and_eq_true, keysUniqueFields_iff m]
+    simp
+
+theorem keysUniqueOps_iff : (t : MergeTree (CompactTy × CompactTy)) →
+    keysUniqueOps t = true ↔ ∀ x ∈ t.leaves, keysUnique x.1 = true ∧ keysUnique x.2 = true
+  | .leaf (d, c) => by
+    rw [keysUniqueOps]
+    simp [MergeTree.leaves]
+  | .node l r => by
+    rw [keysUniqueOps, Bool.and_eq_true, keysUniqueOps_iff l, keysUniqueOps_iff r]
+    simp only [MergeTree.leaves, List.mem_append]
+    exact ⟨fun ⟨hl, hr⟩ x hx => hx.elim (hl x) (hr x),
+      fun h => ⟨fun x hx => h x (.inl hx), fun x hx => h x (.inr hx)⟩⟩
+
+/-- A position's unique keys, slot by slot. -/
+theorem keysUnique_iff {as : List Atom}
+    {r : Option (List (FieldKey × CompactTy) × List (List Predicate))}
+    {v : Option (List (FieldKey × CompactTy))}
+    {f : Option (KindMerge × MergeTree (CompactTy × CompactTy))} {c : Option (List Predicate)} :
+    keysUnique (.mk as r v f c wd) = true ↔
+      (∀ m L, r = some (m, L) → nodupKeys (m.map Prod.fst) = true ∧ keysUniqueFields m = true) ∧
+      (∀ m, v = some m → nodupKeys (m.map Prod.fst) = true ∧ keysUniqueFields m = true) ∧
+      (∀ k t, f = some (k, t) → keysUniqueOps t = true) := by
+  rw [keysUnique.eq_def]
+  rcases r with _ | ⟨m, L⟩ <;> rcases v with _ | m' <;> rcases f with _ | ⟨k, t⟩ <;>
+    simp [Bool.and_eq_true, and_assoc]
+
+/-- An operand's domain and codomain are no deeper than its slot's operands. -/
+theorem le_opsDepth : (t : MergeTree (CompactTy × CompactTy)) → ∀ x ∈ t.leaves,
+    depth x.1 ≤ opsDepth t ∧ depth x.2 ≤ opsDepth t
+  | .leaf (d, c), x, hx => by
+    simp only [MergeTree.leaves, List.mem_singleton] at hx
+    subst hx
+    rw [opsDepth]
+    exact ⟨Nat.le_max_left _ _, Nat.le_max_right _ _⟩
+  | .node l r, x, hx => by
+    simp only [MergeTree.leaves, List.mem_append] at hx
+    rw [opsDepth]
+    rcases hx with hx | hx
+    · obtain ⟨h1, h2⟩ := le_opsDepth l x hx
+      exact ⟨Nat.le_trans h1 (Nat.le_max_left _ _), Nat.le_trans h2 (Nat.le_max_left _ _)⟩
+    · obtain ⟨h1, h2⟩ := le_opsDepth r x hx
+      exact ⟨Nat.le_trans h1 (Nat.le_max_right _ _), Nat.le_trans h2 (Nat.le_max_right _ _)⟩
+
+/-- A member of a map with unique keys is what `lookup` finds. -/
+theorem lookup_of_mem_nodupKeys {m : List (FieldKey × CompactTy)} {k : FieldKey} {v : CompactTy}
+    (hnd : nodupKeys (m.map Prod.fst) = true) (hm : (k, v) ∈ m) : m.lookup k = some v := by
+  replace hnd := nodupKeys_iff.mp hnd
+  induction m with
+  | nil => cases hm
+  | cons e rest ih =>
+    obtain ⟨a, u⟩ := e
+    rw [List.map_cons, List.nodup_cons] at hnd
+    rcases List.mem_cons.mp hm with heq | hmem
+    · simp only [Prod.mk.injEq] at heq
+      obtain ⟨rfl, rfl⟩ := heq
+      simp [List.lookup]
+    · have hne : (k == a) = false := by
+        simp only [beq_eq_false_iff_ne]
+        rintro rfl
+        exact hnd.1 (List.mem_map.mpr ⟨(k, v), hmem, rfl⟩)
+      rw [List.lookup, hne]
+      exact ih hmem hnd.2
+
+/-- The payloads of a merged map are one side's, or the merge of both sides'. -/
+theorem keysUniqueFields_merged {pol : Bool} {ma mb M : List (FieldKey × CompactTy)}
+    (hndM : nodupKeys (M.map Prod.fst) = true)
+    (hka : keysUniqueFields ma = true) (hkb : keysUniqueFields mb = true)
+    (hmerge : ∀ k v w, ma.lookup k = some v → mb.lookup k = some w →
+      keysUnique (merge pol v w) = true)
+    (hM : ∀ k x, M.lookup k = some x → ma.lookup k = some x ∨ mb.lookup k = some x ∨
+      ∃ v w, ma.lookup k = some v ∧ mb.lookup k = some w ∧ x = merge pol v w) :
+    keysUniqueFields M = true := by
+  rw [keysUniqueFields_iff] at hka hkb ⊢
+  intro e he
+  rcases hM e.1 e.2 (lookup_of_mem_nodupKeys hndM he) with h | h | ⟨v, w, hv, hw, hx⟩
+  · exact hka _ (mem_of_lookup h)
+  · exact hkb _ (mem_of_lookup h)
+  · rw [hx]
+    exact hmerge e.1 v w hv hw
+
+theorem keysUnique_intersectMap {pol : Bool} {ma mb : List (FieldKey × CompactTy)}
+    (hnd : nodupKeys (ma.map Prod.fst) = true)
+    (hka : keysUniqueFields ma = true) (hkb : keysUniqueFields mb = true)
+    (hmerge : ∀ k v w, ma.lookup k = some v → mb.lookup k = some w →
+      keysUnique (merge pol v w) = true) :
+    nodupKeys ((intersectMap pol ma mb).map Prod.fst) = true ∧
+      keysUniqueFields (intersectMap pol ma mb) = true := by
+  have hndM : nodupKeys ((intersectMap pol ma mb).map Prod.fst) = true :=
+    nodupKeys_intersectMap hnd
+  refine ⟨hndM, keysUniqueFields_merged hndM hka hkb hmerge fun k x hx => ?_⟩
+  rw [intersectMap_lookup] at hx
+  rcases hva : ma.lookup k with _ | v <;> rcases hvb : mb.lookup k with _ | w <;>
+    simp only [hva, hvb, Option.some.injEq, reduceCtorEq] at hx
+  exact .inr (.inr ⟨v, w, rfl, rfl, hx.symm⟩)
+
+theorem keysUnique_unionMap {pol : Bool} {ma mb : List (FieldKey × CompactTy)}
+    (hnda : nodupKeys (ma.map Prod.fst) = true) (hndb : nodupKeys (mb.map Prod.fst) = true)
+    (hka : keysUniqueFields ma = true) (hkb : keysUniqueFields mb = true)
+    (hmerge : ∀ k v w, ma.lookup k = some v → mb.lookup k = some w →
+      keysUnique (merge pol v w) = true) :
+    nodupKeys ((unionMap pol ma mb).map Prod.fst) = true ∧
+      keysUniqueFields (unionMap pol ma mb) = true := by
+  have hndM : nodupKeys ((unionMap pol ma mb).map Prod.fst) = true := nodupKeys_unionMap hnda hndb
+  refine ⟨hndM, keysUniqueFields_merged hndM hka hkb hmerge fun k x hx => ?_⟩
+  rw [unionMap_lookup] at hx
+  rcases hva : ma.lookup k with _ | v <;> rcases hvb : mb.lookup k with _ | w <;>
+    simp only [hva, hvb, Option.some.injEq, reduceCtorEq] at hx
+  · exact .inr (.inl (by rw [hx]))
+  · exact .inl (by rw [hx])
+  · exact .inr (.inr ⟨v, w, rfl, rfl, hx.symm⟩)
+
+/-- **Unique keys survive any merge.** Fuel on `depth`, as for the merge's other laws. -/
+theorem keysUnique_merge : ∀ (n : Nat) (pol : Bool) (a b : CompactTy), depth a + depth b < n →
+    keysUnique a = true → keysUnique b = true → keysUnique (merge pol a b) = true := by
+  intro n
+  induction n with
+  | zero =>
+    intro _ _ _ hd
+    exact absurd hd (by omega)
+  | succ n ih =>
+    intro pol a b hd ha hb
+    obtain ⟨as, ra, va, fa, ca, wda⟩ := a
+    obtain ⟨bs, rb, vb, fb, cb, wdb⟩ := b
+    obtain ⟨har, hav, haf⟩ := keysUnique_iff.mp ha
+    obtain ⟨hbr, hbv, hbf⟩ := keysUnique_iff.mp hb
+    have hmerge : ∀ (ma mb : List (FieldKey × CompactTy)),
+        mapDepth ma < depth (CompactTy.mk as ra va fa ca wda) →
+        mapDepth mb < depth (CompactTy.mk bs rb vb fb cb wdb) →
+        keysUniqueFields ma = true → keysUniqueFields mb = true →
+        ∀ k v w, ma.lookup k = some v → mb.lookup k = some w →
+          keysUnique (merge pol v w) = true := by
+      intro ma mb hda hdb hka hkb k v w hv hw
+      have h1 := le_mapDepth (mem_of_lookup hv)
+      have h2 := le_mapDepth (mem_of_lookup hw)
+      simp only at h1 h2
+      exact ih pol v w (by omega) ((keysUniqueFields_iff ma).mp hka _ (mem_of_lookup hv))
+        ((keysUniqueFields_iff mb).mp hkb _ (mem_of_lookup hw))
+    rw [merge.eq_def]
+    refine keysUnique_iff.mpr ⟨fun m L hm => ?_, fun m hm => ?_, fun k t hf => ?_⟩
+    · rcases ra with _ | ⟨ma, La⟩ <;> rcases rb with _ | ⟨mb, Lb⟩ <;>
+        simp only [Option.some.injEq, Prod.mk.injEq, reduceCtorEq] at hm
+      · obtain ⟨rfl, rfl⟩ := hm
+        exact hbr _ _ rfl
+      · obtain ⟨rfl, rfl⟩ := hm
+        exact har _ _ rfl
+      · obtain ⟨rfl, -⟩ := hm
+        obtain ⟨hnda, hka⟩ := har _ _ rfl
+        obtain ⟨hndb, hkb⟩ := hbr _ _ rfl
+        have hpay := hmerge ma mb mapDepth_lt_record mapDepth_lt_record hka hkb
+        cases pol
+        · exact keysUnique_unionMap hnda hndb hka hkb hpay
+        · exact keysUnique_intersectMap hnda hka hkb hpay
+    · rcases va with _ | ma <;> rcases vb with _ | mb <;>
+        simp only [Option.some.injEq, reduceCtorEq] at hm
+      · subst hm
+        exact hbv _ rfl
+      · subst hm
+        exact hav _ rfl
+      · subst hm
+        obtain ⟨hnda, hka⟩ := hav _ rfl
+        obtain ⟨hndb, hkb⟩ := hbv _ rfl
+        have hpay := hmerge ma mb mapDepth_lt_variant mapDepth_lt_variant hka hkb
+        cases pol
+        · exact keysUnique_intersectMap hnda hka hkb hpay
+        · exact keysUnique_unionMap hnda hndb hka hkb hpay
+    · rcases fa with _ | ⟨ka, ta⟩ <;> rcases fb with _ | ⟨kb, tb⟩ <;>
+        simp only [mergeFun, Option.some.injEq, Prod.mk.injEq, reduceCtorEq] at hf
+      · obtain ⟨rfl, rfl⟩ := hf
+        exact hbf _ _ rfl
+      · obtain ⟨rfl, rfl⟩ := hf
+        exact haf _ _ rfl
+      · obtain ⟨-, rfl⟩ := hf
+        rw [keysUniqueOps, Bool.and_eq_true]
+        exact ⟨haf _ _ rfl, hbf _ _ rfl⟩
+
+theorem keysUnique_foldOps (pol : Bool) (f : CompactTy × CompactTy → CompactTy) :
+    (t : MergeTree (CompactTy × CompactTy)) → (∀ x ∈ t.leaves, keysUnique (f x) = true) →
+      keysUnique (foldOps pol f t) = true
+  | .leaf x, h => by
+    rw [foldOps]
+    exact h x (by simp [MergeTree.leaves])
+  | .node l r, h => by
+    rw [foldOps]
+    exact keysUnique_merge _ pol _ _ (Nat.lt_succ_self _)
+      (keysUnique_foldOps pol f l fun x hx => h x (by simp [MergeTree.leaves, hx]))
+      (keysUnique_foldOps pol f r fun x hx => h x (by simp [MergeTree.leaves, hx]))
+
+theorem keysUnique_restrictedTo (g : Predicate) (d : CompactTy) :
+    keysUnique (restrictedTo g d) = keysUnique d := by
+  rcases d with ⟨a, r, v, f, c, wd⟩
+  rw [restrictedTo]
+  exact Bool.eq_iff_iff.mpr (keysUnique_iff.trans keysUnique_iff.symm)
+
+theorem conditionedFields_keys (g : Predicate) : (m : List (FieldKey × CompactTy)) →
+    (conditionedFields g m).map Prod.fst = m.map Prod.fst
+  | [] => by simp [conditionedFields]
+  | (k, v) :: m => by simp [conditionedFields, conditionedFields_keys g m]
+
+/-- Each part conditioned by the condition its key reads: a tuple's position `𝑖` reads it under the
+`𝑖` positions before it, a field and an arm as it is. -/
+theorem conditionedFields_eq_map (g : Predicate) : (m : List (FieldKey × CompactTy)) →
+    conditionedFields g m = m.map fun e => (e.1, conditioned (g.weakenAt e.1) e.2)
+  | [] => by simp [conditionedFields]
+  | (k, v) :: m => by simp [conditionedFields, conditionedFields_eq_map g m]
+
+theorem conditionedArms_eq_map (g : Predicate) : (m : List (FieldKey × CompactTy)) →
+    conditionedArms g m = m.map fun e => (e.1, conditioned g e.2)
+  | [] => by simp [conditionedArms]
+  | (k, v) :: m => by simp [conditionedArms, conditionedArms_eq_map g m]
+
+theorem keys_map_conditioned (cond : FieldKey → Predicate) (m : List (FieldKey × CompactTy)) :
+    (m.map fun e => (e.1, conditioned (cond e.1) e.2)).map Prod.fst = m.map Prod.fst := by
+  simp [List.map_map, Function.comp_def]
+
+theorem mem_map_conditioned {cond : FieldKey → Predicate} {m : List (FieldKey × CompactTy)}
+    {e : FieldKey × CompactTy} (h : e ∈ m.map fun e => (e.1, conditioned (cond e.1) e.2)) :
+    ∃ v, (e.1, v) ∈ m ∧ e.2 = conditioned (cond e.1) v := by
+  obtain ⟨⟨k, v⟩, hm, rfl⟩ := List.mem_map.mp h
+  exact ⟨v, hm, rfl⟩
+
+theorem lookup_map_conditioned (cond : FieldKey → Predicate) (k : FieldKey) :
+    (m : List (FieldKey × CompactTy)) →
+      (m.map fun e => (e.1, conditioned (cond e.1) e.2)).lookup k =
+        (m.lookup k).map (conditioned (cond k))
+  | [] => rfl
+  | (k', v) :: m => by
+    by_cases h : k = k'
+    · subst h
+      simp [List.lookup]
+    · have hne : (k == k') = false := by simp [h]
+      simp [List.lookup, hne, lookup_map_conditioned cond k m]
+
+theorem mem_conditionedOps {g : Predicate} {data : Bool} :
+    (t : MergeTree (CompactTy × CompactTy)) → ∀ x ∈ (conditionedOps g data t).leaves,
+      ∃ y ∈ t.leaves, x = (if data then y.1 else restrictedTo g y.1, conditioned g.weaken y.2)
+  | .leaf (d, c), x, hx => by
+    rw [conditionedOps] at hx
+    simp only [MergeTree.leaves, List.mem_singleton] at hx
+    exact ⟨(d, c), by simp [MergeTree.leaves], hx⟩
+  | .node l r, x, hx => by
+    rw [conditionedOps] at hx
+    simp only [MergeTree.leaves, List.mem_append] at hx
+    rcases hx with hx | hx
+    · obtain ⟨y, hy, rfl⟩ := mem_conditionedOps l x hx
+      exact ⟨y, by simp [MergeTree.leaves, hy], rfl⟩
+    · obtain ⟨y, hy, rfl⟩ := mem_conditionedOps r x hx
+      exact ⟨y, by simp [MergeTree.leaves, hy], rfl⟩
+
+/-- A condition keeps the keys. -/
+theorem keysUnique_conditioned : ∀ (n : Nat) (g : Predicate) (c : CompactTy), depth c < n →
+    keysUnique c = true → keysUnique (conditioned g c) = true := by
+  intro n
+  induction n with
+  | zero =>
+    intro _ _ hd
+    exact absurd hd (by omega)
+  | succ n ih =>
+    intro g c hd hc
+    obtain ⟨as, r, v, f, cs, wd⟩ := c
+    obtain ⟨hr, hv, hf⟩ := keysUnique_iff.mp hc
+    have hfields : ∀ (cond : FieldKey → Predicate) (m : List (FieldKey × CompactTy)),
+        mapDepth m < n → nodupKeys (m.map Prod.fst) = true ∧ keysUniqueFields m = true →
+        nodupKeys ((m.map fun e => (e.1, conditioned (cond e.1) e.2)).map Prod.fst) = true ∧
+          keysUniqueFields (m.map fun e => (e.1, conditioned (cond e.1) e.2)) = true := by
+      intro cond m hm ⟨hnd, hk⟩
+      refine ⟨by rw [keys_map_conditioned]; exact hnd, (keysUniqueFields_iff _).mpr ?_⟩
+      intro e he
+      obtain ⟨w, hw, he2⟩ := mem_map_conditioned he
+      rw [he2]
+      have := le_mapDepth hw
+      simp only at this
+      exact ih (cond e.1) w (by omega) ((keysUniqueFields_iff m).mp hk _ hw)
+    rw [conditioned, keysUnique_iff]
+    refine ⟨fun m L hm => ?_, fun m hm => ?_, fun k t hft => ?_⟩
+    · rcases r with _ | ⟨m', L'⟩ <;>
+        simp only [conditionedRecord, Option.some.injEq, Prod.mk.injEq, reduceCtorEq] at hm
+      obtain ⟨rfl, -⟩ := hm
+      have := mapDepth_lt_record (a := as) (m := m') (L := L') (v := v) (f := f) (c := cs)
+        (wd := wd)
+      rw [conditionedFields_eq_map]
+      exact hfields (g.weakenAt ·) m' (by omega) (hr _ _ rfl)
+    · rcases v with _ | m' <;>
+        simp only [conditionedVariant, Option.some.injEq, reduceCtorEq] at hm
+      subst hm
+      have := mapDepth_lt_variant (a := as) (m := m') (r := r) (f := f) (c := cs) (wd := wd)
+      rw [conditionedArms_eq_map]
+      exact hfields (fun _ => g) m' (by omega) (hv _ rfl)
+    · rcases f with _ | ⟨k', t'⟩ <;>
+        simp only [conditionedFn, Option.some.injEq, Prod.mk.injEq, reduceCtorEq] at hft
+      obtain ⟨-, rfl⟩ := hft
+      have hops := (keysUniqueOps_iff t').mp (hf _ _ rfl)
+      have hlt := opsDepth_lt (a := as) (r := r) (v := v) (c := cs) (k := k') (t := t') (wd := wd)
+      refine (keysUniqueOps_iff _).mpr fun x hx => ?_
+      obtain ⟨y, hy, rfl⟩ := mem_conditionedOps t' x hx
+      obtain ⟨-, hd2⟩ := le_opsDepth t' y hy
+      refine ⟨?_, ih g.weaken y.2 (by omega) (hops y hy).2⟩
+      dsimp only
+      split
+      · exact (hops y hy).1
+      · rw [keysUnique_restrictedTo]
+        exact (hops y hy).1
+
+theorem keysUnique_codomainOperand (pol : Bool) (k : KindMerge) {x : CompactTy × CompactTy}
+    (hc : keysUnique x.2 = true) : keysUnique (codomainOperand pol k x) = true := by
+  unfold codomainOperand
+  split
+  · exact hc
+  · unfold conditionedOperand
+    split
+    · exact hc
+    · exact keysUnique_conditioned _ _ _ (Nat.lt_succ_self _) hc
+
+/-- `wellFormed` asks for unique keys at every depth. -/
+theorem keysUnique_of_wellFormed : ∀ (n : Nat) (t : CompactTy), depth t < n →
+    wellFormed t = true → keysUnique t = true := by
+  intro n
+  induction n with
+  | zero =>
+    intro _ hd
+    exact absurd hd (by omega)
+  | succ n ih =>
+    intro t hd hw
+    obtain ⟨as, r, v, f, c, wd⟩ := t
+    have hfields : ∀ m : List (FieldKey × CompactTy), mapDepth m < n →
+        wellFormedKeys m (m.map Prod.fst) = true → nodupKeys (m.map Prod.fst) = true →
+        keysUniqueFields m = true := by
+      intro m hm hwk hnd
+      refine (keysUniqueFields_iff m).mpr fun e he => ?_
+      have hlk := lookup_of_mem_nodupKeys hnd he
+      have := le_mapDepth he
+      exact ih e.2 (by omega) (wfKeys_iff.mp hwk e.1 (mem_keys_of_lookup hlk) e.2 hlk)
+    rw [wellFormed.eq_def] at hw
+    simp only [Bool.and_eq_true] at hw
+    obtain ⟨⟨⟨hwr, hwv⟩, hwf⟩, -⟩ := hw
+    refine keysUnique_iff.mpr ⟨fun m L hm => ?_, fun m hm => ?_, fun k t hft => ?_⟩
+    · subst hm
+      simp only [Bool.and_eq_true] at hwr
+      have := mapDepth_lt_record (a := as) (m := m) (L := L) (v := v) (f := f) (c := c) (wd := wd)
+      exact ⟨hwr.1.2, hfields m (by omega) hwr.1.1 hwr.1.2⟩
+    · subst hm
+      simp only [Bool.and_eq_true] at hwv
+      have := mapDepth_lt_variant (a := as) (m := m) (r := r) (f := f) (c := c) (wd := wd)
+      exact ⟨hwv.2, hfields m (by omega) hwv.1 hwv.2⟩
+    · subst hft
+      simp only [Bool.and_eq_true] at hwf
+      have hops := (wellFormedOps_iff t).mp hwf.2
+      have hlt := opsDepth_lt (a := as) (r := r) (v := v) (c := c) (k := k) (t := t) (wd := wd)
+      refine (keysUniqueOps_iff t).mpr fun x hx => ?_
+      obtain ⟨hd1, hd2⟩ := le_opsDepth t x hx
+      exact ⟨ih x.1 (by omega) (hops x hx).1, ih x.2 (by omega) (hops x hx).2⟩
+
+
+/-! ## Materialization produces well-formed types
+
+`Ty.WellFormed` is the invariant the Rust builders maintain and the representation does not enforce:
+uniquely-keyed records and variants, non-empty refinement sets, no refinement under a refinement.
+`coalesce` maintains it out of `keysUnique`, which `wellFormed` implies, so the relation's theorems
+apply to every type the solver reports. -/
+
+/-- A product is well-formed when its fields are and its names are unique — read
+through the view, so the tuple and record shapes are one case. -/
+theorem product_wellFormed {base : Ty} (hk : (productKind base).isSome = true)
+    (hnd : ∀ gs : List (String × Ty), base = .record gs → (gs.map (·.1)).Nodup)
+    (hpay : ∀ k t, productAt base k = some t → t.WellFormed) : base.WellFormed := by
+  rcases hkb : productKind base with _ | pk
+  · rw [hkb] at hk
+    cases hk
+  cases pk
+  · obtain ⟨ts, rfl | rfl⟩ := productKind_positional hkb
+    · exact .tuple fun t ht => by
+        obtain ⟨i, hi⟩ := List.getElem?_of_mem ht
+        exact hpay (.idx i) t hi
+    · exact .openTuple fun t ht => by
+        obtain ⟨i, hi⟩ := List.getElem?_of_mem ht
+        exact hpay (.idx i) t hi
+  · obtain ⟨fs, rfl⟩ := productKind_named hkb
+    refine .record (hnd fs rfl) fun f hf => ?_
+    obtain ⟨nm, t⟩ := f
+    exact hpay (.name nm) t (by
+      rw [productAt, ← lookupBy_eq_lookup]
+      exact lookupBy_of_mem_nodup (hnd fs rfl) hf)
+
+/-- A variant is well-formed when its payloads are and its tags are unique. -/
+theorem variant_wellFormed {base : Ty} (hv : isVariant base = true)
+    (hnd : ∀ tags : List (FieldKey × Ty), base = .variant tags → (tags.map (·.1)).Nodup)
+    (hpay : ∀ k t, variantAt base k = some t → t.WellFormed) : base.WellFormed := by
+  obtain ⟨tags, rfl⟩ := isVariant_ex hv
+  refine .variant (hnd tags rfl) fun e he => ?_
+  obtain ⟨k, t⟩ := e
+  exact hpay k t (by
+    rw [variantAt, ← lookupBy_eq_lookup]
+    exact lookupBy_of_mem_nodup (hnd tags rfl) he)
+
+/-- Materialization is well-formed where the position's keys are unique at every depth. Fuel on
+`depth`, the measure `coalesce`'s own recursion uses. -/
+theorem coalesce_wellFormed_of_keysUnique : ∀ (n : Nat) (pol : Bool) (t : CompactTy) (ty : Ty),
+    depth t < n → keysUnique t = true → coalesce pol t = .ok (some ty) → ty.WellFormed := by
+  intro n
+  induction n with
+  | zero =>
+    intro _ _ _ hd
+    exact absurd hd (by omega)
+  | succ n ih =>
+    intro pol t ty hd hk hc
+    obtain ⟨as, r, v, f, c, wd⟩ := t
+    obtain ⟨hkr, hkv, hkf⟩ := keysUnique_iff.mp hk
+    rcases coalesce_shape pol hc with ⟨-, rfl, rfl, rfl⟩ | ⟨rfl, ⟨⟨m, L⟩, rfl⟩, rfl, rfl⟩
+      | ⟨rfl, rfl, ⟨m, rfl⟩, rfl⟩ | ⟨rfl, rfl, rfl, ⟨⟨k, t⟩, rfl⟩⟩
+    · obtain ⟨s, -, rfl, hnrs, hws⟩ := coalesce_atoms_ok pol hc
+      exact attachRefinements_wellFormed hnrs hws c
+    · obtain ⟨hndk, hkm⟩ := hkr m L rfl
+      obtain ⟨base, rfl, hnr, hne, hkind, -, hbw, hnp, -⟩ := coalesce_record_view pol hndk hc
+      rw [withRows, attachRefinements_attachRefinements hnr]
+      refine attachRefinements_wellFormed hnr (product_wellFormed ?_ hnp fun k t hpa => ?_) _
+      · obtain ⟨k0, hk0⟩ := exists_mem_keys hne
+        rw [hkind k0 hk0]
+        rfl
+      · obtain ⟨w, hwlk, hcw⟩ := hbw k t hpa
+        have hdw : depth w < depth (CompactTy.mk [] (some (m, L)) none none c wd) :=
+          depth_recordPayload_lt (mem_of_lookup hwlk)
+        exact ih pol w t (by omega) ((keysUniqueFields_iff m).mp hkm _ (mem_of_lookup hwlk)) hcw
+    · obtain ⟨hndk, hkm⟩ := hkv m rfl
+      obtain ⟨base, rfl, hnr, hvb, -, hbw, hnp⟩ := coalesce_variant_view pol hndk hc
+      refine attachRefinements_wellFormed hnr (variant_wellFormed hvb hnp fun k t hpa => ?_) c
+      obtain ⟨w, hwlk, hcw⟩ := hbw k t hpa
+      have hdw : depth w < depth (CompactTy.mk [] none (some m) none c wd) :=
+        depth_variantPayload_lt (mem_of_lookup hwlk)
+      exact ih pol w t (by omega) ((keysUniqueFields_iff m).mp hkm _ (mem_of_lookup hwlk)) hcw
+    · obtain ⟨-, dt, ct, hdt, hct, rfl⟩ := coalesce_fun_ok pol hc
+      have hops := (keysUniqueOps_iff t).mp (hkf k t rfl)
+      have hkd : keysUnique (opsDomain (!pol) t) = true := by
+        rw [opsDomain_eq_foldOps]
+        exact keysUnique_foldOps _ _ t fun x hx => (hops x hx).1
+      have hkc : keysUnique (opsCodomain pol k t) = true := by
+        rw [opsCodomain_eq_foldOps]
+        exact keysUnique_foldOps _ _ t fun x hx => keysUnique_codomainOperand pol k (hops x hx).2
+      have h1 := depth_opsDomain_lt (a := []) (r := none) (v := none) (c := c) (k := k) (t := t)
+        (wd := wd) (!pol)
+      have h2 := depth_opsCodomain_lt (a := []) (r := none) (v := none) (c := c) (k := k) (t := t)
+        (wd := wd) pol k
+      have hwdt := ih (!pol) _ dt (by omega) hkd hdt
+      have hwct := ih pol _ ct (by omega) hkc hct
+      have hwu : (codomainUnder pol k (opsDomain (!pol) t) ct).WellFormed := by
+        unfold codomainUnder
+        split
+        · exact hwct
+        · exact Ty.wellFormed_underFacts ct hwct _
+      exact attachRefinements_wellFormed (by simp [Ty.isRefined]) (.fn hwdt hwu) c
+
+/-- **Materialization is well-formed.** `wellFormed` asks for unique keys at every depth
+(`keysUnique_of_wellFormed`). -/
+theorem coalesce_wellFormed : ∀ (n : Nat) (pol : Bool) (t : CompactTy) (ty : Ty),
+    depth t < n → wellFormed t = true → coalesce pol t = .ok (some ty) → ty.WellFormed :=
+  fun n pol t ty hd hw hc =>
+    coalesce_wellFormed_of_keysUnique n pol t ty hd (keysUnique_of_wellFormed n t hd hw) hc
+
+
+/-- A domain's binder facts read no path of the codomain's value. -/
+theorem readPaths_binderFacts (d : CompactTy) : ∀ f ∈ binderFacts d, f.readPaths = [] := by
+  intro f hf
+  obtain ⟨q, -, rfl⟩ := List.mem_map.mp hf
+  exact Predicate.readPaths_atBinder q
+
+/-! ## A condition keeps a position well-formed
+
+`conditioned` keeps every key and every slot's presence. It rewrites each refinement `p` to
+`not g or p`, which reads the paths `p` reads where `g` reads none, so a row that `wellFormed`
+admits stays admitted. -/
+
+theorem lookup_conditionedFields (g : Predicate) (k : FieldKey) (m : List (FieldKey × CompactTy)) :
+    (conditionedFields g m).lookup k = (m.lookup k).map (conditioned (g.weakenAt k)) := by
+  rw [conditionedFields_eq_map]
+  exact lookup_map_conditioned (g.weakenAt ·) k m
+
+/-- A condition keeps the product tree. -/
+theorem hasPath_conditioned : ∀ (n : Nat) (g : Predicate) (c : CompactTy), depth c < n →
+    (conditioned g c).hasPath = c.hasPath := by
+  intro n
+  induction n with
+  | zero =>
+    intro _ _ hd
+    exact absurd hd (by omega)
+  | succ n ih =>
+    intro g c hd
+    obtain ⟨as, r, v, f, cs, wd⟩ := c
+    rw [conditioned]
+    rcases r with _ | ⟨m, L⟩
+    · funext π
+      rw [conditionedRecord, hasPath, hasPath]
+    · rw [conditionedRecord, hasPath_record, hasPath_record]
+      have hdm := mapDepth_lt_record (a := as) (m := m) (L := L) (v := v) (f := f) (c := cs)
+        (wd := wd)
+      refine mapHasPath_congr (fun k => ?_) (fun k w w' hw hw' => ?_)
+      · rw [lookup_conditionedFields]
+        cases m.lookup k <;> simp
+      · rw [lookup_conditionedFields, hw'] at hw
+        simp only [Option.map_some, Option.some.injEq] at hw
+        subst hw
+        have hle := le_mapDepth (mem_of_lookup hw')
+        simp only at hle
+        exact ih _ w' (by omega)
+
+theorem wellFormed_restrictedTo (g : Predicate) (d : CompactTy) :
+    wellFormed (restrictedTo g d) = wellFormed d := by
+  rcases d with ⟨a, r, v, f, c, wd⟩
+  rw [restrictedTo, wellFormed.eq_def, wellFormed.eq_def]
+  rcases c with _ | ps <;> rfl
+
+theorem readPaths_andAll : (gs : List Predicate) → (∀ f ∈ gs, f.readPaths = []) →
+    (andAll gs).readPaths = []
+  | [], _ => rfl
+  | [p], h => h p (by simp)
+  | p :: q :: ps, h => by
+    show (Predicate.binop "and" p (andAll (q :: ps))).readPaths = []
+    simp only [Predicate.readPaths, h p (by simp),
+      readPaths_andAll (q :: ps) fun f hf => h f (List.mem_cons_of_mem _ hf), List.append_nil]
+
+theorem readsOnly_implies {g : Predicate} (hg : g.readPaths = []) (keep : Path → Bool)
+    (p : Predicate) : (Predicate.implies g p).readsOnly keep = p.readsOnly keep := by
+  simp [Predicate.readsOnly, Predicate.implies, Predicate.readPaths, hg]
+
+/-- A condition that reads no path keeps a position well-formed. -/
+theorem wellFormed_conditioned : ∀ (n : Nat) (g : Predicate) (c : CompactTy), depth c < n →
+    g.readPaths = [] → wellFormed c = true → wellFormed (conditioned g c) = true := by
+  intro n
+  induction n with
+  | zero =>
+    intro _ _ hd
+    exact absurd hd (by omega)
+  | succ n ih =>
+    intro g c hd hg hw
+    obtain ⟨as, r, v, f, cs, wd⟩ := c
+    have hfields : ∀ (cond : FieldKey → Predicate) (m : List (FieldKey × CompactTy)),
+        (∀ k, (cond k).readPaths = []) → mapDepth m < n →
+        wellFormedKeys m (m.map Prod.fst) = true → nodupKeys (m.map Prod.fst) = true →
+        wellFormedKeys (m.map fun e => (e.1, conditioned (cond e.1) e.2))
+            ((m.map fun e => (e.1, conditioned (cond e.1) e.2)).map Prod.fst) = true ∧
+          nodupKeys ((m.map fun e => (e.1, conditioned (cond e.1) e.2)).map Prod.fst) = true := by
+      intro cond m hc hm hwk hnd
+      refine ⟨wfKeys_iff.mpr fun k _ w hw => ?_, by rw [keys_map_conditioned]; exact hnd⟩
+      rw [lookup_map_conditioned] at hw
+      rcases hlk : m.lookup k with _ | u <;> rw [hlk] at hw
+      · cases hw
+      · simp only [Option.map_some, Option.some.injEq] at hw
+        subst hw
+        have hle := le_mapDepth (mem_of_lookup hlk)
+        simp only at hle
+        exact ih (cond k) u (by omega) (hc k) (wfKeys_iff.mp hwk k (mem_keys_of_lookup hlk) u hlk)
+    have hweak : ∀ k, (g.weakenAt k).readPaths = [] := fun k => by
+      cases k with
+      | idx i => exact (Predicate.readPaths_weakenBy i g).trans hg
+      | name _ => exact hg
+    have hpaths := hasPath_conditioned (n + 1) g (.mk as r v f cs wd) hd
+    rw [wellFormed.eq_def] at hw
+    rw [conditioned, wellFormed.eq_def]
+    rw [conditioned] at hpaths
+    simp only [Bool.and_eq_true] at hw ⊢
+    obtain ⟨⟨⟨hwr, hwv⟩, hwf⟩, hwc⟩ := hw
+    refine ⟨⟨⟨?_, ?_⟩, ?_⟩, ?_⟩
+    · rcases r with _ | ⟨m, L⟩
+      · simp [conditionedRecord]
+      · simp only [conditionedRecord, Bool.and_eq_true] at hwr hpaths ⊢
+        rw [hasPath_record, hasPath_record] at hpaths
+        have hdm := mapDepth_lt_record (a := as) (m := m) (L := L) (v := v) (f := f) (c := cs)
+          (wd := wd)
+        refine ⟨by rw [conditionedFields_eq_map]; exact hfields _ m hweak (by omega) hwr.1.1 hwr.1.2,
+          by simpa using hwr.2.1, ?_⟩
+        rw [hpaths]
+        simpa [List.all_map, Function.comp_def, readsOnly_implies hg] using hwr.2.2
+    · rcases v with _ | m
+      · simp [conditionedVariant]
+      · simp only [conditionedVariant, Bool.and_eq_true] at hwv ⊢
+        have hdm := mapDepth_lt_variant (a := as) (m := m) (r := r) (f := f) (c := cs) (wd := wd)
+        rw [conditionedArms_eq_map]
+        exact hfields (fun _ => g) m (fun _ => hg) (by omega) hwv.1 hwv.2
+    · rcases f with _ | ⟨k, t⟩
+      · simp [conditionedFn]
+      · simp only [conditionedFn, Bool.and_eq_true] at hwf ⊢
+        refine ⟨hwf.1, (wellFormedOps_iff _).mpr fun x hx => ?_⟩
+        have hops := (wellFormedOps_iff t).mp hwf.2
+        have hlt := opsDepth_lt (a := as) (r := r) (v := v) (c := cs) (k := k) (t := t) (wd := wd)
+        obtain ⟨y, hy, rfl⟩ := mem_conditionedOps t x hx
+        obtain ⟨-, hd2⟩ := le_opsDepth t y hy
+        refine ⟨?_, ih g.weaken y.2 (by omega) (by rw [Predicate.readPaths_weaken, hg])
+          (hops y hy).2⟩
+        dsimp only
+        split
+        · exact (hops y hy).1
+        · rw [wellFormed_restrictedTo]
+          exact (hops y hy).1
+    · rcases cs with _ | ps
+      · simp only [Bool.and_eq_true, List.isEmpty_iff, Option.isNone_iff_eq_none] at hwc
+        obtain ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩ := hwc
+        simp [conditionedRecord, conditionedVariant, conditionedFn]
+      · simp
+
+theorem wellFormed_conditionedOperand (d c : CompactTy) (hc : wellFormed c = true) :
+    wellFormed (conditionedOperand d c) = true := by
+  unfold conditionedOperand
+  have hr := readPaths_binderFacts d
+  generalize binderFacts d = gs at hr ⊢
+  cases gs with
+  | nil => exact hc
+  | cons g gs =>
+    exact wellFormed_conditioned _ _ _ (Nat.lt_succ_self _) (readPaths_andAll _ hr) hc
+
+theorem wellFormed_codomainOperand (pol : Bool) (k : KindMerge) {x : CompactTy × CompactTy}
+    (hc : wellFormed x.2 = true) : wellFormed (codomainOperand pol k x) = true := by
+  unfold codomainOperand
+  split
+  · exact hc
+  · exact wellFormed_conditionedOperand x.1 x.2 hc
+
+/-! ## A materialization's values satisfy the position's description
+A function slot conditions each operand's codomain on its domain's description (`binderFacts`), and
+reads the merged codomain under the merged domain's. Both rest on the description holding of every
+value of the position's materialization (`description_holds`): the refinements are the
+materialization's own, a range bound is the bound of a leaf no wider than the widest range, a
+field's description holds of the field's value, and the rows hold where the materialization's row
+refinements do. -/
+
+section
+
+variable {T : Theory}
+
+theorem wellFormed_record_parts {as : List Atom} {m : List (FieldKey × CompactTy)}
+    {L : List (List Predicate)} {v : Option (List (FieldKey × CompactTy))}
+    {f : Option (KindMerge × MergeTree (CompactTy × CompactTy))} {c : Option (List Predicate)}
+    (h : wellFormed (.mk as (some (m, L)) v f c wd) = true) :
+    wellFormedKeys m (m.map Prod.fst) = true ∧ nodupKeys (m.map Prod.fst) = true ∧ L ≠ [] ∧
+      ∀ r ∈ L, ∀ q ∈ r, q.readsOnly (mapHasPath m) = true := by
+  rw [wellFormed.eq_def] at h
+  simp only [Bool.and_eq_true, List.all_eq_true] at h
+  refine ⟨h.1.1.1.1.1, h.1.1.1.1.2, fun hL => ?_, h.1.1.1.2.2⟩
+  have := h.1.1.1.2.1
+  simp [hL] at this
+
+theorem wellFormed_variant_parts {as : List Atom}
+    {r : Option (List (FieldKey × CompactTy) × List (List Predicate))}
+    {m : List (FieldKey × CompactTy)} {f : Option (KindMerge × MergeTree (CompactTy × CompactTy))}
+    {c : Option (List Predicate)} (h : wellFormed (.mk as r (some m) f c wd) = true) :
+    wellFormedKeys m (m.map Prod.fst) = true ∧ nodupKeys (m.map Prod.fst) = true := by
+  rw [wellFormed.eq_def] at h
+  simp only [Bool.and_eq_true] at h
+  exact h.1.1.2
+
+/-- A layer of refinements holds where its base does and its refinements, read at `π`, do. -/
+theorem holdsAt_attach {p : T.Point} {π : Path} {base : Ty} (hnr : base.isRefined = false)
+    (c : Option (List Predicate)) :
+    HoldsAt T p π (attachRefinements base c) ↔
+      HoldsAt T p π base ∧ Predicate.allHold (readAtPath T p π) (c.getD []) = true := by
+  unfold HoldsAt
+  rw [leaves_attachRefinements, liftedRefinements_attachRefinements π hnr, Predicate.allHold_append,
+    allHold_lifted, Bool.and_eq_true]
+  constructor
+  · rintro ⟨hl, hc, hr⟩
+    exact ⟨⟨hl, hr⟩, hc⟩
+  · rintro ⟨⟨hl, hr⟩, hc⟩
+    exact ⟨hl, hc, hr⟩
+
+/-- The point a product's part at `k` is read at, for the product at `π` read at `p`: a tuple's
+position at the point reading its earlier positions at their paths (`Loc.telescope`), a field at
+`p`. -/
+def partPoint (T : Theory) (p : T.Point) (π : Path) : FieldKey → T.Point
+  | .idx i => T.reread p (Loc.telescope π i)
+  | .name _ => p
+
+/-- Positions hold where each holds at its path, at the point reading its earlier positions at
+their paths. -/
+theorem holdsAtSeq_iff {p : T.Point} {π : Path} : {i : Nat} → {ts : List Ty} →
+    (HoldsAtSeq T p π i ts ↔ ∀ (j : Nat) (t : Ty), ts[j]? = some t →
+      HoldsAt T (T.reread p (Loc.telescope π (i + j))) (π ++ [.idx (i + j)]) t)
+  | _, [] => by simp [HoldsAtSeq, Ty.leavesSeq, Ty.liftedRefinementsSeq, Predicate.allHold]
+  | i, t :: ts => by
+    rw [holdsAtSeq_cons, holdsAtSeq_iff (i := i + 1) (ts := ts)]
+    constructor
+    · rintro ⟨h0, h⟩ j u hu
+      cases j with
+      | zero =>
+        simp only [List.getElem?_cons_zero, Option.some.injEq] at hu
+        subst hu
+        exact h0
+      | succ j =>
+        have e : i + (j + 1) = i + 1 + j := by omega
+        rw [e]
+        exact h j u (by simpa using hu)
+    · intro h
+      refine ⟨h 0 t rfl, fun j u hu => ?_⟩
+      have e : i + 1 + j = i + (j + 1) := by omega
+      rw [e]
+      exact h (j + 1) u (by simpa using hu)
+
+/-- A product holds where each of its parts holds, each at its own path and at its part's point. -/
+theorem holdsAt_product {p : T.Point} {π : Path} {base : Ty}
+    (hk : (productKind base).isSome = true)
+    (hnd : ∀ gs : List (String × Ty), base = .record gs → (gs.map (·.1)).Nodup) :
+    HoldsAt T p π base ↔
+      ∀ k t, productAt base k = some t → HoldsAt T (partPoint T p π k) (π ++ [k]) t := by
+  cases base with
+  | tuple ts =>
+    have e : HoldsAt T p π (.tuple ts) ↔ HoldsAtSeq T p π 0 ts := by
+      unfold HoldsAt HoldsAtSeq
+      simp only [Ty.leaves, Ty.liftedRefinements]
+    rw [e, holdsAtSeq_iff]
+    constructor
+    · intro h k t hkt
+      cases k with
+      | name n => cases hkt
+      | idx i => simpa [partPoint] using h i t hkt
+    · intro h j t hj
+      simpa [partPoint] using h (.idx j) t hj
+  | openTuple ts =>
+    have e : HoldsAt T p π (.openTuple ts) ↔ HoldsAtSeq T p π 0 ts := by
+      unfold HoldsAt HoldsAtSeq
+      simp only [Ty.leaves, Ty.liftedRefinements]
+    rw [e, holdsAtSeq_iff]
+    constructor
+    · intro h k t hkt
+      cases k with
+      | name n => cases hkt
+      | idx i => simpa [partPoint] using h i t hkt
+    · intro h j t hj
+      simpa [partPoint] using h (.idx j) t hj
+  | record fs =>
+    have hn := hnd fs rfl
+    simp only [HoldsAt, Ty.leaves, Ty.liftedRefinements, Predicate.allHold_iff]
+    constructor
+    · rintro ⟨hl, hr⟩ k t hkt
+      cases k with
+      | idx i => cases hkt
+      | name n =>
+        have hmem := mem_of_lookup (show fs.lookup n = some t from hkt)
+        exact ⟨fun e he => hl e (Ty.mem_leavesFields.mpr ⟨n, t, hmem, he⟩),
+          fun q hq => hr q (Ty.mem_liftedRefinementsFields.mpr ⟨n, t, hmem, hq⟩)⟩
+    · intro h
+      have hlk : ∀ n t, (n, t) ∈ fs → productAt (.record fs) (.name n) = some t := by
+        intro n t hmem
+        show fs.lookup n = some t
+        rw [← lookupBy_eq_lookup]
+        exact lookupBy_of_mem_nodup hn hmem
+      refine ⟨fun e he => ?_, fun q hq => ?_⟩
+      · obtain ⟨n, t, hmem, he⟩ := Ty.mem_leavesFields.mp he
+        exact (h (.name n) t (hlk n t hmem)).1 e he
+      · obtain ⟨n, t, hmem, hq⟩ := Ty.mem_liftedRefinementsFields.mp hq
+        exact (h (.name n) t (hlk n t hmem)).2 q hq
+  | _ => simp [productKind] at hk
+
+/-! ## A materialized product's tree is its record slot's
+
+`coalesce` presents each key of the record slot as a position or field carrying the payload's
+materialization, and every other shape is a leaf, so the materialized type has exactly the compact
+position's paths. -/
+
+theorem Ty.hasPath_cons_productAt {base : Ty} (hnr : base.isRefined = false) (k : FieldKey)
+    (σ : Path) :
+    base.hasPath (k :: σ) = match productAt base k with
+      | some t => t.hasPath σ
+      | none => false := by
+  cases base with
+  | tuple ts =>
+    cases k with
+    | idx i => rw [Ty.hasPath_tuple]; rfl
+    | name n => simp [Ty.hasPath, productAt]
+  | openTuple ts =>
+    cases k with
+    | idx i => rw [Ty.hasPath_openTuple]; rfl
+    | name n => simp [Ty.hasPath, productAt]
+  | record fs =>
+    cases k with
+    | idx i => simp [Ty.hasPath, productAt]
+    | name n => rw [Ty.hasPath_record, lookupBy_eq_lookup]; rfl
+  | refined b ps => simp [Ty.isRefined] at hnr
+  | _ => simp [Ty.hasPath, productAt]
+
+theorem hasPath_attachRefinements (t : Ty) (c : Option (List Predicate)) :
+    (attachRefinements t c).hasPath = t.hasPath := by
+  funext σ
+  rcases c with _ | _ | ⟨q, qs⟩
+  · rfl
+  · rfl
+  · cases t <;> simp [attachRefinements, Ty.hasPath_refined]
+
+theorem coalesce_hasPath : ∀ (n : Nat) (pol : Bool) (t : CompactTy) (ty : Ty), depth t < n →
+    wellFormed t = true → coalesce pol t = .ok (some ty) → ty.hasPath = t.hasPath := by
+  intro n
+  induction n with
+  | zero => intro _ _ _ h; exact absurd h (by omega)
+  | succ n ih =>
+    intro pol t ty hd hwt hct
+    obtain ⟨as, r, v, f, c, wd⟩ := t
+    funext σ
+    rcases σ with _ | ⟨k, σ⟩
+    · rw [Ty.hasPath_nil, hasPath_nil]
+    rcases coalesce_shape pol hct with ⟨hane, rfl, rfl, rfl⟩ | ⟨rfl, ⟨⟨m, L⟩, rfl⟩, rfl, rfl⟩
+        | ⟨rfl, rfl, ⟨m, rfl⟩, rfl⟩ | ⟨rfl, rfl, rfl, ⟨g, rfl⟩⟩
+    · obtain ⟨s, hs, rfl, hnr, -⟩ := coalesce_atoms_ok pol hct
+      obtain ⟨⟨α, -, rfl⟩, -⟩ := atomShapes_singleton hs
+      rw [hasPath_attachRefinements, hasPath_cons_none]
+      cases α <;> simp [atomTy, Ty.hasPath]
+    · obtain ⟨-, hnd, -⟩ := wellFormed_record_parts hwt
+      obtain ⟨base, rfl, hnr, -, -, hfw, hbw, -, -⟩ := coalesce_record_view pol hnd hct
+      rw [hasPath_attachRefinements, withRows, hasPath_attachRefinements,
+        Ty.hasPath_cons_productAt hnr, hasPath_record, mapHasPath_cons]
+      rcases hpk : productAt base k with _ | t
+      · rcases hl : m.lookup k with _ | w
+        · rfl
+        · obtain ⟨t, ht, -⟩ := hfw k w hl
+          rw [hpk] at ht
+          cases ht
+      · obtain ⟨w, hl, hcw⟩ := hbw k t hpk
+        rw [hl]
+        dsimp only
+        have hwk := (wellFormed_record_parts hwt).1
+        have hww := wfKeys_iff.mp hwk k (mem_keys_of_lookup hl) w hl
+        have hdw := depth_recordPayload_lt (wd := wd) (a := []) (L := L) (v := none) (f := none)
+          (c := c) (mem_of_lookup hl)
+        rw [ih pol w t (by simp only at hdw; omega) hww hcw]
+    · obtain ⟨-, hnd⟩ := wellFormed_variant_parts hwt
+      obtain ⟨base, rfl, hnr, hvar, -⟩ := coalesce_variant_view pol hnd hct
+      rw [hasPath_attachRefinements, hasPath_cons_none]
+      obtain ⟨tags, rfl⟩ := isVariant_ex hvar
+      simp [Ty.hasPath]
+    · obtain ⟨kk, tt⟩ := g
+      obtain ⟨-, dt, ct, -, -, rfl⟩ := coalesce_fun_ok pol hct
+      rw [hasPath_cons_none, hasPath_attachRefinements]
+      simp [Ty.hasPath]
+
+
+/-- Lifting a reading by `σ` reads at the joined path. -/
+theorem allHold_readAtPath_lift (T : Theory) (p : T.Point) (π σ : Path) (qs : List Predicate) :
+    Predicate.allHold (readAtPath T p π) (qs.map (·.lift σ)) =
+      Predicate.allHold (readAtPath T p (π ++ σ)) qs := by
+  rw [← allHold_lifted, ← allHold_lifted, List.map_map]
+  simp only [Function.comp_def, Predicate.lift_lift]
+
+/-- A position's widest range is at least as wide as its materialized leaf, so the leaf's values
+satisfy its bound. -/
+theorem allHold_widestBound {pol : Bool} {as : List Atom} {t : Ty} (h : atomShapes pol as = [t])
+    {p : T.Point} {π : Path} (hin : T.inLeaf p π t) :
+    Predicate.allHold (readAtPath T p π) (widestBound as) = true := by
+  unfold widestBound
+  rcases hw : widestRank as with _ | r
+  · rfl
+  cases r with
+  | int => rfl
+  | range n =>
+    obtain ⟨⟨α, hα, rfl⟩, hle⟩ := atomShapes_singleton h
+    have hom := omax_widestRank_of_mem hα
+    rw [hw] at hom
+    obtain ⟨α', hα', hch⟩ : ∃ α' ∈ as, α'.chainRank.isSome = true := by
+      have := widestRank_isSome as
+      rw [hw] at this
+      simpa using this.symm
+    have hrel := hle α' hα'
+    rcases α with b | b | s | _
+    · cases b with
+      | int => simp [Atom.chainRank, ChainRank.omax, ChainRank.max] at hom
+      | _ =>
+        exfalso
+        rcases α' with b' | n' | s' | _ <;> (try cases b') <;>
+          cases pol <;> simp_all [Atom.chainRank, atomTy, LeafLe, intChainLe]
+    · simp only [Atom.chainRank, ChainRank.omax, ChainRank.max, Option.some.injEq,
+        ChainRank.range.injEq] at hom
+      rw [← allHold_lifted, T.allHold_rangeBound_iff p hin.1 n]
+      exact T.below_mono hin (by omega)
+    · exfalso
+      rcases α' with b' | n' | s' | _ <;> (try cases b') <;>
+        cases pol <;> simp_all [Atom.chainRank, atomTy, LeafLe, intChainLe]
+    · exfalso
+      rcases α' with b' | n' | s' | _ <;> (try cases b') <;>
+        cases pol <;> simp_all [Atom.chainRank, atomTy, LeafLe, intChainLe]
+
+/-- A part's predicates read at its product's root are the part's own, read at the part's path and
+point. -/
+theorem allHold_readAtPath_liftPart (T : Theory) (p : T.Point) (π : Path) (k : FieldKey)
+    (qs : List Predicate) :
+    Predicate.allHold (readAtPath T p π) (qs.map (Predicate.liftPart k)) =
+      Predicate.allHold (readAtPath T (partPoint T p π k) (π ++ [k])) qs := by
+  cases k with
+  | name n => exact allHold_readAtPath_lift T p π [.name n] qs
+  | idx i =>
+    rw [← allHold_lifted, ← allHold_lifted, partPoint, Theory.allHold_reread, List.map_map,
+      List.map_map]
+    congr 1
+    refine List.map_congr_left fun q _ => ?_
+    show ((q.lift [.idx i]).telescopeAt [] i).lift π = (q.lift (π ++ [.idx i])).telescopeAt π i
+    rw [Predicate.lift_telescopeAt, Predicate.lift_lift, List.append_nil]
+
+theorem allHold_fieldsDescription {w : Predicate → Bool} : (m : List (FieldKey × CompactTy)) →
+    (∀ e ∈ m, Predicate.allHold w ((description e.2).map (Predicate.liftPart e.1)) = true) →
+    Predicate.allHold w (fieldsDescription m) = true
+  | [], _ => by simp [fieldsDescription, Predicate.allHold]
+  | (k, v) :: m, h => by
+    simp only [fieldsDescription, Predicate.allHold_append, Bool.and_eq_true]
+    exact ⟨h (k, v) (by simp),
+      allHold_fieldsDescription m fun e he => h e (List.mem_cons_of_mem _ he)⟩
+
+/-- **A materialization's values satisfy the position's description**, at any path. -/
+theorem description_holds : ∀ (n : Nat) (pol : Bool) (t : CompactTy) (ty : Ty), depth t < n →
+    wellFormed t = true → coalesce pol t = .ok (some ty) → ∀ (p : T.Point) (π : Path),
+      HoldsAt T p π ty → Predicate.allHold (readAtPath T p π) (description t) = true := by
+  intro n
+  induction n with
+  | zero =>
+    intro _ _ _ hd
+    exact absurd hd (by omega)
+  | succ n ih =>
+    intro pol t ty hd hw hc p π hin
+    obtain ⟨as, r, v, f, c, wd⟩ := t
+    simp only [description, Predicate.allHold_append, Bool.and_eq_true]
+    rcases coalesce_shape pol hc with ⟨-, rfl, rfl, rfl⟩ | ⟨rfl, ⟨⟨m, L⟩, rfl⟩, rfl, rfl⟩
+      | ⟨rfl, rfl, ⟨m, rfl⟩, rfl⟩ | ⟨rfl, rfl, rfl, ⟨⟨k, t⟩, rfl⟩⟩
+    · obtain ⟨s, hs, rfl, hnrs, -⟩ := coalesce_atoms_ok pol hc
+      obtain ⟨hbase, hcs⟩ := (holdsAt_attach hnrs c).mp hin
+      obtain ⟨⟨α, -, rfl⟩, -⟩ := atomShapes_singleton hs
+      have hleaf : T.inLeaf p π (atomTy α) :=
+        hbase.1 (π, atomTy α) (by cases α <;> simp [atomTy, Ty.leaves])
+      exact ⟨⟨hcs, allHold_widestBound hs hleaf⟩, by simp [recordDescription, Predicate.allHold]⟩
+    · obtain ⟨hwk, hndk, hLne, -⟩ := wellFormed_record_parts hw
+      have htree : ∀ base, coalesce pol (.mk [] (some (m, L)) none none c wd) =
+          .ok (some (attachRefinements (withRows L base) c)) → base.hasPath = mapHasPath m := by
+        intro base hcb
+        have := coalesce_hasPath (n + 1) pol _ _ hd hw hcb
+        rwa [hasPath_attachRefinements, withRows, hasPath_attachRefinements, hasPath_record] at this
+      obtain ⟨base, rfl, hnr, hne, hkind, hfw, -, hnp, -⟩ := coalesce_record_view pol hndk hc
+      have hbt := htree base hc
+      rw [withRows, attachRefinements_attachRefinements hnr] at hin
+      obtain ⟨hbase, hrc⟩ := (holdsAt_attach hnr _).mp hin
+      simp only [Option.getD_some, Predicate.allHold_append, Bool.and_eq_true] at hrc
+      obtain ⟨hrows, hcs⟩ := hrc
+      have hk : (productKind base).isSome = true := by
+        obtain ⟨k0, hk0⟩ := exists_mem_keys hne
+        rw [hkind k0 hk0]
+        rfl
+      have hprod := (holdsAt_product hk hnp).mp hbase
+      refine ⟨⟨hcs, by simp [widestBound, widestRank, Predicate.allHold]⟩, ?_⟩
+      simp only [recordDescription, Predicate.allHold_append, Bool.and_eq_true]
+      refine ⟨allHold_fieldsDescription m fun e he => ?_, ?_⟩
+      · have hlk := lookup_of_mem_nodupKeys hndk he
+        obtain ⟨t, hpa, hct⟩ := hfw e.1 e.2 hlk
+        have hdw : depth e.2 < depth (CompactTy.mk [] (some (m, L)) none none c wd) :=
+          depth_recordPayload_lt he
+        rw [allHold_readAtPath_liftPart]
+        exact ih pol e.2 t (by omega) (wfKeys_iff.mp hwk e.1 (mem_keys_of_lookup hlk) e.2 hlk) hct
+          (partPoint T p π e.1) (π ++ [e.1]) (hprod e.1 t hpa)
+      · have hF : Predicate.allHold (readAtPath T p π)
+            (base.liftedRefinements [] ++ base.leafBounds) = true := by
+          have hlift := Ty.liftedRefinements_append π [] base
+          rw [List.append_nil] at hlift
+          rw [Predicate.allHold_append, ← allHold_lifted, ← hlift, hbase.2,
+            allHold_leafBounds hbase.1]
+          rfl
+        have h := rowsHold_of_rowsRefinements hLne hF hrows
+        rw [hbt] at h
+        exact rowsRefinements_of_rowsHold h
+    · obtain ⟨-, hndk⟩ := wellFormed_variant_parts hw
+      obtain ⟨base, rfl, hnr, -⟩ := coalesce_variant_view pol hndk hc
+      obtain ⟨-, hcs⟩ := (holdsAt_attach hnr c).mp hin
+      exact ⟨⟨hcs, by simp [widestBound, widestRank, Predicate.allHold]⟩,
+        by simp [recordDescription, Predicate.allHold]⟩
+    · obtain ⟨-, dt, ct, -, -, rfl⟩ := coalesce_fun_ok pol hc
+      obtain ⟨-, hcs⟩ := (holdsAt_attach (by simp [Ty.isRefined]) c).mp hin
+      exact ⟨⟨hcs, by simp [widestBound, widestRank, Predicate.allHold]⟩,
+        by simp [recordDescription, Predicate.allHold]⟩
+
+end
+
+/-- A domain's binder facts hold wherever the binder's value lies within the domain's
+materialization. -/
+theorem factsHold_binderFacts (T : Theory) {pol : Bool} {d : CompactTy} {Δ : List Binder}
+    {dt dt' : Ty} (hw : wellFormed d = true) (hc : coalesce pol d = .ok (some dt))
+    (hin : T.Within Δ dt' dt) : FactsHold T (.dom dt' :: Δ) (binderFacts d) := by
+  intro p hp
+  obtain ⟨hx, hΔ⟩ := hp
+  obtain ⟨hb, hr⟩ := hin (T.binder p) hΔ hx.1 hx.2
+  have hp' : HoldsAt T (T.reread (T.binder p) (ctxLoc Δ)) [] dt := by
+    refine ⟨fun e he => (Theory.inLeaf_reread _ _ _ _).mpr (hb e he), ?_⟩
+    rw [Theory.allHold_reread]
+    exact hr
+  have h := description_holds (depth d + 1) pol d dt (Nat.lt_succ_self _) hw hc _ [] hp'
+  rw [binderFacts, ctxLoc_dom, List.map_map]
+  have hm : ((·.relocate (Loc.cons (ctxLoc Δ))) ∘ Predicate.atBinder) =
+      (Predicate.atBinder ∘ (·.relocate (ctxLoc Δ))) := by
+    funext q
+    exact Predicate.atBinder_relocate (ctxLoc_atBinders Δ) q
+  rw [hm, ← List.map_map, Predicate.allHold_atBinder]
+  have hv : (fun a => T.atom p a.atBinder) = T.atom (T.binder p) := by
+    funext a
+    exact (T.atom_binder p a).symm
+  rw [hv, ← Theory.allHold_reread]
+  rw [← allHold_lifted] at h
+  simpa [Predicate.lift_nil] using h
+
+/-- The function case of `CoalesceMonotoneAt`. The domains merge at the flipped polarity, so the
+domain edge runs the other way (contravariance), and a `data` slot needs it in both directions,
+because a data domain is invariant; that agreement is assumed (`hagree`), and the shape it excludes
+is the one `Ty` gives no bound for. At a negative `compute` slot each codomain is read under its
+merged domain's facts, which changes no value where the argument lies in that domain
+(`subtyping_underFacts`), so the codomain edge holds with the binder in the upper domain. -/
 theorem coalesce_monotone_fun (T : Theory) (pol : Bool) {k₁ k₂ : KindMerge}
-    {d₁ d₂ cod₁ cod₂ : CompactTy} {ca cb : Option (List Predicate)} {ta tb : Ty}
-    (hwa : wellFormed (.mk [] none none (some (k₁, d₁, cod₁)) ca wda) = true)
-    (hwb : wellFormed (.mk [] none none (some (k₂, d₂, cod₂)) cb wdb) = true)
+    {t₁ t₂ : MergeTree (CompactTy × CompactTy)} {ca cb : Option (List Predicate)} {ta tb : Ty}
+    (hwa : wellFormed (.mk [] none none (some (k₁, t₁)) ca wda) = true)
+    (hwb : wellFormed (.mk [] none none (some (k₂, t₂)) cb wdb) = true)
     (hk₁ : k₁ = .data ∨ k₁ = .compute) (hk₂ : k₂ = .data ∨ k₂ = .compute)
-    (hagree : k₁ = .data → equiv d₁ d₂ = true)
-    (ihd : ∀ (x y : CompactTy) (tx ty' : Ty), ((x = d₁ ∧ y = d₂) ∨ (x = d₂ ∧ y = d₁)) →
+    (hwd₁ : wellFormed (opsDomain (!pol) t₁) = true)
+    (hwd₂ : wellFormed (opsDomain (!pol) t₂) = true)
+    (hwc₁ : wellFormed (opsCodomain pol k₁ t₁) = true)
+    (hwc₂ : wellFormed (opsCodomain pol k₂ t₂) = true)
+    (hagree : k₁ = .data → equiv (opsDomain (!pol) t₁) (opsDomain (!pol) t₂) = true)
+    (ihd : ∀ (x y : CompactTy) (tx ty' : Ty),
+      ((x = opsDomain (!pol) t₁ ∧ y = opsDomain (!pol) t₂) ∨
+        (x = opsDomain (!pol) t₂ ∧ y = opsDomain (!pol) t₁)) →
       absorbedBy (!pol) x y → coalesce (!pol) x = .ok (some tx) →
       coalesce (!pol) y = .ok (some ty') → Bounded T (!pol) tx ty')
-    (ihc : ∀ (tx ty' : Ty), absorbedBy pol cod₁ cod₂ →
-      coalesce pol cod₁ = .ok (some tx) → coalesce pol cod₂ = .ok (some ty') →
-      Bounded T pol tx ty')
-    (hle : absorbedBy pol (.mk [] none none (some (k₁, d₁, cod₁)) ca wda)
-                  (.mk [] none none (some (k₂, d₂, cod₂)) cb wdb))
-    (ha : coalesce pol (.mk [] none none (some (k₁, d₁, cod₁)) ca wda) = .ok (some ta))
-    (hb : coalesce pol (.mk [] none none (some (k₂, d₂, cod₂)) cb wdb) = .ok (some tb)) :
+    (ihc : ∀ (tx ty' : Ty), absorbedBy pol (opsCodomain pol k₁ t₁) (opsCodomain pol k₂ t₂) →
+      coalesce pol (opsCodomain pol k₁ t₁) = .ok (some tx) →
+      coalesce pol (opsCodomain pol k₂ t₂) = .ok (some ty') → Bounded T pol tx ty')
+    (hle : absorbedBy pol (.mk [] none none (some (k₁, t₁)) ca wda)
+                  (.mk [] none none (some (k₂, t₂)) cb wdb))
+    (ha : coalesce pol (.mk [] none none (some (k₁, t₁)) ca wda) = .ok (some ta))
+    (hb : coalesce pol (.mk [] none none (some (k₂, t₂)) cb wdb) = .ok (some tb)) :
     Bounded T pol ta tb := by
-  rw [wellFormed.eq_def] at hwa hwb
-  simp only [Bool.and_eq_true] at hwa hwb
-  have hwd₁ : wellFormed d₁ = true := hwa.1.2.1.2
-  have hwd₂ : wellFormed d₂ = true := hwb.1.2.1.2
-  obtain ⟨rfl, hlec, hdom⟩ :=
-    equiv_fun_slot (by rcases hk₁ with rfl | rfl <;> simp) (by rcases hk₂ with rfl | rfl <;> simp)
-      (by rcases hk₁ with rfl | rfl <;> simp) hle
+  obtain ⟨rfl, hsub⟩ := equiv_fun_slot hk₁ hk₂ hle
+  obtain ⟨-, hops₂⟩ := wellFormed_fn_slot hwb
+  have hdom : absorbedBy (!pol) (opsDomain (!pol) t₁) (opsDomain (!pol) t₂) := by
+    rw [opsDomain_eq_foldOps, opsDomain_eq_foldOps]
+    exact absorbedBy_foldOps _ _ t₁ hsub fun x hx => (hops₂ x (hsub x hx)).1
+  have hcod : absorbedBy pol (opsCodomain pol k₁ t₁) (opsCodomain pol k₁ t₂) := by
+    rw [opsCodomain_eq_foldOps, opsCodomain_eq_foldOps]
+    exact absorbedBy_foldOps _ _ t₁ hsub fun x hx =>
+      wellFormed_codomainOperand pol k₁ (hops₂ x (hsub x hx)).2
   -- A position with no atoms is off the `Int` chain, so `equiv` compares its slots
   -- propositionally, and the merge widens neither side.
   have hrefinements : refinementsEquiv false (mergeSlot pol true none ca true none cb) cb = true := by
     rw [absorbedBy, merge.eq_def, equiv.eq_def] at hle
     simp only [Bool.and_eq_true] at hle
     simpa [chainBesideOther, chainRank, widestRank, namesShape] using hle.2
-  -- The two domains agree whenever the kind demands invariance.
-  have heqd : k₁ = .data → equiv d₁ d₂ = true := hagree
+  rw [wellFormed.eq_def] at hwa hwb
+  simp only [Bool.and_eq_true] at hwa hwb
   rcases ca with _ | p
   · exact absurd hwa.2 (by simp)
   rcases cb with _ | q
@@ -2239,90 +3742,105 @@ theorem coalesce_monotone_fun (T : Theory) (pol : Bool) {k₁ k₂ : KindMerge}
   have hnr : ∀ (kf : FunKind) (x y : Ty), (Ty.fn none kf x y).isRefined = false := by
     intro kf x y
     simp [Ty.isRefined]
+  obtain ⟨-, dt₁, ct₁, hd₁, hc₁, rfl⟩ := coalesce_fun_ok pol ha
+  obtain ⟨-, dt₂, ct₂, hd₂, hc₂, rfl⟩ := coalesce_fun_ok pol hb
+  have hcc := ihc ct₁ ct₂ hcod hc₁ hc₂
   rcases hk₁ with rfl | rfl
-  · obtain ⟨dt₁, ct₁, hd₁, hc₁, rfl⟩ := coalesce_fun_data_ok pol ha
-    obtain ⟨dt₂, ct₂, hd₂, hc₂, rfl⟩ := coalesce_fun_data_ok pol hb
-    have hfwd := ihd d₁ d₂ dt₁ dt₂ (Or.inl ⟨rfl, rfl⟩)
-      (absorbedBy_of_equiv _ (heqd rfl) hwd₂) hd₁ hd₂
-    have hbwd := ihd d₂ d₁ dt₂ dt₁ (Or.inr ⟨rfl, rfl⟩)
-      (absorbedBy_of_equiv _ (equiv_symm _ _ (heqd rfl)) hwd₁) hd₂ hd₁
-    have hcc := ihc ct₁ ct₂ hlec hc₁ hc₂
+  · have hfwd := ihd _ _ dt₁ dt₂ (Or.inl ⟨rfl, rfl⟩)
+      (absorbedBy_of_equiv _ (hagree rfl) hwd₂) hd₁ hd₂
+    have hbwd := ihd _ _ dt₂ dt₁ (Or.inr ⟨rfl, rfl⟩)
+      (absorbedBy_of_equiv _ (equiv_symm _ _ (hagree rfl)) hwd₁) hd₂ hd₁
+    simp only [codomainUnder, beq_self_eq_true, Bool.or_true, if_true]
     cases pol
     · simp only [Bounded, Bool.false_eq_true, if_false, Bool.not_false, if_true] at hfwd hbwd hcc ⊢
       refine BelowIn.attach (hnr _ _ _) (hnr _ _ _)
-        (belowIn_fn_of_parts T .data hfwd (fun _ => hbwd) hcc) fun π pt _ _ hq => ?_
+        (belowIn_fn_of_parts T .data hfwd (fun _ => hbwd) hcc.subtyping)
+        fun π pt _ _ hq => ?_
       exact CoherentEntails_of_absorbed_false hrefinements _ (T.atom_coherent pt π) hq
     · simp only [Bounded, if_true, Bool.not_true, Bool.false_eq_true, if_false] at hfwd hbwd hcc ⊢
       refine BelowIn.attach (hnr _ _ _) (hnr _ _ _)
-        (belowIn_fn_of_parts T .data hfwd (fun _ => hbwd) hcc) fun π pt _ _ hp => ?_
+        (belowIn_fn_of_parts T .data hfwd (fun _ => hbwd) hcc.subtyping)
+        fun π pt _ _ hp => ?_
       exact CoherentEntails_of_absorbed_true hrefinements _ (T.atom_coherent pt π) hp
-  · obtain ⟨dt₁, ct₁, hd₁, hc₁, rfl⟩ := coalesce_fun_compute_ok pol ha
-    obtain ⟨dt₂, ct₂, hd₂, hc₂, rfl⟩ := coalesce_fun_compute_ok pol hb
-    have hcc := ihc ct₁ ct₂ hlec hc₁ hc₂
+  · have hd := ihd _ _ dt₁ dt₂ (Or.inl ⟨rfl, rfl⟩) hdom hd₁ hd₂
     cases pol
-    · have hd := ihd d₁ d₂ dt₁ dt₂ (Or.inl ⟨rfl, rfl⟩) (by simpa using hdom) hd₁ hd₂
-      simp only [Bounded, Bool.false_eq_true, if_false, Bool.not_false, if_true] at hd hcc ⊢
+    · simp only [Bounded, Bool.false_eq_true, if_false, Bool.not_false, if_true] at hd hcc ⊢
+      -- The codomains, each read under its merged domain's facts, with the binder in `dt₁`:
+      -- reading `ct₂` under `opsDomain true t₂`'s facts changes no value there, since `dt₁` is
+      -- within that domain's materialization; `ct₂` is below `ct₁` with no binder; and reading
+      -- `ct₁` under its own domain's facts changes none either.
+      have hwt₁ := coalesce_wellFormed (depth (opsCodomain false .compute t₁) + 1) false _ ct₁
+        (by omega) hwc₁ hc₁
+      have hwt₂ := coalesce_wellFormed (depth (opsCodomain false .compute t₂) + 1) false _ ct₂
+        (by omega) hwc₂ hc₂
+      have h₁ := subtyping_underFacts T ct₁ hwt₁ (readPaths_binderFacts _)
+        (factsHold_binderFacts T hwd₁ hd₁ (Theory.Within.refl (Δ := []) dt₁))
+      have h₂ := subtyping_underFacts T ct₂ hwt₂ (readPaths_binderFacts _)
+        (factsHold_binderFacts T hwd₂ hd₂ (Δ := []) (hd.2 []).within)
+      have hcod' : Subtyping T [.dom dt₁]
+          (codomainUnder false .compute (opsDomain true t₂) ct₂)
+          (codomainUnder false .compute (opsDomain true t₁) ct₁) :=
+        subtyping_trans (subtyping_trans h₂.2 hcc.subtyping) h₁.1
       refine BelowIn.attach (hnr _ _ _) (hnr _ _ _)
-        (belowIn_fn_of_parts T .compute hd (fun h => absurd h (by simp)) hcc) fun π pt _ _ hq => ?_
+        (belowIn_fn_of_parts T .compute hd (fun h => absurd h (by simp)) hcod')
+        fun π pt _ _ hq => ?_
       exact CoherentEntails_of_absorbed_false hrefinements _ (T.atom_coherent pt π) hq
-    · have hd := ihd d₁ d₂ dt₁ dt₂ (Or.inl ⟨rfl, rfl⟩) hdom hd₁ hd₂
-      simp only [Bounded, if_true, Bool.not_true, Bool.false_eq_true, if_false] at hd hcc ⊢
+    · simp only [Bounded, if_true, Bool.not_true, Bool.false_eq_true, if_false] at hd hcc ⊢
+      simp only [codomainUnder, Bool.true_or, if_true]
       refine BelowIn.attach (hnr _ _ _) (hnr _ _ _)
-        (belowIn_fn_of_parts T .compute hd (fun h => absurd h (by simp)) hcc) fun π pt _ _ hp => ?_
+        (belowIn_fn_of_parts T .compute hd (fun h => absurd h (by simp)) hcc.subtyping)
+        fun π pt _ _ hp => ?_
       exact CoherentEntails_of_absorbed_true hrefinements _ (T.atom_coherent pt π) hp
 
-/-- `concrete`, projected onto a record slot's key walk. -/
-theorem concrete_record_keys {as : List Atom} {ma : List (FieldKey × CompactTy)} {L v f c}
-    (h : concrete (.mk as (some (ma, L)) v f c wd) = true) :
-    wellFormedKeys ma (ma.map Prod.fst) = true ∧ kindResolvedKeys ma (ma.map Prod.fst) = true := by
-  simp only [concrete, Bool.and_eq_true] at h
+/-- `concreteAt`, projected onto a record slot's key walk. -/
+theorem concrete_record_keys {pol : Bool} {as : List Atom} {ma : List (FieldKey × CompactTy)}
+    {L v f c} (h : concreteAt pol (.mk as (some (ma, L)) v f c wd) = true) :
+    wellFormedKeys ma (ma.map Prod.fst) = true ∧
+      kindResolvedKeys pol ma (ma.map Prod.fst) = true := by
+  simp only [concreteAt, Bool.and_eq_true] at h
   obtain ⟨hw, hk⟩ := h
   rw [wellFormed.eq_def] at hw
-  rw [kindResolved.eq_def] at hk
+  rw [kindResolvedAt.eq_def] at hk
   simp only [Bool.and_eq_true] at hw hk
   exact ⟨hw.1.1.1.1.1, hk.1.1⟩
 
-/-- `concrete`, projected onto a variant slot's key walk. -/
-theorem concrete_variant_keys {as : List Atom} {ma : List (FieldKey × CompactTy)} {r f c}
-    (h : concrete (.mk as r (some ma) f c wd) = true) :
-    wellFormedKeys ma (ma.map Prod.fst) = true ∧ kindResolvedKeys ma (ma.map Prod.fst) = true := by
-  simp only [concrete, Bool.and_eq_true] at h
+/-- `concreteAt`, projected onto a variant slot's key walk. -/
+theorem concrete_variant_keys {pol : Bool} {as : List Atom} {ma : List (FieldKey × CompactTy)}
+    {r f c} (h : concreteAt pol (.mk as r (some ma) f c wd) = true) :
+    wellFormedKeys ma (ma.map Prod.fst) = true ∧
+      kindResolvedKeys pol ma (ma.map Prod.fst) = true := by
+  simp only [concreteAt, Bool.and_eq_true] at h
   obtain ⟨hw, hk⟩ := h
   rw [wellFormed.eq_def] at hw
-  rw [kindResolved.eq_def] at hk
+  rw [kindResolvedAt.eq_def] at hk
   simp only [Bool.and_eq_true] at hw hk
   exact ⟨hw.1.1.2.1, hk.1.2⟩
 
-/-- `concrete`, projected onto a function slot. One domain is the slot's type now, so this only
-splits the two invariants: `wellFormed` rules out `conflict`, `kindResolved` rules out `unknown`. -/
-theorem concrete_fun {as : List Atom} {k : KindMerge} {d cod : CompactTy} {c}
-    (h : concrete (.mk as none none (some (k, d, cod)) c wd) = true) :
-    concrete d = true ∧ concrete cod = true ∧ (k = .data ∨ k = .compute) := by
-  simp only [concrete, Bool.and_eq_true] at h
-  obtain ⟨hw, hk⟩ := h
-  rw [wellFormed.eq_def] at hw
-  rw [kindResolved.eq_def] at hk
-  simp only [Bool.and_eq_true] at hw hk
-  obtain ⟨⟨-, hwf⟩, -⟩ := hw
-  obtain ⟨-, hkf⟩ := hk
-  simp only [bne_iff_ne, ne_eq] at hwf
-  simp only [Bool.or_eq_true, beq_iff_eq] at hkf
-  refine ⟨?_, ?_, hkf.1.1⟩
-  · simp only [concrete, Bool.and_eq_true]
-    exact ⟨hwf.1.2, hkf.1.2⟩
-  · simp only [concrete, Bool.and_eq_true]
-    exact ⟨hwf.2, hkf.2⟩
+/-- `concreteAt`, projected onto a function slot: a resolved kind, and the merged domain and
+codomain concrete at the polarities coalesce reads them at. -/
+theorem concrete_fun {pol : Bool} {as : List Atom} {k : KindMerge}
+    {t : MergeTree (CompactTy × CompactTy)} {r v c}
+    (h : concreteAt pol (.mk as r v (some (k, t)) c wd) = true) :
+    concreteAt (!pol) (opsDomain (!pol) t) = true ∧ concreteAt pol (opsCodomain pol k t) = true ∧
+      (k = .data ∨ k = .compute) := by
+  simp only [concreteAt, Bool.and_eq_true] at h
+  obtain ⟨-, hk⟩ := h
+  rw [kindResolvedAt.eq_def] at hk
+  simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hk
+  obtain ⟨-, ⟨⟨⟨⟨hkk, hwd⟩, hkd⟩, hwc⟩, hkc⟩⟩ := hk
+  exact ⟨by simp [concreteAt, hwd, hkd], by simp [concreteAt, hwc, hkc], hkk⟩
 
 /-! ## The lemma, assembled
-
-Fuel on the summed size, symmetric because the function case applies the hypothesis to its domains
-in both directions. Materializing pins each position to one of four shapes (`coalesce_shape`), and
-`absorbedBy` refutes every pairing of different
-ones, so each surviving case is the matching slot's. -/
+Fuel on the summed depth, symmetric because the function case applies the hypothesis to its domains
+in both directions. Depth is the measure because the function case recurses into merged positions,
+which can be larger than the operands they merge but are no deeper (`merge_depth_le`). Materializing
+pins each position to one of four shapes (`coalesce_shape`), and `absorbedBy` refutes every pairing
+of different ones, so each surviving case is the matching slot's. -/
 
 theorem coalesce_monotone (T : Theory) : ∀ (n : Nat) (pol : Bool) (a b : CompactTy),
-    sizeOf a + sizeOf b < n →
-    concrete a = true → concrete b = true → DataAgree pol a b = true → absorbedBy pol a b →
+    depth a + depth b < n →
+    concreteAt pol a = true → concreteAt pol b = true → DataAgree pol a b = true →
+    absorbedBy pol a b →
     ∀ (ta tb : Ty), coalesce pol a = .ok (some ta) → coalesce pol b = .ok (some tb) →
     Bounded T pol ta tb := by
   intro n
@@ -2337,21 +3855,21 @@ theorem coalesce_monotone (T : Theory) : ∀ (n : Nat) (pol : Bool) (a b : Compa
     -- `concrete` and the pair condition, projected onto a shared keyed payload.
     have hkeyed : ∀ (ma mb : List (FieldKey × CompactTy)),
         wellFormedKeys ma (ma.map Prod.fst) = true → wellFormedKeys mb (mb.map Prod.fst) = true →
-        kindResolvedKeys ma (ma.map Prod.fst) = true →
-        kindResolvedKeys mb (mb.map Prod.fst) = true →
+        kindResolvedKeys pol ma (ma.map Prod.fst) = true →
+        kindResolvedKeys pol mb (mb.map Prod.fst) = true →
         DataAgreeKeys pol ma mb (ma.map Prod.fst) = true →
-        sizeOf ma + sizeOf mb < n →
+        mapDepth ma + mapDepth mb < n →
         ∀ k v w tv tw, ma.lookup k = some v → mb.lookup k = some w → absorbedBy pol v w →
           coalesce pol v = .ok (some tv) → coalesce pol w = .ok (some tw) →
           Bounded T pol tv tw := by
       intro ma mb hwa hwb hka hkb hda hsz k v w tv tw hv hw hlevw hcv hcw
-      have hsv := lookup_sizeOf hv
-      have hsw := lookup_sizeOf hw
+      have hsv := depth_le_mapDepth_of_lookup hv
+      have hsw := depth_le_mapDepth_of_lookup hw
       refine ih pol v w (by omega) ?_ ?_ ?_ hlevw tv tw hcv hcw
-      · simp only [concrete, Bool.and_eq_true]
+      · simp only [concreteAt, Bool.and_eq_true]
         exact ⟨wfKeys_iff.mp hwa k (mem_keys_of_lookup hv) v hv,
           kindResolvedKeys_iff.mp hka k (mem_keys_of_lookup hv) v hv⟩
-      · simp only [concrete, Bool.and_eq_true]
+      · simp only [concreteAt, Bool.and_eq_true]
         exact ⟨wfKeys_iff.mp hwb k (mem_keys_of_lookup hw) w hw,
           kindResolvedKeys_iff.mp hkb k (mem_keys_of_lookup hw) w hw⟩
       · exact DataAgreeKeys_iff.mp hda k (mem_keys_of_lookup hv) v w hv hw
@@ -2361,7 +3879,7 @@ theorem coalesce_monotone (T : Theory) : ∀ (n : Nat) (pol : Bool) (a b : Compa
       rcases coalesce_shape pol hb with
           ⟨hbne, rfl, rfl, rfl⟩ | ⟨rfl, ⟨⟨mb, Lb⟩, rfl⟩, rfl, rfl⟩ | ⟨rfl, rfl, ⟨mb, rfl⟩, rfl⟩
         | ⟨rfl, rfl, rfl, ⟨gb, rfl⟩⟩
-    · simp only [concrete, Bool.and_eq_true] at hga hgb
+    · simp only [concreteAt, Bool.and_eq_true] at hga hgb
       exact coalesce_monotone_atoms T pol hga.1 hgb.1 hle ha hb
     · exact absurd (List.eq_nil_iff_forall_not_mem.mpr
         (fun x hx => by simpa using absorbedBy_atoms_sub hle x hx)) hane
@@ -2375,10 +3893,13 @@ theorem coalesce_monotone (T : Theory) : ∀ (n : Nat) (pol : Bool) (a b : Compa
       have hda : DataAgreeKeys pol ma mb (ma.map Prod.fst) = true := by
         simp only [DataAgree, Bool.and_eq_true] at hagree
         exact hagree.1.1
-      have hsz : sizeOf ma + sizeOf mb < n := by
-        simp at hfuel
+      have hsz : mapDepth ma + mapDepth mb < n := by
+        have := mapDepth_lt_record (a := []) (m := ma) (L := La) (v := none) (f := none) (c := ca)
+          (wd := wda)
+        have := mapDepth_lt_record (a := []) (m := mb) (L := Lb) (v := none) (f := none) (c := cb)
+          (wd := wdb)
         omega
-      simp only [concrete, Bool.and_eq_true] at hga hgb
+      simp only [concreteAt, Bool.and_eq_true] at hga hgb
       exact coalesce_monotone_record T pol hga.1 hgb.1
         (hkeyed ma mb hwka hwkb hkka hkkb hda hsz) hle ha hb
     · exact absurd hle (fun h => absorbedBy_record_absurd h)
@@ -2390,79 +3911,57 @@ theorem coalesce_monotone (T : Theory) : ∀ (n : Nat) (pol : Bool) (a b : Compa
       have hda : DataAgreeKeys pol ma mb (ma.map Prod.fst) = true := by
         simp only [DataAgree, Bool.and_eq_true] at hagree
         exact hagree.1.2
-      have hsz : sizeOf ma + sizeOf mb < n := by
-        simp at hfuel
+      have hsz : mapDepth ma + mapDepth mb < n := by
+        have := mapDepth_lt_variant (a := []) (m := ma) (r := none) (f := none) (c := ca)
+          (wd := wda)
+        have := mapDepth_lt_variant (a := []) (m := mb) (r := none) (f := none) (c := cb)
+          (wd := wdb)
         omega
-      simp only [concrete, Bool.and_eq_true] at hga hgb
+      simp only [concreteAt, Bool.and_eq_true] at hga hgb
       exact coalesce_monotone_variant T pol hga.1 hgb.1
         (hkeyed ma mb hwka hwkb hkka hkkb hda hsz) hle ha hb
     · exact absurd hle (fun h => absorbedBy_variant_absurd h)
     · exact absurd hle (fun h => absorbedBy_fun_absurd h)
     · exact absurd hle (fun h => absorbedBy_fun_absurd h)
     · exact absurd hle (fun h => absorbedBy_fun_absurd h)
-    · obtain ⟨k₁, d₁, cod₁⟩ := ga
-      obtain ⟨k₂, d₂, cod₂⟩ := gb
+    · obtain ⟨k₁, t₁⟩ := ga
+      obtain ⟨k₂, t₂⟩ := gb
       obtain ⟨hgd₁, hgc₁, hk₁⟩ := concrete_fun hga
       obtain ⟨hgd₂, hgc₂, hk₂⟩ := concrete_fun hgb
       simp only [DataAgree, Bool.and_eq_true] at hagree
       obtain ⟨-, ⟨⟨hkind, hdd⟩, hddrev⟩, hdc⟩ := hagree
-      have ihd : ∀ (x y : CompactTy) (tx ty' : Ty), ((x = d₁ ∧ y = d₂) ∨ (x = d₂ ∧ y = d₁)) →
+      have hd₁ := depth_opsDomain_lt (a := []) (r := none) (v := none) (c := ca) (k := k₁)
+        (t := t₁) (wd := wda) (!pol)
+      have hd₂ := depth_opsDomain_lt (a := []) (r := none) (v := none) (c := cb) (k := k₂)
+        (t := t₂) (wd := wdb) (!pol)
+      have hc₁ := depth_opsCodomain_lt (a := []) (r := none) (v := none) (c := ca) (k := k₁)
+        (t := t₁) (wd := wda) pol k₁
+      have hc₂ := depth_opsCodomain_lt (a := []) (r := none) (v := none) (c := cb) (k := k₂)
+        (t := t₂) (wd := wdb) pol k₂
+      have ihd : ∀ (x y : CompactTy) (tx ty' : Ty),
+          ((x = opsDomain (!pol) t₁ ∧ y = opsDomain (!pol) t₂) ∨
+            (x = opsDomain (!pol) t₂ ∧ y = opsDomain (!pol) t₁)) →
           absorbedBy (!pol) x y → coalesce (!pol) x = .ok (some tx) →
           coalesce (!pol) y = .ok (some ty') → Bounded T (!pol) tx ty' := by
         intro x y tx ty' hxy hlexy hcx hcy
         rcases hxy with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
-        · exact ih (!pol) x y (by simp at hfuel; omega) hgd₁ hgd₂ hdd hlexy tx ty' hcx hcy
-        · exact ih (!pol) x y (by simp at hfuel; omega) hgd₂ hgd₁ hddrev hlexy tx ty' hcx hcy
-      have ihc : ∀ (tx ty' : Ty), absorbedBy pol cod₁ cod₂ →
-          coalesce pol cod₁ = .ok (some tx) → coalesce pol cod₂ = .ok (some ty') →
-          Bounded T pol tx ty' := by
+        · exact ih (!pol) _ _ (by omega) hgd₁ hgd₂ hdd hlexy tx ty' hcx hcy
+        · exact ih (!pol) _ _ (by omega) hgd₂ hgd₁ hddrev hlexy tx ty' hcx hcy
+      have ihc : ∀ (tx ty' : Ty), absorbedBy pol (opsCodomain pol k₁ t₁) (opsCodomain pol k₂ t₂) →
+          coalesce pol (opsCodomain pol k₁ t₁) = .ok (some tx) →
+          coalesce pol (opsCodomain pol k₂ t₂) = .ok (some ty') → Bounded T pol tx ty' := by
         intro tx ty' hlec hcx hcy
-        exact ih pol cod₁ cod₂ (by simp at hfuel; omega) hgc₁ hgc₂ hdc hlec tx ty' hcx hcy
-      -- `DataAgree` states the domain edge at both polarities now, so the hypothesis is
-      -- read straight off it.
-      have hagr : k₁ = KindMerge.data → equiv d₁ d₂ = true := by
+        exact ih pol _ _ (by omega) hgc₁ hgc₂ hdc hlec tx ty' hcx hcy
+      -- `DataAgree` states the domain edge at both polarities, so the hypothesis is read
+      -- straight off it.
+      have hagr : k₁ = KindMerge.data →
+          equiv (opsDomain (!pol) t₁) (opsDomain (!pol) t₂) = true := by
         intro hkd
         subst hkd
         simpa using hkind
-      simp only [concrete, Bool.and_eq_true] at hga hgb
-      exact coalesce_monotone_fun T pol hga.1 hgb.1 hk₁ hk₂ hagr ihd ihc hle ha hb
-
-theorem funShapes_unknown_eq_compute (pol : Bool) (ds cod : CompactTy)
-    (c : Option (List Predicate)) :
-    funShapes pol (.mk [] none none (some (.unknown, ds, cod)) c wd)
-      = funShapes pol (.mk [] none none (some (.compute, ds, cod)) c wd) := by
-  rw [funShapes, funShapes]
-  simp
-
-theorem coalesce_fun_unknown_ok (pol : Bool) {d cod : CompactTy} {c : Option (List Predicate)}
-    {wd : Option TupleWidth} {ty : Ty}
-    (h : coalesce pol (.mk [] none none (some (.unknown, d, cod)) c wd) = .ok (some ty)) :
-    ∃ dt ct, coalesce (!pol) d = .ok (some dt) ∧ coalesce pol cod = .ok (some ct) ∧
-      ty = attachRefinements (.fn none .compute dt ct) c := by
-  refine coalesce_fun_compute_ok pol (wd := wd) ?_
-  rw [coalesce_fun_only] at h ⊢
-  rw [← funShapes_unknown_eq_compute]
-  exact h
-
-/-- A function slot materializes to a function type with the position's refinements attached. -/
-theorem coalesce_fun_isFn (pol : Bool) {g : KindMerge × CompactTy × CompactTy}
-    {c : Option (List Predicate)} {ty : Ty}
-    (h : coalesce pol (.mk [] none none (some g) c wd) = .ok (some ty)) :
-    ∃ kf dt ct, ty = attachRefinements (.fn none kf dt ct) c := by
-  obtain ⟨k, d, cod⟩ := g
-  cases k with
-  | data =>
-    obtain ⟨dt, ct, -, -, rfl⟩ := coalesce_fun_data_ok pol h
-    exact ⟨_, _, _, rfl⟩
-  | compute =>
-    obtain ⟨dt, ct, -, -, rfl⟩ := coalesce_fun_compute_ok pol h
-    exact ⟨_, _, _, rfl⟩
-  | unknown =>
-    obtain ⟨dt, ct, -, -, rfl⟩ := coalesce_fun_unknown_ok pol h
-    exact ⟨_, _, _, rfl⟩
-  | conflict =>
-    rw [coalesce_fun_only, funShapes] at h
-    rcases hc : coalesce pol cod with e | o <;> simp [hc, Bind.bind, Except.bind] at h
+      simp only [concreteAt, Bool.and_eq_true] at hga hgb hgd₁ hgd₂ hgc₁ hgc₂
+      exact coalesce_monotone_fun T pol hga.1 hgb.1 hk₁ hk₂ hgd₁.1 hgd₂.1 hgc₁.1 hgc₂.1 hagr ihd
+        ihc hle ha hb
 
 /-! ## The semantic part alone
 
@@ -2502,7 +4001,7 @@ theorem boundedBy_offChain_slot {T : Theory} {pol : Bool} {x y : Ty} {p q : List
 /-- **The semantic part of monotonicity, with no hypothesis on function domains.** The trees are
 related and every value of the lower materialization, read at every path, is one of the upper's. -/
 theorem coalesce_within (T : Theory) : ∀ (n : Nat) (pol : Bool) (a b : CompactTy),
-    sizeOf a + sizeOf b < n → wellFormed a = true → wellFormed b = true → absorbedBy pol a b →
+    depth a + depth b < n → wellFormed a = true → wellFormed b = true → absorbedBy pol a b →
     ∀ (ta tb : Ty), coalesce pol a = .ok (some ta) → coalesce pol b = .ok (some tb) →
     BoundedBy ShapeBelow T pol ta tb := by
   intro n
@@ -2539,13 +4038,16 @@ theorem coalesce_within (T : Theory) : ∀ (n : Nat) (pol : Bool) (a b : Compact
         rw [wellFormed.eq_def] at hwb
         simp only [Bool.and_eq_true] at hwb
         exact hwb.1.1.1.1.1
-      have hsz : sizeOf ma + sizeOf mb < n := by
-        simp at hfuel
+      have hsz : mapDepth ma + mapDepth mb < n := by
+        have := mapDepth_lt_record (a := []) (m := ma) (L := La) (v := none) (f := none) (c := ca)
+          (wd := wda)
+        have := mapDepth_lt_record (a := []) (m := mb) (L := Lb) (v := none) (f := none) (c := cb)
+          (wd := wdb)
         omega
       refine coalesce_monotone_record_by shapeBelow_productRel Ty.hasPath_of_shapeBelow T pol
         hwa hwb (fun k v w tv tw hv hw hlevw hcv hcw => ?_) hle ha hb
-      have hsv := lookup_sizeOf hv
-      have hsw := lookup_sizeOf hw
+      have hsv := depth_le_mapDepth_of_lookup hv
+      have hsw := depth_le_mapDepth_of_lookup hw
       exact ih pol v w (by omega) (wfKeys_iff.mp hka k (mem_keys_of_lookup hv) v hv)
         (wfKeys_iff.mp hkb k (mem_keys_of_lookup hw) w hw) hlevw tv tw hcv hcw
     · exact absurd hle (fun h => absorbedBy_record_absurd h)
@@ -2633,15 +4135,15 @@ theorem merge_is_a_bound_of_monotone (pol : Bool) (a b : CompactTy) (hwa : wellF
     simp [hma, hmb]
 
 /-- `CoalesceMonotoneAt`, discharged by `coalesce_monotone`. -/
-theorem coalesce_monotone_at_of_monotone (pol : Bool) (a b : CompactTy) (hga : concrete a = true)
-    (hgb : concrete b = true) (hda : DataAgree pol a b = true) : CoalesceMonotoneAt pol a b = true
-      := by
+theorem coalesce_monotone_at_of_monotone (pol : Bool) (a b : CompactTy)
+    (hga : concreteAt pol a = true) (hgb : concreteAt pol b = true)
+    (hda : DataAgree pol a b = true) : CoalesceMonotoneAt pol a b = true := by
   rw [CoalesceMonotoneAt]
   split
   · rename_i hle
     split
     · rename_i ta tb hca hcb
-      exact subtypeCheck_of_bounded (coalesce_monotone Theory.free (sizeOf a + sizeOf b + 1) pol a b
+      exact subtypeCheck_of_bounded (coalesce_monotone Theory.free (depth a + depth b + 1) pol a b
         (by omega) hga hgb hda hle ta tb hca hcb)
     · rfl
   · rfl
@@ -2655,17 +4157,17 @@ have one: two closed tuples of different widths conflict at either polarity and 
 materialize, so the statement says nothing of them. Where it materializes, absorption fixes how the
 widths relate (`widthBelow_of_absorbed`): equal when both are closed, and never an open tuple below a
 closed one. -/
-theorem merge_is_a_bound (pol : Bool) (a b : CompactTy) (hga : concrete a = true)
-    (hgb : concrete b = true)
-    (hgm : concrete (merge pol a b) = true)
+theorem merge_is_a_bound (pol : Bool) (a b : CompactTy) (hga : concreteAt pol a = true)
+    (hgb : concreteAt pol b = true)
+    (hgm : concreteAt pol (merge pol a b) = true)
     (hda : DataAgree pol a (merge pol a b) = true)
     (hdb : DataAgree pol b (merge pol a b) = true) :
     MergeIsBoundAt pol a b = true := by
   have hwa : wellFormed a = true := by
-    simp only [concrete, Bool.and_eq_true] at hga
+    simp only [concreteAt, Bool.and_eq_true] at hga
     exact hga.1
   have hwb : wellFormed b = true := by
-    simp only [concrete, Bool.and_eq_true] at hgb
+    simp only [concreteAt, Bool.and_eq_true] at hgb
     exact hgb.1
   exact merge_is_a_bound_of_monotone pol a b hwa hwb
     (coalesce_monotone_at_of_monotone pol a (merge pol a b) hga hgm hda)
@@ -2674,21 +4176,22 @@ theorem merge_is_a_bound (pol : Bool) (a b : CompactTy) (hga : concrete a = true
 /-- **The merge is a bound in every theory.** Monotonicity holds in every theory `T`
 (`coalesce_monotone`), and both operands are below the merge in the order the merge induces. -/
 theorem merge_is_a_bound_in (T : Theory) (pol : Bool) (a b : CompactTy)
-    (hga : concrete a = true) (hgb : concrete b = true) (hgm : concrete (merge pol a b) = true)
+    (hga : concreteAt pol a = true) (hgb : concreteAt pol b = true)
+    (hgm : concreteAt pol (merge pol a b) = true)
     (hda : DataAgree pol a (merge pol a b) = true) (hdb : DataAgree pol b (merge pol a b) = true)
     {ta tb tm : Ty} (ha : coalesce pol a = .ok (some ta)) (hb : coalesce pol b = .ok (some tb))
     (hm : coalesce pol (merge pol a b) = .ok (some tm)) :
-    if pol then Subtyping T ta tm ∧ Subtyping T tb tm
-    else Subtyping T tm ta ∧ Subtyping T tm tb := by
+    if pol then Subtyping T [] ta tm ∧ Subtyping T [] tb tm
+    else Subtyping T [] tm ta ∧ Subtyping T [] tm tb := by
   have hwa : wellFormed a = true := by
-    simp only [concrete, Bool.and_eq_true] at hga
+    simp only [concreteAt, Bool.and_eq_true] at hga
     exact hga.1
   have hwb : wellFormed b = true := by
-    simp only [concrete, Bool.and_eq_true] at hgb
+    simp only [concreteAt, Bool.and_eq_true] at hgb
     exact hgb.1
-  have h1 := coalesce_monotone T (sizeOf a + sizeOf (merge pol a b) + 1) pol a (merge pol a b)
+  have h1 := coalesce_monotone T (depth a + depth (merge pol a b) + 1) pol a (merge pol a b)
     (by omega) hga hgm hda (absorbedBy_merge_left pol a b hwa) ta tm ha hm
-  have h2 := coalesce_monotone T (sizeOf b + sizeOf (merge pol a b) + 1) pol b (merge pol a b)
+  have h2 := coalesce_monotone T (depth b + depth (merge pol a b) + 1) pol b (merge pol a b)
     (by omega) hgb hgm hdb (absorbedBy_merge_right pol a b hwb) tb tm hb hm
   cases pol <;> simp only [Bounded, if_true, Bool.false_eq_true, if_false] at h1 h2 ⊢ <;>
     exact ⟨h1.subtyping, h2.subtyping⟩
@@ -2702,14 +4205,14 @@ well-formed `Ty` is `merge_is_least_type` (`MaterializedMergeIsTheLeastBound.lea
 reflecting `Subtyping` into `absorbedBy` is false, so that proof never mentions the order and
 inducts on the materializations
 directly. -/
-theorem merge_is_least_position (pol : Bool) (a b u : CompactTy) (hgu : concrete u = true)
-    (hgm : concrete (merge pol a b) = true)
+theorem merge_is_least_position (pol : Bool) (a b u : CompactTy) (hgu : concreteAt pol u = true)
+    (hgm : concreteAt pol (merge pol a b) = true)
     (hdm : DataAgree pol (merge pol a b) u = true)
     (hau : absorbedBy pol a u) (hbu : absorbedBy pol b u)
     {tm tu : Ty} (hm : coalesce pol (merge pol a b) = .ok (some tm))
     (hu : coalesce pol u = .ok (some tu)) :
-    (if pol then subtypeCheck freeAsk tm tu else subtypeCheck freeAsk tu tm) = true :=
-  subtypeCheck_of_bounded (coalesce_monotone Theory.free (sizeOf (merge pol a b) + sizeOf u + 1)
+    (if pol then subtypeCheck freeAsk [] tm tu else subtypeCheck freeAsk [] tu tm) = true :=
+  subtypeCheck_of_bounded (coalesce_monotone Theory.free (depth (merge pol a b) + depth u + 1)
     pol (merge pol a b) u (by omega) hgm hgu hdm (merge_absorbedBy pol hau hbu) tm tu hm hu)
 
 /-! ## A bounded sample
@@ -2757,6 +4260,10 @@ private def leaves : List CompactTy :=
   , .mk [] none (some [(.name "t0", intPosition), (.name "t1", boolPosition)]) none (some []) none
   ]
 
+/-- A function position holding one operand, with codomain `Int`. -/
+private def fnPosition (k : KindMerge) (d : CompactTy) : CompactTy :=
+  .mk [] none none (some (k, .leaf (d, intPosition))) (some []) none
+
 private def funs : List CompactTy :=
   let kinds : List KindMerge := [.data, .compute, .unknown]
   let doms : List CompactTy :=
@@ -2768,30 +4275,30 @@ private def funs : List CompactTy :=
     , .mk [] (some ([(.name "a", intPosition), (.name "b", boolPosition)], [[]])) none none
         (some []) none
     ]
-  kinds.flatMap fun k => doms.map fun d => .mk [] none none (some (k, d, intPosition)) (some []) none
+  kinds.flatMap fun k => doms.map fun d => fnPosition k d
 
 private def sample : List CompactTy := leaves ++ funs
 
-/-- Every gated pair of the sample, at both polarities. -/
-def cases (gate : CompactTy → Bool) : List (Bool × CompactTy × CompactTy) :=
+/-- Every pair of the sample that passes the gate at the pair's polarity, at both polarities. -/
+def cases (gate : Bool → CompactTy → Bool) : List (Bool × CompactTy × CompactTy) :=
   [true, false].flatMap fun pol =>
     sample.flatMap fun a =>
       sample.filterMap fun b =>
-        if gate a && gate b then some (pol, a, b) else none
+        if gate pol a && gate pol b then some (pol, a, b) else none
 
 /-- A pair the walk produces passes the gate, by construction. -/
-theorem mem_cases {gate : CompactTy → Bool} {pol : Bool} {a b : CompactTy}
-    (h : (pol, a, b) ∈ cases gate) : gate a = true ∧ gate b = true := by
+theorem mem_cases {gate : Bool → CompactTy → Bool} {pol : Bool} {a b : CompactTy}
+    (h : (pol, a, b) ∈ cases gate) : gate pol a = true ∧ gate pol b = true := by
   simp only [cases, List.mem_flatMap, List.mem_filterMap] at h
   obtain ⟨p, hp, x, hx, y, hy, hxy⟩ := h
-  by_cases hg : (gate x && gate y) = true
+  by_cases hg : (gate p x && gate p y) = true
   · rw [if_pos hg] at hxy
     cases hxy
     exact ⟨(Bool.and_eq_true _ _).mp hg |>.1, (Bool.and_eq_true _ _).mp hg |>.2⟩
   · rw [if_neg hg] at hxy
     cases hxy
 
-private def failures (gate : CompactTy → Bool) : List (Bool × CompactTy × CompactTy) :=
+private def failures (gate : Bool → CompactTy → Bool) : List (Bool × CompactTy × CompactTy) :=
   (cases gate).filter fun (pol, a, b) => !MergeIsBoundAt pol a b
 
 /-! ## The pool of candidate bounds
@@ -2835,16 +4342,16 @@ theorem mem_pool {u : Ty} (h : u ∈ pool) :
 /-- Some candidate bounds both operands: above both at a positive position,
 below both at a negative one. -/
 private def hasBound (pol : Bool) (ta tb : Ty) : Bool :=
-  pool.any fun t => if pol then subtypeCheck freeAsk ta t && subtypeCheck freeAsk tb t
-                    else subtypeCheck freeAsk t ta && subtypeCheck freeAsk t tb
+  pool.any fun t => if pol then subtypeCheck freeAsk [] ta t && subtypeCheck freeAsk [] tb t
+                    else subtypeCheck freeAsk [] t ta && subtypeCheck freeAsk [] t tb
 
 /-- The guarded soundness half: where a bound exists, the merge is one. -/
 def MergeIsBoundGuarded (pol : Bool) (a b : CompactTy) : Bool :=
   match coalesce pol a, coalesce pol b, coalesce pol (merge pol a b) with
   | .ok (some ta), .ok (some tb), .ok (some tm) =>
       !hasBound pol ta tb ||
-        (if pol then subtypeCheck freeAsk ta tm && subtypeCheck freeAsk tb tm
-         else subtypeCheck freeAsk tm ta && subtypeCheck freeAsk tm tb)
+        (if pol then subtypeCheck freeAsk [] ta tm && subtypeCheck freeAsk [] tb tm
+         else subtypeCheck freeAsk [] tm ta && subtypeCheck freeAsk [] tm tb)
   | _, _, _ => true
 
 /-- Leastness against every candidate: a bound of both operands bounds the merge. It has no
@@ -2855,14 +4362,14 @@ def MergeIsLeastAt (pol : Bool) (a b : CompactTy) : Bool :=
   match coalesce pol a, coalesce pol b, coalesce pol (merge pol a b) with
   | .ok (some ta), .ok (some tb), .ok (some tm) =>
       pool.all fun t =>
-        if pol then !(subtypeCheck freeAsk ta t && subtypeCheck freeAsk tb t) || subtypeCheck freeAsk tm t
-        else !(subtypeCheck freeAsk t ta && subtypeCheck freeAsk t tb) || subtypeCheck freeAsk t tm
+        if pol then !(subtypeCheck freeAsk [] ta t && subtypeCheck freeAsk [] tb t) || subtypeCheck freeAsk [] tm t
+        else !(subtypeCheck freeAsk [] t ta && subtypeCheck freeAsk [] t tb) || subtypeCheck freeAsk [] t tm
   | _, _, _ => true
 
 private def guardedFailures : List (Bool × CompactTy × CompactTy) :=
-  (cases concrete).filter fun (pol, a, b) => !MergeIsBoundGuarded pol a b
+  (cases concreteAt).filter fun (pol, a, b) => !MergeIsBoundGuarded pol a b
 
-private def monotoneFailures (gate : CompactTy → Bool) : List (Bool × CompactTy × CompactTy) :=
+private def monotoneFailures (gate : Bool → CompactTy → Bool) : List (Bool × CompactTy × CompactTy) :=
   (cases gate).filter fun (pol, a, b) => !CoalesceMonotoneAt pol a b
 
 /-! ## What the sample measures
@@ -2873,8 +4380,8 @@ pinned by the counterexample that forces it. -/
 -- Coverage: a change that shrinks the sample shows up here rather than as a
 -- silently easier check.
 private def provedCovered : List (Bool × CompactTy × CompactTy) :=
-  (cases concrete).filter fun (pol, a, b) =>
-    concrete (merge pol a b) && DataAgree pol a (merge pol a b)
+  (cases concreteAt).filter fun (pol, a, b) =>
+    concreteAt pol (merge pol a b) && DataAgree pol a (merge pol a b)
       && DataAgree pol b (merge pol a b)
 
 -- These cases satisfy the theorem's concrete-merge and operand-to-merge
@@ -2882,8 +4389,8 @@ private def provedCovered : List (Bool × CompactTy × CompactTy) :=
 #guard (provedCovered).length == 2108
 #guard (provedCovered.filter fun (pol, a, b) => !MergeIsBoundAt pol a b).isEmpty
 
-#guard (cases wellFormed).length == 3200
-#guard (cases concrete).length == 2312
+#guard (cases fun _ => wellFormed).length == 3200
+#guard (cases concreteAt).length == 2312
 
 -- Finite-pool guarded soundness, not an unrestricted existence theorem.
 -- The sample's leastness assertion is evaluated in `MaterializedMergeIsTheLeastBound.lean`.
@@ -2891,18 +4398,85 @@ private def provedCovered : List (Bool × CompactTy × CompactTy) :=
 
 -- Unguarded data-domain disagreement fails at both polarities.
 -- The guards below pin the sample's counts; they do not measure Rust reachability.
-#guard (failures concrete).length == 8
-#guard (monotoneFailures concrete).length == 4
+#guard (failures concreteAt).length == 16
+-- Each function position of the sample holds one operand, so absorption between two of them
+-- requires the same operand and no data domain moves. The pairs that break monotonicity hold a
+-- merged operand list, below.
+#guard (monotoneFailures concreteAt).isEmpty
+
+private def elemPosition : CompactTy := .mk [.prim .int] none none none (some [.elem]) none
+
+/-- A function position holding two operands, merged at polarity `pol`. -/
+private def twoOps (pol : Bool) (k : KindMerge) (d₁ d₂ : CompactTy) : CompactTy :=
+  merge pol (fnPosition k d₁) (fnPosition k d₂)
+
+-- `DataAgree` is what monotonicity needs. A data function's domain is invariant, and a position
+-- holding a second operand merges that operand's domain into its own. At a negative position the
+-- domains join, so `{Int | __elem}` gains `Int`; at a positive one they meet, so `Int` loses
+-- `__elem`. Either way the one-operand position is absorbed, concrete, and materializes to a
+-- function no subtype of the other.
+#guard concreteAt false (twoOps false .data elemPosition intPosition)
+#guard equiv (merge false (fnPosition .data elemPosition) (twoOps false .data elemPosition intPosition))
+  (twoOps false .data elemPosition intPosition)
+#guard !DataAgree false (fnPosition .data elemPosition) (twoOps false .data elemPosition intPosition)
+#guard !CoalesceMonotoneAt false (fnPosition .data elemPosition)
+  (twoOps false .data elemPosition intPosition)
+#guard equiv (merge true (fnPosition .data intPosition) (twoOps true .data intPosition elemPosition))
+  (twoOps true .data intPosition elemPosition)
+#guard !DataAgree true (fnPosition .data intPosition) (twoOps true .data intPosition elemPosition)
+#guard !CoalesceMonotoneAt true (fnPosition .data intPosition)
+  (twoOps true .data intPosition elemPosition)
+
+private def eqPredicate (n : Int) : Predicate := .binop "==" .elem (.litInt n)
+private def cmpPredicate (op : String) : Predicate := .binop op .elem (.litInt 0)
+
+/-- A compute function from `{Int | __elem == n}` to `{Int | __elem op 0}`. -/
+private def condFn (n : Int) (op : String) : CompactTy :=
+  .mk [] none none
+    (some (.compute, .leaf (.mk [.prim .int] none none none (some [eqPredicate n]) none,
+      .mk [.prim .int] none none none (some [cmpPredicate op]) none)))
+    (some [])
+    none
+
+private def materialized (pol : Bool) (t : CompactTy) : Option Ty :=
+  match coalesce pol t with
+  | .ok (some ty) => some ty
+  | _ => none
+
+private def bindingEq (n : Int) : Predicate := .binop "==" (.piBound 0) (.litInt n)
+
+-- A negative compute-function merge conditions each operand's codomain on its own domain, read at
+-- the binder. Over the domain `{Int | __elem == 1 or __elem == -1}` the codomain is `> 0` where
+-- the argument is `1` and `< 0` where it is `-1`, not the empty `> 0 and < 0`.
+#guard match materialized false (merge false (condFn 1 ">") (condFn (-1) "<")) with
+  | some (.fn none .compute (.refined (.base .int) [.binop "or" p q]) (.refined (.base .int) cs)) =>
+    p == eqPredicate 1 && q == eqPredicate (-1) &&
+      cs == [.binop "or" (.unop "not" (bindingEq 1)) (cmpPredicate ">"),
+        .binop "or" (.unop "not" (bindingEq (-1))) (cmpPredicate "<")]
+  | _ => false
+#guard MergeIsBoundAt false (condFn 1 ">") (condFn (-1) "<")
+
+-- The conditioned codomain is strictly above the unconditioned meet.
+private def plainMeet : Ty :=
+  .fn none .compute (.refined (.base .int) [.binop "or" (eqPredicate 1) (eqPredicate (-1))])
+    (.refined (.base .int) [cmpPredicate ">", cmpPredicate "<"])
+#guard match materialized false (merge false (condFn 1 ">") (condFn (-1) "<")) with
+  | some tm => subtypeCheck freeAsk [] plainMeet tm && !subtypeCheck freeAsk [] tm plainMeet
+  | none => false
+
+-- Where the merged domain's facts entail an operand's condition, `underFacts` discharges it:
+-- over `{Int | __elem == 1}` both codomains apply unconditionally.
+#guard match materialized false (merge false (condFn 1 ">") (condFn 1 "<")) with
+  | some (.fn none .compute _ (.refined (.base .int) cs)) =>
+    cs == [cmpPredicate ">", cmpPredicate "<"]
+  | _ => false
+
 #guard !MergeIsBoundAt false
-  (.mk [] none none (some (.data, .mk [.prim .int] none none none (some []) none, intPosition))
-    (some []) none)
-  (.mk [] none none
-    (some (.data, .mk [.prim .int] none none none (some [.elem]) none, intPosition)) (some []) none)
+  (fnPosition .data intPosition)
+  (fnPosition .data (.mk [.prim .int] none none none (some [.elem]) none))
 #guard MergeIsBoundGuarded false
-  (.mk [] none none (some (.data, .mk [.prim .int] none none none (some []) none, intPosition))
-    (some []) none)
-  (.mk [] none none
-    (some (.data, .mk [.prim .int] none none none (some [.elem]) none, intPosition)) (some []) none)
+  (fnPosition .data intPosition)
+  (fnPosition .data (.mk [.prim .int] none none none (some [.elem]) none))
 
 -- `Int` and ranges settle by `0..𝑚 <: 0..𝑛 <: Int`: a join keeps the greatest, a meet the
 -- least, and the merge bounds both operands at either polarity.
@@ -2947,33 +4521,21 @@ private def widePosition : CompactTy := .mk [.uintRange 4] none none none (some 
 -- the compute-function default, and the merge that pins it to `data` contradicts that
 -- default, so the operand's own type is not what the merge combined.
 #guard !MergeIsBoundAt true
-  (.mk [] none none (some (.data, intPosition, intPosition)) (some []) none)
-  (.mk [] none none (some (.unknown, intPosition, intPosition)) (some []) none)
+  (fnPosition .data intPosition)
+  (fnPosition .unknown intPosition)
 
 -- These invariant data domains have no shared lower bound in the candidate pool.
 -- The model does not introduce a dependent sum to reconcile them.
 #guard !MergeIsBoundAt false
-  (.mk [] none none
-    (some (.data, .mk [] (some ([(.name "a", intPosition)], [[]])) none none (some []) none,
-      intPosition))
-    (some []) none)
-  (.mk [] none none
-    (some (.data,
-      .mk [] (some ([(.name "a", intPosition), (.name "b", boolPosition)], [[]])) none none
-        (some []) none,
-        intPosition))
-    (some []) none)
+  (fnPosition .data (.mk [] (some ([(.name "a", intPosition)], [[]])) none none (some []) none))
+  (fnPosition .data
+    (.mk [] (some ([(.name "a", intPosition), (.name "b", boolPosition)], [[]])) none none
+      (some []) none))
 #guard MergeIsBoundGuarded false
-  (.mk [] none none
-    (some (.data, .mk [] (some ([(.name "a", intPosition)], [[]])) none none (some []) none,
-      intPosition))
-    (some []) none)
-  (.mk [] none none
-    (some (.data,
-      .mk [] (some ([(.name "a", intPosition), (.name "b", boolPosition)], [[]])) none none
-        (some []) none,
-        intPosition))
-    (some []) none)
+  (fnPosition .data (.mk [] (some ([(.name "a", intPosition)], [[]])) none none (some []) none))
+  (fnPosition .data
+    (.mk [] (some ([(.name "a", intPosition), (.name "b", boolPosition)], [[]])) none none
+      (some []) none))
 
 end CompactTy
 end CclFormal

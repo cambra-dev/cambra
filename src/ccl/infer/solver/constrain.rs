@@ -27,7 +27,7 @@ use crate::ccl::subst::Subst;
 use crate::ccl::ty::{FunBinder, FunKind, KindPin, TypeKind};
 use crate::ccl::{
     BarrierUpper, BaseType, Bound, HistoryKind, InferVar, InferVarId, Level, Name, Refinement,
-    RefinementSet, Type,
+    RefinementSet, Type, TypedExpr,
 };
 
 use super::barrier::EdgeReport;
@@ -337,6 +337,14 @@ pub struct ConstrainCache {
     /// edge, a function's domain and codomain and a variable's closure included, finds it unset
     /// and is decided where it is drawn.
     next_within_product: bool,
+    /// The value side of the product edge being walked, bound once under a fresh name, with its
+    /// type as the root reads it: each dependent tuple's components read through that name
+    /// ([`constrain_product_root`]). A dependent tuple's component is bound at its path from it,
+    /// so a function or variant inside a later component reads every fact the whole value
+    /// states ([`ComponentScope`]).
+    product_value: Option<(Name, Type)>,
+    /// The path from the product edge's root to the part being walked.
+    product_path: Vec<FieldKey>,
 }
 
 /// The derivation a [`ConstrainCache`] serves: what the solver is doing when it
@@ -393,6 +401,8 @@ impl ConstrainCache {
             checks_guarded: true,
             within_product: false,
             next_within_product: false,
+            product_value: None,
+            product_path: Vec::new(),
         }
     }
 
@@ -604,7 +614,12 @@ impl ScopeEnv for SkipSmtScope {
 /// meets `{(a: Int), (b: {Int where _ >= a})}` with `a` at `{Int where _ == 1}`.
 struct ComponentScope<'a> {
     outer: &'a dyn ScopeEnv,
-    components: Vec<(Name, Type)>,
+    /// Each earlier component's name, its type at the value, and its path from the product
+    /// edge's root.
+    components: Vec<(Name, Type, Vec<FieldKey>)>,
+    /// The product edge's value side, which a component's type is tied to at the component's
+    /// path where the scope answers it ([`tied_to`]).
+    value: Option<(Name, Type)>,
 }
 
 impl ComponentScope<'_> {
@@ -617,7 +632,7 @@ impl ComponentScope<'_> {
         let values: HashMap<_, _> = self
             .components
             .iter()
-            .filter_map(|(name, ty)| {
+            .filter_map(|(name, ty, _)| {
                 let value = crate::ccl::ty::singleton_value(ty)?;
                 Some((name.clone(), value.clone_preserving_ids()))
             })
@@ -635,12 +650,142 @@ impl ComponentScope<'_> {
 
 impl ScopeEnv for ComponentScope<'_> {
     fn binder_type(&self, solver: &mut Solver, name: &Name) -> Option<Type> {
-        self.components
-            .iter()
-            .rev()
-            .find(|(n, _)| n == name)
-            .map(|(_, t)| t.clone())
-            .or_else(|| self.outer.binder_type(solver, name))
+        if let Some((_, ty, at)) = self.components.iter().rev().find(|(n, _, _)| n == name) {
+            return Some(match &self.value {
+                Some((root, _)) => tied_to(ty.clone(), root, at),
+                None => ty.clone(),
+            });
+        }
+        match &self.value {
+            Some((root, ty)) if root == name => Some(ty.clone()),
+            _ => self.outer.binder_type(solver, name),
+        }
+    }
+    fn is_skip_smt(&self) -> bool {
+        self.outer.is_skip_smt()
+    }
+}
+
+/// `outer` with a function's binder bound at the domain the right side states, so two codomains
+/// are compared at every input the right side accepts (`src/ccl/design/type-inference.md`,
+/// "A codomain is judged under its binder"). The binder is read by name, the names `names` lists,
+/// and as `PiBound` 0. A binder further out is `outer`'s, read one crossing nearer, and every type
+/// `outer` answers is read one crossing further in.
+struct CodomainScope<'a> {
+    outer: &'a dyn ScopeEnv,
+    /// Each name a codomain reads the input by, with the parameter it reads (`None` for the
+    /// whole input).
+    names: Vec<(Name, Option<u32>)>,
+    /// The right side's domain, read under `subst`, the right side's substitution.
+    domain: &'a Type,
+    subst: &'a Subst,
+}
+
+impl<'a> CodomainScope<'a> {
+    /// The scope the codomains of `rhs_binder`'s function and of `lhs_binder`'s are compared in.
+    /// The left side's names are aligned onto the right side's (`Subst::aligned_binders`), so a
+    /// left name reads the input only where no right name stands at its position.
+    fn new(
+        outer: &'a dyn ScopeEnv,
+        lhs_binder: &FunBinder,
+        rhs_binder: &FunBinder,
+        domain: &'a Type,
+        subst: &'a Subst,
+    ) -> Self {
+        let reads = |binder: &FunBinder| -> Vec<(Name, Option<u32>)> {
+            match binder {
+                FunBinder::None => Vec::new(),
+                FunBinder::Whole(n) => vec![(n.clone(), None)],
+                FunBinder::Parameters(ps) => ps
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, p)| {
+                        let j = u32::try_from(j).expect("a parameter list's length fits u32");
+                        p.clone().map(|p| (p, Some(j)))
+                    })
+                    .collect(),
+            }
+        };
+        let mut names = reads(rhs_binder);
+        let aligned = match (lhs_binder, rhs_binder) {
+            (FunBinder::Whole(_), FunBinder::Whole(_)) => true,
+            (FunBinder::Parameters(ks), FunBinder::Parameters(xs)) => ks.len() == xs.len(),
+            _ => false,
+        };
+        for (n, component) in reads(lhs_binder) {
+            let renamed = aligned && names.iter().any(|(_, c)| *c == component);
+            if !renamed {
+                names.push((n, component));
+            }
+        }
+        CodomainScope {
+            outer,
+            names,
+            domain,
+            subst,
+        }
+    }
+
+    /// The type of the input, or of its parameter `component`, in the codomain's frame, where
+    /// `PiBound` 0 is the whole input. The input reads its dependent tuples' components through
+    /// `PiBound` 0, and a parameter is the input's position. Every other name the scope binds the
+    /// input or a parameter by is tied to `PiBound` 0 at its path ([`tied_to`]), so it reads
+    /// every fact the domain states there.
+    fn input(&self, solver: &mut Solver, name: &Name, component: Option<u32>) -> Option<Type> {
+        let domain = self.subst.apply_type_in(solver, self.domain);
+        let domain =
+            crate::ccl::subst::weaken_pi_binders_to_compare(solver, &domain, 1).into_owned();
+        let whole = Name::pi_bound_bare(0);
+        let read = bound_view(solver, &domain, &whole).unwrap_or(domain);
+        match component {
+            None if *name == whole => Some(read),
+            None => Some(tied_to(read, &whole, &[])),
+            Some(j) => {
+                let j = j as usize;
+                let Type::Tuple(ts) = read.peel_refinements() else {
+                    return None;
+                };
+                Some(tied_to(ts.get(j)?.clone(), &whole, &[FieldKey::Index(j)]))
+            }
+        }
+    }
+
+    /// A type `outer` answers, read one crossing further in.
+    fn inward(solver: &mut Solver, ty: Type) -> Type {
+        crate::ccl::subst::weaken_pi_binders_to_compare(solver, &ty, 1).into_owned()
+    }
+}
+
+impl ScopeEnv for CodomainScope<'_> {
+    fn binder_type(&self, solver: &mut Solver, name: &Name) -> Option<Type> {
+        if let Some((_, component)) = self.names.iter().find(|(n, _)| n == name) {
+            return self.input(solver, name, *component);
+        }
+        if let Name::PiBound(r) = name {
+            return match r.index.checked_sub(1) {
+                None => self.input(solver, name, r.component),
+                Some(index) => {
+                    let further = Name::PiBound(crate::ccl::names::PiRef { index, ..r.clone() });
+                    let ty = self.outer.binder_type(solver, &further)?;
+                    Some(Self::inward(solver, ty))
+                }
+            };
+        }
+        let ty = self.outer.binder_type(solver, name)?;
+        Some(Self::inward(solver, ty))
+    }
+    fn facts(&self) -> Vec<TypedExpr> {
+        let facts = self.outer.facts();
+        assert!(
+            facts.iter().all(|f| {
+                !crate::ccl::ccl_utils::free_names(f)
+                    .iter()
+                    .any(|n| matches!(n, Name::PiBound(_)))
+            }),
+            "a scope's facts read the binders it names, so none reads a function's binder by \
+             index and none moves when the codomain is entered"
+        );
+        facts
     }
     fn is_skip_smt(&self) -> bool {
         self.outer.is_skip_smt()
@@ -2365,6 +2510,9 @@ fn constrain_go_impl(
                 cache
                     .codomain_binders
                     .extend(n0.names().chain(n1.names()).cloned());
+                // A codomain is read at the inputs the right side accepts: the binder stands at
+                // the right side's domain.
+                let under = CodomainScope::new(scope, n0, n1, d1, sr);
                 let codomain = constrain_go(
                     solver,
                     c0_opened.as_ref().map_or(&**c0, |c| c),
@@ -2372,7 +2520,7 @@ fn constrain_go_impl(
                     &cod_sl,
                     sr,
                     cache,
-                    scope,
+                    &under,
                 );
                 cache.codomain_binders.truncate(entered);
                 codomain
@@ -2393,8 +2541,11 @@ fn constrain_go_impl(
             if a.len() != b.len() {
                 return Err(mismatch(solver, lhs, rhs, sl, sr));
             }
-            for (t0, t1) in a.iter().zip(b) {
-                constrain_within_product(solver, t0, t1, sl, sr, cache, scope)?;
+            for (i, (t0, t1)) in a.iter().zip(b).enumerate() {
+                cache.product_path.push(FieldKey::Index(i));
+                let related = constrain_within_product(solver, t0, t1, sl, sr, cache, scope);
+                cache.product_path.pop();
+                related?;
             }
             Ok(())
         }
@@ -2415,29 +2566,29 @@ fn constrain_go_impl(
                     in_type: lhs.clone(),
                 });
             }
-            let names: Vec<Name> = a
-                .iter()
-                .map(|(n, _)| n.clone().unwrap_or_else(|| Name::fresh("__component")))
-                .collect();
-            let opened = crate::ccl::subst::open_tuple_components(
-                solver,
-                a,
-                |j, _| crate::ccl::subst::Mapping::Rename(names[j].clone()),
-                crate::ccl::Ids::Fresh,
-            );
+            let (names, opened) = components_at_names(solver, a, crate::ccl::Ids::Fresh);
             for (i, t1) in b.iter().enumerate() {
-                let joined = names[..i].iter().fold(Subst::id(), |s, n| {
+                let joined = names[..i].iter().flatten().fold(Subst::id(), |s, n| {
                     Subst::then(solver, &s, &Subst::join_arm(n.clone()))
                 });
                 let opened_i = joined.apply_type_in(solver, &opened[i]);
-                constrain_go(solver, &opened_i, t1, sl, sr, cache, scope)?;
+                cache.product_path.push(FieldKey::Index(i));
+                let related = constrain_within_product(solver, &opened_i, t1, sl, sr, cache, scope);
+                cache.product_path.pop();
+                related?;
             }
             Ok(())
         }
         (Type::Tuple(a) | Type::OpenTuple(a), Type::OpenTuple(b)) => {
             for (i, t1) in b.iter().enumerate() {
                 match a.get(i) {
-                    Some(t0) => constrain_within_product(solver, t0, t1, sl, sr, cache, scope)?,
+                    Some(t0) => {
+                        cache.product_path.push(FieldKey::Index(i));
+                        let related =
+                            constrain_within_product(solver, t0, t1, sl, sr, cache, scope);
+                        cache.product_path.pop();
+                        related?
+                    }
                     None => {
                         // A `Tuple` is **dense**, so the failure here is one of *width*
                         // and the widest position rhs demands is its sharpest witness —
@@ -2455,83 +2606,43 @@ fn constrain_go_impl(
             Ok(())
         }
 
-        // Dependent tuple: component by component. A component reads the ones before it by
-        // index, the way a codomain reads its function's binder, so the component names are
-        // spellings and take no part (`src/ccl/design/type-inference.md`, "4.8 Dependent
-        // tuples").
-        //
-        // During inference a component reads the ones before it by **name**, as a codomain reads
-        // its function's binder, so each side's names are aligned onto the other's for the
-        // components after them, as the function arm aligns a codomain (`sl.aligned`). A
-        // side closed to indices opens at its names where the other side is live, for the
-        // reason the function arm opens a closed codomain: only a live side records bounds,
-        // and a dangling index would land in one.
-        //
-        // A plain tuple is the dependent tuple whose components read none before them, so it
-        // meets one as that, its components unnamed: a product comprehension's domain,
-        // flattened to a dependent tuple, meets the tuple of its generators' domains.
+        // Dependent tuple: component by component, each side's components read at names in a
+        // plain tuple's coordinates (`components_at_names`), so a plain tuple meets a dependent
+        // one as its positions: a product comprehension's domain, flattened to a dependent
+        // tuple, meets the tuple of its generators' domains. Each side's names are aligned onto
+        // the other's for the components after them, as the function arm aligns a codomain
+        // (`sl.aligned`). A later component is judged with the earlier ones bound at the value
+        // side's component types, under the names the right side reads them by
+        // (`ComponentScope`). Each is the value side's component at its path from the product
+        // edge's root, so it carries every fact the whole value states there.
         (Type::Tuple(a), Type::DepTuple(b)) if a.len() == b.len() => {
-            let unnamed = Type::DepTuple(a.iter().map(|t| (None, t.clone())).collect());
-            constrain_go(solver, &unnamed, rhs, sl, sr, cache, scope)
+            let b = components_at_names(solver, b, crate::ccl::Ids::Fresh);
+            constrain_components(
+                solver,
+                (vec![None; a.len()], a.clone()),
+                b,
+                sl,
+                sr,
+                cache,
+                scope,
+            )
         }
         (Type::DepTuple(a), Type::Tuple(b)) if a.len() == b.len() => {
-            let unnamed = Type::DepTuple(b.iter().map(|t| (None, t.clone())).collect());
-            constrain_go(solver, lhs, &unnamed, sl, sr, cache, scope)
+            let a = components_at_names(solver, a, crate::ccl::Ids::Fresh);
+            constrain_components(
+                solver,
+                a,
+                (vec![None; b.len()], b.clone()),
+                sl,
+                sr,
+                cache,
+                scope,
+            )
         }
         (Type::DepTuple(a), Type::DepTuple(b)) if a.len() == b.len() => {
-            // Whether a side's component reads an earlier one by index.
-            let reads = |cs: &[(Option<Name>, Type)]| {
-                cs.iter()
-                    .enumerate()
-                    .any(|(k, (_, t))| crate::ccl::subst::references_binder_within(t, k as u32))
-            };
-            let (a_reads, b_reads) = (reads(a), reads(b));
-            // A side closed to indices opens at its names where the other side is live, or
-            // where the other side does not read the same components by index, so the two
-            // cannot be compared index to index: a plain tuple meeting a written dependent one.
-            let mut opened =
-                |cs: &[(Option<Name>, Type)], closed: bool, other: &Type, other_reads: bool| {
-                    if closed
-                        && (cache.derivation.opens_unconditionally()
-                            || !other_reads
-                            || crate::ccl::subst::type_contains_infer(other))
-                    {
-                        crate::ccl::subst::open_tuple_components(
-                            solver,
-                            cs,
-                            |j, _| {
-                                let name = cs[j].0.clone().unwrap_or_else(|| {
-                            panic!("a component a later one reads by index names a binder: {lhs}")
-                        });
-                                crate::ccl::subst::Mapping::Rename(name)
-                            },
-                            crate::ccl::Ids::Fresh,
-                        )
-                    } else {
-                        cs.iter().map(|(_, t)| t.clone()).collect()
-                    }
-                };
-            let (a_opened, b_opened) = (
-                opened(a, a_reads, rhs, b_reads),
-                opened(b, b_reads, lhs, a_reads),
-            );
-            let mut aligned = sl.clone();
-            // A later component is judged with the earlier ones bound at the value's component
-            // types, under the names the right side reads them by.
-            let mut bound = ComponentScope {
-                outer: scope,
-                components: Vec::new(),
-            };
-            for (k, (t0, t1)) in a_opened.iter().zip(&b_opened).enumerate() {
-                constrain_go(solver, t0, t1, &aligned, sr, cache, &bound)
-                    .map_err(|error| bound.mismatch_at_values(solver, error))?;
-                aligned = aligned.aligned(&a[k].0, &b[k].0);
-                if let Some(name) = b[k].0.clone().or_else(|| a[k].0.clone()) {
-                    let at_value = aligned.apply_type_in(solver, t0);
-                    bound.components.push((name, at_value));
-                }
-            }
-            Ok(())
+            let a = components_at_names(solver, a, crate::ccl::Ids::Fresh);
+            let b = components_at_names(solver, b, crate::ccl::Ids::Fresh);
+            constrain_components(solver, a, b, sl, sr, cache, scope)
         }
 
         // An open tuple fixes no width, so it is below no closed tuple: a type parameter
@@ -2585,7 +2696,11 @@ fn constrain_go_impl(
             for (name, t1) in b {
                 match a.iter().find(|(n, _)| n == name) {
                     Some((_, t0)) => {
-                        constrain_within_product(solver, t0, t1, sl, sr, cache, scope)?
+                        cache.product_path.push(FieldKey::Name(name.clone()));
+                        let related =
+                            constrain_within_product(solver, t0, t1, sl, sr, cache, scope);
+                        cache.product_path.pop();
+                        related?
                     }
                     None => {
                         return Err(ConstrainError::MissingField {
@@ -3401,22 +3516,27 @@ fn constrain_refined(
     }
 }
 
-/// A tuple, an open tuple or a record: a type whose positions or fields a refinement of it reads
-/// through `.𝑘` and field names.
+/// A tuple, an open tuple, a dependent tuple or a record: a type whose positions or fields a
+/// refinement of it reads through `.𝑘` and field names.
 fn is_product(t: &Type) -> bool {
-    matches!(t, Type::Tuple(_) | Type::OpenTuple(_) | Type::Record(_))
+    matches!(
+        t,
+        Type::Tuple(_) | Type::OpenTuple(_) | Type::DepTuple(_) | Type::Record(_)
+    )
 }
 
 /// Whether the root of a product edge decides the refinements at a part of it whose value side
 /// is `t`, a type with its refinements peeled. A variable is not read through: the walk gives it
 /// the demand's whole type as a bound, refinements included. Neither are the other forms a
-/// predicate cannot read a product through, such as a dependent tuple, whose components read the
-/// ones before them by name, a nominal type and a witness; each starts an edge of its own.
+/// predicate cannot read a product through, such as a nominal type and a witness; each starts an
+/// edge of its own. A dependent tuple is read through, its components at their paths
+/// ([`root_view`]).
 fn read_at_product_root(t: &Type) -> bool {
     matches!(
         t,
         Type::Tuple(_)
             | Type::OpenTuple(_)
+            | Type::DepTuple(_)
             | Type::Record(_)
             | Type::Base(_)
             | Type::UIntRange(_)
@@ -3456,6 +3576,11 @@ struct Demands<'t> {
 /// same path states is supplied there and left out. A part whose lhs the root does not read
 /// through ([`read_at_product_root`]) is left to the edge the walk draws there, which decides
 /// its refinements itself.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the edge's two sides with their morphisms and the names each side's dependent \
+              tuples read their components by"
+)]
 fn collect_demands<'t>(
     solver: &mut Solver,
     path: &mut Vec<FieldKey>,
@@ -3463,6 +3588,7 @@ fn collect_demands<'t>(
     rhs: &'t Type,
     sl: &Subst,
     sr: &Subst,
+    reads: (&ComponentReads, &ComponentReads),
     out: &mut Demands<'t>,
 ) {
     let lbase = lhs.peel_refinements();
@@ -3476,14 +3602,15 @@ fn collect_demands<'t>(
             .iter()
             .map(|l| {
                 let forced = sl.force_refinement(solver, l);
-                normal_refinement_in(solver, &forced)
+                let forced = normal_refinement_in(solver, &forced);
+                super::rows::lift_to_compare_reading(solver, &forced, path, reads.0)
             })
             .collect();
         for r in rrefs {
             let forced = sr.force_refinement(solver, r);
             let forced = normal_refinement_in(solver, &forced);
-            if !local.contains(&forced) {
-                let lifted = super::rows::lift_to_compare(solver, &forced, path);
+            let lifted = super::rows::lift_to_compare_reading(solver, &forced, path, reads.1);
+            if !local.contains(&lifted) {
                 out.refinements.push((lifted, (lhs, rhs)));
             }
         }
@@ -3498,7 +3625,7 @@ fn collect_demands<'t>(
         (Type::Tuple(a) | Type::OpenTuple(a), Type::Tuple(b) | Type::OpenTuple(b)) => {
             for (i, (t0, t1)) in a.iter().zip(b).enumerate() {
                 path.push(FieldKey::Index(i));
-                collect_demands(solver, path, t0, t1, sl, sr, out);
+                collect_demands(solver, path, t0, t1, sl, sr, reads, out);
                 path.pop();
             }
         }
@@ -3506,12 +3633,232 @@ fn collect_demands<'t>(
             for (name, t1) in b {
                 if let Some((_, t0)) = a.iter().find(|(n, _)| n == name) {
                     path.push(FieldKey::Name(name.clone()));
-                    collect_demands(solver, path, t0, t1, sl, sr, out);
+                    collect_demands(solver, path, t0, t1, sl, sr, reads, out);
                     path.pop();
                 }
             }
         }
         _ => {}
+    }
+}
+
+/// A dependent tuple's components, each with the name a later component reads it by (a fresh one
+/// for a component with none), opened at those names and read in a plain tuple's coordinates:
+/// component `𝑘`'s references to binders around the tuple come `𝑘` crossings closer
+/// (`subst::tuple_of_components`), so every component reads them as a plain tuple's position
+/// does.
+fn components_at_names(
+    solver: &mut Solver,
+    cs: &[(Option<Name>, Type)],
+    ids: crate::ccl::Ids,
+) -> (Vec<Option<Name>>, Vec<Type>) {
+    let names: Vec<Name> = cs
+        .iter()
+        .map(|(n, _)| n.clone().unwrap_or_else(|| Name::fresh("__component")))
+        .collect();
+    let opened = crate::ccl::subst::open_tuple_components(
+        solver,
+        cs,
+        |j, _| crate::ccl::subst::Mapping::Rename(names[j].clone()),
+        ids,
+    );
+    let plain = crate::ccl::subst::tuple_of_components(
+        solver,
+        opened.into_iter().map(|t| (None, t)).collect(),
+        ids,
+    );
+    (names.into_iter().map(Some).collect(), plain)
+}
+
+/// Two tuples of one width, at least one of them dependent, component by component: each side
+/// is its components with the names later components read them by ([`components_at_names`]), a
+/// plain tuple's positions reading none. Component `𝑘` is judged in the scope that binds the
+/// earlier components' names at the value side's types ([`ComponentScope`]).
+fn constrain_components(
+    solver: &mut Solver,
+    (a_names, a): (Vec<Option<Name>>, Vec<Type>),
+    (b_names, b): (Vec<Option<Name>>, Vec<Type>),
+    sl: &Subst,
+    sr: &Subst,
+    cache: &mut ConstrainCache,
+    scope: &dyn ScopeEnv,
+) -> Result<(), ConstrainError> {
+    let value = cache
+        .within_product
+        .then(|| cache.product_value.clone())
+        .flatten();
+    let mut bound = ComponentScope {
+        outer: scope,
+        components: Vec::new(),
+        value,
+    };
+    let mut aligned = sl.clone();
+    for (k, (t0, t1)) in a.iter().zip(&b).enumerate() {
+        cache.product_path.push(FieldKey::Index(k));
+        let related = constrain_within_product(solver, t0, t1, &aligned, sr, cache, &bound);
+        cache.product_path.pop();
+        related.map_err(|error| bound.mismatch_at_values(solver, error))?;
+        aligned = aligned.aligned(&a_names[k], &b_names[k]);
+        if let Some(name) = b_names[k].clone().or_else(|| a_names[k].clone()) {
+            let at_value = aligned.apply_type_in(solver, t0);
+            let mut at = cache.product_path.clone();
+            at.push(FieldKey::Index(k));
+            bound.components.push((name, at_value, at));
+        }
+    }
+    Ok(())
+}
+
+/// `ty` read as the value bound to `root`: [`root_view`], with each component name read at its
+/// path from `root`. `None` where `ty` holds no dependent tuple, which `ty` itself then reads as.
+fn bound_view(solver: &mut Solver, ty: &Type, root: &Name) -> Option<Type> {
+    let mut reads = ComponentReads::new();
+    let view = root_view(solver, ty, &mut Vec::new(), &mut reads)?;
+    let at_paths: HashMap<Name, TypedExpr> = reads
+        .into_iter()
+        .map(|(n, at, ty)| {
+            let term = super::rows::path_term_from(root.clone(), &at, ty, TypedExpr::throwaway);
+            (n, term)
+        })
+        .collect();
+    Some(Subst::discharging(&at_paths, crate::ccl::Ids::Kept).apply_type_in(solver, &view))
+}
+
+/// `ty` with one refinement per leaf stating that the value there is `root`'s at `at` followed by
+/// the leaf's path, so a name bound at the result reads every fact `root`'s type states there.
+fn tied_to(ty: Type, root: &Name, at: &[FieldKey]) -> Type {
+    fn leaf_paths(ty: &Type, path: &mut Vec<FieldKey>, out: &mut Vec<(Vec<FieldKey>, Type)>) {
+        let mut at = |path: &mut Vec<FieldKey>, key: FieldKey, t: &Type| {
+            path.push(key);
+            leaf_paths(t, path, out);
+            path.pop();
+        };
+        match ty.peel_refinements() {
+            Type::Tuple(ts) | Type::OpenTuple(ts) => {
+                for (i, t) in ts.iter().enumerate() {
+                    at(path, FieldKey::Index(i), t);
+                }
+            }
+            Type::DepTuple(cs) => {
+                for (i, (_, t)) in cs.iter().enumerate() {
+                    at(path, FieldKey::Index(i), t);
+                }
+            }
+            Type::Record(fs) => {
+                for (name, t) in fs {
+                    at(path, FieldKey::Name(name.clone()), t);
+                }
+            }
+            leaf @ (Type::Base(_) | Type::UIntRange(_)) => out.push((path.clone(), leaf.clone())),
+            _ => {}
+        }
+    }
+    let mut leaves = Vec::new();
+    leaf_paths(&ty, &mut Vec::new(), &mut leaves);
+    let ties: RefinementSet = leaves
+        .into_iter()
+        .map(|(path, leaf)| {
+            let here = super::rows::path_term_from(
+                Name::elem(),
+                &path,
+                leaf.clone(),
+                TypedExpr::throwaway,
+            );
+            let there = super::rows::path_term_from(
+                root.clone(),
+                &[at, &path].concat(),
+                leaf,
+                TypedExpr::throwaway,
+            );
+            let equal = TypedExpr::throwaway(crate::ccl::TypedExprNode::BinOp {
+                left: Box::new(here),
+                op: crate::ccl::BinOpKind::Compare(crate::ccl::CompareKind::Equals),
+                right: Box::new(there),
+                obligation: crate::ccl::expr::CallObligation::default(),
+            })
+            .with_ty(Type::Base(BaseType::Bool));
+            Refinement::born(Rc::new(equal))
+        })
+        .collect();
+    Type::refined(ty, ties)
+}
+
+/// The names a product edge's root reads the components of one side's dependent tuples by, each
+/// with its component's path and type ([`super::rows::lift_to_compare_reading`]).
+type ComponentReads = Vec<(Name, Vec<FieldKey>, Type)>;
+
+/// `t` as a product edge's root reads it. Each dependent tuple reached through positions and
+/// fields becomes the tuple of its components opened at their names, and `reads` records each
+/// name at its component's path, so a component's reference to an earlier one is read at that
+/// component's path (`src/ccl/design/type-inference.md`, "A dependent tuple is read at the
+/// product's root"). The view only reads: its terms reach no tree.
+fn root_view(
+    solver: &mut Solver,
+    t: &Type,
+    path: &mut Vec<FieldKey>,
+    reads: &mut ComponentReads,
+) -> Option<Type> {
+    fn positions(
+        solver: &mut Solver,
+        ts: &[Type],
+        path: &mut Vec<FieldKey>,
+        reads: &mut ComponentReads,
+    ) -> Option<Vec<Type>> {
+        let viewed: Vec<Option<Type>> = ts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                path.push(FieldKey::Index(i));
+                let v = root_view(solver, t, path, reads);
+                path.pop();
+                v
+            })
+            .collect();
+        viewed.iter().any(Option::is_some).then(|| {
+            viewed
+                .into_iter()
+                .zip(ts)
+                .map(|(v, t)| v.unwrap_or_else(|| t.clone()))
+                .collect()
+        })
+    }
+    match t {
+        Type::Refinement(base, refinements) => root_view(solver, base, path, reads)
+            .map(|b| Type::Refinement(Box::new(b), refinements.clone())),
+        Type::Tuple(ts) => positions(solver, ts, path, reads).map(Type::Tuple),
+        Type::OpenTuple(ts) => positions(solver, ts, path, reads).map(Type::OpenTuple),
+        Type::Record(fs) => {
+            let viewed: Vec<Option<Type>> = fs
+                .iter()
+                .map(|(name, t)| {
+                    path.push(FieldKey::Name(name.clone()));
+                    let v = root_view(solver, t, path, reads);
+                    path.pop();
+                    v
+                })
+                .collect();
+            viewed.iter().any(Option::is_some).then(|| {
+                Type::Record(
+                    viewed
+                        .into_iter()
+                        .zip(fs)
+                        .map(|(v, (name, t))| (name.clone(), v.unwrap_or_else(|| t.clone())))
+                        .collect(),
+                )
+            })
+        }
+        Type::DepTuple(cs) => {
+            let (names, opened) = components_at_names(solver, cs, crate::ccl::Ids::Kept);
+            for (j, (name, component)) in names.into_iter().zip(&opened).enumerate() {
+                let name = name.expect("a dependent tuple's component is read at a name");
+                let mut at = path.clone();
+                at.push(FieldKey::Index(j));
+                reads.push((name, at, component.peel_refinements().clone()));
+            }
+            let viewed = positions(solver, &opened, path, reads).unwrap_or(opened);
+            Some(Type::Tuple(viewed))
+        }
+        _ => None,
     }
 }
 
@@ -3522,12 +3869,13 @@ fn collect_lifted(
     path: &mut Vec<FieldKey>,
     lhs: &Type,
     sl: &Subst,
+    reads: &ComponentReads,
     out: &mut Vec<Refinement>,
 ) {
     for l in all_refinements(lhs) {
         let forced = sl.force_refinement(solver, l);
         let forced = normal_refinement_in(solver, &forced);
-        let lifted = super::rows::lift_to_compare(solver, &forced, path);
+        let lifted = super::rows::lift_to_compare_reading(solver, &forced, path, reads);
         if !out.contains(&lifted) {
             out.push(lifted);
         }
@@ -3536,14 +3884,14 @@ fn collect_lifted(
         Type::Tuple(ts) | Type::OpenTuple(ts) => {
             for (i, t) in ts.iter().enumerate() {
                 path.push(FieldKey::Index(i));
-                collect_lifted(solver, path, t, sl, out);
+                collect_lifted(solver, path, t, sl, reads, out);
                 path.pop();
             }
         }
         Type::Record(fs) => {
             for (name, t) in fs {
                 path.push(FieldKey::Name(name.clone()));
-                collect_lifted(solver, path, t, sl, out);
+                collect_lifted(solver, path, t, sl, reads, out);
                 path.pop();
             }
         }
@@ -3589,21 +3937,49 @@ fn constrain_product_root(
         !cache.within_product,
         "a product edge's root is not within another"
     );
+    // Each side read at the root, its dependent tuples' components at their paths.
+    let (mut lreads, mut rreads) = (ComponentReads::new(), ComponentReads::new());
+    let lview = root_view(solver, lhs, &mut Vec::new(), &mut lreads);
+    let rview = root_view(solver, rhs, &mut Vec::new(), &mut rreads);
+    let (lread, rread) = (lview.as_ref().unwrap_or(lhs), rview.as_ref().unwrap_or(rhs));
+
+    // The walk binds the value side once, for the components of the dependent tuples it passes:
+    // the value side's own, or a plain tuple's positions meeting the demand side's. `sl` acts on
+    // the value before its view is read: the view's path terms are throwaway nodes, and like
+    // `rows::lift_to_compare`'s they pass through no substitution after they are built.
+    let value = (!lreads.is_empty() || !rreads.is_empty()).then(|| {
+        let name = Name::fresh("__product");
+        let at_value = sl.apply_type_in(solver, lhs);
+        let read = bound_view(solver, &at_value, &name).unwrap_or(at_value);
+        (name, read)
+    });
+    let outer_value = std::mem::replace(&mut cache.product_value, value);
+    let outer_path = std::mem::take(&mut cache.product_path);
     cache.within_product = true;
     let walked = constrain_go_impl(solver, lhs, rhs, sl, sr, cache, scope);
     cache.within_product = false;
+    cache.product_value = outer_value;
+    cache.product_path = outer_path;
     walked?;
-
     let mut demands = Demands {
         refinements: Vec::new(),
         ranges: Vec::new(),
     };
-    collect_demands(solver, &mut Vec::new(), lhs, rhs, sl, sr, &mut demands);
+    collect_demands(
+        solver,
+        &mut Vec::new(),
+        lread,
+        rread,
+        sl,
+        sr,
+        (&lreads, &rreads),
+        &mut demands,
+    );
     if demands.refinements.is_empty() && demands.ranges.is_empty() {
         return Ok(());
     }
     let mut held: Vec<Refinement> = guard.to_vec();
-    collect_lifted(solver, &mut Vec::new(), lhs, sl, &mut held);
+    collect_lifted(solver, &mut Vec::new(), lread, sl, &lreads, &mut held);
 
     let mut joined = None;
     let mut deficit: Vec<(Refinement, (&Type, &Type))> = Vec::new();
@@ -3641,7 +4017,7 @@ fn constrain_product_root(
     }
     // The base's refinements are in `held`, transported through `sl`; read untransported off
     // the base they would name the lhs's binders in the rhs's frame.
-    let base = crate::ccl::ccl_utils::strip_refinements_in(solver, lhs);
+    let base = crate::ccl::ccl_utils::strip_refinements_in(solver, lread);
     let goals: Vec<Refinement> = deficit.into_iter().map(|(d, _)| d).collect();
     let answer = super::smt::smt_sub(solver, &base, &held, &goals, scope);
     if entailed(solver, answer, l, r, sl, sr)? {
@@ -4559,7 +4935,7 @@ fn lower_var_levels(solver: &mut Solver, ty: &Type, level: Level) {
     #[derive(Default)]
     struct Handles {
         pending: Vec<Held>,
-        terms: std::collections::HashSet<*const crate::ccl::TypedExpr>,
+        terms: std::collections::HashSet<*const TypedExpr>,
     }
     impl HeldVisitor for Handles {
         fn held(&mut self, held: Held) {
@@ -4567,7 +4943,7 @@ fn lower_var_levels(solver: &mut Solver, ty: &Type, level: Level) {
                 self.pending.push(held);
             }
         }
-        fn enter_term(&mut self, term: &Rc<crate::ccl::TypedExpr>) -> bool {
+        fn enter_term(&mut self, term: &Rc<TypedExpr>) -> bool {
             self.terms.insert(Rc::as_ptr(term))
         }
         fn enter_ordering(&mut self, _: &crate::ccl::capabilities::Requirement) -> bool {
@@ -5564,6 +5940,58 @@ mod tests {
         };
         assert!(proven(&within(1), &mut cache).is_ok());
         assert!(proven(&within(3), &mut cache).is_err());
+    }
+
+    /// A codomain is read at the inputs the right side accepts, so a codomain refinement that
+    /// reads the binder is proven from the right side's domain (`src/ccl/design/
+    /// type-inference.md`, "A codomain is judged under its binder").
+    #[test]
+    fn a_codomain_is_judged_at_the_right_side_s_domain() {
+        let solver = &mut Solver::new();
+        let int = prim(BaseType::Int);
+        let refined = |op: CompareKind, right: TypedExpr| {
+            let pred = TypedExpr::binop(
+                TypedExpr::var(Name::elem()).with_ty(int.clone()),
+                BinOpKind::Compare(op),
+                right,
+            )
+            .with_ty(prim(BaseType::Bool));
+            Type::Refinement(
+                Box::new(int.clone()),
+                Refinement::born(Rc::new(pred)).into(),
+            )
+        };
+        let x = Name::raw("x");
+        let positive = refined(
+            CompareKind::Greater,
+            TypedExpr::lit(Lit::int(0)).with_ty(int.clone()),
+        );
+        let echo = Type::fun_over(
+            x.clone(),
+            int.clone(),
+            refined(
+                CompareKind::Equals,
+                TypedExpr::var(x.clone()).with_ty(int.clone()),
+            ),
+            FunKind::Compute,
+        );
+        let mut cache = ConstrainCache::new();
+        let mut below = |domain: Type| {
+            let demand = Type::fun_over(x.clone(), domain, positive.clone(), FunKind::Compute);
+            constrain_subtype_in(
+                solver,
+                &echo,
+                &demand,
+                &mut cache,
+                &super::super::smt::NoScope,
+            )
+        };
+        let proven = below(positive.clone());
+        assert!(proven.is_ok(), "{proven:?}");
+        assert!(
+            below(int.clone()).is_err(),
+            "an input the right side's domain admits below 0 refutes the codomain"
+        );
     }
 
     #[test]

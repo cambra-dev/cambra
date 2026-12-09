@@ -179,11 +179,9 @@ instance : FromJson Ty := ⟨Ty.fromJson?⟩
 `CompactTy` is the merge model's mirror of `CompactType` (`CclFormal/Merge.lean`), and this codec is
 the contract `tests/differential_oracle.rs` serializes a real `CompactType` to. The abstractions
 the model makes are applied *by the encoder*, so the wire carries only what the model can express:
-the domain slot is `some d` for a single alternative and `null` for two or more, a product's rows
-ride beside its map (`rows`), a conflicted slot's domain payload is `null` because coalesce reads
-it only for a diagnostic, and a conflicted tuple width drops the two widths Rust keeps for its
-diagnostic. Variable identities and history
-slots have no field — the model drops both. -/
+a function slot carries its operands as a list in the order the merges met them, a product's rows
+ride beside its map (`rows`), and a conflicted tuple width drops the two widths Rust keeps for its
+diagnostic. Variable identities and history slots have no field; the model drops both. -/
 
 def KindMerge.toWire : KindMerge → String
   | .data => "data"
@@ -251,12 +249,12 @@ partial def toJson : CompactTy → Json
          ("var", match varT with | none => Json.null | some m => mapJson m),
          ("fn", match fn with
                 | none => Json.null
-                | some (k, d, cod) =>
+                | some (k, t) =>
                     Json.mkObj [("kind", Lean.toJson k.toWire),
-                      -- One domain, not a list: the slot holds one position
-                      -- (`compact.rs`, `CompactFun::domain`).
-                      ("dom", toJson d),
-                      ("cod", toJson cod)]),
+                      -- The operands in the order the merges met them: a tree's leaves, left
+                      -- to right (`compact.rs`, `CompactFun::operands`).
+                      ("ops", Json.arr (t.leaves.map fun (d, cod) =>
+                        Json.mkObj [("dom", toJson d), ("cod", toJson cod)]).toArray)]),
          ("refinements", match refinements with
                     | none => Json.null
                     | some ps => Json.arr (ps.map Lean.toJson).toArray),
@@ -276,9 +274,12 @@ partial def fromJson? (j : Json) : Except String CompactTy := do
     | Json.null => pure none
     | f => do
       let k ← KindMerge.fromWire (← (← f.getObjVal? "kind").getStr?)
-      let d ← fromJson? (← f.getObjVal? "dom")
-      let cod ← fromJson? (← f.getObjVal? "cod")
-      pure (some (k, d, cod))
+      let ops ← (← (← f.getObjVal? "ops").getArr?).toList.mapM fun o => do
+        pure ((← fromJson? (← o.getObjVal? "dom")), (← fromJson? (← o.getObjVal? "cod")))
+      -- Rust materializes its operands by a left fold, so they read as a left-leaning tree.
+      match ops with
+      | [] => throw "a function slot with no operands"
+      | o :: os => pure (some (k, os.foldl (fun t o' => .node t (.leaf o')) (.leaf o)))
   let refinements ← match ← j.getObjVal? "refinements" with
     | Json.null => pure none
     | c => some <$> Lean.fromJson? c
@@ -391,12 +392,21 @@ private def cRoundTrips (t : CompactTy) : Bool :=
   (some ([(.idx 0, .mk [.prim .int] none none none (some []) none)],
     [[.binop "eq" (.proj .elem (.idx 0)) (.litInt 1)], []]))
   (some [(.name "tag", .mk [] none none none none none)])
-  (some (.conflict, .mk [] none none none none none,
-    .mk [.prim .string] none none none (some []) none))
+  (some (.conflict, .leaf (.mk [] none none none none none,
+    .mk [.prim .string] none none none (some []) none)))
   (some []) (some (.exactly 1)))
 #guard cRoundTrips (.mk [] none none
-  (some (.unknown, .mk [.prim .int, .prim .bool] none none none (some []) none,
-    .mk [] (some ([], [[]])) none none none none)) (some []) none)
+  (some (.unknown, .leaf (.mk [.prim .int, .prim .bool] none none none (some []) none,
+    .mk [] (some ([], [[]])) none none none none))) (some []) none)
+-- Operands round-trip whatever the tree's shape: the wire lists its leaves, and `equiv` compares
+-- the operands as sets.
+#guard cRoundTrips (.mk [] none none
+  (some (.compute, .node (.leaf (.mk [.prim .int] none none none (some []) none,
+      .mk [.prim .bool] none none none (some []) none))
+    (.node (.leaf (.mk [.prim .string] none none none (some []) none,
+      .mk [.prim .int] none none none (some []) none))
+      (.leaf (.mk [.txn] none none none (some []) none,
+        .mk [.prim .int] none none none (some []) none))))) (some []) none)
 -- Each width round-trips, and two that differ only in the closed width under an open one are
 -- distinct.
 #guard cRoundTrips (.mk [] (some ([(.idx 0, .mk [] none none none none none)], [[]])) none none

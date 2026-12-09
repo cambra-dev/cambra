@@ -711,16 +711,6 @@ pub struct CompactHistory {
     pub kind: HistoryKind,
 }
 
-/// A dependent tuple in a compacted position: each component's binder and the component,
-/// compacted under the binders before it (`CompactType::dep_tuple`). The names are opening
-/// addresses and spellings, as [`CompactFun::binder`]'s are; references between components are
-/// indices by the time they land.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CompactDepTuple {
-    pub names: Vec<Option<Name>>,
-    pub components: Vec<CompactType>,
-}
-
 /// A family in a compacted position ([`Type::Family`]): each binder's name and domain, and
 /// the body compacted under every binder. The names are opening addresses and spellings, as
 /// [`CompactFun::binder`]'s are; the body's references to the binders are indices by the time they
@@ -755,43 +745,116 @@ pub struct CompactFun {
     /// (`src/ccl/design/type-inference.md`, "Polymorphism and materialization"). Compaction
     /// runs after emission, so a variable's resolution is final here.
     pub capabilities: Rc<crate::ccl::capabilities::CapabilitySet>,
-    /// The two **domains** had no common answer.
-    ///
-    /// Not a kind, which is why it is not in the kind: a domain disagreement says the arms
-    /// are over different data and wants "box these arms", where a kind collision says
-    /// "this is a function, not a collection". Carried beside the kind so neither
-    /// diagnostic has to be recovered from the shape of the other.
-    pub domains_disagree: bool,
-    /// The domain — **one** domain, compacted like any other position.
-    ///
-    /// Exactly one, and coalesce asserts it. Nothing puts a candidate *set* here:
-    /// entering a sum is a term, so a join never forms a conditional collection out of
-    /// two ordinary collections, and a consumed sum *names* its witness rather than
-    /// putting a sum where a domain belongs. A candidate set lives one level up, on the
-    /// witness a Σ binds ([`CompactWitness::type_kind`]).
-    pub domain: Box<CompactType>,
-    /// The two domains a merge had to **combine** into this one, where it had to.
-    ///
-    /// The single domain position cannot say afterwards that it was assembled from two:
-    /// the contravariant meet unions a record's fields and a position's refinements, so
-    /// `{a}` and `{b}` leave as `{a, b}` and look exactly like one domain reached twice.
-    /// Whether that combination is legal depends on the slot's kind, which a merge may not
-    /// know yet — an unpinned kind can still become either — so the pair is recorded here
-    /// and the rule applied once, where the kind is resolved
-    /// (`design/type-inference.md`, "Data domains are invariant").
-    ///
-    /// The operands rather than a flag, because the diagnostic names them: the merged
-    /// position is neither of the domains the program wrote, so reporting it says a
-    /// collection conflicts over a domain that appears nowhere in the source. Boxed —
-    /// every function slot carries this and almost none of them fill it.
-    pub combined: Option<CombinedDomains>,
+    /// The functions the slot holds, each a domain and a codomain ([`FunOperands`]).
+    pub operands: FunOperands,
+}
+
+/// One function a slot holds: a domain, and the codomain a call with an argument in it gets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunOperand {
+    /// The domain (contravariant).
+    pub domain: CompactType,
     /// The codomain (covariant).
-    pub codomain: Box<CompactType>,
+    pub codomain: CompactType,
+}
+
+/// The functions a slot holds, in the order merges met them.
+///
+/// A merge appends one slot's operands to the other's rather than merging the domains and the
+/// codomains apart. A meet of two functions answers each call with the codomain of the operand
+/// whose domain holds the argument, and merging the codomains apart loses which domain each
+/// belonged to. Coalesce reads every operand at once (`src/ccl/design/type-inference.md`, "A
+/// function slot keeps its operands").
+///
+/// The operands compare as a set: the same functions met in another order are one slot. A merge
+/// does not append an operand equal to one the slot holds, so a bound reached twice does not grow
+/// it.
+#[derive(Debug, Clone)]
+pub struct FunOperands(Vec<FunOperand>);
+
+impl FunOperands {
+    /// The slot holding one function.
+    pub fn one(domain: CompactType, codomain: CompactType) -> Self {
+        FunOperands(vec![FunOperand { domain, codomain }])
+    }
+
+    /// The slot's one operand, or `None` when merges left it more than one.
+    pub fn only(&self) -> Option<&FunOperand> {
+        match self.0.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
+
+    /// The slot's one operand to rewrite in place, or `None` when merges left it more than one.
+    pub fn only_mut(&mut self) -> Option<&mut FunOperand> {
+        match self.0.as_mut_slice() {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
+
+    /// The operands, in the order merges met them.
+    pub fn iter(&self) -> std::slice::Iter<'_, FunOperand> {
+        self.0.iter()
+    }
+
+    /// The operands, in the order merges met them, to rewrite in place.
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, FunOperand> {
+        self.0.iter_mut()
+    }
+
+    /// Each operand rewritten by `f`, in order.
+    pub fn map(self, f: impl FnMut(FunOperand) -> FunOperand) -> Self {
+        FunOperands(self.0.into_iter().map(f).collect())
+    }
+
+    /// The operands' domains merged at `pol`, the domain's polarity, in order. With `pairs`, also
+    /// the first two domains that disagree as data domains ([`data_domains_disagree`]): the merge
+    /// of the domains before an operand's, and that operand's.
+    pub(super) fn domain(
+        &self,
+        solver: &mut Solver,
+        pol: bool,
+        pairs: bool,
+    ) -> (CompactType, Option<(CompactType, CompactType)>) {
+        let (first, rest) = self.0.split_first().expect("a slot holds a function");
+        let mut pair = None;
+        let merged = CompactType::merge_each(solver, first.domain.clone(), |solver, mut acc| {
+            for o in rest {
+                if pairs && pair.is_none() && data_domains_disagree(&acc, &o.domain) {
+                    pair = Some((acc.clone(), o.domain.clone()));
+                }
+                acc = CompactType::merge(solver, pol, acc, o.domain.clone());
+            }
+            acc
+        });
+        let pair = pair.map(|(mut a, b)| {
+            a.mint_pending_joins(solver);
+            (a, b)
+        });
+        (merged, pair)
+    }
+
+    /// `self` followed by each of `other`'s operands that `self` does not hold.
+    fn append(&mut self, other: FunOperands) {
+        for o in other.0 {
+            if !self.0.contains(&o) {
+                self.0.push(o);
+            }
+        }
+    }
+}
+
+impl PartialEq for FunOperands {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.iter().all(|o| other.0.contains(o)) && other.0.iter().all(|o| self.0.contains(o))
+    }
 }
 
 /// The two different refinement sets a merge combined at one position
-/// ([`CompactType::combined_refinements`]) — an **unordered** pair, for the reason
-/// [`CombinedDomains`] is one.
+/// ([`CompactType::combined_refinements`]), an unordered pair: `CompactType` derives
+/// `PartialEq`, and a merged position's identity does not depend on which bound arrived first.
 #[derive(Debug, Clone)]
 pub struct CombinedRefinements(Box<(RefinementSet, RefinementSet)>);
 
@@ -1670,43 +1733,6 @@ fn range_bound_built(n: u64, node: fn(TypedExprNode) -> TypedExpr) -> [Refinemen
     ]
 }
 
-/// The two domains a merge had to combine — an **unordered** pair.
-///
-/// Unordered because `CompactFun` derives `PartialEq` and a merged slot's identity must not
-/// depend on which bound arrived first: the same two domains met in either order are one
-/// merge. That is the argument `RefinementSet`'s equality rests on, and the reason a bare
-/// tuple will not do here. Boxed: every function slot carries the `Option` and almost none
-/// of them fill it.
-#[derive(Debug, Clone)]
-pub struct CombinedDomains(Box<(CompactType, CompactType)>);
-
-impl CombinedDomains {
-    fn new(a: CompactType, b: CompactType) -> Self {
-        CombinedDomains(Box::new((a, b)))
-    }
-
-    /// The two domains, in the order they were met — a rendering order, never an identity.
-    pub(super) fn pair(&self) -> (&CompactType, &CompactType) {
-        (&self.0.0, &self.0.1)
-    }
-
-    /// Both domains rewritten by `f` — for a pass that rebuilds the slot and must carry
-    /// them across. Dropping them there is silent: the merged position survives and reads
-    /// as one domain, so the diagnostic loses a side rather than failing.
-    pub(super) fn map(self, mut f: impl FnMut(CompactType) -> CompactType) -> Self {
-        let (a, b) = *self.0;
-        CombinedDomains::new(f(a), f(b))
-    }
-}
-
-impl PartialEq for CombinedDomains {
-    fn eq(&self, other: &Self) -> bool {
-        let (a, b) = self.pair();
-        let (c, d) = other.pair();
-        (a == c && b == d) || (a == d && b == c)
-    }
-}
-
 /// Which of a position's **concrete** slots are occupied.
 ///
 /// `vars` is deliberately not among them. By the time the domain lattice reads a
@@ -1738,7 +1764,6 @@ impl CompactType {
             refinements,
             pending_join,
             history_slot,
-            dep_tuple,
             family,
             nominal,
             nominal_conflict: _,
@@ -1753,7 +1778,6 @@ impl CompactType {
                 || refinements.as_ref().is_some_and(|r| !r.is_empty())
                 || pending_join.is_some()
                 || history_slot.is_some()
-                || dep_tuple.is_some()
                 || family.is_some()
                 || !nominal.is_empty(),
         }
@@ -1932,8 +1956,8 @@ fn merge_binders(
 }
 
 impl CompactFun {
-    /// Merge two function slots. `pol` is the *outer* polarity; the domain merges
-    /// contravariantly (at `!pol`), the codomain covariantly (at `pol`).
+    /// Merge two function slots at the outer polarity `pol`. The operands are kept, `b`'s after
+    /// `a`'s ([`FunOperands`]); the binder, kind, sum binders and capabilities merge here.
     fn merge(solver: &mut Solver, pol: bool, a: CompactFun, b: CompactFun) -> CompactFun {
         let binder = if a.binder.is_none() {
             b.binder.clone()
@@ -1957,61 +1981,16 @@ impl CompactFun {
                 .collect();
             meet
         });
-        let codomain = Box::new(CompactType::merge(solver, pol, *a.codomain, *b.codomain));
-        // The domain merges **contravariantly** and as one ordinary position — there is no
-        // domain lattice left to consult, because a `fun` slot holds one domain. What was a
-        // join or meet of candidate *sets* is now the same `CompactType::merge` every other
-        // position gets.
-        let domain = Box::new(CompactType::merge(
-            solver,
-            !pol,
-            (*a.domain).clone(),
-            (*b.domain).clone(),
-        ));
-        // **Distinct domains have no common data-function type.** A domain is the data, so
-        // two collections over different domains share no type at all, and there is no sum
-        // above them either — entering one is a term. The merge above has put both domains
-        // in one position; several *denoted* domains there is exactly that conflict, and it
-        // is what `[1] if c else [2, 3]` must report instead of quietly acquiring a sum.
-        // **A data domain's refinements are part of it**, and the guard below cannot see
-        // them, because it reads the position *after* the merge: a contravariant meet unions
-        // refinements, so `{𝑑 | 𝑝}` and `𝑑` arrive as two domains and leave as one. Distinct
-        // *shapes* survive the meet and are counted; a distinct refinement is resolved by it,
-        // and the join then denotes a collection filtered by a predicate only one side owed.
-        //
-        // Compared on the inputs for that reason. Their refinement lists are compared rather
-        // than the whole positions, which would demand representational identity the meet
-        // exists to smooth over — variable ids and slot order among them.
-        // Recorded whatever the kind is, because an unpinned one can still become `Data`
-        // and the meet has already erased the evidence by the time it does. An earlier
-        // combination outranks this one: it is the pair that first had no common answer.
-        let combined = a
-            .combined
-            .clone()
-            .or_else(|| b.combined.clone())
-            .or_else(|| {
-                data_domains_disagree(&a.domain, &b.domain)
-                    .then(|| CombinedDomains::new((*a.domain).clone(), (*b.domain).clone()))
-            });
         let kind = a.kind.clone().join(b.kind.clone());
         let binders = merge_binders(solver, pol, &a.binders, &b.binders);
-
-        // A domain disagreement is a fact about the **domains**, so it is recorded beside
-        // the kind rather than inside it: the kind still says what the function is, and the
-        // flag says the arms are over data that has no common answer.
-        let domains_disagree = a.domains_disagree
-            || b.domains_disagree
-            || (kind.is_data()
-                && (combined.is_some() || denoted_domains(&domain).is_some_and(|ds| ds.len() > 1)));
+        let mut operands = a.operands;
+        operands.append(b.operands);
         CompactFun {
             binder,
             kind,
             binders,
             capabilities,
-            domains_disagree,
-            domain,
-            combined,
-            codomain,
+            operands,
         }
     }
 }
@@ -2148,6 +2127,12 @@ pub struct CompactType {
     /// has no finite-map representation anyway.
     ///
     /// The slot carries the product's rows beside its fields ([`CompactRecord`]).
+    ///
+    /// A tuple's positions, plain or dependent, are keyed by index, position `𝑘` compacted
+    /// under the `𝑘` positions before it, so a position of a dependent tuple reads an earlier
+    /// one by index and a plain tuple's position reads none. A plain tuple and a dependent one
+    /// therefore merge position by position, and their rows read every position at the tuple's
+    /// root.
     pub rec: Option<CompactRecord>,
     /// The width of the tuple whose positions `rec` holds, present exactly when `rec` is
     /// index-keyed. The key sets already merge as the positions do (a negative merge's union
@@ -2214,11 +2199,6 @@ pub struct CompactType {
     /// onto each child's variables, and compaction only needs a deterministic
     /// materialization, not a second polarity analysis.
     pub history_slot: Option<CompactHistory>,
-    /// A dependent tuple, compacted under its earlier components. Plain tuple positions
-    /// in `rec` use the same binder coordinates. Equal closed widths merge here, as does
-    /// an open prefix meeting a dependent tuple. Materialization removes the earlier
-    /// components' binder crossings when no component reads them (`Type::dep_tuple`).
-    pub dep_tuple: Option<CompactDepTuple>,
     /// A family, if one contributed here ([`CompactFamily`]): the body compacted under every
     /// binder, as a dependent tuple's later components are under the earlier ones. It stands
     /// only as a nominal type's argument.
@@ -2266,6 +2246,10 @@ pub struct CompactType {
 pub struct CompactRecord {
     pub fields: BTreeMap<FieldKey, CompactType>,
     pub rows: Vec<super::rows::Row>,
+    /// The names a dependent tuple gives its positions, which a later position's references
+    /// to them are spelled by. They are spellings only: references are indices by the time
+    /// they land, and [`CompactType::equiv`] does not read the names.
+    pub names: BTreeMap<usize, Name>,
 }
 
 /// A product with no refinements: one row holding nothing.
@@ -2275,6 +2259,7 @@ impl FromIterator<(FieldKey, CompactType)> for CompactRecord {
         CompactRecord {
             fields: fields.into_iter().collect(),
             rows: vec![Vec::new()],
+            names: BTreeMap::new(),
         }
     }
 }
@@ -2292,13 +2277,6 @@ pub(super) fn for_each_child(
         f(child, pol)?;
     }
     for child in ct.var.iter_mut().flat_map(|v| v.tags.values_mut()) {
-        f(child, pol)?;
-    }
-    for child in ct
-        .dep_tuple
-        .iter_mut()
-        .flat_map(|d| d.components.iter_mut())
-    {
         f(child, pol)?;
     }
     if let Some(family) = &mut ct.family {
@@ -2319,8 +2297,10 @@ pub(super) fn for_each_child(
                 CompactTypeKind::UIntRanges | CompactTypeKind::Type => {}
             }
         }
-        f(&mut cf.domain, !pol)?;
-        f(&mut cf.codomain, pol)?;
+        for o in cf.operands.iter_mut() {
+            f(&mut o.domain, !pol)?;
+            f(&mut o.codomain, pol)?;
+        }
     }
     if let Some(history) = &mut ct.history_slot {
         f(&mut history.value, pol)?;
@@ -2588,11 +2568,9 @@ impl CompactType {
             visit(t, Variance::Covariant);
         }
         if let Some(f) = &mut self.fun {
-            visit(&mut f.domain, Variance::Contravariant);
-            visit(&mut f.codomain, Variance::Covariant);
-            if let Some(CombinedDomains(pair)) = &mut f.combined {
-                visit(&mut pair.0, Variance::Contravariant);
-                visit(&mut pair.1, Variance::Contravariant);
+            for o in f.operands.iter_mut() {
+                visit(&mut o.domain, Variance::Contravariant);
+                visit(&mut o.codomain, Variance::Covariant);
             }
         }
         if let Some(history) = &mut self.history_slot {
@@ -2700,7 +2678,6 @@ impl CompactType {
             refinements: _,
             pending_join: _,
             history_slot,
-            dep_tuple,
             family,
             nominal,
             nominal_conflict: _,
@@ -2714,7 +2691,6 @@ impl CompactType {
             + usize::from(var.is_some())
             + usize::from(fun.is_some())
             + usize::from(history_slot.is_some())
-            + usize::from(dep_tuple.is_some())
             + usize::from(family.is_some())
             + nominal.len()
     }
@@ -2729,11 +2705,6 @@ impl CompactType {
                 .flat_map(|rec| rec.fields.values())
                 .any(Self::conflicted)
             || self
-                .dep_tuple
-                .iter()
-                .flat_map(|d| &d.components)
-                .any(Self::conflicted)
-            || self
                 .family
                 .iter()
                 .any(|f| f.domains.iter().any(Self::conflicted) || f.body.conflicted())
@@ -2742,10 +2713,11 @@ impl CompactType {
                 .iter()
                 .flat_map(|v| v.tags.values())
                 .any(Self::conflicted)
-            || self
-                .fun
-                .as_ref()
-                .is_some_and(|f| f.domain.conflicted() || f.codomain.conflicted())
+            || self.fun.as_ref().is_some_and(|f| {
+                f.operands
+                    .iter()
+                    .any(|o| o.domain.conflicted() || o.codomain.conflicted())
+            })
             || self
                 .history_slot
                 .as_ref()
@@ -2798,42 +2770,14 @@ impl CompactType {
         self.equiv_in(other, Comparison::Candidate)
     }
 
-    /// Components of one closed tuple. Plain and dependent contributions that agree
-    /// componentwise denote that tuple, including when both occupy this position.
-    fn closed_tuple(&self, comparison: Comparison) -> Option<Vec<&CompactType>> {
-        let plain = self.rec.as_ref().map(|rec| &rec.fields).filter(|rec| {
-            self.width == Some(TupleWidth::Exactly(rec.len()))
-                && rec
-                    .keys()
-                    .enumerate()
-                    .all(|(i, k)| *k == FieldKey::Index(i))
-        });
-        match (plain, &self.dep_tuple) {
-            (Some(rec), None) => Some(rec.values().collect()),
-            (None, Some(dep)) if self.rec.is_none() && self.width.is_none() => {
-                Some(dep.components.iter().collect())
-            }
-            (Some(rec), Some(dep))
-                if rec.len() == dep.components.len()
-                    && rec
-                        .values()
-                        .zip(&dep.components)
-                        .all(|(x, y)| x.equiv_in(y, comparison)) =>
-            {
-                Some(dep.components.iter().collect())
-            }
-            _ => None,
-        }
-    }
-
-    /// Compare represented shape while ignoring `vars`, kinding constraints, `nominal_conflict`
-    /// and the function's `combined` diagnostic snapshot. Child compact positions recurse
-    /// through this relation, so ignored variable provenance does not reappear below a slot.
+    /// Compare represented shape while ignoring `vars`, kinding constraints and
+    /// `nominal_conflict`. Child compact positions recurse through this relation, so ignored
+    /// variable provenance does not reappear below a slot.
     ///
-    /// Function names, kinds, binder identities/kinds and `domains_disagree` still compare.
-    /// Variant openness and history kind also remain significant. This is neither a general
-    /// semantic-equivalence test nor the smaller Lean model's `equiv` relation; see
-    /// `formal/design.md`, "Why the model carries `CompactTy` at all".
+    /// Function names, kinds and binder identities/kinds still compare, and a function slot's
+    /// operands compare as sets. Variant openness and history kind also remain significant. This
+    /// is neither a general semantic-equivalence test nor the smaller Lean model's `equiv`
+    /// relation; see `formal/design.md`, "Why the model carries `CompactTy` at all".
     pub(super) fn equiv(&self, other: &CompactType) -> bool {
         self.equiv_in(other, Comparison::Shape)
     }
@@ -2900,7 +2844,6 @@ impl CompactType {
             refinements: _,
             pending_join: _,
             history_slot,
-            dep_tuple,
             family,
             nominal,
             nominal_conflict: _,
@@ -2915,44 +2858,18 @@ impl CompactType {
                 && x.iter()
                     .all(|(k, v)| y.get(k).is_some_and(|w| v.equiv_in(w, comparison)))
         };
-        // **A plain tuple and a dependent tuple of one arity are one tuple** where their
-        // components are: a dependent tuple whose components read no earlier one is the plain
-        // tuple (`Type::dep_tuple`). A component that does read one is closed deeper than the
-        // plain tuple's, so it compares unequal and the two stay two.
-        let tuples = match (
-            self.closed_tuple(comparison),
-            other.closed_tuple(comparison),
-        ) {
-            (Some(a), Some(b)) => {
-                Some(a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.equiv_in(y, comparison)))
-            }
-            _ => None,
-        };
         atoms == &other.atoms
             && self.refinement_slot_equiv(other)
             && match (rec, &other.rec) {
                 (Some(x), Some(y)) => super::rows::rows_equiv(&x.rows, &y.rows),
                 _ => true,
             }
-            && tuples.unwrap_or_else(|| {
-                width == &other.width
-                    && match (dep_tuple, &other.dep_tuple) {
-                        (None, None) => true,
-                        (Some(a), Some(b)) => {
-                            a.components.len() == b.components.len()
-                                && a.components
-                                    .iter()
-                                    .zip(&b.components)
-                                    .all(|(x, y)| x.equiv_in(y, comparison))
-                        }
-                        _ => false,
-                    }
-                    && match (rec, &other.rec) {
-                        (None, None) => true,
-                        (Some(x), Some(y)) => keyed(&x.fields, &y.fields),
-                        _ => false,
-                    }
-            })
+            && width == &other.width
+            && match (rec, &other.rec) {
+                (None, None) => true,
+                (Some(x), Some(y)) => keyed(&x.fields, &y.fields),
+                _ => false,
+            }
             && match (family, &other.family) {
                 (None, None) => true,
                 (Some(a), Some(b)) => {
@@ -3001,14 +2918,23 @@ impl CompactType {
                     (comparison == Comparison::DataDomain || a.binder == b.binder)
                         && (kind_pending || a.kind == b.kind)
                         && (kind_pending
-                            || (a.domains_disagree == b.domains_disagree
-                                && a.binders.len() == b.binders.len()
+                            || (a.binders.len() == b.binders.len()
                                 && a.binders.iter().zip(&b.binders).all(|(x, y)| {
                                     (comparison == Comparison::DataDomain || x.id == y.id)
                                         && x.type_kind.equiv_in(&y.type_kind, comparison)
                                 })))
-                        && a.domain.equiv_in(&b.domain, comparison)
-                        && a.codomain.equiv_in(&b.codomain, comparison)
+                        // The operands compare as sets ([`FunOperands`]).
+                        && {
+                            let within = |xs: &FunOperands, ys: &FunOperands| {
+                                xs.iter().all(|x| {
+                                    ys.iter().any(|y| {
+                                        x.domain.equiv_in(&y.domain, comparison)
+                                            && x.codomain.equiv_in(&y.codomain, comparison)
+                                    })
+                                })
+                            };
+                            within(&a.operands, &b.operands) && within(&b.operands, &a.operands)
+                        }
                 }
                 _ => false,
             }
@@ -3031,30 +2957,14 @@ impl CompactType {
     pub(super) fn merge(
         solver: &mut Solver,
         pol: bool,
-        mut lhs: CompactType,
-        mut rhs: CompactType,
+        lhs: CompactType,
+        rhs: CompactType,
     ) -> CompactType {
         if lhs.imposes_nothing() {
             return rhs.absorbing_vars_of(lhs);
         }
         if rhs.imposes_nothing() {
             return lhs.absorbing_vars_of(rhs);
-        }
-        // A plain tuple that meets a dependent tuple here gives its record slot up to it
-        // (below), and a dependent tuple has no rows. What each side's rows say beyond its
-        // positions' own descriptions, which the components keep, joins that side's own
-        // refinements first, so the sets merge it as that side's: by disjunction with the other
-        // side's at positive polarity.
-        if Self::absorbs_into_dep_tuple(pol, &lhs, &rhs) {
-            for side in [&mut lhs, &mut rhs] {
-                if let Some(record) = &side.rec
-                    && let Some(residual) = Self::rows_beyond_fields(solver, record)
-                {
-                    side.refinements
-                        .get_or_insert_with(RefinementSet::default)
-                        .insert(residual);
-                }
-            }
         }
         // Sums share the function slot with plain functions. Its kind merge retains
         // boxed/plain conflicts; this merge neither introduces nor dissolves a sum.
@@ -3084,7 +2994,14 @@ impl CompactType {
                     &a.rows,
                     &b.rows,
                 );
-                Some(CompactRecord { fields, rows })
+                // A position's name is either side's spelling.
+                let mut names = b.names;
+                names.extend(a.names);
+                Some(CompactRecord {
+                    fields,
+                    rows,
+                    names,
+                })
             }
         };
         let width = match (lhs.width, rhs.width) {
@@ -3098,33 +3015,6 @@ impl CompactType {
         let fun = match (lhs.fun, rhs.fun) {
             (None, f) | (f, None) => f,
             (Some(a), Some(b)) => Some(CompactFun::merge(solver, pol, a, b)),
-        };
-        // Component by component, as `constrain_go` relates two dependent tuples: the
-        // components are keyed by position, and a name is either side's spelling.
-        let dep_tuple = match (lhs.dep_tuple, rhs.dep_tuple) {
-            (None, d) | (d, None) => d,
-            (Some(a), Some(b)) => {
-                assert_eq!(
-                    a.components.len(),
-                    b.components.len(),
-                    "two dependent tuples of different lengths met at one position: a key of \
-                     one arity flowing into a collection of another"
-                );
-                Some(CompactDepTuple {
-                    names: a
-                        .names
-                        .into_iter()
-                        .zip(b.names)
-                        .map(|(x, y)| x.or(y))
-                        .collect(),
-                    components: a
-                        .components
-                        .into_iter()
-                        .zip(b.components)
-                        .map(|(x, y)| Self::merge(solver, pol, x, y))
-                        .collect(),
-                })
-            }
         };
         // Binder by binder and then the body, as `constrain_go` relates two families: the
         // binders are keyed by position, and a name is either side's spelling.
@@ -3234,25 +3124,6 @@ impl CompactType {
             };
             nominal.insert(decl, merged);
         }
-        // Positional components compact under the positions before them in both tuple
-        // presentations. Equal closed widths merge component by component; an open prefix
-        // meets a dependent tuple at the latter's closed width.
-        let (rec, width, dep_tuple) = match (rec, width, dep_tuple) {
-            (Some(positions), Some(width), Some(mut dep))
-                if Self::absorbs(pol, &width, positions.fields.keys(), dep.components.len()) =>
-            {
-                // Each side's rows joined its refinements before they merged.
-                for (key, ct) in positions.fields {
-                    let FieldKey::Index(i) = key else {
-                        unreachable!("an open tuple's positions are indices")
-                    };
-                    let component = std::mem::replace(&mut dep.components[i], CompactType::value());
-                    dep.components[i] = Self::merge(solver, pol, component, ct);
-                }
-                (None, None, Some(dep))
-            }
-            other => other,
-        };
         CompactType {
             vars,
             atoms,
@@ -3264,85 +3135,12 @@ impl CompactType {
             refinements,
             pending_join,
             history_slot,
-            dep_tuple,
             family,
             nominal,
             nominal_conflict,
             combined_refinements,
             origins: lhs_origins.union(rhs_origins),
         }
-    }
-
-    /// Whether a merged position whose record slot holds `keys`, of tuple width `width`, gives
-    /// the slot up to a dependent tuple of `components` components: its width is the dependent
-    /// tuple's, and its keys are positions of it.
-    fn absorbs<'k>(
-        pol: bool,
-        width: &TupleWidth,
-        mut keys: impl Iterator<Item = &'k FieldKey>,
-        components: usize,
-    ) -> bool {
-        let width_agrees = match width {
-            TupleWidth::Exactly(n) => *n == components,
-            TupleWidth::AtLeast { listed, .. } => !pol && *listed <= components,
-            TupleWidth::Conflict(_) => false,
-        };
-        width_agrees && keys.all(|key| matches!(key, FieldKey::Index(i) if *i < components))
-    }
-
-    /// Whether the merge of `lhs` and `rhs` at `pol` gives its record slot up to its dependent
-    /// tuple ([`absorbs`](Self::absorbs)), read off the two sides before they merge.
-    fn absorbs_into_dep_tuple(pol: bool, lhs: &CompactType, rhs: &CompactType) -> bool {
-        let Some(dep) = lhs.dep_tuple.as_ref().or(rhs.dep_tuple.as_ref()) else {
-            return false;
-        };
-        let width = match (&lhs.width, &rhs.width) {
-            (None, None) => return false,
-            (Some(w), None) | (None, Some(w)) => w.clone(),
-            (Some(a), Some(b)) => TupleWidth::merge(pol, a.clone(), b.clone()),
-        };
-        let components = dep.components.len();
-        match (&lhs.rec, &rhs.rec) {
-            (None, None) => false,
-            (Some(r), None) | (None, Some(r)) => {
-                Self::absorbs(pol, &width, r.fields.keys(), components)
-            }
-            // A record merge keeps the keys both sides hold at positive polarity, and the keys
-            // either holds at negative polarity.
-            (Some(a), Some(b)) if pol => Self::absorbs(
-                pol,
-                &width,
-                a.fields.keys().filter(|k| b.fields.contains_key(*k)),
-                components,
-            ),
-            (Some(a), Some(b)) => Self::absorbs(
-                pol,
-                &width,
-                a.fields.keys().chain(b.fields.keys()),
-                components,
-            ),
-        }
-    }
-
-    /// What `record`'s rows say beyond its positions' and fields' own descriptions, as one
-    /// predicate: each row without the conjuncts those descriptions hold, read as a
-    /// disjunction. `None` where a row is left holding nothing.
-    fn rows_beyond_fields(solver: &mut Solver, record: &CompactRecord) -> Option<Refinement> {
-        let fields = super::rows::row_of_fields(solver, &record.fields, &|_| false, &|k| match k {
-            FieldKey::Index(i) => *i as u32,
-            FieldKey::Name(_) => 0,
-        });
-        let rows: Vec<super::rows::Row> = record
-            .rows
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .filter(|c| !fields.contains(c))
-                    .cloned()
-                    .collect()
-            })
-            .collect();
-        super::rows::rows_predicate(&super::rows::minimal_rows(rows))
     }
 
     /// Fold `items` into `init` at polarity `pol`, each step a [`merge`](Self::merge). The
@@ -3354,18 +3152,89 @@ impl CompactType {
         init: CompactType,
         items: impl IntoIterator<Item = CompactType>,
     ) -> CompactType {
+        Self::merge_each(solver, init, |solver, mut acc| {
+            for item in items {
+                acc = Self::merge(solver, pol, acc, item);
+            }
+            acc
+        })
+    }
+
+    /// `fold(init)`, a fold of merges into `init`, with the joins it leaves pending built once at
+    /// the end ([`merge_all`](Self::merge_all)).
+    fn merge_each(
+        solver: &mut Solver,
+        init: CompactType,
+        fold: impl FnOnce(&mut Solver, CompactType) -> CompactType,
+    ) -> CompactType {
         let outermost = solver.pending_joins.is_none();
         if outermost {
             solver.pending_joins = Some(false);
         }
-        let mut acc = init;
-        for item in items {
-            acc = Self::merge(solver, pol, acc, item);
-        }
+        let mut acc = fold(solver, init);
         if outermost && solver.pending_joins.take() == Some(true) {
             acc.mint_pending_joins(solver);
         }
         acc
+    }
+
+    /// `self`, read at `pol`, with each function slot's operands merged into one operand: the
+    /// domain and codomain its materialization builds at the slot's polarity
+    /// (`src/ccl/design/type-inference.md`, "A function slot keeps its operands"). A collection
+    /// whose operands' domains disagree keeps its operands, so materialization still reports the
+    /// two domains.
+    ///
+    /// Compaction folds its result once the walk ends ([`compact_walk`]). The opposite reading
+    /// in [`compact_go`] folds what it gathers before placing it: gathered at one polarity and
+    /// placed at the other, the operands would otherwise merge at the polarity of the position,
+    /// and the codomains of two lower bounds would meet.
+    fn fold_operands_at(&mut self, solver: &mut Solver, pol: bool) {
+        for_each_child(self, pol, &mut |child, child_pol| {
+            child.fold_operands_at(solver, child_pol);
+            Some(())
+        });
+        let Some(cf) = self.fun.as_mut() else {
+            return;
+        };
+        if cf.operands.only().is_some() {
+            return;
+        }
+        for o in cf.operands.iter_mut() {
+            o.domain.mint_pending_joins(solver);
+            o.codomain.mint_pending_joins(solver);
+        }
+        let data = cf.kind.is_data();
+        let (domain, met) = cf.operands.domain(solver, !pol, data);
+        if met.is_some() {
+            return;
+        }
+        let conditions = !pol && !data;
+        let binder = if conditions {
+            super::operands::named(&cf.binder)
+        } else {
+            cf.binder.clone()
+        };
+        let mut codomains = cf
+            .operands
+            .iter()
+            .map(|o| {
+                if conditions {
+                    super::operands::conditioned_operand(solver, &binder, o)
+                } else {
+                    o.codomain.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
+        let first = codomains.next().expect("a slot holds a function");
+        let mut codomain = CompactType::merge_all(solver, pol, first, codomains);
+        // Merging the operands' domains and codomains appends the operands of the slots inside
+        // them, so those slots fold too, each at the polarity it stands at.
+        let mut domain = domain;
+        domain.fold_operands_at(solver, !pol);
+        codomain.fold_operands_at(solver, pol);
+        cf.binder = binder;
+        cf.operands = FunOperands::one(domain, codomain);
     }
 
     /// Build the predicate of every pending join at this position and under it.
@@ -3381,10 +3250,6 @@ impl CompactType {
             child.mint_pending_joins(solver);
             Some(())
         });
-        if let Some(CombinedDomains(pair)) = self.fun.as_mut().and_then(|f| f.combined.as_mut()) {
-            pair.0.mint_pending_joins(solver);
-            pair.1.mint_pending_joins(solver);
-        }
         if let Some((_, a, b)) = &mut self.nominal_conflict {
             a.mint_pending_joins(solver);
             b.mint_pending_joins(solver);
@@ -3413,7 +3278,6 @@ impl CompactType {
             refinements,
             pending_join: _,
             history_slot,
-            dep_tuple,
             family,
             kinds,
             nominal,
@@ -3427,7 +3291,6 @@ impl CompactType {
             && fun.is_none()
             && refinements.is_none()
             && history_slot.is_none()
-            && dep_tuple.is_none()
             && family.is_none()
             && nominal.is_empty()
             && kinds.is_empty()
@@ -3796,7 +3659,7 @@ fn compact_type_reading(
 fn compact_walk(solver: &mut Solver, ty: &Type, st: &mut CompactState) -> CompactType {
     // One walk forces a shared predicate under one substitution once, however many bounds
     // carry it (`Subst::force_refinement`).
-    let term = crate::ccl::subst::with_transport_memo(solver, |solver| {
+    let mut term = crate::ccl::subst::with_transport_memo(solver, |solver| {
         compact_go(
             solver.solver_mut(),
             ty,
@@ -3806,6 +3669,9 @@ fn compact_walk(solver: &mut Solver, ty: &Type, st: &mut CompactState) -> Compac
             st,
         )
     });
+    // The walk's merges are done, so each slot's operands merge here, once, and simplification
+    // and display read one function per slot.
+    term.fold_operands_at(solver, true);
     debug_assert!(
         refinement_slot_present(&term) && st.rec_vars.values().all(refinement_slot_present),
         "a position carrying content must carry a refinement slot: only a hole and a \
@@ -3836,7 +3702,6 @@ fn refinement_slot_present(ct: &CompactType) -> bool {
         || ct.var.is_some()
         || ct.fun.is_some()
         || ct.history_slot.is_some()
-        || ct.dep_tuple.is_some()
         || ct.family.is_some()
         || !ct.nominal.is_empty();
     if carries_content && ct.refinements.is_none() {
@@ -3846,11 +3711,6 @@ fn refinement_slot_present(ct: &CompactType) -> bool {
         .iter()
         .flat_map(|m| m.fields.values())
         .all(refinement_slot_present)
-        && ct
-            .dep_tuple
-            .iter()
-            .flat_map(|d| &d.components)
-            .all(refinement_slot_present)
         && ct.family.iter().all(|f| {
             f.domains.iter().all(refinement_slot_present) && refinement_slot_present(&f.body)
         })
@@ -3862,7 +3722,8 @@ fn refinement_slot_present(ct: &CompactType) -> bool {
         && ct
             .fun
             .iter()
-            .all(|f| refinement_slot_present(&f.domain) && refinement_slot_present(&f.codomain))
+            .flat_map(|f| f.operands.iter())
+            .all(|o| refinement_slot_present(&o.domain) && refinement_slot_present(&o.codomain))
         && ct
             .history_slot
             .iter()
@@ -5095,6 +4956,43 @@ pub(super) fn stands_for_a_variable(ty: &Type) -> bool {
     }
 }
 
+/// The compacted tuple of `positions`, position `𝑘` compacted under the `𝑘` before it: its
+/// record and width, and one row holding each position's description read at the tuple's root
+/// ([`super::rows::row_of_fields`]), a reference to an earlier position read at that
+/// position's path. `variable(𝑘)` says whether position `𝑘` stands for a variable, whose bounds
+/// bring their own rows. `names` are a dependent tuple's spellings of its positions.
+fn compacted_tuple(
+    solver: &mut Solver,
+    positions: Vec<CompactType>,
+    variable: &dyn Fn(usize) -> bool,
+    width: TupleWidth,
+    names: BTreeMap<usize, Name>,
+) -> CompactType {
+    let fields: BTreeMap<FieldKey, CompactType> = positions
+        .into_iter()
+        .enumerate()
+        .map(|(k, position)| (FieldKey::Index(k), position))
+        .collect();
+    let row = super::rows::row_of_fields(
+        solver,
+        &fields,
+        &|key| matches!(key, FieldKey::Index(k) if variable(*k)),
+        &|key| match key {
+            FieldKey::Index(k) => u32::try_from(*k).expect("a tuple's width fits u32"),
+            FieldKey::Name(_) => unreachable!("a tuple's positions are indices"),
+        },
+    );
+    CompactType {
+        rec: Some(CompactRecord {
+            rows: vec![super::rows::within_tree(&row, &fields)],
+            fields,
+            names,
+        }),
+        width: Some(width),
+        ..CompactType::value()
+    }
+}
+
 /// The body of [`compact_go`].
 fn compact_go_inner(
     solver: &mut Solver,
@@ -5145,13 +5043,18 @@ fn compact_go_inner(
                 }
             }
             cs.iter().for_each(|_| st.scope.exit());
-            CompactType {
-                dep_tuple: Some(CompactDepTuple {
-                    names: cs.iter().map(|(n, _)| n.clone()).collect(),
-                    components,
-                }),
-                ..CompactType::value()
-            }
+            let names = cs
+                .iter()
+                .enumerate()
+                .filter_map(|(k, (name, _))| Some((k, name.clone()?)))
+                .collect();
+            compacted_tuple(
+                solver,
+                components,
+                &|k| stands_for_a_variable(&cs[k].1),
+                TupleWidth::Exactly(cs.len()),
+                names,
+            )
         }
         // A domain is an index type, compacted as a data domain is; the body compacts under
         // every binder, as a codomain under its function's.
@@ -5305,7 +5208,7 @@ fn compact_go_inner(
                 if let Some(record) = &mut ct.rec
                     && matches!(
                         inner.peel_refinements(),
-                        Type::Tuple(_) | Type::OpenTuple(_) | Type::Record(_)
+                        Type::Tuple(_) | Type::OpenTuple(_) | Type::DepTuple(_) | Type::Record(_)
                     )
                 {
                     let own = super::rows::within_tree(&vec![r], &record.fields);
@@ -5457,10 +5360,7 @@ fn compact_go_inner(
                     capabilities: Rc::new(capabilities_at(solver, capabilities, pol, &cod_acc, st)),
                     binder: binder.clone(),
                     binders,
-                    domains_disagree: false,
-                    domain: Box::new(dom),
-                    combined: None,
-                    codomain: Box::new(cod),
+                    operands: FunOperands::one(dom, cod),
                 }),
                 ..CompactType::value()
             }
@@ -5468,37 +5368,29 @@ fn compact_go_inner(
         // Tuples and records share the structural `rec` representation,
         // keyed by `Index` and `Name` respectively; a tuple adds its width.
         Type::Tuple(ts) | Type::OpenTuple(ts) => {
-            let mut compacted = BTreeMap::new();
+            let mut positions = Vec::with_capacity(ts.len());
             for (i, v) in ts.iter().enumerate() {
-                // A plain position reads no earlier component, but uses the same binder
-                // coordinates as a dependent component so the two can merge.
+                // A plain position reads no earlier one, but uses a dependent tuple's binder
+                // coordinates so the two merge position by position.
                 let v = crate::ccl::subst::weaken_pi_binders(solver, v, i as u32);
-                compacted.insert(
-                    FieldKey::Index(i),
-                    compact_go(solver, &v, pol, subst_acc, Position::default(), st),
-                );
+                positions.push(compact_go(
+                    solver,
+                    &v,
+                    pol,
+                    subst_acc,
+                    Position::default(),
+                    st,
+                ));
                 st.scope.enter(FunBinder::None);
             }
             ts.iter().for_each(|_| st.scope.exit());
-            // Position `𝑘` compacted under the `𝑘` positions before it, which its row
-            // reading at the tuple undoes.
-            let row = super::rows::row_of_fields(
+            compacted_tuple(
                 solver,
-                &compacted,
-                &|k| matches!(k, FieldKey::Index(i) if stands_for_a_variable(&ts[*i])),
-                &|k| match k {
-                    FieldKey::Index(i) => *i as u32,
-                    FieldKey::Name(_) => unreachable!("a tuple's positions are indices"),
-                },
-            );
-            CompactType {
-                rec: Some(CompactRecord {
-                    rows: vec![super::rows::within_tree(&row, &compacted)],
-                    fields: compacted,
-                }),
-                width: Some(TupleWidth::of(matches!(ty, Type::OpenTuple(_)), ts.len())),
-                ..CompactType::value()
-            }
+                positions,
+                &|k| stands_for_a_variable(&ts[k]),
+                TupleWidth::of(matches!(ty, Type::OpenTuple(_)), ts.len()),
+                BTreeMap::new(),
+            )
         }
         Type::Record(fs) => {
             let mut compacted = BTreeMap::new();
@@ -5522,6 +5414,7 @@ fn compact_go_inner(
                 rec: Some(CompactRecord {
                     rows: vec![super::rows::within_tree(&row, &compacted)],
                     fields: compacted,
+                    names: BTreeMap::new(),
                 }),
                 ..CompactType::value()
             }
@@ -6021,7 +5914,6 @@ fn expand_variable(
             width: _,
             fun,
             history_slot,
-            dep_tuple,
             family,
             nominal,
             var,
@@ -6057,7 +5949,6 @@ fn expand_variable(
             && rec.is_none()
             && fun.is_none()
             && history_slot.is_none()
-            && dep_tuple.is_none()
             && family.is_none()
             && nominal.is_empty()
             && !var_is_shape
@@ -6105,9 +5996,11 @@ fn expand_variable(
             opposite.push(bc);
         }
         let mut opposite = opposite.into_iter();
-        recovered = opposite
-            .next()
-            .map(|first| CompactType::merge_all(solver, !pol, first, opposite));
+        recovered = opposite.next().map(|first| {
+            let mut recovered = CompactType::merge_all(solver, !pol, first, opposite);
+            recovered.fold_operands_at(solver, !pol);
+            recovered
+        });
     }
     match (recovered, no_concrete) {
         (Some(mut recovered), true) => {
@@ -6924,10 +6817,10 @@ mod tests {
         );
     }
 
-    /// A dependent tuple compacts component by component: two α-variants of
-    /// `(a : Int) × {Int | __elem == a}` flowing into one variable meet in one dependent-tuple
-    /// slot, each component closed against the binder before it, and coalescing reads the
-    /// tuple back.
+    /// A dependent tuple compacts position by position: two α-variants of
+    /// `(a : Int) × {Int | __elem == a}` flowing into one variable merge into one tuple's
+    /// positions, each closed against the positions before it, and coalescing reads the tuple
+    /// back.
     #[test]
     fn a_dependent_tuple_compacts_componentwise_and_coalesces_back() {
         use crate::ccl::infer::solver::simplify_type;
@@ -6966,13 +6859,60 @@ mod tests {
         }
         .expect("and the second");
         let compact = compact_type(solver, &v);
-        let components = compact.term.dep_tuple.as_ref().map(|d| d.components.len());
-        assert_eq!(components, Some(2), "{:?}", compact.term);
+        let positions = compact.term.rec.as_ref().map(|r| r.fields.len());
+        assert_eq!(positions, Some(2), "{:?}", compact.term);
+        assert_eq!(compact.term.width, Some(TupleWidth::Exactly(2)));
         let back = coalesce_compact(solver, &simplify_type(compact)).expect("one tuple coalesces");
         assert_eq!(
             back.without_pi_names(),
             tuple(solver, "c").without_pi_names(),
             "{back}"
+        );
+    }
+
+    /// `(a : Int) × {Int | __elem == a}` joined with `(Int@5, Int@7)` keeps which positions
+    /// came from one side, as a join of two plain tuples does: the join admits `(3, 3)` and
+    /// `(5, 7)` but not `(0, 7)`, which takes its positions from different sides.
+    #[test]
+    fn a_dependent_tuple_joins_a_plain_one_keeping_its_rows() {
+        use crate::ccl::infer::solver::simplify_type;
+        use crate::ccl::{BinOpKind, CompareKind};
+        let solver = &mut Solver::new();
+        let int = || Type::Base(BaseType::Int);
+        let a = Name::fresh("a");
+        let elem_is_a = TypedExpr::binop(
+            TypedExpr::var(Name::elem()).with_ty(int()),
+            BinOpKind::Compare(CompareKind::Equals),
+            TypedExpr::var(a.clone()).with_ty(int()),
+        )
+        .with_ty(Type::Base(BaseType::Bool));
+        let dependent = Type::dep_tuple_in(
+            solver,
+            vec![
+                (Some(a), int()),
+                (
+                    None,
+                    Type::refined_one(int(), Refinement::born(Rc::new(elem_is_a))),
+                ),
+            ],
+        );
+        let plain = Type::Tuple(vec![
+            crate::ccl::infer::lit_singleton(&Lit::int(5)),
+            crate::ccl::infer::lit_singleton(&Lit::int(7)),
+        ]);
+        let v = fresh_var(solver, 0);
+        let mut cache = ConstrainCache::new();
+        constrain_subtype(solver, &dependent, &v, &mut cache)
+            .expect("the dependent tuple flows in");
+        constrain_subtype(solver, &plain, &v, &mut cache).expect("and the plain one");
+        let compact = compact_type(solver, &v);
+        let rows = compact.term.rec.as_ref().map(|r| r.rows.len());
+        assert_eq!(rows, Some(2), "one row per side: {:?}", compact.term);
+        let join = coalesce_compact(solver, &simplify_type(compact)).expect("the join coalesces");
+        assert_eq!(
+            join.to_string(),
+            "{(a : Int) × {Int | __elem == 7 or __elem == a} \
+             | __elem.1 == __elem.0 or __elem.0 == 5 and __elem.1 == 7}",
         );
     }
 
@@ -7044,8 +6984,8 @@ mod tests {
                 Type::fun(int(), v)
             };
             let slot = compact_type(solver, &f).term.fun.expect("a function slot");
-            let read = if negative { slot.domain } else { slot.codomain };
-            read.as_ref().clone()
+            let only = slot.operands.only().expect("one function").clone();
+            if negative { only.domain } else { only.codomain }
         };
         let mut domain_of = |value: Type, demand: Type| read_at(value, demand, true);
 
@@ -7131,8 +7071,10 @@ mod tests {
             .term
             .fun
             .expect("a function slot")
+            .operands
+            .only()
+            .expect("one function")
             .domain
-            .as_ref()
             .clone();
         let field = read
             .rec
@@ -7211,10 +7153,10 @@ mod tests {
                 capabilities: Default::default(),
                 binder: FunBinder::None,
                 kind: KindPin::Data,
-                domains_disagree: false,
-                domain: Box::new(domain),
-                combined: None,
-                codomain: Box::new(CompactType::from_atom(AtomKey::Prim(BaseType::Int))),
+                operands: FunOperands::one(
+                    domain,
+                    CompactType::from_atom(AtomKey::Prim(BaseType::Int)),
+                ),
             }),
             ..Default::default()
         };
@@ -7225,8 +7167,16 @@ mod tests {
             data_fun(filtered_domain),
             data_fun(CompactType::from_atom(AtomKey::UIntRange(2))),
         );
+        let graph = CompactGraph {
+            term: merged,
+            rec_vars: BTreeMap::new(),
+            join_violations: Vec::new(),
+        };
         assert!(
-            merged.fun.expect("fun slot present").domains_disagree,
+            matches!(
+                coalesce_compact(solver, &graph),
+                Err(CoalesceError::DomainJoinConflict { .. })
+            ),
             "a data join must not acquire a refinement only one side carried"
         );
     }
@@ -7248,15 +7198,26 @@ mod tests {
                 capabilities: Default::default(),
                 binder: FunBinder::None,
                 kind: KindPin::Data,
-                domains_disagree: false,
-                domain: Box::new(domain),
-                combined: None,
-                codomain: Box::new(CompactType::from_atom(AtomKey::Prim(BaseType::Int))),
+                operands: FunOperands::one(
+                    domain,
+                    CompactType::from_atom(AtomKey::Prim(BaseType::Int)),
+                ),
             }),
             ..Default::default()
         };
         let merged = CompactType::merge(solver, true, data_fun(refined()), data_fun(refined()));
-        assert_eq!(merged.fun.expect("fun slot present").kind, KindPin::Data);
+        let slot = merged.fun.as_ref().expect("fun slot present");
+        assert_eq!(slot.kind, KindPin::Data);
+        assert!(
+            slot.operands.only().is_some(),
+            "an operand equal to one held is skipped"
+        );
+        let graph = CompactGraph {
+            term: merged,
+            rec_vars: BTreeMap::new(),
+            join_violations: Vec::new(),
+        };
+        coalesce_compact(solver, &graph).expect("one refined domain");
     }
 
     /// Two atoms in a merged data domain are two domains even when the inputs agree.
@@ -7269,9 +7230,18 @@ mod tests {
         )
         .term;
         let slot = f.fun.as_mut().expect("a function slot");
-        slot.domain.atoms.insert(AtomKey::UIntRange(3));
+        let operand = slot.operands.only_mut().expect("one function");
+        operand.domain.atoms.insert(AtomKey::UIntRange(3));
         let merged = CompactType::merge(solver, true, f.clone(), f);
-        assert!(merged.fun.expect("fun slot present").domains_disagree);
+        let graph = CompactGraph {
+            term: merged,
+            rec_vars: BTreeMap::new(),
+            join_violations: Vec::new(),
+        };
+        assert!(matches!(
+            coalesce_compact(solver, &graph),
+            Err(CoalesceError::DomainJoinConflict { .. })
+        ));
     }
 
     /// A variable beside a single range atom still denotes that range, and a variable alone
@@ -7326,7 +7296,14 @@ mod tests {
         };
         assert_eq!(candidates(&compact_type(solver, &sum).term), 2);
         let in_domain = compact_type(solver, &Type::fun(sum, int)).term;
-        let domain = &in_domain.fun.as_ref().expect("a function").domain;
+        let domain = &in_domain
+            .fun
+            .as_ref()
+            .expect("a function")
+            .operands
+            .only()
+            .expect("one function")
+            .domain;
         assert_eq!(candidates(domain), 2);
     }
 
@@ -7524,13 +7501,13 @@ mod tests {
                 capabilities: Default::default(),
                 binder: FunBinder::None,
                 kind,
-                domains_disagree: false,
-                domain: Box::new(CompactType {
-                    rec: Some(rec.into_iter().collect()),
-                    ..CompactType::value()
-                }),
-                combined: None,
-                codomain: Box::new(int()),
+                operands: FunOperands::one(
+                    CompactType {
+                        rec: Some(rec.into_iter().collect()),
+                        ..CompactType::value()
+                    },
+                    int(),
+                ),
             }),
             ..CompactType::value()
         }
@@ -7618,6 +7595,133 @@ mod tests {
             ])),
             "the met domain is the union of the two records' fields"
         );
+    }
+
+    /// `{Int | 𝑝}` for `𝑝` the predicates `__elem <op> 𝑛`, joined by `or`.
+    fn int_where(alternatives: &[(CompareKind, i64)]) -> Type {
+        let int = Type::Base(BaseType::Int);
+        let bool_ty = Type::Base(BaseType::Bool);
+        let pred = alternatives
+            .iter()
+            .map(|(op, n)| {
+                TypedExpr::binop(
+                    TypedExpr::var(Name::elem()).with_ty(int.clone()),
+                    BinOpKind::Compare(*op),
+                    TypedExpr::lit(Lit::int(*n)).with_ty(int.clone()),
+                )
+                .with_ty(bool_ty.clone())
+            })
+            .reduce(|a, b| {
+                TypedExpr::binop(a, BinOpKind::BoolLogic(LogicKind::Or), b).with_ty(bool_ty.clone())
+            })
+            .expect("at least one alternative");
+        Type::refined_one(int, Refinement::born(Rc::new(pred)))
+    }
+
+    /// `domain ⇒ codomain` over the input `x`, or with `listed` over the parameter list
+    /// `(a: domain, b: Int)`.
+    fn compute_fun(domain: Type, codomain: Type, listed: bool) -> Type {
+        let kind = crate::ccl::ty::FunKind::Compute;
+        if listed {
+            Type::fun_of_params(
+                vec![
+                    (Name::raw("a"), domain),
+                    (Name::raw("b"), Type::Base(BaseType::Int)),
+                ],
+                codomain,
+                kind,
+            )
+        } else {
+            Type::fun_over(Name::raw("x"), domain, codomain, kind)
+        }
+    }
+
+    /// A negative compute slot's codomain is each operand's codomain where that operand's
+    /// domain holds the argument (`src/ccl/design/type-inference.md`, "A function slot keeps its
+    /// operands"). The operands `{Int | __elem == 1} ⇒ {Int | __elem > 0}` and
+    /// `{Int | __elem == -1} ⇒ {Int | __elem < 0}` meet to a function below both, and the
+    /// function returning its argument is below the meet as it is below both operands. The
+    /// unconditioned meet of the codomains holds no value, so nothing returning one is below
+    /// it. Over a parameter list, the conditions read the parameter.
+    #[test]
+    fn a_negative_slot_meets_each_codomain_where_its_operand_s_domain_holds() {
+        use CompareKind::{Equals, Greater, Less};
+        for listed in [false, true] {
+            let solver = &mut Solver::new();
+            let up = compute_fun(
+                int_where(&[(Equals, 1)]),
+                int_where(&[(Greater, 0)]),
+                listed,
+            );
+            let down = compute_fun(int_where(&[(Equals, -1)]), int_where(&[(Less, 0)]), listed);
+            let int = Type::Base(BaseType::Int);
+            let echo = {
+                let eq_x = TypedExpr::binop(
+                    TypedExpr::var(Name::elem()).with_ty(int.clone()),
+                    BinOpKind::Compare(Equals),
+                    TypedExpr::var(Name::raw(if listed { "a" } else { "x" })).with_ty(int.clone()),
+                )
+                .with_ty(Type::Base(BaseType::Bool));
+                compute_fun(
+                    int_where(&[(Equals, 1), (Equals, -1)]),
+                    Type::refined_one(int.clone(), Refinement::born(Rc::new(eq_x))),
+                    listed,
+                )
+            };
+            let met = {
+                let up = compact_type(solver, &up).term;
+                let down = compact_type(solver, &down).term;
+                CompactType::merge(solver, false, up, down)
+            };
+            // The slot is a domain, so it materializes at negative polarity.
+            let outer = CompactType {
+                fun: Some(CompactFun {
+                    binders: Vec::new(),
+                    capabilities: Default::default(),
+                    binder: FunBinder::None,
+                    kind: KindPin::Compute,
+                    operands: FunOperands::one(
+                        met,
+                        CompactType::from_atom(AtomKey::Prim(BaseType::Int)),
+                    ),
+                }),
+                ..CompactType::value()
+            };
+            let Type::Fun { domain: met, .. } =
+                coalesce_compact(solver, &as_graph(outer)).expect("the operands meet")
+            else {
+                panic!("a function slot materializes as a function");
+            };
+            let mut below = |lhs: &Type, rhs: &Type| {
+                let mut cache = ConstrainCache::new();
+                crate::ccl::infer::solver::constrain_subtype_in(
+                    solver,
+                    lhs,
+                    rhs,
+                    &mut cache,
+                    &crate::ccl::infer::solver::smt::NoScope,
+                )
+                .is_ok()
+            };
+            assert!(below(&met, &up), "listed={listed}: {met} is below {up}");
+            assert!(below(&met, &down), "listed={listed}: {met} is below {down}");
+            assert!(below(&echo, &met), "listed={listed}: {echo} is below {met}");
+        }
+    }
+
+    /// A merge skips an operand equal to one the slot holds, so a function merged with itself is
+    /// one function at either polarity.
+    #[test]
+    fn a_function_merged_with_itself_keeps_one_operand() {
+        use CompareKind::{Equals, Greater};
+        let solver = &mut Solver::new();
+        let f = compute_fun(int_where(&[(Equals, 1)]), int_where(&[(Greater, 0)]), false);
+        let f = compact_type(solver, &f).term;
+        for pol in [true, false] {
+            let merged = CompactType::merge(solver, pol, f.clone(), f.clone());
+            let slot = merged.fun.expect("a function slot");
+            assert!(slot.operands.only().is_some(), "pol={pol}: one operand");
+        }
     }
 
     /// Two domains agree at every position or are two domains: a tuple component that differs
@@ -7711,7 +7815,7 @@ mod tests {
         )
         .term;
         let function = unpinned.fun.as_mut().unwrap();
-        *function.domain = CompactType::default();
+        function.operands.only_mut().unwrap().domain = CompactType::default();
         assert!(!data_domains_disagree(&unpinned, &sum));
         unpinned.fun.as_mut().unwrap().kind = KindPin::Compute;
         assert!(data_domains_disagree(&unpinned, &sum));
@@ -7766,40 +7870,6 @@ mod tests {
     }
 
     #[test]
-    fn redundant_plain_and_dependent_tuples_denote_one_data_domain() {
-        let solver = &mut Solver::new();
-        let plain = compact_type(
-            solver,
-            &Type::Tuple(vec![Type::UIntRange(2), Type::UIntRange(3)]),
-        )
-        .term;
-        let dependent = CompactType {
-            dep_tuple: Some(CompactDepTuple {
-                names: vec![None, None],
-                components: plain
-                    .rec
-                    .as_ref()
-                    .unwrap()
-                    .fields
-                    .values()
-                    .cloned()
-                    .collect(),
-            }),
-            ..CompactType::value()
-        };
-        let combined = CompactType::merge(solver, false, plain.clone(), dependent.clone());
-        assert!(!data_domains_disagree(&combined, &plain));
-        assert!(!data_domains_disagree(&combined, &dependent));
-        assert!(combined.equiv(&plain));
-        let different = compact_type(
-            solver,
-            &Type::Tuple(vec![Type::UIntRange(2), Type::UIntRange(4)]),
-        )
-        .term;
-        assert!(data_domains_disagree(&combined, &different));
-    }
-
-    #[test]
     fn enumerated_data_domain_kinds_ignore_candidate_order() {
         let solver = &mut Solver::new();
         let mut kind = |ranges: &[u64]| {
@@ -7828,10 +7898,10 @@ mod tests {
                 capabilities: Default::default(),
                 binder: FunBinder::None,
                 kind: KindPin::Data,
-                domains_disagree: false,
-                domain: Box::new(CompactType::from_atom(AtomKey::Prim(dom))),
-                combined: None,
-                codomain: Box::new(CompactType::from_atom(AtomKey::Prim(BaseType::Int))),
+                operands: FunOperands::one(
+                    CompactType::from_atom(AtomKey::Prim(dom)),
+                    CompactType::from_atom(AtomKey::Prim(BaseType::Int)),
+                ),
             }),
             ..CompactType::value()
         };

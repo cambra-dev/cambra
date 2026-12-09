@@ -751,12 +751,14 @@ pub(super) fn emit_annotation_predicates<C: Typing>(
             // The annotation's refinements are bare over REFINEMENT_BINDER, just
             // like a cast target's — bind the element over the refined base and
             // check `Bool`. The base can name a declared type parameter, which the
-            // element sees as the opened one.
+            // element sees as the opened one. The base's own predicates are typed
+            // first: a read of the element carries the base's type, and with it the
+            // predicates of each position it projects.
+            emit_annotation_predicates(inner, ctx)?;
             let domain = ctx.refinement_domain(inner);
             refinements.try_rewrite_each(|_, r| {
                 ctx.in_written_type(|ctx| emit_bare_predicate(r, &domain, ctx))
-            })?;
-            emit_annotation_predicates(inner, ctx)
+            })
         }
         // A codomain reading the binder is typed opened, with the binder in scope at the
         // domain, and closed again.

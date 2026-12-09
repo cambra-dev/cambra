@@ -674,6 +674,57 @@ Lowering states the width wherever it builds a tuple that the program only proje
 multi-generator comprehension's iteration record binder (`comprehension::encode`), and each read
 of a tuple pattern's payload (`TupleAssignment`).
 
+#### A function slot keeps its operands
+
+A compact function slot holds each function merged into it as an operand, a domain and a codomain
+(`FunOperands` in `solver/compact.rs`). A merge appends the other slot's operands and skips an
+operand equal to one the slot holds. Materialization merges the operands once, in the order the
+merges met them, at the polarity of the slot (`coalesce_compact_go`):
+
+- The domain is the operands' domains merged at the opposite polarity. At a data function,
+  materialization also reads the first two domains that disagree before they merge
+  (`data_domains_disagree`): the merge of `{a}` and `{b}` is `{a, b}`, a domain neither collection
+  is over. Two such domains are a `DomainJoinConflict`.
+- At a positive slot, and at a data function, the codomain is the operands' codomains merged.
+- At a negative slot of any other kind, a call returns what every operand whose domain holds the
+  argument returns. Each operand's codomain is first conditioned on its own domain
+  (`operands::conditioned_operand`): each refinement `𝑝` it states becomes `not 𝑔 or 𝑝`, where `𝑔`
+  is the conjunction of the operand domain's description read at the binder
+  (`operands::binder_facts`). The conditioned codomains meet. The meet is read under the merged
+  domain's description (`operands::under_facts`), which drops each condition that description
+  discharges. Where the slot leaves the binder unnamed, materialization names it.
+
+The operands `{Int | __elem == 1} ⇒ {Int | __elem > 0}` and
+`{Int | __elem == -1} ⇒ {Int | __elem < 0}` at a negative slot materialize to
+`(𝑥: 𝐷) ⇒ {Int | not 𝑥 == 1 or __elem > 0, not 𝑥 == -1 or __elem < 0}`, where `𝐷` is
+`{Int | __elem == 1 or __elem == -1}`. The meet of the unconditioned codomains,
+`{Int | __elem > 0, __elem < 0}`, holds of no value, though each call returns one. The Lean model
+states the same materialization, proves it a bound of the operands, and states the conditions under
+which it is the least one
+([The function slot keeps its operands](../../../formal/design.md#the-function-slot-keeps-its-operands)).
+
+Two slots are `equiv` when each operand of one is `equiv` to an operand of the other
+(`CompactType::equiv_in`). `CompactType::is_below` therefore holds at a function slot only where
+each operand of the first slot is one of the second's. Simplification reads each operand, and the
+variables of every operand's data domain stand at one invariant position.
+
+Compaction ends by merging each slot's operands by the rule above, recursively, leaving one operand
+(`CompactType::fold_operands_at`, called from `compact_walk`), so simplification and display read
+one function per slot. A data function whose domains disagree keeps its operands, and
+materialization reports the two domains. A folded slot's codomain is the conditioned meet.
+Materializing it conditions that codomain once more, on the merged domain, and the reading under
+the merged domain's description discharges that condition, so a slot materializes alike folded and
+unfolded. A merge after the walk appends operands again: coalesce merges a type parameter's or a
+family's bound into the position it stands at, and `CompactType::is_below` merges two compacted
+types. Materialization merges those operands by the same rule.
+
+Compaction's opposite reading gathers a variable's opposite bounds at their own polarity and places
+the result at the position's polarity
+([The collapse happens at the position](#the-collapse-happens-at-the-position)). Left unmerged until
+the walk ends, the slot's operands would merge at the polarity of the position: the codomains of two
+lower bounds would meet. So the reading merges each slot's operands at the polarity it gathered them
+at before placing the result.
+
 ### Closing the single-sided blind spots (no separate pass)
 
 Projection-domain specialization and binder-slot resolution are operations within
@@ -849,10 +900,11 @@ A back edge carries one round per edge, so a chain of `𝑛` variables equated i
 take `𝑛` rounds. A member whose result is the merge of its bounds' results, each carried unchanged,
 is **uniform**: a compaction result read by its variable alone. In a component of uniform members,
 every member reaches everything the root's first round merged and adds nothing. The second round
-starts each back edge from the root's result. Each member's result is its own merge, which preserves
-the first pair of domains merged for a diagnostic (`CombinedDomains`). The walk compares these
-results with the previous round before accepting them. The limit on rounds is one per member plus
-the additional limit in `COMPONENT_ROUNDS`.
+starts each back edge from the root's result. Each member's result is its own merge, which keeps
+the operands of each function slot
+([A function slot keeps its operands](#a-function-slot-keeps-its-operands)). The walk compares
+these results with the previous round before accepting them. The limit on rounds is one per member
+plus the additional limit in `COMPONENT_ROUNDS`.
 
 A walk that returns along its chain to the position it started from meets the variable as a
 separate key, one read along a chain (`ComponentKey`): the position's opposite-side reading is not
@@ -2251,8 +2303,8 @@ the element type of `[(0, 0), (1, 1)]` is refined by
 `__elem.0 == 0 and __elem.1 == 0 or __elem.0 == 1 and __elem.1 == 1`
 ([Joining tuples and records](../../../docs/chl-spec.md#joining-tuples-and-records)).
 
-Compaction records one row per tuple or record type (`rows::row_of_fields`). The row holds the
-product's own refinements and, for each position and field, read through its path
+Compaction records one row per tuple, dependent tuple or record type (`rows::row_of_fields`). The
+row holds the product's own refinements and, for each position and field, read through its path
 (`rows::lift`, which replaces `__elem` by `__elem.𝑘` or `__elem.name`):
 
 - its refinements;
@@ -2261,8 +2313,9 @@ product's own refinements and, for each position and field, read through its pat
 
 A position or field that holds an inference variable adds nothing to the row. The variable's
 bounds are compacted into the position and bring rows of their own. A tuple's position `𝑘` is
-compacted under `𝑘` binder crossings, as a dependent tuple's component is, so lifting it lowers
-its references to enclosing binders by `𝑘` (`subst::shift_pi_binders_in_expr`).
+compacted under `𝑘` binder crossings, one for each earlier position. Lifting it reads a reference
+to an earlier position `𝑗` at the path `.𝑗`, and lowers its references to enclosing binders by `𝑘`
+(`subst::open_earlier_positions_in_expr`).
 
 A row reads only paths of its own product (`rows::within_tree`). Restricting a predicate to a set
 of paths reads it through `and` and `or`, and counts each other operand that reads a path outside
@@ -2284,14 +2337,11 @@ description entails the rows with each predicate read as an opaque atom (`rows::
 Otherwise it gains one row's predicates, or the rows' `or`. A type that went through no positive
 merge therefore materializes as its fields state it.
 
-A dependent tuple has no rows. Where a plain tuple meets one, the merge gives the plain tuple's
-record slot up to the dependent tuple (`CompactType::absorbs`), and its positions merge into the
-components one by one. Before the two sides' refinement sets merge, each side's rows, without the
-predicates its positions already state, join that side's own set as one predicate
-(`CompactType::rows_beyond_fields`). A positive merge therefore joins the plain side's rows by
-disjunction with the dependent side's set. The result is a bound of both sides but not the least
-one: it does not tie the dependent side's set to the dependent side's components, nor the plain
-side's rows to its positions.
+A dependent tuple's components fill the record slot as a plain tuple's positions do, so a merge
+of the two keeps each side's rows. `(𝑎 : Int) × {Int | __elem == 𝑎}` joined with `(Int@5, Int@7)`
+is `{(𝑎 : Int) × {Int | __elem == 𝑎 or __elem == 7} | __elem.1 == __elem.0 or __elem.0 == 5 and
+__elem.1 == 7}`, which holds `(5, 7)` and `(3, 3)` but not `(0, 7)`. The record slot keeps the
+components' names (`CompactRecord::names`) for materialization to give back.
 
 ##### A product edge is decided at its root
 
@@ -2303,11 +2353,11 @@ one fact: `({Int | __elem == 1}, Int)` and `{(Int, Int) | __elem.0 == 1}` are ea
 
 1. The walk relates the two shapes position by position and field by field, and passes over every
    refinement it meets. An `Int` or a wider range against a range leaf `0..𝑛` passes too. The walk
-   stays within the product only at a part whose value side is a tuple, a record, a primitive, a
-   range, a data source, `Txn`, a function or a variant (`read_at_product_root`). Any other part,
-   such as an inference variable, a dependent tuple, a nominal type or a witness, is an edge of its
-   own, decided where the walk draws it. A variable there takes the demand's type as a bound,
-   refinements included.
+   stays within the product only at a part whose value side is a tuple, a dependent tuple, a
+   record, a primitive, a range, a data source, `Txn`, a function or a variant
+   (`read_at_product_root`). Any other part, such as an inference variable, a nominal type or a
+   witness, is an edge of its own, decided where the walk draws it. A variable there takes the
+   demand's type as a bound, refinements included.
 2. The demands are the consumer's refinements at the parts the walk passed over, and the bound of
    each range leaf whose producer leaf is wider, each read at the root (`rows::lift`). The
    producer's refinements at every part, read the same way, and a guarded bound's guard supply
@@ -2326,6 +2376,31 @@ otherwise it names the products.
 The Lean model's `subtypeCheck` (`formal/CclFormal/SubtypeChecker.lean`) states the same rule:
 `structCheck` is the first step and `withinCheck` the second. The subtype differential oracle
 compares the two on concrete pairs.
+
+##### A dependent tuple is read at the product's root
+
+A dependent tuple's component reads an earlier component, and the root reads it at that
+component's path. `{(a: Int), (b: {Int where _ > a})}` states at the root what
+`{{Int, Int} where _.1 > _.0}` states, so each is below the other.
+
+The root and the walk read a dependent tuple's components the same way (`components_at_names`):
+each opens at its name, a fresh one where it has none, and component `𝑘`'s references to binders
+around the tuple come `𝑘` crossings closer (`subst::tuple_of_components`). A component then reads
+a binder around the tuple at the distance a plain tuple's position reads it at, so a plain tuple's
+positions and a dependent tuple's components meet in one frame. `root_view` records each name with
+its component's path, and `rows::lift_to_compare_reading` replaces a refinement's element and those
+names with their path terms in one substitution, so a component's term is not lifted again.
+
+A function or variant inside a component reads the components before it by name, and the
+facts about them can sit on the whole tuple or on another component. The walk binds the value side
+once under a fresh name, read at the root (`bound_view`), and binds each earlier component's name
+at the value side's component type tied to that name at the component's path (`tied_to`): one
+equality per scalar leaf. A query inside the component assumes the facts along each path it reads,
+so it assumes every fact the whole value states there. So
+`{(Int, {Int | __elem > 0} ⇒ Int) | __elem.0 == 0}` is below
+`(𝑛 : Int) × ({Int | __elem > 𝑛} ⇒ Int)`: the domain edge asks `__elem > 𝑛 ⊢ __elem > 0`, and `𝑛`
+is the value's position 0, which is `0`. A nested dependent tuple's component is tied the same
+way, so it is its tuple's position and not an independent name.
 
 ##### Semantic entailment as a fallback
 
@@ -2484,6 +2559,23 @@ refinement, of a scope assumption or of a fact that has no encoding becomes a fr
 entailment proven for every truth value of the atom holds for its actual one. The connectives
 around the atom are still encoded. An unencodable rhs predicate makes the comparison undecidable by
 the encoder, and the comparison falls back to structural rejection.
+
+##### A codomain is judged under its binder
+
+A function edge compares the two codomains at every input the right side accepts: a query raised
+between them assumes the binder holds a value of the right side's domain `𝐷₁`, read under the right
+side's substitution (`CodomainScope` in `solver/constrain.rs`). The scope binds the binder by the
+right side's names, by each left-side name the edge aligns with no right-side name, and as
+`PiBound` 0. `PiBound` 0 reads `𝐷₁` with its dependent tuples' components read through it
+(`bound_view`), and a parameter is its position there. Every other name for the input or a
+parameter, the binder's names and the `PiBound` reference to one parameter included, is tied to
+`PiBound` 0 at its path (`tied_to`), so it carries every fact `𝐷₁` states there. A `PiBound`
+reaching past the function is the enclosing scope's, one crossing nearer. Every type the enclosing
+scope answers is read one crossing further in.
+
+So `(𝑥: Int) ⇒ {Int | __elem == 𝑥}` is below `(𝑥: {Int | __elem > 0}) ⇒ {Int | __elem > 0}`: the
+query `__elem == 𝑥 ⊢ __elem > 0` assumes `𝑥 > 0`. Read in the enclosing scope alone, `𝑥` is a name
+with no type, and the query fails.
 
 ##### The set is the representation, not just the reading
 
@@ -4324,8 +4416,9 @@ The list conversion does not preserve which original domain supplied the rows. I
 is checked; see [Lookup: membership discharge](collections.md#lookup-membership-discharge).
 
 The solver and compaction share one test for conflicting data domains. The solver
-asks it of two collections among a variable's lower bounds (`distinct_data_domains`), and the
-merge asks it of two function slots and of two arguments at an invariant nominal parameter. Two
+asks it of two collections among a variable's lower bounds (`distinct_data_domains`),
+materialization asks it of two operands' domains at a data function, and the merge asks it of two
+arguments at an invariant nominal parameter. Two
 domains are one when their represented shapes agree recursively, including variant tags and
 payloads, nominal arguments, function domains and codomains, histories, and families.
 `(0..1, 0..1)` and `(0..1, 0..2)` are two domains. `CompactType::equiv_in` supplies
@@ -4519,11 +4612,12 @@ holds the compact witnesses, and the domain and codomain remain complete types. 
 references become atoms. Keeping the complete domain allows a consumer's domain variable
 to meet a witness occurrence rather than losing that position during compaction.
 
-[`CompactFun::merge`] combines the domain at opposite polarity and the codomain at
-the enclosing polarity. `merge_binders` pairs positions, retains the lesser existing ID
-at each pair, and merges their kinds. It does not mint a fresh binder. Unequal arities are
-reported through the function-kind conflict; unmatched positions remain available in the
-compact representation until that failure.
+[`CompactFun::merge`] appends the other slot's operands, and materialization merges their domains
+at the opposite polarity and their codomains at the slot's
+([A function slot keeps its operands](#a-function-slot-keeps-its-operands)). `merge_binders` pairs
+positions, retains the lesser existing ID at each pair, and merges their kinds. It does not mint a
+fresh binder. Unequal arities are reported through the function-kind conflict; unmatched positions
+remain available in the compact representation until that failure.
 
 | Contributions | Result |
 | --- | --- |
@@ -4576,9 +4670,9 @@ the enclosing binder is known. A per-type rejection would reject references that
 in the complete tree. An ultimately free witness in a node type fails the post-inference
 scope check in every build.
 
-Data-domain disagreement is retained separately from function-kind disagreement.
-Materialization reports `DomainJoinConflict` for incompatible domains and `KindConflict`
-for incompatible function kinds. A single surviving sum preserves its binder IDs.
+Materialization reads data-domain disagreement off the operands' domains, separately from
+function-kind disagreement. It reports `DomainJoinConflict` for incompatible domains and
+`KindConflict` for incompatible function kinds. A single surviving sum preserves its binder IDs.
 
 Nested joins of boxed conditionals flatten their enumerated candidates. A candidate is a
 domain, not itself a sum; `Witness::formed` asserts this. This does not permit nested
@@ -4858,27 +4952,33 @@ at run time. A feed under several loops takes its flat key
 
 ### Subtyping
 
-Two dependent tuples of one length relate component by component (`constrain_go`). During
-inference a component reads the ones before it by name, as a codomain reads its function's
-binder, so each side's names are aligned onto the other's for the components after them, and a
-side closed to indices opens at its names where the other side holds variables. Compaction places
-every positional component `𝑘` under the `𝑘` components before it. A plain tuple introduces unnamed
-crossings and weakens references to enclosing binders by `𝑘` (`subst::weaken_pi_binders`).
-A dependent tuple uses its component binders. Both presentations use the same coordinates.
-Equal closed widths merge component by component into `CompactType::dep_tuple`.
-Materializing a plain tuple removes the unnamed crossings with `subst::tuple_of_components`.
+A dependent tuple is a product, and an edge between it and another product is decided at the
+root, as
+[A dependent tuple is read at the product's root](#a-dependent-tuple-is-read-at-the-products-root)
+states: the walk relates the components' shapes, and the root reads every refinement. The walk
+reads each side's components at names, in a plain tuple's frame, as the root does, and aligns each
+side's names onto the other's for the components after them, as a codomain's binder is aligned.
+Compaction places every positional component `𝑘` under the `𝑘` components before it. A plain
+tuple introduces unnamed crossings and weakens references to enclosing binders by `𝑘`
+(`subst::weaken_pi_binders`). A dependent tuple uses its component binders. Both presentations
+use the same coordinates, so both compact into the record slot
+([A product records its contributions' descriptions](#a-product-records-its-contributions-descriptions)).
+Materialization builds a closed width's positions with `Type::closed_dep_tuple`, which is the plain
+tuple where no position reads an earlier one.
 
-A plain tuple meets a dependent one with its components unnamed, so the dependent side opens at
-its names, and each later component is judged with the earlier names bound at the plain tuple's
-component types (`ComponentScope`): `{Int | __elem == 1} × {Int | __elem == 5}` is below
-`(𝑎 : Int) × {Int | __elem >= 𝑎}` since `5 >= 𝑎` given `𝑎 == 1`. A tuple built in place meets a
-written dependent annotation with the earlier components read at its parts instead
-(`emit::dep_tuple_at`). A dependent tuple meets an open tuple position by position, each
-component joined over the earlier ones (`Mapping::Join`), and compaction meets an open tuple into
-a dependent one when the open prefix fits its closed width. Materialization builds the tuple
-with `Type::dep_tuple`, which collapses it to
-the plain tuple where no component reads an earlier one. As a collection's domain it is
-invariant, like every domain.
+The root reads a refinement on the whole tuple and a component's reference to an earlier
+component at the same paths. `{Int | __elem == 1} × {Int | __elem == 5}` is below
+`(𝑎 : Int) × {Int | __elem >= 𝑎}` since `__elem.1 >= __elem.0` given `__elem.0 == 1` and
+`__elem.1 == 5`, and `{(Int, Int) | __elem.0 < __elem.1}` is below it as well. A part that starts
+an edge of its own is judged with the earlier names bound at the lhs's component types
+(`ComponentScope`), each tied to the lhs value at its path. A tuple built in place meets a written
+dependent annotation with the earlier components read at its parts instead
+(`emit::dep_tuple_at`). In the walk, a dependent tuple meets an open tuple position by position,
+each component joined over the earlier ones (`Mapping::Join`), which decides what a variable at an
+open position is bound by. A positive merge of a dependent tuple with a shorter open tuple leaves
+an open tuple, and coalesce refuses one whose position reads an earlier one
+(`CoalesceError::OpenDependentTuple`): an open tuple's positions read no other position. As a
+collection's domain a dependent tuple is invariant, like every domain.
 
 ### A refinement on a collection's domain is data
 

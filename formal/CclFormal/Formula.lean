@@ -105,10 +105,10 @@ theorem PropEntails.of_subset {H D : List Predicate} (h : ∀ p ∈ D, p ∈ H) 
 
 /-- The pairwise concatenations of two lists of conjunctions: their conjunction, in disjunctive
 normal form. -/
-def conjProd (xs ys : List (List Predicate)) : List (List Predicate) :=
+def conjProd {α : Type} (xs ys : List (List α)) : List (List α) :=
   xs.flatMap fun x => ys.map fun y => x ++ y
 
-theorem any_conjProd (v : Predicate → Bool) (xs ys : List (List Predicate)) :
+theorem any_conjProd {α : Type} (v : α → Bool) (xs ys : List (List α)) :
     (conjProd xs ys).any (fun c => c.all v) = (xs.any (fun c => c.all v) && ys.any (fun c => c.all v))
       := by
   apply Bool.eq_iff_iff.mpr
@@ -120,7 +120,7 @@ theorem any_conjProd (v : Predicate → Bool) (xs ys : List (List Predicate)) :
   · rintro ⟨⟨x, hx, hxv⟩, ⟨y, hy, hyv⟩⟩
     exact ⟨x, hx, y, hy, by simp [hxv, hyv]⟩
 
-theorem mem_conjProd {xs ys : List (List Predicate)} {c : List Predicate} :
+theorem mem_conjProd {α : Type} {xs ys : List (List α)} {c : List α} :
     c ∈ conjProd xs ys ↔ ∃ x ∈ xs, ∃ y ∈ ys, c = x ++ y := by
   simp only [conjProd, List.mem_flatMap, List.mem_map]
   constructor
@@ -516,6 +516,313 @@ theorem coherentEquiv_nil_iff {H D : List Predicate} (h : coherentEquiv H D = tr
     H = [] ↔ D = [] := by
   have hv := coherentEquiv_iff.mp h (fun _ => false) Coherent.allFalse
   rw [← Predicate.allHold_false H, ← Predicate.allHold_false D, hv]
+
+/-! ## `not`
+
+A refinement's `not 𝑥` is the negation of `𝑥`. `Predicate.holds` reads `not 𝑥` as an atom, as it
+reads every predicate other than an `and` or an `or`, and a theory's assignment gives it the
+negation of `𝑥`'s truth (`Theory.atom_not`). `Predicate.truth` interprets `and`, `or` and `not`
+alike and reads every other predicate by an assignment to those atoms. `Predicate.classical` is the
+assignment `holds` reads `truth` through (`Predicate.holds_classical`).
+
+`PropEntails` quantifies over every assignment, `not 𝑥` included, so it entails in every theory and
+misses the entailments that read `not` as a negation. Entailment that reads it so is decided through
+normal forms over **literals**, atoms paired with the truth each takes (`Predicate.sdnf`).
+-/
+
+/-- Truth with `and`, `or` and `not` interpreted and every other predicate read by `w`. -/
+def Predicate.truth (w : Predicate → Bool) : Predicate → Bool
+  | .binop op a b =>
+      if op = "and" then a.truth w && b.truth w
+      else if op = "or" then a.truth w || b.truth w
+      else w (.binop op a b)
+  | .unop op a => if op = "not" then !(a.truth w) else w (.unop op a)
+  | p => w p
+
+/-- The assignment `holds` reads `truth` through: `not 𝑥` takes the negation of `𝑥`'s truth, and
+every other predicate reads by `w`. -/
+def Predicate.classical (w : Predicate → Bool) : Predicate → Bool
+  | .unop op a => if op = "not" then !(a.truth w) else w (.unop op a)
+  | p => w p
+
+theorem Predicate.holds_classical (w : Predicate → Bool) :
+    (p : Predicate) → p.holds (Predicate.classical w) = p.truth w
+  | .binop op a b => by
+      have ha := Predicate.holds_classical w a
+      have hb := Predicate.holds_classical w b
+      unfold Predicate.holds Predicate.truth
+      split
+      · rw [ha, hb]
+      · split
+        · rw [ha, hb]
+        · rfl
+  | .unop _ _ | .elem | .var _ | .piBound _ | .litInt _ | .litBool _ | .litStr _ | .litUnit
+  | .proj _ _ | .app _ _ | .lam _ | .boundVar _ | .cast _ _ => rfl
+
+/-- The classical assignment reads every predicate other than a `not` by `w`. -/
+theorem Predicate.classical_eq (w : Predicate → Bool) {q : Predicate}
+    (h : ∀ a, q ≠ .unop "not" a) : Predicate.classical w q = w q := by
+  cases q with
+  | unop op a =>
+      by_cases hop : op = "not"
+      · subst hop
+        exact absurd rfl (h a)
+      · simp only [Predicate.classical, if_neg hop]
+  | _ => rfl
+
+theorem Predicate.allHold_classical (w : Predicate → Bool) (ps : List Predicate) :
+    Predicate.allHold (Predicate.classical w) ps = ps.all (·.truth w) := by
+  simp only [Predicate.allHold]
+  congr 1
+  funext p
+  exact Predicate.holds_classical w p
+
+/-- An assignment giving each `not 𝑥` the negation of `𝑥`'s truth reads every predicate as `truth`
+does. -/
+theorem Predicate.holds_eq_truth {v : Predicate → Bool}
+    (hv : ∀ x, v (.unop "not" x) = !(x.holds v)) :
+    (p : Predicate) → p.holds v = p.truth v
+  | .binop op a b => by
+      have ha := Predicate.holds_eq_truth hv a
+      have hb := Predicate.holds_eq_truth hv b
+      unfold Predicate.holds Predicate.truth
+      split
+      · rw [ha, hb]
+      · split
+        · rw [ha, hb]
+        · rfl
+  | .unop op a => by
+      have ha := Predicate.holds_eq_truth hv a
+      by_cases hop : op = "not"
+      · subst hop
+        simp only [Predicate.truth, if_true, ← ha]
+        exact hv a
+      · simp only [Predicate.truth, if_neg hop]
+        rfl
+  | .elem | .var _ | .piBound _ | .litInt _ | .litBool _ | .litStr _ | .litUnit
+  | .proj _ _ | .app _ _ | .lam _ | .boundVar _ | .cast _ _ => rfl
+
+/-- The atoms `truth` reads: the operands of `and`, `or` and `not`, recursively, down to the
+predicates that are none of them. -/
+def Predicate.atoms : Predicate → List Predicate
+  | .binop op a b => if op = "and" ∨ op = "or" then a.atoms ++ b.atoms else [.binop op a b]
+  | .unop op a => if op = "not" then a.atoms else [.unop op a]
+  | p => [p]
+
+/-- `truth` reads only the atoms. -/
+theorem Predicate.truth_congr {w w' : Predicate → Bool} :
+    (p : Predicate) → (∀ a ∈ p.atoms, w a = w' a) → p.truth w = p.truth w'
+  | .binop op a b, h => by
+      by_cases hab : op = "and" ∨ op = "or"
+      · have hm : ∀ x ∈ a.atoms ++ b.atoms, w x = w' x := by
+          simpa only [Predicate.atoms, if_pos hab] using h
+        have ha := Predicate.truth_congr a fun x hx => hm x (List.mem_append_left _ hx)
+        have hb := Predicate.truth_congr b fun x hx => hm x (List.mem_append_right _ hx)
+        rcases hab with rfl | rfl <;> simp [Predicate.truth, ha, hb]
+      · have hand : ¬ op = "and" := fun h' => hab (.inl h')
+        have hor : ¬ op = "or" := fun h' => hab (.inr h')
+        simp only [Predicate.truth, if_neg hand, if_neg hor]
+        exact h _ (by simp [Predicate.atoms, if_neg hab])
+  | .unop op a, h => by
+      by_cases hop : op = "not"
+      · have ha := Predicate.truth_congr a (by simpa only [Predicate.atoms, if_pos hop] using h)
+        simp only [Predicate.truth, if_pos hop, ha]
+      · simp only [Predicate.truth, if_neg hop]
+        exact h _ (by simp [Predicate.atoms, if_neg hop])
+  | .elem, h | .var _, h | .piBound _, h | .litInt _, h | .litBool _, h | .litStr _, h
+  | .litUnit, h | .proj _ _, h | .app _ _, h | .lam _, h | .boundVar _, h | .cast _ _, h =>
+      h _ (List.mem_singleton_self _)
+
+/-! ### Literals -/
+
+/-- An atom and the truth it takes. -/
+abbrev Literal := Bool × Predicate
+
+/-- Whether `w` gives the literal's atom the literal's truth. -/
+def Literal.holds (w : Predicate → Bool) (l : Literal) : Bool := w l.2 == l.1
+
+/-- The literal with the other truth. -/
+def Literal.flip (l : Literal) : Literal := (!l.1, l.2)
+
+theorem Literal.holds_flip (w : Predicate → Bool) (l : Literal) :
+    l.flip.holds w = !(l.holds w) := by
+  obtain ⟨s, a⟩ := l
+  simp only [Literal.flip, Literal.holds]
+  cases s <;> cases w a <;> rfl
+
+/-- The disjunctive normal form of `p` over literals where `s` is `true`, and of `not p` where it is
+`false`. -/
+def Predicate.sdnf : Bool → Predicate → List (List Literal)
+  | s, .binop op a b =>
+      if op = "and" then
+        if s then conjProd (a.sdnf true) (b.sdnf true) else a.sdnf false ++ b.sdnf false
+      else if op = "or" then
+        if s then a.sdnf true ++ b.sdnf true else conjProd (a.sdnf false) (b.sdnf false)
+      else [[(s, .binop op a b)]]
+  | s, .unop op a => if op = "not" then a.sdnf (!s) else [[(s, .unop op a)]]
+  | s, p => [[(s, p)]]
+
+theorem Predicate.truth_eq_sdnf (w : Predicate → Bool) :
+    (p : Predicate) → (s : Bool) →
+      (p.sdnf s).any (·.all (Literal.holds w)) = (p.truth w == s)
+  | .binop op a b, s => by
+      have ha := Predicate.truth_eq_sdnf w a
+      have hb := Predicate.truth_eq_sdnf w b
+      by_cases hand : op = "and"
+      · subst hand
+        simp only [Predicate.sdnf, Predicate.truth, if_true]
+        cases s
+        · simp only [Bool.false_eq_true, if_false, List.any_append, ha, hb]
+          cases a.truth w <;> cases b.truth w <;> rfl
+        · simp only [if_true, any_conjProd, ha, hb]
+          cases a.truth w <;> cases b.truth w <;> rfl
+      · by_cases hor : op = "or"
+        · subst hor
+          simp only [Predicate.sdnf, Predicate.truth, if_neg hand, if_true]
+          cases s
+          · simp only [Bool.false_eq_true, if_false, any_conjProd, ha, hb]
+            cases a.truth w <;> cases b.truth w <;> rfl
+          · simp only [if_true, List.any_append, ha, hb]
+            cases a.truth w <;> cases b.truth w <;> rfl
+        · simp only [Predicate.sdnf, Predicate.truth, if_neg hand, if_neg hor, List.any_cons,
+            List.any_nil, List.all_cons, List.all_nil, Literal.holds, Bool.and_true, Bool.or_false]
+  | .unop op a, s => by
+      have ha := Predicate.truth_eq_sdnf w a
+      by_cases hop : op = "not"
+      · subst hop
+        simp only [Predicate.sdnf, Predicate.truth, if_true, ha]
+        cases a.truth w <;> cases s <;> rfl
+      · simp only [Predicate.sdnf, Predicate.truth, if_neg hop, List.any_cons, List.any_nil,
+          List.all_cons, List.all_nil, Literal.holds, Bool.and_true, Bool.or_false]
+  | .elem, _ | .var _, _ | .piBound _, _ | .litInt _, _ | .litBool _, _ | .litStr _, _
+  | .litUnit, _ | .proj _ _, _ | .app _ _, _ | .lam _, _ | .boundVar _, _ | .cast _ _, _ => by
+      simp only [Predicate.sdnf, Predicate.truth, List.any_cons, List.any_nil, List.all_cons,
+        List.all_nil, Literal.holds, Bool.and_true, Bool.or_false]
+
+/-- Every literal's atom is one of the predicate's atoms. -/
+theorem Predicate.mem_atoms_of_sdnf :
+    (p : Predicate) → (s : Bool) → ∀ c ∈ p.sdnf s, ∀ l ∈ c, l.2 ∈ p.atoms
+  | .binop op a b, s, c, hc, l, hl => by
+      have ha := Predicate.mem_atoms_of_sdnf a
+      have hb := Predicate.mem_atoms_of_sdnf b
+      by_cases hand : op = "and"
+      · subst hand
+        simp only [Predicate.atoms]
+        simp only [Predicate.sdnf, if_true] at hc
+        cases s
+        · simp only [Bool.false_eq_true, if_false, List.mem_append] at hc
+          rcases hc with hc | hc
+          · exact List.mem_append_left _ (ha false c hc l hl)
+          · exact List.mem_append_right _ (hb false c hc l hl)
+        · simp only [if_true] at hc
+          obtain ⟨x, hx, y, hy, rfl⟩ := mem_conjProd.mp hc
+          rcases List.mem_append.mp hl with hl | hl
+          · exact List.mem_append_left _ (ha true x hx l hl)
+          · exact List.mem_append_right _ (hb true y hy l hl)
+      · by_cases hor : op = "or"
+        · subst hor
+          simp only [Predicate.atoms]
+          simp only [Predicate.sdnf, if_neg hand, if_true] at hc
+          cases s
+          · simp only [Bool.false_eq_true, if_false] at hc
+            obtain ⟨x, hx, y, hy, rfl⟩ := mem_conjProd.mp hc
+            rcases List.mem_append.mp hl with hl | hl
+            · exact List.mem_append_left _ (ha false x hx l hl)
+            · exact List.mem_append_right _ (hb false y hy l hl)
+          · simp only [if_true, List.mem_append] at hc
+            rcases hc with hc | hc
+            · exact List.mem_append_left _ (ha true c hc l hl)
+            · exact List.mem_append_right _ (hb true c hc l hl)
+        · have hab : ¬ (op = "and" ∨ op = "or") := fun h => h.elim hand hor
+          simp only [Predicate.sdnf, if_neg hand, if_neg hor, List.mem_singleton] at hc
+          subst hc
+          simp only [List.mem_singleton] at hl
+          subst hl
+          simp [Predicate.atoms, if_neg hab]
+  | .unop op a, s, c, hc, l, hl => by
+      by_cases hop : op = "not"
+      · simp only [Predicate.sdnf, if_pos hop] at hc
+        simp only [Predicate.atoms, if_pos hop]
+        exact Predicate.mem_atoms_of_sdnf a (!s) c hc l hl
+      · simp only [Predicate.sdnf, if_neg hop, List.mem_singleton] at hc
+        subst hc
+        simp only [List.mem_singleton] at hl
+        subst hl
+        simp [Predicate.atoms, if_neg hop]
+  | .elem, s, c, hc, l, hl | .var _, s, c, hc, l, hl | .piBound _, s, c, hc, l, hl
+  | .litInt _, s, c, hc, l, hl | .litBool _, s, c, hc, l, hl | .litStr _, s, c, hc, l, hl
+  | .litUnit, s, c, hc, l, hl | .proj _ _, s, c, hc, l, hl | .app _ _, s, c, hc, l, hl
+  | .lam _, s, c, hc, l, hl | .boundVar _, s, c, hc, l, hl | .cast _ _, s, c, hc, l, hl => by
+      simp only [Predicate.sdnf, List.mem_singleton] at hc
+      subst hc
+      simp only [List.mem_singleton] at hl
+      subst hl
+      simp [Predicate.atoms]
+
+/-- A set's disjunctive normal form over literals: the conjunction of its members'. -/
+def sdnfAll : List Predicate → List (List Literal)
+  | [] => [[]]
+  | p :: ps => conjProd (p.sdnf true) (sdnfAll ps)
+
+/-- A set's conjunctive normal form over literals: each member's clauses, the negations of the
+disjuncts of its own negation. -/
+def cnfAll (D : List Predicate) : List (List Literal) :=
+  D.flatMap fun q => (q.sdnf false).map (·.map Literal.flip)
+
+theorem all_truth_eq_sdnfAll (w : Predicate → Bool) :
+    (ps : List Predicate) → ps.all (·.truth w) = (sdnfAll ps).any (·.all (Literal.holds w))
+  | [] => rfl
+  | p :: ps => by
+      have ih := all_truth_eq_sdnfAll w ps
+      simp only [List.all_cons, sdnfAll, any_conjProd, ← ih, Predicate.truth_eq_sdnf]
+      cases p.truth w <;> rfl
+
+theorem all_truth_eq_cnfAll (w : Predicate → Bool) (D : List Predicate) :
+    D.all (·.truth w) = (cnfAll D).all (·.any (Literal.holds w)) := by
+  simp only [cnfAll, List.all_flatMap, List.all_map, Function.comp_def, List.any_map,
+    Literal.holds_flip]
+  congr 1
+  funext q
+  have h := Predicate.truth_eq_sdnf w q false
+  have hc : ∀ c : List Literal, (c.any fun l => !l.holds w) = !(c.all (Literal.holds w)) := by
+    intro c
+    induction c with
+    | nil => rfl
+    | cons l c ihc =>
+      simp only [List.any_cons, List.all_cons, ihc]
+      cases l.holds w <;> simp
+  have hn : ∀ L : List (List Literal), (L.all fun c => !(c.all (Literal.holds w))) =
+      !(L.any (·.all (Literal.holds w))) := by
+    intro L
+    induction L with
+    | nil => rfl
+    | cons c L ih =>
+      simp only [List.all_cons, List.any_cons, ih]
+      cases c.all (Literal.holds w) <;> simp
+  simp only [hc]
+  rw [hn, h]
+  cases q.truth w <;> rfl
+
+theorem mem_atoms_of_sdnfAll : (ps : List Predicate) → ∀ c ∈ sdnfAll ps, ∀ l ∈ c,
+    l.2 ∈ ps.flatMap Predicate.atoms
+  | [], c, hc, l, hl => by
+      simp only [sdnfAll, List.mem_singleton] at hc
+      subst hc
+      cases hl
+  | p :: ps, c, hc, l, hl => by
+      obtain ⟨x, hx, y, hy, rfl⟩ := mem_conjProd.mp hc
+      simp only [List.flatMap_cons, List.mem_append]
+      rcases List.mem_append.mp hl with hl | hl
+      · exact .inl (Predicate.mem_atoms_of_sdnf p true x hx l hl)
+      · exact .inr (mem_atoms_of_sdnfAll ps y hy l hl)
+
+theorem mem_atoms_of_cnfAll (D : List Predicate) : ∀ k ∈ cnfAll D, ∀ l ∈ k,
+    l.2 ∈ D.flatMap Predicate.atoms := by
+  intro k hk l hl
+  simp only [cnfAll, List.mem_flatMap, List.mem_map] at hk
+  obtain ⟨q, hq, c, hc, rfl⟩ := hk
+  obtain ⟨l', hl', rfl⟩ := List.mem_map.mp hl
+  exact List.mem_flatMap.mpr ⟨q, hq, Predicate.mem_atoms_of_sdnf q false c hc l' hl'⟩
 
 /-! ## `and` and `or` as the joins spell them -/
 
@@ -982,11 +1289,13 @@ theorem boundEquiv_iff {H D : List Predicate} :
 
 A refinement on a product reads the product's positions and fields with `proj`, so one predicate can
 relate several of them. A predicate about the value at a path `π` reads as one about the root by
-`Predicate.lift π`, which makes its element the root's value at `π`. At a point that gives the value
-at each path an integer, a comparison of the value at a path with an integer literal has a fixed
-truth (`Predicate.boundIn`), as `boundAt` gives one at the element. `PathBoundEntails` is entailment
-under every such reading coherent at every path (`PathCoherent`). `pathBoundEntails` decides it
-with `candidates` at each path the comparisons read, and `entailsIn` decides each reading.
+`Predicate.lift π`, which makes its element the root's value at `π`. A predicate reads an enclosing
+function's binder the same way, from the binder's root (`Loc`). At a point that gives the value at
+each location an integer, a comparison of the value at a location with an integer literal has a
+fixed truth (`Predicate.boundIn`), as `boundAt` gives one at the element. `LocBoundEntails` is
+entailment under every such reading coherent at every location (`LocCoherent`). `locBoundEntails`
+decides it with `candidates` at each location the comparisons read, and `entailsIn` decides each
+reading.
 -/
 
 /-- A position in a value: the tuple positions and record fields read from the root, outermost
@@ -1134,52 +1443,775 @@ theorem Predicate.allHold_lift (v : Predicate → Bool) (π : Path) (qs : List P
     Predicate.allHold v (qs.map (·.lift π)) = Predicate.allHold (fun a => v (a.lift π)) qs := by
   simp [Predicate.allHold, List.all_map, Function.comp_def, Predicate.holds_lift]
 
-/-- Whether an atom compares by `lt` or `gt`: the `boundPath` atoms that hold where the value is
+/-! ### Binders
+
+A refinement reads the value of an enclosing function's binder by its index, `piBound 𝑘`, and reads
+that value's positions and fields with `proj` as it reads the element's. A comparison therefore
+reads a **location**: a root, which is the element or a binder, and a path from it.
+
+A binder's domain is written in the binder's own frame, where its element is the binder's value. In
+the frame the binder scopes, that value is `piBound 0` and every binder outside it is one further
+out (`Predicate.atBinder`).
+-/
+
+/-- A root and a path from it. Root 0 is the element, and root `𝑘 + 1` is the binder `piBound 𝑘`. -/
+abbrev Loc := Nat × Path
+
+/-- The predicate reading a root: the element, or a binder. -/
+def Predicate.root : Nat → Predicate
+  | 0 => .elem
+  | k + 1 => .piBound k
+
+/-- The value at a location: `𝑟.𝑘₁.𝑘₂…` for the root `𝑟`. -/
+def Predicate.atLoc (l : Loc) : Predicate := l.2.foldl .proj (Predicate.root l.1)
+
+/-- The location at which a predicate reads a root, where it reads only that. -/
+def Predicate.asLoc : Predicate → Option Loc
+  | .elem => some (0, [])
+  | .piBound k => some (k + 1, [])
+  | .proj a k => a.asLoc.map fun l => (l.1, l.2 ++ [k])
+  | _ => none
+
+theorem Predicate.asLoc_foldl (e : Predicate) (l : Loc) (he : e.asLoc = some l) :
+    (π : Path) → (π.foldl .proj e).asLoc = some (l.1, l.2 ++ π)
+  | [] => by simpa using he
+  | k :: π => by
+      have := Predicate.asLoc_foldl (.proj e k) (l.1, l.2 ++ [k])
+        (by simp [Predicate.asLoc, he]) π
+      simpa using this
+
+theorem Predicate.asLoc_root : (r : Nat) → (Predicate.root r).asLoc = some (r, [])
+  | 0 => rfl
+  | _ + 1 => rfl
+
+theorem Predicate.asLoc_atLoc (l : Loc) : (Predicate.atLoc l).asLoc = some l := by
+  simpa [Predicate.atLoc] using Predicate.asLoc_foldl _ (l.1, []) (Predicate.asLoc_root l.1) l.2
+
+theorem Predicate.asLoc_atPath (π : Path) : (Predicate.atPath π).asLoc = some (0, π) :=
+  Predicate.asLoc_atLoc (0, π)
+
+theorem Predicate.eq_atLoc_of_asLoc : {q : Predicate} → {l : Loc} → q.asLoc = some l →
+    q = Predicate.atLoc l
+  | .elem, l, h => by
+      simp only [Predicate.asLoc, Option.some.injEq] at h
+      subst h
+      rfl
+  | .piBound k, l, h => by
+      simp only [Predicate.asLoc, Option.some.injEq] at h
+      subst h
+      rfl
+  | .proj a k, l, h => by
+      simp only [Predicate.asLoc, Option.map_eq_some_iff] at h
+      obtain ⟨l', hl', rfl⟩ := h
+      rw [Predicate.eq_atLoc_of_asLoc hl']
+      simp [Predicate.atLoc, List.foldl_append]
+  | .var _, _, h | .litInt _, _, h | .litBool _, _, h | .litStr _, _, h
+  | .litUnit, _, h | .unop _ _, _, h | .binop _ _ _, _, h | .app _ _, _, h | .lam _, _, h
+  | .boundVar _, _, h | .cast _ _, _, h => by simp [Predicate.asLoc] at h
+
+mutual
+
+/-- `q` read inside one more binder: each binder reference is one further out. -/
+def Predicate.weaken : Predicate → Predicate
+  | .piBound k => .piBound (k + 1)
+  | .unop op a => .unop op a.weaken
+  | .binop op a b => .binop op a.weaken b.weaken
+  | .proj a k => .proj a.weaken k
+  | .app f a => .app f.weaken a.weaken
+  | .lam b => .lam b.weaken
+  | .cast v rs => .cast v.weaken (Predicate.weakenSeq rs)
+  | .elem => .elem
+  | .var x => .var x
+  | .litInt n => .litInt n
+  | .litBool b => .litBool b
+  | .litStr s => .litStr s
+  | .litUnit => .litUnit
+  | .boundVar k => .boundVar k
+
+/-- Each of `qs` read inside one more binder. -/
+def Predicate.weakenSeq : List Predicate → List Predicate
+  | [] => []
+  | q :: qs => q.weaken :: Predicate.weakenSeq qs
+
+end
+
+/-- `q` read inside `𝑘` more binders. -/
+def Predicate.weakenBy : Nat → Predicate → Predicate
+  | 0, q => q
+  | k + 1, q => Predicate.weakenBy k q.weaken
+
+/-- `q`, read where a product is, read at its part at `𝑘`: a tuple's position `𝑖` sits inside `𝑖`
+more binders, one for each earlier position, and a field inside none. -/
+def Predicate.weakenAt : FieldKey → Predicate → Predicate
+  | .idx i, q => q.weakenBy i
+  | .name _, q => q
+
+/-- `q`, a predicate about a binder's value read in the binder's own frame, read in the frame the
+binder scopes: its element is `piBound 0`, and each binder outside it is one further out. A cast's
+target refinements read their own element, so only their binder references move. -/
+def Predicate.atBinder : Predicate → Predicate
+  | .elem => .piBound 0
+  | .piBound k => .piBound (k + 1)
+  | .unop op a => .unop op a.atBinder
+  | .binop op a b => .binop op a.atBinder b.atBinder
+  | .proj a k => .proj a.atBinder k
+  | .app f a => .app f.atBinder a.atBinder
+  | .lam b => .lam b.atBinder
+  | .cast v rs => .cast v.atBinder (Predicate.weakenSeq rs)
+  | .var x => .var x
+  | .litInt n => .litInt n
+  | .litBool b => .litBool b
+  | .litStr s => .litStr s
+  | .litUnit => .litUnit
+  | .boundVar k => .boundVar k
+
+/-- `q` read `𝑟` binders out: at the binder `piBound (𝑟 - 1)`, and as it is where `𝑟` is 0. -/
+def Predicate.atBinders : Nat → Predicate → Predicate
+  | 0, q => q
+  | r + 1, q => (Predicate.atBinders r q).atBinder
+
+/-- A predicate read at a binder holds as the predicate does, each atom read at the binder:
+`atBinder` keeps `and` and `or` and maps every atom to an atom. -/
+theorem Predicate.holds_atBinder (v : Predicate → Bool) :
+    (q : Predicate) → q.atBinder.holds v = q.holds (fun a => v a.atBinder)
+  | .binop op a b => by
+      have ha := Predicate.holds_atBinder v a
+      have hb := Predicate.holds_atBinder v b
+      by_cases hand : op = "and"
+      · subst hand
+        simp only [Predicate.atBinder, Predicate.holds, ha, hb]
+      · by_cases hor : op = "or"
+        · subst hor
+          simp only [Predicate.atBinder, Predicate.holds, if_neg hand, ha, hb]
+        · simp only [Predicate.atBinder, Predicate.holds, if_neg hand, if_neg hor]
+  | .elem | .unop _ _ | .proj _ _ | .app _ _ | .lam _ | .cast _ _ | .var _ | .piBound _
+  | .litInt _ | .litBool _ | .litStr _ | .litUnit | .boundVar _ => by
+      simp only [Predicate.atBinder, Predicate.holds]
+
+theorem Predicate.truth_atBinder (w : Predicate → Bool) :
+    (q : Predicate) → q.atBinder.truth w = q.truth (fun a => w a.atBinder)
+  | .binop op a b => by
+      have ha := Predicate.truth_atBinder w a
+      have hb := Predicate.truth_atBinder w b
+      simp only [Predicate.atBinder, Predicate.truth, ha, hb]
+  | .unop op a => by
+      have ha := Predicate.truth_atBinder w a
+      simp only [Predicate.atBinder, Predicate.truth, ha]
+  | .elem | .proj _ _ | .app _ _ | .lam _ | .cast _ _ | .var _ | .piBound _
+  | .litInt _ | .litBool _ | .litStr _ | .litUnit | .boundVar _ => by
+      simp only [Predicate.atBinder, Predicate.truth]
+
+/-- The classical assignment read at a binder is the classical assignment of the reading at the
+binder. -/
+theorem Predicate.classical_atBinder (w : Predicate → Bool) (q : Predicate) :
+    Predicate.classical w q.atBinder = Predicate.classical (fun a => w a.atBinder) q := by
+  cases q with
+  | unop op a => simp only [Predicate.atBinder, Predicate.classical, Predicate.truth_atBinder]
+  | _ => rfl
+
+theorem Predicate.allHold_atBinder (v : Predicate → Bool) (qs : List Predicate) :
+    Predicate.allHold v (qs.map Predicate.atBinder) =
+      Predicate.allHold (fun a => v a.atBinder) qs := by
+  simp [Predicate.allHold, List.all_map, Function.comp_def, Predicate.holds_atBinder]
+
+theorem Predicate.asLoc_atBinder :
+    (q : Predicate) → q.atBinder.asLoc = q.asLoc.map fun l => (l.1 + 1, l.2)
+  | .elem | .piBound _ => rfl
+  | .proj a k => by
+      simp only [Predicate.atBinder, Predicate.asLoc, Predicate.asLoc_atBinder a, Option.map_map]
+      rfl
+  | .unop _ _ | .binop _ _ _ | .app _ _ | .lam _ | .cast _ _ | .var _ | .litInt _ | .litBool _
+  | .litStr _ | .litUnit | .boundVar _ => rfl
+
+theorem Predicate.atBinder_atLoc (l : Loc) :
+    (Predicate.atLoc l).atBinder = Predicate.atLoc (l.1 + 1, l.2) := by
+  obtain ⟨r, π⟩ := l
+  have hfold : ∀ (e : Predicate) (π : Path),
+      (π.foldl .proj e).atBinder = π.foldl .proj e.atBinder := by
+    intro e π
+    induction π generalizing e with
+    | nil => rfl
+    | cons k π ih => exact ih (.proj e k)
+  simp only [Predicate.atLoc, hfold]
+  cases r <;> rfl
+
+theorem Predicate.atBinders_atLoc (l : Loc) :
+    (r : Nat) → Predicate.atBinders r (Predicate.atLoc l) = Predicate.atLoc (l.1 + r, l.2)
+  | 0 => rfl
+  | r + 1 => by
+      simp only [Predicate.atBinders, Predicate.atBinders_atLoc l r, Predicate.atBinder_atLoc]
+      rfl
+
+/-! ### Relocating binder references
+
+`Predicate.relocate ρ` reads each binder reference `piBound 𝑗` at the location `ρ 𝑗`, and keeps the
+element. A tuple's position read at the tuple's root is one relocation (`Predicate.telescopeAt`):
+its earlier positions are locations of the element. An alias of the relation's context read at the
+root it names is another (`Binder.resolve`, `Theory.lean`).
+
+A cast's target refinements read their own element and the binders around the cast, so a binder that
+`ρ` sends to a location of a binder is relocated there too. A binder that `ρ` sends to a location of
+the element has no reading inside a target, whose element is another value: the target keeps its
+reference. No type the encoder emits holds one (`formal/design.md`, "A tuple is read as a
+telescope").
+-/
+
+/-- The location `ρ` reads a location at: the element's stays, and a binder's path continues from
+`ρ`'s location for that binder. -/
+def Loc.relocate (ρ : Nat → Loc) : Loc → Loc
+  | (0, σ) => (0, σ)
+  | (j + 1, σ) => ((ρ j).1, (ρ j).2 ++ σ)
+
+mutual
+
+/-- A cast target's predicate with its binder references relocated, where `ρ` sends them to a
+binder's location. -/
+def Predicate.relocateTarget (ρ : Nat → Loc) : Predicate → Predicate
+  | .piBound j => if (ρ j).1 = 0 then .piBound j else Predicate.atLoc (ρ j)
+  | .unop op a => .unop op (a.relocateTarget ρ)
+  | .binop op a b => .binop op (a.relocateTarget ρ) (b.relocateTarget ρ)
+  | .proj a k => .proj (a.relocateTarget ρ) k
+  | .app f a => .app (f.relocateTarget ρ) (a.relocateTarget ρ)
+  | .lam b => .lam (b.relocateTarget ρ)
+  | .cast v rs => .cast (v.relocateTarget ρ) (Predicate.relocateTargetSeq ρ rs)
+  | .elem => .elem
+  | .var x => .var x
+  | .litInt n => .litInt n
+  | .litBool b => .litBool b
+  | .litStr s => .litStr s
+  | .litUnit => .litUnit
+  | .boundVar k => .boundVar k
+
+/-- Each of a cast's target refinements with its binder references relocated. -/
+def Predicate.relocateTargetSeq (ρ : Nat → Loc) : List Predicate → List Predicate
+  | [] => []
+  | q :: qs => q.relocateTarget ρ :: Predicate.relocateTargetSeq ρ qs
+
+end
+
+/-- `q` with each binder reference `piBound 𝑗` read at the location `ρ 𝑗`. -/
+def Predicate.relocate (ρ : Nat → Loc) : Predicate → Predicate
+  | .piBound j => Predicate.atLoc (ρ j)
+  | .unop op a => .unop op (a.relocate ρ)
+  | .binop op a b => .binop op (a.relocate ρ) (b.relocate ρ)
+  | .proj a k => .proj (a.relocate ρ) k
+  | .app f a => .app (f.relocate ρ) (a.relocate ρ)
+  | .lam b => .lam (b.relocate ρ)
+  | .cast v rs => .cast (v.relocate ρ) (Predicate.relocateTargetSeq ρ rs)
+  | .elem => .elem
+  | .var x => .var x
+  | .litInt n => .litInt n
+  | .litBool b => .litBool b
+  | .litStr s => .litStr s
+  | .litUnit => .litUnit
+  | .boundVar k => .boundVar k
+
+/-- The relocation reading every binder where it is. -/
+def Loc.binders : Nat → Loc := fun j => (j + 1, [])
+
+/-- A location is the element, a binder, or a projection: never a connective. -/
+theorem Predicate.atLoc_cases (l : Loc) :
+    Predicate.atLoc l = .elem ∨ (∃ k, Predicate.atLoc l = .piBound k) ∨
+      ∃ a k, Predicate.atLoc l = .proj a k := by
+  obtain ⟨r, σ⟩ := l
+  have : ∀ (σ : Path) (e : Predicate), σ.foldl .proj e = e ∨ ∃ a k, σ.foldl .proj e = .proj a k := by
+    intro σ
+    induction σ with
+    | nil => exact fun e => .inl rfl
+    | cons k σ ih =>
+        intro e
+        rcases ih (.proj e k) with h | h
+        · exact .inr ⟨e, k, h⟩
+        · exact .inr h
+  rcases this σ (Predicate.root r) with h | h
+  · rcases r with _ | r
+    · exact .inl (by simpa [Predicate.atLoc, Predicate.root] using h)
+    · exact .inr (.inl ⟨r, by simpa [Predicate.atLoc, Predicate.root] using h⟩)
+  · exact .inr (.inr (by simpa [Predicate.atLoc] using h))
+
+theorem Predicate.relocate_foldl (ρ : Nat → Loc) (e : Predicate) :
+    (σ : Path) → (σ.foldl .proj e).relocate ρ = σ.foldl .proj (e.relocate ρ)
+  | [] => rfl
+  | k :: σ => by
+      have := Predicate.relocate_foldl ρ (.proj e k) σ
+      simpa [Predicate.relocate] using this
+
+/-- A path of the element reads no binder. -/
+theorem Predicate.relocate_atPath (ρ : Nat → Loc) (σ : Path) :
+    (Predicate.atPath σ).relocate ρ = Predicate.atPath σ := by
+  simp [Predicate.atPath, Predicate.relocate_foldl, Predicate.relocate]
+
+/-- A location read through `ρ` is the relocated location. -/
+theorem Predicate.relocate_atLoc (ρ : Nat → Loc) (l : Loc) :
+    (Predicate.atLoc l).relocate ρ = Predicate.atLoc (l.relocate ρ) := by
+  obtain ⟨r, σ⟩ := l
+  rcases r with _ | j
+  · exact Predicate.relocate_atPath ρ σ
+  · simp [Predicate.atLoc, Predicate.relocate_foldl, Predicate.root, Predicate.relocate,
+      Loc.relocate, List.foldl_append]
+
+mutual
+
+theorem Predicate.relocateTarget_binders : (q : Predicate) → q.relocateTarget Loc.binders = q
+  | .piBound j => by simp [Predicate.relocateTarget, Loc.binders, Predicate.atLoc, Predicate.root]
+  | .unop op a => by simp [Predicate.relocateTarget, Predicate.relocateTarget_binders a]
+  | .binop op a b => by
+      simp [Predicate.relocateTarget, Predicate.relocateTarget_binders a,
+        Predicate.relocateTarget_binders b]
+  | .proj a k => by simp [Predicate.relocateTarget, Predicate.relocateTarget_binders a]
+  | .app f a => by
+      simp [Predicate.relocateTarget, Predicate.relocateTarget_binders f,
+        Predicate.relocateTarget_binders a]
+  | .lam b => by simp [Predicate.relocateTarget, Predicate.relocateTarget_binders b]
+  | .cast v rs => by
+      simp [Predicate.relocateTarget, Predicate.relocateTarget_binders v,
+        Predicate.relocateTargetSeq_binders rs]
+  | .elem | .var _ | .litInt _ | .litBool _ | .litStr _ | .litUnit | .boundVar _ => rfl
+
+theorem Predicate.relocateTargetSeq_binders :
+    (qs : List Predicate) → Predicate.relocateTargetSeq Loc.binders qs = qs
+  | [] => rfl
+  | q :: qs => by
+      simp [Predicate.relocateTargetSeq, Predicate.relocateTarget_binders q,
+        Predicate.relocateTargetSeq_binders qs]
+
+end
+
+/-- Reading every binder where it is changes nothing. -/
+theorem Predicate.relocate_binders : (q : Predicate) → q.relocate Loc.binders = q
+  | .piBound j => by simp [Predicate.relocate, Loc.binders, Predicate.atLoc, Predicate.root]
+  | .unop op a => by simp [Predicate.relocate, Predicate.relocate_binders a]
+  | .binop op a b => by
+      simp [Predicate.relocate, Predicate.relocate_binders a, Predicate.relocate_binders b]
+  | .proj a k => by simp [Predicate.relocate, Predicate.relocate_binders a]
+  | .app f a => by
+      simp [Predicate.relocate, Predicate.relocate_binders f, Predicate.relocate_binders a]
+  | .lam b => by simp [Predicate.relocate, Predicate.relocate_binders b]
+  | .cast v rs => by
+      simp [Predicate.relocate, Predicate.relocate_binders v, Predicate.relocateTargetSeq_binders rs]
+  | .elem | .var _ | .litInt _ | .litBool _ | .litStr _ | .litUnit | .boundVar _ => rfl
+
+mutual
+
+/-- A cast target reads `ρ` only where `ρ` sends a binder to a binder's location. -/
+theorem Predicate.relocateTarget_congr {ρ ρ' : Nat → Loc}
+    (h : ∀ j, (ρ j).1 ≠ 0 → ρ' j = ρ j) (h0 : ∀ j, (ρ j).1 = 0 ↔ (ρ' j).1 = 0) :
+    (q : Predicate) → q.relocateTarget ρ = q.relocateTarget ρ'
+  | .piBound j => by
+      by_cases hj : (ρ j).1 = 0
+      · simp [Predicate.relocateTarget, hj, (h0 j).mp hj]
+      · have hj' : ¬ (ρ' j).1 = 0 := fun h' => hj ((h0 j).mpr h')
+        simp [Predicate.relocateTarget, hj, h j hj]
+  | .unop op a => by simp [Predicate.relocateTarget, Predicate.relocateTarget_congr h h0 a]
+  | .binop op a b => by
+      simp [Predicate.relocateTarget, Predicate.relocateTarget_congr h h0 a,
+        Predicate.relocateTarget_congr h h0 b]
+  | .proj a k => by simp [Predicate.relocateTarget, Predicate.relocateTarget_congr h h0 a]
+  | .app f a => by
+      simp [Predicate.relocateTarget, Predicate.relocateTarget_congr h h0 f,
+        Predicate.relocateTarget_congr h h0 a]
+  | .lam b => by simp [Predicate.relocateTarget, Predicate.relocateTarget_congr h h0 b]
+  | .cast v rs => by
+      simp [Predicate.relocateTarget, Predicate.relocateTarget_congr h h0 v,
+        Predicate.relocateTargetSeq_congr h h0 rs]
+  | .elem | .var _ | .litInt _ | .litBool _ | .litStr _ | .litUnit | .boundVar _ => rfl
+
+theorem Predicate.relocateTargetSeq_congr {ρ ρ' : Nat → Loc}
+    (h : ∀ j, (ρ j).1 ≠ 0 → ρ' j = ρ j) (h0 : ∀ j, (ρ j).1 = 0 ↔ (ρ' j).1 = 0) :
+    (qs : List Predicate) → Predicate.relocateTargetSeq ρ qs = Predicate.relocateTargetSeq ρ' qs
+  | [] => rfl
+  | q :: qs => by
+      simp [Predicate.relocateTargetSeq, Predicate.relocateTarget_congr h h0 q,
+        Predicate.relocateTargetSeq_congr h h0 qs]
+
+end
+
+/-- `ρ`'s locations of the element moved to `π`: what `ρ` reads, read from a value at `π`. -/
+def Loc.liftAll (π : Path) (ρ : Nat → Loc) : Nat → Loc := fun j =>
+  match ρ j with
+  | (0, σ) => (0, π ++ σ)
+  | l => l
+
+/-- Lifting a relocated predicate is relocating the lifted predicate, `ρ`'s locations of the element
+lifted with it. -/
+theorem Predicate.lift_relocate (π : Path) (ρ : Nat → Loc) :
+    (q : Predicate) → (q.relocate ρ).lift π = (q.lift π).relocate (Loc.liftAll π ρ)
+  | .piBound j => by
+      simp only [Predicate.relocate, Predicate.lift, Loc.liftAll]
+      obtain ⟨r, σ⟩ := ρ j
+      rcases r with _ | r
+      · simp [Predicate.atLoc, Predicate.root, Predicate.lift_foldl, Predicate.lift,
+          Predicate.atPath, List.foldl_append]
+      · simp only [Predicate.atLoc, Predicate.root, Predicate.lift_foldl, Predicate.lift]
+  | .elem => by
+      simp [Predicate.relocate, Predicate.lift, Predicate.relocate_atPath]
+  | .unop op a => by simp [Predicate.relocate, Predicate.lift, Predicate.lift_relocate π ρ a]
+  | .binop op a b => by
+      simp [Predicate.relocate, Predicate.lift, Predicate.lift_relocate π ρ a,
+        Predicate.lift_relocate π ρ b]
+  | .proj a k => by simp [Predicate.relocate, Predicate.lift, Predicate.lift_relocate π ρ a]
+  | .app f a => by
+      simp [Predicate.relocate, Predicate.lift, Predicate.lift_relocate π ρ f,
+        Predicate.lift_relocate π ρ a]
+  | .lam b => by simp [Predicate.relocate, Predicate.lift, Predicate.lift_relocate π ρ b]
+  | .cast v rs => by
+      simp only [Predicate.relocate, Predicate.lift, Predicate.lift_relocate π ρ v]
+      congr 1
+      refine Predicate.relocateTargetSeq_congr (fun j hj => ?_) (fun j => ?_) rs
+      · simp only [Loc.liftAll]
+        split
+        · rename_i σ h; rw [h] at hj; exact absurd rfl hj
+        · rfl
+      · simp only [Loc.liftAll]
+        split
+        · rename_i σ h; simp [h]
+        · rfl
+  | .var _ | .litInt _ | .litBool _ | .litStr _ | .litUnit | .boundVar _ => rfl
+
+/-- A relocated predicate holds as the predicate does, each atom read relocated: `relocate` keeps
+`and` and `or` and maps every atom to an atom. -/
+theorem Predicate.holds_relocate (v : Predicate → Bool) (ρ : Nat → Loc) :
+    (q : Predicate) → (q.relocate ρ).holds v = q.holds (fun a => v (a.relocate ρ))
+  | .binop op a b => by
+      have ha := Predicate.holds_relocate v ρ a
+      have hb := Predicate.holds_relocate v ρ b
+      by_cases hand : op = "and"
+      · subst hand
+        simp only [Predicate.relocate, Predicate.holds, ha, hb]
+      · by_cases hor : op = "or"
+        · subst hor
+          simp only [Predicate.relocate, Predicate.holds, if_neg hand, ha, hb]
+        · simp only [Predicate.relocate, Predicate.holds, if_neg hand, if_neg hor]
+  | .piBound j => by
+      simp only [Predicate.relocate]
+      rcases Predicate.atLoc_cases (ρ j) with h | ⟨k, h⟩ | ⟨a, k, h⟩ <;>
+        simp [h, Predicate.holds, Predicate.relocate]
+  | .elem | .unop _ _ | .proj _ _ | .app _ _ | .lam _ | .cast _ _ | .var _
+  | .litInt _ | .litBool _ | .litStr _ | .litUnit | .boundVar _ => by
+      simp only [Predicate.relocate, Predicate.holds]
+
+theorem Predicate.truth_relocate (w : Predicate → Bool) (ρ : Nat → Loc) :
+    (q : Predicate) → (q.relocate ρ).truth w = q.truth (fun a => w (a.relocate ρ))
+  | .binop op a b => by
+      have ha := Predicate.truth_relocate w ρ a
+      have hb := Predicate.truth_relocate w ρ b
+      simp only [Predicate.relocate, Predicate.truth, ha, hb]
+  | .unop op a => by
+      have ha := Predicate.truth_relocate w ρ a
+      simp only [Predicate.relocate, Predicate.truth, ha]
+  | .piBound j => by
+      simp only [Predicate.relocate]
+      rcases Predicate.atLoc_cases (ρ j) with h | ⟨k, h⟩ | ⟨a, k, h⟩ <;>
+        simp [h, Predicate.truth, Predicate.relocate]
+  | .elem | .proj _ _ | .app _ _ | .lam _ | .cast _ _ | .var _
+  | .litInt _ | .litBool _ | .litStr _ | .litUnit | .boundVar _ => by
+      simp only [Predicate.relocate, Predicate.truth]
+
+/-- The classical assignment read relocated is the classical assignment of the relocated reading. -/
+theorem Predicate.classical_relocate (w : Predicate → Bool) (ρ : Nat → Loc) (q : Predicate) :
+    Predicate.classical w (q.relocate ρ) =
+      Predicate.classical (fun a => w (a.relocate ρ)) q := by
+  cases q with
+  | unop op a => simp only [Predicate.relocate, Predicate.classical, Predicate.truth_relocate]
+  | piBound j =>
+      simp only [Predicate.relocate]
+      rcases Predicate.atLoc_cases (ρ j) with h | ⟨k, h⟩ | ⟨a, k, h⟩ <;>
+        simp [h, Predicate.classical, Predicate.relocate]
+  | _ => rfl
+
+theorem Predicate.allHold_relocate (v : Predicate → Bool) (ρ : Nat → Loc) (qs : List Predicate) :
+    Predicate.allHold v (qs.map (·.relocate ρ)) =
+      Predicate.allHold (fun a => v (a.relocate ρ)) qs := by
+  simp [Predicate.allHold, List.all_map, Function.comp_def, Predicate.holds_relocate]
+
+/-- The location a relocated predicate reads: the element's as it was, and a binder's at `ρ`'s
+location for it. -/
+theorem Predicate.asLoc_relocate (ρ : Nat → Loc) :
+    (q : Predicate) → (q.relocate ρ).asLoc = q.asLoc.map (Loc.relocate ρ)
+  | .elem => rfl
+  | .piBound j => by
+      simp only [Predicate.relocate, Predicate.asLoc_atLoc, Predicate.asLoc, Option.map_some,
+        Loc.relocate, List.append_nil]
+  | .proj a k => by
+      simp only [Predicate.relocate, Predicate.asLoc, Predicate.asLoc_relocate ρ a, Option.map_map]
+      congr 1
+      funext l
+      obtain ⟨r, σ⟩ := l
+      rcases r with _ | r <;> simp [Loc.relocate]
+  | .unop _ _ | .binop _ _ _ | .app _ _ | .lam _ | .cast _ _ | .var _ | .litInt _ | .litBool _
+  | .litStr _ | .litUnit | .boundVar _ => rfl
+
+/-- A location one binder further out: the same path, from the next root. -/
+def Loc.outer (l : Loc) : Loc := (l.1 + 1, l.2)
+
+/-- `ρ` read inside one more binder: the new binder `piBound 0` at its own location, and each
+binder `𝑗 + 1` at `ρ 𝑗`'s location one binder further out. -/
+def Loc.cons (ρ : Nat → Loc) : Nat → Loc
+  | 0 => (1, [])
+  | j + 1 => Loc.outer (ρ j)
+
+/-- Whether `ρ` reads every binder at a binder's location, never at the element's. -/
+def Loc.AtBinders (ρ : Nat → Loc) : Prop := ∀ j, (ρ j).1 ≠ 0
+
+theorem Loc.atBinders_cons (ρ : Nat → Loc) : Loc.AtBinders (Loc.cons ρ)
+  | 0 => by simp [Loc.cons]
+  | _ + 1 => by simp [Loc.cons, Loc.outer]
+
+theorem Loc.relocate_atBinders {ρ₁ ρ₂ : Nat → Loc} (h₁ : Loc.AtBinders ρ₁) (h₂ : Loc.AtBinders ρ₂) :
+    Loc.AtBinders fun j => (ρ₁ j).relocate ρ₂ := by
+  intro j
+  show (Loc.relocate ρ₂ (ρ₁ j)).1 ≠ 0
+  have := h₁ j
+  generalize ρ₁ j = l at this ⊢
+  obtain ⟨r, σ⟩ := l
+  rcases r with _ | r
+  · exact absurd rfl this
+  · exact h₂ r
+
+/-- A location read through `ρ` and then `ρ'` is read through `ρ` followed by `ρ'`. -/
+theorem Loc.relocate_relocate (ρ₁ ρ₂ : Nat → Loc) (l : Loc) :
+    (l.relocate ρ₁).relocate ρ₂ = l.relocate fun j => (ρ₁ j).relocate ρ₂ := by
+  obtain ⟨r, σ⟩ := l
+  rcases r with _ | j
+  · rfl
+  · simp only [Loc.relocate]
+    obtain ⟨r', σ'⟩ := ρ₁ j
+    rcases r' with _ | r' <;> simp
+
+theorem Predicate.relocateTarget_foldl (ρ : Nat → Loc) (e : Predicate) :
+    (σ : Path) → (σ.foldl .proj e).relocateTarget ρ = σ.foldl .proj (e.relocateTarget ρ)
+  | [] => rfl
+  | k :: σ => by
+      have := Predicate.relocateTarget_foldl ρ (.proj e k) σ
+      simpa [Predicate.relocateTarget] using this
+
+mutual
+
+/-- Where `ρ` reads every binder at a binder's location, a cast target is relocated as any
+predicate is. -/
+theorem Predicate.relocateTarget_of_atBinders {ρ : Nat → Loc} (h : Loc.AtBinders ρ) :
+    (q : Predicate) → q.relocateTarget ρ = q.relocate ρ
+  | .piBound j => by simp [Predicate.relocateTarget, Predicate.relocate, h j]
+  | .unop op a => by
+      simp [Predicate.relocateTarget, Predicate.relocate, Predicate.relocateTarget_of_atBinders h a]
+  | .binop op a b => by
+      simp [Predicate.relocateTarget, Predicate.relocate, Predicate.relocateTarget_of_atBinders h a,
+        Predicate.relocateTarget_of_atBinders h b]
+  | .proj a k => by
+      simp [Predicate.relocateTarget, Predicate.relocate, Predicate.relocateTarget_of_atBinders h a]
+  | .app f a => by
+      simp [Predicate.relocateTarget, Predicate.relocate, Predicate.relocateTarget_of_atBinders h f,
+        Predicate.relocateTarget_of_atBinders h a]
+  | .lam b => by
+      simp [Predicate.relocateTarget, Predicate.relocate, Predicate.relocateTarget_of_atBinders h b]
+  | .cast v rs => by
+      simp [Predicate.relocateTarget, Predicate.relocate, Predicate.relocateTarget_of_atBinders h v]
+  | .elem | .var _ | .litInt _ | .litBool _ | .litStr _ | .litUnit | .boundVar _ => rfl
+
+theorem Predicate.relocateTargetSeq_of_atBinders {ρ : Nat → Loc} (h : Loc.AtBinders ρ) :
+    (qs : List Predicate) → Predicate.relocateTargetSeq ρ qs = qs.map (·.relocate ρ)
+  | [] => rfl
+  | q :: qs => by
+      simp [Predicate.relocateTargetSeq, Predicate.relocateTarget_of_atBinders h q,
+        Predicate.relocateTargetSeq_of_atBinders h qs]
+
+end
+
+mutual
+
+/-- Relocating twice is relocating once, through the first relocation and then the second, where
+both read every binder at a binder's location. -/
+theorem Predicate.relocate_relocate {ρ₁ ρ₂ : Nat → Loc} (h₁ : Loc.AtBinders ρ₁)
+    (h₂ : Loc.AtBinders ρ₂) :
+    (q : Predicate) → (q.relocate ρ₁).relocate ρ₂ = q.relocate fun j => (ρ₁ j).relocate ρ₂
+  | .piBound j => by simp only [Predicate.relocate, Predicate.relocate_atLoc]
+  | .unop op a => by simp [Predicate.relocate, Predicate.relocate_relocate h₁ h₂ a]
+  | .binop op a b => by
+      simp [Predicate.relocate, Predicate.relocate_relocate h₁ h₂ a,
+        Predicate.relocate_relocate h₁ h₂ b]
+  | .proj a k => by simp [Predicate.relocate, Predicate.relocate_relocate h₁ h₂ a]
+  | .app f a => by
+      simp [Predicate.relocate, Predicate.relocate_relocate h₁ h₂ f,
+        Predicate.relocate_relocate h₁ h₂ a]
+  | .lam b => by simp [Predicate.relocate, Predicate.relocate_relocate h₁ h₂ b]
+  | .cast v rs => by
+      simp only [Predicate.relocate, Predicate.relocate_relocate h₁ h₂ v,
+        Predicate.relocateTargetSeq_of_atBinders h₁, Predicate.relocateTargetSeq_of_atBinders h₂,
+        Predicate.relocateTargetSeq_of_atBinders (Loc.relocate_atBinders h₁ h₂),
+        Predicate.relocate_relocateSeq h₁ h₂ rs]
+  | .elem | .var _ | .litInt _ | .litBool _ | .litStr _ | .litUnit | .boundVar _ => rfl
+
+theorem Predicate.relocate_relocateSeq {ρ₁ ρ₂ : Nat → Loc} (h₁ : Loc.AtBinders ρ₁)
+    (h₂ : Loc.AtBinders ρ₂) :
+    (qs : List Predicate) → (qs.map (·.relocate ρ₁)).map (·.relocate ρ₂) =
+      qs.map (·.relocate fun j => (ρ₁ j).relocate ρ₂)
+  | [] => rfl
+  | q :: qs => by
+      simp only [List.map_cons, Predicate.relocate_relocate h₁ h₂ q,
+        Predicate.relocate_relocateSeq h₁ h₂ qs]
+
+end
+
+theorem Predicate.weaken_foldl (e : Predicate) :
+    (σ : Path) → (σ.foldl .proj e).weaken = σ.foldl .proj e.weaken
+  | [] => rfl
+  | k :: σ => by
+      have := Predicate.weaken_foldl (.proj e k) σ
+      simpa [Predicate.weaken] using this
+
+/-- A location of a binder read inside one more binder is the location one binder further out. -/
+theorem Predicate.weaken_atLoc {l : Loc} (h : l.1 ≠ 0) :
+    (Predicate.atLoc l).weaken = Predicate.atLoc l.outer := by
+  obtain ⟨r, σ⟩ := l
+  rcases r with _ | r
+  · exact absurd rfl h
+  · simp [Predicate.atLoc, Predicate.weaken_foldl, Predicate.root, Predicate.weaken, Loc.outer]
+
+mutual
+
+/-- Weakening commutes with a relocation reading every binder at a binder's location. -/
+theorem Predicate.weaken_relocate {ρ : Nat → Loc} (h : Loc.AtBinders ρ) :
+    (q : Predicate) → q.weaken.relocate (Loc.cons ρ) = (q.relocate ρ).weaken
+  | .piBound j => by
+      simp only [Predicate.weaken, Predicate.relocate, Loc.cons, Predicate.weaken_atLoc (h j)]
+  | .unop op a => by simp [Predicate.weaken, Predicate.relocate, Predicate.weaken_relocate h a]
+  | .binop op a b => by
+      simp [Predicate.weaken, Predicate.relocate, Predicate.weaken_relocate h a,
+        Predicate.weaken_relocate h b]
+  | .proj a k => by simp [Predicate.weaken, Predicate.relocate, Predicate.weaken_relocate h a]
+  | .app f a => by
+      simp [Predicate.weaken, Predicate.relocate, Predicate.weaken_relocate h f,
+        Predicate.weaken_relocate h a]
+  | .lam b => by simp [Predicate.weaken, Predicate.relocate, Predicate.weaken_relocate h b]
+  | .cast v rs => by
+      simp only [Predicate.weaken, Predicate.relocate, Predicate.weaken_relocate h v,
+        Predicate.relocateTargetSeq_of_atBinders h,
+        Predicate.relocateTargetSeq_of_atBinders (Loc.atBinders_cons ρ),
+        Predicate.weaken_relocateSeq h rs]
+  | .elem | .var _ | .litInt _ | .litBool _ | .litStr _ | .litUnit | .boundVar _ => rfl
+
+theorem Predicate.weaken_relocateSeq {ρ : Nat → Loc} (h : Loc.AtBinders ρ) :
+    (qs : List Predicate) →
+      (Predicate.weakenSeq qs).map (·.relocate (Loc.cons ρ)) =
+        Predicate.weakenSeq (qs.map (·.relocate ρ))
+  | [] => rfl
+  | q :: qs => by
+      simp only [Predicate.weakenSeq, List.map_cons, Predicate.weaken_relocate h q,
+        Predicate.weaken_relocateSeq h qs]
+
+end
+
+/-- Reading at the first binder commutes with a relocation reading every binder at a binder's
+location: the element becomes the binder, read where it is. -/
+theorem Predicate.atBinder_relocate {ρ : Nat → Loc} (h : Loc.AtBinders ρ) :
+    (q : Predicate) → q.atBinder.relocate (Loc.cons ρ) = (q.relocate ρ).atBinder
+  | .elem => by simp [Predicate.atBinder, Predicate.relocate, Loc.cons, Predicate.atLoc,
+      Predicate.root]
+  | .piBound j => by
+      simp only [Predicate.atBinder, Predicate.relocate, Loc.cons, Predicate.atBinder_atLoc]
+      rfl
+  | .unop op a => by simp [Predicate.atBinder, Predicate.relocate, Predicate.atBinder_relocate h a]
+  | .binop op a b => by
+      simp [Predicate.atBinder, Predicate.relocate, Predicate.atBinder_relocate h a,
+        Predicate.atBinder_relocate h b]
+  | .proj a k => by simp [Predicate.atBinder, Predicate.relocate, Predicate.atBinder_relocate h a]
+  | .app f a => by
+      simp [Predicate.atBinder, Predicate.relocate, Predicate.atBinder_relocate h f,
+        Predicate.atBinder_relocate h a]
+  | .lam b => by simp [Predicate.atBinder, Predicate.relocate, Predicate.atBinder_relocate h b]
+  | .cast v rs => by
+      simp only [Predicate.atBinder, Predicate.relocate, Predicate.atBinder_relocate h v,
+        Predicate.relocateTargetSeq_of_atBinders h,
+        Predicate.relocateTargetSeq_of_atBinders (Loc.atBinders_cons ρ),
+        Predicate.weaken_relocateSeq h rs]
+  | .var _ | .litInt _ | .litBool _ | .litStr _ | .litUnit | .boundVar _ => rfl
+
+/-! ### A tuple is read as a telescope
+
+Position `𝑘` of a tuple sits under `𝑘` binders, one for each earlier position, the nearest first:
+in its frame `piBound 𝑗` for `𝑗 < 𝑘` is position `𝑘 - 1 - 𝑗`, and `piBound (𝑘 + 𝑚)` is the binder
+`𝑚` around the tuple. This is the numbering of Rust's `Type::DepTuple` and of a tuple's positions
+in `CompactType`'s record slot (`src/ccl/infer/solver/compact.rs`). A plain tuple's position reads
+no earlier position. At the tuple's root, which sits at `π`, an earlier position is the value at its
+path (`Predicate.telescopeAt`).
+-/
+
+/-- The locations position `𝑘` of the tuple at `π` reads its binders at: an earlier position at its
+path, and a binder around the tuple `𝑘` nearer. -/
+def Loc.telescope (π : Path) (k : Nat) : Nat → Loc := fun j =>
+  if j < k then (0, π ++ [.idx (k - 1 - j)]) else (j - k + 1, [])
+
+/-- `q`, a predicate of position `𝑘` of the tuple at `π`, read at the root. -/
+def Predicate.telescopeAt (π : Path) (k : Nat) (q : Predicate) : Predicate :=
+  q.relocate (Loc.telescope π k)
+
+theorem Loc.liftAll_telescope (π σ : Path) (k : Nat) :
+    Loc.liftAll π (Loc.telescope σ k) = Loc.telescope (π ++ σ) k := by
+  funext j
+  simp only [Loc.liftAll, Loc.telescope]
+  by_cases hj : j < k
+  · simp [hj]
+  · simp only [hj, if_false]
+
+/-- Lifting a predicate read at a tuple's root is reading the lifted predicate at the lifted
+root. -/
+theorem Predicate.lift_telescopeAt (π σ : Path) (k : Nat) (q : Predicate) :
+    (q.telescopeAt σ k).lift π = (q.lift π).telescopeAt (π ++ σ) k := by
+  simp only [Predicate.telescopeAt, Predicate.lift_relocate, Loc.liftAll_telescope]
+
+/-- `q`, a predicate of the part at `𝑘` of a product at the root, read at the root: at the part's
+path, and for a tuple's position with its earlier positions at their paths. -/
+def Predicate.liftPart : FieldKey → Predicate → Predicate
+  | .idx i, q => (q.lift [.idx i]).telescopeAt [] i
+  | .name n, q => q.lift [.name n]
+
+/-- Whether an atom compares by `lt` or `gt`: the `boundLoc` atoms that hold where the value is
 below the literal. -/
 def Predicate.isLt : Predicate → Bool
   | .binop op _ _ => decide (op = "lt") || decide (op = "gt")
   | _ => false
 
-/-- The path and the literal of a comparison of the root's value at a path with an integer literal,
-by `𝑒 < 𝑛`, `𝑒 >= 𝑛` or `𝑛 > 𝑒`. `none` for every other predicate. -/
-def Predicate.boundPath : Predicate → Option (Path × Int)
+/-- The location and the literal of a comparison of the value at a location with an integer
+literal, by `𝑒 < 𝑛`, `𝑒 >= 𝑛` or `𝑛 > 𝑒`. `none` for every other predicate. -/
+def Predicate.boundLoc : Predicate → Option (Loc × Int)
   | .binop op e f =>
       if op = "lt" ∨ op = "ge" then
         match f with
-        | .litInt n => e.asPath.map (·, n)
+        | .litInt n => e.asLoc.map (·, n)
         | _ => none
       else if op = "gt" then
         match e with
-        | .litInt n => f.asPath.map (·, n)
+        | .litInt n => f.asLoc.map (·, n)
         | _ => none
       else none
   | _ => none
 
-/-- The truth of a `boundPath` atom when the value at each path `π` is the integer `ns π`, if it
-has one. `none` for every other predicate, and where the atom's path has no integer. -/
-def Predicate.boundIn (ns : Path → Option Int) (a : Predicate) : Option Bool :=
-  match a.boundPath with
-  | some (π, n) => (ns π).map fun m => if a.isLt then decide (m < n) else decide (n ≤ m)
+/-- The truth of a `boundLoc` atom when the value at each location `l` is the integer `ns l`, if it
+has one. `none` for every other predicate, and where the atom's location has no integer. -/
+def Predicate.boundIn (ns : Loc → Option Int) (a : Predicate) : Option Bool :=
+  match a.boundLoc with
+  | some (l, n) => (ns l).map fun m => if a.isLt then decide (m < n) else decide (n ≤ m)
   | none => none
 
 /-- A comparison atom about the value at `π`, lifted to the root, reads the integer at `π`. -/
-theorem Predicate.boundIn_lift {ns : Path → Option Int} {π : Path} {m : Int} (hm : ns π = some m)
+theorem Predicate.boundIn_lift {ns : Loc → Option Int} {π : Path} {m : Int}
+    (hm : ns (0, π) = some m)
     {a : Predicate} {b : Bool} (h : a.boundAt m = some b) : (a.lift π).boundIn ns = some b := by
   unfold Predicate.boundAt at h
   split at h
   · rename_i op n
     by_cases hl : op = "lt"
     · rw [if_pos hl] at h
-      simp only [Predicate.boundIn, Predicate.lift, Predicate.boundPath, if_pos (Or.inl hl),
-        Predicate.asPath_atPath, Option.map_some, hm, Predicate.isLt, decide_eq_true hl,
+      simp only [Predicate.boundIn, Predicate.lift, Predicate.boundLoc, if_pos (Or.inl hl),
+        Predicate.asLoc_atPath, Option.map_some, hm, Predicate.isLt, decide_eq_true hl,
         Bool.true_or, if_true]
       exact h
     · rw [if_neg hl] at h
       by_cases hg : op = "ge"
       · rw [if_pos hg] at h
         have hgt : ¬ op = "gt" := by rw [hg]; decide
-        simp only [Predicate.boundIn, Predicate.lift, Predicate.boundPath, if_pos (Or.inr hg),
-          Predicate.asPath_atPath, Option.map_some, hm, Predicate.isLt, decide_eq_false hl,
+        simp only [Predicate.boundIn, Predicate.lift, Predicate.boundLoc, if_pos (Or.inr hg),
+          Predicate.asLoc_atPath, Option.map_some, hm, Predicate.isLt, decide_eq_false hl,
           decide_eq_false hgt, Bool.false_or, Bool.false_eq_true, if_false]
         exact h
       · rw [if_neg hg] at h
@@ -1188,37 +2220,45 @@ theorem Predicate.boundIn_lift {ns : Path → Option Int} {π : Path} {m : Int} 
     by_cases hg : op = "gt"
     · rw [if_pos hg] at h
       have hlg : ¬ (op = "lt" ∨ op = "ge") := by rw [hg]; decide
-      simp only [Predicate.boundIn, Predicate.lift, Predicate.boundPath, if_neg hlg, if_pos hg,
-        Predicate.asPath_atPath, Option.map_some, hm, Predicate.isLt, decide_eq_true hg,
+      simp only [Predicate.boundIn, Predicate.lift, Predicate.boundLoc, if_neg hlg, if_pos hg,
+        Predicate.asLoc_atPath, Option.map_some, hm, Predicate.isLt, decide_eq_true hg,
         Bool.or_true, if_true]
       exact h
     · rw [if_neg hg] at h
       cases h
   · cases h
 
+/-- A comparison atom is no `not`, so the classical assignment reads it as `w` does. -/
+theorem Predicate.classical_lift_of_boundAt (w : Predicate → Bool) {a : Predicate} {m : Int}
+    {b : Bool} (h : a.boundAt m = some b) (π : Path) :
+    Predicate.classical w (a.lift π) = w (a.lift π) := by
+  cases a with
+  | binop op x y => rfl
+  | _ => simp [Predicate.boundAt] at h
+
 /-- The integers `o` and `o'` read a comparison with `n` alike: both are absent, or both present
 and on the same side of `n`. -/
 def agreeAt (n : Int) (o o' : Option Int) : Prop :=
   o.isSome = o'.isSome ∧ ∀ m m', o = some m → o' = some m' → (m < n ↔ m' < n)
 
-/-- Two readings that agree at an atom's path, about its literal, read the atom alike. -/
-theorem Predicate.boundIn_congr {ns ns' : Path → Option Int} (a : Predicate)
-    (h : ∀ π n, a.boundPath = some (π, n) → agreeAt n (ns π) (ns' π)) :
+/-- Two readings that agree at an atom's location, about its literal, read the atom alike. -/
+theorem Predicate.boundIn_congr {ns ns' : Loc → Option Int} (a : Predicate)
+    (h : ∀ l n, a.boundLoc = some (l, n) → agreeAt n (ns l) (ns' l)) :
     a.boundIn ns = a.boundIn ns' := by
   unfold Predicate.boundIn
-  cases hb : a.boundPath with
+  cases hb : a.boundLoc with
   | none => rfl
   | some pn =>
-      obtain ⟨π, n⟩ := pn
-      obtain ⟨hs, hlt⟩ := h π n hb
+      obtain ⟨l, n⟩ := pn
+      obtain ⟨hs, hlt⟩ := h l n hb
       dsimp only
-      cases hm : ns π with
+      cases hm : ns l with
       | none =>
-          cases hm' : ns' π with
+          cases hm' : ns' l with
           | none => rfl
           | some _ => rw [hm, hm'] at hs; cases hs
       | some m =>
-          cases hm' : ns' π with
+          cases hm' : ns' l with
           | none => rw [hm, hm'] at hs; cases hs
           | some m' =>
               have hmm := hlt m m' hm hm'
@@ -1231,23 +2271,106 @@ theorem Predicate.boundIn_congr {ns ns' : Path → Option Int} (a : Predicate)
               · simp only [if_true]
                 exact decide_eq_decide.mpr hmm
 
-/-- The assignment reading each `boundPath` atom at the integers `ns` gives the paths, and every
+/-- The assignment reading each `boundLoc` atom at the integers `ns` gives the locations, and every
 other atom by `v`. -/
-def Predicate.readIn (v : Predicate → Bool) (ns : Path → Option Int) (a : Predicate) : Bool :=
+def Predicate.readIn (v : Predicate → Bool) (ns : Loc → Option Int) (a : Predicate) : Bool :=
   (a.boundIn ns).getD (v a)
 
-theorem Predicate.readIn_readIn (v : Predicate → Bool) (ns : Path → Option Int) :
+theorem Predicate.readIn_readIn (v : Predicate → Bool) (ns : Loc → Option Int) :
     Predicate.readIn (Predicate.readIn v ns) ns = Predicate.readIn v ns := by
   funext a
   unfold Predicate.readIn
   cases a.boundIn ns <;> rfl
 
-/-! ### Coherence at every path
+theorem Predicate.boundLoc_atBinder :
+    (q : Predicate) → q.atBinder.boundLoc = q.boundLoc.map fun ln => ((ln.1.1 + 1, ln.1.2), ln.2)
+  | .binop op e f => by
+      simp only [Predicate.atBinder, Predicate.boundLoc]
+      split
+      · cases f <;> simp [Predicate.atBinder, Predicate.asLoc_atBinder, Option.map_map,
+          Function.comp_def]
+      · split
+        · cases e <;> simp [Predicate.atBinder, Predicate.asLoc_atBinder, Option.map_map,
+            Function.comp_def]
+        · rfl
+  | .elem | .unop _ _ | .proj _ _ | .app _ _ | .lam _ | .cast _ _ | .var _ | .piBound _
+  | .litInt _ | .litBool _ | .litStr _ | .litUnit | .boundVar _ => rfl
 
-The value at each path is a value, so the atoms about it are coherent as the root's are: read at
-each path `π` through `lift`, the assignment is coherent (`PathCoherent`). The `==` atoms at a path
-are `Predicate.pathEquals`'s, the root's `elemEquals` lifted there, and the bounds at a path are
-the `boundPath` atoms that hold below their literal, the root's `elemBelow` lifted there.
+theorem Predicate.isLt_atBinder (q : Predicate) : q.atBinder.isLt = q.isLt := by
+  cases q <;> rfl
+
+/-- A comparison atom read at a binder reads the integers one root further out. -/
+theorem Predicate.boundIn_atBinder (ns : Loc → Option Int) (q : Predicate) :
+    q.atBinder.boundIn ns = q.boundIn fun l => ns (l.1 + 1, l.2) := by
+  unfold Predicate.boundIn
+  rw [Predicate.boundLoc_atBinder, Predicate.isLt_atBinder]
+  cases q.boundLoc <;> rfl
+
+theorem Predicate.readIn_atBinder (v : Predicate → Bool) (ns : Loc → Option Int) (q : Predicate) :
+    Predicate.readIn v ns q.atBinder =
+      Predicate.readIn (fun a => v a.atBinder) (fun l => ns (l.1 + 1, l.2)) q := by
+  simp only [Predicate.readIn, Predicate.boundIn_atBinder]
+
+theorem Predicate.boundLoc_relocate (ρ : Nat → Loc) :
+    (q : Predicate) → (q.relocate ρ).boundLoc = q.boundLoc.map fun ln => (ln.1.relocate ρ, ln.2)
+  | .binop op e f => by
+      simp only [Predicate.relocate, Predicate.boundLoc]
+      by_cases hlg : op = "lt" ∨ op = "ge"
+      · simp only [if_pos hlg]
+        cases f with
+        | litInt n =>
+            simp [Predicate.relocate, Predicate.asLoc_relocate, Option.map_map, Function.comp_def]
+        | piBound j =>
+            simp only [Predicate.relocate]
+            rcases Predicate.atLoc_cases (ρ j) with h | ⟨k, h⟩ | ⟨a, k, h⟩ <;> simp [h]
+        | _ => simp [Predicate.relocate]
+      · simp only [if_neg hlg]
+        by_cases hg : op = "gt"
+        · simp only [if_pos hg]
+          cases e with
+          | litInt n =>
+              simp [Predicate.relocate, Predicate.asLoc_relocate, Option.map_map, Function.comp_def]
+          | piBound j =>
+              simp only [Predicate.relocate]
+              rcases Predicate.atLoc_cases (ρ j) with h | ⟨k, h⟩ | ⟨a, k, h⟩ <;> simp [h]
+          | _ => simp [Predicate.relocate]
+        · simp only [if_neg hg, Option.map_none]
+  | .piBound j => by
+      simp only [Predicate.relocate]
+      rcases Predicate.atLoc_cases (ρ j) with h | ⟨k, h⟩ | ⟨a, k, h⟩ <;>
+        simp [h, Predicate.boundLoc]
+  | .elem | .unop _ _ | .proj _ _ | .app _ _ | .lam _ | .cast _ _ | .var _
+  | .litInt _ | .litBool _ | .litStr _ | .litUnit | .boundVar _ => rfl
+
+theorem Predicate.isLt_relocate (ρ : Nat → Loc) (q : Predicate) : (q.relocate ρ).isLt = q.isLt := by
+  cases q with
+  | piBound j =>
+      simp only [Predicate.relocate]
+      rcases Predicate.atLoc_cases (ρ j) with h | ⟨k, h⟩ | ⟨a, k, h⟩ <;> simp [h, Predicate.isLt]
+  | _ => rfl
+
+/-- A relocated comparison atom reads the integers at the relocated locations. -/
+theorem Predicate.boundIn_relocate (ns : Loc → Option Int) (ρ : Nat → Loc) (q : Predicate) :
+    (q.relocate ρ).boundIn ns = q.boundIn fun l => ns (l.relocate ρ) := by
+  unfold Predicate.boundIn
+  rw [Predicate.boundLoc_relocate, Predicate.isLt_relocate]
+  cases q.boundLoc <;> rfl
+
+theorem Predicate.readIn_relocate (v : Predicate → Bool) (ns : Loc → Option Int) (ρ : Nat → Loc)
+    (q : Predicate) :
+    Predicate.readIn v ns (q.relocate ρ) =
+      Predicate.readIn (fun a => v (a.relocate ρ)) (fun l => ns (l.relocate ρ)) q := by
+  simp only [Predicate.readIn, Predicate.boundIn_relocate]
+
+/-! ### Coherence at every location
+
+The value at each location is a value, so the atoms about it are coherent as the root's are: read
+at each location (`Predicate.liftLoc`), the assignment is coherent (`LocCoherent`). The `==` atoms
+at a location are `Predicate.locEquals`'s, the root's `elemEquals` read there, and the bounds at a
+location are the `boundLoc` atoms that hold below their literal, the root's `elemBelow` read there.
+A theory's points are coherent at every path (`PathCoherent`, `Theory.atom_coherent`), and so at
+every location: a point's binder is a point (`Theory.locCoherent`). Read relocated, an assignment
+coherent at every location stays so (`LocCoherent.relocate`).
 -/
 
 /-- Coherent at every path: read at each path through `lift`, the assignment is coherent. -/
@@ -1259,12 +2382,41 @@ theorem PathCoherent.coherent {v : Predicate → Bool} (h : PathCoherent v) : Co
 
 theorem PathCoherent.allFalse : PathCoherent fun _ => false := fun _ => Coherent.allFalse
 
-/-- The path and the literal `𝑙` of an atom `__elem.π == 𝑙` or `𝑙 == __elem.π`. -/
-def Predicate.pathEquals : Predicate → Option (Path × Predicate)
+/-- A predicate about the element read at the location `l`: lifted to `l`'s path and read at `l`'s
+root. -/
+def Predicate.liftLoc (l : Loc) (a : Predicate) : Predicate :=
+  Predicate.atBinders l.1 (a.lift l.2)
+
+/-- Coherent at every location: read at each location, the assignment is coherent. -/
+def LocCoherent (v : Predicate → Bool) : Prop := ∀ l : Loc, Coherent fun a => v (a.liftLoc l)
+
+theorem LocCoherent.pathCoherent {v : Predicate → Bool} (h : LocCoherent v) : PathCoherent v :=
+  fun π => h (0, π)
+
+theorem LocCoherent.allFalse : LocCoherent fun _ => false := fun _ => Coherent.allFalse
+
+/-- Read at a binder, an assignment coherent at every location is coherent at every location. -/
+theorem LocCoherent.atBinder {v : Predicate → Bool} (h : LocCoherent v) :
+    LocCoherent fun a => v a.atBinder :=
+  fun l => h (l.1 + 1, l.2)
+
+/-- The reading of a point's first binder, one root further out, is coherent at every location
+where the point's reading is. -/
+theorem LocCoherent.binder {v : Predicate → Bool} {ns : Loc → Option Int}
+    (h : LocCoherent (Predicate.readIn v ns)) :
+    LocCoherent (Predicate.readIn (fun a => v a.atBinder) fun l => ns (l.1 + 1, l.2)) := by
+  have hr : (Predicate.readIn (fun a => v a.atBinder) fun (l : Loc) => ns (l.1 + 1, l.2)) =
+      fun q => Predicate.readIn v ns q.atBinder :=
+    funext fun q => (Predicate.readIn_atBinder v ns q).symm
+  rw [hr]
+  exact h.atBinder
+
+/-- The location and the literal `𝑙` of an atom `𝑟.π == 𝑙` or `𝑙 == 𝑟.π`. -/
+def Predicate.locEquals : Predicate → Option (Loc × Predicate)
   | .binop op a b =>
       if op = "eq" then
-        if b.isLit = true then a.asPath.map (·, b)
-        else if a.isLit = true then b.asPath.map (·, a)
+        if b.isLit = true then a.asLoc.map (·, b)
+        else if a.isLit = true then b.asLoc.map (·, a)
         else none
       else none
   | _ => none
@@ -1273,27 +2425,49 @@ theorem Predicate.lift_of_isLit {l : Predicate} (h : l.isLit = true) (π : Path)
     l.lift π = l := by
   cases l <;> first | rfl | exact nomatch h
 
-theorem Predicate.asPath_of_isLit {l : Predicate} (h : l.isLit = true) : l.asPath = none := by
+theorem Predicate.atBinders_of_isLit {l : Predicate} (h : l.isLit = true) :
+    (r : Nat) → Predicate.atBinders r l = l
+  | 0 => rfl
+  | r + 1 => by
+      rw [Predicate.atBinders, Predicate.atBinders_of_isLit h r]
+      cases l <;> first | rfl | exact nomatch h
+
+theorem Predicate.liftLoc_of_isLit {l : Predicate} (h : l.isLit = true) (loc : Loc) :
+    l.liftLoc loc = l := by
+  rw [Predicate.liftLoc, Predicate.lift_of_isLit h, Predicate.atBinders_of_isLit h]
+
+theorem Predicate.atBinders_binop (op : String) (x y : Predicate) :
+    (r : Nat) → Predicate.atBinders r (.binop op x y) =
+      .binop op (Predicate.atBinders r x) (Predicate.atBinders r y)
+  | 0 => rfl
+  | r + 1 => by simp only [Predicate.atBinders, Predicate.atBinders_binop op x y r]; rfl
+
+theorem Predicate.liftLoc_binop (op : String) (x y : Predicate) (loc : Loc) :
+    (Predicate.binop op x y).liftLoc loc = .binop op (x.liftLoc loc) (y.liftLoc loc) :=
+  Predicate.atBinders_binop op _ _ loc.1
+
+theorem Predicate.liftLoc_elem (loc : Loc) : Predicate.elem.liftLoc loc = Predicate.atLoc loc := by
+  have h := Predicate.atBinders_atLoc (0, loc.2) loc.1
+  simp only [Nat.zero_add] at h
+  exact h
+
+theorem Predicate.asLoc_of_isLit {l : Predicate} (h : l.isLit = true) : l.asLoc = none := by
   cases l <;> first | rfl | exact nomatch h
 
-theorem Predicate.isLit_atPath (π : Path) : (Predicate.atPath π).isLit = false := by
-  cases h : (Predicate.atPath π).isLit
+theorem Predicate.isLit_atLoc (loc : Loc) : (Predicate.atLoc loc).isLit = false := by
+  cases h : (Predicate.atLoc loc).isLit
   · rfl
-  · have := Predicate.asPath_of_isLit h
-    rw [Predicate.asPath_atPath] at this
+  · have := Predicate.asLoc_of_isLit h
+    rw [Predicate.asLoc_atLoc] at this
     exact nomatch this
 
-/-- An atom `__elem == 𝑙` read at `π` is an `==` atom at `π`, and compares no path with an
-integer. -/
-theorem Predicate.lift_of_elemEquals {a l : Predicate} (h : a.elemEquals = some l) (π : Path) :
-    (a.lift π).pathEquals = some (π, l) ∧ (a.lift π).boundPath = none := by
+/-- An atom `__elem == 𝑙` is `__elem == 𝑙` or `𝑙 == __elem` for a literal `𝑙`. -/
+theorem Predicate.elemEquals_cases {a l : Predicate} (h : a.elemEquals = some l) :
+    l.isLit = true ∧ (a = .binop "eq" .elem l ∨ a = .binop "eq" l .elem) := by
   match a, h with
   | .binop op x y, h =>
       have hop := Predicate.op_of_elemEquals h
       subst hop
-      have hbp : (Predicate.binop "eq" (x.lift π) (y.lift π)).boundPath = none := by
-        dsimp only [Predicate.boundPath]
-        rw [if_neg (by decide), if_neg (by decide)]
       dsimp only [Predicate.elemEquals] at h
       rw [if_pos rfl] at h
       by_cases h1 : (x.isElem && y.isLit) = true
@@ -1302,10 +2476,7 @@ theorem Predicate.lift_of_elemEquals {a l : Predicate} (h : a.elemEquals = some 
         rw [Bool.and_eq_true] at h1
         obtain ⟨he, hlit⟩ := h1
         obtain rfl := Predicate.eq_elem_of_isElem he
-        refine ⟨?_, hbp⟩
-        dsimp only [Predicate.lift, Predicate.pathEquals]
-        rw [Predicate.lift_of_isLit hlit, if_pos rfl, if_pos hlit, Predicate.asPath_atPath]
-        rfl
+        exact ⟨hlit, .inl rfl⟩
       · rw [if_neg h1] at h
         by_cases h2 : (y.isElem && x.isLit) = true
         · rw [if_pos h2] at h
@@ -1313,17 +2484,13 @@ theorem Predicate.lift_of_elemEquals {a l : Predicate} (h : a.elemEquals = some 
           rw [Bool.and_eq_true] at h2
           obtain ⟨he, hlit⟩ := h2
           obtain rfl := Predicate.eq_elem_of_isElem he
-          refine ⟨?_, hbp⟩
-          dsimp only [Predicate.lift, Predicate.pathEquals]
-          rw [Predicate.lift_of_isLit hlit, if_pos rfl, Predicate.isLit_atPath, if_neg (by decide),
-            if_pos hlit, Predicate.asPath_atPath]
-          rfl
+          exact ⟨hlit, .inr rfl⟩
         · rw [if_neg h2] at h
           exact nomatch h
 
-/-- A bound `__elem < 𝑛` read at `π` compares the value at `π` with `𝑛`, and holds below it. -/
-theorem Predicate.lift_of_elemBelow {a : Predicate} {n : Int} (h : a.elemBelow = some n)
-    (π : Path) : (a.lift π).boundPath = some (π, n) ∧ (a.lift π).isLt = true := by
+/-- A bound `__elem < 𝑛` is `__elem < 𝑛` or `𝑛 > __elem`. -/
+theorem Predicate.elemBelow_cases {a : Predicate} {n : Int} (h : a.elemBelow = some n) :
+    a = .binop "lt" .elem (.litInt n) ∨ a = .binop "gt" (.litInt n) .elem := by
   match a, h with
   | .binop op x y, h =>
       dsimp only [Predicate.elemBelow] at h
@@ -1334,12 +2501,7 @@ theorem Predicate.lift_of_elemBelow {a : Predicate} {n : Int} (h : a.elemBelow =
         · rw [if_pos hx] at h
           obtain rfl := Predicate.eq_elem_of_isElem hx
           cases y <;> cases h
-          refine ⟨?_, ?_⟩
-          · dsimp only [Predicate.lift, Predicate.boundPath]
-            rw [if_pos (Or.inl rfl), Predicate.asPath_atPath]
-            rfl
-          · dsimp only [Predicate.lift, Predicate.isLt]
-            rw [decide_eq_true rfl, Bool.true_or]
+          exact .inl rfl
         · rw [if_neg hx] at h
           exact nomatch h
       · rw [if_neg hl] at h
@@ -1350,38 +2512,124 @@ theorem Predicate.lift_of_elemBelow {a : Predicate} {n : Int} (h : a.elemBelow =
           · rw [if_pos hy] at h
             obtain rfl := Predicate.eq_elem_of_isElem hy
             cases x <;> cases h
-            refine ⟨?_, ?_⟩
-            · dsimp only [Predicate.lift, Predicate.boundPath]
-              rw [if_neg (by decide), if_pos rfl, Predicate.asPath_atPath]
-              rfl
-            · dsimp only [Predicate.lift, Predicate.isLt]
-              rw [decide_eq_true rfl, Bool.or_true]
+            exact .inr rfl
           · rw [if_neg hy] at h
             exact nomatch h
         · rw [if_neg hg] at h
           exact nomatch h
 
-/-- A bound `__elem < 𝑛` read at `π` reads the integer at `π`, where it has one. -/
-theorem Predicate.boundIn_lift_of_elemBelow {a : Predicate} {n : Int} (h : a.elemBelow = some n)
-    (π : Path) (ns : Path → Option Int) :
-    (a.lift π).boundIn ns = (ns π).map fun m => decide (m < n) := by
-  obtain ⟨hp, hl⟩ := Predicate.lift_of_elemBelow h π
+/-- An atom `boundAt` reads compares the element with an integer literal by `lt`, `ge` or `gt`. -/
+theorem Predicate.boundAt_cases {a : Predicate} {m : Int} {b : Bool} (h : a.boundAt m = some b) :
+    ∃ n, (a = .binop "lt" .elem (.litInt n) ∧ b = decide (m < n)) ∨
+      (a = .binop "ge" .elem (.litInt n) ∧ b = decide (n ≤ m)) ∨
+      (a = .binop "gt" (.litInt n) .elem ∧ b = decide (m < n)) := by
+  unfold Predicate.boundAt at h
+  split at h
+  · rename_i op n
+    by_cases hl : op = "lt"
+    · rw [if_pos hl] at h
+      subst hl
+      cases h
+      exact ⟨n, .inl ⟨rfl, rfl⟩⟩
+    · rw [if_neg hl] at h
+      by_cases hg : op = "ge"
+      · rw [if_pos hg] at h
+        subst hg
+        cases h
+        exact ⟨n, .inr (.inl ⟨rfl, rfl⟩)⟩
+      · rw [if_neg hg] at h
+        exact nomatch h
+  · rename_i op n
+    by_cases hg : op = "gt"
+    · rw [if_pos hg] at h
+      subst hg
+      cases h
+      exact ⟨n, .inr (.inr ⟨rfl, rfl⟩)⟩
+    · rw [if_neg hg] at h
+      exact nomatch h
+  · exact nomatch h
+
+/-- A comparison atom about the element, read at `l`, reads the integer at `l`. -/
+theorem Predicate.boundIn_liftLoc {ns : Loc → Option Int} {l : Loc} {m : Int}
+    (hm : ns l = some m) {a : Predicate} {b : Bool} (h : a.boundAt m = some b) :
+    (a.liftLoc l).boundIn ns = some b := by
+  obtain ⟨n, ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩⟩ := Predicate.boundAt_cases h <;>
+    rw [Predicate.liftLoc_binop, Predicate.liftLoc_elem,
+      Predicate.liftLoc_of_isLit (l := .litInt n) rfl] <;>
+    unfold Predicate.boundIn
+  · rw [show (Predicate.binop "lt" (Predicate.atLoc l) (.litInt n)).boundLoc = some (l, n) by
+      dsimp only [Predicate.boundLoc]; rw [if_pos (Or.inl rfl), Predicate.asLoc_atLoc]; rfl]
+    simp only [hm, Option.map_some]
+    rfl
+  · rw [show (Predicate.binop "ge" (Predicate.atLoc l) (.litInt n)).boundLoc = some (l, n) by
+      dsimp only [Predicate.boundLoc]; rw [if_pos (Or.inr rfl), Predicate.asLoc_atLoc]; rfl]
+    simp only [hm, Option.map_some]
+    rfl
+  · rw [show (Predicate.binop "gt" (.litInt n) (Predicate.atLoc l)).boundLoc = some (l, n) by
+      dsimp only [Predicate.boundLoc]; rw [if_neg (by decide), if_pos rfl, Predicate.asLoc_atLoc]
+      rfl]
+    simp only [hm, Option.map_some]
+    rfl
+
+/-- The atoms coherence reads are no `not`, so the classical assignment reads them as `w` does. -/
+theorem Predicate.classical_of_coherenceAtom (w : Predicate → Bool) {a : Predicate}
+    (h : (∃ l, a.elemEquals = some l) ∨ (∃ n, a.elemBelow = some n)) (π : Path) :
+    Predicate.classical w (a.lift π) = w (a.lift π) := by
+  rcases h with ⟨_, hl⟩ | ⟨_, hn⟩
+  · rcases (Predicate.elemEquals_cases hl).2 with rfl | rfl <;> rfl
+  · rcases Predicate.elemBelow_cases hn with rfl | rfl <;> rfl
+
+/-- An atom `__elem == 𝑙` read at `loc` is an `==` atom at `loc`, and compares no location with an
+integer. -/
+theorem Predicate.liftLoc_of_elemEquals {a l : Predicate} (h : a.elemEquals = some l) (loc : Loc) :
+    (a.liftLoc loc).locEquals = some (loc, l) ∧ (a.liftLoc loc).boundLoc = none := by
+  obtain ⟨hlit, ha | ha⟩ := Predicate.elemEquals_cases h <;> subst ha <;>
+    rw [Predicate.liftLoc_binop, Predicate.liftLoc_elem, Predicate.liftLoc_of_isLit hlit] <;>
+    refine ⟨?_, rfl⟩
+  · dsimp only [Predicate.locEquals]
+    rw [if_pos rfl, if_pos hlit, Predicate.asLoc_atLoc]
+    rfl
+  · dsimp only [Predicate.locEquals]
+    rw [if_pos rfl, Predicate.isLit_atLoc, if_neg (by decide), if_pos hlit, Predicate.asLoc_atLoc]
+    rfl
+
+/-- A bound `__elem < 𝑛` read at `loc` compares the value at `loc` with `𝑛`, and holds below it. -/
+theorem Predicate.liftLoc_of_elemBelow {a : Predicate} {n : Int} (h : a.elemBelow = some n)
+    (loc : Loc) : (a.liftLoc loc).boundLoc = some (loc, n) ∧ (a.liftLoc loc).isLt = true := by
+  rcases Predicate.elemBelow_cases h with rfl | rfl <;>
+    rw [Predicate.liftLoc_binop, Predicate.liftLoc_elem,
+      Predicate.liftLoc_of_isLit (l := .litInt n) rfl]
+  · refine ⟨?_, rfl⟩
+    dsimp only [Predicate.boundLoc]
+    rw [if_pos (Or.inl rfl), Predicate.asLoc_atLoc]
+    rfl
+  · refine ⟨?_, rfl⟩
+    dsimp only [Predicate.boundLoc]
+    rw [if_neg (by decide), if_pos rfl, Predicate.asLoc_atLoc]
+    rfl
+
+/-- A bound `__elem < 𝑛` read at `loc` reads the integer at `loc`, where it has one. -/
+theorem Predicate.boundIn_liftLoc_of_elemBelow {a : Predicate} {n : Int}
+    (h : a.elemBelow = some n) (loc : Loc) (ns : Loc → Option Int) :
+    (a.liftLoc loc).boundIn ns = (ns loc).map fun m => decide (m < n) := by
+  obtain ⟨hp, hl⟩ := Predicate.liftLoc_of_elemBelow h loc
   unfold Predicate.boundIn
   rw [hp]
   simp only [hl, if_true]
 
-/-- An `==` atom at `π` is an atom `__elem == 𝑙` read at `π`. -/
-theorem Predicate.eq_lift_of_pathEquals {b l : Predicate} {π : Path}
-    (h : b.pathEquals = some (π, l)) : ∃ a : Predicate, a.elemEquals = some l ∧ b = a.lift π := by
+/-- An `==` atom at `loc` is an atom `__elem == 𝑙` read at `loc`. -/
+theorem Predicate.eq_liftLoc_of_locEquals {b l : Predicate} {loc : Loc}
+    (h : b.locEquals = some (loc, l)) :
+    ∃ a : Predicate, a.elemEquals = some l ∧ b = a.liftLoc loc := by
   match b, h with
   | .binop op x y, h =>
-      dsimp only [Predicate.pathEquals] at h
+      dsimp only [Predicate.locEquals] at h
       by_cases ho : op = "eq"
       · rw [if_pos ho] at h
         subst ho
         by_cases hy : y.isLit = true
         · rw [if_pos hy] at h
-          cases hx : x.asPath with
+          cases hx : x.asLoc with
           | none => rw [hx] at h; exact nomatch h
           | some σ =>
               rw [hx] at h
@@ -1391,12 +2639,12 @@ theorem Predicate.eq_lift_of_pathEquals {b l : Predicate} {π : Path}
               · dsimp only [Predicate.elemEquals]
                 rw [if_pos rfl, if_pos (show (Predicate.elem.isElem && y.isLit) = true by
                   rw [hy]; rfl)]
-              · dsimp only [Predicate.lift]
-                rw [Predicate.lift_of_isLit hy, Predicate.eq_atPath_of_asPath hx]
+              · rw [Predicate.liftLoc_binop, Predicate.liftLoc_elem, Predicate.liftLoc_of_isLit hy,
+                  Predicate.eq_atLoc_of_asLoc hx]
         · rw [if_neg hy] at h
           by_cases hx : x.isLit = true
           · rw [if_pos hx] at h
-            cases hy' : y.asPath with
+            cases hy' : y.asLoc with
             | none => rw [hy'] at h; exact nomatch h
             | some σ =>
                 rw [hy'] at h
@@ -1409,20 +2657,20 @@ theorem Predicate.eq_lift_of_pathEquals {b l : Predicate} {π : Path}
                   rw [if_pos rfl, if_neg (show ¬ (x.isElem && Predicate.elem.isLit) = true by
                     rw [hxe, Bool.false_and]; decide), if_pos (show
                     (Predicate.elem.isElem && x.isLit) = true by rw [hx]; rfl)]
-                · dsimp only [Predicate.lift]
-                  rw [Predicate.lift_of_isLit hx, Predicate.eq_atPath_of_asPath hy']
+                · rw [Predicate.liftLoc_binop, Predicate.liftLoc_elem,
+                    Predicate.liftLoc_of_isLit hx, Predicate.eq_atLoc_of_asLoc hy']
           · rw [if_neg hx] at h
             exact nomatch h
       · rw [if_neg ho] at h
         exact nomatch h
 
-/-- A bound at `π` that holds below its literal is a bound `__elem < 𝑛` read at `π`. -/
-theorem Predicate.eq_lift_of_boundPath_isLt {b : Predicate} {π : Path} {n : Int}
-    (h : b.boundPath = some (π, n)) (hl : b.isLt = true) :
-    ∃ a : Predicate, a.elemBelow = some n ∧ b = a.lift π := by
+/-- A bound at `loc` that holds below its literal is a bound `__elem < 𝑛` read at `loc`. -/
+theorem Predicate.eq_liftLoc_of_boundLoc_isLt {b : Predicate} {loc : Loc} {n : Int}
+    (h : b.boundLoc = some (loc, n)) (hl : b.isLt = true) :
+    ∃ a : Predicate, a.elemBelow = some n ∧ b = a.liftLoc loc := by
   match b, h with
   | .binop op x y, h =>
-      dsimp only [Predicate.boundPath] at h
+      dsimp only [Predicate.boundLoc] at h
       by_cases hlg : op = "lt" ∨ op = "ge"
       · rw [if_pos hlg] at h
         have hlt : op = "lt" := by
@@ -1436,7 +2684,7 @@ theorem Predicate.eq_lift_of_boundPath_isLt {b : Predicate} {π : Path} {n : Int
         subst hlt
         obtain ⟨k, rfl⟩ : ∃ k, y = .litInt k := by
           cases y <;> first | exact ⟨_, rfl⟩ | exact nomatch h
-        cases hx : x.asPath with
+        cases hx : x.asLoc with
         | none => rw [hx] at h; exact nomatch h
         | some σ =>
             rw [hx] at h
@@ -1446,14 +2694,15 @@ theorem Predicate.eq_lift_of_boundPath_isLt {b : Predicate} {π : Path} {n : Int
             · dsimp only [Predicate.elemBelow, Predicate.isElem]
               rw [if_pos rfl, if_pos rfl]
               rfl
-            · simp only [Predicate.lift, Predicate.eq_atPath_of_asPath hx]
+            · rw [Predicate.liftLoc_binop, Predicate.liftLoc_elem,
+                Predicate.liftLoc_of_isLit (l := .litInt k) rfl, Predicate.eq_atLoc_of_asLoc hx]
       · rw [if_neg hlg] at h
         by_cases hg : op = "gt"
         · rw [if_pos hg] at h
           subst hg
           obtain ⟨k, rfl⟩ : ∃ k, x = .litInt k := by
             cases x <;> first | exact ⟨_, rfl⟩ | exact nomatch h
-          cases hy : y.asPath with
+          cases hy : y.asLoc with
           | none => rw [hy] at h; exact nomatch h
           | some σ =>
               rw [hy] at h
@@ -1463,124 +2712,280 @@ theorem Predicate.eq_lift_of_boundPath_isLt {b : Predicate} {π : Path} {n : Int
               · dsimp only [Predicate.elemBelow, Predicate.isElem]
                 rw [if_neg (by decide), if_pos rfl, if_pos rfl]
                 rfl
-              · simp only [Predicate.lift, Predicate.eq_atPath_of_asPath hy]
+              · rw [Predicate.liftLoc_binop, Predicate.liftLoc_elem,
+                  Predicate.liftLoc_of_isLit (l := .litInt k) rfl, Predicate.eq_atLoc_of_asLoc hy]
         · rw [if_neg hg] at h
           exact nomatch h
 
-/-- Reading the comparison atoms at integers keeps an assignment coherent at every path: the `==`
-atoms are its own, and the bounds at a path read at the integer there, where it has one, hold of
-every wider bound. -/
-theorem PathCoherent.readIn {v : Predicate → Bool} (hv : PathCoherent v)
-    (ns : Path → Option Int) : PathCoherent (Predicate.readIn v ns) := fun π =>
+/-- Reading the comparison atoms at integers keeps an assignment coherent at every location: the
+`==` atoms are its own, and the bounds at a location read at the integer there, where it has one,
+hold of every wider bound. -/
+theorem LocCoherent.readIn {v : Predicate → Bool} (hv : LocCoherent v)
+    (ns : Loc → Option Int) : LocCoherent (Predicate.readIn v ns) := fun loc =>
   { equals := fun hl hl' ha hb => by
       unfold Predicate.readIn Predicate.boundIn at ha hb
-      rw [(Predicate.lift_of_elemEquals hl π).2] at ha
-      rw [(Predicate.lift_of_elemEquals hl' π).2] at hb
-      exact (hv π).equals hl hl' ha hb
+      rw [(Predicate.liftLoc_of_elemEquals hl loc).2] at ha
+      rw [(Predicate.liftLoc_of_elemEquals hl' loc).2] at hb
+      exact (hv loc).equals hl hl' ha hb
     below := fun {_ _ k n} hk hn hkn ha => by
       unfold Predicate.readIn at ha ⊢
-      rw [Predicate.boundIn_lift_of_elemBelow hk] at ha
-      rw [Predicate.boundIn_lift_of_elemBelow hn]
-      cases hr : ns π with
+      rw [Predicate.boundIn_liftLoc_of_elemBelow hk] at ha
+      rw [Predicate.boundIn_liftLoc_of_elemBelow hn]
+      cases hr : ns loc with
       | none =>
           rw [hr] at ha
-          exact (hv π).below hk hn hkn ha
+          exact (hv loc).below hk hn hkn ha
       | some m =>
           rw [hr] at ha
           exact decide_eq_true (Int.lt_of_lt_of_le (of_decide_eq_true ha) hkn) }
 
-/-- `H` entails `D` under every coherent reading of the comparison atoms at integers, where each
-path of `R` has an integer and any other path may have none. -/
-def PathBoundEntails (R : List Path) (H D : List Predicate) : Prop :=
-  ∀ v ns, PathCoherent (Predicate.readIn v ns) → (∀ π ∈ R, (ns π).isSome) →
-    Predicate.allHold (Predicate.readIn v ns) H = true →
-    Predicate.allHold (Predicate.readIn v ns) D = true
+/-- An assignment coherent at every location is coherent read classically: coherence reads no
+`not`. -/
+theorem LocCoherent.classical {w : Predicate → Bool} (h : LocCoherent w) :
+    Coherent (Predicate.classical w) :=
+  h.pathCoherent.coherent.congr fun a ha => by
+    have hc := Predicate.classical_of_coherenceAtom w ha []
+    rw [Predicate.lift_nil] at hc
+    exact hc
 
-theorem PathBoundEntails.of_prop {R : List Path} {H D : List Predicate} (h : PropEntails H D) :
-    PathBoundEntails R H D :=
-  fun v ns _ _ => h (Predicate.readIn v ns)
+/-- An atom about the element read at a location reads the relocated location once relocated. -/
+theorem Predicate.relocate_liftLoc_of_coherenceAtom {a : Predicate}
+    (h : (∃ l, a.elemEquals = some l) ∨ (∃ n, a.elemBelow = some n)) (ρ : Nat → Loc) (l : Loc) :
+    (a.liftLoc l).relocate ρ = a.liftLoc (l.relocate ρ) := by
+  have hlit : ∀ x : Predicate, x.isLit = true → x.relocate ρ = x := fun x hx => by
+    cases x <;> first | rfl | exact nomatch hx
+  rcases h with ⟨k, hk⟩ | ⟨n, hn⟩
+  · obtain ⟨hl, ha | ha⟩ := Predicate.elemEquals_cases hk <;> subst ha <;>
+      simp only [Predicate.liftLoc_binop, Predicate.liftLoc_elem, Predicate.liftLoc_of_isLit hl,
+        Predicate.relocate, Predicate.relocate_atLoc, hlit k hl]
+  · rcases Predicate.elemBelow_cases hn with rfl | rfl <;>
+      simp only [Predicate.liftLoc_binop, Predicate.liftLoc_elem,
+        Predicate.liftLoc_of_isLit (l := .litInt n) rfl, Predicate.relocate,
+        Predicate.relocate_atLoc]
 
-theorem PathBoundEntails.of_coherent {R : List Path} {H D : List Predicate}
-    (h : CoherentEntails H D) : PathBoundEntails R H D :=
-  fun v ns hc _ => h (Predicate.readIn v ns) hc.coherent
+/-- Read relocated, an assignment coherent at every location is coherent at every location: the
+atoms coherence reads at a location are read at the relocated location. -/
+theorem LocCoherent.relocate {v : Predicate → Bool} (h : LocCoherent v) (ρ : Nat → Loc) :
+    LocCoherent fun a => v (a.relocate ρ) := fun l =>
+  (h (l.relocate ρ)).congr fun a ha => by
+    show v ((a.liftLoc l).relocate ρ) = v (a.liftLoc (l.relocate ρ))
+    rw [Predicate.relocate_liftLoc_of_coherenceAtom ha]
 
-theorem PathBoundEntails.refl (R : List Path) (H : List Predicate) : PathBoundEntails R H H :=
+/-- `H` entails `D` under every assignment coherent at every location, `not` read as negation, and
+every reading of the comparison atoms at integers, where each location of `R` has an integer and any
+other location may have none. -/
+def LocBoundEntails (R : List Loc) (H D : List Predicate) : Prop :=
+  ∀ v ns, LocCoherent (Predicate.readIn v ns) → (∀ l ∈ R, (ns l).isSome) →
+    Predicate.allHold (Predicate.classical (Predicate.readIn v ns)) H = true →
+    Predicate.allHold (Predicate.classical (Predicate.readIn v ns)) D = true
+
+theorem LocBoundEntails.of_prop {R : List Loc} {H D : List Predicate} (h : PropEntails H D) :
+    LocBoundEntails R H D :=
+  fun v ns _ _ => h (Predicate.classical (Predicate.readIn v ns))
+
+theorem LocBoundEntails.of_coherent {R : List Loc} {H D : List Predicate}
+    (h : CoherentEntails H D) : LocBoundEntails R H D :=
+  fun v ns hc _ => h (Predicate.classical (Predicate.readIn v ns)) hc.classical
+
+theorem LocBoundEntails.refl (R : List Loc) (H : List Predicate) : LocBoundEntails R H H :=
   fun _ _ _ _ h => h
 
-/-- Two readings that read every atom of a set's normal form alike read the set alike. -/
-theorem allHold_readIn_congr (v : Predicate → Bool) {ns ns' : Path → Option Int}
-    (H : List Predicate) (h : ∀ a ∈ (dnfAll H).flatten, a.boundIn ns = a.boundIn ns') :
-    Predicate.allHold (Predicate.readIn v ns) H = Predicate.allHold (Predicate.readIn v ns') H := by
-  rw [Predicate.allHold_eq_dnfAll, Predicate.allHold_eq_dnfAll]
+/-- Two readings that read every atom of a set alike read the set alike. -/
+theorem allHold_readIn_congr (v : Predicate → Bool) {ns ns' : Loc → Option Int}
+    (H : List Predicate) (h : ∀ a ∈ H.flatMap Predicate.atoms, a.boundIn ns = a.boundIn ns') :
+    Predicate.allHold (Predicate.classical (Predicate.readIn v ns)) H =
+      Predicate.allHold (Predicate.classical (Predicate.readIn v ns')) H := by
+  rw [Predicate.allHold_classical, Predicate.allHold_classical]
+  have hp : ∀ p ∈ H, p.truth (Predicate.readIn v ns) = p.truth (Predicate.readIn v ns') :=
+    fun p hp => Predicate.truth_congr p fun a ha => by
+      simp only [Predicate.readIn, h a (List.mem_flatMap.mpr ⟨p, hp, ha⟩)]
   apply Bool.eq_iff_iff.mpr
-  simp only [List.any_eq_true, List.all_eq_true]
-  constructor
-  · rintro ⟨conj, hconj, hall⟩
-    refine ⟨conj, hconj, fun a ha => ?_⟩
-    have := hall a ha
-    simpa [Predicate.readIn, h a (List.mem_flatten.mpr ⟨conj, hconj, ha⟩)] using this
-  · rintro ⟨conj, hconj, hall⟩
-    refine ⟨conj, hconj, fun a ha => ?_⟩
-    have := hall a ha
-    simpa [Predicate.readIn, h a (List.mem_flatten.mpr ⟨conj, hconj, ha⟩)] using this
+  simp only [List.all_eq_true]
+  exact ⟨fun h1 p hp' => hp p hp' ▸ h1 p hp', fun h1 p hp' => (hp p hp').symm ▸ h1 p hp'⟩
 
-/-- Whether every two `==` atoms of a conjunction at one path name one literal. -/
-def pinsAgreeIn (c : List Predicate) : Bool :=
-  c.all fun a => c.all fun b =>
-    match a.pathEquals, b.pathEquals with
-    | some (π, l), some (σ, l') => !decide (π = σ) || decide (l = l')
-    | _, _ => true
+/-- The truth a reading gives a literal whose atom it reads at an integer; `none` for every other
+literal. -/
+def Literal.boundIn (ns : Loc → Option Int) (l : Literal) : Option Bool :=
+  (l.2.boundIn ns).map (· == l.1)
 
-theorem pinsAgreeIn_iff {c : List Predicate} :
-    pinsAgreeIn c = true ↔ ∀ a ∈ c, ∀ b ∈ c, ∀ π l l', a.pathEquals = some (π, l) →
-      b.pathEquals = some (π, l') → l = l' := by
-  unfold pinsAgreeIn
+theorem Literal.holds_readIn (v : Predicate → Bool) (ns : Loc → Option Int) (l : Literal) :
+    l.holds (Predicate.readIn v ns) = (Literal.boundIn ns l).getD (l.holds v) := by
+  obtain ⟨s, a⟩ := l
+  simp only [Literal.holds, Literal.boundIn, Predicate.readIn]
+  cases a.boundIn ns <;> rfl
+
+theorem Literal.boundIn_flip_none {ns : Loc → Option Int} {l : Literal}
+    (h : Literal.boundIn ns l = none) : Literal.boundIn ns l.flip = none := by
+  simpa [Literal.boundIn, Literal.flip] using h
+
+theorem Literal.holds_true (w : Predicate → Bool) (a : Predicate) :
+    Literal.holds w (true, a) = w a := by
+  simp only [Literal.holds]
+  cases w a <;> rfl
+
+theorem Literal.holds_false (w : Predicate → Bool) (a : Predicate) :
+    Literal.holds w (false, a) = !w a := by
+  simp only [Literal.holds]
+  cases w a <;> rfl
+
+/-! ### Consistent conjunctions of literals
+
+A conjunction of literals is consistent under a reading at integers where some assignment coherent
+at every location satisfies it (`consistentIn_of_holds`, `exists_of_consistentIn`). The least such
+assignment makes true the atoms of its literals that hold, and each bound that one of their bounds
+at the same location implies (`impliedIn`).
+-/
+
+/-- Whether the `==` atoms the literals of `c` make true name one literal at each location. -/
+def literalPinsAgree (c : List Literal) : Bool :=
+  c.all fun x => c.all fun y =>
+    !(x.1 && y.1) || match x.2.locEquals, y.2.locEquals with
+      | some (l, a), some (l', b) => !decide (l = l') || decide (a = b)
+      | _, _ => true
+
+theorem literalPinsAgree_iff {c : List Literal} :
+    literalPinsAgree c = true ↔ ∀ x ∈ c, ∀ y ∈ c, x.1 = true → y.1 = true → ∀ l a b,
+      x.2.locEquals = some (l, a) → y.2.locEquals = some (l, b) → a = b := by
+  unfold literalPinsAgree
   simp only [List.all_eq_true]
   constructor
-  · intro h a ha b hb π l l' hl hl'
-    have := h a ha b hb
-    rw [hl, hl'] at this
+  · intro h x hx y hy hxs hys l a b ha hb
+    have := h x hx y hy
+    rw [hxs, hys, ha, hb] at this
     simpa using this
-  · intro h a ha b hb
-    cases hl : a.pathEquals with
-    | none => rfl
-    | some pl =>
-        cases hl' : b.pathEquals with
-        | none => rfl
-        | some pl' =>
-            obtain ⟨π, l⟩ := pl
-            obtain ⟨σ, l'⟩ := pl'
-            by_cases hπσ : π = σ
-            · subst hπσ
-              simp [h a ha b hb π l l' hl hl']
-            · simp [hπσ]
+  · intro h x hx y hy
+    cases hxs : x.1
+    · rfl
+    cases hys : y.1
+    · rfl
+    cases ha : x.2.locEquals with
+    | none => simp
+    | some la =>
+        cases hb : y.2.locEquals with
+        | none => simp
+        | some lb =>
+            obtain ⟨l, a⟩ := la
+            obtain ⟨l', b⟩ := lb
+            by_cases hll : l = l'
+            · subst hll
+              simp [h x hx y hy hxs hys l a b ha hb]
+            · simp [hll]
 
-/-- Under an assignment coherent at every path, the `==` atoms a conjunction holds agree at each
-path. -/
-theorem pinsAgreeIn_of_pathCoherent {w : Predicate → Bool} (hw : PathCoherent w)
-    {c : List Predicate} (hc : c.all w = true) : pinsAgreeIn c = true :=
-  pinsAgreeIn_iff.mpr fun a ha b hb π l l' hl hl' => by
-    obtain ⟨a₀, ha₀, rfl⟩ := Predicate.eq_lift_of_pathEquals hl
-    obtain ⟨b₀, hb₀, rfl⟩ := Predicate.eq_lift_of_pathEquals hl'
-    exact (hw π).equals ha₀ hb₀ (List.all_eq_true.mp hc _ ha) (List.all_eq_true.mp hc _ hb)
+/-- Whether no bound the literals of `c` make true sits at or below one they make false at the same
+location. -/
+def literalBoundsAgree (c : List Literal) : Bool :=
+  c.all fun x => c.all fun y =>
+    !(x.1 && !y.1 && x.2.isLt && y.2.isLt) || match x.2.boundLoc, y.2.boundLoc with
+      | some (l, m), some (l', n) => !decide (l = l') || decide (n < m)
+      | _, _ => true
 
-/-- Whether a conjunction holds a bound at `π` that holds below a literal at most `𝑛`. -/
-def boundsImplyIn (c : List Predicate) (π : Path) (n : Int) : Bool :=
-  c.any fun b =>
-    b.isLt && match b.boundPath with
-      | some (σ, m) => decide (σ = π) && decide (m ≤ n)
+theorem literalBoundsAgree_iff {c : List Literal} :
+    literalBoundsAgree c = true ↔ ∀ x ∈ c, ∀ y ∈ c, x.1 = true → y.1 = false → x.2.isLt = true →
+      y.2.isLt = true → ∀ l m n, x.2.boundLoc = some (l, m) → y.2.boundLoc = some (l, n) →
+      n < m := by
+  unfold literalBoundsAgree
+  simp only [List.all_eq_true]
+  constructor
+  · intro h x hx y hy hxs hys hxl hyl l m n hm hn
+    have := h x hx y hy
+    rw [hxs, hys, hxl, hyl, hm, hn] at this
+    simpa using this
+  · intro h x hx y hy
+    cases hxs : x.1
+    · rfl
+    cases hys : y.1
+    · cases hxl : x.2.isLt
+      · simp
+      cases hyl : y.2.isLt
+      · simp
+      cases hm : x.2.boundLoc with
+      | none => simp
+      | some lm =>
+          cases hn : y.2.boundLoc with
+          | none => simp
+          | some ln =>
+              obtain ⟨l, m⟩ := lm
+              obtain ⟨l', n⟩ := ln
+              by_cases hll : l = l'
+              · subst hll
+                simp [h x hx y hy hxs hys hxl hyl l m n hm hn]
+              · simp [hll]
+    · simp
+
+/-- Whether the conjunction `c` can hold under an assignment coherent at every location that reads
+the comparison atoms at `ns`. Each literal read at an integer is true there, no atom left to the
+assignment takes both truths, the `==` atoms that hold agree (`literalPinsAgree`), and the bounds
+that hold sit above the bounds that fail (`literalBoundsAgree`). -/
+def consistentIn (ns : Loc → Option Int) (c : List Literal) : Bool :=
+  (c.all fun l => (Literal.boundIn ns l).getD (!c.contains l.flip)) && literalPinsAgree c &&
+    literalBoundsAgree c
+
+/-- A conjunction that holds under an assignment coherent at every location is consistent. -/
+theorem consistentIn_of_holds {v : Predicate → Bool} {ns : Loc → Option Int}
+    (hv : LocCoherent (Predicate.readIn v ns)) {c : List Literal}
+    (hc : c.all (Literal.holds (Predicate.readIn v ns)) = true) : consistentIn ns c = true := by
+  have hmem : ∀ x ∈ c, x.holds (Predicate.readIn v ns) = true := fun x hx =>
+    List.all_eq_true.mp hc x hx
+  unfold consistentIn
+  rw [Bool.and_eq_true, Bool.and_eq_true]
+  refine ⟨⟨List.all_eq_true.mpr fun l hl => ?_, literalPinsAgree_iff.mpr ?_⟩,
+    literalBoundsAgree_iff.mpr ?_⟩
+  · have hlv := hmem l hl
+    rw [Literal.holds_readIn] at hlv
+    cases hb : Literal.boundIn ns l with
+    | some b => simpa [hb] using hlv
+    | none =>
+      simp only [hb, Option.getD_none] at hlv ⊢
+      cases hf : c.contains l.flip
+      · rfl
+      · have hfv := hmem l.flip (List.contains_iff_mem.mp hf)
+        rw [Literal.holds_readIn, Literal.boundIn_flip_none hb, Option.getD_none,
+          Literal.holds_flip, hlv] at hfv
+        cases hfv
+  · intro x hx y hy hxs hys loc a b ha hb
+    obtain ⟨s, p⟩ := x
+    obtain ⟨t, q⟩ := y
+    simp only at hxs hys ha hb
+    subst hxs hys
+    obtain ⟨a₀, ha₀, rfl⟩ := Predicate.eq_liftLoc_of_locEquals ha
+    obtain ⟨b₀, hb₀, rfl⟩ := Predicate.eq_liftLoc_of_locEquals hb
+    have hp := hmem _ hx
+    have hq := hmem _ hy
+    rw [Literal.holds_true] at hp hq
+    exact (hv loc).equals ha₀ hb₀ hp hq
+  · intro x hx y hy hxs hys hxl hyl loc m n hm hn
+    obtain ⟨s, p⟩ := x
+    obtain ⟨t, q⟩ := y
+    simp only at hxs hys hxl hyl hm hn
+    subst hxs hys
+    obtain ⟨a₀, ha₀, rfl⟩ := Predicate.eq_liftLoc_of_boundLoc_isLt hm hxl
+    obtain ⟨b₀, hb₀, rfl⟩ := Predicate.eq_liftLoc_of_boundLoc_isLt hn hyl
+    have hp := hmem _ hx
+    have hq := hmem _ hy
+    rw [Literal.holds_true] at hp
+    rw [Literal.holds_false, Bool.not_eq_true'] at hq
+    refine Int.not_le.mp fun hmn => ?_
+    have := (hv loc).below ha₀ hb₀ hmn hp
+    rw [hq] at this
+    exact nomatch this
+
+/-- Whether the literals of `c` make true a bound at `l` that holds below a literal at most `𝑛`. -/
+def boundsImplyIn (c : List Literal) (l : Loc) (n : Int) : Bool :=
+  c.any fun x =>
+    x.1 && x.2.isLt && match x.2.boundLoc with
+      | some (l', m) => decide (l' = l) && decide (m ≤ n)
       | none => false
 
-theorem boundsImplyIn_iff {c : List Predicate} {π : Path} {n : Int} :
-    boundsImplyIn c π n = true ↔
-      ∃ b ∈ c, ∃ m, b.boundPath = some (π, m) ∧ b.isLt = true ∧ m ≤ n := by
+theorem boundsImplyIn_iff {c : List Literal} {l : Loc} {n : Int} :
+    boundsImplyIn c l n = true ↔
+      ∃ b, (true, b) ∈ c ∧ ∃ m, b.boundLoc = some (l, m) ∧ b.isLt = true ∧ m ≤ n := by
   unfold boundsImplyIn
   rw [List.any_eq_true]
   constructor
-  · rintro ⟨b, hb, h⟩
-    rw [Bool.and_eq_true] at h
-    obtain ⟨hlt, h⟩ := h
-    cases hp : b.boundPath with
+  · rintro ⟨⟨s, b⟩, hb, h⟩
+    simp only [Bool.and_eq_true] at h
+    obtain ⟨⟨rfl, hlt⟩, h⟩ := h
+    cases hp : b.boundLoc with
     | none => rw [hp] at h; exact nomatch h
     | some sm =>
         obtain ⟨σ, m⟩ := sm
@@ -1589,226 +2994,230 @@ theorem boundsImplyIn_iff {c : List Predicate} {π : Path} {n : Int} :
         obtain ⟨rfl, hmn⟩ := h
         exact ⟨b, hb, m, hp, hlt, hmn⟩
   · rintro ⟨b, hb, m, hp, hlt, hmn⟩
-    refine ⟨b, hb, ?_⟩
+    refine ⟨(true, b), hb, ?_⟩
     simp [hp, hlt, hmn]
 
-/-- The assignment making true the conjuncts of `c` and each bound at a path that `c`'s bounds
-there imply. Where the `==` atoms of `c` agree at each path, it is the least assignment coherent at
-every path that `c` holds under. -/
-def impliedIn (c : List Predicate) (a : Predicate) : Bool :=
-  c.contains a || (a.isLt && match a.boundPath with
-    | some (π, n) => boundsImplyIn c π n
+/-- The least assignment coherent at every location under which the literals of `c` that hold do:
+it makes true their atoms, and each bound that one of their bounds at the same location implies. -/
+def impliedIn (c : List Literal) (a : Predicate) : Bool :=
+  c.contains (true, a) || (a.isLt && match a.boundLoc with
+    | some (l, n) => boundsImplyIn c l n
     | none => false)
 
-/-- Under an assignment coherent at every path satisfying the conjunction `c`, each atom the implied
-assignment of `c` makes true holds. -/
-theorem holds_of_impliedIn {w : Predicate → Bool} (hw : PathCoherent w) {c : List Predicate}
-    {a : Predicate} (hc : c.all w = true) (ha : impliedIn c a = true) : w a = true := by
-  unfold impliedIn at ha
-  rcases Bool.or_eq_true_iff.mp ha with hmem | himp
-  · exact List.all_eq_true.mp hc a (List.contains_iff_mem.mp hmem)
-  · rw [Bool.and_eq_true] at himp
-    obtain ⟨hlt, himp⟩ := himp
-    cases hp : a.boundPath with
-    | none => rw [hp] at himp; exact nomatch himp
-    | some pn =>
-        obtain ⟨π, n⟩ := pn
-        rw [hp] at himp
-        obtain ⟨b, hb, m, hbp, hblt, hmn⟩ := boundsImplyIn_iff.mp himp
-        obtain ⟨a₀, ha₀, rfl⟩ := Predicate.eq_lift_of_boundPath_isLt hp hlt
-        obtain ⟨b₀, hb₀, rfl⟩ := Predicate.eq_lift_of_boundPath_isLt hbp hblt
-        exact (hw π).below hb₀ ha₀ hmn (List.all_eq_true.mp hc _ hb)
-
-/-- The implied assignment of a conjunction whose `==` atoms agree at each path, read at integers,
-is coherent at every path. -/
-theorem pathCoherent_impliedIn {c : List Predicate} (hc : pinsAgreeIn c = true)
-    (ns : Path → Option Int) : PathCoherent (Predicate.readIn (impliedIn c) ns) := fun π =>
+/-- The implied assignment of a conjunction whose `==` atoms agree is coherent at every location. -/
+theorem locCoherent_impliedIn {c : List Literal} (hc : literalPinsAgree c = true) :
+    LocCoherent (impliedIn c) := fun loc =>
   have hmem : ∀ {x m : Predicate}, x.elemEquals = some m →
-      Predicate.readIn (impliedIn c) ns (x.lift π) = true → x.lift π ∈ c := by
+      impliedIn c (x.liftLoc loc) = true → (true, x.liftLoc loc) ∈ c := by
     intro x m hx h
-    have hbp := (Predicate.lift_of_elemEquals hx π).2
-    unfold Predicate.readIn Predicate.boundIn impliedIn at h
-    simp only [hbp, Option.getD_none, Bool.and_false, Bool.or_false] at h
+    have hbp := (Predicate.liftLoc_of_elemEquals hx loc).2
+    unfold impliedIn at h
+    simp only [hbp, Bool.and_false, Bool.or_false] at h
     exact List.contains_iff_mem.mp h
   { equals := fun hl hl' ha hb =>
-      pinsAgreeIn_iff.mp hc _ (hmem hl ha) _ (hmem hl' hb) π _ _
-        (Predicate.lift_of_elemEquals hl π).1 (Predicate.lift_of_elemEquals hl' π).1
+      literalPinsAgree_iff.mp hc _ (hmem hl ha) _ (hmem hl' hb) rfl rfl loc _ _
+        (Predicate.liftLoc_of_elemEquals hl loc).1 (Predicate.liftLoc_of_elemEquals hl' loc).1
     below := fun {_ _ m n} hm hn hmn ha => by
-      unfold Predicate.readIn at ha ⊢
-      rw [Predicate.boundIn_lift_of_elemBelow hm] at ha
-      rw [Predicate.boundIn_lift_of_elemBelow hn]
-      cases hr : ns π with
-      | some k =>
-          rw [hr] at ha
-          exact decide_eq_true (Int.lt_of_lt_of_le (of_decide_eq_true ha) hmn)
-      | none =>
-          rw [hr] at ha
-          obtain ⟨hap, halt⟩ := Predicate.lift_of_elemBelow hm π
-          obtain ⟨hbp, hblt⟩ := Predicate.lift_of_elemBelow hn π
-          have himp : boundsImplyIn c π n = true := by
-            change impliedIn c _ = true at ha
-            unfold impliedIn at ha
-            rcases Bool.or_eq_true_iff.mp ha with hm' | h
-            · exact boundsImplyIn_iff.mpr ⟨_, List.contains_iff_mem.mp hm', m, hap, halt, hmn⟩
-            · simp only [hap, halt, Bool.true_and] at h
-              obtain ⟨b', hb', k, hk, hklt, hkm⟩ := boundsImplyIn_iff.mp h
-              exact boundsImplyIn_iff.mpr ⟨b', hb', k, hk, hklt, Int.le_trans hkm hmn⟩
-          change impliedIn c _ = true
-          unfold impliedIn
-          simp only [hbp, hblt, himp, Bool.true_and, Bool.or_true] }
+      obtain ⟨hap, halt⟩ := Predicate.liftLoc_of_elemBelow hm loc
+      obtain ⟨hbp, hblt⟩ := Predicate.liftLoc_of_elemBelow hn loc
+      have himp : boundsImplyIn c loc n = true := by
+        unfold impliedIn at ha
+        rcases Bool.or_eq_true_iff.mp ha with hm' | h
+        · exact boundsImplyIn_iff.mpr ⟨_, List.contains_iff_mem.mp hm', m, hap, halt, hmn⟩
+        · simp only [hap, halt, Bool.true_and] at h
+          obtain ⟨b', hb', k, hk, hklt, hkm⟩ := boundsImplyIn_iff.mp h
+          exact boundsImplyIn_iff.mpr ⟨b', hb', k, hk, hklt, Int.le_trans hkm hmn⟩
+      unfold impliedIn
+      simp only [hbp, hblt, himp, Bool.true_and, Bool.or_true] }
 
-/-- Entailment under the reading `ns`: each disjunct of `H` whose `==` atoms agree at each path
-(`pinsAgreeIn`) and whose comparison atoms hold under `ns` implies a disjunct of `D` whose
-comparison atoms hold under `ns`. Each other atom of that disjunct is a conjunct of `H`'s, or a
-bound its bounds at the same path imply. -/
-def entailsIn (ns : Path → Option Int) (H D : List Predicate) : Bool :=
-  ((dnfAll H).filter pinsAgreeIn).all fun h =>
-    !(h.all fun a => (a.boundIn ns).getD true) ||
-      (dnfAll D).any fun d => d.all fun a => (a.boundIn ns).getD (impliedIn h a)
+/-- A consistent conjunction holds under its implied assignment read at `ns`, which is coherent at
+every location. -/
+theorem exists_of_consistentIn {ns : Loc → Option Int} {c : List Literal}
+    (h : consistentIn ns c = true) :
+    LocCoherent (Predicate.readIn (impliedIn c) ns) ∧
+      c.all (Literal.holds (Predicate.readIn (impliedIn c) ns)) = true := by
+  unfold consistentIn at h
+  rw [Bool.and_eq_true, Bool.and_eq_true] at h
+  obtain ⟨⟨hok, hpins⟩, hbounds⟩ := h
+  refine ⟨(locCoherent_impliedIn hpins).readIn ns, List.all_eq_true.mpr fun l hl => ?_⟩
+  have hl' := List.all_eq_true.mp hok l hl
+  rw [Literal.holds_readIn]
+  cases hb : Literal.boundIn ns l with
+  | some b => simpa [hb] using hl'
+  | none =>
+    simp only [hb, Option.getD_none, Bool.not_eq_true'] at hl' ⊢
+    obtain ⟨s, a⟩ := l
+    cases s
+    · -- A literal that fails: its atom is no literal of `c` that holds, nor a bound one implies.
+      have h1 : (true, a) ∉ c := by simpa [Literal.flip] using hl'
+      rw [Literal.holds_false, Bool.not_eq_true']
+      unfold impliedIn
+      rw [show c.contains (true, a) = false by simpa using h1, Bool.false_or]
+      cases hlt : a.isLt
+      · rfl
+      cases hp : a.boundLoc with
+      | none => rfl
+      | some ln =>
+          obtain ⟨loc, n⟩ := ln
+          simp only [Bool.true_and]
+          cases himp : boundsImplyIn c loc n
+          · rfl
+          obtain ⟨b, hbc, m, hbp, hblt, hmn⟩ := boundsImplyIn_iff.mp himp
+          have := literalBoundsAgree_iff.mp hbounds (true, b) hbc (false, a) hl rfl rfl hblt hlt loc
+            m n hbp hp
+          exact absurd hmn (Int.not_le.mpr this)
+    · rw [Literal.holds_true]
+      unfold impliedIn
+      rw [List.contains_iff_mem.mpr hl, Bool.true_or]
 
-theorem entailsIn_iff {ns : Path → Option Int} {H D : List Predicate} :
-    entailsIn ns H D = true ↔ ∀ v, PathCoherent (Predicate.readIn v ns) →
-      Predicate.allHold (Predicate.readIn v ns) H = true →
-      Predicate.allHold (Predicate.readIn v ns) D = true := by
+/-- Entailment under the reading `ns`: each disjunct `h` of `H`'s normal form that is consistent
+meets each clause `k` of `D`'s conjunctive normal form, so `h` with the negation of `k` is not
+consistent. -/
+def entailsIn (ns : Loc → Option Int) (H D : List Predicate) : Bool :=
+  (sdnfAll H).all fun h =>
+    !consistentIn ns h || (cnfAll D).all fun k => !consistentIn ns (h ++ k.map Literal.flip)
+
+theorem entailsIn_iff {ns : Loc → Option Int} {H D : List Predicate} :
+    entailsIn ns H D = true ↔ ∀ v, LocCoherent (Predicate.readIn v ns) →
+      Predicate.allHold (Predicate.classical (Predicate.readIn v ns)) H = true →
+      Predicate.allHold (Predicate.classical (Predicate.readIn v ns)) D = true := by
+  simp only [Predicate.allHold_classical]
   constructor
   · intro h v hcoh hv
-    rw [Predicate.allHold_eq_dnfAll] at hv ⊢
-    obtain ⟨conj, hconj, hcv⟩ := List.any_eq_true.mp hv
-    have hb : (conj.all fun a => (a.boundIn ns).getD true) = true := by
-      refine List.all_eq_true.mpr fun a ha => ?_
-      have := List.all_eq_true.mp hcv a ha
-      simp only [Predicate.readIn] at this
-      cases hba : a.boundIn ns with
-      | none => rfl
-      | some b => simpa [hba] using this
-    have hd := List.all_eq_true.mp h conj
-      (List.mem_filter.mpr ⟨hconj, pinsAgreeIn_of_pathCoherent hcoh hcv⟩)
-    simp only [hb, Bool.not_true, Bool.false_or] at hd
-    obtain ⟨d, hd, hdc⟩ := List.any_eq_true.mp hd
-    refine List.any_eq_true.mpr ⟨d, hd, List.all_eq_true.mpr fun a ha => ?_⟩
-    have had := List.all_eq_true.mp hdc a ha
-    cases hba : a.boundIn ns with
-    | none =>
-        rw [hba] at had
-        exact holds_of_impliedIn hcoh hcv had
-    | some b =>
-        rw [hba] at had
-        simp only [Predicate.readIn, hba]
-        exact had
-  · intro h
-    refine List.all_eq_true.mpr fun conj hmem => ?_
-    obtain ⟨hconj, hpins⟩ := List.mem_filter.mp hmem
-    cases hb : (conj.all fun a => (a.boundIn ns).getD true)
+    rw [all_truth_eq_sdnfAll] at hv
+    rw [all_truth_eq_cnfAll]
+    obtain ⟨c, hc, hcv⟩ := List.any_eq_true.mp hv
+    have hd := List.all_eq_true.mp h c hc
+    rw [consistentIn_of_holds hcoh hcv, Bool.not_true, Bool.false_or] at hd
+    refine List.all_eq_true.mpr fun k hk => ?_
+    have hk' := List.all_eq_true.mp hd k hk
+    -- `c` with the negation of `k` is not consistent, so it does not hold: a literal of `k` does.
+    cases hany : k.any (Literal.holds (Predicate.readIn v ns))
+    · exfalso
+      have hall : (c ++ k.map Literal.flip).all (Literal.holds (Predicate.readIn v ns)) = true := by
+        rw [List.all_append, hcv, Bool.true_and, List.all_map]
+        refine List.all_eq_true.mpr fun l hl => ?_
+        have hf := List.any_eq_false.mp hany l hl
+        simp only [Function.comp_def, Literal.holds_flip]
+        simpa using hf
+      rw [consistentIn_of_holds hcoh hall] at hk'
+      exact nomatch hk'
     · rfl
-    · simp only [Bool.not_true, Bool.false_or]
-      -- The least assignment coherent at every path that `conj` holds under satisfies `H`, so it
-      -- satisfies `D`.
-      have hv : Predicate.allHold (Predicate.readIn (impliedIn conj) ns) H = true := by
-        rw [Predicate.allHold_eq_dnfAll]
-        refine List.any_eq_true.mpr ⟨conj, hconj, List.all_eq_true.mpr fun a ha => ?_⟩
-        have := List.all_eq_true.mp hb a ha
-        simp only [Predicate.readIn]
-        cases hba : a.boundIn ns with
-        | none =>
-            change impliedIn conj a = true
-            unfold impliedIn
-            rw [List.contains_iff_mem.mpr ha, Bool.true_or]
-        | some b => simpa [hba] using this
-      have hD := h _ (pathCoherent_impliedIn hpins ns) hv
-      rw [Predicate.allHold_eq_dnfAll] at hD
-      obtain ⟨d, hd, hdv⟩ := List.any_eq_true.mp hD
-      exact List.any_eq_true.mpr ⟨d, hd, hdv⟩
+  · intro h
+    refine List.all_eq_true.mpr fun c hc => ?_
+    cases hcon : consistentIn ns c
+    · rfl
+    rw [Bool.not_true, Bool.false_or]
+    refine List.all_eq_true.mpr fun k hk => ?_
+    cases hck : consistentIn ns (c ++ k.map Literal.flip)
+    · rfl
+    exfalso
+    obtain ⟨hcoh, hall⟩ := exists_of_consistentIn hck
+    rw [List.all_append, Bool.and_eq_true] at hall
+    obtain ⟨hcv, hkv⟩ := hall
+    have hD := h _ hcoh (by rw [all_truth_eq_sdnfAll]; exact List.any_eq_true.mpr ⟨c, hc, hcv⟩)
+    rw [all_truth_eq_cnfAll] at hD
+    obtain ⟨l, hl, hlv⟩ := List.any_eq_true.mp (List.all_eq_true.mp hD k hk)
+    have := List.all_eq_true.mp hkv l.flip (List.mem_map_of_mem hl)
+    rw [Literal.holds_flip, hlv] at this
+    exact nomatch this
 
-/-- The atoms of two sets' normal forms. -/
-def pathAtoms (H D : List Predicate) : List Predicate := (dnfAll H).flatten ++ (dnfAll D).flatten
+/-- Whether `H` and `D` hold at the same assignments coherent at every location, `not` read as
+negation and every other atom as itself: `entailsIn` both ways, with no location bound. -/
+def classicalEquiv (H D : List Predicate) : Bool :=
+  entailsIn (fun _ => none) H D && entailsIn (fun _ => none) D H
 
-/-- The paths the comparison atoms of `atoms` read. -/
-def boundPaths (atoms : List Predicate) : List Path :=
-  atoms.filterMap fun a => a.boundPath.map (·.1)
+/-- The atoms of two sets. -/
+def pathAtoms (H D : List Predicate) : List Predicate :=
+  H.flatMap Predicate.atoms ++ D.flatMap Predicate.atoms
 
-/-- The literals the comparison atoms of `atoms` compare the value at `π` with. -/
-def pathThresholds (atoms : List Predicate) (π : Path) : List Int :=
-  atoms.filterMap fun a => match a.boundPath with
-    | some (σ, n) => if σ = π then some n else none
+/-- The locations the comparison atoms of `atoms` read. -/
+def boundLocs (atoms : List Predicate) : List Loc :=
+  atoms.filterMap fun a => a.boundLoc.map (·.1)
+
+/-- The literals the comparison atoms of `atoms` compare the value at `l` with. -/
+def locThresholds (atoms : List Predicate) (l : Loc) : List Int :=
+  atoms.filterMap fun a => match a.boundLoc with
+    | some (l', n) => if l' = l then some n else none
     | none => none
 
-/-- The readings to try at `π`: an integer for each way one can fall among the literals `ts`, and
-no integer where `π` is not among the paths `R` that must have one. -/
-def pathOptions (R : List Path) (ts : List Int) (π : Path) : List (Option Int) :=
-  (candidates ts).map some ++ (if π ∈ R then [] else [none])
+/-- The readings to try at `l`: an integer for each way one can fall among the literals `ts`, and
+no integer where `l` is not among the locations `R` that must have one. -/
+def locOptions (R : List Loc) (ts : List Int) (l : Loc) : List (Option Int) :=
+  (candidates ts).map some ++ (if l ∈ R then [] else [none])
 
-/-- Every reading that takes one of the listed options at each listed path, and the integer 0 at
-every other path. -/
-def assignments : List (Path × List (Option Int)) → List (Path → Option Int)
+/-- Every reading that takes one of the listed options at each listed location, and the integer 0
+at every other location. -/
+def assignments : List (Loc × List (Option Int)) → List (Loc → Option Int)
   | [] => [fun _ => some 0]
-  | (π, os) :: rest =>
-      (assignments rest).flatMap fun f => os.map fun o => fun σ => if σ = π then o else f σ
+  | (l, os) :: rest =>
+      (assignments rest).flatMap fun f => os.map fun o => fun l' => if l' = l then o else f l'
 
-theorem exists_assignment (g : Path → Option Int) (rel : Path → Option Int → Option Int → Prop) :
-    (L : List (Path × List (Option Int))) → (∀ e ∈ L, ∃ o ∈ e.2, rel e.1 (g e.1) o) →
+theorem exists_assignment (g : Loc → Option Int) (rel : Loc → Option Int → Option Int → Prop) :
+    (L : List (Loc × List (Option Int))) → (∀ e ∈ L, ∃ o ∈ e.2, rel e.1 (g e.1) o) →
       ∃ f ∈ assignments L, ∀ e ∈ L, rel e.1 (g e.1) (f e.1)
   | [], _ => ⟨_, List.mem_singleton_self _, fun _ he => absurd he List.not_mem_nil⟩
-  | (π, os) :: rest, h => by
+  | (l, os) :: rest, h => by
       obtain ⟨f0, hf0, hrest⟩ :=
         exists_assignment g rel rest fun e he => h e (List.mem_cons_of_mem _ he)
-      obtain ⟨o, ho, hrel⟩ := h (π, os) (List.mem_cons_self ..)
-      refine ⟨fun σ => if σ = π then o else f0 σ,
+      obtain ⟨o, ho, hrel⟩ := h (l, os) (List.mem_cons_self ..)
+      refine ⟨fun l' => if l' = l then o else f0 l',
         List.mem_flatMap.mpr ⟨f0, hf0, List.mem_map.mpr ⟨o, ho, rfl⟩⟩, ?_⟩
       intro e he
-      by_cases hπ : e.1 = π
-      · simp only [hπ, if_true]
+      by_cases hl : e.1 = l
+      · simp only [hl, if_true]
         exact hrel
-      · simp only [hπ, if_false]
+      · simp only [hl, if_false]
         rcases List.mem_cons.mp he with rfl | he
-        · exact absurd rfl hπ
+        · exact absurd rfl hl
         · exact hrest e he
 
-theorem assignments_isSome {σ : Path} :
-    (L : List (Path × List (Option Int))) → (∀ e ∈ L, e.1 = σ → ∀ o ∈ e.2, o.isSome) →
-      ∀ f ∈ assignments L, (f σ).isSome
+theorem assignments_isSome {l' : Loc} :
+    (L : List (Loc × List (Option Int))) → (∀ e ∈ L, e.1 = l' → ∀ o ∈ e.2, o.isSome) →
+      ∀ f ∈ assignments L, (f l').isSome
   | [], _, f, hf => by
       rw [assignments, List.mem_singleton] at hf
       subst hf
       rfl
-  | (π, os) :: rest, h, f, hf => by
+  | (l, os) :: rest, h, f, hf => by
       obtain ⟨f0, hf0, hf⟩ := List.mem_flatMap.mp hf
       obtain ⟨o, ho, rfl⟩ := List.mem_map.mp hf
-      by_cases hσ : σ = π
-      · simp only [hσ, if_true]
-        exact h (π, os) (List.mem_cons_self ..) hσ.symm o ho
-      · simp only [hσ, if_false]
+      by_cases hl' : l' = l
+      · simp only [hl', if_true]
+        exact h (l, os) (List.mem_cons_self ..) hl'.symm o ho
+      · simp only [hl', if_false]
         exact assignments_isSome rest (fun e he => h e (List.mem_cons_of_mem _ he)) f0 hf0
 
-/-- The readings `pathBoundEntails` tries: an option at each path a comparison atom reads. Each path
-and each of its literals is listed once, so the readings number the product over the paths read of
-twice their distinct literals, plus one. -/
-def pathAssignments (R : List Path) (H D : List Predicate) : List (Path → Option Int) :=
-  assignments ((boundPaths (pathAtoms H D)).eraseDups.map fun π =>
-    (π, pathOptions R (pathThresholds (pathAtoms H D) π).eraseDups π))
+/-- The readings `locBoundEntails` tries: an option at each location a comparison atom reads. Each
+location and each of its literals is listed once, so the readings number the product over the
+locations read of twice their distinct literals, plus one. -/
+def locAssignments (R : List Loc) (H D : List Predicate) : List (Loc → Option Int) :=
+  assignments ((boundLocs (pathAtoms H D)).eraseDups.map fun l =>
+    (l, locOptions R (locThresholds (pathAtoms H D) l).eraseDups l))
 
-/-- Decide `PathBoundEntails`: entailment under each reading `pathAssignments` lists. -/
-def pathBoundEntails (R : List Path) (H D : List Predicate) : Bool :=
-  (pathAssignments R H D).all fun ns => entailsIn ns H D
+/-- Decide `LocBoundEntails`: entailment under each reading `locAssignments` lists. -/
+def locBoundEntails (R : List Loc) (H D : List Predicate) : Bool :=
+  (locAssignments R H D).all fun ns => entailsIn ns H D
 
-theorem pathBoundEntails_iff {R : List Path} {H D : List Predicate} :
-    pathBoundEntails R H D = true ↔ PathBoundEntails R H D := by
+theorem locBoundEntails_iff {R : List Loc} {H D : List Predicate} :
+    locBoundEntails R H D = true ↔ LocBoundEntails R H D := by
   constructor
   · intro h v ns hcoh hR hH
-    -- A listed reading falls among each path's literals as `ns` does, so it reads every atom of
+    -- A listed reading falls among each location's literals as `ns` does, so it reads every atom of
     -- the two sets alike.
-    let rel : Path → Option Int → Option Int → Prop :=
-      fun π o o' => ∀ n ∈ pathThresholds (pathAtoms H D) π, agreeAt n o o'
-    have hex : ∀ e ∈ (boundPaths (pathAtoms H D)).eraseDups.map (fun π =>
-        (π, pathOptions R (pathThresholds (pathAtoms H D) π).eraseDups π)),
+    let rel : Loc → Option Int → Option Int → Prop :=
+      fun l o o' => ∀ n ∈ locThresholds (pathAtoms H D) l, agreeAt n o o'
+    have hex : ∀ e ∈ (boundLocs (pathAtoms H D)).eraseDups.map (fun l =>
+        (l, locOptions R (locThresholds (pathAtoms H D) l).eraseDups l)),
         ∃ o ∈ e.2, rel e.1 (ns e.1) o := by
       intro e he
-      obtain ⟨π, _, rfl⟩ := List.mem_map.mp he
-      cases hm : ns π with
+      obtain ⟨l, _, rfl⟩ := List.mem_map.mp he
+      cases hm : ns l with
       | none =>
-          have hπ : π ∉ R := fun hπ => by simpa [hm] using hR π hπ
-          refine ⟨none, by simp [pathOptions, hπ], fun n _ => ⟨rfl, fun _ _ h => by cases h⟩⟩
+          have hl : l ∉ R := fun hl => by simpa [hm] using hR l hl
+          refine ⟨none, by simp [locOptions, hl], fun n _ => ⟨rfl, fun _ _ h => by cases h⟩⟩
       | some m =>
-          obtain ⟨c, hc, hct⟩ := exists_candidate m (pathThresholds (pathAtoms H D) π).eraseDups
+          obtain ⟨c, hc, hct⟩ := exists_candidate m (locThresholds (pathAtoms H D) l).eraseDups
           refine ⟨some c, List.mem_append_left _ (List.mem_map.mpr ⟨c, hc, rfl⟩), ?_⟩
           intro n hn
           refine ⟨rfl, fun m' c' hm' hc' => ?_⟩
@@ -1816,15 +3225,15 @@ theorem pathBoundEntails_iff {R : List Path} {H D : List Predicate} :
           cases hc'
           exact hct n (List.mem_eraseDups.mpr hn)
     obtain ⟨f, hf, hagree⟩ := exists_assignment ns rel _ hex
-    have hcongr : ∀ X, (∀ a ∈ (dnfAll X).flatten, a ∈ pathAtoms H D) →
-        ∀ a ∈ (dnfAll X).flatten, a.boundIn ns = a.boundIn f := by
+    have hcongr : ∀ X : List Predicate, (∀ a ∈ X.flatMap Predicate.atoms, a ∈ pathAtoms H D) →
+        ∀ a ∈ X.flatMap Predicate.atoms, a.boundIn ns = a.boundIn f := by
       intro X hX a ha
-      refine Predicate.boundIn_congr a fun π n hb => ?_
-      have hπ : π ∈ (boundPaths (pathAtoms H D)).eraseDups :=
+      refine Predicate.boundIn_congr a fun l n hb => ?_
+      have hl : l ∈ (boundLocs (pathAtoms H D)).eraseDups :=
         List.mem_eraseDups.mpr (List.mem_filterMap.mpr ⟨a, hX a ha, by simp [hb]⟩)
-      have hn : n ∈ pathThresholds (pathAtoms H D) π :=
+      have hn : n ∈ locThresholds (pathAtoms H D) l :=
         List.mem_filterMap.mpr ⟨a, hX a ha, by simp [hb]⟩
-      exact hagree (π, _) (List.mem_map.mpr ⟨π, hπ, rfl⟩) n hn
+      exact hagree (l, _) (List.mem_map.mpr ⟨l, hl, rfl⟩) n hn
     -- The listed reading is taken over `ns`'s own, which keeps it coherent.
     have hHf := allHold_readIn_congr (Predicate.readIn v ns) H
       (hcongr H fun a ha => List.mem_append_left _ ha)
@@ -1836,17 +3245,17 @@ theorem pathBoundEntails_iff {R : List Path} {H D : List Predicate} :
     exact entailsIn_iff.mp (List.all_eq_true.mp h f hf) _ (hcoh.readIn f) hH
   · intro h
     refine List.all_eq_true.mpr fun f hf => entailsIn_iff.mpr fun v hc hH => h v f hc ?_ hH
-    intro π hπ
-    refine assignments_isSome _ (fun e he hσ o ho => ?_) f hf
-    obtain ⟨σ, _, rfl⟩ := List.mem_map.mp he
-    simp only at hσ
-    subst hσ
-    simp only [pathOptions, hπ, if_true, List.append_nil] at ho
+    intro l hl
+    refine assignments_isSome _ (fun e he hl' o ho => ?_) f hf
+    obtain ⟨l', _, rfl⟩ := List.mem_map.mp he
+    simp only at hl'
+    subst hl'
+    simp only [locOptions, hl, if_true, List.append_nil] at ho
     obtain ⟨c, _, rfl⟩ := List.mem_map.mp ho
     rfl
 
-instance (R : List Path) (H D : List Predicate) : Decidable (PathBoundEntails R H D) :=
-  decidable_of_iff _ pathBoundEntails_iff
+instance (R : List Loc) (H D : List Predicate) : Decidable (LocBoundEntails R H D) :=
+  decidable_of_iff _ locBoundEntails_iff
 
 /-! ## Forgetting what reads a dropped path
 

@@ -674,6 +674,10 @@ pub(super) fn map_coalesce_err(err: CoalesceError, ctx_label: &str) -> InferErro
             "a witness reference escaped its binder: {details} (a \
              `WitnessRef` denotes \"whichever domain\", so outside its sum it denotes nothing)"
         )),
+        CoalesceError::OpenDependentTuple { details, .. } => InferError::Unsupported(format!(
+            "an open tuple whose positions read earlier ones: {details} (an open tuple's \
+             positions read no other position)"
+        )),
         CoalesceError::KindConflict { details, .. } => InferError::Unsupported(format!(
             "one function was required to be both a compute function ⇒ and a data collection ⤇: \
              {details} (the two kinds are incomparable, so no function is both)"
