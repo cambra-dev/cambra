@@ -247,10 +247,12 @@ and `Temporal`.
 
 #### Two effects in one statement
 
-**[Tentative]** In a sequential context, a statement contains at most one sub-expression of these
+**[Tentative]** In a sequential context, a statement holds no two unordered sub-expressions of these
 kinds: a write to a `Mut`, a call to a function that causes `AffectWorld`, and a call to a function
-that requires `ObserveWorld`. Suppose `f` and `g` both write `&total`, or both call out. Then
-`h(f(x), g(x))` is an error. Write the two calls as separate statements.
+that requires `ObserveWorld`. The constructs in the next paragraph order them. Suppose `f` and `g`
+both write `&total`, or both call out. Then `f(g(x))` is allowed: `f` waits for its argument, so `g`
+runs first. `h(f(x), g(x))` is an error, because nothing orders the two sibling calls. Write sibling
+calls as separate statements.
 
 Within a statement, four constructs order sub-expressions that have effects: short-circuit `and`,
 short-circuit `or`, conditional expressions, and a call, which waits for each argument that causes
@@ -1238,8 +1240,8 @@ is lost.
   [8.5 Ordering and concurrency](chl-spec.md#85-ordering-and-concurrency): program start is not an
   event. In a sequential context, juxtaposed statements run in written order. In a concurrent
   context, they run concurrently. A module's top level is concurrent. A sequential context also
-  orders effects that share no data. Within a statement, at most one sub-expression has an effect
-  that a sequential context orders.
+  orders effects that share no data. Within a statement, a construct must order any two effects that
+  a sequential context orders.
 - [Inputs from outside the program](chl-spec.md#inputs-from-outside-the-program): a reading requires
   `Temporal`. So the top-level `t = time::now()` example is an error.
 - [Output outside the program](chl-spec.md#output-outside-the-program) and
