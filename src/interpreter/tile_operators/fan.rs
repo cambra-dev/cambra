@@ -1450,8 +1450,32 @@ pub struct SelectField {
     base: OperatorBase,
     /// The product whose field this selects.
     input: Arc<dyn TileOperator>,
-    /// The field's name — `_0`, `_1`, … for a tuple.
-    name: SmolStr,
+    /// The field's name — `_0`, `_1`, … for a tuple — and, for a projection path, each nested
+    /// field's after it. Every field but the last is itself a record of tiles.
+    path: Vec<SmolStr>,
+}
+
+/// The tilings a selection along `path` passes through: `tiling`, then each selected field's in
+/// turn, one more than the path has keys.
+fn tilings_along(tiling: &Tiling, path: &[SmolStr]) -> Vec<Tiling> {
+    let mut tilings = vec![tiling.clone()];
+    for name in path {
+        let field = select_field_tiling(tilings.last().expect("starts with the input"), name);
+        tilings.push(field);
+    }
+    tilings
+}
+
+/// [`guard_at_field`] along `path`: a guard of the last field's tiling restated at `tiling`, the
+/// innermost field first.
+fn guard_along(tiling: &Tiling, path: &[SmolStr], guard: TileGuard) -> TileGuard {
+    match path {
+        [] => guard,
+        [name, rest @ ..] => {
+            let field = select_field_tiling(tiling, name);
+            guard_at_field(tiling, name, guard_along(&field, rest, guard))
+        }
+    }
 }
 
 /// Restate a selector's release at field `name` in the product `tiling`.
@@ -1511,7 +1535,7 @@ fn guard_at_field(tiling: &Tiling, name: &str, guard: TileGuard) -> TileGuard {
 }
 
 /// Replace the record at a chain's deepest values with its `name` field, keeping the levels.
-fn select_field_tiling(tiling: &Tiling, name: &str) -> Tiling {
+pub(crate) fn select_field_tiling(tiling: &Tiling, name: &str) -> Tiling {
     match tiling {
         Tiling::DataFunction { domain, codomain } => Tiling::DataFunction {
             domain: domain.clone(),
@@ -1537,12 +1561,30 @@ impl SelectField {
     ///
     /// Panics unless `input`'s deepest values are a `Tiling::Record` holding `name`.
     pub fn new(input: Arc<dyn TileOperator>, name: impl Into<SmolStr>) -> Self {
-        let name = name.into();
-        let tiling = select_field_tiling(input.tiling(), &name);
+        Self::path(input, vec![name.into()])
+    }
+
+    /// Select along `path`, a field and the fields nested in it, in one operator.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `path` is non-empty, every field but the last is a record, and a path of
+    /// more than one key selects beneath keys: a product's pull would name the field's part at
+    /// every step.
+    pub fn path(input: Arc<dyn TileOperator>, path: Vec<SmolStr>) -> Self {
+        assert!(!path.is_empty(), "SelectField selects at least one field");
+        assert!(
+            path.len() == 1 || input.tiling().is_data_function(),
+            "a SelectField path selects beneath keys, got {}",
+            input.tiling()
+        );
+        let tiling = tilings_along(input.tiling(), &path)
+            .pop()
+            .expect("one tiling per key and the input's");
         Self {
             base: OperatorBase::new(tiling),
             input,
-            name,
+            path,
         }
     }
 }
@@ -1563,15 +1605,19 @@ impl TileOperator for SelectField {
         // A stream of records is pulled at the projection, and a record of values at the part of
         // the selected field the projection names, whose regions are the selected field's part of
         // the record's.
-        let consumer = match self.input.tiling().is_data_function() {
-            true => crate::interpreter::notifications::selecting_field_beneath_keys(
-                self.name.clone(),
-                consumer,
-            ),
-            false => {
-                crate::interpreter::notifications::selecting_field(self.name.clone(), consumer)
-            }
-        };
+        // Along a path, each field's wrapper restates the one before it, so the first key's is
+        // outermost.
+        let tilings = tilings_along(self.input.tiling(), &self.path);
+        let mut consumer = consumer;
+        for (name, tiling) in self.path.iter().zip(&tilings).rev() {
+            consumer = match tiling.is_data_function() {
+                true => crate::interpreter::notifications::selecting_field_beneath_keys(
+                    name.clone(),
+                    consumer,
+                ),
+                false => crate::interpreter::notifications::selecting_field(name.clone(), consumer),
+            };
+        }
         // An intent may only widen on its way upstream, so the input is asked for all of
         // it. [`guard_at_field`] narrows, which is sound for a release and not here.
         let input_tiling = self.input.tiling();
@@ -1588,7 +1634,8 @@ impl TileOperator for SelectField {
                 cx,
             ),
             input: input_producer,
-            name: self.name.clone(),
+            path: self.path.clone(),
+            tilings,
         })
     }
 
@@ -1596,7 +1643,7 @@ impl TileOperator for SelectField {
     /// application reports for the same projection.
     fn result_correlation(&self) -> Option<Vec<TilePathStep>> {
         let mut correlation = self.input.result_correlation()?;
-        correlation.push(TilePathStep::Record(self.name.clone()));
+        correlation.extend(self.path.iter().cloned().map(TilePathStep::Record));
         Some(correlation)
     }
 }
@@ -1615,7 +1662,26 @@ struct SelectFieldProducer {
     dropped_rows: DroppedRows,
     base: ProducerBase,
     input: Box<dyn TileProducer>,
-    name: SmolStr,
+    path: Vec<SmolStr>,
+    /// The input's tiling and each selected field's after it ([`tilings_along`]).
+    tilings: Vec<Tiling>,
+}
+
+impl SelectFieldProducer {
+    /// A selector of the one field `name` over `input`, for a test that builds the producer by
+    /// hand.
+    #[cfg(test)]
+    fn unsubscribed(base: ProducerBase, input: Box<dyn TileProducer>, name: SmolStr) -> Self {
+        let path = vec![name];
+        let tilings = tilings_along(input.tiling(), &path);
+        Self {
+            dropped_rows: Default::default(),
+            base,
+            input,
+            path,
+            tilings,
+        }
+    }
 }
 
 impl TileProducer for SelectFieldProducer {
@@ -1647,40 +1713,43 @@ impl TileProducer for SelectFieldProducer {
         let input_guard = match self.input.tiling().is_data_function() {
             true => projection.guard(self.input.tiling()),
             false => {
-                Projection::of_field(&self.name, projection.clone()).guard(self.input.tiling())
+                let [name] = self.path.as_slice() else {
+                    unreachable!("a SelectField path selects beneath keys")
+                };
+                Projection::of_field(name, projection.clone()).guard(self.input.tiling())
             }
         };
         let mut tile = self.input.get(input_guard);
-        // A row holding no cell of this field gave that cell back to this reader's release
-        // (`Tile::Record`'s `absent`), and the field is the whole value here, so the row
-        // leaves with it. The record gathers its other fields' cells along.
-        let missing = match tile.deepest_values() {
-            Tile::Record { absent, .. } => absent.get(&self.name).cloned(),
-            _ => None,
-        };
-        if let Some(missing) = missing {
-            let rows = tile.deepest_values().rows();
-            let level = CurryLevel::innermost_of(self.input.tiling())
-                .expect("only a record beneath a level holds no cell at a row");
-            tile.values_at_mut(level).retain_keys(
-                &(0..rows)
-                    .map(|row| !missing.contains(row))
-                    .collect::<Vec<bool>>(),
-            );
+        for (name, tiling) in self.path.iter().zip(&self.tilings) {
+            // A row holding no cell of this field gave that cell back to this reader's release
+            // (`Tile::Record`'s `absent`), and the field is the whole value here, so the row
+            // leaves with it. The record gathers its other fields' cells along.
+            let missing = match tile.deepest_values() {
+                Tile::Record { absent, .. } => absent.get(name).cloned(),
+                _ => None,
+            };
+            if let Some(missing) = missing {
+                let rows = tile.deepest_values().rows();
+                let level = CurryLevel::innermost_of(tiling)
+                    .expect("only a record beneath a level holds no cell at a row");
+                tile.values_at_mut(level).retain_keys(
+                    &(0..rows)
+                        .map(|row| !missing.contains(row))
+                        .collect::<Vec<bool>>(),
+                );
+            }
+            // The record stands at the chain's deepest values, so the field takes its place and
+            // every level above it is left where it was.
+            let slot = tile.deepest_values_mut();
+            let Tile::Record { mut fields, .. } =
+                std::mem::replace(slot, Tile::record(HashMap::new()))
+            else {
+                panic!("SelectField({name}) expected a record tile");
+            };
+            *slot = fields.remove(name).unwrap_or_else(|| {
+                panic!("SelectField({name}) over a record tile with no such field")
+            });
         }
-        // The record stands at the chain's deepest values, so the field takes its place and
-        // every level above it is left where it was.
-        let slot = tile.deepest_values_mut();
-        let Tile::Record { mut fields, .. } = std::mem::replace(slot, Tile::record(HashMap::new()))
-        else {
-            panic!("SelectField({}) expected a record tile", self.name);
-        };
-        *slot = fields.remove(&self.name).unwrap_or_else(|| {
-            panic!(
-                "SelectField({}) over a record tile with no such field",
-                self.name
-            )
-        });
         // Rows already deleted by the input never reach this consumer. Release those
         // rows upstream in the input record's coordinates.
         let dropped = tile.deleted_keys_guard();
@@ -1688,7 +1757,7 @@ impl TileProducer for SelectFieldProducer {
         if let Some(dropped) = dropped {
             #[cfg(debug_assertions)]
             self.base.authorize_release(&dropped);
-            let at_field = guard_at_field(self.input.tiling(), &self.name, dropped);
+            let at_field = guard_along(self.input.tiling(), &self.path, dropped);
             self.dropped_rows.remember(at_field);
         }
         // A row is complete for this field once the field's value is, where the input states a
@@ -1700,12 +1769,16 @@ impl TileProducer for SelectFieldProducer {
     }
 
     fn obsolete_guard(&self) -> TileGuard {
-        crate::interpreter::tiling::onto_record_field(
-            self.input.obsolete_guard(),
-            self.input.tiling().levels(),
-            &self.name,
-            self.tiling(),
-        )
+        let mut guard = self.input.obsolete_guard();
+        for (i, name) in self.path.iter().enumerate() {
+            guard = crate::interpreter::tiling::onto_record_field(
+                guard,
+                self.tilings[i].levels(),
+                name,
+                &self.tilings[i + 1],
+            );
+        }
+        guard
     }
 
     fn forward_release(&self, guard: TileGuard) {
@@ -1715,7 +1788,7 @@ impl TileProducer for SelectFieldProducer {
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
         self.dropped_rows.release_to(&*self.input);
-        let released = guard_at_field(self.input.tiling(), &self.name, obsolete_guard);
+        let released = guard_along(self.input.tiling(), &self.path, obsolete_guard);
         self.input.release(released);
     }
 }
@@ -1759,6 +1832,67 @@ mod tests {
     };
     use crate::interpreter::{BaseType, ColumnValue, Extent, Value, validate_tile};
     use bit_set::BitSet;
+
+    /// `D ⤇ {a: {b: Int, c: (E ⤇ Int)}, d: (E ⤇ Int)}`: records of tiles beneath one level.
+    fn nested_records() -> Tiling {
+        let ints = || Tiling::cells(Extent::Base(BaseType::Int));
+        let collection = || Tiling::data_function(Extent::Base(BaseType::UInt), ints());
+        Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::Record(HashMap::from([
+                (
+                    "a".into(),
+                    Tiling::Record(HashMap::from([
+                        ("b".into(), ints()),
+                        ("c".into(), collection()),
+                    ])),
+                ),
+                ("d".into(), collection()),
+            ])),
+        )
+    }
+
+    /// A path's tilings are the input's and each selected field's, and the last is what the
+    /// single selections reach one after the other.
+    #[test]
+    fn a_path_passes_through_each_selected_field() {
+        let input = nested_records();
+        let path: Vec<SmolStr> = vec!["a".into(), "b".into()];
+        let tilings = tilings_along(&input, &path);
+        assert_eq!(tilings.len(), 3);
+        let a = select_field_tiling(&input, "a");
+        assert_eq!(tilings[1], a);
+        assert_eq!(tilings[2], select_field_tiling(&a, "b"));
+        assert_eq!(
+            tilings[2],
+            Tiling::data_function(
+                Extent::Base(BaseType::UInt),
+                Tiling::cells(Extent::Base(BaseType::Int))
+            )
+        );
+    }
+
+    /// A release of the path's field restates at the input as the single selections restate
+    /// it one after the other, the innermost first: a key's release stays a key's, and a
+    /// release of every key releases the input whole.
+    #[test]
+    fn a_path_restates_a_release_field_by_field() {
+        let input = nested_records();
+        let path: Vec<SmolStr> = vec!["a".into(), "b".into()];
+        let a = select_field_tiling(&input, "a");
+        let output = select_field_tiling(&a, "b");
+        let one_key = TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(1))));
+        let nested = |guard: TileGuard| guard_at_field(&input, "a", guard_at_field(&a, "b", guard));
+        assert_eq!(
+            guard_along(&input, &path, one_key.clone()),
+            nested(one_key.clone())
+        );
+        assert_eq!(
+            guard_along(&input, &path, output.universal_guard()),
+            nested(output.universal_guard())
+        );
+        assert!(guard_along(&input, &path, output.universal_guard()).is_universal());
+    }
 
     /// A row an arm deletes leaves the matched pairs, so a later one-field read of it consults
     /// every arm rather than the one whose field it reads.
@@ -2414,12 +2548,11 @@ mod tests {
             input_tiling.clone(),
         );
         let output_tiling = select_field_tiling(&input_tiling, "a");
-        let producer = SelectFieldProducer {
-            dropped_rows: Default::default(),
-            base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &output_tiling),
-            input: Box::new(spy),
-            name: "a".into(),
-        };
+        let producer = SelectFieldProducer::unsubscribed(
+            ProducerBase::unowned(SelectFieldProducer::alloc_id(), &output_tiling),
+            Box::new(spy),
+            "a".into(),
+        );
         let rows = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
             0,
         ))));
@@ -2521,12 +2654,11 @@ mod tests {
             Tile::record(HashMap::from([("xs".into(), filtered_collection())])),
             input_tiling.clone(),
         );
-        let mut producer = SelectFieldProducer {
-            dropped_rows: Default::default(),
-            base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
-            input: Box::new(spy),
-            name: "xs".into(),
-        };
+        let mut producer = SelectFieldProducer::unsubscribed(
+            ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
+            Box::new(spy),
+            "xs".into(),
+        );
         producer.read_in_pipeline(producer.tiling().universal_guard());
         assert!(
             log.read()
@@ -2583,12 +2715,11 @@ mod tests {
             Predicate::False,
             BitSet::new(),
         );
-        let mut producer = SelectFieldProducer {
-            dropped_rows: Default::default(),
-            base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
-            input: Box::new(TestTileProducer::new(input, input_tiling.clone())),
-            name: "a".into(),
-        };
+        let mut producer = SelectFieldProducer::unsubscribed(
+            ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
+            Box::new(TestTileProducer::new(input, input_tiling.clone())),
+            "a".into(),
+        );
         let out = producer.read_in_pipeline(producer.tiling().universal_guard());
         let Tile::DataFunction {
             domain, codomain, ..
@@ -2635,12 +2766,11 @@ mod tests {
             )
         };
         let (input, cell) = ScriptedProducer::new(part(earlier, 0), input_tiling.clone());
-        let mut producer = SelectFieldProducer {
-            dropped_rows: Default::default(),
-            base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
-            input: Box::new(input),
-            name: "a".into(),
-        };
+        let mut producer = SelectFieldProducer::unsubscribed(
+            ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
+            Box::new(input),
+            "a".into(),
+        );
         let mut stated = || {
             let out = producer.read_in_pipeline(producer.tiling().universal_guard());
             assert!(validate_tile(&out), "{out:?}");
@@ -4212,12 +4342,11 @@ mod projection_tests {
         );
         let (input, pulled, _) = ProjectionSpy::new(rows, in_tiling.clone());
         (
-            SelectFieldProducer {
-                dropped_rows: Default::default(),
-                base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &ints()),
-                input: Box::new(input),
-                name: SmolStr::new("amount"),
-            },
+            SelectFieldProducer::unsubscribed(
+                ProducerBase::unowned(SelectFieldProducer::alloc_id(), &ints()),
+                Box::new(input),
+                SmolStr::new("amount"),
+            ),
             pulled,
         )
     }
@@ -4263,12 +4392,11 @@ mod projection_tests {
             ]));
             let (input, pulled, _) = ProjectionSpy::new(product, product_tiling.clone());
             (
-                SelectFieldProducer {
-                    dropped_rows: Default::default(),
-                    base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &ints()),
-                    input: Box::new(input),
-                    name: SmolStr::new("a"),
-                },
+                SelectFieldProducer::unsubscribed(
+                    ProducerBase::unowned(SelectFieldProducer::alloc_id(), &ints()),
+                    Box::new(input),
+                    SmolStr::new("a"),
+                ),
                 pulled,
             )
         };

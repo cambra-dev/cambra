@@ -2953,17 +2953,17 @@ fn convert_impl_inner(
             ctx.level(),
         ),
 
-        // A projection path selects each of its keys in turn.
         TypedExprNode::Proj(ProjKey::Path(keys)) => {
             let input = expect_input(input, &format!("Proj({})", ProjKey::Path(keys.clone())))?;
-            keys.iter().try_fold(input, |within, key| {
-                let name = match key {
+            let names: Vec<SmolStr> = keys
+                .iter()
+                .map(|key| match key {
                     ProjKey::Index(n) => tuple_field(*n),
                     ProjKey::Field(name) => name.runtime_key(),
                     ProjKey::Path(_) => unreachable!("a projection path holds single keys"),
-                };
-                proj_named_field(within, &name, ctx.level())
-            })
+                })
+                .collect();
+            proj_path(input, &names, ctx.level())
         }
 
         TypedExprNode::Var(name) => {
@@ -5987,6 +5987,35 @@ fn proj_named_field(
         Arc::new(Constant::new(fn_value, fn_extent)),
         level,
     )))
+}
+
+/// Project `input` along `names`, a projection path. Beneath keys, the leading fields that are
+/// tiles of their own ([`selects_a_tile`]) are one [`SelectField`] along them. Each field after
+/// those is a field of a record stored as a column, and the `RecordField` application selects it.
+fn proj_path(
+    input: Arc<dyn TileOperator>,
+    names: &[SmolStr],
+    level: CurryLevel,
+) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    let mut tiles = 0;
+    if input.tiling().is_data_function() {
+        let mut tiling = input.tiling().clone();
+        for name in names {
+            if !selects_a_tile(&tiling, name) {
+                break;
+            }
+            tiling = crate::interpreter::tile_operators::select_field_tiling(&tiling, name);
+            tiles += 1;
+        }
+    }
+    let (along, rest) = names.split_at(tiles);
+    let selected: Arc<dyn TileOperator> = match along {
+        [] => input,
+        along => Arc::new(SelectField::path(input, along.to_vec())),
+    };
+    rest.iter().try_fold(selected, |within, name| {
+        proj_named_field(within, name, level)
+    })
 }
 
 /// Apply a built-in binary operation to `input`.

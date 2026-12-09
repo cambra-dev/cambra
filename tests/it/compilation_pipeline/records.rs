@@ -740,3 +740,40 @@ fn a_source_opens_collection_fields(#[case] code: &str, #[case] expected: Vec<i6
     };
     assert_eq!(*codomain, Tile::Scalar(ColumnValue::Ints(expected)));
 }
+
+/// A projection path through records that hold collections, `r.a.zs`, is one `SelectField` along
+/// both fields: each is a tile of its own beneath the rows' keys
+/// (`src/ccl/design/optimization.md`, "Adjacent projections merge into a path").
+#[test]
+fn a_path_through_records_holding_collections_is_one_select_field() {
+    use cambra::interpreter::Consumer;
+    use cambra::interpreter::operator_graph::GraphNode;
+    let rows = "rows = [(a=(b=1, zs=[1, 2]), d=[5]), (a=(b=2, zs=[3, 4]), d=[6])]";
+    let sums = "[sum(r.a.zs) for r in rows]";
+    check_sink(
+        &format!("{rows}\nout = test_sink()\nout << {sums}\n"),
+        "[(): [3, 7]]",
+    );
+    let program = LoadedProgram::test(format!("{rows}\n{sums}"));
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let compiled = compile_program(&mut GlobalContext::default(), &program, consumer)
+        .unwrap_or_render(&program);
+    let selections = compiled
+        .operator_graph
+        .nodes()
+        .iter()
+        .filter(|node| {
+            matches!(
+                node,
+                GraphNode::Operator {
+                    kind: "SelectField",
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        selections, 1,
+        "`r.a.zs` selects both fields in one operator"
+    );
+}

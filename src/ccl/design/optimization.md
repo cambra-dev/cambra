@@ -756,7 +756,9 @@ its input in its codomain, which the path would read by another binder. A projec
 store, a name a `let` binds to a `Transact`, heads a store read, `__hist ≫ .𝑘`, which op-conversion
 recognizes by those two elements of the chain. A type that reads a chain position through a path, as
 `unbox`'s witness does, reads the path's keys applied in turn (`ccl_utils::reduce_application`), so
-both spellings normalize to one term. Op-conversion selects the path's keys in turn.
+both spellings normalize to one term. Beneath keys, the path's leading fields that are tiles of
+their own are one `SelectField` along them. Each field after those is a field of a record stored as
+a column, and the `RecordField` application selects it.
 
 ---
 
