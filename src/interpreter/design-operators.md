@@ -2609,7 +2609,9 @@ counting seeds, changelog entries and decided positions as `TileProducer::state_
 enclosing position. Over `for y in [1, …, 𝑛]` nested in 5 enclosing positions, the stores and the
 fan-outs over them hold the same number of values at 𝑛 of 5, 10 and 20
 (`a_long_inner_loop_holds_the_same_store_state_at_any_length`); without the per-row slot's release
-the fan-outs hold four more per inner position. Retention is O(keys) plus the slowest reader's lag,
+the fan-outs hold four more per inner position. While the rows run, every publication leaves a
+nested store holding the same number of values at any row length
+(`a_per_row_current_slot_bounds_a_running_store_at_every_publication`). Retention is O(keys) plus the slowest reader's lag,
 independent of how many positions have run and of how many rows.
 
 A commit store reclaims the same way. The `TransactDriver` releases through the last change strictly
