@@ -100,3 +100,199 @@ xs[int_to_uint(5)]! == 2
         "Type mismatch for this call: expected {UInt where _ < 3}, found {UInt where 5 == _}",
     )
 }
+
+#[test]
+fn deferred_checked_lookup_at_an_unannotated_collection_parameter() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def lookup(c, k):
+                c[k]
+            out = test_sink()
+            out << (lookup([1, 2], int_to_uint(1)) == Option::some(2))
+        "#},
+        "[(): true]",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_does_not_pin_a_later_write() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            xs := [1]
+            old = xs[int_to_uint(0)]
+            xs := [2]
+            out = test_sink()
+            out << old.unwrap_or(0) + xs[int_to_uint(0)].unwrap_or(0)
+        "#},
+        "[(): 3]",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_into_an_abstract_map() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def lookup(m: Map(Int, Int)):
+                m[1]
+            out = test_sink()
+            out << (lookup(box(map([1: 10]))) == Option::some(10))
+        "#},
+        "[(): true]",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_rejects_a_wider_record_key() {
+    check_compile_error(
+        indoc! {r#"
+            m = map([(x=1, y=2): 10])
+            m[(x=1, y=2, z=3)]
+        "#},
+        "No Equatable instance",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_into_an_abstract_list() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def lookup(xs: List(Int)):
+                xs[int_to_uint(1)]
+            out = test_sink()
+            out << (lookup(box([1, 2])) == Option::some(2))
+        "#},
+        "[(): true]",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_into_an_abstract_record_keyed_map() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def lookup(m: Map({x: Int, y: Int}, Int)):
+                m[(x=1, y=2)]
+            out = test_sink()
+            out << (lookup(box(map([(x=1, y=2): 10]))) == Option::some(10))
+        "#},
+        "[(): true]",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_rejects_a_wider_abstract_map_key() {
+    check_compile_error(
+        indoc! {r#"
+            def lookup(m: Map({x: Int, y: Int}, Int)):
+                m[(x=1, y=2, z=3)]
+            lookup(box(map([(x=1, y=2): 10])))
+        "#},
+        "No Equatable instance",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_into_a_bounded_map_parameter() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def lookup(m <: Map(Int, Int)):
+                m[1]
+            out = test_sink()
+            out << (lookup(box(map([1: 10]))) == Option::some(10))
+        "#},
+        "[(): true]",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_through_a_nominal_instance() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            type Wrapped = List(Int)
+            instance Indexable(Wrapped):
+                Entries = List(Int)
+                def entries(c):
+                    c.extract()
+            out = test_sink()
+            w = Wrapped::new(box([4, 5]))
+            out << (w[int_to_uint(1)] == Option::some(5))
+        "#},
+        "[(): true]",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_into_same_carrier_alternatives() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def lookup(c: Bool):
+                m = box(map([(x=1): 10])) if c else box(map([(x=2): 20]))
+                m[(x=1)]
+            out = test_sink()
+            out << (lookup(True) == Option::some(10))
+        "#},
+        "[(): true]",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_does_not_join_alternative_key_shapes() {
+    check_compile_error(
+        indoc! {r#"
+            def lookup(c: Bool):
+                m = box(map([(x=1): 10])) if c else box(map([(x=1, y=2): 20]))
+                m[(x=1)]
+            lookup(True)
+        "#},
+        "No Equatable instance",
+    );
+}
+
+/// An arbitrary Collection does not promise that its positions can be compared to a key.
+#[test]
+fn deferred_checked_lookup_requires_comparable_positions() {
+    check_compile_error(
+        indoc! {r#"
+            def lookup(c: Collection(Int)):
+                c[int_to_uint(0)]
+            lookup(box([1, 2]))
+        "#},
+        "checked lookup key",
+    );
+}
+
+/// The positions of concatenated collections are disjoint tagged unions, not comparable keys.
+#[test]
+fn deferred_checked_lookup_rejects_concatenated_collections() {
+    check_compile_error(
+        indoc! {r#"
+            c = [1, 2] ++ [3, 4]
+            c[int_to_uint(0)]
+        "#},
+        "No Equatable instance",
+    );
+}
+
+/// A proven lookup can still return a collection without constructing Option(Collection).
+#[test]
+fn proven_lookup_can_return_a_collection() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            xss = [[1, 2], [3, 4]]
+            out = test_sink()
+            out << xss[int_to_uint(1)]![int_to_uint(0)]!
+        "#},
+        "[(): 3]",
+    );
+}
+
+/// The general optional lookup currently has to satisfy Option's payload requirement.
+#[test]
+fn a_checked_lookup_with_collection_values_requires_payload_equality() {
+    check_compile_error(
+        indoc! {r#"
+            xss = [[1, 2], [3, 4]]
+            xss[int_to_uint(1)]
+        "#},
+        "No Equatable instance",
+    );
+}

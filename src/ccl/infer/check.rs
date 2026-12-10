@@ -267,6 +267,39 @@ impl CheckCtx {
                 trait_.name()
             )
         }
+        if trait_.reads_lookup_key() {
+            let [collection, key] = operand_types else {
+                unreachable!("lookup key comparison has two operands")
+            };
+            let Some(mut carriers) = crate::ccl::infer::solver::traits::lookup_comparison_carriers(
+                &mut self.solver,
+                collection,
+            ) else {
+                if collection.is_unresolved_variable() {
+                    return Ok(None);
+                }
+                let located = self.raise(InferError::NoTraitInstance {
+                    trait_: "Equatable".to_string(),
+                    position: 1,
+                    found: Box::new((*collection).clone()),
+                    accepted: Vec::new(),
+                    at: at(),
+                });
+                self.errors.push(located);
+                return Ok(None);
+            };
+            let equatable = self.instances.std_trait(StdTrait::Equatable);
+            while let Some(carrier) = carriers.next(&mut self.solver) {
+                self.require_trait_now(
+                    equatable.clone(),
+                    _operator_node_id,
+                    &[*key, &carrier],
+                    None,
+                    at,
+                )?;
+            }
+            return Ok(None);
+        }
         // A nominal type compares by value where the program declares the instance.
         if trait_.is_structural()
             && let [one, other] = operand_types

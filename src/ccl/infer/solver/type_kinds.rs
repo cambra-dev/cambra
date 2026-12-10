@@ -111,19 +111,17 @@ impl Query<'_> {
 
     pub(super) fn carrier(&mut self, kind: &TypeKind) -> Carrier {
         let mut carrier = Carrier::Empty;
-        let result =
-            visit_conjunctions(vec![Test::admission(kind)], &mut Vec::new(), &mut |tests| {
-                match self.common_carrier(tests) {
-                    Carrier::Empty => {}
-                    Carrier::Uniform(ty) => match &carrier {
-                        Carrier::Empty => carrier = Carrier::Uniform(ty),
-                        Carrier::Uniform(held) if held.same_with_witnesses(&ty) => {}
-                        _ => return ControlFlow::Break(()),
-                    },
-                    Carrier::Undetermined => return ControlFlow::Break(()),
-                }
-                ControlFlow::Continue(())
-            });
+        let result = self.visit_carriers(kind, &mut |ty| {
+            if undecided_type(&ty) {
+                return ControlFlow::Break(());
+            }
+            match &carrier {
+                Carrier::Empty => carrier = Carrier::Uniform(ty),
+                Carrier::Uniform(held) if held.same_with_witnesses(&ty) => {}
+                _ => return ControlFlow::Break(()),
+            }
+            ControlFlow::Continue(())
+        });
         match result {
             ControlFlow::Break(()) => Carrier::Undetermined,
             ControlFlow::Continue(()) => carrier,
@@ -136,6 +134,55 @@ impl Query<'_> {
         let carrier = self.carrier(kind);
         self.witness_carriers.truncate(outer);
         carrier
+    }
+
+    /// The carriers that a comparison must support. A carrier can still read a type parameter
+    /// because the comparison requirement is itself checked in that parameter's scope.
+    pub(super) fn comparison_choices_in(
+        &mut self,
+        kind: &TypeKind,
+        witnesses: &[Witness],
+    ) -> Option<Vec<Type>> {
+        let outer = self.witness_carriers.len();
+        self.enter_witnesses(witnesses);
+        let mut carriers: Vec<Type> = Vec::new();
+        let result = self.visit_carriers(kind, &mut |ty| {
+            if !carriers.iter().any(|held| held.same_with_witnesses(&ty)) {
+                carriers.push(ty);
+            }
+            ControlFlow::Continue(())
+        });
+        self.witness_carriers.truncate(outer);
+        result.is_continue().then_some(carriers)
+    }
+
+    fn visit_carriers(
+        &mut self,
+        kind: &TypeKind,
+        visit: &mut impl FnMut(Type) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        visit_conjunctions(vec![Test::admission(kind)], &mut Vec::new(), &mut |tests| {
+            if let Some(members) = finite_candidates(tests) {
+                for ty in members {
+                    if self.accepts(ty, tests) != Some(false) {
+                        visit(self.comparison_carrier(ty))?;
+                    }
+                }
+                return ControlFlow::Continue(());
+            }
+            if has_range_bound(tests) {
+                return if self.range_lengths(tests).0.is_empty() {
+                    ControlFlow::Continue(())
+                } else {
+                    visit(Type::Base(BaseType::UInt))
+                };
+            }
+            match self.fixed_carrier(tests) {
+                Carrier::Empty => ControlFlow::Continue(()),
+                Carrier::Uniform(ty) => visit(ty),
+                Carrier::Undetermined => ControlFlow::Break(()),
+            }
+        })
     }
 
     fn enter_witnesses(&mut self, witnesses: &[Witness]) -> bool {
@@ -257,37 +304,9 @@ impl Query<'_> {
             .map(|_| true)
     }
 
-    fn common_carrier(&mut self, tests: &[Test<'_>]) -> Carrier {
-        if let Some(members) = finite_candidates(tests) {
-            let mut found = Carrier::Empty;
-            for ty in members {
-                if self.accepts(ty, tests) == Some(false) {
-                    continue;
-                }
-                let carrier = self.comparison_carrier(ty);
-                match &found {
-                    Carrier::Empty if !undecided_type(&carrier) => {
-                        found = Carrier::Uniform(carrier)
-                    }
-                    Carrier::Uniform(held) if held.same_with_witnesses(&carrier) => {}
-                    _ => return Carrier::Undetermined,
-                }
-            }
-            return found;
-        }
-        if has_range_bound(tests) {
-            let (lengths, _) = self.range_lengths(tests);
-            return if lengths.is_empty() {
-                Carrier::Empty
-            } else {
-                Carrier::Uniform(Type::Base(BaseType::UInt))
-            };
-        }
-        self.fixed_carrier(tests)
-    }
-
     fn fixed_carrier(&mut self, tests: &[Test<'_>]) -> Carrier {
         let mut held: Option<Type> = None;
+        let mut symbolic = None;
         for test in tests.iter().filter(|test| test.positive) {
             let ty = match test.kind {
                 TypeKind::RefinementsOf(bound) | TypeKind::SameCarrierAs(bound) => {
@@ -300,6 +319,7 @@ impl Query<'_> {
                 _ => continue,
             };
             if undecided_type(&ty) {
+                symbolic.get_or_insert(ty);
                 continue;
             }
             if let Some(old) = &held
@@ -319,7 +339,8 @@ impl Query<'_> {
         {
             return Carrier::Empty;
         }
-        held.map_or(Carrier::Undetermined, Carrier::Uniform)
+        held.or(symbolic)
+            .map_or(Carrier::Undetermined, Carrier::Uniform)
     }
 
     fn same_carrier(&mut self, a: &Type, b: &Type) -> Option<bool> {
