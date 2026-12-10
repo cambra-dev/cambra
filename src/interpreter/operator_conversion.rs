@@ -1837,12 +1837,17 @@ the compilation declined outlives it here"
     fn sum_domain_extent(
         &self,
         domain: &Type,
-        kinds: &HashMap<crate::ccl::WitnessId, crate::ccl::TypeKind>,
+        witnesses: &[crate::ccl::Witness],
         ty: &Type,
     ) -> Result<Extent, ConversionError> {
         match domain.peel_refinements() {
-            Type::WitnessRef(w) => match kinds.get(w) {
-                Some(kind) => self.witness_domain_extent(kind, ty),
+            Type::WitnessRef(w) => match witnesses.iter().position(|candidate| candidate.id() == w)
+            {
+                Some(index) => self.witness_domain_extent(
+                    &witnesses[index].type_kind(),
+                    &witnesses[..index],
+                    ty,
+                ),
                 None => Err(ConversionError::TypeError(format!(
                     "a sum's domain names a witness its binders do not: {ty}; this is a \
                      compiler bug"
@@ -1851,14 +1856,17 @@ the compilation declined outlives it here"
             Type::Tuple(ts) => Ok(Extent::record(
                 ts.iter()
                     .enumerate()
-                    .map(|(i, t)| Ok((tuple_field(i), self.sum_domain_extent(t, kinds, ty)?)))
+                    .map(|(i, t)| Ok((tuple_field(i), self.sum_domain_extent(t, witnesses, ty)?)))
                     .collect::<Result<HashMap<_, _>, ConversionError>>()?,
             )),
             Type::Record(named) => Ok(Extent::record(
                 named
                     .iter()
                     .map(|(name, t)| {
-                        Ok((name.runtime_key(), self.sum_domain_extent(t, kinds, ty)?))
+                        Ok((
+                            name.runtime_key(),
+                            self.sum_domain_extent(t, witnesses, ty)?,
+                        ))
                     })
                     .collect::<Result<HashMap<_, _>, ConversionError>>()?,
             )),
@@ -1880,71 +1888,18 @@ the compilation declined outlives it here"
     fn witness_domain_extent(
         &self,
         kind: &crate::ccl::TypeKind,
+        witnesses: &[crate::ccl::Witness],
         ty: &Type,
     ) -> Result<Extent, ConversionError> {
-        match kind {
-            // `SubtypesOf(𝐾)`'s members are key types refined by membership, so `𝐾` bounds
-            // every one of them — the description a store already gives its own map cell
-            // (`map_extent`).
-            crate::ccl::TypeKind::SubtypesOf(key) => self.extent_of(key),
-            // Every member is a dense prefix of the naturals, so a key is a `UInt` and the
-            // length is the value's. `Type::Txn` converts the same way for the same reason:
-            // its positions are minted at runtime.
-            crate::ccl::TypeKind::UIntRanges => Ok(Extent::Base(BaseType::UInt)),
-            crate::ccl::TypeKind::Family { .. } => unreachable!(
-                "a family's kind is a family parameter's, and no witness ranges over it"
-            ),
-            // Naming the candidates says which domains are possible and still not which one
-            // this value is, so the bound is over their keys as above. Candidates disagreeing
-            // on that have no common key type to bound.
-            crate::ccl::TypeKind::Enumerated(ds) => {
-                let mut bound: Option<Extent> = None;
-                for d in ds {
-                    let keys = self.candidate_key_extent(d)?;
-                    match &bound {
-                        None => bound = Some(keys),
-                        Some(held) if *held == keys => {}
-                        Some(held) => {
-                            return Err(ConversionError::Unsupported(format!(
-                                "a sum over candidates whose keys have no common type \
-                                 ({held} and {keys}) has no domain bound: {ty}"
-                            )));
-                        }
-                    }
-                }
-                bound.ok_or_else(|| {
-                    ConversionError::TypeError(format!(
-                        "a sum's witness names no candidate at all: {ty}; this is a compiler \
-                         bug — `Type::sum_over` rejects an empty candidate list"
-                    ))
-                })
-            }
-            // The universe bounds nothing, so a `Collection(𝑇)` reaching here has no key type
-            // to describe its domain with.
-            crate::ccl::TypeKind::Type => Err(ConversionError::Unsupported(format!(
-                "a collection over an opaque domain ({ty}) has no extent: its witness ranges \
-                 over every type, so nothing bounds its keys"
+        use crate::ccl::infer::solver::{constrain::kind_carrier, type_kinds::Carrier};
+        match kind_carrier(kind, witnesses) {
+            Carrier::Uniform(carrier) => self.extent_of(&carrier),
+            Carrier::Empty => Err(ConversionError::TypeError(format!(
+                "a sum has no admitted domain: {ty}"
             ))),
-        }
-    }
-
-    /// The extent of a candidate domain's **keys**, as against the key set the candidate is.
-    ///
-    /// A candidate is a domain — a set of keys — and [`Self::extent_of`] converts it as one.
-    /// What bounds a witness the value carries is the type a key has, so a range converts to
-    /// `UInt` rather than to the range: which range this value is, is the value's to say.
-    fn candidate_key_extent(&self, candidate: &Type) -> Result<Extent, ConversionError> {
-        // A generalized parameter's keys are its bound's ([`Self::extent_in`]), refined or not.
-        if let Some(bound) = candidate
-            .peel_refinements()
-            .generalized_param()
-            .and_then(|p| p.bound.as_ref())
-        {
-            return self.candidate_key_extent(bound);
-        }
-        match candidate.peel_refinements() {
-            Type::UIntRange(_) => Ok(Extent::Base(BaseType::UInt)),
-            other => self.extent_of(other),
+            Carrier::Undetermined => Err(ConversionError::Unsupported(format!(
+                "the domain kind {kind} supplies no common key carrier for {ty}"
+            ))),
         }
     }
 
@@ -2036,17 +1991,10 @@ the compilation declined outlives it here"
                 domain,
                 codomain,
                 ..
-            } if ty.witness_kind().is_some() => {
-                let kinds: HashMap<crate::ccl::WitnessId, crate::ccl::TypeKind> = fun_kind
-                    .witnesses()
-                    .iter()
-                    .map(|w| (*w.id(), w.type_kind()))
-                    .collect();
-                Ok(Extent::Function {
-                    domain: Box::new(self.sum_domain_extent(domain, &kinds, ty)?),
-                    codomain: Box::new(self.extent_in(codomain, tuples)?),
-                })
-            }
+            } if ty.witness_kind().is_some() => Ok(Extent::Function {
+                domain: Box::new(self.sum_domain_extent(domain, fun_kind.witnesses(), ty)?),
+                codomain: Box::new(self.extent_in(codomain, tuples)?),
+            }),
             Type::Fun {
                 domain: a,
                 codomain: b,
@@ -2093,14 +2041,19 @@ the compilation declined outlives it here"
             // A witness projected through its sum: the bound its kind gives, which the sum's
             // own term carries in its type (`src/ccl/design/collections.md`, "A projection
             // at runtime").
-            Type::WitnessProjection(p) => match p.witness() {
-                Some(witness) => self.witness_domain_extent(&witness.type_kind(), ty),
-                None => Err(ConversionError::TypeError(format!(
-                    "a witness projection through a term binding no witness at its position: \
-                     {ty}; this is a compiler bug — erasure rewrites the projection of a \
-                     collection whose witness it removes"
-                ))),
-            },
+            Type::WitnessProjection(p) => {
+                if let Some(witnesses) = p.term.ty.peel_refinements().sum()
+                    && let Some(witness) = witnesses.get(p.position)
+                {
+                    self.witness_domain_extent(&witness.type_kind(), &witnesses[..p.position], ty)
+                } else {
+                    Err(ConversionError::TypeError(format!(
+                        "a witness projection through a term binding no witness at its position: \
+                        {ty}; this is a compiler bug — erasure rewrites the projection of a \
+                        collection whose witness it removes"
+                    )))
+                }
+            }
             other => Err(ConversionError::TypeError(format!(
                 "Cannot convert CCL type {other:?} to an interpreter extent; \
                  this is a compiler bug — type inference should have resolved \

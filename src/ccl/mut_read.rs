@@ -1019,7 +1019,7 @@ fn holds_sum(ty: &Type) -> bool {
 
 /// `ty` as a value of it is seen outside the scope of the binders `out_of_scope` reports: a
 /// collection whose domain a refinement reading one narrows is a collection over some subset
-/// of the domain's base, `Σ (𝐷 : SubtypesOf(base)). 𝐷 ⤇ 𝑉`, and a fact about a value reading one
+/// of the domain's base, `Σ (𝐷 : RefinementsOf(base)). 𝐷 ⤇ 𝑉`, and a fact about a value reading one
 /// is dropped.
 fn hidden(ty: &Type, out_of_scope: &dyn Fn(&Name) -> bool) -> Type {
     let reads = |r: &crate::ccl::Refinement| {
@@ -1045,7 +1045,7 @@ fn hidden(ty: &Type, out_of_scope: &dyn Fn(&Name) -> bool) -> Type {
             };
             let base = Type::refined(hidden(base, out_of_scope), kept(rs));
             Type::sum_over(
-                crate::ccl::ty::TypeKind::SubtypesOf(Box::new(base)),
+                crate::ccl::ty::TypeKind::RefinementsOf(Box::new(base)),
                 binder.clone(),
                 hidden(codomain, out_of_scope),
             )

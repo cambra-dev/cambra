@@ -4,135 +4,151 @@ import CclFormal.SubtypingIsTransitive
 import CclFormal.SubtypeCheckDecidesSubtyping
 
 /-!
-# What a Σ binder ranges over, and the order on it
+# Type classifiers
 
-`ccl::ty::TypeKind` is a **type of types**: it classifies them, and says nothing about what
-they are used for. Four constructors, differing only in **how each states which types it
-classifies** — candidates name their members one by one, `uintRanges` and `everyType` state a
-property of theirs and name none, and `subtypesOf` names them by a type.
-
-A Σ's witness is the one kind-carrying position in the grammar, and a Σ's witness is a data
-function's domain, so every type a kind classifies *here* happens to be a domain. That is a
-fact about the position, not part of the notion, and reading it into the kind inverts the
-Σ rule: the Σ is a property of the function rather than of its domain, which is precisely why
-the kind premise is drawn unswapped where the domain's is swapped.
-
-The order is containment (`constrain.rs :: constrain_type_kinds`), and it is the premise of
-the Σ rule. Two facts about it are proved here: containment transports membership
-([`Admits.mono`]) — the sense in which it really orders the classifiers rather than merely
-being reflexive and transitive — and it is transitive ([`ContainedIn.trans`]), which is what
-lets a chain of Σ edges compose.
-
-Membership is decided where a position materializes, once its type is a type
-(`constrain.rs :: admits_resolved`). On a resolved type that check is a decision, and
-[`admitsCheck`] is its image here: [`admitsCheck_iff_admits`] proves it decides exactly
-[`Admits`].
-
-A kind is **not** a `Ty`, and the direction matters: a kind admits many types and a type is
-admitted by many kinds, so there is no "kind of a type" to read off. What a type determines
-is the least kind containing it, the singleton candidate list.
+A kind classifies types. Containment preserves membership. The order gives the kind premise
+of the Σ rule. Union and intersection give the least upper and greatest lower bounds.
 -/
 
 namespace CclFormal
 
-/-- Mirror of `ccl::ty::TypeKind`.
+private def carrierTagLE : FieldKey → FieldKey → Bool
+  | .idx a, .idx b => decide (a ≤ b)
+  | .idx _, .name _ => true
+  | .name _, .idx _ => false
+  | .name a, .name b => decide (a ≤ b)
 
-`candidates` is `Enumerated` under the name the Rust docs use for its contents, since
-"enumerated" says how the set is written and the proofs are about its members. -/
-inductive TypeKind where
-  /-- Finitely many types, named one by one. -/
-  | candidates (ds : List Ty)
-  /-- Every `uintRange` — a dense prefix, which is the kind a `List`'s domain has. Not a
-  candidate list (there is one range per length) and not the down-set of a large range
-  (that would admit sparse subsets). -/
+mutual
+  def comparisonCarrier : Ty → Ty
+    | .refined t _ => comparisonCarrier t
+    | .uintRange _ => .base .uint
+    | .tuple ts => .tuple (carrierSequence ts)
+    | .openTuple ts => .openTuple (carrierSequence ts)
+    | .record fs => .record ((carrierFields fs).mergeSort fun a b => decide (a.1 ≤ b.1))
+    | .variant ts => .variant ((carrierTags ts).mergeSort fun a b => carrierTagLE a.1 b.1)
+    | .fn _ kind d c => .fn none kind (comparisonCarrier d) (comparisonCarrier c)
+    | t => t
+  termination_by t => sizeOf t
+  decreasing_by all_goals (simp_wf <;> omega)
+
+  def carrierSequence : List Ty → List Ty
+    | [] => []
+    | t :: ts => comparisonCarrier t :: carrierSequence ts
+  termination_by ts => sizeOf ts
+  decreasing_by all_goals (simp_wf <;> omega)
+
+  def carrierFields : List (String × Ty) → List (String × Ty)
+    | [] => []
+    | (name, t) :: ts => (name, comparisonCarrier t) :: carrierFields ts
+  termination_by ts => sizeOf ts
+  decreasing_by all_goals (simp_wf <;> omega)
+
+  def carrierTags : List (FieldKey × Ty) → List (FieldKey × Ty)
+    | [] => []
+    | (tag, t) :: ts => (tag, comparisonCarrier t) :: carrierTags ts
+  termination_by ts => sizeOf ts
+  decreasing_by all_goals (simp_wf <;> omega)
+end
+
+/-- Membership in `RefinementsOf(k)` requires subtyping and equality of carriers. -/
+def RefinementMember (k d : Ty) : Prop :=
+  Subtyping d k ∧ comparisonCarrier d = comparisonCarrier k
+
+/-- Whether a resolved candidate is admitted. -/
+def refinementMemberCheck (k d : Ty) : Bool :=
+  subtypeCheck d k && (comparisonCarrier d == comparisonCarrier k)
+
+theorem refinementMemberCheck_iff (k d : Ty) :
+    refinementMemberCheck k d = true ↔ RefinementMember k d := by
+  simp only [refinementMemberCheck, Bool.and_eq_true, RefinementMember,
+    subtypeCheck_iff_subtyping]
+  change (_ ∧ Ty.beq _ _ = true) ↔ _
+  rw [Ty.beq_iff]
+
+theorem refinementMember_refl {k : Ty} (hk : k.WellFormed) : RefinementMember k k :=
+  ⟨Subtyping.refl k hk, rfl⟩
+
+theorem refinementMember_trans {a b c : Ty}
+    (ha : a.WellFormed) (hb : b.WellFormed) (hc : c.WellFormed)
+    (hab : RefinementMember b a) (hbc : RefinementMember c b) : RefinementMember c a :=
+  ⟨subtyping_trans ha hb hc hab.1 hbc.1, hab.2.trans hbc.2⟩
+
+/-- Containment of two refinement kinds is the refinement-preserving edge of their bounds. -/
+theorem refinementKind_containment {a b : Ty} (ha : a.WellFormed) (hb : b.WellFormed) :
+    (∀ d, d.WellFormed → RefinementMember a d → RefinementMember b d) ↔
+      RefinementMember b a := by
+  constructor
+  · intro h
+    exact h a ha (refinementMember_refl ha)
+  · intro h d hd had
+    exact refinementMember_trans hd ha hb had h
+
+inductive TypeKind (payload : Type := Ty) where
+  | candidates (ds : List payload)
   | uintRanges
-  /-- Every type below a given one — what a `Map(K, V)`'s witness is summed over. -/
-  | subtypesOf (k : Ty)
-  /-- Every type — what a `Collection(V)`'s witness is summed over. The top of the *kind*
-  order; it says nothing about values. -/
+  | subtypesOf (bound : payload)
+  | refinementsOf (bound : payload)
+  | sameCarrierAs (bound : payload)
   | everyType
+  | union (a b : TypeKind payload)
+  | intersection (a b : TypeKind payload)
 deriving Repr, DecidableEq
 
-/-- A kind is well-formed when the types it names are. Needed wherever the order appeals to
-subtyping, which is reflexive and transitive only over well-formed types. -/
-inductive TypeKind.WellFormed : TypeKind → Prop where
-  | candidates {ds} : (∀ d ∈ ds, Ty.WellFormed d) → TypeKind.WellFormed (.candidates ds)
-  | uintRanges : TypeKind.WellFormed .uintRanges
-  | subtypesOf {k} : Ty.WellFormed k → TypeKind.WellFormed (.subtypesOf k)
-  | everyType : TypeKind.WellFormed .everyType
+def TypeKind.mapTypes (f : α → β) : TypeKind α → TypeKind β
+  | .candidates ds => .candidates (ds.map f)
+  | .uintRanges => .uintRanges
+  | .subtypesOf bound => .subtypesOf (f bound)
+  | .refinementsOf bound => .refinementsOf (f bound)
+  | .sameCarrierAs bound => .sameCarrierAs (f bound)
+  | .everyType => .everyType
+  | .union a b => .union (a.mapTypes f) (b.mapTypes f)
+  | .intersection a b => .intersection (a.mapTypes f) (b.mapTypes f)
 
-/-- Does `k` classify `d`? One constructor per type kind, because how each states which types
-it classifies is what the question turns on (`constrain.rs :: admits`).
+theorem TypeKind.mapTypes_compose (kind : TypeKind α) (f : α → β) (g : β → γ) :
+    (kind.mapTypes f).mapTypes g = kind.mapTypes (g ∘ f) := by
+  induction kind <;> simp [mapTypes, List.map_map, *]
 
-Membership in a candidate list is **equality**, not subtyping: the list names its members,
-so being one of them is identity. At a Σ's witness that reading is also the one the position
-requires, since a data domain is invariant and a refined range is therefore a different
-candidate from the range it refines. Membership in a `subtypesOf` bound is subtyping. -/
 inductive Admits : TypeKind → Ty → Prop where
   | everyType {d} : Admits .everyType d
   | uintRanges {n} : Admits .uintRanges (.uintRange n)
   | subtypesOf {k d} : Subtyping d k → Admits (.subtypesOf k) d
+  | refinementsOf {k d} : RefinementMember k d → Admits (.refinementsOf k) d
+  | sameCarrierAs {k d} : comparisonCarrier d = comparisonCarrier k → Admits (.sameCarrierAs k) d
   | candidates {ds d} : d ∈ ds → Admits (.candidates ds) d
+  | unionLeft {a b d} : Admits a d → Admits (.union a b) d
+  | unionRight {a b d} : Admits b d → Admits (.union a b) d
+  | intersection {a b d} : Admits a d → Admits b d → Admits (.intersection a b) d
 
-/-- The **kind premise** of the Σ rule: every type `sub` admits is admitted by `sup`.
+def ContainedIn (a b : TypeKind) : Prop :=
+  ∀ d, Admits a d → Admits b d
 
-One constructor per arm of `constrain_type_kinds`. No variance and no case per kind pair:
-containment orders the classifiers, and what differs between the four is only how each states
-which types it classifies.
+theorem Admits.mono {a b : TypeKind} {d : Ty} (h : ContainedIn a b) (ha : Admits a d) :
+    Admits b d :=
+  h d ha
 
-`everyType` and `candidates` overlap on `ContainedIn (.candidates ds) .everyType`, which both
-derive. That is two derivations of one fact rather than an ambiguity — unlike `Subtyping`,
-whose constructors pin both sides' heads and so are disjoint. -/
-inductive ContainedIn : TypeKind → TypeKind → Prop where
-  /-- The universe admits every type, so nothing is left to ask. -/
-  | everyType {sub} : ContainedIn sub .everyType
-  /-- Candidates are members, so containment is membership, once per member. -/
-  | candidates {ds sup} : (∀ d ∈ ds, Admits sup d) → ContainedIn (.candidates ds) sup
-  /-- **Two bounds are ordered by their bounds.** Every type below `a` is below `b`
-  exactly when `a <: b`, which is one ordinary covariant edge. -/
-  | subtypesOf {a b} : Subtyping a b → ContainedIn (.subtypesOf a) (.subtypesOf b)
-  | uintRanges : ContainedIn .uintRanges .uintRanges
+theorem ContainedIn.refl (a : TypeKind) : ContainedIn a a :=
+  fun _ h => h
 
-/-- Containment **transports membership**: this is the sense in which the order really orders
-the classifiers, rather than being a relation that happens to be reflexive and transitive.
+theorem ContainedIn.trans {a b c : TypeKind} (hab : ContainedIn a b) (hbc : ContainedIn b c) :
+    ContainedIn a c :=
+  fun d h => hbc d (hab d h)
 
-Every naming scheme discharges it differently and none of them structurally: a candidate
-list hands over the member it already holds, a bound appeals to subtyping's transitivity,
-and a kind naming no members has nothing to hand over but the property it states. -/
-theorem Admits.mono {M N : TypeKind} {d : Ty}
-    (hM : M.WellFormed) (hN : N.WellFormed) (hd : Ty.WellFormed d)
-    (h : ContainedIn M N) (ha : Admits M d) : Admits N d := by
-  cases h with
-  | everyType => exact .everyType
-  | candidates hall =>
-      cases ha with
-      | candidates hmem => exact hall d hmem
-  | subtypesOf hab =>
-      cases ha with
-      | subtypesOf hda =>
-          cases hM with
-          | subtypesOf hwa =>
-            cases hN with
-            | subtypesOf hwb => exact .subtypesOf (subtyping_trans hd hwa hwb hda hab)
-  | uintRanges => exact ha
+theorem ContainedIn.candidates {ds : List Ty} {k : TypeKind}
+    (h : ∀ d ∈ ds, Admits k d) : ContainedIn (.candidates ds) k := by
+  intro _ hd
+  cases hd with
+  | candidates hm => exact h _ hm
 
-/-! ## The decision at materialization
-
-`ccl::infer::solver::constrain::admits_resolved` decides membership for a materialized position.
-It abstains only on an inference variable left in the type, which `Ty` does not carry, so on the
-modelled fragment it is a decision. A refinement is decided like any other type: by then its
-predicate has been coalesced, so equality and subtyping read it whole.
--/
-
-/-- `admits_resolved` on a resolved type: equality against the candidates, a dense range for
-`uintRanges` (a refinement over a range is not one), subtyping for a bound, anything for the
-universe. -/
 def admitsCheck : TypeKind → Ty → Bool
   | .everyType, _ => true
   | .uintRanges, .uintRange _ => true
   | .uintRanges, _ => false
   | .subtypesOf k, d => subtypeCheck d k
+  | .refinementsOf k, d => refinementMemberCheck k d
+  | .sameCarrierAs k, d => comparisonCarrier d == comparisonCarrier k
   | .candidates ds, d => ds.any (Ty.beq d ·)
+  | .union a b, d => admitsCheck a d || admitsCheck b d
+  | .intersection a b, d => admitsCheck a d && admitsCheck b d
 
 /-- **The check decides membership**: it accepts exactly the members, so a rejection never
 refuses a member and an acceptance never admits a non-member. -/
@@ -149,6 +165,24 @@ theorem admitsCheck_iff_admits :
   | .subtypesOf k, d => by
       rw [admitsCheck, subtypeCheck_iff_subtyping]
       exact ⟨Admits.subtypesOf, fun ha => by cases ha; assumption⟩
+  | .refinementsOf k, d => by
+      rw [admitsCheck, refinementMemberCheck_iff]
+      exact ⟨Admits.refinementsOf, fun h => by cases h; assumption⟩
+  | .sameCarrierAs k, d => by
+      change (Ty.beq (comparisonCarrier d) (comparisonCarrier k)) = true ↔ _
+      rw [Ty.beq_iff]
+      exact ⟨Admits.sameCarrierAs, fun h => by cases h; assumption⟩
+  | .union a b, d => by
+      simp only [admitsCheck, Bool.or_eq_true, admitsCheck_iff_admits a d,
+        admitsCheck_iff_admits b d]
+      exact ⟨fun h => h.elim Admits.unionLeft Admits.unionRight,
+        fun h => by cases h with
+                    | unionLeft h => exact Or.inl h
+                    | unionRight h => exact Or.inr h⟩
+  | .intersection a b, d => by
+      simp only [admitsCheck, Bool.and_eq_true, admitsCheck_iff_admits a d,
+        admitsCheck_iff_admits b d]
+      exact ⟨fun h => Admits.intersection h.1 h.2, fun h => by cases h; exact ⟨‹_›, ‹_›⟩⟩
   | .candidates ds, d => by
       simp only [admitsCheck, List.any_eq_true]
       constructor
@@ -159,40 +193,67 @@ theorem admitsCheck_iff_admits :
         cases ha with
         | candidates hmem => exact ⟨d, hmem, (Ty.beq_iff d d).mpr rfl⟩
 
-/-- Containment is **reflexive** over well-formed kinds, so a Σ edge between two spellings
-of one kind carries no obligation. -/
-theorem ContainedIn.refl : (k : TypeKind) → k.WellFormed → ContainedIn k k
-  | .everyType, _ => .everyType
-  | .uintRanges, _ => .uintRanges
-  | .subtypesOf _, .subtypesOf hw => .subtypesOf (Subtyping.refl _ hw)
-  | .candidates _, .candidates _ => .candidates fun _ hm => .candidates hm
+/-- A list covering every member of a finite classifier. -/
+def TypeKind.finiteCover : TypeKind → Option (List Ty)
+  | .candidates ds => some ds
+  | .union a b =>
+      match a.finiteCover, b.finiteCover with
+      | some xs, some ys => some (xs ++ ys)
+      | _, _ => none
+  | .intersection a b => a.finiteCover.orElse (fun _ => b.finiteCover)
+  | _ => none
 
-/-- Containment is **transitive**, so a chain of Σ edges composes into one. The candidate
-case is where the work is, and it is [`Admits.mono`] once per member. -/
-theorem ContainedIn.trans {A B C : TypeKind}
-    (hA : A.WellFormed) (hB : B.WellFormed) (hC : C.WellFormed)
-    (h1 : ContainedIn A B) (h2 : ContainedIn B C) : ContainedIn A C := by
-  cases h1 with
-  | everyType =>
-      cases h2 with
-      | everyType => exact .everyType
-  | candidates hall =>
-      refine .candidates fun d hmem => ?_
-      cases hA with
-      | candidates hwds => exact Admits.mono hB hC (hwds d hmem) h2 (hall d hmem)
-  | subtypesOf hab =>
-      cases h2 with
-      | everyType => exact .everyType
-      | subtypesOf hbc =>
-          cases hA with
-          | subtypesOf hwa =>
-            cases hB with
-            | subtypesOf hwb =>
-              cases hC with
-              | subtypesOf hwc => exact .subtypesOf (subtyping_trans hwa hwb hwc hab hbc)
-  | uintRanges =>
-      cases h2 with
-      | everyType => exact .everyType
-      | uintRanges => exact .uintRanges
+theorem TypeKind.finiteCover_complete {k : TypeKind} {d : Ty}
+    (member : Admits k d) {cover : List Ty} (covered : k.finiteCover = some cover) :
+    d ∈ cover := by
+  induction member generalizing cover with
+  | candidates hm =>
+      cases covered
+      exact hm
+  | @unionLeft a b d _ ih =>
+      cases ha : a.finiteCover <;> cases hb : b.finiteCover <;>
+        simp [TypeKind.finiteCover, ha, hb] at covered
+      subst cover
+      exact List.mem_append_left _ (ih ha)
+  | @unionRight a b d _ ih =>
+      cases ha : a.finiteCover <;> cases hb : b.finiteCover <;>
+        simp [TypeKind.finiteCover, ha, hb] at covered
+      subst cover
+      exact List.mem_append_right _ (ih hb)
+  | @intersection a b d _ _ left right =>
+      cases ha : a.finiteCover with
+      | none =>
+          exact right (by simpa [TypeKind.finiteCover, ha] using covered)
+      | some ds =>
+          have eq : ds = cover := by simpa [TypeKind.finiteCover, ha] using covered
+          subst cover
+          exact left ha
+  | _ => simp [TypeKind.finiteCover] at covered
+
+theorem TypeKind.finite_members {k : TypeKind} {cover : List Ty}
+    (covered : k.finiteCover = some cover) (d : Ty) :
+    d ∈ cover.filter (admitsCheck k) ↔ Admits k d := by
+  rw [List.mem_filter, admitsCheck_iff_admits]
+  exact ⟨And.right, fun member => ⟨finiteCover_complete member covered, member⟩⟩
+
+theorem bounded_ranges (m n : Nat) :
+    Admits (.intersection .uintRanges (.refinementsOf (.uintRange n))) (.uintRange m)
+    ↔ m ≤ n := by
+  constructor
+  · intro h
+    cases h with
+    | intersection _ hr =>
+      cases hr with
+      | refinementsOf hr =>
+        have hc := (subtypeCheck_iff_subtyping _ _).mpr hr.1
+        simpa [subtypeCheck] using hc
+  · intro h
+    exact .intersection .uintRanges (.refinementsOf ⟨.uintRange h, by simp [comparisonCarrier]⟩)
+
+#guard subtypeCheck (.record [("x", .base .int), ("y", .base .int)]) (.record [("x", .base .int)])
+#guard !refinementMemberCheck (.record [("x", .base .int)])
+    (.record [("x", .base .int), ("y", .base .int)])
+#guard refinementMemberCheck (.base .uint) (.uintRange 3)
+#guard !(refinementMemberCheck (.base .int) (.uintRange 3))
 
 end CclFormal

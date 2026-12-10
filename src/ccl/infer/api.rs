@@ -4869,7 +4869,7 @@ mod tests {
     }
 
     /// `λ (m: Map(Int, Str)) → m` and the `Set` analog: the `Map` Σ
-    /// (`Σ (𝐷: SubtypesOf(𝐾)). 𝐷 ⤇ 𝑉`) is accepted as a parameter annotation and
+    /// (`Σ (𝐷: RefinementsOf(𝐾)). 𝐷 ⤇ 𝑉`) is accepted as a parameter annotation and
     /// round-trips through the compact/coalesce carrier with its witness **kind**
     /// (including the key type) and codomain preserved.
     #[test]
@@ -4900,7 +4900,7 @@ mod tests {
                 panic!("expected a function type, got {ty}");
             };
             // Both the param and the returned body re-form the Σ with the
-            // `SubtypesOf` witness kind — carrying its key type — not a plain data
+            // `RefinementsOf` witness kind — carrying its key type — not a plain data
             // function and not some other kind.
             for slot in [domain.as_ref(), codomain.as_ref()] {
                 // A sum is a data function carrying its binders, so the kind is read off
@@ -4908,10 +4908,10 @@ mod tests {
                 assert!(
                     slot.sum().is_some_and(|ws| matches!(
                         ws.first().map(|w| w.type_kind()),
-                        Some(crate::ccl::ty::TypeKind::SubtypesOf(k))
+                        Some(crate::ccl::ty::TypeKind::RefinementsOf(k))
                             if *k == Type::Base(BaseType::Int)
                     )),
-                    "a `Map` param should stay a SubtypesOf(Int) Σ, got {slot}"
+                    "a `Map` param should stay a RefinementsOf(Int) Σ, got {slot}"
                 );
             }
         }

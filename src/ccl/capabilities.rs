@@ -150,7 +150,7 @@ impl OrderableIfRequiredBy {
             _ => None,
         });
         match kind {
-            Some(TypeKind::SubtypesOf(key)) => *key,
+            Some(TypeKind::RefinementsOf(key)) => *key,
             Some(TypeKind::UIntRanges) => Type::Base(crate::ccl::BaseType::UInt),
             Some(TypeKind::Enumerated(types)) if types.len() == 1 => types[0].clone(),
             _ => positions,

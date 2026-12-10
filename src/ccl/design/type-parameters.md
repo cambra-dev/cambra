@@ -85,7 +85,7 @@ refuses a built-in name and a name declared twice. A family parameter, `V: K => 
 rather than as an alias, so a type written in its scope applies it or passes it on as a type
 declaration's family parameter is
 ([nominal-types.md, "Family parameters"](nominal-types.md#family-parameters)). Its `PolyParam`
-records the kind `TypeKind::Family`: the index types, then the bound on its values where the
+records the kind `TypeParamKind::Family` with the index types and the bound on its values where the
 `requires` clause states one, all as the kind's children. `LoweringContext::end_type_params`
 leaves both scopes.
 

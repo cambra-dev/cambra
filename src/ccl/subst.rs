@@ -5463,7 +5463,7 @@ pub fn references_binder_within(ty: &Type, within: u32) -> bool {
                 fun_kind
                     .witnesses()
                     .iter()
-                    .any(|w| w.types().iter().any(|t| ty_scan(t, depth, within, visited)))
+                    .any(|w| w.types().any(|t| ty_scan(t, depth, within, visited)))
                     || ty_scan(domain, depth, within, visited)
                     || ty_scan(codomain, depth + 1, within, visited)
             }

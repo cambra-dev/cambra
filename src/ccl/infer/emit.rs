@@ -1454,8 +1454,8 @@ pub(super) fn emit_apply<C: Typing>(
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
     // The **checked** lookup `c[k]`, intercepted rather than given a scheme. A scheme
-    // would have to name the key type, and only a `SubtypesOf(𝐾)` kind states one — so it
-    // would read `(Σ (σ : SubtypesOf(𝑘)). σ ⤇ 𝑣, 𝑘) ⇒ Option(𝑣)` and every concrete
+    // would have to name the key type, and only a `RefinementsOf(𝐾)` kind states one — so it
+    // would read `(Σ (σ : RefinementsOf(𝑘)). σ ⤇ 𝑣, 𝑘) ⇒ Option(𝑣)` and every concrete
     // collection would need an entry term first, which is a term only a typed pass can
     // decide to insert. The rule states the same relation directly instead.
     if matches!(
@@ -1991,7 +1991,7 @@ fn not_a_keyed_access(collection: &Type, what: &str) -> InferError {
 }
 
 /// Expose a function's domain, key binder and codomain for keyed access.
-/// A sum must begin with a `SubtypesOf(K)` witness; instantiate it at `K`.
+/// A sum must begin with a `RefinementsOf(K)` witness; instantiate it at `K`.
 /// Return the binder without discharging it: `Typing::keyed_value_at` owns that step.
 /// This helper checks the function shape, not the function kind or runtime answer extent.
 /// See `src/ccl/design/collections.md`, "The checked lookup `𝑐[𝑘]`".
@@ -2002,7 +2002,7 @@ fn keyed_access_types(
     let collection = collection.peel_refinements();
     let viewed = match collection.sum() {
         Some([witness, ..]) => {
-            let crate::ccl::ty::TypeKind::SubtypesOf(key) = witness.type_kind() else {
+            let crate::ccl::ty::TypeKind::RefinementsOf(key) = witness.type_kind() else {
                 return None;
             };
             collection.instantiate_sum_in(solver, &key)

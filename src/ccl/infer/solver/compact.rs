@@ -21,6 +21,7 @@ use crate::ccl::{
 
 use crate::ccl::FieldKey;
 use crate::ccl::FunBinder;
+use crate::ccl::ty::KindConnective;
 pub use crate::ccl::ty::KindPin;
 
 // ---------------------------------------------------------------------------
@@ -212,32 +213,8 @@ impl AtomKey {
     }
 }
 
-/// [`TypeKind`](crate::ccl::ty::TypeKind) with its types compacted — the same classifier,
-/// carried through the lattice.
-///
-/// Variant for variant with `TypeKind`, `CompactType` standing where `Type` does. The one
-/// thing that differs is what the types inside are: a kind's parameters and candidates are
-/// positions like any other, so they compact and merge like any other, rather than riding
-/// through as written.
-///
-/// Not an identity between domains and kinds: a domain is a *type*, and a kind *classifies*
-/// types.
-#[derive(Debug, Clone, PartialEq)]
-pub enum CompactTypeKind {
-    /// Finitely many candidate types, named, compacted and deduplicated by structural
-    /// [`CompactType`] equality. At a Σ's witness one candidate is an ordinary collection
-    /// and two or more is a conditional collection.
-    Enumerated(Vec<CompactType>),
-    /// Every type below a given one — a `Map`'s key bound. The parameter compacts, which is
-    /// what lets an unannotated key be determined by the types that reach it.
-    SubtypesOf(Box<CompactType>),
-    /// Every `UIntRange`, the kind a `List`'s domain has. It names no candidates and takes
-    /// no parameter, so there is nothing under it to compact.
-    UIntRanges,
-    /// Every type — the top of the kind order, what a `Collection`'s witness is summed
-    /// over.
-    Type,
-}
+/// The witness classifier with compact positions in its leaves.
+pub type CompactTypeKind = crate::ccl::ty::TypeKind<CompactType>;
 
 /// The reading a compact-position comparison applies recursively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,7 +231,9 @@ impl CompactTypeKind {
     /// Do these two kinds denote the same set? The [`CompactType::equiv`] of a kind: the same
     /// comparison, reaching the positions a kind carries.
     fn equiv_in(&self, other: &CompactTypeKind, comparison: Comparison) -> bool {
-        use CompactTypeKind::{Enumerated, SubtypesOf, Type as Universe, UIntRanges};
+        use crate::ccl::ty::TypeKind::{
+            Enumerated, RefinementsOf, SameCarrierAs, SubtypesOf, Type as Universe, UIntRanges,
+        };
         match (self, other) {
             (Enumerated(a), Enumerated(b)) => {
                 if comparison == Comparison::DataDomain {
@@ -266,28 +245,17 @@ impl CompactTypeKind {
                     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.equiv_in(y, comparison))
                 }
             }
-            (SubtypesOf(a), SubtypesOf(b)) => a.equiv_in(b, comparison),
+            (SubtypesOf(a), SubtypesOf(b))
+            | (RefinementsOf(a), RefinementsOf(b))
+            | (SameCarrierAs(a), SameCarrierAs(b)) => a.equiv_in(b, comparison),
             (UIntRanges, UIntRanges) | (Universe, Universe) => true,
-            _ => false,
-        }
-    }
-
-    /// Replace a bound whose parameter names no shape with the empty candidate kind.
-    /// Membership below that unresolved parameter is unknown, so a meet admits no candidates.
-    /// Treating the bound as the universe would admit every range in a meet with `UIntRanges`,
-    /// even if the parameter later resolves to `Int`.
-    ///
-    /// An unresolved key type is an ordinary mid-inference state, not an error. A parameter
-    /// naming multiple shapes remains unchanged so materialization can report
-    /// `IncompatibleBounds`; the membership rows separately reject such a parameter.
-    /// Only meets apply this normalization. Join rows accumulate contributions without
-    /// deciding candidate membership.
-    fn resolve_bound_naming_no_shape(self) -> CompactTypeKind {
-        match self {
-            CompactTypeKind::SubtypesOf(k) if k.shapes() == 0 => {
-                CompactTypeKind::Enumerated(Vec::new())
+            (Self::Union(a), Self::Union(b)) | (Self::Intersection(a), Self::Intersection(b)) => {
+                a.iter()
+                    .all(|x| b.iter().any(|y| x.equiv_in(y, comparison)))
+                    && b.iter()
+                        .all(|y| a.iter().any(|x| x.equiv_in(y, comparison)))
             }
-            names_a_shape => names_a_shape,
+            _ => false,
         }
     }
 
@@ -308,40 +276,25 @@ impl CompactTypeKind {
         Self::merge(solver, pol, a, b)
     }
 
-    /// Merge binder kinds at the enclosing function's polarity. A sum binder constrains the
-    /// function, so its kind is covariant even though the function's domain is contravariant.
-    /// `Enumerated` names members, `SubtypesOf` gives a type bound, `UIntRanges` admits dense
-    /// prefix ranges, and `Type` is the universe. The semantic order and its least bounds are
-    /// defined in `formal/CclFormal/TypeKindIsALattice.lean`.
-    ///
-    /// The membership rows require the bound to satisfy `denotes_a_type`. Otherwise an empty
-    /// position absorbs into every target, and a multi-atom target absorbs each constituent
-    /// without denoting a type. A meet normalizes an empty bound before dispatch and rejects
-    /// a conflicting bound when testing membership.
-    ///
-    /// Membership uses positive-merge absorption; its relationship to semantic subtyping has
-    /// additional conditions specified in `formal/design.md`, "Rust absorption checks".
-    /// `TypeKindMerge.lean` checks associativity over its finite `checkKinds` sample at both
-    /// polarities. That sample contains no nested record or function domains. The semantic
-    /// theorem `kind_glb_assoc` follows from leastness; it does not establish that this
-    /// implementation computes the semantic meet for every Rust compact position.
+    /// Join or meet witness classifiers at the enclosing function's polarity.
+    /// A compact bound can still name an unresolved type. Its membership is read at
+    /// materialization unless it can be decided from the range shape alone.
     fn merge(
         solver: &mut Solver,
         pol: bool,
         a: CompactTypeKind,
         b: CompactTypeKind,
     ) -> CompactTypeKind {
-        use CompactTypeKind::{Enumerated, SubtypesOf, Type as Universe, UIntRanges};
-        let (a, b) = if pol {
-            (a, b)
+        use crate::ccl::ty::TypeKind::{Enumerated, Type as Universe, UIntRanges};
+        if a.equiv_in(&b, Comparison::Candidate) {
+            return a;
+        }
+        let connective = if pol {
+            KindConnective::Union
         } else {
-            (
-                a.resolve_bound_naming_no_shape(),
-                b.resolve_bound_naming_no_shape(),
-            )
+            KindConnective::Intersection
         };
         match (a, b) {
-            // The order's top: it absorbs a join and imposes nothing on a meet.
             (Universe, other) | (other, Universe) => {
                 if pol {
                     Universe
@@ -349,127 +302,47 @@ impl CompactTypeKind {
                     other
                 }
             }
-            // Candidates are members, so the two directions are set union and set
-            // intersection. An empty intersection is two collections with no domain in
-            // common — a kind admitting nothing, which is what it is.
-            (Enumerated(xs), Enumerated(ys)) => Enumerated(if pol {
+            (Enumerated(xs), other) | (other, Enumerated(xs)) if xs.is_empty() => {
+                if pol {
+                    other
+                } else {
+                    Enumerated(xs)
+                }
+            }
+            (Enumerated(xs), Enumerated(ys)) if pol => {
                 let mut out = xs;
                 for y in ys {
                     if !out.iter().any(|x| x.same_candidate(&y)) {
                         out.push(y);
                     }
                 }
-                out
-            } else {
-                xs.into_iter()
-                    .filter(|x| ys.iter().any(|y| x.same_candidate(y)))
-                    .collect()
-            }),
-            // `UIntRanges` names no members, so a join rises to it only when it admits every
-            // candidate — and to the universe when it does not, since nothing between them
-            // holds both. A meet keeps the candidates it admits.
-            (Enumerated(xs), UIntRanges) | (UIntRanges, Enumerated(xs)) => {
-                if pol {
-                    if xs.iter().all(|x| denotes_a_uint_range(solver, x)) {
-                        UIntRanges
-                    } else {
-                        Universe
-                    }
-                } else {
-                    Enumerated(
-                        xs.into_iter()
-                            .filter(|x| denotes_a_uint_range(solver, x))
-                            .collect(),
-                    )
-                }
+                Enumerated(out)
             }
-            (UIntRanges, UIntRanges) => UIntRanges,
-            // Two bounds are ordered by their parameters, so this is the parameter's own
-            // merge at this polarity — the reason the parameter is a [`CompactType`].
-            (SubtypesOf(x), SubtypesOf(y)) => {
-                SubtypesOf(Box::new(CompactType::merge(solver, pol, *x, *y)))
+            (Enumerated(xs), UIntRanges) | (UIntRanges, Enumerated(xs))
+                if pol && xs.iter().all(|x| denotes_a_uint_range(solver, x)) =>
+            {
+                UIntRanges
             }
-            // **A join with a bound is a bound, not the universe.** Every type below the
-            // parameter is below the parameter joined with the candidates, and so is every
-            // candidate; and nothing smaller is above both, since the only kinds above a
-            // bound are the universe and wider bounds
-            // (`formal/CclFormal/TypeKindIsALattice.lean`, `lub_candidates_subtypesOf`).
-            //
-            // Computable because it needs **joins only**. Nothing here decides whether a
-            // candidate lies below the parameter; the join dominates them however they relate
-            // to it, which is what separates this row from its meet
-            // (`glb_candidates_subtypesOf`, and the arm below).
-            //
-            // **The fold is the compact join; the leastness is about subtyping.** Those are
-            // different orders — the compact one is strictly finer ([`CompactType::merge`]'s
-            // order is on representations, not on types) — so what holds here is what already
-            // holds for the `SubtypesOf`/`SubtypesOf` row above: the fold materializes to the
-            // subtyping join where the operands have one, and coalesce reports it where they
-            // do not (`MaterializedMergeIsABound.lean`).
-            //
-            // **Leastness is the whole reason, and it is not that the universe fails to
-            // compile.** Neither answer realizes today: realization splits a conditional on
-            // `Enumerated` candidates and neither a bound nor the universe has any, so the sum
-            // survives either way and op-conversion rejects it by name. What the least answer
-            // buys is the *type* — `Map(𝐾′, 𝑉)` where the universe gives `Collection(𝑉)` — and
-            // since a kind is covariant with the function it kinds, the second is the
-            // supertype. A consumer demanding a `Map` accepts the first and rejects the second.
-            (Enumerated(xs), SubtypesOf(k)) | (SubtypesOf(k), Enumerated(xs)) if pol => {
-                SubtypesOf(Box::new(
-                    xs.into_iter()
-                        .fold(*k, |acc, x| CompactType::merge(solver, true, acc, x)),
-                ))
-            }
-            // **A bound and `UIntRanges` have only the universe above them.** Anything above
-            // `UIntRanges` is `UIntRanges` or the universe, so the question is whether a bound
-            // is ever below `UIntRanges` — and it is not, for a reason that holds of every
-            // parameter rather than only of an unrelated one: the types below a parameter
-            // include its *refinements*, and a refined range is not a range. That is the
-            // distinction `UIntRanges` exists to draw, since a filtered range has holes and
-            // admitting it would hand a length witness to a domain that lacks one. So the
-            // universe is the only upper bound there is, and hence the least
-            // (`lub_subtypesOf_uintRanges`).
-            //
-            // Not "no kind spells every range below a type": where the parameter is itself a
-            // range, `UIntRange` subtyping is equality and the ranges below it look
-            // spellable. The refinements are what rule it out.
-            (SubtypesOf(_), UIntRanges) | (UIntRanges, SubtypesOf(_)) if pol => Universe,
-            // A meet with a bound filters candidates using `CompactType::is_below`.
-            // `denotes_a_type` checks shape compatibility, not resolved kinds or recursive
-            // data-domain agreement. The limits of this membership test are specified in
-            // `formal/design.md`, "Rust absorption checks".
-            (Enumerated(xs), SubtypesOf(k)) | (SubtypesOf(k), Enumerated(xs)) => {
-                debug_assert!(
-                    k.shapes() > 0,
-                    "resolve_bound_naming_no_shape left a bound whose parameter names no shape"
-                );
-                // **Nothing certain is nothing named**, whether the uncertainty is the
-                // parameter's or a candidate's. A parameter naming two shapes names no type, so
-                // its down-set is empty; a candidate naming none has unknown membership, and a
-                // lower bound answers "no" where it cannot say. An unresolved candidate is
-                // legitimate and the join keeps it — `coalesce_type_kind` deduplicates
-                // candidates *after* materializing, so two spelled as distinct variables become
-                // one once the variables answer.
-                Enumerated(if k.denotes_a_type() {
-                    xs.into_iter()
-                        .filter(|x| x.denotes_a_type() && x.is_below(solver, &k))
-                        .collect()
-                } else {
-                    Vec::new()
-                })
-            }
-            // **A bound meets `UIntRanges` at the ranges below the parameter, and there is at
-            // most one** (`glb_subtypesOf_uintRanges`): `UIntRange` subtyping is equality, so
-            // the only range below the parameter is the parameter. That is a question about
-            // its shape rather than a subtyping search, which is why this row needs nothing
-            // the join did not already have.
-            (SubtypesOf(k), UIntRanges) | (UIntRanges, SubtypesOf(k)) => {
-                Enumerated(if denotes_a_uint_range(solver, &k) {
-                    vec![*k]
-                } else {
-                    Vec::new()
-                })
-            }
+            (a, b) => Self::combine(connective, [a, b]),
+        }
+    }
+
+    fn combine(
+        connective: KindConnective,
+        operands: impl IntoIterator<Item = CompactTypeKind>,
+    ) -> Self {
+        Self::combine_by(connective, operands, |a, b| {
+            a.equiv_in(b, Comparison::Candidate)
+        })
+    }
+
+    fn contains_only_ranges(&self, solver: &mut Solver) -> bool {
+        match self {
+            Self::UIntRanges => true,
+            Self::Enumerated(ds) => ds.iter().all(|x| denotes_a_uint_range(solver, x)),
+            Self::Union(arms) => arms.iter().all(|arm| arm.contains_only_ranges(solver)),
+            Self::Intersection(arms) => arms.iter().any(|arm| arm.contains_only_ranges(solver)),
+            _ => false,
         }
     }
 }
@@ -934,11 +807,7 @@ fn projects_a_uint_range(solver: &mut Solver, p: &crate::ccl::ty::WitnessProject
     );
     term.fun
         .and_then(|f| f.binders.get(p.position).map(|w| w.type_kind.clone()))
-        .is_some_and(|k| match k {
-            CompactTypeKind::UIntRanges => true,
-            CompactTypeKind::Enumerated(ds) => ds.iter().all(|x| denotes_a_uint_range(solver, x)),
-            CompactTypeKind::SubtypesOf(_) | CompactTypeKind::Type => false,
-        })
+        .is_some_and(|k| k.contains_only_ranges(solver))
 }
 
 /// Whether every member of `k` is a dense prefix range: `UIntRanges` itself, or candidates
@@ -952,10 +821,12 @@ fn ranges_over_uint_ranges(solver: &mut Solver, k: &crate::ccl::ty::TypeKind) ->
             Type::WitnessProjection(p) => projects_a_uint_range(solver, p),
             _ => false,
         }),
-        TypeKind::SubtypesOf(_) | TypeKind::Type => false,
-        TypeKind::Family { .. } => {
-            unreachable!("a family's kind is a family parameter's, and no witness ranges over it")
-        }
+        TypeKind::Union(arms) => arms.iter().all(|arm| ranges_over_uint_ranges(solver, arm)),
+        TypeKind::Intersection(arms) => arms.iter().any(|arm| ranges_over_uint_ranges(solver, arm)),
+        TypeKind::SubtypesOf(_)
+        | TypeKind::RefinementsOf(_)
+        | TypeKind::SameCarrierAs(_)
+        | TypeKind::Type => false,
     }
 }
 
@@ -1392,14 +1263,8 @@ pub(super) fn for_each_child(
     }
     if let Some(cf) = &mut ct.fun {
         for w in &mut cf.binders {
-            match &mut w.type_kind {
-                CompactTypeKind::Enumerated(candidates) => {
-                    for c in candidates {
-                        f(c, !pol)?;
-                    }
-                }
-                CompactTypeKind::SubtypesOf(bound) => f(bound, !pol)?,
-                CompactTypeKind::UIntRanges | CompactTypeKind::Type => {}
+            for child in w.type_kind.children_mut() {
+                f(child, !pol)?;
             }
         }
         f(&mut cf.domain, !pol)?;
@@ -3600,8 +3465,13 @@ fn compact_type_kind(
     // — is a position, so it compacts like one. A kind that carries no type has nothing to
     // decompose and crosses as itself.
     match type_kind {
-        TypeKind::Family { .. } => {
-            unreachable!("a family's kind is a family parameter's, and no witness ranges over it")
+        compound @ (TypeKind::Union(_) | TypeKind::Intersection(_)) => {
+            let (connective, arms) = compound.connective().unwrap();
+            CompactTypeKind::combine(
+                connective,
+                arms.iter()
+                    .map(|arm| compact_type_kind(solver, arm, pol, subst_acc, st)),
+            )
         }
         // **A candidate naming a joined binder** is one domain per value of the binder, so
         // the kind over every value is every subtype of the candidate without what it
@@ -3616,7 +3486,7 @@ fn compact_type_kind(
                 let widened = std::mem::replace(&mut st.candidate_widened, outer);
                 st.data_domain_depth = depth;
                 let kind = if widened == Some(true) {
-                    CompactTypeKind::SubtypesOf(Box::new(candidate))
+                    CompactTypeKind::RefinementsOf(Box::new(candidate))
                 } else {
                     CompactTypeKind::Enumerated(vec![candidate])
                 };
@@ -3630,6 +3500,22 @@ fn compact_type_kind(
             }
             joined.unwrap_or(CompactTypeKind::Enumerated(Vec::new()))
         }
+        TypeKind::RefinementsOf(k) => CompactTypeKind::RefinementsOf(Box::new(compact_go(
+            solver,
+            k,
+            pol,
+            subst_acc,
+            Position::default(),
+            st,
+        ))),
+        TypeKind::SameCarrierAs(k) => CompactTypeKind::SameCarrierAs(Box::new(compact_go(
+            solver,
+            k,
+            pol,
+            subst_acc,
+            Position::default(),
+            st,
+        ))),
         TypeKind::SubtypesOf(k) => CompactTypeKind::SubtypesOf(Box::new(compact_go(
             solver,
             k,
