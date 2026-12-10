@@ -1,3 +1,4 @@
+use crate::interpreter::FunctionDef;
 use crate::interpreter::Tile;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
@@ -1077,8 +1078,11 @@ impl UncurryProducer {
 /// program: an entry's own values may be collections too, so the level to filter is not the
 /// innermost one. A `filter_values` masks the keys its elements stand at, and under `map`
 /// those are the keys of each element collection, one level further in. The predicate takes
-/// one of two forms.
+/// one of three forms.
 ///
+/// - **A scalar program over the input's own values** ([`Filter::over_values`]). The values
+///   beneath the masked level are a column, and the program maps it to one boolean per key
+///   there, so the filter reads its input once and needs no second stream.
 /// - **A function value**, at the outermost level. It is applied to the input's keys, and
 ///   the answer is the mask over them.
 /// - **A collection over the input's levels down to the masked one, with `Bool` beneath.**
@@ -1097,9 +1101,21 @@ pub struct Filter {
     /// The function input to filter.
     input: Arc<dyn TileOperator>,
     /// The boolean predicate applied to each domain element.
-    predicate: Arc<dyn TileOperator>,
+    predicate: FilterPredicate,
     /// The level whose keys the mask names.
     level: CurryLevel,
+}
+
+/// What a [`Filter`] decides its keys by.
+enum FilterPredicate {
+    /// A second stream: a function value, or a collection with `Bool` beneath.
+    Stream(Arc<dyn TileOperator>),
+    /// A program over the column of the input's values beneath the masked level, typed by
+    /// `argument`, the column's extent.
+    Values {
+        program: FunctionDef,
+        argument: Extent,
+    },
 }
 
 impl Filter {
@@ -1136,7 +1152,35 @@ impl Filter {
         Self {
             base: OperatorBase::new(tiling),
             input,
-            predicate,
+            predicate: FilterPredicate::Stream(predicate),
+            level,
+        }
+    }
+
+    /// Retain the keys of `input` at `level` where `program`, applied to the column of
+    /// values beneath `level`, answers `true`.
+    ///
+    /// Panics unless `input` holds a collection at `level` whose values are a column of
+    /// `argument`s, holding no level of their own.
+    pub fn over_values(
+        input: Arc<dyn TileOperator>,
+        program: FunctionDef,
+        argument: Extent,
+        level: CurryLevel,
+    ) -> Self {
+        let tiling = input.tiling().clone();
+        assert!(
+            level.index() < tiling.levels()
+                && !tiling
+                    .values_at(CurryLevel::new(level.index() + 1))
+                    .holds_a_level(),
+            "a filter over values masks the keys at {level}, whose values must be a column: \
+             {tiling}"
+        );
+        Self {
+            base: OperatorBase::new(tiling),
+            input,
+            predicate: FilterPredicate::Values { program, argument },
             level,
         }
     }
@@ -1147,7 +1191,9 @@ impl TileOperator for Filter {
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
         visit(value("input", &*self.input));
-        visit(value("predicate", &*self.predicate));
+        if let FilterPredicate::Stream(predicate) = &self.predicate {
+            visit(value("predicate", &**predicate));
+        }
     }
 
     fn subscribe(
@@ -1156,12 +1202,35 @@ impl TileOperator for Filter {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
+        if let FilterPredicate::Values { program, argument } = &self.predicate {
+            // One input, so its notifications are the filter's.
+            let input = self.input.clone().subscribe(
+                self.input.tiling().universal_guard(),
+                forwarding_consumer_keeping_keys(&shared_consumer(consumer)),
+                cx,
+            );
+            return forwarding_subscription(FilterValuesProducer {
+                base: ProducerBase::new(
+                    FilterValuesProducer::alloc_id(),
+                    self.tiling(),
+                    self.clone(),
+                    cx,
+                ),
+                input,
+                program: program.clone(),
+                argument: argument.clone(),
+                level: self.level,
+            });
+        }
+        let FilterPredicate::Stream(predicate) = &self.predicate else {
+            unreachable!("handled above")
+        };
         let shared = shared_consumer(consumer);
         // A side that is a collection is pulled at the projection and shares the mask's keys; a
         // side that is not is read whole. An entry exists once both sides have delivered it
         // (`AlignedInputs`).
         use crate::interpreter::notifications::{AlignedInputs, InputRows};
-        let aligned = AlignedInputs::new(self.level, [&self.input, &self.predicate]);
+        let aligned = AlignedInputs::new(self.level, [&self.input, predicate]);
         let side = |arm: usize, op: &Arc<dyn TileOperator>, cx: &mut SubscribeContext| {
             let rows = match op.tiling().is_data_function() {
                 true => InputRows::Keys,
@@ -1174,7 +1243,7 @@ impl TileOperator for Filter {
             )
         };
         let input_producer = side(0, &self.input, cx);
-        let predicate_producer = side(1, &self.predicate, cx);
+        let predicate_producer = side(1, predicate, cx);
         forwarding_subscription(FilterProducer {
             base: ProducerBase::new(FilterProducer::alloc_id(), self.tiling(), self.clone(), cx),
             input: input_producer,
@@ -1185,6 +1254,69 @@ impl TileOperator for Filter {
 
     fn result_correlation(&self) -> Option<Vec<TilePathStep>> {
         self.input.result_correlation()
+    }
+}
+
+/// A [`Filter`] whose predicate is a program over its input's values: it pulls the input and
+/// masks it by the program's answers.
+struct FilterValuesProducer {
+    base: ProducerBase,
+    input: Box<dyn TileProducer>,
+    program: FunctionDef,
+    argument: Extent,
+    level: CurryLevel,
+}
+
+impl TileProducer for FilterValuesProducer {
+    impl_producer_base!();
+
+    fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
+        visit("input", &*self.input);
+    }
+
+    /// The keys down to the masked level, each kept or dropped by its own value: a key's
+    /// answer reads only the value under it, so a projection above the values carries over.
+    fn restates(&self) -> Restates {
+        Restates::Above(CurryLevel::new(self.level.index() + 1))
+    }
+
+    fn input_level(&self, _role: &str, level: CurryLevel) -> Option<CurryLevel> {
+        Some(level)
+    }
+
+    fn get_impl(&self, projection_guard: TileGuard) -> Tile {
+        let projection = projection_guard.projection_for(self);
+        if projection == Projection::Nothing {
+            return self.tiling().empty_tile();
+        }
+        let mut input = self.input.get(projection.guard(self.input.tiling()));
+        let Tile::DataFunction { domain: keys, .. } = input.values_at(self.level) else {
+            unreachable!("the input's tiling holds a collection at {}", self.level)
+        };
+        if keys.is_empty() {
+            return input;
+        }
+        let column = input
+            .values_at(CurryLevel::new(self.level.index() + 1))
+            .clone();
+        let answers = self.program.apply_at(column, &self.argument);
+        let mask = answers
+            .as_bools()
+            .unwrap_or_else(|| panic!("a filter's program answers booleans: {answers:?}"));
+        input.values_at_mut(self.level).retain_keys(mask);
+        input
+    }
+
+    fn obsolete_guard(&self) -> TileGuard {
+        self.input.obsolete_guard()
+    }
+
+    fn forward_release(&self, guard: TileGuard) {
+        self.release_impl(guard);
+    }
+
+    fn release_impl(&self, guard: TileGuard) {
+        self.input.release(guard);
     }
 }
 
@@ -2676,7 +2808,7 @@ mod tests {
         );
         assert!(input.is_terminal(), "both keys held whole: {input:?}");
         let keep_false = Arc::new(Constant::new(
-            Value::ComputableFunction(crate::interpreter::FunctionDef::UnaryOp(
+            Value::ComputableFunction(FunctionDef::UnaryOp(
                 crate::interpreter::unary_op::UnaryOpKind::Not,
             )),
             bool_to_bool(),

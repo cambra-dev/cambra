@@ -2618,8 +2618,9 @@ fn convert_impl_inner(
         // the collection to filter, and keeps each surviving entry's value, where `restrict`
         // would return the domain identity for a source a map re-indexes. It masks the keys
         // its elements stand at; under `map`, which converts it one level in, those are the
-        // keys of each element collection. The fed input feeds both the `Filter` value stream
-        // and the predicate, so it is fanned to the two.
+        // keys of each element collection. An element-wise predicate over a column runs inside
+        // the `Filter`; any other predicate is a second stream, so the fed input is fanned to
+        // the value stream and the predicate.
         TypedExprNode::Apply { argument, function }
             if as_builtin(function) == Some(Builtin::FilterValues) =>
         {
@@ -2631,6 +2632,27 @@ fn convert_impl_inner(
                         .to_string(),
                 )
             })?;
+            // A pointwise predicate over a column fuses to one program the filter applies to
+            // the input's own values, so the input is read once.
+            let steps = match &argument.node {
+                TypedExprNode::Compose(elems) => elems.as_slice(),
+                _ => std::slice::from_ref(&**argument),
+            };
+            if let Some(fused) = fusable_prefix(steps, upstream.tiling(), ctx)
+                .filter(|fused| fused.consumed == steps.len())
+            {
+                assert!(
+                    matches!(fused.codomain, Extent::Base(BaseType::Bool)),
+                    "a filter's predicate answers booleans, got {}",
+                    fused.codomain
+                );
+                return Ok(Arc::new(Filter::over_values(
+                    upstream,
+                    FunctionDef::Scalar(fused.program),
+                    fused.domain,
+                    masked,
+                )));
+            }
             // `Memo` the shared upstream: `Filter` pulls it as both the value stream
             // and (through the predicate) the boolean stream, and the transaction
             // writer re-pulls the body once per proposal — without the memo the two

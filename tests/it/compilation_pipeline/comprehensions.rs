@@ -2160,3 +2160,56 @@ fn a_strength_pairs_the_fields_its_body_reads(
     let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
     assert!(planned.contains(paired), "{code}: {planned}");
 }
+
+/// A `filter_values` whose predicate is element-wise over a column is one `Filter` that runs the
+/// predicate as a scalar program over its input's values: nothing fans the input out to a
+/// separate predicate stream or maps the predicate on its own.
+#[rstest]
+#[case::per_group(r"[[x for x in g if x > 2] for g in groupby(source1(), \x -> x // 2)]")]
+#[case::per_group_aggregate(
+    r"[[sum([x + y for x in g if x > 2]) for g in groupby([1,2,3,4,5,6], \x -> x // 2)] for y in [10, 20]]"
+)]
+fn an_element_wise_filter_predicate_runs_inside_the_filter(#[case] code: &str) {
+    let kinds = operator_kinds_over_source1(code);
+    let at = kinds.iter().position(|k| *k == "Filter").expect("a Filter");
+    assert!(
+        !matches!(
+            kinds[..at],
+            [.., "FanOutSlot", "FanOutSlot", "Constant", "MapResult"]
+        ),
+        "the filter's predicate is no separate map over a fanned input, got {kinds:?}"
+    );
+    assert_eq!(
+        kinds.iter().filter(|k| **k == "Filter").count(),
+        1,
+        "{kinds:?}"
+    );
+}
+
+/// The values a filter keeps, per group and per group beneath an outer loop, with a fused
+/// predicate, and with one reading the outer loop's variable, which stays a second stream.
+#[rstest]
+#[case::per_group(
+    indoc! {r"
+        out = test_sink()
+        out << [[x for x in g if x > 2] for g in groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)]
+    "},
+    "[(): [[], [2: 3], [3: 4, 4: 5], [5: 6]]]"
+)]
+#[case::per_group_sum(
+    indoc! {r"
+        out = test_sink()
+        out << [[sum([x + y for x in g if x > 2]) for g in groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)] for y in [10, 20]]
+    "},
+    "[(): [[0, 13, 29, 16], [0, 23, 49, 26]]]"
+)]
+#[case::reads_outer_variable(
+    indoc! {r"
+        out = test_sink()
+        out << [[sum([x for x in g if x > y]) for g in groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)] for y in [2, 4]]
+    "},
+    "[(): [[0, 3, 9, 6], [0, 0, 5, 6]]]"
+)]
+fn a_fused_filter_predicate_keeps_the_passing_values(#[case] code: &str, #[case] expected: &str) {
+    check_sink(code, expected);
+}
