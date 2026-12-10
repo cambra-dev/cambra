@@ -21,7 +21,7 @@ use crate::{
 
 /// One arm of a [`Tile::Union`]: the rows carrying its tag, ascending, and their payloads as
 /// one tile standing over those rows in that order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UnionArm {
     pub rows: Vec<usize>,
     pub tile: Tile,
@@ -50,7 +50,7 @@ impl CompleteKeys {
 
 /// What a collection level states about its keys through the level beneath it
 /// (`src/interpreter/design-operators.md`, "Keys that follow the level beneath").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum KeysFollow {
     /// A key arrives at the level only with a key beneath it, so the level states every key
     /// complete where the level beneath states every key under every path complete.
@@ -67,7 +67,7 @@ pub enum KeysFollow {
 /// Neither field derives from the other: `terminal` closes the commit-time domain and
 /// `closed_keys` closes each key's write set. A store whose every key is closed still decides
 /// further ticks, each carrying every key's value forward.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StoreClosure {
     /// Whether the store's domain is closed: no further commit will land, so a read waiting on
     /// the store's closure (`StoreFinalRead`, a carry `StoreValueStream`) resolves. It is
@@ -83,7 +83,7 @@ pub struct StoreClosure {
 
 /// Store producers usually close every row together. Projected rows from different deliveries
 /// can have different closure, even when they share the same changelog columns.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StoreClosures {
     Uniform(StoreClosure),
     PerRow(Vec<StoreClosure>),
@@ -167,7 +167,7 @@ impl StoreClosures {
 }
 
 /// A materialized data tile produced by a [`TileProducer`](crate::interpreter::tile_operators::TileProducer).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Tile {
     /// Scalar cells in enclosing-row order; an empty root column is an unknown scalar.
     Scalar(ColumnValue),
@@ -3809,7 +3809,7 @@ fn appended_absence(
 
 /// The evidence a merge needs from a collection level. An unstated level with keys
 /// can invalidate another input's promise that its keys follow the level beneath.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum FollowEvidence {
     Follows,
     DoesNot,
