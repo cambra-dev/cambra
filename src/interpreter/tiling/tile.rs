@@ -2184,6 +2184,26 @@ impl Tile {
             .union(&Predicate::from_column_value(domain).intersect(&self.to_guard().whole_keys()))
     }
 
+    /// The held paths at `level` whose values are whole. A record may have all its cells
+    /// at one row while a field at another row is still pending.
+    pub(crate) fn whole_held_paths(&self, level: CurryLevel, held: &Predicate) -> Predicate {
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = self.values_at(level)
+        else {
+            unreachable!("only a collection has held key paths");
+        };
+        if codomain.is_complete_column() && codomain.rows() == domain.len() {
+            return held.clone();
+        }
+        let stated = self.completion_at(level);
+        if stated.subsumes(held) {
+            return held.clone();
+        }
+        let whole = super::guard::whole_rows(&codomain.held_guard(&self.paths_at(level)));
+        held.intersect(&stated.union(&whole))
+    }
+
     /// [`Self::complete_keys`] as a membership test over single keys. Building that predicate
     /// unions one point per held key and intersects two such unions, which is quadratic in the
     /// held keys for record keys, and worse; this answers each key with a hash lookup.

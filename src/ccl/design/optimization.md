@@ -361,8 +361,9 @@ elimination leaves `⟨𝑆, curry(𝑔)⟩ ≫ compose` with `𝑔` over `(𝑋
 pairs each input with each value of its own collection under that value's key, so the witness binds
 once, by the outer sum, and no dependent pair is needed. An `𝑆` whose keys are a projection through
 its input, `(𝑥 : 𝐴) ⇒ (σ(𝑥 ▷ 𝑝) ⤇ 𝑉)`, keeps its binder, and `map(𝑔)` reads the projection by it.
-Operator conversion compiles `strength_over` to `Product::per_row_values_at`, which pairs each row
-with the values of its own collection. Both rules are scoped to a generator's source
+Operator conversion compiles `strength_over` to `Product::values_at`. A source starting with
+`const` supplies one shared collection. Other sources supply one collection per row.
+Both rules are scoped to a generator's source
 (`a_generator_source`), because planning's recurrence recognition reads a history through the
 unrewritten form. A generator's source is a morphism to a sum, one ending in `unbox`, or a read
 collection whose domain its scope narrows (below), followed by any `map`s a filter on the generator
@@ -777,7 +778,7 @@ before pairing gives the same collection as selecting it in each row after pairi
     ⟹  (.1, .0 ≫ .0) ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map
 ```
 
-`Product::per_row_values_at` copies the paired value into each row it pairs. An enclosing value
+`Product::values_at` copies the paired value into each row it pairs. An enclosing value
 holding the collection the strength iterates is copied once per value of that collection. A row
 holding a collection cannot enter the scalar kernel, which reads only rows of plain values. With the
 part, the rows hold only what the body reads. A body that reads `.0` whole, or reads nothing of it,
@@ -811,7 +812,7 @@ The outer strength pairs each row `𝑝(𝑎)` with each value `𝑔` of `𝑆(�
 that row with each value of `𝑞(𝑔)`. Both pair the same row with the values of one collection of
 collections, `𝑆` with `𝑞` mapped over its values, so the merged strength builds no pairs
 `(𝑝(𝑎), 𝑔)`. `strength_over(𝑛)` pairs the values `𝑛` levels down and keeps every level's keys
-(`Product::per_row_values_at` at depth `𝑛`). The rewrite runs bottom-up, so a nest of any depth
+(`Product::values_at` at depth `𝑛`). The rewrite runs bottom-up, so a nest of any depth
 becomes one strength.
 
 The rewrite applies when the inner strength has a part, its source is `.1` or `.1 ≫ 𝑞`, and its
