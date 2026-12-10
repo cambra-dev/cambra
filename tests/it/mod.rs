@@ -30,6 +30,10 @@ mod compilation_pipeline;
 mod constraint_order_fuzz;
 mod differential_interp;
 mod dispatch_cli;
+// A crash is `SIGABRT`, which only a Unix process reports, and the abort hook is compiled only
+// with debug assertions (`durability::abort_point`).
+#[cfg(all(unix, debug_assertions))]
+mod durable_cli;
 mod editor_grammars;
 mod generated_pairs;
 mod hot_reload;
