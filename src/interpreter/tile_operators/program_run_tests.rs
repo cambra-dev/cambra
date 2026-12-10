@@ -4313,6 +4313,396 @@ fn a_crash_that_keeps_one_file_behind_the_others_recovers(
     }
 }
 
+/// A loop's drive restored from a record that shows a position emitted and not decided owes that
+/// position's row to its readers, except where every reader released it
+/// (`docs/durability.md`, "Redelivery after a restore"). The run is at one worker, so each crash
+/// point leaves the same state, and some crash point lands between the drive's emit and the
+/// store's step.
+#[test]
+fn a_restored_drive_owes_the_row_of_a_position_it_emitted_and_the_loop_did_not_decide() {
+    use crate::interpreter::dispatcher::Ended;
+    use crate::interpreter::tile_operators::guard_covers;
+    let source = indoc! {"
+        total := 0
+        for x in [1, 2, 3]:
+            total += sum([x * y for y in [1, 2]])
+        total
+    "};
+    let mut owing = 0;
+    for step in 1.. {
+        let recipient: std::sync::Arc<dyn crate::interpreter::DataSink> =
+            std::sync::Arc::new(KeepsFirst::default());
+        let (_ctx, _feed, slot, targets) =
+            compiled_over_source1(source, &[], crate::interpreter::Predicate::True, &recipient);
+        let mut observer = Persisting::start(
+            source,
+            vec![slot],
+            TestCommitter::new(Durable::memory(1)),
+            Some(Crash::after(step)),
+        );
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            while let Ended::Paused(_) = targets
+                .run_with_workers(usize::MAX, 1, &mut observer)
+                .unwrap_or_else(|refused| panic!("{refused}"))
+            {}
+        }));
+        match ran {
+            Ok(()) => break,
+            Err(payload) if payload.is::<Crashed>() => {}
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+        let crashed = observer
+            .crashed
+            .take()
+            .expect("the crash leaves a committer");
+        drop(observer);
+        let (_ctx, _feed, slot, _targets) =
+            compiled_over_source1(source, &[], crate::interpreter::Predicate::True, &recipient);
+        let _recovered = Persisting::start(source, vec![slot.clone()], crashed, None);
+        crate::interpreter::durability::walk_roots_for_test(&[slot], &mut |breaker| {
+            let Some(emitted) = breaker
+                .as_drive()
+                .and_then(|drive| drive.emitted_undecided(None))
+            else {
+                return;
+            };
+            let row = crate::interpreter::Projection::of_path(&emitted).guard(breaker.tiling());
+            let owed = breaker
+                .base()
+                .owed()
+                .unwrap_or_else(|| breaker.tiling().empty_guard());
+            assert!(
+                guard_covers(&owed.union(&breaker.reclaimed_guard()), &row),
+                "crash after {step}: the drive owes {owed:?}, not the row of {emitted:?}"
+            );
+            if guard_covers(&owed, &row) {
+                owing += 1;
+            }
+        });
+    }
+    assert!(
+        owing > 0,
+        "some crash point leaves a drive owing an emitted, undecided position's row"
+    );
+}
+
+/// A root breaker restored from its record pushes what it owes its readers when the recovered
+/// run's plan starts, and owes nothing after (`docs/durability.md`, "Redelivery after a
+/// restore"). The memo of `xs` is in the root graph and reads a live source, so its consumes push
+/// only rows they newly hold, and its finish waits for the source's last delivery.
+#[test]
+fn a_restored_root_memo_pushes_what_it_owes_when_the_plan_starts() {
+    use crate::interpreter::dispatcher::Ended;
+    let source = indoc! {"
+        xs = source1()
+        [x + sum(xs) for x in xs]
+    "};
+    let batches = two_batches();
+    let owing = |slot: &crate::interpreter::sinks::ProducerSlot| {
+        let mut owing = Vec::new();
+        crate::interpreter::durability::walk_roots_for_test(
+            std::slice::from_ref(slot),
+            &mut |breaker| {
+                if let Some(owed) = breaker.base().owed() {
+                    owing.push((breaker.name(), owed));
+                }
+            },
+        );
+        owing
+    };
+    let mut owed_somewhere = false;
+    for step in 1.. {
+        let main = std::sync::Arc::new(MainAnswers::default());
+        let recipient: std::sync::Arc<dyn crate::interpreter::DataSink> =
+            std::sync::Arc::new(KeepsFirst {
+                answers: main.clone(),
+                ..KeepsFirst::default()
+            });
+        let crashed = {
+            let sends_end = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+            let first: std::sync::Arc<dyn crate::interpreter::DataSink> =
+                std::sync::Arc::new(UntilCrash {
+                    recipient: recipient.clone(),
+                    crashed: sends_end.clone(),
+                });
+            let (_ctx, _feed, slot, targets) =
+                compiled_over_source1(source, &batches[0].0, batches[0].1.clone(), &first);
+            let mut observer = Persisting::start(
+                source,
+                vec![slot],
+                TestCommitter::new(Durable::memory(1)),
+                Some(Crash::after(step)),
+            );
+            observer.sends_end = sends_end;
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                targets
+                    .run_with_workers(usize::MAX, 1, &mut observer)
+                    .unwrap_or_else(|refused| panic!("{refused}"))
+            }));
+            match ran {
+                Ok(_) => break,
+                Err(payload) if payload.is::<Crashed>() => {}
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+            observer
+                .crashed
+                .take()
+                .expect("the crash leaves a committer")
+        };
+        let (_ctx, feed, slot, targets) =
+            compiled_over_source1(source, &batches[0].0, batches[0].1.clone(), &recipient);
+        let mut observer = Persisting::start(source, vec![slot.clone()], crashed, None);
+        owed_somewhere |= owing(&slot)
+            .iter()
+            .any(|(name, owed)| name.starts_with("Memo") && !owed.is_empty());
+        let mut run = || {
+            targets
+                .run_with_workers(usize::MAX, 1, &mut observer)
+                .unwrap_or_else(|refused| panic!("{refused}"))
+        };
+        assert!(matches!(run(), Ended::Paused(_)), "crash after {step}");
+        assert!(
+            owing(&slot).is_empty(),
+            "crash after {step}: the plan's start takes what each root breaker owes"
+        );
+        let mut written = feed.write().unwrap_or_else(PoisonError::into_inner);
+        written.add_data(&batches[1].0);
+        written.set_yield_predicate(batches[1].1.clone());
+        drop(written);
+        let mut pauses = 0;
+        while !matches!(run(), Ended::Done(_)) {
+            pauses += 1;
+            assert!(
+                pauses < RUNS_TO_END,
+                "crash after {step}: the recovered run ends"
+            );
+        }
+        observer.settle();
+        let value = main.kept.value().expect("the `main` output's value");
+        assert_eq!(
+            rendered_in_key_order(&value),
+            "[u0: 16, u1: 17, u2: 18, u3: 19, u4: 20]",
+            "crash after {step}"
+        );
+    }
+    assert!(
+        owed_somewhere,
+        "some crash point leaves the memo of `xs` owing rows its readers lack"
+    );
+}
+
+/// A crash of a nested accumulator at one worker that keeps a breaker's record of a row its
+/// readers' records lack recovers (`docs/durability.md`, "Redelivery after a restore"). Seven
+/// crash points pass without a commit, so the crash point after the seventh commits every batch
+/// written through it, and the run at one worker writes the same batches each time. Without the
+/// delivery of what restored breakers owe, this crash stalls the recovered run.
+#[test]
+fn a_nested_accumulator_recovers_a_crash_that_leaves_a_reader_behind_its_breaker() {
+    use crate::interpreter::dispatcher::Ended;
+    let source = indoc! {"
+        total := 0
+        for a in [1, 2, 3]:
+            inner := 0
+            for b in [1, 2, 3, 4]:
+                inner += a + b
+            total += inner * a
+        total
+    "};
+    let main = std::sync::Arc::new(MainAnswers::default());
+    let recipient: std::sync::Arc<dyn crate::interpreter::DataSink> =
+        std::sync::Arc::new(KeepsFirst {
+            answers: main.clone(),
+            ..KeepsFirst::default()
+        });
+    let crashed = {
+        let sends_end = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+        let first: std::sync::Arc<dyn crate::interpreter::DataSink> =
+            std::sync::Arc::new(UntilCrash {
+                recipient: recipient.clone(),
+                crashed: sends_end.clone(),
+            });
+        let (_ctx, _feed, slot, targets) =
+            compiled_over_source1(source, &[], crate::interpreter::Predicate::True, &first);
+        let mut observer = Persisting::start(
+            source,
+            vec![slot],
+            TestCommitter::new(Durable::memory(7)),
+            Some(Crash::after(7)),
+        );
+        observer.sends_end = sends_end;
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            while let Ended::Paused(_) = targets
+                .run_with_workers(usize::MAX, 1, &mut observer)
+                .unwrap_or_else(|refused| panic!("{refused}"))
+            {}
+        }));
+        match ran {
+            Err(payload) if payload.is::<Crashed>() => {}
+            Err(payload) => std::panic::resume_unwind(payload),
+            Ok(()) => panic!("the run ends before its seventh crash point"),
+        }
+        observer
+            .crashed
+            .take()
+            .expect("the crash leaves a committer")
+    };
+    let (_ctx, _feed, slot, targets) =
+        compiled_over_source1(source, &[], crate::interpreter::Predicate::True, &recipient);
+    let mut observer = Persisting::start(source, vec![slot], crashed, None);
+    let mut pauses = 0;
+    while let Ended::Paused(_) = targets
+        .run_with_workers(usize::MAX, 1, &mut observer)
+        .unwrap_or_else(|refused| panic!("{refused}"))
+    {
+        pauses += 1;
+        assert!(pauses < RUNS_TO_END, "the recovered run ends");
+    }
+    observer.settle();
+    let value = main.kept.value().expect("the `main` output's value");
+    assert_eq!(rendered_in_key_order(&value), "116");
+}
+
+/// A nested accumulator over literal lists recovers from a crash at every crash point of a run at
+/// four workers, with every prefix of the queued batches kept and with every file but one kept, as
+/// many times as `CAMBRA_CRASH_REPEATS` says (10 by default). `CAMBRA_CRASH_WORKERS` and
+/// `CAMBRA_CRASH_LAG` set the workers of both processes (4) and the crash points between commits
+/// (1). At four workers the crash state differs from run to run. In some of them an inner group
+/// memo's record holds a row complete that its readers' records lack, and recovery must deliver
+/// the row to them (`docs/durability.md`, "Redelivery after a restore"). An observation, not a
+/// bound: with redelivery only where a round reruns a position the drive emitted before the
+/// restore, about one crash state in 35 stalled the recovered run.
+#[test]
+#[ignore = "a bounded search over crash states, about four minutes"]
+fn a_nested_accumulator_recovers_from_every_crash_at_four_workers() {
+    use crate::interpreter::dispatcher::Ended;
+    let source = indoc! {"
+        total := 0
+        for a in [1, 2, 3]:
+            inner := 0
+            for b in [1, 2, 3, 4]:
+                inner += a + b
+            total += inner * a
+        total
+    "};
+    let knob = |name: &str, default: usize| -> usize {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    };
+    let repeats = knob("CAMBRA_CRASH_REPEATS", 10);
+    let workers = knob("CAMBRA_CRASH_WORKERS", 4);
+    let lag = knob("CAMBRA_CRASH_LAG", 1);
+    // Crash after `step` with `kept`, recover, and answer the recovered run's answer, or `None`
+    // where the run ended before the crash point, with the pending batches and files at the crash.
+    let crash_and_recover = |step: usize, kept: Option<Kept>| -> Option<(String, Pending)> {
+        let main = std::sync::Arc::new(MainAnswers::default());
+        let recipient: std::sync::Arc<dyn crate::interpreter::DataSink> =
+            std::sync::Arc::new(KeepsFirst {
+                answers: main.clone(),
+                ..KeepsFirst::default()
+            });
+        let (crashed, pending) = {
+            let sends_end = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+            let first: std::sync::Arc<dyn crate::interpreter::DataSink> =
+                std::sync::Arc::new(UntilCrash {
+                    recipient: recipient.clone(),
+                    crashed: sends_end.clone(),
+                });
+            let (_ctx, _feed, slot, targets) =
+                compiled_over_source1(source, &[], crate::interpreter::Predicate::True, &first);
+            let mut observer = Persisting::start(
+                source,
+                vec![slot],
+                TestCommitter::new(Durable::memory(lag)),
+                Some(Crash { after: step, kept }),
+            );
+            observer.sends_end = sends_end;
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                while let Ended::Paused(_) = targets
+                    .run_with_workers(usize::MAX, workers, &mut observer)
+                    .unwrap_or_else(|refused| panic!("{refused}"))
+                {}
+            }));
+            match ran {
+                Ok(()) => return None,
+                Err(payload) if payload.is::<Crashed>() => {}
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+            let pending = observer.pending_at_crash.unwrap_or_default();
+            let crashed = observer
+                .crashed
+                .take()
+                .expect("the crash leaves a committer");
+            (crashed, pending)
+        };
+        let (_ctx, _feed, slot, targets) =
+            compiled_over_source1(source, &[], crate::interpreter::Predicate::True, &recipient);
+        let mut observer = Persisting::start(source, vec![slot], crashed, None);
+        let mut pauses = 0;
+        while let Ended::Paused(_) = targets
+            .run_with_workers(usize::MAX, workers, &mut observer)
+            .unwrap_or_else(|refused| panic!("{refused}"))
+        {
+            pauses += 1;
+            assert!(
+                pauses < RUNS_TO_END,
+                "the recovered run ends: crash after {step}, {kept:?}"
+            );
+        }
+        observer.settle();
+        let value = main.kept.value().expect("the `main` output's value");
+        Some((rendered_in_key_order(&value), pending))
+    };
+    // Each crash state that fails, with why, and how many ran. A failing recovery panics; the
+    // search goes on, so it reports how many of the crash states fail.
+    let mut failed: Vec<String> = Vec::new();
+    let mut runs = 0;
+    let mut recovered = |step: usize, kept: Option<Kept>, failed: &mut Vec<String>| {
+        runs += 1;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crash_and_recover(step, kept)
+        })) {
+            Ok(Some((answer, pending))) => {
+                if answer != "116" {
+                    failed.push(format!("crash after {step}, {kept:?}: answers {answer}"));
+                }
+                Some(pending)
+            }
+            Ok(None) => None,
+            Err(payload) => {
+                let why = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|why| (*why).to_owned()))
+                    .unwrap_or_default();
+                failed.push(format!("crash after {step}, {kept:?}: {why}"));
+                Some(Pending::default())
+            }
+        }
+    };
+    for _ in 0..repeats {
+        for step in 1.. {
+            let Some(pending) = recovered(step, None, &mut failed) else {
+                break;
+            };
+            let kept = (1..pending.batches)
+                .map(Kept::First)
+                .chain((0..pending.files).map(Kept::AllBut));
+            for kept in kept {
+                recovered(step, Some(kept), &mut failed);
+            }
+        }
+    }
+    eprintln!("{runs} crash states, {} fail to recover", failed.len());
+    assert!(
+        failed.is_empty(),
+        "{} of {runs} crash states fail to recover:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
 /// A durable run with no live source ends in one pass with the answer one run gives, over a storage
 /// in memory and over a redb file, while each writer's step waits for the durable record of its
 /// commit (`WriterPhase::publish_durable`). At one worker it takes steps. At four, the workers can

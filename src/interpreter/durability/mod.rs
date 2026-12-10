@@ -117,28 +117,22 @@
 //! and emits its next attempt past them.
 //!
 //! A reader whose record took less than its holder pushed it takes the rest again, from the
-//! holder: the reader's gate kept the holder from reclaiming it. A transaction writer's attempt
-//! queues it while the drive has not stepped since the restore
-//! ([`Drive::emitted_before_restore`]). A loop's first round after a restore queues it where the
-//! round runs a position emitted before the restore: one the drive emitted past the store's decided
-//! path ([`Drive::emitted_undecided`]), or one the store's first request carries from the drive's
-//! releases (`InductionStoreProducer::emitted_undecided`).
-//! For each body pipeline whose input has not released what the pipeline it reads states, the
-//! round or attempt queues that region, where that pipeline's breaker holds it
-//! (`Body::deliver_again`). A reader whose input has released part of the region reads nothing of
-//! that part again. A reader's region waits until every pipeline it reads is quiescent and no
-//! other waiting region is for a pipeline upstream of it (`Body::take_ready_redelivered`). A reader
-//! that also reads a pipeline the same redelivery feeds would otherwise consume before that pipeline
-//! has consumed its region, read part of the region, and leave the position undecided. While a
-//! region waits, the body's step waits too.
+//! holder: the reader's gate kept the holder from reclaiming it. Once every recorded release is
+//! replayed, each breaker restored from its record owes its readers the part of its final guard a
+//! push spells, less what they released whole ([`owed_by`]). A loop's round and a transaction writer's attempt deliver what the
+//! breakers of their body owe, less what their pipelines have pushed in the plan, and record it as
+//! pushed (`Body::deliver_owed`). A reader takes the arrivals whose rows its input has not
+//! released. A reader's region waits until every pipeline it reads is quiescent and no other
+//! waiting region is for a pipeline upstream of it (`Body::take_ready_redelivered`). A reader that
+//! also reads a pipeline the same delivery feeds would otherwise consume before that pipeline has
+//! consumed its region, read part of the region, and leave the position undecided. While a region
+//! waits, the body's step waits too. A breaker of the root graph pushes what it owes when the
+//! recovered run's plan starts, before any package runs (`push_owed` in `dispatcher/plan.rs`).
 //!
 //! A nested loop's scope queues a row once the drive's source has delivered it, and a push from
-//! before the restore reached a process that is gone. When a body is planned, each nested loop is
-//! offered the rows that the holders it reads state (`Body::offer_stated_rows`). A nested loop that
-//! has decided the round's whole row runs no request for it, and its store's push of the row also
-//! reached that process. The redelivery treats such a loop as a holder, and the readers behind it
-//! take the row again (`Body::deliver_again`). Only a round meets this case: a transaction
-//! writer's body holds no nested loop (`docs/durability.md`, "The implementation").
+//! before the restore reached a process that is gone. Each plan's body starts a new intake, so when
+//! a body is planned, each nested loop is offered the rows that the holders it reads state
+//! (`Body::offer_stated_rows`). A nested loop's store owes its own readers what its record decided.
 //!
 //! A loop's or a transaction's open request is run state and is not written. A recovered run
 //! rebuilds it from the breakers. The store's pipeline queues the positions of its input the store
@@ -607,6 +601,19 @@ impl DurableRun {
                 });
             }
         }
+        // Every release is replayed, so what each restored breaker still owes its readers is
+        // fixed: a round or an attempt delivers it to the readers that lack it
+        // (`docs/durability.md`, "Redelivery after a restore").
+        let mut at = 0;
+        assert!(
+            walk_roots(roots, &mut |breaker| {
+                if recovered[at].is_some() {
+                    breaker.base().owe(owed_by(breaker));
+                }
+                at += 1;
+            }),
+            "{complete}"
+        );
         drop(recovery);
         // Each breaker's and root's capture starts from its record, or, with none, from what it
         // had issued and its state at the start, which recovery needs no record of.
@@ -1326,6 +1333,53 @@ fn holders_beneath(
 /// The address that tells `producer` from every other producer while it lives.
 fn address_of(producer: &dyn TileProducer) -> usize {
     std::ptr::from_ref::<dyn TileProducer>(producer).cast::<()>() as usize
+}
+
+/// What `breaker`, restored from its record, owes its readers once every recorded release is
+/// replayed (`docs/durability.md`, "Redelivery after a restore"): the part a push spells
+/// ([`spelled_part`]) of its final guard less what its readers released whole, the region a push
+/// of its completed output would name. A breaker's own final guard need not leave out what its
+/// readers released, so the release is taken out here too. A breaker no pipeline reads owes
+/// nothing.
+///
+/// [`spelled_part`]: crate::interpreter::tile_operators::spelled_part
+fn owed_by(breaker: &dyn BreakingProducer) -> TileGuard {
+    if breaker.base().downstream.is_none() {
+        return breaker.tiling().empty_guard();
+    }
+    let held = crate::interpreter::tile_operators::held_after_release(
+        breaker.final_guard(),
+        &breaker.obsolete_guard(),
+        breaker.tiling(),
+    );
+    let owed = crate::interpreter::tile_operators::spelled_part(&held)
+        .unwrap_or_else(|| breaker.tiling().empty_guard());
+    // The final guard closes what is complete over the breaker's tiling, keeping the ends of the
+    // rows it holds, so the owed region lies in that closure rather than in the complete region.
+    debug_assert!(
+        breaker
+            .complete()
+            .closed_keeping_row_ends(breaker.tiling())
+            .subsumes(&owed),
+        "{} owes only what it holds complete: {owed:?}",
+        breaker.name()
+    );
+    owed
+}
+
+/// [`owed_by`], for a test that seeds a breaker as recovery does.
+#[cfg(test)]
+pub(crate) fn owed_by_for_test(breaker: &dyn BreakingProducer) -> TileGuard {
+    owed_by(breaker)
+}
+
+/// [`walk_roots`], for a test that reads what recovery left in each breaker.
+#[cfg(test)]
+pub(crate) fn walk_roots_for_test(
+    roots: &[ProducerSlot],
+    visit: &mut dyn FnMut(&dyn BreakingProducer),
+) -> bool {
+    walk_roots(roots, visit)
 }
 
 /// [`walk`] beneath every root, in order.

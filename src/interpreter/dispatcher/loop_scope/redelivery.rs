@@ -1,117 +1,89 @@
-//! The redelivery of a recovered round's or attempt's rows to the body readers whose records took
-//! less than the holder in front of them (`docs/durability.md`, "Recovery").
+//! The delivery of what restored breakers owe the body's readers whose records took less than the
+//! breaker in front of them (`docs/durability.md`, "Redelivery after a restore").
 
 use super::*;
 
 impl Body {
-    /// Give each inner reader the region its holders state and the reader's input has not
-    /// released. A transaction attempt calls it where the drive has not stepped since a restore
-    /// (`Drive::emitted_before_restore`), and a loop's first round under a plan where it runs a
-    /// position emitted before the plan. The driver's consume of a row it emitted before the
-    /// restore pushes nothing new, and a holder's consume pushes only what it newly states, so no
-    /// push reaches a reader whose record took less than its holder's. `guard`, where given, is a
-    /// region of the driver's output that its rendering may not state yet: a loop round's
-    /// position. The rule is the [durability](crate::interpreter::durability) module's, on
-    /// deliveries.
+    /// Deliver what each inner breaker restored from its record owes its readers
+    /// ([`ProducerBase::take_owed`](crate::interpreter::tile_operators::ProducerBase::take_owed)):
+    /// each reader takes the part of each owed region that lands on it and that its input has not
+    /// released. A loop's round and a transaction's attempt call it before they queue their
+    /// packages. Recovery seeds an owed region once, and this takes it, so each is delivered at most
+    /// once in a run, whichever plan's round takes it.
     ///
-    /// The walk starts at the driver and goes on through each reader whose input has released
-    /// everything that has arrived at it. Each holder is visited once, so each edge from a holder
-    /// to a reader is examined once. A reader that reads several holders holds what it reads only
-    /// where its input has released every arrival: the holders' regions can land on disjoint parts
-    /// of its input, as the arms of a tagged union do, and its input may have released one part
-    /// and not the other. A reader short of any arrival takes the union of the arrivals its input
-    /// has not released, and no arrival it has released: after a release the reader requests
-    /// nothing in the released region again (`src/interpreter/design-operators.md`, "The release
-    /// contract"). A reader that has become a holder and is then found short of a later arrival
-    /// also takes the arrivals it is short of; its readers already walked hold what it states of
-    /// the arrivals it had released.
+    /// The delivery and a push of the breaker are ordered by the breaker's pipeline's record of
+    /// its pushes, not by quiescence: a nested loop's retry can run while a loop opens a request.
+    /// Under that record's lock the delivery takes the part of the owed region the pipeline has
+    /// not pushed in this plan and records it as pushed ([`Dispatcher::record_unpushed`]), so the
+    /// delivery and every push name disjoint regions. The pushed part reached the readers already.
+    ///
+    /// A reader whose input has released an arrival holds it, and takes nothing of it. A reader
+    /// short of any part of an arrival takes the whole arrival: its input reads nothing of the
+    /// released part again (`src/interpreter/design-operators.md`, "The release contract"). This
+    /// filter, not the owed region, leaves out what each reader released. A reader whose own record
+    /// holds less than the breaker in front of it owes its readers none of what it lacks, since its
+    /// final guard leaves it out; the push of its consume of the delivered region carries it on. So
+    /// each breaker answers for its own readers, and no walk from the drive is needed.
+    ///
+    /// A nested loop's scope takes no package from this: the rows the breakers it reads state are
+    /// offered to it when the body is planned ([`offer_stated_rows`](Self::offer_stated_rows)). Its
+    /// store owes its own readers what its record decided.
     ///
     /// The body holds the regions until [`take_ready_redelivered`](Self::take_ready_redelivered)
     /// takes them for dispatch.
-    pub(in crate::interpreter::dispatcher) fn deliver_again(&mut self, guard: Option<&TileGuard>) {
-        let count = self.members.len();
-        let drive = self.driver;
-        // Per local reader: the union of the arrivals its input has not released, `None` while
-        // its input has released every arrival.
-        let mut short: Vec<Option<TileGuard>> = vec![None; count];
-        let mut holding = vec![false; count];
-        holding[drive.0] = true;
-        let mut given: Vec<(PipelineId, TileGuard)> = Vec::new();
-        let mut holders = vec![drive];
-        while let Some(holder) = holders.pop() {
-            let readers: Vec<PipelineId> = (0..count)
-                .map(PipelineId)
-                .filter(|&reader| reader.0 != drive.0 && self.reads[reader.0].contains(&holder.0))
-                .collect();
-            if readers.is_empty() {
-                continue;
-            }
-            for (reader, row) in self.stated_to(holder, guard, &readers) {
-                // A nested loop that has not decided the round's whole row takes it from
-                // `round_on`, and its own drive reads its source again. One that has decided it
-                // runs no request for it and pushes nothing, and its store's push of the row
-                // reached a process before the restore, so it holds the row for its readers. Only
-                // a loop's round has nested loops to ask: a transaction writer's body holds none
-                // (`ScopeRuns::install_transaction`), and its attempt names no position.
-                if let Member::Scope(_) = &self.members[reader.0] {
-                    debug_assert!(
-                        guard.is_some(),
-                        "a body with a nested loop redelivers a round's position"
-                    );
-                    let mut decided = false;
-                    if let Some(guard) = guard {
-                        self.reach(reader, &mut |breaker, input| {
-                            debug_assert!(
-                                guard.check_from(&breaker.input_tiling(input)),
-                                "a round's position names rows of a nested loop's input: \
-                                 {guard:?}"
-                            );
-                            decided = guard_covers(&breaker.input_released(input), guard)
-                        });
-                    }
-                    if decided && !holding[reader.0] {
-                        holding[reader.0] = true;
-                        holders.push(reader);
-                    }
-                    continue;
-                }
-                // The input has released the union of the arrivals exactly where it has released
-                // each one, so each is checked as it lands.
-                let mut released = false;
-                self.reach(reader, &mut |breaker, input| {
-                    released = guard_covers(&breaker.input_released(input), &row)
-                });
-                if !released {
-                    short[reader.0] = Some(match short[reader.0].take() {
-                        Some(before) => before.union(&row),
-                        None => row,
-                    });
-                }
-                let Some(region) = short[reader.0].clone() else {
-                    // The reader holds what it reads, and a reader behind it may not.
-                    if !holding[reader.0] {
-                        holding[reader.0] = true;
-                        holders.push(reader);
-                    }
-                    continue;
-                };
-                match given.iter_mut().find(|(at, _)| at.0 == reader.0) {
-                    Some((_, taken)) => *taken = region,
-                    None => given.push((reader, region)),
-                }
-            }
-        }
+    pub(in crate::interpreter::dispatcher) fn deliver_owed(&mut self, dispatcher: &Dispatcher) {
         debug_assert!(
             !self.redelivery_waits(),
             "the step before a round or an attempt waits until every redelivered region is queued"
         );
+        let count = self.members.len();
+        let mut given: Vec<(PipelineId, TileGuard)> = Vec::new();
+        for holder in (0..count).map(PipelineId) {
+            let mut owed = None;
+            self.reach(holder, &mut |breaker, _| {
+                let Some(producer) = breaker.as_producer() else {
+                    return;
+                };
+                // A breaker whose state a round rebuilds, as a transaction writer's at each
+                // attempt, can hold less than recovery left it holding. What it no longer holds it
+                // pushes again once it holds it again.
+                owed = producer.base().take_owed().map(|owed| {
+                    let held = spelled_part(&producer.final_guard())
+                        .unwrap_or_else(|| producer.tiling().empty_guard());
+                    owed.intersect(&held)
+                });
+            });
+            let Some(owed) = owed else {
+                continue;
+            };
+            let owed = dispatcher.record_unpushed(self.global(holder), &owed);
+            if owed.is_empty() {
+                continue;
+            }
+            for (reader, row) in self.landed(holder, &owed) {
+                if matches!(self.members[reader.0], Member::Scope(_)) {
+                    continue;
+                }
+                let mut released = false;
+                self.reach(reader, &mut |breaker, input| {
+                    released = guard_covers(&breaker.input_released(input), &row)
+                });
+                if released {
+                    continue;
+                }
+                match given.iter_mut().find(|(at, _)| at.0 == reader.0) {
+                    Some((_, taken)) => *taken = taken.union(&row),
+                    None => given.push((reader, row)),
+                }
+            }
+        }
         self.redelivered = given
             .into_iter()
             .map(|(reader, region)| (self.global(reader), region))
             .collect();
     }
 
-    /// Take the regions from [`deliver_again`](Self::deliver_again) whose readers' inputs are all
+    /// Take the regions from [`deliver_owed`](Self::deliver_owed) whose readers' inputs are all
     /// quiescent and which have no waiting region upstream. A waiting region is no package
     /// yet, so the pipeline it is for reads as quiescent until it is queued. A reader that also
     /// reads a pipeline the same redelivery feeds waits until that pipeline has consumed its region
@@ -178,51 +150,49 @@ impl Body {
         );
     }
 
-    /// Whether a region [`deliver_again`](Self::deliver_again) gave a reader is not queued yet.
+    /// Whether a region [`deliver_owed`](Self::deliver_owed) gave a reader is not queued yet.
     pub(in crate::interpreter::dispatcher) fn redelivery_waits(&self) -> bool {
         !self.redelivered.is_empty()
     }
 
-    /// What `holder` states, as each of `readers` reads it: where the holder's push of the region
-    /// its breaker states complete lands on each. The driver's region also names `guard`.
-    fn stated_to(
-        &self,
-        holder: PipelineId,
-        guard: Option<&TileGuard>,
-        readers: &[PipelineId],
-    ) -> Vec<(PipelineId, TileGuard)> {
+    /// Where `region`, a region of `holder`'s output, lands on each pipeline that reads it, by
+    /// local id: the arrivals a push of it through the holder's consumer would queue for each.
+    fn landed(&self, holder: PipelineId, region: &TileGuard) -> Vec<(PipelineId, TileGuard)> {
         let mut consumer = None;
-        let mut stated = None;
         self.reach(holder, &mut |breaker, _| {
-            let producer = breaker.as_producer();
-            stated = producer.map(|producer| producer.complete());
-            consumer = producer.and_then(|producer| producer.base().downstream.clone());
+            consumer = breaker
+                .as_producer()
+                .and_then(|producer| producer.base().downstream.clone());
         });
-        let mut stated = stated.expect("a holder that pipelines read is a producer");
-        if holder.0 == self.driver.0
-            && let Some(guard) = guard
-        {
-            stated = stated.union(guard);
-        }
-        if stated.is_empty() {
-            return Vec::new();
-        }
         let consumer = consumer.expect("a holder that pipelines read pushes to them");
-        let region = Projection::of(&stated)
-            .unwrap_or_else(|why| panic!("a holder states a projection of its keys: {why}"));
+        let region = Projection::of(region)
+            .unwrap_or_else(|why| panic!("an owed region is a projection of its keys: {why}"));
         let mut landing = Landing::probe(self.global(holder));
         crate::interpreter::notifications::notify_shared(&consumer, &region, &mut landing);
-        let arrivals = landing.arrivals();
+        let base = self.attached().base;
         let mut landed: Vec<(PipelineId, TileGuard)> = Vec::new();
-        for &reader in readers {
-            let global = self.global(reader).0;
-            let row = arrivals
-                .iter()
-                .filter(|arrival| arrival.pipeline.0 == global)
-                .map(|arrival| arrival.guard.clone())
-                .reduce(|left, right| left.union(&right));
-            if let Some(row) = row {
-                landed.push((reader, row));
+        for arrival in landing.arrivals() {
+            // The delivery records the whole region as the holder's push, so an arrival outside
+            // the body would be recorded and never delivered.
+            let local = arrival
+                .pipeline
+                .0
+                .checked_sub(base)
+                .filter(|&local| local < self.members.len());
+            debug_assert!(
+                local.is_some(),
+                "a body breaker's readers are its body's pipelines and nested scopes: pipeline {} \
+                 reads pipeline {}",
+                arrival.pipeline.0,
+                self.global(holder).0
+            );
+            let Some(local) = local else {
+                continue;
+            };
+            let reader = PipelineId(local);
+            match landed.iter_mut().find(|(at, _)| at.0 == reader.0) {
+                Some((_, row)) => *row = row.union(&arrival.guard),
+                None => landed.push((reader, arrival.guard)),
             }
         }
         landed

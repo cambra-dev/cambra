@@ -64,7 +64,7 @@ impl LoopSchedule {
         dispatcher: &Dispatcher,
         package: WorkPackage,
     ) {
-        let (done, work) = induction(store).begin_shared(self, package);
+        let (done, work) = induction(store).begin_shared(dispatcher, self, package);
         work.queue(dispatcher);
         induction(store).hold_followers(dispatcher);
         Self::complete(store, dispatcher, done);
@@ -86,7 +86,7 @@ impl LoopSchedule {
             store.complete_round(self)
         };
         dispatcher.acknowledge(package);
-        let (done, work) = induction(store).queue_package_round(self, request, outcome);
+        let (done, work) = induction(store).queue_package_round(dispatcher, self, request, outcome);
         work.queue(dispatcher);
         induction(store).hold_followers(dispatcher);
         Self::complete(store, dispatcher, done);
@@ -330,7 +330,7 @@ pub(super) struct Body {
     /// What the scope's input offered and the scope has not queued yet: the pushes of the drive's
     /// source, its live arrivals and its start ([`queue_offered`](Self::queue_offered)).
     pub(super) offers: Offers,
-    /// The regions [`deliver_again`](Self::deliver_again) gave inner readers that the scope has not
+    /// The regions [`deliver_owed`](Self::deliver_owed) gave inner readers that the scope has not
     /// queued, by global pipeline. The scope takes the ready ones and queues them under its
     /// schedule or phase lock ([`take_ready_redelivered`](Self::take_ready_redelivered)).
     redelivered: Vec<(PipelineId, TileGuard)>,
@@ -858,7 +858,7 @@ pub(super) enum Round {
 
 /// Why a request is selecting another round or completing.
 pub(super) enum RoundOutcome {
-    Start { first: bool },
+    Start,
     PositionComplete,
     Park,
     End,
@@ -930,12 +930,12 @@ impl InductionStoreProducer {
     /// Open the request `package`: the request it completes at once, and the first round's work.
     pub(super) fn begin_shared(
         &mut self,
+        dispatcher: &Dispatcher,
         schedule: &mut LoopSchedule,
         package: WorkPackage,
     ) -> (Option<WorkPackage>, RoundWork) {
-        let first = matches!(schedule, LoopSchedule::New);
         let request = self.begin_package(schedule, package);
-        self.queue_package_round(schedule, request, RoundOutcome::Start { first })
+        self.queue_package_round(dispatcher, schedule, request, RoundOutcome::Start)
     }
 
     /// Begin the loop's finish: close the body's sources and the step's arrivals, so the step
@@ -1242,12 +1242,13 @@ impl InductionStoreProducer {
     /// round's work.
     pub(super) fn queue_package_round(
         &mut self,
+        dispatcher: &Dispatcher,
         schedule: &mut LoopSchedule,
         mut request: Request,
         outcome: RoundOutcome,
     ) -> (Option<WorkPackage>, RoundWork) {
         match outcome {
-            RoundOutcome::Start { .. } | RoundOutcome::PositionComplete => {}
+            RoundOutcome::Start | RoundOutcome::PositionComplete => {}
             RoundOutcome::Park => {
                 let waiting = self.unreleased_input(InputId::ONLY, request.covers());
                 self.wait_for_inputs(waiting);
@@ -1266,12 +1267,6 @@ impl InductionStoreProducer {
         let mut position_guard = rerun
             .take()
             .filter(|guard| !self.unreleased_input(InputId::ONLY, guard).is_empty());
-        // The plan's first round runs a position emitted before the plan where there is one: the
-        // positions the first request carried from the drive's releases, or else the one a restored
-        // drive emitted past the store's decided path, which `next_round_position` answers first.
-        // A reader behind a holder may not have taken that position's rows.
-        let emitted_before = matches!(outcome, RoundOutcome::Start { first: true })
-            && (position_guard.is_some() || self.reemitted_position().is_some());
         while position_guard.is_none() && !self.terminal() {
             if let Some(position) = self.next_round_position() {
                 if request.covers().covers_path(&position) {
@@ -1290,10 +1285,8 @@ impl InductionStoreProducer {
             request.read = true;
         }
         if let Some(guard) = position_guard {
+            self.body_mut().deliver_owed(dispatcher);
             let mut work = self.round_on(&guard);
-            if emitted_before {
-                self.body_mut().deliver_again(Some(&guard));
-            }
             self.run().body.queue_grown(&mut work);
             *schedule = LoopSchedule::InRound {
                 request,
@@ -1301,7 +1294,7 @@ impl InductionStoreProducer {
             };
             return (None, work);
         }
-        let closing = (rows || (matches!(outcome, RoundOutcome::Start { .. }) && !self.terminal()))
+        let closing = (rows || (matches!(outcome, RoundOutcome::Start) && !self.terminal()))
             && !self
                 .unreleased_input(InputId::ONLY, request.covers())
                 .is_empty();
@@ -1314,6 +1307,7 @@ impl InductionStoreProducer {
         if rows {
             self.read_source();
         }
+        self.body_mut().deliver_owed(dispatcher);
         let mut work = self.round_on(request.covers());
         // What grew since the last round is read in this one too: a closing round runs its rows'
         // readers, a nested loop's among them, and a reader that has not read what grew would
@@ -1564,18 +1558,42 @@ mod tests {
         assert_eq!(dispatcher.claim_of(downstream).map(|p| p.guard), Some(row));
     }
 
-    /// A round's position redelivered to a body that has consumed nothing reaches each reader of
-    /// the drive's output and no reader behind one: a reader whose input has not released the row
-    /// takes it, and the walk does not go on through it ([`Body::deliver_again`]).
-    /// [`GUARDED_SUM`]'s `Memo`s put pipelines behind the drive's readers.
+    /// A body whose breakers owe nothing delivers nothing. What the drive owes after a restore then
+    /// reaches each reader of the drive's output and no reader behind one, once: the drive's readers hold nothing, and a reader behind one takes the row
+    /// from that reader's push ([`Body::deliver_owed`]). [`GUARDED_SUM`]'s `Memo`s put pipelines
+    /// behind the drive's readers. The round records the region as the drive's push, so the
+    /// drive's push of it names nothing.
     #[test]
-    fn a_redelivered_position_reaches_the_readers_of_the_drive_only() {
+    fn an_owed_region_reaches_the_readers_of_its_breaker_once() {
         let compiled = Compiled::of(GUARDED_SUM);
+        let dispatcher = &compiled.dispatcher;
         let mut scope = induction(&compiled.scope);
+        let row = keys_between(0, 0);
+        // The drive emits the row, as a drive restored from its record holds it.
+        dispatcher.notify(PipelineId(0), &row);
+        let request = dispatcher
+            .claim_of(PipelineId(0))
+            .expect("the loop's request");
+        let mut schedule = LoopSchedule::default();
+        let (_, work) = scope.begin_shared(dispatcher, &mut schedule, request);
+        work.queue(dispatcher);
+        let local_driver = scope.drive();
+        let package = dispatcher
+            .claim_of(scope.pipeline(local_driver))
+            .expect("the drive has a package");
+        scope.reach_local(local_driver, &mut |breaker, input| {
+            breaker.consume_in_pipeline(input, package.guard.clone());
+        });
+        dispatcher.acknowledge(package);
         let body = scope.body_mut();
-        let drive = body.driver.0;
+        let drive = body.driver;
+        body.deliver_owed(dispatcher);
+        assert!(
+            !body.redelivery_waits(),
+            "a body whose breakers owe nothing gives no reader a region"
+        );
         let direct: Vec<usize> = (0..body.members.len())
-            .filter(|&local| body.reads[local].contains(&drive))
+            .filter(|&local| body.reads[local].contains(&drive.0))
             .collect();
         assert!(!direct.is_empty(), "the drive's output has a reader");
         assert!(
@@ -1587,33 +1605,36 @@ mod tests {
             .into_iter()
             .map(|local| body.global(PipelineId(local)))
             .collect();
-        let row = keys_between(0, 0);
-        body.deliver_again(Some(&row));
-        let given = &body.redelivered;
+        body.reach(drive, &mut |breaker, _| {
+            breaker
+                .as_producer()
+                .expect("a drive is a producer")
+                .base()
+                .owe(row.clone());
+        });
+        body.deliver_owed(dispatcher);
+        let given = std::mem::take(&mut body.redelivered);
         let mut reached: Vec<PipelineId> = given.iter().map(|(reader, _)| *reader).collect();
         reached.sort_by_key(|reader| reader.0);
         assert_eq!(reached, readers);
         assert!(
             given.iter().all(|(_, region)| !region.is_empty()),
-            "each reader takes the round's row: {given:?}"
+            "each reader takes the owed row: {given:?}"
         );
-    }
-
-    /// A redelivery that names no position, as a transaction attempt's does, gives no reader a
-    /// region while the drive states nothing, and the step does not wait. The same body given a
-    /// round's position gives its readers the row ([`Body::deliver_again`]).
-    #[test]
-    fn a_redelivery_with_nothing_stated_gives_nothing() {
-        let compiled = Compiled::of(GUARDED_SUM);
-        let mut scope = induction(&compiled.scope);
-        let body = scope.body_mut();
-        body.deliver_again(None);
-        assert!(!body.redelivery_waits());
-        body.deliver_again(Some(&keys_between(0, 0)));
-        assert!(
-            body.redelivery_waits(),
-            "a round's position reaches a reader"
-        );
+        body.deliver_owed(dispatcher);
+        assert!(!body.redelivery_waits(), "an owed region is delivered once");
+        let mut pushes = dispatcher.pushes(body.global(drive));
+        body.reach(drive, &mut |breaker, _| {
+            let producer = breaker.as_producer().expect("a drive is a producer");
+            pushes.push_region(producer, &row, |guard, _| vec![guard.clone()]);
+        });
+        dispatcher.land(pushes);
+        for reader in readers {
+            assert!(
+                dispatcher.claim_of(reader).is_none(),
+                "the drive's push names none of what the round delivered"
+            );
+        }
     }
 
     /// A body's step waits while a redelivered region is not queued ([`Body::queue_step`]).
@@ -1695,8 +1716,12 @@ mod tests {
                 index: 0,
             },
         };
-        let (finished, work) =
-            store.queue_package_round(&mut schedule, request, RoundOutcome::Start { first: false });
+        let (finished, work) = store.queue_package_round(
+            &compiled.dispatcher,
+            &mut schedule,
+            request,
+            RoundOutcome::Start,
+        );
         assert!(finished.is_some());
         assert!(work.0.is_empty());
     }
@@ -2094,7 +2119,7 @@ mod tests {
         let first = keys_between(0, 0);
         dispatcher.notify(pipeline, &coverage);
         let request = dispatcher.claim_of(pipeline).unwrap();
-        let (_, work) = store.begin_shared(&mut schedule, request);
+        let (_, work) = store.begin_shared(dispatcher, &mut schedule, request);
         work.queue(dispatcher);
         assert_eq!(schedule.step_guard(), Some(&first));
 
@@ -2112,7 +2137,7 @@ mod tests {
         assert_eq!(store.next_round_position(), Some(vec![Value::UInt(1)]));
         let (request, outcome) = store.complete_round(&mut schedule);
         assert!(matches!(outcome, RoundOutcome::Park));
-        let (done, work) = store.queue_package_round(&mut schedule, request, outcome);
+        let (done, work) = store.queue_package_round(dispatcher, &mut schedule, request, outcome);
         work.queue(dispatcher);
         dispatcher.acknowledge(done.unwrap());
         assert!(matches!(
@@ -2124,7 +2149,7 @@ mod tests {
         body.offers.lock().unwrap().wake();
         assert!(body.queue_offered(dispatcher, true));
         let retry = dispatcher.claim_of(pipeline).unwrap();
-        let (_, work) = store.begin_shared(&mut schedule, retry);
+        let (_, work) = store.begin_shared(dispatcher, &mut schedule, retry);
         work.queue(dispatcher);
         assert_eq!(schedule.step_guard(), Some(&first));
     }

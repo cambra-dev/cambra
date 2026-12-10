@@ -1062,13 +1062,12 @@ newer than its holder's, which recovery handles through the reader's replayed re
 The hold orders the writes, and only one file turns the order of writes into an order of
 durability. So the groups that the hold orders share a file. The hold orders one direction only. A
 nested group's batch can be written ahead of an enclosing group's batch, and that state is a
-reader's record newer than its holder's. Recovery handles it for any breaker: it replays the
-reader's releases onto the holders ([Recovery](#recovery)). A restored drive whose emits lie past
-its store's decided path emits them again (`Drive::emitted_undecided`). The first round after a
-restore gives a body reader the region its holder states and its input has not released
-(`Body::deliver_again`), and offers each nested loop the rows its holders state
-(`Body::offer_stated_rows`). Only an enclosing group's batch ahead of a nested batch it rests on
-loses a row, as the paragraph above describes.
+reader's record newer than its holder's. Recovery replays the reader's releases onto the holders
+([Recovery](#recovery)). A restored drive whose emits lie past its store's decided path emits them
+again (`Drive::emitted_undecided`). Each restored breaker delivers to its body readers what it owes
+them ([Redelivery after a restore](#redelivery-after-a-restore)), and a planned body offers each
+nested loop the rows its holders state (`Body::offer_stated_rows`). Only an enclosing group's batch
+ahead of a nested batch it rests on loses a row, as the paragraph above describes.
 
 The committer's `write` queues the batch in its file's lane and returns, so no operation waits for
 storage. A commit thread commits a lane when a caller waits for one of its batches, or once the
@@ -1351,23 +1350,73 @@ readers released (`ReaderEvent::Released`), since a row it emitted again would c
 frontier. A loop's or a transaction's open request is not written: the recovered run rebuilds it
 from the stores and drives.
 
-Each breaker's record is copied as its own operation ends, and a checkpoint records no pushes. A
-crash inside a round or an attempt can therefore leave a body reader's record behind the record of
-the holder in front of it, and the drive's re-emit pushes nothing to that reader. The first round or
-attempt after a restore that runs a row emitted before the restore gives each such reader the region
-its holder states and its input has not released (`Body::deliver_again`). The walk starts at the
-drive and goes on through each reader whose input has released what it reads. A nested loop that
-has decided the round's whole row counts as a holder. A reader's region is queued once every
-pipeline it reads is quiescent and no other waiting region is for a pipeline upstream of it
-(`Body::take_ready_redelivered`), and the body's step waits until every region is queued. A nested
-loop's scope learns of a row from a push to the entry in front of its drive's source, so a planned
-body also offers each nested loop the rows that the holders it reads state
-(`Body::offer_stated_rows`).
-
 A transaction writer's body holds no nested loop. A nested loop is the recurrence of a mutable
 write. Lowering refuses a `for` in a `with begin():` block, and the transaction phase refuses a
 write that a call in the block reaches where the block cannot order it, which includes a write in a
 called function's loop (`src/ccl/transact_phase.rs`).
+
+###### Redelivery after a restore
+
+Each breaker's record is copied as its own operation ends, and a checkpoint records no pushes. A
+crash can keep a breaker's record of a row it holds complete and lose its readers' records of the
+push that carried the row. No push in the recovered run carries that row again: a breaker's push
+names only what its pipeline has not pushed in the run's plan and what its consume newly holds, and
+a `Memo` skips a package that its input has released and that it holds complete. So recovery
+delivers it.
+
+Once every recorded release is replayed, each breaker restored from its record owes its readers the
+part of its final guard that a push spells, less what its readers released whole
+(`durability::owed_by`). The breaker keeps the region until a round or the plan's start takes it
+(`ProducerBase::owe`, `ProducerBase::take_owed`).
+
+A loop's round, its closing round included, and a transaction writer's attempt take what each
+breaker of their body owes before they queue their packages (`Body::deliver_owed`). The round leaves
+out what the breaker no longer holds, as for a transaction writer whose attempt rebuilds its state.
+Under the lock of the breaker's pipeline's record of its pushes, it takes the part of the region
+that the pipeline has not pushed in the plan and records it as pushed
+(`Dispatcher::record_unpushed`). A push of the breaker takes its region under the same lock, so the
+delivery and every push name disjoint regions, whether or not a nested loop's retry runs beside the
+round. Each reader takes the arrivals of the delivered region whose rows its input has not released.
+This filter, not the owed region, leaves out what each reader released alone. A reader whose input
+has released part of an arrival takes the whole arrival and reads nothing of the released part
+again. A reader's region is queued once every pipeline it reads is quiescent and no other waiting
+region is for a pipeline upstream of it (`Body::take_ready_redelivered`), and the body's step waits
+until every region is queued.
+
+A breaker of the root graph pushes what it owes when the recovered run's plan starts, before any
+package runs (`push_owed` in `dispatcher/plan.rs`). Its consumes push only what they newly hold, and
+its finish waits for its input, which a live source holds open.
+
+Each owed region is delivered at most once in a run. Recovery seeds it once and its first round, or
+the plan's start, takes it. A pause before that round keeps it for the next plan's first round, and
+a pause after it delivers nothing again. A reader that lacks a row owes its own readers none of it,
+since its final guard leaves the row out. Its push of the consume of the delivered region carries
+the row on, so each breaker answers for its own readers, and nothing walks the body from the drive.
+
+A nested loop's scope takes no region. Its intake learns of a row from a push to the entry in front
+of its drive's source. Each plan's body starts a new intake, so a planned body offers each nested
+loop the rows that the holders it reads state (`Body::offer_stated_rows`). A nested loop's store
+owes its own readers what its record decided.
+
+In the program below, a crash at one worker after the seventh crash point, with nothing committed
+before it, keeps records of three memos in the outer loop's body that hold row 0 complete, and loses
+their readers' records of the row.
+
+```
+total := 0
+for a in [1, 2, 3]:
+    inner := 0
+    for b in [1, 2, 3, 4]:
+        inner += a + b
+    total += inner * a
+total
+```
+
+Recovery seeds each of the three memos with row 0. The replayed releases of the readers of the memo
+in front of them cover row 0, so that memo's consumes in the recovered run push none of the row, and
+no package names row 0 to the three memos. The recovered outer round for row 0 delivers the row to
+their readers and records it as each memo's push. Without the delivery the inner loop never runs row
+0, and the outer loop waits for it.
 
 ##### Tests
 
@@ -1390,6 +1439,16 @@ queued batches of every file but one committed (`Kept::AllBut`), once for each f
 queued batches. The crash rerun at one worker queues the same files as the run that counted them.
 At four workers the rerun can queue a different set of files, so which file a crash keeps behind
 the others is sampled rather than enumerated.
+
+The ignored `a_nested_accumulator_recovers_from_every_crash_at_four_workers` crashes the program of
+[Redelivery after a restore](#redelivery-after-a-restore) at every crash point of a run at four
+workers, with every prefix and every file but one kept, `CAMBRA_CRASH_REPEATS` times. As observed, a
+run at four workers reaches a different crash state each time.
+`a_nested_accumulator_recovers_a_crash_that_leaves_a_reader_behind_its_breaker` pins the crash state
+of the example at one worker.
+`a_restored_drive_owes_the_row_of_a_position_it_emitted_and_the_loop_did_not_decide` checks the
+seeding of a drive at every crash point of a run at one worker, and
+`a_restored_root_memo_pushes_what_it_owes_when_the_plan_starts` the delivery of a root breaker.
 
 The command-line test (`tests/it/durable_cli.rs`) runs each program as its own process,
 `cambra --durable=DIR`, which aborts after `CAMBRA_ABORT_AFTER_POINTS` abort points

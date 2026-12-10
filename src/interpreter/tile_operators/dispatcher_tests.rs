@@ -1884,3 +1884,96 @@ fn an_appended_graph_checks_pushes_against_its_walks() {
         scripted.finish(InputId::ONLY, pushes)
     });
 }
+
+/// A memo restored from its record owes its readers what it holds complete and they have not
+/// released whole once recovery has replayed their releases: here the rows its consume completed
+/// past the two its reader released (`docs/durability.md`, "Redelivery after a restore"). A
+/// breaker no pipeline reads owes nothing.
+#[test]
+fn a_restored_memo_owes_what_its_readers_have_not_released() {
+    let copied = memo_over_rows(0..6, &[1]);
+    copied.begin_run();
+    copied.consume_impl(InputId::ONLY, keys_between(0, 5));
+    copied.release(keys_between(0, 1));
+    let restored = memo_over_rows(0..6, &[1]);
+    test_helpers::recover(copied.as_ref(), restored.as_ref());
+    restored.release(copied.obsolete_guard());
+    let owed = crate::interpreter::durability::owed_by_for_test(restored.as_ref());
+    assert!(same_region(&predicate(&owed), &keys_predicate(2, 5)));
+    let unread = MemoProducer::over(Box::new(Input::over(&source(0..6))), &ints());
+    unread.consume_impl(InputId::ONLY, keys_between(0, 5));
+    assert!(crate::interpreter::durability::owed_by_for_test(&unread).is_empty());
+}
+
+/// A package that mixes rows a restored memo owes with rows it has not read is split between the
+/// two paths: the consume pushes the rows it reads, and the delivery of the owed region names
+/// the rest. Neither names a row the other does, in either order. A finish's push names the whole
+/// final guard, which overlaps the owed region: whichever runs second names only what the first
+/// left (`Dispatcher::record_unpushed`).
+#[test]
+fn a_restored_memos_owed_rows_and_its_new_rows_reach_its_reader_once() {
+    let restored = || {
+        let copied = memo_over_rows(0..6, &[1]);
+        copied.begin_run();
+        copied.consume_impl(InputId::ONLY, keys_between(0, 2));
+        let restored = memo_over_rows(0..6, &[1]);
+        test_helpers::recover(copied.as_ref(), restored.as_ref());
+        restored.begin_run();
+        let owed = crate::interpreter::durability::owed_by_for_test(restored.as_ref());
+        assert!(same_region(&predicate(&owed), &keys_predicate(0, 2)));
+        (restored, owed)
+    };
+    let popped = |dispatcher: &Dispatcher| -> Vec<Predicate> {
+        std::iter::from_fn(|| dispatcher.pop())
+            .map(|package| predicate(&package.guard))
+            .collect()
+    };
+    let consume = |memo: &BreakerHandle, dispatcher: &Dispatcher| {
+        let mut pushes = dispatcher.pushes(PipelineId(0));
+        memo.consume_for_dispatch(InputId::ONLY, keys_between(0, 5), &mut pushes);
+        dispatcher.land(pushes);
+    };
+    // The consume first: it pushes rows 3 to 5, and the delivery names rows 0 to 2, once.
+    let (memo, owed) = restored();
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    consume(&memo, &dispatcher);
+    let pushed = popped(&dispatcher);
+    assert!(
+        pushed.len() == 1 && same_region(&pushed[0], &keys_predicate(3, 5)),
+        "{pushed:?}"
+    );
+    let delivered = dispatcher.record_unpushed(PipelineId(0), &owed);
+    assert!(same_region(&predicate(&delivered), &keys_predicate(0, 2)));
+    assert!(
+        dispatcher.record_unpushed(PipelineId(0), &owed).is_empty(),
+        "an owed region is delivered once"
+    );
+    // The delivery first: the consume's push names rows 3 to 5 alone.
+    let (memo, owed) = restored();
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let delivered = dispatcher.record_unpushed(PipelineId(0), &owed);
+    assert!(same_region(&predicate(&delivered), &keys_predicate(0, 2)));
+    consume(&memo, &dispatcher);
+    let pushed = popped(&dispatcher);
+    assert!(
+        pushed.len() == 1 && same_region(&pushed[0], &keys_predicate(3, 5)),
+        "{pushed:?}"
+    );
+    // The delivery, then a finish whose final guard holds rows 0 to 5: the finish names rows 3 to 5.
+    let (memo, owed) = restored();
+    memo.consume_impl(InputId::ONLY, keys_between(3, 5));
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    dispatcher.record_unpushed(PipelineId(0), &owed);
+    dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
+    let pushed = popped(&dispatcher);
+    assert!(
+        pushed.len() == 1 && same_region(&pushed[0], &Predicate::True.minus(&keys_predicate(0, 2))),
+        "{pushed:?}"
+    );
+    // The finish, then the delivery: the finish named the owed rows, so the delivery names none.
+    let (memo, owed) = restored();
+    memo.consume_impl(InputId::ONLY, keys_between(3, 5));
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
+    assert!(dispatcher.record_unpushed(PipelineId(0), &owed).is_empty());
+}

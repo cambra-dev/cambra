@@ -3450,9 +3450,8 @@ fn a_write_in_a_later_conditions_call_is_refused() {
     assert!(errors.contains("elif take(q) > 0"), "{errors}");
 }
 
-/// A `for` in a `with begin():` block is refused, so a writer's body holds no nested loop: a
-/// recovered attempt names no position to ask one whether it decided the attempt's row
-/// (`Body::deliver_again`).
+/// A `for` in a `with begin():` block is refused, so a writer's body holds no nested loop: an
+/// attempt names no position, so it has no row to give a nested loop's scope.
 #[test]
 fn a_loop_in_a_block_is_refused() {
     check_compile_error(

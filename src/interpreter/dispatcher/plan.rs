@@ -967,6 +967,14 @@ fn run_targets(
             dispatcher.queue_for(pipeline, &guard);
         }
     }
+    // A root breaker restored from its record pushes what it owes its readers before any package
+    // runs (`docs/durability.md`, "Redelivery after a restore"). A body breaker's round delivers
+    // what it owes (`Body::deliver_owed`).
+    in_a_run(|| {
+        for pipeline in (0..members.names.len()).map(PipelineId) {
+            push_owed(&dispatcher, pipeline, &mut reach);
+        }
+    });
     let mut root_reach = reach;
     let mut reach = |pipeline: PipelineId, call: &mut Call<'_>| {
         execution.reach(pipeline, &mut root_reach, call);
@@ -1070,9 +1078,8 @@ impl ScopeRuns {
         // A nested loop is the recurrence of a mutable write. Lowering refuses a `for` in a
         // `with begin():` block (`src/ccl/lower/transactions.rs`), and the transaction phase
         // refuses a write a call in the block reaches where the block cannot order it, such as in
-        // a called function's loop (`src/ccl/transact_phase.rs`). `Body::deliver_again` relies on
-        // it: an attempt names no position, so it cannot tell whether a nested loop in the
-        // writer's body has decided the attempt's row.
+        // a called function's loop (`src/ccl/transact_phase.rs`). An attempt names no position,
+        // so it has no row to give a nested loop's scope (`RoundWork::hold_round`).
         debug_assert!(
             !body
                 .members
@@ -2205,6 +2212,31 @@ fn push_region(
     let mut landing = Landing::push(dispatcher, pipeline);
     crate::interpreter::notifications::notify_shared(consumer, region, &mut landing);
     landing.own_arrivals()
+}
+
+/// Push what the breaker of `pipeline`, a pipeline of the root graph, owes its readers after a
+/// restore, and take it: the breaker's own pushes name only what its consumes newly hold, and its
+/// finish waits for its input. The push is recorded in the pipeline's record of its pushes, so no
+/// later push of the breaker names it again.
+fn push_owed(
+    dispatcher: &Dispatcher,
+    pipeline: PipelineId,
+    reach: &mut impl FnMut(PipelineId, &mut Call<'_>),
+) {
+    let mut pushes = dispatcher.pushes(pipeline);
+    reach(pipeline, &mut |breaker, _| {
+        let Some(producer) = breaker.as_producer() else {
+            return;
+        };
+        if let Some(owed) = producer.base().take_owed()
+            && pushes.has_readers()
+        {
+            pushes.push_region(producer, &owed, |region, rows| {
+                producer.morsels(region, rows)
+            });
+        }
+    });
+    dispatcher.land(pushes);
 }
 
 /// Where [`run_program`] finds a pipeline's breaker.

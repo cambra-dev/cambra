@@ -326,18 +326,9 @@ impl CommitProducer {
         }
         body.queue_grown(&mut work);
         work.queue_round(body.global(body.driver), &guard);
-        // The first attempt after a restore re-emits rows that readers behind a holder may not
-        // have taken (`Body::deliver_again`). A crash inside an attempt reaches it.
-        let mut restored = false;
-        body.reach(body.driver, &mut |breaker, _| {
-            restored = breaker
-                .as_producer()
-                .and_then(|producer| producer.as_drive())
-                .is_some_and(|drive| drive.emitted_before_restore());
-        });
-        if restored {
-            body.deliver_again(None);
-        }
+        // An attempt delivers what the writer's restored breakers owe their readers
+        // (`Body::deliver_owed`). A crash inside an attempt leaves some.
+        body.deliver_owed(dispatcher);
         *phase = WriterPhase::Attempt {
             request,
             guard,

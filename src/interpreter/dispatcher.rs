@@ -1784,6 +1784,49 @@ impl Dispatcher {
             .push(event);
     }
 
+    /// The part of `region`, a region of the output of `pipeline`'s breaker, that the pipeline has
+    /// not pushed, added to what it has pushed under the record's lock. Two calls for one pipeline
+    /// from two threads answer disjoint regions: a push ([`Pushes::push_region`]) and a delivery
+    /// of what a restored breaker owes its readers (`Body::deliver_owed`).
+    ///
+    /// # Panics
+    ///
+    /// Where the guard algebra has no exact difference of the two ([`guard_minus`]).
+    pub(crate) fn record_unpushed(&self, pipeline: PipelineId, region: &TileGuard) -> TileGuard {
+        self.record_pushed(pipeline, |pushed| match pushed {
+            Some(pushed) => guard_minus(region, pushed),
+            None => region.clone(),
+        })
+    }
+
+    /// Add the region `next` computes from the region `pipeline` has pushed so far to that region,
+    /// under its lock, and answer it.
+    fn record_pushed(
+        &self,
+        pipeline: PipelineId,
+        next: impl FnOnce(&Option<TileGuard>) -> TileGuard,
+    ) -> TileGuard {
+        let mut pushed = self.states[self.infos[pipeline.0].pushes_with]
+            .pushed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let guard = next(&pushed);
+        debug_assert!(
+            pushed
+                .as_ref()
+                .is_none_or(|pushed| pushed.intersect(&guard).is_empty()),
+            "the reader of pipeline {} consumes each region once: {guard:?} meets {pushed:?}",
+            pipeline.0
+        );
+        if !guard.is_empty() {
+            *pushed = Some(match pushed.take() {
+                Some(pushed) => pushed.union(&guard),
+                None => guard.clone(),
+            });
+        }
+        guard
+    }
+
     /// The package at the front of the queue of the lowest pipeline a claim may take from,
     /// recorded as claimed. Unlike a claim, it never begins a finish.
     #[cfg(test)]
@@ -2028,35 +2071,10 @@ impl Pushes<'_> {
             )
         });
         self.to = to;
-        let guard = self.record(|pushed| match pushed {
-            Some(pushed) => guard_minus(region, pushed),
-            None => region.clone(),
-        });
+        let guard = self
+            .dispatcher
+            .record_unpushed(PipelineId(self.pipeline), region);
         self.cut(&guard, cut);
-    }
-
-    /// Add the region `next` computes from the region pushed so far to that region, under its
-    /// lock, and answer it.
-    fn record(&self, next: impl FnOnce(&Option<TileGuard>) -> TileGuard) -> TileGuard {
-        let mut pushed = self.dispatcher.states[self.dispatcher.infos[self.pipeline].pushes_with]
-            .pushed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let guard = next(&pushed);
-        debug_assert!(
-            pushed
-                .as_ref()
-                .is_none_or(|pushed| pushed.intersect(&guard).is_empty()),
-            "the reader of pipeline {} consumes each region once: {guard:?} meets {pushed:?}",
-            self.pipeline
-        );
-        if !guard.is_empty() {
-            *pushed = Some(match pushed.take() {
-                Some(pushed) => pushed.union(&guard),
-                None => guard.clone(),
-            });
-        }
-        guard
     }
 
     /// Push `guard`, cut by `cut` into morsels that target the dispatcher's `morsel_rows` held
@@ -2072,7 +2090,8 @@ impl Pushes<'_> {
         if self.dispatcher.infos[self.pipeline].readers.is_empty() || guard.is_empty() {
             return;
         }
-        self.record(|_| guard.clone());
+        self.dispatcher
+            .record_pushed(PipelineId(self.pipeline), |_| guard.clone());
         self.cut(guard, cut);
     }
 

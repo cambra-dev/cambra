@@ -1081,9 +1081,47 @@ pub struct ProducerBase {
     // shared-state-ok: the durable run's record of what this producer's latest checkpoint holds;
     // no operator reads it.
     pub(crate) capture: OnceLock<Arc<crate::interpreter::durability::Capture>>,
+    /// In a durable run restored from checkpoints, the region of this breaker's output that its
+    /// record holds complete and its readers had not released when recovery ended, until a round,
+    /// an attempt or the plan's start delivers it to the readers that lack it
+    /// (`docs/durability.md`, "Redelivery after a restore").
+    /// `None` outside a restored run, on a breaker with no record, and once delivered.
+    // shared-state-ok: the durable run's record of what this breaker owes its readers, which
+    // recovery sets once and a round or an attempt takes once; what crosses it is a guard of the
+    // breaker's output, never a tile.
+    owed: Mutex<Option<TileGuard>>,
 }
 
 impl ProducerBase {
+    /// Record `region`, a region of this breaker's output, as owed to its readers: recovery's
+    /// seeding of a breaker restored from its record (`docs/durability.md`, "Redelivery after a
+    /// restore"). An empty region owes nothing.
+    pub(crate) fn owe(&self, region: TileGuard) {
+        let mut owed = self.owed.lock().unwrap_or_else(PoisonError::into_inner);
+        debug_assert!(
+            owed.is_none(),
+            "recovery seeds a breaker's owed region once"
+        );
+        *owed = (!region.is_empty()).then_some(region);
+    }
+
+    /// What this breaker owes its readers, left in place.
+    #[cfg(test)]
+    pub(crate) fn owed(&self) -> Option<TileGuard> {
+        self.owed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Take what this breaker owes its readers, leaving it owing nothing.
+    pub(crate) fn take_owed(&self) -> Option<TileGuard> {
+        self.owed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
     /// Only a subscriber that owns releases allocates their guard and lock.
     fn release_record(&self) -> &RwLock<TileGuard> {
         debug_assert!(
@@ -1167,6 +1205,7 @@ impl ProducerBase {
             placement: None,
             release_gate: OnceLock::new(),
             capture: OnceLock::new(),
+            owed: Mutex::new(None),
         }
     }
 
@@ -1217,6 +1256,7 @@ impl ProducerBase {
             placement: Some(crate::interpreter::dispatcher::Placement::default()),
             release_gate: OnceLock::new(),
             capture: OnceLock::new(),
+            owed: Mutex::new(None),
         }
     }
 }
@@ -1766,7 +1806,11 @@ fn held_final_guard<P: BreakingProducer + ?Sized>(producer: &P) -> TileGuard {
 }
 
 /// Keep the still-held output of either a whole snapshot or one consume's contribution.
-fn held_after_release(held: TileGuard, obsolete: &TileGuard, tiling: &Tiling) -> TileGuard {
+pub(crate) fn held_after_release(
+    held: TileGuard,
+    obsolete: &TileGuard,
+    tiling: &Tiling,
+) -> TileGuard {
     let left = match names_collection_keys(obsolete) {
         true => match keys_released_whole(obsolete) {
             Some(released) if !held.is_empty() => guard_minus(&held, &released),
@@ -1991,8 +2035,7 @@ pub enum ReaderEvent<'a> {
     CommitPending(&'a crate::interpreter::Position),
 }
 
-/// A loop's or a transaction's drive, as a durable run restores it
-/// ([`TileProducer::as_drive`]).
+/// A loop's drive, as a durable run restores it ([`TileProducer::as_drive`]).
 pub trait Drive {
     /// Where the drive is a loop's, run in rounds, and was restored from a checkpoint with no
     /// emit since: the path of the position it has emitted past `decided`, the path the loop's
@@ -2005,16 +2048,6 @@ pub trait Drive {
     /// drive answers one.
     fn emitted_undecided(&self, _decided: Option<&crate::interpreter::Path>) -> Option<Vec<Value>> {
         None
-    }
-
-    /// Where the drive is a transaction's: whether it was restored from a checkpoint and has not
-    /// stepped since. The rows it renders were then emitted before the restore, and a reader's
-    /// record may hold less of them than the record of the holder in front of it. A loop's round
-    /// learns the same from the position its first round runs again
-    /// ([`emitted_undecided`](Self::emitted_undecided), or the store's
-    /// `InductionStoreProducer::emitted_undecided`).
-    fn emitted_before_restore(&self) -> bool {
-        false
     }
 }
 
@@ -2993,8 +3026,8 @@ pub trait TileProducer: Send + Sync {
         None
     }
 
-    /// This producer as the drive of a loop or a transaction, which a durable run restores
-    /// ([`Drive`]), and `None` for any other producer.
+    /// This producer as the drive of a loop, which a durable run restores ([`Drive`]), and `None`
+    /// for any other producer.
     fn as_drive(&self) -> Option<&dyn Drive> {
         None
     }
