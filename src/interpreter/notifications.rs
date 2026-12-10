@@ -886,15 +886,18 @@ impl Consumer for Aligned {
 /// `consumer` behind a consumer that passes on a region of a record of values, whose fields arrive
 /// independently, only once every field has delivered: from the delivery that completes the
 /// record on. A reader that computes from the whole record has nothing to read before then, and a
-/// delivery of one field is otherwise passed on once per field. `fields` names each field and
-/// whether it arrives by a push; one that does not holds its value from the start. Each field's
+/// delivery of one field is otherwise passed on once per field. Only fields that arrive by push
+/// are pending when the reader subscribes. Each field's
 /// record grows only on a delivery ([`Landing::is_delivery`]).
 pub(crate) fn whole_once_complete(
-    fields: Vec<(smol_str::SmolStr, bool)>,
+    pending: PendingRecordFields,
     consumer: Box<dyn Consumer>,
 ) -> Box<dyn Consumer> {
+    if pending.is_ready() {
+        return consumer;
+    }
     Box::new(WholeOnceComplete {
-        pending: Mutex::new(PendingRecordFields::from_pushed_fields(fields)),
+        pending: Mutex::new(pending),
         consumer,
     })
 }

@@ -2020,7 +2020,7 @@ impl Tile {
         empty_level: Tile,
         group: &mut dyn FnMut(usize) -> Tile,
     ) -> Tile {
-        self.regroup_paths(level, empty_level, &mut |row, _| group(row))
+        self.regroup_paths(level, || empty_level, &mut |row, _| group(row))
     }
 
     /// Transform each input group in its own coordinates. The callback also receives its
@@ -2029,7 +2029,7 @@ impl Tile {
     pub(crate) fn map_groups(
         &self,
         level: CurryLevel,
-        empty_level: Tile,
+        empty_level: impl FnOnce() -> Tile,
         map: &mut dyn FnMut(&[Value], Cow<'_, Tile>) -> Tile,
     ) -> Tile {
         let Some(enclosing) = level.enclosing() else {
@@ -2048,7 +2048,7 @@ impl Tile {
     pub(crate) fn regroup_paths(
         &self,
         level: CurryLevel,
-        empty_level: Tile,
+        empty_level: impl FnOnce() -> Tile,
         group: &mut dyn FnMut(usize, &[Value]) -> Tile,
     ) -> Tile {
         let Some(enclosing) = level.enclosing() else {
@@ -2073,7 +2073,7 @@ impl Tile {
             domain_predicate,
             deleted,
             ..
-        } = merged.unwrap_or(empty_level)
+        } = merged.unwrap_or_else(empty_level)
         else {
             panic!("a regrouped level is a collection")
         };
@@ -2091,7 +2091,11 @@ impl Tile {
         level: CurryLevel,
         group: &mut dyn FnMut(usize) -> Tile,
     ) -> Tile {
-        self.regroup_beneath(level, out.values_at(level).empty_at_no_rows(), group)
+        self.regroup_paths(
+            level,
+            || out.values_at(level).empty_at_no_rows(),
+            &mut |row, _| group(row),
+        )
     }
 
     /// Extract an enclosing row's group at `level`, with predicates relative to the group.
@@ -5190,7 +5194,7 @@ mod tests {
         *domain_predicate = Predicate::exactly(&here);
         let empty = three_levels(&[], Predicate::False).values_at(level).clone();
         let mut visited = Vec::new();
-        let rebuilt = tile.map_groups(level, empty, &mut |path, group| {
+        let rebuilt = tile.map_groups(level, || empty, &mut |path, group| {
             visited.push((path.to_vec(), group.level_statement()));
             group.into_owned()
         });
@@ -5217,13 +5221,17 @@ mod tests {
         let level = CurryLevel::new(2);
         let mut empty = tile.values_at(level).clone();
         empty.map_level_predicates(&mut |_, _| Predicate::True);
-        let rebuilt = tile.map_groups(level, empty.clone(), &mut |_, _| unreachable!());
+        let rebuilt = tile.map_groups(level, || empty.clone(), &mut |_, _| unreachable!());
         assert_eq!(rebuilt.values_at(level), &empty);
-        let root = tile.map_groups(CurryLevel::OUTERMOST, empty.clone(), &mut |path, group| {
-            assert!(path.is_empty());
-            assert!(matches!(group, Cow::Borrowed(input) if std::ptr::eq(input, &tile)));
-            empty.clone()
-        });
+        let root = tile.map_groups(
+            CurryLevel::OUTERMOST,
+            || panic!("the outermost group needs no empty level"),
+            &mut |path, group| {
+                assert!(path.is_empty());
+                assert!(matches!(group, Cow::Borrowed(input) if std::ptr::eq(input, &tile)));
+                empty.clone()
+            },
+        );
         assert_eq!(root, empty);
     }
 
@@ -5242,6 +5250,57 @@ mod tests {
     /// The rebuild may change each row's keys: the groups' runs are re-cut around what each
     /// row now holds, the rows above stand, and each group's statement is read beneath its
     /// own row.
+    #[test]
+    fn grouped_read_oracle_distinguishes_empty_parents_from_empty_groups() {
+        let level = CurryLevel::new(1);
+        for parents in 0..=3 {
+            for mask in 0..1 << (2 * parents) {
+                let mut offsets = Vec::new();
+                let mut children = Vec::new();
+                let mut values = Vec::new();
+                let mut paths = Vec::new();
+                for parent in 0..parents {
+                    offsets.push(children.len());
+                    for child in 0..2 {
+                        if mask & (1 << (2 * parent + child)) != 0 {
+                            children.push(child);
+                            values.push((10 * parent + child) as i64);
+                            paths.push(vec![Value::UInt(parent), Value::UInt(child)]);
+                        }
+                    }
+                }
+                let input = two_level_uint_int(
+                    (0..parents).collect(),
+                    offsets,
+                    children,
+                    values,
+                    Predicate::False,
+                );
+                let mut fallback = 0;
+                let mut visited = Vec::new();
+                let rebuilt = input.map_groups(
+                    level,
+                    || {
+                        fallback += 1;
+                        input.values_at(level).clone()
+                    },
+                    &mut |path, group| {
+                        visited.push(path.to_vec());
+                        group.into_owned()
+                    },
+                );
+                assert_eq!(fallback, usize::from(parents == 0));
+                assert_eq!(
+                    visited,
+                    (0..parents)
+                        .map(|p| vec![Value::UInt(p)])
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(rebuilt.paths_at(level), paths);
+            }
+        }
+    }
+
     #[test]
     fn regroup_beneath_recuts_the_runs_around_new_keys() {
         let rebuilt = two_rows().regroup_beneath(

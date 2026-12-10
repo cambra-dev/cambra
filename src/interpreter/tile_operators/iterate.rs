@@ -64,12 +64,12 @@ impl TileOperator for IterateExtent {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
+        let reads_source = self.extent.reads_a_source();
         if let Extent::Record(fields) = &self.extent
-            && self.extent.reads_a_source()
+            && reads_source
         {
             return cartesian::subscribe(self.clone(), fields, consumer, cx);
         }
-        let leaf = shared_consumer(consumer);
         let mut producer = Box::new(IterateExtentProducer {
             base: ProducerBase::new(
                 IterateExtentProducer::alloc_id(),
@@ -77,11 +77,11 @@ impl TileOperator for IterateExtent {
                 self.clone(),
                 cx,
             )
-            .leaf(leaf.clone()),
+            .leaf(shared_consumer(consumer)),
             _retirements: Vec::new(),
             iteration: Iteration::Direct(RwLock::new(self.extent.clone())),
         });
-        if self.extent.reads_a_source() {
+        if reads_source {
             Self::add_all_source_handles(&self.extent, cx);
             let name = producer.name();
             // Register this producer with every source in the extent before execution starts, so

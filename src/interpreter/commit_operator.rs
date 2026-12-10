@@ -2493,8 +2493,6 @@ impl TileOperator for CommitOperator {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        let consumer = shared_consumer(consumer);
-
         // A seed stays subscribed rather than being drained here: it is ordinary dataflow, so a
         // seed computed from a loop settles over as many pulls as that loop takes, and the
         // pull it settles on is the one that opens the store. Draining at subscribe
@@ -2539,13 +2537,13 @@ impl TileOperator for CommitOperator {
         // its writer's entry, beside one for its seeds where it has any; its own placement is
         // its first writer's.
         let base = match placements.first() {
-            Some(placement) => base.breaking(consumer.clone(), placement.clone()),
+            Some(placement) => base.breaking(shared_consumer(consumer), placement.clone()),
             None => base,
         };
         Box::new(CommitProducer {
             base,
             seed_placements,
-            writer_placements: placements.clone(),
+            writer_placements: placements,
             writer_write_keys: self.writer_write_keys.clone(),
             state: std::sync::Mutex::new(CommitState {
                 stale: vec![None; n],
@@ -4943,20 +4941,23 @@ impl StoreDenseReadProducer {
         // The empty level carries what the store says about that level. An induction store that
         // opened no row has still been told which of its rows will gain no position, and
         // that statement is what a reader above needs to answer them from its own default.
-        let mut empty_level = self.tiling().values_at(level).empty_at_no_rows();
-        if let (
-            Tile::DataFunction {
-                domain_predicate: empty_pred,
-                ..
-            },
-            Tile::DataFunction {
-                domain_predicate: stored,
-                ..
-            },
-        ) = (&mut empty_level, store.values_at(level))
-        {
-            *empty_pred = stored.clone();
-        }
+        let empty_level = || {
+            let mut empty_level = self.tiling().values_at(level).empty_at_no_rows();
+            if let (
+                Tile::DataFunction {
+                    domain_predicate: empty_pred,
+                    ..
+                },
+                Tile::DataFunction {
+                    domain_predicate: stored,
+                    ..
+                },
+            ) = (&mut empty_level, store.values_at(level))
+            {
+                *empty_pred = stored.clone();
+            }
+            empty_level
+        };
         let mut out = store.map_groups(level, empty_level, &mut |_, group| {
             self.read_one_level(&group)
         });
@@ -5753,19 +5754,16 @@ struct DriverInputs {
     source_news: crate::interpreter::tile_operators::Arrivals,
 }
 
-/// `op` subscribed behind an entry no planner places: an input its producer reads only by pull,
-/// as a store reads its seed at a step, so a push from a pipeline beneath it stops there. Nothing
-/// is notified through it.
+/// Subscribe to an input the driver only pulls. Its deliveries schedule no work.
 fn subscribe_pulled(
     op: &std::sync::Arc<dyn TileOperator>,
     cx: &mut SubscribeContext,
 ) -> Box<dyn TileProducer> {
-    subscribe_behind_entry(op, cx).0
+    op.clone()
+        .subscribe(op.tiling().universal_guard(), Box::new(|| {}), cx)
 }
 
-/// `op` subscribed whole behind an unplaced entry
-/// ([`Entry::unplaced`](crate::interpreter::dispatcher::Entry::unplaced)), and the entry's
-/// placement, which a planner sets to place it in a pipeline.
+/// Subscribe behind an entry whose placement the planner can set.
 fn subscribe_behind_entry(
     op: &std::sync::Arc<dyn TileOperator>,
     cx: &mut SubscribeContext,
@@ -5773,37 +5771,11 @@ fn subscribe_behind_entry(
     Box<dyn TileProducer>,
     crate::interpreter::dispatcher::Placement,
 ) {
-    let (producer, placement, _) = subscribe_deciding(op, None, None, cx);
-    (producer, placement)
-}
-
-/// [`subscribe_behind_entry`], answering beside the placement the entry's decided target
-/// ([`CompletionTarget`](crate::interpreter::dispatcher::CompletionTarget)).
-fn subscribe_deciding(
-    op: &std::sync::Arc<dyn TileOperator>,
-    arrivals: Option<&crate::interpreter::tile_operators::Arrivals>,
-    item_level: Option<CurryLevel>,
-    cx: &mut SubscribeContext,
-) -> (
-    Box<dyn TileProducer>,
-    crate::interpreter::dispatcher::Placement,
-    crate::interpreter::dispatcher::CompletionTarget,
-) {
     let (entry, placement) = crate::interpreter::dispatcher::Entry::unplaced(op.tiling().clone());
-    let decides = entry.complete_target();
-    let entry: Box<dyn Consumer> = match item_level {
-        Some(level) => crate::interpreter::notifications::through_values(level, Box::new(entry)),
-        None => Box::new(entry),
-    };
-    let consumer = match arrivals {
-        Some(arrivals) => arrivals.consumer(entry),
-        None => entry,
-    };
     let producer = op
         .clone()
-        .clone()
-        .subscribe(op.tiling().universal_guard(), consumer, cx);
-    (producer, placement, decides)
+        .subscribe(op.tiling().universal_guard(), Box::new(entry), cx);
+    (producer, placement)
 }
 
 fn subscribe_driver_inputs(
@@ -5819,8 +5791,17 @@ fn subscribe_driver_inputs(
     // The source entry receives pushes in source keys. The planner places it in the induction
     // scope's request pipeline or transaction store's writer pipeline; otherwise it stops pushes
     // and the source is read by pull.
-    let (source_producer, placement, decides) =
-        subscribe_deciding(source_op, Some(&source_news), Some(item_level), cx);
+    let (mut entry, placement) =
+        crate::interpreter::dispatcher::Entry::unplaced(source_op.tiling().clone());
+    let decides = entry.complete_target();
+    let source_producer = source_op.clone().subscribe(
+        source_op.tiling().universal_guard(),
+        source_news.consumer(crate::interpreter::notifications::through_values(
+            item_level,
+            Box::new(entry),
+        )),
+        cx,
+    );
     // The store's progress changes what the drive renders — the next position it may
     // emit, and which rows it calls complete — so its notifications reach the drive's consumer.
     let store_producer = subscribe_forwarding(store_op, &consumer, cx);
@@ -10165,6 +10146,91 @@ mod tests {
         )));
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
         assert_eq!(dense_values(&tile), vec![14]);
+    }
+
+    #[test]
+    fn writer_closure_oracle_compares_every_three_writer_footprint_and_finish_order() {
+        let keys = [0, 1, 2, 3].map(Value::UInt);
+        for layout in 0..512 {
+            let footprint = |writer: usize, key: usize| (layout >> (3 * writer + key)) & 1 == 1;
+            let footprints: Vec<Vec<_>> = (0..3)
+                .map(|writer| {
+                    (0..3)
+                        .filter(|&key| footprint(writer, key))
+                        .map(|key| keys[key].clone())
+                        .collect()
+                })
+                .collect();
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let mut finished = [false; 3];
+                let mut announced = [false; 4];
+                let mut closed = Arc::default();
+                for writer in order {
+                    finished[writer] = true;
+                    let delta = writer_closure_delta(&footprints, &finished, writer, &mut closed);
+                    for (k, key) in keys.iter().enumerate() {
+                        let writers: Vec<_> =
+                            (0..3).filter(|&w| k < 3 && footprint(w, k)).collect();
+                        let final_now = if writers.is_empty() {
+                            finished.iter().all(|&done| done)
+                        } else {
+                            writers.iter().all(|&w| finished[w])
+                        };
+                        let pushed = delta
+                            .as_ref()
+                            .and_then(|d| d.for_reader(StoreInterest::Final(key), None));
+                        assert_eq!(
+                            pushed,
+                            (final_now && !announced[k]).then_some(Projection::Everything),
+                            "layout {layout}, order {order:?}, writer {writer}, key {key}"
+                        );
+                        announced[k] = final_now;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_closure_oracle_announces_each_finished_path_once() {
+        let events = [(0, 0), (1, 1), (2, 1), (1, 0), (0, 1), (2, 0)];
+        for rotation in 0..events.len() {
+            for reverse in [false, true] {
+                let mut complete = vec![Predicate::False; 3];
+                let mut closed = [[false; 3]; 3];
+                for step in 0..events.len() * 2 {
+                    let i = (step + rotation) % events.len();
+                    let (customer, level) = events[if reverse { events.len() - 1 - i } else { i }];
+                    let day = (customer + 1) % 3;
+                    let parent = Predicate::point(Value::UInt(customer as u64));
+                    let region = if level == 0 {
+                        parent
+                    } else {
+                        Predicate::qualified(parent, Predicate::point(Value::UInt(day as u64)))
+                    };
+                    let mut delta = Predicate::False;
+                    extend_loop_completion(&mut complete, level, &region, &mut delta);
+                    for (c, row) in closed.iter_mut().enumerate() {
+                        for (d, was_closed) in row.iter_mut().enumerate() {
+                            let finishes = customer == c && (level == 0 || day == d);
+                            assert_eq!(
+                                delta
+                                    .contains_path(&[Value::UInt(c as u64), Value::UInt(d as u64)]),
+                                finishes && !*was_closed
+                            );
+                            *was_closed |= finishes;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

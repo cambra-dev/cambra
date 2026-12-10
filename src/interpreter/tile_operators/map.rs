@@ -244,28 +244,29 @@ impl TileOperator for MapResult {
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         let shared = shared_consumer(consumer);
-        let values_are_keys = self
-            .input
-            .result_correlation()
-            .is_some_and(|path| path.is_empty())
-            && matches!(
-                self.input.tiling(),
-                Tiling::DataFunction { codomain, .. } if !codomain.holds_a_level()
-            );
         // A collection operand looked up at values that equal their own keys, at the level above
         // the one the function applies at, is read at each row's own key: a key of the operand
         // names, changed or decided, the rows whose last key it is, under every path above.
-        let looked_up_at_keys = self.level.enclosing().filter(|&at| {
-            self.input.result_correlation() == Some(vec![TilePathStep::Codomain; at.index()])
-                && matches!(
-                    self.input.tiling().values_at(at),
-                    Tiling::DataFunction { codomain, .. } if !codomain.holds_a_level()
-                )
-                && matches!(
-                    self.function.tiling(),
-                    Tiling::DataFunction { codomain, .. } if !codomain.holds_a_level()
-                )
-        });
+        let (values_are_keys, looked_up_at_keys) =
+            match (self.level.enclosing(), self.function.tiling()) {
+                (Some(at), Tiling::DataFunction { codomain, .. }) => {
+                    let maps_to_values = !codomain.holds_a_level();
+                    let reads_own_keys = (at == CurryLevel::OUTERMOST || maps_to_values)
+                        && matches!(
+                            self.input.tiling().values_at(at),
+                            Tiling::DataFunction { codomain, .. } if !codomain.holds_a_level()
+                        )
+                        && self.input.result_correlation().is_some_and(|path| {
+                            path.len() == at.index()
+                                && path.iter().all(|step| *step == TilePathStep::Codomain)
+                        });
+                    (
+                        reads_own_keys && at == CurryLevel::OUTERMOST,
+                        (reads_own_keys && maps_to_values).then_some(at),
+                    )
+                }
+                _ => (false, None),
+            };
         if let Some(at) = looked_up_at_keys {
             // The values are keys the operand's domain admits: one extent, or positions within
             // `UInt`, as a literal's positions read a table keyed by `UInt`.
@@ -362,18 +363,15 @@ impl TileOperator for MapResult {
     fn result_correlation(&self) -> Option<Vec<TilePathStep>> {
         // A function selecting a field of record values answers what that field equals, as a
         // product pair's second field equals the key it pairs.
-        if let Some([TilePathStep::Record(field)]) = self.function.result_correlation().as_deref()
+        let transform = self.function.result_correlation()?;
+        if let [TilePathStep::Record(field)] = transform.as_slice()
             && let Some(correlation) = self.input.field_correlation(field)
         {
             return Some(correlation);
         }
-        if let Some(mut input_corr) = self.input.result_correlation()
-            && let Some(transform) = self.function.result_correlation()
-        {
-            input_corr.extend(transform);
-            return Some(input_corr);
-        }
-        None
+        let mut correlation = self.input.result_correlation()?;
+        correlation.extend(transform);
+        Some(correlation)
     }
 }
 

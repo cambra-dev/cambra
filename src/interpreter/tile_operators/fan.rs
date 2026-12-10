@@ -1361,13 +1361,17 @@ impl TileOperator for MakeRecord {
         let consumer = match read {
             RecordRead::Fields => consumer,
             RecordRead::Whole => {
-                let fields = self
+                let pending = self
                     .names
                     .iter()
                     .zip(&self.inputs)
-                    .map(|(name, input)| (name.clone(), input.keys_arrive_by_push()))
+                    .filter(|(_, input)| input.keys_arrive_by_push())
+                    .map(|(name, _)| vec![name.clone()])
                     .collect();
-                crate::interpreter::notifications::whole_once_complete(fields, consumer)
+                crate::interpreter::notifications::whole_once_complete(
+                    PendingRecordFields(pending),
+                    consumer,
+                )
             }
         };
         let shared = shared_consumer(consumer);

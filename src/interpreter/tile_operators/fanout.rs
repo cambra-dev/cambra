@@ -1058,11 +1058,12 @@ impl FanHold {
     ) -> Box<dyn TileProducer> {
         match self {
             FanHold::Reader { input, .. } => input.clone().subscribe(intent_guard, consumer, cx),
-            FanHold::Recurrence { input, .. } => input
-                .upgrade()
-                .expect(DEAD_RECURRENCE)
-                .clone()
-                .subscribe(intent_guard, consumer, cx),
+            FanHold::Recurrence { input, .. } => {
+                input
+                    .upgrade()
+                    .expect(DEAD_RECURRENCE)
+                    .subscribe(intent_guard, consumer, cx)
+            }
         }
     }
 }
@@ -1133,7 +1134,7 @@ impl TileOperator for FanOutSlot {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        self.register(RecordRead::Fields, intent_guard, consumer, cx)
+        self.register(RecordRead::Fields, Some(intent_guard), consumer, cx)
     }
 
     fn subscribe_record(
@@ -1142,8 +1143,7 @@ impl TileOperator for FanOutSlot {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        let all = self.tiling().universal_guard();
-        self.register(read, all, consumer, cx)
+        self.register(read, None, consumer, cx)
     }
 
     fn result_correlation(&self) -> Option<Vec<TilePathStep>> {
@@ -1155,7 +1155,7 @@ impl FanOutSlot {
     fn register(
         self: Arc<Self>,
         read: RecordRead,
-        intent_guard: TileGuard,
+        intent_guard: Option<TileGuard>,
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
@@ -1169,7 +1169,7 @@ impl FanOutSlot {
             (_, RecordRead::Whole) => Delivery::Whole,
         };
         let consumer: SharedConsumer = Arc::from(consumer);
-        let (seed, inherited, should_subscribe, startup, mut whole_ready) = {
+        let (seed, inherited, attach_input, startup, mut whole_ready) = {
             let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
             slot.store(shared.slots.len(), std::sync::atomic::Ordering::Relaxed);
             let previous = self
@@ -1224,7 +1224,13 @@ impl FanOutSlot {
                     .reentrancy
                     .as_mut()
                     .is_none_or(|re| !std::mem::replace(&mut re.subscribing_inner, true));
-            (seed, inherited, attach, startup, whole_ready)
+            let attach_input = attach.then(|| {
+                shared
+                    .pending_fields
+                    .as_ref()
+                    .is_some_and(|fields| !fields.is_ready())
+            });
+            (seed, inherited, attach_input, startup, whole_ready)
         };
 
         if let Some(snapshot) = startup {
@@ -1240,7 +1246,7 @@ impl FanOutSlot {
         // We must not hold a read of `shared` during `input.subscribe`
         // because that call may synchronously fire the notification closure,
         // which itself borrows `shared`.
-        if should_subscribe {
+        if let Some(refresh_pending_fields) = attach_input {
             // RAII: any path out of this block (success or panic) resets
             // `subscribing_inner` to `false`.  Without the guard, a panic
             // from the inner `subscribe` would leave the flag set
@@ -1250,7 +1256,7 @@ impl FanOutSlot {
             let shared_weak = Arc::downgrade(&shared_rc);
             cx.begin_source_producers();
             let inner = self.hold.subscribe_input(
-                intent_guard,
+                intent_guard.unwrap_or_else(|| self.tiling().universal_guard()),
                 Box::new(FanOutInput {
                     shared: shared_weak,
                 }),
@@ -1260,7 +1266,11 @@ impl FanOutSlot {
             // The input can progress before our consumer is installed. Once it
             // is installed, every later delivery reaches FanOutInput. Keep the
             // fields still outstanding in both observations.
-            let after = self.hold.with_input(|input| input.pending_record_fields());
+            let after = if refresh_pending_fields {
+                self.hold.with_input(|input| input.pending_record_fields())
+            } else {
+                None
+            };
             let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
             if let (Some(pending), Some(after)) = (&mut shared.pending_fields, after) {
                 pending.0.retain(|path| after.0.contains(path));
@@ -2392,6 +2402,104 @@ mod tests {
     }
 
     #[test]
+    fn record_readiness_oracle_covers_field_orders_and_late_subscriptions() {
+        use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, notify_input};
+        let names = ["a", "b", "c"];
+        for pushed in 0..8 {
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let int = Tiling::cells(Extent::Base(BaseType::Int));
+                let mut wakes = Vec::new();
+                let fields = names
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &name)| {
+                        let (mut op, wake) =
+                            NotifyingOp::new(Tile::from_ints(vec![index as i64]), int.clone());
+                        op.pushed_keys = pushed & (1 << index) != 0;
+                        wakes.push(wake);
+                        (name.into(), Arc::new(op) as Arc<dyn TileOperator>)
+                    })
+                    .collect();
+                let fan = FanOut::new(Arc::new(MakeRecord::new_named(fields)));
+                let mut cx = SubscribeContext::new();
+                let parts = Arrivals::new();
+                let _field_reader = fan.slot().subscribe_record(
+                    RecordRead::Fields,
+                    parts.consumer(Box::new(|| {})),
+                    &mut cx,
+                );
+                let extent = fan.tiling().extent();
+                let tag = crate::ccl::FieldKey::Index(0);
+                let wrapped = Arc::new(VariantWrap::new_at(
+                    fan.slot(),
+                    tag.clone(),
+                    crate::ccl::TagMap::from_arms(vec![(tag, extent)]),
+                    CurryLevel::OUTERMOST,
+                ));
+                let wrapped_wakes = Arrivals::new();
+                let _wrapped = wrapped.clone().subscribe(
+                    wrapped.tiling().universal_guard(),
+                    wrapped_wakes.consumer(Box::new(|| {})),
+                    &mut cx,
+                );
+                let mut missing = pushed;
+                let mut readers = Vec::new();
+                // Each new reader subscribes at a different point. Repeated deliveries
+                // of a field cannot make a missing sibling ready.
+                for field in order.into_iter().chain(order) {
+                    let arrivals = Arrivals::new();
+                    let reader = fan.slot().subscribe_record(
+                        RecordRead::Whole,
+                        arrivals.consumer(Box::new(|| {})),
+                        &mut cx,
+                    );
+                    let initial = crate::interpreter::dispatcher::startup_push(
+                        reader.as_ref(),
+                        std::slice::from_ref(&cx.startup),
+                    );
+                    assert_eq!(
+                        initial.map(|(_, p)| p),
+                        (missing == 0).then_some(Projection::Everything)
+                    );
+                    readers.push((reader, arrivals));
+                    if pushed & (1 << field) == 0 {
+                        continue;
+                    }
+                    notify_input(&wakes[field], &Projection::Everything);
+                    missing &= !(1 << field);
+                    let changed = Projection::of_field(names[field], Projection::Everything);
+                    assert_eq!(parts.take(), changed);
+                    assert_eq!(
+                        wrapped_wakes.take(),
+                        if missing == 0 {
+                            Projection::Everything
+                        } else {
+                            Projection::Nothing
+                        }
+                    );
+                    for (_, arrivals) in &readers {
+                        assert_eq!(
+                            arrivals.take(),
+                            if missing == 0 {
+                                changed.clone()
+                            } else {
+                                Projection::Nothing
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_fan_out_shares_record_readiness_with_current_and_late_whole_readers() {
         use crate::interpreter::dispatcher::{Dispatcher, Entry, Landing, PipelineId};
         use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, notify_input};
@@ -2679,6 +2787,48 @@ mod tests {
         );
         notify_input(&wake, &Projection::Everything);
         assert!(called.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn inspection_oracle_expands_each_shared_input_once_per_walk() {
+        fn counts(node: &InspectNode, expanded: &mut std::collections::HashSet<String>) -> usize {
+            if let Some(label) = node.label.strip_prefix("→ FanOut#") {
+                assert!(node.children.is_empty());
+                assert!(expanded.contains(label), "reference precedes its input");
+                return 1;
+            }
+            if let Some(label) = node.label.strip_prefix("FanOut#") {
+                assert!(expanded.insert(label.to_owned()), "expanded twice: {label}");
+                assert_eq!(node.children.len(), 1);
+            }
+            node.children
+                .iter()
+                .map(|(_, node)| counts(node, expanded))
+                .sum()
+        }
+        let mut op: Arc<dyn TileOperator> =
+            Arc::new(Constant::new(Value::Int(7), Extent::Base(BaseType::Int)));
+        for depth in 1..=4 {
+            let fan = FanOut::new(op);
+            op = Arc::new(MakeRecord::new_named(
+                ["a", "b", "c"]
+                    .map(|n| (n.into(), fan.slot() as Arc<dyn TileOperator>))
+                    .into(),
+            ));
+            let producer = op.clone().subscribe(
+                op.tiling().universal_guard(),
+                Box::new(|| {}),
+                &mut SubscribeContext::new(),
+            );
+            for _ in 0..2 {
+                let opts = VizOptions::verbose();
+                for tree in [op.inspect(&opts), producer.inspect(&opts)] {
+                    let mut expanded = std::collections::HashSet::new();
+                    assert_eq!(counts(&tree, &mut expanded), 2 * depth);
+                    assert_eq!(expanded.len(), depth);
+                }
+            }
+        }
     }
 
     #[test]
