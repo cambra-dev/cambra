@@ -34,6 +34,13 @@ Runtime filtering uses `Filter` operators, not a populated `Restriction` handle;
 
 ### Cartesian iteration
 
+A static record extent enumerates each field in key order. A nested broadcast `Product` adds
+one collection level per subsequent dimension. `Uncurry` packs those levels into the declared
+field names and returns each record key as its own value. A projection or release of record
+keys maps back to paths through the dimensions. Tuple fields follow position order and named
+fields follow name order. An empty dimension makes the product empty before any earlier
+dimensions are paired.
+
 `IterateExtentProducer` owns the retained keys and decided regions of a live record extent.
 It remains a leaf producer. Its source consumer ingests each dimension on an actual source
 notification, before forwarding progress downstream. Keys already retained or released are
@@ -755,7 +762,7 @@ Each operator answers a projection as its row of this table states.
 
 | Operator | Projection |
 | --- | --- |
-| `IterateExtent` | A finite range is cut to the admitted interval before it is rendered. Live record extents form the requested product from retained dimension keys. Other extents render whole and are cut after. |
+| `IterateExtent` | A finite range is cut to the admitted interval before it is rendered. Live record extents form the requested product from retained dimension keys. Static record extents use the products described in [Cartesian iteration](#cartesian-iteration). Other extents rendered by this operator are cut after enumeration. |
 | `Constant` | A collection constant answers the admitted keys at any level (`Restates::Every`), since it holds its whole tile. A scalar constant answers the whole value or nothing. |
 | `MapResult` | A keyed input is pulled at the projection; a scalar input is read whole. A collection function is read at the outermost keys named by the actual arguments, including arguments beneath nested input levels. Where the input's values are its keys and the arguments stand at the first level, the projection reaches the function directly and those keys are released with the input's. Other lookups retain function keys because later input rows may reference them again. A scalar function is read whole. Beneath the outermost keys the input projection must be above the level the function applies at (`Restates::Above`). |
 | `MapResultToConst` | A collection input is pulled at the projection where the constant applies one level in or deeper. At the outermost level the constant replaces the whole input, so the input is read whole. The constant is read whole, since every row reads all of it. A projection beneath the outermost keys is answered above the constant's level (`Restates::Above`), and one at or beneath it panics. |
@@ -1519,7 +1526,7 @@ would release given the same accumulated release and the same answers.
 | Operator | Input Tiling(s) | Output Tiling | Description |
 |---|---|---|---|
 | `Constant` | None | `Scalar` from `Constant::new`, `DataFunction(domain → Scalar(codomain))` from `Constant::from_bindings`, any tiling from `Constant::collection` | Produces a fixed tile. Which of the two a bindings table is cannot be read off the value: in function position it is one value the consumer applies (a list literal's table), and as a collection it is what a map iterates. Every operator below derives its tiling from its input's, so the choice decides whether a map transforms the table or each of its outputs — and the call site states it. |
-| `IterateExtent` | None | `DataFunction(extent → Scalar(extent))` | Enumerates all values in an `Extent`, producing an identity-mapping function (domain = codomain = extent). A live record extent retains each field ([Cartesian iteration](#cartesian-iteration)). Other extents enumerate directly and register a wake-up against each source they reach (`Extent::for_each_source`). |
+| `IterateExtent` | None | `DataFunction(extent → Scalar(extent))` | Enumerates all values in an `Extent`, producing an identity-mapping function (domain = codomain = extent). A live record extent retains each field ([Cartesian iteration](#cartesian-iteration)). Static record extents compile to nested products and `Uncurry`. Other extents enumerate directly and register a wake-up against each source they reach (`Extent::for_each_source`). |
 | `MapResultWithSource` | `DataFunction(DataSourceDomain → Scalar(DataSourceDomain))` | `DataFunction(DataSourceDomain → Tiling::from_extent(output))` | Looks up each key of a data-source domain via `DataSourceDomainExtentImpl::get` to produce a function from keys to their output values.  Built with paths (`MapResultWithSource::projecting`, from `Source(name, paths)`: an empty list reads the whole value), it returns the leaf at the one path, or the tuple of the leaves in the order named, and its output extent is that of the leaf or tuple. |
 | `Zip` | `N` inputs of `DataFunction(shared_extent → *)` tilings |  `DataFunction(shared_domain → Record(_0, … _N))` | Merges N function operators that share a domain into one function whose codomain is a Record Tiling of all their codomains. Prefer the free `zip_arms_at` factory at op-conversion call sites: it dispatches to `Zip` (function-tiled arms) or `MakeRecord` (scalar arms) based on the compiled arms' tilings, since the same CCL-level `zip` maps to either tile shape depending on upstream `input`. A row stands where every arm holds it, and a level beneath the pair is complete only beneath the rows the pair holds or calls complete: an arm may call its own collection under a row complete before another arm reaches that row ([qualified predicates](#qualified-predicates)). |
 | `MakeRecord` | `N` inputs at any tilings | `Record(name: input's own tiling, …)` | Builds a product value ([A product value is a record of tiles](#a-product-value-is-a-record-of-tiles)). Pulls each operand at its field's part of the projection, and forwards each field's release to that field's operand. |
@@ -2023,7 +2030,8 @@ After planning, the only ways op-conversion learns about an iteration are via
 `Apply(_, Iterate)` (chain head) and `Apply(_, Restrict)` (mid-chain filter):
 
 - **`Apply(predicate, Iterate)`** — requires `input=None`; the chain-head
-  iteration source.  Construct `IterateExtent::new(extent_of(predicate.domain))`;
+  iteration source.  Construct the source with `IterateExtent::over(extent_of(predicate.domain))`, which
+  compiles static record extents as described in [Cartesian iteration](#cartesian-iteration);
   when `predicate` is the trivially-true `Apply(Lit::Bool(true), Const)`
   (recognised via `is_trivially_true_predicate`), return that iteration source
   directly.  Otherwise compile `predicate` with the iteration as its input and

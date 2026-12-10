@@ -8,7 +8,7 @@ use cartesian::CartesianIteration;
 
 use bit_set::BitSet;
 use intervalsets::{
-    Bounding, Interval, IntervalSet,
+    Bounding, Interval, IntervalSet, MaybeEmpty,
     ops::{Difference, Intersection},
 };
 use smol_str::SmolStr;
@@ -42,10 +42,61 @@ impl IterateExtent {
         }
     }
 
+    /// Enumerate a static record by pairing its dimensions in key order. A live
+    /// record retains its joint source subscription and per-dimension release state.
+    pub(crate) fn over(extent: Extent) -> Arc<dyn TileOperator> {
+        let Extent::Record(fields) = &extent else {
+            return Arc::new(Self::new(extent));
+        };
+        if extent.reads_a_source() {
+            return Arc::new(Self::new(extent));
+        }
+        if fields.is_empty() || fields.values().any(statically_empty) {
+            let keys = if fields.is_empty() {
+                Tile::record(HashMap::new())
+            } else {
+                Tile::from_values(Vec::new(), &extent)
+            };
+            let tile = Tile::data_function(
+                keys.clone(),
+                Box::new(keys),
+                extent.complete_region(),
+                BitSet::new(),
+            );
+            let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent));
+            return Arc::new(Constant::collection(tile, tiling).into_key_source());
+        }
+        let names: Vec<_> = crate::interpreter::fields_in_order(fields.keys())
+            .into_iter()
+            .cloned()
+            .collect();
+        let mut dimensions = names.iter().map(|name| Self::over(fields[name].clone()));
+        let mut rows = dimensions.next().expect("a nonempty set of dimensions");
+        for (i, inner) in dimensions.enumerate() {
+            rows = Arc::new(Product::keys_at(
+                rows,
+                inner,
+                CurryLevel::new(i + 1),
+                InnerSide::Broadcast,
+            ));
+        }
+        Arc::new(Uncurry::record_keys(rows, extent, names))
+    }
+
     fn add_all_source_handles(extent: &Extent, cx: &mut SubscribeContext) {
         extent.for_each_source(&mut |source| {
             cx.source_registry().add_source_handle(source.clone());
         });
+    }
+}
+
+/// An empty factor decides the whole product before any prefix is materialized.
+fn statically_empty(extent: &Extent) -> bool {
+    match extent {
+        Extent::UIntRange(range) => range.is_empty(),
+        Extent::Record(fields) => fields.values().any(statically_empty),
+        Extent::Union(arms) => arms.values().all(statically_empty),
+        _ => false,
     }
 }
 
@@ -384,8 +435,139 @@ mod tests {
     use super::*;
     use crate::interpreter::RecordPredicate;
     use crate::interpreter::{BaseType, ColumnValue, Extent, Value, tuple_field};
-    use intervalsets::MaybeEmpty;
     use intervalsets::ops::Contains;
+
+    #[test]
+    fn static_record_iteration_flattens_a_product_over_each_dimension() {
+        let extent = Extent::Record(
+            ["red", "green", "blue"]
+                .map(|field| (field.into(), Extent::uint_range(2)))
+                .into(),
+        );
+        let op = IterateExtent::over(extent);
+        fn kinds(op: &dyn TileOperator, found: &mut Vec<&'static str>) {
+            found.push(op.kind());
+            op.visit_inputs(&mut |edge| kinds(edge.target, found));
+        }
+        let mut found = Vec::new();
+        kinds(&*op, &mut found);
+        assert_eq!(
+            found,
+            [
+                "Uncurry",
+                "Product",
+                "Product",
+                "IterateExtent",
+                "IterateExtent",
+                "IterateExtent"
+            ]
+        );
+    }
+
+    #[test]
+    fn static_record_iteration_keeps_the_direct_key_order_and_identity() {
+        let record = |fields: &[(&str, u64)]| {
+            Extent::Record(
+                fields
+                    .iter()
+                    .map(|(name, size)| ((*name).into(), Extent::uint_range(*size)))
+                    .collect(),
+            )
+        };
+        let nested = Extent::Record(HashMap::from([
+            ("color".into(), record(&[("a", 2), ("b", 2)])),
+            ("size".into(), Extent::uint_range(3)),
+        ]));
+        let wide = Extent::Record(
+            (0..12)
+                .map(|i| {
+                    (
+                        tuple_field(i),
+                        Extent::uint_range(if matches!(i, 2 | 10) { 2 } else { 1 }),
+                    )
+                })
+                .collect(),
+        );
+        for extent in [
+            record(&[]),
+            record(&[("name", 3)]),
+            record(&[("z", 2), ("a", 3), ("q", 2)]),
+            record(&[("a", 0), ("b", 2)]),
+            record(&[("a", 3), ("b", 4), ("c", 0)]),
+            nested,
+            wide,
+        ] {
+            let keys = iterate_extent(&extent, "reference");
+            let expected = Tile::data_function(
+                keys.clone(),
+                Box::new(keys),
+                extent.complete_region(),
+                BitSet::new(),
+            );
+            let op = IterateExtent::over(extent);
+            let all = op.tiling().universal_guard();
+            let producer = op.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+            assert_eq!(producer.get(all), expected);
+        }
+    }
+
+    #[test]
+    fn static_record_iteration_skips_a_large_prefix_before_a_nested_empty_dimension() {
+        let extent = Extent::Record(HashMap::from([
+            ("a".into(), Extent::uint_range(10_000)),
+            ("b".into(), Extent::uint_range(10_000)),
+            (
+                "c".into(),
+                Extent::Record(HashMap::from([("x".into(), Extent::uint_range(0))])),
+            ),
+        ]));
+        let op = IterateExtent::over(extent);
+        assert_eq!(op.kind(), "Constant");
+        let all = op.tiling().universal_guard();
+        let producer = op.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        assert!(producer.get(all).row_paths_at(1).is_empty());
+    }
+
+    #[test]
+    fn static_record_iteration_preserves_correlated_projections_and_partial_releases() {
+        let extent = Extent::Record(
+            ["a", "b", "c"]
+                .map(|name| (name.into(), Extent::uint_range(2)))
+                .into(),
+        );
+        let op = IterateExtent::over(extent.clone());
+        let all = op.tiling().universal_guard();
+        let same_ends = |value| {
+            Predicate::record(HashMap::from([
+                ("a".into(), Predicate::point(Value::UInt(value))),
+                ("b".into(), Predicate::True),
+                ("c".into(), Predicate::point(Value::UInt(value))),
+            ]))
+        };
+        let diagonal = same_ends(0).union(&same_ends(1));
+        let guard = TileGuard::Function(FunctionGuard::Domain(diagonal.clone()));
+        let producer = op.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        let mut selected = producer.get(guard.clone());
+        selected.compact();
+        assert_eq!(selected.row_paths_at(1).len(), 4);
+        assert!(
+            selected
+                .row_paths_at(1)
+                .iter()
+                .all(|p| diagonal.contains(&p[0]))
+        );
+        producer.release(guard);
+        let mut kept = producer.get(all.clone());
+        kept.compact();
+        assert_eq!(kept.row_paths_at(1).len(), 4);
+        assert!(
+            kept.row_paths_at(1)
+                .iter()
+                .all(|p| !diagonal.contains(&p[0]))
+        );
+        producer.release(all.clone());
+        assert!(producer.get(all).row_paths_at(1).is_empty());
+    }
 
     #[rstest::rstest]
     fn dropping_a_reader_retires_it_while_another_worker_holds_the_source(
@@ -409,7 +591,8 @@ mod tests {
         } else {
             domain
         };
-        let op = Arc::new(IterateExtent::new(extent));
+        let op = IterateExtent::over(extent);
+        assert_eq!(op.kind(), "IterateExtent");
         let reader = op.clone().subscribe(
             op.tiling().universal_guard(),
             Box::new(|| {}),

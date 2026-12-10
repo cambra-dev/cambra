@@ -2577,7 +2577,7 @@ fn convert_impl_inner(
         // below, which takes the upstream as `input=Some(_)`.
         //
         // The iteration is started by building
-        // `IterateExtent::new(extent_of(D))` and either:
+        // `IterateExtent::over(extent_of(D))` and either:
         // - returning it directly when the predicate is trivially
         //   `λ _ → true` (recognised by [`is_trivially_true_predicate`])
         //   — no filter tile needed, or
@@ -2597,7 +2597,7 @@ fn convert_impl_inner(
                 ))
             })?;
             let extent = ctx.extent_of(&domain_ty)?;
-            let pred_input: Arc<dyn TileOperator> = Arc::new(IterateExtent::new(extent));
+            let pred_input = IterateExtent::over(extent);
             if is_trivially_true_predicate(predicate) {
                 return Ok(pred_input);
             }
