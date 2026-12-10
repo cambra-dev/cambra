@@ -281,22 +281,33 @@ impl Label {
 }
 
 /// A label encodes as its [`runtime_key`](Label::runtime_key) and a constructor's declaration,
-/// which the key leaves out. The declaration is the process's [`DeclId`], so a label of a
-/// constructor decodes to the same one only in the process that encoded it.
+/// which the key leaves out. The declaration encodes as its [`DeclFingerprint`], which one build
+/// of the compiler gives it in every process. A label decodes to the first declaration this
+/// process registered with that fingerprint, and a fingerprint it registered none with fails the
+/// decode.
 ///
-/// [`DeclId`]: crate::ccl::nominal::DeclId
+/// [`DeclFingerprint`]: crate::ccl::nominal::DeclFingerprint
 impl serde::Serialize for Label {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        (self.runtime_key(), self.decl()).serialize(serializer)
+        let decl = self.decl().map(crate::ccl::nominal::fingerprint);
+        (self.runtime_key(), decl).serialize(serializer)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for Label {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let (key, decl) =
-            <(SmolStr, Option<crate::ccl::nominal::DeclId>)>::deserialize(deserializer)?;
-        Ok(match decl {
-            Some(decl) => Label::in_decl(decl, key),
+        let (key, fingerprint) =
+            <(SmolStr, Option<crate::ccl::nominal::DeclFingerprint>)>::deserialize(deserializer)?;
+        Ok(match fingerprint {
+            Some(fingerprint) => {
+                let decl = crate::ccl::nominal::by_fingerprint(fingerprint).ok_or_else(|| {
+                    serde::de::Error::custom(format_args!(
+                        "the constructor `{key}` names a declaration of fingerprint \
+                         {fingerprint:?}, which names no one declaration this process compiled"
+                    ))
+                })?;
+                Label::in_decl(decl, key)
+            }
             None => Label::from_runtime_key(&key),
         })
     }
