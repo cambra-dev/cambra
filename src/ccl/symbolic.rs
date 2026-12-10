@@ -1396,6 +1396,7 @@ mod tests {
                 source: Expr::var("xs"),
                 body: Expr::var("i"),
                 fed_back: Vec::new(),
+                delta_keys: Vec::new(),
             }],
             domain: Type::Base(BaseType::Int),
             parameter: None,
@@ -1419,6 +1420,7 @@ mod tests {
                 source: Expr::var("xs"),
                 body: Expr::tuple(vec![Expr::var("x"), Expr::var("y")]),
                 fed_back: Vec::new(),
+                delta_keys: Vec::new(),
             }],
             domain: Type::Base(BaseType::Int),
             parameter: None,
@@ -1438,6 +1440,7 @@ mod tests {
                 source: Expr::var("xs"),
                 body: Expr::var("i"),
                 fed_back: Vec::new(),
+                delta_keys: Vec::new(),
             }],
             domain: Type::Base(BaseType::Int),
             parameter: Some(Type::Tuple(vec![

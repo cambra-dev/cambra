@@ -15,8 +15,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ccl::Duplicate;
 use crate::ccl::{
-    Builtin, Expr, F_DECISION, F_TIME, F_WRITE_TARGETS, F_WRITES, Name, ProjKey, TransactKey, Type,
-    TypedBinding, TypedExprNode, WriterSite,
+    Builtin, Expr, F_DECISION, F_DELTA_TARGETS, F_TIME, F_WRITE_TARGETS, F_WRITES, Name, ProjKey,
+    TransactKey, Type, TypedBinding, TypedExprNode, WriterSite,
     ccl_utils::{apply_primitive, count_free},
     letrec::{check_letrec_causal, group_has_causal},
     mut_elim::{binding, fun_parts, tvar},
@@ -765,12 +765,15 @@ fn recover_writer(site_dom: &Type, def: Expr) -> WriterSite {
         panic!("letrec recognition: commit body is not a record");
     };
     let mut write_targets = None;
+    let mut delta_targets = None;
     let mut decision = None;
     for RecordEntry { label, value, .. } in fields {
         // `time` records the commit clock for the model; recognition ignores
         // it.
         if label == F_WRITE_TARGETS {
             write_targets = Some(value);
+        } else if label == F_DELTA_TARGETS {
+            delta_targets = Some(value);
         } else if label == F_DECISION {
             decision = Some(value);
         }
@@ -784,15 +787,21 @@ fn recover_writer(site_dom: &Type, def: Expr) -> WriterSite {
         TypedExprNode::Lit(crate::ccl::Lit::Unit) => Vec::new(),
         _ => panic!("letrec recognition: write_targets is not a tuple"),
     };
-    let write_keys: Vec<Name> = wt
-        .into_iter()
-        .map(|e| match e.node {
-            TypedExprNode::Var(n) => n,
-            _ => panic!(
-                "letrec recognition: write_targets element is not a mutable variable key var"
-            ),
-        })
-        .collect();
+    let target = |e: Expr| match e.node {
+        TypedExprNode::Var(n) => n,
+        _ => panic!("letrec recognition: a write target is not a mutable variable key var"),
+    };
+    let write_keys: Vec<Name> = wt.into_iter().map(target).collect();
+    // A record naming no delta target holds no `delta_targets` field.
+    let delta_keys: Vec<Name> = match delta_targets.map(|d| unwrap_const(d).node) {
+        None => Vec::new(),
+        Some(TypedExprNode::Tuple(targets)) => targets.into_iter().map(target).collect(),
+        Some(_) => panic!("letrec recognition: delta_targets is not a tuple"),
+    };
+    debug_assert!(
+        delta_keys.iter().all(|k| write_keys.contains(k)),
+        "letrec recognition: every delta target is a write target"
+    );
 
     let decision_ty = decision
         .ty
@@ -820,6 +829,7 @@ fn recover_writer(site_dom: &Type, def: Expr) -> WriterSite {
         source,
         body,
         fed_back: Vec::new(),
+        delta_keys,
     }
 }
 
@@ -1409,6 +1419,8 @@ fn recognize_group(h: TypedBinding, def: Expr, letrec_body: Expr) -> Expr {
         source,
         body: writer_body,
         fed_back: Vec::new(),
+        // An induction writer's maps commit whole.
+        delta_keys: Vec::new(),
     };
     // A nested `Transact` runs over its `(enclosing, position)` pairs, the domain its parameter
     // states; the position's own domain reads the enclosing value and is stated only there.

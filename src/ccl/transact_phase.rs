@@ -70,8 +70,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ccl::Duplicate;
 use crate::ccl::{
-    BaseType, BinOpKind, Builtin, Expr, F_DECISION, F_TIME, F_WRITE, F_WRITE_TARGETS, FieldKey,
-    HistoryKind, Lit, LogicKind, Name, ProjKey, Type, TypedBinding, TypedExprNode, WriterSite,
+    BaseType, BinOpKind, Builtin, Expr, F_DECISION, F_DELTA_TARGETS, F_TIME, F_WRITE,
+    F_WRITE_TARGETS, FieldKey, HistoryKind, Lit, LogicKind, Name, ProjKey, Type, TypedBinding,
+    TypedExprNode, WriterSite,
     ccl_utils::{free_names_in_value, free_reads, is_free, is_free_in_value, refresh_let_binder},
     feed_nest::LoopFeed,
     mut_elim::{
@@ -3620,8 +3621,8 @@ fn declaration_order(expr: &Expr, txn_mut_vars: &HashSet<Name>) -> Vec<Name> {
 ///
 /// A key the block writes joins the read set where the block reads it, which its type may not
 /// state: a read after its own write within the block, or a keyed write `m[k] := v`, desugared
-/// to `m := insert(m, k, v)` (`mut_elim::desugar_keyed_writes`), which commits the whole
-/// collection, whose other keys come from the snapshot. `block`, the block's transactional
+/// to `m := insert(m, k, v)` (`mut_elim::desugar_keyed_writes`), which reads the snapshot that
+/// the delta it commits applies to (`crate::ccl::map_delta`). `block`, the block's transactional
 /// remainder, decides it. A key the block writes and never reads needs no snapshot: a path that
 /// leaves it alone writes nothing to it (`mut_elim::WriterWalk::held_as_taps`).
 fn block_keys(
@@ -3812,15 +3813,47 @@ fn build_writer(
     // The legal `MutWrite` targets inside this block: exactly the site's write
     // keys (transactional mutable variables `block_keys` gave the sites), the only
     // ones the decision's write set holds.
-    let allowed_writes: HashSet<Name> = site.write_keys.iter().cloned().collect();
+    let mut allowed_writes: HashSet<Name> = site.write_keys.iter().cloned().collect();
     let writes = site
         .write_keys
         .iter()
         .map(|wk| (wk.clone(), value_ty(wk)))
         .collect();
-    let mut walk = WriterWalk::new(env, feed_counter, Some(&allowed_writes), writes, declared);
+    // The block keeps a delta of each map it writes by key (`crate::ccl::map_delta`). Its parts
+    // are variables of the walk alone: the block writes them, and the decision writes none.
+    let candidates: Vec<(Name, Type)> = site
+        .write_keys
+        .iter()
+        .filter(|wk| site.read_keys.contains(wk))
+        .map(|wk| (wk.clone(), value_ty(wk)))
+        .collect();
+    let (block, deltas) = crate::ccl::map_delta::keep_deltas(site.block, &candidates);
+    let mut parts = Vec::new();
+    for d in &deltas {
+        let snapshot = env
+            .get(&d.var)
+            .map(Duplicate::duplicate)
+            .expect("a delta's variable is read, so its snapshot is in the environment");
+        for (name, value) in d.initial(&snapshot) {
+            env.insert(name, value);
+        }
+        for (name, ty) in d.parts() {
+            allowed_writes.insert(name.clone());
+            parts.push((name, ty));
+        }
+    }
+    let with_parts;
+    let declared = match parts.is_empty() {
+        true => declared,
+        false => {
+            with_parts = declared.with(parts);
+            &with_parts
+        }
+    };
+    let mut walk = WriterWalk::new(env, feed_counter, Some(&allowed_writes), writes, declared)
+        .keeping_deltas(&deltas);
     let mut kept = Vec::new();
-    walk.walk(site.block, &mut kept);
+    walk.walk(block, &mut kept);
     if let Some(value) = &site.value
         && let Some(tag) = &value.commits_on
     {
@@ -3830,6 +3863,7 @@ fn build_writer(
     // The decision record `{writes, __to_<defer>*}`, keyed by the variables written: each
     // write and each in-block feed is `` `fired `` on the positions its own path admits.
     let (body, feeds) = walk.body(kept, param);
+    let delta_keys = deltas.iter().map(|d| d.var.clone()).collect();
 
     (
         WriterSite {
@@ -3839,6 +3873,7 @@ fn build_writer(
             body,
             // Recognition finds which of the store's own taps the source reads.
             fed_back: Vec::new(),
+            delta_keys,
         },
         feeds,
         site.value,
@@ -4207,6 +4242,7 @@ fn plan_store(
             mut source,
             body,
             fed_back: _,
+            delta_keys,
         } = w;
         for (values, tap) in &own_values {
             Subst::discharge_in_place(&mut source, values, tap);
@@ -4268,16 +4304,25 @@ fn plan_store(
             Expr::tuple(wt).with_ty(Type::Tuple(wt_tys))
         };
 
-        let rec_ty = Type::Record(vec![
-            (F_TIME, Type::Txn),
-            (F_WRITE_TARGETS, wt_tuple.ty.clone()),
-            (F_DECISION, decision_ty.clone()),
-        ]);
-        let mut rec = Expr::new(TypedExprNode::Record(RecordEntry::minted([
-            (F_TIME, tvar(&t, Type::Txn)),
-            (F_WRITE_TARGETS, wt_tuple),
-            (F_DECISION, decision),
-        ])));
+        let mut fields = vec![(F_TIME, tvar(&t, Type::Txn)), (F_WRITE_TARGETS, wt_tuple)];
+        // delta_targets: the write keys the writer keeps a delta of, the same history
+        // bindings, which recognition reads back into `WriterSite::delta_keys`.
+        if !delta_keys.is_empty() {
+            let targets: Vec<Expr> = delta_keys
+                .iter()
+                .map(|dk| tvar(&hist[dk], history_ty(&value_ty(dk))))
+                .collect();
+            let ty = Type::Tuple(targets.iter().map(|e| e.ty.clone()).collect());
+            fields.push((F_DELTA_TARGETS, Expr::tuple(targets).with_ty(ty)));
+        }
+        fields.push((F_DECISION, decision));
+        let rec_ty = Type::Record(
+            fields
+                .iter()
+                .map(|(label, value)| (label.clone(), value.ty.clone()))
+                .collect(),
+        );
+        let mut rec = Expr::new(TypedExprNode::Record(RecordEntry::minted(fields)));
         rec.ty = rec_ty.clone();
         commit_rec_ty.push(rec_ty.clone());
 

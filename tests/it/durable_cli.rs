@@ -45,6 +45,16 @@ const TXN: &str = indoc! {"
     await_final(pool)
 "};
 
+// Each transaction commits its map's delta, the two keys it puts.
+const TXN_MAP: &str = indoc! {"
+    m: Mut(Map(Int, Int), Txn) := box(map([(0, 1)]))
+    for x in [1, 2, 3, 4, 5, 6]:
+        with begin():
+            m[x] := x * 10
+            m[0] := x
+    sum(await_final(m))
+"};
+
 const P_PLAIN: &str = indoc! {"
     total := 0
     for i in [1, 2, 3, 4, 5, 6, 7, 8]:
@@ -504,6 +514,7 @@ fn crash_at_each_point(
 #[rstest::rstest]
 #[case::loop_sum("loop", LOOP, 55)]
 #[case::txn("txn", TXN, 79)]
+#[case::txn_map("txn_map", TXN_MAP, 216)]
 #[case::p_plain("p_plain", P_PLAIN, 36)]
 #[case::p_comp("p_comp", P_COMP, 99)]
 #[case::p_gb("p_gb", P_GB, 360)]

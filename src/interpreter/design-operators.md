@@ -1870,6 +1870,8 @@ operator serializes them onto one monotonic commit-time clock with optimistic-co
 adapters**:
 
 - **`CommitEngine`** (tile-free, unit-tested) — the serialization logic. The store is `Position ⇀ {key: value}`, held as one changelog per key. `attempt(proposal)` allocates the next tick and commits iff no read key was overwritten after the proposal's snapshot (else `Stale`, and the writer retries at the advanced watermark). `read_as_of(t, key)` folds the key's changelog.
+  A change is a whole value or a delta
+  ([A change is a whole value or a delta](#a-change-is-a-whole-value-or-a-delta)).
 - **`CommitOperator` / `CommitProducer`** — the store's tile adapter. It owns the engine and
   publishes its history as one `Tile::Store` output. Each writer's pipeline submits proposals; ready
   proposals are validated and serialized without comparing different writers' source keys ([Ready
@@ -1962,13 +1964,37 @@ is present with an empty changelog. Two consequences follow. A key carries its o
 where one shared codomain could only name the union of what the keys hold. And two renders of one
 store carry the same fields, which is what lets `merge` append them field by field.
 
-A key's tiling is `Tiling::Scalar` of its value extent, so each change holds the key's whole value
-as one cell, a collection included. A collection's entries do not yet stand as a level beneath the
+A key's tiling is `Tiling::Scalar` of its value extent, so each change in the rendered store holds
+the key's whole value as one cell, a collection included. The engine renders a delta as the value
+it makes. A collection's entries do not yet stand as a level beneath the
 change (`TODO(store-key-levels)`).
 
 A proposal's `reads` and `writes` ride one `map_to_value` cell each, and their key sets vary
 from one decision to the next. A write set holds every carry key of the store consuming it and
 only the taps that fired. A read set omits a key the store holds no value for yet.
+
+### A change is a whole value or a delta
+
+The engine stores each change of a key as a `StoredChange`: the value that replaces the key's
+earlier value, if any, then the bindings put into the result. A write of a whole value holds the
+value and no bindings. The change of a map that a transaction keeps a delta of holds the map its
+whole write replaced the snapshot with, if the transaction ran one, and the keyed writes after it
+([mutability.md](../ccl/design/mutability.md#a-keyed-write-commits-its-delta)).
+
+A writer that writes a key as a delta proposes the payload `{over, puts}` for it, and
+`CommitOperator::with_delta_writes` names those keys per writer. `attempt_with_deltas` stores the
+payload as a `StoredChange`, and stores nothing for an empty delta. A delta without a replacement
+applies to the key's value at the commit, which validation keeps equal to the snapshot the delta was
+computed from.
+
+`read_as_of` folds a key's changes from the latest change at or below the position that replaces
+the value, or from the seed. A read costs one copy of the map it starts from plus, for each delta
+after it, a pass over the map. The rendered store (`render_engines`) holds the whole value at every
+position it renders, so it builds the whole map once per change.
+
+A `StoredChange` is also what a store's checkpoint part at a position holds per key
+([durability.md](../../docs/durability.md#parts)). The part of a transaction that wrote a map only by
+key holds the keys it wrote, not the map.
 
 ### The decision record
 
@@ -2692,6 +2718,12 @@ positions as `TileProducer::state_info` does
 (`a_long_nest_holds_the_same_store_state_at_any_length`); without the reclaim they hold two more
 per enclosing position. Retention is O(keys) plus the slowest
 reader's lag, independent of how many positions have run and of how many rows.
+
+A reclaim keeps, per key, the first change a live position folds back to. Where that change is a
+delta, the changes the reclaim drops are its base, so it absorbs them: the changes from the latest
+replacing change at or below it, or else from the seed, which no change alters, merge into one
+(`absorbed_through`). Its position's part is rewritten, which costs the keys those changes wrote,
+and the whole map where one of them replaced it.
 
 A commit store reclaims the same way. The `TransactDriver` releases through the last change
 strictly below the frontier; a `TransactWriter` with read keys releases strictly
