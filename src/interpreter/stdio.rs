@@ -102,6 +102,9 @@ fn spawn_reader() -> Receiver<StdinMessage> {
     receiver
 }
 
+/// The name the stdin source registers under, which a program's `stdin()` reads.
+pub(crate) const STDIN_SOURCE: &str = "stdin";
+
 impl Default for StdinDataSource {
     fn default() -> Self {
         Self::new()
@@ -110,7 +113,7 @@ impl Default for StdinDataSource {
 
 impl DataSourceDomainExtentImpl for StdinDataSource {
     fn get_id(&self) -> &str {
-        "stdin"
+        STDIN_SOURCE
     }
 
     fn retained_window(&self) -> Option<std::ops::Range<u64>> {
