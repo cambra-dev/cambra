@@ -3372,7 +3372,12 @@ fn run_to_idle(live: &mut LiveProgram, morsel_rows: usize) {
     }
     struct Unused;
     impl cambra::interpreter::DataSink for Unused {
-        fn process(&self, _: &cambra::interpreter::Tile) {}
+        fn process(
+            &self,
+            _: &cambra::interpreter::Tile,
+        ) -> Result<(), cambra::interpreter::SinkError> {
+            Ok(())
+        }
     }
     live.run_branch(
         MAIN_BRANCH,
