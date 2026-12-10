@@ -110,7 +110,7 @@ const ROWS: &[Row] = &[
                     r = {"a": 1}
                     r
                 "#},
-                "is type syntax: a record type `{field: T}` or a tuple type `{T, U}`; a map is written `[k -> v]`",
+                "is type syntax: a record type `{field: T}` or a tuple type `{T, U}`; a map is constructed with `map([k: v])`",
             ),
             value(
                 indoc! {r#"
@@ -141,14 +141,31 @@ const ROWS: &[Row] = &[
         ],
     ),
     row(
-        "`s[0]` on a string",
-        &[refused(
-            indoc! {r#"
-                s = "abc"
-                s[0]
-            "#},
-            "Expected a function, found {String where",
-        )],
+        "`s[0]`, `s[1:3]` on a string",
+        &[
+            refused(
+                indoc! {r#"
+                    s = "abc"
+                    s[0]
+                "#},
+                "Expected a function, found {String where",
+            ),
+            refused(
+                indoc! {r#"
+                    s = "abc"
+                    s[1:3]
+                "#},
+                "found ':', expected binary operator, comparison operator, boolean operator, postfix operation, 'if', '<<', '=>'",
+            ),
+            value(
+                indoc! {r#"
+                    import std::string
+                    s = "abc"
+                    string::slice(s, 0, 1) + string::slice(s, 1, 3) + string::slice(s, -2, string::len(s))
+                "#},
+                "\"abcbc\"",
+            ),
+        ],
     ),
     row(
         "`true`, `None`",
@@ -196,8 +213,32 @@ const ROWS: &[Row] = &[
                 "unrecognized token",
             ),
             value("7 // 2\n", "3"),
+            value(
+                indoc! {"
+                    import std::math
+                    math::mod(7, 2)
+                "},
+                "1",
+            ),
             value("2 ** 3\n", "8"),
             value("True & False | True ^ False\n", "true"),
+        ],
+    ),
+    row(
+        "`abs(x)`, `max(a, b)`, `min(a, b)`",
+        &[
+            refused("abs(-1)\n", "Unbound variable: 'abs'"),
+            refused(
+                "max(1, 2)\n",
+                "aggregate functions require exactly one argument",
+            ),
+            value(
+                indoc! {"
+                    import std::math
+                    math::abs(-3) + math::max_of(1, 2) + math::min_of(4, 5)
+                "},
+                "9",
+            ),
         ],
     ),
     row(
@@ -219,6 +260,13 @@ const ROWS: &[Row] = &[
                 "Unbound variable: 'str'",
             ),
             value("\"a\" + \"b\"\n", "\"ab\""),
+            value(
+                indoc! {"
+                    import std::string
+                    string::from_int(3) + \"x\"
+                "},
+                "\"3x\"",
+            ),
         ],
     ),
     row(
@@ -381,14 +429,14 @@ const ROWS: &[Row] = &[
         &[
             refused(
                 indoc! {r#"
-                    m: Map(String, Int) = map(["a" -> 1])
+                    m: Map(String, Int) = map(["a": 1])
                     m
                 "#},
                 "Annotation mismatch: annotated as Map(String, Int), but inferred as ",
             ),
             refused(
                 indoc! {r#"
-                    m: Mut(Map(String, Int), Txn) := map(["a" -> 1])
+                    m: Mut(Map(String, Int), Txn) := map(["a": 1])
                     for x in ["a"]:
                         with begin():
                             m[x] := 2
@@ -398,7 +446,7 @@ const ROWS: &[Row] = &[
             ),
             value(
                 indoc! {r#"
-                    m: Map(String, Int) = box(map(["a" -> 1]))
+                    m: Map(String, Int) = box(map(["a": 1]))
                     m["a"].unwrap_or(0)
                 "#},
                 "1",
@@ -410,7 +458,7 @@ const ROWS: &[Row] = &[
         &[
             refused(
                 indoc! {r#"
-                    m: Map(String, Int) = box(map([]))
+                    m = empty_map()
                     m["a"].unwrap_or(0)
                 "#},
                 "Nothing determines the type of this expression",
@@ -430,7 +478,7 @@ const ROWS: &[Row] = &[
                             counts[x] := 1
                     await_final(counts)
                 "#},
-                "Function [ \"a\" -> 1 ]",
+                "Function [ \"a\": 1 ]",
             ),
         ],
     ),
@@ -439,21 +487,21 @@ const ROWS: &[Row] = &[
         &[
             refused(
                 indoc! {r#"
-                    m = map(["a" -> 1])
+                    m = map(["a": 1])
                     m.get("a")
                 "#},
                 "no type this module declares or reaches has a method `get`",
             ),
             value(
                 indoc! {r#"
-                    m = map(["a" -> 1])
+                    m = map(["a": 1])
                     m["b"].unwrap_or(0)
                 "#},
                 "0",
             ),
             value(
                 indoc! {r#"
-                    m = map(["a" -> 1])
+                    m = map(["a": 1])
                     match m["a"]:
                         case Option::some(v): v
                         case Option::none: 0
@@ -478,13 +526,13 @@ const ROWS: &[Row] = &[
                         match m[k]:
                             case Option::some(v): v
                             case Option::none: 0
-                    look(map(["a" -> 1]), "a")
+                    look(map(["a": 1]), "a")
                 "#},
                 "Unsupported: checked lookup `c[k]` needs the collection's type at this point",
             ),
             value(
                 indoc! {r#"
-                    m = map(["a" -> 1])
+                    m = map(["a": 1])
                     def look(k):
                         m[k].unwrap_or(0)
                     look("a")
@@ -771,11 +819,11 @@ const ROWS: &[Row] = &[
         ],
     ),
     row(
-        "`for k, v in m.items()`, `for k -> v in m`",
+        "`for k, v in m.items()`",
         &[
             refused(
                 indoc! {r#"
-                    m = map(["a" -> 1, "b" -> 2])
+                    m = map(["a": 1, "b": 2])
                     t := 0
                     for k, v in m:
                         t += v
@@ -795,7 +843,7 @@ const ROWS: &[Row] = &[
             ),
             value(
                 indoc! {r#"
-                    m = map(["a" -> 1, "b" -> 2])
+                    m = map(["a": 1, "b": 2])
                     t := 0
                     for v in m:
                         t += v
@@ -812,7 +860,7 @@ const ROWS: &[Row] = &[
                 sales = [(region="e", amount=1), (region="w", amount=2), (region="e", amount=3)]
                 [sum([s.amount for s in g]) for g in groupby(sales, \r -> r.region)]
             "#},
-            "Function [ \"e\" -> 4, \"w\" -> 2 ]",
+            "Function [ \"e\": 4, \"w\": 2 ]",
         )],
     ),
     row(
@@ -839,7 +887,7 @@ const ROWS: &[Row] = &[
         &[
             refused(
                 indoc! {r#"
-                    m = map(["a" -> 1])
+                    m = map(["a": 1])
                     if "a" in m:
                         1
                     else:
@@ -849,7 +897,7 @@ const ROWS: &[Row] = &[
             ),
             value(
                 indoc! {r#"
-                    m = map(["a" -> 1])
+                    m = map(["a": 1])
                     not m["a"].is_none()
                 "#},
                 "true",
@@ -1196,6 +1244,100 @@ const ROWS: &[Row] = &[
                 "no type this module declares or reaches has a method `split`",
             ),
             refused("int(\"3\")\n", "Unbound variable: 'int'"),
+            value(
+                indoc! {r#"
+                    import std::string
+                    string::starts_with("ab", "a") and string::parse_int("12").unwrap_or(0) == 12
+                "#},
+                "true",
+            ),
+        ],
+    ),
+    row(
+        "`s.find(p)`, `s * n`, `ord(c)`, `chr(n)`, `s.isdigit()`",
+        &[
+            refused(
+                indoc! {r#"
+                    s = "ab"
+                    s.find("b")
+                "#},
+                "no type this module declares or reaches has a method `find`",
+            ),
+            refused(
+                indoc! {r#"
+                    s = "ab"
+                    s * 2
+                "#},
+                "No Multipliable instance for `*`: operand 1 is String, ",
+            ),
+            refused("ord(\"a\")\n", "Unbound variable: 'ord'"),
+            value(
+                indoc! {r#"
+                    import std::string
+                    string::find("abc", "c").unwrap_or(-1)
+                "#},
+                "2",
+            ),
+            value(
+                indoc! {r#"
+                    import std::string
+                    string::repeat("ab", 2)
+                "#},
+                "\"abab\"",
+            ),
+        ],
+    ),
+    row(
+        "`base64.b64encode(s)`, `urllib.parse.quote(s)`, `html.escape(s)`, `json.dumps(s)`",
+        &[
+            refused(
+                indoc! {"
+                    import base64
+                    1
+                "},
+                "no module `base64`: there is no file `base64.cambra`",
+            ),
+            value(
+                indoc! {r#"
+                    import std::encoding
+                    encoding::base64_encode("hi")
+                "#},
+                "\"aGk=\"",
+            ),
+        ],
+    ),
+    row(
+        "`hashlib.sha256(s.encode()).hexdigest()`, `hmac.new(key, msg, sha256).hexdigest()`, `hash(s)`",
+        &[
+            refused(
+                indoc! {r#"
+                    s = "abc"
+                    hashlib.sha256(s)
+                "#},
+                "no type this module declares or reaches has a method `sha256`",
+            ),
+            refused("hash(\"abc\")\n", "Unbound variable: 'hash'"),
+            value(
+                indoc! {r#"
+                    import std::hash
+                    hash::sha256_hex("abc")
+                "#},
+                "\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"",
+            ),
+        ],
+    ),
+    row(
+        "`urlsplit(target).path`, `parse_qs(urlsplit(target).query)`, `parse_qs(body)`",
+        &[
+            refused("urlsplit(\"/a?q=1\")\n", "Unbound variable: 'urlsplit'"),
+            refused("parse_qs(\"q=1\")\n", "Unbound variable: 'parse_qs'"),
+            value(
+                indoc! {r#"
+                    import std::http
+                    http::path("/a?q=1") + http::query_param("/a?q=1", "q").unwrap_or("")
+                "#},
+                "\"/a1\"",
+            ),
         ],
     ),
     row(
@@ -1204,19 +1346,36 @@ const ROWS: &[Row] = &[
     ),
     row(
         "`import time`, `import random`",
-        &[refused(
-            indoc! {"
-                import std::time
-                1
-            "},
-            "no module `std::time`: the std root has no module `time`",
-        )],
+        &[
+            refused(
+                indoc! {"
+                    import time
+                    1
+                "},
+                "no module `time`: there is no file `time.cambra`",
+            ),
+            value(
+                indoc! {"
+                    import std::time
+                    time::as_seconds(time::minutes(2))
+                "},
+                "120",
+            ),
+            value(
+                indoc! {"
+                    import std::random
+                    x = random::next()
+                    x == x
+                "},
+                "true",
+            ),
+        ],
     ),
     row(
         "`del m[k]`",
         &[refused(
             indoc! {r#"
-                m = map(["a" -> 1])
+                m = map(["a": 1])
                 del m["a"]
                 1
             "#},
