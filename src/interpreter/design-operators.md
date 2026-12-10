@@ -908,24 +908,32 @@ while sibling fields are still live. `Tile::to_guard` names each ready field, an
 `Tile::Record::absent` records its absence
 without removing the row. A producer may reconstruct the row from inputs released only by
 whole key; the `get` wrapper removes those previously released field cells before returning
-it. `Zip` also preserves a row with an absent field when that field's input has already
-released its cell.
+it.
 
-A flat `Zip` forwards a field release only at pairs it has emitted. A field released at unpaired
-rows stays upstream until the pair can be assembled; the zip removes those fields from its own
-output. Beneath a standing level a `Zip` tracks no emitted keys, so it holds every field release
-until the whole pair is released. Whole-pair releases reach every arm. The row-presence and
-emitted-key tracking drops a pair once it is released whole, including when accumulated field
-releases together cover the pair, and drops a row an arm deletes where the zip gives the row back
-to that arm.
+A `Zip` releases each arm its part of the zip's accumulated release, in that arm's coordinates. A
+keyless arm (a scalar, an accumulator or a store) is released only the pairs released whole and the
+keys released above the pair (`whole_pair_rows`). Releasing a keyless arm's cell at a row gives the
+row back, so the arm keeps the cell until every field of the pair is released. Field releases that
+together cover a pair release it whole. An arm whose values hold a level is released its field's
+part of the release, with the keys at the pair's enclosing level limited to those the whole-pair
+release names (`limit_keys_at`). Such an arm gives up the inner rows a consumer took and keeps the
+key that later rows pair on, including where a reader released its whole value, as for a field
+`SelectField` does not read. The zip removes every released field from its own output. The cost is
+retention: a scalar arm keeps its cell at a key while a sibling collection field stays open there.
 
-A `Zip` input whose values hold a level releases a key only where the zip's output released it.
-Such an input keeps its rows open itself, so one whose whole value a reader released, a field
-`SelectField` does not read, still holds the keys later rows pair on. In canonical form that
-whole value names the key, so `Zip` keeps the key back from the input and removes the released
-value from its own output. This applies at every standing level: a guard normalized to an
-ancestor's keys is descended to the paired keys before limiting it to the output's released
-paths. Releasing an enclosing key releases every paired key below it.
+What the arms are released depends on the accumulated release alone. Recovery replays that release
+onto a fresh zip, so the recovered zip releases the arms as the original run did
+([Recovery](../../docs/durability.md#recovery)). No arm gives back the row of a pair that still
+stands, so a flat zip pairs exactly the keys every arm holds.
+
+Beneath a standing level, `limit_keys_at` demotes a key released above the pair: an arm holding a
+level is released the rows under the key and keeps the key, while a keyless arm gives the key back.
+The zip records the rows each arm has held, and keeps a key one arm gave back while another arm
+still holds it. A flat zip has no level above the pair, so nothing is demoted and it records no
+rows. A guard normalized to an ancestor's keys is descended to the paired keys before it is
+limited, and releasing an enclosing key releases every paired key below it. The emitted-key
+tracking drops a pair once it is released whole, and the row tracking drops a row an arm deletes
+where the zip gives the row back to that arm.
 
 ### Guard operations are exact
 
@@ -2726,8 +2734,16 @@ releases through the current frontier. A nested store's slot releases, under eac
 positions strictly below that row's frontier. A release that named every position of a row would
 release the row whole, and the store would reclaim a row the per-row read has not yet answered. A
 complete row names nothing further, and holds what its last publications left until its consumer
-releases it whole (`commit_operator::current_values_release`). The release meet
-still includes every historical reader, and the store preserves the carry values needed to read its
+releases it whole (`commit_operator::current_values_release`). The first publication of a store
+restored from its checkpoint record names each complete row's positions strictly below its
+restored frontier as well (`Cycle::publish_restored`). A recovered slot starts with none of the
+release the publications made while the row ran, and a durable run's gate can have passed that
+release on before the crash, so the restore issues it again (`src/interpreter/durability/mod.rs`).
+That release named the positions below the frontier of a publication while the row ran, which is
+at most the restored frontier, so the restore's release covers it. The positions between the two
+frontiers are released besides. No current-value reader reads them: it reads the frontier, which
+stays, and `CommitEngine::gc_released_prefix` keeps each key's carry source. The release meet still
+includes every historical reader, and the store preserves the carry values needed to read its
 current state. A final read therefore retains its eventual value without pinning every preceding
 change while its source stays open. The slot's answer leaves out the history it released this way,
 which its reader never released, so the slot's `TileProducer::withheld_guard` names it, and the

@@ -1227,13 +1227,21 @@ the same text. Every breaker's record is checked before any breaker is restored:
 and it holds one released guard per input, over that input's tiling. A record that fails either
 check refuses the start and leaves every breaker as compiled.
 
-Recovery releases each holder through the replayed releases of breakers and roots alone. A
-non-breaker's release from state it built on a pull has no record: a row its input deleted, a field
-of a pair a `Zip` emitted, or a `Converse` group by value. A recovered holder can therefore keep a
-region its gate passed on before the crash, until a later release covers it. A `Converse` releases
-such a region again at its first release after a pull that reads it. The module documentation of
-`src/interpreter/durability/mod.rs` names a run where no breaker's or root's release covers a
-`Converse` release.
+Recovery releases each holder through the replayed releases of breakers and roots alone, and
+through each restored store's publication. A store's publication widens the release of its
+current-value slots, and no record holds a slot's release. The restore's publication names each
+complete row's history strictly below its restored frontier, which an ordinary publication leaves
+out (`Cycle::publish_restored`). The publications while the row ran released the history below
+their own frontiers before the crash, and the restored frontier is at least each of them, so the
+restore covers what they released. The history between those frontiers and the restored one is
+released besides, and no current-value reader reads it: the reader reads the frontier, and the
+store keeps each key's carry source. A row an input deleted is stated complete or withheld in the
+input's answer, so a consumer's release names it (`compact_answer`). A non-breaker's release from
+state it built on a pull has no record: a `Converse` group by value. A recovered holder can
+therefore keep a region its gate passed on before the crash, until a later release covers it. A
+`Converse` releases such a region again at its first release after a pull that reads it. The
+module documentation of `src/interpreter/durability/mod.rs` names a run where no breaker's or
+root's release covers a `Converse` release.
 
 A breaker's record can be older than its reader's, since each breaker's record is copied on its own.
 A `RekeySorted` recovered from such a record reads a row again under a key that its reader's
