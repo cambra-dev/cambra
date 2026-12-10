@@ -1588,6 +1588,13 @@ fn an_uncorrelated_body_filter_runs_inside_a_transaction() {
     );
 }
 
+#[test]
+fn product_broadcast_compiles_a_shared_collection_directly() {
+    let kinds = operator_kinds_over_source1("[sum([x + y for x in source1()]) for y in [1, 2]]");
+    assert!(kinds.contains(&"Product"), "{kinds:?}");
+    assert!(!kinds.contains(&"MapResultToConst"), "{kinds:?}");
+}
+
 /// A correlated filter over a **collection** source, where the domain carries a present-key
 /// `collection_contains` beside the program's own filter.
 ///
