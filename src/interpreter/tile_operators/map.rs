@@ -1452,15 +1452,28 @@ struct HeldBeneathKeys {
     rows_stated: Predicate,
     /// The key level's own completeness.
     keys_stated: Predicate,
-    /// Which paths through a key are complete, from any level on the path.
-    complete: Predicate,
-    /// Rows above the key still requiring occurrence-completeness checks.
-    rows: HashSet<Vec<Value>>,
-    /// Unreleased paths through source keys, retained across overlapping or disjoint reads.
+    /// Paths through source keys that are not released.
     key_paths: HashSet<Vec<Value>>,
-    /// Keys remain candidates after their current paths are released, until completeness proves
-    /// that no future occurrence can need their source values.
-    keys: HashSet<Value>,
+}
+
+/// The source key a key of the correlated level holds: the key itself, or the field `remainder`
+/// steps to in a record key.
+///
+/// # Panics
+///
+/// Where `remainder` steps through anything but a record field, which no correlation does
+/// beneath the key level.
+fn source_key_of(key: &Value, remainder: &[TilePathStep]) -> Value {
+    remainder
+        .iter()
+        .fold(key.clone(), |value, step| match (step, value) {
+            (TilePathStep::Record(field), Value::Record(mut fields)) => {
+                fields.remove(field).unwrap_or_else(|| {
+                    panic!("a record key holds the field {field} the correlation names")
+                })
+            }
+            (step, value) => panic!("a correlation steps into {value:?} by {step:?}"),
+        })
 }
 
 impl HeldBeneathKeys {
@@ -1486,78 +1499,64 @@ impl HeldBeneathKeys {
         else {
             return None;
         };
-        let key_paths: HashSet<Vec<Value>> =
-            input.paths_at(CurryLevel::new(depth)).into_iter().collect();
-        let keys = key_paths
-            .iter()
-            .map(|path| path.last().unwrap().clone())
-            .collect();
         Some(HeldBeneathKeys {
             depth,
             rows_stated: input.completion_at(CurryLevel::new(depth - 1)),
             keys_stated: keys_stated.clone(),
-            complete: input.completion_at(CurryLevel::new(depth)),
-            rows: input
-                .paths_at(CurryLevel::new(depth - 1))
-                .into_iter()
-                .collect(),
-            key_paths,
-            keys,
+            key_paths: input.paths_at(CurryLevel::new(depth)).into_iter().collect(),
         })
     }
 
-    fn merge(&mut self, other: Self) {
+    /// Fold in `other`, a later answer, and report whether [`Self::settled`] grew.
+    fn merge(&mut self, other: Self) -> bool {
         debug_assert_eq!(
             self.depth, other.depth,
             "one producer reads its source at one level"
         );
+        let before = self.settled();
         self.rows_stated = self.rows_stated.union(&other.rows_stated);
         self.keys_stated = self.keys_stated.union(&other.keys_stated);
-        self.complete = self.complete.union(&other.complete);
-        self.rows.extend(other.rows);
         self.key_paths.extend(other.key_paths);
-        self.keys.extend(other.keys);
+        !before.subsumes(&self.settled())
     }
 
-    /// The keys `released`, the accumulated release, frees for good: every path held through the
-    /// key is released, and no path through it can still arrive, since the key is complete
-    /// beneath every row above it, or beneath each row that is not itself released.
-    fn releasable(&self, released: &TileGuard) -> Predicate {
-        let everywhere_complete = self.keys_stated.unqualified_arms();
-        self.keys
-            .iter()
-            .filter(|key| {
-                let all_released = self
-                    .key_paths
-                    .iter()
-                    .filter(|path| path.last() == Some(*key))
-                    .all(|path| released.covers_path(path));
-                all_released
-                    && (everywhere_complete.contains(key)
-                        || (self.rows_stated.is_true()
-                            && self.rows.iter().all(|row| {
-                                released.covers_path(row) || {
-                                    let mut path = row.clone();
-                                    path.push((*key).clone());
-                                    self.complete.contains_path(&path)
-                                }
-                            })))
-            })
-            .map(|key| Predicate::point(key.clone()))
-            .collect::<Predicate>()
+    /// The keys no path can still arrive through. If the rows above the key are stated complete,
+    /// that is every key, since completeness closes downward. Otherwise it is the keys the key
+    /// level calls complete beneath every row: the unqualified arms of its statement.
+    fn settled(&self) -> Predicate {
+        match self.rows_stated.is_true() {
+            true => Predicate::True,
+            false => self.keys_stated.unqualified_arms(),
+        }
     }
 
-    fn reclaim(&mut self, released: &TileGuard, freed: &Predicate) {
-        self.key_paths
-            .retain(|path| !released.covers_path(path) && !freed.contains(path.last().unwrap()));
-        let complete = &self.rows_stated;
-        let pending = &self.key_paths;
-        self.rows.retain(|row| {
-            !released.covers_path(row)
-                && (!complete.contains_path(row)
-                    || pending.iter().any(|path| path.starts_with(row)))
-        });
-        self.keys.retain(|key| !freed.contains(key));
+    /// The source keys that the accumulated release `released` frees for good. They are the
+    /// [`settled`](Self::settled) keys less every source key that a path held unreleased reads.
+    /// `remainder` is the correlation's remainder beneath the key level, which picks the source
+    /// key out of a key. A record key holds its source key in a field. The held keys are read
+    /// through `remainder` before they are taken away, so a source key is free only where no
+    /// unreleased key holds it.
+    ///
+    /// Both parts are predicates, read from `released` and what the input answered, so no
+    /// candidate keys are enumerated. The settled keys include keys the source has not delivered
+    /// (`src/interpreter/design-operators.md`, "Materialized source values").
+    fn releasable(&self, released: &TileGuard, remainder: &[TilePathStep]) -> Predicate {
+        let held = Predicate::union_all(
+            self.key_paths
+                .iter()
+                .filter(|path| !released.covers_path(path))
+                .map(|path| {
+                    let key = path.last().expect("a path through a key ends at the key");
+                    Predicate::point(source_key_of(key, remainder))
+                })
+                .collect(),
+        );
+        extract_predicate(&self.settled(), remainder).minus(&held)
+    }
+
+    /// Drop the paths `released` covers.
+    fn reclaim(&mut self, released: &TileGuard) {
+        self.key_paths.retain(|path| !released.covers_path(path));
     }
 }
 
@@ -1591,16 +1590,21 @@ impl MapResultWithSourceProducer {
 }
 
 impl MapResultWithSourceProducer {
-    /// The source keys a release of paths through them, `pred` at the key's level, frees for
-    /// good: those released beneath every row above, since the source row a value reads is read
-    /// wherever that key stands.
+    /// The source keys that a release of paths through them frees for good. `pred` is the
+    /// release at the key's level, and `remainder` the correlation's remainder beneath it. The
+    /// source row a value reads is read wherever its key stands, so a key is freed only once it
+    /// is released beneath every row above.
     ///
     /// An unqualified release already says the same beneath every row. Otherwise a key is free
-    /// once every path this producer holds through it is released — by this release or an
-    /// earlier one, so the accumulated `obsolete_guard` is what is read — and no path through it
-    /// can still arrive ([`HeldBeneathKeys::releasable`]).
-    fn released_beneath_every_key(&self, pred: &Predicate) -> Predicate {
-        let everywhere = pred.unqualified_arms();
+    /// where no path through it can still arrive and every path this producer holds through it is
+    /// released, by this release or an earlier one. The accumulated `obsolete_guard` is therefore
+    /// what is read ([`HeldBeneathKeys::releasable`]).
+    fn released_beneath_every_key(
+        &self,
+        pred: &Predicate,
+        remainder: &[TilePathStep],
+    ) -> Predicate {
+        let everywhere = extract_predicate(&pred.unqualified_arms(), remainder);
         let mut held = self
             .nested_input
             .write()
@@ -1609,17 +1613,43 @@ impl MapResultWithSourceProducer {
             return everywhere;
         };
         let released = &self.obsolete_guard();
-        let freed = everywhere.union(&held.releasable(released));
-        held.reclaim(released, &freed);
+        let freed = everywhere.union(&held.releasable(released, remainder));
+        held.reclaim(released);
         freed
     }
 }
 
 impl MapResultWithSourceProducer {
-    /// The source rows freed by `released`, a release of this producer's output, read through
-    /// `correlation`. Where the source's key stands at the outermost level, an `Or` frees what its
-    /// arms free. Where it stands `depth` levels beneath, the release frees the keys it names
-    /// beneath every row above and the keys the accumulated release frees for good
+    /// The accumulated release in the input's coordinates.
+    fn released_input_region(&self) -> TileGuard {
+        crate::interpreter::tiling::through_shared_levels(
+            self.obsolete_guard(),
+            self.input.tiling().levels(),
+            self.input.tiling(),
+        )
+    }
+
+    /// Release to the source the rows that `released` frees ([`Self::freed`]). `released` is the
+    /// accumulated release in the input's coordinates. Without a correlation only a universal
+    /// release frees any.
+    fn release_source_rows(&self, released: &TileGuard) {
+        let freed = match &self.result_correlation {
+            Some(correlation) => self.freed(released, correlation),
+            None if released.is_universal() => Predicate::True,
+            None => Predicate::False,
+        };
+        if !freed.is_false() {
+            self.source
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .release(&self.name(), freed);
+        }
+    }
+
+    /// The source rows that `released` frees, read through `correlation`. `released` is a release
+    /// in the input's coordinates. Where the source's key stands at the outermost level, an `Or`
+    /// frees what its arms free. Where it stands `depth` levels beneath, the release frees the keys
+    /// it names beneath every row above and the keys the accumulated release frees for good
     /// ([`released_beneath_every_key`](Self::released_beneath_every_key)).
     ///
     /// # Panics
@@ -1635,8 +1665,7 @@ impl MapResultWithSourceProducer {
         }
         if depth > 0 {
             let at_keys = keys_released_at(released, depth);
-            let keys = self.released_beneath_every_key(&at_keys);
-            return extract_predicate(&keys, &correlation[depth..]);
+            return self.released_beneath_every_key(&at_keys, &correlation[depth..]);
         }
         match released {
             TileGuard::Or(arms) => arms
@@ -1705,6 +1734,7 @@ impl TileProducer for MapResultWithSourceProducer {
                 .take_while(|step| **step == TilePathStep::Codomain)
                 .count()
         });
+        let mut settled_grew = false;
         if depth > 0
             && let Some(next) = HeldBeneathKeys::of(&input_tile, depth)
         {
@@ -1712,13 +1742,14 @@ impl TileProducer for MapResultWithSourceProducer {
                 .nested_input
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            match &mut *held {
+            settled_grew = match &mut *held {
                 Some(held) => held.merge(next),
-                None => *held = Some(next),
-            }
-            held.as_mut()
-                .unwrap()
-                .reclaim(&self.obsolete_guard(), &Predicate::False);
+                None => {
+                    *held = Some(next);
+                    true
+                }
+            };
+            held.as_mut().unwrap().reclaim(&self.obsolete_guard());
         }
         let values_at = CurryLevel::values_of(self.input.tiling());
         let keys = input_tile.values_at_mut(values_at).take();
@@ -1732,32 +1763,19 @@ impl TileProducer for MapResultWithSourceProducer {
             }));
         }
         *input_tile.values_at_mut(values_at) = values;
+        drop(source);
+        // What the accumulated release frees grows with the keys the input settles, so a pull that
+        // settles more applies the release again, as the next release would. A producer released
+        // before it read anything frees its rows here.
+        if settled_grew && !self.obsolete_guard().is_empty() {
+            self.release_source_rows(&self.released_input_region());
+        }
         input_tile
     }
 
     fn release_impl(&self, _obsolete_guard: TileGuard) {
-        let obsolete_guard = crate::interpreter::tiling::through_shared_levels(
-            self.obsolete_guard().clone(),
-            self.input.tiling().levels(),
-            self.input.tiling(),
-        );
-        let Some(correlation) = self.result_correlation.clone() else {
-            if obsolete_guard.is_universal() {
-                self.source
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .release(&self.name(), Predicate::True);
-            }
-            self.input.release(obsolete_guard);
-            return;
-        };
-        let freed = self.freed(&obsolete_guard, &correlation);
-        if !freed.is_false() {
-            self.source
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .release(&self.name(), freed);
-        }
+        let obsolete_guard = self.released_input_region();
+        self.release_source_rows(&obsolete_guard);
         self.input.release(obsolete_guard);
     }
 }
@@ -3555,9 +3573,20 @@ mod tests {
         agreed
     }
 
-    /// What the source agreed to release after each of `releases`, of the output of a map over
-    /// source key 10 held beneath complete outer rows 0 and 1.
-    fn release_whole_rows_over_one_source_key(releases: Vec<TileGuard>) -> Vec<Predicate> {
+    /// A map over a source holding keys 10, 20 and 99, beneath outer rows 0 and 1, which hold
+    /// source keys `keys` each. `outer` states the outer level and `inner` the key level. The map
+    /// is not read yet. The closure answers what the source has agreed to release so far.
+    fn map_over_source_keys(
+        keys: &[u64],
+        outer: Predicate,
+        inner: Predicate,
+    ) -> (
+        MapResultWithSourceProducer,
+        impl Fn() -> Predicate,
+        Arc<RwLock<Tile>>,
+        Arc<RwLock<crate::interpreter::test_source::TestDataSource>>,
+    ) {
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpy;
         use crate::interpreter::{DataSourceDomainExtentImpl, test_source::TestDataSource};
         let src = TestDataSource::new(
             "source_key",
@@ -3567,7 +3596,11 @@ mod tests {
         .runtime();
         src.write()
             .unwrap_or_else(PoisonError::into_inner)
-            .add_data(&[(Value::UInt(10), Value::String("x".into()))]);
+            .add_data(&[
+                (Value::UInt(10), Value::String("x".into())),
+                (Value::UInt(20), Value::String("y".into())),
+                (Value::UInt(99), Value::String("z".into())),
+            ]);
         let as_domain: Arc<RwLock<dyn DataSourceDomainExtentImpl>> = src.clone();
         let key_extent = Extent::DataSourceDomain(as_domain.clone());
         let in_tiling = Tiling::data_function(
@@ -3578,35 +3611,312 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(key_extent, Tiling::cells(Extent::Base(BaseType::String))),
         );
-        let input = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
-            Box::new(Tile::grouped(
-                vec![0, 1],
-                Tile::Scalar(ColumnValue::UInts(vec![10, 10])),
-                Box::new(Tile::Scalar(ColumnValue::UInts(vec![10, 10]))),
-                Predicate::True,
-                BitSet::new(),
-            )),
-            Predicate::True,
-            BitSet::new(),
-        );
-        let mut producer = MapResultWithSourceProducer::new(
+        let (input, answer) = ProjectionSpy::scripted(rows_holding(keys, outer, inner), in_tiling);
+        let producer = MapResultWithSourceProducer::new(
             ProducerBase::unowned(MapResultWithSourceProducer::alloc_id(), &out_tiling),
-            Box::new(TestTileProducer::new(input, in_tiling)),
+            Box::new(input),
             as_domain,
             Vec::new(),
             Some(vec![TilePathStep::Codomain]),
         );
+        let handle = src.clone();
+        let agreed = move || {
+            src.read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_released_predicate()
+        };
+        (producer, agreed, answer, handle)
+    }
+
+    /// Outer rows 0 and 1 holding source keys `keys` each, `outer` stating the outer level and
+    /// `inner` the key level.
+    fn rows_holding(keys: &[u64], outer: Predicate, inner: Predicate) -> Tile {
+        let both: Vec<u64> = keys.iter().chain(keys).copied().collect();
+        Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Box::new(Tile::grouped(
+                vec![0, keys.len()],
+                Tile::Scalar(ColumnValue::UInts(both.clone())),
+                Box::new(Tile::Scalar(ColumnValue::UInts(both))),
+                inner,
+                BitSet::new(),
+            )),
+            outer,
+            BitSet::new(),
+        )
+    }
+
+    /// What the source agreed to release after each of `releases`, of the output of a map over
+    /// source key 10 held beneath complete outer rows 0 and 1.
+    fn release_whole_rows_over_one_source_key(releases: Vec<TileGuard>) -> Vec<Predicate> {
+        let (mut producer, agreed, _, _) =
+            map_over_source_keys(&[10], Predicate::True, Predicate::True);
         let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
         releases
             .into_iter()
             .map(|release| {
                 producer.release(release);
-                src.read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get_released_predicate()
+                agreed()
             })
             .collect()
+    }
+
+    /// Key `key` beneath each outer row `rows` admits.
+    fn beneath_rows(rows: Predicate, key: Predicate) -> TileGuard {
+        TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
+            FunctionGuard::Domain(Predicate::qualified(rows, key)),
+        ))))
+    }
+
+    /// Both outer rows.
+    fn both_rows() -> Predicate {
+        Predicate::at_or_below(Value::UInt(1))
+    }
+
+    /// A release that arrived before the first pull frees its source rows at that pull, with no
+    /// further release, as the same release after the pull would. A later release frees what it
+    /// adds.
+    #[test]
+    fn a_release_before_the_first_pull_frees_at_the_first_pull() {
+        let point = |v: u64| Predicate::point(Value::UInt(v));
+        let (mut producer, agreed, _, _) =
+            map_over_source_keys(&[10, 20], Predicate::True, Predicate::False);
+        producer.release(beneath_rows(both_rows(), point(10)));
+        assert!(!agreed().contains(&Value::UInt(10)), "{:?}", agreed());
+        let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+        let freed = agreed();
+        assert!(freed.contains(&Value::UInt(10)), "{freed:?}");
+        assert!(
+            !freed.contains(&Value::UInt(20)),
+            "both rows hold 20: {freed:?}"
+        );
+        producer.release(beneath_rows(both_rows(), point(20)));
+        assert!(agreed().contains(&Value::UInt(20)), "{:?}", agreed());
+    }
+
+    /// A pull whose answer states more applies the accumulated release again: once a later
+    /// answer states the outer rows complete, the keys no path holds are freed with no further
+    /// release.
+    #[test]
+    fn a_pull_that_settles_more_keys_frees_them() {
+        let (mut producer, agreed, answer, _) =
+            map_over_source_keys(&[10], Predicate::False, Predicate::False);
+        let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+        producer.release(beneath_rows(both_rows(), Predicate::point(Value::UInt(10))));
+        assert!(!agreed().contains(&Value::UInt(10)), "{:?}", agreed());
+        *answer.write().unwrap_or_else(PoisonError::into_inner) =
+            rows_holding(&[10], Predicate::True, Predicate::False);
+        let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+        let freed = agreed();
+        assert!(freed.contains(&Value::UInt(10)), "{freed:?}");
+        assert!(freed.contains(&Value::UInt(99)), "{freed:?}");
+    }
+
+    /// Beneath complete rows the map's release names every source key it does not hold,
+    /// including keys the source has not delivered yet. The source releases a key only where
+    /// every producer reading it has, so a key that arrives later stays for another producer.
+    #[test]
+    fn a_release_beneath_complete_rows_names_undelivered_keys_the_agreement_keeps() {
+        use crate::interpreter::DataSourceDomainExtentImpl;
+        let (mut producer, agreed, _, source) =
+            map_over_source_keys(&[10], Predicate::True, Predicate::True);
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release("iter", Predicate::False);
+        let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+        producer.release(whole_row(0));
+        producer.release(whole_row(1));
+        assert!(
+            !agreed().contains(&Value::UInt(30)),
+            "`iter` holds every key back: {:?}",
+            agreed()
+        );
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add_data(&[(Value::UInt(30), Value::String("w".into()))]);
+        producer.release(whole_row(1));
+        let elements = |reader: &str| {
+            Predicate::from_column_value(
+                &source
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_elements(reader),
+            )
+        };
+        assert!(
+            !elements(&producer.name()).contains(&Value::UInt(30)),
+            "the map's own record covers 30, which arrived after its release: {:?}",
+            elements(&producer.name())
+        );
+        assert!(
+            elements("iter").contains(&Value::UInt(30)),
+            "the source keeps 30 for `iter`: {:?}",
+            elements("iter")
+        );
+    }
+
+    /// Under an open outer level a release of paths frees nothing beyond what the key level calls
+    /// complete beneath every row, here nothing: a row not yet delivered may hold the key.
+    #[test]
+    fn an_open_outer_level_frees_no_key_its_paths_released() {
+        let (mut producer, agreed, _, _) =
+            map_over_source_keys(&[10], Predicate::False, Predicate::False);
+        let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+        producer.release(beneath_rows(both_rows(), Predicate::point(Value::UInt(10))));
+        let freed = agreed();
+        assert!(!freed.contains(&Value::UInt(10)), "{freed:?}");
+        assert!(!freed.contains(&Value::UInt(99)), "{freed:?}");
+    }
+
+    /// Under an open outer level, keys the key level calls complete beneath every row are freed,
+    /// less the keys a path still holds.
+    #[test]
+    fn keys_complete_beneath_every_row_are_freed_less_the_held() {
+        let point = |v: u64| Predicate::point(Value::UInt(v));
+        let (mut producer, agreed, _, _) =
+            map_over_source_keys(&[10], Predicate::False, point(10).union(&point(99)));
+        let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+        producer.release(beneath_rows(point(0), point(10)));
+        let freed = agreed();
+        assert!(freed.contains(&Value::UInt(99)), "{freed:?}");
+        assert!(
+            !freed.contains(&Value::UInt(10)),
+            "row 1 still holds 10: {freed:?}"
+        );
+        producer.release(beneath_rows(point(1), point(10)));
+        assert!(agreed().contains(&Value::UInt(10)), "{:?}", agreed());
+    }
+
+    /// A pull of one outer row reads statements cut to that row, so the rows above are not all
+    /// stated complete, and a release frees no key the pull did not settle.
+    #[test]
+    fn a_pull_of_one_row_keeps_the_rows_above_open() {
+        let point = |v: u64| Predicate::point(Value::UInt(v));
+        let (mut producer, agreed, _, _) =
+            map_over_source_keys(&[10], Predicate::True, Predicate::True);
+        let row_zero = TileGuard::Function(FunctionGuard::Domain(point(0)));
+        let _ = producer.read_in_pipeline(row_zero);
+        producer.release(beneath_rows(point(0), point(10)));
+        let freed = agreed();
+        assert!(!freed.contains(&Value::UInt(10)), "{freed:?}");
+        assert!(!freed.contains(&Value::UInt(99)), "{freed:?}");
+    }
+
+    /// A map over a source holding keys 10 and 99, read through a field of a record-keyed level:
+    /// the level's keys are records `{k, g}` whose field `k` is the source key
+    /// ([`TilePathStep::Record`]). Rows 0 and 1 hold `{k: 10, g: 1}` and `{k: 10, g: 2}`. `outer`
+    /// states the outer level and `inner` the record level. The map has read its input.
+    fn record_keyed_map(
+        outer: Predicate,
+        inner: Predicate,
+    ) -> (MapResultWithSourceProducer, impl Fn() -> Predicate) {
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpy;
+        use crate::interpreter::{DataSourceDomainExtentImpl, test_source::TestDataSource};
+        let src = TestDataSource::new(
+            "source_key",
+            crate::ccl::Type::Base(BaseType::String),
+            Extent::Base(BaseType::String),
+        )
+        .runtime();
+        src.write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add_data(&[
+                (Value::UInt(10), Value::String("x".into())),
+                (Value::UInt(99), Value::String("z".into())),
+            ]);
+        let as_domain: Arc<RwLock<dyn DataSourceDomainExtentImpl>> = src.clone();
+        let key_extent = Extent::DataSourceDomain(as_domain.clone());
+        let record_key = Extent::Record(
+            [
+                ("k".into(), key_extent.clone()),
+                ("g".into(), Extent::Base(BaseType::UInt)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let in_tiling = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::data_function(record_key.clone(), Tiling::cells(key_extent.clone())),
+        );
+        let out_tiling = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::data_function(record_key, Tiling::cells(Extent::Base(BaseType::String))),
+        );
+        let input = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Box::new(Tile::grouped(
+                vec![0, 1],
+                record_keys(&[(10, 1), (10, 2)]),
+                Box::new(Tile::Scalar(ColumnValue::UInts(vec![10, 10]))),
+                inner,
+                BitSet::new(),
+            )),
+            outer,
+            BitSet::new(),
+        );
+        let mut producer = MapResultWithSourceProducer::new(
+            ProducerBase::unowned(MapResultWithSourceProducer::alloc_id(), &out_tiling),
+            Box::new(ProjectionSpy::new(input, in_tiling).0),
+            as_domain,
+            Vec::new(),
+            Some(vec![
+                TilePathStep::Codomain,
+                TilePathStep::Record("k".into()),
+            ]),
+        );
+        let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+        let agreed = move || {
+            src.read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_released_predicate()
+        };
+        (producer, agreed)
+    }
+
+    /// A column of record keys `{k, g}`.
+    fn record_keys(keys: &[(u64, u64)]) -> Tile {
+        Tile::record(HashMap::from([
+            (
+                "k".into(),
+                Tile::Scalar(ColumnValue::UInts(keys.iter().map(|(k, _)| *k).collect())),
+            ),
+            (
+                "g".into(),
+                Tile::Scalar(ColumnValue::UInts(keys.iter().map(|(_, g)| *g).collect())),
+            ),
+        ]))
+    }
+
+    /// Under complete rows a key no record holds is freed, and 10 once no unreleased record
+    /// holds it: the held records are read through the field before they are taken away.
+    #[test]
+    fn a_source_key_read_through_a_record_field_is_freed_by_its_holders() {
+        let (producer, agreed) = record_keyed_map(Predicate::True, Predicate::True);
+        producer.release(whole_row(0));
+        let freed = agreed();
+        assert!(freed.contains(&Value::UInt(99)), "{freed:?}");
+        assert!(
+            !freed.contains(&Value::UInt(10)),
+            "row 1 holds 10: {freed:?}"
+        );
+        producer.release(whole_row(1));
+        assert!(agreed().contains(&Value::UInt(10)), "{:?}", agreed());
+    }
+
+    /// Under an open outer level, a statement of some record keys settles no source key: a row
+    /// still to arrive may hold a record with the same field `k` and another `g`, so every
+    /// source key stays held, and nothing panics reading the statement through the field.
+    #[test]
+    fn record_keys_stated_under_an_open_level_settle_no_source_key() {
+        let stated = Predicate::from_column_value(&record_keys(&[(10, 1), (10, 2), (99, 5)]));
+        let (producer, agreed) = record_keyed_map(Predicate::False, stated);
+        producer.release(whole_row(0));
+        producer.release(whole_row(1));
+        let freed = agreed();
+        assert!(!freed.contains(&Value::UInt(10)), "{freed:?}");
+        assert!(!freed.contains(&Value::UInt(99)), "{freed:?}");
     }
 
     /// Outer row `outer` whole.
@@ -3620,6 +3930,10 @@ mod tests {
     fn a_source_key_is_released_once_every_outer_row_is_released_whole() {
         let agreed = release_whole_rows_over_one_source_key(vec![whole_row(0), whole_row(1)]);
         assert!(!agreed[0].contains(&Value::UInt(10)), "{agreed:?}");
+        assert!(
+            agreed[0].contains(&Value::UInt(99)),
+            "a key no row holds is released once the rows above are complete: {agreed:?}"
+        );
         assert!(agreed[1].contains(&Value::UInt(10)), "{agreed:?}");
     }
 

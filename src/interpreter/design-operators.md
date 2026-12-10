@@ -653,6 +653,10 @@ that producer with an intent guard, a consumer notification handle and a `Subscr
 | `get(projection)` | Request the current tile for a projection. Tile values cross the edge only through this call. |
 | `release(obsolete)` | Permanently relinquish a region; see [The release contract](#the-release-contract). |
 
+A `get` of `MapResultWithSource` may forward its accumulated release to the source it looks values
+up in ([Materialized source values](#materialized-source-values)). A source is not an input
+producer, so no input receives a release from a `get`.
+
 `get` and `release` are provided `TileProducer` methods around required producer-specific
 `get_impl` and `release_impl` methods. The provided `get` reads through `checked_get`. A pull of
 part of some rows' values reads those rows whole from `get_impl` (`TileGuard::enclosing_rows`) and
@@ -1479,9 +1483,32 @@ collection completion predicates are qualified by the input rows fetched in that
 pull therefore closes no collection beneath a request that has not arrived.
 
 A release can cover individual output fields or collection cells. `through_shared_levels`
-projects the accumulated obsolete guard back to the source key tiling. The source receives a
-key release only when the complete value at that key is released. Partial output releases remain
-recorded by the producer and do not discard fields another consumer still needs.
+projects the accumulated obsolete guard back to the source key tiling. Where the source key stands
+at the outermost level, the source receives a key release only when the complete value at that key
+is released. Beneath enclosing rows it also receives keys that no path holds unreleased and that
+no path can still reach, as below. Partial output releases remain recorded by the producer and do
+not discard fields another consumer still needs.
+
+Where the source key stands beneath enclosing rows, one source row serves the key under every row.
+The producer frees the keys no path can still arrive through, less the source keys that the paths
+it holds unreleased read. If the rows above the key are stated complete, no path through any key
+can arrive, since completeness closes downward. Otherwise no path can arrive through a key that the
+key level calls complete beneath every row, which is the unqualified arms of its statement. A
+correlation that reads a field of a record key reads the held keys through that field, so a source
+key stays held while any unreleased record holds it. `HeldBeneathKeys::releasable` reads both
+conditions and the held paths from the accumulated release and the input's answers, and
+enumerates no candidate keys.
+
+Beneath rows stated complete, the release names every source key except the held ones, including
+keys the source has not delivered yet. Within a run, the source releases a key only where every
+producer reading it has (`ProducerReleases::agreed`), so the key stays for any other producer that
+still reads it. A producer that registers after a handover starts where the predecessor's
+iterations of the source stopped (`SubscribeContext::note_source_producer`), not at this release.
+
+A pull applies the accumulated release again when its answer settles more keys, its first answer
+included. A release that arrived before any pull therefore frees its source rows at the first pull.
+After each pull and each release, a running producer has released the keys that a fresh producer
+would release given the same accumulated release and the same answers.
 
 ### Operator catalog
 
