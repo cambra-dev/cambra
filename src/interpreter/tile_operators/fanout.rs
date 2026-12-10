@@ -10,8 +10,8 @@ use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use crate::interpreter::tile_operators::test_helpers::SharedCounter as Cell;
 use log::trace;
 use std::sync::PoisonError;
-use std::sync::RwLock;
 use std::sync::{Arc, Weak};
+use std::sync::{Mutex, RwLock};
 
 use super::*;
 use crate::ccl::provenance::NodeId;
@@ -1950,6 +1950,13 @@ pub(crate) struct MemoProducer {
     // release of the input, so a release waits for the consumes in flight; no other operator
     // holds it.
     reading_input: RwLock<()>,
+    // shared-state-ok: this producer's own record of its changes; no other operator holds it. A
+    // consume or a release records a change under the cache's write lock, and a copy takes the
+    // record under the cache's read lock. Each takes the cache's lock before this one.
+    /// The outermost keys of a collection cache changed and removed since a durable run's latest
+    /// copy took them ([`Checkpointed::take_changes`]), `None` until the first copy asks. A memo
+    /// over anything but a collection holds its cache as one part and gathers nothing.
+    changes: Mutex<Option<KeyChanges<Value>>>,
 }
 
 impl MemoProducer {
@@ -1961,7 +1968,32 @@ impl MemoProducer {
             input,
             cached_tile: RwLock::new(cached_tile),
             reading_input: RwLock::new(()),
+            changes: Mutex::new(None),
         }
+    }
+
+    /// Record a change of the cache where a durable run gathers them: a change of the unkeyed part,
+    /// and of the keys `record` records. The caller holds the cache's write lock.
+    fn record_change(&self, record: impl FnOnce(&mut KeyChanges<Value>)) {
+        if let Some(changes) = self
+            .changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            changes.change_unkeyed();
+            record(changes);
+        }
+    }
+
+    /// Whether a durable run gathers this memo's changes: its first copy has asked
+    /// ([`Checkpointed::take_changes`]). A copy turns it on under the cache's read lock, so it
+    /// holds for as long as the caller holds the cache's write lock.
+    fn gathers_changes(&self) -> bool {
+        self.changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 
     /// A memo over `input` that nothing subscribed, for a test that builds a chain by hand.
@@ -2056,7 +2088,36 @@ impl MemoProducer {
             }
         }
         let mut cache = locked.unwrap_or_else(write_cache);
+        // The append changes the rows under the answer's outermost keys, and the statements under
+        // its deleted keys, which an answer carries to restate a row it holds no cell of. A
+        // restated key the cache no longer holds is removed. Every other change the append makes
+        // is to the root level's statement, which the unkeyed part holds.
+        // Read only where a durable run gathers changes. The cache's write lock, held here, keeps
+        // a copy from starting to gather them before the append records its keys.
+        let keys = self.gathers_changes().then(|| answer_keys(&input));
         let delta = cache.append(input, &projection, self.tiling(), &self.obsolete_guard());
+        if let Some((live, restated)) = keys {
+            self.record_change(|changes| {
+                for key in live {
+                    changes.change(key);
+                }
+                if restated.is_empty() {
+                    return;
+                }
+                let held: std::collections::HashSet<Value> = cache
+                    .live_keys()
+                    .into_iter()
+                    .flatten()
+                    .map(|(_, key)| key)
+                    .collect();
+                for key in restated {
+                    match held.contains(&key) {
+                        true => changes.change(key),
+                        false => changes.remove(key),
+                    }
+                }
+            });
+        }
 
         if let Projection::Keys { level, keys } = &projection {
             let complete = cache.completion_at(*level).intersect(keys);
@@ -2119,6 +2180,73 @@ fn flat_answer_keys<'a>(
     .then_some(domain)
 }
 
+/// The outermost keys whose rows a release of `released` from a collection in a memo's cache
+/// drops whole: the keys of its unqualified guards of the outermost keys.
+fn whole_root_keys(released: &TileGuard) -> Predicate {
+    match released {
+        TileGuard::Function(FunctionGuard::Domain(keys)) if !keys.qualifies() => keys.clone(),
+        TileGuard::Or(arms) => Predicate::union_all(arms.iter().map(whole_root_keys).collect()),
+        _ => Predicate::False,
+    }
+}
+
+/// The outermost keys whose rows a release of `released` from a collection in a memo's cache
+/// reaches beneath them, leaving each row altered or dropped. The keys whose rows it drops whole
+/// are [`whole_root_keys`].
+///
+/// An unqualified guard of the outermost keys drops their rows whole and answers no key. A guard
+/// beneath them names the paths and cells it reaches by their outermost keys. A guard of another
+/// shape answers every key.
+fn released_root_keys(released: &TileGuard) -> Predicate {
+    /// The outermost keys of the paths `paths` admits, a predicate over the keys of a level
+    /// beneath the outermost: the enclosing keys each qualified arm names, and every key for an
+    /// arm that holds under every enclosing path.
+    fn enclosing_keys(paths: &Predicate) -> Predicate {
+        match paths {
+            Predicate::Or(arms) => Predicate::union_all(arms.iter().map(enclosing_keys).collect()),
+            Predicate::Qualified { enclosing, .. } => outermost_keys(enclosing),
+            Predicate::False => Predicate::False,
+            _ => Predicate::True,
+        }
+    }
+    /// The outermost keys of the paths `keys` admits, where an unqualified arm names outermost
+    /// keys.
+    fn outermost_keys(keys: &Predicate) -> Predicate {
+        match keys {
+            Predicate::Or(arms) => Predicate::union_all(arms.iter().map(outermost_keys).collect()),
+            Predicate::Qualified { enclosing, .. } => outermost_keys(enclosing),
+            unqualified => unqualified.clone(),
+        }
+    }
+    /// The outermost keys whose rows `beneath`, a guard of what they map to, reaches.
+    fn reached_keys(beneath: &TileGuard) -> Predicate {
+        match beneath {
+            beneath if beneath.is_empty() => Predicate::False,
+            TileGuard::Function(FunctionGuard::Domain(paths)) => enclosing_keys(paths),
+            TileGuard::Function(FunctionGuard::Codomain(inner)) => reached_keys(inner),
+            TileGuard::Scalar(cells) | TileGuard::Aggregation(cells) => {
+                outermost_keys(TileGuard::leaf_rows(cells))
+            }
+            TileGuard::Record(fields) => {
+                Predicate::union_all(fields.values().map(reached_keys).collect())
+            }
+            TileGuard::Union(arms) => {
+                Predicate::union_all(arms.values().map(reached_keys).collect())
+            }
+            TileGuard::Or(arms) => Predicate::union_all(arms.iter().map(reached_keys).collect()),
+        }
+    }
+    match released {
+        TileGuard::Function(FunctionGuard::Domain(keys)) if keys.qualifies() => {
+            outermost_keys(keys)
+        }
+        TileGuard::Function(FunctionGuard::Domain(_)) => Predicate::False,
+        TileGuard::Function(FunctionGuard::Codomain(beneath)) => reached_keys(beneath),
+        TileGuard::Or(arms) => Predicate::union_all(arms.iter().map(released_root_keys).collect()),
+        _ => Predicate::True,
+    }
+}
+
 impl Breaker for MemoProducer {
     /// A consume caches the answer and releases what it states ([`MemoProducer::consume_input`]).
     ///
@@ -2150,6 +2278,8 @@ impl Breaker for MemoProducer {
             .unwrap_or_else(PoisonError::into_inner)
         {
             *domain_predicate = Predicate::True;
+            // The statement is in the unkeyed part.
+            self.record_change(|_| {});
         }
         pushes.push_final(self);
     }
@@ -2209,38 +2339,148 @@ impl BreakingProducer for MemoProducer {
 }
 
 impl Checkpointed for MemoProducer {
-    /// The cache. A memo releases everything it merges, so nothing upstream holds what the cache
-    /// holds.
-    fn encode_unkeyed(&self) -> Vec<u8> {
-        checkpoint::encode(
-            &self.name(),
-            &*self
-                .cached_tile
-                .read()
-                .unwrap_or_else(PoisonError::into_inner),
+    /// The outermost keys of a collection cache each append and release reached, each with its
+    /// rows. Every append and release changes the unkeyed part. A first call answers
+    /// [`Changes::Every`], and a memo over anything but a collection answers a change of its one
+    /// part. The cache's lock is taken before the changes', as an append or a release takes them.
+    fn take_changes(&self) -> Changes {
+        if !matches!(self.tiling(), Tiling::DataFunction { .. }) {
+            return Changes::unkeyed();
+        }
+        let cache = self
+            .cached_tile
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let name = self.name();
+        // The first changed key's row is found by a scan of the cache's keys. From the second on,
+        // every row is read by its index, after one scan that indexes the keys, so a copy of 𝑑
+        // changed keys costs one or two scans rather than 𝑑.
+        let mut indices = None;
+        let mut first = true;
+        KeyChanges::take(
+            &mut self.changes.lock().unwrap_or_else(PoisonError::into_inner),
+            |key| {
+                let at = match std::mem::take(&mut first) {
+                    true => None,
+                    false => indices
+                        .get_or_insert_with(|| cache.live_key_indices())
+                        .get(key)
+                        .copied(),
+                };
+                let row = match at {
+                    Some(at) => cache.row_at(at),
+                    None => cache.row_under(key.clone()),
+                };
+                debug_assert!(
+                    row.live_keys()
+                        .is_some_and(|mut keys| keys.next().is_some()),
+                    "a key a memo records changed is one its cache holds: {key:?}"
+                );
+                checkpoint::encode(&name, &row)
+            },
         )
     }
 
-    fn decode_parts(&self, state: &[u8], keyed: KeyedParts) -> Result<DecodedParts, String> {
-        checkpoint::unkeyed_only(&self.name(), &keyed)?;
-        Ok(Box::new(checkpoint::try_decode::<Tile>(
-            &self.name(),
-            state,
-        )?))
+    /// Every outermost key of a collection cache, with its rows.
+    fn keyed_parts(&self) -> KeyedParts {
+        if !matches!(self.tiling(), Tiling::DataFunction { .. }) {
+            return Vec::new();
+        }
+        let cache = self
+            .cached_tile
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let name = self.name();
+        cache
+            .live_keys()
+            .into_iter()
+            .flatten()
+            .map(|(at, key)| {
+                (
+                    checkpoint::encode_key(&key),
+                    checkpoint::encode(&name, &cache.row_at(at)),
+                )
+            })
+            .collect()
+    }
+
+    /// A collection cache's statements, and any other cache whole. A memo releases everything it
+    /// merges, so nothing upstream holds what the cache holds.
+    fn encode_unkeyed(&self) -> Vec<u8> {
+        let cache = self
+            .cached_tile
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if matches!(self.tiling(), Tiling::DataFunction { .. }) {
+            checkpoint::encode(&self.name(), &cache.statements())
+        } else {
+            checkpoint::encode(&self.name(), &*cache)
+        }
+    }
+
+    /// Every part is a tile, whose records hold their fields in a map.
+    fn same_part(&self, _: &Part, a: &[u8], b: &[u8]) -> bool {
+        checkpoint::same_decoded::<Tile>(&self.name(), a, b)
+    }
+
+    /// A collection cache decodes to its statements and each key's rows, and any other cache to
+    /// itself with no keyed part.
+    fn decode_parts(&self, unkeyed: &[u8], keyed: KeyedParts) -> Result<DecodedParts, String> {
+        let name = self.name();
+        if !matches!(self.tiling(), Tiling::DataFunction { .. }) {
+            checkpoint::unkeyed_only(&name, &keyed)?;
+        }
+        let whole: Tile = checkpoint::try_decode(&name, unkeyed)?;
+        let rows = keyed
+            .into_iter()
+            .map(|(key, row)| {
+                let key: Value = checkpoint::try_decode_key(&key)?;
+                Ok((key, checkpoint::try_decode::<Tile>(&name, &row)?))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if matches!(self.tiling(), Tiling::DataFunction { .. }) {
+            Tile::check_parts(&whole, &rows).map_err(|misfit| format!("{name}: {misfit}"))?;
+        }
+        Ok(Box::new((whole, rows)))
     }
 
     fn install_parts(&self, decoded: DecodedParts) {
-        let cached: Tile = checkpoint::decoded(&self.name(), decoded);
-        *self
+        let (whole, rows): (Tile, Vec<(Value, Tile)>) = checkpoint::decoded(&self.name(), decoded);
+        let mut cache = self
             .cached_tile
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = cached;
+            .unwrap_or_else(PoisonError::into_inner);
+        // A memo of a value that is no collection records no keyed part, and its unkeyed part is
+        // the whole value.
+        *cache = match rows.is_empty() {
+            true => whole,
+            false => Tile::from_parts(&whole, rows.into_iter().map(|(_, row)| row)),
+        };
     }
+}
 
-    /// The cache is a tile, whose records encode their fields in map order.
-    fn same_part(&self, _part: &Part, a: &[u8], b: &[u8]) -> bool {
-        checkpoint::same_decoded::<Tile>(&self.name(), a, b)
-    }
+/// The outermost keys of `answer`, a memo's input answer, where it is a collection: the keys it
+/// holds rows under, and its deleted keys, under which it can restate a row's statements. `None`
+/// of either for an answer of another shape.
+fn answer_keys(answer: &Tile) -> (Vec<Value>, Vec<Value>) {
+    let Tile::DataFunction {
+        domain, deleted, ..
+    } = answer
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    (0..domain.len())
+        .map(|at| (deleted.contains(at), domain.index_at(at)))
+        .fold(
+            (Vec::new(), Vec::new()),
+            |(mut live, mut restated), (gone, key)| {
+                match gone {
+                    true => restated.push(key),
+                    false => live.push(key),
+                }
+                (live, restated)
+            },
+        )
 }
 
 impl TileProducer for MemoProducer {
@@ -2290,12 +2530,64 @@ impl TileProducer for MemoProducer {
             .unwrap_or_else(PoisonError::into_inner);
         // Releasing complementary fields can complete the release of their row. Apply
         // the accumulated guard so a later whole-row read cannot return its bare key.
-        if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
-            cache.remove_guarded(guard.clone());
-        } else {
-            cache.remove_guarded(self.reclaimed_guard());
-        }
+        let applied = match guard {
+            TileGuard::Function(FunctionGuard::Domain(_)) => guard.clone(),
+            _ => self.reclaimed_guard(),
+        };
+        // A durable run records the keys the release reaches, read from `applied`, which can drop
+        // the statement under a key an earlier release named once this one completes it. The
+        // keys it names whole are dropped whole, and the copy removes them by the release itself
+        // ([`KeyChanges::remove_where`]), so no key of the cache is read for them. A key it reaches
+        // beneath is changed, or removed where the release leaves it nothing, and finding those
+        // reads the cache's keys. A debug build checks the recorded parts against a fresh encoding
+        // at each copy, which fails where the cache changed outside them.
+        let tracking = self
+            .changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        let (whole, reached): (Option<Predicate>, Vec<Value>) = match self.tiling() {
+            Tiling::DataFunction { .. } if tracking => {
+                let beneath = released_root_keys(&applied);
+                let whole = whole_root_keys(&applied);
+                let reached = match beneath {
+                    Predicate::False => Vec::new(),
+                    beneath => cache
+                        .live_keys()
+                        .into_iter()
+                        .flatten()
+                        .map(|(_, key)| key)
+                        .filter(|key| beneath.contains(key) && !whole.contains(key))
+                        .collect(),
+                };
+                (Some(whole), reached)
+            }
+            _ => (None, Vec::new()),
+        };
+        cache.remove_guarded(applied);
         cache.compact();
+        self.record_change(|changes| {
+            if let Some(whole) = whole {
+                changes.remove_where(Arc::new(move |key: &[u8]| {
+                    whole.contains(&checkpoint::decode_key::<Value>(key))
+                }));
+            }
+            if reached.is_empty() {
+                return;
+            }
+            let held: std::collections::HashSet<Value> = cache
+                .live_keys()
+                .into_iter()
+                .flatten()
+                .map(|(_, key)| key)
+                .collect();
+            for key in reached {
+                match held.contains(&key) {
+                    true => changes.change(key),
+                    false => changes.remove(key),
+                }
+            }
+        });
         drop(cache);
         self.input.release(guard);
     }
@@ -2551,6 +2843,338 @@ mod nested_projection_tests {
         };
         assert_eq!(declared(FanOut::new_cyclic(spy())), None);
         assert_eq!(declared(FanOut::new(spy())), Some(level));
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_part_tests {
+    use std::collections::HashMap;
+
+    use smol_str::SmolStr;
+
+    use super::*;
+    use crate::interpreter::tile_operators::test_helpers::{
+        Mirror, ProjectionSpy, ScriptedProducer, changed_keys, int_column, keys_between,
+        paths_guard, two_levels_of_ints,
+    };
+    use crate::interpreter::{BaseType, Extent, Value};
+
+    fn keys(keys: &[u64]) -> std::collections::HashSet<Value> {
+        keys.iter().map(|key| Value::UInt(*key)).collect()
+    }
+
+    fn ints() -> Tiling {
+        Tiling::Scalar(Extent::Base(BaseType::Int))
+    }
+
+    /// A memo over `input` of `tiling`, gathering its changes, and a mirror of its parts.
+    fn gathering(input: Box<dyn TileProducer>, tiling: &Tiling) -> (MemoProducer, Mirror) {
+        let memo = MemoProducer::over(input, tiling);
+        memo.begin_run();
+        let mirror = Mirror::of(&memo);
+        assert!(
+            matches!(memo.take_changes(), Changes::Every),
+            "the first call starts gathering"
+        );
+        (memo, mirror)
+    }
+
+    /// A flat memo names the keys each consume adds as changed and the keys each release drops
+    /// as removed, and each copy holds its parts.
+    #[test]
+    fn a_flat_memo_names_the_keys_it_appends_and_reclaims() {
+        let tiling = Tiling::data_function(Extent::uint_range(8), ints());
+        let (input, _) = ScriptedProducer::new(
+            int_column((0..8).collect(), Predicate::True),
+            tiling.clone(),
+        );
+        let (memo, mut mirror) = gathering(Box::new(input), &tiling);
+        memo.consume_in_pipeline(InputId::ONLY, keys_between(0, 2));
+        let (changed, removed) = changed_keys::<Value>(&mirror.copy(&memo));
+        assert_eq!(changed, keys(&[0, 1, 2]));
+        assert!(removed.is_empty());
+        memo.consume_in_pipeline(InputId::ONLY, keys_between(3, 5));
+        let (changed, _) = changed_keys::<Value>(&mirror.copy(&memo));
+        assert_eq!(changed, keys(&[3, 4, 5]), "key 0 is as it was");
+        memo.release(keys_between(0, 1));
+        let (changed, removed) = changed_keys::<Value>(&mirror.copy(&memo));
+        assert_eq!(removed, keys(&[0, 1]));
+        assert!(changed.is_empty(), "a release of whole keys alters no row");
+        memo.consume_in_pipeline(InputId::ONLY, keys_between(6, 7));
+        memo.release(keys_between(2, 3));
+        let (changed, removed) = changed_keys::<Value>(&mirror.copy(&memo));
+        assert_eq!((changed, removed), (keys(&[6, 7]), keys(&[2, 3])));
+        let changes = mirror.copy(&memo);
+        let (changed, removed, _) = test_helpers::since(&changes);
+        assert!(changed.is_empty() && removed.is_empty());
+    }
+
+    /// A release of paths beneath an outermost key alters that key's row, which stays a part, and
+    /// a release of the key drops it.
+    #[test]
+    fn a_nested_memo_names_the_rows_a_release_of_paths_alters() {
+        let (tile, tiling) = two_levels_of_ints();
+        let (input, _, _) = ProjectionSpy::new(tile, tiling.clone());
+        let (memo, mut mirror) = gathering(Box::new(input), &tiling);
+        let point = |k: u64| Predicate::point(Value::UInt(k));
+        memo.consume_in_pipeline(
+            InputId::ONLY,
+            paths_guard(Predicate::qualified(point(0), point(0).union(&point(1)))),
+        );
+        let (changed, _) = changed_keys::<Value>(&mirror.copy(&memo));
+        assert_eq!(changed, keys(&[0]));
+        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        let (changed, _) = changed_keys::<Value>(&mirror.copy(&memo));
+        assert_eq!(changed, keys(&[0, 1]));
+        memo.release(paths_guard(Predicate::qualified(point(1), point(0))));
+        let (changed, removed) = changed_keys::<Value>(&mirror.copy(&memo));
+        assert_eq!(changed, keys(&[1]), "row 0 is as it was");
+        assert!(removed.is_empty(), "row 1 keeps its other path");
+        memo.release(keys_between(0, 0));
+        let (changed, removed) = changed_keys::<Value>(&mirror.copy(&memo));
+        assert!(changed.is_empty());
+        assert_eq!(removed, keys(&[0]));
+    }
+
+    /// A collection memo whose parts are installed into a fresh one holds the cache it was copied
+    /// from: its statements from the unkeyed part and its rows from the keyed parts.
+    #[test]
+    fn a_memo_restored_from_its_parts_holds_its_cache() {
+        use crate::interpreter::tile_operators::test_helpers::parts_of;
+        let (tile, tiling) = two_levels_of_ints();
+        let point = |k: u64| Predicate::point(Value::UInt(k));
+        let memo_over = || {
+            let (input, _, _) = ProjectionSpy::new(tile.clone(), tiling.clone());
+            MemoProducer::over(Box::new(input), &tiling)
+        };
+        let memo = memo_over();
+        memo.consume_in_pipeline(
+            InputId::ONLY,
+            paths_guard(Predicate::qualified(point(0), point(0).union(&point(1)))),
+        );
+        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        memo.release(paths_guard(Predicate::qualified(point(1), point(0))));
+        let (unkeyed, keyed) = parts_of(&memo);
+        let restored = memo_over();
+        restored
+            .restore_parts(&unkeyed, keyed)
+            .expect("the parts decode");
+        let cache = |memo: &MemoProducer| {
+            let mut cache = memo.cached_tile.read().unwrap().clone();
+            cache.compact();
+            cache
+        };
+        assert_eq!(cache(&restored), cache(&memo));
+    }
+
+    /// A memo restores from its parts in any order: recovery hands a breaker its parts in the order
+    /// the store's map yields them.
+    #[test]
+    fn a_memo_restored_from_its_parts_in_another_order_answers_as_the_memo() {
+        use crate::interpreter::tile_operators::test_helpers::parts_of;
+        let (tile, tiling) = two_levels_of_ints();
+        let memo_over = || {
+            let (input, _, _) = ProjectionSpy::new(tile.clone(), tiling.clone());
+            MemoProducer::over(Box::new(input), &tiling)
+        };
+        let memo = memo_over();
+        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        let (unkeyed, mut keyed) = parts_of(&memo);
+        keyed.reverse();
+        let restored = memo_over();
+        restored
+            .restore_parts(&unkeyed, keyed)
+            .expect("the parts decode");
+        let answer = |memo: &MemoProducer| memo.get(tiling.universal_guard()).in_key_order();
+        assert_eq!(answer(&restored), answer(&memo));
+    }
+
+    /// A memo over a scalar holds its cache as one part, which every copy changes.
+    #[test]
+    fn a_scalar_memo_copies_its_whole_cache() {
+        let tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let tile = Tile::Scalar(ColumnValue::Ints(vec![4]));
+        let (input, _) = ScriptedProducer::new(tile, tiling.clone());
+        let memo = MemoProducer::over(Box::new(input), &tiling);
+        memo.begin_run();
+        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        let changes = memo.take_changes();
+        let (changed, _, unkeyed) = test_helpers::since(&changes);
+        assert!(unkeyed && changed.is_empty());
+        assert!(memo.keyed_parts().is_empty());
+    }
+
+    /// A scalar memo recovered from its one part answers the value the memo answers.
+    #[test]
+    fn a_scalar_memo_recovered_from_its_part_answers_its_value() {
+        use crate::interpreter::tile_operators::test_helpers::{parts_of, recover};
+        let tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let memo_over = || {
+            let tile = Tile::Scalar(ColumnValue::Ints(vec![4]));
+            let (input, _) = ScriptedProducer::new(tile, tiling.clone());
+            MemoProducer::over(Box::new(input), &tiling)
+        };
+        let memo = memo_over();
+        memo.begin_run();
+        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        let recovered = memo_over();
+        recover(&memo, &recovered);
+        assert!(parts_of(&recovered) == parts_of(&memo));
+        assert_eq!(recovered.final_guard(), memo.final_guard());
+        assert_eq!(
+            recovered.get(tiling.universal_guard()),
+            Tile::Scalar(ColumnValue::Ints(vec![4]))
+        );
+    }
+
+    /// A flat memo recovered after a release of whole keys holds a part per key the release left
+    /// and none of the keys it dropped, and caches the rest of its input as the memo does.
+    #[test]
+    fn a_memo_recovered_after_a_release_of_whole_keys_holds_the_keys_left() {
+        use crate::interpreter::tile_operators::test_helpers::{parts_of, recover};
+        let tiling = Tiling::data_function(Extent::uint_range(8), ints());
+        let memo_over = || {
+            let (input, _) = ScriptedProducer::new(
+                int_column((0..8).collect(), Predicate::True),
+                tiling.clone(),
+            );
+            MemoProducer::over(Box::new(input), &tiling)
+        };
+        let memo = memo_over();
+        memo.begin_run();
+        memo.consume_in_pipeline(InputId::ONLY, keys_between(0, 5));
+        memo.release(keys_between(0, 1));
+        let recovered = memo_over();
+        recover(&memo, &recovered);
+        // Recovery replays the reader's release too, through the reader's own breaker.
+        recovered.release(memo.obsolete_guard());
+        recovered.begin_run();
+        let (_, keyed) = parts_of(&recovered);
+        let held: std::collections::HashSet<Value> = keyed
+            .iter()
+            .map(|(key, _)| checkpoint::decode_key(key))
+            .collect();
+        assert_eq!(held, keys(&[2, 3, 4, 5]));
+        assert!(parts_of(&recovered) == parts_of(&memo));
+        for memo in [&memo, &recovered] {
+            memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        }
+        assert!(parts_of(&recovered) == parts_of(&memo));
+        assert_eq!(recovered.final_guard(), memo.final_guard());
+        let answer = |memo: &MemoProducer| memo.get(tiling.universal_guard()).in_key_order();
+        assert_eq!(answer(&recovered), answer(&memo));
+    }
+
+    /// A finish states every key of a collection memo, which changes the unkeyed part alone, and
+    /// the next copy names that change.
+    #[test]
+    fn a_memo_finish_after_a_copy_changes_the_unkeyed_part() {
+        use crate::interpreter::dispatcher::{Dispatcher, PipelineId};
+        let tiling = Tiling::data_function(Extent::Base(BaseType::UInt), ints());
+        let (input, _) = ScriptedProducer::new(
+            int_column((0..3).collect(), Predicate::False),
+            tiling.clone(),
+        );
+        let (mut memo, mut mirror) = gathering(Box::new(input), &tiling);
+        memo.consume_in_pipeline(InputId::ONLY, keys_between(1, 1));
+        mirror.copy(&memo);
+        let before = memo.encode_unkeyed();
+        test_helpers::push_to(&mut memo, &[1]);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
+        dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
+        let changes = mirror.copy(&memo);
+        let (changed, removed, unkeyed) = test_helpers::since(&changes);
+        assert!(changed.is_empty() && removed.is_empty());
+        assert!(unkeyed, "a finish changes the cache's statements");
+        assert!(memo.encode_unkeyed() != before);
+    }
+
+    /// Keys 0 and 1 of a collection, each with a pair of fields `a` and `b`, stated complete.
+    fn pairs() -> (Tile, Tiling) {
+        let tile = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Box::new(Tile::record(HashMap::from([
+                (
+                    SmolStr::new("a"),
+                    Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
+                ),
+                (
+                    SmolStr::new("b"),
+                    Tile::Scalar(ColumnValue::Ints(vec![3, 4])),
+                ),
+            ]))),
+            Predicate::True,
+            bit_set::BitSet::new(),
+        );
+        let tiling = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::Record(HashMap::from([
+                (SmolStr::new("a"), ints()),
+                (SmolStr::new("b"), ints()),
+            ])),
+        );
+        (tile, tiling)
+    }
+
+    /// Field `name`'s cell under key 0 of the pairs, and no cell of the other field.
+    fn cell_of_key_zero(name: &str) -> TileGuard {
+        let at_zero = Predicate::qualified(Predicate::point(Value::UInt(0)), Predicate::True);
+        let field = |field: &str| {
+            let cells = match field == name {
+                true => at_zero.clone(),
+                false => Predicate::False,
+            };
+            (SmolStr::new(field), TileGuard::Scalar(cells))
+        };
+        TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+            HashMap::from([field("a"), field("b")]),
+        ))))
+    }
+
+    /// A release of one field's cell under a key of a collection memo changes that key alone, and
+    /// the release of the other field's cell, which completes the row, removes it.
+    #[test]
+    fn a_release_of_some_cells_changes_only_their_keys() {
+        let (tile, tiling) = pairs();
+        let (input, _) = ScriptedProducer::new(tile, tiling.clone());
+        let (memo, mut mirror) = gathering(Box::new(input), &tiling);
+        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        mirror.copy(&memo);
+        memo.release(cell_of_key_zero("a"));
+        let (changed, removed) = changed_keys::<Value>(&mirror.copy(&memo));
+        assert_eq!(changed, keys(&[0]));
+        assert!(removed.is_empty());
+        memo.release(cell_of_key_zero("b"));
+        let (changed, removed) = changed_keys::<Value>(&mirror.copy(&memo));
+        assert!(changed.is_empty());
+        assert_eq!(removed, keys(&[0]), "key 0's row is released");
+    }
+
+    /// A memo over a record or a variant holds its cache as one part, and each copy holds it.
+    #[test]
+    fn a_record_memo_holds_its_cache_as_one_part() {
+        let (pairs, pairs_tiling) = pairs();
+        let tiling = Tiling::Record(HashMap::from([
+            (SmolStr::new("n"), ints()),
+            (SmolStr::new("xs"), pairs_tiling),
+        ]));
+        let tile = Tile::record(HashMap::from([
+            (SmolStr::new("n"), Tile::Scalar(ColumnValue::Ints(vec![7]))),
+            (SmolStr::new("xs"), pairs),
+        ]));
+        let (input, _) = ScriptedProducer::new(tile, tiling.clone());
+        let memo = MemoProducer::over(Box::new(input), &tiling);
+        memo.begin_run();
+        let mut mirror = Mirror::of(&memo);
+        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        mirror.copy(&memo);
+        memo.release(TileGuard::Record(HashMap::from([
+            (SmolStr::new("n"), TileGuard::Scalar(Predicate::False)),
+            (SmolStr::new("xs"), cell_of_key_zero("a")),
+        ])));
+        let changes = mirror.copy(&memo);
+        let (changed, _, unkeyed) = test_helpers::since(&changes);
+        assert!(unkeyed && changed.is_empty());
     }
 }
 
