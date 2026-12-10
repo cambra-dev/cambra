@@ -101,7 +101,7 @@ holds.
 | `groupby(xs, key)` | `(k: {Bool where _ in [key(x) for x in xs]}) \|=> {UInt where _ < 3 and key(xs[_]!) == k} \|=> Int` | no |
 | a `List`, `Map`, `Set` or `Collection` | `List(Int)`, `Map(String, Int)`, … | yes |
 | `box(a) if c else box(b)` | `Box(Array(2, Int) \| Array(3, Int))` | no |
-| `stdin()` | `Source(stdin, String)` | no |
+| `stdin::lines()` | `std::io::stdin::StdinPositions \|=> String` | no |
 | a feed | `Feed(Int)` | no |
 | a nominal type's family argument | `\k: Bool -> {UInt where _ < 3 and key(xs[_]) == k} \|=> Int`, or `T` where the body reads no binder | no |
 

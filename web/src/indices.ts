@@ -133,9 +133,8 @@ export function buildIndices(
   //      sharing an origin span) by a construct before an occurrence before a
   //      synthesized unit, then by greatest depth (innermost in the IR tree).
   //
-  // Depth-first is right almost everywhere: it is what answers a click on
-  // `stdin()` with `Source(stdin)` rather than the `Apply` around it, and
-  // `pool := pool - r` with `MutWrite(pool)` rather than its `ExprStmt`. Over
+  // Depth-first answers a click on `pool := pool - r` with `MutWrite(pool)`
+  // rather than its `ExprStmt`. Over
   // `udf_closure`, `polymorphic`, `list_min`, `list_comp`, `defer_lift`,
   // `source_shared` and `txn_multi_read` it decides 134 coincident-span
   // groups, and the two general-looking alternatives — prefer the ancestor,

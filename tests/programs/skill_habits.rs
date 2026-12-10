@@ -927,6 +927,13 @@ const ROWS: &[Row] = &[
         )],
     ),
     row(
+        "`print(line)`",
+        &[refused(
+            "print(\"hello\")\n",
+            "Unbound variable: 'print'",
+        )],
+    ),
+    row(
         "a loop relying on iteration order",
         &[value(
             indoc! {r#"

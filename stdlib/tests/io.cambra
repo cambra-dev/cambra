@@ -1,0 +1,4 @@
+import std::io::stdout
+
+stdout::write("Cambra\n")
+stdout::writeln("hello")

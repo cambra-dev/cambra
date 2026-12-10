@@ -374,9 +374,9 @@ fn iterations_upstream(nodes: &[Value], id: u64) -> Vec<&Value> {
 /// of it, an `IterateExtent` whose tiling names the same source and which holds
 /// no input — the root the source is read from.
 ///
-/// A source's attribution rides the reader: the program's every `stdin()` is the
-/// span of the `MapResultWithSource` built for it, so a selection of the call
-/// reaches an operator with no source node in between.
+/// The source node is the body of `std::io::stdin::lines`, which inlining copies to each call, so
+/// its readers' spans are in that std module's file, and a std module's span does not ship
+/// (`src/inspector_model/design.md`, `span`).
 #[test]
 fn a_source_read_descends_from_an_iteration_of_that_source() {
     for example in ["source_shared", "source_accumulator"] {
@@ -406,35 +406,18 @@ fn a_source_read_descends_from_an_iteration_of_that_source() {
             );
         }
 
-        let raw = dump(example);
-        let v: Value = serde_json::from_slice(&raw).expect("valid JSON");
-        let text = v["source"]["text"]
-            .as_str()
-            .expect("source.text is a string");
-        let reader_spans: std::collections::BTreeSet<(u64, u64)> = readers
-            .iter()
-            .flat_map(|r| r["spans"].as_array().expect("spans is an array"))
-            .map(|s| {
-                (
-                    s["start"].as_u64().expect("start is a number"),
-                    s["end"].as_u64().expect("end is a number"),
-                )
-            })
-            .collect();
-        for (start, call) in text.match_indices("stdin()") {
-            let site = (start as u64, (start + call.len()) as u64);
-            assert!(
-                reader_spans.contains(&site),
-                "{example}: the `stdin()` at {site:?} is the span of no MapResultWithSource; \
-                 reader spans are {reader_spans:?}"
-            );
-        }
+        assert!(
+            readers.iter().all(|reader| reader["spans"]
+                .as_array()
+                .is_some_and(|spans| spans.is_empty())),
+            "{example}: a reader's spans are in std::io::stdin"
+        );
     }
 }
 
 /// **A store folding over a source's domain reads its final value from the store.**
 ///
-/// `source_accumulator` loops over `stdin()` and accumulates into a mutable
+/// `source_accumulator` loops over `stdin::lines()` and accumulates into a mutable
 /// variable, so the loop's induction extent is the source's own domain. The
 /// trailing read of the accumulator is a `StoreFinalRead` over the store itself,
 /// so the source is iterated once, by the chain that reads its values, and no

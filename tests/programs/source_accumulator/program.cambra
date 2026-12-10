@@ -5,7 +5,9 @@
 # after the loop is a `StoreFinalRead` over the store, so the source is read
 # once, by the chain that reads its values.
 
+import std::io::stdin
+
 seen := ""
-for line in stdin():
+for line in stdin::lines():
     seen := seen + line + ";"
 seen

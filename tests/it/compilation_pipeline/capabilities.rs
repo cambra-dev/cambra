@@ -37,6 +37,44 @@ fn interface_of(code: &str) -> String {
 }
 
 #[test]
+fn stdin_acquisition_requires_observe_world() {
+    let interface = interface_of(indoc! {r#"
+        import std::io::stdin
+        pub def input():
+            stdin::lines()
+        pub def count(lines: stdin::StdinPositions |=> String):
+            sum([1 for line in lines])
+    "#});
+    let input = interface
+        .lines()
+        .find(|line| line.starts_with("pub input:"))
+        .expect("input contract");
+    assert!(input.contains("requires ObserveWorld"), "{interface}");
+    let count = interface
+        .lines()
+        .find(|line| line.starts_with("pub count:"))
+        .expect("count contract");
+    assert!(!count.contains("ObserveWorld"), "{interface}");
+}
+
+#[test]
+fn stdout_writers_cause_affect_world() {
+    let interface = interface_of(indoc! {r#"
+        import std::io::stdout
+        pub def write(text: String):
+            stdout::write(text)
+        pub def writeln(line: String):
+            stdout::writeln(line)
+    "#});
+    for name in ["write", "writeln"] {
+        assert!(
+            interface.contains(&format!("pub {name}: String => {{}} causes AffectWorld")),
+            "{interface}"
+        );
+    }
+}
+
+#[test]
 fn a_trait_function_that_raises_prints_its_clause() {
     let interface = interface_of(indoc! {"
         pub trait Fail(T):

@@ -329,7 +329,8 @@ where a cycle, such as a store and its writers, admits several.
 For example, in
 
 ```python
-reqs = stdin()                         # a source: one element per line of standard input
+import std::io::stdin
+reqs = stdin::lines()                         # a source: one element per line of standard input
 out: Feed((String, time::Instant))     # a feed: the rows the loop appends to it
 for r in reqs:
     started = time::now()
@@ -1428,11 +1429,11 @@ The model's consequences:
 - **`http::serve`'s requests** release on arrival, so the runtime persists each request body as it
   arrives and drops a response whose connection died in a crash ([Sources](#sources)).
 
-- **[7.3 Sources](chl-spec.md#73-sources)** lists `stdin()` and `std::http::serve`, and lets a
-  host embedding register more. Every source states what the system it reads gives back
-  ([Sources](#sources)), and `stdin()` and `std::http::serve` read systems that give back nothing. A
-  host-registered source states which kind of system it reads and any limit on how long that system
-  holds an element, and a topic source names the one partition it reads.
+- **[7.3 Sources](chl-spec.md#73-sources)** lists `std::io::stdin` and `std::http::serve`, and
+  lets a host embedding register more. Every source states what the system it reads gives back
+  ([Sources](#sources)), and `std::io::stdin` and `std::http::serve` read systems that give back
+  nothing. A host-registered source states which kind of system it reads and any limit on how long
+  that system holds an element, and a topic source names the one partition it reads.
 
 - **Client and sink configuration** has no document yet. A call does not release a request, and
   its inputs keep what the request was computed from, until the reply is kept

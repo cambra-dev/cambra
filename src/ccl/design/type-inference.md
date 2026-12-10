@@ -5499,17 +5499,16 @@ them:
 | Node | Capability |
 | --- | --- |
 | `MutWrite` of 𝑥 | `Write(𝑥)`, or `WriteCell(𝑥)` and the transaction of 𝑥's realm when 𝑥 is transactional |
-| `Feed` or `Define` into 𝑓 | `Append(𝑓)` |
+| `Feed` or `Define` into 𝑓 | `Append(𝑓)`, or `AffectWorld` when a sink binds 𝑓: lowering marks its `Defer` (`lower::SINK_BINDING`), and `InferCtx::declare_feed` records the mark with the binding |
 | `Begin` | `RunTransaction`. Its body's frame discharges the transaction of the block's realm |
 | `Source` | `ObserveWorld` |
 | `Reading` | `ObserveWorld` |
-| a sink binding's `Defer` (`lower::SINK_BINDING`) | `AffectWorld` |
 | the declaration of a root cell 𝑥, which a module's top level holds (`InferCtx::bind_capability_name`) | `WriteCell(𝑥)` |
-| an exported function appending to the private feed 𝑓 | `Append(𝑓)` |
+| an exported function appending to the private feed 𝑓 no sink binds | `Append(𝑓)` |
 | a value read of a root cell 𝑥 | `ReadCell(𝑥)` and the transaction of 𝑥's realm |
 | a value read of an induction variable 𝑥 | `Read(𝑥)` |
 | a call borrowing `&𝑎` of a `Mut` 𝑎 | `Read(𝑎)` and `Write(𝑎)`, or `ReadCell(𝑎)` and `WriteCell(𝑎)` when 𝑎 is transactional |
-| a call borrowing `&𝑎` of a feed 𝑎 | `Append(𝑎)` |
+| a call borrowing `&𝑎` of a feed 𝑎 | `Append(𝑎)`, or `AffectWorld` when a sink binds 𝑎 |
 | `Raise` of a value of type 𝐸 | `Raise(𝐸)`, identified by the `Raise` node and an instance each use's copy renews (`Raised`) |
 
 A value read is a mention whose place becomes its value, in a position that reads it

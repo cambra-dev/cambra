@@ -87,9 +87,9 @@ pub(super) fn declare_http_keys(
 }
 
 /// Bind the `@Builtin` value `builtin`, declared `name: annotation` at `span`, before `body`.
-/// The request source is the route's source. The response Feed is a declared Feed, and it is
-/// also the route's sink: the sink record reads it by name, so no product transports a
-/// writable reference.
+/// The request source is the route's source. The response Feed is a declared Feed bound to the
+/// route's sink: the sink record reads it by name, so no product transports a writable
+/// reference.
 pub(super) fn lower_http_builtin(
     builtin: HttpBuiltin,
     target: &Spanned<AssignTarget>,
@@ -129,7 +129,7 @@ pub(super) fn lower_http_builtin(
         }
         HttpBuiltin::Responses => {
             let (name, occurrence, channel, annotation) =
-                feed_declaration(target, annotation, span, ctx)?;
+                sink_feed_declaration(target, annotation, span, ctx)?;
             ctx.declared_sinks.push(DeclaredSink::Http {
                 route: Box::new(route),
                 responses: name.clone(),
@@ -361,6 +361,7 @@ impl LoweringContext {
                         }
                     }
                 }
+                DeclaredSink::Stdout { .. } => {}
                 #[cfg(test)]
                 DeclaredSink::Test { .. } => {}
             }

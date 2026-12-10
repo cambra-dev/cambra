@@ -379,8 +379,8 @@ pub(super) fn lower_call(
         // A transaction marker or a sink declaration is recognized by the statement that
         // holds it, and a source by its registration rather than by this table. Called
         // anywhere else, each of these lowers as an ordinary call.
-        Some(SurfaceBuiltin::Begin | SurfaceBuiltin::TestSink | SurfaceBuiltin::Stdin) | None => {
-            if ctx.sources.contains_key(name) {
+        Some(SurfaceBuiltin::Begin | SurfaceBuiltin::TestSink) | None => {
+            if ctx.named_sources.contains(name) {
                 return Ok(Expr::new(TypedExprNode::Source(
                     name.to_string(),
                     Vec::new(),

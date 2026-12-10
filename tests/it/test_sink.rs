@@ -409,21 +409,22 @@ fn a_sink_fed_only_under_a_false_condition_is_empty() {
     assert_eq!(format!("{}", v.expect("a value")), "Function [  ]");
 }
 
-/// Declaring a sink and never writing to it is rejected by channelization, which should
-/// instead observe the empty channel it is. Pinned at the error it reaches.
+/// A feed nothing feeds is the empty collection at an element type the program determines
+/// (`docs/chl-spec.md`, "8.4 Deferred collections"). Only its writes determine a test sink's,
+/// so one never written is refused at its declaration.
 #[test]
-fn a_sink_that_is_never_fed_is_rejected_which_is_a_defect() {
+fn a_test_sink_that_is_never_fed_has_no_element_type() {
     let err = compile_error(
         indoc! {r#"
-        out = test_sink()
-        other = test_sink()
-        other << 1
-    "#},
+            out = test_sink()
+            other = test_sink()
+            other << 1
+        "#},
         &["out", "other"],
     );
     assert!(
-        err.contains("NoFeedOrDefine"),
-        "expected channelization to reject the unfed sink, got: {err}"
+        err.contains("UndeterminedElement"),
+        "expected the unwritten sink's element type to be refused, got: {err}"
     );
 }
 

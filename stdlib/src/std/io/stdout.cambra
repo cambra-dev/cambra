@@ -1,0 +1,22 @@
+# Text output to the process's standard output.
+# Import this module to write strings as their rows become available. Each call writes one row.
+# Rows from separate calls are unordered, even at the top level: only a dependency orders two
+# statements (docs/chl-spec.md, "8.5 Ordering and concurrency"). So build a line in one String and
+# write it with one call, `stdout::writeln("Hello, " + name)`, never as pieces from several.
+# Example:
+#     import std::io::stdout
+#     stdout::writeln("hello")
+# Status: implemented.
+
+# The compiler binds this Feed to the process's standard output, so a contribution to it causes
+# `AffectWorld`.
+@Builtin
+_stdout: Feed(String)
+
+# Writes a string verbatim, as one row.
+pub def write(text: String) causes only AffectWorld:
+    _stdout << text
+
+# Writes a string followed by a newline, as one row.
+pub def writeln(line: String):
+    write(line + "\n")

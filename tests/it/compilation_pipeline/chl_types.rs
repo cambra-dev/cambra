@@ -103,7 +103,10 @@ use super::panic_message::panic_message;
     "#},
     "Map(String, Int)"
 )]
-#[case::source("b = stdin()", "Source(stdin, String)")]
+#[case::source(
+    "import std::io::stdin\nb = stdin::lines()",
+    "std::io::stdin::StdinPositions |=> String"
+)]
 #[case::feed(
     indoc! {"
         b: Feed(_)
