@@ -2327,13 +2327,13 @@ fn a_filtered_generator_reading_a_constant(
 #[case::a_sum_over_each_group(
     "[[sum([x + y for x in g]) for g in GROUPS] for y in [10, 20]]",
     "[(): [[11, 25, 29, 16], [21, 45, 49, 26]]]",
-    "▷ map) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ strength_over",
+    "▷ map) ▷ const ▷ strength_over(2) ≫ (((.1, .0) ▷ zip ≫ add) ▷ map ≫ sum) ▷ map",
     1
 )]
 #[case::a_filter_on_each_group(
     "[[sum([x + y for x in g if x > 2]) for g in GROUPS] for y in [10, 20]]",
     "[(): [[0, 13, 29, 16], [0, 23, 49, 26]]]",
-    "▷ map) ▷ const ▷ strength_over",
+    "▷ filter_values ▷ map ≫ id ▷ map) ▷ map) ▷ strength_over(2)",
     1
 )]
 #[case::each_group_s_sum_beside_the_outer_value(
@@ -2351,7 +2351,7 @@ fn a_filtered_generator_reading_a_constant(
 #[case::a_collection_filtered_per_key(
     "[[sum([x + y for x in c]) for c in [[z for z in [1, 2, 3, 4, 5, 6] if z > k] for k in [1, 2, 3]]] for y in [10, 20]]",
     "[(): [[70, 58, 45], [120, 98, 75]]]",
-    "▷ curry_over) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ strength_over",
+    "▷ curry_over) ▷ const ▷ strength_over(2) ≫ (((.1, .0) ▷ zip ≫ add) ▷ map ≫ sum) ▷ map",
     0
 )]
 #[case::a_group_by_of_a_collection_built_from_the_outer_value(
@@ -2369,7 +2369,7 @@ fn a_filtered_generator_reading_a_constant(
 #[case::two_fields_of_the_enclosing_record(
     "[[sum([x + r.a * r.b for x in g]) for g in GROUPS] for r in [(a=1, b=2), (a=3, b=4)]]",
     "[(): [[3, 9, 13, 8], [13, 29, 33, 18]]]",
-    "(.1, (.0 ≫ .a, .0 ≫ .b) ▷ zip) ▷ strength_over",
+    ", (.a, .b) ▷ zip) ▷ strength_over(2)",
     1
 )]
 #[case::each_group_s_sum_beside_a_field_of_the_enclosing_record(

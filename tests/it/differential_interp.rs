@@ -685,6 +685,19 @@ fn a_group_by_around_a_correlated_group_by(#[case] source: &str) {
     agree(source);
 }
 
+/// A strength over each group pairs each enclosing row with the values of a collection built per
+/// key, in one strength two levels deep, under a loop whose binder the element reads
+/// (`src/ccl/design/optimization.md`, "A strength over a collection of collections pairs in one
+/// step").
+#[test]
+fn a_strength_over_collections_per_key_under_a_loop() {
+    agree(indoc! {r#"
+        out = test_sink()
+        for i in [2, 3, 4]:
+            out << [[[x + i for x in g3] for g3 in [[z for z in [0, 5, 10, 15, 7] if z > kk] for kk in [1, 2, 3]]] for g1 in groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)]
+    "#});
+}
+
 /// A two-clause comprehension whose value reads neither binder.
 #[test]
 fn a_constant_two_clause_comprehension() {

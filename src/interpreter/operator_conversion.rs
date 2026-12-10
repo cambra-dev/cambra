@@ -2333,9 +2333,15 @@ fn convert_impl_inner(
         //
         // With a part, `(𝐹, 𝑝) ▷ strength_over`, the row side is `𝑝` of the input: only the
         // part the values are paired with.
+        //
+        // At depth `𝑛`, `strength_over(𝑛)`, the collection is a collection of collections and
+        // the input pairs with the values `𝑛` levels down.
         TypedExprNode::Apply { argument, function }
-            if as_builtin(function) == Some(Builtin::StrengthOver) =>
+            if matches!(as_builtin(function), Some(Builtin::StrengthOver(_))) =>
         {
+            let Some(Builtin::StrengthOver(depth)) = as_builtin(function) else {
+                unreachable!("matched a strength above")
+            };
             let input = expect_input(input, "strength_over")?;
             let (source, part) = match &argument.node {
                 TypedExprNode::Tuple(operands) => match operands.as_slice() {
@@ -2349,7 +2355,7 @@ fn convert_impl_inner(
                 },
                 _ => (argument.as_ref(), None),
             };
-            strength_over_at(input, part, ctx, |slot, ctx| {
+            strength_over_at(input, part, depth, ctx, |slot, ctx| {
                 convert_impl(source, Some(slot), ctx)
             })
         }
@@ -2885,7 +2891,7 @@ fn convert_impl_inner(
             // dependent tuple's second component (`src/ccl/planning/correlated.rs`,
             // `keys_family`), or `const(𝐾)` where every row reads one collection. Each row
             // goes beside its own collection, `𝐹 ▷ strength_over`.
-            let pairs = strength_over_at(outer, None, ctx, |slot, ctx| {
+            let pairs = strength_over_at(outer, None, 1, ctx, |slot, ctx| {
                 convert_impl(source, Some(slot), ctx)
             })?;
             // The morphism runs once per pair, over the iteration `strength_over` appends.
@@ -3058,7 +3064,7 @@ fn convert_impl_inner(
                 Builtin::Id => Ok(input),
                 // `strength_over` takes its function as an argument, converted where it is
                 // applied; a bare one has none to pair with.
-                Builtin::StrengthOver => Err(ConversionError::Unsupported(
+                Builtin::StrengthOver(_) => Err(ConversionError::Unsupported(
                     "`strength_over` takes the function to a collection it pairs with".into(),
                 )),
                 // Entering a sum is the identity at runtime. A sum's value is a domain paired
@@ -5855,6 +5861,7 @@ fn selects_a_tile(tiling: &Tiling, name: &str) -> bool {
 fn strength_over_at(
     input: Arc<dyn TileOperator>,
     part: Option<&Expr>,
+    depth: usize,
     ctx: &mut OpConversionContext,
     collections: impl FnOnce(
         Arc<dyn TileOperator>,
@@ -5872,6 +5879,7 @@ fn strength_over_at(
         rows,
         collections,
         level,
+        depth,
     )))
 }
 

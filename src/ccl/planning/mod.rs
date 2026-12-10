@@ -44,6 +44,7 @@ mod groupby;
 mod iterate;
 mod join;
 mod loops;
+mod nested_strength;
 mod per_group_filter;
 mod predicates;
 mod projection_pruning;
@@ -172,6 +173,9 @@ pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result
     // point-free chain heads planning leaves, so it needs the identities and nested compositions
     // the last `simplify` removes.
     projection_pruning::run(&mut expr);
+    // A strength whose body pairs the values of each value again pairs in one step once pruning
+    // has given each strength its part.
+    nested_strength::run(&mut expr);
     Ok(expr)
 }
 

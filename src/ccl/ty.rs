@@ -4737,6 +4737,32 @@ impl Type {
         Self::fun_like_in(&mut Closed::default(), exemplar, domain, codomain)
     }
 
+    /// This collection with each value `levels` levels down replaced by `value(𝑣)`, every
+    /// level's keys and witnesses kept ([`Self::fun_like_in`]). `None` where a level is not a
+    /// collection. At zero levels the type itself is the value.
+    pub fn with_values_beneath_in(
+        &self,
+        vars: &mut dyn Vars,
+        levels: usize,
+        value: &mut dyn FnMut(Type) -> Type,
+    ) -> Option<Type> {
+        if levels == 0 {
+            return Some(value(self.clone()));
+        }
+        let (keys, values) = (self.domain()?, self.codomain()?);
+        let values = values.with_values_beneath_in(vars, levels - 1, value)?;
+        Some(Type::fun_like_in(vars, self, keys, values))
+    }
+
+    /// The values of this collection `levels` levels down. `None` where a level is not a
+    /// collection.
+    pub fn values_beneath(&self, levels: usize) -> Option<Type> {
+        match levels {
+            0 => Some(self.clone()),
+            _ => self.codomain()?.values_beneath(levels - 1),
+        }
+    }
+
     /// Is this a type inference has yet to determine — a [`Type::Hole`] placeholder
     /// or an unsolved [`Type::Infer`] variable?
     ///
@@ -7109,7 +7135,7 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
             B::EmptyMap => 3,
             B::Curry => 4,
             B::CurryOver => 5,
-            B::StrengthOver => 6,
+            B::StrengthOver(_) => 6,
             B::Const => 7,
             B::Zip => 8,
             B::Apply => 9,
@@ -7154,6 +7180,7 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
     }
     match (a, b) {
         (B::Uncurry(x), B::Uncurry(y)) => x.cmp(y),
+        (B::StrengthOver(x), B::StrengthOver(y)) => x.cmp(y),
         (B::BinOp(x), B::BinOp(y)) => x.cmp(y),
         (B::VariantProject(x), B::VariantProject(y))
         | (B::VariantWrap(x), B::VariantWrap(y))

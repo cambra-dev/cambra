@@ -445,6 +445,11 @@ pub(crate) fn opened(ty: &Type) -> &Type {
     }
 }
 
+/// Whether `ty` mentions a type parameter anywhere in its structure, directly or as a family's.
+pub(crate) fn mentions_a_param(ty: &Type) -> bool {
+    ty.holds_type(&|ty| matches!(ty, Type::Param(_) | Type::FamilyApp(_)))
+}
+
 /// Whether `ty` holds a generalized `Poly` anywhere in its structure.
 pub(crate) fn holds_generalized_type(ty: &Type) -> bool {
     if let Type::Poly(poly) = ty

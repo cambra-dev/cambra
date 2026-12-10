@@ -931,35 +931,40 @@ fn reduce_combinator_application(
         {
             Some(a())
         }
-        TypedExprNode::Builtin(Builtin::StrengthOver) => {
-            let k = Name::fresh("__strength_key");
-            let k_var = Expr::throwaway(TypedExprNode::Var(k.clone())).with_ty(Type::Hole);
+        // At depth `𝑛` the pair stands beneath `𝑛` keys:
+        // `λ 𝑘₁ → … λ 𝑘ₙ → (paired, 𝑘ₙ ▷ (… (𝑘₁ ▷ 𝐶)))`.
+        TypedExprNode::Builtin(Builtin::StrengthOver(depth)) => {
+            let keys: Vec<Name> = (0..*depth).map(|_| Name::fresh("__strength_key")).collect();
             // A strength with a part pairs each value with what its second operand takes of the
             // input, and reads the collection through its first.
             let (source, paired) = match pair(inner) {
                 Some((source, part)) => (source, applied(vars, a(), part, Type::Hole, fuel)),
                 None => (inner.clone_preserving_ids(), a()),
             };
-            let collection = applied(vars, a(), source, Type::Hole, fuel);
-            let element = applied(vars, k_var, collection, Type::Hole, fuel);
-            let body =
+            let mut element = applied(vars, a(), source, Type::Hole, fuel);
+            for k in &keys {
+                let k_var = Expr::throwaway(TypedExprNode::Var(k.clone())).with_ty(Type::Hole);
+                element = applied(vars, k_var, element, Type::Hole, fuel);
+            }
+            let mut body =
                 Expr::throwaway(TypedExprNode::Tuple(vec![paired, element])).with_ty(Type::Hole);
-            let param = TypedBinding {
-                parameter_mode: Default::default(),
-                name: k,
-                occurrence: Occurrence::PLACEHOLDER,
-                ty: Type::Hole,
-                user_annotation: None,
-                transparency: BindingTransparency::Transparent,
-                site: None,
-            };
-            Some(
-                Expr::throwaway(TypedExprNode::Lambda {
+            for (at, k) in keys.into_iter().enumerate().rev() {
+                let param = TypedBinding {
+                    parameter_mode: Default::default(),
+                    name: k,
+                    occurrence: Occurrence::PLACEHOLDER,
+                    ty: Type::Hole,
+                    user_annotation: None,
+                    transparency: BindingTransparency::Transparent,
+                    site: None,
+                };
+                body = Expr::throwaway(TypedExprNode::Lambda {
                     params: vec![param],
                     body: Box::new(body),
                 })
-                .with_ty(ty.clone()),
-            )
+                .with_ty(if at == 0 { ty.clone() } else { Type::Hole });
+            }
+            Some(body)
         }
         // `map(𝑔)` keeps a collection's keys and maps its values by `𝑔`.
         TypedExprNode::Apply {

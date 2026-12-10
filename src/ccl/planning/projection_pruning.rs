@@ -198,7 +198,7 @@ fn pair_strength_part(strength: &mut Expr, map: &mut Expr) {
         return;
     };
     // A strength that already has a part pairs a tuple of operands.
-    if !is_builtin(function, Builtin::StrengthOver)
+    if !is_builtin(function, Builtin::StrengthOver(1))
         || matches!(source.node, TypedExprNode::Tuple(_))
     {
         return;
@@ -312,7 +312,7 @@ fn pair_strength_part(strength: &mut Expr, map: &mut Expr) {
         && part
             .ty
             .codomain()
-            .is_none_or(|leaf| mentions_a_param(&leaf))
+            .is_none_or(|leaf| crate::ccl::generalize::mentions_a_param(&leaf))
     {
         return;
     }
@@ -397,11 +397,6 @@ fn pair_strength_part(strength: &mut Expr, map: &mut Expr) {
         regeneralized(&map.ty, Type::fun(strengthened, map_codomain)),
     );
     *strength = paired;
-}
-
-/// Whether `ty` mentions a type parameter anywhere in its structure, directly or as a family's.
-fn mentions_a_param(ty: &Type) -> bool {
-    ty.holds_type(&|ty| matches!(ty, Type::Param(_) | Type::FamilyApp(_)))
 }
 
 /// The type `key` projects from `ty`: a tuple's component or a record's field.

@@ -1145,7 +1145,7 @@ fn builtin_preserves_domain(builtin: &Builtin) -> bool {
         Builtin::EmptyMap
         | Builtin::Curry
         | Builtin::CurryOver
-        | Builtin::StrengthOver
+        | Builtin::StrengthOver(_)
         | Builtin::MapDomain
         | Builtin::Compose
         | Builtin::Converse

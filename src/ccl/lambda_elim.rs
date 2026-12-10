@@ -868,16 +868,32 @@ pub(crate) fn zip_pair(f: Expr, g: Expr, fun_kind: &FunKind) -> Expr {
 /// over the same keys with `(𝑥, 𝑣)` for each value `𝑣`. Where `f` is not a function to a
 /// collection the type is [`Type::Hole`].
 pub(crate) fn strength_over(f: Expr, fun_kind: &FunKind) -> Expr {
-    let result_ty = strength_over_ty(&f, None, fun_kind);
-    let strength_ty = Type::compute_fun_or_hole(&f.ty, &result_ty);
-    let strength = Expr::builtin(Builtin::StrengthOver).with_ty(strength_ty);
-    Expr::apply(f, strength).with_ty(result_ty)
+    strength_over_at_depth(f, None, 1, fun_kind)
 }
 
 /// Build `(f, p) ▷ strength_over` ([`Builtin::StrengthOver`]): each input's `p`-part beside each
 /// value of the collection `f` gives for it, under that value's key. The result's type is
 /// [`strength_over`]'s with `p`'s codomain paired in place of the input.
 pub(crate) fn strength_over_part(f: Expr, p: Expr, fun_kind: &FunKind) -> Expr {
+    strength_over_at_depth(f, Some(p), 1, fun_kind)
+}
+
+/// `f ▷ strength_over(depth)`, or `(f, p) ▷ strength_over(depth)` with a part: each input, or its
+/// `p`-part, beside each value `depth` levels down in the collection of collections `f` gives
+/// for it ([`Builtin::StrengthOver`]). At depth one this is [`strength_over`] or
+/// [`strength_over_part`].
+pub(crate) fn strength_over_at_depth(
+    f: Expr,
+    p: Option<Expr>,
+    depth: usize,
+    fun_kind: &FunKind,
+) -> Expr {
+    let Some(p) = p else {
+        let result_ty = strength_over_ty(&f, None, depth, fun_kind);
+        let strength_ty = Type::compute_fun_or_hole(&f.ty, &result_ty);
+        let strength = Expr::builtin(Builtin::StrengthOver(depth)).with_ty(strength_ty);
+        return Expr::apply(f, strength).with_ty(result_ty);
+    };
     debug_assert_eq!(
         f.ty.domain(),
         p.ty.domain(),
@@ -886,18 +902,18 @@ pub(crate) fn strength_over_part(f: Expr, p: Expr, fun_kind: &FunKind) -> Expr {
     let paired =
         p.ty.codomain()
             .expect("the part a strength pairs is a function");
-    let result_ty = strength_over_ty(&f, Some(paired), fun_kind);
+    let result_ty = strength_over_ty(&f, Some(paired), depth, fun_kind);
     let operands_ty = Type::Tuple(vec![f.ty.clone(), p.ty.clone()]);
     let operands = Expr::tuple(vec![f, p]).with_ty(operands_ty);
     let strength_ty = Type::fun(operands.ty.clone(), result_ty.clone());
-    let strength = Expr::builtin(Builtin::StrengthOver).with_ty(strength_ty);
+    let strength = Expr::builtin(Builtin::StrengthOver(depth)).with_ty(strength_ty);
     Expr::apply(operands, strength).with_ty(result_ty)
 }
 
-/// The type of [`strength_over`]: `f`'s function type with the collection its codomain names
-/// replaced by the same collection holding `(𝑃, 𝑣)` for each value `𝑣`, where `𝑃` is `paired`,
-/// or `f`'s domain `𝐴` without one.
-fn strength_over_ty(f: &Expr, paired: Option<Type>, fun_kind: &FunKind) -> Type {
+/// The type of [`strength_over_at_depth`]: `f`'s function type with the collection its codomain
+/// names replaced by the same collection holding `(𝑃, 𝑣)` for each value `𝑣` `depth` levels down,
+/// where `𝑃` is `paired`, or `f`'s domain `𝐴` without one.
+fn strength_over_ty(f: &Expr, paired: Option<Type>, depth: usize, fun_kind: &FunKind) -> Type {
     let Type::Fun {
         binder,
         domain,
@@ -907,11 +923,14 @@ fn strength_over_ty(f: &Expr, paired: Option<Type>, fun_kind: &FunKind) -> Type 
     else {
         return Type::Hole;
     };
-    let (Some(keys), Some(values)) = (codomain.domain(), codomain.codomain()) else {
+    let paired = paired.unwrap_or_else(|| (**domain).clone());
+    let Some(strengthened) =
+        codomain.with_values_beneath_in(&mut Closed::default(), depth, &mut |values| {
+            Type::Tuple(vec![paired.clone(), values])
+        })
+    else {
         return Type::Hole;
     };
-    let paired = paired.unwrap_or_else(|| (**domain).clone());
-    let strengthened = Type::fun_like(codomain, keys.clone(), Type::Tuple(vec![paired, values]));
     Type::Fun {
         binder: binder.clone(),
         fun_kind: fun_kind.clone(),

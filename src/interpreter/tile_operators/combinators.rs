@@ -1666,17 +1666,14 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
     if outer_values.holds_a_level() {
         rows = rows.intersect(&outer_complete);
     }
+    let paired_rows = Predicate::qualified(rows, Predicate::True);
     let stated = inner
         .completion_at(CurryLevel::new(1))
-        .intersect(&Predicate::qualified(rows, Predicate::True));
+        .intersect(&paired_rows);
     let total: usize = runs.iter().map(|(a, b)| b - a).sum();
     emitted.append_open_level_beneath(CurryLevel::OUTERMOST, stated, |codomain| {
         let key_indices: Vec<usize> = runs.iter().flat_map(|(a, b)| *a..*b).collect();
         let keys = group_keys.select_indices(key_indices.iter().copied(), total);
-        let second = match second {
-            Paired::Key => keys.clone(),
-            Paired::Value => group_values.select_rows(&key_indices),
-        };
         let row_indices: Vec<usize> = runs
             .iter()
             .enumerate()
@@ -1687,6 +1684,15 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
         let mut outer_values = codomain.select_rows(&row_indices);
         outer_values
             .map_level_predicates(&mut |depth, pred| pred.with_level_inserted(depth + 1, 1));
+        let pairs = match second {
+            Paired::Key => Tile::tuple(vec![outer_values, keys.clone()]),
+            Paired::Value { depth } => paired_beneath(
+                outer_values,
+                group_values.select_rows(&key_indices),
+                &paired_rows,
+                depth - 1,
+            ),
+        };
         let mut starts = Vec::with_capacity(runs.len());
         let mut at = 0;
         for (a, b) in &runs {
@@ -1696,19 +1702,65 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
         Tile::grouped(
             starts,
             keys.clone(),
-            Box::new(Tile::tuple(vec![outer_values, second])),
+            Box::new(pairs),
             Predicate::False,
             BitSet::new(),
         )
     })
 }
 
+/// `(outer, 𝑣)` for each value `𝑣` that `values` holds `levels` levels down, one row of
+/// `values` per row of `outer`, every level of `values` kept.
+///
+/// A position beneath a paired row holds the row's value whole when that value is a scalar, so
+/// it is complete where `values` calls it complete under a paired row: `paired` is the paired
+/// level's statement of its paths, the paired rows, and a statement about a row this side has not
+/// paired would release pairs before they exist. A value holding a level is whole only where the
+/// enclosing level calls its row complete, so beneath it no position is stated complete, and
+/// completion comes from the enclosing level (`Tile::completion_at`).
+fn paired_beneath(outer: Tile, values: Tile, paired: &Predicate, levels: usize) -> Tile {
+    if levels == 0 {
+        return Tile::tuple(vec![outer, values]);
+    }
+    let positions: Vec<usize> = values
+        .row_runs()
+        .enumerate()
+        .flat_map(|(row, (a, b))| repeat_n(row, b - a))
+        .collect();
+    let Tile::DataFunction {
+        row_starts,
+        domain,
+        codomain,
+        domain_predicate,
+        deleted,
+        ..
+    } = values
+    else {
+        unreachable!("a strength over a nested collection reads a collection per key")
+    };
+    // The paths one level further down, beneath the paired rows.
+    let paired = Predicate::qualified(paired.clone(), Predicate::True);
+    let domain_predicate = match outer.holds_a_level() {
+        true => Predicate::False,
+        false => domain_predicate.intersect(&paired),
+    };
+    let mut outer = outer.select_rows(&positions);
+    outer.map_level_predicates(&mut |depth, pred| pred.with_level_inserted(depth + 1, 1));
+    Tile::grouped(
+        row_starts,
+        *domain,
+        Box::new(paired_beneath(outer, *codomain, &paired, levels - 1)),
+        domain_predicate,
+        deleted,
+    )
+}
+
 /// What a [`Product`] pair holds beside the outer row's value: the key of the row's inner
-/// collection, or the value that collection holds at that key.
+/// collection, or the values that collection holds `depth` levels down, `depth ≥ 1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Paired {
     Key,
-    Value,
+    Value { depth: usize },
 }
 
 /// Each row of one stream paired with every key of its group in another, or with every value
@@ -1723,9 +1775,11 @@ pub enum Paired {
 /// keys come from the tile.
 ///
 /// The output tiling is the outer's levels with the inner domain put beneath the rows, over
-/// `{_0: outer value, _1: inner key}`, or the inner value in `_1` for [`Paired::Value`]. A row is complete as soon as both sides call it
-/// complete, and a row whose group is still arriving is paired with what it holds and left
-/// open. A pair is complete where the inner side calls its key complete under the row.
+/// `{_0: outer value, _1: inner key}`, or the inner value in `_1` for [`Paired::Value`]. At depth
+/// `𝑛` the inner collection's further `𝑛 − 1` levels stand beneath the paired one, and the pairs
+/// beneath the deepest. A row is complete as soon as both sides call it complete, and a row whose
+/// group is still arriving is paired with what it holds and left open. A pair is complete where the
+/// inner side calls its key complete under the row.
 ///
 /// A collection every row reads, a correlated inner comprehension's inner source, reaches
 /// this as one copy per row: `const` lifts it beside each row (`MapResultToConst`), which
@@ -1791,13 +1845,22 @@ impl Product {
     /// comprehension (`src/ccl/planning/correlated.rs`). The output keeps the collection's
     /// keys as the paired level, so each row's result is a collection over its own
     /// collection's domain.
+    ///
+    /// At `depth` greater than one, each row's collection is a collection of collections, and
+    /// the row pairs with the values `depth` levels down, every level kept
+    /// ([`Builtin::StrengthOver`](crate::ccl::Builtin::StrengthOver) at that depth).
     pub fn per_row_values_at(
         outer: Arc<dyn TileOperator>,
         inner: Arc<dyn TileOperator>,
         paired: CurryLevel,
+        depth: usize,
     ) -> Self {
+        assert!(
+            depth >= 1,
+            "a strength pairs the values at least one level down"
+        );
         let row_domain = Self::per_row_domain(&*inner, paired);
-        Self::build(outer, inner, paired, row_domain, Paired::Value)
+        Self::build(outer, inner, paired, row_domain, Paired::Value { depth })
     }
 
     fn build(
@@ -1813,16 +1876,15 @@ impl Product {
             "Product pairs the rows of a collection, got {outer_tiling:?} at {paired}"
         );
         let element = outer_tiling.values_at(paired).clone();
-        let second_tiling = match second {
-            Paired::Key => Tiling::cells(row_domain.clone()),
-            Paired::Value => {
+        let pair = match second {
+            Paired::Key => Tiling::tuple(&[element, Tiling::cells(row_domain.clone())]),
+            Paired::Value { depth } => {
                 let Tiling::DataFunction { codomain, .. } = inner.tiling().values_at(paired) else {
                     unreachable!("a per-row inner side holds a collection per row")
                 };
-                (**codomain).clone()
+                paired_tiling_beneath(element, codomain, depth - 1)
             }
         };
-        let pair = Tiling::tuple(&[element, second_tiling]);
         let tiling = level_beneath(outer_tiling, paired.index() - 1, row_domain, pair);
         Self {
             base: OperatorBase::new(tiling),
@@ -1831,6 +1893,21 @@ impl Product {
             paired,
             second,
         }
+    }
+}
+
+/// The tiling of [`paired_beneath`]: `values` with each value `levels` levels down paired with
+/// `element`.
+fn paired_tiling_beneath(element: Tiling, values: &Tiling, levels: usize) -> Tiling {
+    if levels == 0 {
+        return Tiling::tuple(&[element, values.clone()]);
+    }
+    let Tiling::DataFunction { domain, codomain } = values else {
+        panic!("a strength over a nested collection reads a collection per key, got {values}")
+    };
+    Tiling::DataFunction {
+        domain: domain.clone(),
+        codomain: Box::new(paired_tiling_beneath(element, codomain, levels - 1)),
     }
 }
 
@@ -1868,7 +1945,9 @@ impl TileOperator for Product {
         }
         match self.second {
             Paired::Key => Some(vec![TilePathStep::Codomain; self.paired.index()]),
-            Paired::Value => self.inner.result_correlation(),
+            Paired::Value { depth: 1 } => self.inner.result_correlation(),
+            // A value deeper down is not the inner side's result at the paired level.
+            Paired::Value { .. } => None,
         }
     }
 
@@ -2038,8 +2117,9 @@ impl TileProducer for ProductProducer {
     /// A row releases to both sides: each holds that row's own contribution.
     ///
     /// The outer side shares the output's levels down to the rows, and the inner side one
-    /// further, down to the keys paired with them, so a release of some of a row's pairs
-    /// reaches the inner side's keys and leaves the outer row standing.
+    /// further, down to the keys paired with them, or `depth` further for values paired `depth`
+    /// levels down, so a release of some of a row's pairs reaches the inner side's keys and
+    /// leaves the outer row standing.
     fn release_impl(&self, obsolete_guard: TileGuard) {
         match obsolete_guard {
             g if g.is_universal() => {
@@ -2059,9 +2139,13 @@ impl TileProducer for ProductProducer {
                     self.outer.tiling(),
                 );
 
+                let beneath = match self.second {
+                    Paired::Key => 1,
+                    Paired::Value { depth } => depth,
+                };
                 let inner = crate::interpreter::tiling::through_shared_levels(
                     g,
-                    shared + 1,
+                    shared + beneath,
                     self.inner.tiling(),
                 );
                 self.outer.release(outer);
@@ -2261,7 +2345,7 @@ mod correlation_tests {
     #[test]
     fn a_pair_of_values_states_its_second_field_as_the_inner_values() {
         let product =
-            Product::per_row_values_at(rows(), positions_beneath_rows(), CurryLevel::new(1));
+            Product::per_row_values_at(rows(), positions_beneath_rows(), CurryLevel::new(1), 1);
         assert_eq!(
             product.field_correlation("_1"),
             Some(vec![TilePathStep::Codomain])
@@ -3951,6 +4035,7 @@ mod tests {
             Arc::new(Constant::collection(outer, outer_tiling)),
             Arc::new(Constant::collection(inner, inner_tiling)),
             CurryLevel::new(1),
+            1,
         ));
         let out_tiling = product.tiling().clone();
         let mut cx = SubscribeContext::new();
@@ -3987,6 +4072,97 @@ mod tests {
         assert_eq!(
             fields[&tuple_field(1)],
             Tile::Scalar(ColumnValue::Ints(vec![7, 8, 9, 10, 11]))
+        );
+    }
+
+    /// At depth two each row pairs with every value of every collection its own collection holds,
+    /// and both inner levels keep their keys.
+    #[test]
+    fn product_per_row_values_at_depth_two_pairs_each_row_beneath_two_levels() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let int = || Extent::Base(BaseType::Int);
+        let outer = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 200]))),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let outer_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
+        // Row 0 holds `[0 ↦ [7, 8], 1 ↦ [9]]`, row 1 holds `[0 ↦ [10, 11, 12]]`.
+        let inner = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::grouped(
+                vec![0, 2],
+                Tile::from_uints(vec![0, 1, 0]),
+                Box::new(Tile::grouped(
+                    vec![0, 2, 3],
+                    Tile::from_uints(vec![0, 1, 0, 0, 1, 2]),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8, 9, 10, 11, 12]))),
+                    Predicate::True,
+                    BitSet::new(),
+                )),
+                Predicate::True,
+                BitSet::new(),
+            )),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let inner_tiling = Tiling::data_function(
+            uint(),
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int()))),
+        );
+        let product = Arc::new(Product::per_row_values_at(
+            Arc::new(Constant::collection(outer, outer_tiling)),
+            Arc::new(Constant::collection(inner, inner_tiling)),
+            CurryLevel::new(1),
+            2,
+        ));
+        let out_tiling = product.tiling().clone();
+        let mut cx = SubscribeContext::new();
+        let mut producer =
+            product
+                .clone()
+                .subscribe(out_tiling.universal_guard(), Box::new(|| {}), &mut cx);
+        let out = producer.read_in_pipeline(out_tiling.universal_guard());
+        let Tile::DataFunction { codomain, .. } = &out else {
+            panic!("Product tiles as a collection of collections, got {out:?}")
+        };
+        let Tile::DataFunction {
+            row_starts: key_starts,
+            domain: keys,
+            codomain: collections,
+            ..
+        } = codomain.as_ref()
+        else {
+            panic!("the first paired level is a collection")
+        };
+        assert_eq!(key_starts, &vec![0, 2]);
+        assert_eq!(keys.as_ref(), &Tile::from_uints(vec![0, 1, 0]));
+        let Tile::DataFunction {
+            row_starts: position_starts,
+            domain: positions,
+            codomain: pairs,
+            ..
+        } = collections.as_ref()
+        else {
+            panic!("the second paired level is a collection")
+        };
+        assert_eq!(position_starts, &vec![0, 2, 3]);
+        assert_eq!(
+            positions.as_ref(),
+            &Tile::from_uints(vec![0, 1, 0, 0, 1, 2]),
+            "the second level keeps each collection's own keys"
+        );
+        let Tile::Record { fields, .. } = pairs.as_ref() else {
+            panic!("a pair is a record of the row's value and a value two levels down")
+        };
+        assert_eq!(
+            fields[&tuple_field(0)],
+            Tile::Scalar(ColumnValue::Ints(vec![100, 100, 100, 200, 200, 200]))
+        );
+        assert_eq!(
+            fields[&tuple_field(1)],
+            Tile::Scalar(ColumnValue::Ints(vec![7, 8, 9, 10, 11, 12]))
         );
     }
 
@@ -4042,6 +4218,133 @@ mod tests {
             producer.outer.obsolete_guard().is_empty(),
             "the row still has a pair: {:?}",
             producer.outer.obsolete_guard()
+        );
+    }
+
+    /// At depth two a release of one pair names a row, a key and a position, all of which the
+    /// inner side holds, so the release reaches the inner side whole.
+    #[test]
+    fn product_per_row_at_depth_two_releases_one_pair_to_the_inner_side() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let int = || Extent::Base(BaseType::Int);
+        let outer_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
+        let outer = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![100]))),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let inner_tiling = Tiling::data_function(
+            uint(),
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int()))),
+        );
+        let inner = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(vec![0, 1]),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
+                    Predicate::True,
+                    BitSet::new(),
+                )),
+                Predicate::True,
+                BitSet::new(),
+            )),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let out_tiling = outer_tiling.append_level(
+            uint(),
+            Tiling::data_function(
+                uint(),
+                Tiling::tuple(&[Tiling::cells(int()), Tiling::cells(int())]),
+            ),
+        );
+        let mut producer = ProductProducer {
+            base: ProducerBase::unowned(ProductProducer::alloc_id(), &out_tiling),
+            outer: Box::new(TestTileProducer::new(outer, outer_tiling)),
+            inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
+            level: CurryLevel::OUTERMOST,
+            empty_level: out_tiling.empty_at_no_rows(),
+            second: Paired::Value { depth: 2 },
+        };
+        let _ = producer.read_in_pipeline(out_tiling.universal_guard());
+        let first_pair = TileGuard::Function(FunctionGuard::Codomain(Box::new(
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
+                FunctionGuard::Domain(Predicate::qualified(
+                    Predicate::qualified(
+                        Predicate::point(Value::UInt(0)),
+                        Predicate::point(Value::UInt(0)),
+                    ),
+                    Predicate::point(Value::UInt(0)),
+                )),
+            )))),
+        )));
+        producer.release(first_pair.clone());
+        assert_eq!(producer.inner.obsolete_guard(), first_pair);
+        assert!(
+            producer.outer.obsolete_guard().is_empty(),
+            "the row still has a pair: {:?}",
+            producer.outer.obsolete_guard()
+        );
+    }
+
+    /// At depth two the levels beneath the paired one state nothing of a row the outer side has
+    /// not paired: the inner side's statement of row 2's positions would release pairs before
+    /// they exist.
+    #[test]
+    fn product_per_row_at_depth_two_states_only_paired_rows_beneath() {
+        let outer = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![100]))),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let row_two = Predicate::qualified(
+            Predicate::qualified(Predicate::point(Value::UInt(2)), Predicate::True),
+            Predicate::True,
+        );
+        let inner = Tile::data_function(
+            Tile::from_uints(vec![0, 2]),
+            Box::new(Tile::grouped(
+                vec![0, 1],
+                Tile::from_uints(vec![0, 0]),
+                Box::new(Tile::grouped(
+                    vec![0, 1],
+                    Tile::from_uints(vec![0, 0]),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 9]))),
+                    row_two.clone(),
+                    BitSet::new(),
+                )),
+                Predicate::True,
+                BitSet::new(),
+            )),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let out = pair_one_level(&outer, &inner, Paired::Value { depth: 2 });
+        let Tile::DataFunction { codomain, .. } = &out else {
+            panic!("Product tiles as a collection of collections, got {out:?}")
+        };
+        let Tile::DataFunction {
+            codomain: collections,
+            ..
+        } = codomain.as_ref()
+        else {
+            panic!("the paired level is a collection")
+        };
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = collections.as_ref()
+        else {
+            panic!("the level beneath it is a collection")
+        };
+        assert!(
+            domain_predicate.intersect(&row_two).is_false(),
+            "nothing beneath an unpaired row is stated complete: {domain_predicate:?}"
         );
     }
 
