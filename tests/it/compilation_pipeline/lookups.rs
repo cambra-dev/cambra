@@ -106,7 +106,7 @@ xs[int_to_uint(5)]! == 2
 fn a_guard_over_a_field_computed_from_a_checked_lookup() {
     check_scalar(
         indoc! {r#"
-            prices = map(["pen" -> 150])
+            prices = map(["pen": 150])
             os = [(s="pen", q=2), (s="cap", q=1)]
             ys = [(s=o.s, t=prices[o.s].unwrap_or(0) * o.q) for o in os]
             sum([y.t for y in ys if y.t > 0])
@@ -116,16 +116,17 @@ fn a_guard_over_a_field_computed_from_a_checked_lookup() {
 }
 
 /// The comprehension of [`a_guard_over_a_field_computed_from_a_checked_lookup`] as the
-/// program's result. The check after lambda elimination rejects the tree. Once it compiles,
-/// this returns the one positive total, `[300]`, and the `should_panic` comes off.
+/// program's result. Freshening a copied term meets two binding sites for one name, and
+/// panics. Once it compiles, this returns the one positive total, `[300]`, and the
+/// `should_panic` comes off.
 #[test]
 // Pinned on the failure rather than deferred: an `#[ignore]` reports the same green whether
 // the gap closed, regressed, or went away, and nothing runs ignored tests here.
-#[should_panic(expected = "post-lambda-elim produced an invalid tree")]
+#[should_panic(expected = "freshening a copied term requires one binding site for each name")]
 fn a_guard_over_a_field_computed_from_a_checked_lookup_as_the_result() {
     check_collection_tile(
         indoc! {r#"
-            prices = map(["pen" -> 150])
+            prices = map(["pen": 150])
             os = [(s="pen", q=2), (s="cap", q=1)]
             ys = [(s=o.s, t=prices[o.s].unwrap_or(0) * o.q) for o in os]
             [y.t for y in ys if y.t > 0]

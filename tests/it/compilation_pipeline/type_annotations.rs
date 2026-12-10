@@ -1035,27 +1035,22 @@ fn a_result_annotation_its_body_does_not_meet_is_refused() {
 }
 
 /// The program of [`a_result_annotation_its_body_does_not_meet_is_refused`] with the
-/// comprehension as its result. Substitution panics before the mismatch is reported. Once the
-/// program is refused as its neighbour is, the `should_panic` comes off.
+/// comprehension as its result, refused for the same mismatch.
 #[test]
-// Pinned on the failure rather than deferred: an `#[ignore]` reports the same green whether
-// the gap closed, regressed, or went away, and nothing runs ignored tests here.
-#[should_panic(expected = "substitution dropped the type of a replaced occurrence")]
 fn a_result_annotation_its_body_does_not_meet_under_a_collection_result() {
-    let reported = compile_panic(indoc! {r#"
-        def half(p: {Int where _ >= 0}) => Int:
-            p // 2
-        def clamp(t: Int) => {Int where _ >= 0}:
-            if t > 0:
-                t
-            else:
-                0
-        [c for c in [1, 9] if half(clamp(c)) > 0]
-    "#});
-    assert!(
-        reported.contains("Annotation mismatch"),
-        "a pass panicked: {reported}"
-    );
+    check_compile_error(
+        indoc! {r#"
+            def half(p: {Int where _ >= 0}) => Int:
+                p // 2
+            def clamp(t: Int) => {Int where _ >= 0}:
+                if t > 0:
+                    t
+                else:
+                    0
+            [c for c in [1, 9] if half(clamp(c)) > 0]
+        "#},
+        "Annotation mismatch: annotated as {Int where _ >= 0}, but inferred as Int",
+    )
 }
 
 /// A `let` bound to a call carries no refinement to compose with: `//` records no
