@@ -64,9 +64,12 @@ The proposal adds six mechanisms:
   when the order of its calls matters to its callers. `with concurrency::sequential():` creates an
   `InOrder`. `with concurrency::unlimited():` removes it. A concurrent context holds no `InOrder`.
   See [Which functions require `InOrder`](#which-functions-require-inorder).
-- **`await` marks where a program can wait forever.** Where a computation waits for a statement or a
-  value that may never end, for example because it iterates a source that never ends, the program
-  text shows the wait with `await`. A deadline ends a block that may not end. See
+- **`await` makes a wait on something that may not end explicit.** `await 𝑒` waits until `𝑒` has
+  ended and all of its value is available. A computation that causes an effect waits for something
+  that may not end only through an `await`. The `await` goes on the use of a value that may never
+  be available, or on a statement before the use. Where a statement waits for one before it that
+  may not end, the `await` goes on the statement before it. A loop over a source that never ends is
+  such a statement. A deadline stops a block that has not ended by a given time. See
   [Termination](#termination).
 - **An external transaction runs a block of external calls to its end.** The block runs to its end
   across crashes and reloads. It acquires the locks that its calls require. The design is deferred
@@ -127,6 +130,7 @@ Ordering and `Temporal` are independent:
 | A `with txn::begin():` block | it has committed; its body must end ([Which waits are errors](#which-waits-are-errors)) |
 | A call to a function | every effect that it causes has ended; its result need not be available |
 | A loop | every iteration has ended; a loop over an unbounded source may not end ([Termination](#termination)) |
+| A statement that holds `await 𝑒` | also, `𝑒` has ended and every part of its value is available ([Marking what may not end](#marking-what-may-not-end)) |
 
 **[Tentative]** **Only a source whose positions are orderable has a position order.** A
 concatenation `a ++ b` has no position order. A map whose key type is not `Orderable` has none
@@ -142,7 +146,7 @@ world.
 
 **[Decided]**
 
-- **`cambra run` gives a module's top level `concurrent`.**
+- **A module's top level is concurrent.**
 - **A function body starts with `sequential`.**
 - **A function that requires `Concurrency` takes its caller's value in a `with` block.** The
   requirement is always written. It is never inferred. A trait requirement on a type parameter
@@ -157,7 +161,7 @@ world.
 | `with concurrency::sequential():` | `sequential` | a new `InOrder` | nothing |
 | `with concurrency::unlimited():` | `concurrent` | nothing | `InOrder`, `WriteLock(*)`, and writes to `Mut`s declared outside it |
 | `with txn::begin():` | `sequential` | `Transaction` and a new `InOrder` | `RunTransaction` |
-| `with external::begin():` | `sequential` | a new `InOrder`, and the locks its body requires | nothing |
+| `with external::begin():` | `sequential` | a new `InOrder`, and the locks its body requires | `RunExternalTransaction` |
 | `with 𝑐:`, where the function `requires 𝑐: Concurrency` | the caller's value | nothing | nothing |
 
 - **Every other block takes the `Concurrency` of the block around it, except a `try:` block.** Loop
@@ -175,6 +179,24 @@ def each(xs, f) requires c: Concurrency:
         for x in xs:          # concurrent where the caller is concurrent
             f(x)
 ```
+
+**[Tentative]** **The body of a `with 𝑐:` block must be valid under both values of `𝑐`.** The
+compiler checks it once where `𝑐` is `sequential` and once where `𝑐` is `concurrent`. So the block
+refuses what a concurrent context refuses, even where every caller is sequential:
+
+- an exception that escapes a statement;
+- a requirement for `InOrder`;
+- a write to a `Mut` declared outside the block.
+
+The rules cover a call through a parameter too. So `each`'s parameter `f` takes only a function that
+does not raise, does not write a `Mut` declared outside the block, and does not require `InOrder`.
+The bound is part of `each`'s type, as an `except` on the clause variables of `f`'s type. See
+[Kinds and bounds](chl-spec.md#kinds-and-bounds). A call to `each` that passes a step or a function
+that can raise is an error at the call.
+
+**[Open]** — checking some of these rules at each call instead. A call fixes `𝑐`. A `with 𝑐:` block
+could then call a step through a parameter, or let a parameter's exception escape, at each call
+where `𝑐` is `sequential`. The rule above stays until programs show that it is too restrictive.
 
 **[Decided]** **A `try:` block sets `sequential` for its body and its `except` handlers, and
 supplies a new `InOrder` to them.** The body and the handlers share that `InOrder`. So the
@@ -203,8 +225,8 @@ own `InOrder`, so the steps in one are not ordered with the steps in the other.
 - **`InOrder` is a capability.** `with concurrency::sequential():` supplies a new `InOrder` to its
   body. `with txn::begin():` and `with external::begin():` also supply a new `InOrder` to their
   bodies. A `try:` block supplies a new `InOrder` to its body and its handlers.
-  `with concurrency::unlimited():` removes `InOrder` from its body. `cambra run` supplies no
-  `InOrder` to a module's top level.
+  `with concurrency::unlimited():` removes `InOrder` from its body. A module's top level holds no
+  `InOrder`.
 - **`requires InOrder` marks a function as meant to be called from a sequential context.** It is
   part of the function's contract. The function's author chooses it. Neither `AffectWorld` nor
   `ObserveWorld` implies it.
@@ -358,7 +380,7 @@ a function body starts with `sequential`.
 **[Decided]** These follow from `|`, from the places that give `concurrent`, and from what
 `with concurrency::unlimited():` removes. See [The context model](#the-context-model).
 
-- **A concurrent context holds no `InOrder`.** `cambra run` supplies none to a module's top level.
+- **A concurrent context holds no `InOrder`.** A module's top level holds none.
   `with concurrency::unlimited():` removes it from its body.
 - **`with concurrency::unlimited():` keeps every capability that it does not remove.**
   `Transaction`, `Temporal` and `ReadLock(𝑙)` are examples.
@@ -385,13 +407,12 @@ a function body starts with `sequential`.
   removes the `InOrder`.
 - **A requirement for `InOrder` that reaches a concurrent context is an error.**
 - **Where an `InOrder` holds, `Concurrency` is `sequential`.** Three places give `concurrent`: the
-  top level under `cambra run`, `with concurrency::unlimited():` and `with concurrency::limit(𝑛):`.
+  top level of a module, `with concurrency::unlimited():` and `with concurrency::limit(𝑛):`.
   None of them leaves an `InOrder` in its body. So `requires Concurrency, InOrder` means the same as
-  `requires InOrder`, and an author has no reason to write both. The pair appears when a call sets a
-  clause variable. Take a function that requires `Concurrency` and calls a parameter
-  `f: (𝐴 => 𝐵 requires 𝑅)`. The function requires `Concurrency, 𝑅`. A call that passes a step for
-  `f` sets `𝑅` to `InOrder`. That call runs where `Concurrency` is `sequential`. So the function
-  calls the step in order.
+  `requires InOrder`, and an author has no reason to write both. The pair appears in an inferred
+  signature, where a function that requires `Concurrency` calls a step outside its `with 𝑐:` block.
+  Inside the block, no call requires `InOrder`. See
+  [Where `Concurrency` comes from](#where-concurrency-comes-from).
 - **`InOrder` does not set the order of statements.** A function body is sequential whether or not
   the function requires `InOrder`. An inferred `InOrder` can cause an error at a concurrent context.
   It changes nothing else.
@@ -526,7 +547,8 @@ if enabled and try validate(req):
 **[Tentative]** The `try` marker coexists with the `try:` handler block. See
 [Exceptions](chl-spec.md#exceptions). The token after `try` tells them apart. A `:` opens the block,
 and no expression starts with `:`. Inside the block, a call that can raise is still written with
-`try`. A call in Swift's `do` block works the same way.
+`try`. A call in Swift's `do` block works the same way. `try` before a `with` marks a deadline
+block, from which `Timeout` can leave. See [Deadlines](#deadlines).
 
 #### Exceptions and loop order
 
@@ -684,9 +706,10 @@ body uses the argument. The call orders the argument's effect before its body.
 
 **[Decided]**
 
-- **An event anchors the computations that it triggers.** A request that reaches a source is an
-  event. A startup event is also an event. An event happens before every computation that it
-  anchors. A computation is anchored by zero or more events.
+- **An event anchors the computations that it triggers.** The arrival of an element at a source is
+  an event, such as a request that reaches a server. Program start is not an event, but a source can
+  give an event at each start. An event happens before every computation that it anchors. A
+  computation is anchored by zero or more events.
 - **An external call, a reading and a transaction require `Temporal`.** `Temporal` holds where at
   least one event anchors the computation.
 - **Iterating a collection whose keys are anchored discharges `Temporal`.** A source's stream is
@@ -698,9 +721,9 @@ body uses the argument. The call orders the argument's effect before its body.
 - **"A collection's keys are anchored" and "a function requires `Temporal`" are two properties.**
   [The `Temporal` trait and capability](#the-temporal-trait-and-capability) gives the mechanism for
   each.
-- **No event anchors the top level.** std provides sources of startup events. `sys::started()` gives
-  an event for each start of the run. `sys::version_started()` gives an event for each deployed
-  version. Both names are placeholders.
+- **No event anchors the top level.** std provides two sources of startup events. `sys::start` gives
+  an event at each start of the run. `sys::version_start` gives an event for each deployed version.
+  Both names are placeholders.
 
 #### Temporality propagates
 
@@ -753,6 +776,11 @@ trait Temporal(D)    # at least one event anchors every key of D
 ```
 
 - **A collection `D |=> V` provides time where `Temporal(D)` holds.**
+- **Only a domain's keys are anchored through a type.** `Temporal(𝐷)` covers the parts of `𝐷`, which
+  say which keys a collection over `𝐷` has. Whether an event anchors any other part is not part of a
+  type. A field of a request and an aggregate over a source are examples. The compiler tracks such
+  parts on the program after inlining. At a module's boundary, a signature states them only as lists
+  of parameters. See [How the compiler checks `Temporal`](#how-the-compiler-checks-temporal).
 - **The capability `Temporal` holds where a computation waits for an event.** A computation at a
   temporal position does. `requires Temporal`, with no argument, says that the call must wait for an
   event. See [How the compiler checks `Temporal`](#how-the-compiler-checks-temporal).
@@ -860,9 +888,9 @@ a point in time:
 
 - **Opening a source declares a stream.** The event that produced each element of the stream anchors
   that element.
-- **Binding a sink sends each element of a feed at that element's position.** Each send is anchored
-  through data, so the feed's domain must be temporal. A sink bound to a feed that is fed at the top
-  level is an error.
+- **Binding a sink sends each element of a feed at that element's position.** Each send waits for
+  the part that puts its element's key in the feed's domain. So the feed's domain must be temporal.
+  A sink bound to a feed that is fed at the top level is an error.
 
 The spec gives opening a source `ObserveWorld` and binding a sink `AffectWorld`. These are the same
 effects as a reading and a call. See [7.3 Sources](chl-spec.md#73-sources). **[Open]** — whether
@@ -883,18 +911,22 @@ declarations get a requirement of their own.
   events:
 
 ```python
-for _ in sys::started():
+for _ in sys::start:
     log::info("started")
 ```
 
 #### How temporality propagates
 
-**[Tentative]** Temporality propagates in two ways:
+**[Tentative]** These follow from [Temporality propagates](#temporality-propagates) and from the
+waits under [What a computation uses](#what-a-computation-uses). Temporality propagates only through
+waits.
 
-- **Through control.** In `for r in server::requests:`, the event that produced `r` anchors
-  everything in the body. This includes calls whose arguments do not mention `r`.
-- **Through data.** Suppose a feed is fed in that body and iterated elsewhere. The feed's
-  temporality propagates to its consumer's body too, although the consumer has its own control flow.
+- **An iteration at key `𝑘` waits for the part that says `𝑘` is in the domain.** In
+  `for r in server::requests:`, the arrival of `r` makes that part available. So the event that
+  produced `r` anchors everything in the body, including calls whose arguments do not mention `r`.
+- **A loop over a feed waits for the feed's domain parts in the same way.** `<<` makes each key of
+  the feed available at its position. So the events that anchor those positions anchor the body of
+  a loop over the feed, although that loop is written elsewhere.
 
 ```python
 run std::http(port="8080", method="POST", path="/buy") as server
@@ -953,10 +985,33 @@ those parts available anchor the aggregate, and a call that uses the aggregate r
 
 **[Tentative]**
 
-- **A collection is bounded when the compiler knows that it ends.** A collection is unbounded when
-  it may stay open for as long as the program runs.
+```python
+trait Bounded(D)    # every part of D becomes available
+```
+
+- **A collection `D |=> V` is bounded where `Bounded(D)` holds.** A collection is unbounded where
+  `Bounded(D)` does not hold. It may stay open for as long as the program runs.
+- **The compiler derives `Bounded(𝐷)` from the structure of `𝐷`, by the table below.** It derives
+  `Temporal(𝐷)` in the same way. See
+  [The `Temporal` trait and capability](#the-temporal-trait-and-capability). No program declares an
+  instance. std declares one for each source whose stream ends. A signature writes `Bounded(𝐷)` only
+  as a requirement on a domain parameter.
+- **The compiler does not tell a domain that never ends from one that may end.** Both are unbounded.
 - **A limit on the number of elements does not make a collection bounded.** An input limited to one
   element can stay silent forever.
+- **A refinement of an unbounded domain is unbounded.** A filter does not show which keys can still
+  arrive. See
+  [When a group in an unbounded collection ends](#when-a-group-in-an-unbounded-collection-ends).
+
+| Domain | `Bounded` |
+| --- | --- |
+| A source's domain | Where std declares it. A server's requests and standard input are not bounded |
+| A domain that its type fixes, such as `()` or the range of a literal list | Yes |
+| A position extension or product `(𝑃, 𝐷)` | If both sides are bounded |
+| A sum, such as a concatenation's domain or a feed's domain over its sites' positions | If every summand is bounded |
+| A refinement `{𝐷 \| 𝑝}` | If `𝐷` is bounded |
+| A group-by's domain, the group keys present in its input | If the input's domain is bounded |
+
 - **Whether a membership test on an unbounded collection can be true before the collection ends is
   open.** See [What a computation waits for](#what-a-computation-waits-for).
   [Membership expressions](chl-spec.md#membership-expressions-decided) answers `true` at the first
@@ -973,8 +1028,8 @@ those parts available anchor the aggregate, and a call that uses the aggregate r
 - **`await_final(x)` may not end where a writer of `x` may not end.**
 - **A call may not end when its function's body may not end.**
 - **An external call with no timeout may not end.** Its reply can fail to arrive. An ergonomic API
-  sets a timeout itself, so its calls end and need no `await`. An API that causes `Hang` is a
-  low-level building block that leaves the timeout to its caller.
+  sets a timeout itself, so its calls end and need no `await`. An API that causes `NonTermination`
+  is a low-level building block that leaves the timeout to its caller.
 - **A block may not end when it holds a loop, call, lookup or membership test that may not end.**
   The body of a loop is a block. So a loop over a bounded collection may not end for the same
   reason.
@@ -983,34 +1038,58 @@ those parts available anchor the aggregate, and a call that uses the aggregate r
 
 #### Marking what may not end
 
-**[Tentative]**
+**[Tentative]** `await` makes a wait on something that may not end explicit. The mark goes where the
+wait happens, not on the computation that may not end. In the same way, `try` marks a place where
+control can leave. See [Marking a call that can raise](#marking-a-call-that-can-raise).
 
-- **A wait on a loop, call, lookup or membership test that may not end is written with `await`.**
-  [Waits](#waits) lists the two kinds of wait. The `await` goes on the loop, call, lookup or
-  membership test. A loop is written `await for`. A call is written `await f(x)`. A lookup is
-  written `await 𝑐[𝑘]`. A membership test is written `await 𝑘 in 𝑐`.
-- **A wait on a block is a wait on each computation in the block.** Where one of them may not end,
-  it is written with `await`. The block is not marked. A loop over a bounded collection is not
-  marked either. A deadline block is no exception: the deadline ends the block, and the wait inside
-  it is still marked. See [Deadlines](#deadlines).
-- **`await` marks a point where the program can wait forever.** In the same way, `try` marks a point
-  where control can leave. See [Marking a call that can raise](#marking-a-call-that-can-raise).
-- **Each wait is marked once.** A computation that uses the value of an `await` waits too. So does
-  every later statement in a sequential context. Neither is marked again.
-- **A function whose body may not end causes `Hang`.** `Hang` is an effect. The compiler infers it
-  like every effect. The body need not hold an `await`. Nothing in the body waits for its last
-  statement, so a last statement that may not end is not marked. A call to the function may not end.
-  So a wait on the call is written `await f(x)`.
-- **Whether a call needs `await` depends only on whether it causes `Hang`.** The callee's signature
-  states `Hang`, so the rule is the same at a module's boundary.
-- **A service's loop over its requests needs no `await`.** The top level under `cambra run` is
-  concurrent, so no statement waits for the loop. A loop nested in it needs no `await` either,
-  unless a computation uses a value that the nested loop makes.
+- **`await 𝑒` waits for all of `𝑒`.** It ends when `𝑒` has ended and every part of `𝑒`'s value is
+  available. Its value is `𝑒`'s value. The statement that holds it ends after it ends. So in a
+  sequential context, the next statement waits for it.
+- **A computation that waits for an `await` is not marked again.** It waits for the `await` by using
+  its value, or as a later statement in a sequential context. The `await` marks that wait. So the
+  rules in this section do not count the value of `await 𝑒` as a value that may never be available.
+- **A computation that causes an effect waits for something that may not end only through an
+  `await`.** [Waits](#waits) lists the two kinds of wait. Each kind has its own place for the
+  `await`.
+- **A wait by juxtaposition is marked on the statement that is waited for.** In `𝑠₁ ; 𝑠₂`, where
+  `𝑠₁` may not end, the `await` goes on the loop, call, lookup or membership test in `𝑠₁` that may
+  not end. A loop is written `await for`. A call is written `await f(x)`. `𝑠₂` is the next
+  statement, so the mark is next to the wait.
+- **A wait by data dependence is marked at the use or before it.** Where a computation that causes
+  an effect uses a value that may never be available, the use is written with `await`, as in
+  `reply(r, await total)`. A statement before the use can await the value instead, as in
+  `t = await total` followed by `reply(r, t)`. The value can be any expression, such as
+  `await sum(deposits)`, `await 𝑐[𝑘]` or `await 𝑘 in 𝑐`. The computation is a call that causes an
+  effect, a write, or an `if`, `match`, `and` or `or` whose path holds one of them. `NonTermination`
+  does not count as an effect for this rule.
+- **A pure computation that uses a value that may never be available need not be marked.** Its own
+  value may never be available either. So `t = total + 1` needs no mark, and a later
+  `reply(r, await t)` marks the wait.
+- **A wait on a block is a wait on each computation in the block.** The `await` goes on the loop,
+  call, lookup or membership test in the block that may not end. The block is not marked. A loop
+  over a bounded collection is not marked either. A deadline block is no exception: the deadline
+  ends the block, and the wait inside it is still marked. See [Deadlines](#deadlines).
+- **A function whose body may not end causes `NonTermination`.** `NonTermination` is an effect. The
+  compiler infers it like every effect. The body need not hold an `await`. Nothing in the body
+  waits for its last statement, so a last statement that may not end is not marked.
+- **A call to a function that causes `NonTermination` may not end, and each of its results may
+  never be available.** So a later statement in a sequential context marks the call, as
+  `await f(x)`. A computation that causes an effect and uses a result marks the use.
+- **Whether a call or a use of its result needs `await` depends only on whether the call causes
+  `NonTermination`.** The callee's signature states `NonTermination`, so the rule is the same at a
+  module's boundary.
+- **A service's loop over its requests needs no `await`.** A module's top level is concurrent, so no
+  statement waits for the loop. A loop nested in it needs no `await` either. A computation that
+  causes an effect and uses a value that the nested loop makes marks that use.
+- **In a `with 𝑐:` block, a wait under either value of `𝑐` is marked.** The block must be valid
+  under both values. See [Where `Concurrency` comes from](#where-concurrency-comes-from). So a
+  statement that may not end and is followed by another statement is written with `await`, though
+  nothing waits for it where `𝑐` is `concurrent`.
 - **A written signature can promise that every call ends.** `causes only` and `causes nothing` bound
   the effects that the body may add. See
   [Writing requirements and effects](chl-spec.md#writing-requirements-and-effects). A signature
-  whose bound leaves out `Hang` promises that every call ends. A request handler can promise a reply
-  this way.
+  whose bound leaves out `NonTermination` promises that every call ends. A request handler can
+  promise a reply this way.
 
 ```python
 def deploy(build):
@@ -1019,7 +1098,7 @@ def deploy(build):
     traffic::shift(build)
 ```
 
-`deploy`'s body may not end, so `deploy` causes `Hang`. A wait on a call to it is written
+`deploy`'s body may not end, so `deploy` causes `NonTermination`. A wait on a call to it is written
 `await deploy(build)`.
 
 A function can wait for the end of standard input and then print a total:
@@ -1042,7 +1121,7 @@ def serve(requests):
         handle(req)
 ```
 
-`serve` causes `Hang`. A call to it at the top level under `cambra run` needs no `await`.
+`serve` causes `NonTermination`. A call to it at a module's top level needs no `await`.
 
 A wait between iterations puts the `await` inside the loop body:
 
@@ -1061,44 +1140,59 @@ inner loop. The outer loop iterates a bounded list, so it is not marked.
 
 **[Tentative]**
 
-- **A deadline discharges `Hang`.** `with deadline(𝑡):` runs its block until the block ends or until
-  the time `𝑡`. If the block has not ended at `𝑡`, the block stops and raises `Timeout`. The block
-  ends either way, so it does not cause `Hang`. The spelling `with deadline(𝑡):` and the name
-  `Timeout` are placeholders.
-- **`await` is still written inside a deadline.** A wait inside the block may still not end. The
-  deadline ends the block, not the wait. In the same way, a call that can raise is still written
-  with `try` inside a `try:` block. See
-  [Marking a call that can raise](#marking-a-call-that-can-raise).
-- **Without a deadline, `Hang` reaches every caller.** A call that may not end makes the body that
-  holds it one that may not end. So `Hang` passes from each function to its callers until a deadline
-  discharges it. Nothing waits for a module's top level, so `Hang` needs no deadline there.
-- **A function whose signature leaves out `Hang` puts each computation that may not end under a
-  deadline.** A request handler that promises a reply does this for each call to a low-level API.
+- **A deadline discharges `NonTermination`.** `try with deadline(𝑡):` runs its block until the block
+  ends or until the time `𝑡`. If the block has not ended at `𝑡`, the block stops and raises
+  `Timeout`. The block ends either way, so it does not cause `NonTermination`. The names `deadline`
+  and `Timeout` are placeholders.
+- **`try` marks the block as a place where control can leave.** `Timeout` can leave from any point
+  in the block, and the block is not a call. So `try` goes on the block, as it goes on a call that
+  can raise. See [Marking a call that can raise](#marking-a-call-that-can-raise).
+- **A deadline stops its block at any point.** It stops every computation in the block that has not
+  ended, including the computations in the functions that the block calls. So a function called in
+  the block can stop between two of its statements, though nothing in the function marks that
+  point. A handler of the `Timeout` sees the writes that the block made before it stopped.
+- **A deadline does not stop an external transaction.** Where the block has started an external
+  transaction, the deadline waits for that transaction to end and then stops the block. The body of
+  an external transaction cannot fail to end, so the wait ends. See
+  [Which waits are errors](#which-waits-are-errors). Calls to the world that must all run once one
+  of them runs go in an external transaction.
+- **A transaction that has not committed at the deadline does not commit.** The deadline stops it
+  like any other computation in the block.
+- **`await` is still written inside a deadline.** The mark shows where the block can wait until the
+  deadline. In the same way, a call that can raise is still written with `try` inside a `try:`
+  block.
+- **Without a deadline, `NonTermination` reaches every caller.** A call that may not end makes the
+  body that holds it one that may not end. So `NonTermination` passes from each function to its
+  callers until a deadline discharges it. Nothing waits for a module's top level, so
+  `NonTermination` needs no deadline there.
+- **A function whose signature leaves out `NonTermination` puts each computation that may not end
+  under a deadline.** A request handler that promises a reply does this for each call to a low-level
+  API.
 
 ```python
 def deploy(build):
     cluster::start(build)
-    with deadline(minutes(10)):      # raises Timeout after 10 minutes
+    try with deadline(minutes(10)):  # raises Timeout after 10 minutes
         await check_ready(build)     # still marked inside the deadline
     traffic::shift(build)
 ```
 
-This `deploy` gives up after 10 minutes. It does not cause `Hang`. It causes `Raise(Timeout)`, so a
-call to it is written `try deploy(build)`. The name `minutes` is a placeholder.
-
-**[Open]** — how the program text shows where `Timeout` leaves a deadline block. `try` marks a call
-that can raise, and the block is not a call. The timeout can take effect wherever the block waits
-for something that has not ended. That includes a statement that is not marked, such as a last
-statement that nothing waits for.
+This `deploy` gives up after 10 minutes. It does not cause `NonTermination`. It causes
+`Raise(Timeout)`, so a call to it is written `try deploy(build)`. The name `minutes` is a
+placeholder.
 
 #### Which waits are errors
 
 **[Tentative]**
 
-- **A missing `await` is an error.** Report the loop, call, lookup or membership test, why it may
-  not end, and the computation that waits for it. At `sum(deposits)` in a balance reply, report "The
-  reply uses this sum. The sum needs all deposits, and the deposit endpoint can stay open. Write
-  `await` to wait for its end."
+- **A missing `await` is an error.** Report the use or the statement that waits, what it waits for,
+  and why that may not end. At `total` in `reply(r, total)`, report "The reply uses `total`, which
+  may never be available. `total` sums `deposits`, and the deposit endpoint can stay open. Write
+  `await total` to wait for it."
+- **An `await` that marks no wait is an error.** `await 𝑒` marks no wait where `𝑒` always ends and
+  every part of its value always becomes available. It marks no wait either where `𝑒` waits only
+  for other `await`s, as in `await t` after `t = await total`. Report that the `await` waits for
+  nothing that may not end.
 - **A wait that can never end is an error.** A computation that waits for itself can never end. This
   holds even over a finite source. For example, suppose `a` is a cell and `b` is seeded with
   `await_final(a)`. If a writer of `a` needs `b`, the write waits for itself. Report the dependency
@@ -1111,17 +1205,30 @@ statement that nothing waits for.
   end would never commit. An external transaction holds its locks until its body ends, so a body
   that may not end would hold them forever. Report the loop, call, lookup or membership test that
   may not end, and the `with` block. Each loop, call, lookup or membership test in the body that may
-  not end goes under a deadline inside the body. See [Deadlines](#deadlines). The transaction can
-  still wait for a value from outside its body. It waits like any computation that uses a value, and
-  the wait is marked outside the body.
+  not end goes under a deadline inside the body. See [Deadlines](#deadlines).
+- **A value from outside a transaction's body that may never be available is awaited before the
+  transaction.** The body uses the value of the `await`, as in `t = await total` followed by a
+  transaction whose body uses `t`. An `await` in the body on a value from outside the body is an
+  error. This holds for both kinds of transaction. Report the `await`, and the place before the
+  transaction where it goes.
+- **A transaction starts after every value that it uses from outside its body is available.** So
+  the body does not wait for such a value. An external transaction does not hold its locks while it
+  waits for one.
 
 **[Open]** — how a generic function states that its call may not end only for some arguments.
-`sum(xs)` waits for every part of `xs`, so it may not end only where `xs` is unbounded.
-[How the compiler checks `Temporal`](#how-the-compiler-checks-temporal) names such parameters for
-anchoring, as in `requires Temporal(y)`. One form is a requirement `requires Completes(xs)`. A call
-whose argument is bounded satisfies it. A call written with `await` discharges it, and so does a
-call that nothing waits for. The requirement could first be inferred. It would gain a spelling if
-callers need to state it in a public contract.
+`sum(xs)` waits for every part of `xs`, so it may not end only where `xs` is unbounded. One form is
+the requirement `Bounded(𝐷)` on the domain parameter, as in
+`def sum(D, xs: D |=> Int) -> Int requires Bounded(D)`. A call whose argument's domain is bounded
+satisfies it. A use of the call's result written with `await` discharges it, and so does a call
+whose result no computation that causes an effect uses. The requirement could first be inferred. It
+would gain a spelling if callers need to state it in a public contract.
+
+**[Open]** — whether a signature states which results of a call may never be available.
+`NonTermination` on a call makes every result of the call one that may never be available. A result
+can be available before the body ends, where it does not use the computation that may not end. A
+signature could state this for each result, as a module's boundary states the other anchored parts
+through lists of parameters. See
+[The `Temporal` trait and capability](#the-temporal-trait-and-capability).
 
 **[Open]** — whether `await_final(x)` becomes `await final(x)`. `await_final(x)` may not end, so
 under the rules above a wait on it would be written with `await`. `final(x)` would be a call that
@@ -1137,19 +1244,22 @@ may not end where a writer of `x` may not end.
 - **A per-request reply that reads `total` after the credit loop waits for the end of the credit
   loop.** This holds even when the replying loop iterates the same requests. The reply uses the
   `total` that the credit loop makes, and the credit loop iterates an unbounded source. So the
-  credit loop is written `await for`. No reply is sent before the requests end.
+  reply's use is written `await total`. No reply is sent before the requests end. Where a sequential
+  context puts the replying loop after the credit loop, the credit loop is written `await for`
+  instead, and the use is not marked again.
 - **A reply from inside the credit loop can use the running total.** It waits for nothing that may
   not end.
 - **A transaction can read a cell's snapshot while writers of the cell are live.** The snapshot
   waits for nothing that may not end.
 - **A consumer of a whole live collection waits for its end.** A sum in a balance reply waits for
-  every deposit. So the sum is written `await sum(deposits)`. Whether a filtered sum can end earlier
-  is open. See
+  every deposit. So the reply's use of the sum is written `await sum(deposits)`. Whether a filtered
+  sum can end earlier is open. See
   [When a group in an unbounded collection ends](#when-a-group-in-an-unbounded-collection-ends).
 - **A transaction that stores a whole collection consumes the collection's final value.** It waits
-  for the end of the collection, like any other consumer of the final value. The wait cannot be in
-  the transaction body, because the body must end. Where the collection may not end, a computation
-  outside the body takes its final value with `await`, and the body uses that value.
+  for the end of the collection, like any other consumer of the final value. The aggregate cannot be
+  in the transaction body, because the body must end. Where the collection may not end, the program
+  awaits the aggregate before the transaction, and the body uses the value of the `await`. See
+  [Which waits are errors](#which-waits-are-errors).
 
 #### Two loops writing the same variable
 
@@ -1163,11 +1273,14 @@ with concurrency::sequential():
     total := 0
     await for req in requests:    # requests may not end
         total += req.credit
-    for req in requests:          # starts after the first loop ends
+    for req in requests:          # starts after the first loop ends, and may not end
         total -= req.debit
 ```
 
-At the top level under `cambra run`, the second loop needs no `await`. Nothing waits for it.
+The second loop may not end either, because it iterates an unbounded collection. The compiler does
+not use the end of the first loop to show that the second one ends. The second loop is the last
+statement of the block. Where the block is at a module's top level, nothing waits for the block, so
+the second loop is not marked.
 
 Without the first `await`, report at the first loop: "This loop iterates `requests`, which can stay
 open. The loop after it waits for this loop to end. Write `await for` to wait." Add a secondary
@@ -1189,7 +1302,11 @@ loop.
 
 **[Open]** — part of the open question on early termination under
 [What a computation waits for](#what-a-computation-waits-for). The inference below ends a sum before
-its input ends, so a type would have to make it explicit.
+its input ends, so a type would have to make it explicit. It needs a property of a source's domain
+beyond `Bounded(𝐷)`: a **progress dimension**, a component of the keys along which the source
+reports how far it has finished, such as the receipt day below. A refinement that bounds that
+component ends once the source reports progress past the bound. Whether a source can declare a
+progress dimension is open.
 
 **[Tentative]** With such a type, the compiler infers from filters which inputs can contribute to a
 requested group. This includes filters inside a helper. The inference applies the membership rule
@@ -1216,7 +1333,7 @@ At that point, an empty group sums to zero. Grouping by `(account, day)` gives e
 the same condition for its end, while new groups can still appear.
 
 An importer can leave receipt day 6 open indefinitely. So the day-4 total may not end, and
-`daily_total` causes `Hang`. A caller that uses the total writes
+`daily_total` causes `NonTermination`. A caller that uses the total marks the use, as in
 `await daily_total(batches, account, 4)`. The inference does not remove the effect. It lets the
 total end before the whole collection ends. Suppose a caller's signature promises a reply, and the
 checker cannot show that the adjustments importer progresses. The checker then reports "This day-4
@@ -1245,6 +1362,10 @@ deferred until reloads need them.
 - **`with external::begin():` acquires its locks automatically.** It infers the locks that its body
   requires, as a transaction infers its footprint. It acquires all of them, in a fixed order, before
   the block starts. It holds them until the block ends.
+- **An external transaction does not nest.** `with external::begin():` removes
+  `RunExternalTransaction` from its body, as `with txn::begin():` removes `RunTransaction`. So a
+  body that opens another external transaction, directly or through a call, is an error. The name
+  `RunExternalTransaction` is a placeholder.
 - **Readers share, and writers exclude.** Blocks that hold `ReadLock(𝑙)` run at the same time. A
   block that holds `WriteLock(𝑙)` excludes every other block that holds either capability for `𝑙`.
   For this reason, `with concurrency::unlimited():` keeps `ReadLock(𝑙)` in its body and removes
@@ -1254,12 +1375,23 @@ The working name is external transaction. The working spelling is `with external
 document avoids the name "critical section", because it means a mutex to some readers and
 uninterruptible code to others.
 
+**[Open]** — nesting external transactions. A nested block acquires its locks after the enclosing
+block has acquired its own, so the fixed order no longer holds, and the blocks can deadlock. Two
+designs allow nesting without deadlock:
+
+- **Nested locking.** The outer block acquires, before it starts, every lock that the blocks nested
+  in it require. A nested block takes its locks from the outer block, and it excludes only the other
+  blocks nested in the same block.
+- **Ordered acquisition.** A nested block acquires only locks that come after every lock that the
+  blocks around it hold, in the fixed order. The check needs the order where the program is
+  checked. It does not cover a lock whose path holds a key known only at run time.
+
 **[Open]** — how a program declares a lock. Also, whether a resource outside the program can back a
 lock. A lock file that another tool checks is such a resource.
 
-**[Open]** — how the body of an external transaction handles a failure. The direction is that the
-body causes neither `Raise` nor `Hang`. It catches every exception that it can raise, and a deadline
-bounds each wait in it that may not end.
+**[Open]** — how the body of an external transaction handles an exception. The direction is that the
+body causes no `Raise`, so it catches every exception that it can raise. The body already cannot
+fail to end. See [Which waits are errors](#which-waits-are-errors).
 
 ### Consequences of the external transaction model
 
@@ -1267,9 +1399,10 @@ These follow from the rules under [The external transaction model](#the-external
 
 - **An external transaction is not a `with txn::begin():` transaction.** It is neither retried nor
   rolled back.
-- **An external transaction is the unit that a reload does not split.**
-- **Acquiring its locks cannot deadlock.** The block acquires every lock first, in a fixed order.
-  This is conservative two-phase locking.
+- **An external transaction is the unit that neither a reload nor a deadline splits.** See
+  [Deadlines](#deadlines).
+- **Acquiring its locks cannot deadlock.** The block acquires every lock first, in a fixed order,
+  and no block nests in another. This is conservative two-phase locking.
 - **A block whose body requires no lock excludes no other block.** So concurrency is unchanged. Each
   iteration of a loop runs its own block.
 
@@ -1307,20 +1440,23 @@ is lost.
 - [Exceptions](chl-spec.md#exceptions): a call that can raise is written with `try`. An exception
   causes no order. A `try:` block sets `sequential` for its body and its handlers, and supplies a
   new `InOrder` to them. No exception escapes a statement in a concurrent context, so `Raise` is
-  used only in a sequential context, which orders it.
-- [6.9 Capabilities](chl-spec.md#69-capabilities): the table of effects gains `Hang`, which a
-  computation that may not end causes. The grammar for `effect` gains `"Hang"`. The tables of
-  capabilities gain `Concurrency`, `InOrder`, `Temporal`, `WriteLock(𝑙)` and `ReadLock(𝑙)`, and the
-  requirement grammar gains `Temporal(𝑦₁, …, 𝑦ₙ)`. A requirement can name `Concurrency`, as in
-  `requires 𝑐: Concurrency`, and `with 𝑐:` sets the named value for a block.
+  used only in a sequential context, which orders it. `try` before a deadline block marks the block,
+  from which `Timeout` can leave.
+- [6.9 Capabilities](chl-spec.md#69-capabilities): the table of effects gains `NonTermination`,
+  which a computation that may not end causes, and `RunExternalTransaction`, which an external
+  transaction causes. The grammar for `effect` gains `"NonTermination"` and
+  `"RunExternalTransaction"`. The tables of capabilities gain `Concurrency`, `InOrder`, `Temporal`,
+  `WriteLock(𝑙)` and `ReadLock(𝑙)`, and the requirement grammar gains `Temporal(𝑦₁, …, 𝑦ₙ)`. A
+  requirement can name `Concurrency`, as in `requires 𝑐: Concurrency`, and `with 𝑐:` sets the named
+  value for a block.
   [Discharging requirements and effects](chl-spec.md#discharging-requirements-and-effects) gains
-  `with deadline(𝑡):`, which discharges `Hang`. See [Termination](#termination).
+  `try with deadline(𝑡):`, which discharges `NonTermination`. See [Termination](#termination).
 - [8.2 Transactions](chl-spec.md#82-transactions-with-begin): `with begin():` is spelled
   `with txn::begin():`. It sets `sequential` for its body, supplies a new `InOrder` to its body, and
   requires `Temporal`. Its body may hold `with concurrency::sequential():`,
-  `with concurrency::unlimited():`, `with concurrency::limit(𝑛):` and `with deadline(𝑡):` blocks.
-  The rule against a nested `with` does not cover them. Every `with begin():` in the spec, the
-  design docs and the programs becomes `with txn::begin():`.
+  `with concurrency::unlimited():`, `with concurrency::limit(𝑛):` and `try with deadline(𝑡):`
+  blocks. The rule against a nested `with` does not cover them. Every `with begin():` in the spec,
+  the design docs and the programs becomes `with txn::begin():`.
 - [Surface language](../src/ccl/design/mutability.md#surface-language) in the mutability design: its
   design commitment says that transactional mutability is unordered. Under this document, two
   transactions juxtaposed in a sequential context commit in written order.
@@ -1331,8 +1467,8 @@ is lost.
   is known to be `None`.
 - [4.6 `for` — iteration](chl-spec.md#46-for--iteration) and
   [8.1 Mutation is explicit: the `:=` operator](chl-spec.md#81-mutation-is-explicit-the--operator):
-  under `cambra run`, a module's top level is concurrent, so it cannot declare a `Mut`. The
-  top-level accumulator examples move into a function.
+  a module's top level is concurrent, so it cannot declare a `Mut`. The top-level accumulator
+  examples move into a function.
 - [Writing requirements and effects](chl-spec.md#writing-requirements-and-effects): a trait
   requirement on a type parameter is always written, except `Temporal(𝐷)`, which the compiler
   infers.
@@ -1350,8 +1486,9 @@ is lost.
    [Which functions require `InOrder`](#which-functions-require-inorder) is the starting point.
 3. **How signatures show temporality and waits.** The spelling of the list of parameters that anchor
    a function's result. Whether the lists that state temporality also state where a call may not
-   end, as `sum(xs)` may not end only where `xs` is unbounded. See
-   [How the compiler checks `Temporal`](#how-the-compiler-checks-temporal).
+   end, as `sum(xs)` may not end only where `xs` is unbounded, or whether `Bounded(𝐷)` on a domain
+   parameter states it. See [How the compiler checks `Temporal`](#how-the-compiler-checks-temporal)
+   and [Which waits are errors](#which-waits-are-errors).
 4. **The name `Temporal`.** Temporal is also the name of a durable-execution product. A reader may
    take `requires Temporal` for an integration with it. "Time-anchored" was also proposed.
 5. **Boxed collections.** `List`, `Collection` and boxed values put their domain in a sum witness.
@@ -1361,17 +1498,18 @@ is lost.
    [Parts of a value](#parts-of-a-value). It has not been checked whether inference keeps a source's
    domain through derived collections. It has also not been checked whether inference tells an
    aggregate from a result over the same domain.
-7. **Deadlines.** The spelling `with deadline(𝑡):` and the name `Timeout`. How the program text
-   shows where `Timeout` leaves a deadline block. Which std APIs set a timeout themselves, and how a
-   caller changes it. What happens to an external call whose deadline passes before its reply
+7. **Deadlines.** The names `deadline` and `Timeout`. Which std APIs set a timeout themselves, and
+   how a caller changes it. What happens to an external call whose deadline passes before its reply
    arrives. How the run saves a timeout, so that a replay after a crash times out at the same point.
    See [Deadlines](#deadlines).
 8. **Limits on concurrent contexts.** Whether a nested concurrent context draws from the enclosing
    limit. Whether a program can take a reading of the available parallelism. See
    [Limits on a concurrent context](#limits-on-a-concurrent-context).
 9. **Waits that may not end.** The limits of early termination, and how the types make them
-   explicit. See [What a computation waits for](#what-a-computation-waits-for). Whether
-   `await_final(x)` becomes `await final(x)`. See
+   explicit. See [What a computation waits for](#what-a-computation-waits-for). Whether a source
+   can declare a progress dimension, so that a refinement of an unbounded domain is bounded. See
+   [When a group in an unbounded collection ends](#when-a-group-in-an-unbounded-collection-ends).
+   Whether `await_final(x)` becomes `await final(x)`. See
    [Marking what may not end](#marking-what-may-not-end).
 
 ## Prior art
@@ -1401,18 +1539,22 @@ is lost.
   in Haskell* draws the same line.
 - **Swift's `try` and `await`.** Swift requires `try` before each call that can throw. It requires
   `await` before each call that can suspend. So the program text marks every point where control can
-  leave a function and every point where it can wait. This document uses `await` only for a wait
-  that may not end.
+  leave a function and every point where it can wait. This document uses `await` only where a
+  computation that causes an effect waits for something that may not end.
 - **Trio's cancel scopes.** `with trio.fail_after(𝑡):` cancels its block at the deadline and raises
-  `TooSlowError`. Calls inside the block are still written with `await`. `with deadline(𝑡):` works
-  the same way.
+  `TooSlowError`. Calls inside the block are still written with `await`. Trio cancels only at a
+  checkpoint, an `await` that can yield. `try with deadline(𝑡):` stops its block at any point
+  outside an external transaction.
+- **Haskell's asynchronous exceptions.** `System.Timeout.timeout` throws an exception to a thread at
+  any point. `uninterruptibleMask` defers it over a region. An external transaction is such a region
+  for a deadline.
 - **Koka's `div` effect.** Koka gives a function that may not terminate the effect `div` in its
-  type, and infers it. `Hang` is the same kind of effect.
+  type, and infers it. `NonTermination` is the same kind of effect.
 - **FRP.** reactive-banana's `reactimate` attaches effects only to an `Event`. A temporal collection
   plays the role of an event.
 - **Clock calculus.** Lustre and Lucid Synchrone type each stream with a clock. The clock propagates
-  through data and through activation. `Temporal` propagates in the same two ways, with a yes or no
-  in place of a clock.
+  through data and through activation. `Temporal` is a yes or no in place of a clock, and it
+  propagates through waits alone. An activation is a wait on the part that puts a key in a domain.
 - **Timely dataflow.** An operator that receives a message at time 𝑡 holds a capability for 𝑡. It
   may emit output at 𝑡 only while it holds that capability.
 - **LVars.** Kuper and Newton (FHPC 2013) give lattice variables whose reads are threshold reads. A

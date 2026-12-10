@@ -5528,14 +5528,15 @@ observable:
 > section. Every context holds a `Concurrency` capability, which is `sequential` or `concurrent`.
 > Statements written one after another run as if in written order where it is `sequential`, with
 > every call to the world in written order, and concurrently where it is `concurrent`. A module's
-> top level is `concurrent`. A function body is `sequential`, unless the function requires
-> `Concurrency` and so takes its caller's. `with concurrency::sequential():` and
-> `with concurrency::unlimited():` set it for their bodies. Data dependencies still order effects,
-> and a sequential context also orders effects that share no data. `with begin():` is spelled
-> `with txn::begin():` and sets `sequential`, so two transactions juxtaposed in a sequential context
-> commit in written order. Program start is no longer an event: an external call, a reading or a
-> transaction requires `Temporal`, which holds only where an event, such as a request reaching a
-> source, anchors the computation.
+> top level is `concurrent`. A function body is `sequential`. A function that requires
+> `Concurrency` takes its caller's value only inside a `with 𝑐:` block.
+> `with concurrency::sequential():` and `with concurrency::unlimited():` set it for their bodies.
+> Data dependencies still order effects, and a sequential context also orders effects that share no
+> data. `with begin():` is spelled `with txn::begin():` and sets `sequential`, so two transactions
+> juxtaposed in a sequential context commit in written order. Program start is not an event, but a
+> source can give an event at each start. An external call, a reading or a transaction requires
+> `Temporal`, which holds only where an event, such as a request reaching a source, anchors the
+> computation.
 
 A mutable program's meaning is an *ordering story* — which effect happens
 before which. CHL states that story as a single principle:
