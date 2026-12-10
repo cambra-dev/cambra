@@ -80,6 +80,13 @@ pub(super) enum WriterPhase {
         guard: TileGuard,
         queued_at: u64,
     },
+    /// The final attempt has settled and waits for its store to publish: the store has not
+    /// acknowledged one of its commits, or it holds a stale item and the store holds commits it
+    /// has not published, past which the item's retry reads. A gated store publishes a commit once
+    /// a durable record holds it ([`CommitProducer::writer_publication`]). The step that set the
+    /// phase waits for that record, publishes, and queues the final attempt again
+    /// ([`WriterPhase::publish_durable`]).
+    AwaitingPublication,
     /// The final attempt has settled and the inner sources and step have closed.
     Draining,
 }
@@ -98,6 +105,9 @@ impl WriterPhase {
     }
 
     /// End the attempt whose step claimed `package`: queue a retry, or complete the request.
+    ///
+    /// Where a durable run gates the store's publication, the step then waits until a durable
+    /// record holds what the store has decided, and publishes it ([`Self::publish_durable`]).
     pub(super) fn step(
         &mut self,
         store: &StoreCell,
@@ -105,18 +115,27 @@ impl WriterPhase {
         dispatcher: &Dispatcher,
         package: WorkPackage,
     ) {
-        #[cfg(test)]
         let pipeline = package.pipeline;
         dispatcher.acknowledge(package);
-        let (done, work) = {
+        let (done, work, unpublished) = {
             let mut store = transaction(store);
             #[cfg(test)]
             if let Some(probe) = &dispatcher.scope_step_probe {
                 probe(pipeline);
             }
-            store.finish_request(self, dispatcher, writer)
+            let (done, work) = store.finish_request(self, dispatcher, writer);
+            (done, work, store.unpublished_through())
         };
         work.queue(dispatcher);
+        if let Some(through) = unpublished {
+            self.publish_durable(
+                store,
+                writer,
+                dispatcher,
+                through,
+                done.is_none().then_some(pipeline),
+            );
+        }
         if self.open() {
             transaction(store)
                 .writer_body(writer)
@@ -125,6 +144,58 @@ impl WriterPhase {
         scope::complete_request(dispatcher, done, |pushes| {
             transaction(store).push_store(pushes)
         });
+    }
+
+    /// Wait until a durable record holds the store's decisions through `through`, which the step's
+    /// borrow read, then publish them and acknowledge them to their writers. A writer whose final
+    /// attempt waits for that publication ([`WriterPhase::AwaitingPublication`]) attempts again.
+    /// The step blocks its worker for the wait. Where the durable run's committer has refused a
+    /// write, nothing publishes, and the run reports the refusal (`DurableRun::failure`).
+    ///
+    /// The store states the publication to its readers outside its cycle through `push`, the
+    /// writer's pipeline, where the step lands no request's pushes there. A draining writer's
+    /// pipeline takes none, and the store's finish pushes what it holds.
+    fn publish_durable(
+        &mut self,
+        store: &StoreCell,
+        writer: usize,
+        dispatcher: &Dispatcher,
+        mut through: crate::interpreter::Position,
+        push: Option<PipelineId>,
+    ) {
+        loop {
+            if store.wait_durable().is_err() {
+                return;
+            }
+            let mut transaction = transaction(store);
+            if transaction.publish_through(through) {
+                transaction.wake_writers();
+                if let Some(pipeline) = push
+                    && !matches!(self, Self::Draining)
+                    && dispatcher.states[pipeline.0].phase.load() == Phase::Running
+                {
+                    let mut pushes = dispatcher.pushes(pipeline);
+                    transaction.push_store(&mut pushes);
+                    drop(transaction);
+                    dispatcher.land(pushes);
+                    transaction = self::transaction(store);
+                }
+            }
+            if let Some(work) = transaction.resume_published(self, dispatcher, writer) {
+                drop(transaction);
+                work.queue(dispatcher);
+                return;
+            }
+            if !matches!(self, Self::AwaitingPublication) {
+                return;
+            }
+            // A peer committed after the borrow read `through`, and the writer's retry reads past
+            // that commit.
+            match transaction.unpublished_through() {
+                Some(next) => through = next,
+                None => return,
+            }
+        }
     }
 
     /// The guard of the open attempt's step package.
@@ -137,7 +208,10 @@ impl WriterPhase {
 
     /// Whether the writer's followers wait on it: a request or a finish is open.
     pub(super) fn open(&self) -> bool {
-        matches!(self, WriterPhase::Attempt { .. } | WriterPhase::Draining)
+        matches!(
+            self,
+            WriterPhase::Attempt { .. } | WriterPhase::AwaitingPublication | WriterPhase::Draining
+        )
     }
 
     pub(super) fn drain(&mut self, body: &Body, dispatcher: &Dispatcher) {
@@ -178,6 +252,34 @@ pub(super) fn transaction(store: &StoreCell) -> TransactionBorrow<'_> {
 }
 
 impl CommitProducer {
+    /// Queue writer `writer`'s final attempt again, where it waited for its store to publish
+    /// ([`WriterPhase::AwaitingPublication`]) and waits for nothing now. Answers the attempt's
+    /// work, or `None` where the writer waits for nothing or still waits.
+    pub(super) fn resume_published(
+        &mut self,
+        phase: &mut WriterPhase,
+        dispatcher: &Dispatcher,
+        writer: usize,
+    ) -> Option<RoundWork> {
+        if !matches!(phase, WriterPhase::AwaitingPublication)
+            || self.writer_publication(writer).must_wait()
+        {
+            return None;
+        }
+        Some(self.start_final_attempt(phase, dispatcher, writer))
+    }
+
+    /// Have every writer offer again the positions it parked on, as a peer's progress does
+    /// ([`TransactionRun::settle`]): the store has published commits, which change what each
+    /// writer's next attempt reads.
+    pub(crate) fn wake_writers(&mut self) {
+        let run = self.run.as_mut().expect("a transaction run is planned");
+        run.progress += 1;
+        for writer in &run.writers {
+            writer.offer_waiting();
+        }
+    }
+
     pub(super) fn writer_body(&self, writer: usize) -> &Body {
         &self
             .run
@@ -281,14 +383,24 @@ impl CommitProducer {
         };
         let caught_up = transaction.settle(writer, queued_at, progressed);
         let Some(package) = request else {
-            // A stale decision keeps its item in flight. Retry it before closing the sources.
-            if self.holds_stale_item(writer) {
+            // A stale decision keeps its item in flight. Retry it before closing the sources, once
+            // the store has published past the commit that made it stale: a retry that reads no
+            // newer frontier waits for publication below.
+            let publication = self.writer_publication(writer);
+            if publication.stale {
+                if !caught_up {
+                    let work =
+                        self.start_writer_attempt(phase, dispatcher, writer, |_| (None, guard));
+                    return (None, work);
+                }
                 assert!(
-                    !caught_up,
+                    publication.pending,
                     "writer {writer}'s final retry made no progress on its stale item"
                 );
-                let work = self.start_writer_attempt(phase, dispatcher, writer, |_| (None, guard));
-                return (None, work);
+            }
+            if publication.must_wait() {
+                *phase = WriterPhase::AwaitingPublication;
+                return (None, RoundWork::default());
             }
             phase.drain(self.writer_body(writer), dispatcher);
             return (None, RoundWork::default());
@@ -296,7 +408,7 @@ impl CommitProducer {
         let waiting = self.unreleased_input(self.writer_input(writer), &guard);
         if waiting.is_empty() {
             debug_assert!(
-                !self.holds_stale_item(writer),
+                self.stale_item(writer).is_none(),
                 "writer {writer}'s request completes with no stale decision in flight: the drive \
                  releases an item from its source only once its decision commits"
             );
@@ -340,6 +452,15 @@ impl CommitProducer {
             phase.drain(self.writer_body(writer), dispatcher);
             return RoundWork::default();
         }
+        self.start_final_attempt(phase, dispatcher, writer)
+    }
+
+    fn start_final_attempt(
+        &mut self,
+        phase: &mut WriterPhase,
+        dispatcher: &Dispatcher,
+        writer: usize,
+    ) -> RoundWork {
         let whole = self
             .input_tiling(self.writer_input(writer))
             .universal_guard();

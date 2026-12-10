@@ -159,6 +159,10 @@ struct Last {
     latest: Option<Arc<Written>>,
     /// Tokens of operations whose copy was deferred, which the next copy covers.
     deferred: Vec<u64>,
+    /// Whether a group's copy has taken `deferred` and not yet written its record or put the
+    /// tokens back ([`Operation::end_group`]). The latest record then misses changes that
+    /// `deferred` no longer shows.
+    copying: bool,
 }
 
 #[derive(PartialEq)]
@@ -187,6 +191,7 @@ impl Capture {
                 record: Recorded::Breaker { released, state },
                 latest: None,
                 deferred: Vec::new(),
+                copying: false,
             }),
             group: OnceLock::new(),
             touched: AtomicBool::new(true),
@@ -206,6 +211,7 @@ impl Capture {
                 record: Recorded::Sink(record),
                 latest: None,
                 deferred: Vec::new(),
+                copying: false,
             }),
             group: OnceLock::new(),
             touched: AtomicBool::new(true),
@@ -263,6 +269,33 @@ impl Capture {
     /// Whether an operation's copy of this breaker waits for a retry.
     pub(crate) fn deferred(&self) -> bool {
         !self.last().deferred.is_empty()
+    }
+
+    /// Wait until a durable record holds every change made before the call. Answers `false`
+    /// without waiting where an operation's copy is deferred, or a group's copy has taken the
+    /// deferred tokens and not finished: the latest record then misses that operation's change,
+    /// and the caller ends another operation on the breaker to copy it.
+    /// Answers the committer's refusal where it has refused a write and the latest record is not
+    /// durable.
+    pub(crate) fn wait_durable(&self) -> Result<bool, CheckpointError> {
+        let latest = {
+            let last = self.last();
+            if !last.deferred.is_empty() || last.copying {
+                return Ok(false);
+            }
+            last.latest.clone()
+        };
+        match latest {
+            // The committer answers a durable record first, and its refusal only where the record
+            // is not durable.
+            Some(latest) => self.recorder.committer.wait_durable(&latest)?,
+            None => {
+                if let Some(failed) = self.recorder.failure() {
+                    return Err(failed);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Retry the copy of this store's group that an operation deferred: the pass after a commit
@@ -622,7 +655,11 @@ impl Operation {
                 .is_some_and(|group| group.head.is_none()),
             "a borrow ends an operation on the store at the head of its group"
         );
-        let mut tokens = std::mem::take(&mut self.capture.last().deferred);
+        let mut tokens = {
+            let mut last = self.capture.last();
+            last.copying = true;
+            std::mem::take(&mut last.deferred)
+        };
         tokens.push(self.token);
         let mut group = Vec::new();
         if copy_group(store, &self.capture, &mut group, true) {
@@ -638,6 +675,7 @@ impl Operation {
             }
             self.capture.last().deferred.extend(tokens);
         }
+        self.capture.last().copying = false;
     }
 
     /// End the operation on a root, whose producer is `producer`.
@@ -1218,6 +1256,47 @@ mod tests {
         counter.value.fetch_add(1, Ordering::SeqCst);
         super::end(Some(second), Some(&counter));
         assert!(!recorder.covered(refused_at_write));
+    }
+
+    /// A wait for durability answers a record that became durable before the committer refused a
+    /// write, and the refusal where the latest record is not durable: one the refusal left behind,
+    /// or the state the run started from once a refusal stopped the records.
+    #[test]
+    fn a_wait_for_durability_answers_the_refusal_where_the_latest_record_is_not_durable() {
+        let (committer, recorder) = recorder();
+        let recorder = Arc::new(recorder);
+        let counters: Vec<(Counter, Arc<Capture>)> = (0..3)
+            .map(|key| {
+                let counter = Counter::over(Vec::new());
+                let capture = capture(&recorder, key, &counter);
+                assert!(counter.base().capture.set(capture.clone()).is_ok());
+                (counter, capture)
+            })
+            .collect();
+        let change = |(counter, _): &(Counter, Arc<Capture>)| {
+            let operation = super::begin(counter);
+            counter.value.fetch_add(1, Ordering::SeqCst);
+            super::end(operation, Some(counter));
+        };
+        change(&counters[0]);
+        committer.flush();
+        committer.fail_commits();
+        change(&counters[1]);
+        assert!(
+            matches!(counters[0].1.wait_durable(), Ok(true)),
+            "a record durable before the refusal stays durable"
+        );
+        assert!(matches!(
+            counters[1].1.wait_durable(),
+            Err(super::CheckpointError::Storage(_))
+        ));
+        assert!(
+            matches!(
+                counters[2].1.wait_durable(),
+                Err(super::CheckpointError::Storage(_))
+            ),
+            "the start state is no durable record once the records stopped"
+        );
     }
 
     /// A shared counter: its reader, its handle and its state.
