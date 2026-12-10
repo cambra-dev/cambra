@@ -498,6 +498,10 @@ impl DurableRun {
                 records.keys().collect::<Vec<_>>()
             )));
         }
+        // A start over storage that holds no record recovers nothing, so no breaker is told it
+        // recovered (`Checkpointed::recovered`).
+        let recovers =
+            breakers.iter().any(Option::is_some) || roots_written.iter().any(Option::is_some);
         log::info!(
             "durable run starts from {} of {} breaker records and {} of {} sink records",
             breakers.iter().flatten().count(),
@@ -577,10 +581,12 @@ impl DurableRun {
             identities.len(),
             "the replay visits every breaker the start counted"
         );
-        assert!(
-            walk_roots(roots, &mut |breaker| breaker.recovered()),
-            "{complete}"
-        );
+        if recovers {
+            assert!(
+                walk_roots(roots, &mut |breaker| breaker.recovered()),
+                "{complete}"
+            );
+        }
         for (root_at, (root, record)) in roots.iter().zip(&roots_written).enumerate() {
             let Some(record) = record else {
                 continue;

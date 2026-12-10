@@ -4240,6 +4240,40 @@ fn recovers_at_crash_points(run: &Run<'_>, every: bool) {
             pool := pool - x
     await_final(pool)
 "}, "85")]
+#[case::a_reply_per_transaction(indoc! {"
+    out: Feed(_)
+    pool: Mut(Int, Txn) := 100
+    for x in source1():
+        with begin():
+            pool := pool - x
+            out << pool
+    out
+"}, "[u0: 99, u1: 97, u2: 94, u3: 90, u4: 85]")]
+#[case::a_reply_over_a_concatenation(indoc! {"
+    out: Feed(_)
+    pool: Mut(Int, Txn) := 100
+    for x in source1() ++ [10]:
+        with begin():
+            pool := pool - x
+            out << x
+    out
+"}, "[`0(u0): 1, `0(u1): 2, `0(u2): 3, `0(u3): 4, `0(u4): 5, `1(u0): 10]")]
+#[case::two_writers_replying_on_one_store(indoc! {"
+    out: Feed(_)
+    pool: Mut(Int, Txn) := 100
+    for x in source1():
+        with begin():
+            pool := pool - x
+            out << pool
+    for y in source1():
+        with begin():
+            pool := pool + 10 * y
+            out << pool
+    out
+"}, Answer::SomeSerialOrder {
+    start: 100,
+    writers: &[("`out<<", &[-1, -2, -3, -4, -5]), ("`out<<#1", &[10, 20, 30, 40, 50])],
+})]
 fn a_crash_that_keeps_one_file_behind_the_others_recovers(
     #[case] source: &str,
     #[case] expected: Answer,

@@ -1315,9 +1315,36 @@ documentation of `src/interpreter/durability/mod.rs` names a run where no breake
 release covers a `Converse` release.
 
 A breaker's record can be older than its reader's, since each breaker's record is copied on its own.
-A `RekeySorted` recovered from such a record reads a row again under a key that its reader's
-replayed release has reclaimed. It holds nothing of that row, and the row's input position goes
-upstream with the rest of the consume.
+A breaker can also have no record while its reader has one. Each file commits on its own, so a
+crash can keep the reader's file and none of the breaker's batches. Recovery then replays the
+reader's release onto a breaker that holds its compiled state, before the breaker's first read.
+
+A `RekeySorted` recovered from an older record or from none reads a row again under a key that its
+reader's replayed release has reclaimed. It holds nothing of that row, and the row's input position
+goes upstream with the rest of the consume. The rekey takes what it has reclaimed at its first read
+in a recovered run, with or without a record (`Checkpointed::recovered`). Its first read is the
+only place that checks a row's key against what its readers released.
+
+The table records how each breaker handles a release replayed before its first read when it has
+no record of its own. Only `RekeySorted` needs the recovered state for it.
+
+| Breaker | Handling of a release replayed before its first read, with no record | Where |
+|---|---|---|
+| `RekeySorted` | Its first read in a recovered run takes what is reclaimed then and finishes the rows of those keys on arrival | `rekey_sorted.rs`, `RekeySortedProducer::read_input` and `Checkpointed::recovered` |
+| `Memo` | Removes what its readers reclaimed from each input it consumes | `fanout.rs`, `MemoProducer::consume_input` |
+| `Aggregate` | Its value is one scalar, so a release is whole, and a get or consume after it answers nothing | `aggregate.rs`, `AggregateProducer::get_impl` and `consume_input` |
+| `ExtractAggregate` | Skips a consume once its whole value is released | `aggregate.rs`, `ExtractAggregateProducer::consume_impl` |
+| `MapAggregate` | Folds each input with the reclaimed guard, which leaves released keys out | `aggregate.rs`, `MapAggregateProducer::consume_input` |
+| `ExtractFinal` | Skips a consume and a get once its whole value is released | `extract_final.rs`, `ExtractFinalProducer::consume_input` |
+| `InductionStore` | Folds its body into rows, and removes what its readers reclaimed from each answer | `commit_operator.rs`, `InductionStoreProducer::get_impl` |
+| `Commit` | Answers its whole state; its readers are store reads, each of which removes what its own reader released from each pull | `commit_operator.rs`, `StoreValueStreamProducer`, `StoreFinalReadProducer`, `StoreDenseReadProducer` |
+| `InductionDriver` | Removes what its readers reclaimed from each rendering; its readers are its loop's body, which shares its file | `commit_operator.rs`, `InductionDriverProducer::render` and `get_impl` |
+| `TransactDriver` | Its consume does not filter. A reader's replayed release advances it past the released attempts (`ReaderEvent::Released`), which a drive built with no record accepts, and each get removes what is reclaimed | `commit_operator.rs`, `TransactDriverProducer::reader_released` and `get_impl` |
+| `TransactWriter` | Its consume does not filter. It decides only the attempts its drive emits, which skip the released ones, and each get removes what is reclaimed. The writer is a member of its store's group, so the store's record and the writer's share a batch | `commit_operator.rs`, `TransactWriterProducer::get_impl` |
+
+The per-file crash test (`a_crash_that_keeps_one_file_behind_the_others_recovers`) keeps one file
+behind the others for the programs it runs, the three reply programs whose `RekeySorted` needs the
+recovered state among them. The rows of the table outside those programs rest on reading the code.
 
 A transaction drive recovered from an older checkpoint emits its next attempt past every attempt its
 readers released (`ReaderEvent::Released`), since a row it emitted again would carry another

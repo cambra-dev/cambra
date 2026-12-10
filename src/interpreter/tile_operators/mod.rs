@@ -2319,8 +2319,11 @@ pub trait Checkpointed: TileProducer {
     }
 
     /// Called on each breaker once recovery has installed every breaker's state and replayed every
-    /// breaker's recorded releases, before it replays the roots' releases. A transaction writer
-    /// reports to its drive the attempts it has decided, which no replayed release names.
+    /// breaker's recorded releases, before it replays the roots' releases, where the storage held
+    /// a record of some breaker or root. It is called on a breaker with no record of its own too.
+    /// A transaction writer reports to its drive the attempts it has decided, which no replayed
+    /// release names. A `RekeySorted` notes that its readers' replayed releases can name keys whose
+    /// rows it reads again, with or without a record of its own.
     fn recovered(&self) {}
 }
 

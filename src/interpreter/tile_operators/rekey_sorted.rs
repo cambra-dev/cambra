@@ -167,24 +167,26 @@ struct RekeyState {
     /// The keys changed and removed since a durable run's latest copy took them
     /// ([`Checkpointed::take_changes`]), `None` until the first copy asks.
     changes: Option<KeyChanges<Value>>,
-    /// Whether the state was installed from a checkpoint, and what the rekey had reclaimed when
-    /// its run resumed. Each breaker's record is copied on its own, so a reader's record can be
-    /// newer than the rekey's: the rekey's copy can wait for an operation still in flight while
-    /// its reader releases a key and writes its record. Recovery then replays the reader's release
-    /// of a key whose row the rekey's record had not consumed, and that row arrives again under a
-    /// key already reclaimed (`docs/durability.md`, "Recovery").
+    /// Whether the run recovered, and what the rekey had reclaimed when it resumed. Each breaker's
+    /// record is copied on its own, so a reader's record can be newer than the rekey's: the
+    /// rekey's copy can wait for an operation still in flight while its reader releases a key and
+    /// writes its record. Each file commits on its own, so a crash can also keep the reader's
+    /// record and none of the rekey's. Recovery then replays the reader's release of a key whose
+    /// row the rekey's record, or its compiled state, had not consumed, and that row arrives
+    /// again under a key already reclaimed (`docs/durability.md`, "Recovery").
     recovery: Recovery,
 }
 
-/// Whether a [`RekeyState`] was installed from a checkpoint, and what the rekey had reclaimed when
-/// its run resumed.
+/// Whether a [`RekeyState`]'s run recovered, and what the rekey had reclaimed when the run
+/// resumed.
 enum Recovery {
-    /// The state was not installed from a checkpoint.
+    /// The run started over storage that held no record, or outside a durable run.
     None,
-    /// The state was installed, and no read has taken the snapshot yet. Recovery replays the
-    /// releases of the rekey's readers after the install and before any read.
-    Installed,
-    /// What the rekey had reclaimed at its first read after the install.
+    /// The run recovered from storage that held a record, with or without a record of the rekey,
+    /// and no read has taken the snapshot yet. Recovery replays the releases of the rekey's
+    /// readers before any read ([`Checkpointed::install_parts`], [`Checkpointed::recovered`]).
+    Recovered,
+    /// What the rekey had reclaimed at its first read after the recovery.
     Reclaimed(TileGuard),
 }
 
@@ -428,7 +430,7 @@ impl RekeySortedProducer {
             })
             .cloned()
             .collect();
-        if matches!(state.recovery, Recovery::Installed) {
+        if matches!(state.recovery, Recovery::Recovered) {
             state.recovery = Recovery::Reclaimed(self.reclaimed_guard());
         }
         // A row that a recovered rekey's readers had released before its record consumed it is
@@ -703,7 +705,7 @@ impl Checkpointed for RekeySortedProducer {
         let (rows, unkeyed): (Vec<Tile>, RekeyUnkeyed) = checkpoint::decoded(&self.name(), decoded);
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *guard;
-        state.recovery = Recovery::Installed;
+        state.recovery = Recovery::Recovered;
         for row in rows {
             state.output.merge(row);
         }
@@ -721,6 +723,17 @@ impl Checkpointed for RekeySortedProducer {
         state.complete = unkeyed.complete;
         state.released_through = unkeyed.released_through;
         state.consumed = unkeyed.consumed;
+    }
+
+    /// A recovered run replays its readers' releases whether or not it installed a record of the
+    /// rekey: a crash that kept a reader's file and not the rekey's leaves the rekey as compiled
+    /// while a reader's release reclaims keys. The first read then finishes the rows of those keys
+    /// on arrival, as it does after an install.
+    fn recovered(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(state.recovery, Recovery::None) {
+            state.recovery = Recovery::Recovered;
+        }
     }
 }
 
@@ -1436,6 +1449,29 @@ mod tests {
         assert!(
             input_released.covers_path(&[uint(1)]),
             "the row's position goes upstream: {input_released:?}"
+        );
+        recovered.consume_in_pipeline(InputId::ONLY, keys(Predicate::point(uint(2))));
+    }
+
+    /// A rekey recovered with no record, as a crash that kept its reader's file and not its own
+    /// leaves it, reads every row again, including one under a key the reader's replayed release
+    /// has reclaimed. That row arrives as a row of a released key and stays out of `held`.
+    #[test]
+    fn a_rekey_recovered_with_no_record_releases_a_row_under_a_key_its_reader_released() {
+        let recovered = consumed_one_at_a_time(&[1, 3, 5], &[]);
+        recovered.release(keys(Predicate::point(uint(3))));
+        recovered.recovered();
+        recovered.consume_in_pipeline(InputId::ONLY, keys(Predicate::point(uint(0))));
+        recovered.consume_in_pipeline(InputId::ONLY, keys(Predicate::point(uint(1))));
+        assert!(
+            recovered
+                .state
+                .lock()
+                .unwrap()
+                .held
+                .iter()
+                .all(|(key, _)| *key != uint(3)),
+            "the row of a released key is not held"
         );
         recovered.consume_in_pipeline(InputId::ONLY, keys(Predicate::point(uint(2))));
     }
