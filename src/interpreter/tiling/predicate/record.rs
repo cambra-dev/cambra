@@ -1,7 +1,41 @@
 //! The two representations of a region of record keys.
 use super::{Extent, HashMap, Predicate, RecordTrie, SmolStr, Value};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// A [`RecordPredicate`] as a checkpoint encodes it. A factorized predicate is its fields in name
+/// order, so equal predicates encode to equal bytes: a durable run compares a breaker's copies by
+/// their bytes (`crate::interpreter::durability`).
+#[derive(serde::Serialize, serde::Deserialize)]
+enum RecordPredicateEncoding {
+    Factorized(Vec<(SmolStr, Predicate)>),
+    Indexed(RecordTrie),
+}
+
+impl From<RecordPredicate> for RecordPredicateEncoding {
+    fn from(predicate: RecordPredicate) -> Self {
+        match predicate {
+            RecordPredicate::Factorized(fields) => {
+                let mut fields: Vec<_> = fields.into_iter().collect();
+                fields.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+                Self::Factorized(fields)
+            }
+            RecordPredicate::Indexed(trie) => Self::Indexed(trie),
+        }
+    }
+}
+
+impl From<RecordPredicateEncoding> for RecordPredicate {
+    fn from(encoding: RecordPredicateEncoding) -> Self {
+        match encoding {
+            RecordPredicateEncoding::Factorized(fields) => {
+                Self::Factorized(fields.into_iter().collect())
+            }
+            RecordPredicateEncoding::Indexed(trie) => Self::Indexed(trie),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(into = "RecordPredicateEncoding", from = "RecordPredicateEncoding")]
 pub enum RecordPredicate {
     /// Every combination of the admitted field values is present.
     Factorized(HashMap<SmolStr, Predicate>),
