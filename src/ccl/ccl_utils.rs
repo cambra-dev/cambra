@@ -3559,6 +3559,17 @@ pub fn free_names_in_value(expr: &Expr) -> BTreeSet<Name> {
     crate::ccl::free_names::names(expr, crate::ccl::free_names::VALUE_READS)
 }
 
+/// Whether a refinement on `ty` reads a name besides an element it refines, `__elem` or an outer
+/// one's `__elem^𝑛`: a domain that a binding outside it narrows, as a group's keys read the
+/// group's key, or a filter over a let-bound list reads the list.
+pub fn refinement_reads_its_scope(ty: &Type) -> bool {
+    ty.refinements().iter().any(|r| {
+        free_names(&r.predicate)
+            .iter()
+            .any(|name| name.elem_index().is_none())
+    })
+}
+
 /// Every name free in `expr`, in its term structure **and** inside the
 /// refinement predicates riding its type slots — the set counterpart of
 /// [`is_free`], as [`free_names_in_value`] is of [`is_free_in_value`].

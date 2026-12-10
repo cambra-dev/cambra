@@ -765,8 +765,10 @@ fn try_compose_identity(expr: &mut Expr) -> bool {
 /// to a sum, or one ending in `unbox`, whose collection is over the witness the sum projects
 /// (`σ₁(𝑐)`). The second is read from the term rather than from the projected domain, because a
 /// history over a projected domain has that type too and is not a generator's source. A `map`
-/// after the `unbox`, which a filter on the generator leaves, keeps its keys.
-fn over_a_witness(source: &Expr) -> bool {
+/// after the `unbox`, which a filter on the generator leaves, keeps its keys. A collection whose
+/// domain the enclosing scope refines, as a group's, is the third such source
+/// ([`over_a_refined_domain`]).
+fn a_generator_source(source: &Expr) -> bool {
     let is_map = |e: &Expr| matches!(&e.node, TypedExprNode::Apply { function, .. } if is_builtin(function, Builtin::Map));
     let ends_in_unbox = match &source.node {
         TypedExprNode::Compose(elts) => elts
@@ -776,7 +778,35 @@ fn over_a_witness(source: &Expr) -> bool {
             .is_some_and(|e| is_builtin(e, Builtin::Unbox)),
         _ => is_builtin(source, Builtin::Unbox),
     };
-    ends_in_unbox || source.ty.codomain().is_some_and(|c| c.sum().is_some())
+    ends_in_unbox
+        || source.ty.codomain().is_some_and(|c| c.sum().is_some())
+        || over_a_refined_domain(source)
+}
+
+/// Whether `source` is a collection `compose_sum_generators` composes a generator with where the
+/// generator's key ranges over the source's own domain: one whose domain a refinement reading the
+/// enclosing scope narrows, as a group's is by the group's key, and that the term reads rather
+/// than builds. A variable, a projection, `id`, or a `const` of one is read; a correlated site,
+/// a `map` or any other combinator builds its collection, and keeps the form planning reads.
+fn over_a_refined_domain(source: &Expr) -> bool {
+    fn read(e: &Expr) -> bool {
+        match &e.node {
+            TypedExprNode::Var(_) | TypedExprNode::Proj(_) => true,
+            TypedExprNode::Builtin(Builtin::Id) => true,
+            TypedExprNode::Compose(elems) => elems.iter().all(read),
+            TypedExprNode::Apply { argument, function } => {
+                is_builtin(function, Builtin::Const) && read(argument)
+            }
+            _ => false,
+        }
+    }
+    read(source)
+        && source
+            .ty
+            .codomain()
+            .map(|c| crate::ccl::subst::open_codomain(&source.ty, &c))
+            .and_then(|c| c.domain())
+            .is_some_and(|d| crate::ccl::ccl_utils::refinement_reads_its_scope(&d))
 }
 
 /// Composition with a constant function: `⟨𝑆, 𝑓 ▷ const⟩ ≫ compose  ⟹  𝑆 ≫ map(𝑓)`,
@@ -787,7 +817,7 @@ fn over_a_witness(source: &Expr) -> bool {
 /// whose element function reads nothing from the enclosing scope (`compose_sum_generators`).
 /// Both sides keep `𝑆` and `𝑓`, so the rule relocates no iteration source.
 ///
-/// Scoped to a generator's source ([`over_a_witness`]), the shape the generator rewrite
+/// Scoped to a generator's source ([`a_generator_source`]), the shape the generator rewrite
 /// produces, and to `id`, where the collection is the chain's input: lambda elimination leaves
 /// `⟨id, 𝑓 ▷ const⟩` for a body that maps a collection bound by a `let`. Planning's letrec
 /// recognition reads a history through the unrewritten form, so the rule leaves every other `𝑆`
@@ -799,7 +829,7 @@ fn over_a_witness(source: &Expr) -> bool {
 fn try_compose_constant_function(expr: &mut Expr) -> bool {
     fn constant_function(left: &Expr) -> Option<(&Expr, &Expr)> {
         let (source, lifted) = as_zip(left)?;
-        if !over_a_witness(source) && !is_id(source) && as_curry(source).is_none() {
+        if !a_generator_source(source) && !is_id(source) && as_curry(source).is_none() {
             return None;
         }
         Some((source, as_const(lifted)?))
@@ -882,7 +912,7 @@ fn try_compose_constant_function(expr: &mut Expr) -> bool {
 fn try_compose_with_strength(expr: &mut Expr) -> bool {
     fn curried_function(left: &Expr) -> Option<(&Expr, &Expr)> {
         let (source, curried) = as_zip(left)?;
-        if !over_a_witness(source) {
+        if !a_generator_source(source) {
             return None;
         }
         Some((source, as_curry(curried)?))

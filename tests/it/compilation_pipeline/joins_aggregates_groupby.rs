@@ -2080,3 +2080,85 @@ fn a_nested_for_over_a_groups_rows() {
 fn a_set_of_key_dependent_elements(#[case] code: &str) {
     check_scalar(code, Value::Int(3));
 }
+
+/// A comprehension over a group that reads an outer value pairs the outer value with the group's
+/// own values, `.1 ▷ strength_over`, rather than ranging over every source row and finding the
+/// group's rows again by their key (`src/ccl/design/optimization.md`, "A generator over a sum
+/// composes with its source").
+#[test]
+fn a_comprehension_over_a_group_reading_an_outer_value_pairs_the_groups_values() {
+    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    use cambra::interpreter::Consumer;
+    let code = r"[[sum([x + y for x in g]) for g in groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)] for y in [10, 20]]";
+    check_sink(
+        &format!("out = test_sink()\nout << {code}\n"),
+        "[(): [[11, 25, 29, 16], [21, 45, 49, 26]]]",
+    );
+    let program = LoadedProgram::test(code);
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let compiled = compile_program(&mut GlobalContext::default(), &program, consumer)
+        .unwrap_or_render(&program);
+    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    assert!(planned.contains(".1 ▷ strength_over"), "{planned}");
+    assert!(!planned.contains("curry_over"), "{planned}");
+}
+
+/// A generator whose key ranges over a read collection's own domain, narrowed by a binding outside
+/// the refinement, composes with the collection: the values are paired, `▷ strength_over`, rather
+/// than every key of the unfiltered source looked up again. A collection the term builds, as a
+/// filtered comprehension reading the enclosing value, keeps its correlated site
+/// (`src/ccl/design/optimization.md`, "A generator over a sum composes with its source").
+#[rstest]
+#[case::a_filter_over_a_let_bound_list(
+    indoc! {"
+        ys = [1, 2, 3, 4]
+        xs = [z for z in ys if z > 2]"},
+    "[[x + y for x in xs] for y in [10, 20]]",
+    "[(): [[2: 13, 3: 14], [2: 23, 3: 24]]]",
+    "xs ▷ const ▷ strength_over"
+)]
+#[case::a_group_beside_its_own_aggregate(
+    "",
+    r"[[x + sum(g) for x in g] for g in groupby([1, 2, 3, 4, 5], \x -> x // 2)]",
+    "[(): [[2], [1: 7, 2: 8], [3: 13, 4: 14]]]",
+    "id ▷ strength_over"
+)]
+#[case::a_loop_writer_over_a_filtered_list(
+    indoc! {"
+        ys = [1, 2, 3, 4]
+        xs = [z for z in ys if z > 2]
+        acc := 0
+        for i in [1, 2]:
+            acc := acc + sum([x + acc for x in xs])"},
+    "acc",
+    "[(): 28]",
+    "xs ▷ const ▷ strength_over"
+)]
+#[case::a_built_collection_its_scope_filters(
+    "ys = [1, 2, 3]",
+    "[sum([x * y + 1 for x in [z for z in [1, 2, 3, 4] if z > y]]) for y in ys]",
+    "[(): [12, 16, 13]]",
+    "▷ curry_over"
+)]
+fn a_generator_over_a_collection_its_scope_narrows(
+    #[case] setup: &str,
+    #[case] result: &str,
+    #[case] expected: &str,
+    #[case] planned_site: &str,
+) {
+    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    use cambra::interpreter::Consumer;
+    check_sink(
+        &format!("{setup}\nout = test_sink()\nout << {result}\n"),
+        expected,
+    );
+    let program = LoadedProgram::test(format!("{setup}\n{result}"));
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let compiled = compile_program(&mut GlobalContext::default(), &program, consumer)
+        .unwrap_or_render(&program);
+    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    assert!(planned.contains(planned_site), "{planned}");
+    assert!(!planned.contains("curry_over ▷ strength_over"), "{planned}");
+}

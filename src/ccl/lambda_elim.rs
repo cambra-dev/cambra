@@ -179,7 +179,9 @@ fn run_memoized(mut expr: Expr) -> Result<Expr, LambdaElimError> {
 
 /// Rewrite every generator over a sum, `λ k : σ → (k ▷ 𝑆) ▷ 𝑓` with `k` free in neither `𝑆`
 /// nor `𝑓`, to `𝑆 ≫ 𝑓` (`src/ccl/design/optimization.md`, "A generator over a sum composes
-/// with its source").
+/// with its source"). A generator whose key ranges over its source's own domain, where a
+/// refinement reading a binding outside it narrows that domain, as a group's, composes the
+/// same way.
 ///
 /// Bottom-up, so a generator nested in another's element function is composed first.
 ///
@@ -199,12 +201,10 @@ fn compose_sum_generators(expr: &mut Expr) {
     let param = crate::ccl::one_param(params);
     // The key ranges over a witness only in a lambda that is itself a collection over one: a
     // sum's own, or the one an unboxed source projects (`σ₁(𝑐)`).
-    if !matches!(
+    let over_a_witness = matches!(
         param.ty.peel_refinements(),
         Type::WitnessRef(_) | Type::WitnessProjection(_)
-    ) {
-        return;
-    }
+    );
     let TypedExprNode::Apply {
         argument: indexed,
         function: element,
@@ -219,6 +219,21 @@ fn compose_sum_generators(expr: &mut Expr) {
     else {
         return;
     };
+    // A key over its source's own domain ranges over exactly the keys the source holds, so reading
+    // the source at it is reading the source's values. The domain must be refined by a binding
+    // outside the refinement, as a group's is by the group's key. Where a closed filter refines
+    // the domain, the generator keeps the iterate-and-restrict site that elimination compiles.
+    //
+    // The source must be read, not built: a variable or a field of one, as `g` or `r.a`. A source
+    // the term builds, as a filtered comprehension reading the enclosing value, is a correlated
+    // site planning compiles, and `simplify` leaves the composite it would make alone
+    // (`simplify::a_generator_source`).
+    let over_its_source = crate::ccl::ccl_utils::refinement_reads_its_scope(&param.ty)
+        && source.ty.domain().is_some_and(|domain| domain == param.ty)
+        && reads_a_collection(source);
+    if !over_a_witness && !over_its_source {
+        return;
+    }
     if !matches!(&key.node, TypedExprNode::Var(k) if *k == param.name)
         || is_free(&param.name, source)
         || is_free(&param.name, element)
@@ -250,6 +265,18 @@ fn compose_sum_generators(expr: &mut Expr) {
     // `typed_compose` takes the chain's kind from its head, so the composite is the
     // source's own sum with the element function's codomain.
     *expr = typed_compose(vec![*source, *element]);
+}
+
+/// Whether `source` reads a collection rather than building one: a variable, or a field of
+/// one, `𝑟.𝑎`.
+fn reads_a_collection(source: &Expr) -> bool {
+    match &source.node {
+        TypedExprNode::Var(_) => true,
+        TypedExprNode::Apply { argument, function } => {
+            matches!(function.node, TypedExprNode::Proj(_)) && reads_a_collection(argument)
+        }
+        _ => false,
+    }
 }
 
 /// Refuse a `curry` whose pair still names a sum's witness once simplification has run

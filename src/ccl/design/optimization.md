@@ -361,10 +361,27 @@ pairs each input with each value of its own collection under that value's key, s
 once, by the outer sum, and no dependent pair is needed. An `𝑆` whose keys are a projection through
 its input, `(𝑥 : 𝐴) ⇒ (σ(𝑥 ▷ 𝑝) ⤇ 𝑉)`, keeps its binder, and `map(𝑔)` reads the projection by it.
 Operator conversion compiles `strength_over` to `Product::per_row_values_at`, which pairs each row
-with the values of its own collection. Both rules are scoped to a generator's source, a morphism to a sum or
-one ending in `unbox` (`over_a_witness`), followed by any `map`s a filter on the generator leaves,
-because planning's recurrence recognition reads a history through the unrewritten form. A history over a projected domain has the type an unboxed source has,
-so the source is recognized by its last morphism.
+with the values of its own collection. Both rules are scoped to a generator's source
+(`a_generator_source`), because planning's recurrence recognition reads a history through the
+unrewritten form. A generator's source is a morphism to a sum, one ending in `unbox`, or a read
+collection whose domain its scope narrows (below), followed by any `map`s a filter on the generator
+leaves. A history over a projected domain has the type an unboxed source has, so the source is
+recognized by its last morphism.
+
+A generator over a group composes with the group the same way. Its key ranges over the group's
+own domain, `{𝑖 | 𝑆[𝑖] ▷ 𝑘 == 𝑔}`, whose refinement reads the group's key `𝑔`. Composing a
+generator with its source needs only that the key ranges over the source's own domain.
+`compose_sum_generators` also composes such a generator where two more conditions hold:
+- a refinement on that domain reads a binding outside it, as the group's key, or the list a
+  let-bound filter reads (`ccl_utils::refinement_reads_its_scope`);
+- the source is read, not built: a variable or a field of one.
+
+`a_generator_source` admits the source it leaves, a read collection of that kind. The inner
+comprehension of `[[sum([x + y for x in g]) for g in groupby(𝑆, 𝑘)] for y in 𝑌]` then pairs each
+`(y, group)` with the group's values, `.1 ▷ strength_over`, rather than ranging over every row of
+`𝑆` and finding the group's rows again by their key. Where a closed filter refines the domain, the
+generator keeps the iterate-and-restrict site that elimination compiles. A collection the term
+builds, as a filtered comprehension reading the enclosing value, keeps its correlated site.
 
 A correlated inner comprehension over a collection every row reads is the same shape with that
 collection constant: planning rewrites its `curry(𝑔)` to `const(𝐾) ▷ strength_over ≫ map(𝑔)`, where
