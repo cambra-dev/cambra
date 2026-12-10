@@ -1910,3 +1910,25 @@ fn a_transaction_beneath_a_branch_of_a_nested_loop_is_refused(#[case] program: &
         "a `with begin():` transaction inside a nested `for` is not supported",
     );
 }
+
+/// A single loop whose body holds a transaction under a value-position `if` compiles, because the
+/// refusal above covers a nested `for` only. Only `y = 20` passes the guard, so `t` ends at 20.
+#[test]
+fn a_transaction_under_a_value_position_if_of_a_single_loop_runs() {
+    check_scalar(
+        indoc! {r"
+            t: Mut(Int, Txn) := 0
+            cnt := 0
+            for y in [10, 20]:
+                cnt += 1
+                z = if y > 10:
+                        with begin():
+                            t := t + y
+                        1
+                    else:
+                        0
+            await_final(t)
+        "},
+        Value::Int(20),
+    );
+}
