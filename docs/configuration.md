@@ -100,7 +100,7 @@ for c in charges:
 ### Reading several keys
 
 Keys read in one transaction of the config realm are one snapshot. `config::read` is a transaction
-of one key, and a block reads several:
+of one key, and the transaction of a `with begin(config::Config):` block reads several:
 
 ```python
 cfg = with begin(config::Config):
@@ -108,7 +108,7 @@ cfg = with begin(config::Config):
 ```
 
 Values that change together are separate keys. One `config set` writes them in one transaction, and
-one block reads them. The snapshot covers the config realm only: the program's own transaction
+one transaction reads them. The snapshot covers the config realm only: the program's own transaction
 commits in another realm, at another point.
 
 ### Program code never writes configuration
