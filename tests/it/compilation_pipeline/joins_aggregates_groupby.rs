@@ -2081,34 +2081,6 @@ fn a_set_of_key_dependent_elements(#[case] code: &str) {
     check_scalar(code, Value::Int(3));
 }
 
-/// A comprehension over a group that reads an outer value pairs the outer value with the group's
-/// own values, a strength over `.1`, rather than ranging over every source row and finding the
-/// group's rows again by their key (`src/ccl/design/optimization.md`, "A generator over a sum
-/// composes with its source").
-#[test]
-fn a_comprehension_over_a_group_reading_an_outer_value_pairs_the_groups_values() {
-    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
-    use cambra::ccl::load::LoadedProgram;
-    use cambra::interpreter::Consumer;
-    let code = r"[[sum([x + y for x in g]) for g in groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)] for y in [10, 20]]";
-    check_sink(
-        &format!("out = test_sink()\nout << {code}\n"),
-        "[(): [[11, 25, 29, 16], [21, 45, 49, 26]]]",
-    );
-    let program = LoadedProgram::test(code);
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let compiled = compile_program(&mut GlobalContext::default(), &program, consumer)
-        .unwrap_or_render(&program);
-    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
-    // The body reads only `y` of the enclosing value, so the strength pairs that part
-    // (`src/ccl/design/optimization.md`, "A strength pairs only what its body reads").
-    assert!(
-        planned.contains("(.1, .0 ≫ .0) ▷ strength_over"),
-        "{planned}"
-    );
-    assert!(!planned.contains("curry_over"), "{planned}");
-}
-
 /// A generator whose key ranges over a read collection's own domain, narrowed by a binding outside
 /// the refinement, composes with the collection: the values are paired, `▷ strength_over`, rather
 /// than every key of the unfiltered source looked up again. A collection the term builds, as a
@@ -2343,4 +2315,168 @@ fn a_filtered_generator_reading_a_constant(
     let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
     assert!(planned.contains(planned_site), "{planned}");
     assert!(!planned.contains(absent), "{planned}");
+}
+
+/// A generator over a dependent collection, one whose values' types name their keys, composes
+/// with the collection: the outer strength pairs each `y` with the collection's values rather than
+/// with its keys and a lookup of each value by key. A group-by is then planned with one
+/// `converse` instead of two. A collection built from the enclosing value keeps its correlated
+/// site (`src/ccl/design/optimization.md`, "A generator over a dependent source composes with its
+/// source").
+#[rstest]
+#[case::a_sum_over_each_group(
+    "[[sum([x + y for x in g]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[11, 25, 29, 16], [21, 45, 49, 26]]]",
+    "▷ map) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ strength_over",
+    1
+)]
+#[case::a_filter_on_each_group(
+    "[[sum([x + y for x in g if x > 2]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[0, 13, 29, 16], [0, 23, 49, 26]]]",
+    "▷ map) ▷ const ▷ strength_over",
+    1
+)]
+#[case::each_group_s_sum_beside_the_outer_value(
+    "[[sum(g) + y for g in GROUPS] for y in [10, 20]]",
+    "[(): [[11, 15, 19, 16], [21, 25, 29, 26]]]",
+    "▷ map) ▷ const ▷ strength_over ≫ ((.1 ≫ sum, .0) ▷ zip ≫ add) ▷ map",
+    1
+)]
+#[case::a_filter_reading_the_outer_value(
+    "[[sum([x + y for x in g if x > y // 10]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[0, 25, 29, 16], [0, 23, 49, 26]]]",
+    "▷ map) ▷ const ▷ strength_over",
+    1
+)]
+#[case::a_collection_filtered_per_key(
+    "[[sum([x + y for x in c]) for c in [[z for z in [1, 2, 3, 4, 5, 6] if z > k] for k in [1, 2, 3]]] for y in [10, 20]]",
+    "[(): [[70, 58, 45], [120, 98, 75]]]",
+    "▷ curry_over) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ strength_over",
+    0
+)]
+#[case::a_group_by_of_a_collection_built_from_the_outer_value(
+    r"[[sum(g) for g in groupby([v + y for v in [1, 2, 3, 4]], \x -> x // 2)] for y in [10, 20]]",
+    "[(): [[5: 11, 6: 25, 7: 14], [10: 21, 11: 45, 12: 24]]]",
+    "▷ curry_over ≫ sum) ▷ curry_over",
+    1
+)]
+#[case::a_filter_reading_the_enclosing_value_through_its_type(
+    "[[sum([x + y for x in c]) for c in [[z for z in [1, 2, 3, 4, 5, 6] if z > k + y] for k in [1, 2, 3]]] for y in [0, 1]]",
+    "[(): [[20, 18, 15], [22, 18, 13]]]",
+    "▷ curry_over)) ▷ zip ≫ (.1, .0 ≫ .0) ▷ strength_over",
+    0
+)]
+#[case::two_fields_of_the_enclosing_record(
+    "[[sum([x + r.a * r.b for x in g]) for g in GROUPS] for r in [(a=1, b=2), (a=3, b=4)]]",
+    "[(): [[3, 9, 13, 8], [13, 29, 33, 18]]]",
+    "(.1, (.0 ≫ .a, .0 ≫ .b) ▷ zip) ▷ strength_over",
+    1
+)]
+#[case::each_group_s_sum_beside_a_field_of_the_enclosing_record(
+    "[[sum(g) + r.a for g in GROUPS] for r in [(a=1, b=2), (a=3, b=4)]]",
+    "[(): [[2, 6, 10, 7], [4, 8, 12, 9]]]",
+    ", .a) ▷ strength_over ≫ ((.1 ≫ sum, .0) ▷ zip ≫ add) ▷ map",
+    1
+)]
+#[case::each_collection_s_sum_beside_a_field_of_the_enclosing_record(
+    "[[sum(g) + r.a for g in [[z for z in [1, 2, 3, 4, 5, 6] if z > k] for k in [1, 2, 3]]] for r in [(a=1, b=2), (a=3, b=4)]]",
+    "[(): [[21, 19, 16], [23, 21, 18]]]",
+    ", .a) ▷ strength_over ≫ ((.1 ≫ sum, .0) ▷ zip ≫ add) ▷ map",
+    0
+)]
+fn a_generator_over_a_dependent_collection_composes_with_it(
+    #[case] result: &str,
+    #[case] expected: &str,
+    #[case] planned_site: &str,
+    #[case] converses: usize,
+) {
+    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    use cambra::interpreter::Consumer;
+    let result = result.replace("GROUPS", r"groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)");
+    check_sink(&format!("out = test_sink()\nout << {result}\n"), expected);
+    let program = LoadedProgram::test(&result);
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let compiled = compile_program(&mut GlobalContext::default(), &program, consumer)
+        .unwrap_or_render(&program);
+    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    assert!(planned.contains(planned_site), "{planned}");
+    assert_eq!(planned.matches("converse").count(), converses, "{planned}");
+}
+
+/// Nested generators over one dependent source, read as a variable or as a projection, compose
+/// each with the source without one chain capturing the other's key: each chain rebinds the
+/// source's type under a fresh binder (`src/ccl/design/optimization.md`, "A generator over a
+/// dependent source composes with its source").
+#[rstest]
+#[case::over_a_variable(indoc! {r"
+    gs = groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)
+    out << [[sum(g) + sum(h) for h in gs] for g in gs]"})]
+#[case::over_a_projection(indoc! {r"
+    p = (groupby([1, 2, 3, 4, 5, 6], \x -> x // 2), 1)
+    out << [[sum(g) + sum(h) for h in p.0] for g in p.0]"})]
+fn nested_generators_over_one_dependent_source_keep_their_keys(#[case] code: &str) {
+    check_sink(
+        &format!("out = test_sink()\n{code}\n"),
+        "[(): [[2, 6, 10, 7], [6, 10, 14, 11], [10, 14, 18, 15], [7, 11, 15, 12]]]",
+    );
+}
+
+/// A group-by of each group of a group-by variable, under a filtered generator whose value the
+/// innermost element reads, gives the same values as on the correlated plan. The generator over
+/// the groups has a type that spells each group as `k ▷ gs`, so it does not compose with `gs`
+/// and keeps its correlated site (`src/ccl/design/optimization.md`, "A generator over a
+/// dependent source composes with its source").
+#[test]
+fn a_group_by_of_each_group_under_a_filtered_generator() {
+    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    use cambra::interpreter::Consumer;
+    let groups = r"gs = groupby([2, 4, 6, 8], \x -> x // 2)";
+    let result = r"[[[sum(h) + r.a for h in groupby(g, \x -> x // 2)] for g in gs] for r in [(a=1, b=2), (a=3, b=4)] if r.a > 0]";
+    check_sink(
+        &format!("out = test_sink()\n{groups}\nout << {result}\n"),
+        "[(): [[1: [1: 3], 2: [2: 5], 3: [3: 7], 4: [4: 9]], [1: [1: 5], 2: [2: 7], 3: [3: 9], 4: [4: 11]]]]",
+    );
+    let program = LoadedProgram::test(format!("{groups}\n{result}"));
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let compiled = compile_program(&mut GlobalContext::default(), &program, consumer)
+        .unwrap_or_render(&program);
+    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    assert!(
+        planned.contains("gs ▷ map_domain ▷ const ▷ strength_over"),
+        "{planned}"
+    );
+    assert_eq!(planned.matches("converse").count(), 2, "{planned}");
+}
+
+/// Known bug, on main before the composition too: without the filter on the outermost generator,
+/// the group-by of each group meets the post-lambda-elim invariant-domain check with two spellings
+/// of one group, `gs[σ.1]` and the pair's `.1`.
+#[rstest]
+#[case::reading_a_record_field(indoc! {r"
+    gs = groupby([2, 4, 6, 8], \x -> x // 2)
+    out << [[[sum(h) + r.a for h in groupby(g, \x -> x // 2)] for g in gs] for r in [(a=1, b=2), (a=3, b=4)]]"})]
+#[case::a_filter_on_each_group(indoc! {r"
+    gs = groupby([2, 4, 6, 8], \x -> x // 2)
+    out << [[[x + y for x in g if x > 2] for g in gs] for y in [1, 2]]"})]
+#[should_panic(expected = "post-lambda-elim produced an invalid tree")]
+fn a_group_of_a_group_by_variable_under_an_enclosing_generator(#[case] code: &str) {
+    check_sink(&format!("out = test_sink()\n{code}\n"), "");
+}
+
+/// A generator over a group-by whose element reads a loop's binder beside each group's sum,
+/// accumulated across the loop.
+#[test]
+fn each_group_s_sum_beside_a_loop_binder_accumulates() {
+    check_sink(
+        indoc! {r"
+            out = test_sink()
+            acc := 0
+            for i in [1, 2]:
+                acc := acc + sum([sum(g) + i for g in groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)])
+            out << acc
+        "},
+        "[(): 54]",
+    );
 }

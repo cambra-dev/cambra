@@ -428,6 +428,50 @@ reading only the group and the program's constants, as `sum(g)` in `[sum(g) for 
 has no value for a strength to pair, and keeps the per-group filter that planning materializes
 (`src/ccl/planning/per_group_filter.rs`).
 
+#### A generator over a dependent source composes with its source
+
+A dependent collection's values have types that name their keys, `(b : 𝐷) ⤇ 𝑇(b)`. A group-by is
+one: the group at key `b` has type `{i | 𝑆[i] ▷ 𝑘 == b} ⤇ 𝑉`. A generator over such a source,
+`λ k → (k ▷ 𝑆) ▷ 𝑓`, names `k` in the type of `𝑓`'s parameter, so the conditions above refuse it.
+Planning then compiles it as a correlated site over the keys of `𝑆`, and the site reads each value
+again by key. For a group-by, that plan evaluates the `converse` twice: once for the keys and once
+for the lookup.
+
+`lambda_elim::compose_dependent_generator` composes such a generator,
+`λ k → (k ▷ 𝑆) ▷ 𝑓 ⟹ 𝑆 ≫ 𝑓[k ↦ b]`, under five conditions:
+- `k` is free in `𝑓` only through its types, not in its value;
+- `k` ranges over exactly the domain of `𝑆`;
+- `𝑆` reads no name bound under a lambda, in a `match` arm or by a local `let`, in its value or in
+  its type's refinements. A group-by whose key function reads a loop's binder has keys whose type
+  reads that binder;
+- the generator's own type holds no term `k ▷ 𝑆`. A group-by of each group, `groupby(g, …)` for
+  `g` in `𝑆`, has a type that spells each group that way. After the composition the groups arrive
+  as the composition's output, and a collection's invariant domain refuses the two spellings;
+- `𝑓` holds no generator over a dependent source that reads a local name, or a name `𝑓` binds
+  around it. That generator keeps its correlated site, and its types keep the spelling of the
+  enclosing values that the composition replaces, so the same refusal follows. A group-by keyed by
+  an enclosing binder, inside a generator over groups, is one.
+
+The element's types then read the source's binder `b` in place of `k`. No position after `𝑆` in a
+chain names `b` ([A chain names each position](type-inference.md#a-chain-names-each-position)).
+`generalize_out_of_scope` runs after `lambda_elim::run` and makes the element generic in the part of
+its type that reads `b` ([Generalized types](type-parameters.md#generalized-types)). Until then, a
+source that is not a lambda, such as a variable or a projection of one, is rebound under a fresh
+binder in each chain, so the out-of-scope names of two chains over one source stay distinct. A
+lambda source keeps its own binder, because elimination checks a lambda's eliminated form against
+the type it carries. Such a source is refused when its binder is already free in the element.
+`simplify` admits a morphism to a dependent collection as a generator's source
+(`to_a_dependent_collection`), so the strength rule pairs each enclosing value with the values of
+`𝑆`. `K` below is the group-by's `converse`, evaluated once:
+
+```text
+[[sum([x + y for x in g]) for g in groupby(S, k)] for y in Y]
+    (K ≫ S ▷ map) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ strength_over ≫ …) ▷ map
+```
+
+A source built from the enclosing value keeps its correlated site, as does a group-by whose
+collection reads that value.
+
 #### A pair naming a sum's witness is refused
 
 `lambda_elim::run` refuses a `curry` whose argument's type still names a witness free once
@@ -740,6 +784,17 @@ part, the rows hold only what the body reads. A body that reads `.0` whole, or r
 keeps its strength as it is. A correlated group's enclosing value is a dependent tuple,
 `(key : 𝐾) × (g : …)`, so a path goes through a dependent tuple too, and ends before a projection
 whose type is dependent.
+
+A body whose type is generalized, `∀ 𝐷. …`, is read through its opened type, and each type the
+rewrite builds is put back under the quantifier of the type it replaces. Each node quantifies its
+own copies of `𝐷`. The part is typed in the source's frame, and the paired type is renamed into the
+strength's frame by matching the source's input and keys against the strength's. The collection it
+yields is renamed into the map's frame the same way. The retargeted body keeps the value its own
+nodes read, each in its own frame, and takes the part's leaf in place of the enclosing value. A part
+whose leaf type mentions a type parameter, as a group does, is not paired under a generalized body:
+its parameter would be the source's where the body names its own. A composition over a dependent
+source makes the bodies of the strengths over its values generalized ([A generator over a dependent
+source composes with its source](#a-generator-over-a-dependent-source-composes-with-its-source)).
 
 ---
 
