@@ -567,8 +567,8 @@ fn exponentiation_rejects_an_operand_with_no_instance() {
 #[rstest]
 #[case::record_ordering("(a=1, b=2) < (a=3, b=4)", "Orderable")]
 #[case::tuple_arithmetic("(1, 2) + (3, 4)", "Addable")]
-#[case::collection_equality("[1, 2] == [3, 4]", "Equatable")]
-#[case::tuple_with_a_collection_component("(1, [1, 2]) == (1, [3, 4])", "Equatable")]
+#[case::collection_ordering("[1, 2] < [3, 4]", "Orderable")]
+#[case::compute_function_equality("(\\x -> x + 1) == (\\x -> x + 2)", "Equatable")]
 fn a_composite_satisfies_no_trait(#[case] code: &str, #[case] expected: &str) {
     let errs = infer_program_err(code);
     assert!(
@@ -2026,9 +2026,7 @@ fn a_key_from_the_source_does_not_yet_carry_its_key_domain() {
 }
 
 /// A bare key does not establish membership in a group-by's present-key domain.
-/// A checked lookup of a group is rejected too, since a collection has no `Equatable` instance,
-/// which `Option(V)` requires of `V`. The pipeline regression is
-/// `a_group_valued_lookup_is_rejected_by_name`.
+/// A checked lookup does not demand that a bare key already prove membership.
 /// See `src/ccl/design/collections.md`, "Lookup: membership discharge".
 #[test]
 fn a_bare_key_lookup_on_a_groupby_is_refused() {
@@ -6347,37 +6345,23 @@ fn a_checked_lookup_is_not_an_application() {
     );
 }
 
-/// Inference substitutes the lookup key into the group's dependent predicate. The answer, a
-/// group, has no `Equatable` instance, which `Option(V)` requires of `V`, so the lookup is
-/// rejected, and the rejection names the group's type at the key
-/// (`a_group_valued_lookup_is_rejected_by_name`).
+/// The option's collection payload retains the group's dependent predicate at the lookup key.
 #[test]
 fn a_key_dependent_lookup_discharges_the_key_binder() {
-    // The group-by's collection is bound to an A-normalization temp, which a diagnostic spells
-    // as the term it names, as compilation does.
-    let mut lctx = LoweringContext::default();
-    let mut ictx = TypeInferenceContext::new();
-    let mut expr = lower_uniquified(
-        indoc::indoc! {r#"
-            g = groupby([1, 2, 3], \x -> x)
-            g[1]"#},
-        &mut lctx,
-    );
-    let errs = infer(&mut expr, &mut ictx).expect_err("expected inference error");
-    let temps = anf::temp_respelling(&expr, cambra::ccl::Ids::Fresh);
-    // The run closed what its errors hold, so the respelling reads no variable of it.
-    let solver = &mut cambra::ccl::infer::solver::Closed::default();
-    let errs: Vec<String> = errs
-        .into_iter()
-        .map(|mut e| {
-            e.respell(solver, &temps);
-            format!("{:?}", e.error)
-        })
-        .collect();
+    let ty = infer_program(indoc::indoc! {r#"
+        g = groupby([1, 2, 3], \x -> x)
+        g[1]
+    "#});
+    let payload = ty
+        .option_payload()
+        .expect("a checked lookup answers Option");
+    let domain = payload.domain().expect("the option carries a collection");
     assert!(
-        errs.iter()
-            .any(|m| m.contains("Equatable") && m.contains("[1, 2, 3][_]! == 1}")),
-        "the group's predicate must name the key it was looked up at, got {errs:?}"
+        domain.refinements().iter().any(|r| {
+            matches!(&r.predicate.node, TypedExprNode::BinOp { right, .. }
+                if matches!(right.node, TypedExprNode::Lit(Lit::Int(1))))
+        }),
+        "the group's predicate must read the literal lookup key: {domain:?}"
     );
 }
 
@@ -6608,4 +6592,55 @@ fn an_unrelated_defect_of_the_same_content_is_reported() {
         .filter(|e| matches!(e, InferError::UnresolvedPartial { at, .. } if at == "r"))
         .count();
     assert!(at_r > 0, "`r`'s own conflict must be reported: {errs:?}");
+}
+
+#[rstest]
+#[case::plain("[1, 2] == [1, 2, 3]")]
+#[case::nested("[[1, 2], [3, 4]] == [[1, 2], [3, 4]]")]
+#[case::product("(1, [1, 2]) == (1, [3, 4])")]
+#[case::boxed("box([1, 2]) == box([1, 2, 3])")]
+#[case::generic(indoc::indoc! {r#"
+    def equal(a, b):
+        a == b
+    equal([1, 2], [3, 4])
+"#})]
+#[case::abstract_list(indoc::indoc! {r#"
+    def equal(a: List(Int), b: List(Int)):
+        a == b
+    equal(box([1, 2]), box([3, 4, 5]))
+"#})]
+#[case::abstract_map(indoc::indoc! {r#"
+    def equal(a: Map(Int, Int), b: Map(Int, Int)):
+        a == b
+    equal(box(map([1: 10])), box(map([2: 20])))
+"#})]
+fn collection_equality_types(#[case] program: &str) {
+    assert_eq!(
+        infer_program(program).peel_refinements().to_string(),
+        "Bool"
+    );
+}
+
+#[rstest]
+#[case::value_types("[1] == [\"a\"]")]
+#[case::positions("[1] == map([1: 1])")]
+#[case::record_value_width("[(x=1)] == [(x=1, y=2)]")]
+#[case::record_key_width("map([(x=1): 1]) == map([(x=1, y=2): 1])")]
+#[case::not_collection("[1] == 1")]
+#[case::not_collection_reverse("1 == [1]")]
+#[case::record_mix("[1] == (x=1)")]
+#[case::record_mix_reverse("(x=1) == [1]")]
+#[case::unknown_positions(indoc::indoc! {r#"
+    def equal(a: Collection(Int), b: Collection(Int)):
+        a == b
+    equal(box([1]), box([2]))
+"#})]
+fn collection_equality_rejects_incompatible_types(#[case] program: &str) {
+    let errors = infer_program_err(program);
+    assert!(
+        errors.iter().any(
+            |e| matches!(e, InferError::NoTraitInstance { trait_, .. } if trait_ == "Equatable")
+        ),
+        "{errors:?}"
+    );
 }

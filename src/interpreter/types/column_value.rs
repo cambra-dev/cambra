@@ -260,6 +260,19 @@ impl Tile {
                     }
                 });
             }
+            (
+                Tile::DataFunction { codomain, .. },
+                Extent::Function {
+                    codomain: value, ..
+                },
+            ) => {
+                codomain.retain_declared_fields(value);
+            }
+            (Tile::Scalar(ColumnValue::Variants(values)), Extent::Function { .. }) => {
+                for value in values {
+                    value.retain_declared_fields(extent);
+                }
+            }
             (Tile::Union(arms), Extent::Union(fields)) => {
                 for (tag, arm) in arms.iter_mut() {
                     if let Some(payload) = fields.get(tag) {

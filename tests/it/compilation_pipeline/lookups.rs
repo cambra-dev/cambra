@@ -285,14 +285,82 @@ fn proven_lookup_can_return_a_collection() {
     );
 }
 
-/// The general optional lookup currently has to satisfy Option's payload requirement.
+/// A streamed collection-valued lookup types, but conversion still cannot carry a nested payload.
 #[test]
-fn a_checked_lookup_with_collection_values_requires_payload_equality() {
+fn a_checked_lookup_with_collection_values_is_not_converted() {
     check_compile_error(
         indoc! {r#"
             xss = [[1, 2], [3, 4]]
             xss[int_to_uint(1)]
         "#},
-        "No Equatable instance",
+        "A collection-valued codomain is the usual reason",
     );
+}
+
+#[rstest::rstest]
+#[case::same_values("[1, 2] == [1, 2]", true)]
+#[case::different_values("[1, 2] == [1, 3]", false)]
+#[case::different_domains("[1] != [1, 2]", true)]
+#[case::maps("map([1: 10, 2: 20]) == map([2: 20, 1: 10])", true)]
+#[case::different_map_keys("map([1: 10, 2: 20]) == map([2: 10, 3: 20])", false)]
+#[case::nested("[[1, 2], [3, 4]] == [[1, 2], [3, 4]]", true)]
+#[case::nested_mismatch("[[1, 2], [3, 4]] != [[1, 2], [3, 5]]", true)]
+#[case::record("(a=1, b=[2, 3]) == (a=1, b=[2, 3])", true)]
+#[case::boxed("box([1, 2]) == box([1, 2])", true)]
+#[case::mixed("box([1, 2]) == [1, 2]", true)]
+#[case::generic(indoc! {r#"
+    def eq(a, b):
+        a == b
+    eq([1, 2], [1, 2])
+"#}, true)]
+#[case::abstract_list(indoc! {r#"
+    def eq(a: List(Int), b: List(Int)):
+        a == b
+    eq(box([1, 2]), box([1, 2]))
+"#}, true)]
+#[case::options("Option::some(box([1, 2])) == Option::some(box([1, 2]))", true)]
+#[case::streamed_options("Option::some([1, 2]) == Option::some([1, 2])", true)]
+fn collection_equality_runtime(#[case] code: &str, #[case] expected: bool) {
+    check_scalar(code, Value::Bool(expected));
+}
+
+#[rstest::rstest]
+#[case::explicit_collection_requirement(indoc! {r#"
+    def equal(T, U, a: List(T), b: List(U)) => Bool requires Equatable(List(T), List(U)):
+        a == b
+    equal(box([1, 2]), box([1, 2]))
+"#})]
+#[case::explicit_collection_parameter_requirement(indoc! {r#"
+    def equal(T, U, a: List(T), b: U) => Bool requires Equatable(List(T), U):
+        a == b
+    equal(box([1, 2]), box([1, 2]))
+"#})]
+#[case::collection_as_map_key(indoc! {r#"
+    xs = box([1, 2])
+    m = map([xs: 10, box([3, 4]): 20])
+    m[box([1, 2])] == Option::some(10)
+"#})]
+#[case::collection_key_stream(indoc! {r#"
+    m = map([box([1, 2]): 10, box([3, 4]): 20])
+    sum([m[k].unwrap_or(0) for k in [box([3, 4]), box([1, 2])]]) == 30
+"#})]
+#[case::collection_as_set_key(indoc! {r#"
+    xs = [box([1, 2]), box([1, 2]), box([2, 3])]
+    sum([1 for x in set(xs)]) == 2
+"#})]
+#[case::collection_values_per_row(indoc! {r#"
+    sum([1 for row in [[1, 2], [1, 3], [1, 2]] if row == [1, 2]]) == 2
+"#})]
+fn collection_equality_additional_uses(#[case] code: &str) {
+    check_scalar(code, Value::Bool(true));
+}
+
+#[rstest::rstest]
+#[case::singleton("box(map([box([1,2]): 10]))[box([1,2])].unwrap_or(0)", 10)]
+#[case::different_lengths(
+    "box(map([box([1]): 10, box([1,2]): 20]))[box([1,2])].unwrap_or(0)",
+    20
+)]
+fn a_boxed_map_can_use_boxed_collections_as_keys(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::Int(expected));
 }

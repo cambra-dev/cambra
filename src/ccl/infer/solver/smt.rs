@@ -580,7 +580,7 @@ fn literal_component<'e>(product: &'e TypedExpr, key: &ProjKey) -> Option<&'e Ty
     }
 }
 
-/// Whether `e` is a term a type may state: a name, a literal, a tuple or record of terms, a
+/// Whether `e` is a term a type may state: a name, a literal, a tuple, record or list of terms, a
 /// constructor applied to a term, a field or position read, an operator, or a constructor's
 /// observer applied to a term.
 ///
@@ -591,7 +591,7 @@ fn literal_component<'e>(product: &'e TypedExpr, key: &ProjKey) -> Option<&'e Ty
 pub(crate) fn is_term(e: &TypedExpr) -> bool {
     crate::util::ensure_sufficient_stack(|| match &e.node {
         TypedExprNode::Var(_) | TypedExprNode::Lit(_) => true,
-        TypedExprNode::Tuple(elems) => elems.iter().all(is_term),
+        TypedExprNode::Tuple(elems) | TypedExprNode::List(elems) => elems.iter().all(is_term),
         TypedExprNode::Record(entries) => entries.iter().all(|entry| is_term(&entry.value)),
         TypedExprNode::NominalCtor { payload, .. } => is_term(payload),
         TypedExprNode::UnaryOp(_, operand, _) => is_term(operand),
