@@ -1,6 +1,6 @@
 //! What a `TileOperator::subscribe` records about the producers it builds.
 
-use super::{SourceRegistry, value_probe::ProbeSlot};
+use super::{SourceRegistry, notifications::SharedConsumer, value_probe::ProbeSlot};
 
 /// What a `subscribe` records about the producers it builds: the probe slot each takes, and the
 /// source producers each compilation and fan-out registered. A `GlobalContext` owns one as long
@@ -11,6 +11,8 @@ pub struct SubscribeContext {
     /// The source producers registered under each subscription still in progress, innermost last
     /// ([`begin_source_producers`](Self::begin_source_producers)).
     producer_frames: Vec<Vec<String>>,
+    /// The live fields of the record being subscribed, in the order its products subscribe them.
+    pub(crate) record_dimensions: Option<Vec<SharedConsumer>>,
     /// Source lifetimes and notification registrations.
     sources: SourceRegistry,
 }
