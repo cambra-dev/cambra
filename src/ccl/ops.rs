@@ -541,7 +541,13 @@ pub enum Builtin {
     /// (𝐴 ⇒ Σ (𝐷 : 𝐾). 𝐷 ⤇ (𝐵, 𝑉))`: `(𝐹, 𝑝) ▷ strength_over` pairs each value with `𝑝` of the
     /// input rather than the input whole. Projection pruning mints it from what the mapped body reads
     /// (`src/ccl/planning/projection_pruning.rs`).
-    StrengthOver,
+    ///
+    /// **At depth `𝑛`**, `strength_over(𝑛)`, the collection is a collection of collections `𝑛`
+    /// levels deep, and each input pairs with each value of the deepest level, every level's keys
+    /// kept. Depth one is the strength above, rendered `strength_over`. Planning merges a strength
+    /// whose mapped body starts with a strength over the row's value into one of their summed
+    /// depth (`src/ccl/planning/strength_rewrites/folding.rs`).
+    StrengthOver(usize),
     /// `const : A → (B → A)` — lift a value to a constant function.
     Const,
     /// `zip : ((A → B), (A → C)) → (A → (B, C))` — point-free product/fanout.
@@ -1098,7 +1104,7 @@ impl Builtin {
             Self::EmptyMap => "empty_map",
             Self::Curry => "curry",
             Self::CurryOver => "curry_over",
-            Self::StrengthOver => "strength_over",
+            Self::StrengthOver(_) => "strength_over",
             Self::Const => "const",
             Self::Zip => "zip",
             Self::Apply => "apply",

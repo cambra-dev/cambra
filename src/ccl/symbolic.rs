@@ -430,6 +430,11 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
             (Precedence::Atom, format!("variant_wrap(`{tag})"))
         }
 
+        // A strength over one level keeps the bare name; a deeper one names its depth.
+        TypedExprNode::Builtin(Builtin::StrengthOver(depth)) if *depth != 1 => {
+            (Precedence::Atom, format!("strength_over({depth})"))
+        }
+
         // The binary flattening keeps the bare name; a wider one names its arity.
         TypedExprNode::Builtin(Builtin::Uncurry(n)) if *n != 2 => {
             (Precedence::Atom, format!("uncurry({n})"))
