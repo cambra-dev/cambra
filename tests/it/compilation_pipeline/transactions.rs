@@ -4388,6 +4388,33 @@ fn footprint_symbolic_compound_capture_typechecks() {
             log += 10
     sum(await_final(stock)) * 100 + await_final(log)
 "#}, 422)]
+#[case::twenty_compound_writes(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    for n in [1, 2]:
+        with begin():
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+            stock[a]! += n
+    sum(await_final(stock))
+"#}, 63)]
 #[timeout(Duration::from_secs(10))]
 fn indexed_writes_in_a_block(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::int(expected));
@@ -9590,5 +9617,37 @@ fn an_array_cell_commits_whole() {
     assert_eq!(
         uint_int_entries(final_mut_var_value(code)),
         [(0, 7), (1, 9)]
+    );
+}
+
+/// Each write of a block reads the collection it replaces twice, once for its lookup and once for
+/// its insert. Point-free simplification must not copy that collection into both reads, or the
+/// program doubles with every write.
+#[test]
+fn a_block_of_indexed_writes_does_not_double_the_program_per_write() {
+    use cambra::ccl::context::{Phase, compile_to};
+    fn size(e: &cambra::ccl::Expr) -> usize {
+        let mut n = 1;
+        e.walk_children(|c| n += size(c));
+        n
+    }
+    let compiled_size = |writes: usize| {
+        let body: String = (0..writes)
+            .map(|_| "            stock[a]! += n\n")
+            .collect();
+        let code = formatdoc! {"
+            stock: Cell(Array(2, Int)) := [1, 2]
+            a = int_to_uint(0)
+            for n in [1, 2]:
+                with begin():
+            {body}sum(await_final(stock))
+        "};
+        size(&compile_to(&LoadedProgram::test(&code), Phase::LambdaElim).unwrap())
+    };
+    let (few, many) = (compiled_size(4), compiled_size(12));
+    // Doubling per write would make 12 writes 2⁸ times the size of 4.
+    assert!(
+        many < 4 * few,
+        "12 writes compile to {many} nodes, 4 to {few}: more than 4 times as many"
     );
 }
