@@ -2215,6 +2215,14 @@ fn an_element_wise_filter_predicate_runs_inside_the_filter(
     "},
     "[(): [[1], [2: 3], [3: 4]]]"
 )]
+#[case::nested_bool_field(
+    indoc! {r"
+        out = test_sink()
+        rows = [(a=(ok=True, n=1), k=0), (a=(ok=False, n=2), k=0), (a=(ok=True, n=3), k=1)]
+        out << [[p.a.n for p in g if p.a.ok] for g in groupby(rows, \e -> e.k)]
+    "},
+    "[(): [[1], [2: 3]]]"
+)]
 #[case::negated_bool_field(
     indoc! {r"
         out = test_sink()

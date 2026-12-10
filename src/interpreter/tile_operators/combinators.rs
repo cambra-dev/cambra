@@ -1141,7 +1141,9 @@ impl<S> FilterPredicate<S> {
                 Tile::Scalar(ColumnValue::Bools(answers)) => answers,
                 other => panic!("a filter's program answers booleans: {other:?}"),
             },
-            // The answers borrow the input's column, so the mask copies them.
+            // A field path usually moves its column instead (`take_bool_field`). The mask copies
+            // the answers for an empty path, where they are the values column `retain_keys`
+            // compacts, and for a path through a record with absent cells.
             FilterPredicate::Column(path) => {
                 let answers = crate::interpreter::scalar_expr::field(column, path);
                 answers
@@ -1426,7 +1428,28 @@ impl FilterProducer {
         if keys.is_empty() {
             return input;
         }
-        let mask = predicate.mask(input.values_at(CurryLevel::new(self.level.index() + 1)));
+        let values = CurryLevel::new(self.level.index() + 1);
+        // A `Bool` field is the mask, and every value it keeps is `true`. So the field moves out
+        // while the rest of the input is masked, and goes back compacted to its `true`s, with no
+        // copy of the answers.
+        if let FilterPredicate::Column(path) = predicate
+            && let Some(mut answers) = take_bool_field(input.values_at_mut(values), path)
+        {
+            debug_assert_eq!(
+                answers.len(),
+                input.values_at(values).rows(),
+                "a filter's column answers each key at its masked level"
+            );
+            input.values_at_mut(self.level).retain_keys(&answers);
+            answers.retain(|keep| *keep);
+            put_field(
+                input.values_at_mut(values),
+                path,
+                Tile::Scalar(ColumnValue::Bools(answers)),
+            );
+            return input;
+        }
+        let mask = predicate.mask(input.values_at(values));
         input.values_at_mut(self.level).retain_keys(&mask);
         input
     }
@@ -1518,6 +1541,41 @@ impl FilterProducer {
             _ => panic!("Invalid Filter input tiles"),
         }
     }
+}
+
+/// The `Bool` column at `path` through `column`'s records, moved out of its record. `None`
+/// for an empty path, which names `column` itself and no field. `None` too where a record on the
+/// path has absent cells: such a record keeps its rows by rebuilding itself from the rows it
+/// selects, so a field taken out of it would not be filtered in step with the others.
+fn take_bool_field(column: &mut Tile, path: &[SmolStr]) -> Option<Vec<bool>> {
+    let (last, parents) = path.split_last()?;
+    let record = parents.iter().try_fold(column, |tile, name| match tile {
+        Tile::Record { fields, absent } if absent.is_empty() => fields.get_mut(name),
+        _ => None,
+    })?;
+    let Tile::Record { fields, absent } = record else {
+        return None;
+    };
+    if !absent.is_empty() {
+        return None;
+    }
+    match fields.remove(last) {
+        Some(Tile::Scalar(ColumnValue::Bools(answers))) => Some(answers),
+        other => panic!("a filter's column at {path:?} holds booleans: {other:?}"),
+    }
+}
+
+/// Put `field` back at `path` through `column`'s records, where [`take_bool_field`] took it.
+fn put_field(column: &mut Tile, path: &[SmolStr], field: Tile) {
+    let (last, parents) = path.split_last().expect("a field path names a field");
+    let record = parents.iter().fold(column, |tile, name| match tile {
+        Tile::Record { fields, .. } => fields.get_mut(name).expect("the path's record stands"),
+        other => panic!("a filter's column path {path:?} reads a record: {other:?}"),
+    });
+    let Tile::Record { fields, .. } = record else {
+        panic!("a filter's column path {path:?} reads a record: {record:?}")
+    };
+    fields.insert(last.clone(), field);
 }
 
 /// Mask `input`'s entries at `level` by the predicate's answer at the same path, where the
