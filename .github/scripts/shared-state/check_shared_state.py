@@ -197,11 +197,12 @@ EXPECTED_EXCEPTIONS = [
     # nothing reads it back into the graph.
     ("src/interpreter/tile_operators/sink_breaker.rs", "cell of `Hands`"),
     ("src/interpreter/tile_operators/sink_breaker.rs", "shared cell of `HashMap<EntryKey, DeliveredIdentity>`"),
-    # A Cartesian iteration's state, twice: the producer's field and the field of its own leaf
-    # consumer (`CartesianSource`), which ingests arrivals from data sources at the I/O boundary into
-    # it. No other operator reaches the cell.
-    ("src/interpreter/tile_operators/iterate/cartesian.rs", "shared cell of `CartesianIteration`"),
-    ("src/interpreter/tile_operators/iterate.rs", "shared cell of `CartesianIteration`"),
+    # A range retains only its own state. The record's scheduling consumer publishes its
+    # delivered predicate, and each live dimension captures its source keys for its own producer.
+    ("src/interpreter/tile_operators/combinators/record_keys.rs", "cell of `Predicate`"),
+    ("src/interpreter/tile_operators/iterate.rs", "cell of `DeliveredKeys`"),
+    # The direct iterator subtracts released indices from its own extent.
+    ("src/interpreter/tile_operators/iterate.rs", "cell of `Extent`"),
     # An HTTP route's requests from the dispatcher thread. A `Receiver` is not `Sync` and a data
     # source is; each poll reaches it through `get_mut`. The external boundary; no operator's output
     # crosses it.

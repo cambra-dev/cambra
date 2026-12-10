@@ -3305,7 +3305,7 @@ fn a_cartesian_product_of_two_live_sources(
         }
     };
     fn product_decided(producer: &dyn TileProducer) -> Option<crate::interpreter::TileGuard> {
-        if producer.name().starts_with("IterateExtent#")
+        if !producer.data_sources().is_empty()
             && matches!(producer.tiling().domain_extent(), Some(Extent::Record(_)))
         {
             assert!(producer.as_breaking().is_none());
@@ -3331,7 +3331,7 @@ fn a_cartesian_product_of_two_live_sources(
     let mut next_delivery = || {
         let mut slot = root.write().unwrap_or_else(PoisonError::into_inner);
         let decided = product_decided(slot.as_mut().expect("the sink owns its input").as_mut())
-            .expect("the program has a Cartesian iterator");
+            .expect("the program has a live record range");
         assert!(
             !decided.is_empty(),
             "the product progresses before either source closes"
