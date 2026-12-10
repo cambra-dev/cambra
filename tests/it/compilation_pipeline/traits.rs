@@ -2986,3 +2986,89 @@ fn an_instance_must_meet_its_refined_trait_result() {
         "Annotation mismatch: annotated as {Int where _ >= 0}",
     );
 }
+
+#[rstest]
+#[case::array("sum(summon(Indexable(_))::entries([1, 2, 3]))", 6)]
+#[case::sum("sum(summon(Indexable(_))::entries(box([4, 5])))", 9)]
+#[case::map("sum(summon(Indexable(_))::entries(map([1: 10, 2: 20])))", 30)]
+#[case::set("sum([1 for x in summon(Indexable(_))::entries(set([1, 2]))])", 2)]
+#[case::comprehension("sum(summon(Indexable(_))::entries([i + 1 for i in [1, 2, 3]]))", 9)]
+#[case::generic(indoc! {r#"
+    def total(c):
+        sum(summon(Indexable(_))::entries(c))
+    total([1, 2, 3])
+"#}, 6)]
+#[case::written_requirement(indoc! {r#"
+    def total(C, c: C) => Int requires r: Indexable(C), r::Entries <: _ |=> Int:
+        sum(summon(Indexable(C))::entries(c))
+    total([1, 2, 3])
+"#}, 6)]
+#[case::nominal(indoc! {r#"
+    type Wrapped = List(Int)
+    instance Indexable(Wrapped):
+        Entries = List(Int)
+        def entries(c):
+            c.extract()
+    sum(summon(Indexable(_))::entries(Wrapped::new(box([4, 5]))))
+"#}, 9)]
+fn structural_indexable_entries(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::Int(expected));
+}
+
+#[test]
+fn indexable_is_not_a_compute_function() {
+    check_compile_error(
+        indoc! {r#"
+            f = \x -> x + 1
+            summon(Indexable(_))::entries(f)
+        "#},
+        "No Indexable instance",
+    );
+}
+
+#[test]
+fn structural_iterable_is_summonable_without_any_rows() {
+    check_scalar("sum(summon(Iterable(_))::elements([1, 2]))", Value::Int(3));
+}
+
+#[rstest]
+#[case::mutable(indoc! {r#"
+    xs := [1, 2, 3]
+    out = test_sink()
+    out << summon(Indexable(_))::entries(xs)[int_to_uint(1)]!
+"#}, "[(): 2]")]
+#[case::nested(indoc! {r#"
+    xs = [[1, 2], [3, 4]]
+    row = summon(Indexable(_))::entries(xs)[int_to_uint(1)]!
+    out = test_sink()
+    out << summon(Indexable(_))::entries(row)[int_to_uint(0)]!
+"#}, "[(): 3]")]
+#[case::row(indoc! {r#"
+    xs = [[1, 2], [3, 4]]
+    row = summon(Indexable(_))::entries(xs)[int_to_uint(1)]!
+    out = test_sink()
+    out << sum(row)
+"#}, "[(): 7]")]
+#[case::lambda(indoc! {r#"
+    xs = [1, 2, 3]
+    f = \i -> summon(Indexable(_))::entries(xs)[i]!
+    out = test_sink()
+    out << f(int_to_uint(1))
+"#}, "[(): 2]")]
+#[case::later_scalar_write(indoc! {r#"
+    xs := [1]
+    old = summon(Indexable(_))::entries(xs)[int_to_uint(0)]!
+    xs := [2]
+    out = test_sink()
+    out << old + summon(Indexable(_))::entries(xs)[int_to_uint(0)]!
+"#}, "[(): 3]")]
+#[case::later_record_write(indoc! {r#"
+    xs := [(a=1, b=2), (a=2, b=3)]
+    old = summon(Indexable(_))::entries(xs)[int_to_uint(0)]!.a
+    xs := [(a=3), (a=4)]
+    out = test_sink()
+    out << old + summon(Indexable(_))::entries(xs)[int_to_uint(0)]!.a
+"#}, "[(): 4]")]
+fn indexable_entries_wait_for_the_collection(#[case] code: &str, #[case] expected: &str) {
+    super::helpers::check_sink(code, expected);
+}

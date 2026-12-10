@@ -517,7 +517,7 @@ fn declare_trait(decl: &ChlTraitDecl, ctx: &mut LoweringContext) -> Result<Trait
         requires,
         named,
         products,
-        structural_reading: reads_collections.then_some(StructuralReading::CollectionElements),
+        structural_reading: reads_collections.then_some(StructuralReading::CollectionIdentity),
         method: false,
         prelude_shadowed,
     }))
@@ -1112,16 +1112,17 @@ fn declare_instance(
                 ),
             ));
         }
-        // A loop walks its source through one `elements` call to a structural collection,
-        // so a nominal `Elements` would need a second instance's `elements` after it
+        // A collection interface must supply a structural collection, not another
+        // nominal type requiring another instance
         // (`docs/chl-spec.md`, "Trait requirements").
-        if trait_.is_std(StdTrait::Iterable) && matches!(ty, Type::Nominal(..)) {
+        if trait_.reads_collections() && matches!(ty, Type::Nominal(..)) {
             return Err(LoweringError::unsupported(
                 a.value.span,
                 format!(
-                    "`Elements = {ty}` in `instance {}` is a nominal type, and an `Elements` that \
+                    "`{assoc_name} = {ty}` in `instance {}` is a nominal type, and an `{assoc_name}` that \
                      is not a structural collection is not supported yet",
-                    head_spelling(&trait_, &operands)
+                    head_spelling(&trait_, &operands),
+                    assoc_name = a.name
                 ),
             ));
         }
