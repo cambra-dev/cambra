@@ -1631,6 +1631,46 @@ pub enum Engines {
 }
 
 impl Engines {
+    /// Reclaim the region `obsolete_guard` names. The guard is a release of the induction store
+    /// these engines back; behind a `FanOut` it is the meet of the slots' releases. Each store
+    /// reclaims its released prefix, and each row the guard names whole leaves the tree.
+    pub fn reclaim_released(&mut self, obsolete_guard: &TileGuard) {
+        // A release names a region of the induction store, one arm per level ([`domain_prefix`]),
+        // so the prefix each store may reclaim is its own: the positions of that store the
+        // guard covers. Asked of the store's own decided positions rather than of the
+        // predicate, because a qualified predicate answers about a **path** and a
+        // watermark is a value — which is why [`Predicate::max_released_position`] declines
+        // one. An induction store with no rows above it is the same walk over one store at the
+        // empty path, where the guard is unqualified and every decided position it covers is a
+        // prefix.
+        let mut at: Vec<Value> = Vec::new();
+        self.for_each_store_mut(&mut |rows, engine| {
+            at.clear();
+            at.extend_from_slice(rows);
+            at.push(Value::Unit);
+            // The reclaimable prefix ends at the first decided position the guard does not
+            // cover: one past it is still read by someone, and so is its carry source, so a
+            // position covered beyond it is not a prefix to reclaim through. The decided
+            // positions ascend, so the walk is in order.
+            let mut through: Option<Position> = None;
+            for decided in &engine.decided_positions {
+                let last = at.len() - 1;
+                at[last] = decided.value().clone();
+                if !obsolete_guard.covers_path(&at) {
+                    break;
+                }
+                through = Some(decided.clone());
+            }
+            if let Some(through) = through {
+                engine.gc_released_prefix(&through);
+            }
+        });
+        // A row the guard names whole is released outright, not reclaimed position by
+        // position: nothing under it can be asked for again, so it leaves the tree and
+        // the render together.
+        self.remove_covered(obsolete_guard);
+    }
+
     /// The values every store in the tree holds ([`CommitEngine::held_values`]).
     pub fn held_values(&self) -> usize {
         match self {
@@ -1834,6 +1874,63 @@ pub fn store_frontier(tile: &Tile) -> Option<Position> {
         0 => None,
         rows => row_watermark(frontier, rows - 1).map(Position::new),
     }
+}
+
+/// The history of `store`, over `tiling`, that a reader of current values no longer needs, or
+/// `None` where no running row has decided a position. A flat store releases through its frontier.
+/// Under rows, each row still running releases its positions strictly below its frontier.
+///
+/// Neither release strands a fold at the frontier, because `CommitEngine::gc_released_prefix`
+/// keeps each key's carry source (`src/interpreter/design-operators.md`, "Reclaiming the
+/// changelog"). A row's release keeps the frontier position: a release that names every position
+/// of a row releases the row whole, and the store then reclaims a row the per-row read has not
+/// yet answered (`groups_read_at_the_keys_of_nested_for_loops`). Nor does it release a completed
+/// row whole: the read answers a row once the row is complete, and the consumer releases the row
+/// whole once it takes it.
+///
+/// A complete row names nothing further. It keeps what the publications while it ran left
+/// unreleased until its consumer releases it whole, and the slot's release, which only grows,
+/// keeps what they released. The frontier is read off the vectorized store per row, so a
+/// publication costs one predicate arm per running row.
+pub(crate) fn current_values_release(store: &Tile, tiling: &Tiling) -> Option<TileGuard> {
+    let levels = path_levels(tiling);
+    assert!(!levels.is_empty(), "a current-value slot reads a store");
+    let above = levels.len() - 1;
+    if above == 0 {
+        return store_frontier(store)
+            .map(|frontier| domain_prefix_over(vec![frontier.into_value()], &levels));
+    }
+    let rows = CurryLevel::new(above - 1);
+    let complete = store.completion_at(rows);
+    let paths = store.paths_at(rows);
+    let Tile::DataFunction {
+        codomain: stores, ..
+    } = store.values_at(rows)
+    else {
+        unreachable!("a store under rows is a collection of stores: {store:?}")
+    };
+    let Tile::Store { frontier, .. } = &**stores else {
+        unreachable!("the values beneath a store's rows are its stores: {store:?}")
+    };
+    debug_assert_eq!(
+        frontier.rows(),
+        paths.len(),
+        "a vectorized store's frontier holds one row per store"
+    );
+    let running: Predicate = paths
+        .iter()
+        .enumerate()
+        .filter(|(_, path)| !complete.contains_path(path))
+        .filter_map(|(k, path)| {
+            Some(Predicate::qualified(
+                Predicate::exactly(path),
+                Predicate::below_in(row_watermark(frontier, k)?, &levels[above]),
+            ))
+        })
+        .collect();
+    (!running.is_false()).then(|| {
+        CurryLevel::new(above).wrap_guard(TileGuard::Function(FunctionGuard::Domain(running)))
+    })
 }
 
 /// `key`'s value as of position `t`: the latest change at a position `≤ t` whose delta
@@ -4035,41 +4132,7 @@ impl TileProducer for InductionStoreProducer {
         // back to, including the one the drive folds at the frontier, so the GC never
         // strands the recurrence and a never-terminating loop's changelog stays at
         // O(keys) plus the slowest reader's lag.
-        //
-        // A release names a region of the induction store, one arm per level ([`domain_prefix`]),
-        // so the prefix each store may reclaim is its own: the positions of that store the
-        // guard covers. Asked of the store's own decided positions rather than of the
-        // predicate, because a qualified predicate answers about a **path** and a
-        // watermark is a value — which is why [`Predicate::max_released_position`] declines
-        // one. An induction store with no rows above it is the same walk over one store at the
-        // empty path, where the guard is unqualified and every decided position it covers is a
-        // prefix.
-        let mut at: Vec<Value> = Vec::new();
-        state.engines.for_each_store_mut(&mut |rows, engine| {
-            at.clear();
-            at.extend_from_slice(rows);
-            at.push(Value::Unit);
-            // The reclaimable prefix ends at the first decided position the guard does not
-            // cover: one past it is still read by someone, and so is its carry source, so a
-            // position covered beyond it is not a prefix to reclaim through. The decided
-            // positions ascend, so the walk is in order.
-            let mut through: Option<Position> = None;
-            for decided in &engine.decided_positions {
-                let last = at.len() - 1;
-                at[last] = decided.value().clone();
-                if !obsolete_guard.covers_path(&at) {
-                    break;
-                }
-                through = Some(decided.clone());
-            }
-            if let Some(through) = through {
-                engine.gc_released_prefix(&through);
-            }
-        });
-        // A row the meet names whole is released outright, not reclaimed position by
-        // position: nothing under it can be asked for again, so it leaves the tree and
-        // the render together.
-        state.engines.remove_covered(&obsolete_guard);
+        state.engines.reclaim_released(&obsolete_guard);
     }
 
     fn as_induction_store(&self) -> Option<&InductionStoreProducer> {
@@ -4390,10 +4453,11 @@ pub struct StoreFinalRead {
 impl StoreFinalRead {
     /// A flat read of `key` from `store_op`.
     ///
-    /// The read releases the store only when it retires, so the history below the frontier is
-    /// released only where `store_op` is the store fan's `FanOut::current_slot`, whose release
-    /// each publication of the store widens (`Cycle::publish`). Over any other slot the read
-    /// holds every version of the store until it retires.
+    /// The read releases nothing of the store before it retires. The store's history is released
+    /// as it runs only where `store_op` is a current-value slot of the store's fan-out
+    /// (`FanOut::current_slot`), whose release each publication of the store widens through the
+    /// frontier (`Cycle::publish`). Over any other slot the read holds every version of the
+    /// store until it retires.
     pub fn new(
         store_op: std::sync::Arc<dyn TileOperator>,
         key: Value,
@@ -4406,9 +4470,11 @@ impl StoreFinalRead {
     /// `levels_above` zero this is [`Self::new`], under the same precondition on `store_op`.
     ///
     /// Under rows the read releases a row's store whole once its consumer releases the row, and
-    /// nothing of the row before that, so it holds every version of a row until its consumer
-    /// releases the row. This retention does not depend on `store_op`'s slot. A follow-up bounds
-    /// it.
+    /// nothing of a row before that. A row's history is released as the row runs only where
+    /// `store_op` is a per-row current-value slot (`FanOut::current_slot_read_by`), whose release
+    /// each publication of the store widens to the positions strictly below every row's frontier.
+    /// Over any other slot the read holds every version of a row until its consumer releases the
+    /// row.
     pub fn per_row_at(
         store_op: std::sync::Arc<dyn TileOperator>,
         key: Value,
@@ -4540,7 +4606,8 @@ impl TileProducer for StoreFinalReadProducer {
         // Under rows the output's levels are the store's, so a release of rows names the
         // same rows of the store, whose stores those rows' readers are then done with.
         // Beneath the rows the output holds a value where the store holds a store, so only a
-        // release of a row's whole value reaches its store ([`through_shared_levels`]).
+        // release of a row's whole value reaches its store ([`through_shared_levels`]). A row's
+        // history below its frontier is its slot's to release (`Self::per_row_at`).
         if self.levels_above > 0 {
             let input = self.store_producer.tiling().clone();
             self.store_producer
@@ -4551,9 +4618,8 @@ impl TileProducer for StoreFinalReadProducer {
                 ));
             return;
         }
-        // A flat read reads through the store fan's current slot, and each publication of the
-        // store widens that slot's release through the frontier (`Cycle::publish`), so this read
-        // releases the store only when it retires.
+        // The slot this read reads through releases the store's history as each publication
+        // widens it (`Self::new`), so this read releases the store only when it retires.
         //
         // A universal release from the one consumer of a scalar retires this read, and
         // releasing the store slot with it is safe: every other reader of the store
@@ -9050,6 +9116,53 @@ mod tests {
         );
     }
 
+    /// A store under two levels of rows releases, under each running row, the positions
+    /// strictly below that row's frontier, and nothing of a row the store states complete.
+    #[test]
+    fn current_values_release_names_each_running_row_below_its_frontier_at_any_depth() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let tiling = Tiling::data_function(
+            uint(),
+            nested_store_tiling(uint(), uint(), store_values(&["acc"])),
+        );
+        let mut engines = Engines::unopened(&tiling);
+        let seed = &mut || CommitEngine::seeded_at(None, balances(&[("acc", 0)]));
+        // Row (0, 0) decided through position 2, row (0, 1) through 1, row (1, 0) through 0.
+        for (path, through) in [([0, 0], 2), ([0, 1], 1), ([1, 0], 0)] {
+            let path = path.map(Value::UInt);
+            for p in 0..=through {
+                engines
+                    .store_at(&path, seed)
+                    .step(pos(p), Some(balances(&[("acc", p as i64)])));
+            }
+        }
+        let path = |p: [u64; 3]| p.map(Value::UInt);
+        let released = |complete: &[Predicate]| {
+            current_values_release(&render_engines(&engines, &tiling, complete), &tiling)
+                .expect("a running row has decided a position")
+        };
+        let running = released(&[Predicate::False, Predicate::False, Predicate::False]);
+        for (named, p) in [
+            (true, [0, 0, 1]),
+            (false, [0, 0, 2]),
+            (true, [0, 1, 0]),
+            (false, [0, 1, 1]),
+            (false, [1, 0, 0]),
+        ] {
+            assert_eq!(running.covers_path(&path(p)), named, "{p:?} in {running:?}");
+        }
+        // Row (0, 0) complete: its prefix is an earlier publication's, so this one names none
+        // of it.
+        let complete = [
+            Predicate::False,
+            Predicate::exactly(&[Value::UInt(0), Value::UInt(0)]),
+            Predicate::False,
+        ];
+        let one_done = released(&complete);
+        assert!(!one_done.covers_path(&path([0, 0, 0])), "{one_done:?}");
+        assert!(one_done.covers_path(&path([0, 1, 0])), "{one_done:?}");
+    }
+
     /// Depth is not counted anywhere: a second level of rows is the same arm again, which
     /// is what lets a nest three deep reuse the induction store a nest two deep uses.
     #[test]
@@ -12108,6 +12221,173 @@ mod tests {
             released().last().is_some_and(TileGuard::is_universal),
             "the retired read releases the store: {:?}",
             released()
+        );
+    }
+
+    /// A per-row current-value slot that replaces a reader across a reload starts at the
+    /// predecessor's release, publications included: the replacement withholds the prefix a
+    /// publication released for its predecessor, though a complete row names nothing in later
+    /// publications.
+    #[test]
+    fn a_per_row_current_slot_inherits_the_release_its_publications_widened() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let tiling = nested_store_tiling(uint(), uint(), store_values(&["acc"]));
+        let mut engines = Engines::unopened(&tiling);
+        let step = |engines: &mut Engines, p: u64| {
+            engines
+                .store_at(&[Value::UInt(0)], &mut || {
+                    CommitEngine::seeded_at(None, balances(&[("acc", 0)]))
+                })
+                .step(pos(p), Some(balances(&[("acc", p as i64)])));
+        };
+        for p in 0..=2 {
+            step(&mut engines, p);
+        }
+        let running = render_engines(&engines, &tiling, &[Predicate::False, Predicate::False]);
+        let recorder = Arc::new(RwLock::new(Vec::new()));
+        let cycle = Arc::new(RwLock::new(None));
+        let fan = FanOut::new_cyclic(Arc::new(RecordingSource {
+            tiling: tiling.clone(),
+            tile: running.clone(),
+            released: recorder,
+            cycle: cycle.clone(),
+        }));
+        let publish = |tile: &Tile| {
+            cycle
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .expect("the fan hands its store a cycle")
+                .publish(tile);
+        };
+        let version = Version::default();
+        let first = SlotReader::new(NodeId::fresh());
+        let mut cx = SubscribeContext::new();
+        let subscribe = |slot: Arc<dyn TileOperator>, cx: &mut SubscribeContext| {
+            let g = slot.tiling().universal_guard();
+            slot.subscribe(g, Box::new(|| {}), cx)
+        };
+        // A reader that releases nothing keeps the fan from reclaiming anything, so a slot that
+        // replaces no reader starts at nothing.
+        let _holding = subscribe(
+            fan.slot_read_by(SlotReader::new(NodeId::fresh()), None, &version),
+            &mut cx,
+        );
+        let predecessor = subscribe(fan.current_slot_read_by(first, None, &version), &mut cx);
+        publish(&running);
+        let at = |p: u64| [Value::UInt(0), Value::UInt(p)];
+        assert!(predecessor.withheld_guard().covers_path(&at(1)));
+        assert!(!predecessor.withheld_guard().covers_path(&at(2)));
+        drop(predecessor);
+        fan.reopen();
+        let replacement = subscribe(
+            fan.current_slot_read_by(SlotReader::new(NodeId::fresh()), Some(first), &version),
+            &mut cx,
+        );
+        let withheld = replacement.withheld_guard();
+        assert!(
+            withheld.covers_path(&at(1)) && !withheld.covers_path(&at(2)),
+            "the replacement starts at its predecessor's release: {withheld:?}"
+        );
+        // The row runs to position 3 and completes; the publication names nothing of it, and
+        // the replacement keeps what it inherited.
+        step(&mut engines, 3);
+        publish(&render_engines(
+            &engines,
+            &tiling,
+            &[Predicate::point(Value::UInt(0)), Predicate::False],
+        ));
+        let withheld = replacement.withheld_guard();
+        assert!(
+            withheld.covers_path(&at(1)) && !withheld.covers_path(&at(3)),
+            "{withheld:?}"
+        );
+    }
+
+    /// A nested store read through a per-row current-value slot holds the same number of values
+    /// after every publication, however many positions its rows run. Each publication releases the
+    /// positions strictly below each running row's frontier, and the store reclaims them as
+    /// `InductionStoreProducer::release_impl` does. Over two rows of 𝑛 positions, with 𝑛 of 5, 10
+    /// and 20, every publication leaves the same count, and each row still holds its frontier.
+    /// Read through an ordinary slot, which releases nothing while the rows run, the store holds
+    /// every position, so its peak grows with 𝑛.
+    #[test]
+    fn a_per_row_current_slot_bounds_a_running_store_at_every_publication() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let tiling = nested_store_tiling(uint(), uint(), store_values(&["acc"]));
+        let rows = [Value::UInt(0), Value::UInt(1)];
+        // The values the store holds after each publication.
+        let held = |n: u64, current: bool| -> Vec<usize> {
+            let mut engines = Engines::unopened(&tiling);
+            let released = Arc::new(RwLock::new(Vec::new()));
+            let cycle = Arc::new(RwLock::new(None));
+            let fan = FanOut::new_cyclic(Arc::new(RecordingSource {
+                tiling: tiling.clone(),
+                tile: render_engines(&engines, &tiling, &[Predicate::False, Predicate::False]),
+                released: released.clone(),
+                cycle: cycle.clone(),
+            }));
+            let reader = SlotReader::new(NodeId::fresh());
+            let version = Version::default();
+            let slot = if current {
+                fan.current_slot_read_by(reader, None, &version)
+            } else {
+                fan.slot_read_by(reader, None, &version)
+            };
+            let mut cx = SubscribeContext::new();
+            let _read =
+                slot.clone()
+                    .subscribe(slot.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+            let mut held = Vec::new();
+            for p in 0..n {
+                for row in &rows {
+                    engines
+                        .store_at(std::slice::from_ref(row), &mut || {
+                            CommitEngine::seeded_at(None, balances(&[("acc", 0)]))
+                        })
+                        .step(pos(p), Some(balances(&[("acc", p as i64)])));
+                }
+                cycle
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .expect("the fan hands its store a cycle")
+                    .publish(&render_engines(
+                        &engines,
+                        &tiling,
+                        &[Predicate::False, Predicate::False],
+                    ));
+                for guard in released
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .drain(..)
+                {
+                    engines.reclaim_released(&guard);
+                }
+                // A release that reached the frontier would release the row whole, and the
+                // store would drop a row the per-row read has not answered.
+                let mut open = 0;
+                engines.for_each_store_mut(&mut |_, engine| {
+                    assert_eq!(engine.decided_positions.last(), Some(&pos(p)));
+                    open += 1;
+                });
+                assert_eq!(open, rows.len(), "every running row stays open at {p}");
+                held.push(engines.held_values());
+            }
+            held
+        };
+        let first = held(5, true)[0];
+        for n in [5, 10, 20] {
+            assert!(
+                held(n, true).iter().all(|&h| h == first),
+                "a publication over {n} positions holds more than the first: {:?}",
+                held(n, true)
+            );
+        }
+        let peak = |n| held(n, false).into_iter().max();
+        assert!(
+            peak(5) < peak(10) && peak(10) < peak(20),
+            "an ordinary slot holds every position of a running row"
         );
     }
 

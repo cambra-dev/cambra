@@ -2578,29 +2578,41 @@ through the same seed decode and decision merge.
 
 ### Reclaiming the changelog
 
-The compiler subscribes a flat store's final reads through `FanOut::current_slot`. Each publication
-of the store widens these slots' release through the current frontier (`Cycle::publish`). The
-release meet still includes every historical reader, and the store preserves the carry values needed
-to read its current state. A final read therefore retains its eventual value without pinning every
-preceding change while its source stays open. The slot's answer leaves out the history it released
-this way, which its reader never released, so the slot's `TileProducer::withheld_guard` names it,
-and the release and completeness checks in `TileProducer::get` exempt it.
+The compiler subscribes a store's final reads through a current-value slot: a flat store's through
+`FanOut::current_slot`, and a nested store's per-row reads through `FanOut::current_slot_read_by`.
+Each publication of the store widens these slots' release (`Cycle::publish`). A flat store's slot
+releases through the current frontier. A nested store's slot releases, under each running row, the
+positions strictly below that row's frontier. A release that named every position of a row would
+release the row whole, and the store would reclaim a row the per-row read has not yet answered. A
+complete row names nothing further, and holds what its last publications left until its consumer
+releases it whole (`commit_operator::current_values_release`). The release meet
+still includes every historical reader, and the store preserves the carry values needed to read its
+current state. A final read therefore retains its eventual value without pinning every preceding
+change while its source stays open. The slot's answer leaves out the history it released this way,
+which its reader never released, so the slot's `TileProducer::withheld_guard` names it, and the
+release and completeness checks in `TileProducer::get` exempt it.
 
 An induction store reclaims its changelog as it runs, at any depth. Each reader releases what its
 consumer has taken; the drive releases through the frontier; the `FanOut` in front of the store
 meets the branches; and `InductionStoreProducer::release_impl` hands the meet to
 `CommitEngine::gc_released_prefix`, one store at a time. The meet cannot advance past a branch that
 has released nothing, so a reader holding its branch until it retires holds every version of every
-key for the length of the run. `StoreFinalRead` releases the store itself only when it retires.
-`ExtractFinal` over a stream releases below the highest position it has seen.
+key for the length of the run. `StoreFinalRead` releases a flat store only when it retires, and a
+row of a nested store only when its consumer releases the row. `ExtractFinal` over a stream releases
+below the highest position it has seen.
 
 A flat loop's induction stores hold at most 2 values at 10, 45 and 90 positions
 (`a_flat_loop_holds_the_same_store_state_at_any_length`). Over `for y in [1, 2]: total += x * y`
 nested in 5, 10 or 20 enclosing positions, the stores never hold more than 10 values at once,
 counting seeds, changelog entries and decided positions as `TileProducer::state_info` does
 (`a_long_nest_holds_the_same_store_state_at_any_length`); without the reclaim they hold two more per
-enclosing position. Retention is O(keys) plus the slowest reader's lag, independent of how many
-positions have run and of how many rows.
+enclosing position. Over `for y in [1, …, 𝑛]` nested in 5 enclosing positions, the stores and the
+fan-outs over them hold the same number of values at 𝑛 of 5, 10 and 20
+(`a_long_inner_loop_holds_the_same_store_state_at_any_length`); without the per-row slot's release
+the fan-outs hold four more per inner position. While the rows run, every publication leaves a
+nested store holding the same number of values at any row length
+(`a_per_row_current_slot_bounds_a_running_store_at_every_publication`). Retention is O(keys) plus the slowest reader's lag,
+independent of how many positions have run and of how many rows.
 
 A commit store reclaims the same way. The `TransactDriver` releases through the last change strictly
 below the frontier; a `TransactWriter` with read keys releases strictly below the oldest tick it

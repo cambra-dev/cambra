@@ -84,6 +84,14 @@ pub(crate) fn operator_kinds_over_source1(code: &str) -> Vec<&'static str> {
 /// Peak held values per operator kind while `source1()` delivers `rows` items one at a time.
 /// Counts are sampled at drained dispatcher boundaries, before source closure.
 pub(crate) fn peak_held_values(code: &str, rows: usize) -> HashMap<String, usize> {
+    peak_held_values_and_result(code, rows).0
+}
+
+/// [`peak_held_values`], with the program's value once `source1()` closes.
+pub(crate) fn peak_held_values_and_result(
+    code: &str,
+    rows: usize,
+) -> (HashMap<String, usize>, Tile) {
     fn held(node: &InspectNode, by_kind: &mut HashMap<String, usize>) {
         if let Some(values) = node.held_values {
             let kind = node.label.split('#').next().unwrap_or(&node.label);
@@ -127,11 +135,12 @@ pub(crate) fn peak_held_values(code: &str, rows: usize) -> HashMap<String, usize
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
+    let result = runner.run();
     assert!(
-        runner.run().is_terminal(),
+        result.is_terminal(),
         "{code}: completes after source closure"
     );
-    peak
+    (peak, result)
 }
 
 /// Lower `code` through the CCL pipeline (parse → `ccl::lower` → `ccl::infer`
