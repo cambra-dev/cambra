@@ -430,6 +430,21 @@ impl<'t> Parser<'t> {
                 let extent = op.output_extent(&operand);
                 Some(Val::Slot(self.emit(Instr::Un(op, a)), extent))
             }
+            // A union read from the input is tested row by row. One the chain built holds a single
+            // arm, so the test is decided while parsing.
+            TypedExprNode::Builtin(Builtin::VariantIs(tag)) => match cur {
+                Val::Read(path, extent @ Extent::Union(_)) if is_plain(&extent) => {
+                    let tag = tag.clone();
+                    Some(Val::Slot(
+                        self.emit(Instr::Is { tag, path }),
+                        Extent::Base(BaseType::Bool),
+                    ))
+                }
+                Val::Wrap(built, _, _) => {
+                    Self::constant(Value::Bool(built == *tag), Extent::Base(BaseType::Bool))
+                }
+                _ => None,
+            },
             // The union's arms come from the node's codomain, since the payload names only `tag`.
             // A union with an arm that holds a collection is a union of tiles
             // (`Tiling::from_extent`), not a column, so its wrap keeps the `VariantWrap` operator.
