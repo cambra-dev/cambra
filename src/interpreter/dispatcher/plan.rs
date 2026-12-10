@@ -213,11 +213,17 @@ fn run_into(
         outputs: &mut program.outputs,
         taken: taken.clone(),
     };
-    let result =
-        run_targets(&targets, morsel_rows, workers, &mut Idle(on_idle)).map(|ended| match ended {
-            Ended::Done(planned) => planned,
-            Ended::Paused(_) => unreachable!("an observer that never breaks pauses no run"),
-        });
+    let result = run_targets(
+        &targets,
+        std::slice::from_ref(&program.startup),
+        morsel_rows,
+        workers,
+        &mut Idle(on_idle),
+    )
+    .map(|ended| match ended {
+        Ended::Done(planned) => planned,
+        Ended::Paused(_) => unreachable!("an observer that never breaks pauses no run"),
+    });
     drop(returned);
     if let Some((at, slot)) = &taken {
         let producer = slot.write().unwrap_or_else(PoisonError::into_inner).take();
@@ -304,14 +310,18 @@ pub enum Ended {
 
 /// The roots of a run over one compiled program's outputs, which `program` keeps.
 #[derive(Default)]
-pub struct Targets(Vec<RunTarget>);
+pub struct Targets {
+    roots: Vec<RunTarget>,
+    startup: Vec<crate::interpreter::StartupPushes>,
+}
 
 impl Targets {
     /// Every sink output of `program`.
     pub fn add_sinks(&mut self, program: &CompiledProgram) {
+        program.startup.include(&mut self.startup);
         for output in &program.outputs {
             if let Some(consumer) = &output.sink_consumer {
-                self.0.push((
+                self.roots.push((
                     consumer.producer_slot().clone(),
                     consumer.sink(),
                     TargetEntry::Sink(consumer.clone()),
@@ -332,11 +342,12 @@ impl Targets {
         slot: ProducerSlot,
         sink: Arc<dyn DataSink>,
     ) {
+        program.startup.include(&mut self.startup);
         let placement = program
             .main()
             .and_then(|output| output.main_entry.clone())
             .expect("a `main` output keeps the placement of the entry before its consumer");
-        self.0
+        self.roots
             .push((slot, SinkOutput::new(sink), TargetEntry::Main(placement)));
     }
 
@@ -361,9 +372,9 @@ impl Targets {
         workers: usize,
         observer: &mut dyn RunObserver,
     ) -> Result<Ended, Refused> {
-        let ended = run_targets(&self.0, morsel_rows, workers, observer)?;
+        let ended = run_targets(&self.roots, &self.startup, morsel_rows, workers, observer)?;
         if let Ended::Done(_) = ended {
-            complete_sinks(&self.0);
+            complete_sinks(&self.roots);
         }
         Ok(ended)
     }
@@ -415,6 +426,7 @@ impl DataSink for Collected {
 /// the output's pipeline.
 fn run_targets(
     targets: &[RunTarget],
+    startup: &[crate::interpreter::StartupPushes],
     morsel_rows: usize,
     workers: usize,
     observer: &mut dyn RunObserver,
@@ -422,6 +434,7 @@ fn run_targets(
     let mut runs = ScopeRuns::new();
     let _sinks = SinksUnplacedOnUnwind(targets);
     let mut planner = Planner::default();
+    planner.startup.extend_from_slice(startup);
     let mut sink_breakers = Vec::new();
     let mut sink_pipelines = Vec::new();
     for (at, (root, sink, entry)) in targets.iter().enumerate() {
@@ -2102,6 +2115,7 @@ pub(super) struct Members<'p> {
 /// configured for each group; attachment later remaps those groups into the shared dispatcher.
 #[derive(Default)]
 pub(super) struct Planner {
+    startup: Vec<crate::interpreter::StartupPushes>,
     /// Outstanding reader statements from a previous version, taken before any worker starts.
     inherited: Vec<(SharedConsumer, Projection)>,
     /// Per discovered pipeline, its dependencies before scoped graph projection.
@@ -2264,6 +2278,18 @@ impl Beneath {
     }
 }
 
+/// A reachable reader can have both registration-time work and an inherited release.
+pub(crate) fn startup_push(
+    producer: &dyn crate::interpreter::tile_operators::TileProducer,
+    tables: &[crate::interpreter::StartupPushes],
+) -> Option<(SharedConsumer, Projection)> {
+    let (reader, mut pending) = producer.startup_reader()?;
+    if let Some(region) = tables.iter().find_map(|table| table.for_reader(&reader)) {
+        pending = pending.union(&region.held(&producer.obsolete_guard(), producer.tiling()));
+    }
+    (pending != Projection::Nothing).then_some((reader, pending))
+}
+
 impl Planner {
     /// Refuse the program for `why`, where nothing refused it before.
     fn refuse(&mut self, why: String) {
@@ -2274,7 +2300,7 @@ impl Planner {
         &mut self,
         producer: &dyn crate::interpreter::tile_operators::TileProducer,
     ) {
-        if let Some((reader, region)) = producer.inherited_completion() {
+        if let Some((reader, region)) = startup_push(producer, &self.startup) {
             if let Some((_, known)) = self
                 .inherited
                 .iter_mut()
@@ -2293,7 +2319,7 @@ impl Planner {
         let mut targets = Targets::default();
         targets.add_sinks(program);
         let mut planner = Self::default();
-        for (root, _, _) in &targets.0 {
+        for (root, _, _) in &targets.roots {
             let slot = root.read().unwrap();
             planner.pipelines_under(&**slot.as_ref().unwrap(), "sink", None);
         }
@@ -3592,6 +3618,50 @@ fn drive_live(
 mod tests {
     use super::*;
 
+    #[test]
+    fn startup_replays_only_reachable_and_unreleased_registration_work() {
+        use crate::interpreter::SubscribeContext;
+        use crate::interpreter::tile_operators::{Constant, FanOut};
+        let tiling = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let fan = FanOut::new(Arc::new(Constant::collection(
+            tiling.empty_tile(),
+            tiling.clone(),
+        )));
+        let mut cx = SubscribeContext::new();
+        let subscribe = |cx: &mut SubscribeContext| {
+            fan.slot()
+                .subscribe(tiling.universal_guard(), Box::new(|| {}), cx)
+        };
+        let active = subscribe(&mut cx);
+        let inactive = subscribe(&mut cx);
+        let keys = |k| Projection::admitting(Predicate::point(Value::UInt(k)));
+        let before = cx.startup.snapshot();
+        cx.startup
+            .record(&active.startup_reader().unwrap().0, keys(7).union(&keys(8)));
+        cx.startup
+            .record(&inactive.startup_reader().unwrap().0, keys(9));
+        let after = cx.startup.snapshot();
+        let planned = |reader: &dyn crate::interpreter::tile_operators::TileProducer, table| {
+            let mut planner = Planner::default();
+            planner.startup.push(table);
+            planner.remember_inherited(reader);
+            planner
+                .inherited
+                .iter()
+                .map(|(_, region)| region.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(planned(active.as_ref(), before).is_empty());
+        active.release(keys(7).guard(&tiling));
+        assert_eq!(planned(active.as_ref(), after.clone()), vec![keys(8)]);
+        active.release(keys(8).guard(&tiling));
+        assert!(planned(active.as_ref(), after.clone()).is_empty());
+        assert_eq!(planned(inactive.as_ref(), after), vec![keys(9)]);
+    }
+
     #[rstest::rstest]
     #[case(1)]
     #[case(4)]
@@ -3650,7 +3720,7 @@ mod tests {
             TargetEntry::Main(placement),
         );
         assert!(matches!(
-            run_targets(&[target], 65536, workers, &mut Idle(&mut || {})).unwrap(),
+            run_targets(&[target], &[], 65536, workers, &mut Idle(&mut || {})).unwrap(),
             Ended::Done(_)
         ));
         let Tile::DataFunction {
