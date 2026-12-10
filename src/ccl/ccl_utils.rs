@@ -934,10 +934,16 @@ fn reduce_combinator_application(
         TypedExprNode::Builtin(Builtin::StrengthOver) => {
             let k = Name::fresh("__strength_key");
             let k_var = Expr::throwaway(TypedExprNode::Var(k.clone())).with_ty(Type::Hole);
-            let collection = applied(vars, a(), inner.clone_preserving_ids(), Type::Hole, fuel);
+            // A strength with a part pairs each value with what its second operand takes of the
+            // input, and reads the collection through its first.
+            let (source, paired) = match pair(inner) {
+                Some((source, part)) => (source, applied(vars, a(), part, Type::Hole, fuel)),
+                None => (inner.clone_preserving_ids(), a()),
+            };
+            let collection = applied(vars, a(), source, Type::Hole, fuel);
             let element = applied(vars, k_var, collection, Type::Hole, fuel);
             let body =
-                Expr::throwaway(TypedExprNode::Tuple(vec![a(), element])).with_ty(Type::Hole);
+                Expr::throwaway(TypedExprNode::Tuple(vec![paired, element])).with_ty(Type::Hole);
             let param = TypedBinding {
                 parameter_mode: Default::default(),
                 name: k,

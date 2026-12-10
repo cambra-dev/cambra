@@ -1577,12 +1577,24 @@ fn check_slot_predicates(expr: &Expr, ctx: &mut CheckCtx) {
 }
 
 /// The rule for [`Builtin::StrengthOver`]: `(𝐴 ⇒ 𝐶) ⇒ (𝐴 ⇒ 𝐶′)`, where `𝐶′` is `𝐶` over the same
-/// keys, and the same witness for a sum, holding `(𝑎, 𝑣)` for each value `𝑣` of `𝐶`. Recorded
-/// into `ctx.errors`, as `require_sub` records.
+/// keys, and the same witness for a sum, holding `(𝑎, 𝑣)` for each value `𝑣` of `𝐶`. With a part,
+/// `(𝐴 ⇒ 𝐶, 𝐴 ⇒ 𝐵) ⇒ (𝐴 ⇒ 𝐶′)` holds `(𝑏, 𝑣)` instead. Recorded into `ctx.errors`, as
+/// `require_sub` records.
 fn check_strength_over(ty: &Type, label: &str, ctx: &mut CheckCtx) {
     let expected = (|| {
         let operand = ty.domain()?;
-        let (row, collection) = (operand.domain()?, operand.codomain()?);
+        // The operands of a strength with a part are the collection's function and the part of
+        // the input each value is paired with. Both read the strength's own input.
+        let (row, collection, inputs) = match operand.peel_refinements() {
+            Type::Tuple(operands) => {
+                let [source, part] = operands.as_slice() else {
+                    return None;
+                };
+                let inputs = [source.domain()?, part.domain()?, ty.codomain()?.domain()?];
+                (part.codomain()?, source.codomain()?, Some(inputs))
+            }
+            _ => (operand.domain()?, operand.codomain()?, None),
+        };
         let (keys, values) = (collection.domain()?, collection.codomain()?);
         let expected = Type::fun_like_in(
             ctx.solver(),
@@ -1591,9 +1603,9 @@ fn check_strength_over(ty: &Type, label: &str, ctx: &mut CheckCtx) {
             Type::Tuple(vec![row, values]),
         );
         let recorded = ty.codomain()?.codomain()?;
-        Some((expected, recorded))
+        Some((expected, recorded, inputs))
     })();
-    let Some((expected, recorded)) = expected else {
+    let Some((expected, recorded, inputs)) = expected else {
         let error = ctx.raise(InferError::TypeMismatch {
             found: Box::new(ty.clone()),
             expected: None,
@@ -1602,6 +1614,15 @@ fn check_strength_over(ty: &Type, label: &str, ctx: &mut CheckCtx) {
         ctx.errors.push(error);
         return;
     };
+    if let Some([source, part, input]) = inputs {
+        let at = || {
+            format!("{label}: a strength_over with a part reads one input through both operands")
+        };
+        for other in [&part, &input] {
+            let _ = ctx.require_sub(&source, other, &at);
+            let _ = ctx.require_sub(other, &source, &at);
+        }
+    }
     let at = || format!("{label}: strength_over pairs each value of its collection");
     // Both directions: the result is the collection's own shape, not a sub- or supertype.
     let _ = ctx.require_sub(&expected, &recorded, &at);
@@ -2100,6 +2121,48 @@ mod tests {
         assert!(
             !errors_for(collection.clone()).is_empty(),
             "a result holding the values alone is reported"
+        );
+    }
+
+    /// A `strength_over` with a part, `(𝐹, 𝑝)`, pairs each value with `𝑝`'s result, and both
+    /// operands read the strength's own input. A result pairing the input whole, or a part
+    /// reading another input, is reported.
+    #[test]
+    fn a_strength_over_with_a_part_pairs_it() {
+        let int = Type::Base(BaseType::Int);
+        let boolean = Type::Base(BaseType::Bool);
+        let input = Type::Tuple(vec![int.clone(), boolean.clone()]);
+        let collection = Type::data_fun(Type::UIntRange(2), int.clone());
+        let source = Type::fun(input.clone(), collection.clone());
+        let pairs_with = |paired: Type| {
+            Type::data_fun(Type::UIntRange(2), Type::Tuple(vec![paired, int.clone()]))
+        };
+        let errors_for = |part: Type, result: Type| {
+            let operands = Type::Tuple(vec![source.clone(), part]);
+            let mut node = Expr::builtin(Builtin::StrengthOver)
+                .with_ty(Type::fun(operands, Type::fun(input.clone(), result)));
+            let mut ctx = CheckCtx::new(
+                Solver::new(),
+                node.node_id(),
+                InstanceTable::std(),
+                CheckMode::Full,
+            );
+            let _ = check_node(&mut node, &mut ctx);
+            ctx.errors
+        };
+        let part = Type::fun(input.clone(), boolean.clone());
+        let right = errors_for(part.clone(), pairs_with(boolean.clone()));
+        assert!(
+            right.is_empty(),
+            "the stamped type is the rule's: {right:?}"
+        );
+        assert!(
+            !errors_for(part, pairs_with(input.clone())).is_empty(),
+            "a result pairing the input whole is reported"
+        );
+        assert!(
+            !errors_for(Type::fun(int.clone(), boolean.clone()), pairs_with(boolean)).is_empty(),
+            "a part reading another input is reported"
         );
     }
 }

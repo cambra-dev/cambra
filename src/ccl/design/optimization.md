@@ -667,9 +667,9 @@ literal read nothing. Any other head may read the record whole, and the source s
 
 The paths depend only on which leaves the head reads. They are sorted, so `b.2 - b.0` and
 `b.0 + b.2` give the same `source(𝑆, [0, 2])`. No path lies inside another: where the head reads
-`.1` whole and `.1 ≫ .0`, the source reads `[1]` and the longer read becomes `.𝑘 ≫ .0` on the
-leaf. A path goes through tuples and records only, so the step that crosses a variant, a
-collection or a box stays in the head.
+`.1` whole and `.1 ≫ .0`, the source reads `[1]` and the longer read becomes `.𝑘 ≫ .0` on the leaf.
+A path goes through tuples, records and dependent tuples only, and ends before a projection whose
+type is dependent, so the step that crosses a variant, a collection or a box stays in the head.
 
 The new head 𝑓₀′ takes the leaf (one path) or the tuple of leaves (several) as its input: each
 path becomes the projection of its position, or `id` for one path. A head that is then the
@@ -678,6 +678,29 @@ in order. The reader fetches only the leaves ([`source(𝑆, paths)`](ir.md#sour
 The pass follows the final `simplify` so every projection it sees is the planned one. No
 `simplify` rule introduces a projected source, so every rewrite before the pass matches a
 source read whole.
+
+### A strength pairs only what its body reads
+
+Projection pruning prunes a strength's paired value the way it prunes a source. It rewrites
+`𝐹 ▷ strength_over ≫ 𝑏 ▷ map` to `(𝐹, 𝑝) ▷ strength_over ≫ 𝑏′ ▷ map`. The body `𝑏` takes a row
+`(𝑥, 𝑣)`, and its reads of `𝑥` are the paths after a leading `.0`. They are collected from the
+shapes a source's head is read through. A read of `𝑣`, `.1`, prunes nothing. The part `𝑝` is
+the kept path, or the `zip` of the kept paths, as projections of the enclosing value. `𝑏′` reads
+`.0`, or `.0 ≫ .𝑖`, in their place. The strength is natural in the value it pairs, so selecting `𝑝`
+before pairing gives the same collection as selecting it in each row after pairing.
+
+```text
+.1 ▷ strength_over ≫ ((.1, .0 ≫ .0 ≫ .0) ▷ zip ≫ add) ▷ map
+    ⟹  (.1, .0 ≫ .0) ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map
+```
+
+`Product::per_row_values_at` copies the paired value into each row it pairs. An enclosing value
+holding the collection the strength iterates is copied once per value of that collection. A row
+holding a collection cannot enter the scalar kernel, which reads only rows of plain values. With the
+part, the rows hold only what the body reads. A body that reads `.0` whole, or reads nothing of it,
+keeps its strength as it is. A correlated group's enclosing value is a dependent tuple,
+`(key : 𝐾) × (g : …)`, so a path goes through a dependent tuple too, and ends before a projection
+whose type is dependent.
 
 ---
 
