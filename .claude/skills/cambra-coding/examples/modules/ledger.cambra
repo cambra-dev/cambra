@@ -18,9 +18,9 @@ for amount in [100, 250]:
         balance += Money::new(amount).plus_fee(fee).extract()
 
 # A public function over private state is how a module limits what others may do to it. This one
-# writes `balance`, so it requires `Transaction` and runs inside its caller's block. The interface
-# `cambra check ledger.cambra` prints states its contract, with the module's private state written
-# `Module::*`:
+# writes `balance`, so it requires `Transaction` and runs inside its caller's transaction. The
+# interface `cambra check ledger.cambra` prints states its contract, with the module's private state
+# written `Module::*`:
 #   pub refund: Int => Int requires Transaction, ReadTxn(Module::*) causes WriteTxn(Module::*)
 pub def refund(n: Int):
     balance -= n

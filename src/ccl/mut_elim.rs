@@ -2284,7 +2284,7 @@ fn transform_loop(
         // A loop with no accumulator. If its body feeds — a stateless generator,
         // or an unwrapped `with begin():` block that mentions no transactional variable
         // (`for r in iter: with begin(): out << r`) —
-        // it's the design's "plain map" path: each in-block feed becomes an
+        // it's the design's "plain map" path: each feed in the block becomes an
         // ordinary map of the loop source. Otherwise the body inlined to neither
         // a write nor a feed (a `for x: pure_call()` whose call didn't mutate) —
         // observationally a no-op; drop the loop and keep the continuation.
@@ -2812,7 +2812,7 @@ pub(crate) fn fold_induction_loop(
 /// Rewrite an accumulator-free loop — one whose `with begin():` block mentions no
 /// transactional variable and was unwrapped onto it (`for target in iter: out << value`) —
 /// to the plain-map form. Each
-/// in-block feed becomes a loop of its own, `iter ≫ (λ target → Feed(defer, value))`,
+/// feed in the block becomes a loop of its own, `iter ≫ (λ target → Feed(defer, value))`,
 /// which `channelize` routes as an ordinary loop's feed: its channel is the loop
 /// source mapped through the fed value at each position. There is no history
 /// binding and no letrec.
@@ -2915,7 +2915,7 @@ fn collect_feed_only(expr: Expr, prefix: &mut Vec<Kept>, out: &mut Vec<FedAt>) {
                     // An inlined call can leave its discarded result after its out.
                     assert!(
                         !contains_marker(&pure) && !feeds(&pure),
-                        "letrec phase: unexpected statement in read-only `with begin():` block: {}",
+                        "letrec phase: unexpected statement in an unwrapped `with begin():` block: {}",
                         symbolic(&pure)
                     );
                 }
@@ -2924,7 +2924,7 @@ fn collect_feed_only(expr: Expr, prefix: &mut Vec<Kept>, out: &mut Vec<FedAt>) {
         }
         TypedExprNode::Lit(Lit::Unit) => {}
         other => panic!(
-            "letrec phase: unexpected node in read-only `with begin():` block: {}",
+            "letrec phase: unexpected node in an unwrapped `with begin():` block: {}",
             symbolic(&Expr::throwaway(other).with_ty(expr.ty))
         ),
     }
@@ -3446,7 +3446,7 @@ pub(crate) struct WriterWalk<'a> {
     /// What each name the walk resolves holds where it stands.
     env: HashMap<Name, Expr>,
     /// The variables written on some paths that the block does not read, so no snapshot stands
-    /// in for them on the others (`transact_phase::block_keys`). Each holds its tap in `env`,
+    /// in for them on the others (`transact_phase::txn_keys`). Each holds its tap in `env`,
     /// `` `fired(𝑣) `` where a path wrote `𝑣` and `` `idle `` elsewhere, until a write on the
     /// spine gives it a value on every path. The decision reads the written value off the tap
     /// where the write fires ([`body`](Self::body)).
@@ -4339,7 +4339,7 @@ impl<'a> WriterWalk<'a> {
             .feeds
             .iter()
             .find(|f| f.defer == *defer)
-            .expect("writer walk: a block that commits on a tag feeds its value")
+            .expect("writer walk: a block whose transaction commits on a tag feeds its value")
             .value;
         let committed = crate::ccl::ccl_utils::tag_test(&value.value, tag.clone());
         let committed = bind_value(

@@ -2011,9 +2011,10 @@ fn invalid_tree(ir: &Expr, boundary: &str, errs: &impl std::fmt::Debug) -> ! {
 /// (`src/ccl/design/type-inference.md`, "Checks that read a body's capabilities").
 ///
 /// - `check_no_induction_only_transactions` — an induction accumulator written
-///   inside a block with no mutable variable write is a no-atomicity transaction.
-/// - `check_no_guarded_induction_write_in_block` — a *guarded* induction write
-///   inside a committing block (`balance := …; if p: cnt += 1`) is not liftable
+///   inside a transaction that writes no transactional mutable variable gives that
+///   transaction no atomicity.
+/// - `check_no_guarded_induction_write_in_txn` — a *guarded* induction write
+///   inside a committing transaction (`balance := …; if p: cnt += 1`) is not liftable
 ///   and would be silently dropped from the decision record. A debug-only assert
 ///   would miss it in release.
 /// - `check_no_induction_write_reading_past_a_write` — an induction write whose
@@ -2031,8 +2032,7 @@ fn check_transact_rejections(
 ) -> Result<(), Vec<CompileError>> {
     let reject = |error: Located<String>| blame.unsupported(error, Some(expr));
     transact_phase::check_no_induction_only_transactions(expr, txn_mut_vars).map_err(reject)?;
-    transact_phase::check_no_guarded_induction_write_in_block(expr, txn_mut_vars)
-        .map_err(reject)?;
+    transact_phase::check_no_guarded_induction_write_in_txn(expr, txn_mut_vars).map_err(reject)?;
     transact_phase::check_no_induction_write_reading_past_a_write(expr, txn_mut_vars)
         .map_err(reject)?;
     transact_phase::check_await_final_linearity(expr).map_err(reject)
@@ -3467,13 +3467,13 @@ fn run_passes(
     let txn_mut_vars = transact_phase::collect_txn_mut_vars(&expr);
     // Before the user-facing checks: after exception elimination, a write following a
     // statement that may raise sits under the arm where it did not, which
-    // `check_no_guarded_induction_write_in_block` would report as a branch the user wrote.
+    // `check_no_guarded_induction_write_in_txn` would report as a branch the user wrote.
     transact_phase::refuse_uncompiled_aborting_blocks(&expr, &txn_mut_vars)
         .and_then(|()| transact_phase::refuse_conditional_sites(&expr, &txn_mut_vars))
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
     // A transactional writer reaching a `with begin():` block via a function call
     // is a nested transaction — the callee's inlined `For` would otherwise be
-    // silently absorbed into the outer block's read-your-writes env, dropping its
+    // silently absorbed into the outer transaction's read-your-writes env, dropping its
     // commit. Reject it before the phase strips the sites.
     check_transact_rejections(&expr, &txn_mut_vars, &blame)?;
     transact_phase::refuse_valued_blocks_under_lambdas(&expr)

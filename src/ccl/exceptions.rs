@@ -1153,12 +1153,13 @@ impl Cx {
                     arms,
                 )
             }
-            // A block an exception escapes is its body's outcome, and commits only where that
-            // holds a value: an escaping exception aborts it.
+            // A block an exception escapes is its body's outcome, and its transaction commits
+            // only where that holds a value: an escaping exception aborts the transaction.
             TypedExprNode::Begin { body, commits_on } => {
                 assert!(
                     commits_on.is_none(),
-                    "exception elimination runs once, so no block commits on a tag yet"
+                    "exception elimination runs once, so no block's transaction commits on a tag \
+                     yet"
                 );
                 match self.elim(*body, arms) {
                     Elim::Pure(body) => Elim::Pure(

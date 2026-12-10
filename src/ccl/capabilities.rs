@@ -461,7 +461,7 @@ pub enum Effect {
     WriteTxn(Name),
     /// A contribution to the feed the name binds.
     Append(Name),
-    /// A `with begin():` block's commit.
+    /// The transaction a `with begin():` block runs.
     RunTransaction,
     /// An output outside the program.
     AffectWorld,
@@ -1001,7 +1001,7 @@ fn caught_by(vars: &mut dyn Vars, clauses: &[crate::ccl::Type], effect: &Effect)
 /// What `expr` requires and causes for what its children do: all of it, but nothing for a
 /// lambda, whose body is latent in its type, and no `Transaction` for a `with begin():`
 /// block, which supplies it. A node with capabilities of its own, a read, a call, a write, a
-/// feed or a block's commit, adds them to this.
+/// feed or a block's transaction, adds them to this.
 ///
 /// A child whose capabilities are still a variable leaves the result a [`Repr::Children`], read
 /// as the variable is, so building a node reads no variable.

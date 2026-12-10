@@ -387,7 +387,8 @@ where
                 open(f, expr);
                 open(f, body);
             }
-            // A block reads and writes the variables its capabilities name, through a call too.
+            // A block's transaction reads and writes the variables the block's capabilities name,
+            // through a call too.
             N::Begin { body, .. } => {
                 for n in e
                     .capabilities
