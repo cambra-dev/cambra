@@ -5884,15 +5884,16 @@ every node, what it does of its own and what its children do, less what a block 
 catches (`capabilities::assert_monotone`). An exception a node raises holds one of a subtype raised
 below it.
 
-### Block footprints
+### Transaction footprints
 
-A `with begin():` block's footprint is what its capabilities state it reads and writes of the run's
-transactional state: its `ReadTxn` and `WriteTxn` capabilities, and the tops holding some. Inlining
-gives a call's body what the call's clause states beyond it, and flattening a block's body onto one
-spine gives the block what it drops (`transact_phase::flatten_begin_bodies`), so a block's
-capabilities still hold a write a function's clause declares and its body does not perform.
-`transact_phase` takes each block's keys, store and read set from them
-(`transact_phase::block_keys`), so the stores follow the capabilities `docs/chl-spec.md`,
+A transaction's footprint is what its `with begin():` block's capabilities state it reads and writes
+of the run's transactional state: the block's `ReadTxn` and `WriteTxn` capabilities, and the tops
+holding some. A writer's footprint is the footprint of the transactions it runs. Inlining gives a
+call's body what the call's clause states beyond it, and flattening a block's body onto one spine
+gives the block what it drops (`transact_phase::flatten_begin_bodies`), so a block's capabilities
+still hold a write a function's clause declares and its body does not perform. `transact_phase`
+takes the keys, store and read set of each block's transactions from them
+(`transact_phase::txn_keys`), so the stores follow the capabilities `docs/chl-spec.md`,
 "Discharging requirements and effects", states, a top included. A block in a polymorphic definition
 has in each clone what that clone's use brings ([Capabilities on every
 expression](#capabilities-on-every-expression)), which holds no clause variable, and inlining

@@ -3446,7 +3446,7 @@ pub(crate) struct WriterWalk<'a> {
     /// What each name the walk resolves holds where it stands.
     env: HashMap<Name, Expr>,
     /// The variables written on some paths that the block does not read, so no snapshot stands
-    /// in for them on the others (`transact_phase::block_keys`). Each holds its tap in `env`,
+    /// in for them on the others (`transact_phase::txn_keys`). Each holds its tap in `env`,
     /// `` `fired(𝑣) `` where a path wrote `𝑣` and `` `idle `` elsewhere, until a write on the
     /// spine gives it a value on every path. The decision reads the written value off the tap
     /// where the write fires ([`body`](Self::body)).

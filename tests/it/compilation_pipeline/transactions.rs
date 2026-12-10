@@ -2144,7 +2144,7 @@ fn unrelated_mut_vars_get_separate_stores() {
 /// **A block's store follows its type.** A block in a polymorphic definition takes, in each
 /// specialization, the footprint its use's arguments give it, so `atomically` passed `bump_a`
 /// and `bump_b` is two specializations whose blocks write `a` and `b` apart, and the stores
-/// stay separate (`src/ccl/design/type-inference.md`, "Block footprints").
+/// stay separate (`src/ccl/design/type-inference.md`, "Transaction footprints").
 #[test]
 fn a_block_in_a_polymorphic_definition_takes_each_uses_footprint() {
     let code = indoc! {r#"

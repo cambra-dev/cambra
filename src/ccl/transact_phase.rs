@@ -1868,8 +1868,9 @@ fn strip(
             unreachable!("guarded above")
         };
         let begin_id = effect.node_id;
-        // What the block reads and writes, as its capabilities state it (`block_keys`): a block keeps
-        // its own through every rebuild, a call's in it whose body does less included.
+        // What the block's transactions read and write, as its capabilities state it (`txn_keys`):
+        // a block keeps its own capabilities through every rebuild, a call's in it whose body
+        // does less included.
         let footprint = effect.capabilities.clone();
         let TypedExprNode::Begin { body: block, .. } = effect.node else {
             unreachable!("guarded above")
@@ -1925,7 +1926,7 @@ fn strip(
                 let (txn_block, lifted) = partition_txn_by_domain(*block, txn_mut_vars);
                 let (target, source, txn_block, gate) =
                     restrict_to_path(path, &target, source, txn_block, &enclosing_writes);
-                let (read_keys, write_keys) = block_keys(&footprint, &txn_block, txn_mut_vars);
+                let (read_keys, write_keys) = txn_keys(&footprint, &txn_block, txn_mut_vars);
                 out.sites.push(RawSite {
                     parent: stmt_id,
                     target,
@@ -2643,7 +2644,7 @@ fn strip_valued_block(
         unreachable!("called on a `let`")
     };
     let begin_id = bound_expr.node_id;
-    // What the block reads and writes, as its capabilities state it (`block_keys`).
+    // What the block's transactions read and write, as its capabilities state it (`txn_keys`).
     let footprint = bound_expr.capabilities.clone();
     let TypedExprNode::Begin {
         body: block,
@@ -2685,7 +2686,7 @@ fn strip_valued_block(
     // the bindings it reads and the values of earlier blocks ([`restrict_to_path`]).
     let (site_target, source, txn_block, gate) =
         restrict_to_path(path, &target, source, txn_block, &enclosing_writes);
-    let (read_keys, write_keys) = block_keys(&footprint, &txn_block, txn_mut_vars);
+    let (read_keys, write_keys) = txn_keys(&footprint, &txn_block, txn_mut_vars);
     out.sites.push(RawSite {
         parent: stmt_id,
         target: site_target,
@@ -2902,7 +2903,7 @@ fn partition_txn_by_domain(block: Expr, txn_mut_vars: &HashSet<Name>) -> (Expr, 
 /// phase runs, which is what leaves this arm free to discharge unconditionally.
 ///
 /// **A binding the lift leaves with no consumer is dropped.** The transactional
-/// remainder is what decides which of the block's writes are conditional ([`block_keys`]) and
+/// remainder is what decides which of the block's writes are conditional ([`txn_keys`]) and
 /// which induction accumulators the commit decision reads
 /// ([`cross_domain_reads`]), so a read-binding left behind by the write that
 /// consumed it claims a read the transaction no longer makes. For `cnt := cnt + 1`
@@ -3612,18 +3613,19 @@ fn declaration_order(expr: &Expr, txn_mut_vars: &HashSet<Name>) -> Vec<Name> {
     out
 }
 
-/// The keys a block reads and writes: each of `txn_mut_vars` whose read or write `footprint`,
-/// the block's capabilities, states (`docs/chl-spec.md`, "Discharging requirements and effects"),
-/// each in name order until `run` orders them as declared. A top in it holds every key it holds
-/// of its family, `WriteTxn(*)` every key and `WriteTxn(inv::*)` each of `inv`'s.
+/// The keys a block's transactions read and write: each of `txn_mut_vars` whose read or write
+/// `footprint`, the block's capabilities, states (`docs/chl-spec.md`, "Discharging requirements
+/// and effects"), each in name order until `run` orders them as declared. A top in it holds every
+/// key it holds of its family, `WriteTxn(*)` every key and `WriteTxn(inv::*)` each of `inv`'s.
 ///
-/// A key the block writes joins the read set where the block reads it, which its type may not
-/// state: a read after its own write within the block, or a keyed write `m[k] := v`, desugared
-/// to `m := insert(m, k, v)` (`mut_elim::desugar_keyed_writes`), which commits the whole
-/// collection, whose other keys come from the snapshot. `block`, the block's transactional
-/// remainder, decides it. A key the block writes and never reads needs no snapshot: a path that
-/// leaves it alone writes nothing to it (`mut_elim::WriterWalk::held_as_taps`).
-fn block_keys(
+/// A key a transaction writes joins the read set where the transaction reads it, which the block's
+/// type may not state: a read after its own write within the transaction, or a keyed write
+/// `m[k] := v`, desugared to `m := insert(m, k, v)` (`mut_elim::desugar_keyed_writes`), which
+/// commits the whole collection, whose other keys come from the snapshot. `block`, the block's
+/// transactional remainder, decides it. A key a transaction writes and never reads needs no
+/// snapshot: a path that leaves it alone writes nothing to it
+/// (`mut_elim::WriterWalk::held_as_taps`).
+fn txn_keys(
     footprint: &crate::ccl::capabilities::Capabilities,
     block: &Expr,
     txn_mut_vars: &HashSet<Name>,
@@ -3664,13 +3666,13 @@ fn block_keys(
 
 /// Whether a `with begin():` block, `block` under the type that states `footprint`, reads or
 /// writes a transactional variable, which makes it a site of its store, a block that only reads
-/// included. A block reads and writes what its type states it does ([`block_keys`]).
+/// included. A block's transactions read and write what its type states they do ([`txn_keys`]).
 fn is_site(
     footprint: &crate::ccl::capabilities::Capabilities,
     block: &Expr,
     txn_mut_vars: &HashSet<Name>,
 ) -> bool {
-    let (reads, writes) = block_keys(footprint, block, txn_mut_vars);
+    let (reads, writes) = txn_keys(footprint, block, txn_mut_vars);
     !reads.is_empty() || !writes.is_empty()
 }
 
@@ -3809,7 +3811,7 @@ fn build_writer(
     // writes) — the path-scoped deny semantics.
     //
     // The legal `MutWrite` targets inside this block: exactly the site's write
-    // keys (transactional mutable variables `block_keys` gave the sites), the only
+    // keys (transactional mutable variables `txn_keys` gave the sites), the only
     // ones the decision's write set holds.
     let allowed_writes: HashSet<Name> = site.write_keys.iter().cloned().collect();
     let writes = site

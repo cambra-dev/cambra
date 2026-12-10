@@ -776,8 +776,8 @@ induction path partitions the same way: `mut_elim::transform_loop` emits one let
 
 A transaction is what forces mutable variables together, for two reasons that coincide on its
 footprint, which its block's body's type states
-([type-inference.md, "Block footprints"](type-inference.md#block-footprints)). The store is not a
-user-facing concept: the
+([type-inference.md, "Transaction footprints"](type-inference.md#transaction-footprints)). The
+store is not a user-facing concept: the
 [CHL spec's ordering model](../../../docs/chl-spec.md#85-ordering-and-concurrency) says only that
 two transactions are ordered when they mention a mutable variable in common, and that transactions
 sharing no variable are unordered. The partition is how that is realized — a program never has to
@@ -1872,7 +1872,7 @@ value reading the payload answers on its own arm's positions only. Under the tag
 `` `fired `` positions and the value is asked for nowhere else, so `` out << v `` inside
 `` case `data(v): `` compiles beside an accumulator the other arms write.
 
-A write key joins the *read* set only where the transaction reads it (`transact_phase::block_keys`):
+A write key joins the *read* set only where the transaction reads it (`transact_phase::txn_keys`):
 a read-modify-write reads it through its type, a read after the transaction's own write reads it
 where a path left it alone, and a keyed write `m[k] := 𝑣` reads it too, since its desugared `m :=
 insert(m, k, 𝑣)` commits the whole collection, whose other keys come from the snapshot, though its
