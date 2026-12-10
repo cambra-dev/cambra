@@ -884,11 +884,9 @@ fn a_clause_naming_no_variable_is_reported_at_the_clause() {
             n
         f(1)
     "};
-    let consumer: Box<dyn cambra::interpreter::Consumer> = Box::new(|| {});
     let Err(errors) = cambra::ccl::context::compile_program(
         &mut GlobalContext::default(),
         &cambra::ccl::load::LoadedProgram::test(code),
-        consumer,
     ) else {
         panic!("expected a compile error");
     };
@@ -1059,14 +1057,35 @@ fn an_expression_statement_that_causes_nothing_is_refused(#[case] root: &str, #[
     );
 }
 
-/// The root's last statement is the program's value, so `cambra check` keeps it, as running the
-/// program does.
+/// A program compiled for its value ends in it, so checking it keeps the root's last statement.
 #[test]
 fn a_roots_last_statement_is_its_value() {
     interface_of(indoc! {"
         x = 1
         x + 1
     "});
+}
+
+/// A program whose outputs are its sinks has no value, so `cambra check` refuses a last statement
+/// that causes nothing, as running the program does.
+#[test]
+fn a_sink_programs_last_statement_is_a_statement() {
+    let errors = check_program(
+        &mut GlobalContext::for_sinks(),
+        &program(
+            indoc! {"
+                x = 1
+                x + 1
+            "},
+            &[],
+        ),
+    )
+    .expect_err("a trailing value is refused");
+    let errors = format!("{errors:?}");
+    assert!(
+        errors.contains("this statement causes nothing and its value is discarded"),
+        "{errors}"
+    );
 }
 
 /// A statement calling a function parameter does what the function each use passes does,

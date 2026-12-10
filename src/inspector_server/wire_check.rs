@@ -132,10 +132,11 @@ fn prefix(document: &str) -> String {
 ///
 /// Pins the full pane contract: the retired top-level `ir`/`spanIndex`
 /// absent, the panes in pipeline order with their kinds, each pane's node
-/// table closed under its own inbound edges and its own walk starts, each pane's
-/// `spanIndex` non-empty, the windowed `paneLinks` with matching from/to ids
-/// and every edge endpoint a live node id in its respective pane (self-edges
-/// legal), and every node's `rewritten` tag in the observed vocabulary.
+/// table closed under its own inbound edges and its own walk starts, valid node spans, a
+/// node with a span in each pane that holds nodes, the windowed `paneLinks` with matching from/to
+/// ids and every edge endpoint a live node id in its respective pane (self-edges legal), and
+/// every node's `rewritten` tag in the observed vocabulary. Spans outside the root file do not
+/// ship; a program without sinks can have an empty operator pane.
 /// Panics naming the offending path otherwise. Does not assert
 /// program-specific content — that is each caller's job.
 pub fn assert_snapshot_shape(v: &Value) {
@@ -190,14 +191,17 @@ pub fn assert_snapshot_shape_at(v: &Value, document: &str) {
         let at = format!("{doc}panes[{i}]");
         assert!(pane["label"].is_string(), "{at}.label is a string");
         assert_node_table(pane, &at);
-        // Every node of a compiled pane is attributed, so the pane resolves
-        // some source position.
+        // Every node of a compiled pane is attributed, so a pane holding nodes resolves some
+        // source position. A program with no sinks converts to no operators, so its operator
+        // pane holds none.
+        let nodes = pane["nodes"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{at}.nodes is an array"));
         assert!(
-            pane["nodes"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{at}.nodes is an array"))
-                .iter()
-                .any(|n| !n["spans"].as_array().is_none_or(|s| s.is_empty())),
+            nodes.is_empty()
+                || nodes
+                    .iter()
+                    .any(|n| !n["spans"].as_array().is_none_or(|s| s.is_empty())),
             "{at} has a node carrying source spans for a successful compile"
         );
     }

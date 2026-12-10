@@ -143,7 +143,7 @@ To keep it on, export the variable, or set `debug = "full"` under `[profile.dev]
 Run a program:
 
 ```bash
-cargo run -- tests/programs/filter_and_aggregate/program.cambra
+cargo run -- stdlib/tests/io.cambra
 ```
 
 ### Inspector
@@ -153,15 +153,24 @@ The inspector serves the source alongside one IR tree pane per compiler stage, c
 Pass `--inspect-only` to compile a program and serve that view without running it:
 
 ```bash
-cargo run -- --inspect-only tests/programs/polymorphic/program.cambra
+cargo run -- --inspect-only stdlib/tests/io.cambra
 ```
 
 `--inspect-only` is exclusive with the flags that run a program (`--inspect`, `--control`): one answers what the program *is*, the other what a run of it *does*.
 
-Pass `--inspect` to run the program and additionally stream the values flowing through its operators over `GET /api/live`:
+Pass `--inspect` to run the program and additionally stream the values flowing through its operators over `GET /api/live`.
+Save this program as `echo.cambra` to inspect a live stdin stream.
+
+```python
+import std::io::stdout
+import std::io::stdin
+
+for line in stdin::lines():
+    stdout::writeln(line)
+```
 
 ```bash
-printf 'hello\nworld\n' | cargo run -- --inspect tests/programs/streaming_echo/program.cambra
+printf 'hello\nworld\n' | cargo run -- --inspect echo.cambra
 ```
 
 The browser's `Values` pane draws them: choose “inspect data” on a source or an operator to watch what it holds. The page holds `/api/live` open while it is loaded, so that is when values are recorded.
@@ -173,7 +182,8 @@ Both default to port 8080 (`--inspect=9090` to change it; `--inspect=0` lets the
 Pass `--control` to let a running program be diffed against, and replaced by, a new version of its source. Both endpoints take the new source as the query string or the request body:
 
 ```bash
-cargo run -- --control tests/programs/http_greeter/program.cambra
+sed 's/{PORT}/8080/g' tests/programs/http_greeter/program.cambra > /tmp/greeter.cambra
+cargo run -- --control /tmp/greeter.cambra
 
 # in another terminal, with the edited program in v2.cambra:
 curl --data-binary @v2.cambra localhost:8081/diff

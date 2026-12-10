@@ -1,3 +1,6 @@
+import std::io::stdout
+import std::string
+
 def doubled(xs):
     for x in xs:
         yield x * 2
@@ -13,4 +16,4 @@ totals << sum(doubled(readings))
 for x in squared(readings):
     totals << x
 
-max(totals)
+stdout::writeln(string::from_int(max(totals)))

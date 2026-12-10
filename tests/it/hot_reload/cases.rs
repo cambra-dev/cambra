@@ -14,8 +14,8 @@ use cambra::{
 
 use super::harness::*;
 use super::serving::{
-    drive_until, exchange, http_get, http_post, no_main, raw_http, raw_http_response,
-    reserve_test_port, start_sink,
+    drive_until, exchange, http_get, http_post, raw_http, raw_http_response, reserve_test_port,
+    start_sink,
 };
 
 /// A loop the reload adds over a collection an existing loop folded reads that
@@ -48,8 +48,7 @@ fn a_loop_added_over_a_folded_collection_reads_it_whole() {
         )
     };
     let mut ctx = GlobalContext::default();
-    let mut live =
-        LiveProgram::start_text(&mut ctx, &fold("", "n"), &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &fold("", "n")).expect("v1 compiles");
     assert_eq!(
         drive_main_to_terminal(&mut ctx, &mut live),
         "abc",
@@ -67,7 +66,6 @@ fn a_loop_added_over_a_folded_collection_reads_it_whole() {
                 "#},
             "n + p",
         ),
-        &no_main,
     )
     .expect("a second loop over a list literal is a collection this version can build again");
 
@@ -102,7 +100,7 @@ fn a_loop_that_cannot_read_its_collection_from_the_start_is_reported() {
         source("view-fold-revariabled", port),
     );
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, &v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &v1).expect("v1 compiles");
     let before: Vec<String> = exchange(&mut live, move || {
         (1..=3)
             .map(|i| http_post(port, "/bump", &i.to_string()))
@@ -111,7 +109,7 @@ fn a_loop_that_cannot_read_its_collection_from_the_start_is_reported() {
     assert_eq!(before, vec!["1!", "1!2!", "1!2!3!"]);
 
     let report = live
-        .reload_text(&mut ctx, MAIN_BRANCH, &v2, &no_main)
+        .reload_text(&mut ctx, MAIN_BRANCH, &v2)
         .expect("the elements are gone, so this is a fact about the reload rather than a refusal");
     let rendered: Vec<String> = report.unreadable.iter().map(ToString::to_string).collect();
     assert_eq!(
@@ -165,11 +163,11 @@ fn a_loop_added_over_a_buildable_collection_reports_nothing() {
             p := p + y
         n + p
     "#};
-    let mut live = LiveProgram::start_text(&mut ctx, v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "abc");
 
     let report = live
-        .reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main)
+        .reload_text(&mut ctx, MAIN_BRANCH, v2)
         .expect("accepted");
     assert!(
         report.unreadable.is_empty(),
@@ -207,7 +205,6 @@ fn a_stateless_loop_gaining_an_accumulator_over_an_advanced_source_is_reported()
             &mut ctx,
             MAIN_BRANCH,
             &source("one-stateful-loop-both", port),
-            &no_main,
         )
         .expect("`n` is unchanged and `m` is new");
     let rendered: Vec<String> = report.unreadable.iter().map(ToString::to_string).collect();
@@ -232,8 +229,8 @@ fn a_stateless_loop_gaining_an_accumulator_over_an_advanced_source_is_reported()
 fn a_loop_added_over_an_unread_source_reports_nothing() {
     let port = reserve_test_port();
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, &source("view-fold", port), &no_main)
-        .expect("v1 compiles");
+    let mut live =
+        LiveProgram::start_text(&mut ctx, &source("view-fold", port)).expect("v1 compiles");
     let before: Vec<String> = exchange(&mut live, move || {
         (1..=3)
             .map(|i| http_post(port, "/bump", &i.to_string()))
@@ -246,7 +243,6 @@ fn a_loop_added_over_an_unread_source_reports_nothing() {
             &mut ctx,
             MAIN_BRANCH,
             &source("view-fold-second-route", port),
-            &no_main,
         )
         .expect("a loop over a second route reads a source of its own");
     assert!(
@@ -299,7 +295,6 @@ fn a_reload_keeps_the_state_of_logic_it_did_not_change() {
             &mut ctx,
             MAIN_BRANCH,
             &source("guestbook-stateless-edit", port),
-            &no_main,
         )
         .expect("the new version only changes logic between existing endpoints");
 
@@ -358,7 +353,6 @@ fn a_store_resumes_however_far_its_source_has_advanced() {
         &mut ctx,
         MAIN_BRANCH,
         &source("guestbook-stateful-edit", port),
-        &no_main,
     )
     .expect("editing a loop body is a change between existing endpoints");
 
@@ -393,7 +387,6 @@ fn reordering_two_accumulators_does_not_cross_their_state() {
         &mut ctx,
         MAIN_BRANCH,
         &source("two-accumulators-reordered", port),
-        &no_main,
     )
     .expect("reordering two accumulators is a change between existing endpoints");
 
@@ -425,7 +418,6 @@ fn a_loop_may_gain_an_accumulator() {
             &mut ctx,
             MAIN_BRANCH,
             &source("two-accumulators-added", port),
-            &no_main,
         )
         .expect("adding an accumulator loses nothing");
 
@@ -472,7 +464,6 @@ fn a_variable_that_moves_to_another_loop_takes_its_value_and_restarts() {
         &mut ctx,
         MAIN_BRANCH,
         &source("one-stateful-loop-moved", port),
-        &no_main,
     )
     .expect("`n` is still declared, at the same type");
 
@@ -507,13 +498,8 @@ fn moving_a_program_to_another_port_keeps_its_state() {
     });
     assert_eq!(before, vec!["alice\n", "alice\nbob\n"]);
 
-    live.reload_text(
-        &mut ctx,
-        MAIN_BRANCH,
-        &source("guestbook", new_port),
-        &no_main,
-    )
-    .expect("`entries` is still declared, at the same type");
+    live.reload_text(&mut ctx, MAIN_BRANCH, &source("guestbook", new_port))
+        .expect("`entries` is still declared, at the same type");
 
     let after = exchange(&mut live, move || {
         vec![http_post(new_port, "/sign", "carol")]
@@ -553,7 +539,6 @@ fn a_transactional_variable_survives_an_edit_to_its_writer() {
         &mut ctx,
         MAIN_BRANCH,
         &source("latest-write-writer-edit", port),
-        &no_main,
     )
     .expect("editing a transactional writer is a change between existing endpoints");
 
@@ -582,12 +567,7 @@ fn an_edit_to_one_accumulator_leaves_the_other_running() {
     assert_eq!(before, vec!["p\n", "q\n"]);
 
     let report = live
-        .reload_text(
-            &mut ctx,
-            MAIN_BRANCH,
-            &source("two-loops-one-edited", port),
-            &no_main,
-        )
+        .reload_text(&mut ctx, MAIN_BRANCH, &source("two-loops-one-edited", port))
         .expect("editing one loop is a change between existing endpoints");
     // Reuse is not observable in the values below: a rebuilt store resumes
     // from the value it carried, so it answers what a kept one answers. The
@@ -629,28 +609,18 @@ fn reuse_does_not_depend_on_how_many_reloads_came_before() {
     let first = {
         let port = reserve_test_port();
         let (mut ctx, mut live) = start_sink(&source("two-loops", port));
-        live.reload_text(
-            &mut ctx,
-            MAIN_BRANCH,
-            &source("two-loops-one-edited", port),
-            &no_main,
-        )
-        .expect("accepted")
-        .reuse
+        live.reload_text(&mut ctx, MAIN_BRANCH, &source("two-loops-one-edited", port))
+            .expect("accepted")
+            .reuse
     };
     let after_a_no_op = {
         let port = reserve_test_port();
         let (mut ctx, mut live) = start_sink(&source("two-loops", port));
-        live.reload_text(&mut ctx, MAIN_BRANCH, &source("two-loops", port), &no_main)
+        live.reload_text(&mut ctx, MAIN_BRANCH, &source("two-loops", port))
             .expect("accepted");
-        live.reload_text(
-            &mut ctx,
-            MAIN_BRANCH,
-            &source("two-loops-one-edited", port),
-            &no_main,
-        )
-        .expect("accepted")
-        .reuse
+        live.reload_text(&mut ctx, MAIN_BRANCH, &source("two-loops-one-edited", port))
+            .expect("accepted")
+            .reuse
     };
     assert_eq!(
         first, after_a_no_op,
@@ -674,10 +644,10 @@ fn reuse_does_not_depend_on_how_many_reloads_came_before() {
 /// between ticks.
 #[rstest::rstest]
 fn the_control_port_answers_a_diff_request() {
-    const V1: &str = "import std::io::stdin\n[\"> \" + line for line in stdin::lines()]\n";
-    const V2: &str = "import std::io::stdin\n[\">> \" + line for line in stdin::lines()]\n";
+    let v1 = stdin_writer(r#""> " + line"#);
+    let v2 = stdin_writer(r#"">> " + line"#);
 
-    let launched = launch_under_control(V1);
+    let launched = launch_under_control(&v1);
     let control = launched.control;
 
     // The source is the body here, which is how a client sends a file. A space in
@@ -693,13 +663,13 @@ fn the_control_port_answers_a_diff_request() {
         )
     };
 
-    let same = post("", V1);
+    let same = post("", &v1);
     assert!(
         same.contains("no difference"),
         "the running source does not differ from itself: {same}"
     );
 
-    let edited = post("?phase=inferred&", V2);
+    let edited = post("?phase=inferred&", &v2);
     assert!(
         edited.contains("divergence"),
         "an edit is a divergence at the phase asked for: {edited}"
@@ -709,8 +679,8 @@ fn the_control_port_answers_a_diff_request() {
         control,
         &format!(
             "POST /diff?phase=nonsense& HTTP/1.1\r\nHost: 127.0.0.1:{control}\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{V1}",
-            V1.len()
+             Content-Length: {}\r\nConnection: close\r\n\r\n{v1}",
+            v1.len()
         ),
     );
     assert!(
@@ -726,7 +696,7 @@ fn the_control_port_answers_a_diff_request() {
     // for. Every non-alphanumeric byte is escaped, a space included: the query is
     // percent-encoded rather than form-encoded, so `+` stands for itself — see
     // `percent_decode`.
-    let encoded: String = V1
+    let encoded: String = v1
         .trim_end()
         .bytes()
         .map(|b| match b {
@@ -751,18 +721,18 @@ fn the_control_port_answers_a_diff_request() {
 /// without a preflight carries `Origin`, and the control port refuses it.
 #[test]
 fn the_control_port_refuses_a_request_from_a_web_page() {
-    const V1: &str = "import std::io::stdin\n[\"> \" + line for line in stdin::lines()]\n";
-    const V2: &str = "import std::io::stdin\n[\">> \" + line for line in stdin::lines()]\n";
+    let v1 = stdin_writer(r#""> " + line"#);
+    let v2 = stdin_writer(r#"">> " + line"#);
 
-    let launched = launch_under_control(V1);
+    let launched = launch_under_control(&v1);
     let control = launched.control;
     let reload = |headers: &str| {
         raw_http_response(
             control,
             &format!(
                 "POST /reload HTTP/1.1\r\nHost: 127.0.0.1:{control}\r\n{headers}\
-                 Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{V2}",
-                V2.len()
+                 Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{v2}",
+                v2.len()
             ),
         )
     };
@@ -789,7 +759,7 @@ fn the_control_port_refuses_a_request_from_a_web_page() {
 #[test]
 fn a_finished_program_answers_a_control_request_with_409() {
     let launched = launch_under_control_with(
-        "[x + 1 for x in [1, 2, 3]]\n",
+        FINITE_STDOUT,
         &[format!("--inspect={}", reserve_test_port())],
     );
     let response = launched.wait_until_finished(Duration::from_secs(30));
@@ -797,17 +767,17 @@ fn a_finished_program_answers_a_control_request_with_409() {
     assert!(response.contains("finished"), "{response}");
 }
 
-/// A program whose output is its `main` value rather than a sink reloads too.
+/// A stdout program can reload while it reads stdin.
 ///
 /// Its source is `stdin`, which is unbounded, so the program keeps running and
 /// the binary's own driver loop services the control port between pulls. The
 /// line written before the swap is answered by the old version and the one after
 /// by the new.
 #[rstest::rstest]
-fn a_main_output_program_over_stdin_reloads() {
+fn a_stdout_program_over_stdin_reloads() {
     let (reply, out) = stdin_across_reload(
-        "import std::io::stdin\n[\"> \" + line for line in stdin::lines()]\n",
-        "import std::io::stdin\n[\">> \" + line for line in stdin::lines()]\n",
+        &stdin_writer(r#""> " + line"#),
+        &stdin_writer(r#"">> " + line"#),
         "one",
         "two",
     );
@@ -816,17 +786,24 @@ fn a_main_output_program_over_stdin_reloads() {
         "the reload should be accepted: {reply}"
     );
     assert!(
-        out.contains("\"> one\""),
+        out.contains("> one\n"),
         "the first line predates the swap: {out}"
     );
     assert!(
-        out.contains("\">> two\""),
+        out.contains(">> two\n"),
         "the second line follows it: {out}"
     );
     assert!(
-        !out.contains("\">> one\""),
+        !out.contains(">> one\n"),
         "the swap must not reprocess the line the old version answered: {out}"
     );
+}
+
+#[test]
+fn a_stdout_program_cannot_reload_to_a_trailing_expression() {
+    let (reply, out) = stdin_across_reload(&stdin_writer(r#""> " + line"#), "42\n", "one", "two");
+    assert!(reply.contains("causes nothing"), "{reply}");
+    crate::it::cli::assert_stdout_lines(out.as_bytes(), &["> one", "> two"]);
 }
 
 /// A pure element-wise transformation splits exactly at the swap: every element
@@ -838,8 +815,8 @@ fn a_main_output_program_over_stdin_reloads() {
 #[rstest::rstest]
 fn an_element_wise_transformation_splits_exactly_at_the_swap() {
     let (reply, out) = stdin_across_reload(
-        "import std::io::stdin\n[\"A\" + line for line in stdin::lines()]\n",
-        "import std::io::stdin\n[\"B\" + line for line in stdin::lines()]\n",
+        &stdin_writer(r#""A" + line"#),
+        &stdin_writer(r#""B" + line"#),
         "L1\nL2\nL3\nL4",
         "L5\nL6\nL7\nL8",
     );
@@ -858,30 +835,32 @@ fn an_element_wise_transformation_splits_exactly_at_the_swap() {
     }
 }
 
-/// An accumulator in a `main`-output program carries across the swap, and each
+/// A stdout program's accumulator carries across the swap, and each
 /// half of the stream is counted by the rule in force when it arrived.
 ///
 /// Four lines, the rule changing from `+1` to `+2` after the second: the value
 /// at EOF is `6`, not `4` (the old rule throughout) and not `8` (the new one
-/// applied retroactively). Nothing about a `main` output makes its state less
-/// live than a sink program's — what a value like `n` here reports is decided by
-/// when it is read, and reading it at the tail of the program means EOF.
+/// applied retroactively). Reading the accumulator after the loop waits for EOF.
 #[rstest::rstest]
-fn a_main_output_accumulator_carries_across_the_swap() {
+fn a_stdout_accumulator_carries_across_the_swap() {
     let (reply, out) = stdin_across_reload(
         indoc! {r#"
             import std::io::stdin
+            import std::io::stdout
+            import std::string
             n := 0
             for line in stdin::lines():
                 n := n + 1
-            n
+            stdout::writeln(string::from_int(n))
         "#},
         indoc! {r#"
             import std::io::stdin
+            import std::io::stdout
+            import std::string
             n := 0
             for line in stdin::lines():
                 n := n + 2
-            n
+            stdout::writeln(string::from_int(n))
         "#},
         "a\nb",
         "c\nd",
@@ -890,11 +869,7 @@ fn a_main_output_accumulator_carries_across_the_swap() {
         reply.contains("reloaded"),
         "the reload should be accepted: {reply}"
     );
-    let flat: String = out.chars().filter(|c| !c.is_whitespace()).collect();
-    assert!(
-        flat.contains("Ints([6,],)"),
-        "want 1+1+2+2; the whole run was: {out}"
-    );
+    assert_eq!(out, "6\n");
 }
 
 /// An accumulator over a **product** carries across the swap. The loop's positions are
@@ -908,17 +883,21 @@ fn an_accumulator_over_a_product_carries_across_the_swap() {
     let (reply, out) = stdin_across_reload(
         indoc! {r#"
             import std::io::stdin
+            import std::io::stdout
+            import std::string
             n := 0
             for pair in [(line, k) for line in stdin::lines() for k in [1, 2]]:
                 n := n + 1
-            n
+            stdout::writeln(string::from_int(n))
         "#},
         indoc! {r#"
             import std::io::stdin
+            import std::io::stdout
+            import std::string
             n := 0
             for pair in [(line, k) for line in stdin::lines() for k in [1, 2]]:
                 n := n + 2
-            n
+            stdout::writeln(string::from_int(n))
         "#},
         "a\nb",
         "c\nd",
@@ -927,14 +906,10 @@ fn an_accumulator_over_a_product_carries_across_the_swap() {
         reply.contains("reloaded"),
         "the reload should be accepted: {reply}"
     );
-    let flat: String = out.chars().filter(|c| !c.is_whitespace()).collect();
-    assert!(
-        flat.contains("Ints([12,],)"),
-        "want 4 + 8; the whole run was: {out}"
-    );
+    assert_eq!(out, "12\n");
 }
 
-/// A `main`-output program reports its accumulator *live* when it feeds one out,
+/// A stdout program reports its accumulator live when it feeds one out,
 /// and the feed shows the swap taking effect mid-stream.
 ///
 /// `out << n` per line makes each step observable rather than only the value at
@@ -945,21 +920,27 @@ fn a_fed_accumulator_is_observable_across_the_swap() {
     let (reply, out) = stdin_across_reload(
         indoc! {r#"
             import std::io::stdin
+            import std::io::stdout
+            import std::string
             out: Feed(_)
             n := 0
             for line in stdin::lines():
                 n := n + 1
                 out << n
-            out
+            for value in out:
+                stdout::writeln(string::from_int(value))
         "#},
         indoc! {r#"
             import std::io::stdin
+            import std::io::stdout
+            import std::string
             out: Feed(_)
             n := 0
             for line in stdin::lines():
                 n := n + 2
                 out << n
-            out
+            for value in out:
+                stdout::writeln(string::from_int(value))
         "#},
         "a\nb",
         "c\nd",
@@ -968,30 +949,7 @@ fn a_fed_accumulator_is_observable_across_the_swap() {
         reply.contains("reloaded"),
         "the reload should be accepted: {reply}"
     );
-    // `4` is the step that can only happen if the swap resumed from `2`; a
-    // restart would report `2` again. A `main` output hands each delivery's steps as
-    // its package finishes, in no order, so the values are compared sorted; a restart
-    // still shows as a second `2`.
-    let mut printed = printed_ints(&out);
-    printed.sort_unstable();
-    assert_eq!(printed, [1, 2, 4, 6], "{out}");
-}
-
-/// The integers of every value column `out` prints, `codomain: Scalar(Ints(…))`, in the order
-/// printed.
-fn printed_ints(out: &str) -> Vec<i64> {
-    let flat: String = out.chars().filter(|c| !c.is_whitespace()).collect();
-    flat.split("codomain:Scalar(Ints([")
-        .skip(1)
-        .flat_map(|column| {
-            let column = column.split(']').next().unwrap_or_default();
-            column
-                .split(',')
-                .filter(|cell| !cell.is_empty())
-                .map(|cell| cell.parse::<i64>().expect("an `Ints` cell is an integer"))
-                .collect::<Vec<_>>()
-        })
-        .collect()
+    crate::it::cli::assert_stdout_lines(out.as_bytes(), &["1", "2", "4", "6"]);
 }
 
 /// A channel fed from several sites keeps its sites' tags when a version adds a site in
@@ -999,79 +957,81 @@ fn printed_ints(out: &str) -> Vec<i64> {
 /// (`src/ccl/design/sites.md`, "Stability").
 #[test]
 fn a_site_added_elsewhere_keeps_a_channels_tags() {
-    let (reply, out) = stdin_across_reload(
-        indoc! {r#"
-            import std::io::stdin
-            out: Feed(_)
-            n := 0
-            for line in stdin::lines():
-                n := n + 1
-                out << n
-                out << n * 10
-            out
-        "#},
-        indoc! {r#"
-            import std::io::stdin
-            out: Feed(_)
-            def note(x, out: Feed(_)):
-                out << x
-            n := 0
-            for line in stdin::lines():
-                n := n + 1
-                out << n
-                out << n * 10
-                note(n * 100, &out)
-            out
-        "#},
-        "a\nb",
-        "c",
-    );
-    assert!(
-        reply.contains("reloaded"),
-        "the reload should be accepted: {reply}"
-    );
-    // The driver prints each tile's `Debug` form, and a dispatched run delivers each package's
-    // tile, so an arm's values can arrive in a tile of their own. Before the swap the two arms
-    // are `out<<` and `out<<#1`. After it the same two arms hold the third line's `3` and `30`,
-    // beside the added site's `300`.
-    let flat: String = out.chars().filter(|c| !c.is_whitespace()).collect();
-    for tag in [r#"Name("out<<",)"#, r#"Name("out<<#1",)"#] {
-        assert!(flat.contains(tag), "want the arm {tag}: {out}");
-    }
-    assert!(
-        flat.contains(r#"Name("note()/note.out<<",)"#),
-        "want the added site's arm: {out}"
-    );
-    let printed: Vec<i64> = flat
-        .split("Ints([")
-        .skip(1)
-        .flat_map(|values| {
-            values
-                .split(']')
-                .next()
-                .unwrap_or_default()
-                .split(',')
-                .filter_map(|n| n.parse().ok())
-        })
-        .collect();
-    let at = |value: i64, what: &str| {
-        printed
-            .iter()
-            .position(|printed| *printed == value)
-            .unwrap_or_else(|| panic!("want {what}, {value}: {out}"))
+    use cambra::interpreter::{BaseType, ColumnValue, Tile};
+
+    let v1 = indoc! {r#"
+        out: Feed(_)
+        n := 0
+        for line in source1():
+            n := n + 1
+            out << n
+            out << n * 10
+        out
+        "#};
+    let v2 = indoc! {r#"
+        out: Feed(_)
+        def note(x, out: Feed(_)):
+            out << x
+        n := 0
+        for line in source1():
+            n := n + 1
+            out << n
+            out << n * 10
+            note(n * 100, &out)
+        out
+        "#};
+    let rows = [Value::Int(0), Value::Int(0), Value::Int(0)];
+    let mut ctx = GlobalContext::default();
+    let source = source_prefix(&mut ctx, &rows, 2, BaseType::Int);
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
+    let tagged = |tile: Tile| {
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = tile
+        else {
+            panic!("expected a collection, got {tile:?}");
+        };
+        let Tile::Scalar(ColumnValue::Ints(values)) = *codomain else {
+            panic!("expected Int contributions, got {codomain:?}");
+        };
+        let mut entries: Vec<_> = values
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| {
+                let Value::Union { tag, .. } = domain.index_at(i) else {
+                    panic!("expected a channel tag");
+                };
+                (tag.to_string(), value)
+            })
+            .collect();
+        entries.sort();
+        entries
     };
-    let before = [
-        at(1, "the first line's first arm"),
-        at(10, "the first line's second arm"),
-    ];
-    let after = [
-        at(3, "the third line's first arm, `n` carried across the swap"),
-        at(30, "the third line's second arm"),
-        at(300, "the added site's arm"),
-    ];
-    assert!(
-        before.iter().max() < after.iter().min(),
-        "the third line's arms print after the first line's: {out}"
+    assert_eq!(
+        tagged(crate::it::serving::run_branch_to_idle(
+            &mut live,
+            MAIN_BRANCH
+        )),
+        [
+            ("out<<".to_owned(), 1),
+            ("out<<".to_owned(), 2),
+            ("out<<#1".to_owned(), 10),
+            ("out<<#1".to_owned(), 20)
+        ],
+    );
+    live.reload_text(&mut ctx, MAIN_BRANCH, v2)
+        .expect("v2 replaces v1");
+    finish_source(&source, &rows, 2);
+    assert_eq!(
+        tagged(crate::it::serving::run_branch_to_idle(
+            &mut live,
+            MAIN_BRANCH
+        )),
+        [
+            ("note()/note.out<<".to_owned(), 300),
+            ("out<<".to_owned(), 3),
+            ("out<<#1".to_owned(), 30)
+        ],
     );
 }
 
@@ -1087,17 +1047,21 @@ fn the_state_guard_covers_a_stdin_sourced_loop() {
     let (reply, _) = stdin_across_reload(
         indoc! {r#"
             import std::io::stdin
+            import std::io::stdout
+            import std::string
             n := ""
             for line in stdin::lines():
                 n := n + line
-            n
+            stdout::writeln(n)
         "#},
         indoc! {r#"
             import std::io::stdin
+            import std::io::stdout
+            import std::string
             n := 0
             for line in stdin::lines():
                 n := n + 1
-            n
+            stdout::writeln(string::from_int(n))
         "#},
         "a",
         "b",
@@ -1116,21 +1080,25 @@ fn a_reload_refuses_a_variable_of_a_nominal_type() {
     let (reply, _) = stdin_across_reload(
         indoc! {r#"
             import std::io::stdin
+            import std::io::stdout
+            import std::string
             type Price = Int
 
             n: Mut(Price) := Price::new(0)
             for line in stdin::lines():
                 n := Price::new(1)
-            n
+            stdout::writeln(string::from_int(n.extract()))
         "#},
         indoc! {r#"
             import std::io::stdin
+            import std::io::stdout
+            import std::string
             type Cost = Int
 
             n: Mut(Cost) := Cost::new(0)
             for line in stdin::lines():
                 n := Cost::new(1)
-            n
+            stdout::writeln(string::from_int(n.extract()))
         "#},
         "a",
         "b",
@@ -1148,19 +1116,25 @@ fn a_reload_refuses_a_nominal_value_retyped_to_its_representation() {
     let (reply, _) = stdin_across_reload(
         indoc! {r#"
             import std::io::stdin
+            import std::io::stdout
+            import std::string
             type Price = Int
 
             n: Mut(Price) := Price::new(0)
             for line in stdin::lines():
                 n := Price::new(1)
-            n
+            stdout::writeln(string::from_int(n.extract()))
         "#},
         indoc! {r#"
             import std::io::stdin
+            import std::io::stdout
+            import std::string
             n: Mut({`new{Int}}) := `new(0)
             for line in stdin::lines():
                 n := `new(1)
-            n
+            match n:
+                case `new(value):
+                    stdout::writeln(string::from_int(value))
         "#},
         "a",
         "b",
@@ -1185,13 +1159,8 @@ fn a_reload_may_add_an_endpoint() {
     let before = exchange(&mut live, move || vec![http_post(port, "/sign", "alice")]);
     assert_eq!(before, vec!["alice\n"]);
 
-    live.reload_text(
-        &mut ctx,
-        MAIN_BRANCH,
-        &source("guestbook-adds-route", port),
-        &no_main,
-    )
-    .expect("adding an endpoint is allowed");
+    live.reload_text(&mut ctx, MAIN_BRANCH, &source("guestbook-adds-route", port))
+        .expect("adding an endpoint is allowed");
 
     let after = exchange(&mut live, move || {
         vec![
@@ -1225,10 +1194,9 @@ fn a_route_a_version_retired_can_be_served_again() {
         &mut ctx,
         MAIN_BRANCH,
         &source("guestbook-drops-route", port),
-        &no_main,
     )
     .expect("dropping a route is allowed");
-    live.reload_text(&mut ctx, MAIN_BRANCH, &source("guestbook", port), &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &source("guestbook", port))
         .expect("re-adding the route it dropped is allowed");
 
     assert_eq!(
@@ -1253,17 +1221,12 @@ fn a_program_can_move_back_to_the_port_it_left() {
         vec!["alice\n"],
     );
 
-    live.reload_text(
-        &mut ctx,
-        MAIN_BRANCH,
-        &source("guestbook", second),
-        &no_main,
-    )
-    .expect("moving to another port is allowed");
+    live.reload_text(&mut ctx, MAIN_BRANCH, &source("guestbook", second))
+        .expect("moving to another port is allowed");
     crate::it::serving::dispatch_until_idle(&mut live);
     assert_port_released(first);
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, &source("guestbook", first), &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &source("guestbook", first))
         .expect("moving back is allowed");
     assert_eq!(
         exchange(&mut live, move || vec![http_post(first, "/sign", "bob")]),
@@ -1292,7 +1255,6 @@ fn a_version_that_stops_serving_a_route_retires_it() {
         &mut ctx,
         MAIN_BRANCH,
         &source("guestbook-drops-route", port),
-        &no_main,
     )
     .expect("dropping a stateless route is allowed");
 
@@ -1328,7 +1290,6 @@ fn a_reload_may_not_change_the_type_of_held_state() {
             &mut ctx,
             MAIN_BRANCH,
             &source("guestbook-retypes-state", port),
-            &no_main,
         )
         .err()
         .expect("`entries` holds a String; the new version declares it an Int");
@@ -1361,7 +1322,6 @@ fn a_refused_version_leaves_the_route_it_adds_unserved() {
         &mut ctx,
         MAIN_BRANCH,
         &source("guestbook-retypes-state-adds-route", port),
-        &no_main,
     )
     .err()
     .expect("`entries` holds a String; the new version declares it an Int");
@@ -1403,7 +1363,7 @@ fn a_port_a_refused_version_adds_is_released() {
         .trim_end(),
     );
     let error = live
-        .reload_text(&mut ctx, MAIN_BRANCH, &adds_a_port, &no_main)
+        .reload_text(&mut ctx, MAIN_BRANCH, &adds_a_port)
         .err()
         .expect("`entries` holds a String; the new version declares it an Int");
     assert!(format!("{error:?}").contains("entries"), "{error:?}");
@@ -1435,7 +1395,7 @@ fn a_version_that_respells_its_port_keeps_its_routes() {
         source("guestbook", port),
         "the fixture names its port"
     );
-    live.reload_text(&mut ctx, MAIN_BRANCH, &respelled, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &respelled)
         .expect("`0…` names the port the running version serves");
 
     let after = exchange(&mut live, move || vec![http_post(port, "/sign", "bob")]);
@@ -1465,7 +1425,6 @@ fn a_retired_variable_seeds_its_replacement() {
             &mut ctx,
             MAIN_BRANCH,
             &source("latest-write-migrated", port),
-            &no_main,
         )
         .expect("retiring `latest` is accepted where a `@LoadFrom` reads it");
     // The seed summarizes the position the retired variable folded, so the store
@@ -1505,7 +1464,6 @@ fn a_loaded_variable_may_stay_declared() {
         &mut ctx,
         MAIN_BRANCH,
         &source("latest-write-migrated-beside", port),
-        &no_main,
     )
     .expect("keeping a variable and seeding another from it is one version");
 
@@ -1536,7 +1494,6 @@ fn a_migrating_version_does_not_reload_onto_itself() {
         &mut ctx,
         MAIN_BRANCH,
         &source("latest-write-migrated", port),
-        &no_main,
     )
     .expect("the migration");
 
@@ -1545,7 +1502,6 @@ fn a_migrating_version_does_not_reload_onto_itself() {
             &mut ctx,
             MAIN_BRANCH,
             &source("latest-write-migrated", port),
-            &no_main,
         )
         .err()
         .expect("`latest` is gone, so there is nothing left for `@LoadFrom` to read");
@@ -1577,7 +1533,6 @@ fn a_reload_may_not_load_a_variable_nothing_holds() {
             &mut ctx,
             MAIN_BRANCH,
             &source("latest-write-loads-a-stranger", port),
-            &no_main,
         )
         .err()
         .expect("`nonesuch` is a variable no version ever declared");
@@ -1605,7 +1560,6 @@ fn a_reload_may_not_load_a_variable_at_another_type() {
             &mut ctx,
             MAIN_BRANCH,
             &source("latest-write-migrated-retyped", port),
-            &no_main,
         )
         .err()
         .expect("`latest` holds a String; the new version reads it as an Int");
@@ -1690,7 +1644,7 @@ fn a_loaded_record_is_read_at_the_shape_annotated() {
         exchange(&mut live, move || vec![http_post(port, "/bump", "a")]),
         vec!["x!\n"],
     );
-    live.reload_text(&mut ctx, MAIN_BRANCH, &whole(port), &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &whole(port))
         .expect("a record carries whole");
     assert_eq!(
         exchange(&mut live, move || vec![http_post(port, "/bump", "b")]),
@@ -1703,7 +1657,7 @@ fn a_loaded_record_is_read_at_the_shape_annotated() {
         exchange(&mut live, move || vec![http_post(port, "/bump", "a")]),
         vec!["x!\n"],
     );
-    live.reload_text(&mut ctx, MAIN_BRANCH, &one_field(port), &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &one_field(port))
         .expect("the annotation states the shape the predecessor holds");
     assert_eq!(
         exchange(&mut live, move || vec![http_post(port, "/bump", "b")]),
@@ -1754,7 +1708,7 @@ fn a_loaded_record_annotated_at_one_field_is_refused() {
     exchange(&mut live, move || vec![http_post(port, "/bump", "a")]);
 
     let errors = live
-        .reload_text(&mut ctx, MAIN_BRANCH, &one_field(port), &no_main)
+        .reload_text(&mut ctx, MAIN_BRANCH, &one_field(port))
         .err()
         .expect("the site infers a one-field record; the program holds two");
     let rendered = format!("{errors:?}");
@@ -1775,10 +1729,9 @@ fn a_version_loading_state_is_not_a_cold_start() {
     let port = reserve_test_port();
     let mut ctx = GlobalContext::default();
 
-    let errors =
-        LiveProgram::start_text(&mut ctx, &source("latest-write-migrated", port), &no_main)
-            .err()
-            .expect("there is no previous version to read `latest` from");
+    let errors = LiveProgram::start_text(&mut ctx, &source("latest-write-migrated", port))
+        .err()
+        .expect("there is no previous version to read `latest` from");
     let rendered = format!("{errors:?}");
     assert!(
         rendered.contains("`@LoadFrom(latest)`")
@@ -1814,10 +1767,10 @@ fn an_induction_accumulator_carries_into_its_replacement() {
         m
     "#};
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
     assert_eq!(drive_main_int(&mut ctx, &mut live), 8);
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, v2)
         .expect("retiring `n` is accepted where a `@LoadFrom` reads it");
 
     // `80000`, and nothing more: the seed summarizes every position of `[1, 2, 3]`,
@@ -1852,7 +1805,7 @@ fn a_map_valued_variable_carries_whole() {
         await_final(qty_units)
     "#};
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
     assert_eq!(
         drive_main_map(&mut ctx, &mut live),
         vec![
@@ -1862,7 +1815,7 @@ fn a_map_valued_variable_carries_whole() {
         ],
     );
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, v2)
         .expect("retiring a keyed collection is accepted where a `@LoadFrom` reads it");
 
     // The collection carries whole, `sol` included. The writer does not fire
@@ -1912,7 +1865,7 @@ fn refused_reload_left_v1<T: PartialEq + std::fmt::Debug>(
         Some(held),
         "the refused reload leaves v1's variables as they were"
     );
-    live.reload_text(ctx, MAIN_BRANCH, next, &no_main)
+    live.reload_text(ctx, MAIN_BRANCH, next)
         .expect("the next version is one the reload takes");
     assert_eq!(
         drive(ctx, live),
@@ -1942,7 +1895,7 @@ fn a_loaded_collection_is_transformed_into_its_replacement() {
     // Units x 10^4, and the arithmetic that reads them moves in the same version.
     let v2 = SCALED_QTY;
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
     assert_eq!(
         drive_main_map(&mut ctx, &mut live),
         vec![
@@ -1952,7 +1905,7 @@ fn a_loaded_collection_is_transformed_into_its_replacement() {
         ],
     );
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, v2)
         .expect("the migration is a declaration, and the compiler takes it");
 
     // `xrp` is absent: the writer's one position is committed into the value that
@@ -1992,11 +1945,11 @@ fn a_rebuilt_collection_initializes_a_sum_only_boxed() {
         await_final(qty_units)
     "#};
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
     let _ = drive_main_map(&mut ctx, &mut live);
 
     let errors = live
-        .reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main)
+        .reload_text(&mut ctx, MAIN_BRANCH, v2)
         .err()
         .expect("an unboxed comprehension does not initialize a sum");
     let rendered = format!("{errors:?}");
@@ -2048,13 +2001,13 @@ fn a_loaded_record_valued_collection_is_transformed_into_its_replacement() {
         )
     };
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
     assert_eq!(
         drive_main_record_map(&mut ctx, &mut live),
         vec![entry("btc", 7, 2), entry("eth", 8, 1), entry("sol", 9, 3)],
     );
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, v2)
         .expect("the migration is a declaration, and the compiler takes it");
 
     // Every field of every entry the retired version held survives the transform,
@@ -2095,7 +2048,7 @@ fn a_collection_load_naming_nothing_is_refused() {
         await_final(qty_units)
     "#};
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
     assert_eq!(
         drive_main_map(&mut ctx, &mut live),
         vec![
@@ -2106,7 +2059,7 @@ fn a_collection_load_naming_nothing_is_refused() {
     );
 
     let held = live.held_state(MAIN_BRANCH).expect("the main branch");
-    let rendered = match live.reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main) {
+    let rendered = match live.reload_text(&mut ctx, MAIN_BRANCH, v2) {
         Ok(_) => panic!("`nonesuch` is a variable no version ever declared"),
         Err(errors) => format!("{errors:?}"),
     };
@@ -2152,11 +2105,11 @@ fn a_bounded_annotation_does_not_weaken_a_collections_shape_check() {
         await_final(labels)
     "#};
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
     let _ = drive_main_map(&mut ctx, &mut live);
     let held = live.held_state(MAIN_BRANCH).expect("the main branch");
 
-    let rendered = match live.reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main) {
+    let rendered = match live.reload_text(&mut ctx, MAIN_BRANCH, v2) {
         Ok(_) => panic!("`qty` holds Ints; the new version reads its values as Strings"),
         Err(errors) => format!("{errors:?}"),
     };
@@ -2206,10 +2159,10 @@ fn a_load_resolves_outward_through_the_bindings_around_it() {
         m
     "#};
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
     assert_eq!(drive_main_int(&mut ctx, &mut live), 8);
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, v2)
         .expect("neither `held` nor `seed` is a chain segment the address has");
     assert_eq!(drive_main_int(&mut ctx, &mut live), 80000);
 }
@@ -2251,16 +2204,16 @@ fn a_load_chains_across_successive_versions() {
     );
 
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, &v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &v1).expect("v1 compiles");
     assert_eq!(drive_main_int(&mut ctx, &mut live), 7);
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, &v2, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &v2)
         .expect("v2 loads `a`");
     // `a` had folded the one position of `[1]`, and the value `b` loads says so,
     // so `b` resumes above it rather than counting it again.
     assert_eq!(drive_main_int(&mut ctx, &mut live), 70);
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, &v3, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &v3)
         .expect("v3 loads `b`, which v2 declared and this version retires");
     assert_eq!(drive_main_int(&mut ctx, &mut live), 7000);
 }
@@ -2290,10 +2243,10 @@ fn a_version_may_load_more_than_one_variable() {
         await_final(r)
     "#};
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
     assert_eq!(drive_main_int(&mut ctx, &mut live), 3);
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, v2)
         .expect("both `p` and `q` are taken over by a load");
     // `3 * 100 + 5`. The one position of `[1]` is in both loaded values, so `r`
     // resumes above it and the writer does not fire again.
@@ -2322,11 +2275,11 @@ fn both_directions_of_refusal_are_reported_together() {
         await_final(b)
     "#};
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
     drive_main_int(&mut ctx, &mut live);
 
     let errors = live
-        .reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main)
+        .reload_text(&mut ctx, MAIN_BRANCH, v2)
         .err()
         .expect("`a` is dropped and `nonesuch` is not there to load");
     let rendered = format!("{errors:?}");
@@ -2375,10 +2328,10 @@ fn an_undriven_store_has_no_value_to_load() {
     "#};
 
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, &v1("y"), &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &v1("y")).expect("v1 compiles");
     drive_main_int(&mut ctx, &mut live);
     let errors = live
-        .reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main)
+        .reload_text(&mut ctx, MAIN_BRANCH, v2)
         .err()
         .expect("nothing read `x`, so its store decided no value");
     let rendered = format!("{errors:?}");
@@ -2390,9 +2343,9 @@ fn an_undriven_store_has_no_value_to_load() {
 
     // The same program, with `x` read: its store is driven, and the load takes it.
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, &v1("x"), &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &v1("x")).expect("v1 compiles");
     assert_eq!(drive_main_int(&mut ctx, &mut live), 42);
-    live.reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, v2)
         .expect("a driven store hands its value on");
     assert_eq!(drive_main_int(&mut ctx, &mut live), 42);
 }
@@ -2429,10 +2382,10 @@ fn a_load_inside_an_instantiation_reaches_its_own_variable() {
         a
     "#};
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
     assert_eq!(drive_main_int(&mut ctx, &mut live), 6);
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, v2)
         .expect("the load resolves outward to the variable of its own instantiation");
     // The loaded 6 scaled by ten. `[1, 2]` is not folded again: the value
     // loaded already summarizes both its positions.
@@ -2464,11 +2417,11 @@ fn a_top_level_load_does_not_reach_inside_an_instantiation() {
         held
     "#};
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
     assert_eq!(drive_main_int(&mut ctx, &mut live), 6);
 
     let errors = live
-        .reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main)
+        .reload_text(&mut ctx, MAIN_BRANCH, v2)
         .err()
         .expect("`total` at the top level names nothing the program holds");
     let rendered = format!("{errors:?}");
@@ -2509,11 +2462,11 @@ fn a_load_is_not_addressed_under_the_binding_it_seeds() {
         held
     "#};
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
     assert_eq!(drive_main_int(&mut ctx, &mut live), 6);
 
     let errors = live
-        .reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main)
+        .reload_text(&mut ctx, MAIN_BRANCH, v2)
         .err()
         .expect("`qty` at the top level names nothing the program holds");
     let rendered = format!("{errors:?}");
@@ -2574,10 +2527,9 @@ fn a_load_does_not_refold_the_positions_its_value_summarizes() {
             let source = source_prefix(&mut ctx, &values, cut, cambra::ccl::BaseType::Int);
             let before = V0.replace("[1, 2, 3, 4]", "source1()");
             let after = replacement.replace("[1, 2, 3, 4]", "source1()");
-            let mut live =
-                LiveProgram::start_text(&mut ctx, &before, &no_main).expect("v0 compiles");
+            let mut live = LiveProgram::start_text(&mut ctx, &before).expect("v0 compiles");
             super::serving::run_branch_to_idle(&mut live, MAIN_BRANCH);
-            live.reload_text(&mut ctx, MAIN_BRANCH, &after, &no_main)
+            live.reload_text(&mut ctx, MAIN_BRANCH, &after)
                 .expect("n loads");
             finish_source(&source, &values, cut);
             assert_eq!(drive_main_int(&mut ctx, &mut live), expected, "cut {cut}");
@@ -2604,7 +2556,6 @@ fn a_reload_may_not_drop_state() {
             &mut ctx,
             MAIN_BRANCH,
             &source("guestbook-drops-state", port),
-            &no_main,
         )
         .err()
         .expect("a version that stops declaring `entries` would discard its value");
@@ -2655,7 +2606,7 @@ fn a_version_naming_an_unbindable_port_is_refused() {
         .trim_end(),
     );
     let err = live
-        .reload_text(&mut ctx, MAIN_BRANCH, &adds_a_held_port, &no_main)
+        .reload_text(&mut ctx, MAIN_BRANCH, &adds_a_held_port)
         .err()
         .expect("the port is held, so the version cannot be installed");
     assert!(
@@ -2692,7 +2643,6 @@ fn retyping_one_field_of_a_record_variable_is_refused() {
             &mut ctx,
             MAIN_BRANCH,
             &source("record-accumulator-retyped-field", port),
-            &no_main,
         )
         .err()
         .expect("`n`'s value cannot seed a store built for another shape");
@@ -2716,7 +2666,7 @@ fn a_rejected_reload_leaves_the_program_serving() {
     let port = reserve_test_port();
     let (mut ctx, mut live) = start_sink(&source("guestbook", port));
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, "x = = 1", &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, "x = = 1")
         .err()
         .expect("a syntax error is not a reload");
 
@@ -2753,7 +2703,6 @@ fn a_running_version_that_no_longer_compiles_renders_against_its_own_file() {
     let live = LiveProgram::start(
         &mut ctx,
         &LoadedProgram::from_text("running.cambra", running),
-        &no_main,
     )
     .expect("the running version compiles where its source is registered");
 
@@ -2839,6 +2788,8 @@ fn diffing_a_running_http_program_leaves_it_untouched() {
 fn two_instantiations_of_one_function_keep_their_accumulators_apart() {
     let v1 = indoc::indoc! {r#"
         import std::io::stdin
+        import std::io::stdout
+        import std::string
         def count_by(src, step) => Int:
             total := 0
             for x in src:
@@ -2848,7 +2799,7 @@ fn two_instantiations_of_one_function_keep_their_accumulators_apart() {
         lines = stdin::lines()
         a = count_by(lines, 1)
         b = count_by(lines, 10)
-        a * 1000 + b
+        stdout::writeln(string::from_int(a * 1000 + b))
         "#};
     let v2 = v1.replace("total + step", "total + step * 2");
     let (reply, out) = stdin_across_reload(v1, &v2, "m\nn", "o\np");
@@ -2856,11 +2807,7 @@ fn two_instantiations_of_one_function_keep_their_accumulators_apart() {
         reply.contains("reloaded"),
         "the reload should be accepted: {reply}"
     );
-    let flat: String = out.chars().filter(|c| !c.is_whitespace()).collect();
-    assert!(
-        flat.contains("Ints([6060,],)"),
-        "want a = 2 + 2*2 and b = 20 + 2*20; seeding either from the other reads 6042: {out}"
-    );
+    assert_eq!(out, "6060\n");
 }
 
 /// Two causally independent transaction groups keep their state apart across an
@@ -2899,7 +2846,6 @@ fn two_transaction_groups_keep_their_state_apart() {
         &mut ctx,
         MAIN_BRANCH,
         &source("two-transactions-one-writer-edited", port),
-        &no_main,
     )
     .expect("editing one group's writer declares the same variables at the same types");
 
@@ -2957,7 +2903,6 @@ fn a_request_that_arrived_before_the_swap_is_answered_after_it() {
         &mut ctx,
         MAIN_BRANCH,
         &source("guestbook-stateless-edit", port),
-        &no_main,
     )
     .expect("editing `/peek` leaves `/sign` alone");
 
@@ -3011,7 +2956,6 @@ fn a_request_that_arrived_before_its_route_was_retired_is_answered() {
         &mut ctx,
         MAIN_BRANCH,
         &source("guestbook-drops-route", port),
-        &no_main,
     )
     .expect("dropping a stateless route is allowed");
 
@@ -3110,7 +3054,7 @@ fn a_port_whose_last_route_goes_is_released() {
         vec!["a\n", "b\n"],
     );
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, &one_port, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &one_port)
         .expect("dropping routes declares no state, so it is accepted");
 
     // `/c` shared the kept port, so its address is a 404 rather than a refusal:
@@ -3164,7 +3108,7 @@ fn a_program_can_be_reloaded_repeatedly() {
         // that must still leave it serving.
         ("guestbook-stateless-edit", "peek edited\n"),
     ] {
-        live.reload_text(&mut ctx, MAIN_BRANCH, &source(name, port), &no_main)
+        live.reload_text(&mut ctx, MAIN_BRANCH, &source(name, port))
             .unwrap_or_else(|e| panic!("reload to {name} rejected: {e:?}"));
         let served = exchange(&mut live, move || vec![http_get(port, "/peek")]);
         assert_eq!(served, vec![expected], "after reloading to {name}");
@@ -3197,18 +3141,12 @@ fn a_second_reload_does_not_replay_what_the_first_committed() {
         &mut ctx,
         MAIN_BRANCH,
         &source("running-log-writer-edit", port),
-        &no_main,
     )
     .expect("editing the writer is allowed");
     let _ = exchange(&mut live, move || vec![http_post(port, "/set", "2")]);
 
-    live.reload_text(
-        &mut ctx,
-        MAIN_BRANCH,
-        &source("running-log", port),
-        &no_main,
-    )
-    .expect("editing it back is allowed");
+    live.reload_text(&mut ctx, MAIN_BRANCH, &source("running-log", port))
+        .expect("editing it back is allowed");
     let after = exchange(&mut live, move || {
         vec![http_post(port, "/set", "3"), http_get(port, "/get")]
     });
@@ -3238,17 +3176,12 @@ fn a_finished_transaction_over_a_fixed_collection_does_not_replay() {
         )
     };
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, &program("log := log + m"), &no_main)
-        .expect("v1 compiles");
+    let mut live =
+        LiveProgram::start_text(&mut ctx, &program("log := log + m")).expect("v1 compiles");
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "abcd");
 
-    live.reload_text(
-        &mut ctx,
-        MAIN_BRANCH,
-        &program(r#"log := log + m + "!""#),
-        &no_main,
-    )
-    .expect("`log` is still declared, at the same type");
+    live.reload_text(&mut ctx, MAIN_BRANCH, &program(r#"log := log + m + "!""#))
+        .expect("`log` is still declared, at the same type");
     assert_eq!(
         drive_main_to_terminal(&mut ctx, &mut live),
         "abcd",
@@ -3348,10 +3281,10 @@ fn transactions_across_reloads(
         Held { replies, pools }
     };
     let mut cuts = Vec::new();
-    let mut live = LiveProgram::start_text(&mut ctx, &program(0), &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &program(0)).expect("v1 compiles");
     for (version, batch) in deliveries.iter().enumerate() {
         if version > 0 {
-            live.reload_text(&mut ctx, MAIN_BRANCH, &program(version), &no_main)
+            live.reload_text(&mut ctx, MAIN_BRANCH, &program(version))
                 .expect("`pool` is still declared, at the same type");
             run_to_idle(&mut live, morsel_rows);
             cuts.push(held());
@@ -3533,7 +3466,6 @@ fn a_transaction_writer_does_not_replay_what_it_committed() {
         &mut ctx,
         MAIN_BRANCH,
         &source("running-log-writer-edit", port),
-        &no_main,
     )
     .expect("editing a transactional writer is a change between existing endpoints");
 
@@ -3566,13 +3498,8 @@ fn two_loops_may_swap_which_source_they_read() {
     });
     assert_eq!(before, vec!["1\n", "1\n2\n", "9\n"]);
 
-    live.reload_text(
-        &mut ctx,
-        MAIN_BRANCH,
-        &source("two-loops-swapped", port),
-        &no_main,
-    )
-    .expect("both variables are still declared, at the same types");
+    live.reload_text(&mut ctx, MAIN_BRANCH, &source("two-loops-swapped", port))
+        .expect("both variables are still declared, at the same types");
 
     // `/a` now writes `b` and answers on `a_resps`; `/b` now writes `a`.
     let after = exchange(&mut live, move || {
@@ -3613,7 +3540,6 @@ fn a_stateless_route_may_gain_a_transactional_writer_over_an_advanced_source() {
             &mut ctx,
             MAIN_BRANCH,
             &source("one-transactional-loop-both", port),
-            &no_main,
         )
         .expect("`x` is unchanged and `y` is new");
     // The writer begins above `/b`, and the report says so: a commit drive is
@@ -3671,7 +3597,6 @@ fn two_transactions_may_swap_which_source_they_read() {
         &mut ctx,
         MAIN_BRANCH,
         &source("two-transactions-swapped", port),
-        &no_main,
     )
     .expect("both variables are still declared, at the same types");
 
@@ -3712,7 +3637,6 @@ fn a_stateless_loop_may_gain_an_accumulator_over_an_advanced_source() {
         &mut ctx,
         MAIN_BRANCH,
         &source("one-stateful-loop-both", port),
-        &no_main,
     )
     .expect("`n` is unchanged and `m` is new");
 
@@ -3747,7 +3671,6 @@ fn changing_a_declared_init_leaves_a_carried_value_alone() {
         &mut ctx,
         MAIN_BRANCH,
         &source("bump-over-source-reseeded", port),
-        &no_main,
     )
     .expect("`n` is still declared, at the same type");
 
@@ -3780,7 +3703,6 @@ fn a_variable_that_moves_to_a_fixed_collection_keeps_its_value() {
         &mut ctx,
         MAIN_BRANCH,
         &source("bump-over-a-fixed-list", port),
-        &no_main,
     )
     .expect("`n` is still declared, at the same type");
 
@@ -3811,7 +3733,6 @@ fn a_fold_over_a_fixed_collection_resumes_where_it_stopped() {
         &mut ctx,
         MAIN_BRANCH,
         &source("bump-over-a-marked-list", port),
-        &no_main,
     )
     .expect("`n` is still declared, at the same type");
 
@@ -3993,9 +3914,9 @@ fn a_fold_interrupted_partway_resumes_at_the_position_it_reached() {
         let source = source_prefix(&mut ctx, &values, cut, cambra::ccl::BaseType::String);
         let before = fold_to_main("n := n + x").replace(TWENTY, "source1()");
         let after = fold_to_main(r#"n := n + x + "!""#).replace(TWENTY, "source1()");
-        let mut live = LiveProgram::start_text(&mut ctx, &before, &no_main).expect("compiles");
+        let mut live = LiveProgram::start_text(&mut ctx, &before).expect("compiles");
         super::serving::run_branch_to_idle(&mut live, MAIN_BRANCH);
-        live.reload_text(&mut ctx, MAIN_BRANCH, &after, &no_main)
+        live.reload_text(&mut ctx, MAIN_BRANCH, &after)
             .expect("same variable and collection");
         finish_source(&source, &values, cut);
         let value = drive_main_to_terminal(&mut ctx, &mut live);
@@ -4033,7 +3954,7 @@ fn a_dispatched_fold_caught_partway_answers_its_pending_request_after_a_reload()
     let source = source_prefix(&mut ctx, &values, cut, cambra::ccl::BaseType::String);
     let v1 = fold_behind_a_route("n := n + x", port).replace(TWENTY, "source1()");
     let v2 = fold_behind_a_route(r#"n := n + x + "!""#, port).replace(TWENTY, "source1()");
-    let mut live = LiveProgram::start_text(&mut ctx, &v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &v1).expect("v1 compiles");
 
     let (tx, rx) = mpsc::channel::<Vec<String>>();
     thread::spawn(move || tx.send(vec![http_post(port, "/read", "x")]).unwrap());
@@ -4076,7 +3997,7 @@ fn a_dispatched_fold_caught_partway_answers_its_pending_request_after_a_reload()
         "the reply waits for the fold's final value"
     );
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, &v2, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &v2)
         .expect("`n` is still declared, at the same type");
     finish_source(&source, &values, cut);
     let reply = drive_until(&mut live, &rx, Duration::from_secs(5));
@@ -4133,7 +4054,6 @@ fn a_version_installed_before_a_fold_runs_needs_no_new_arrival() {
         &mut ctx,
         MAIN_BRANCH,
         &fold_behind_a_route(r#"n := n + x + "!""#, port),
-        &no_main,
     )
     .expect("`n` is still declared, at the same type");
 
@@ -4194,9 +4114,9 @@ fn a_filtered_fold_resumes_at_a_position_of_the_collection_it_filters() {
     let source = source_prefix(&mut ctx, &values, cut, cambra::ccl::BaseType::String);
     let before = filtered_fold_to_main("n := n + x").replace(TWENTY, "source1()");
     let after = filtered_fold_to_main(r#"n := n + x + "!""#).replace(TWENTY, "source1()");
-    let mut live = LiveProgram::start_text(&mut ctx, &before, &no_main).expect("compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &before).expect("compiles");
     super::serving::run_branch_to_idle(&mut live, MAIN_BRANCH);
-    live.reload_text(&mut ctx, MAIN_BRANCH, &after, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &after)
         .expect("same variable and collection");
     finish_source(&source, &values, cut);
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "rs!t!");
@@ -4233,8 +4153,8 @@ fn two_writers_to_one_variable_each_keep_their_place() {
     let mut ctx = GlobalContext::default();
     let cut = 3;
     let source = source_prefix(&mut ctx, &values, cut, cambra::ccl::BaseType::String);
-    let mut live = LiveProgram::start_text(&mut ctx, &program("log := log + m"), &no_main)
-        .expect("v1 compiles");
+    let mut live =
+        LiveProgram::start_text(&mut ctx, &program("log := log + m")).expect("v1 compiles");
     super::serving::run_branch_to_idle(&mut live, MAIN_BRANCH);
     let state = live.held_state(MAIN_BRANCH).expect("the branch exists");
     let before = match state.iter().find(|(path, _)| path.to_string() == "`log`") {
@@ -4248,13 +4168,8 @@ fn two_writers_to_one_variable_each_keep_their_place() {
         "aabbcc",
         "both writers committed the delivered part before the reload: {before:?}",
     );
-    live.reload_text(
-        &mut ctx,
-        MAIN_BRANCH,
-        &program(r#"log := log + m + "!""#),
-        &no_main,
-    )
-    .expect("`log` is still declared, at the same type");
+    live.reload_text(&mut ctx, MAIN_BRANCH, &program(r#"log := log + m + "!""#))
+        .expect("`log` is still declared, at the same type");
     finish_source(&source, &values, cut);
     let value = drive_main_to_terminal(&mut ctx, &mut live);
 
@@ -4296,7 +4211,6 @@ fn a_fold_over_another_fixed_collection_starts_it_from_the_beginning() {
         &mut ctx,
         MAIN_BRANCH,
         &source("bump-over-another-fixed-list", port),
-        &no_main,
     )
     .expect("`n` is still declared, at the same type");
 
@@ -4347,15 +4261,14 @@ fn nested_fold(step: &str) -> String {
 #[test]
 fn a_variable_survives_a_reload_that_kept_its_binding() {
     let mut ctx = GlobalContext::default();
-    let mut live =
-        LiveProgram::start_text(&mut ctx, &nested_fold("+ \"x\""), &no_main).expect("compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &nested_fold("+ \"x\"")).expect("compiles");
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "xx");
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, &nested_fold("+ \"x\""), &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &nested_fold("+ \"x\""))
         .expect("a reload to the running version is a no-op");
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "xx");
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, &nested_fold("+ \"y\""), &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &nested_fold("+ \"y\""))
         .expect("`n` is still declared, at the same type");
     assert_eq!(
         drive_main_to_terminal(&mut ctx, &mut live),
@@ -4373,11 +4286,10 @@ fn a_variable_survives_a_reload_that_kept_its_binding() {
 #[test]
 fn the_state_guard_survives_a_reload_that_kept_the_binding() {
     let mut ctx = GlobalContext::default();
-    let mut live =
-        LiveProgram::start_text(&mut ctx, &nested_fold("+ \"x\""), &no_main).expect("compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &nested_fold("+ \"x\"")).expect("compiles");
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "xx");
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, &nested_fold("+ \"x\""), &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &nested_fold("+ \"x\""))
         .expect("a reload to the running version is a no-op");
 
     let dropped = indoc! {r#"
@@ -4388,7 +4300,7 @@ fn the_state_guard_survives_a_reload_that_kept_the_binding() {
         a + ""
     "#};
     let err = live
-        .reload_text(&mut ctx, MAIN_BRANCH, dropped, &no_main)
+        .reload_text(&mut ctx, MAIN_BRANCH, dropped)
         .err()
         .expect("`n` is no longer declared, so its value has nowhere to be seeded");
     assert!(
@@ -4442,16 +4354,11 @@ fn a_loop_added_ahead_of_a_same_spelled_one_starts_at_its_init() {
         a
     "#};
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, only_a, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, only_a).expect("v1 compiles");
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "xx");
 
-    live.reload_text(
-        &mut ctx,
-        MAIN_BRANCH,
-        &two_instantiations(false, "x", "z"),
-        &no_main,
-    )
-    .expect("`a` is unchanged and `z` is new");
+    live.reload_text(&mut ctx, MAIN_BRANCH, &two_instantiations(false, "x", "z"))
+        .expect("`a` is unchanged and `z` is new");
     assert_eq!(
         drive_main_to_terminal(&mut ctx, &mut live),
         "xx|zzz",
@@ -4499,9 +4406,9 @@ fn a_stateful_call_added_ahead_in_one_binding_moves_no_state() {
         r#"fold_c(["p"]) + "|" + fold_a(["p", "q"]) + "|" + fold_b(["p", "q", "r"])"#,
     );
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, &v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &v1).expect("v1 compiles");
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "aa|bbb");
-    live.reload_text(&mut ctx, MAIN_BRANCH, &v2, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &v2)
         .expect("each call's state has a store in the new version");
     assert_eq!(
         drive_main_to_terminal(&mut ctx, &mut live),
@@ -4519,17 +4426,12 @@ fn a_stateful_call_added_ahead_in_one_binding_moves_no_state() {
 #[test]
 fn reordering_two_same_spelled_variables_keeps_their_state_apart() {
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, &two_instantiations(true, "x", "y"), &no_main)
+    let mut live = LiveProgram::start_text(&mut ctx, &two_instantiations(true, "x", "y"))
         .expect("v1 compiles");
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "xx|yyy");
 
-    live.reload_text(
-        &mut ctx,
-        MAIN_BRANCH,
-        &two_instantiations(false, "X", "Y"),
-        &no_main,
-    )
-    .expect("both are still declared, at the same type");
+    live.reload_text(&mut ctx, MAIN_BRANCH, &two_instantiations(false, "X", "Y"))
+        .expect("both are still declared, at the same type");
     assert_eq!(
         drive_main_to_terminal(&mut ctx, &mut live),
         "xx|yyy",
@@ -4564,13 +4466,13 @@ fn two_instantiations_with_equal_arguments_keep_their_accumulators_apart() {
         )
     };
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, &twin("x"), &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &twin("x")).expect("v1 compiles");
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "xx|xx");
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, &twin("x"), &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &twin("x"))
         .expect("a reload to the running version is a no-op");
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, &twin("y"), &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &twin("y"))
         .expect("both are still declared, at the same type");
     assert_eq!(
         drive_main_to_terminal(&mut ctx, &mut live),
@@ -4632,16 +4534,14 @@ fn a_variable_may_move_out_of_a_transaction() {
         .map(|v| Value::String(v.into()))
         .collect();
     let source = source_prefix(&mut ctx, &values, 1, cambra::ccl::BaseType::String);
-    let mut live =
-        LiveProgram::start_text(&mut ctx, &boundary_pair(true, "source1()", ""), &no_main)
-            .expect("a transactional fold compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &boundary_pair(true, "source1()", ""))
+        .expect("a transactional fold compiles");
     super::serving::run_branch_to_idle(&mut live, MAIN_BRANCH);
 
     live.reload_text(
         &mut ctx,
         MAIN_BRANCH,
         &boundary_pair(false, "source1()", "!"),
-        &no_main,
     )
     .expect("`log` is still declared, at the same type");
     finish_source(&source, &values, 1);
@@ -4665,16 +4565,14 @@ fn a_variable_may_move_into_a_transaction() {
         .map(|v| Value::String(v.into()))
         .collect();
     let source = source_prefix(&mut ctx, &values, 1, cambra::ccl::BaseType::String);
-    let mut live =
-        LiveProgram::start_text(&mut ctx, &boundary_pair(false, "source1()", ""), &no_main)
-            .expect("an induction fold compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &boundary_pair(false, "source1()", ""))
+        .expect("an induction fold compiles");
     super::serving::run_branch_to_idle(&mut live, MAIN_BRANCH);
 
     live.reload_text(
         &mut ctx,
         MAIN_BRANCH,
         &boundary_pair(true, "source1()", "!"),
-        &no_main,
     )
     .expect("`log` is still declared, at the same type");
     finish_source(&source, &values, 1);
@@ -4696,16 +4594,14 @@ fn a_variable_may_move_into_a_transaction() {
 #[test]
 fn a_variable_leaving_a_transaction_for_another_collection_keeps_its_value() {
     let mut ctx = GlobalContext::default();
-    let mut live =
-        LiveProgram::start_text(&mut ctx, &boundary_pair(true, BOUNDARY_ITEMS, ""), &no_main)
-            .expect("a transactional fold compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &boundary_pair(true, BOUNDARY_ITEMS, ""))
+        .expect("a transactional fold compiles");
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "abc");
 
     live.reload_text(
         &mut ctx,
         MAIN_BRANCH,
         &boundary_pair(false, r#"["p", "q", "r"]"#, "!"),
-        &no_main,
     )
     .expect("`log` is still declared, at the same type");
     assert_eq!(
@@ -4729,7 +4625,7 @@ fn await_final_on_an_induction_accumulator_is_refused() {
             log := log + m
         await_final(log)
     "#};
-    let rendered = match LiveProgram::start_text(&mut ctx, program, &no_main) {
+    let rendered = match LiveProgram::start_text(&mut ctx, program) {
         Ok(_) => panic!("`await_final` applies to a transactional variable"),
         Err(errors) => format!("{errors:?}"),
     };
@@ -4781,7 +4677,6 @@ fn swapping_two_anonymous_call_sites_is_refused() {
     let mut live = LiveProgram::start_text(
         &mut ctx,
         &anonymous_sites((TWO_ITEMS, "x"), (THREE_ITEMS, "z")),
-        &no_main,
     )
     .expect("v1 compiles");
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "xx|zzz");
@@ -4791,7 +4686,6 @@ fn swapping_two_anonymous_call_sites_is_refused() {
         &mut ctx,
         MAIN_BRANCH,
         &anonymous_sites((THREE_ITEMS, "z"), (TWO_ITEMS, "x")),
-        &no_main,
     ) {
         Ok(_) => panic!("neither declaration can be told from the other"),
         Err(errors) => format!("{errors:?}"),
@@ -4852,13 +4746,13 @@ fn a_load_inside_a_duplicated_body_is_refused() {
         count_by([1, 2], 3) * 1000 + count_by([1, 2, 3], 5)
     "#};
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
     // 6 at the first site (two steps of 3), 15 at the second (three of 5).
     assert_eq!(drive_main_int(&mut ctx, &mut live), 6015);
     let held = live.held_state(MAIN_BRANCH).expect("the main branch");
 
     let errors = live
-        .reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main)
+        .reload_text(&mut ctx, MAIN_BRANCH, v2)
         .err()
         .expect("`total` is two declarations, and the load names neither");
     let rendered = format!("{errors:?}");
@@ -4917,13 +4811,12 @@ fn a_reordered_call_site_under_a_load_is_refused() {
         count_by([1, 2, 3], 5) + count_by([1, 2], 3) * 1000
     "#};
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
     assert_eq!(drive_main_int(&mut ctx, &mut live), 6015);
     let held = live.held_state(MAIN_BRANCH).expect("the main branch");
 
     assert!(
-        live.reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main)
-            .is_err(),
+        live.reload_text(&mut ctx, MAIN_BRANCH, v2).is_err(),
         "neither site's value belongs to the position it now sits at",
     );
     // A step edited in place carries each site's finished `total`, where a fresh start answers
@@ -4950,7 +4843,6 @@ fn inserting_ahead_of_an_anonymous_call_site_is_refused() {
     let mut live = LiveProgram::start_text(
         &mut ctx,
         &anonymous_sites((TWO_ITEMS, "x"), (THREE_ITEMS, "z")),
-        &no_main,
     )
     .expect("v1 compiles");
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "xx|zzz");
@@ -4969,7 +4861,7 @@ fn inserting_ahead_of_an_anonymous_call_site_is_refused() {
         three = THREE_ITEMS,
     );
     assert!(
-        live.reload_text(&mut ctx, MAIN_BRANCH, &with_insertion, &no_main)
+        live.reload_text(&mut ctx, MAIN_BRANCH, &with_insertion)
             .is_err(),
         "the insertion shifts both existing declarations",
     );
@@ -4991,7 +4883,6 @@ fn editing_anonymous_call_sites_in_place_is_accepted(#[case] first: &str, #[case
     let mut live = LiveProgram::start_text(
         &mut ctx,
         &anonymous_sites((TWO_ITEMS, "x"), (THREE_ITEMS, "z")),
-        &no_main,
     )
     .expect("v1 compiles");
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "xx|zzz");
@@ -5000,7 +4891,6 @@ fn editing_anonymous_call_sites_in_place_is_accepted(#[case] first: &str, #[case
         &mut ctx,
         MAIN_BRANCH,
         &anonymous_sites((TWO_ITEMS, first), (THREE_ITEMS, second)),
-        &no_main,
     )
     .expect("the declarations stay where they are, so both values carry");
     assert_eq!(
@@ -5022,7 +4912,6 @@ fn reordering_two_identical_anonymous_call_sites_is_accepted() {
     let mut live = LiveProgram::start_text(
         &mut ctx,
         &anonymous_sites((TWO_ITEMS, "x"), (TWO_ITEMS, "x")),
-        &no_main,
     )
     .expect("v1 compiles");
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "xx|xx");
@@ -5031,7 +4920,6 @@ fn reordering_two_identical_anonymous_call_sites_is_accepted() {
         &mut ctx,
         MAIN_BRANCH,
         &anonymous_sites((TWO_ITEMS, "x"), (TWO_ITEMS, "x")),
-        &no_main,
     )
     .expect("interchangeable declarations need no telling apart");
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "xx|xx");
@@ -5069,8 +4957,7 @@ fn a_reload_does_not_seed_an_accumulator_from_a_released_in_full_binding() {
         )
     };
     let mut ctx = GlobalContext::default();
-    let mut live =
-        LiveProgram::start_text(&mut ctx, &fold("", "", "n"), &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &fold("", "", "n")).expect("v1 compiles");
     assert_eq!(
         drive_main_to_terminal(&mut ctx, &mut live),
         "abc",
@@ -5088,7 +4975,6 @@ fn a_reload_does_not_seed_an_accumulator_from_a_released_in_full_binding() {
 ",
                 "n + p",
             ),
-            &no_main,
         )
         .expect("adding an accumulator is accepted, and its init must still resolve");
 
@@ -5129,10 +5015,10 @@ fn an_exact_annotation_on_a_loaded_collection_is_transformed() {
         await_final(qty_units)
     "#};
     let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, v1, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, v1).expect("v1 compiles");
     let _ = drive_main_map(&mut ctx, &mut live);
 
-    live.reload_text(&mut ctx, MAIN_BRANCH, v2, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, v2)
         .expect("the migration is a declaration, and the compiler takes it");
     assert_eq!(
         drive_main_map(&mut ctx, &mut live),

@@ -1,6 +1,7 @@
 # A program that imports `std::encoding`: each input line answers its base64 encoding and whether
 # that encoding reads back.
 
+import std::io::stdout
 import std::encoding
 
 import std::io::stdin
@@ -8,4 +9,7 @@ import std::io::stdin
 def reads_back(line: String) => Bool:
     not encoding::base64_decode(encoding::base64_encode(line)).is_none()
 
-[(encoding::base64_encode(line), reads_back(line)) for line in stdin::lines()]
+for line in stdin::lines():
+    encoded = encoding::base64_encode(line)
+    ok = "true" if reads_back(line) else "false"
+    stdout::writeln(encoded + " " + ok)

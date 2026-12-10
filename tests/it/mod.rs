@@ -25,6 +25,7 @@ mod type_gen;
 pub(crate) mod alloc_probe;
 mod binding_nodes;
 mod chl_parser_roundtrip;
+pub(crate) mod cli;
 mod cli_driver_convergence;
 mod compilation_pipeline;
 mod constraint_order_fuzz;
@@ -56,40 +57,3 @@ mod test_layout;
 mod test_sink;
 mod type_check;
 mod type_predicates;
-
-/// The `cambra` command line, run as the package's own executable.
-///
-/// A test spawns `target/<profile>/cambra`, which `cargo test` builds because the package has an
-/// integration-test target (`tests/cli.rs`). `cargo test --lib` builds no executable: a run that
-/// passes it spawns the executable an earlier build of the same profile left, which can be
-/// stale, and panics in [`executable`] when there is none.
-pub(crate) mod cli {
-    use std::path::PathBuf;
-    use std::process::Command;
-
-    /// The `cambra` executable of this test build's profile: in the directory above `deps/`,
-    /// which holds this test executable.
-    pub(crate) fn executable() -> PathBuf {
-        let test_executable = std::env::current_exe().expect("the test executable has a path");
-        let mut dir = test_executable
-            .parent()
-            .expect("the test executable is in a directory")
-            .to_path_buf();
-        if dir.ends_with("deps") {
-            dir.pop();
-        }
-        let path = dir.join(format!("cambra{}", std::env::consts::EXE_SUFFIX));
-        assert!(
-            path.is_file(),
-            "no `cambra` executable at {}: `cargo test --lib` does not build it. Run `cargo test` \
-             without `--lib`, or add `--test cli`, which builds it.",
-            path.display()
-        );
-        path
-    }
-
-    /// `cambra`, with no arguments yet.
-    pub(crate) fn command() -> Command {
-        Command::new(executable())
-    }
-}

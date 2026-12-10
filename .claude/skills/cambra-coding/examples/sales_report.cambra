@@ -3,7 +3,10 @@
 # Shows: records, variant tags, `map`, an `Option` lookup, a nominal type with a method, a refined
 # parameter, a join, `groupby` and a generator.
 #
-# Result: (by_customer: Function [ "ada": 1215, "bo": 1500, "cy": 0 ], largest: 1500)
+# Output lines: ada: 1215, bo: 1500, cy: 0, largest: 1500 (in any order).
+
+import std::io::stdout
+import std::string
 
 # A record value is `(field=value)`. Braces are type syntax only: `{name: String}` is the type of
 # `(name="ada")`. A tag (`gold) is a variant arm; it needs no declaration.
@@ -63,8 +66,12 @@ lines = [
 ]
 
 # `groupby(c, key)` maps each key to its group. A comprehension over it keeps the keys, so this is a
-# map from name to that customer's revenue, not a list. cy's only line is unpriced, so cy maps to 0.
-by_customer = [sum([l.total for l in g]) for g in groupby(lines, \l -> l.name)]
+# keyed collection of revenue records, not a list. Each group has one name, so max over its
+# names supplies the output label. cy's only line is unpriced, so cy maps to 0.
+by_customer = [
+    (name=max([l.name for l in g]), total=sum([l.total for l in g]))
+    for g in groupby(lines, \l -> l.name)
+]
 
 # A `def` containing `yield` is a generator: its result is the bag of what it yields. Today the body
 # must be one top-level `for`.
@@ -73,5 +80,7 @@ def large(xs):
         if x.total >= 1000:
             yield x.total
 
-# A program's value is its last expression.
-(by_customer=by_customer, largest=max(large(lines)))
+# The sink writes each row as text. Output rows have no specified order.
+for row in by_customer:
+    stdout::writeln(row.name + ": " + string::from_int(row.total))
+stdout::writeln("largest: " + string::from_int(max(large(lines))))

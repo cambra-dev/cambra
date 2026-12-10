@@ -31,10 +31,9 @@ use cambra::{
     live_program::{BranchError, LiveProgram, MAIN_BRANCH},
 };
 
-use super::harness::{OneFile, launch_under_control, source};
+use super::harness::{OneFile, launch_under_control, source, stdin_writer};
 use super::serving::{
-    exchange, http_get, http_post, no_main, raw_http, raw_http_response, reserve_test_port,
-    start_sink,
+    exchange, http_get, http_post, raw_http, raw_http_response, reserve_test_port, start_sink,
 };
 
 /// `running-log` with its writer edited and its reader moved to `/get2`: a
@@ -135,7 +134,7 @@ fn running_log_with_ab() -> (u16, GlobalContext, LiveProgram) {
 }
 
 fn ask(ctx: &mut GlobalContext, live: &mut LiveProgram, request: ControlRequest) -> ControlReply {
-    service(&request, ctx, live, &no_main)
+    service(&request, ctx, live)
 }
 
 fn create(name: &str, parent: &str, code: String) -> ControlRequest {
@@ -877,13 +876,13 @@ enum Install {
 /// released just before the install.
 fn fold_after(with_lagging_branch: bool, install: Install) -> (i64, Predicate) {
     let (mut ctx, src) = with_src();
-    let mut live = LiveProgram::start_text(&mut ctx, FOLD, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, FOLD).expect("v1 compiles");
     add(&src, 0, &[1, 2]);
     pull(&mut ctx, &mut live, MAIN_BRANCH);
     assert_eq!(x_of(&live, MAIN_BRANCH), 3);
 
     if with_lagging_branch {
-        live.create_branch_text(&mut ctx, "lagging", MAIN_BRANCH, FOLD_VIA_VIEW, &no_main)
+        live.create_branch_text(&mut ctx, "lagging", MAIN_BRANCH, FOLD_VIA_VIEW)
             .expect("rebuilding the iteration is accepted");
     }
     add(&src, 2, &[4, 8]);
@@ -896,19 +895,13 @@ fn fold_after(with_lagging_branch: bool, install: Install) -> (i64, Predicate) {
 
     let installed = match install {
         Install::Reload => {
-            live.reload_text(&mut ctx, MAIN_BRANCH, FOLD_VIA_OTHER_VIEW, &no_main)
+            live.reload_text(&mut ctx, MAIN_BRANCH, FOLD_VIA_OTHER_VIEW)
                 .expect("rebuilding the iteration is accepted");
             MAIN_BRANCH
         }
         Install::Branch => {
-            live.create_branch_text(
-                &mut ctx,
-                "child",
-                MAIN_BRANCH,
-                FOLD_VIA_OTHER_VIEW,
-                &no_main,
-            )
-            .expect("rebuilding the iteration is accepted");
+            live.create_branch_text(&mut ctx, "child", MAIN_BRANCH, FOLD_VIA_OTHER_VIEW)
+                .expect("rebuilding the iteration is accepted");
             "child"
         }
     };
@@ -949,10 +942,10 @@ fn assert_lag_changes_nothing(install: Install) {
 #[test]
 fn a_reload_leaves_no_record_of_the_old_source_reads() {
     let (mut ctx, src) = with_src();
-    let mut live = LiveProgram::start_text(&mut ctx, FOLD, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, FOLD).expect("v1 compiles");
     add(&src, 0, &[1, 2, 4, 8]);
     pull(&mut ctx, &mut live, MAIN_BRANCH);
-    live.reload_text(&mut ctx, MAIN_BRANCH, FOLD_VIA_OTHER_VIEW, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, FOLD_VIA_OTHER_VIEW)
         .expect("rebuilding the iteration is accepted");
     add(&src, 4, &[16]);
     pull(&mut ctx, &mut live, MAIN_BRANCH);
@@ -977,7 +970,7 @@ fn a_reload_retries_a_parked_row_once_when_its_input_closes() {
             x += item * sum(src())
         x
     "};
-    let mut live = LiveProgram::start_text(&mut ctx, code, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, code).expect("v1 compiles");
     add(&weights, 0, &[3]);
     pull(&mut ctx, &mut live, MAIN_BRANCH);
     let store = live
@@ -992,7 +985,7 @@ fn a_reload_retries_a_parked_row_once_when_its_input_closes() {
     assert_eq!(x_of(&live, MAIN_BRANCH), 0, "the sum is still open");
 
     let edited = format!("{} + 1\n", code.trim_end());
-    live.reload_text(&mut ctx, MAIN_BRANCH, &edited, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &edited)
         .expect("only the program result changes");
     assert!(
         live.held_operators(MAIN_BRANCH)
@@ -1054,17 +1047,17 @@ const FOLD_PLUS_ZERO: &str = indoc! {r#"
 /// the reload's error.
 fn reload_over_a_kept_iteration(with_lagging_branch: bool) -> Result<i64, String> {
     let (mut ctx, src) = with_src();
-    let mut live = LiveProgram::start_text(&mut ctx, FOLD, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, FOLD).expect("v1 compiles");
     add(&src, 0, &[1, 2]);
     pull(&mut ctx, &mut live, MAIN_BRANCH);
     if with_lagging_branch {
-        live.create_branch_text(&mut ctx, "lagging", MAIN_BRANCH, FOLD_TIMES_ONE, &no_main)
+        live.create_branch_text(&mut ctx, "lagging", MAIN_BRANCH, FOLD_TIMES_ONE)
             .expect("a body edit is accepted");
     }
     add(&src, 2, &[4, 8]);
     pull(&mut ctx, &mut live, MAIN_BRANCH);
     assert_eq!(x_of(&live, MAIN_BRANCH), 15);
-    live.reload_text(&mut ctx, MAIN_BRANCH, FOLD_PLUS_ZERO, &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, FOLD_PLUS_ZERO)
         .map_err(|e| format!("{e:?}"))?;
     add(&src, 4, &[16]);
     pull(&mut ctx, &mut live, MAIN_BRANCH);
@@ -1109,10 +1102,10 @@ const FOLD_VALUE_AND_BODY_EDITED: &str = indoc! {r#"
 #[test]
 fn a_store_shared_at_creation_is_unshared_by_the_reload_that_rebuilds_it() {
     let (mut ctx, src) = with_src();
-    let mut live = LiveProgram::start_text(&mut ctx, FOLD, &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, FOLD).expect("v1 compiles");
     add(&src, 0, &[1, 2]);
     pull(&mut ctx, &mut live, MAIN_BRANCH);
-    live.create_branch_text(&mut ctx, "child", MAIN_BRANCH, FOLD_VALUE_EDITED, &no_main)
+    live.create_branch_text(&mut ctx, "child", MAIN_BRANCH, FOLD_VALUE_EDITED)
         .expect("an edit outside the loop is accepted");
 
     add(&src, 2, &[4]);
@@ -1120,7 +1113,7 @@ fn a_store_shared_at_creation_is_unshared_by_the_reload_that_rebuilds_it() {
     assert_eq!(x_of(&live, MAIN_BRANCH), 7);
     assert_eq!(x_of(&live, "child"), 7, "one store, run once for both");
 
-    live.reload_text(&mut ctx, "child", FOLD_VALUE_AND_BODY_EDITED, &no_main)
+    live.reload_text(&mut ctx, "child", FOLD_VALUE_AND_BODY_EDITED)
         .expect("a body edit is accepted");
     add(&src, 3, &[8]);
     pull(&mut ctx, &mut live, MAIN_BRANCH);
@@ -1142,7 +1135,7 @@ fn a_store_shared_at_creation_is_unshared_by_the_reload_that_rebuilds_it() {
 #[test]
 fn mains_first_version_keeps_nothing() {
     let (mut ctx, _src) = with_src();
-    let live = LiveProgram::start_text(&mut ctx, FOLD, &no_main).expect("v1 compiles");
+    let live = LiveProgram::start_text(&mut ctx, FOLD).expect("v1 compiles");
     let info = live.render_info(MAIN_BRANCH).expect("main exists");
     let versions = info.split("\n\n").nth(1).expect("a versions block");
     assert!(versions.starts_with("1\tkept=0/"), "{versions}");
@@ -1168,9 +1161,7 @@ fn a_lagging_branch_does_not_make_a_new_branch_fold_twice() {
     assert_lag_changes_nothing(Install::Branch);
 }
 
-/// The binary's driver pulls every branch's `main` output, prints every branch
-/// but the default one as `Got value from <branch>: …`, and exits once every
-/// branch's `main` output has finished.
+/// The binary drives every branch's sinks and exits once every branch has finished.
 ///
 /// The branch is created after the first line has been answered, so its new
 /// producer starts where `main`'s stopped: it transforms the second line and
@@ -1180,8 +1171,7 @@ fn the_driver_pulls_every_branch_and_exits_when_all_have_finished() {
     use std::io::Write;
     use std::time::Duration;
 
-    let mut launched =
-        launch_under_control("import std::io::stdin\n[\"A\" + line for line in stdin::lines()]\n");
+    let mut launched = launch_under_control(&stdin_writer(r#""A" + line"#));
     let control = launched.control;
     let mut input = launched.spawned.input.take().expect("piped stdin");
     let reader = launched.spawned.reader.take().expect("reader thread");
@@ -1192,7 +1182,7 @@ fn the_driver_pulls_every_branch_and_exits_when_all_have_finished() {
         .spawned
         .wait_for_output(&["AL1"], Duration::from_secs(10));
 
-    let body = "import std::io::stdin\n[\"B\" + line for line in stdin::lines()]\n";
+    let body = stdin_writer(r#""B" + line"#);
     let reply = raw_http(
         control,
         &format!(
@@ -1213,28 +1203,8 @@ fn the_driver_pulls_every_branch_and_exits_when_all_have_finished() {
     launched
         .spawned
         .program
-        .wait_for_exit(Duration::from_secs(10));
+        .wait_for_success(Duration::from_secs(10));
     reader.join().expect("reader thread");
     let out = launched.spawned.collected.lock().unwrap().clone();
-    let from_b: String = out
-        .split("Got value")
-        .filter(|chunk| chunk.starts_with(" from b:"))
-        .collect();
-    let from_main: String = out
-        .split("Got value")
-        .filter(|chunk| chunk.starts_with(':'))
-        .collect();
-    assert!(
-        from_main.contains("AL1") && from_main.contains("AL2"),
-        "{out}"
-    );
-    assert!(
-        from_b.contains("BL2"),
-        "the branch's value is labelled: {out}"
-    );
-    assert!(
-        !out.contains("BL1"),
-        "the branch starts where main stopped: {out}"
-    );
-    assert!(!from_main.contains("BL"), "{out}");
+    crate::it::cli::assert_stdout_lines(out.as_bytes(), &["AL1", "AL2", "BL2"]);
 }

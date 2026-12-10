@@ -1,3 +1,9 @@
+import std::io::stdout
+
 run lines as a
 run lines as b
-(["a " + line for line in a::lines], ["b " + line for line in b::lines])
+
+for line in a::lines:
+    stdout::writeln("a " + line)
+for line in b::lines:
+    stdout::writeln("b " + line)

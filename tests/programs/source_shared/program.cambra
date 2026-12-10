@@ -1,5 +1,11 @@
+import std::io::stdout
+
 import std::io::stdin
 
 tagged = ["> " + line for line in stdin::lines()]
 shouted = [line + "!" for line in stdin::lines()]
-(tagged, shouted)
+
+for line in tagged:
+    stdout::writeln(line)
+for line in shouted:
+    stdout::writeln(line)

@@ -22,7 +22,7 @@ use cambra::{
         lower::LoweringContext,
     },
     interpreter::{
-        Consumer, DataSourceDomainExtentImpl, HttpServerDataSource,
+        DataSourceDomainExtentImpl, HttpServerDataSource,
         http_server::{SharedHttpServer, reserve_test_port},
     },
 };
@@ -127,11 +127,9 @@ fn test_http_serve_echo() {
             "#
     );
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
 
     // Send one POST request from a background thread and collect the response.
     let (tx, rx) = mpsc::channel::<String>();
@@ -164,7 +162,7 @@ fn a_request_reaches_the_route_its_path_spells_equivalently(#[case] target: &str
     );
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let (tx, rx) = mpsc::channel::<String>();
     let sent = target.to_string();
     thread::spawn(move || {
@@ -192,11 +190,9 @@ fn test_http_serve_const() {
             "#
     );
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
 
     // Send one GET request from a background thread and collect the response.
     let (tx, rx) = mpsc::channel::<String>();
@@ -227,11 +223,9 @@ fn test_http_serve_two_sequential_requests() {
             "#
     );
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
 
     // Send two requests sequentially; each blocks until the server responds.
     let (tx, rx) = mpsc::channel::<Vec<String>>();
@@ -266,11 +260,9 @@ fn test_http_serve_two_paths() {
             "#
     );
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
 
     // Send requests sequentially: each http_post/http_get blocks until the
     // server responds, so the second request is only sent after the first
@@ -312,11 +304,9 @@ fn test_http_serve_two_paths_shared_outer_let() {
             "#
     );
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
 
     let (tx, rx) = mpsc::channel::<Vec<String>>();
     thread::spawn(move || {
@@ -348,11 +338,9 @@ fn test_http_serve_echo_with_outer_let() {
             "#
     );
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
 
     let (tx, rx) = mpsc::channel::<String>();
     thread::spawn(move || {
@@ -378,11 +366,9 @@ fn test_http_serve_module_request_values() {
         http_responses::respond(http_responses_replies)
     "#};
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
 
     let (tx, rx) = mpsc::channel::<String>();
     thread::spawn(move || {
@@ -426,10 +412,9 @@ fn a_route_whose_responses_are_never_fed_names_the_call() {
         requests = [request.body() for request in http_responses::requests]
         1
     "#};
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let Err(errors) = compile_program(&mut ctx, &loaded, consumer) else {
+    let Err(errors) = compile_program(&mut ctx, &loaded) else {
         panic!("a route whose responses are never fed compiled");
     };
     let rendered = cambra::ccl::context::render_errors(&errors, loaded.sources());
@@ -512,11 +497,9 @@ fn test_http_serve_wrong_path_gets_404() {
             "#
     );
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let _program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let _program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
 
     // Send to a path that doesn't match — expect a 404 status line.
     let request = format!(
@@ -548,7 +531,7 @@ fn a_conditionally_fed_output_is_rejected_as_incomplete() {
         server::respond(replies)
     "#};
     let loaded = LoadedProgram::test(&code);
-    let result = compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {}));
+    let result = compile_program(&mut GlobalContext::default(), &loaded);
     let errors = match result {
         Ok(_) => panic!("an incomplete response definition compiled"),
         Err(e) => e,
@@ -639,10 +622,9 @@ fn a_handler_reads_a_query_parameter_and_a_form_field() {
 /// Compile `code`, send one request with `request`, and return the reply body, failing after five
 /// seconds without one.
 fn reply_to(code: &str, request: impl FnOnce() -> String + Send + 'static) -> String {
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(code);
-    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
 
     let (tx, rx) = mpsc::channel::<String>();
     thread::spawn(move || {
@@ -715,10 +697,9 @@ fn a_reply_inside_a_writing_transaction_answers_each_request_with_its_own_value(
                 resps << http_api::ok_text(seen)
         server::respond(resps)
     "#};
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
 
     let (tx, rx) = mpsc::channel::<Vec<String>>();
     thread::spawn(move || {
@@ -761,9 +742,8 @@ fn two_runs_serve_the_routes_their_arguments_give() {
         },
         &mut cambra::ccl::load::InMemory::default().with("service", service),
     );
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let mut ctx = GlobalContext::default();
-    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
 
     let (tx, rx) = mpsc::channel::<Vec<String>>();
     thread::spawn(move || {
@@ -858,7 +838,7 @@ fn typed_http_preserves_metadata_status_and_repeated_headers() {
     "#};
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         tx.send(exchange(
@@ -891,7 +871,7 @@ fn typed_http_rejects_non_utf8_without_poisoning_the_route() {
     "#};
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let bad = exchange(port, "/text", &[0xff], &[]);
@@ -929,7 +909,7 @@ fn http_request_body_size_is_bounded(#[case] length: usize, #[case] status: u16)
     "#};
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         tx.send(exchange(port, "/limited", &vec![b'x'; length], &[]))
@@ -958,7 +938,7 @@ fn an_oversized_http_body_is_rejected_before_the_upload_finishes(
     "#};
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -1086,7 +1066,7 @@ fn an_oversized_http_body_is_rejected_before_the_upload_finishes(
 fn typed_http_rejects_invalid_response_contracts(#[case] template: &str, #[case] needle: &str) {
     let code = template.replace("{PORT}", &reserve_test_port().to_string());
     let loaded = LoadedProgram::test(&code);
-    let result = compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {}));
+    let result = compile_program(&mut GlobalContext::default(), &loaded);
     let errors = match result {
         Ok(_) => panic!("invalid response contract compiled"),
         Err(e) => e,
@@ -1121,7 +1101,7 @@ fn a_response_waits_for_its_complete_header_list() {
     let mut ctx = GlobalContext::default();
     ctx.register_source(control.clone());
     let loaded = LoadedProgram::test(&code);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         tx.send(exchange(port, "/later", b"ready body", &[]))
@@ -1190,7 +1170,7 @@ fn invalid_response_headers_fail_one_request_and_leave_the_route_usable() {
     "#};
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let bad = exchange(port, "/headers", b"unsafe\r\nX-Injected: yes", &[]);
@@ -1231,7 +1211,7 @@ fn status_and_body_are_validated_on_the_wire(
     "#};
     let loaded = LoadedProgram::test(&code);
     let mut ctx = GlobalContext::default();
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || tx.send(exchange(port, "/status", b"", &[])).unwrap());
     let reply = drive_until(&mut program, &rx, Duration::from_secs(5));
@@ -1266,7 +1246,7 @@ fn framing_headers_fail_one_request_and_leave_the_route_usable(#[case] forbidden
     "#};
     let loaded = LoadedProgram::test(&code);
     let mut ctx = GlobalContext::default();
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let invalid = exchange(port, "/headers", forbidden.as_bytes(), &[]);
@@ -1291,7 +1271,7 @@ fn methods_are_case_sensitive_and_trailing_slashes_distinguish_routes() {
     "#};
     let loaded = LoadedProgram::test(&code);
     let mut ctx = GlobalContext::default();
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let wrong = exchange_method(port, "post", "/ping", b"", &[]);

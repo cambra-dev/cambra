@@ -1252,9 +1252,8 @@ fn list_element_errors(body: &str) -> Option<String> {
         body.trim_end()
     );
     let mut ctx = cambra::ccl::context::GlobalContext::default();
-    let consumer: Box<dyn cambra::interpreter::Consumer> = Box::new(|| {});
     let loaded = cambra::ccl::load::LoadedProgram::test(&code);
-    match cambra::ccl::context::compile_program(&mut ctx, &loaded, consumer) {
+    match cambra::ccl::context::compile_program(&mut ctx, &loaded) {
         Ok(_) => None,
         Err(errs) => Some(cambra::ccl::context::render_errors(&errs, loaded.sources())),
     }

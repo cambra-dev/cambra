@@ -344,7 +344,8 @@ describe("every gallery program", () => {
         const lines = box.querySelectorAll(":scope > .graph-line").length;
         fixed.add(parseFloat(box.style.height) - BOX.line * lines);
       }
-      expect(fixed.size).toBe(1);
+      // A sinkless root has an empty operator pane and no box to measure.
+      expect(fixed.size).toBe(pane.nodes.length === 0 ? 0 : 1);
     },
   );
 });

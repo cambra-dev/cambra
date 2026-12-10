@@ -2150,13 +2150,11 @@ fn a_strength_pairs_the_fields_its_body_reads(
 ) {
     use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
     use cambra::ccl::load::LoadedProgram;
-    use cambra::interpreter::Consumer;
     let code = code.replace("ROWS", "[(a=(b=1, c=5), d=2), (a=(b=2, c=6), d=3)]");
     check_scalar(&code, Value::Int(total));
     let program = LoadedProgram::test(&code);
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let compiled = compile_program(&mut GlobalContext::default(), &program, consumer)
-        .unwrap_or_render(&program);
+    let compiled =
+        compile_program(&mut GlobalContext::default(), &program).unwrap_or_render(&program);
     let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
     assert!(planned.contains(paired), "{code}: {planned}");
 }

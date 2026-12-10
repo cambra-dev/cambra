@@ -9,17 +9,16 @@
 //! [`Diff::shared_roots`] reduce those classifications; see `src/ccl/design/diffing.md`,
 //! "The actionable form: divergences and shared roots".
 //!
-//! The matcher does not inspect [`Phase`] metadata. The caller chooses the trees and must
-//! observe the phase qualifications in `src/ccl/design/diffing.md`, "Which phase to diff".
-//! [`diff_programs`] compiles sources to a common requested stop before diffing.
+//! The matcher does not inspect [`Phase`](super::context::Phase) metadata. The caller chooses the
+//! trees and must observe the phase qualifications in `src/ccl/design/diffing.md`, "Which phase to
+//! diff". `diff_programs`, in a test build, compiles sources to a common requested stop before
+//! diffing.
 
-use crate::ccl::load::LoadedProgram;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::mem::Discriminant;
 
 use super::content_hash::{cast_target_predicates, content_hash, own_hash, resolved_hash};
-use super::context::{CompileError, Phase, compile_to};
 use super::scope::{ScopedItem, for_each_scoped_item};
 use super::{Name, TypedExpr};
 
@@ -316,14 +315,15 @@ fn anchor_roots(s: &Indexed, d: &Indexed, m: &mut Matching) {
 /// let (shared, new) = diff_programs(&v1, &v2, Phase::Infer,
 ///     |d| (d.shared().count(), d.new.len()))?;
 /// ```
+#[cfg(any(test, feature = "test-helpers", feature = "compiler-scaling"))]
 pub fn diff_programs<R>(
-    src: &LoadedProgram,
-    dst: &LoadedProgram,
-    phase: Phase,
+    src: &crate::ccl::load::LoadedProgram,
+    dst: &crate::ccl::load::LoadedProgram,
+    phase: super::context::Phase,
     f: impl FnOnce(&Diff) -> R,
-) -> Result<R, Vec<CompileError>> {
-    let a = compile_to(src, phase)?;
-    let b = compile_to(dst, phase)?;
+) -> Result<R, Vec<super::context::CompileError>> {
+    let a = super::context::compile_to(src, phase)?;
+    let b = super::context::compile_to(dst, phase)?;
     Ok(f(&diff(&a, &b)))
 }
 
@@ -1254,6 +1254,8 @@ mod tests {
     use crate::ccl::RecordEntry;
     use crate::ccl::content_hash::content_hash;
     use crate::ccl::context::{GlobalContext, compile_program};
+    use crate::ccl::context::{Phase, compile_to};
+    use crate::ccl::load::LoadedProgram;
     use crate::ccl::test_corpus::caret_operators;
     use crate::ccl::{
         ArithmeticKind, BaseType, BinOpKind, CompareKind, FunKind, Lit, Name, Refinement,
@@ -2870,7 +2872,7 @@ mod tests {
         // `compile_program` runs to, and `CompiledProgram::ast` is its output.
         for src in [FILTER_AGG, JOIN, ACCUM, TXN] {
             let mut ctx = GlobalContext::new();
-            let compiled = compile_program(&mut ctx, &LoadedProgram::test(src), Box::new(|| {}))
+            let compiled = compile_program(&mut ctx, &LoadedProgram::test(src))
                 .unwrap_or_else(|e| panic!("compile_program failed on {src:?}: {e:?}"));
             let planned = compile_to(&LoadedProgram::test(src), Phase::Planning)
                 .unwrap_or_else(|e| panic!("compile_to failed on {src:?}: {e:?}"));
@@ -2897,7 +2899,7 @@ mod tests {
         // `compile_program` runs to, and `CompiledProgram::ast` is its output.
         for src in [FILTER_AGG, JOIN, ACCUM, TXN].map(caret_operators) {
             let mut ctx = GlobalContext::new();
-            let compiled = compile_program(&mut ctx, &LoadedProgram::test(&src), Box::new(|| {}))
+            let compiled = compile_program(&mut ctx, &LoadedProgram::test(&src))
                 .unwrap_or_else(|e| panic!("compile_program failed on {src:?}: {e:?}"));
             let planned = compile_to(&LoadedProgram::test(&src), Phase::Planning)
                 .unwrap_or_else(|e| panic!("compile_to failed on {src:?}: {e:?}"));
@@ -2917,8 +2919,7 @@ mod tests {
         // it. `LambdaElim`'s output is one phase above `Planning`.
         let src = FILTER_AGG;
         let mut ctx = GlobalContext::new();
-        let compiled = compile_program(&mut ctx, &LoadedProgram::test(src), Box::new(|| {}))
-            .expect("compiles");
+        let compiled = compile_program(&mut ctx, &LoadedProgram::test(src)).expect("compiles");
         let earlier = compile_to(&LoadedProgram::test(src), Phase::LambdaElim).expect("compiles");
         assert!(
             !diff(&compiled.ast, &earlier).is_identical(),
@@ -2935,8 +2936,7 @@ mod tests {
         // it. `LambdaElim`'s output is one phase above `Planning`.
         let src = caret_operators(FILTER_AGG);
         let mut ctx = GlobalContext::new();
-        let compiled = compile_program(&mut ctx, &LoadedProgram::test(&src), Box::new(|| {}))
-            .expect("compiles");
+        let compiled = compile_program(&mut ctx, &LoadedProgram::test(&src)).expect("compiles");
         let earlier = compile_to(&LoadedProgram::test(&src), Phase::LambdaElim).expect("compiles");
         assert!(
             !diff(&compiled.ast, &earlier).is_identical(),

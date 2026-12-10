@@ -89,5 +89,4 @@ for req in last_route::requests:
         last_replies << http::ok_text(last_sold)
 last_route::respond(last_replies)
 
-# A program with any sink produces only its sinks. A trailing expression here would be discarded
-# without a diagnostic, so a value is observed by replying with it.
+# A root program produces output through sinks. A value is observed by replying with it.

@@ -1,6 +1,8 @@
 # A program that imports `std::random`: each input line takes a random sample.
 
 import std::random
+import std::io::stdout
+import std::string
 
 import std::io::stdin
 
@@ -8,3 +10,6 @@ samples: Feed(_)
 
 for line in stdin::lines():
     samples << random::next()
+
+for sample in samples:
+    stdout::writeln(string::from_int(sample))

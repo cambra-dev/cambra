@@ -251,16 +251,14 @@ mod tests {
     use crate::ccl::context::{GlobalContext, compile_program};
     use crate::ccl::load::LoadedProgram;
     use crate::inspector_model::InspectedProgram;
-    use crate::interpreter::Consumer;
     use indoc::indoc;
 
     /// Every `(use, def, name)` triple the payload would carry, rendered as the
     /// source text at each span so a case reads as the program does.
     fn resolved(code: &str) -> Vec<(String, String, String)> {
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        let compiled = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
-            .expect("program compiles");
+        let compiled =
+            compile_program(&mut ctx, &LoadedProgram::test(code)).expect("program compiles");
         InspectedProgram::new(&compiled)
             .definitions()
             .into_iter()
@@ -356,9 +354,8 @@ mod tests {
             r + 1
         "#};
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        let compiled = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
-            .expect("program compiles");
+        let compiled =
+            compile_program(&mut ctx, &LoadedProgram::test(code)).expect("program compiles");
         let defs = InspectedProgram::new(&compiled).definitions();
         for a in &defs {
             for b in &defs {
@@ -426,9 +423,8 @@ mod tests {
             x
             "#};
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        let compiled = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
-            .expect("program compiles");
+        let compiled =
+            compile_program(&mut ctx, &LoadedProgram::test(code)).expect("program compiles");
         let defs = InspectedProgram::new(&compiled).definitions();
 
         // The `x` on the right of `x = x + 1` (offset 10) reads the *first* `x`

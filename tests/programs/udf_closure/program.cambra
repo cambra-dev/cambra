@@ -1,4 +1,8 @@
+import std::io::stdout
+import std::string
+
 g = 10
 def f(p, q):
   p + q + g
-f(1, 2)
+
+stdout::writeln(string::from_int(f(1, 2)))

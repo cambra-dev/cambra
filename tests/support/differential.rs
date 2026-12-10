@@ -10,7 +10,7 @@ use crate::ccl::infer::solver::Closed;
 use cambra::ccl::Type;
 use cambra::ccl::context::{CompiledProgram, GlobalContext, compile_program};
 use cambra::interpreter::dispatcher::run_program;
-use cambra::interpreter::{Consumer, SinkReadError, TestSink, Value as TileValue};
+use cambra::interpreter::{SinkReadError, TestSink, Value as TileValue};
 use chl_interp::{Collection, Value};
 
 /// What the compiler made of a program.
@@ -41,7 +41,7 @@ pub fn run_compiled(source: &str) -> Compiled {
     let mut ctx = GlobalContext::default();
     let sink = ctx.register_test_sink("out");
     let loaded = cambra::ccl::load::LoadedProgram::test(source);
-    let mut program = match compile_program(&mut ctx, &loaded, Box::new(|| {})) {
+    let mut program = match compile_program(&mut ctx, &loaded) {
         Ok(program) => program,
         Err(errors) => return Compiled::Rejected(format!("{errors:?}")),
     };
@@ -99,9 +99,8 @@ impl std::fmt::Display for Dispatched {
 pub fn run_dispatched(source: &str, rows: usize) -> Dispatched {
     let mut ctx = GlobalContext::default();
     let sink = ctx.register_test_sink("out");
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = cambra::ccl::load::LoadedProgram::test(source);
-    let mut program = match compile_program(&mut ctx, &loaded, consumer) {
+    let mut program = match compile_program(&mut ctx, &loaded) {
         Ok(p) => p,
         Err(errs) => return Dispatched::Ran(Compiled::Rejected(format!("{errs:?}"))),
     };

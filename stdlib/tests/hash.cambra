@@ -1,8 +1,11 @@
 # A program that imports `std::hash`: each input line answers its SHA-256 digest and the `Int`
 # taken from it.
 
+import std::io::stdout
+import std::string
 import std::hash
 
 import std::io::stdin
 
-[(hash::sha256_hex(line), hash::sha256_int64(line)) for line in stdin::lines()]
+for line in stdin::lines():
+    stdout::writeln(hash::sha256_hex(line) + " " + string::from_int(hash::sha256_int64(line)))

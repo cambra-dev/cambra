@@ -100,7 +100,7 @@ example corpus of its own.
 From the repo root:
 
 ```bash
-cargo run -- tests/programs/polymorphic/program.cambra --inspect-only        # serves on :8080
+cargo run -- stdlib/tests/io.cambra --inspect-only                           # serves on :8080
 cargo run -- program.cambra --inspect-only=9000                              # custom port
 ```
 
@@ -145,7 +145,7 @@ as on the control port.
 starting the (never-exiting) server**:
 
 ```bash
-cargo run -q -- tests/programs/list_min/program.cambra --dump-snapshot
+cargo run -q -- stdlib/tests/io.cambra --dump-snapshot
 ```
 
 The frontend's tests read this dump of every gallery program. Their setup writes the dumps through

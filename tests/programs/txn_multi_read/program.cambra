@@ -1,3 +1,6 @@
+import std::io::stdout
+import std::string
+
 out: Feed(_)
 pool: Mut(Int, Txn) := 100
 for r in [10, 20, 30]:
@@ -7,4 +10,6 @@ for r in [10, 20, 30]:
 # `await_final` is the only terminal read; `pool` read in a block that only reads
 # would read at its transaction's place in the commit order and pin no value.
 out << await_final(pool)
-out
+
+for n in out:
+    stdout::writeln(string::from_int(n))

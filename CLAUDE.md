@@ -22,9 +22,9 @@ cargo test <name>  # Run a specific test by name
 ```
 
 `cargo test --lib` builds no `cambra` executable. The tests that run the command line spawn
-`target/<profile>/cambra` (`tests/it/mod.rs`, `cli`), so under `--lib` they run the executable an
-earlier build of that profile left, which can be stale, and fail when there is none. Adding
-`--test cli` builds it.
+`target/<profile>/cambra` (`tests/it/cli.rs`), so under `--lib` they find the executable an
+earlier build of that profile left, and fail when there is none or when a source it compiles from
+changed since. Adding `--test cli` builds it.
 
 The local default is `./ci.sh fast` (or a bare `cargo test <name>`), including before pushing. Run the full `./ci.sh` when asked.
 

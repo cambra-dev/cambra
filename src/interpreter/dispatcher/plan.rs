@@ -175,6 +175,16 @@ pub fn run_program_into(
     run_into(program, morsel_rows, default_workers(), main, on_idle)
 }
 
+pub(crate) fn run_program_sinks(
+    program: &CompiledProgram,
+    morsel_rows: usize,
+    on_idle: &mut dyn FnMut(),
+) -> Result<(), Refused> {
+    let mut targets = Targets::default();
+    targets.add_sinks(program);
+    targets.run(morsel_rows, &mut Idle(on_idle)).map(|_| ())
+}
+
 /// [`run_program_into`] with `workers` workers.
 fn run_into(
     program: &mut CompiledProgram,
@@ -3766,8 +3776,7 @@ mod tests {
         "};
         let mut ctx = GlobalContext::default();
         let _sink = ctx.register_test_sink("out");
-        let _program =
-            compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+        let _program = compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap();
         let operators = ctx.take_operator_map();
         operators
             .operators()
@@ -4357,12 +4366,9 @@ mod tests {
             crate::ccl::Type::Base(BaseType::Int),
             Extent::Base(BaseType::Int),
         ));
-        let mut program = compile_program(
-            &mut ctx,
-            &LoadedProgram::test("[x * 2 for x in nums()]"),
-            Box::new(|| {}),
-        )
-        .expect("the program compiles");
+        let mut program =
+            compile_program(&mut ctx, &LoadedProgram::test("[x * 2 for x in nums()]"))
+                .expect("the program compiles");
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = run_program_into(&mut program, usize::MAX, Arc::new(Ignored), &mut || {
                 panic!("the idle callback panics")
@@ -4420,7 +4426,6 @@ mod tests {
                 total += x
             out << total
         "}),
-            Box::new(|| {}),
         )
         .expect("the loop compiles");
         let map = ctx.take_operator_map();

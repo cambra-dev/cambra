@@ -1,3 +1,6 @@
+import std::io::stdout
+import std::string
+
 # Function contracts as boundary asserts.  Asserts at the top of a function
 # are preconditions; an assert on the result variable before it is returned
 # is a postcondition.  Both lift to refinement types in CCL — preconditions
@@ -14,4 +17,4 @@ def discounted(price: Int, discount: Int):
     assert p >= 0
     p
 
-discounted(100, 25)
+stdout::writeln(string::from_int(discounted(100, 25)))

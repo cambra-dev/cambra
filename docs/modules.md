@@ -1079,10 +1079,7 @@ The work that remains, one PR per item, each updating the spec and design docs i
    Its `@Builtin` request source and response Feed stay private to the embedded run module.
 5. **Hot reload.** Bundles on the control port, the run-tree diff, `@RenamedFrom` on runs,
    qualified `@LoadFrom` loads, `@Discard`.
-6. **No trailing expressions**, once an output sink exists. The compiler's own test harness keeps
-   them through a compile option the CLI does not expose, and reads the value through the `main`
-   output.
-7. **The inspector's multi-file source pane.**
+6. **The inspector's multi-file source pane.**
 
 ---
 

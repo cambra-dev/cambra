@@ -1,1 +1,4 @@
-1 and 2
+import std::io::stdout
+
+if 1 and 2:
+    stdout::writeln("true")

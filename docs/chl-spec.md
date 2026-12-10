@@ -6940,11 +6940,10 @@ constructors
 
 ### 9.17 No trailing expressions
 
-**[Planned]** — the rules of this section.
-
-A trailing value expression is an error in every module, since what a module does is its sinks. A
-script-shaped root therefore writes its result with a sink such as `std::io::stdout::writeln`
-([10. Sinks](#10-sinks)).
+A module's top level is a sequence of statements. Its final expression follows the same rule as
+any other [expression statement](#49-expression-statement) and must cause an effect. To write a
+computed string, call `std::io::stdout::writeln` ([10. Sinks](#10-sinks)). A program with no sinks
+produces no output.
 
 ### 9.18 Reloading a program of modules
 
@@ -7105,11 +7104,8 @@ pub type Capped = {Int where _ <= limit}
 
 ## 10. Sinks
 
-Sinks can be declared anywhere in the program, but all external side
-effects are lifted to the boundary of the program.  The program returns
-a Record of collections that need to be bound to each sink.  That Record is
-the whole of what the program produces: the value of its trailing expression
-is discarded.
+Every program output is a sink. The compiler lifts external effects to the program boundary,
+where each sink receives its collection from the compiled output record.
 
 Sinks may observe the indices of collections passed to them if needed.
 

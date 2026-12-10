@@ -442,8 +442,7 @@ mod tests {
 
     fn evaluate(source: &str, dop: usize) -> super::super::Run {
         let mut context = GlobalContext::default();
-        let mut program =
-            compile_program(&mut context, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+        let mut program = compile_program(&mut context, &LoadedProgram::test(source)).unwrap();
         run_program_with_workers(&mut program, 8, dop).unwrap()
     }
     struct PausedInput {

@@ -11,13 +11,7 @@
 //! table across the induction, transactional and `stdin` domains. This entry is
 //! the demonstration.
 
-use super::serving::{exchange, http_post, no_main, reserve_test_port, start_sink};
-use cambra::ccl::load::LoadedProgram;
-use cambra::live_program::MAIN_BRANCH;
-
-fn source(text: &str, port: u16) -> String {
-    text.replace("{PORT}", &port.to_string())
-}
+use super::common::Server;
 
 /// An edit to the accumulating loop itself takes effect.
 ///
@@ -31,41 +25,20 @@ fn source(text: &str, port: u16) -> String {
 /// and silently did nothing.
 #[test]
 fn an_edit_to_the_accumulating_loop_takes_effect() {
-    let port = reserve_test_port();
-    let (mut ctx, mut live) = start_sink(&source(include_str!("program.cambra"), port));
+    let server = Server::start_controlled(include_str!("program.cambra"));
 
-    let before = exchange(&mut live, move || {
-        vec![
-            http_post(port, "/sign", "alice"),
-            http_post(port, "/sign", "bob"),
-        ]
-    });
-    assert_eq!(
-        before,
-        vec![
-            "alice
-",
-            "alice
-bob
-"
-        ]
-    );
+    let before = [server.post("/sign", "alice"), server.post("/sign", "bob")];
+    assert_eq!(before, ["alice\n", "alice\nbob\n"]);
 
-    live.reload(
-        &mut ctx,
-        MAIN_BRANCH,
-        &LoadedProgram::test(source(include_str!("reloaded.cambra"), port)),
-        &no_main,
-    )
-    .expect("editing a loop body is a change between existing endpoints");
+    server.reload(include_str!("reloaded.cambra"));
 
-    let after = exchange(&mut live, move || vec![http_post(port, "/sign", "carol")]);
+    let after = server.post("/sign", "carol");
     assert_eq!(
         after,
         // The store is rebuilt, and resumes from the value the replaced version
         // had reached: the entries it already recorded stand as they were, and
         // the new rule governs from here.
-        vec!["alice\nbob\n- carol\n"],
+        "alice\nbob\n- carol\n",
         "the new loop body must govern the response",
     );
 }
