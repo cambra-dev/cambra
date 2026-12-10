@@ -1031,11 +1031,44 @@ committer over its storage: the redb storage's file lock keeps a second process 
 same files.
 
 The committer writes to a `CheckpointStorage`, which holds its records in files
-(`CheckpointFile`). A store's group writes to one file, named by the store's position in the walk,
-and a breaker in no group writes to a file of its own. Each root's record is in a file of its own,
-so no two groups or roots share a file. A storage commit makes batches of one file durable, so a
-group's batch is durable whole, and the breakers of one file need no order against those of another
-([Checkpoints](#checkpoints)).
+(`CheckpointFile`). A store that no other store encloses names a file by its position in the walk.
+Its group and the groups of the stores it encloses write to that file ([Groups](#groups)). A
+breaker in no group writes to a file of its own, and each root's record is in a file of its own. A
+storage commit makes batches of one file durable, so a group's batch is durable whole. Batches of
+different files become durable in no order against each other.
+
+A nested loop's group needs an order against the groups that enclose it. A loop reads a nested
+loop's answer for a row once the nested loop has decided the row, and the nested loop's drive emits
+its positions in order across rows. A crash that kept the outer group's record of a row and lost
+the nested group's would recover an outer loop that asks the nested loop only for a later row, and
+a nested loop that restarted behind it and never reaches that row. A crash keeps a prefix of each
+file's batches, in the order written. So the shared file keeps every nested batch that an outer
+batch rests on wherever it keeps the outer batch. That holds only where each nested batch is written
+first: a store's group is written only once no copy of a nested group is pending
+(`Operation::end_group`). A store's nested groups are the groups in its file of every store that
+some path reaches beneath it, whether or not that store's group is enclosed on every path
+([Groups](#groups)). A store's record rests on the answer of each of them. A loop whose body reads
+a sibling loop's answer does not compile: loop planning (`src/ccl/planning/loops.rs`) stops at an
+unhandled history read (`a_loop_reading_a_sibling_loops_answer_does_not_compile`). So every nested
+group of a program that compiles is also enclosed on every path, and only a hand-built graph reaches
+a nested group that is not (`a_store_reads_beneath_it_a_store_under_a_breaker_reached_twice`).
+
+A store read beneath a store that writes to another file is not held: the hold orders writes, and
+an order of writes is an order of durability only within one file. A crash can then keep the
+reading store's record and lose the batch of the store it read. That state is a reader's record
+newer than its holder's, which recovery handles through the reader's replayed releases
+([Recovery](#recovery)).
+
+The hold orders the writes, and only one file turns the order of writes into an order of
+durability. So the groups that the hold orders share a file. The hold orders one direction only. A
+nested group's batch can be written ahead of an enclosing group's batch, and that state is a
+reader's record newer than its holder's. Recovery handles it for any breaker: it replays the
+reader's releases onto the holders ([Recovery](#recovery)). A restored drive whose emits lie past
+its store's decided path emits them again (`Drive::emitted_undecided`). The first round after a
+restore gives a body reader the region its holder states and its input has not released
+(`Body::deliver_again`), and offers each nested loop the rows its holders state
+(`Body::offer_stated_rows`). Only an enclosing group's batch ahead of a nested batch it rests on
+loses a row, as the paragraph above describes.
 
 The committer's `write` queues the batch in its file's lane and returns, so no operation waits for
 storage. A commit thread commits a lane when a caller waits for one of its batches, or once the
@@ -1047,7 +1080,8 @@ lane at a time, so a lane's commits follow the order its batches were written in
 commit is slow delays only the releases that rest on its own batches.
 
 The storage on disk is a `RedbStorage`: a directory that holds `run.redb` and one redb file per
-`CheckpointFile`, `group-<n>.redb` or `sink-<i>.redb`. Each record file keeps the latest record of
+`CheckpointFile`, `group-<n>.redb` or `sink-<i>.redb`. `<n>` is the position of the store that no
+other store encloses, or of the breaker in no group. Each record file keeps the latest record of
 each key and commits the batches of one commit in one write transaction with immediate durability.
 The run's file holds the program's digest and no records, and an open reads the records of every
 file in the directory.
@@ -1101,9 +1135,29 @@ attempted. A writer record older than the store's would number a recovered propo
 count, and the recovered store would skip the proposal as attempted. So an operation on a group
 member leaves its token with the store, and the end of the store's next borrow copies the store and
 every member as one batch. Where an operation on a member is in flight at that end, the copy waits
-for the next borrow or the next pass. A store the run drops while tokens wait on its group ends one
-last borrow as it drops. That copy does not wait for a member's operations, so a member with one in
-flight at the drop leaves the tokens uncovered.
+for the next borrow or the next pass. A store's group copy also waits while the copy of a nested
+group is pending: an operation left a token for that copy, or the copy has taken its tokens and not
+written its batch. A nested group is the group of a store that some path reaches beneath this
+store and that shares its file ([The committer and the storage](#the-committer-and-the-storage)).
+The walk gathers the edges between the producers it reaches, including a producer it reaches again
+and does not walk again beneath (`Reaches`), with the stores that enclose every path
+(`Pass::Enclosing`). The borrow's end first retries each pending nested copy, innermost first, and
+retries them once more before it discards its copies. Innermost means read beneath the most
+stores. So a nested group's batch precedes
+every batch of an enclosing group that rests on it
+([The committer and the storage](#the-committer-and-the-storage)). A nested copy that writes its
+batch retries the copy of each enclosing group that waits, so steady load on a nested group does
+not keep an enclosing group's copy waiting for the enclosing store's next borrow. That retry can
+find the enclosing store borrowed by the copy it would retry, before that copy puts its tokens
+back. So a copy that a nested copy holds back also asks for a pass after a commit
+(`CheckpointCommitter::pass_again`), which runs after `PASS_AGAIN` rather than at once: the pass's
+own retries end copies that ask for a pass. A store the run drops while tokens wait on its group
+ends one last borrow as it drops. That copy does not wait for a member's operations or for a
+nested group's pending copy. A member with an operation in flight at the drop, or a nested copy
+pending then, leaves the tokens uncovered. A store is created when its cyclic fan-out subscribes
+and is held by the fan-out of the graph around it, so a nested store drops only with the graph
+that holds the store enclosing it. No nested store drops while the run's forwarder holds its roots,
+and no enclosing copy waits on a dropped nested store while the run lives.
 
 Every copy skips a breaker that nothing has touched since its last copy (`Capture::touch`): an
 operation's end, the retry of a deferred copy, and the group's copy. A use of a borrow of the store
@@ -1298,10 +1352,17 @@ boundary. The run writes through a `CheckpointCommitter` whose thread holds the 
 point, and once at every third. A writer's step that waits for a batch commits the queue at once. A
 crash keeps what the storage has committed. The test recovers after a crash at a sample of the crash
 points that ends at a run's last step, and at every crash point with `CAMBRA_EVERY_CRASH_POINT=1`.
-It also crashes with each prefix of the queued batches committed. The storage is in memory. With
-every row in one pull, a retaining source and one worker, the test also runs each program over a
-`RedbStorage`, and the recovered process opens a copy of the directory's files taken at the crash
-point.
+It also crashes with each prefix of the queued batches committed, in the order written. The storage
+is in memory. With every row in one pull, a retaining source and one worker, the test also runs each
+program over a `RedbStorage`, and the recovered process opens a copy of the directory's files taken
+at the crash point.
+
+Each file commits on its own, so a crash can keep one file further than another. The per-file test
+(`a_crash_that_keeps_one_file_behind_the_others_recovers`) crashes at the same crash points with the
+queued batches of every file but one committed (`Kept::AllBut`), once for each file that holds
+queued batches. The crash rerun at one worker queues the same files as the run that counted them.
+At four workers the rerun can queue a different set of files, so which file a crash keeps behind
+the others is sampled rather than enumerated.
 
 The command-line test (`tests/it/durable_cli.rs`) runs each program as its own process,
 `cambra --durable=DIR`, which aborts after `CAMBRA_ABORT_AFTER_POINTS` abort points

@@ -473,8 +473,10 @@ impl Store {
             "a writer waits for its store's record outside every operation"
         );
         while !capture.wait_durable()? {
-            // A member's operation in flight deferred the copy, or another thread's copy of the
-            // group is running; either ends within its operation.
+            // A member's operation in flight deferred the copy, another thread's copy of the
+            // group is running, or a copy of a group the store encloses is pending. The first two
+            // end within their operations. A pending nested copy ends within an operation on the
+            // nested group, and the nested copy that writes its batch retries this store's copy.
             drop(self.write());
             std::thread::yield_now();
         }
@@ -497,8 +499,11 @@ impl Store {
 /// A durable run's store holds its group members' deferred tokens until a borrow's end copies the
 /// group (`crate::interpreter::durability::Operation::end_group`). A store the run drops ends one
 /// last borrow where tokens wait, since no later step can borrow it. That copy waits for no member
-/// lock, so a member whose lock is held at the drop leaves the tokens uncovered (the gaps in the
-/// `durability` module docs). An unwind skips the borrow, as it skips a borrow's end.
+/// lock and for no nested group's pending copy, so a member whose lock is held at the drop, or a
+/// nested copy pending then, leaves the tokens uncovered (the gaps in the `durability` module
+/// docs). A nested store drops only with the graph that holds its enclosing store, so no enclosing
+/// store's copy waits on a dropped one while the run lives. An unwind skips the borrow, as it skips
+/// a borrow's end.
 impl Drop for Store {
     fn drop(&mut self) {
         if std::thread::panicking() {

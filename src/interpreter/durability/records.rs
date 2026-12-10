@@ -6,14 +6,18 @@ use std::collections::HashMap;
 
 use crate::interpreter::tile_operators::{KeyFilter, Part};
 
-/// Which file of the storage holds a record. A breaker's records are in the file of its group: the
-/// file of the store it sits beneath, named by the store's position in the durable run's walk of
-/// the graph, or its own where it is in no group (`crate::interpreter::durability::capture`). Each
-/// root's record is in a file of its own. A commit makes batches of one file durable, so a group's
-/// batch is durable whole, and no two groups or roots share a file.
+/// Which file of the storage holds a record. A store that no other store encloses names a file by
+/// its position in the durable run's walk of the graph, and the groups of the stores it encloses
+/// write to that file with its own group. A breaker in no group writes to a file of its own
+/// (`crate::interpreter::durability::capture`), and so does each root. A commit makes batches of
+/// one file durable, so a group's batch is durable whole. A crash keeps a prefix of each file's
+/// batches, in the order written. A nested group's batch is written before every batch of an
+/// enclosing group that rests on it, so a crash keeps it wherever it keeps that batch
+/// (`docs/durability.md`, "The committer and the storage").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum CheckpointFile {
-    /// The file of the group of the breaker at this position, which heads the group or is in none.
+    /// The file of the store at this position, which no other store encloses, and of the stores it
+    /// encloses, or of the breaker at this position in no group.
     Group(usize),
     /// The file of the root at this index among the run's roots.
     Sink(usize),

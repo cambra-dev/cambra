@@ -25,7 +25,9 @@
 //!
 //! A store and the breakers beneath it are one [`Group`]: an operation on a member leaves its
 //! token with the store, and the end of the store's next borrow copies the whole group as one
-//! batch ([`Operation::end_group`]).
+//! batch ([`Operation::end_group`]). The groups of the stores one store encloses write to that
+//! store's file ([`Capture::file`]). A group's copy waits while the copy of a group in its file
+//! that some path reaches beneath its store is pending ([`Enclosure`]).
 //! The batch holds the members that something touched since their last copy ([`Capture::touch`]):
 //! a use of the store's borrow touches the store, and an operation's begin touches its breaker. A
 //! member that another producer owns is copied every time ([`copy_group`]).
@@ -154,6 +156,26 @@ struct Group {
     store: Weak<crate::interpreter::tile_operators::Store>,
     /// The store's capture, `None` on the store's own.
     head: Option<Arc<Capture>>,
+    /// The file the group's records are written to: the file of the outermost store whose group
+    /// encloses the store, or the store's own where none does ([`Capture::file`]).
+    file: CheckpointFile,
+    /// On the store's own capture, the nested and the enclosing stores in its file ([`Enclosure`]),
+    /// set once after the run's walk ([`Capture::enclose`]).
+    enclosure: OnceLock<Enclosure>,
+}
+
+/// Where a store's group sits among the groups that share its file ([`Group::file`]).
+struct Enclosure {
+    /// The stores in this store's file that some path reaches beneath this store, whose answers
+    /// this store's record can rest on. This store's copy is written only once none of theirs is
+    /// pending ([`Operation::end_group`]).
+    /// They are in order of how many stores read each beneath them, fewest first.
+    nested: Vec<Arc<Capture>>,
+    /// The stores in this store's file that some path reaches this store beneath, innermost first:
+    /// the one that the most stores read beneath them first.
+    /// A copy of this group that writes its batch retries each of theirs that waits. Each of them
+    /// holds this store's capture in its `nested`, so these are weak.
+    enclosing: Vec<Weak<Capture>>,
 }
 
 enum Of {
@@ -270,13 +292,134 @@ impl Capture {
         })
     }
 
-    /// Join the group of `store`, whose capture is `head`, `None` where this is the store's own.
+    /// Join the group of `store`, whose capture is `head`, `None` where this is the store's own and
+    /// no other store's group encloses it. The group writes to its head's file.
     pub(super) fn join(&self, store: &StoreCell, head: Option<Arc<Capture>>) {
-        let joined = self.group.set(Group {
+        let file = head
+            .as_ref()
+            .map_or(CheckpointFile::Group(self.key), |head| head.file());
+        self.set_group(Group {
             store: Arc::downgrade(store),
             head,
+            file,
+            enclosure: OnceLock::new(),
         });
+    }
+
+    /// Head the group of `store`, which the group of the store `outermost` captures encloses, with
+    /// no store enclosing `outermost`. The group writes to `outermost`'s file.
+    pub(super) fn join_nested(&self, store: &StoreCell, outermost: &Capture) {
+        debug_assert!(
+            outermost.is_store() && outermost.file() == CheckpointFile::Group(outermost.key),
+            "a nested store's group writes to the file of the outermost store enclosing it"
+        );
+        self.set_group(Group {
+            store: Arc::downgrade(store),
+            head: None,
+            file: outermost.file(),
+            enclosure: OnceLock::new(),
+        });
+    }
+
+    fn set_group(&self, group: Group) {
+        let joined = self.group.set(group);
         assert!(joined.is_ok(), "a breaker joins one group, once");
+    }
+
+    /// Name the stores that some path reaches beneath this store, `nested`, and the stores that
+    /// some path reaches this store beneath, `enclosing`, innermost first. Only those that write to
+    /// this store's file are kept: the order of writes is an order of durability only within a
+    /// file. Each pending copy of a kept nested group holds this store's copy back, and this
+    /// store's copy retries each kept enclosing copy that waits ([`Operation::end_group`]).
+    pub(super) fn enclose(&self, nested: Vec<Arc<Capture>>, enclosing: Vec<Weak<Capture>>) {
+        let group = self
+            .group
+            .get()
+            .expect("a store encloses other stores once it heads its group");
+        debug_assert!(
+            group.head.is_none(),
+            "only a store's group encloses other stores"
+        );
+        let shares_file = |store: &Capture| {
+            debug_assert!(
+                store.is_store(),
+                "only a store heads a group that another store's group waits for or retries"
+            );
+            store.file() == group.file
+        };
+        assert!(
+            !nested
+                .iter()
+                .any(|store| std::ptr::eq(Arc::as_ptr(store), self)),
+            "no store reads beneath itself: a store in its own nested set never writes its copy"
+        );
+        let nested: Vec<Arc<Capture>> = nested
+            .into_iter()
+            .filter(|store| shares_file(store))
+            .collect();
+        let enclosing: Vec<Weak<Capture>> = enclosing
+            .into_iter()
+            .filter(|store| store.upgrade().is_some_and(|store| shares_file(&store)))
+            .collect();
+        assert!(
+            group.enclosure.set(Enclosure { nested, enclosing }).is_ok(),
+            "a store names the stores it encloses once"
+        );
+    }
+
+    /// The nested stores ([`Enclosure::nested`]).
+    fn nested(&self) -> &[Arc<Capture>] {
+        self.group
+            .get()
+            .and_then(|group| group.enclosure.get())
+            .map_or(&[], |enclosure| enclosure.nested.as_slice())
+    }
+
+    /// Retry the copy of each enclosing store's group that waits, innermost first
+    /// ([`enclose`](Self::enclose)). A copy of this store's group calls it once its batch is
+    /// written, since a pending copy of this group may be what held theirs back.
+    fn retry_enclosing(&self) {
+        let Some(enclosure) = self.group.get().and_then(|group| group.enclosure.get()) else {
+            return;
+        };
+        for store in enclosure.enclosing.iter().filter_map(Weak::upgrade) {
+            if store.deferred() {
+                store.retry();
+            }
+        }
+    }
+
+    /// Retry the pending copy of each nested store's group ([`Enclosure::nested`]), innermost
+    /// first.
+    fn retry_nested(&self) {
+        for nested in self.nested().iter().rev() {
+            if nested.copy_pending() {
+                nested.retry();
+            }
+        }
+    }
+
+    /// Whether no copy of a nested store's group is pending, retrying each pending one once before
+    /// answering `false`.
+    fn nested_settled(&self) -> bool {
+        if !self.nested_copy_pending() {
+            return true;
+        }
+        self.retry_nested();
+        !self.nested_copy_pending()
+    }
+
+    /// Whether a copy of this store's group is pending: an operation left a token for it, or a
+    /// copy has taken the tokens and not written its batch yet. The latest written batch then
+    /// misses a change that an operation on the group made.
+    fn copy_pending(&self) -> bool {
+        let last = self.last();
+        !last.deferred.is_empty() || last.copying
+    }
+
+    /// Whether a copy of any nested store's group is pending ([`copy_pending`](Self::copy_pending)).
+    fn nested_copy_pending(&self) -> bool {
+        self.nested().iter().any(|store| store.copy_pending())
     }
 
     /// Mark that the breaker's record may differ from its latest copy. A caller touches the
@@ -303,17 +446,23 @@ impl Capture {
     }
 
     /// The file this breaker's or root's records are written to ([`CheckpointFile`]): a breaker's
-    /// group's, which it joins before any operation on it ends, or the root's own.
+    /// group's, which it joins before any operation on it ends, its own where it is in no group,
+    /// or the root's own. The groups of the stores one store encloses write to that store's file
+    /// ([`join_nested`](Self::join_nested)).
     fn file(&self) -> CheckpointFile {
         match &self.of {
             Of::Sink { .. } => CheckpointFile::Sink(self.key),
-            Of::Breaker { .. } => CheckpointFile::Group(
-                self.group
-                    .get()
-                    .and_then(|group| group.head.as_ref())
-                    .map_or(self.key, |head| head.key),
-            ),
+            Of::Breaker { .. } => self
+                .group
+                .get()
+                .map_or(CheckpointFile::Group(self.key), |group| group.file),
         }
+    }
+
+    /// The file this breaker's or root's records are written to ([`file`](Self::file)).
+    #[cfg(test)]
+    pub(super) fn file_for_test(&self) -> CheckpointFile {
+        self.file()
     }
 
     fn last(&self) -> MutexGuard<'_, Last> {
@@ -978,6 +1127,12 @@ impl Operation {
     ///
     /// The waiting tokens are taken before the copies: a member's operation leaves its token
     /// after the change it made, so a copy taken after the token was left holds the change.
+    ///
+    /// The copy is written only once no nested store's group ([`Enclosure::nested`]) has a copy
+    /// pending ([`Capture::copy_pending`]), so the nested groups' batches precede it in the file
+    /// they share. The end first retries each pending nested copy, innermost first, and retries them
+    /// once more before it discards its copies. A copy that writes its batch retries the copy of
+    /// each enclosing group that waits ([`Capture::retry_enclosing`]).
     pub(crate) fn end_group(mut self, store: &dyn TileProducer) {
         // The borrow holds the store exclusively, so no operation on it begins before the copy.
         drop(self.pop());
@@ -988,6 +1143,7 @@ impl Operation {
                 .is_some_and(|group| group.head.is_none()),
             "a borrow ends an operation on the store at the head of its group"
         );
+        self.capture.retry_nested();
         let mut tokens = {
             let mut last = self.capture.last();
             last.copying = true;
@@ -995,7 +1151,21 @@ impl Operation {
         };
         tokens.push(self.token);
         let mut group = Vec::new();
-        if copy_group(store, &self.capture, &mut group, true) {
+        // A member's state holds what it read from a nested group only after the operation on the
+        // nested group ended, and that end left a token on the nested store or wrote the nested
+        // group's batch. So where no nested copy is pending once the copies are taken, every
+        // nested change a copy holds is in a batch written before this one. A nested copy that a
+        // retry writes after the copies holds every change they read. The check before the copies
+        // only spares copies that would be discarded. `nested_pending` says whether a nested
+        // group's pending copy, rather than a busy member, holds the copy back.
+        let (copied, nested_pending) = if self.capture.nested_copy_pending() {
+            (false, true)
+        } else {
+            let copied = copy_group(store, &self.capture, &mut group, true);
+            (copied, copied && !self.capture.nested_settled())
+        };
+        let written = copied && !nested_pending;
+        if written {
             self.capture.write_copies(group, tokens, Drain::Given);
         } else {
             // The copies are discarded. An entry with a copy may be one whose flag this copy
@@ -1011,6 +1181,19 @@ impl Operation {
             self.capture.last().deferred.extend(tokens);
         }
         self.capture.last().copying = false;
+        // The nested copy that held this one back retries it once its batch is written, but that
+        // retry finds this store borrowed, or no tokens deferred, where it ran before this copy
+        // put them back. A pass after a commit retries every deferred copy, so one is asked for.
+        if nested_pending {
+            self.capture.recorder.committer.pass_again();
+        }
+        // A pending copy of this group may have held an enclosing group's copy back, which then
+        // waits for the enclosing store's next borrow. Under steady load on this group, a borrow
+        // of the enclosing store can find a copy of this group pending at every end, so this copy
+        // retries theirs at once.
+        if written {
+            self.capture.retry_enclosing();
+        }
     }
 
     /// End the operation on a root, whose producer is `producer`.
@@ -1734,6 +1917,8 @@ mod tests {
         Recurrence(Box<dyn TileProducer>),
         /// A fan-out whose input another thread holds.
         Held(Box<dyn TileProducer>),
+        /// A cyclic fan-out's slot, which reads a store.
+        ReadsStore(StoreCell),
     }
 
     impl Edge {
@@ -1759,6 +1944,7 @@ mod tests {
             match &self.kind {
                 EdgeKind::Reads(handle) => visit("breaker", &**handle),
                 EdgeKind::Recurrence(input) | EdgeKind::Held(input) => visit("input", &**input),
+                EdgeKind::ReadsStore(_) => {}
             }
         }
 
@@ -1783,6 +1969,81 @@ mod tests {
         fn recurrence_of(&self) -> Option<usize> {
             matches!(self.kind, EdgeKind::Recurrence(_)).then_some(0)
         }
+
+        fn store_read(&self) -> Option<crate::interpreter::tile_operators::StoreRead> {
+            match &self.kind {
+                EdgeKind::ReadsStore(store) => {
+                    Some(crate::interpreter::tile_operators::StoreRead {
+                        fan: 0,
+                        store: store.clone(),
+                    })
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// A store reads beneath it every store that some path reaches, including one beneath a
+    /// shared breaker that an earlier path reached first. Here the outer store `o` reads the
+    /// shared memo `m` and then the store `s`, which reads `m` again, and `m` reads the store
+    /// `n`. The walk does not go on beneath `m` at its second reach, and `n` is beneath `s` all
+    /// the same.
+    #[test]
+    fn a_store_reads_beneath_it_a_store_under_a_breaker_reached_twice() {
+        let n = Store::cell(Box::new(Counter::over(Vec::new())));
+        let m = share_breaker(Counter::over(vec![Edge::boxed(EdgeKind::ReadsStore(
+            n.clone(),
+        ))]));
+        let m_handle = m
+            .shared_breaker()
+            .cloned()
+            .expect("the reader shares its breaker");
+        let s = Store::cell(Box::new(Counter::over(vec![Edge::boxed(EdgeKind::Reads(
+            m_handle,
+        ))])));
+        let o = Store::cell(Box::new(Counter::over(vec![
+            m,
+            Edge::boxed(EdgeKind::ReadsStore(s.clone())),
+        ])));
+        let root: crate::interpreter::sinks::ProducerSlot =
+            Arc::new(std::sync::RwLock::new(Some(Box::new(Counter::over(vec![
+                Edge::boxed(EdgeKind::ReadsStore(o.clone())),
+            ])))));
+        let mut beneath: Vec<(usize, Vec<usize>)> = Vec::new();
+        assert!(crate::interpreter::durability::walk_roots_grouped(
+            std::slice::from_ref(&root),
+            &mut |_, group| {
+                if let crate::interpreter::durability::Group::Head {
+                    store,
+                    beneath: below,
+                    ..
+                } = group
+                {
+                    let mut below: Vec<usize> = below.into_iter().flatten().copied().collect();
+                    below.sort_unstable();
+                    beneath.push((crate::interpreter::durability::store_address(store), below));
+                }
+            }
+        ));
+        let address = |store: &StoreCell| crate::interpreter::durability::store_address(store);
+        let of = |store: &StoreCell| {
+            beneath
+                .iter()
+                .find(|(at, _)| *at == address(store))
+                .map(|(_, below)| below.clone())
+                .expect("the walk reaches every store")
+        };
+        let sorted = |mut stores: Vec<usize>| {
+            stores.sort_unstable();
+            stores
+        };
+        assert_eq!(of(&o), sorted(vec![address(&s), address(&n)]));
+        assert_eq!(
+            of(&s),
+            vec![address(&n)],
+            "the store beneath the shared breaker"
+        );
+        assert!(of(&n).is_empty());
     }
 
     /// A member that two paths beneath the store reach is copied once, and its change written.
@@ -1908,6 +2169,234 @@ mod tests {
         assert_eq!(recorded(&group, 0), 2);
         group.committer.flush();
         assert!(group.recorder.covered(token));
+    }
+
+    /// Two stores of one durable run, each over one shared counter, the second's group nested in
+    /// the first's and written to its file, with the first copies durable.
+    struct Nest {
+        committer: Arc<CheckpointCommitter>,
+        recorder: Arc<Recorder>,
+        outer: StoreCell,
+        nested: StoreCell,
+        outer_head: Arc<Capture>,
+        nested_head: Arc<Capture>,
+        outer_handle: BreakerHandle,
+        nested_handle: BreakerHandle,
+        outer_value: Arc<AtomicU64>,
+        nested_value: Arc<AtomicU64>,
+    }
+
+    impl Nest {
+        fn new() -> Self {
+            let (committer, recorder) = recorder();
+            let recorder = Arc::new(recorder);
+            let (outer_reader, outer_handle, outer_value) = shared_counter();
+            let (nested_reader, nested_handle, nested_value) = shared_counter();
+            let outer = Store::cell(Box::new(Counter::over(vec![outer_reader])));
+            let nested = Store::cell(Box::new(Counter::over(vec![nested_reader])));
+            let outer_head = {
+                let borrow = outer.read();
+                let store = borrow.untouched();
+                let head = capture(&recorder, 0, store.as_breaking().unwrap());
+                head.join(&outer, None);
+                assert!(store.base().capture.set(head.clone()).is_ok());
+                head
+            };
+            let nested_head = {
+                let borrow = nested.read();
+                let store = borrow.untouched();
+                let head = capture(&recorder, 2, store.as_breaking().unwrap());
+                head.join_nested(&nested, &outer_head);
+                assert!(store.base().capture.set(head.clone()).is_ok());
+                head
+            };
+            for (key, handle, cell, head) in [
+                (1, &outer_handle, &outer, &outer_head),
+                (3, &nested_handle, &nested, &nested_head),
+            ] {
+                let member = capture(&recorder, key, &**handle);
+                member.join(cell, Some(head.clone()));
+                assert!(handle.base().capture.set(member).is_ok());
+            }
+            outer_head.enclose(vec![nested_head.clone()], Vec::new());
+            nested_head.enclose(Vec::new(), vec![Arc::downgrade(&outer_head)]);
+            drop(nested.write());
+            drop(outer.write());
+            committer.flush();
+            Self {
+                committer,
+                recorder,
+                outer,
+                nested,
+                outer_head,
+                nested_head,
+                outer_handle,
+                nested_handle,
+                outer_value,
+                nested_value,
+            }
+        }
+    }
+
+    /// A store's copy waits while a copy of a group it encloses is pending, and the nested copy
+    /// that writes its batch retries the enclosing one, which covers the enclosing borrow's token.
+    /// The nested batch precedes the enclosing one in the file they share.
+    #[test]
+    fn an_enclosing_copy_waits_for_a_pending_nested_copy_and_follows_it() {
+        let Nest {
+            committer,
+            recorder,
+            outer,
+            nested,
+            outer_head,
+            nested_head,
+            outer_handle,
+            nested_handle,
+            outer_value,
+            nested_value,
+        } = Nest::new();
+
+        // An operation in flight on the nested member keeps the nested copy pending.
+        let nested_member = nested_handle.base().capture.get().cloned().unwrap();
+        nested_value.fetch_add(1, Ordering::SeqCst);
+        nested_member.touch();
+        let counted = nested_member.operations();
+        let borrow = nested.write();
+        let nested_token = *current().last().expect("a borrow runs as an operation");
+        drop(borrow);
+        assert!(
+            nested_head.deferred(),
+            "the nested copy finds its member busy"
+        );
+
+        outer_value.fetch_add(1, Ordering::SeqCst);
+        outer_handle.base().capture.get().unwrap().touch();
+        let borrow = outer.write();
+        let token = *current().last().expect("a borrow runs as an operation");
+        drop(borrow);
+        assert!(
+            outer_head.deferred(),
+            "the enclosing copy waits for the pending nested copy"
+        );
+        assert!(
+            committer.pass_scheduled(),
+            "a copy held back by a nested copy asks for a pass"
+        );
+        assert_eq!(committer.uncommitted(), 0, "neither copy is written");
+        assert!(!recorder.covered(token));
+
+        drop(counted);
+        nested_head.retry();
+        assert!(!nested_head.deferred(), "the nested copy is written");
+        assert!(
+            !outer_head.deferred(),
+            "the nested copy retries the enclosing one, which is written after it"
+        );
+        assert_eq!(
+            committer.uncommitted(),
+            2,
+            "the nested batch, then the enclosing one"
+        );
+        assert_eq!(recorded_value(&committer, 3), 1);
+        assert_eq!(recorded_value(&committer, 1), 1);
+        committer.flush_first(1);
+        assert!(
+            recorder.covered(nested_token) && !recorder.covered(token),
+            "the nested batch is first in the file"
+        );
+        committer.flush();
+        assert!(recorder.covered(token));
+    }
+
+    /// A nested copy that ends while the enclosing store's borrow is still ending finds no tokens
+    /// to retry, and the enclosing copy puts its tokens back after. The enclosing copy asks for a
+    /// pass after a commit, whose retry copies it once the nested copy is no longer pending. Here
+    /// a read holds the nested store, and the nested copy is marked running, as another thread's
+    /// copy would be; it then ends without retrying the enclosing copy.
+    #[test]
+    fn an_enclosing_copy_held_by_a_nested_copy_asks_for_a_pass() {
+        let Nest {
+            committer,
+            recorder,
+            outer,
+            nested,
+            outer_head,
+            nested_head,
+            ..
+        } = Nest::new();
+        assert!(!committer.pass_scheduled());
+        let reading = nested.read();
+        nested_head.last().copying = true;
+        let borrow = outer.write();
+        let token = *current().last().expect("a borrow runs as an operation");
+        drop(borrow);
+        assert!(
+            outer_head.deferred(),
+            "the enclosing copy waits for the running nested copy"
+        );
+        assert!(
+            committer.pass_scheduled(),
+            "a copy held back by a nested copy asks for a pass"
+        );
+        nested_head.last().copying = false;
+        let forwarder = forwarder_over(&recorder, vec![outer_head.clone()]);
+        assert!(!forwarder.pass(), "the pass leaves no copy deferred");
+        assert!(!outer_head.deferred(), "the pass's retry copies the group");
+        committer.flush();
+        assert!(recorder.covered(token));
+        drop(reading);
+    }
+
+    /// A pass whose retry finds an enclosing copy held back by a nested copy asks for another
+    /// pass, which runs after `PASS_AGAIN` rather than at once: while the nested copy stays
+    /// pending, a commit thread runs a bounded number of passes, not a pass after every pass.
+    #[test]
+    fn a_pass_held_back_by_a_nested_copy_runs_again_after_an_interval() {
+        let Nest {
+            committer,
+            recorder,
+            outer,
+            nested,
+            outer_head,
+            nested_head,
+            nested_handle,
+            nested_value,
+            ..
+        } = Nest::new();
+        let forwarder = forwarder_over(&recorder, vec![outer_head.clone(), nested_head.clone()]);
+        let passes = Arc::new(AtomicU64::new(0));
+        let counted = passes.clone();
+        committer.after_commit(Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            forwarder.pass()
+        }));
+        // An operation in flight on the nested member keeps the nested copy pending.
+        let nested_member = nested_handle.base().capture.get().cloned().unwrap();
+        nested_value.fetch_add(1, Ordering::SeqCst);
+        nested_member.touch();
+        let in_flight = nested_member.operations();
+        drop(nested.write());
+        drop(outer.write());
+        assert!(outer_head.deferred() && nested_head.deferred());
+        let window = std::time::Duration::from_millis(300);
+        std::thread::sleep(window);
+        let run = passes.load(Ordering::SeqCst);
+        assert!(run > 0, "a copy held back by a nested copy asks for a pass");
+        assert!(
+            run <= 60,
+            "a pass runs again after an interval, not at once: {run} passes in {window:?}"
+        );
+        drop(in_flight);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (outer_head.deferred() || nested_head.deferred())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            !outer_head.deferred() && !nested_head.deferred(),
+            "the passes copy both groups once the member's operation ends"
+        );
     }
 
     /// A store dropped while an operation on a member is in flight cannot copy its group, so the

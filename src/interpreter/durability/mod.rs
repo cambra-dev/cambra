@@ -4,11 +4,12 @@
 //!
 //! A [`CheckpointCommitter`] writes to a [`committer::CheckpointStorage`] through threads of its
 //! own: a write queues its batch in its file's lane and returns, and a thread commits the batches
-//! queued in a lane since its last commit in one commit. Each store's group, each breaker in no
-//! group, and each root writes to a file of its own ([`records::CheckpointFile`]), and threads
-//! commit different files at the same time. The storage on disk is a [`redb_storage::RedbStorage`],
-//! a directory of redb files that each keep the latest record of each of their keys and make each
-//! commit one durable write transaction.
+//! queued in a lane since its last commit in one commit. A store that no other store encloses, each
+//! breaker in no group, and each root write to a file of their own ([`records::CheckpointFile`]).
+//! The groups of the stores one store encloses write to that store's file. Threads commit
+//! different files at the same time. The storage on disk is a
+//! [`redb_storage::RedbStorage`], a directory of redb files that each keep the latest record of
+//! each of their keys and make each commit one durable write transaction.
 //!
 //! A run is durable when it starts through [`DurableRun::start`]. The start restores the graph from
 //! the storage's records and installs a [`ReleaseGate`] on each data holder ([`visit_holders`]).
@@ -175,9 +176,11 @@
 //! - No record holds a release that a non-breaker decides from state it built on a pull. Where no
 //!   breaker's or root's release covers it, a recovered holder keeps the region until a later
 //!   release does: for a `Converse`, its first release after a pull that reads the region.
-//! - A store's drop copies its group without waiting for a member's operations. Where one is in
-//!   flight at that moment, the tokens waiting on the group stay uncovered, and a gate holding a
-//!   release that rests on one holds it for good.
+//! - A store's drop copies its group without waiting for a member's operations or for a nested
+//!   group's pending copy. Where either holds the copy back at that moment, the tokens waiting on
+//!   the group stay uncovered, and a gate holding a release that rests on one holds it for good. A
+//!   nested store drops only with the graph that holds its enclosing store, so no enclosing copy
+//!   waits on a dropped nested store while the run lives.
 //! - A whole-state breaker rewrites its one part at every copy after something touched it, and a
 //!   group member that another producer owns is copied at every copy of its group. A touch does not
 //!   mean a change: every operation's begin touches its breaker, and any use of the store's borrow
@@ -603,8 +606,9 @@ impl DurableRun {
         // had issued and its state at the start, which recovery needs no record of.
         let recorder = Arc::new(capture::Recorder::new(committer.clone()));
         let mut captures = Vec::new();
-        // Each store's capture, by the store's address, which its members join.
-        let mut heads: Vec<(usize, Arc<Capture>)> = Vec::new();
+        // Each store's capture, by the store's address, which its members join, and the addresses
+        // of the stores some path reaches beneath it.
+        let mut heads: Vec<(usize, Arc<Capture>, HashSet<usize>)> = Vec::new();
         let grouped = walk_roots_grouped(roots, &mut |breaker, group| {
             let at = captures.len();
             let capture = Capture::breaker(
@@ -616,16 +620,34 @@ impl DurableRun {
             );
             match group {
                 Group::None => {}
-                Group::Head(store) => {
+                Group::Head {
+                    store,
+                    enclosing,
+                    beneath,
+                } => {
                     store.join_durable_run();
-                    capture.join(store, None);
-                    heads.push((store_address(store), capture.clone()));
+                    match enclosing.first() {
+                        None => capture.join(store, None),
+                        Some(outermost) => capture.join_nested(
+                            store,
+                            &heads
+                                .iter()
+                                .find(|(at, _, _)| at == outermost)
+                                .expect("a walk reaches a store before the stores it encloses")
+                                .1,
+                        ),
+                    }
+                    heads.push((
+                        store_address(store),
+                        capture.clone(),
+                        beneath.cloned().unwrap_or_default(),
+                    ));
                 }
                 Group::Member(store) => {
                     let head = heads
                         .iter()
-                        .find(|(at, _)| *at == store_address(store))
-                        .map(|(_, head)| head.clone())
+                        .find(|(at, _, _)| *at == store_address(store))
+                        .map(|(_, head, _)| head.clone())
                         .expect("a walk reaches a store before the breakers beneath it");
                     capture.join(store, Some(head));
                 }
@@ -638,6 +660,40 @@ impl DurableRun {
             captures.push(capture);
         });
         assert!(grouped, "{complete}");
+        // A group's batch follows the batches of the groups its record rests on only where they
+        // share a file and its copy waits for theirs (`Operation::end_group`). Its record rests on
+        // the answer of every store some path reaches beneath it, whether or not that store's
+        // group is enclosed on every path, so the copy waits for each of them that shares its
+        // file (`Capture::enclose`).
+        let reads = |above: &(usize, Arc<Capture>, HashSet<usize>),
+                     below: &(usize, Arc<Capture>, HashSet<usize>)| {
+            above.2.contains(&below.0)
+        };
+        // A store's depth is how many stores read it beneath them. A store that reads another
+        // beneath it is shallower than it, so ordering by depth puts the outermost first.
+        let depth = |of: &(usize, Arc<Capture>, HashSet<usize>)| {
+            heads.iter().filter(|above| reads(above, of)).count()
+        };
+        for head in &heads {
+            let mut nested: Vec<&(usize, Arc<Capture>, HashSet<usize>)> =
+                heads.iter().filter(|below| reads(head, below)).collect();
+            nested.sort_by_key(|below| depth(below));
+            let mut enclosing: Vec<&(usize, Arc<Capture>, HashSet<usize>)> =
+                heads.iter().filter(|above| reads(above, head)).collect();
+            enclosing.sort_by_key(|above| std::cmp::Reverse(depth(above)));
+            if !nested.is_empty() || !enclosing.is_empty() {
+                head.1.enclose(
+                    nested
+                        .into_iter()
+                        .map(|(_, nested, _)| nested.clone())
+                        .collect(),
+                    enclosing
+                        .into_iter()
+                        .map(|(_, above, _)| Arc::downgrade(above))
+                        .collect(),
+                );
+            }
+        }
         assert_eq!(
             captures.len(),
             identities.len(),
@@ -957,7 +1013,9 @@ fn walk(
         return true;
     }
     if let Some(read) = producer.store_read() {
-        if !pass.reach(store_address(&read.store), stores) {
+        let address = store_address(&read.store);
+        pass.edge_to(address, true);
+        if !pass.reach(address, stores) {
             return true;
         }
         // A walk takes the store's read lock, so it reads beside the store's readers. The read's
@@ -968,22 +1026,38 @@ fn walk(
         };
         let mut within: Vec<&StoreCell> = stores.to_vec();
         within.push(&read.store);
-        return walk(store.untouched(), &within, true, pass);
+        pass.enter(address);
+        let complete = walk(store.untouched(), &within, true, pass);
+        pass.leave();
+        return complete;
     }
     if let Some(handle) = producer.shared_breaker() {
         return walk(&**handle, stores, head, pass);
     }
     let address = address_of(producer);
+    pass.edge_to(address, false);
     if !pass.reach(address, stores) {
         return true;
     }
     if let Pass::Visit {
-        enclosing, visit, ..
+        enclosing,
+        beneath,
+        visit,
+        ..
     } = pass
         && let Some(breaker) = producer.as_breaking()
     {
+        let enclosing: Option<&HashMap<usize, Vec<usize>>> = *enclosing;
         let group = match (head, enclosing) {
-            (true, _) => Group::Head(stores.last().expect("a store's head is beneath it")),
+            (true, _) => {
+                let store = stores.last().expect("a store's head is beneath it");
+                Group::Head {
+                    store,
+                    enclosing: enclosing
+                        .map_or(&[][..], |enclosing| &enclosing[&store_address(store)]),
+                    beneath: beneath.and_then(|beneath| beneath.get(&store_address(store))),
+                }
+            }
             (false, None) => Group::None,
             (false, Some(enclosing)) => match enclosing[&address].last() {
                 None => Group::None,
@@ -997,11 +1071,57 @@ fn walk(
         };
         visit(breaker, group);
     }
+    pass.enter(address);
     let mut complete = true;
     complete &= producer.try_visit_input_producers(&mut |_, input| {
         complete = complete && walk(input, stores, false, pass);
     });
+    pass.leave();
     complete
+}
+
+/// The edges between the producers and stores a [`walk`] reaches, by address, which
+/// [`Pass::Enclosing`] gathers to find every store some path reaches beneath each store.
+#[derive(Default)]
+struct Reaches {
+    /// Each producer's or store's inputs, by address, from every reach of it, including a reach
+    /// the walk does not go on beneath.
+    edges: HashMap<usize, HashSet<usize>>,
+    /// The addresses of the stores.
+    stores: HashSet<usize>,
+    /// The producers and stores the walk is beneath now, innermost last.
+    path: Vec<usize>,
+}
+
+impl Reaches {
+    /// Per store, every other store that some path reaches beneath it.
+    fn beneath_stores(&self) -> HashMap<usize, HashSet<usize>> {
+        self.stores
+            .iter()
+            .map(|&store| {
+                let mut seen: HashSet<usize> = HashSet::new();
+                let mut next: Vec<usize> = self
+                    .edges
+                    .get(&store)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                while let Some(at) = next.pop() {
+                    if seen.insert(at) {
+                        next.extend(self.edges.get(&at).into_iter().flatten().copied());
+                    }
+                }
+                let beneath: HashSet<usize> = seen.intersection(&self.stores).copied().collect();
+                debug_assert!(
+                    !beneath.contains(&store),
+                    "no store reads beneath itself: a store in its own nested set never writes \
+                     its copy"
+                );
+                (store, beneath)
+            })
+            .collect()
+    }
 }
 
 /// What a [`walk`] does at each producer and store it reaches.
@@ -1012,22 +1132,58 @@ enum Pass<'p> {
     /// is beneath the nested loop's store on one path and not on another, so it joins the loop's
     /// group. A producer reached again with fewer enclosing stores is walked again, so the
     /// producers beneath it lose those stores too.
-    Enclosing(&'p mut HashMap<usize, Vec<usize>>),
+    ///
+    /// It also gathers the edges between every producer and store it reaches ([`Reaches`]), from
+    /// which [`walk_roots_grouped`] finds every store that some path reaches beneath each store.
+    /// A producer reached again is not walked again, so the edges beneath it come from its first
+    /// reach.
+    Enclosing {
+        enclosing: &'p mut HashMap<usize, Vec<usize>>,
+        reaches: &'p mut Reaches,
+    },
     /// Call `visit` on each breaker once, in the group of the innermost store that `enclosing`
     /// names for it. Without `enclosing`, every breaker but a store is in [`Group::None`].
     Visit {
         enclosing: Option<&'p HashMap<usize, Vec<usize>>>,
+        beneath: Option<&'p HashMap<usize, HashSet<usize>>>,
         seen: &'p mut HashSet<usize>,
         visit: &'p mut dyn FnMut(&dyn BreakingProducer, Group<'_>),
     },
 }
 
 impl Pass<'_> {
+    /// Record, in [`Pass::Enclosing`], that the producer or store the walk is beneath reaches the
+    /// one at `address`.
+    fn edge_to(&mut self, address: usize, store: bool) {
+        if let Pass::Enclosing { reaches, .. } = self {
+            if store {
+                reaches.stores.insert(address);
+            }
+            if let Some(&from) = reaches.path.last() {
+                reaches.edges.entry(from).or_default().insert(address);
+            }
+        }
+    }
+
+    /// Enter the producer or store at `address`, in [`Pass::Enclosing`].
+    fn enter(&mut self, address: usize) {
+        if let Pass::Enclosing { reaches, .. } = self {
+            reaches.path.push(address);
+        }
+    }
+
+    /// Leave the producer or store [`enter`](Self::enter) entered last.
+    fn leave(&mut self) {
+        if let Pass::Enclosing { reaches, .. } = self {
+            reaches.path.pop();
+        }
+    }
+
     /// Record a reach of the producer or store at `address` beneath `stores`. Answers whether the
     /// walk goes on beneath it.
     fn reach(&mut self, address: usize, stores: &[&StoreCell]) -> bool {
         match self {
-            Pass::Enclosing(enclosing) => {
+            Pass::Enclosing { enclosing, .. } => {
                 let path: Vec<usize> = stores.iter().map(|store| store_address(store)).collect();
                 match enclosing.get_mut(&address) {
                     None => {
@@ -1050,8 +1206,17 @@ impl Pass<'_> {
 enum Group<'a> {
     /// Beneath no store.
     None,
-    /// The store itself.
-    Head(&'a StoreCell),
+    /// The store itself, and the addresses of the stores that enclose every path to it, outermost
+    /// first ([`Pass::Enclosing`]). Its group's records are in the file of the outermost of them,
+    /// or in the store's own where none does (`capture::Capture::file`).
+    ///
+    /// `beneath` names every store that some path reaches beneath it, `None` where none does. A
+    /// store's copy waits for the pending copies of those of them that share its file.
+    Head {
+        store: &'a StoreCell,
+        enclosing: &'a [usize],
+        beneath: Option<&'a HashSet<usize>>,
+    },
     /// Beneath the store, above the next one.
     Member(&'a StoreCell),
 }
@@ -1165,6 +1330,7 @@ fn walk_roots(roots: &[ProducerSlot], visit: &mut dyn FnMut(&dyn BreakingProduce
         roots,
         &mut Pass::Visit {
             enclosing: None,
+            beneath: None,
             seen: &mut seen,
             visit: &mut visit,
         },
@@ -1178,14 +1344,23 @@ fn walk_roots_grouped(
     visit: &mut dyn FnMut(&dyn BreakingProducer, Group<'_>),
 ) -> bool {
     let mut enclosing = HashMap::new();
-    if !walk_all(roots, &mut Pass::Enclosing(&mut enclosing)) {
+    let mut reaches = Reaches::default();
+    if !walk_all(
+        roots,
+        &mut Pass::Enclosing {
+            enclosing: &mut enclosing,
+            reaches: &mut reaches,
+        },
+    ) {
         return false;
     }
+    let beneath = reaches.beneath_stores();
     let mut seen = HashSet::new();
     walk_all(
         roots,
         &mut Pass::Visit {
             enclosing: Some(&enclosing),
+            beneath: Some(&beneath),
             seen: &mut seen,
             visit,
         },
@@ -1702,7 +1877,7 @@ mod tests {
                 };
                 let place = match group {
                     super::Group::None => None,
-                    super::Group::Head(store) => Some((index(store), true)),
+                    super::Group::Head { store, .. } => Some((index(store), true)),
                     super::Group::Member(store) => Some((index(store), false)),
                 };
                 let name = breaker.name();
@@ -1777,6 +1952,93 @@ mod tests {
                     .all(|(_, place)| *place == Some((1, false))),
             "the breakers beneath the inner store join the inner group: {groups:?}"
         );
+    }
+
+    /// The groups of the stores that the outermost store encloses write to that store's file, so
+    /// a crash keeps a prefix of their batches, in the order written. That holds for a loop inside
+    /// a loop inside a loop, and for two loops side by side inside one loop. A breaker that no
+    /// store encloses writes to a file of its own.
+    #[rstest_log::rstest]
+    #[case::three_levels(indoc::indoc! {"
+        total := 0
+        for a in [1, 2]:
+            for b in [1, 2, 3]:
+                for c in [1, 2]:
+                    total += a * b * c
+        total
+    "})]
+    #[case::two_loops_in_one_loop(indoc::indoc! {"
+        total := 0
+        for a in [1, 2]:
+            for b in [1, 2, 3]:
+                total += a * b
+            for c in [1, 2]:
+                total += a * c
+        total
+    "})]
+    fn the_groups_a_store_encloses_write_to_its_file(#[case] source: &str) {
+        let (_ctx, root) = compiled_root(source);
+        let places = groups(&root);
+        let _durable_run = DurableRun::start(
+            Arc::new(CheckpointCommitter::in_memory()),
+            0,
+            std::slice::from_ref(&root),
+        )
+        .expect("a committer over empty storage opens");
+        let mut files = Vec::new();
+        assert!(super::walk_roots(
+            std::slice::from_ref(&root),
+            &mut |breaker| {
+                files.push(
+                    breaker
+                        .base()
+                        .capture
+                        .get()
+                        .expect("a durable run captures every breaker")
+                        .file_for_test(),
+                );
+            }
+        ));
+        assert_eq!(files.len(), places.len(), "{places:?}");
+        let outer = places
+            .iter()
+            .position(|(_, place)| *place == Some((0, true)))
+            .expect("the outer loop's store");
+        let outer_file = super::records::CheckpointFile::Group(outer);
+        assert_eq!(
+            places
+                .iter()
+                .filter(|(_, place)| matches!(place, Some((_, true))))
+                .count(),
+            3,
+            "three loops have three stores: {places:?}"
+        );
+        for ((name, place), file) in places.iter().zip(&files) {
+            if place.is_some() {
+                assert_eq!(*file, outer_file, "{name} in a store's group: {places:?}");
+            } else {
+                assert_ne!(*file, outer_file, "{name} outside every store: {places:?}");
+            }
+        }
+    }
+
+    /// A loop whose body reads a sibling loop's answer does not compile, so no store of a program
+    /// that compiles is read beneath a store that does not enclose it on every path
+    /// (`docs/durability.md`, "The committer and the storage"). The test fails once such a program
+    /// compiles, and the claim in that section needs a crash test then.
+    #[test]
+    #[should_panic(expected = "letrec recognition: unhandled history read")]
+    fn a_loop_reading_a_sibling_loops_answer_does_not_compile() {
+        compiled_root(indoc::indoc! {"
+            total := 0
+            for x in [1, 2, 3]:
+                inner := 0
+                for y in [1, 2, 3]:
+                    inner += x + y
+                for z in [1, 2]:
+                    total += inner * z
+            total
+        "});
     }
 
     /// The cell of the first store beneath `producer`, in walk order.

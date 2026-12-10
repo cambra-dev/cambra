@@ -369,6 +369,30 @@ impl CheckpointCommitter {
         );
     }
 
+    /// Have a commit thread run the after-commit pass after [`PASS_AGAIN`], commit or not. A
+    /// store's group copy that waits for a nested group's copy asks for it
+    /// (`capture::Operation::end_group`): the nested copy can end without a batch to commit, and
+    /// its retry of the waiting copy can find the store still borrowed.
+    ///
+    /// A pass that is running now is not run again at once: the pass's own retries end copies
+    /// that ask for a pass, so an immediate rerun would walk the graph without pause while a
+    /// nested copy stays pending. The scheduled pass runs once the running one has finished.
+    pub(crate) fn pass_again(&self) {
+        let mut queue = self.state.queue();
+        let at = Instant::now() + PASS_AGAIN;
+        if queue.again_at.is_none_or(|again| again > at) {
+            queue.again_at = Some(at);
+        }
+        drop(queue);
+        self.state.queued.notify_all();
+    }
+
+    /// Whether a pass is scheduled to run again ([`pass_again`](Self::pass_again)).
+    #[cfg(test)]
+    pub(crate) fn pass_scheduled(&self) -> bool {
+        self.state.queue().again_at.is_some()
+    }
+
     /// Whether a commit or an after-commit pass can still pass a release on (`Queue::settling`):
     /// a run that is otherwise quiescent waits for it. The run has nothing to do until then, so
     /// the threads commit every lane's queued batches at once rather than after
@@ -484,28 +508,79 @@ impl CheckpointCommitter {
     /// are one commit. A commit the storage refuses drops them.
     #[cfg(test)]
     pub(crate) fn flush_first(&self, count: usize) {
-        let taken = {
-            let mut queue = self.quiet();
-            if queue.refusal().is_some() || count == 0 {
-                return;
-            }
+        self.flush_prefixes(|queue| {
             let mut seqs: Vec<u64> = queue
                 .lanes
                 .values()
                 .flat_map(|lane| lane.batches.iter().map(|(written, _)| written.seq))
                 .collect();
-            if seqs.is_empty() {
-                return;
+            if seqs.is_empty() || count == 0 {
+                return vec![0; queue.lanes.len()];
             }
             seqs.sort_unstable();
             let through = seqs[count.min(seqs.len()) - 1];
+            queue
+                .lanes
+                .values()
+                .map(|lane| {
+                    lane.batches
+                        .iter()
+                        .take_while(|(written, _)| written.seq <= through)
+                        .count()
+                })
+                .collect()
+        });
+    }
+
+    /// How many files hold batches queued and not committed.
+    #[cfg(test)]
+    pub(crate) fn queued_files(&self) -> usize {
+        self.quiet()
+            .lanes
+            .values()
+            .filter(|lane| !lane.batches.is_empty())
+            .count()
+    }
+
+    /// Commit every batch queued and not committed except those of one file, the `skipped`-th of
+    /// the files that hold queued batches ([`queued_files`](Self::queued_files)), as a crash that
+    /// stops the commit threads with that file's commit not yet durable does. Each file keeps a
+    /// prefix of its own batches, so a crash can keep one file further than another.
+    #[cfg(test)]
+    pub(crate) fn flush_all_but(&self, skipped: usize) {
+        self.flush_prefixes(|queue| {
+            let mut at = 0;
+            queue
+                .lanes
+                .values()
+                .map(|lane| {
+                    if lane.batches.is_empty() {
+                        return 0;
+                    }
+                    at += 1;
+                    if at - 1 == skipped {
+                        0
+                    } else {
+                        lane.batches.len()
+                    }
+                })
+                .collect()
+        });
+    }
+
+    /// Commit, of each lane in file order, the first as many queued batches as `prefixes` answers
+    /// for it, each file's in one commit. A commit the storage refuses drops them.
+    #[cfg(test)]
+    fn flush_prefixes(&self, prefixes: impl FnOnce(&Queue) -> Vec<usize>) {
+        let taken = {
+            let mut queue = self.quiet();
+            if queue.refusal().is_some() {
+                return;
+            }
+            let counts = prefixes(&queue);
+            debug_assert_eq!(counts.len(), queue.lanes.len(), "a prefix per lane");
             let mut taken = Vec::new();
-            for (file, lane) in &mut queue.lanes {
-                let count = lane
-                    .batches
-                    .iter()
-                    .take_while(|(written, _)| written.seq <= through)
-                    .count();
+            for ((file, lane), count) in queue.lanes.iter_mut().zip(counts) {
                 if count > 0 {
                     taken.push((*file, lane.batches.drain(..count).collect::<Vec<_>>()));
                     lane.committing = true;

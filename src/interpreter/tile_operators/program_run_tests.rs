@@ -4144,11 +4144,11 @@ fn recovers_at_crash_points(run: &Run<'_>, every: bool) {
             else {
                 return false;
             };
-            uncommitted = uncommitted.max(pending);
-            for kept in 1..pending {
+            uncommitted = uncommitted.max(pending.batches);
+            for kept in 1..pending.batches {
                 let crash = Crash {
                     after: step,
-                    kept: Some(kept),
+                    kept: Some(Kept::First(kept)),
                 };
                 let reached = recovers(run, Durable::memory(lag), Some(crash)).is_some();
                 assert!(
@@ -4183,6 +4183,99 @@ fn recovers_at_crash_points(run: &Run<'_>, every: bool) {
             crashed > 0,
             "a run over redb storage takes a step: {source}"
         );
+    }
+}
+
+/// A crash keeps a prefix of each file's batches, in the order written, and each file commits on
+/// its own. The groups of the stores one store encloses write to that store's file. So a crash
+/// that keeps every file's queued batches but one file's keeps a nested loop's record of a row
+/// wherever it keeps the enclosing loop's, and the recovered run answers as one run. At four
+/// workers the rerun can queue other files than the run that counted them, so the file kept
+/// behind is sampled.
+#[rstest_log::rstest]
+#[case::a_nested_loop(indoc! {"
+    total := 0
+    for x in source1():
+        for y in [1, 2]:
+            total += x * y
+    total
+"}, "45")]
+#[case::a_nested_accumulator(indoc! {"
+    total := 0
+    for x in source1():
+        inner := 0
+        for y in [1, 2, 3]:
+            inner += x + y
+        total += inner * x
+    total
+"}, "255")]
+#[case::three_nested_loops(indoc! {"
+    total := 0
+    for x in source1():
+        for y in [1, 2, 3]:
+            for z in [1, 2]:
+                total += x * y * z
+    total
+"}, "270")]
+#[case::two_nested_loops_in_one_loop(indoc! {"
+    total := 0
+    for x in source1():
+        for y in [1, 2]:
+            total += x * y
+        for z in [1, 2, 3]:
+            total += x * z
+    total
+"}, "135")]
+#[case::a_nested_loop_over_the_source(indoc! {"
+    total := 0
+    for x in source1():
+        for y in source1():
+            total += x * y
+    total
+"}, "225")]
+#[case::a_transaction(indoc! {"
+    pool: Mut(Int, Txn) := 100
+    for x in source1():
+        with begin():
+            pool := pool - x
+    await_final(pool)
+"}, "85")]
+fn a_crash_that_keeps_one_file_behind_the_others_recovers(
+    #[case] source: &str,
+    #[case] expected: Answer,
+    #[values((1, false, 1), (1, true, 4), (usize::MAX, true, 1), (usize::MAX, false, 4))]
+    configuration: (usize, bool, usize),
+) {
+    let (rows, retains, workers) = configuration;
+    let run = Run {
+        source,
+        expected: &expected,
+        rows,
+        retains,
+        workers,
+    };
+    for lag in [1, LAG] {
+        at_crash_points(every_crash_point(), |step| {
+            let Some(pending) = recovers(&run, Durable::memory(lag), Some(Crash::after(step)))
+            else {
+                return false;
+            };
+            if pending.files > 1 {
+                for file in 0..pending.files {
+                    let crash = Crash {
+                        after: step,
+                        kept: Some(Kept::AllBut(file)),
+                    };
+                    let reached = recovers(&run, Durable::memory(lag), Some(crash)).is_some();
+                    assert!(
+                        reached || workers > 1,
+                        "a run that reached a crash point reaches it again: {source}, {rows} rows, \
+                         retains {retains}"
+                    );
+                }
+            }
+            true
+        });
     }
 }
 
@@ -4405,13 +4498,31 @@ const RUNS_TO_END: usize = 64;
 const LAG: usize = 3;
 
 /// Where a process crashes: after the crash point `after`, with the batches made durable at earlier
-/// crash points kept. Where `kept` is set, the committer keeps only the first `kept` batches that
-/// are not durable yet at the crash; otherwise it makes them durable at the crash as `lag` says
+/// crash points kept. Where `kept` is set, the committer keeps only those of the batches not durable
+/// yet at the crash that it names; otherwise it makes them durable at the crash as `lag` says
 /// ([`Persisting`]).
 #[derive(Clone, Copy, Debug)]
 struct Crash {
     after: usize,
-    kept: Option<usize>,
+    kept: Option<Kept>,
+}
+
+/// Which of the batches not durable yet a crash keeps.
+#[derive(Clone, Copy, Debug)]
+enum Kept {
+    /// The first this many, in the order written
+    /// ([`CheckpointCommitter::flush_first`](crate::interpreter::durability::CheckpointCommitter::flush_first)).
+    First(usize),
+    /// Every file's but those of the file at this index among the files that hold some
+    /// ([`CheckpointCommitter::flush_all_but`](crate::interpreter::durability::CheckpointCommitter::flush_all_but)).
+    AllBut(usize),
+}
+
+/// How many batches, and of how many files, were not durable yet at a crash.
+#[derive(Clone, Copy, Default)]
+struct Pending {
+    batches: usize,
+    files: usize,
 }
 
 impl Crash {
@@ -4521,15 +4632,21 @@ impl TestCommitter {
         }
     }
 
-    /// Keep the first `kept` batches not durable yet, as a committer that stops partway through
-    /// making them durable does.
-    fn flush_first(&self, kept: usize) {
-        self.committer.flush_first(kept);
+    /// Keep what `kept` names of the batches not durable yet, as a committer that stops partway
+    /// through making them durable does.
+    fn flush_kept(&self, kept: Kept) {
+        match kept {
+            Kept::First(count) => self.committer.flush_first(count),
+            Kept::AllBut(file) => self.committer.flush_all_but(file),
+        }
     }
 
-    /// How many batches are not durable yet.
-    fn uncommitted(&self) -> usize {
-        self.committer.uncommitted()
+    /// How many batches, and of how many files, are not durable yet.
+    fn uncommitted(&self) -> Pending {
+        Pending {
+            batches: self.committer.uncommitted(),
+            files: self.committer.queued_files(),
+        }
     }
 
     /// The committer a crash leaves now, for a process recovered over it: a committer over what the
@@ -4566,8 +4683,9 @@ struct Persisting {
     /// The crash points passed so far.
     steps: usize,
     crash: Option<Crash>,
-    /// How many batches were not durable yet at the crash point, before it made any durable.
-    pending_at_crash: Option<usize>,
+    /// How many batches, and of how many files, were not durable yet at the crash point, before it
+    /// made any durable.
+    pending_at_crash: Option<Pending>,
     /// The committer the crash left, taken at the crash point.
     crashed: Option<TestCommitter>,
     /// Set at the crash point, which cuts off the sends of this process ([`UntilCrash`]).
@@ -4647,7 +4765,7 @@ impl crate::interpreter::dispatcher::RunObserver for Persisting {
             self.pending_at_crash = Some(self.committer.uncommitted());
         }
         match crash.and_then(|crash| crash.kept) {
-            Some(kept) => self.committer.flush_first(kept),
+            Some(kept) => self.committer.flush_kept(kept),
             None => self.committer.at_crash_point(self.steps),
         }
         if crash.is_some() {
@@ -4928,15 +5046,16 @@ fn compiled_over_source1(
 }
 
 /// Run `run`'s source over `two_batches` in a process that stops, recover in another from the
-/// committer it leaves, run what is left, and check the answer. Answers how many batches were not
-/// durable yet at the crash, before the crash made any durable (0 without a crash). Where the run
-/// ends before the crash point `crash` names, it checks that run's answer and answers `None`.
+/// committer it leaves, run what is left, and check the answer. Answers how many batches, and of
+/// how many files, were not durable yet at the crash, before the crash made any durable (none
+/// without a crash). Where the run ends before the crash point `crash` names, it checks that run's
+/// answer and answers `None`.
 ///
 /// With `crash` `None`, the process stops at the first delivery's pause and every write is
 /// durable there. Otherwise it crashes as `crash` says ([`Persisting`]), and the writes not yet
 /// durable are lost. Both runs use `workers` workers. The crash points are the coordinator's
 /// top-level steps, and a crash after step 𝑠 runs the 𝑠 steps before it again.
-fn recovers(run: &Run<'_>, durable: Durable, crash: Option<Crash>) -> Option<usize> {
+fn recovers(run: &Run<'_>, durable: Durable, crash: Option<Crash>) -> Option<Pending> {
     let Run {
         source,
         expected,
