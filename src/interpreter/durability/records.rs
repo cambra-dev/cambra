@@ -19,6 +19,10 @@ pub(crate) type Batch = Vec<(CheckpointKey, Vec<u8>)>;
 pub(crate) enum CheckpointError {
     /// The storage holds the checkpoints of another program text.
     OtherProgram,
+    /// The storage's records do not fit the graph the program compiled to, as the message says: a
+    /// record of another breaker than the graph holds at its position, a record no breaker or root
+    /// of the graph claims, or a record that does not decode.
+    Mismatch(std::sync::Arc<str>),
     /// The committer has stopped: its storage panicked in a commit
     /// ([`CheckpointCommitter`](super::CheckpointCommitter)).
     Stopped,
@@ -35,6 +39,10 @@ impl std::fmt::Display for CheckpointError {
                     "the checkpoint storage holds the checkpoints of another program"
                 )
             }
+            Self::Mismatch(message) => write!(
+                f,
+                "the checkpoint storage's records do not fit this program: {message}"
+            ),
             Self::Stopped => write!(f, "the checkpoint committer stopped"),
             Self::Storage(message) => write!(f, "the checkpoint storage failed: {message}"),
         }
