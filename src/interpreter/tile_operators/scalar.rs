@@ -25,6 +25,8 @@ use crate::{
 pub struct Constant {
     /// The fixed tile emitted on every `get`.
     tile: Tile,
+    /// A fixed collection used as an iteration source participates in the planner's key probes.
+    key_source: bool,
     base: OperatorBase,
 }
 
@@ -95,8 +97,15 @@ impl Constant {
         );
         Self {
             tile,
+            key_source: false,
             base: OperatorBase::new(tiling),
         }
+    }
+
+    /// Expose the collection's keys to a dispatcher probing the input regions of a pipeline.
+    pub(crate) fn into_key_source(mut self) -> Self {
+        self.key_source = true;
+        self
     }
 
     /// The single value, where this constant is a scalar holding one.
@@ -120,16 +129,22 @@ impl TileOperator for Constant {
     fn subscribe(
         self: Arc<Self>,
         _intent_guard: TileGuard,
-        _consumer: Box<dyn Consumer>,
+        consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
+        let base = ProducerBase::new(
+            ConstantProducer::alloc_id(),
+            self.tiling(),
+            self.clone(),
+            cx,
+        );
+        let base = if self.key_source {
+            base.leaf(crate::interpreter::notifications::shared_consumer(consumer))
+        } else {
+            base
+        };
         Box::new(ConstantProducer {
-            base: ProducerBase::new(
-                ConstantProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            ),
+            base,
             operator: self.clone(),
         })
     }

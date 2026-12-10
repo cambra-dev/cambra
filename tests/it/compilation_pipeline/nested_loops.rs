@@ -1749,8 +1749,8 @@ fn a_long_nest_holds_the_same_store_state_at_any_length() {
 
 /// The planned tree of a nest. The inner loop is a `transact under` the `(enclosing,
 /// position)` pair, seeded per enclosing position and read back per enclosing position with
-/// `final_read`. A constant inner source is paired with each enclosing position through
-/// `strength_over`; a source the outer row holds is the row itself (`over .1`).
+/// `final_read`. A closed inner list stands under `const`. A source the outer row holds is the
+/// row itself (`over .1`).
 ///
 /// A writer decision fires each write on its gate, and a gate built from literals folds: the
 /// nests above write unconditionally and plan to a `` `fired `` write alone, with no filter.
@@ -1767,7 +1767,7 @@ fn a_long_nest_holds_the_same_store_state_at_any_length() {
     "#},
     indoc! {r#"
         let s : Int = 0
-        in let __hist : {s: (0..2 ⤇ Int)} = transact (s = 0) { [s]⇒[s] over iterate ≫ [1, 2] do let __hist : ((Int, Int) ⇒ {s: (0..2 ⤇ Int)}) = transact under ((Int, Int), 0..2) (s = .0) { [s]⇒[s] over iterate ▷ const ▷ strength_over ≫ (.1 ≫ [10, 20]) ▷ map do (writes: (s: (.1 ≫ .0, (.1 ≫ .1, .0 ≫ .0 ≫ .1) ▷ zip ≫ mul) ▷ zip ≫ add ≫ variant_wrap(`fired)) ▷ zip) ▷ zip }
+        in let __hist : {s: (0..2 ⤇ Int)} = transact (s = 0) { [s]⇒[s] over iterate ≫ [1, 2] do let __hist : ((Int, Int) ⇒ {s: (0..2 ⤇ Int)}) = transact under ((Int, Int), 0..2) (s = .0) { [s]⇒[s] over [10, 20] ▷ const do (writes: (s: (.1 ≫ .0, (.1 ≫ .1, .0 ≫ .0 ≫ .1) ▷ zip ≫ mul) ▷ zip ≫ add ≫ variant_wrap(`fired)) ▷ zip) ▷ zip }
         in let s : ((Int, Int) ⇒ Int) = __hist ≫ .s ≫ final_read
         in (writes: (s: s ≫ variant_wrap(`fired)) ▷ zip) ▷ zip }
         in let s : Int = __hist.s ▷ final_read
@@ -1815,6 +1815,52 @@ fn a_nest_plans_to_a_transact_under_the_enclosing_pair(#[case] code: &str, #[cas
     )
     .expect("the nest plans");
     assert_eq!(symbolic(&planned), expected.trim_end());
+}
+
+/// A constant source supplies one collection of keys directly to the body product.
+#[test]
+fn a_nested_loop_pairs_its_body_with_the_shared_list_keys() {
+    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    use cambra::interpreter::operator_graph::{EdgeRole, GraphNode};
+    let program = LoadedProgram::test(indoc! {"
+        s := 0
+        for x in [1, 2]:
+            for y in [10, 20]:
+                s += x * y
+        s
+    "});
+    let compiled = compile_program(&mut GlobalContext::default(), &program, Box::new(|| {}))
+        .unwrap_or_render(&program);
+    let operators: std::collections::HashMap<_, _> = compiled
+        .operator_graph
+        .nodes()
+        .iter()
+        .filter_map(|node| match node {
+            GraphNode::Operator {
+                id,
+                kind,
+                tiling,
+                inputs,
+            } => Some((*id, (*kind, tiling, inputs))),
+            GraphNode::Sink { .. } => None,
+        })
+        .collect();
+    let (_, _, uncurry_inputs) = operators
+        .values()
+        .find(|(kind, _, _)| *kind == "Uncurry")
+        .expect("the nested body uncarries its pairs");
+    let (kind, _, pair_inputs) = &operators[&uncurry_inputs[0].subscribed];
+    assert_eq!(*kind, "Product");
+    let keys = pair_inputs
+        .iter()
+        .find(|edge| edge.role == EdgeRole::Named("inner"))
+        .unwrap();
+    assert_eq!(
+        operators[&keys.subscribed].1.levels(),
+        1,
+        "the body pairs with one shared collection"
+    );
 }
 
 /// A constant operand of a write's guard folds the gate away (`const_fold.rs`, `gate_operand`)

@@ -20,6 +20,8 @@
 //! consecutive `(elts[i], elts[i+1])` pair inside an n-ary
 //! [`TypedExprNode::Compose`] and fire on the first matching pair.
 //!
+//! A closed list reconstructed from its own index range has a complete source of its own.
+//! [`try_rebuilt_list`] replaces that whole two-step chain, including its private iteration.
 //! The **Iteration-guarded?** column flags whether a rule is gated on
 //! [`is_iteration`].  A rule is *unguarded* (✓ — always safe) iff it
 //! preserves every sub-expression of the input (and therefore every
@@ -184,6 +186,11 @@ fn simplify_once(expr: &mut Expr, memo: &PredMemo) -> (bool, bool) {
     changed |= slot_changed;
     let (children_changed, children_have_iteration) = recurse_simplify(expr, memo);
     changed |= children_changed;
+    // A literal supplies every key of its own index range. Replacing the iteration
+    // that reconstructs it removes that marker, so the parent sees a marker-free value.
+    if children_have_iteration && ruled("simplify.rebuilt_list", expr, try_rebuilt_list) {
+        return (true, false);
+    }
     let contains_iteration = children_have_iteration || is_iteration(expr);
     changed |= apply_simplification_rules(expr, contains_iteration);
     (changed, contains_iteration)
@@ -1189,6 +1196,65 @@ fn builtin_preserves_domain(builtin: &Builtin) -> bool {
 /// Whether `expr` holds an `iterate` source anywhere inside it.
 fn holds_iteration(expr: &Expr) -> bool {
     is_iteration(expr) || expr.any_child(holds_iteration)
+}
+
+/// A strength pairing every list index with the enclosing row, followed by a map
+/// looking up that index in the list, produces the same list at every row.
+fn try_rebuilt_list(expr: &mut Expr) -> bool {
+    let Some((strength, map)) = as_compose(expr) else {
+        return false;
+    };
+    let TypedExprNode::Apply {
+        argument: family,
+        function,
+    } = &strength.node
+    else {
+        return false;
+    };
+    if !is_builtin(function, Builtin::StrengthOver(1)) {
+        return false;
+    }
+    let Some(keys) = as_const(family) else {
+        return false;
+    };
+    let TypedExprNode::Apply {
+        argument: predicate,
+        function,
+    } = &keys.node
+    else {
+        return false;
+    };
+    if !is_builtin(function, Builtin::Iterate)
+        || !crate::ccl::ccl_utils::is_trivially_true_predicate(predicate)
+    {
+        return false;
+    }
+    let TypedExprNode::Apply {
+        argument: body,
+        function,
+    } = &map.node
+    else {
+        return false;
+    };
+    let Some((key, list)) = as_compose(body) else {
+        return false;
+    };
+    let TypedExprNode::List(elements) = &list.node else {
+        return false;
+    };
+    let domain = Type::index_range(elements.len());
+    if !is_builtin(function, Builtin::Map)
+        || !is_proj_idx(key, 1)
+        || keys.ty.domain().as_ref() != Some(&domain)
+        || list.ty.domain().as_ref() != Some(&domain)
+        || !crate::ccl::ccl_utils::free_names(list).is_empty()
+        || holds_iteration(list)
+    {
+        return false;
+    }
+    let list = list.clone_preserving_ids();
+    *expr = apply_primitive(list, Builtin::Const, expr.ty.clone());
+    true
 }
 
 /// Map-domain of an iteration: `(iterate ≫ h) ▷ map_domain  ⟹  iterate`.
@@ -2847,6 +2913,38 @@ mod tests {
             guarded,
             "const-reduce must not drop the iterate source"
         );
+    }
+
+    #[rstest::rstest]
+    #[case::filtered(2, false)]
+    #[case::short_range(1, true)]
+    fn a_list_lookup_on_fewer_indices_keeps_its_iteration(#[case] width: usize, #[case] all: bool) {
+        let domain = Type::index_range(width);
+        let predicate = typed_const(
+            Expr::lit(Lit::Bool(all)).with_ty(Type::Base(BaseType::Bool)),
+            domain,
+        );
+        let keys = make_iterate(predicate);
+        let indices = keys.ty.domain().unwrap();
+        let strength = strength_over(typed_const(keys, int_ty()), &FunKind::Compute);
+        let list = Expr::list(vec![Expr::lit(Lit::Int(7)), Expr::lit(Lit::Int(8))])
+            .with_ty(Type::data_fun(Type::index_range(2), int_ty()));
+        let pair = Type::Tuple(vec![int_ty(), indices.clone()]);
+        let lookup = typed_compose2(
+            Expr::proj_index(1).with_ty(fun_ty(pair, indices.clone())),
+            list,
+        );
+        let map = apply_primitive(
+            lookup,
+            Builtin::Map,
+            fun_ty(
+                strength.ty.codomain().unwrap(),
+                Type::data_fun(indices, int_ty()),
+            ),
+        );
+        let chain = typed_compose2(strength, map);
+        let before = crate::ccl::symbolic::symbolic(&chain);
+        assert_eq!(crate::ccl::symbolic::symbolic(&simplify(chain)), before);
     }
 
     // ---- `try_map_domain_of_iteration` ------------------------------------------------

@@ -237,7 +237,8 @@ pub(super) enum PlanningPhase {
     /// [`join::try_hash_join_rewrite`] emits through [`replace_tuple_project_with_id`].
     /// `simplify` is marker-aware: its structural-discard rules do not drop or move an
     /// `Apply(_, Iterate)` or `Apply(_, Restrict)` marker, so only the cleanups and the
-    /// reduction of a marker-free subtree fire here.
+    /// reduction of a marker-free subtree fire here. A closed list rebuilt from its own
+    /// index range replaces its private iteration with the literal collection.
     Cleanup,
 }
 
