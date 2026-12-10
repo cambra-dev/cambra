@@ -640,7 +640,7 @@ fn refused_at_its_source(#[case] code: &str, #[case] needle: &str, #[case] sourc
 }
 
 /// A feed after a block an exception escapes, in the same `try` block or in its `except` clause,
-/// runs on the path the block took: the clause's feed where the block aborted.
+/// runs on the path the block took: the clause's feed where its transaction aborted.
 #[test]
 fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
     check_sink(
@@ -1098,7 +1098,7 @@ fn caught_inside_a_block(#[case] code: &str, #[case] expected: i64) {
 "}, 5)]
 // A block after it in the same `try`, writing the same variable, runs where the first one did
 // not raise: its source is gated on the first block's outcome, which their shared store computes.
-#[case::a_block_after_a_block_that_aborts(indoc! {"
+#[case::a_block_after_one_whose_transaction_aborts(indoc! {"
     for r in [10, 20, 5]:
         try:
             with begin():

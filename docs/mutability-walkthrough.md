@@ -448,7 +448,7 @@ x                                           with begin():
 ```
 
 **Example B** is deliberately the awkward shape rather than the tidy one: *two* writer sites
-on one variable — a loop and a standalone transaction — each replying next to its write, and a
+on one variable — a loop and a standalone block — each replying next to its write, and a
 terminal read at the end. That is what makes the multi-writer merge §3 promised, the
 commit-gated reply placement of §4, and `await_final` all visible in one program.
 
@@ -553,7 +553,7 @@ in for r in [10, 20, 30] do unit;
 Reading it off — exactly the shape §3 predicted, now with two writers:
 
 - **one `__commits` per site**, each over its *own* request domain (`0..3` for the loop,
-  `0..1` for the standalone transaction). `__r ▷ begin` is that site's commit-time oracle.
+  `0..1` for the standalone block). `__r ▷ begin` is that site's commit-time oracle.
 - **`pool` merges both**: `(…) ▷ zip ⊎ (…) ▷ zip`, the union of the two sites' commit
   streams, searched by time. This is §3's "several sites writing one variable merge their
   commit streams before the search" — nothing here is single-writer.
@@ -562,7 +562,7 @@ Reading it off — exactly the shape §3 predicted, now with two writers:
   same position. The `pool ↔ __commits` cycle crosses `get_prev_txn` exactly once, so it is
   well-founded.
 - **each `<<` became a tap on its own site's decision** — `to_out_0` beside `writes` in the loop's
-  decision, `to_out_1` in the standalone transaction's. A denied transaction fires neither, which is
+  decision, `to_out_1` in the standalone block's. A denied transaction fires neither, which is
   placement 1 of §4 in the concrete: a reply is gated on the commit because it *rides* the commit. A
   tap is keyed by the item its transaction ran for, as the site's records are, so a reply answers
   the iteration that fed it.

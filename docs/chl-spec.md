@@ -3884,13 +3884,12 @@ footprints and `await_final` dependencies even when the body makes no assignment
 - **A block's transactional capabilities are its transaction's footprint.** The `ReadTxn(x)` and
   `WriteTxn(x)` of a `with begin():` block's body name the variables its transaction reads and
   writes, which decide the transactions it commits in an order with ([8.5 Ordering and
-  concurrency](#85-ordering-and-concurrency)) and the transactions an `await_final` waits for
-  ([8.6 `await_final`](#86-await_final)). A body holds no `RunTransaction`, so its capabilities are
-  one transaction's, while a function's clause holds those of every transaction it runs. A written
-  clause
-  counts as the body does: a call of a function whose clause states `WriteTxn(x)` writes `x` for
-  these rules whether or not its body does, and one whose clause holds a top writes every variable
-  the top holds.
+  concurrency](#85-ordering-and-concurrency)) and the writers an `await_final` waits for ([8.6
+  `await_final`](#86-await_final)). A body holds no `RunTransaction`, so its capabilities are one
+  transaction's, while a function's clause holds those of every transaction it runs. A written
+  clause counts as the body does: a call of a function whose clause states `WriteTxn(x)` writes `x`
+  for these rules whether or not its body does, and one whose clause holds a top writes every
+  variable the top holds.
 - **A feed with an exported writer belongs to the run.** A public function may append to a
   private feed. No scope's end drops `Append` of that feed. The declaration itself stays private.
 - **A `Mut` or `Feed` parameter's reads and writes are the caller's.** A call passing `&a` to a
@@ -5779,8 +5778,9 @@ Consequences a program may rely on:
   Transactions with no variable in common are **unordered**: nothing in the
   language imposes an order between them, and they interleave
   freely. Two independent `for` loops relate their accumulators the same way.
-- **Commit order is not lexical order.** A transaction's trigger makes it eligible to run. Two
-  `with begin():` blocks do not commit in their written order unless a dependency orders them.
+- **Commit order is not lexical order.** A transaction's trigger makes it eligible to run. The
+  transactions of two `with begin():` blocks do not commit in the blocks' written order unless a
+  dependency orders them.
 - **Commit order is not position order.** The iterations of a loop whose body
   runs a transaction commit in the order the transaction engine decides, which
   need not be the loop source's position order; the loop is ordered only by
@@ -5810,7 +5810,7 @@ Consequences a program may rely on:
 
 `await_final(x)` is a builtin call on a transactional mutable variable
 `x: Mut(V, Txn)`, an expression of type `V`: the mutable variable's **final
-committed value**, once every transaction that writes `x` has finished, or the
+committed value**, once every writer of `x` has finished, or the
 initializer if it was never committed. It is the commit-domain counterpart of
 the trailing induction read (§8.3) and the completion event of the ordering
 model (§8.5) — the one read that waits for a `Txn` mutable variable's
@@ -5830,11 +5830,11 @@ error. That is what makes the completion event well-defined: the await closes
 `x`'s writer set at that point, so "final" names a fixed value. (A `for` loop's
 accumulator gets a terminal read for free because the loop has a lexical end; a
 mutable variable has none, so the barrier is drawn by consuming it.) The rule is
-about `x` alone — a later transaction that does not mention `x` is an
-ordinary one.
+about `x` alone — a later block that does not mention `x` is an
+ordinary transaction.
 
 **Nothing a writer of `x` needs may depend on `await_final(x)`**: the await
-completes only once every transaction writing `x` has finished, so such a dependency
+completes only once every writer of `x` has finished, so such a dependency
 is a cycle. Three positions are rejected — a writer's iteration source, a
 writer's decision body, and a transactional mutable variable's seed. Awaiting a
 mutable variable written *elsewhere* is an ordinary dependency between two
@@ -5866,18 +5866,18 @@ One restriction unrelated to cycles: `await_final` may not appear inside a `with
 begin():` block. The transaction reads its mutable variables bare as a snapshot, and
 an await there would wait on the history that transaction extends.
 
-**Completeness is per variable.** `await_final(x)` waits for every transaction
-that may write `x` and for nothing else, so a mutable variable written by finitely
-many transactions settles while other variables — including ones `x` shares a
-transaction with — are still being written by a live source. If no transaction
-writes `x` at all, or every transaction denies, the await is `x`'s initializer.
+**Completeness is per variable.** `await_final(x)` waits for every writer of `x` and for nothing
+else. It settles once each writer of `x` has finished, even while a live source still writes other
+variables, including variables that share a writer with `x`. A writer of `x` that is still live
+keeps the await waiting, even if every transaction it has run so far denied. If `x` has no writer,
+or every transaction its writers run denies, the await is `x`'s initializer.
 
 > **Current limitation.** The *rejection* rule is enforced slightly wider than
-> it is stated: a transaction's dependency on an `await_final` is refused when
-> the awaited variable merely shares a transaction with one the dependent
-> transaction writes, not only when that transaction writes the awaited variable
-> itself. Reaching a wrongly-refused program takes a dependency that comes back
-> into a related variable, and the refusal is a compile error, never a wrong answer.
+> it is stated: a block's dependency on an `await_final` is refused when the
+> awaited variable merely shares a block with one the dependent block writes,
+> not only when that block writes the awaited variable itself. Reaching a
+> wrongly-refused program takes a dependency that comes back into a related
+> variable, and the refusal is a compile error, never a wrong answer.
 
 ### 8.7 Transactions as contextual parameters
 

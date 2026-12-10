@@ -1171,7 +1171,7 @@ this section states how the letrec model *delivers* them.
 ### Every transaction takes a tick
 
 Each transaction a site runs takes the next tick of its store's commit clock, whatever it writes: a
-grant, a deny, a grant that writes nothing, and a block an exception escapes. The transaction at
+grant, a deny, a grant that writes nothing, and an aborted transaction. The transaction at
 tick `𝑇` read the store through `𝑇−1`. `begin_<site>` is injective over the site's iterations, and
 the engine realizes it by allocating each validated proposal a tick, so the place a transaction
 reads at is the engine's decision, keyed by the site and the iteration, and never a writer's pull
@@ -1551,7 +1551,7 @@ recurrence slot, keyed by item (`RekeySorted`). A writer reads only an earlier w
 own would be a cycle `check_letrec_causal` refuses.
 
 An exception escaping a block is this shape too: the code after the block reads its outcome, so a
-block after it in the same `try` runs where the first one committed `` `__ok ``.
+block after it in the same `try` runs where the first block's transaction committed `` `__ok ``.
 
 ### A block an exception escapes
 
@@ -1611,10 +1611,10 @@ write footprint contains it has drained — `Tile::Store`'s `closed_keys`, compu
 own keys from the per-writer write sets `CommitOperator` is built with. That is never later than the
 store's own `terminal`, which waits for every writer, and earlier whenever a writer that cannot
 write the key is still running. `StoreFinalRead`'s gate is that fact or the store's closure, so
-`await_final(𝑥)` settles while a variable `𝑥` shares a transaction with is still committing, which
+`await_final(𝑥)` settles while a variable that shares a writer with `𝑥` is still committing, which
 is what the contract asks for. The static footprint is the right input: a conditional write
-(`if 𝑝: 𝑥 := …`) keeps `𝑥` in its transaction's footprint, so a transaction that *might* write it
-keeps it open.
+(`if 𝑝: 𝑥 := …`) keeps `𝑥` in its writer's footprint, so a writer that may write `𝑥` keeps it open
+whether or not any of its transactions writes `𝑥`.
 
 No projection reduces on that fact. Every projection of a key's history gains a position at a tick
 the store allocates, so nothing narrower than `terminal` says its positions are done. Per-key
@@ -1653,12 +1653,12 @@ right-to-left, and a callee's mention becomes a read, a write, or a `Begin` only
   from its final value — compile.
 
 **That check is per store and the rule is per variable.** `await_final(𝑥)` completes on 𝑥's own
-writers, so a transaction writing only a store-mate of 𝑥 is well-founded and refused anyway: one
+writers, so a block writing only a store-mate of 𝑥 is well-founded and refused anyway: one
 store is one recurrence, and `final_read` is not a causal accessor into it. Reaching the stated rule
 through 𝑥 itself is what `check_await_final_linearity` forbids first, so every program this check
 rejects is one the stated rule permits. Narrowing it means splitting a store at a key's closure
 point; until then the refusal is a compile error rather than a wrong answer
-(`a_transaction_writing_only_a_read_only_store_mate_of_an_await_rejected`).
+(`a_block_writing_only_a_read_only_store_mate_of_an_await_rejected`).
 
 **A mutable variable no transaction mentions** is a key of no store, so it has no history binding to
 read and its await resolves to the seed directly (`resolve_writer_free_awaits`) — the empty-history
@@ -1852,9 +1852,10 @@ The per-key merges are value-selecting `Case`s over the snapshot inside the writ
 to the **value-preserving `filter_values` union-of-restricts** (`⧺ᵢ filter_values(π̂ᵢ) ≫ eᵢ`; the
 retired eager `FunctionDef::Select` is gone) — so a **partial op** (`//`, `%`) in a merge value is
 evaluated only where its guard holds, never at a rejected position. The walk emits **one decision
-variant per transaction** — per-path writer sites are unsound (a path predicate reads the snapshot,
-which exists only at the commit tick; one `begin()` is one serialization point; multi-key
-read-your-writes needs one snapshot and one write-set).
+variant per writer site**, and a site runs any number of transactions. The walk does not split a
+block's paths into writer sites of their own: per-path writer sites are unsound (a path predicate
+reads the snapshot, which exists only at the commit tick; one `begin()` is one serialization point;
+multi-key read-your-writes needs one snapshot and one write-set).
 
 A conditional feed under genuine cross-key *routing* fires only on its own route. A feed under one
 arm would otherwise ride the transaction's (broader) commit and over-fire on a sibling route's

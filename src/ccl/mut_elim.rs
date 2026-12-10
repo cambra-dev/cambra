@@ -4339,7 +4339,7 @@ impl<'a> WriterWalk<'a> {
             .feeds
             .iter()
             .find(|f| f.defer == *defer)
-            .expect("writer walk: a block that commits on a tag feeds its value")
+            .expect("writer walk: a block whose transaction commits on a tag feeds its value")
             .value;
         let committed = crate::ccl::ccl_utils::tag_test(&value.value, tag.clone());
         let committed = bind_value(

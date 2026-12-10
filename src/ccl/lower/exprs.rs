@@ -303,9 +303,9 @@ pub(super) fn lower_call(
             // chain right-to-left, so lowering visits the tail before the statements
             // it follows. It is `transact_phase::check_await_final_linearity`, on the
             // typed tree whose continuation spine runs in source order and where
-            // mutable variable identity is exact. A later transaction is
-            // only rejected by it if it names the awaited mutable variable;
-            // transactions over other mutable variables are ordinary.
+            // mutable variable identity is exact. A later `with begin():` block is
+            // only rejected by it if that block names the awaited mutable variable;
+            // blocks over other mutable variables are ordinary.
             let mut_var = ctx.tag_image(Expr::var(name.to_string()), arg.span);
             let await_fn = ctx.tag_image(Expr::builtin(Builtin::AwaitFinal), func.span);
             Ok(Expr::apply(mut_var, await_fn))

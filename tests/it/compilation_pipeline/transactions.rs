@@ -1485,12 +1485,12 @@ fn await_final_mixes_a_writer_free_mut_var_with_a_written_one() {
     );
 }
 
-/// A later transaction that **writes the awaited mutable variable** extends a history the
+/// A later block that **writes the awaited mutable variable** extends a history the
 /// await already reduced. This is the linearity rule reaching a `MutWrite` target, not a
-/// blanket ban on transactions after an await — see
-/// `await_final_permits_a_later_transaction_on_another_mut_var` for the shape that is fine.
+/// blanket ban on blocks after an await — see
+/// `await_final_permits_a_later_block_on_another_mut_var` for the shape that is fine.
 #[test]
-fn write_to_awaited_mut_var_in_a_later_transaction_rejected() {
+fn write_to_awaited_mut_var_in_a_later_block_rejected() {
     check_compile_error(
         indoc! {r#"
             pool: Mut(Int, Txn) := 100
@@ -1507,10 +1507,10 @@ fn write_to_awaited_mut_var_in_a_later_transaction_rejected() {
     );
 }
 
-/// A later transaction that **reads** the awaited mutable variable is the same violation reaching a
+/// A later block that **reads** the awaited mutable variable is the same violation reaching a
 /// `Var` in the writer body.
 #[test]
-fn read_of_awaited_mut_var_in_a_later_transaction_rejected() {
+fn read_of_awaited_mut_var_in_a_later_block_rejected() {
     check_compile_error(
         indoc! {r#"
             a: Mut(Int, Txn) := 100
@@ -1528,11 +1528,11 @@ fn read_of_awaited_mut_var_in_a_later_transaction_rejected() {
     );
 }
 
-/// **A transaction after an await is otherwise fine.** It commits another mutable variable, so
+/// **A block after an await is otherwise fine.** It writes another mutable variable, so
 /// it touches nothing the await consumed; it joins the same store, which the
 /// await was always going to wait for. `a` = 100 - 10 = 90, `b` = 5 -> 9005.
 #[test]
-fn await_final_permits_a_later_transaction_on_another_mut_var() {
+fn await_final_permits_a_later_block_on_another_mut_var() {
     check_tile(
         indoc! {r#"
             a: Mut(Int, Txn) := 100
@@ -1855,15 +1855,15 @@ fn a_writer_source_computed_from_another_store_s_final_value() {
 }
 
 /// A refusal, and what reaching one takes: the await must reach a writer of its **own**
-/// store. The first transaction relates `a` and `b` (it writes both), so they share a store,
-/// and the second transaction commits into that same store while its decision depends on `a`'s
-/// completion. One store is one recurrence, so the value cannot re-enter it.
+/// store. The first block relates `a` and `b` (it writes both), so they share a store, and
+/// the second block's transactions commit into that same store while its decision depends on
+/// `a`'s completion. One store is one recurrence, so the value cannot re-enter it.
 ///
 /// Note the shape the sibling key is doing work for: `b := b + fa` cannot name `a`
 /// directly, because `await_final` consumes its mutable variable (`check_await_final_linearity`)
 /// and would reject the mention first. A store-mate is the only way to reach back in, which
 /// is why the check is wider than the rule it enforces —
-/// `a_transaction_writing_only_a_read_only_store_mate_of_an_await_rejected` is that width at its
+/// `a_block_writing_only_a_read_only_store_mate_of_an_await_rejected` is that width at its
 /// widest, with no transaction writing both variables at all.
 #[test]
 fn writer_body_depending_on_its_own_store_s_await_rejected() {
@@ -1885,8 +1885,8 @@ fn writer_body_depending_on_its_own_store_s_await_rejected() {
     );
 }
 
-/// The same cycle through a writer's **iteration source** — the transaction's extent, rather
-/// than its decision, would await the store it commits into.
+/// The same cycle through a writer's **iteration source** — the writer's extent, rather than
+/// its decision, would await the store it commits into.
 #[test]
 fn writer_source_depending_on_its_own_store_s_await_rejected() {
     check_compile_error(
@@ -1969,7 +1969,7 @@ fn writer_body_depending_on_an_await_laundered_through_an_accumulator_rejected()
 /// Splitting a store at a key's closure point would lift the refusal, so this test fails
 /// when it narrows. The mechanism is in `src/ccl/design/mutability.md`, "`await_final`".
 #[test]
-fn a_transaction_writing_only_a_read_only_store_mate_of_an_await_rejected() {
+fn a_block_writing_only_a_read_only_store_mate_of_an_await_rejected() {
     check_compile_error(
         indoc! {r#"
             a: Mut(Int, Txn) := 100
@@ -2404,7 +2404,7 @@ fn a_cross_domain_read_carries_across_the_positions_that_did_not_write_it() {
     check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![3])));
 }
 
-/// **Phase separation through a writer's iteration source.** The extent of `b`'s transaction
+/// **Phase separation through a writer's iteration source.** The extent of `b`'s writer
 /// is computed from `a`'s final value, so the source binding is carried into `a`'s store
 /// and `b`'s letrec — nested inside it — reads it there. Legal, and the shape the
 /// nesting order exists for: `a`'s writers all precede the await, so `a`'s store is
@@ -4625,8 +4625,7 @@ fn a_checked_lookup_of_an_absent_key_in_a_read_only_transaction_answers_none() {
 /// transaction's snapshot of `m` is complete for its row, so the key it lacks is decided absent.
 ///
 /// The transaction writes `n`, not `m`, and a lookup of a present key in a writing transaction
-/// commits too
-/// (`a_keyed_read_at_the_loop_item_reads_the_snapshot`).
+/// commits too (`a_keyed_read_at_the_loop_item_reads_the_snapshot`).
 #[test]
 fn a_checked_lookup_of_an_absent_key_in_a_writing_transaction() {
     check_scalar(
@@ -5238,9 +5237,9 @@ fn a_feed_depending_on_a_block_value(#[case] code: &str, #[case] expected: &str)
     );
 }
 
-/// A writing block in a branch commits only at the positions where the branch runs: its
-/// site's source is restricted to them. Outside a loop the source is the singleton, which the
-/// `if` empties or keeps.
+/// The transactions of a writing block in a branch commit only at the positions where the
+/// branch runs: its site's source is restricted to them. Outside a loop the source is the
+/// singleton, which the `if` empties or keeps.
 #[rstest]
 #[case::an_if_that_fails(indoc! {"
     x = 1
@@ -5890,7 +5889,7 @@ fn a_block_value_reads_an_earlier_block_in_its_loop() {
 }
 
 /// A binding computed from an earlier block's value, and a block in statement position reading
-/// that value, read what the earlier block committed at the same position.
+/// that value, read what the earlier block's transaction committed at the same position.
 #[rstest]
 #[case::a_binding_computed_from_it(
     indoc! {"

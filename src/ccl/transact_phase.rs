@@ -1884,8 +1884,8 @@ fn strip(
         let block = {
             // The rewrite duplicates the scrutinee once per arm, so it needs a
             // recording of its own: it runs before either strip path opens one,
-            // and it applies to both (a writing transaction and a read-only one may each
-            // dispatch on a tag).
+            // and it applies to both (a site and an unwrapped block may each dispatch on a
+            // tag).
             let g = provenance::enter(
                 stmt_id,
                 "transact.tag_guards",
@@ -2239,7 +2239,7 @@ pub fn refuse_valued_blocks_reading_their_loop(
             }
             TypedExprNode::Let { bound_expr, .. }
                 if matches!(bound_expr.node, TypedExprNode::Begin { .. })
-                    && (under || loop_state.iter().any(|n| txn_reads_var(bound_expr, n))) =>
+                    && (under || loop_state.iter().any(|n| mentions_var(bound_expr, n))) =>
             {
                 return Err(Located::new(
                     "a `with begin():` block in value position that reads a variable its loop \
@@ -3243,8 +3243,8 @@ fn collect_write_targets(expr: &Expr, out: &mut HashSet<Name>) {
 /// One occurrence check covers every route, because a mention is always a `Var` or a
 /// `MutWrite` target:
 ///
-/// - A **write** inside a later transaction is a `MutWrite` targeting `x`; a **read** inside
-///   one is a bare `Var(x)` in the writer body. Outside a transaction both are already refused
+/// - A **write** inside a later block is a `MutWrite` targeting `x`; a **read** inside one
+///   is a bare `Var(x)` in the writer body. Outside a transaction both are already refused
 ///   by inference, since no block supplies the `Transaction` they require.
 /// - A **borrowed argument** is the one mention lowering lets through — a
 ///   `Mut`-typed argument is a bare `Var` by rule, so `lower_call_arg` bypasses the
@@ -3262,11 +3262,11 @@ fn collect_write_targets(expr: &Expr, out: &mut HashSet<Name>) {
 ///   conservative: an await under a guard does not close the writer set the way an
 ///   unconditional one does.
 ///
-/// A transaction after an await is accepted here: a transaction committing some other
-/// mutable variable is a separate store, unordered against this one. A transaction that reaches
-/// back into the awaited mutable variable's own store is what [`check_store_acyclicity`]
-/// rejects, and only through a store-mate, since this rule already forbids naming the
-/// awaited mutable variable itself.
+/// A block after an await is accepted here. One whose transactions commit only mutable
+/// variables of another store is unordered against this one. One that reaches back into the
+/// awaited mutable variable's own store is what [`check_store_acyclicity`] rejects, and only
+/// through a store-mate, since this rule already forbids naming the awaited mutable variable
+/// itself.
 ///
 /// **Why post-inline and not at lowering.** A callee's mention only becomes a read or a
 /// write once inlined. It also needs source order, which the
@@ -3326,8 +3326,8 @@ pub fn check_await_final_linearity(expr: &Expr) -> Result<(), Located<String>> {
 /// depend on it. Three positions do, each of them read by the store's own letrec
 /// bindings:
 ///
-/// - a **writer's iteration source** — the transaction's extent would depend on the
-///   completion of a store that cannot complete until that transaction has committed;
+/// - a **writer's iteration source** — the writer's extent would depend on the completion of
+///   a store that cannot complete until that writer has drained;
 /// - a **writer's decision body** — the same cycle through the value rather than the
 ///   extent. Always by *taint*, since lowering rejects an `await_final` written inside a
 ///   block outright;
@@ -3336,10 +3336,10 @@ pub fn check_await_final_linearity(expr: &Expr) -> Result<(), Located<String>> {
 ///
 /// Every reachable instance reaches the store through a **store-mate** of the awaited
 /// key, never through the key itself: [`check_await_final_linearity`] already rejects a
-/// later write or read of `k`, so a transaction that commits into `k`'s store after the
-/// await gets there by writing some other key that transaction relates to `k`. `f =
-/// await_final(a)` followed by `with begin(): b := b + f`, where an earlier transaction writes
-/// both `a` and `b`, is the shape — one per position, in
+/// later write or read of `k`, so a block after the await whose transactions commit into `k`'s
+/// store gets there by writing some other key that the block relates to `k`. `f =
+/// await_final(a)` followed by `with begin(): b := b + f`, where an earlier block writes both
+/// `a` and `b`, is the shape — one per position, in
 /// `writer_body_depending_on_its_own_store_s_await_rejected` and its two siblings.
 ///
 /// The rule is per store. An await of a key in another store is an ordinary
@@ -3347,7 +3347,7 @@ pub fn check_await_final_linearity(expr: &Expr) -> Result<(), Located<String>> {
 /// [`check_letrec_causal`](crate::ccl::letrec::check_letrec_causal) permits since it
 /// forbids only cycles. That is what makes **phase separation** compile; the CHL spec,
 /// [`await_final`](../../../docs/chl-spec.md#86-await_final), gives the program.
-/// Everything outside a store's own bindings is likewise fine: a transaction may follow an
+/// Everything outside a store's own bindings is likewise fine: a block may follow an
 /// await, an await may be bound and used (`f = await_final(pool)`), and an **induction**
 /// accumulator may be seeded from one (`x := await_final(pool)`) — a different
 /// recurrence, so no cycle to have.
@@ -3439,9 +3439,9 @@ fn check_store_acyclicity(
         awaited.iter().find(|k| store_of(k) == Some(store)).cloned()
     };
 
-    // Seeds before sites: a transaction reading a mutable variable whose *seed* awaits is
-    // derivatively in the cycle too, and the seed is the root cause — reporting the
-    // transaction instead would point at the statement that merely inherits the problem.
+    // Seeds before sites: a site reading a mutable variable whose *seed* awaits is
+    // derivatively in the cycle too, and the seed is the root cause — reporting the site
+    // instead would point at the statement that merely inherits the problem.
     // In key order — `groups` is built in `key_names` order — rather than `key_init`'s
     // hash order, so a program with two clashing seeds names the same one every run.
     for k in groups.iter().flatten() {
@@ -3471,11 +3471,11 @@ fn check_store_acyclicity(
             if let Some(k) = clash(&awaited_in(e, &marked), store) {
                 return Err(Located::new(
                     format!(
-                        "a transaction's {what} depends on `await_final({0})`, and the \
-                     transaction commits into `{0}`'s own store — one store is one recurrence, so \
-                     a value read out of it cannot feed a writer back into it. (Two transactional \
-                     mutable variables land in one store only when some transaction mentions \
-                     them together, reads included.)",
+                        "a `with begin():` block's {what} depends on `await_final({0})`, and the \
+                     block's transactions commit into `{0}`'s own store — one store is one \
+                     recurrence, so a value read out of it cannot feed a writer back into it. \
+                     (Two transactional mutable variables land in one store only when some \
+                     transaction mentions them together, reads included.)",
                         k.base()
                     ),
                     s.parent,
@@ -3698,7 +3698,7 @@ fn build_writer(
         .codomain()
         .expect("transact_phase: writer source must have function type");
 
-    // Partition the induction accumulators this transaction reads:
+    // Partition the induction accumulators this site reads:
     //
     //  - **Co-indexed** (`site_accs`) — written by this site's *own* loop, so the
     //    read is request-indexed. Threaded through the writer *source*: it becomes
@@ -3714,9 +3714,9 @@ fn build_writer(
     // Both sorted for a deterministic layout (`acc_views` is a `HashMap`).
     let mut site_accs: Vec<(Name, Expr, Type)> = Vec::new();
     let mut broadcasts: Vec<(Name, Name, Type)> = Vec::new();
-    let gate_reads = |n: &Name| site.gate.as_ref().is_some_and(|g| txn_reads_var(g, n));
+    let gate_reads = |n: &Name| site.gate.as_ref().is_some_and(|g| mentions_var(g, n));
     for (n, info) in acc_views {
-        if !txn_reads_var(&site.block, n) && !gate_reads(n) {
+        if !mentions_var(&site.block, n) && !gate_reads(n) {
             continue;
         }
         if site.enclosing_writes.contains(n) {
@@ -3730,7 +3730,7 @@ fn build_writer(
 
     // A block that reads the loop's position takes it from the item too, in the slot after the
     // accumulators.
-    let reads_position = txn_reads_var(&site.block, &site.position);
+    let reads_position = mentions_var(&site.block, &site.position);
     let (mut source, item_ty) = if site_accs.is_empty() && !reads_position {
         (site.source.duplicate(), orig_item_ty.clone())
     } else {
@@ -3808,7 +3808,7 @@ fn build_writer(
     // write beside a guard commits unconditionally (the guard scopes only its own arm's
     // writes) — the path-scoped deny semantics.
     //
-    // The legal `MutWrite` targets inside this transaction: exactly the site's write
+    // The legal `MutWrite` targets inside this block: exactly the site's write
     // keys (transactional mutable variables `block_keys` gave the sites), the only
     // ones the decision's write set holds.
     let allowed_writes: HashSet<Name> = site.write_keys.iter().cloned().collect();
@@ -3845,14 +3845,14 @@ fn build_writer(
     )
 }
 
-/// Whether a transaction reads `name` (a `Var` occurrence in its body).
-fn txn_reads_var(block: &Expr, name: &Name) -> bool {
-    if let TypedExprNode::Var(n) = &block.node
+/// Whether `name` occurs as a `Var` anywhere in `expr`.
+fn mentions_var(expr: &Expr, name: &Name) -> bool {
+    if let TypedExprNode::Var(n) = &expr.node
         && n == name
     {
         return true;
     }
-    block.any_child(|c| txn_reads_var(c, name))
+    expr.any_child(|c| mentions_var(c, name))
 }
 
 /// `item ▷ .i : elt_ty` — project a slot off the writer item tuple.
@@ -4052,8 +4052,8 @@ fn per_key_view(
         p.ty = Type::fun(from.clone(), to.clone());
         p
     };
-    // The commit log is a collection: one decision record per position of the
-    // transaction's extent, stored by the engine and read at positions.
+    // The commit log is a collection: one decision record per position of the site's
+    // extent, stored by the engine and read at positions.
     let commits_ty = Type::data_fun(dom.clone(), rec_ty.clone());
 
     // time leg: commits_j ≫ .time : dom ⇒ Txn.

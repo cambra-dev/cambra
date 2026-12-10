@@ -26,8 +26,8 @@ pub def refund(n: Int):
     balance -= n
     n
 
-# `await_final(x)` is the value of `x` once every transaction that may write it has finished, the
-# callers' included. It is the only read of a final `Txn` value, it stands outside every block, and
+# `await_final(x)` is the value of `x` once every block that may write it has finished, the callers'
+# blocks included. It is the only read of a final `Txn` value, it stands outside every block, and
 # nothing names `x` after it.
 pub def closing():
     await_final(balance)
