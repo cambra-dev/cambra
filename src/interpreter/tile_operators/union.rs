@@ -1877,7 +1877,11 @@ mod tests {
 
         impl TileProducer for SpyProducer {
             impl_producer_base!();
-            fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+            fn add_inspect_children(
+                &self,
+                node: InspectNode,
+                _walk: &mut Inspection<'_>,
+            ) -> InspectNode {
                 node
             }
             fn get_impl(&self, _: TileGuard) -> Tile {

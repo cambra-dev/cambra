@@ -119,7 +119,7 @@ impl Input {
 impl TileProducer for Input {
     impl_producer_base!();
 
-    fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+    fn add_inspect_children(&self, node: InspectNode, _walk: &mut Inspection<'_>) -> InspectNode {
         node
     }
 
@@ -496,7 +496,7 @@ impl NestedInput {
 impl TileProducer for NestedInput {
     impl_producer_base!();
 
-    fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+    fn add_inspect_children(&self, node: InspectNode, _walk: &mut Inspection<'_>) -> InspectNode {
         node
     }
 
@@ -595,7 +595,7 @@ impl ReadsBreaker {
 impl TileProducer for ReadsBreaker {
     impl_producer_base!();
 
-    fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+    fn add_inspect_children(&self, node: InspectNode, _walk: &mut Inspection<'_>) -> InspectNode {
         node
     }
 
