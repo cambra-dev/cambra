@@ -1914,10 +1914,11 @@ fn a_constant_guard_operand_leaves_the_sum_unchanged(#[case] guard: &str, #[case
 //
 // Lowering refuses an inner loop whose body holds a `with` block anywhere beneath it, because
 // the nested `Transact` would otherwise drop the inner iteration and answer short. These place
-// the block under a branch or an arm rather than at the body's top level.
+// the block under a branch or an arm rather than at the body's top level, in a statement or in
+// an `if` or `match` on an assignment's right-hand side.
 
 /// A transaction under a branch or an arm of an inner loop's body is refused as one at the
-/// body's top level is.
+/// body's top level is, whether the `if` or `match` is a statement or a value.
 #[rstest]
 #[case::under_an_if(indoc! {r"
     t: Mut(Int, Txn) := 0
@@ -1940,9 +1941,60 @@ fn a_constant_guard_operand_leaves_the_sum_unchanged(#[case] guard: &str, #[case
                     pass
     await_final(t)
 "})]
+#[case::under_a_value_position_if(indoc! {r"
+    t: Mut(Int, Txn) := 0
+    cnt := 0
+    for x in [1, 2]:
+        for y in [10, 20]:
+            cnt += 1
+            z = if y > 10:
+                    with begin():
+                        t := t + y
+                    1
+                else:
+                    0
+    await_final(t)
+"})]
+#[case::under_a_value_position_match_arm(indoc! {r"
+    t: Mut(Int, Txn) := 0
+    cnt := 0
+    for x in [1, 2]:
+        for y in [10, 20]:
+            cnt += 1
+            z = match `some(y):
+                case `some(v):
+                    with begin():
+                        t := t + v
+                    1
+                case `none:
+                    0
+    await_final(t)
+"})]
 fn a_transaction_beneath_a_branch_of_a_nested_loop_is_refused(#[case] program: &str) {
     check_compile_error(
         program,
         "a `with begin():` transaction inside a nested `for` is not supported",
+    );
+}
+
+/// A single loop whose body holds a transaction under a value-position `if` compiles, because the
+/// refusal above covers a nested `for` only. Only `y = 20` passes the guard, so `t` ends at 20.
+#[test]
+fn a_transaction_under_a_value_position_if_of_a_single_loop_runs() {
+    check_scalar(
+        indoc! {r"
+            t: Mut(Int, Txn) := 0
+            cnt := 0
+            for y in [10, 20]:
+                cnt += 1
+                z = if y > 10:
+                        with begin():
+                            t := t + y
+                        1
+                    else:
+                        0
+            await_final(t)
+        "},
+        Value::Int(20),
     );
 }
