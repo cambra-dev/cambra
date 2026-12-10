@@ -245,7 +245,7 @@ fn compose_generators_under(expr: &mut Expr, scope: &mut Scope) {
     expr.walk_children_mut(|child| compose_generators_under(child, scope));
     scope.lambdas.truncate(lambdas);
     scope.local.truncate(local);
-    let TypedExprNode::Lambda { params, body } = &expr.node else {
+    let TypedExprNode::Lambda { params, .. } = &expr.node else {
         return;
     };
     let param = crate::ccl::one_param(params);
@@ -255,6 +255,13 @@ fn compose_generators_under(expr: &mut Expr, scope: &mut Scope) {
         param.ty.peel_refinements(),
         Type::WitnessRef(_) | Type::WitnessProjection(_)
     );
+    if !over_a_witness && compose_dependent_generator(expr, scope) {
+        return;
+    }
+    let TypedExprNode::Lambda { params, body } = &expr.node else {
+        return;
+    };
+    let param = crate::ccl::one_param(params);
     let Some((source, _)) = indexed_source(param, body) else {
         return;
     };
@@ -450,6 +457,189 @@ fn same_read(a: &Expr, b: &Expr) -> bool {
         },
         _ => false,
     }
+}
+
+/// Compose a generator over a dependent source with the source:
+/// `λ k → (k ▷ 𝑆) ▷ 𝑓  ⟹  𝑆 ≫ 𝑓[k ↦ b]`, where `𝑆 : (b : 𝐷) ⤇ 𝑇(b)` and `k` is free in `𝑓` only
+/// through its types (`src/ccl/design/optimization.md`, "A generator over a dependent source
+/// composes with its source"). Answers whether it rewrote.
+///
+/// A group-by is the common such source: each group's domain names its key, so the element
+/// function of a generator over the groups names the key in its parameter's type. The rewrite
+/// applies where the key ranges over exactly `𝑆`'s domain and `𝑆` reads no name in `scope.local`,
+/// so the composite is a collection of the program, not of an enclosing value.
+fn compose_dependent_generator(expr: &mut Expr, scope: &Scope) -> bool {
+    let TypedExprNode::Lambda { params, body } = &expr.node else {
+        return false;
+    };
+    let param = crate::ccl::one_param(params);
+    let Some((source, element)) = dependent_indexed_source(param, body) else {
+        return false;
+    };
+    let opened = crate::ccl::generalize::opened(&source.ty);
+    let Type::Fun {
+        binder: crate::ccl::FunBinder::Whole(binder),
+        domain,
+        ..
+    } = opened.peel_refinements()
+    else {
+        return false;
+    };
+    let reads_a_local = crate::ccl::ccl_utils::free_names(source)
+        .iter()
+        .any(|name| scope.local.contains(name));
+    // A lambda source keeps its own binder, which must not already be free in the element. Any
+    // other source is rebound under a fresh binder below, which needs its type unwrapped.
+    let rebindable = match source.node {
+        TypedExprNode::Lambda { .. } => !is_free(binder, element),
+        _ => matches!(source.ty, Type::Fun { .. }),
+    };
+    // A generator whose own type spells a value of `𝑆` as `k ▷ 𝑆` keeps that spelling after the
+    // composition, while the values then arrive as the composition's output, and an invariant
+    // domain refuses the two spellings of one collection. A generator over a dependent source
+    // that reads a local, nested in the element, keeps its correlated site, and its types keep
+    // the enclosing values' spelling the composition replaces, so it is refused the same way.
+    if !crate::ccl::subst::is_dependent(opened)
+        || **domain != param.ty
+        || reads_a_local
+        || !rebindable
+        || type_holds_the_indexed_source(&expr.ty, &param.name, source)
+        || holds_a_correlated_dependent_generator(element, &scope.local)
+    {
+        return false;
+    }
+    let (key, binder) = (param.name.clone(), binder.clone());
+    let _g = provenance::enter(
+        expr.node_id(),
+        "lambda_elim.compose_dependent_generator",
+        provenance::Nature::Machinery,
+    );
+    let TypedExprNode::Lambda { body, .. } = std::mem::take(expr).node else {
+        unreachable!("matched as a lambda above")
+    };
+    let TypedExprNode::Apply {
+        argument: indexed,
+        function: element,
+    } = body.node
+    else {
+        unreachable!("matched as an application above")
+    };
+    let TypedExprNode::Apply {
+        function: source, ..
+    } = indexed.node
+    else {
+        unreachable!("matched as an application above")
+    };
+    let mut source = *source;
+    // The key becomes the source's binder in the element's types. A source that is not a lambda,
+    // a variable `g` or a projection `p.0`, can name one collection in several chains, as nested
+    // generators over the same `g` do, and its type binds the same name in each. Each chain
+    // therefore rebinds it under a fresh binder: one shared name would let an inner chain capture
+    // an outer chain's key. A lambda source keeps its own binder, because elimination checks a
+    // lambda's eliminated form against the type it carries; the check above refused a lambda
+    // whose binder the element already names.
+    // The codomain reads its binder by index, so renaming the binder is renaming its slot.
+    let target = match &mut source.ty {
+        Type::Fun { binder: slot, .. } if !matches!(source.node, TypedExprNode::Lambda { .. }) => {
+            let fresh = Name::fresh("__gen_k");
+            *slot = crate::ccl::FunBinder::Whole(fresh.clone());
+            fresh
+        }
+        _ => binder,
+    };
+    let element = crate::ccl::subst::Subst::rename(key.clone(), target).apply_expr(&element);
+    debug_assert!(
+        !is_free(&key, &element),
+        "a composed element names the source's binder in place of the key"
+    );
+    *expr = typed_compose(vec![source, element]);
+    true
+}
+
+/// Whether `element` holds a generator over a dependent source ([`dependent_indexed_source`])
+/// whose source reads a name in `local` or one the element binds around it.
+fn holds_a_correlated_dependent_generator(element: &Expr, local: &[Name]) -> bool {
+    fn go(e: &Expr, bound: &mut Vec<Name>) -> bool {
+        if let TypedExprNode::Lambda { params, body } = &e.node {
+            if let [param] = params.as_slice()
+                && let Some((source, _)) = dependent_indexed_source(param, body)
+                && crate::ccl::ccl_utils::free_names(source)
+                    .iter()
+                    .any(|name| bound.contains(name))
+            {
+                return true;
+            }
+            let at = bound.len();
+            bound.extend(params.iter().map(|p| p.name.clone()));
+            let found = go(body, bound);
+            bound.truncate(at);
+            return found;
+        }
+        let mut found = false;
+        e.walk_children(|child| found = found || go(child, bound));
+        found
+    }
+    go(element, &mut local.to_vec())
+}
+
+/// Whether the codomain of the generator type `ty` holds a term that applies `source` to the
+/// key, `key ▷ 𝑆`, at any depth. A stored codomain reads its binder by index, so the codomain is
+/// read opened at the binder's name, and a free reference to the key's own name counts too.
+fn type_holds_the_indexed_source(ty: &Type, key: &Name, source: &Expr) -> bool {
+    let ty = crate::ccl::generalize::opened(ty).peel_refinements();
+    let Type::Fun {
+        binder, codomain, ..
+    } = ty
+    else {
+        return false;
+    };
+    let codomain = crate::ccl::subst::open_codomain(ty, codomain);
+    let names: Vec<&Name> = std::iter::once(key).chain(binder.whole()).collect();
+    let mut found = false;
+    codomain.walk_held_terms(&mut |term| {
+        found = found
+            || names
+                .iter()
+                .any(|name| holds_the_indexed_source(term, name, source))
+    });
+    found
+}
+
+/// Whether `e`, a subterm of it, or a term that a type within it holds is `key ▷ 𝑆`.
+fn holds_the_indexed_source(e: &Expr, key: &Name, source: &Expr) -> bool {
+    let mut found = matches!(&e.node, TypedExprNode::Apply { argument, function }
+        if matches!(&argument.node, TypedExprNode::Var(name) if name == key)
+            && crate::ccl::ty::eq_term_modulo_ty_slots(function, source));
+    e.walk_held_terms(&mut |term| found = found || holds_the_indexed_source(term, key, source));
+    e.walk_children(|child| found = found || holds_the_indexed_source(child, key, source));
+    found
+}
+
+/// The source `𝑆` and the element function `𝑓` of a generator's body `(k ▷ 𝑆) ▷ 𝑓`, where `k`
+/// is the generator's key, is free in `𝑆` nowhere, and is free in `𝑓` only through its types.
+fn dependent_indexed_source<'a>(
+    param: &crate::ccl::expr::TypedBinding,
+    body: &'a Expr,
+) -> Option<(&'a Expr, &'a Expr)> {
+    let TypedExprNode::Apply {
+        argument: indexed,
+        function: element,
+    } = &body.node
+    else {
+        return None;
+    };
+    let TypedExprNode::Apply {
+        argument: key,
+        function: source,
+    } = &indexed.node
+    else {
+        return None;
+    };
+    (matches!(&key.node, TypedExprNode::Var(k) if *k == param.name)
+        && !is_free(&param.name, source)
+        && is_free(&param.name, element)
+        && !is_free_in_value(&param.name, element))
+    .then_some((source, element))
 }
 
 /// The source `𝑆` and the element function `𝑓` of a generator's body `(k ▷ 𝑆) ▷ 𝑓`, where `k`

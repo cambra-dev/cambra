@@ -767,7 +767,8 @@ fn try_compose_identity(expr: &mut Expr) -> bool {
 /// history over a projected domain has that type too and is not a generator's source. A `map`
 /// after the `unbox`, which a filter on the generator leaves, keeps its keys. A collection whose
 /// domain the enclosing scope refines, as a group's, is the third such source
-/// ([`over_a_refined_domain`]).
+/// ([`over_a_refined_domain`]), and a dependent collection, as a group-by, is the fourth
+/// ([`to_a_dependent_collection`]).
 fn a_generator_source(source: &Expr) -> bool {
     let is_map = |e: &Expr| matches!(&e.node, TypedExprNode::Apply { function, .. } if is_builtin(function, Builtin::Map));
     let ends_in_unbox = match &source.node {
@@ -781,6 +782,41 @@ fn a_generator_source(source: &Expr) -> bool {
     ends_in_unbox
         || source.ty.codomain().is_some_and(|c| c.sum().is_some())
         || over_a_refined_domain(source)
+        || to_a_dependent_collection(source)
+}
+
+/// Whether `source` is a morphism to a dependent collection, `𝐴 ⇒ ((b : 𝐷) ⤇ 𝑇(b))`, as a
+/// group-by is: the source `lambda_elim::compose_dependent_generator` composes a generator with.
+/// It is read or constant, as [`over_a_refined_domain`]'s source is: a variable, a projection,
+/// `id`, a field of a read (`p ▷ .0`) or a chain of them, or the `const` of one of those or of a
+/// term that reads no variable in its value or its types, as a group-by of a literal is. Any other
+/// combinator builds its collection and keeps the form planning reads.
+fn to_a_dependent_collection(source: &Expr) -> bool {
+    fn read(e: &Expr) -> bool {
+        match &e.node {
+            TypedExprNode::Var(_) | TypedExprNode::Proj(_) => true,
+            TypedExprNode::Builtin(Builtin::Id) => true,
+            TypedExprNode::Compose(elems) => elems.iter().all(read),
+            TypedExprNode::Apply { argument, function } => {
+                matches!(function.node, TypedExprNode::Proj(_)) && read(argument)
+            }
+            _ => false,
+        }
+    }
+    let constant = matches!(&source.node, TypedExprNode::Apply { argument, function }
+        if is_builtin(function, Builtin::Const)
+            && (read(argument) || crate::ccl::ccl_utils::free_names(argument).is_empty()));
+    (read(source) || constant)
+        && source.ty.codomain().is_some_and(|collection| {
+            let opened = crate::ccl::generalize::opened(&collection);
+            matches!(
+                opened,
+                Type::Fun {
+                    fun_kind: FunKind::Data(_),
+                    ..
+                }
+            ) && crate::ccl::subst::is_dependent(opened)
+        })
 }
 
 /// Whether `source` is a collection `compose_sum_generators` composes a generator with where the
