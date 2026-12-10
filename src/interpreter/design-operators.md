@@ -130,17 +130,29 @@ that level. `compact` physically removes marked keys. `retain_keys` can instead 
 enclosing key with an empty group, which is distinct from deleting that key.
 
 Logical deletion does not itself release input data. Guards built by `to_guard` include
-logically deleted keys when those keys are releasable. An operator that compacts its input
-before emitting must release the removed keys itself: its consumers cannot release keys
-they never receive. `MapResult`, `MapResultToConst`, `Zip`, `SelectField` and `CheckedLookup`
-use `deleted_keys_guard`; `Memo`, `Aggregate`, `MapAggregate` and a sink's breaker release the
-input's `to_guard` before compacting (`sinks::live_rows`).
+logically deleted keys when those keys are releasable. `MapResult`, `MapResultToConst`, `Zip`,
+`SelectField` and `CheckedLookup` compact their input before emitting and release nothing for the
+removed keys themselves (`compact_answer`). `Memo`, `Aggregate`, `MapAggregate` and a sink's breaker
+release the input's `to_guard` before compacting (`sinks::live_rows`).
 
-`deleted_keys_guard` names nested deletions by their complete key paths, preserving an equal
-key under another parent. It returns `None` when no rows are deleted. It panics on a tile that
-has deletions and stands over several enclosing rows: the paths above that tile are unavailable.
-It also panics on deletions inside an aggregate accumulator, for which aggregate guards have no
+`deleted_keys_guard` names nested deletions by their complete key paths, preserving an equal key
+under another parent. It returns `None` when no rows are deleted. It panics on a tile that has
+deletions and stands over several enclosing rows: the paths above that tile are unavailable. It
+also panics on deletions inside an aggregate accumulator, for which aggregate guards have no
 representation. These are limits of the guard constructor, not a ban on nested deletions.
+
+### A deleted row is stated complete or withheld
+
+Every row a producer answers deleted is stated complete by the answer, or lies in the producer's
+withheld region (`TileProducer::withheld_guard`). Two operations originate a deleted row in an
+answer, one for each case. `Tile::reject_keys` marks a row a filter rejected, and states it complete
+at its level. `Tile::remove_guarded` marks a row a release named, which the producer withholds.
+Every other operator that answers a deleted row carries it from an input together with the row's
+statement or withheld region: `Uncurry` deletes a pair whose outer key its input deleted, and a
+tile built over a `deleted` bitset copies one an input answered. A consumer that drops deleted rows
+therefore releases none of them itself: the consumer's release of a stated row names it, and a
+withheld row is already released ([The release contract](#the-release-contract)).
+`compact_answer` asserts the rule, in every build, on each answer it compacts.
 
 ### TileGuard
 
@@ -816,6 +828,24 @@ for returned released data in debug builds, but the contract applies in every bu
 An operator must also forward the releases permitted by its input
 usage. `FanOut` forwards the intersection of its slots' releases; a slot that retains a
 region prevents the shared input from reclaiming it.
+
+A producer that drops the rows its input answered deleted keeps no record of them, so the same
+release replayed onto a fresh instance reaches its inputs the same (`assert_release_replays`).
+`compact_answer` drops the rows. The answer states each of them complete, or the input withholds it
+([A deleted row is stated complete or withheld](#a-deleted-row-is-stated-complete-or-withheld)).
+The output keeps the statement, the consumer's `Tile::to_guard` names the row, and the producer's
+ordinary translation forwards that release. A `Zip` meets its arms' statements, so it also states
+complete each row an arm rejected that the zip did not release to that arm: the pair never holds
+that row, and the meet would leave it stated nowhere when another arm does not state it.
+
+`CheckedLookup` is the exception. Its collection leg is read whole on every pull and has no keys in
+common with the output, so no consumer's release names a collection row. The lookup releases the
+collection only once the keys' release is universal. Until then, the operators upstream of the
+first filter in the chain that rejects a collection row hold that row with the collection's live
+rows. The bound is the size of that filter's input, for the lifetime of the key stream. For a
+selective filter over a source that frees rows on release, that input is larger than the
+collection. Releasing the rejected rows sooner would take a record of what was read, the state the
+paragraph above removes, or a read of the collection during a release.
 
 `release_impl` must honor or reject the incoming guard. A subscription that owns a release
 allocates its local record on first use. A forwarding operator reports the input’s release
@@ -2638,12 +2668,14 @@ The immutable `get` wrapper validates tiling, projections, releases and complete
 probe observations. Validation history and read bookkeeping use interior mutability on each
 canonical producer; there is no separate read context or mutable post-read traversal.
 
-Dropped input-row guards, Converse correlations, zip presence and nested source-key correlations
-remain on their canonical operators. Reads record newly discovered rows without releasing inputs.
-Consumption and native release callbacks reclaim retained state. Repeated and empty release
-deliveries also run native reclamation, because a later read can discover additional rows belonging
-to a region already released. An ordinary fan-out forwards one empty callback after a new input pull if the shared
-release stays unchanged. A cyclic fan-out stops an unchanged release at the recurrence.
+Converse correlations, zip presence and nested source-key correlations remain on their canonical
+operators. A producer that compacts the rows its input answered deleted keeps no record of them
+([The release contract](#the-release-contract)). Reads record newly discovered rows without
+releasing inputs. Consumption and native release callbacks reclaim retained state. Repeated and
+empty release deliveries also run native reclamation, because a later read can discover additional
+rows belonging to a region already released. An ordinary fan-out forwards one empty callback after a
+new input pull if the shared release stays unchanged. A cyclic fan-out stops an unchanged release at
+the recurrence.
 
 ## Concurrent native consumption
 

@@ -225,7 +225,6 @@ impl TileOperator for CheckedLookup {
             )),
         };
         forwarding_subscription(CheckedLookupProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::new(
                 CheckedLookupProducer::alloc_id(),
                 &self.base.tiling,
@@ -238,7 +237,6 @@ impl TileOperator for CheckedLookup {
 }
 
 struct CheckedLookupProducer {
-    dropped_rows: [DroppedRows; 2],
     base: ProducerBase,
     source: ProducerSource,
 }
@@ -423,15 +421,6 @@ impl CheckedLookupProducer {
     }
 }
 
-/// Compact `tile` and retain its dropped-row guard for the next native release.
-fn compact_recording(tile: &mut Tile, retained: &DroppedRows) {
-    let dropped = tile.deleted_keys_guard();
-    tile.compact();
-    if let Some(dropped) = dropped {
-        retained.remember(dropped);
-    }
-}
-
 impl TileProducer for CheckedLookupProducer {
     impl_producer_base!();
 
@@ -479,14 +468,6 @@ impl TileProducer for CheckedLookupProducer {
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
-        match &self.source {
-            ProducerSource::Split { collection, keys } => {
-                self.dropped_rows[0].release_to(&**collection);
-                self.dropped_rows[1].release_to(&**keys);
-            }
-            ProducerSource::Paired(pairs) => self.dropped_rows[0].release_to(&**pairs),
-        }
-
         let levels = self.tiling().levels();
         match &self.source {
             ProducerSource::Split { collection, keys } => {
@@ -526,17 +507,19 @@ impl CheckedLookupProducer {
         // What an answer with nothing in it tiles as: an empty column where one key is
         // answered, an empty collection where a stream of them is.
         let empty = self.tiling().empty_tile();
-        // Every leg is searched by position, and a release marks rows deleted rather than
-        // removing them (`Tile::mark_deleted`), so a tile still carrying deletions answers a
-        // released or filtered-out key as present. Compacting drops those rows and clears the
-        // bitset, which is also what leaves the answer with no deletions of its own. A dropped
-        // row reaches no consumer and answers no key, so each leg is released through it.
+        // Every leg is searched by position, and a release or a filter marks rows deleted rather
+        // than removing them (`Tile::remove_guarded`, `Tile::reject_keys`), so a tile still
+        // carrying deletions answers a released or filtered-out key as present. Compacting drops
+        // those rows and clears the bitset, which is also what leaves the answer with no
+        // deletions of its own. A dropped row needs no release of its own ([`compact_answer`]):
+        // the answers state a dropped key complete where the keys did, and the collection is
+        // released whole once every key is.
         match &self.source {
             ProducerSource::Split { collection, keys } => {
                 let mut key_tile = keys.get(projection.guard(keys.tiling()));
-                compact_recording(&mut key_tile, &self.dropped_rows[1]);
+                compact_answer(&mut key_tile, || keys.withheld_guard());
                 let mut coll = collection.get(collection.tiling().universal_guard());
-                compact_recording(&mut coll, &self.dropped_rows[0]);
+                compact_answer(&mut coll, || collection.withheld_guard());
                 match key_tile {
                     // One key: the scalar form `m[k]`, the key pivoted to one column where
                     // it is a product. An empty column is a key that has not arrived, so
@@ -560,7 +543,7 @@ impl CheckedLookupProducer {
             // An assembled stream of `(collection, key)` rows.
             ProducerSource::Paired(pairs) => {
                 let mut tile = pairs.get(projection.guard(pairs.tiling()));
-                compact_recording(&mut tile, &self.dropped_rows[0]);
+                compact_answer(&mut tile, || pairs.withheld_guard());
                 // Not a shape error: a stream that has produced nothing yet answers with an
                 // empty tile, and this operator does the same until its rows arrive.
                 let Tile::DataFunction {
@@ -1019,7 +1002,6 @@ mod tests {
     fn lookup_over(keys: (Tile, Tiling), coll: (Tile, Tiling)) -> CheckedLookupProducer {
         let tiling = answer_tiling(&keys.1, option_of_int());
         CheckedLookupProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(CheckedLookupProducer::alloc_id(), &tiling),
             source: ProducerSource::Split {
                 collection: Box::new(TestTileProducer::new(coll.0, coll.1)),
@@ -1143,6 +1125,97 @@ mod tests {
         assert!(!out.is_terminal());
     }
 
+    /// A key stream `[1, 9, 2]` at positions `0, 1, 2` whose position 1 a filter rejected.
+    fn rejected_key_stream() -> (Tile, Tiling) {
+        let mut keys = Tile::data_function(
+            Tile::from_uints(vec![0, 1, 2]),
+            Box::new(Tile::from_ints(vec![1, 9, 2])),
+            Predicate::False,
+            BitSet::new(),
+        );
+        keys.reject_keys(&[true, false, true]);
+        (
+            keys,
+            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(int())),
+        )
+    }
+
+    /// A position the keys rejected is dropped from what the lookup reads and stays stated
+    /// complete, so a release of the answer reaches the keys there, and a fresh lookup releases
+    /// it the same.
+    #[test]
+    fn a_split_lookup_releases_a_position_its_keys_reject() {
+        use crate::interpreter::tile_operators::test_helpers::assert_release_replays;
+        let released = assert_release_replays(|| {
+            let (keys, keys_tiling) = rejected_key_stream();
+            let tiling = answer_tiling(&keys_tiling, option_of_int());
+            let (keys, keys_log) = ReleaseSpy::new(keys, keys_tiling);
+            let (coll, coll_tiling) = collection(true);
+            let (coll, coll_log) = ReleaseSpy::new(coll, coll_tiling);
+            let lookup: Box<dyn TileProducer> = Box::new(CheckedLookupProducer {
+                base: ProducerBase::unowned(CheckedLookupProducer::alloc_id(), &tiling),
+                source: ProducerSource::Split {
+                    collection: Box::new(coll),
+                    keys: Box::new(keys),
+                },
+            });
+            (lookup, vec![coll_log, keys_log])
+        });
+        assert!(
+            released[1].iter().any(|g| g.covers_path(&[Value::UInt(1)])),
+            "the keys' position 1 is released: {released:?}"
+        );
+    }
+
+    /// The same over assembled `(collection, key)` rows: a row the pairs rejected is released
+    /// through the answer's statement, read or not.
+    #[test]
+    fn a_paired_lookup_releases_a_row_its_pairs_reject() {
+        use crate::interpreter::tile_operators::test_helpers::assert_release_replays;
+        let collection_tiling = Tiling::data_function(int(), Tiling::cells(int()));
+        let pairs_tiling = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::Record(HashMap::from([
+                (tuple_field(0), collection_tiling),
+                (tuple_field(1), Tiling::cells(int())),
+            ])),
+        );
+        let released = assert_release_replays(|| {
+            // Each row holds the map `{1: 10, 2: 20}` and a key.
+            let collections = Tile::grouped(
+                vec![0, 2, 4],
+                Tile::from_ints(vec![1, 2, 1, 2, 1, 2]),
+                Box::new(Tile::from_ints(vec![10, 20, 10, 20, 10, 20])),
+                Predicate::True,
+                BitSet::new(),
+            );
+            let mut pairs = Tile::data_function(
+                Tile::from_uints(vec![0, 1, 2]),
+                Box::new(Tile::record(HashMap::from([
+                    (tuple_field(0), collections),
+                    (tuple_field(1), Tile::from_ints(vec![1, 9, 2])),
+                ]))),
+                Predicate::False,
+                BitSet::new(),
+            );
+            pairs.reject_keys(&[true, false, true]);
+            let tiling = answer_tiling(
+                &Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(int())),
+                option_of_int(),
+            );
+            let (pairs, pairs_log) = ReleaseSpy::new(pairs, pairs_tiling.clone());
+            let lookup: Box<dyn TileProducer> = Box::new(CheckedLookupProducer {
+                base: ProducerBase::unowned(CheckedLookupProducer::alloc_id(), &tiling),
+                source: ProducerSource::Paired(Box::new(pairs)),
+            });
+            (lookup, vec![pairs_log])
+        });
+        assert!(
+            released[0].iter().any(|g| g.covers_path(&[Value::UInt(1)])),
+            "the pairs' row 1 is released: {released:?}"
+        );
+    }
+
     /// A collection's release of a group's keys under a row still growing is a region of the
     /// keys too, and reaches them.
     #[test]
@@ -1152,7 +1225,6 @@ mod tests {
         let (coll, coll_tiling) = collection(false);
         let tiling = answer_tiling(&keys_tiling, option_of_int());
         let mut lookup = CheckedLookupProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(CheckedLookupProducer::alloc_id(), &tiling),
             source: ProducerSource::Split {
                 collection: Box::new(TestTileProducer::new(coll, coll_tiling)),
@@ -1656,7 +1728,6 @@ mod projection_tests {
         );
         let tiling = answer_tiling(&key_stream_tiling(), option_of_int());
         let lookup = CheckedLookupProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(CheckedLookupProducer::alloc_id(), &tiling),
             source: ProducerSource::Split {
                 collection: Box::new(collection),
@@ -1764,7 +1835,6 @@ mod projection_tests {
     fn a_single_key_rejects_a_key_projection() {
         let tiling = answer_tiling(&Tiling::cells(int()), option_of_int());
         let mut lookup = CheckedLookupProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(CheckedLookupProducer::alloc_id(), &tiling),
             source: ProducerSource::Split {
                 collection: Box::new(TestTileProducer::new(

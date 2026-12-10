@@ -4465,7 +4465,10 @@ impl TileOperator for StoreFinalRead {
 }
 
 struct StoreFinalReadProducer {
-    read_frontier: crate::interpreter::tile_operators::DroppedRows,
+    /// The store prefix through the frontier a pull read, which the next release releases.
+    // shared-state-ok: this producer's own state, which `get` and `release` change through `&self`;
+    // no other operator holds it.
+    read_frontier: std::sync::Mutex<Option<TileGuard>>,
     base: ProducerBase,
     store_producer: Box<dyn TileProducer>,
     key: Value,
@@ -4510,8 +4513,15 @@ impl TileProducer for StoreFinalReadProducer {
         // is never stranded.
         if let Some(frontier) = store_frontier(&store) {
             let levels = path_levels(self.store_producer.tiling());
-            self.read_frontier
-                .remember(domain_prefix_over(vec![frontier.into_value()], &levels));
+            let prefix = domain_prefix_over(vec![frontier.into_value()], &levels);
+            let mut read = self
+                .read_frontier
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *read = Some(match read.take() {
+                Some(before) => before.union(&prefix),
+                None => prefix,
+            });
         }
         let settled = match &store {
             Tile::Store { closures, .. } => {
@@ -4536,7 +4546,14 @@ impl TileProducer for StoreFinalReadProducer {
         tile
     }
     fn release_impl(&self, obsolete_guard: TileGuard) {
-        self.read_frontier.release_to(&*self.store_producer);
+        let read = self
+            .read_frontier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(prefix) = read {
+            self.store_producer.release(prefix);
+        }
         // Under rows the output's levels are the store's, so a release of rows names the
         // same rows of the store, whose stores those rows' readers are then done with.
         // Beneath the rows the output holds a value where the store holds a store, so only a

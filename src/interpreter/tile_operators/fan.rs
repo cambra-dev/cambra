@@ -386,9 +386,6 @@ struct ZipState {
     /// The keys of the pairs a flat zip has emitted, whose cells a consumer may give back
     /// field by field ([`ZipProducer::release_impl`]).
     emitted: Predicate,
-    /// Per arm, the rows it deleted, which no consumer releases, so the next release gives them
-    /// back.
-    dropped_rows: HashMap<usize, TileGuard>,
 }
 
 impl ZipState {
@@ -396,7 +393,6 @@ impl ZipState {
         Self {
             held: vec![HashSet::new(); arms],
             emitted: Predicate::False,
-            dropped_rows: HashMap::new(),
         }
     }
 
@@ -406,11 +402,6 @@ impl ZipState {
         // arm again ([`ZipProducer::matched_field`]). Every key the drop touches leaves, which
         // can only send a read to every arm.
         self.emitted = self.emitted.minus(&dropped.touched_keys());
-        let released = match self.dropped_rows.remove(&arm) {
-            Some(before) => before.union(&dropped),
-            None => dropped,
-        };
-        self.dropped_rows.insert(arm, released);
     }
 }
 
@@ -555,13 +546,12 @@ impl ZipProducer {
             input.tiling(),
         );
         let mut answer = input.get(TileGuard::flatten_or(vec![part]));
-        if let Some(dropped) = answer.deleted_keys_guard() {
+        if let Some(dropped) = compact_answer(&mut answer, || input.withheld_guard()) {
             self.state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .remember_dropped(arm, dropped);
         }
-        answer.compact();
         answer.unfollow_values_at(self.level);
         let Tile::DataFunction { domain, .. } = &answer else {
             unreachable!("zip arm is keyed")
@@ -579,9 +569,15 @@ impl ZipProducer {
         answer
     }
     /// Assemble the owned inputs. Only a missing row can consult the arm's release history.
+    ///
+    /// `rejected` holds, per level above the pair, the rows an arm rejected
+    /// ([`Tile::rejected_at`]). The pair states each of them complete: the meet of the arms'
+    /// statements leaves out a row another arm does not state, and the pair holds none of them, so
+    /// without this no consumer's release names the row.
     fn assemble(
         &self,
         mut tiles: Vec<Tile>,
+        rejected: &[Predicate],
         released: &[Option<TileGuard>],
         flat_rows: Option<FlatZipRows>,
         gave_back: impl Fn(usize, &[Value]) -> bool,
@@ -875,6 +871,25 @@ impl ZipProducer {
                     unreachable!("the skeleton is one of the collection inputs")
                 };
                 *domain_predicate = intersect_pred;
+                for (depth, keys) in rejected.iter().enumerate() {
+                    if keys.is_false() {
+                        continue;
+                    }
+                    let level = CurryLevel::new(depth);
+                    debug_assert!(
+                        out.paths_at(level)
+                            .iter()
+                            .all(|path| !keys.contains_path(path)),
+                        "the pair holds no row an arm rejected: {keys:?} in {out:?}"
+                    );
+                    let Tile::DataFunction {
+                        domain_predicate, ..
+                    } = out.values_at_mut(level)
+                    else {
+                        unreachable!("the levels above the pair are collections")
+                    };
+                    *domain_predicate = domain_predicate.union(keys);
+                }
                 // An arm's statement about the levels beneath the pair holds beneath the rows
                 // that arm holds, and the pair holds only the rows every arm does: beneath a
                 // row one arm has reached and another has not, the pair has promised nothing
@@ -949,21 +964,26 @@ impl TileProducer for ZipProducer {
         if projection == Projection::Nothing {
             return self.tiling().empty_tile();
         }
-        // An input's own deleted rows are dropped here and reach no consumer, so each input is
-        // released through its own (below); a row only absent from another input may still
-        // arrive there, so it is not.
-        let (tiles, dropped): (Vec<Tile>, Vec<Option<TileGuard>>) = self
-            .inputs
-            .iter()
-            .map(|i| {
-                let mut tile = i.get(projection.guard(i.tiling()));
-                let dropped = tile.deleted_keys_guard();
-                // Presence is read off the key columns, so a key an arm has dropped is gone
-                // from them first.
-                tile.compact();
-                (tile, dropped)
-            })
-            .unzip();
+        // An arm's deleted rows are dropped here, and the pair holds no row an arm has dropped.
+        // An arm that rejected a row states it complete, and so does the pair
+        // ([`Self::assemble`]). A row an arm dropped because the zip released it to that arm is
+        // already in the arm's withheld region, so the pair states nothing of it.
+        let mut tiles = Vec::with_capacity(self.inputs.len());
+        let mut dropped = Vec::with_capacity(self.inputs.len());
+        let mut rejected = vec![Predicate::False; self.level.index()];
+        for input in &self.inputs {
+            let mut tile = input.get(projection.guard(input.tiling()));
+            let withheld = std::cell::LazyCell::new(|| input.withheld_guard());
+            if tile.holds_deleted_rows() {
+                for (depth, keys) in rejected.iter_mut().enumerate() {
+                    *keys = keys.union(&tile.rejected_at(CurryLevel::new(depth), &withheld));
+                }
+            }
+            // Presence is read off the key columns, so a key an arm has dropped is gone
+            // from them first.
+            dropped.push(compact_answer(&mut tile, || (*withheld).clone()));
+            tiles.push(tile);
+        }
         // A scalar arm gives back each row's value once its consumer has taken it, while a
         // sibling holding a level keeps the row open (`src/interpreter/design-operators.md`,
         // "The release contract"). Such a row stays, holding no cell of that field; only a
@@ -1046,7 +1066,7 @@ impl TileProducer for ZipProducer {
                 pause();
             }
             (
-                self.assemble(tiles, &released, flat_rows, |_, path| {
+                self.assemble(tiles, &rejected, &released, flat_rows, |_, path| {
                     given_back.contains_path(path)
                 }),
                 obsolete,
@@ -1058,7 +1078,7 @@ impl TileProducer for ZipProducer {
                     .is_some_and(|guard| guard.covers_path(path))
                     && state.held[arm].iter().any(|row| row.starts_with(path))
             };
-            let out = self.assemble(tiles, &released, None, gave_back);
+            let out = self.assemble(tiles, &rejected, &released, None, gave_back);
             let obsolete = finish(state, None);
             (out, obsolete)
         };
@@ -1080,16 +1100,13 @@ impl TileProducer for ZipProducer {
             )
             && !obsolete_guard.is_universal()
             && !obsolete_guard.is_empty();
-        let (dropped_rows, emitted) = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            (
-                std::mem::take(&mut state.dropped_rows),
-                needs_emitted.then(|| state.emitted.clone()),
-            )
-        };
-        for (arm, dropped) in dropped_rows {
-            self.inputs[arm].release(dropped);
-        }
+        let emitted = needs_emitted.then(|| {
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .emitted
+                .clone()
+        });
 
         let pair = self.base.tiling.values_at(self.level).empty_guard();
         // An arm takes the pairs released whole, and a field of a pair it has emitted. A
@@ -1580,7 +1597,6 @@ impl TileOperator for SelectField {
                 .clone()
                 .subscribe(input_tiling.universal_guard(), consumer, cx);
         forwarding_subscription(SelectFieldProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::new(
                 SelectFieldProducer::alloc_id(),
                 self.tiling(),
@@ -1612,7 +1628,6 @@ impl TileOperator for SelectField {
 /// its record. A release names this field's part; enclosing keys release their whole records
 /// ([`guard_at_field`]).
 struct SelectFieldProducer {
-    dropped_rows: DroppedRows,
     base: ProducerBase,
     input: Box<dyn TileProducer>,
     name: SmolStr,
@@ -1681,16 +1696,15 @@ impl TileProducer for SelectFieldProducer {
                 self.name
             )
         });
-        // Rows already deleted by the input never reach this consumer. Release those
-        // rows upstream in the input record's coordinates.
-        let dropped = tile.deleted_keys_guard();
-        tile.compact();
-        if let Some(dropped) = dropped {
-            #[cfg(debug_assertions)]
-            self.base.authorize_release(&dropped);
-            let at_field = guard_at_field(self.input.tiling(), &self.name, dropped);
-            self.dropped_rows.remember(at_field);
-        }
+        // Rows already deleted by the input never reach this consumer ([`compact_answer`]).
+        compact_answer(&mut tile, || {
+            crate::interpreter::tiling::onto_record_field(
+                self.input.withheld_guard(),
+                self.input.tiling().levels(),
+                &self.name,
+                self.tiling(),
+            )
+        });
         // A row is complete for this field once the field's value is, where the input states a
         // row complete only once all its fields are. A plain field is complete once held, so each
         // held row is; a field of any other value states nothing here.
@@ -1714,7 +1728,6 @@ impl TileProducer for SelectFieldProducer {
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
-        self.dropped_rows.release_to(&*self.input);
         let released = guard_at_field(self.input.tiling(), &self.name, obsolete_guard);
         self.input.release(released);
     }
@@ -1755,7 +1768,8 @@ mod nested_projection_tests {
 mod tests {
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::{
-        QuietSpy, ReleaseSpy, ScriptedProducer, TestTileProducer, keys_between,
+        GuardLog, QuietSpy, ReleaseSpy, ScriptedProducer, TestTileProducer, assert_release_replays,
+        keys_between,
     };
     use crate::interpreter::{BaseType, ColumnValue, Extent, Value, validate_tile};
     use bit_set::BitSet;
@@ -2415,7 +2429,6 @@ mod tests {
         );
         let output_tiling = select_field_tiling(&input_tiling, "a");
         let producer = SelectFieldProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &output_tiling),
             input: Box::new(spy),
             name: "a".into(),
@@ -2491,58 +2504,48 @@ mod tests {
         );
     }
 
-    /// Whether `guard` names key `key` of a collection and not key `kept`.
-    fn names_key(guard: &TileGuard, key: u64, kept: u64) -> bool {
-        matches!(guard, TileGuard::Function(FunctionGuard::Domain(p))
-            if p.contains(&Value::UInt(key)) && !p.contains(&Value::UInt(kept)))
-    }
-
-    /// A collection with keys `0, 1, 2` whose row 1 a filter removed.
-    fn filtered_collection() -> Tile {
-        let mut deleted = BitSet::new();
-        deleted.insert(1);
-        Tile::data_function(
+    /// A collection with keys `0, 1, 2` whose row 1 a filter rejected, which states the row
+    /// complete ([`Tile::reject_keys`]).
+    fn rejected_collection() -> Tile {
+        let mut tile = Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11, 12]))),
             Predicate::False,
-            deleted,
-        )
+            BitSet::new(),
+        );
+        tile.reject_keys(&[true, false, true]);
+        tile
     }
 
-    /// The field's deleted row is dropped from what `SelectField` emits, so it is released.
+    /// Whether a guard in `released` names row `key` of a one-level collection.
+    fn releases_row(released: &[TileGuard], key: u64) -> bool {
+        released.iter().any(|g| g.covers_path(&[Value::UInt(key)]))
+    }
+
+    /// The field's rejected row is dropped from what `SelectField` emits and stays stated
+    /// complete, so a release of the answer names it, and a fresh producer releases it the same.
     #[test]
-    fn select_field_releases_the_rows_it_drops() {
+    fn select_field_releases_a_rejected_row_it_drops() {
         let field_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let input_tiling = Tiling::Record(HashMap::from([("xs".into(), field_tiling.clone())]));
-        let (spy, log) = ReleaseSpy::new(
-            Tile::record(HashMap::from([("xs".into(), filtered_collection())])),
-            input_tiling.clone(),
-        );
-        let mut producer = SelectFieldProducer {
-            dropped_rows: Default::default(),
-            base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
-            input: Box::new(spy),
-            name: "xs".into(),
-        };
-        producer.read_in_pipeline(producer.tiling().universal_guard());
+        let released = assert_release_replays(|| {
+            let (spy, log) = ReleaseSpy::new(
+                Tile::record(HashMap::from([("xs".into(), rejected_collection())])),
+                input_tiling.clone(),
+            );
+            let producer: Box<dyn TileProducer> = Box::new(SelectFieldProducer {
+                base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
+                input: Box::new(spy),
+                name: "xs".into(),
+            });
+            (producer, vec![log])
+        });
         assert!(
-            log.read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty(),
-            "reads must not release inputs"
-        );
-        producer.release(Projection::Nothing.guard(producer.tiling()));
-        assert!(
-            log.read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .iter()
-                .any(|g| matches!(g, TileGuard::Record(fields)
-                if fields.get("xs").is_some_and(|g| names_key(g, 1, 0)))),
-            "the field's row 1 is released: {:?}",
-            log.read().unwrap_or_else(PoisonError::into_inner),
+            releases_row(&released[0], 1),
+            "the field's row 1 is released: {released:?}"
         );
     }
 
@@ -2584,7 +2587,6 @@ mod tests {
             BitSet::new(),
         );
         let mut producer = SelectFieldProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
             input: Box::new(TestTileProducer::new(input, input_tiling.clone())),
             name: "a".into(),
@@ -2636,7 +2638,6 @@ mod tests {
         };
         let (input, cell) = ScriptedProducer::new(part(earlier, 0), input_tiling.clone());
         let mut producer = SelectFieldProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
             input: Box::new(input),
             name: "a".into(),
@@ -2694,10 +2695,9 @@ mod tests {
         assert!(after.contains(&Value::UInt(0)), "{after:?}");
     }
 
-    /// Each input's deleted row is dropped from what `Zip` emits, so each input is released
-    /// through its own.
-    #[test]
-    fn zip_releases_the_rows_it_drops() {
+    /// A zip over two arms of one-level collections of integers, named `a` and `b`, reading
+    /// `arms` through spies that log what they are released.
+    fn zip_over(arms: [Tile; 2]) -> (Box<dyn TileProducer>, Vec<GuardLog>) {
         let input_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
             Tiling::cells(Extent::Base(BaseType::Int)),
@@ -2709,114 +2709,76 @@ mod tests {
                 ("b".into(), Tiling::cells(Extent::Base(BaseType::Int))),
             ])),
         );
-        let (spy_a, log_a) = ReleaseSpy::new(filtered_collection(), input_tiling.clone());
-        let (spy_b, log_b) = ReleaseSpy::new(filtered_collection(), input_tiling);
-        let mut zip = ZipProducer {
+        let [a, b] = arms;
+        let (spy_a, log_a) = ReleaseSpy::new(a, input_tiling.clone());
+        let (spy_b, log_b) = ReleaseSpy::new(b, input_tiling);
+        let zip = ZipProducer {
             level: CurryLevel::new(1),
             state: Mutex::new(ZipState::new(2)),
             base: ProducerBase::unowned(ZipProducer::alloc_id(), &output_tiling),
             names: vec!["a".into(), "b".into()],
             inputs: vec![Box::new(spy_a), Box::new(spy_b)],
         };
-        zip.read_in_pipeline(zip.tiling().universal_guard());
-        assert!(
-            log_a
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty()
-                && log_b
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .is_empty()
-        );
-        zip.release(Projection::Nothing.guard(zip.tiling()));
-        for log in [log_a, log_b] {
+        (Box::new(zip), vec![log_a, log_b])
+    }
+
+    /// The collection of [`rejected_collection`] with row 1 live and nothing stated.
+    fn live_collection() -> Tile {
+        Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11, 12]))),
+            Predicate::False,
+            BitSet::new(),
+        )
+    }
+
+    /// A row both arms reject is dropped from what `Zip` emits and stays stated complete, so a
+    /// release of the answer reaches each arm, and a fresh zip releases it the same.
+    #[test]
+    fn zip_releases_a_row_its_arms_reject() {
+        let released =
+            assert_release_replays(|| zip_over([rejected_collection(), rejected_collection()]));
+        for arm in &released {
             assert!(
-                log.read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .iter()
-                    .any(|g| names_key(g, 1, 0)),
-                "each input's row 1 is released: {:?}",
-                log.read().unwrap_or_else(PoisonError::into_inner),
+                releases_row(arm, 1),
+                "each arm's row 1 is released: {released:?}"
             );
         }
     }
 
+    /// A row one arm rejects is no pair, whatever the other arm holds there, so the zip states it
+    /// complete although the other arm does not.
     #[test]
-    fn zip_releases_a_deleted_variant_item_under_its_logical_record_row() {
-        use crate::{ccl::TagMap, interpreter::UnionArm};
-        let int = Tiling::cells(Extent::Base(BaseType::Int));
-        let items = Tiling::data_function(Extent::uint_range(16), int.clone());
-        let variant = Tiling::Union(TagMap::from_positional(vec![items]));
-        let record = Tiling::Record([("id".into(), int), ("variant".into(), variant)].into());
-        let input = Tiling::data_function(Extent::uint_range(16), record.clone());
-        let output = Tiling::data_function(
-            Extent::uint_range(16),
-            Tiling::Record([("a".into(), record.clone()), ("b".into(), record)].into()),
-        );
-        let mut missing = BitSet::new();
-        missing.insert(0);
-        let mut deleted = BitSet::new();
-        deleted.insert(0);
-        let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![7, 8])),
-            Box::new(Tile::Record {
-                fields: [
-                    ("id".into(), Tile::Scalar(ColumnValue::Ints(vec![70, 80]))),
-                    (
-                        "variant".into(),
-                        Tile::Union(TagMap::from_positional(vec![UnionArm {
-                            rows: vec![0],
-                            tile: Tile::data_function(
-                                Tile::Scalar(ColumnValue::UInts(vec![3])),
-                                Box::new(Tile::Scalar(ColumnValue::Ints(vec![30]))),
-                                Predicate::False,
-                                deleted,
-                            ),
-                        }])),
-                    ),
-                ]
-                .into(),
-                absent: [("variant".into(), missing)].into(),
-            }),
-            Predicate::False,
-            BitSet::new(),
-        );
-        assert!(validate_tile(&tile));
-        let path = Predicate::qualified(
-            Predicate::point(Value::UInt(8)),
-            Predicate::point(Value::UInt(3)),
-        );
-        let expected = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
-            [
-                ("id".into(), TileGuard::Scalar(Predicate::False)),
-                (
-                    "variant".into(),
-                    TileGuard::Union(TagMap::from_positional(vec![TileGuard::Function(
-                        FunctionGuard::Domain(path),
-                    )])),
-                ),
-            ]
-            .into(),
-        ))));
-        assert_eq!(tile.deleted_keys_guard(), Some(expected.clone()));
-        let (a, log) = ReleaseSpy::new(tile.clone(), input.clone());
-        let (b, _) = ReleaseSpy::new(tile, input.clone());
-        let mut zip = ZipProducer {
-            level: CurryLevel::new(1),
-            state: Mutex::new(ZipState::new(2)),
-            base: ProducerBase::unowned(ZipProducer::alloc_id(), &output),
-            names: vec!["a".into(), "b".into()],
-            inputs: vec![Box::new(a), Box::new(b)],
+    fn zip_states_complete_a_row_one_arm_rejects() {
+        let (mut zip, _) = zip_over([rejected_collection(), live_collection()]);
+        let answer = zip.read_in_pipeline(zip.tiling().universal_guard());
+        let Tile::DataFunction {
+            domain,
+            domain_predicate,
+            ..
+        } = &answer
+        else {
+            panic!("a zip of collections is a collection: {answer:?}")
         };
-        zip.read_in_pipeline(output.universal_guard());
-        zip.release(output.empty_guard());
-        let released = log
-            .read()
-            .unwrap()
-            .iter()
-            .fold(input.empty_guard(), |all, g| all.union(g));
-        assert_eq!(released, expected);
+        assert_eq!(**domain, Tile::Scalar(ColumnValue::UInts(vec![0, 2])));
+        assert!(
+            domain_predicate.contains(&Value::UInt(1)),
+            "row 1 is stated: {domain_predicate:?}"
+        );
+    }
+
+    /// A row arm `a` rejects while arm `b` holds it live is released to both arms by the release
+    /// of the answer, and a fresh zip releases it the same.
+    #[test]
+    fn zip_releases_a_row_one_arm_rejects_to_both_arms() {
+        let released =
+            assert_release_replays(|| zip_over([rejected_collection(), live_collection()]));
+        for arm in &released {
+            assert!(
+                releases_row(arm, 1),
+                "each arm's row 1 is released: {released:?}"
+            );
+        }
     }
 
     // ── ZipProducer: asymmetric per-branch presence ────────────────────────
@@ -3433,10 +3395,12 @@ mod tests {
     }
 
     /// An arm whose tile a test sets between pulls, returned as it stands, deleted rows
-    /// included.
+    /// included, and that withholds `withheld` beyond its own release, as a fan-out's current
+    /// slot withholds history its publication released for it.
     struct Scripted {
         base: ProducerBase,
         tile: Arc<RwLock<Tile>>,
+        withheld: Arc<RwLock<Option<TileGuard>>>,
     }
 
     impl TileProducer for Scripted {
@@ -3453,13 +3417,22 @@ mod tests {
                 .clone()
         }
 
+        fn withheld_guard(&self) -> TileGuard {
+            let released = self.obsolete_guard();
+            match &*self.withheld.read().unwrap_or_else(PoisonError::into_inner) {
+                Some(withheld) => released.union(withheld),
+                None => released,
+            }
+        }
+
         fn release_impl(&self, _obsolete_guard: TileGuard) {}
     }
 
-    /// A row an arm deletes reaches no consumer, so the zip stops tracking it where it gives the
-    /// row back to the arm, and a consumer's release of every pair it saw leaves nothing held.
+    /// A row an arm withholds after the zip held it, as a fan-out's current slot withholds history
+    /// its publication released, reaches no consumer, so the zip stops tracking it. A consumer's
+    /// release of every pair it saw then leaves nothing held.
     #[test]
-    fn a_row_an_arm_deletes_leaves_the_row_tracking_state() {
+    fn a_row_an_arm_withholds_leaves_the_row_tracking_state() {
         let uint = || Extent::Base(BaseType::UInt);
         let int = || Extent::Base(BaseType::Int);
         let arm_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
@@ -3472,6 +3445,7 @@ mod tests {
                 deleted,
             )
         };
+        let withheld = Arc::new(RwLock::new(None));
         // Arm 0 holds rows 0 and 1, arm 1 row 0.
         let arm0 = Arc::new(RwLock::new(rows(vec![0, 1], BitSet::new())));
         let arm1 = Arc::new(RwLock::new(rows(vec![0], BitSet::new())));
@@ -3486,6 +3460,7 @@ mod tests {
             Box::new(Scripted {
                 base: ProducerBase::unowned(Scripted::alloc_id(), &arm_tiling),
                 tile: Arc::clone(tile),
+                withheld: Arc::clone(&withheld),
             })
         };
         let mut zip = ZipProducer {
@@ -3503,7 +3478,11 @@ mod tests {
                 .held[0]
                 .contains(&vec![Value::UInt(1)])
         );
-        // Arm 0 deletes row 1, and the consumer releases row 0, the pair it saw.
+        // The arms withhold row 1, which arm 0 answers deleted, and the consumer releases row 0,
+        // the pair it saw.
+        *withheld.write().unwrap_or_else(PoisonError::into_inner) = Some(TileGuard::Function(
+            FunctionGuard::Domain(Predicate::point(Value::UInt(1))),
+        ));
         *arm0.write().unwrap_or_else(PoisonError::into_inner) =
             rows(vec![0, 1], BitSet::from_iter([1]));
         zip.read_in_pipeline(out_tiling.universal_guard());
@@ -3522,6 +3501,82 @@ mod tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .held
+        );
+    }
+
+    /// A row an arm answers deleted because the zip released it a field of the row is no rejected
+    /// row, though the arm states it complete: the pair keeps the row, which the other arm still
+    /// holds, and states nothing new of it.
+    #[test]
+    fn a_row_an_arm_was_released_a_field_of_stays_paired_and_unstated() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let int = || Extent::Base(BaseType::Int);
+        let arm_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
+        let rows = |stated: Predicate, deleted: BitSet| {
+            Tile::data_function(
+                Tile::from_uints(vec![0, 1, 2]),
+                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11, 12]))),
+                stated,
+                deleted,
+            )
+        };
+        let arm_a = Arc::new(RwLock::new(rows(Predicate::False, BitSet::new())));
+        let arm_b = Arc::new(RwLock::new(rows(Predicate::False, BitSet::new())));
+        let out_tiling = Tiling::data_function(
+            uint(),
+            Tiling::Record(HashMap::from([
+                ("a".into(), Tiling::cells(int())),
+                ("b".into(), Tiling::cells(int())),
+            ])),
+        );
+        let scripted = |tile: &Arc<RwLock<Tile>>| -> Box<dyn TileProducer> {
+            Box::new(Scripted {
+                base: ProducerBase::unowned(Scripted::alloc_id(), &arm_tiling),
+                tile: Arc::clone(tile),
+                withheld: Default::default(),
+            })
+        };
+        let mut zip = ZipProducer {
+            base: ProducerBase::unowned(ZipProducer::alloc_id(), &out_tiling),
+            names: vec!["a".into(), "b".into()],
+            inputs: vec![scripted(&arm_a), scripted(&arm_b)],
+            level: CurryLevel::new(1),
+            state: Mutex::new(ZipState::new(2)),
+        };
+        zip.read_in_pipeline(out_tiling.universal_guard());
+        // The consumer takes field `a` of row 1, which reaches arm `a`, and the arm then answers
+        // the row deleted and states it complete.
+        zip.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
+            TileGuard::Record(HashMap::from([
+                (
+                    "a".into(),
+                    TileGuard::Scalar(Predicate::qualified(
+                        Predicate::point(Value::UInt(1)),
+                        Predicate::True,
+                    )),
+                ),
+                ("b".into(), TileGuard::Scalar(Predicate::False)),
+            ])),
+        ))));
+        *arm_a.write().unwrap_or_else(PoisonError::into_inner) =
+            rows(Predicate::point(Value::UInt(1)), BitSet::from_iter([1]));
+        let out = zip.read_in_pipeline(out_tiling.universal_guard());
+        let Tile::DataFunction {
+            domain,
+            domain_predicate,
+            ..
+        } = &out
+        else {
+            panic!("a zip of collections is a collection: {out:?}")
+        };
+        assert_eq!(
+            **domain,
+            Tile::from_uints(vec![0, 1, 2]),
+            "the pair keeps row 1"
+        );
+        assert!(
+            !domain_predicate.contains(&Value::UInt(1)),
+            "row 1 is not stated: {domain_predicate:?}"
         );
     }
 
@@ -3548,6 +3603,7 @@ mod tests {
             Box::new(Scripted {
                 base: ProducerBase::unowned(Scripted::alloc_id(), &arm_type),
                 tile,
+                withheld: Default::default(),
             }) as Box<dyn TileProducer>
         };
         ZipProducer {
@@ -4213,7 +4269,6 @@ mod projection_tests {
         let (input, pulled, _) = ProjectionSpy::new(rows, in_tiling.clone());
         (
             SelectFieldProducer {
-                dropped_rows: Default::default(),
                 base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &ints()),
                 input: Box::new(input),
                 name: SmolStr::new("amount"),
@@ -4264,7 +4319,6 @@ mod projection_tests {
             let (input, pulled, _) = ProjectionSpy::new(product, product_tiling.clone());
             (
                 SelectFieldProducer {
-                    dropped_rows: Default::default(),
                     base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &ints()),
                     input: Box::new(input),
                     name: SmolStr::new("a"),
