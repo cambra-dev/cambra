@@ -2,9 +2,8 @@ use crate::interpreter::Tile;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use std::sync::PoisonError;
+#[cfg(test)]
 mod cartesian;
-
-use cartesian::CartesianIteration;
 
 use bit_set::BitSet;
 use intervalsets::{
@@ -29,29 +28,42 @@ use crate::interpreter::{
 pub struct IterateExtent {
     /// The extent to iterate over.
     pub extent: Extent,
-    /// The tiling — always the one-level `extent → extent`.
-    base: OperatorBase,
+    plan: ExtentPlan,
+}
+
+enum ExtentPlan {
+    Direct(OperatorBase),
+    Record(Arc<dyn TileOperator>),
 }
 
 impl IterateExtent {
     pub fn new(extent: Extent) -> Self {
-        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.clone()));
-        Self {
-            base: OperatorBase::new(tiling),
-            extent,
-        }
+        let plan = match &extent {
+            Extent::Record(_) => ExtentPlan::Record(Self::over(extent.clone())),
+            _ => ExtentPlan::Direct(OperatorBase::new(Tiling::data_function(
+                extent.clone(),
+                Tiling::cells(extent.clone()),
+            ))),
+        };
+        Self { extent, plan }
     }
 
-    /// Enumerate a static record by pairing its dimensions in key order. A live
-    /// record retains its joint source subscription and per-dimension release state.
+    /// Enumerate a record by pairing its dimensions in key order.
     pub(crate) fn over(extent: Extent) -> Arc<dyn TileOperator> {
         let Extent::Record(fields) = &extent else {
             return Arc::new(Self::new(extent));
         };
-        if extent.reads_a_source() {
-            return Arc::new(Self::new(extent));
-        }
-        if fields.is_empty() || fields.values().any(statically_empty) {
+        let names: Vec<_> = crate::interpreter::fields_in_order(fields.keys())
+            .into_iter()
+            .cloned()
+            .collect();
+        Self::record_in_order(extent, names)
+    }
+
+    fn record_in_order(extent: Extent, names: Vec<SmolStr>) -> Arc<dyn TileOperator> {
+        let fields = extent.record_fields().expect("record iteration");
+        if fields.is_empty() || (!extent.reads_a_source() && fields.values().any(statically_empty))
+        {
             let keys = if fields.is_empty() {
                 Tile::record(HashMap::new())
             } else {
@@ -66,10 +78,27 @@ impl IterateExtent {
             let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent));
             return Arc::new(Constant::collection(tile, tiling).into_key_source());
         }
-        let names: Vec<_> = crate::interpreter::fields_in_order(fields.keys())
-            .into_iter()
-            .cloned()
-            .collect();
+        if names.len() > 2 && extent.reads_a_source() {
+            // Complete the suffix as a flat collection before pairing it with the first
+            // field. An empty later field then never requires materializing a product of prefixes.
+            let (first, rest) = names.split_first().expect("record fields");
+            let suffix = Extent::Record(
+                rest.iter()
+                    .map(|n| (n.clone(), fields[n].clone()))
+                    .collect(),
+            );
+            let rows = Arc::new(Product::keys_at(
+                Self::over(fields[first].clone()),
+                Self::record_in_order(suffix, rest.to_vec()),
+                CurryLevel::new(1),
+                InnerSide::Broadcast,
+            ));
+            return Arc::new(Uncurry::record_keys(
+                rows,
+                extent,
+                vec![vec![first.clone()], rest.to_vec()],
+            ));
+        }
         let mut dimensions = names.iter().map(|name| Self::over(fields[name].clone()));
         let mut rows = dimensions.next().expect("a nonempty set of dimensions");
         for (i, inner) in dimensions.enumerate() {
@@ -80,7 +109,11 @@ impl IterateExtent {
                 InnerSide::Broadcast,
             ));
         }
-        Arc::new(Uncurry::record_keys(rows, extent, names))
+        Arc::new(Uncurry::record_keys(
+            rows,
+            extent,
+            names.into_iter().map(|name| vec![name]).collect(),
+        ))
     }
 
     fn add_all_source_handles(extent: &Extent, cx: &mut SubscribeContext) {
@@ -91,7 +124,7 @@ impl IterateExtent {
 }
 
 /// An empty factor decides the whole product before any prefix is materialized.
-fn statically_empty(extent: &Extent) -> bool {
+pub(super) fn statically_empty(extent: &Extent) -> bool {
     match extent {
         Extent::UIntRange(range) => range.is_empty(),
         Extent::Record(fields) => fields.values().any(statically_empty),
@@ -101,24 +134,45 @@ fn statically_empty(extent: &Extent) -> bool {
 }
 
 impl TileOperator for IterateExtent {
-    impl_operator_base!();
+    fn tiling(&self) -> &Tiling {
+        match &self.plan {
+            ExtentPlan::Direct(base) => &base.tiling,
+            ExtentPlan::Record(record) => record.tiling(),
+        }
+    }
+
+    fn operator_id(&self) -> Option<NodeId> {
+        match &self.plan {
+            ExtentPlan::Direct(base) => Some(base.id),
+            ExtentPlan::Record(record) => record.operator_id(),
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match &self.plan {
+            ExtentPlan::Direct(_) => short_type_name::<Self>(),
+            ExtentPlan::Record(record) => record.kind(),
+        }
+    }
 
     fn keys_arrive_by_push(&self) -> bool {
         self.extent.reads_a_source()
     }
 
-    fn visit_inputs(&self, _visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {}
+    fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
+        if let ExtentPlan::Record(record) = &self.plan {
+            record.visit_inputs(visit);
+        }
+    }
 
     fn subscribe(
         self: Arc<Self>,
-        _intent_guard: TileGuard,
+        intent_guard: TileGuard,
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        if let Extent::Record(fields) = &self.extent
-            && self.extent.reads_a_source()
-        {
-            return cartesian::subscribe(self.clone(), fields, consumer, cx);
+        if let ExtentPlan::Record(record) = &self.plan {
+            return record.clone().subscribe(intent_guard, consumer, cx);
         }
         let leaf = shared_consumer(consumer);
         let mut producer = Box::new(IterateExtentProducer {
@@ -130,7 +184,8 @@ impl TileOperator for IterateExtent {
             )
             .leaf(leaf.clone()),
             _retirements: Vec::new(),
-            iteration: Iteration::Direct(RwLock::new(self.extent.clone())),
+            extent: RwLock::new(self.extent.clone()),
+            delivered: None,
         });
         if self.extent.reads_a_source() {
             Self::add_all_source_handles(&self.extent, cx);
@@ -145,6 +200,18 @@ impl TileOperator for IterateExtent {
                         .register_reader(&name),
                 );
             });
+            if let Some(fields) = &mut cx.record_dimensions {
+                let field = Arc::new(DimensionDelivery {
+                    op: self.clone(),
+                    reader: name.clone(),
+                    keys: RwLock::new(DeliveredKeys {
+                        tile: self.tiling().empty_tile(),
+                        released: Predicate::False,
+                    }),
+                });
+                producer.delivered = Some(field.clone());
+                fields.push(field);
+            }
             cx.note_source_producer(name);
         }
 
@@ -159,17 +226,59 @@ impl TileOperator for IterateExtent {
 /// Producer for [`IterateExtent`]: emits an identity function tile.
 struct IterateExtentProducer {
     base: ProducerBase,
-    iteration: Iteration,
+    // shared-state-ok: this producer alone narrows its remaining extent on release.
+    extent: RwLock<Extent>,
+    delivered: Option<Arc<DimensionDelivery>>,
     _retirements: Vec<crate::interpreter::SourceReaderRetirement>,
 }
 
-enum Iteration {
-    /// The remaining extent. Releasing a range subtracts its indices here.
-    Direct(RwLock<Extent>),
-    // shared-state-ok: one producer's iteration state, shared only with that producer's own leaf
-    // consumer (`CartesianSource`), which ingests the sources' arrivals into it. The arrivals come
-    // from data sources at the I/O boundary; no other operator reaches the cell.
-    Cartesian(Arc<RwLock<CartesianIteration>>),
+/// The keys a source has delivered to one dimension of a record range.
+struct DeliveredKeys {
+    tile: Tile,
+    released: Predicate,
+}
+
+/// The field's input boundary takes its keys from the source on delivery.
+struct DimensionDelivery {
+    op: Arc<IterateExtent>,
+    reader: String,
+    // shared-state-ok: this source consumer fills the keys its own producer reads.
+    keys: RwLock<DeliveredKeys>,
+}
+
+impl Consumer for DimensionDelivery {
+    fn notify(
+        &self,
+        region: &Projection,
+        landing: &mut crate::interpreter::dispatcher::Landing<'_>,
+    ) {
+        if landing.is_delivery() {
+            let decided = region.guard(self.op.tiling()).whole_keys();
+            let mut keys = self.keys.write().unwrap_or_else(PoisonError::into_inner);
+            keys.capture(&self.op, &self.reader, decided);
+        }
+    }
+}
+
+impl DeliveredKeys {
+    fn capture(&mut self, op: &IterateExtent, reader: &str, decided: Predicate) {
+        let pending =
+            Predicate::True.minus(&self.tile.to_guard().whole_keys().union(&self.released));
+        if !pending.is_false() {
+            let keys = iterate_extent(&op.extent, reader);
+            let mut arrived =
+                Tile::data_function(keys.clone(), Box::new(keys), decided.clone(), BitSet::new());
+            arrived.restrict_to(&Projection::admitting(pending), op.tiling());
+            self.tile.merge(arrived);
+        }
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = &mut self.tile
+        else {
+            unreachable!()
+        };
+        *domain_predicate = domain_predicate.union(&decided);
+    }
 }
 
 /// Convert a `IntervalSet<Value::UInt>` values into an
@@ -347,13 +456,13 @@ impl TileProducer for IterateExtentProducer {
     impl_producer_base!();
 
     fn state_info(&self) -> ProducerStateInfo {
-        match &self.iteration {
-            Iteration::Direct(_) => ProducerStateInfo::holding(0),
-            Iteration::Cartesian(cartesian) => cartesian
+        ProducerStateInfo::holding(self.delivered.as_ref().map_or(0, |keys| {
+            keys.keys
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
-                .state_info(),
-        }
+                .tile
+                .cell_count()
+        }))
     }
 
     fn data_sources(&self) -> Vec<Arc<RwLock<dyn DataSourceDomainExtentImpl>>> {
@@ -366,21 +475,18 @@ impl TileProducer for IterateExtentProducer {
     }
 
     fn get_impl(&self, projection_guard: TileGuard) -> Tile {
-        if matches!(&self.iteration, Iteration::Cartesian(_)) {
-            let tiling = self.tiling().clone();
-            let obsolete = self.obsolete_guard().clone();
-            let Iteration::Cartesian(cartesian) = &self.iteration else {
-                unreachable!()
-            };
-            return cartesian
+        if let Some(keys) = &self.delivered {
+            let mut tile = keys
+                .keys
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
-                .get(projection_guard, &tiling, &obsolete);
+                .tile
+                .clone();
+            tile.restrict_to(&projection_guard.projection_for(self), self.tiling());
+            self.base.remove_locally_released(&mut tile);
+            return tile;
         }
-        let Iteration::Direct(direct) = &self.iteration else {
-            unreachable!()
-        };
-        let direct = direct.read().unwrap_or_else(PoisonError::into_inner);
+        let direct = self.extent.read().unwrap_or_else(PoisonError::into_inner);
         let projection = projection_guard.projection(&self.name());
         if projection == Projection::Nothing {
             return self.tiling().empty_tile();
@@ -411,21 +517,23 @@ impl TileProducer for IterateExtentProducer {
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
         let name = self.name();
-        match &self.iteration {
-            Iteration::Cartesian(cartesian) => {
-                let obsolete = self.obsolete_guard();
-                cartesian
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .release(&obsolete);
-            }
-            Iteration::Direct(direct) => {
-                let mut direct = direct.write().unwrap_or_else(PoisonError::into_inner);
-                let TileGuard::Function(FunctionGuard::Domain(pred)) = obsolete_guard else {
-                    panic!("IterateExtent::release expected Domain guard, got {obsolete_guard:?}")
-                };
-                release_extent(&mut direct, &pred, &name);
-            }
+        let TileGuard::Function(FunctionGuard::Domain(pred)) = &obsolete_guard else {
+            panic!("IterateExtent::release expected Domain guard, got {obsolete_guard:?}")
+        };
+        if let Some(keys) = &self.delivered {
+            let mut keys = keys.keys.write().unwrap_or_else(PoisonError::into_inner);
+            keys.released = keys.released.union(pred);
+            keys.tile.remove_guarded(obsolete_guard.clone());
+            keys.tile.compact();
+        }
+        let mut extent = self.extent.write().unwrap_or_else(PoisonError::into_inner);
+        // A slice of a compound field is in that field's coordinates. Its source readers
+        // can all retire when the entire field is released.
+        if self.delivered.is_none()
+            || matches!(*extent, Extent::DataSourceDomain(_))
+            || pred.is_true()
+        {
+            release_extent(&mut extent, pred, &name);
         }
     }
 }
@@ -436,6 +544,41 @@ mod tests {
     use crate::interpreter::RecordPredicate;
     use crate::interpreter::{BaseType, ColumnValue, Extent, Value, tuple_field};
     use intervalsets::ops::Contains;
+
+    #[test]
+    fn public_record_iteration_subscribes_the_graph_it_exposes() {
+        let source = crate::interpreter::TestDataSource::new(
+            "source",
+            crate::ccl::Type::Base(BaseType::Int),
+            Extent::Base(BaseType::Int),
+        );
+        let op = Arc::new(IterateExtent::new(Extent::Record(HashMap::from([
+            ("a".into(), Extent::DataSourceDomain(source.runtime())),
+            ("b".into(), Extent::uint_range(2)),
+        ]))));
+        fn operator_ids(op: &dyn TileOperator, ids: &mut Vec<NodeId>) {
+            ids.push(op.operator_id().unwrap());
+            op.visit_inputs(&mut |edge| operator_ids(edge.target, ids));
+        }
+        fn producer_ids(p: &dyn TileProducer, ids: &mut Vec<NodeId>) {
+            ids.push(p.operator_id().unwrap());
+            p.visit_input_producers(&mut |_, input| producer_ids(input, ids));
+        }
+        let mut planned = Vec::new();
+        operator_ids(&*op, &mut planned);
+        assert_eq!(op.kind(), "Uncurry");
+        assert_eq!(planned.len(), 4);
+        for _ in 0..2 {
+            let p = op.clone().subscribe(
+                op.tiling().universal_guard(),
+                Box::new(|| {}),
+                &mut SubscribeContext::new(),
+            );
+            let mut actual = Vec::new();
+            producer_ids(&*p, &mut actual);
+            assert_eq!(actual, planned);
+        }
+    }
 
     #[test]
     fn static_record_iteration_flattens_a_product_over_each_dimension() {
@@ -592,7 +735,7 @@ mod tests {
             domain
         };
         let op = IterateExtent::over(extent);
-        assert_eq!(op.kind(), "IterateExtent");
+        assert_eq!(op.kind(), if product { "Uncurry" } else { "IterateExtent" });
         let reader = op.clone().subscribe(
             op.tiling().universal_guard(),
             Box::new(|| {}),
@@ -777,7 +920,8 @@ mod tests {
         let mut producer = IterateExtentProducer {
             base: ProducerBase::unowned(0, &tiling),
             _retirements: Vec::new(),
-            iteration: Iteration::Direct(RwLock::new(extent)),
+            extent: RwLock::new(extent),
+            delivered: None,
         };
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
         let Tile::DataFunction { domain, .. } = tile else {
@@ -850,7 +994,8 @@ mod projection_tests {
         IterateExtentProducer {
             base: ProducerBase::unowned(0, &tiling),
             _retirements: Vec::new(),
-            iteration: Iteration::Direct(RwLock::new(extent)),
+            extent: RwLock::new(extent),
+            delivered: None,
         }
     }
 
