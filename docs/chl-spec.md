@@ -371,7 +371,7 @@ target_atom     ::= ident                          -- `_` binds nothing
                  |  "(" assign_target ( "," assign_target )* [ "," ] ")"
                  |  type_path "::" ident [ "(" ident ( "," ident )* [ "," ] ")" ]  -- constructor
 
-compound_stmt   ::= if_stmt | match_stmt | for_stmt | with_stmt | def_stmt
+compound_stmt   ::= if_stmt | match_stmt | for_stmt | with_stmt | def_stmt | type_stmt
                  |  load_from_stmt | renamed_from_stmt | discard_stmt | pub_stmt
 
 if_stmt         ::= "if" expression ":" block
@@ -387,7 +387,8 @@ for_stmt        ::= "for" assign_target "in" expression ":" block
 
 with_stmt       ::= "with" [ ident "=" ] expression ":" block
 
-def_stmt        ::= "def" ident "(" [ params ] ")" [ "=>" expression ] [ requires_clause ] ":" block
+def_stmt        ::= "def" ( ident | Ident "::" ident ) "(" [ params ] ")"
+                    [ "=>" expression ] [ requires_clause ] ":" block
 params          ::= ( type_param "," )* value_param ( "," value_param )* [ "," ]
 value_param     ::= ident [ ( ":" | "<:" ) expression ]
 -- `type_param` and `requires_clause` are in §6.10.
@@ -433,12 +434,16 @@ prefix names the block's transaction, which a program uses only before `::` (§8
 `decl_stmt` declares a feed with no value, `h: Feed(V)`
 ([Declaring a feed](#declaring-a-feed)); every other binding takes a value.
 
+`type_stmt` declares a nominal type, with its production in
+[Declaring a nominal type](#declaring-a-nominal-type). A `def` whose name is qualified by a type
+declares an associated function of that type, as in `def Price::of_cents(…)`
+([Associated functions and methods](#associated-functions-and-methods)).
+
 > **Direction.** Planned statement forms, not in today's grammar: `rec x = e` recursive bindings
 > (**[Decided]**, §4.3), and out-of-line collection definition through a subscript target,
-> `c[i] = v` (**[Tentative]**, §6.3 — this would extend the binding-target forms above). A
-> `type` declaration, a `def` whose name is qualified by a type (`def Price::discounted(…)`), and
-> `@RenamedFrom` on either a `type` or one of its constructors are **[Decided]**, with their grammar
-> in [6.8 Nominal types and methods](#68-nominal-types-and-methods).
+> `c[i] = v` (**[Tentative]**, §6.3 — this would extend the binding-target forms above).
+> `@RenamedFrom` on a `type` or on one of its constructors is **[Decided]**, with its grammar in
+> [Declaring a nominal type](#declaring-a-nominal-type).
 > (`mut_assign_stmt` and `with_stmt` above are already implemented — §4.3, §8; they are in the
 > grammar, not this list.)
 
@@ -469,7 +474,7 @@ noted:
 | 14 | `*` `//` | multiplicative |
 | 15 | unary `-` | prefix |
 | 16 | `**` | exponentiation; *right*-associative. It **straddles** the unary `-` at 15 rather than sitting under it — see below |
-| 17 | postfix: `f(args)`, `x[i]`, `x.attr`, `x.0`, `x.m(args)`, `summon(T)::f` | left-fold. `x.m(args)` is the method call ([6.8 Nominal types and methods](#68-nominal-types-and-methods)). The unwrap `e!` ([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)) joins this level (**[Decided]**) |
+| 17 | postfix: `f(args)`, `x[i]`, `x.attr`, `x.0`, `x.m(args)`, `e!`, `summon(T)::f` | left-fold. `x.m(args)` is the method call ([6.8 Nominal types and methods](#68-nominal-types-and-methods)), and `e!` is the unwrap ([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)). Refining the `Option` of `x[i]` by whether `i` is present is **[Decided]** ([Subscript and unwrap syntax [Decided]](#subscript-and-unwrap-syntax-decided)) |
 | 18 | atom | literal, name, `(...)`, `[...]`, `{...}`, comprehension |
 
 `**` binds tighter than the unary `-` on its left and looser than the one on
@@ -2265,8 +2270,9 @@ return expression
 ```
 
 **[Planned]** — `return` parses, and lowering refuses it in every position (``last statement must
-be a bare expression, if/else, or for/yield generator loop``). A function body ends in its value as
-a bare expression statement ([4.1 `def` — function definition](#41-def--function-definition)).
+be a bare expression, if/else, or for/yield generator loop``). Without `return`, a function body's
+last contributing statement supplies its result, by the rule of
+[4.1 `def` — function definition](#41-def--function-definition).
 
 `return e` supplies a function result; bare `return` supplies unit. It does not perform an
 early exit. It must be the final contributing statement of the function body or of each branch
