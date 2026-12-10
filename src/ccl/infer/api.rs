@@ -265,6 +265,10 @@ pub enum InferError {
     /// A statement whose value is discarded and which causes nothing, so it does nothing
     /// (`docs/chl-spec.md`, "4.9 Expression statement").
     InertStatement,
+    /// A program run for its sinks whose top level, with the top levels of the modules it runs,
+    /// causes no `AffectWorld`, so running it outputs nothing (`docs/chl-spec.md`, "9.17 No
+    /// trailing expressions").
+    NoOutput,
     /// A requirement of `Transaction`, by a read or a write of a root cell
     /// made here or by a call, that no `with begin():` block's body encloses, so nothing
     /// supplies it (`docs/chl-spec.md`, "8.2 Transactions: `with begin():`").
@@ -1138,6 +1142,7 @@ impl InferError {
             InferError::UnboundVariable(_)
             | InferError::NoJoinOverBinder { .. }
             | InferError::InertStatement
+            | InferError::NoOutput
             | InferError::VariablePastItsScope { .. }
             | InferError::CapabilityNotStated { .. }
             | InferError::CapabilityBeyondBound { .. }
@@ -1715,6 +1720,11 @@ impl std::fmt::Debug for InferError {
                 f,
                 "this statement causes nothing and its value is discarded, so it does nothing: \
                  remove it, or write `_ = …` to compute it and keep nothing"
+            ),
+            InferError::NoOutput => write!(
+                f,
+                "this program causes no `AffectWorld`, so running it outputs nothing: write what \
+                 it computes to a sink, such as `std::io::stdout::writeln`"
             ),
             InferError::CapabilityNotStated { item } => write!(
                 f,

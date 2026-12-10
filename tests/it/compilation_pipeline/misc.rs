@@ -67,8 +67,8 @@ use super::helpers::*;
 "#})]
 fn test_no_fan_outs(#[case] code: &str) {
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {}))
-        .unwrap_or_render(&loaded);
+    let compiled =
+        compile_program(&mut GlobalContext::default(), &loaded).unwrap_or_render(&loaded);
     let op = &compiled.main().unwrap().op;
     let op_str = pretty_tile_operator(op.as_ref());
     assert!(!op_str.contains("FanOut#"), "found fan-out in {op_str}");
@@ -154,8 +154,8 @@ fn a_definiens_fuses_where_its_body_does_not() {
         [f(x) + 1 for x in [1, 2, 3]]
     "};
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {}))
-        .unwrap_or_render(&loaded);
+    let compiled =
+        compile_program(&mut GlobalContext::default(), &loaded).unwrap_or_render(&loaded);
     let filters = compiled
         .operator_graph
         .nodes()

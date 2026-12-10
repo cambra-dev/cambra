@@ -1,3 +1,6 @@
+import std::io::stdout
+import std::string
+
 sales = [
     (region="west",  amount=100, qty=2),
     (region="east",  amount=50,  qty=1),
@@ -6,4 +9,7 @@ sales = [
     (region="east",  amount=150, qty=5),
     (region="north", amount=40,  qty=1),
 ]
-[sum([s.amount for s in g if s.qty > 2]) for g in groupby(sales, \r -> r.region)]
+
+totals = [(region=max([s.region for s in g]), total=sum([s.amount for s in g if s.qty > 2])) for g in groupby(sales, \r -> r.region)]
+for row in totals:
+    stdout::writeln(row.region + ": " + string::from_int(row.total))

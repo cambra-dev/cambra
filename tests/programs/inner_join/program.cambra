@@ -1,3 +1,6 @@
+import std::io::stdout
+import std::string
+
 # The hash-join planner notices `if u.id == o.user_id` and lowers the
 # cross-product comprehension to a keyed lookup; orders whose user_id has
 # no matching user (e.g. user_id=99) are dropped from the output.
@@ -15,9 +18,11 @@ orders = [
     (user_id=99, amount=999),
 ]
 
-[
+joined = [
     (customer=u.name, total=o.amount)
     for u in users
     for o in orders
     if u.id == o.user_id
 ]
+for row in joined:
+    stdout::writeln(row.customer + ": " + string::from_int(row.total))

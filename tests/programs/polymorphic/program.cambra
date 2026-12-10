@@ -1,4 +1,8 @@
+import std::io::stdout
+import std::string
+
 dup = \x -> (x, x)
 a = dup(1)
 b = dup(2 == 2)
-a
+
+stdout::writeln("(" + string::from_int(a.0) + ", " + string::from_int(a.1) + ")")

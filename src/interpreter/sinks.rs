@@ -192,10 +192,9 @@ impl Consumer for SinkConsumer {
 /// statement under the arm's tag, so a removed key stays stated.
 ///
 /// A filter and `Restrict` mark the keys they reject, and a union carries its arms' marks. Every
-/// sink reads each row it is handed. `Collected`, which `Run.main` reads, and the CLI's
-/// `PrintedMain` would therefore print a marked row. `TestSink` and the HTTP sink check in a
-/// debug build, as each tile is handed to them, that it marks no row. The release guard is computed before compaction
-/// so it includes keys known absent.
+/// sink reads each row it is handed. `Collected`, which `Run.main` reads in tests, would therefore
+/// collect a marked row. `TestSink` and the HTTP sink check that each tile marks no row in a debug
+/// build. The release guard is computed before compaction so it includes keys known absent.
 pub(crate) fn live_rows(mut tile: Tile) -> Tile {
     let terminal = cfg!(debug_assertions).then(|| tile.is_terminal());
     tile.compact();

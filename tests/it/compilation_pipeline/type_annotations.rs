@@ -2136,7 +2136,7 @@ fn collection_contains_of_an_inferred_pi_typed_collection() {
         c = [x ^+ 1 for x in xs]
         c
     "#};
-    let mut lctx = LoweringContext::default();
+    let mut lctx = LoweringContext::for_value();
     let program = crate::ccl::lower::modules::lower_program(
         &crate::ccl::load::LoadedProgram::test(code),
         &mut lctx,

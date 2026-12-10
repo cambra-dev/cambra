@@ -109,7 +109,9 @@ The run alternates source polling and consuming claimable work. Each publication
 downstream pipelines, including a driver reading its store. An open live source permits an idle
 callback or pause once the run is quiescent. The run completes after every pipeline finishes.
 
-A sink receives each consumed answer. A finite main output collects its packages and emits its
+A sink receives each consumed answer. Only a program a test compiles for its value has a main
+output (`src/ccl/design/ir.md`, "The program's outputs are a trailing `Record`"), and the binary
+plans only sinks (`run_program_sinks`). A finite main output collects its packages and emits its
 final answer at completion. A live main output emits package answers as they arrive and emits
 completion when its sources close. Main-output packages are not ordered. Returning several tiles
 does not change the collection's value or imply an order among its elements.
@@ -120,8 +122,8 @@ complete, and then removes the marked keys (`Tile::compact`). Removing the keys 
 answer is terminal unchanged, because an operator that marks a key it rejects also states that key
 complete (`Tile::reject_keys`). `sinks::live_rows` checks this in a debug build.
 
-Every sink reads each row it is handed. `Collected`, which `Run.main` reads, and the binary's
-`PrintedMain` would therefore print a marked key. `TestSink` and the HTTP sink check in a debug
+Every sink reads each row it is handed. `Collected`, which `Run.main` reads in tests, would
+therefore collect a marked key. `TestSink` and the HTTP sink check in a debug
 build, as each tile is handed to them, that it marks no row.
 
 The binary runs every program through the dispatcher, including under `--inspect` and `--control`.
@@ -470,8 +472,8 @@ A sink that admits concurrent packages can receive their answers out of key orde
 `TestSink` merges them in arrival order and reads the merged value in key order
 (`Value::in_key_order`), since a collection's binding order states nothing. A `main` output merges
 its packages' answers under its own lock, and its finish answer is put in key order
-(`Tile::in_key_order`). A live `main` output prints each package's answer as the package lands, so
-its rows print in package order.
+(`Tile::in_key_order`). A live `main` output hands each package's answer to the test's sink as the
+package lands, so its rows arrive in package order.
 
 A worker reads and computes its claimed region before taking the output-state lock. Memo merges
 under its cache lock. Aggregates fold received values under the shared accumulator lock.

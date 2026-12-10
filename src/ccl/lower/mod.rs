@@ -493,6 +493,8 @@ impl Default for RefDecl {
 /// register each entry with the appropriate downstream contexts.
 #[derive(Default)]
 pub struct LoweringContext {
+    /// What the program being lowered outputs: its sinks, or, in a test, its value.
+    pub(crate) program_output: ProgramOutput,
     /// The names the prelude binds that some module of the program declares itself
     /// ([`crate::ccl::load::LoadedProgram::prelude_names_declared`]): `std`'s declaration of
     /// one is written by its path in diagnostics ([`NominalDecl::prelude_shadowed`],
@@ -759,15 +761,18 @@ pub struct LoweringContext {
     /// what its import names reach. Set per module by
     /// [`begin_module`](Self::begin_module).
     pub(super) module: modules::ModuleScope,
-    /// The root's last statement, where `cambra check` lowers the root as a module: the
-    /// program's value, as it is where the program runs, so not an expression statement
-    /// ([`EXPRESSION_STATEMENT`]).
+    /// The root's last statement, where the root is checked as a module and the program is
+    /// compiled for its value ([`ProgramOutput`]): the program's value, as it is where the
+    /// program runs, so not an expression statement ([`EXPRESSION_STATEMENT`]). A program whose
+    /// outputs are its sinks has no value, so its last statement is a statement like any other,
+    /// refused if it causes nothing, as running the program refuses it.
     pub(super) root_value: Option<Span>,
     /// Each reference to a name a run's `use` clause binds, by its node, with
     /// where it is written ([`Self::reference`]).
     pub(super) run_use_reads: HashMap<crate::ccl::provenance::NodeId, Span>,
-    /// The compiler reference and output label of each registered sink, by its key.
-    pub(super) sink_reads: HashMap<String, (Name, Label)>,
+    /// The compiler reference and output label of each registered sink, by its key, with where
+    /// its declaration writes its name.
+    pub(super) sink_reads: HashMap<String, (Name, Label, Span)>,
     /// User-facing subjects for compiler-owned deferred outputs, by declaration identity.
     pub(super) sink_subjects: HashMap<Name, String>,
     /// The compiler-owned deferred outputs the program must define, by declaration identity:
@@ -828,26 +833,53 @@ pub struct LoweringContext {
     pub(super) refused_module_binders: HashSet<SmolStr>,
 }
 
+/// What a compiled program outputs, which decides how lowering treats the root's last statement.
+///
+/// The default is [`Self::Sinks`] in every build, so a context built with `Default` lowers the
+/// root as the `cambra` executable does. A test that reads the program's value names `Value`
+/// (`GlobalContext::new`, `LoweringContext::for_value`), which only test builds have.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ProgramOutput {
+    /// The program outputs only through its sinks, as the `cambra` executable runs it. The root
+    /// lowers as a module, a chain of its statements ending in the unit, so its last statement is
+    /// a statement like any other, refused if it causes nothing (`docs/chl-spec.md`, "9.17 No
+    /// trailing expressions").
+    #[default]
+    Sinks,
+    /// The program is compiled for its value, which a test reads as its `main` output: the root's
+    /// last statement is that value. A program that binds a sink has no `main` output, and its
+    /// last statement runs as the body of an `ExprStmt` (`src/ccl/design/ir.md`, "The program's
+    /// outputs are a trailing `Record`"). Test builds only.
+    #[cfg(any(test, feature = "test-helpers", feature = "compiler-scaling"))]
+    Value,
+}
+
 /// A sink a module declares: lowering binds its name, and each run of the
 /// module, or its shared import, registers it ([`LoweringContext::register_sinks`]).
 #[derive(Debug, Clone)]
 enum DeclaredSink {
-    /// `std::http::serve`'s `@Builtin` response Feed declared at `span`: its route, and the
-    /// binding its responses are read through.
+    /// `std::http::serve`'s `@Builtin` response Feed declared at `span`, its name written at
+    /// `name_span`: its route, and the binding its responses are read through.
     Http {
         route: Box<HttpRoute>,
         responses: String,
         span: Span,
+        name_span: Span,
     },
-    /// `std::io::stdout`'s `@Builtin` Feed `feed`, declared at `span`, whose rows the process
-    /// writes to standard output.
-    Stdout { feed: String, span: Span },
-    /// `name = test_sink()` at `span`.
+    /// `std::io::stdout`'s `@Builtin` Feed `feed`, declared at `span`, its name written at
+    /// `name_span`, whose rows the process writes to standard output.
+    Stdout {
+        feed: String,
+        span: Span,
+        name_span: Span,
+    },
+    /// `name = test_sink()` at `span`, `name` written at `name_span`.
     #[cfg(test)]
     Test {
         name: String,
         channel: String,
         span: Span,
+        name_span: Span,
     },
 }
 
@@ -896,6 +928,9 @@ struct SinkOutput {
     key: String,
     binding: String,
     label: Label,
+    /// Where the declaration writes the sink's name, which the sink's label in the program's
+    /// sink record resolves to.
+    name_span: Span,
 }
 
 impl DeclaredSink {
@@ -907,6 +942,17 @@ impl DeclaredSink {
             DeclaredSink::Stdout { feed, .. } => feed,
             #[cfg(test)]
             DeclaredSink::Test { name, .. } => name,
+        }
+    }
+
+    /// Where the declaration writes the sink's name.
+    fn name_span(&self) -> Span {
+        match self {
+            DeclaredSink::Http { name_span, .. } | DeclaredSink::Stdout { name_span, .. } => {
+                *name_span
+            }
+            #[cfg(test)]
+            DeclaredSink::Test { name_span, .. } => *name_span,
         }
     }
 }
@@ -930,6 +976,7 @@ fn sinks_at(
                 route,
                 responses,
                 span,
+                name_span,
             } => match route.at(consts) {
                 None => out.push(sink.clone()),
                 Some(Ok((at, from))) => {
@@ -947,6 +994,7 @@ fn sinks_at(
                         route: Box::new(at),
                         responses: responses.clone(),
                         span: *span,
+                        name_span: *name_span,
                     });
                 }
                 // Missing or refused constant arguments already have a diagnostic at the run.
@@ -1001,6 +1049,16 @@ pub(super) enum AliasAt<'a> {
 }
 
 impl LoweringContext {
+    /// A context for a test that reads the program's value ([`ProgramOutput::Value`]), with no
+    /// registered sources or sinks. `Default` gives one whose program outputs through its sinks.
+    #[cfg(any(test, feature = "test-helpers", feature = "compiler-scaling"))]
+    pub fn for_value() -> Self {
+        Self {
+            program_output: ProgramOutput::Value,
+            ..Self::default()
+        }
+    }
+
     /// A fresh [`Type::SharedHole`] id — see [`SharedHoleMint::fresh`].
     pub(super) fn fresh_shared_hole(&mut self) -> Type {
         self.shared_holes.fresh()
@@ -1183,13 +1241,14 @@ impl LoweringContext {
                     route,
                     responses,
                     span,
+                    ..
                 } => (
                     responses,
                     responses,
                     *span,
                     self.register_route(route, *span, owner.run()),
                 ),
-                DeclaredSink::Stdout { feed, span } => (
+                DeclaredSink::Stdout { feed, span, .. } => (
                     feed,
                     feed,
                     *span,
@@ -1200,6 +1259,7 @@ impl LoweringContext {
                     name,
                     channel,
                     span,
+                    ..
                 } => {
                     let found = self.test_sinks.get(&key(name)).cloned().ok_or_else(|| {
                         LoweringError::unsupported(
@@ -1231,6 +1291,7 @@ impl LoweringContext {
                         key: key(name),
                         binding: binding.clone(),
                         label: owner.label(name),
+                        name_span: sink.name_span(),
                     };
                     match sink {
                         DeclaredSink::Http { route, .. } => {
@@ -1609,11 +1670,12 @@ impl LoweringContext {
     }
 }
 
-/// The rewrite label of the `ExprStmt` an expression statement lowers to, one the program
-/// writes before its block's last statement, which inference refuses when it causes nothing
-/// (`docs/chl-spec.md`, "4.9 Expression statement"). A statement lowering builds for a loop,
-/// an `if` or a `match` is not one. Every copy of the statement keeps its label, so the
-/// statements of each run and shared import of a module are found by it
+/// The rewrite label of the `ExprStmt` an expression statement lowers to, which inference refuses
+/// when it causes nothing (`docs/chl-spec.md`, "4.9 Expression statement"). An expression
+/// statement is one whose value nothing reads: one before its block's last statement, or one at a
+/// module's top level. An `if`, a `match`, a `try` or a `raise` written as a statement is one too,
+/// and a statement lowering builds for a loop is not. Every copy of the statement keeps its label,
+/// so the statements of each run and shared import of a module are found by it
 /// ([`marked_nodes`]).
 pub(crate) const EXPRESSION_STATEMENT: RewriteLabel = "lower.expression_statement";
 
@@ -2050,9 +2112,10 @@ fn lower_expr_inner(
     }
 }
 
-/// Lower the root module `module`, whose last statement is the program's value,
-/// leaving its sinks declared ([`LoweringContext::declared_sinks`]) and its tail
-/// unread. [`modules::lower_program`] finishes the program once its runs are in place.
+/// Lower the root module `module`, leaving its sinks declared
+/// ([`LoweringContext::declared_sinks`]) and its tail unread. A program compiled for its value
+/// ([`ProgramOutput`]) has the root's last statement as that value.
+/// [`modules::lower_program`] attaches the sink output record once its runs are in place.
 pub(super) fn lower_root(module: &ChlModule, ctx: &mut LoweringContext) -> LoweringResult {
     ctx.places.add_module(&[], &module.body);
     lower_module(module, ctx, Lowered::Root)
@@ -2071,7 +2134,7 @@ pub fn lower_module_body(module: &ChlModule, ctx: &mut LoweringContext) -> Lower
 /// What a module lowers as.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lowered {
-    /// The root, whose last statement is the program's value.
+    /// The root that supplies the program's output record or a test value.
     Root,
     /// Any other module, which is run or imported.
     Module,
@@ -2149,7 +2212,17 @@ fn lower_module(module: &ChlModule, ctx: &mut LoweringContext, lowered: Lowered)
                 .collect(),
         };
         match lowered {
-            Lowered::Root => lower_stmts_recovering(&unmarked, ctx, &mut errors),
+            Lowered::Root if ctx.program_output != ProgramOutput::Sinks => {
+                lower_stmts_recovering(&unmarked, ctx, &mut errors)
+            }
+            Lowered::Root => lower_chain_recovering(&unmarked, ctx, &mut errors).map(|chain| {
+                let span = module
+                    .body
+                    .last()
+                    .map_or(Span::new(module.file, 0, 0), |stmt| stmt.span);
+                let tail = ctx.tag_machinery(Expr::lit(Lit::Unit), span, "lower.sink_outputs");
+                modules::fill_module_body(chain, tail)
+            }),
             Lowered::Module => lower_chain_recovering(&unmarked, ctx, &mut errors),
         }
     } else {
@@ -2368,14 +2441,14 @@ pub(crate) mod test_helpers {
     pub(crate) fn std_context() -> LoweringContext {
         LoweringContext {
             instances: crate::ccl::lower::std_instances(),
-            ..LoweringContext::default()
+            ..LoweringContext::for_value()
         }
     }
 
     /// Lower the CHL type expression `code`, a polymorphic type included, where a module the
     /// prelude reaches names it, so `Option(Int)` lowers.
     pub(crate) fn lower_type(code: &str) -> Type {
-        let mut ctx = LoweringContext::default();
+        let mut ctx = LoweringContext::for_value();
         let program = crate::ccl::load::LoadedProgram::test("1");
         super::modules::lower_program(&program, &mut ctx)
             .into_result()
@@ -2548,7 +2621,7 @@ mod tests {
         ] {
             let program = crate::ccl::load::LoadedProgram::test(code);
             let lowered =
-                super::modules::lower_program(&program, &mut super::LoweringContext::default())
+                super::modules::lower_program(&program, &mut super::LoweringContext::for_value())
                     .into_result()
                     .unwrap_or_else(|e| panic!("`{code}` lowers: {e:?}"));
             let mut found = Vec::new();

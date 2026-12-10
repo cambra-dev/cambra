@@ -39,7 +39,7 @@ fn chain(depth: usize) -> String {
 /// Allocations `infer` performs on this thread. Parsing and lowering are done first,
 /// outside the window, so only inference is measured.
 fn inference_allocations(code: &str) -> usize {
-    let mut lctx = LoweringContext::default();
+    let mut lctx = LoweringContext::for_value();
     let expr = crate::ccl::lower::modules::lower_program(
         &crate::ccl::load::LoadedProgram::test(code),
         &mut lctx,

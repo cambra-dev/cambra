@@ -55,7 +55,6 @@ use crate::control_port::ControlClient;
 use crate::inspector_model::{Diagnostic, InspectorPayload, diagnostics_from_compile_errors};
 use crate::inspector_server::live::{LIVE_PATH, LiveChannel, LiveServer};
 use crate::inspector_server::reload::{self, RELOAD_PATH, capabilities_body};
-use crate::interpreter::Consumer;
 use crate::util::bound_port;
 
 use super::{snapshot_json, snapshot_json_at_version, snapshot_json_pretty};
@@ -134,11 +133,9 @@ impl ServedSnapshot {
 /// disagree. On compile failure the snapshot body is the degraded form (see the
 /// module docs) and the diagnostics body carries the same structured array.
 /// The compile cost is paid once at startup, not per request.
-fn build_bodies(program: &LoadedProgram) -> Bodies {
+fn build_bodies(ctx: &mut GlobalContext, program: &LoadedProgram) -> Bodies {
     let (name, code) = root_file(program);
-    let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    match compile_program(&mut ctx, program, consumer) {
+    match compile_program(ctx, program) {
         Ok(compiled) => Bodies::new(
             ServedSnapshot::new(snapshot_json(&compiled, name)),
             diagnostics_body(&[]),
@@ -185,11 +182,9 @@ fn root_file(program: &LoadedProgram) -> (&str, &str) {
 ///
 /// One-shot: a dump does not stand up the never-exiting HTTP server. The HTTP
 /// route keeps the compact form.
-pub fn snapshot_body_pretty(program: &LoadedProgram) -> String {
+pub fn snapshot_body_pretty(ctx: &mut GlobalContext, program: &LoadedProgram) -> String {
     let (name, code) = root_file(program);
-    let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    match compile_program(&mut ctx, program, consumer) {
+    match compile_program(ctx, program) {
         Ok(compiled) => snapshot_json_pretty(&compiled, name),
         Err(errors) => serde_json::to_string_pretty(&InspectorPayload::degraded(
             name,
@@ -228,13 +223,13 @@ fn text_header() -> tiny_http::Header {
 /// Loopback, not `0.0.0.0`: the payload is the user's source text and the whole
 /// compiler IR for it, and this is a local development tool. Reaching it from
 /// another host is a port-forward.
-pub fn serve(program: &LoadedProgram, port: u16) -> io::Result<()> {
+pub fn serve(ctx: &mut GlobalContext, program: &LoadedProgram, port: u16) -> io::Result<()> {
     // Started even without a program running: the route completes its handshake
     // and sends nothing, because nothing publishes until a run does.
     let live = LiveServer::start();
     let (name, _) = root_file(program);
     let server = bind(name, port)?;
-    serve_bodies(&server, build_bodies(program), &live);
+    serve_bodies(&server, build_bodies(ctx, program), &live);
     Ok(())
 }
 
@@ -356,7 +351,10 @@ mod tests {
     /// [`assert_snapshot_shape`].
     #[test]
     fn snapshot_body_success_carries_a_node_table_per_pane() {
-        let bodies = build_bodies(&LoadedProgram::from_text("prog.chl", "1 + 2\n"));
+        let bodies = build_bodies(
+            &mut GlobalContext::default(),
+            &LoadedProgram::from_text("prog.chl", "1 + 2\n"),
+        );
         let v: Value = serde_json::from_str(&bodies.snapshot.read()).expect("valid JSON");
 
         assert_snapshot_shape(&v);
@@ -394,7 +392,10 @@ mod tests {
     #[test]
     fn snapshot_body_failure_degrades() {
         let code = "1 and 2\n";
-        let bodies = build_bodies(&LoadedProgram::from_text("bad.chl", code));
+        let bodies = build_bodies(
+            &mut GlobalContext::default(),
+            &LoadedProgram::from_text("bad.chl", code),
+        );
         let v: Value = serde_json::from_str(&bodies.snapshot.read()).expect("valid JSON");
 
         assert_degraded_snapshot_shape(&v);
@@ -423,14 +424,20 @@ mod tests {
     /// snapshot carries.
     #[test]
     fn diagnostics_body_matches_snapshot_diagnostics() {
-        let ok = build_bodies(&LoadedProgram::from_text("ok.chl", "1 + 2\n"));
+        let ok = build_bodies(
+            &mut GlobalContext::default(),
+            &LoadedProgram::from_text("ok.chl", "1 + 2\n"),
+        );
         let ok_diag: Value = serde_json::from_str(&ok.diagnostics).expect("valid JSON");
         assert!(
             ok_diag["diagnostics"].as_array().expect("array").is_empty(),
             "clean compile -> empty diagnostics endpoint"
         );
 
-        let bad = build_bodies(&LoadedProgram::from_text("bad.chl", "1 and 2\n"));
+        let bad = build_bodies(
+            &mut GlobalContext::default(),
+            &LoadedProgram::from_text("bad.chl", "1 and 2\n"),
+        );
         let bad_diag: Value = serde_json::from_str(&bad.diagnostics).expect("valid JSON");
         let bad_snap: Value = serde_json::from_str(&bad.snapshot.read()).expect("valid JSON");
         assert_eq!(
@@ -451,12 +458,9 @@ mod tests {
     #[test]
     fn a_body_being_served_does_not_block_replace() {
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        let Ok(compiled) = compile_program(
-            &mut ctx,
-            &LoadedProgram::from_text("prog.chl", "1 + 2\n"),
-            consumer,
-        ) else {
+        let Ok(compiled) =
+            compile_program(&mut ctx, &LoadedProgram::from_text("prog.chl", "1 + 2\n"))
+        else {
             panic!("the program compiles");
         };
         let served = ServedSnapshot::new(snapshot_json_at_version(&compiled, "prog.chl", 1));
@@ -503,12 +507,9 @@ mod tests {
         let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
         let port = taken.local_addr().expect("bound").port();
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        let Ok(compiled) = compile_program(
-            &mut ctx,
-            &LoadedProgram::from_text("prog.chl", "1 + 2\n"),
-            consumer,
-        ) else {
+        let Ok(compiled) =
+            compile_program(&mut ctx, &LoadedProgram::from_text("prog.chl", "1 + 2\n"))
+        else {
             panic!("the program compiles");
         };
         assert!(serve_compiled(&compiled, "prog.chl", port, 1, None).is_err());

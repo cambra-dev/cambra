@@ -52,6 +52,7 @@ pub(super) fn lower_test_sink(
         name: name.clone(),
         channel: name.clone(),
         span,
+        name_span,
     });
     let defer = ctx.tag_machinery(Expr::new(TypedExprNode::Defer), span, super::SINK_BINDING);
     let occurrence = ctx.occurrence_at(name_span);

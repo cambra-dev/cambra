@@ -6382,7 +6382,7 @@ mod tests {
 
     /// Clones `infer` makes of generalized definitions in `code`.
     fn inference_clones(code: &str) -> usize {
-        let mut lctx = crate::ccl::lower::LoweringContext::default();
+        let mut lctx = crate::ccl::lower::LoweringContext::for_value();
         let lowered = crate::ccl::lower::modules::lower_program(
             &crate::ccl::load::LoadedProgram::test(code),
             &mut lctx,

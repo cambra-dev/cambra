@@ -20,6 +20,8 @@ const listMinJson = dumped("list_min");
 
 const arithmetic = fixture(arithmeticJson);
 const listMin = fixture(listMinJson);
+const pUse = arithmetic.source.text.indexOf("p + q");
+const pDefinition = arithmetic.source.text.indexOf("p, q");
 
 function anchorOf(store: Store): Indices {
   const idx = store.indicesFor(store.sourceAnchorPaneId!);
@@ -31,7 +33,7 @@ describe("hoverPayloadAt", () => {
   it("returns the tightest node's label + type set at a literal span", () => {
     const store = new Store(listMin);
     const anchor = anchorOf(store);
-    const lit = theNode(irPaneById(listMin, "post-inference"), "Lit(Int(1))"); // span [1,2)
+    const lit = theNode(irPaneById(listMin, "post-inference"), "Lit(Int(1))");
 
     const payload = hoverPayloadAt(anchor, store.offsets, lit.spans[0]!.start);
     expect(payload).not.toBeNull();
@@ -45,8 +47,7 @@ describe("hoverPayloadAt", () => {
   it("reports the def name when the byte is on a use-site", () => {
     const store = new Store(arithmetic);
     const anchor = anchorOf(store);
-    // The use of `p` lives at byte 22 (definitions[0].useSpan = [22,23)).
-    const payload = hoverPayloadAt(anchor, store.offsets, 22);
+    const payload = hoverPayloadAt(anchor, store.offsets, pUse);
     expect(payload).not.toBeNull();
     expect(payload!.gotoDefName).toBe("p");
     // The tightest enclosing node there is the `Apply` spanning the single byte
@@ -67,21 +68,20 @@ describe("resolveSourceClick", () => {
   it("plain click leaves a caret at the clicked source byte", () => {
     const store = new Store(arithmetic);
     const anchor = anchorOf(store);
-    expect(resolveSourceClick(anchor, 22, { goto: false })).toEqual({
+    expect(resolveSourceClick(anchor, pUse, { goto: false })).toEqual({
       kind: "source",
-      from: 22,
-      to: 22,
+      from: pUse,
+      to: pUse,
     });
   });
 
   it("Ctrl/Cmd-click on a use-site jumps to the def-site start", () => {
     const store = new Store(arithmetic);
     const anchor = anchorOf(store);
-    // Use of `p` at byte 22 -> def-site span starts at byte 13.
-    expect(resolveSourceClick(anchor, 22, { goto: true })).toEqual({
+    expect(resolveSourceClick(anchor, pUse, { goto: true })).toEqual({
       kind: "source",
-      from: 13,
-      to: 13,
+      from: pDefinition,
+      to: pDefinition,
     });
   });
 

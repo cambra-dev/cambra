@@ -1,3 +1,5 @@
+import std::io::stdout
+
 # Accumulate every stdin line into a loop-carried mutable variable, then print
 # the collected text once the source closes.
 #
@@ -10,4 +12,5 @@ import std::io::stdin
 seen := ""
 for line in stdin::lines():
     seen := seen + line + ";"
-seen
+
+stdout::writeln(seen)

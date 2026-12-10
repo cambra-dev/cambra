@@ -17,8 +17,6 @@ use cambra::{
 use indoc::indoc;
 use std::sync::PoisonError;
 
-use super::serving::no_main;
-
 /// `text`, loaded against the std root, whose `std::random::next()` is the random reading.
 fn program(text: &str) -> LoadedProgram {
     let root = RootFile {
@@ -57,7 +55,7 @@ fn across_a_reload(v1: &str, v2: &str) -> (Vec<i64>, Vec<i64>) {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(source.clone());
-    let mut live = LiveProgram::start(&mut ctx, &program(v1), &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start(&mut ctx, &program(v1)).expect("v1 compiles");
     source
         .write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -70,7 +68,7 @@ fn across_a_reload(v1: &str, v2: &str) -> (Vec<i64>, Vec<i64>) {
         &mut live,
         MAIN_BRANCH,
     ));
-    live.reload(&mut ctx, MAIN_BRANCH, &program(v2), &no_main)
+    live.reload(&mut ctx, MAIN_BRANCH, &program(v2))
         .expect("v2 replaces v1");
     source
         .write()

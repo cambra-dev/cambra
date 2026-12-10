@@ -350,12 +350,9 @@ reload diffs against its own version, so a parent's reload never has to be follo
 every fan-out it reads stops reclaiming, per [Guards intersect at a
 fan-out](#guards-intersect-at-a-fan-out). It does not move where another branch's rebuilt reader
 starts, per [Where a rebuilt reader picks up](#where-a-rebuilt-reader-picks-up). A branch's outputs
-stay subscribed for as long as its entry exists. `LiveProgram::run` schedules every branch's outputs
-through one shared dispatcher. It prints `main`'s value as `Got value: …` and every other branch's
-as `Got value from <branch>: …`, so a branch created under the name `main` after the first one is
-deleted prints unlabelled. A version whose `main` output has finished is no longer pulled. The
-process exits when every branch's `main` output has finished and every branch's sink outputs have
-signalled completion, which a sink program serving a route never does.
+stay subscribed for as long as its entry exists. `LiveProgram::run_sinks` schedules every branch's
+sinks through one shared dispatcher. The process exits when every sink of every branch has signalled
+completion. A sink serving a route stays subscribed while that route serves requests.
 
 ![main's operator graph with branch_1 hanging off n1, then the same graph after main's reload: n4 to n6 built, n1 kept, n2 and n3 freed](img/branching-flow.svg)
 

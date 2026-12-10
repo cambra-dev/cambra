@@ -5,7 +5,7 @@
 //! (`while` isn't a recognised statement keyword yet).  Blocked on
 //! while-loop lowering (unbounded time domain; defer termination
 //! checking).  Flip green by switching to
-//! `expect_scalar(..., "5")` once the feature ships.
+//! `expect_stdout("while_counter", &["5"])` once the feature ships.
 
 use super::common::expect_compile_error;
 
