@@ -190,13 +190,25 @@ fn run_memoized(mut expr: Expr) -> Result<Expr, LambdaElimError> {
 /// ([`split_filtered_generator`]). The cast-wrapped arm of elimination compiles every other
 /// filtered generator.
 fn compose_sum_generators(expr: &mut Expr) {
-    compose_generators_under(expr, &mut Vec::new());
+    compose_generators_under(expr, &mut Scope::default());
 }
 
-/// [`compose_sum_generators`] under the lambdas whose parameters `binders` holds, innermost
-/// last.
-fn compose_generators_under(expr: &mut Expr, binders: &mut Vec<Name>) {
-    let bound: Vec<Name> = match &expr.node {
+/// The binders around a node that [`compose_sum_generators`] reaches.
+#[derive(Default)]
+struct Scope {
+    /// The parameters of the enclosing lambdas, innermost last.
+    lambdas: Vec<Name>,
+    /// Every name in scope that is not a constant of the program: a lambda's parameter, a
+    /// `match` arm's payload, which elimination makes a lambda's parameter, a `letrec` name, and
+    /// a `let` under a lambda or one whose value reads a local name. A name not among them is
+    /// bound by a `let` outside every lambda whose value reads only constants.
+    local: Vec<Name>,
+}
+
+/// [`compose_sum_generators`] in `scope`.
+fn compose_generators_under(expr: &mut Expr, scope: &mut Scope) {
+    // A cast's lambda is walked through its children, so the cast binds its parameters.
+    let lambda_params: Vec<Name> = match &expr.node {
         TypedExprNode::Lambda { params, .. } => params.iter().map(|p| p.name.clone()).collect(),
         TypedExprNode::Cast { value, .. } => match &value.node {
             TypedExprNode::Lambda { params, .. } => params.iter().map(|p| p.name.clone()).collect(),
@@ -204,18 +216,35 @@ fn compose_generators_under(expr: &mut Expr, binders: &mut Vec<Name>) {
         },
         _ => Vec::new(),
     };
-    let depth = binders.len();
-    binders.extend(bound);
+    let (lambdas, local) = (scope.lambdas.len(), scope.local.len());
+    scope.lambdas.extend(lambda_params.iter().cloned());
+    // A cast's lambda is never visited as a node, so its parameters are added here; a
+    // lambda's own are added again by `walk_bound_names`, which is harmless.
+    scope.local.extend(lambda_params);
+    // A `let` outside every lambda whose value reads no local name binds a constant of the
+    // program. A `let` in a `match` arm that reads the arm's payload does not.
+    let constant_let = scope.lambdas.is_empty()
+        && match &expr.node {
+            TypedExprNode::Let { bound_expr, .. } => crate::ccl::ccl_utils::free_names(bound_expr)
+                .iter()
+                .all(|name| !scope.local.contains(name)),
+            _ => false,
+        };
+    if !constant_let {
+        expr.walk_bound_names(|name| scope.local.push(name.clone()));
+    }
     if let TypedExprNode::Cast { value, .. } = &mut expr.node
         && matches!(value.node, TypedExprNode::Lambda { .. })
     {
-        value.walk_children_mut(|child| compose_generators_under(child, binders));
-        binders.truncate(depth);
-        split_filtered_generator(expr, binders.last());
+        value.walk_children_mut(|child| compose_generators_under(child, scope));
+        scope.lambdas.truncate(lambdas);
+        scope.local.truncate(local);
+        split_filtered_generator(expr, scope);
         return;
     }
-    expr.walk_children_mut(|child| compose_generators_under(child, binders));
-    binders.truncate(depth);
+    expr.walk_children_mut(|child| compose_generators_under(child, scope));
+    scope.lambdas.truncate(lambdas);
+    scope.local.truncate(local);
     let TypedExprNode::Lambda { params, body } = &expr.node else {
         return;
     };
@@ -263,20 +292,23 @@ fn compose_generators_under(expr: &mut Expr, binders: &mut Vec<Name>) {
 /// element function:
 /// `cast(λ k → (k ▷ 𝑆) ▷ 𝑓, {𝐷 | 𝑝} ⤇ 𝑉)  ⟹  cast(λ k → k ▷ 𝑆, {𝐷 | 𝑝} ⤇ 𝑊) ≫ 𝑓`, where `𝑊`
 /// is `𝑆`'s value type (`src/ccl/design/optimization.md`, "A filtered generator over a group
-/// composes with the group"). `innermost` is the parameter of the innermost lambda enclosing
-/// the generator.
+/// composes with the group"). `scope` holds the binders around the generator.
 ///
-/// The filter reads `𝑆` only at its own element, and `𝑆` reads `innermost`, so elimination leaves
-/// the filtered source a read of `𝑆` followed by `id ▷ map`, whose codomain carries the filter.
-/// `simplify` then composes it with `𝑓` as it does `𝑆`. Each other generator is left whole:
-/// - A filter reading another name would make the filtered source read the enclosing value, a
-///   correlated site of its own. A filter reading `𝑆` other than at its own element, as
-///   `x >= max(g)`, aggregates the whole source, which planning does not materialize per value.
+/// The split applies where `𝑆` reads the parameter of the innermost enclosing lambda, and the
+/// filter reads `𝑆` only at its own element, with a filter function that reads no name besides
+/// the program's constants ([`Scope::local`]). Then elimination leaves the filtered source a read
+/// of `𝑆` followed by `id ▷ map`, whose codomain carries the filter, and `simplify` composes it
+/// with `𝑓` as it does `𝑆`. Each other generator is left whole:
+/// - A filter reading a name that is not a constant would make the filtered source read the
+///   enclosing value, a correlated site of its own. A filter reading `𝑆` other than at its own
+///   element, as `x >= max(g)`, aggregates the whole source, which planning does not materialize
+///   per value.
 /// - A source bound outside the innermost lambda is paired with that lambda's parameter, so its
 ///   filtered source would be a correlated site too.
-/// - An element reading only `𝑆`'s names has no value for a strength to pair. Planning compiles
-///   that generator as a per-group filter (`src/ccl/planning/per_group_filter.rs`).
-fn split_filtered_generator(expr: &mut Expr, innermost: Option<&Name>) {
+/// - An element reading no local name besides `𝑆`'s has no value for a strength to pair.
+///   Planning compiles that generator as a per-group filter
+///   (`src/ccl/planning/per_group_filter.rs`).
+fn split_filtered_generator(expr: &mut Expr, scope: &Scope) {
     let TypedExprNode::Cast { value, target } = &expr.node else {
         return;
     };
@@ -291,17 +323,24 @@ fn split_filtered_generator(expr: &mut Expr, innermost: Option<&Name>) {
         return;
     }
     let source_reads = crate::ccl::ccl_utils::free_names(source);
-    let reads_the_innermost_binder = innermost.is_some_and(|name| source_reads.contains(name));
-    // Each refinement filters the source's value at its own element and reads nothing else.
+    let reads_the_innermost_binder = scope
+        .lambdas
+        .last()
+        .is_some_and(|name| source_reads.contains(name));
+    // Each refinement filters the source's value at its own element, and its filter function
+    // reads no name besides the program's constants ([`Scope::local`]).
     let filter_reads_only_its_element = cast_target_refinement(target).is_some_and(|refinements| {
         refinements.iter().all(|r| {
-            element_filter(&r.predicate, source)
-                .is_some_and(|filter| crate::ccl::ccl_utils::free_names(filter).is_empty())
+            element_filter(&r.predicate, source).is_some_and(|filter| {
+                crate::ccl::ccl_utils::free_names(filter)
+                    .iter()
+                    .all(|name| !scope.local.contains(name))
+            })
         })
     });
     let element_reads_beyond_the_source = crate::ccl::ccl_utils::free_names(element)
         .iter()
-        .any(|name| !source_reads.contains(name));
+        .any(|name| scope.local.contains(name) && !source_reads.contains(name));
     if !reads_the_innermost_binder
         || !filter_reads_only_its_element
         || !element_reads_beyond_the_source

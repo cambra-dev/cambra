@@ -404,25 +404,29 @@ cast(λ k → (k ▷ g) ▷ f, {D | r} ⤇ V)   ⟹   cast(λ k → k ▷ g, {D 
 [an unfiltered generator over a group](#a-generator-over-a-sum-composes-with-its-source), and three
 more conditions hold:
 - each refinement reads `g` only at its own element, `__elem ▷ g ▷ 𝑞`, and the filter function `𝑞`
-  reads no other name;
+  reads no name besides the program's constants: names a `let` outside every lambda binds to a
+  value that reads only constants;
 - `g` reads the parameter of the innermost lambda around the generator;
-- the element function reads a name that `g` does not, as `y` in `x + y`.
+- the element function reads a name that is not a constant and that `g` does not read, as `y` in
+  `x + y`.
 
 Under these conditions elimination leaves the filtered group a read of `g` followed by `id ▷ map`,
 whose codomain carries the filter. `a_generator_source` admits a read followed by that `map`, so the
 strength pairs each `(y, group)` with the values the filter keeps. Planning then materializes the
 filter as `filter_values` under the `map` (`src/ccl/planning/per_group_filter.rs`).
 
-Each other filtered generator keeps its correlated site. A filter reading the enclosing value, as
-`x > y` in a comprehension over `y`, would make the filtered group read that value, a correlated
-site of its own. A filter that aggregates the group, as `x >= max(g)`, reads the whole group rather
-than one value, and planning cannot materialize it as a filter on the values. A group bound outside
-the innermost lambda, as `g` in `[[sum([x + z for x in g if x > 2]) for z in 𝑍] for g in 𝐺]`, is
-paired with that lambda's parameter, so its filtered group would be a correlated site too. A
-generator over a collection built from the group, as `[z * 2 for z in g]`, is refused by the
-read-not-built condition. An element reading only the group, as `sum(g)` in
-`[sum(g) for x in g if x > 2]`, has no value for a strength to pair, and keeps the per-group filter
-that planning materializes (`src/ccl/planning/per_group_filter.rs`).
+Each other filtered generator keeps its correlated site. A filter reading a name that is not a
+constant, as `x > y` in a comprehension over `y`, a `let` in a loop body, or a `let` in a `match`
+arm that reads the arm's payload, would make the filtered group read the enclosing value, a
+correlated site of its own. A filter that aggregates the group, as `x >= max(g)`, reads the whole
+group rather than one value, and planning cannot materialize it as a filter on the values. A group
+bound outside the innermost lambda, as `g` in
+`[[sum([x + z for x in g if x > 2]) for z in 𝑍] for g in 𝐺]`, is paired with that lambda's
+parameter, so its filtered group would be a correlated site too. A generator over a collection built
+from the group, as `[z * 2 for z in g]`, is refused by the read-not-built condition. An element
+reading only the group and the program's constants, as `sum(g)` in `[sum(g) for x in g if x > 2]`,
+has no value for a strength to pair, and keeps the per-group filter that planning materializes
+(`src/ccl/planning/per_group_filter.rs`).
 
 #### A pair naming a sum's witness is refused
 
