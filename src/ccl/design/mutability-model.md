@@ -1686,8 +1686,8 @@ choosing.
 ### Termination checking
 
 A read of the final value of a history or a deferred collection whose contributors never finish,
-and a cell write of a value that is never final (`c := stdin()`), never complete. A check that
-rejects them waits until the system is more mature.
+and a cell write of a value that is never final (`c := stdin::lines()`), never complete. A check
+that rejects them waits until the system is more mature.
 
 ### Other merge laws
 

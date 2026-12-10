@@ -674,8 +674,8 @@ fn reuse_does_not_depend_on_how_many_reloads_came_before() {
 /// between ticks.
 #[rstest::rstest]
 fn the_control_port_answers_a_diff_request() {
-    const V1: &str = "[\"> \" + line for line in stdin()]\n";
-    const V2: &str = "[\">> \" + line for line in stdin()]\n";
+    const V1: &str = "import std::io::stdin\n[\"> \" + line for line in stdin::lines()]\n";
+    const V2: &str = "import std::io::stdin\n[\">> \" + line for line in stdin::lines()]\n";
 
     let launched = launch_under_control(V1);
     let control = launched.control;
@@ -751,8 +751,8 @@ fn the_control_port_answers_a_diff_request() {
 /// without a preflight carries `Origin`, and the control port refuses it.
 #[test]
 fn the_control_port_refuses_a_request_from_a_web_page() {
-    const V1: &str = "[\"> \" + line for line in stdin()]\n";
-    const V2: &str = "[\">> \" + line for line in stdin()]\n";
+    const V1: &str = "import std::io::stdin\n[\"> \" + line for line in stdin::lines()]\n";
+    const V2: &str = "import std::io::stdin\n[\">> \" + line for line in stdin::lines()]\n";
 
     let launched = launch_under_control(V1);
     let control = launched.control;
@@ -806,8 +806,8 @@ fn a_finished_program_answers_a_control_request_with_409() {
 #[rstest::rstest]
 fn a_main_output_program_over_stdin_reloads() {
     let (reply, out) = stdin_across_reload(
-        "[\"> \" + line for line in stdin()]\n",
-        "[\">> \" + line for line in stdin()]\n",
+        "import std::io::stdin\n[\"> \" + line for line in stdin::lines()]\n",
+        "import std::io::stdin\n[\">> \" + line for line in stdin::lines()]\n",
         "one",
         "two",
     );
@@ -838,8 +838,8 @@ fn a_main_output_program_over_stdin_reloads() {
 #[rstest::rstest]
 fn an_element_wise_transformation_splits_exactly_at_the_swap() {
     let (reply, out) = stdin_across_reload(
-        "[\"A\" + line for line in stdin()]\n",
-        "[\"B\" + line for line in stdin()]\n",
+        "import std::io::stdin\n[\"A\" + line for line in stdin::lines()]\n",
+        "import std::io::stdin\n[\"B\" + line for line in stdin::lines()]\n",
         "L1\nL2\nL3\nL4",
         "L5\nL6\nL7\nL8",
     );
@@ -870,14 +870,16 @@ fn an_element_wise_transformation_splits_exactly_at_the_swap() {
 fn a_main_output_accumulator_carries_across_the_swap() {
     let (reply, out) = stdin_across_reload(
         indoc! {r#"
+            import std::io::stdin
             n := 0
-            for line in stdin():
+            for line in stdin::lines():
                 n := n + 1
             n
         "#},
         indoc! {r#"
+            import std::io::stdin
             n := 0
-            for line in stdin():
+            for line in stdin::lines():
                 n := n + 2
             n
         "#},
@@ -905,14 +907,16 @@ fn a_main_output_accumulator_carries_across_the_swap() {
 fn an_accumulator_over_a_product_carries_across_the_swap() {
     let (reply, out) = stdin_across_reload(
         indoc! {r#"
+            import std::io::stdin
             n := 0
-            for pair in [(line, k) for line in stdin() for k in [1, 2]]:
+            for pair in [(line, k) for line in stdin::lines() for k in [1, 2]]:
                 n := n + 1
             n
         "#},
         indoc! {r#"
+            import std::io::stdin
             n := 0
-            for pair in [(line, k) for line in stdin() for k in [1, 2]]:
+            for pair in [(line, k) for line in stdin::lines() for k in [1, 2]]:
                 n := n + 2
             n
         "#},
@@ -940,17 +944,19 @@ fn an_accumulator_over_a_product_carries_across_the_swap() {
 fn a_fed_accumulator_is_observable_across_the_swap() {
     let (reply, out) = stdin_across_reload(
         indoc! {r#"
+            import std::io::stdin
             out: Feed(_)
             n := 0
-            for line in stdin():
+            for line in stdin::lines():
                 n := n + 1
                 out << n
             out
         "#},
         indoc! {r#"
+            import std::io::stdin
             out: Feed(_)
             n := 0
-            for line in stdin():
+            for line in stdin::lines():
                 n := n + 2
                 out << n
             out
@@ -995,20 +1001,22 @@ fn printed_ints(out: &str) -> Vec<i64> {
 fn a_site_added_elsewhere_keeps_a_channels_tags() {
     let (reply, out) = stdin_across_reload(
         indoc! {r#"
+            import std::io::stdin
             out: Feed(_)
             n := 0
-            for line in stdin():
+            for line in stdin::lines():
                 n := n + 1
                 out << n
                 out << n * 10
             out
         "#},
         indoc! {r#"
+            import std::io::stdin
             out: Feed(_)
             def note(x, out: Feed(_)):
                 out << x
             n := 0
-            for line in stdin():
+            for line in stdin::lines():
                 n := n + 1
                 out << n
                 out << n * 10
@@ -1078,14 +1086,16 @@ fn a_site_added_elsewhere_keeps_a_channels_tags() {
 fn the_state_guard_covers_a_stdin_sourced_loop() {
     let (reply, _) = stdin_across_reload(
         indoc! {r#"
+            import std::io::stdin
             n := ""
-            for line in stdin():
+            for line in stdin::lines():
                 n := n + line
             n
         "#},
         indoc! {r#"
+            import std::io::stdin
             n := 0
-            for line in stdin():
+            for line in stdin::lines():
                 n := n + 1
             n
         "#},
@@ -1105,18 +1115,20 @@ fn the_state_guard_covers_a_stdin_sourced_loop() {
 fn a_reload_refuses_a_variable_of_a_nominal_type() {
     let (reply, _) = stdin_across_reload(
         indoc! {r#"
+            import std::io::stdin
             type Price = Int
 
             n: Mut(Price) := Price::new(0)
-            for line in stdin():
+            for line in stdin::lines():
                 n := Price::new(1)
             n
         "#},
         indoc! {r#"
+            import std::io::stdin
             type Cost = Int
 
             n: Mut(Cost) := Cost::new(0)
-            for line in stdin():
+            for line in stdin::lines():
                 n := Cost::new(1)
             n
         "#},
@@ -1135,16 +1147,18 @@ fn a_reload_refuses_a_variable_of_a_nominal_type() {
 fn a_reload_refuses_a_nominal_value_retyped_to_its_representation() {
     let (reply, _) = stdin_across_reload(
         indoc! {r#"
+            import std::io::stdin
             type Price = Int
 
             n: Mut(Price) := Price::new(0)
-            for line in stdin():
+            for line in stdin::lines():
                 n := Price::new(1)
             n
         "#},
         indoc! {r#"
+            import std::io::stdin
             n: Mut({`new{Int}}) := `new(0)
-            for line in stdin():
+            for line in stdin::lines():
                 n := `new(1)
             n
         "#},
@@ -2824,13 +2838,14 @@ fn diffing_a_running_http_program_leaves_it_untouched() {
 #[rstest::rstest]
 fn two_instantiations_of_one_function_keep_their_accumulators_apart() {
     let v1 = indoc::indoc! {r#"
+        import std::io::stdin
         def count_by(src, step) => Int:
             total := 0
             for x in src:
                 total := total + step
             total
 
-        lines = stdin()
+        lines = stdin::lines()
         a = count_by(lines, 1)
         b = count_by(lines, 10)
         a * 1000 + b

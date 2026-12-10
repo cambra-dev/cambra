@@ -527,10 +527,10 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// `Transaction` too for a transactional one. Check records nothing.
     fn record_read(&mut self, _name: &Name) {}
 
-    /// Record that the `Defer` whose rule is running binds a sink, when lowering marked it
-    /// one, which causes `AffectWorld` (`docs/chl-spec.md`, "Output outside the program"). Check
-    /// records nothing.
-    fn record_sink_binding(&mut self) {}
+    /// Record a contribution to the feed `name`: `Append(name)`, or `AffectWorld` when `name`
+    /// is bound to a sink (`docs/chl-spec.md`, "Output outside the program"). Check records
+    /// nothing.
+    fn record_append(&mut self, _name: &Name) {}
 
     /// Note that the `let` of `name` at `node` binds `ty`, for the check that no public
     /// function's type names a variable of its module's own. Check notes nothing.
@@ -539,6 +539,10 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// Record that `name`, just bound at `ty`, is a mutable variable its scope declares
     /// rather than a parameter, whose history would be its argument's.
     fn declare_mutable(&mut self, _name: &Name, _ty: &Type) {}
+
+    /// Record that `name`, just bound at `ty` to the `Defer` `defer`, is a feed its scope
+    /// declares, and whether lowering marked it a sink binding.
+    fn declare_feed(&mut self, _name: &Name, _ty: &Type, _defer: NodeId) {}
 
     /// Run `f` as the expression of the statement `node`, whose value is discarded. Emit
     /// collects what the expression causes, the enclosing function's own variables included,

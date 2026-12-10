@@ -65,6 +65,7 @@ rule.
 | `if k in m`, `x in xs` | `not m[k].is_none()`, or `sum([1 for y in xs if y == x]) > 0` (spec [Membership expressions](../../../../docs/chl-spec.md#membership-expressions-decided) is `[Decided]`) | parse error at `in` |
 | `while` | a `for` over a collection (spec [13. Reserved for future work](../../../../docs/chl-spec.md#13-reserved-for-future-work)) | parse error |
 | statements with side effects run top to bottom | only a dependency orders two statements: one uses the other's result, they share a variable, or the earlier one may raise. Chain the calls' results, or `raise` on failure, to sequence them ([The model](../SKILL.md#the-model); spec [8.5 Ordering and concurrency](../../../../docs/chl-spec.md#85-ordering-and-concurrency)) | — |
+| `print(line)` | `import std::io::stdout`, then `stdout::writeln(line)` for a String and a newline or `stdout::write(line)` for the String verbatim. The runtime determines row order. | `Unbound variable: 'print'` |
 | a loop relying on iteration order | iterations are unordered and may run in parallel; writing a variable declared outside the loop orders them by position ([Ordered loops](../../../../docs/chl-spec.md#ordered-loops)) | — |
 
 ## State and transactions
@@ -87,7 +88,7 @@ rule.
 ## Missing builtins and statements
 
 The builtin functions are `sum`, `max`, `min`, `groupby`, `set`, `map`, `box`, `empty_map`,
-`int_to_uint`, `await_final`, `begin`, `stdin` and `summon`; any other name is unbound. `Option`
+`int_to_uint`, `await_final`, `begin` and `summon`; any other name is unbound. `Option`
 and the operator traits come from `std` and need no import. `std::http` is the one std module a
 program runs, `std::string` holds the string functions, `std::encoding` the encodings, `std::hash`
 the hashes, and `std::math` the integer functions

@@ -661,8 +661,9 @@ seed representation agrees. The duplicate-key check for map construction uses th
 
 ## Source injection
 
-`Source(name)` is a value reference to an externally registered data source. Lowering recognizes
-registered zero-argument source calls and records the source name in the node. Inference gives it
+`Source(name)` is a value reference to an externally registered data source. Lowering builds it
+for a std module's source declaration (`std::http::serve`'s `_requests`), a std function that
+acquires a source (`std::io::stdin::lines`), or a source call the host registers. Inference gives it
 a data function type with a nominal `DataSource(name)` domain and the registered element type.
 Operator conversion resolves that domain to the registered source extent and reader.
 

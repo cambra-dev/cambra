@@ -184,7 +184,7 @@ pub(super) struct InferCtx {
     /// as an exception ([`InferCtx::uncompiled_exceptions`]).
     effect_raises: Vec<(NodeId, Type)>,
     /// What lowering marks each marked node as: an expression statement, which an inert one
-    /// is refused among, or a sink binding, which causes `AffectWorld`.
+    /// is refused among, or a sink binding, whose contributions cause `AffectWorld`.
     pub(super) marks: HashMap<NodeId, crate::ccl::lower::Mark>,
     /// Each public member of the module, with its type and its `let`.
     capability_public: Vec<(Name, Type, NodeId)>,
@@ -482,6 +482,9 @@ struct PlaceBinding {
     /// A feed, which a clause names in `Append(f)`; every other binder here is a mutable
     /// variable.
     feed: bool,
+    /// A feed bound to a sink, whose contributions cause `AffectWorld` rather than `Append`
+    /// (`docs/chl-spec.md`, "Output outside the program").
+    sink: bool,
     /// The variables that live as long as it does: a value it holds may name no other
     /// ([`InferCtx::escaping_results`]). For a declared variable, the scope inside its binder; for
     /// a parameter, the scope its function stands in; for a run-owned one, the root scope.
@@ -1283,8 +1286,8 @@ impl InferCtx {
 
     /// Record where `name` is bound, at the innermost function body, when `ty` is a
     /// mutable variable's or a feed's. `declares` is false for a parameter, whose history
-    /// is its argument's.
-    fn bind_capability_name(&mut self, name: &Name, ty: &Type, declares: bool) {
+    /// is its argument's. `sink` marks a feed bound to a sink.
+    fn bind_capability_name(&mut self, name: &Name, ty: &Type, declares: bool, sink: bool) {
         if let Some((domain, _, history_kind)) = ty.history_parts() {
             let transactional = matches!(history_kind, crate::ccl::ty::HistoryKind::Overwrite)
                 && matches!(domain, Type::Txn);
@@ -1308,6 +1311,9 @@ impl InferCtx {
                     .expect("the top level's frame stays open through emission")
                     .declares;
                 match history_kind {
+                    // A contribution to a sink's feed is `AffectWorld`, which no top's
+                    // `Append(*)` names.
+                    crate::ccl::ty::HistoryKind::Append if sink => {}
                     crate::ccl::ty::HistoryKind::Append => declared.feed = true,
                     _ if !transactional => declared.variable = true,
                     _ => {}
@@ -1325,6 +1331,7 @@ impl InferCtx {
                 PlaceBinding {
                     transactional,
                     feed: matches!(history_kind, crate::ccl::ty::HistoryKind::Append),
+                    sink,
                     outlived_by,
                 },
             );
@@ -3200,7 +3207,7 @@ impl InferCtx {
                 poisoned: false,
             },
         );
-        self.bind_capability_name(name, ty, false);
+        self.bind_capability_name(name, ty, false, false);
         let r = self.under_binder(name, f);
         self.scopes.pop_scope();
         self.scope_exits.get_mut(name).and_then(Vec::pop);
@@ -4620,7 +4627,7 @@ impl Typing for InferCtx {
             };
             let binder = self.places.get(name);
             let fits = match &item {
-                Capability::Causes(Effect::Append(_)) => binder.is_some_and(|b| b.feed),
+                Capability::Causes(Effect::Append(_)) => binder.is_some_and(|b| b.feed && !b.sink),
                 Capability::Causes(Effect::WriteTxn(_)) => binder.is_some_and(|b| b.transactional),
                 Capability::Requires(r) if r.requirement().trait_ == Trait::read_txn() => {
                     binder.is_some_and(|b| b.transactional)
@@ -4660,10 +4667,13 @@ impl Typing for InferCtx {
         }
     }
 
-    fn record_sink_binding(&mut self) {
-        if self.marks.get(&self.current_node_id) == Some(&crate::ccl::lower::Mark::Sink) {
-            self.record_capability(Capability::Causes(Effect::AffectWorld));
-        }
+    fn record_append(&mut self, name: &Name) {
+        let effect = if self.places.get(name).is_some_and(|b| b.sink) {
+            Effect::AffectWorld
+        } else {
+            Effect::Append(name.clone())
+        };
+        self.record_capability(Capability::Causes(effect));
     }
 
     fn record_read(&mut self, name: &Name) {
@@ -4887,7 +4897,12 @@ impl Typing for InferCtx {
     }
 
     fn declare_mutable(&mut self, name: &Name, ty: &Type) {
-        self.bind_capability_name(name, ty, true);
+        self.bind_capability_name(name, ty, true, false);
+    }
+
+    fn declare_feed(&mut self, name: &Name, ty: &Type, defer: NodeId) {
+        let sink = self.marks.get(&defer) == Some(&crate::ccl::lower::Mark::Sink);
+        self.bind_capability_name(name, ty, true, sink);
     }
 
     fn transaction_body<R>(&mut self, valued: bool, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -4957,6 +4972,7 @@ impl Typing for InferCtx {
                 PlaceBinding {
                     transactional: false,
                     feed: false,
+                    sink: false,
                     outlived_by: self.capability_frame().outer.clone(),
                 },
             );
@@ -5067,7 +5083,7 @@ impl Typing for InferCtx {
         self.scopes.push_scope();
         self.scopes.bind(binding.name.clone(), entry);
         if binding.parameter_mode == crate::ccl::place::ParameterMode::Borrow {
-            self.bind_capability_name(&binding.name, &binding.ty, false);
+            self.bind_capability_name(&binding.name, &binding.ty, false, false);
         }
         let r = self.under_binder(&binding.name, f);
         self.scopes.pop_scope();

@@ -738,12 +738,13 @@ take(1) + stock` reads `stock` after the call writes it.
 
 `channelize` states a conditional feed's positions in its channel's type: the loop's source
 restricted by the condition (`refine_source_domain`), or outside a loop the unit refined by it. The
-channel's type stands where its deferred collection is declared, so a refinement can read only what
-is in scope there, or what a `let` after the declaration binds: a contribution reading such a
-binder takes a copy of the `let` along, with its type lifted past the binder. A value a recursive
-group computes has no such copy, and no spelling at the declaration. Such values include a mutable
-variable's value after the loop that writes it, a block's value, and the source of a loop over a
-block's values, all read out of a `letrec` the declaration encloses, and a `let` reading one
+channel's type stands where the channel is bound, on its declaration's spine above the first binding
+that reads it (`bind_cluster_at_scope`), so a refinement can read what is in scope there, or what a
+`let` after that point binds: a contribution reading such a binder takes a copy of the `let` along,
+with its type lifted past the binder. A value a recursive group computes has no such copy, so a
+refinement reads none, wherever the group stands. Such values include a mutable variable's value
+after the loop that writes it, a block's value, and the source of a loop over a block's values, all
+read out of a `letrec` the declaration encloses, and a `let` reading one
 (`channelize::recursive_values`).
 
 A feed under a condition reading such a value gates its values instead, as a tap of a recurrence or

@@ -243,13 +243,10 @@ The kind says which construct recognizes the call:
 | `Function` | a call in expression position | `lower_call` |
 | `TransactionMarker` | the context of `with begin():` | `validate_begin_context` |
 | `SinkDeclaration` | the right-hand side of an assignment that declares a sink | `sink_declaration` |
-| `Source` | a call to a registered data source | `LoweringContext::sources` |
 | `Qualifier` | the instance before `::`, `summon(T)::f` | the parser; `lower_call` refuses a call alone |
 
-A source resolves by its registration, not by the table, so a host can register a source the table
-does not list. The table lists the sources every `GlobalContext` registers, and
-`default_sources_are_the_listed_sources` in `src/ccl/context.rs` holds the two sets equal. Lowering
-does not check a source call's argument count against the table.
+A host-registered source resolves by its registered call name, not by the table. Std sources
+are supplied for `@Builtin` data declarations in their modules.
 
 `test_sink` is listed unconditionally. Lowering recognizes it only under `cfg(test)`, and the
 interpreter recognizes it always. Gating the row would need a

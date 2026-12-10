@@ -129,7 +129,7 @@ use crate::ccl::{
     BaseType, BinOpKind, BindingTransparency, Branch, Builtin, Expr, FieldKey, FunKind,
     HistoryKind, Lit, LogicKind, Name, Pattern, PredicateId, Refinement, Type, TypedBinding,
     TypedExpr, TypedExprNode,
-    ccl_utils::{count_free, synthesize_arm_predicate, tag_test, typed_compose, unit_expr},
+    ccl_utils::{synthesize_arm_predicate, tag_test, typed_compose, unit_expr},
     letrec::check_letrec_causal,
     provenance::{self, Located, NodeId},
 };
@@ -170,8 +170,12 @@ fn has_type_residue(ty: &Type) -> bool {
 /// Errors that can arise while channelizing `Defer`/`Feed`/`Define` nodes.
 #[derive(Debug, PartialEq)]
 pub enum DeferError {
-    /// A deferred binding had no corresponding `Feed` or `Define` in its scope.
+    /// A deferred binding had no corresponding `Feed` or `Define` in its scope, and the program
+    /// must define it ([`run_requiring`]).
     NoFeedOrDefine(Name),
+    /// A deferred binding with no `Feed` or `Define` whose element type inference left
+    /// undetermined: its empty collection has no type.
+    UndeterminedElement(Name),
     /// A deferred binding had more than one `Define` in its scope.
     MultipleDefinitions(Name),
     /// Both `Feed` and `Define` were found for the same deferred binding.
@@ -213,6 +217,7 @@ impl DeferError {
     pub fn defer(&self) -> &Name {
         match self {
             DeferError::NoFeedOrDefine(name)
+            | DeferError::UndeterminedElement(name)
             | DeferError::MultipleDefinitions(name)
             | DeferError::FeedsAndDefinesMixed(name)
             | DeferError::NestedDefinition(name)
@@ -228,6 +233,10 @@ impl DeferError {
     pub fn message(&self, subject: &str) -> String {
         match self {
             DeferError::NoFeedOrDefine(_) => format!("{subject} has no feed or define"),
+            DeferError::UndeterminedElement(_) => format!(
+                "nothing feeds {subject}, so nothing determines its element type; write the \
+                 type in its declaration, as in `Feed(Int)`"
+            ),
             DeferError::MultipleDefinitions(_) => format!("{subject} has multiple definitions"),
             DeferError::FeedsAndDefinesMixed(_) => {
                 format!("{subject} has both feeds and a define")
@@ -921,6 +930,49 @@ struct Contribution {
     site: Option<Rc<crate::ccl::site::Site>>,
 }
 
+impl Contribution {
+    /// The contribution under a copy of `let binding = definition`, if it reads `binding`.
+    fn bind_let(&mut self, binding: &TypedBinding, definition: &Expr) {
+        if self.value.reads(&binding.name) {
+            let _g = provenance::enter(self.feed, "channelize.feed", provenance::Nature::Expansion);
+            self.value
+                .bind_let(binding.duplicate(), definition.duplicate());
+        }
+    }
+
+    /// The contribution under a copy of the `letrec` group `bindings`, if the group binds
+    /// channels and the contribution reads one. A recurrence group is not copied: a copy would
+    /// be a second recurrence.
+    fn bind_group(&mut self, bindings: &[(TypedBinding, Expr)]) {
+        let feed = &mut self.value;
+        if crate::ccl::letrec::group_has_causal(bindings)
+            || !bindings.iter().any(|(b, _)| feed.reads(&b.name))
+        {
+            return;
+        }
+        // A group is not discharged out of a type the way a `let` is, its
+        // bindings being recursive, so the contribution's type must not read them.
+        let mut ty_fvs = crate::ccl::subst::type_free_vars(&feed.value.ty);
+        ty_fvs.extend(crate::ccl::subst::type_free_vars(&feed.row));
+        assert!(
+            !bindings.iter().any(|(b, _)| ty_fvs.contains(&b.name)),
+            "a contribution's type reads a `letrec` binding it is extracted from under: \
+             fed value {}, row {}",
+            feed.value.ty,
+            feed.row
+        );
+        let _g = provenance::enter(self.feed, "channelize.feed", provenance::Nature::Expansion);
+        let placeholder = Expr::throwaway(TypedExprNode::Lit(Lit::Unit));
+        let original = std::mem::replace(&mut feed.value, placeholder);
+        let ty = original.ty.clone();
+        feed.value = Expr::new(TypedExprNode::LetRec {
+            bindings: bindings.iter().map(Duplicate::duplicate).collect(),
+            body: Box::new(original),
+        })
+        .with_ty(ty);
+    }
+}
+
 /// The contributions a feed-only loop makes, one per feed in it, each with the deferred
 /// collection it feeds: what channelization assembles a loop's channel from, here for a loop
 /// that feeds from inside a recurrence. Each is in
@@ -947,6 +999,9 @@ pub(crate) fn loop_contributions(feed_loop: Expr) -> Vec<LoopFeed> {
             &Extract {
                 defer_name: &defer,
                 recursive_values: &recursive,
+                // The loop is a lambda, so no binding of it is on a spine: each channel
+                // escapes every one, as a tap hoisted out of the recurrence.
+                spine: &HashSet::new(),
             },
             &mut feeds,
             &mut define,
@@ -1037,7 +1092,7 @@ fn channelize_rename(expr: Expr, from: &Name, to: &Name) -> Expr {
 }
 
 /// State threaded through the channelize walk: the channel domains it resolves.
-struct ChannelizeCtx {
+struct ChannelizeCtx<'a> {
     /// each channelized defer's concrete channel domain,
     /// keyed by its (nominal) `ChanDom` name — recorded as clusters are
     /// assembled, then closed and substituted over the whole tree by [`run`].
@@ -1057,14 +1112,17 @@ struct ChannelizeCtx {
     /// ([`Self::at_declaration`]). Recorded as the walk reaches each declaration,
     /// before it processes the cluster the binding opens.
     defer_decls: HashMap<Name, NodeId>,
+    /// The deferred bindings that must have a feed or a define ([`run_requiring`]).
+    required: &'a HashSet<Name>,
 }
 
-impl ChannelizeCtx {
-    fn new() -> Self {
+impl<'a> ChannelizeCtx<'a> {
+    fn new(required: &'a HashSet<Name>) -> Self {
         Self {
             resolved_domains: Vec::new(),
             channel_kinds: Vec::new(),
             defer_decls: HashMap::new(),
+            required,
         }
     }
 
@@ -1107,16 +1165,23 @@ impl ChannelizeCtx {
 /// (rather than leaving it for `simplify`) means no later pass needs to
 /// pattern-match `ExprStmt`.
 pub fn run(expr: Expr) -> Result<Expr, Located<DeferError>> {
+    run_requiring(expr, &HashSet::new())
+}
+
+/// [`run`], where each deferred binding in `required` must have a feed or a define: its channel
+/// has no empty form, and one with neither is [`DeferError::NoFeedOrDefine`]. Every other
+/// deferred binding with neither is the empty collection.
+pub fn run_requiring(expr: Expr, required: &HashSet<Name>) -> Result<Expr, Located<DeferError>> {
     check_predicate_defers(&expr, &mut HashSet::new())?;
     // Keying a contribution builds a function type per level over the same predicates, so one
     // memo serves every binder conversion of a predicate shared across them.
-    crate::ccl::subst::with_conversion_memo(|| run_memoized(expr))
+    crate::ccl::subst::with_conversion_memo(|| run_memoized(expr, required))
 }
 
-fn run_memoized(expr: Expr) -> Result<Expr, Located<DeferError>> {
+fn run_memoized(expr: Expr, required: &HashSet<Name>) -> Result<Expr, Located<DeferError>> {
     let mut bound = HashMap::new();
     feed_bindings(&expr, &mut bound);
-    let mut ctx = ChannelizeCtx::new();
+    let mut ctx = ChannelizeCtx::new(required);
     // Cluster channelization.  Walks the tree, processes `let d = Defer in …`
     // clusters, extracting feeds and building each defer's channel.
     //
@@ -1799,14 +1864,19 @@ struct Extract<'a> {
     /// The names in the declaration's scope whose values a recursive group computes
     /// ([`recursive_values`]), which a condition the channel's type states cannot read.
     recursive_values: &'a HashSet<Name>,
+    /// The names the scope's spine binds ([`spine_binders`]). The walk copies none of them
+    /// into a contribution: whether the channel is bound inside one's scope is known only
+    /// once every channel of the cluster is extracted ([`under_spine`]).
+    spine: &'a HashSet<Name>,
 }
 
 /// Every name `expr`, the body a deferred collection's declaration scopes, binds to a value a
 /// recursive group computes: a name a `letrec` binds, and a name a `let` binds to a value that
-/// reads one or holds a `letrec` of its own. The channel's type stands where the declaration
-/// does, outside every such group, and no type there can state the value. A `let` whose value
-/// reads none is not among them: a contribution reading its binder takes a copy of the `let`
-/// along, its type lifted past the binder ([`crate::ccl::ccl_utils::closed_let_type`]). Nor are a loop's variable and a
+/// reads one or holds a `letrec` of its own. The channel's type stands where the channel is bound
+/// ([`bind_cluster_at_scope`]), which may be outside such a group, where no type can state the
+/// value. A `let` whose value reads none is not among them: the channel is bound in its scope, or a
+/// contribution reading its binder takes a copy of the `let` along, its type lifted past the
+/// binder ([`crate::ccl::ccl_utils::closed_let_type`]). Nor are a loop's variable and a
 /// `match` arm's payload: a feed's keys bind the first ([`crate::ccl::feed_nest`]), and the
 /// guard form a `match` converts to reads the second off its scrutinee.
 fn recursive_values(expr: &Expr) -> HashSet<Name> {
@@ -2331,7 +2401,9 @@ fn channelize_cluster(
     // body's Feed/Define replacements as we process each defer in turn.
     let mut channels: HashMap<Name, Expr> = HashMap::new();
     let recursive = recursive_values(&body);
+    let spine = spine_binders(&body);
     let mut rewritten = body;
+    let mut extracted = Vec::with_capacity(defer_names.len());
     for (name, _) in defer_names.iter().rev() {
         // Process innermost defer first so its feeds are picked up before
         // the outer defer's walk; the outer walk wouldn't see them anyway
@@ -2345,13 +2417,19 @@ fn channelize_cluster(
             &Extract {
                 defer_name: name,
                 recursive_values: &recursive,
+                spine: &spine,
             },
             &mut feeds,
             &mut define,
             false,
         )?;
+        extracted.push((name, feeds, define));
+    }
+    let escaped = spine_after_cluster(&rewritten, defer_names.iter().map(|(name, _)| name));
+    for (name, feeds, define) in extracted {
         let (sites, feeds): (Vec<_>, Vec<Expr>) = feeds
             .into_iter()
+            .map(|contribution| under_spine(contribution, &escaped))
             .map(
                 |Contribution {
                      value,
@@ -2368,9 +2446,10 @@ fn channelize_cluster(
             )
             .unzip();
         let channel = match (feeds.is_empty(), define) {
-            (true, None) => {
+            (true, None) if ctx.required.contains(name) => {
                 return Err(ctx.at_declaration(DeferError::NoFeedOrDefine(name.clone())));
             }
+            (true, None) => empty_channel(name, elements.get(name), ctx)?,
             (true, Some((_, d))) => d,
             (false, None) => combine_feed_values(feeds, &sites, elements.get(name)),
             (false, Some((define_id, _))) => {
@@ -2494,6 +2573,93 @@ fn assert_no_shadowed_captures(body: &Expr, channels: &HashMap<Name, Expr>) {
     walk(body, &protected, &read);
 }
 
+/// The names bound on the spine of `body`, the scope a cluster's declarations open: each
+/// `let` and `letrec` group reached from it through `let`, `letrec` and statement bodies. The
+/// cluster's channels are bound on this spine ([`bind_cluster_at_scope`]).
+fn spine_binders(body: &Expr) -> HashSet<Name> {
+    let mut names = HashSet::new();
+    let mut at = body;
+    loop {
+        match &at.node {
+            TypedExprNode::Let { binding, body, .. } => {
+                names.insert(binding.name.clone());
+                at = body;
+            }
+            TypedExprNode::LetRec { bindings, body } => {
+                names.extend(bindings.iter().map(|(b, _)| b.name.clone()));
+                at = body;
+            }
+            TypedExprNode::ExprStmt { body, .. } => at = body,
+            _ => return names,
+        }
+    }
+}
+
+/// A binding on a cluster's spine ([`spine_binders`]).
+enum SpineBinding<'a> {
+    Let(&'a TypedBinding, &'a Expr),
+    Group(&'a [(TypedBinding, Expr)]),
+}
+
+/// The bindings on `body`'s spine that the cluster's channels are bound above
+/// ([`bind_cluster_at_scope`]): the first whose definition reads a channel of `cluster`, and
+/// each one after it. A channel escapes their scopes.
+fn spine_after_cluster<'a, 'n>(
+    body: &'a Expr,
+    cluster: impl Iterator<Item = &'n Name> + Clone,
+) -> Vec<SpineBinding<'a>> {
+    let mut after = Vec::new();
+    let mut at = body;
+    loop {
+        match &at.node {
+            TypedExprNode::Let {
+                binding,
+                bound_expr,
+                body,
+            } => {
+                if !after.is_empty() || reads_cluster(bound_expr, cluster.clone()) {
+                    after.push(SpineBinding::Let(binding, bound_expr));
+                }
+                at = body;
+            }
+            TypedExprNode::LetRec { bindings, body } => {
+                if !after.is_empty()
+                    || bindings
+                        .iter()
+                        .any(|(_, def)| reads_cluster(def, cluster.clone()))
+                {
+                    after.push(SpineBinding::Group(bindings));
+                }
+                at = body;
+            }
+            TypedExprNode::ExprStmt { body, .. } => at = body,
+            _ => return after,
+        }
+    }
+}
+
+/// Whether `definition`, of a binding on a cluster's spine, reads a channel of `cluster`, so
+/// the cluster is bound above the binding.
+fn reads_cluster<'n>(definition: &Expr, cluster: impl Iterator<Item = &'n Name>) -> bool {
+    !crate::ccl::free_names::among(cluster, definition, crate::ccl::free_names::EVERY_READ)
+        .is_empty()
+}
+
+/// `contribution` under copies of the spine bindings its channel escapes
+/// ([`spine_after_cluster`]) that it reads, the innermost first, so that a binding it reads
+/// through another is copied too. A binding the channel is bound under is not copied: the
+/// channel reads it where it stands, and a copy would rebind the name for every type in the
+/// contribution, a read's of a variable bound outside it among them.
+fn under_spine(mut contribution: Contribution, escaped: &[SpineBinding]) -> Contribution {
+    for binding in escaped.iter().rev() {
+        match binding {
+            SpineBinding::Let(binding, definition) => contribution.bind_let(binding, definition),
+            SpineBinding::Group(bindings) => contribution.bind_group(bindings),
+        }
+    }
+    contribution
+}
+
 /// Walk `expr` through `Let` / `ExprStmt` bodies to the scope where the
 /// cluster's letrec group belongs, then emit it there
 /// ([`emit_cluster_letrec`]). The bindings land at the body's
@@ -2538,10 +2704,7 @@ fn bind_cluster_at_scope_in(expr: Expr, group: Vec<(TypedBinding, Expr)>) -> Exp
             // `let x = …` before that `let y`. See `test_feed_and_define_operators`
             // cases 10–11 for the cross-cluster-references-through-intervening-let
             // pattern this targets.
-            let references_cluster = group
-                .iter()
-                .any(|(b, _)| count_free(&b.name, &bound_expr) > 0);
-            if references_cluster {
+            if reads_cluster(&bound_expr, group.iter().map(|(b, _)| &b.name)) {
                 let original_let = TypedExpr {
                     node: TypedExprNode::Let {
                         binding,
@@ -2590,9 +2753,9 @@ fn bind_cluster_at_scope_in(expr: Expr, group: Vec<(TypedBinding, Expr)>) -> Exp
         // required only in the inverse case — a group binding referencing a
         // channel name — mirroring the `Let` bound-expression guard.)
         TypedExprNode::LetRec { bindings, body } => {
-            let group_references_cluster = group
+            let group_references_cluster = bindings
                 .iter()
-                .any(|(b, _)| bindings.iter().any(|(_, def)| count_free(&b.name, def) > 0));
+                .any(|(_, def)| reads_cluster(def, group.iter().map(|(b, _)| &b.name)));
             if group_references_cluster {
                 let original = TypedExpr {
                     node: TypedExprNode::LetRec { bindings, body },
@@ -2942,6 +3105,28 @@ fn copair_type(feeds: &[Expr], sites: &[FieldKey], element: Option<&Type>) -> Ty
     Type::data_fun(Type::variant(tags), element.clone())
 }
 
+/// The channel of the deferred binding `name`, which has no feed and no define: the empty
+/// collection (`docs/chl-spec.md`, "8.4 Deferred collections"), the empty list
+/// `[] : 0..0 ⤇ 𝑇` at the place's element type `𝑇`. Inference determines `𝑇` only from what
+/// the program does with the feed, so a `𝑇` it left undetermined is
+/// [`DeferError::UndeterminedElement`].
+fn empty_channel(
+    name: &Name,
+    element: Option<&Type>,
+    ctx: &ChannelizeCtx,
+) -> Result<Expr, Located<DeferError>> {
+    let element = element.unwrap_or_else(|| {
+        panic!(
+            "a channel is assembled on an inferred tree, whose feed places state the element \
+             type"
+        )
+    });
+    if element.holds_type(&|t| matches!(t, Type::Undetermined(_))) {
+        return Err(ctx.at_declaration(DeferError::UndeterminedElement(name.clone())));
+    }
+    Ok(Expr::list(Vec::new()).with_ty(Type::data_fun(Type::UIntRange(0), element.clone())))
+}
+
 /// Walk `expr` collecting `Feed`/`Define` nodes for `defer_name`.
 ///
 /// - Every `Feed(defer_name, V)` is replaced with `Lit::Unit`, and `V` is
@@ -3177,20 +3362,12 @@ fn extract_for_defer_impl(
                 // kept while dead ones are dropped, and a feed place another feed in the
                 // channel writes is not a binding to copy. Inner lets wrap first as the walk
                 // unwinds, so a transitively-referenced binding is exposed as
-                // free here by the time this (outer) let checks.
-                for Contribution {
-                    value: feed,
-                    feed: feed_id,
-                    ..
-                } in feeds.iter_mut().skip(prev_len)
-                {
-                    if feed.reads(&binding.name) {
-                        let _g = provenance::enter(
-                            *feed_id,
-                            "channelize.feed",
-                            provenance::Nature::Expansion,
-                        );
-                        feed.bind_let(binding.duplicate(), bound_expr.duplicate());
+                // free here by the time this (outer) let checks. A binding on the scope's
+                // spine is copied later, and only where the channel escapes it
+                // ([`under_spine`]).
+                if !cx.spine.contains(&binding.name) {
+                    for contribution in feeds.iter_mut().skip(prev_len) {
+                        contribution.bind_let(&binding, &bound_expr);
                     }
                 }
                 new_body
@@ -3959,37 +4136,11 @@ fn extract_for_defer_impl(
             }
             let prev_len = feeds.len();
             let body = extract_for_defer(*body, cx, feeds, define, in_inner_scope)?;
-            let channels = !crate::ccl::letrec::group_has_causal(&bindings);
-            for Contribution {
-                value: feed,
-                feed: feed_id,
-                ..
-            } in feeds.iter_mut().skip(prev_len)
-            {
-                if !channels || !bindings.iter().any(|(b, _)| feed.reads(&b.name)) {
-                    continue;
+            // A group on the scope's spine is copied later, as a spine `let` is.
+            if !bindings.iter().any(|(b, _)| cx.spine.contains(&b.name)) {
+                for contribution in feeds.iter_mut().skip(prev_len) {
+                    contribution.bind_group(&bindings);
                 }
-                // A group is not discharged out of a type the way a `let` is, its
-                // bindings being recursive, so the contribution's type must not read them.
-                let mut ty_fvs = crate::ccl::subst::type_free_vars(&feed.value.ty);
-                ty_fvs.extend(crate::ccl::subst::type_free_vars(&feed.row));
-                assert!(
-                    !bindings.iter().any(|(b, _)| ty_fvs.contains(&b.name)),
-                    "a contribution's type reads a `letrec` binding it is extracted from under: \
-                     fed value {}, row {}",
-                    feed.value.ty,
-                    feed.row
-                );
-                let _g =
-                    provenance::enter(*feed_id, "channelize.feed", provenance::Nature::Expansion);
-                let placeholder = Expr::throwaway(TypedExprNode::Lit(Lit::Unit));
-                let original = std::mem::replace(&mut feed.value, placeholder);
-                let ty = original.ty.clone();
-                feed.value = Expr::new(TypedExprNode::LetRec {
-                    bindings: bindings.duplicate(),
-                    body: Box::new(original),
-                })
-                .with_ty(ty);
             }
             TypedExprNode::LetRec {
                 bindings,
@@ -4085,6 +4236,7 @@ mod tests {
                 &Extract {
                     defer_name: &param.name,
                     recursive_values: &HashSet::new(),
+                    spine: &HashSet::new(),
                 },
                 &mut feeds,
                 &mut None,
@@ -4229,9 +4381,34 @@ mod tests {
         let _ = run(Expr::expr_stmt(write, lit(0)));
     }
 
-    /// `let d = Defer in <body without feeds>` — error, raised at the `let`.
+    /// `let d = Defer in <body without feeds>` — `d` is the empty list, at the element type its
+    /// sum determines.
     #[test]
-    fn run_no_feed_is_error() {
+    fn run_no_feed_is_the_empty_collection() {
+        let expr = typed(Expr::let_bind(
+            "d",
+            Occurrence::mint(),
+            Expr::new(TypedExprNode::Defer),
+            Expr::aggregate(var("d"), crate::ccl::AggregateKind::Sum),
+        ));
+        let result = run(expr).unwrap();
+        let TypedExprNode::LetRec { bindings, .. } = &result.node else {
+            panic!("expected the cluster's group, got {}", symbolic(&result));
+        };
+        let [(_, channel)] = bindings.as_slice() else {
+            panic!("expected one channel, got {}", symbolic(&result));
+        };
+        assert!(
+            matches!(&channel.node, TypedExprNode::List(elements) if elements.is_empty()),
+            "expected `d` bound to `[]`, got {}",
+            symbolic(channel)
+        );
+    }
+
+    /// `let d = Defer in <body without feeds>`, where `d` must be defined — error, raised at
+    /// the `let`.
+    #[test]
+    fn run_requiring_no_feed_is_error() {
         let body = var("d");
         let expr = typed(Expr::let_bind(
             "d",
@@ -4240,7 +4417,11 @@ mod tests {
             body,
         ));
         let decl = expr.node_id();
-        let err = run(expr).unwrap_err();
+        let TypedExprNode::Let { binding, .. } = &expr.node else {
+            unreachable!("built as a `let`")
+        };
+        let required = HashSet::from([binding.name.clone()]);
+        let err = run_requiring(expr, &required).unwrap_err();
         assert!(
             matches!(&err.error, DeferError::NoFeedOrDefine(d) if d.base() == "d"),
             "expected NoFeedOrDefine(d), got {err:?}"

@@ -369,6 +369,46 @@ fn iteration_of_a_feed_argument_reads_its_collection() {
     fill(&out)
     sum(out)
 "#}, 7)]
+#[case::a_feed_through_a_function_in_nested_loops(indoc! {r#"
+    out: Feed(String)
+    def say(x: String):
+        out << x
+    for a in ["x", "y"]:
+        for b in ["1", "2"]:
+            say(a + b)
+    sum([10 if x == "y2" else 1 for x in out])
+"#}, 13)]
+#[case::a_refined_argument_fed_through_a_function_in_a_loop(indoc! {r#"
+    import std::http
+    out: Feed(String)
+    def say(x: String):
+        out << x
+    for target in ["/foo?q=hello", "/bar"]:
+        say(http::query_param(target, "q").unwrap_or(""))
+    sum([10 if x == "" else 1 for x in out if x == "hello" or x == ""])
+"#}, 11)]
+#[case::an_unfed_feed_is_empty(indoc! {r#"
+    out: Feed(Int)
+    sum(out) + 7
+"#}, 7)]
+#[case::an_unfed_generator_feed_in_a_filter_is_empty(indoc! {r#"
+    def g(n):
+        x: Feed(Int)
+        [v + n for v in x]
+    sum([q for q in [1, 2] if sum(g(q)) == 0])
+"#}, 3)]
+#[case::a_feed_after_an_ordered_loop_over_a_filtered_call(indoc! {r#"
+    def words() => _ |=> String:
+        ["inc", "", "inc", "dec"]
+    out: Feed(Int)
+    commands = [c for c in words() if c != ""]
+    total := 0
+    for c in commands:
+        if c == "inc":
+            total += 1
+    out << total
+    sum(out)
+"#}, 2)]
 fn places_and_values(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::Int(expected));
 }
@@ -1992,13 +2032,6 @@ const DEFINES_TWICE: &str = indoc! {r#"
         [v for v in x]
 "#};
 
-/// A generator whose feed neither feeds nor defines.
-const NEITHER: &str = indoc! {r#"
-    def g(n):
-        x: Feed(Int)
-        [v for v in x]
-"#};
-
 /// An error in a generator's feed is the program's wherever the generator is
 /// called. A call in a filter or a group-by key leaves the block in a refinement predicate,
 /// and channelize reports its error as it reports one in the tree.
@@ -2018,11 +2051,6 @@ const NEITHER: &str = indoc! {r#"
     DEFINES_TWICE,
     "sum([q for q in [1, 2] if max(g(q)) > 0])",
     "multiple definitions"
-)]
-#[case::neither_in_a_filter(
-    NEITHER,
-    "sum([q for q in [1, 2] if max(g(q)) > 0])",
-    "has no feed or define"
 )]
 fn a_defer_error_in_a_predicate_is_a_compile_error(
     #[case] generator: &str,

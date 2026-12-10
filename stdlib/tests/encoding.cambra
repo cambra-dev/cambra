@@ -3,7 +3,9 @@
 
 import std::encoding
 
+import std::io::stdin
+
 def reads_back(line: String) => Bool:
     not encoding::base64_decode(encoding::base64_encode(line)).is_none()
 
-[(encoding::base64_encode(line), reads_back(line)) for line in stdin()]
+[(encoding::base64_encode(line), reads_back(line)) for line in stdin::lines()]

@@ -1,3 +1,5 @@
-tagged = ["> " + line for line in stdin()]
-shouted = [line + "!" for line in stdin()]
+import std::io::stdin
+
+tagged = ["> " + line for line in stdin::lines()]
+shouted = [line + "!" for line in stdin::lines()]
 (tagged, shouted)

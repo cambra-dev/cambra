@@ -31,11 +31,26 @@ describe("validateSnapshot: the gallery programs' payloads", () => {
     const readers = nodes.filter((n) => n.label === "MapResultWithSource");
     expect(readers).toHaveLength(2);
     for (const reader of readers) {
-      const input = reader.inputs.find((e) => "name" in e.role && e.role.name === "input");
-      const it = input === undefined ? undefined : byId.get(input.subscribed);
-      expect(it?.label).toBe("IterateExtent");
-      expect(it?.tiling).toContain("Source(stdin)");
-      expect(it?.inputs).toEqual([]);
+      // A shared iteration can reach a reader through a fan-out and its slot.
+      // Follow the graph's inputs, including share edges, as the Rust wire test does.
+      const pending = [reader.nodeId];
+      const seen = new Set<number>();
+      let reachesSource = false;
+      while (pending.length > 0) {
+        const id = pending.pop()!;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const node = byId.get(id)!;
+        if (
+          node.label === "IterateExtent" &&
+          node.tiling?.includes("Source(stdin)") &&
+          node.inputs.length === 0
+        ) {
+          reachesSource = true;
+        }
+        pending.push(...node.inputs.map((edge) => edge.subscribed));
+      }
+      expect(reachesSource).toBe(true);
     }
   });
 

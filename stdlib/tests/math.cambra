@@ -4,4 +4,6 @@
 import std::math
 import std::string
 
-[(math::clamp(string::len(line), 0, 80), math::mod(string::len(line), 8)) for line in stdin()]
+import std::io::stdin
+
+[(math::clamp(string::len(line), 0, 80), math::mod(string::len(line), 8)) for line in stdin::lines()]

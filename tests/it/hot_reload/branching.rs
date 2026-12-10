@@ -1180,7 +1180,8 @@ fn the_driver_pulls_every_branch_and_exits_when_all_have_finished() {
     use std::io::Write;
     use std::time::Duration;
 
-    let mut launched = launch_under_control("[\"A\" + line for line in stdin()]\n");
+    let mut launched =
+        launch_under_control("import std::io::stdin\n[\"A\" + line for line in stdin::lines()]\n");
     let control = launched.control;
     let mut input = launched.spawned.input.take().expect("piped stdin");
     let reader = launched.spawned.reader.take().expect("reader thread");
@@ -1191,7 +1192,7 @@ fn the_driver_pulls_every_branch_and_exits_when_all_have_finished() {
         .spawned
         .wait_for_output(&["AL1"], Duration::from_secs(10));
 
-    let body = "[\"B\" + line for line in stdin()]\n";
+    let body = "import std::io::stdin\n[\"B\" + line for line in stdin::lines()]\n";
     let reply = raw_http(
         control,
         &format!(

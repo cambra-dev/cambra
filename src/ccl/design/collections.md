@@ -593,6 +593,8 @@ materialized into a value, which carries its keys. A witness over the universe, 
 `mut_elim` types the history of `for 𝑥 in 𝑐` over `𝑐`'s projected domain, and the body reads the
 item as `__pos ▷ unbox(𝑐)`. The induction driver takes its positions from the source tile's keys,
 as for a map source ([The store](../../interpreter/design-operators.md#the-store)).
+An accumulator-free loop that appends to a Feed also maps over `unbox(𝑐)`, so the position type
+names the source's projected domain.
 
 A source `𝑒` that is not a variable and reads nothing an enclosing loop binds or writes is bound
 first, as `let __src = 𝑒 in for 𝑥 in __src` (`mut_elim::bind_sum_loop_sources`). The projection

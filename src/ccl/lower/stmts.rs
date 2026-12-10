@@ -307,17 +307,19 @@ pub(super) fn finish_program(
     sinks: &[DeclaredSink],
     ctx: &mut LoweringContext,
 ) -> (Expr, Vec<LoweringError>) {
-    let (registered, mut errors) = ctx.register_sinks(sinks, None);
+    let (registered, mut errors) = ctx.register_sinks(sinks, SinkOwner::Root);
     if ctx.sink_bindings.is_empty() {
         return (body, errors);
     }
     let own: HashSet<&str> = registered.iter().map(|sink| sink.key.as_str()).collect();
     errors.extend(sink_rebindings(stmts, &own));
     for sink in &registered {
-        ctx.sink_reads.insert(
-            sink.key.clone(),
-            (Name::raw(sink.binding.as_str()), sink.label.clone()),
-        );
+        let name = Name::raw(sink.binding.as_str());
+        if sink.required {
+            ctx.required_definitions.insert(name.clone());
+        }
+        ctx.sink_reads
+            .insert(sink.key.clone(), (name, sink.label.clone()));
     }
 
     // The node, its output `Var`s, and the tail `ExprStmt` are program-owned
@@ -806,6 +808,9 @@ pub(super) fn lower_middle_stmt(
         } => {
             let module = builtin_module(*at, is_top_level, ctx)?;
             let name = extract_name_target(target, "`@Builtin` declaration")?;
+            if let Some(StdioBuiltin::Stdout) = StdioBuiltin::supplied_by(&module, &name) {
+                return lower_stdout_feed(target, annotation, stmt.span, body, ctx);
+            }
             match HttpBuiltin::supplied_by(&module, &name) {
                 Some(builtin @ (HttpBuiltin::Requests | HttpBuiltin::Responses)) => {
                     lower_http_builtin(builtin, target, annotation, stmt.span, body, ctx)
@@ -6513,6 +6518,10 @@ fn pre_declare_builtin_type(
     ctx: &mut LoweringContext,
 ) -> Result<(), LoweringError> {
     let module = builtin_module(at, true, ctx)?;
+    if let Some(StdioBuiltin::Positions) = StdioBuiltin::supplied_by(&module, &name.node) {
+        declare_positions(name, span, ctx);
+        return Ok(());
+    }
     match HttpBuiltin::supplied_by(&module, &name.node) {
         Some(HttpBuiltin::Keys) => declare_http_keys(name, span, ctx),
         _ => Err(LoweringError::unsupported(
@@ -6524,9 +6533,10 @@ fn pre_declare_builtin_type(
 
 /// The body the compiler supplies for the `@Builtin` function `name` of a std module's top level,
 /// marked at `at`, which the compiler knows by its path (`docs/chl-spec.md`, "9.16 The std root").
-/// A function of no parameters is a reading keyed by the function's site. A function of
-/// parameters runs a primitive, applied to its one parameter or to the tuple of its parameters,
-/// whose type is the one the declaration writes ([`stamp_primitive`]).
+/// `std::io::stdin::lines` acquires standard input. Any other function of no parameters is a
+/// reading keyed by the function's site. A function of parameters runs a primitive, applied to
+/// its one parameter or to the tuple of its parameters, whose type is the one the declaration
+/// writes ([`stamp_primitive`]).
 fn builtin_body(
     at: Span,
     name: &str,
@@ -6536,6 +6546,9 @@ fn builtin_body(
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
     let module = builtin_module(at, is_top_level, ctx)?;
+    if let Some(StdioBuiltin::Lines) = StdioBuiltin::supplied_by(&module, name) {
+        return lines_body(at, params, output, ctx);
+    }
     if let Some(kind) = ReadingKind::supplied_by(&module, name) {
         if let Some(param) = params.first() {
             return Err(LoweringError::unsupported(

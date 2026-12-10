@@ -904,7 +904,7 @@ mod tests {
                     checked += 1;
                     let text = attr
                         .and_then(|a| a.spans.iter().min_by_key(|s| s.end - s.start))
-                        .map(|s| &code[s.start..s.end]);
+                        .map(|s| &program.sources().text(s.file)[s.start..s.end]);
                     if text != Some(expected.as_str()) {
                         wrong.push(format!(
                             "{program_name} / {pane}: {kind} `{expected}` resolves to {text:?} \

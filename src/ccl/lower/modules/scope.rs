@@ -1308,7 +1308,7 @@ pub(super) fn module_scope(
         // `use` name spelled like one would never reach its member.
         let reserved = if SurfaceBuiltin::from_name(&bound.node).is_some() {
             Some("a builtin")
-        } else if ctx.sources.contains_key(bound.node.as_str()) {
+        } else if ctx.named_sources.contains(bound.node.as_str()) {
             Some("a registered source")
         } else {
             None

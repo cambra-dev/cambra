@@ -22,7 +22,7 @@
 # and a `@Builtin` instance runs a primitive for each function its trait declares, which no CHL
 # body states: `+` on `Int` is the very operation `Addable(Int, Int)` defines. An instance of a
 # trait that declares no function is plain CHL. Only `std` declares a `@Builtin` trait or
-# instance, and another std module only a `@Builtin def`.
+# instance. Other std modules declare compiler-supplied functions, types and values.
 #
 # Status: the std root and the prelude are implemented (docs/chl-spec.md, "9.16 The std root").
 

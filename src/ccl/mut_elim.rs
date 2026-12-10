@@ -257,13 +257,25 @@ fn causes_past(
     targets.iter().any(|x| !own.contains(x))
 }
 
-/// Whether evaluating `e` feeds a feed ([`Expr::capabilities`]).
+/// Whether evaluating `e` feeds a feed ([`Expr::capabilities`]): one of the program's, or one
+/// bound to a sink, whose contributions cause `AffectWorld`.
 fn feeds(e: &Expr) -> bool {
+    e.capabilities.set().causes.iter().any(|c| {
+        matches!(
+            c,
+            crate::ccl::capabilities::Effect::Append(_)
+                | crate::ccl::capabilities::Effect::AffectWorld
+        )
+    })
+}
+
+/// Whether evaluating `e` feeds a feed bound to a sink, which no scope binds: its contributions
+/// cause `AffectWorld` (`docs/chl-spec.md`, "Output outside the program").
+fn affects_world(e: &Expr) -> bool {
     e.capabilities
         .set()
         .causes
-        .iter()
-        .any(|c| matches!(c, crate::ccl::capabilities::Effect::Append(_)))
+        .contains(&crate::ccl::capabilities::Effect::AffectWorld)
 }
 
 /// Whether `e` holds a loop, which this phase compiles whatever the loop does.
@@ -379,6 +391,7 @@ impl Spine {
     fn performs(self, e: &Expr) -> bool {
         use crate::ccl::capabilities::Effect;
         self.statement(e)
+            || (self == Spine::LoopBody && affects_world(e))
             || causes_past(e, |c| match c {
                 Effect::Write(x) => Some(x),
                 Effect::Append(f) if self == Spine::LoopBody => Some(f),
@@ -1803,12 +1816,7 @@ fn feeds_into(expr: &Expr, channel: &Name, out: &mut Vec<NodeId>) {
     expr.walk_children(|child| feeds_into(child, channel, out));
 }
 
-/// Destructure a (possibly refinement- or `Mut`-wrapped) function type.
-///
-/// A `Mut`-typed collection used as a loop source (`xs := [..]; for i in
-/// xs`) is read (dereferenced) to its underlying `D ⤇ V` collection — the
-/// mutable variable's value type; `erase_mut` clears the residual `Mut` on the source node
-/// at the end of the phase.
+/// Destructure a loop source's collection read view.
 pub(crate) fn fun_parts(ty: &Type) -> (Type, Type) {
     match source_fun(ty) {
         Type::Fun {
@@ -1818,23 +1826,9 @@ pub(crate) fn fun_parts(ty: &Type) -> (Type, Type) {
     }
 }
 
-/// The function type a loop source denotes, under its refinements and a mutable collection's
-/// `Mut` ([`fun_parts`]).
+/// The collection a loop source denotes, including a read of a place.
 fn source_fun(ty: &Type) -> Type {
-    let mut t = ty;
-    loop {
-        match t {
-            Type::Refinement(inner, _) => t = inner,
-            // Only a mutable collection derefs to its `D ⤇ V` value here;
-            // a feed reads as its whole collection and never reaches this phase's
-            // loop-source destructuring.
-            Type::History {
-                history_kind: HistoryKind::Overwrite,
-                ..
-            } => return source_fun(t.history_parts().expect("matched a history").1),
-            _ => return t.clone(),
-        }
-    }
+    ty.read_view().into_owned()
 }
 
 /// `iter` as the collection a loop reads its items from: a sum unboxed, so its domain names the
@@ -2289,14 +2283,17 @@ fn transform_loop(
         // a write nor a feed (a `for x: pure_call()` whose call didn't mutate) —
         // observationally a no-op; drop the loop and keep the continuation.
         if feeds(&loop_body) {
-            // A **conditional** feed (`if p: out << e`, a statement-`Case`) is fanned
-            // out by `channelize` into one refined-source channel per feeding arm —
-            // the same path a non-transactional conditional feed takes. The
-            // plain-map hoist below (`transform_feed_only_loop`) only handles
-            // straight-line feeds, so re-emit a conditional-feed loop as the loop
-            // `λ 𝑟 → (𝑟 ▷ iter) ▷ (λ target → body)` at its position for `channelize` to fan out,
-            // rather than flattening it here.
-            if body_has_statement_case(&loop_body) {
+            let iter = unboxed_source(&iter);
+            // The plain-map hoist below (`transform_feed_only_loop`) takes straight-line
+            // feeds only. A body holding a **conditional** feed (`if p: out << e`, a
+            // statement-`Case`) or a loop of its own stays whole instead: it becomes the loop
+            // `λ 𝑟 → (𝑟 ▷ iter) ▷ (λ target → body)` at its position, the shape lowering gives
+            // a feeding loop whose body feeds directly. `channelize` fans a conditional feed
+            // out into one refined-source channel per feeding arm, and keys a feed under
+            // nested loops by their positions. A nested loop reaches this phase as a `For`
+            // where its body feeds through a call (`for b: say(b)`), which lowering cannot
+            // see, so the body is rewritten first.
+            if body_has_statement_case(&loop_body) || holds_loop(&loop_body) {
                 // Normalize away the block's trailing `; unit` terminals (a
                 // `with begin():` block lowers each arm as `Feed; unit` and the
                 // whole `Case` as `Case; unit`), so the `Case` matches the clean
@@ -2308,7 +2305,8 @@ fn transform_loop(
                 // paths that split per feed. One lambda carries the whole body
                 // here, however many arms feed, so there is no product to hand to
                 // any one feed statement.
-                let body = strip_trailing_unit(loop_body.duplicate());
+                let body = strip_trailing_unit(rewrite(loop_body, declared));
+                let body_ty = body.ty.clone();
                 // The lambda's binder stands for the loop's target.
                 let mut lambda = Expr::lambda(
                     target.name.clone(),
@@ -2316,7 +2314,7 @@ fn transform_loop(
                     target.ty.clone(),
                     body,
                 );
-                lambda.ty = Type::fun(target.ty.clone(), loop_body.ty.clone());
+                lambda.ty = Type::fun(target.ty.clone(), body_ty);
                 let map = crate::ccl::ccl_utils::indexed_loop(Some(position), iter, lambda);
                 let cont = rewrite(cont, declared);
                 return Expr::expr_stmt(map, cont);
@@ -2837,7 +2835,7 @@ fn transform_feed_only_loop(
     // Emit in reverse so the first source feed ends up outermost — channelize
     // collects feeds outermost-first into the channel union, preserving source
     // order (mirrors the accumulator path's hoist ordering).
-    for (defer, defer_occurrence, value, site, fed_at) in feeds.into_iter().rev() {
+    for (defer, defer_occurrence, value, site, fed_at, in_scope) in feeds.into_iter().rev() {
         // The map is what this feed became: one per feed, so each is recorded
         // against its own statement rather than all of them against the loop.
         // The enclosing `letrec.loop` mints nothing of its own on this path —
@@ -2851,10 +2849,15 @@ fn transform_feed_only_loop(
         // `λ 𝑟 → (𝑟 ▷ iter) ▷ (λ target → Feed(defer, value))`, which `channelize` routes as
         // it does any loop's feed. Each binds a position of its own.
         //
-        // The feed is the source statement's, moved, and the lambda's binder stands for the
-        // loop's target.
+        // The feed is the source statement's, under the bindings before it that it reads, and
+        // the lambda's binder stands for the loop's target. The bindings close the statement
+        // rather than its value: a binding a type in the value reads stays a `let`, and around
+        // the value that `let` would discharge its definition into the value's type.
         let unit = Type::Base(BaseType::Unit);
-        let feed = value.into_feed(defer, defer_occurrence, fed_at);
+        let feed = close_over(
+            value.into_feed(defer, defer_occurrence, fed_at),
+            &prefix[..in_scope],
+        );
         let mut lambda = Expr::lambda(
             target.name.clone(),
             target.occurrence.duplicate(),
@@ -2871,16 +2874,18 @@ fn transform_feed_only_loop(
     body_out
 }
 
-/// A feed's target, payload closed over local bindings, statement attribution, and site.
+/// A feed's target, payload, statement attribution and site, and how many of the body's
+/// bindings ([`collect_feed_only`]'s `prefix`) are in scope at it.
 type FedAt = (
     Name,
     Occurrence,
     FeedValue,
     StmtSite,
     Option<Rc<crate::ccl::site::Site>>,
+    usize,
 );
 
-/// Collect an accumulator-free body's feeds, retaining the bindings each payload reads.
+/// Collect an accumulator-free body's feeds, and its bindings in `prefix`.
 /// Discarded pure results contain no feed or mutable-write markers.
 fn collect_feed_only(expr: Expr, prefix: &mut Vec<Kept>, out: &mut Vec<FedAt>) {
     let stmt_id = expr.node_id();
@@ -2903,9 +2908,8 @@ fn collect_feed_only(expr: Expr, prefix: &mut Vec<Kept>, out: &mut Vec<FedAt>) {
                     row,
                     site: fed_at,
                 } => {
-                    let mut value = FeedValue::new(*value, row);
-                    close_in_place(&mut value, prefix);
-                    out.push((name, name_occurrence, value, site, fed_at));
+                    let value = FeedValue::new(*value, row);
+                    out.push((name, name_occurrence, value, site, fed_at, prefix.len()));
                 }
                 other => {
                     let pure = Expr {
@@ -3210,16 +3214,20 @@ impl Kept {
 }
 
 /// `e` closed under the entries of `kept` it reads, transitively, since an entry it reads may
-/// read another: what a value leaving the scope of `kept` takes with it. A `let` read once
-/// is substituted for its read, which shares nothing it would not; the others are
-/// α-renamed, because two copies in sibling positions of one writer body reach the same
-/// scope once `lambda_elim` lifts each `let` out of it, where two bindings of one name
-/// shadow.
+/// read another: what a value leaving the scope of `kept` takes with it. A `let` that the
+/// term reads at most once, and that no type in the term reads, is substituted for its read,
+/// which shares nothing it would not. The others are α-renamed, because two copies in sibling
+/// positions of one writer body reach the same scope once `lambda_elim` lifts each `let` out
+/// of it, where two bindings of one name shadow.
+///
+/// Where a type in the term reads the binder, the binder stays. Typing derives that type from
+/// the term, and it needs the variable there: a `match` over `𝑥` is refined by
+/// `𝑥 ▷ ctor_is(…)`, and a `match` over `𝑥`'s definition is not.
 fn close_in_place<T: Closable>(e: &mut T, kept: &[Kept]) {
     let needed = needed_by_reads(kept, |name| e.reads(name));
     for (entry, _) in kept.iter().zip(&needed).rev().filter(|(_, n)| **n) {
         match entry {
-            Kept::Let(_, b, value) if e.value_reads(&b.name) <= 1 => e.discharge(&b.name, value),
+            Kept::Let(_, b, value) if e.substitutable(&b.name) => e.discharge(&b.name, value),
             Kept::Let(_, b, value) => e.under_fresh_let(b.duplicate(), value.duplicate()),
             Kept::Group(bs) => e.under_group(bs.duplicate()),
         }
@@ -3236,9 +3244,9 @@ fn close_over(mut e: Expr, kept: &[Kept]) -> Expr {
 trait Closable {
     /// Whether the value or its types read `name`.
     fn reads(&self, name: &Name) -> bool;
-    /// How many times the value itself reads `name`, which decides whether a `let` is
-    /// substituted or kept.
-    fn value_reads(&self, name: &Name) -> usize;
+    /// Whether a `let` of `name` is substituted for its read rather than kept: the value reads
+    /// `name` at most once, and no type in the value reads it.
+    fn substitutable(&self, name: &Name) -> bool;
     fn discharge(&mut self, name: &Name, definition: &Expr);
     /// Under `binding` renamed to a fresh name.
     fn under_fresh_let(&mut self, binding: TypedBinding, definition: Expr);
@@ -3250,8 +3258,10 @@ impl Closable for Expr {
         reads(name, self)
     }
 
-    fn value_reads(&self, name: &Name) -> usize {
-        crate::ccl::ccl_utils::count_free_in_value(name, self)
+    fn substitutable(&self, name: &Name) -> bool {
+        use crate::ccl::free_names::{EVERY_READ, VALUE_READS, count};
+        let in_term = count(name, self, VALUE_READS);
+        in_term <= 1 && count(name, self, EVERY_READ) == in_term
     }
 
     fn discharge(&mut self, name: &Name, definition: &Expr) {
@@ -3277,8 +3287,8 @@ impl Closable for FeedValue {
         FeedValue::reads(self, name)
     }
 
-    fn value_reads(&self, name: &Name) -> usize {
-        self.value.value_reads(name)
+    fn substitutable(&self, name: &Name) -> bool {
+        self.value.substitutable(name)
     }
 
     fn discharge(&mut self, name: &Name, definition: &Expr) {

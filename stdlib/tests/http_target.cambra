@@ -3,4 +3,6 @@
 
 import std::http
 
-[(http::path(target), http::query_param(target, "q").unwrap_or("")) for target in stdin()]
+import std::io::stdin
+
+[(http::path(target), http::query_param(target, "q").unwrap_or("")) for target in stdin::lines()]

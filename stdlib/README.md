@@ -21,6 +21,8 @@ and `src/std.cambra` is `std`, the core module. `tests/` holds the programs that
 | Module | File | Used by | Holds |
 | -- | -- | -- | -- |
 | `std` | [src/std.cambra](src/std.cambra) | the prelude | `Option` with its methods `is_none`, `value` and `unwrap_or`, and the traits operators, loops and aggregates require, with their `@Builtin` instances for base types |
+| `std::io::stdin` | [src/std/io/stdin.cambra](src/std/io/stdin.cambra) | `import std::io::stdin` | `lines()` returns `StdinPositions \|=> String`; requires `ObserveWorld` |
+| `std::io::stdout` | [src/std/io/stdout.cambra](src/std/io/stdout.cambra) | `import std::io::stdout` | `write(text)` and `writeln(line)` for standard output |
 | `std::random` | [src/std/random.cambra](src/std/random.cambra) | `import std::random` | `next()`, a random `Int` read once per position |
 | `std::http` | [src/std/http.cambra](src/std/http.cambra) | `import std::http` | Nominal HTTP values, pure response helpers, and readers of a request target's path and query parameters and of a form's fields |
 | `std::http::serve` | [src/std/http/serve.cambra](src/std/http/serve.cambra) | `run std::http::serve(…) as server` | A route's request domain, requests, and complete response connection |
@@ -42,9 +44,9 @@ and `src/std.cambra` is `std`, the core module. `tests/` holds the programs that
 - **`@Builtin` marks what the compiler implements.** The declaration states the member's type,
   and the compiler supplies what CHL cannot state: a trait's answers beyond its instances, an
   instance's primitives, and a function's reading or primitive
-  ([9.16 The std root](../docs/chl-spec.md#916-the-std-root)). Only a std module declares one, and
-  only `std` a `@Builtin` trait or instance. A new primitive is an entry in the registry in
-  `src/primitive.rs`, found by the path of its `@Builtin def`.
+  ([9.16 The std root](../docs/chl-spec.md#916-the-std-root)). A std module can also name
+  a compiler-supplied type or value. Only `std` declares a `@Builtin` trait or instance.
+  A scalar primitive is an entry in `src/primitive.rs`, found by the path of its `@Builtin def`.
 - **Every other module holds one concept, named by a noun:** `time`, `http`. A module's members
   read qualified, `time::now()`, so a member does not repeat the module's name: `time::seconds`, not
   `time::time_seconds`.

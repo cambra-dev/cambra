@@ -794,8 +794,10 @@ pub fn assert_monotone_in(vars: &mut dyn Vars, expr: &crate::ccl::Expr, after: &
             own.causes.contains(&Effect::Write(name.clone()))
                 || own.causes.contains(&Effect::WriteTxn(name.clone()))
         }
+        // A contribution to a feed bound to a sink causes `AffectWorld` instead.
         N::Feed { name, .. } | N::Define { name, .. } => {
             own.causes.contains(&Effect::Append(name.clone()))
+                || own.causes.contains(&Effect::AffectWorld)
         }
         N::Begin { .. } => own.causes.contains(&Effect::RunTransaction),
         _ => true,
