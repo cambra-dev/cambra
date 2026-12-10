@@ -465,6 +465,33 @@ beside the next level's key. Composed beneath the levels of an enclosing compreh
 operators act at the innermost of them, each row's nest on its own (`Uncurry::new_at`,
 `FlattenTupleDomain::new_at`).
 
+### Zip distribution does not copy work
+
+`⟨𝑓₀, …, 𝑓ₙ⟩ ≫ ⟨𝑔, ℎ, …⟩ ⟹ ⟨⟨𝑓₀, …, 𝑓ₙ⟩ ≫ 𝑔, ⟨𝑓₀, …, 𝑓ₙ⟩ ≫ ℎ, …⟩` puts a copy of the left zip on
+every arm, and product beta then selects, in each copy, the parts that arm reads. Point-free terms
+have no sharing, so a copy of a subterm evaluates it once per copy; the rule may copy what is
+atomic, and anything else only where product beta consumes every copy but one.
+
+Atomic (`is_atomic`) terms only select or name: a projection path, `id`, a variable, a literal, a
+list or tuple of those, a builtin named alone, and the constant of any of those. A part that
+computes is not atomic. `copies_a_component` reads each arm of the right zip against the left zip:
+an arm that projects into a zip reads one of its parts, an arm that does anything else reads what
+it reaches whole. The distribution is refused when a non-atomic part is read by two arms, or by
+one arm beside another that reads a zip holding it. The zip then stays where it is, its parts are
+evaluated once, and the arms project them. `try_apply_zip` follows the same rule: it applies a
+zip of functions to an argument only when the argument is atomic.
+
+Without the refusal a block of indexed writes doubles with every write. Each write reads the
+collection it replaces twice, for its lookup and for its insert, and a copy for each read gives a
+term of size 2ⁿ for 𝑛 writes, which the passes after it (planning, operator conversion) then
+walk and type. `a_block_of_indexed_writes_compiles_to_a_program_linear_in_its_writes` holds the
+growth to a constant per write.
+
+The planner meets the same sharing at run time. A producer read twice by one chain is one node
+with two readers, and the walks over a chain's inputs (`Planner::pipelines_under`,
+`beneath_cycle` and `reaches_recurrence` in `src/interpreter/dispatcher/plan.rs`) visit it once
+per chain; a breaker begins a chain of its own.
+
 ---
 
 ## Planning (`ccl/planning/`)

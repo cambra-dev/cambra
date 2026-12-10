@@ -2,6 +2,7 @@
 //! the program's producer chains, plans each edge between two of them, and drives the run on
 //! the calling thread. See `src/interpreter/design-dispatcher.md`, "Running a compiled program".
 
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::{PoisonError, RwLock};
@@ -2329,6 +2330,21 @@ impl Planner {
         role: &str,
         handle: Option<&BreakerHandle>,
     ) -> Beneath {
+        self.pipelines_under_in(producer, role, handle, &mut HashSet::new())
+    }
+
+    /// [`pipelines_under`](Self::pipelines_under) within the chain `seen` records: a producer that
+    /// is no breaker and was reached already through another path of the same chain holds the
+    /// same beneath, which the chain's nearest breaker already has. A producer read twice, as an
+    /// indexed write reads the collection it replaces, would otherwise be walked once per path,
+    /// and the paths double with every write. A breaker begins a chain of its own.
+    fn pipelines_under_in(
+        &mut self,
+        producer: &dyn crate::interpreter::tile_operators::TileProducer,
+        role: &str,
+        handle: Option<&BreakerHandle>,
+        seen: &mut HashSet<(*const (), bool)>,
+    ) -> Beneath {
         if self.refused.is_some() || producer.recurrence_of().is_some() {
             return Beneath::default();
         }
@@ -2354,11 +2370,18 @@ impl Planner {
                 ..Beneath::default()
             };
         }
+        let breaks = producer.as_breaking().is_some();
+        if !breaks && !seen.insert((producer_address(producer), role == "fn")) {
+            return Beneath::default();
+        }
         let mut below = Beneath::default();
         let mut inputs = 0;
+        let mut own_chain = HashSet::new();
+        let chain = if breaks { &mut own_chain } else { &mut *seen };
         producer.visit_chain_inputs(&mut |role, input| {
             inputs += 1;
-            let under = self.pipelines_under(input, role, producer.shared_breaker());
+            let under =
+                self.pipelines_under_in(input, role, producer.shared_breaker(), &mut *chain);
             below.read_once(under.pipelines);
             below.leaves.extend(under.leaves);
             below.unprobed.extend(under.unprobed);
@@ -2665,6 +2688,20 @@ impl Planner {
         producer: &dyn crate::interpreter::tile_operators::TileProducer,
         fan: usize,
     ) -> Beneath {
+        self.beneath_cycle_in(producer, fan, &mut HashSet::new())
+    }
+
+    /// [`beneath_cycle`](Self::beneath_cycle) skipping a producer `seen` holds: one reached
+    /// already through another path holds the same beneath.
+    fn beneath_cycle_in(
+        &mut self,
+        producer: &dyn crate::interpreter::tile_operators::TileProducer,
+        fan: usize,
+        seen: &mut HashSet<*const ()>,
+    ) -> Beneath {
+        if !seen.insert(producer_address(producer)) {
+            return Beneath::default();
+        }
         if !reaches_recurrence(producer, fan) {
             return self.pipelines_under(producer, "input", None);
         }
@@ -2679,7 +2716,7 @@ impl Planner {
         }
         let mut below = Beneath::default();
         producer.visit_chain_inputs(&mut |_, input| {
-            let under = self.beneath_cycle(input, fan);
+            let under = self.beneath_cycle_in(input, fan, &mut *seen);
             below.read_once(under.pipelines);
             below.live.extend(under.live);
         });
@@ -3153,19 +3190,34 @@ fn consumes_at_once(breaker: &dyn Breaker) -> bool {
 
 /// Whether the chain under `producer` reads the fan-out `fan` through a recurrence slot: whether
 /// it is inside that fan-out's store's cycle. The walk stops at every recurrence slot, the one
-/// edge that closes a cycle.
+/// edge that closes a cycle, and visits a producer once however many paths reach it.
 fn reaches_recurrence(
     producer: &dyn crate::interpreter::tile_operators::TileProducer,
     fan: usize,
 ) -> bool {
-    if let Some(through) = producer.recurrence_of() {
-        return through == fan;
+    fn walk(
+        producer: &dyn crate::interpreter::tile_operators::TileProducer,
+        fan: usize,
+        seen: &mut HashSet<*const ()>,
+    ) -> bool {
+        if let Some(through) = producer.recurrence_of() {
+            return through == fan;
+        }
+        if !seen.insert(producer_address(producer)) {
+            return false;
+        }
+        let mut reaches = false;
+        producer.visit_input_producers(&mut |_, input| {
+            reaches = reaches || walk(input, fan, seen);
+        });
+        reaches
     }
-    let mut reaches = false;
-    producer.visit_input_producers(&mut |_, input| {
-        reaches = reaches || reaches_recurrence(input, fan);
-    });
-    reaches
+    walk(producer, fan, &mut HashSet::new())
+}
+
+/// The identity of a producer in a walk: its address.
+fn producer_address(producer: &dyn crate::interpreter::tile_operators::TileProducer) -> *const () {
+    std::ptr::from_ref(producer).cast()
 }
 
 /// The placements a planning pass sets for its probes, which it clears when it drops: when the

@@ -1744,7 +1744,9 @@ fn try_apply_zip(expr: &mut Expr) -> bool {
         expr,
         |left, right| {
             is_builtin(right, Builtin::Apply)
-                && as_zip(left).is_some_and(|(_, m)| as_paired_functions(m, Builtin::Zip).is_some())
+                && as_zip(left).is_some_and(|(x, m)| {
+                    as_paired_functions(m, Builtin::Zip).is_some() && is_atomic(x)
+                })
         },
         |left, _apply, mint_kind| {
             let (x, m) = take_zip(left);
@@ -1849,6 +1851,97 @@ fn try_product_eta(expr: &mut Expr) -> bool {
 // Zip distribute rule
 // ---------------------------------------------------------------------------
 
+/// Whether `e` costs nothing to copy: it selects from its input or names something already
+/// evaluated, and does no more. A projection path, an `id`, a variable, a literal, a list or tuple of
+/// those, a builtin named alone, and the constant of any of those.
+///
+/// Point-free terms have no sharing, so a rewrite that copies a subterm evaluates it once per
+/// copy. A rewrite may copy what is atomic, and may copy anything else only where it consumes
+/// every copy but one.
+fn is_atomic(e: &Expr) -> bool {
+    match &e.node {
+        TypedExprNode::Proj(_)
+        | TypedExprNode::Var(_)
+        | TypedExprNode::Lit(_)
+        | TypedExprNode::Builtin(_) => true,
+        TypedExprNode::Compose(elts) | TypedExprNode::List(elts) | TypedExprNode::Tuple(elts) => {
+            elts.iter().all(is_atomic)
+        }
+        _ => as_const(e).is_some_and(is_atomic),
+    }
+}
+
+/// Whether distributing the zip `left` over the zip `right` ([`try_zip_distribute_compose`])
+/// would copy work: some part of `left` that is not atomic ([`is_atomic`]) is read by two arms
+/// of `right`.
+///
+/// The rule puts a copy of `left` on every arm, and product beta then selects, in each copy, the
+/// parts that arm reads. A copy therefore costs what the parts read cost: an arm that projects
+/// into a zip reads one of its arms and leaves the rest to dissolve. A part read whole by two
+/// arms, or read beside a zip that holds it, stands twice in the result, and so does everything
+/// it computes.
+fn copies_a_component(left: &Expr, right: &Expr) -> bool {
+    /// Records, in `reads`, the part of `base` that `arm` reads.
+    /// `base` is the term `arm` projects from. An arm that is not a projection path reads
+    /// `base` whole.
+    fn read_by<'a>(arm: &Expr, base: &'a Expr, reads: &mut Vec<&'a Expr>) {
+        if as_const(arm).is_some() {
+            return;
+        }
+        if let Some(arms) = as_zip_arms(arm) {
+            for arm in arms {
+                read_by(arm, base, reads);
+            }
+            return;
+        }
+        let steps: &[Expr] = match &arm.node {
+            // What follows the first morphism of a chain reads its output, not `base`.
+            TypedExprNode::Compose(elts)
+                if elts.first().is_some_and(|f| as_zip_arms(f).is_some()) =>
+            {
+                return read_by(&elts[0], base, reads);
+            }
+            TypedExprNode::Compose(elts) => elts,
+            _ => std::slice::from_ref(arm),
+        };
+        let mut at = base;
+        for step in steps {
+            match (&step.node, as_zip_arms(at)) {
+                (TypedExprNode::Proj(ProjKey::Index(i)), Some(parts)) if *i < parts.len() => {
+                    at = &parts[*i];
+                }
+                _ => break,
+            }
+        }
+        reads.push(at);
+    }
+    let (Some(_), Some(arms)) = (as_zip_arms(left), as_zip_arms(right)) else {
+        return false;
+    };
+    let mut reads = Vec::new();
+    for arm in arms {
+        read_by(arm, left, &mut reads);
+    }
+    /// Whether `outer` is `inner`, or a zip that holds it.
+    fn holds(outer: &Expr, inner: &Expr) -> bool {
+        std::ptr::eq(outer, inner)
+            || as_zip_arms(outer).is_some_and(|parts| parts.iter().any(|p| holds(p, inner)))
+    }
+    // Each read is a part of `left`, or `left` itself where an arm reads it whole. Two reads
+    // overlap when one holds the other: a part read beside the zip that holds it stands twice.
+    reads.iter().enumerate().any(|(i, part)| {
+        reads[i + 1..].iter().any(|other| {
+            if std::ptr::eq(*part, *other) {
+                !is_atomic(part)
+            } else {
+                // The one held inside the other is what a second read duplicates.
+                (holds(part, other) && !is_atomic(other))
+                    || (holds(other, part) && !is_atomic(part))
+            }
+        })
+    })
+}
+
 /// Zip distribute: `⟨f0, f1⟩ ≫ ⟨g, h⟩  ⟹  ⟨⟨f0, f1⟩ ≫ g, ⟨f0, f1⟩ ≫ h⟩`, for zips of any
 /// arity on either side.
 ///
@@ -1902,7 +1995,9 @@ fn try_zip_distribute_compose(expr: &mut Expr) -> bool {
         |left, right| {
             // Match: left is a zip, right is a zip with simplifying arms
             // But don't match if both arms are just id (which would create unnecessary complexity)
-            as_zip_arms(left).is_some() && is_simplifying_zip(right)
+            as_zip_arms(left).is_some()
+                && is_simplifying_zip(right)
+                && !copies_a_component(left, right)
         },
         |left, right, mint_kind| {
             // Each distributed arm is the chain `left ≫ arm`, typed by the rule for chains
@@ -3484,6 +3579,82 @@ mod tests {
 
         // Should NOT distribute because left is not a zip
         assert_eq!(simplified, typed_compose2(f, zip));
+    }
+
+    /// A term that computes: a variable applied to an argument.
+    fn computing(name: &str) -> Expr {
+        let f = fun_ty(int_ty(), int_ty());
+        Expr::apply(var("arg").with_ty(int_ty()), var(name).with_ty(f)).with_ty(int_ty())
+    }
+
+    fn projecting(path: &[usize]) -> Expr {
+        let pair = Type::Tuple(vec![int_ty(), int_ty()]);
+        let steps: Vec<Expr> = path
+            .iter()
+            .map(|i| Expr::proj_index(*i).with_ty(fun_ty(pair.clone(), pair.clone())))
+            .collect();
+        if steps.len() == 1 {
+            steps.into_iter().next().unwrap()
+        } else {
+            typed_compose(steps)
+        }
+    }
+
+    fn zip_of(arms: Vec<Expr>) -> Expr {
+        let mut it = arms.into_iter().rev();
+        let last = it.next().unwrap();
+        it.fold(last, |right, left| zip_pair(left, right, &FunKind::Compute))
+    }
+
+    #[test]
+    fn atomic_terms_are_the_ones_that_only_select_or_name() {
+        assert!(is_atomic(&projecting(&[0, 1])));
+        assert!(is_atomic(&var("f").with_ty(fun_ty(int_ty(), int_ty()))));
+        assert!(is_atomic(
+            &Expr::builtin(Builtin::Id).with_ty(fun_ty(int_ty(), int_ty()))
+        ));
+        assert!(!is_atomic(&computing("g")));
+        assert!(!is_atomic(&typed_compose2(
+            projecting(&[0]),
+            computing("g").with_ty(fun_ty(int_ty(), int_ty()))
+        )));
+    }
+
+    /// A component that computes and is read whole by two arms would stand twice.
+    #[test]
+    fn zip_distribution_is_refused_when_two_arms_read_a_computing_component() {
+        let left = zip_of(vec![computing("w"), computing("x")]);
+        let twice = zip_of(vec![projecting(&[0]), projecting(&[0])]);
+        assert!(copies_a_component(&left, &twice));
+    }
+
+    /// Each arm reading its own component copies nothing: product beta consumes the rest.
+    #[test]
+    fn zip_distribution_is_allowed_when_each_arm_reads_its_own_component() {
+        let left = zip_of(vec![computing("w"), computing("x")]);
+        let once = zip_of(vec![projecting(&[0]), projecting(&[1])]);
+        assert!(!copies_a_component(&left, &once));
+    }
+
+    /// Copying a projection or a variable costs nothing, so reading one twice is fine.
+    #[test]
+    fn zip_distribution_is_allowed_when_the_shared_component_is_atomic() {
+        let left = zip_of(vec![projecting(&[1]), var("v").with_ty(int_ty())]);
+        let twice = zip_of(vec![projecting(&[0]), projecting(&[0])]);
+        assert!(!copies_a_component(&left, &twice));
+    }
+
+    /// An arm that projects into a nested zip reads one of its parts, not the whole.
+    #[test]
+    fn zip_distribution_follows_projections_into_nested_zips() {
+        let inner = zip_of(vec![computing("w"), computing("x")]);
+        let left = zip_of(vec![inner, var("v").with_ty(int_ty())]);
+        let apart = zip_of(vec![projecting(&[0, 0]), projecting(&[0, 1])]);
+        assert!(!copies_a_component(&left, &apart));
+        let together = zip_of(vec![projecting(&[0, 0]), projecting(&[0, 0])]);
+        assert!(copies_a_component(&left, &together));
+        let whole = zip_of(vec![projecting(&[0]), projecting(&[0, 1])]);
+        assert!(copies_a_component(&left, &whole));
     }
 
     /// Zip distribute with projection arms: ⟨f0, f1⟩ ≫ ⟨.0, .1⟩
