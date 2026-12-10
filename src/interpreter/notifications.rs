@@ -623,6 +623,9 @@ mod tests {
 pub(crate) struct Delivered {
     rows: crate::interpreter::Predicate,
     partners: crate::interpreter::Predicate,
+    /// Inner keys at the level holding the tuple when a value product pairs several levels down.
+    /// At depth one these are already in `partners`.
+    value_paths: Option<Box<crate::interpreter::Predicate>>,
 }
 
 /// What a delivery adds to a pairing's [`Delivered`], applied once its pairs are announced.
@@ -644,6 +647,7 @@ pub(crate) fn nothing_delivered(rows_arrive: bool, partners_arrive: bool) -> Sha
     Arc::new(Mutex::new(Delivered {
         rows: held(rows_arrive),
         partners: held(partners_arrive),
+        value_paths: None,
     }))
 }
 
@@ -692,6 +696,161 @@ struct Pairing {
     at: CurryLevel,
     delivered: SharedDelivered,
     consumer: Box<dyn Consumer>,
+}
+
+/// The inner subscription of a value-pairing product. The inner keys retain their levels
+/// beneath each row. At the last paired level, parts of a value belong to field `_1`.
+pub(crate) fn product_values(
+    partners: Partners,
+    at: CurryLevel,
+    depth: usize,
+    inner: &crate::interpreter::Tiling,
+    delivered: SharedDelivered,
+    consumer: Box<dyn Consumer>,
+) -> Box<dyn Consumer> {
+    Box::new(ProductValues {
+        partners,
+        at,
+        collection_value: inner.levels()
+            > depth
+                + match partners {
+                    Partners::ConstantKeys => 0,
+                    Partners::Paths => at.index(),
+                },
+        field: FieldBeneathRows {
+            name: crate::interpreter::tuple_field(1),
+            rows: CurryLevel::new(at.index() + depth - 1),
+        },
+        delivered,
+        consumer,
+    })
+}
+
+struct ProductValues {
+    partners: Partners,
+    at: CurryLevel,
+    collection_value: bool,
+    field: FieldBeneathRows,
+    delivered: SharedDelivered,
+    consumer: Box<dyn Consumer>,
+}
+
+impl ProductValues {
+    /// Restate one region at its absolute level in the inner collection. A projection
+    /// inside a selected group's value may express the same path relative to the group.
+    fn region(
+        &self,
+        region: &Projection,
+        prefix: &crate::interpreter::Predicate,
+        offset: usize,
+        delivered: &mut Delivered,
+    ) -> Projection {
+        use crate::interpreter::{Predicate, tiling::beneath_keys};
+        let (level, keys, values) = match region {
+            Projection::Nothing => return Projection::Nothing,
+            Projection::Everything => (0, &Predicate::True, &Projection::Everything),
+            Projection::Or(arms) => {
+                return Projection::any_of(
+                    arms.iter()
+                        .map(|arm| self.region(arm, prefix, offset, delivered)),
+                );
+            }
+            Projection::Keys { level, keys } => (level.index(), keys, &Projection::Everything),
+            Projection::Within {
+                level,
+                keys,
+                values,
+            } => (level.index(), keys, values.as_ref()),
+            _ => unreachable!(
+                "a product's inner subscription receives a collection region: {region:?}"
+            ),
+        };
+        let keys = if offset == 0 {
+            keys.clone()
+        } else {
+            beneath_keys(keys, prefix, level)
+        };
+        let level = offset + level;
+        if matches!(
+            values,
+            Projection::Keys { .. } | Projection::Within { .. } | Projection::Or(_)
+        ) {
+            return self.region(values, &keys, level + 1, delivered);
+        }
+        let base = match self.partners {
+            Partners::ConstantKeys => 0,
+            Partners::Paths => self.at.index(),
+        };
+        let keys = keys.descend(base.saturating_sub(level));
+        let level = level.max(base);
+        let row_levels = match self.partners {
+            Partners::ConstantKeys => self.at.index(),
+            Partners::Paths => 0,
+        };
+        let through_rows = |keys: &Predicate, level: usize| match self.partners {
+            Partners::ConstantKeys => beneath_keys(keys, &delivered.rows, level),
+            Partners::Paths => keys.intersect(&delivered.rows.descend(level - base + 1)),
+        };
+        let leaf = self.field.rows.index() - row_levels;
+        let leaves = if level > leaf {
+            outermost_keys(&keys, level - leaf)
+        } else {
+            keys.descend(leaf - level)
+        };
+        let prior = delivered
+            .value_paths
+            .as_deref()
+            .unwrap_or(&delivered.partners);
+        let first = leaves.minus(prior);
+        if leaf != base {
+            delivered.value_paths = Some(Box::new(prior.union(&leaves)));
+        }
+        delivered.partners = delivered
+            .partners
+            .union(&outermost_keys(&keys, level - base));
+        let reached = through_rows(&keys, level);
+        let level = level + row_levels;
+        let region = Projection::within(CurryLevel::new(level), reached, values.clone());
+        // A key notification can carry a position past the input's levels. Only a
+        // collection value has item keys that move into the tuple field.
+        if (self.collection_value && level > self.field.rows.index())
+            || !matches!(values, Projection::Everything)
+        {
+            // The first inner delivery at a leaf also makes its outer value readable.
+            let outer = Projection::within(
+                self.field.rows,
+                through_rows(&first, leaf),
+                Projection::of_field("_0", Projection::Everything),
+            );
+            outer.union(&self.field.restated(&region))
+        } else {
+            region
+        }
+    }
+}
+
+impl Consumer for ProductValues {
+    fn notify(&self, region: &Projection, landing: &mut Landing<'_>) {
+        use crate::interpreter::Predicate;
+        let announced = if landing.is_delivery() {
+            let mut delivered = self
+                .delivered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.region(region, &Predicate::True, 0, &mut delivered)
+        } else {
+            // A planner walks every route a first delivery can reach.
+            let mut probe = Delivered {
+                rows: Predicate::True,
+                partners: Predicate::False,
+                value_paths: None,
+            };
+            self.region(region, &Predicate::True, 0, &mut probe)
+        };
+        if announced != Projection::Nothing || !landing.is_delivery() {
+            self.consumer.notify(&announced, landing);
+        }
+    }
 }
 
 /// What each arm of a row-aligned operator has delivered of the keys its arms share, as paths of
