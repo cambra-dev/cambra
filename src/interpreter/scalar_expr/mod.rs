@@ -10,6 +10,7 @@
 use crate::interpreter::Tile;
 mod case;
 mod eval;
+pub(crate) use eval::field;
 mod parse;
 mod split;
 #[cfg(test)]
@@ -21,7 +22,7 @@ use smol_str::SmolStr;
 
 use crate::ccl::FieldKey;
 
-use super::{BaseType, BinOpKind as InterpreterBinOp, Extent, UnaryOpKind, Value};
+use super::{BaseType, BinOpKind as InterpreterBinOp, Extent, FieldPath, UnaryOpKind, Value};
 use case::{CaseFn, CaseGate, PAYLOAD, Shape};
 
 /// The index of an instruction, which is also the slot it writes.
@@ -35,7 +36,7 @@ enum Instr {
     /// A column other than of `Int`, `UInt`, `String` or `Bool` has no view, so no operation reads
     /// one ([`ScalarProgram::operands_have_views`]), and a constructor copies its rows.
     Input {
-        path: Vec<SmolStr>,
+        path: FieldPath,
     },
     /// One value of a base type at every row. A `Unit` constant has no view, so no operation
     /// reads one ([`ScalarProgram::operands_have_views`]).
