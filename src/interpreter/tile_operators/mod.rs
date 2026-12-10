@@ -327,6 +327,15 @@ impl BreakerInput {
 /// Every caller wants the same name and each had its own copy:
 /// [`TileOperator::kind`], [`TileProducer::name`], [`TileProducer::alloc_id`]'s
 /// counter key, and the label `OperatorBase::new` records.
+/// The name [`TileProducer::name`] gives a producer of type `T` with id `id`: the type's name
+/// without its `Producer` suffix, then the id. A producer that names itself to a source before it
+/// is built reads its name here.
+pub(crate) fn producer_name<T: ?Sized>(id: usize) -> String {
+    let raw = short_type_name::<T>();
+    let base = raw.strip_suffix("Producer").unwrap_or(raw);
+    format!("{base}#{id}")
+}
+
 pub(crate) fn short_type_name<T: ?Sized>() -> &'static str {
     let full = std::any::type_name::<T>();
     debug_assert!(
@@ -2221,9 +2230,7 @@ pub trait TileProducer: Send + Sync {
     /// type name by stripping the `"Producer"` suffix, then appends `#<id>`.
     /// For example, `MapResultProducer` with id 3 → `"MapResult#3"`.
     fn name(&self) -> String {
-        let raw = short_type_name::<Self>();
-        let base = raw.strip_suffix("Producer").unwrap_or(raw);
-        format!("{}#{}", base, self.producer_id())
+        producer_name::<Self>(self.producer_id())
     }
 
     /// Whole keys this subscription inherits as complete, with the reader to announce them to

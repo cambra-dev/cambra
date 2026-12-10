@@ -1502,8 +1502,11 @@ enumerates no candidate keys.
 Beneath rows stated complete, the release names every source key except the held ones, including
 keys the source has not delivered yet. Within a run, the source releases a key only where every
 producer reading it has (`ProducerReleases::agreed`), so the key stays for any other producer that
-still reads it. A producer that registers after a handover starts where the predecessor's
-iterations of the source stopped (`SubscribeContext::note_source_producer`), not at this release.
+still reads it. A producer that registers after a handover starts where the predecessor's iterations
+of the source stopped (`SubscribeContext::note_source_producer`), not at this release. A
+`MapResultWithSource` producer registers with the source when it is subscribed and retires its
+record when it is dropped (`SourceReaderRetirement`), so a torn-down version's record does not hold
+the agreement ([a record dies with its producer](../ccl/design/program-evolution.md#retention-is-the-agreement-and-a-record-dies-with-its-producer)).
 
 A pull applies the accumulated release again when its answer settles more keys, its first answer
 included. A release that arrived before any pull therefore frees its source rows at the first pull.

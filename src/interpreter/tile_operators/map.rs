@@ -1438,6 +1438,13 @@ struct MapResultWithSourceProducer {
     // shared-state-ok: this producer's own state, which `get` and `release` change through `&self`
     // while several workers pull its pipeline; no other operator holds it.
     nested_input: RwLock<Option<HeldBeneathKeys>>,
+    /// Removes this producer's record from the source when the producer is dropped, as an
+    /// `IterateExtent` reading the source does. A record left behind would hold the source's
+    /// agreement at this producer's last release for the life of the process. The map is not
+    /// noted for a handover (`SubscribeContext::note_source_producer`), so a successor's start
+    /// reads its record only through the agreement, where the predecessor has no producer on
+    /// the source (`ProducerReleases::carry_to_new_producers`).
+    _retirement: crate::interpreter::SourceReaderRetirement,
 }
 
 /// The parts of an input a release beneath particular keys is read against, where the source's
@@ -1568,24 +1575,22 @@ impl MapResultWithSourceProducer {
         fields: Vec<FieldPath>,
         result_correlation: Option<Vec<TilePathStep>>,
     ) -> Self {
-        let result = Self {
+        // Register this producer at the source's registration point
+        // (`ProducerReleases::on_registration`) before execution starts, so the source holds what
+        // it has for this producer, and retire the registration when the producer is dropped.
+        let retirement = source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .register_reader(&producer_name::<Self>(base.id));
+        Self {
             base,
             input,
             source,
             fields,
             result_correlation,
             nested_input: RwLock::new(None),
-        };
-        // Register this producer with the source by calling release with a false predicate.
-        // This way the source knows about all producers that read it before execution starts.
-        // This prevents sources from deleting data that a producer it doesn't know about yet might
-        // need.
-        result
-            .source
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .release(&result.name(), Predicate::False);
-        result
+            _retirement: retirement,
+        }
     }
 }
 
@@ -3757,6 +3762,27 @@ mod tests {
         );
     }
 
+    /// A map's registration with its source is retired when the map is dropped. While the map's
+    /// record stands, it holds the source's agreement at what the map released, here nothing;
+    /// once the map is gone, another reader's release is the agreement.
+    #[test]
+    fn a_dropped_map_leaves_no_record_on_its_source() {
+        use crate::interpreter::DataSourceDomainExtentImpl;
+        let (producer, agreed, _, source) =
+            map_over_source_keys(&[10], Predicate::False, Predicate::False);
+        let iter_releases = |keys: Predicate| {
+            source
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .release("iter", keys)
+        };
+        iter_releases(Predicate::point(Value::UInt(10)));
+        assert!(!agreed().contains(&Value::UInt(10)), "{:?}", agreed());
+        drop(producer);
+        iter_releases(Predicate::point(Value::UInt(10)));
+        assert!(agreed().contains(&Value::UInt(10)), "{:?}", agreed());
+    }
+
     /// Under an open outer level a release of paths frees nothing beyond what the key level calls
     /// complete beneath every row, here nothing: a row not yet delivered may hold the key.
     #[test]
@@ -4790,6 +4816,8 @@ mod source_projection_tests {
                 fields: Vec::new(),
                 result_correlation: None,
                 nested_input: RwLock::new(None),
+                // This read registers nothing with the source, so it has nothing to retire.
+                _retirement: crate::interpreter::SourceReaderRetirement::new(|| {}),
             },
             pulled,
         )

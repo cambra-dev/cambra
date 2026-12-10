@@ -84,23 +84,14 @@ impl TileOperator for IterateExtent {
         if self.extent.reads_a_source() {
             Self::add_all_source_handles(&self.extent, cx);
             let name = producer.name();
-            // Register this producer with any data sources in the extent by calling release with
-            // a false predicate.  This way the sources knows about all producers that read it
-            //before execution starts.
-            let Iteration::Direct(direct) = &mut producer.iteration else {
-                unreachable!("a source subscription iterates its extent directly")
-            };
-            release_extent(
-                direct.get_mut().unwrap_or_else(PoisonError::into_inner),
-                &Predicate::False,
-                &name,
-            );
+            // Register this producer with every source in the extent before execution starts, so
+            // each source holds what it has for this producer.
             self.extent.for_each_source(&mut |source| {
                 producer._retirements.push(
                     source
-                        .read()
+                        .write()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .producer_retirement(&name),
+                        .register_reader(&name),
                 );
             });
             cx.note_source_producer(name);

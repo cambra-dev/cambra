@@ -3868,8 +3868,9 @@ fn compile_version(
     // `CAMBRA_PROVENANCE` says. Gating it would ship an empty pane, which both
     // wire validators reject.
     let boundary_session = BoundarySession::install();
-    // Every producer this compilation registers with a source, so the branch
-    // running it can say which producers it holds. Opened before conversion in
+    // Every producer this compilation reports for a handover
+    // (`SubscribeContext::note_source_producer`), so the branch running it can
+    // say which producers it holds. Opened before conversion in
     // case an operator subscribes while being built, and closed once every
     // output has subscribed.
     ctx.subscribe_context().begin_source_producers();

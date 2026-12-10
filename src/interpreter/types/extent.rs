@@ -528,6 +528,16 @@ pub trait DataSourceDomainExtentImpl: Send + Sync {
     /// already holding it.
     fn producer_retirement(&self, producer: &str) -> crate::interpreter::SourceReaderRetirement;
 
+    /// Register `producer` as a reader of this source and return the handle whose drop retires
+    /// the registration ([`producer_retirement`](Self::producer_retirement)). The reader starts at
+    /// the source's registration point, as a first release of nothing records it. Registering and
+    /// capturing the retirement together, under the caller's one write lock, leaves no
+    /// registration without its retirement.
+    fn register_reader(&mut self, producer: &str) -> crate::interpreter::SourceReaderRetirement {
+        self.release(producer, Predicate::False);
+        self.producer_retirement(producer)
+    }
+
     /// The half-open range of indices this source still holds, or `None` for a
     /// source that retains nothing addressable.
     ///

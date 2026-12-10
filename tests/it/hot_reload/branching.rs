@@ -942,6 +942,31 @@ fn assert_lag_changes_nothing(install: Install) {
     );
 }
 
+/// A reload that rebuilds the source read drops the old version's source reads, and their records
+/// on the source with them: the source's agreement then follows the new version alone, so the
+/// position the new version releases is released at the source too. A record left behind by the
+/// old read of `src()`'s values would hold the agreement where the old version stopped.
+#[test]
+fn a_reload_leaves_no_record_of_the_old_source_reads() {
+    let (mut ctx, src) = with_src();
+    let mut live = LiveProgram::start_text(&mut ctx, FOLD, &no_main).expect("v1 compiles");
+    add(&src, 0, &[1, 2, 4, 8]);
+    pull(&mut ctx, &mut live, MAIN_BRANCH);
+    live.reload_text(&mut ctx, MAIN_BRANCH, FOLD_VIA_OTHER_VIEW, &no_main)
+        .expect("rebuilding the iteration is accepted");
+    add(&src, 4, &[16]);
+    pull(&mut ctx, &mut live, MAIN_BRANCH);
+    assert_eq!(x_of(&live, MAIN_BRANCH), RESUMED_AT_16);
+    let agreed = src
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_released_predicate();
+    assert!(
+        agreed.contains(&Value::UInt(4)),
+        "every producer still on `src()` has released position 4: {agreed:?}"
+    );
+}
+
 /// A reload that keeps the loop can retry its parked row from the retained driver window.
 #[test]
 fn a_reload_retries_a_parked_row_once_when_its_input_closes() {
