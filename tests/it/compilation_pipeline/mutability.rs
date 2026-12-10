@@ -4371,3 +4371,18 @@ fn await_final_of_a_projected_loan_reads_the_final_root() {
 fn a_refused_loan_names_what_to_change(#[case] program: &str, #[case] needle: &str) {
     expect_compile_error(program, needle);
 }
+
+/// A `mut` loop over a `groupby` whose body filters each group with an element-wise
+/// predicate: the writer re-pulls the filtered group once per proposal.
+#[test]
+fn a_mut_loop_over_a_groupby_filters_each_group() {
+    check_scalar(
+        indoc! {r#"
+            total := 0
+            for g in groupby([1, 2, 3, 4, 5, 6], \e -> e // 2):
+                total += sum([x for x in g if x > 2])
+            total
+        "#},
+        Value::int(18),
+    );
+}
