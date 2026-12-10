@@ -1747,6 +1747,34 @@ fn a_long_nest_holds_the_same_store_state_at_any_length() {
     );
 }
 
+/// A flat loop's stores hold the same state however many positions it runs. Each publication of
+/// the store widens the release of the current slot the trailing read reads through to the
+/// frontier (`src/interpreter/design-operators.md`, "Reclaiming the changelog"). Over 10, 45 and
+/// 90 positions the stores never hold more than 2 values at once.
+#[rstest]
+#[timeout(Duration::from_secs(30))]
+fn a_flat_loop_holds_the_same_store_state_at_any_length() {
+    let held = |n: usize| {
+        let code = indoc! {"
+                total := 0
+                for x in source1():
+                    total += x
+                total
+            "};
+        peak_held_values(code, n)
+            .get("InductionStore")
+            .copied()
+            .expect("the loop has a store")
+    };
+    let short = held(10);
+    assert!(
+        short <= 2,
+        "the stores held {short} values over 10 positions"
+    );
+    assert_eq!(held(45), short, "45 positions hold more than 10 do");
+    assert_eq!(held(90), short, "90 positions hold more than 10 do");
+}
+
 /// The planned tree of a nest. The inner loop is a `transact under` the `(enclosing,
 /// position)` pair, seeded per enclosing position and read back per enclosing position with
 /// `final_read`. A constant inner source is paired with each enclosing position through

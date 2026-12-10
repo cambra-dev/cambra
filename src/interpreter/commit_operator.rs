@@ -4388,6 +4388,12 @@ pub struct StoreFinalRead {
 }
 
 impl StoreFinalRead {
+    /// A flat read of `key` from `store_op`.
+    ///
+    /// The read releases the store only when it retires, so the history below the frontier is
+    /// released only where `store_op` is the store fan's `FanOut::current_slot`, whose release
+    /// each publication of the store widens (`Cycle::publish`). Over any other slot the read
+    /// holds every version of the store until it retires.
     pub fn new(
         store_op: std::sync::Arc<dyn TileOperator>,
         key: Value,
@@ -4396,7 +4402,13 @@ impl StoreFinalRead {
         Self::per_row_at(store_op, key, value_extent, 0)
     }
 
-    /// One read per row of the `levels_above` levels standing above the store.
+    /// One read per row of the `levels_above` levels standing above the store. With
+    /// `levels_above` zero this is [`Self::new`], under the same precondition on `store_op`.
+    ///
+    /// Under rows the read releases a row's store whole once its consumer releases the row, and
+    /// nothing of the row before that, so it holds every version of a row until its consumer
+    /// releases the row. This retention does not depend on `store_op`'s slot. A follow-up bounds
+    /// it.
     pub fn per_row_at(
         store_op: std::sync::Arc<dyn TileOperator>,
         key: Value,
@@ -4449,7 +4461,6 @@ impl TileOperator for StoreFinalRead {
                 .clone()
                 .subscribe(self.store_op.tiling().universal_guard(), forward, cx);
         Box::new(StoreFinalReadProducer {
-            read_frontier: Default::default(),
             base: ProducerBase::new(
                 StoreFinalReadProducer::alloc_id(),
                 self.tiling(),
@@ -4465,10 +4476,6 @@ impl TileOperator for StoreFinalRead {
 }
 
 struct StoreFinalReadProducer {
-    /// The store prefix through the frontier a pull read, which the next release releases.
-    // shared-state-ok: this producer's own state, which `get` and `release` change through `&self`;
-    // no other operator holds it.
-    read_frontier: std::sync::Mutex<Option<TileGuard>>,
     base: ProducerBase,
     store_producer: Box<dyn TileProducer>,
     key: Value,
@@ -4507,22 +4514,6 @@ impl TileProducer for StoreFinalReadProducer {
         }
         let sg = self.store_producer.tiling().universal_guard();
         let store = self.store_producer.get(sg);
-        // Record the frontier, which `release_impl` releases when the consumer releases. This
-        // read wants the key's value as the store stands, and `gc_released_prefix` keeps each
-        // key's carry source where nothing above the boundary supersedes it, so the fold below
-        // is never stranded.
-        if let Some(frontier) = store_frontier(&store) {
-            let levels = path_levels(self.store_producer.tiling());
-            let prefix = domain_prefix_over(vec![frontier.into_value()], &levels);
-            let mut read = self
-                .read_frontier
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *read = Some(match read.take() {
-                Some(before) => before.union(&prefix),
-                None => prefix,
-            });
-        }
         let settled = match &store {
             Tile::Store { closures, .. } => {
                 closures.at(0).terminal || closures.at(0).closed_keys.contains(&self.key)
@@ -4546,14 +4537,6 @@ impl TileProducer for StoreFinalReadProducer {
         tile
     }
     fn release_impl(&self, obsolete_guard: TileGuard) {
-        let read = self
-            .read_frontier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(prefix) = read {
-            self.store_producer.release(prefix);
-        }
         // Under rows the output's levels are the store's, so a release of rows names the
         // same rows of the store, whose stores those rows' readers are then done with.
         // Beneath the rows the output holds a value where the store holds a store, so only a
@@ -4568,6 +4551,10 @@ impl TileProducer for StoreFinalReadProducer {
                 ));
             return;
         }
+        // A flat read reads through the store fan's current slot, and each publication of the
+        // store widens that slot's release through the frontier (`Cycle::publish`), so this read
+        // releases the store only when it retires.
+        //
         // A universal release from the one consumer of a scalar retires this read, and
         // releasing the store slot with it is safe: every other reader of the store
         // holds its own guard through the fan, which the fan intersects, so the store
@@ -12049,66 +12036,94 @@ mod tests {
         }
     }
 
-    /// A settled read reclaims the history below the frontier of the store it read, on the
-    /// release its consumer delivers after the read.
+    /// A flat settled read reads through the store fan's current slot. Each publication of the
+    /// store widens that slot's release through the frontier, and the read itself releases the
+    /// store only once it retires.
     ///
-    /// It reads the key's value as the store stands, so it needs the latest write and
-    /// nothing before it. The store's release watermark is the `FanOut` intersection over
-    /// its readers, so a reader that holds its slot until it retires keeps every version
-    /// of every key for the length of the run — measured at 180 retained entries over a
-    /// 90-position loop against 4 with this release.
+    /// The publication's release is the fan's (`Cycle::publish`), which this test pins together
+    /// with a read that adds nothing to it; the same holds of a read that also releases its own
+    /// frontier. The store state a run holds is pinned by
+    /// `a_flat_loop_holds_the_same_store_state_at_any_length`
+    /// (`src/interpreter/design-operators.md`, "Reclaiming the changelog").
     #[test]
-    fn a_settled_read_releases_the_history_below_the_frontier() {
+    fn a_published_store_releases_the_history_below_the_frontier_through_a_current_slot() {
         let mut cx = SubscribeContext::new();
-        let live = store_tile(
+        let mut live = store_tile(
             &["alice"],
             &[("alice", 100)],
             &[(1, &[("alice", 70)]), (2, &[("alice", 40)])],
             Predicate::at_or_below(Value::UInt(2)),
         );
+        // Settled, so the read answers the key's value.
+        let Tile::Store { closures, .. } = &mut live else {
+            unreachable!("a store tile")
+        };
+        *closures = crate::interpreter::StoreClosures::uniform(true);
         let recorder = Arc::new(RwLock::new(Vec::new()));
+        let cycle = Arc::new(RwLock::new(None));
+        let fan = FanOut::new_cyclic(Arc::new(RecordingSource {
+            tiling: store_tiling(&["alice"]),
+            tile: live.clone(),
+            released: recorder.clone(),
+            cycle: cycle.clone(),
+        }));
         let read = Arc::new(StoreFinalRead::new(
-            Arc::new(RecordingSource {
-                tiling: store_tiling(&["alice"]),
-                tile: live,
-                released: recorder.clone(),
-            }),
+            fan.current_slot(),
             acct("alice"),
             value_extent(),
         ));
         let g = read.tiling().universal_guard();
         let mut producer = read.clone().subscribe(g, Box::new(|| {}), &mut cx);
-        let read = producer.read_in_pipeline(producer.tiling().universal_guard());
-        assert!(
+        let released = || {
             recorder
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty(),
-            "the read holds the history until its consumer releases"
-        );
-        producer.release(read.to_guard());
+                .clone()
+        };
+        let below_frontier = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
+            Value::UInt(2),
+        )));
+        cycle
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .expect("the fan hands its store a cycle")
+            .publish(&live);
         assert_eq!(
-            recorder
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_slice(),
-            [TileGuard::Function(FunctionGuard::Domain(
-                Predicate::at_or_below(Value::UInt(2))
-            ))],
-            "the release after the read releases through the frontier the read folded at"
+            released(),
+            std::slice::from_ref(&below_frontier),
+            "the publication releases through the frontier"
+        );
+        let answer = producer.read_in_pipeline(producer.tiling().universal_guard());
+        assert_eq!(answer, Tile::from_ints(vec![40]));
+        producer.release(producer.tiling().empty_guard());
+        assert_eq!(
+            released(),
+            std::slice::from_ref(&below_frontier),
+            "a read and a release of nothing add nothing to the publication's release"
+        );
+        // A scalar the consumer has read is complete, so what it took is everything.
+        producer.release(answer.to_guard());
+        assert!(
+            released().last().is_some_and(TileGuard::is_universal),
+            "the retired read releases the store: {:?}",
+            released()
         );
     }
 
-    /// A [`FixedSource`] that records what its consumer released.
+    /// A [`FixedSource`] that records what its consumer released, and the cycle a cyclic fan-out
+    /// over it hands it.
     struct RecordingSource {
         tiling: Tiling,
         tile: Tile,
         released: Arc<RwLock<Vec<TileGuard>>>,
+        cycle: Arc<RwLock<Option<Cycle>>>,
     }
     struct RecordingProducer {
         base: ProducerBase,
         tile: Tile,
         released: Arc<RwLock<Vec<TileGuard>>>,
+        cycle: Arc<RwLock<Option<Cycle>>>,
     }
     impl TileOperator for RecordingSource {
         fn visit_inputs(&self, _visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {}
@@ -12125,10 +12140,17 @@ mod tests {
                 base: ProducerBase::unowned(RecordingProducer::alloc_id(), &self.tiling),
                 tile: self.tile.clone(),
                 released: self.released.clone(),
+                cycle: self.cycle.clone(),
             })
         }
     }
     impl TileProducer for RecordingProducer {
+        fn enter_cycle(&mut self, cycle: Cycle) {
+            *self
+                .cycle
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cycle);
+        }
         fn base(&self) -> &ProducerBase {
             &self.base
         }
