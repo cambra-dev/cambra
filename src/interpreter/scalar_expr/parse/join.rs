@@ -453,14 +453,7 @@ impl Parser<'_> {
                 Capture::Slot(slot)
             }
         };
-        let i = match captures.iter().position(|c| *c == capture) {
-            Some(i) => i,
-            None => {
-                captures.push(capture);
-                captures.len() - 1
-            }
-        };
-        capture_name(i)
+        named_capture(capture, captures)
     }
 
     /// The program computing `root` on its own: copy the instructions it reads,
@@ -506,6 +499,20 @@ impl Parser<'_> {
             },
             _ if available.contains(&slot) => Instr::Input {
                 path: vec![self.capture(slot, available, captures)],
+            },
+            Instr::Is { tag, path } if own.is_some_and(|own| path.first() == Some(own)) => {
+                let mut path = path.clone();
+                path[0] = PAYLOAD.into();
+                Instr::Is {
+                    tag: tag.clone(),
+                    path,
+                }
+            }
+            // A test the enclosing program has not computed captures the union as the input
+            // column it is, and the arm tests its own copy.
+            Instr::Is { tag, path } => Instr::Is {
+                tag: tag.clone(),
+                path: vec![capture_input(path, captures)],
             },
             Instr::Bin(op, a, b) => {
                 let a = copy(*a, instrs, captures);
@@ -606,6 +613,23 @@ fn flattened(e: &Expr) -> Vec<&Expr> {
 /// Whether `e` is a `variant_project`.
 fn is_project(e: &Expr) -> bool {
     matches!(e.node, TypedExprNode::Builtin(Builtin::VariantProject(_)))
+}
+
+/// The name of the capture reading the input column at `path`, adding it to `captures`.
+fn capture_input(path: &[SmolStr], captures: &mut Vec<Capture>) -> SmolStr {
+    named_capture(Capture::Input(path.to_vec()), captures)
+}
+
+/// The name of `capture`, adding it to `captures` unless an equal capture is there.
+fn named_capture(capture: Capture, captures: &mut Vec<Capture>) -> SmolStr {
+    let i = match captures.iter().position(|c| *c == capture) {
+        Some(i) => i,
+        None => {
+            captures.push(capture);
+            captures.len() - 1
+        }
+    };
+    capture_name(i)
 }
 
 #[cfg(test)]
@@ -2075,5 +2099,133 @@ mod tests {
             .eval(&Tile::Scalar(ColumnValue::Ints(vec![0, 5, 1])));
         let words = ["small", "big", "small"].map(SmolStr::from).to_vec();
         assert_eq!(out, Tile::Scalar(ColumnValue::Strings(words)));
+    }
+
+    /// `false` at every row, typed `𝑇 ⇒ Bool`.
+    fn always_false() -> Expr {
+        Expr::apply(Expr::lit(Lit::Bool(false)), Expr::builtin(Builtin::Const))
+    }
+
+    /// An `if` arm tests a union of the input, which the arm captures and gathers at its own
+    /// rows: ``(k > 0 ▷ filter_values ≫ o ≫ variant_is(`some)) ⊔ (k > 0 ≫ not_fn ▷ filter_values
+    /// ≫ false)`` over 2,500 rows, so the arm's rows start mid-block.
+    #[test]
+    fn a_variant_test_inside_an_if_arm_reads_the_captured_union() {
+        let bool_ty = || Type::Base(BaseType::Bool);
+        let input = record_of_extents(vec![("k", int()), ("o", option_extent())]);
+        let k_over_0 = Expr::compose(vec![
+            zip(vec![Expr::proj_field("k"), constant(0)]),
+            binop(BinOpKind::Compare(CompareKind::Greater)),
+        ]);
+        let is_some = Expr::compose(vec![
+            Expr::proj_field("o"),
+            Expr::builtin(Builtin::VariantIs(tag("some"))),
+        ]);
+        let chain = vec![joined(
+            vec![
+                filtered(k_over_0.duplicate(), is_some, bool_ty()),
+                filtered(negated(k_over_0), always_false(), bool_ty()),
+            ],
+            bool_ty(),
+        )];
+        let mut types = option_types();
+        types.push((bool_ty(), Extent::Base(BaseType::Bool)));
+        let fused = fuse_typed(&chain, &input, &types).expect("the gates split the rows");
+        let n = 2_500;
+        let k: Vec<i64> = (0..n).map(|i| if i % 4 == 0 { -i } else { i }).collect();
+        let o: Vec<Value> = (0..n)
+            .map(|i| Value::Union {
+                tag: tag(if i % 3 == 0 { "none" } else { "some" }),
+                inner: Box::new(if i % 3 == 0 {
+                    Value::Unit
+                } else {
+                    Value::Int(i)
+                }),
+            })
+            .collect();
+        let column = Tile::record(HashMap::from([
+            ("k".into(), Tile::Scalar(ColumnValue::Ints(k.clone()))),
+            ("o".into(), Tile::from_values(o, &option_extent())),
+        ]));
+        let want = (0..n)
+            .map(|i| k[i as usize] > 0 && i % 3 != 0)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fused.program.eval(&column),
+            Tile::Scalar(ColumnValue::Bools(want)),
+            "{}",
+            fused.program
+        );
+    }
+
+    /// A `match` arm tests its payload, itself an option, read through the arm's payload:
+    /// ``(variant_project(`some) ≫ variant_is(`some)) ⊔ (variant_project(`none) ≫ false)`` over
+    /// 2,500 rows of `{`none | `some{{`none | `some{Int}}}}`.
+    #[test]
+    fn a_variant_test_reads_a_match_arms_payload() {
+        let bool_ty = || Type::Base(BaseType::Bool);
+        let outer_ty = || {
+            Type::variant(vec![
+                (tag("none"), Type::Base(BaseType::Unit)),
+                (tag("some"), option_type()),
+            ])
+        };
+        let outer_extent = || {
+            Extent::Union(TagMap::from_arms(vec![
+                (tag("none"), Extent::Base(BaseType::Unit)),
+                (tag("some"), option_extent()),
+            ]))
+        };
+        let project = |name: &str, payload: Type| {
+            Expr::builtin(Builtin::VariantProject(tag(name)))
+                .with_ty(Type::fun(outer_ty(), payload))
+        };
+        let chain = vec![
+            Expr::disjoint_join(vec![
+                Expr::compose(vec![
+                    project("some", option_type()),
+                    Expr::builtin(Builtin::VariantIs(tag("some"))),
+                ]),
+                Expr::compose(vec![
+                    project("none", Type::Base(BaseType::Unit)),
+                    always_false(),
+                ]),
+            ])
+            .with_ty(Type::fun(outer_ty(), bool_ty())),
+        ];
+        let mut types = option_types();
+        types.push((bool_ty(), Extent::Base(BaseType::Bool)));
+        types.push((outer_ty(), outer_extent()));
+        let fused = fuse_typed(&chain, &outer_extent(), &types).expect("the tags split the rows");
+        let n = 2_500;
+        let inner = |i: i64| Value::Union {
+            tag: tag(if i % 2 == 0 { "some" } else { "none" }),
+            inner: Box::new(if i % 2 == 0 {
+                Value::Int(i)
+            } else {
+                Value::Unit
+            }),
+        };
+        let rows: Vec<Value> = (0..n)
+            .map(|i| match i % 3 {
+                0 => Value::Union {
+                    tag: tag("none"),
+                    inner: Box::new(Value::Unit),
+                },
+                _ => Value::Union {
+                    tag: tag("some"),
+                    inner: Box::new(inner(i)),
+                },
+            })
+            .collect();
+        let want = (0..n).map(|i| i % 3 != 0 && i % 2 == 0).collect::<Vec<_>>();
+        assert_eq!(
+            fused
+                .program
+                .eval(&Tile::from_values(rows, &outer_extent())),
+            Tile::Scalar(ColumnValue::Bools(want)),
+            "{}",
+            fused.program
+        );
     }
 }

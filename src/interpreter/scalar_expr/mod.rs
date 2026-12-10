@@ -22,7 +22,9 @@ use smol_str::SmolStr;
 
 use crate::ccl::FieldKey;
 
-use super::{BaseType, BinOpKind as InterpreterBinOp, Extent, FieldPath, UnaryOpKind, Value};
+use super::{
+    BaseType, BinOpKind as InterpreterBinOp, ColumnValue, Extent, FieldPath, UnaryOpKind, Value,
+};
 use case::{CaseFn, CaseGate, PAYLOAD, Shape};
 
 /// The index of an instruction, which is also the slot it writes.
@@ -43,6 +45,13 @@ enum Instr {
     Const(Value),
     Bin(InterpreterBinOp, Slot, Slot),
     Un(UnaryOpKind, Slot),
+    /// Whether each row of the union column at `path` inside the input carries `tag`: a `Bool`
+    /// column read from the union's arms, as `VariantIs` reads them. It has no operand slot,
+    /// because a union column has no view.
+    Is {
+        tag: FieldKey,
+        path: FieldPath,
+    },
     /// A std primitive applied to its arguments, one slot per parameter in order, answering the
     /// column [`primitive_result_column`](super::primitive_result_column) shapes. One answering a
     /// base type is an operation. One answering an `Option`, a union, is a constructor, as
@@ -92,7 +101,7 @@ impl Instr {
     /// writes its slot's scratch buffer, and its operands are never constructors.
     fn is_operation(&self) -> bool {
         match self {
-            Instr::Bin(..) | Instr::Un(..) => true,
+            Instr::Bin(..) | Instr::Un(..) | Instr::Is { .. } => true,
             Instr::Prim(p, _) => !constructs(*p),
             _ => false,
         }
@@ -105,7 +114,11 @@ impl Instr {
             Instr::Record(_) | Instr::Wrap { .. } => true,
             Instr::Prim(p, _) => constructs(*p),
             Instr::Case { constructs, .. } => *constructs,
-            Instr::Input { .. } | Instr::Const(_) | Instr::Bin(..) | Instr::Un(..) => false,
+            Instr::Input { .. }
+            | Instr::Const(_)
+            | Instr::Bin(..)
+            | Instr::Un(..)
+            | Instr::Is { .. } => false,
         }
     }
 }
@@ -127,7 +140,7 @@ impl ScalarProgram {
         self.instrs
             .iter()
             .filter_map(|instruction| match instruction {
-                Instr::Input { path } => Some(path),
+                Instr::Input { path } | Instr::Is { path, .. } => Some(path),
                 _ => None,
             })
             .map(|path| {
@@ -144,7 +157,7 @@ impl ScalarProgram {
     pub(crate) fn input_fields(&self) -> Vec<SmolStr> {
         let mut fields: Vec<SmolStr> = Vec::new();
         for instr in &self.instrs {
-            if let Instr::Input { path } = instr
+            if let Instr::Input { path } | Instr::Is { path, .. } = instr
                 && let Some(first) = path.first()
                 && first != PAYLOAD
                 && !fields.contains(first)
@@ -233,6 +246,18 @@ impl ScalarProgram {
                     })?
                     .clone(),
                 Instr::Const(value) => Tile::single(value.clone()).empty_like(),
+                Instr::Is { path, .. } => {
+                    let union = path.iter().try_fold(input, |column, name| {
+                        let Tile::Record { fields, .. } = column else {
+                            return None;
+                        };
+                        fields.get(name)
+                    })?;
+                    if !matches!(union, Tile::Union(_)) {
+                        return None;
+                    }
+                    Tile::Scalar(ColumnValue::Bools(Vec::new()))
+                }
                 Instr::Un(op, operand) => {
                     let operand = shapes.get(*operand as usize)?.view()?;
                     super::unaryop_result_column(*op, &operand)
@@ -299,6 +324,8 @@ impl std::fmt::Display for Instr {
             Instr::Input { path } => write!(f, "_.{}", path.join(".")),
             Instr::Const(value) => write!(f, "{value}"),
             Instr::Un(op, a) => write!(f, "{op:?}(s{a})"),
+            Instr::Is { tag, path } if path.is_empty() => write!(f, "is(_, `{tag})"),
+            Instr::Is { tag, path } => write!(f, "is(_.{}, `{tag})", path.join(".")),
             Instr::Bin(op, a, b) => {
                 write!(f, "{}(s{a}, s{b})", crate::pretty_graph::fmt_binop(op))
             }

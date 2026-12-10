@@ -2084,3 +2084,98 @@ fn equal_chains_of_projections_give_equal_programs() {
         "the read, the constant, the product"
     );
 }
+
+/// ``variant_is(`𝑡)`` over a union column of the input answers, row by row across blocks,
+/// whether the row carries `𝑡`: `p.b ≫ variant_is(`some)` and its negation over 2,500 rows whose
+/// `b` alternates between the arms.
+#[test]
+fn a_variant_test_reads_a_union_column_across_blocks() {
+    let input = record_of_extents(vec![("a", int()), ("b", option_extent())]);
+    let n = 2_500;
+    let options: Vec<Value> = (0..n)
+        .map(|i| Value::Union {
+            tag: tag(if i % 2 == 0 { "some" } else { "none" }),
+            inner: Box::new(if i % 2 == 0 {
+                Value::Int(i)
+            } else {
+                Value::Unit
+            }),
+        })
+        .collect();
+    let column = Tile::record(HashMap::from([
+        (
+            "a".into(),
+            Tile::Scalar(ColumnValue::Ints((0..n).collect())),
+        ),
+        ("b".into(), Tile::from_values(options, &option_extent())),
+    ]));
+    let is_some = || Expr::builtin(Builtin::VariantIs(tag("some")));
+    let fused = fuse(&[Expr::proj_field("b"), is_some()], &input).expect("a test");
+    assert_eq!(fused.codomain, Extent::Base(BaseType::Bool));
+    assert_eq!(
+        fused.program.eval(&column),
+        Tile::Scalar(ColumnValue::Bools((0..n).map(|i| i % 2 == 0).collect()))
+    );
+    let negated = fuse(
+        &[
+            Expr::proj_field("b"),
+            is_some(),
+            Expr::builtin(Builtin::NotFn),
+        ],
+        &input,
+    )
+    .expect("a test and its negation");
+    assert_eq!(
+        negated.program.eval(&column),
+        Tile::Scalar(ColumnValue::Bools((0..n).map(|i| i % 2 == 1).collect()))
+    );
+}
+
+/// A union the chain built holds one arm, so testing it is decided while parsing:
+/// ``variant_wrap(`some) ≫ variant_is(`some)`` is the constant `true`, so its negation is `false`.
+#[test]
+fn a_variant_test_of_a_built_union_is_decided_while_parsing() {
+    let chain = vec![
+        wrap("some"),
+        Expr::builtin(Builtin::VariantIs(tag("some"))),
+        Expr::builtin(Builtin::NotFn),
+    ];
+    let fused = fuse_options(&chain, &int()).expect("a decided test and its negation");
+    assert_eq!(
+        fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+        Tile::Scalar(ColumnValue::Bools(vec![false, false]))
+    );
+}
+
+/// A union column holding no row of the tested arm answers `false` at every row:
+/// ``p.b ≫ variant_is(`some)`` where `b` is a column of the `none` arm alone.
+#[test]
+fn a_variant_test_of_an_absent_arm_is_false() {
+    let input = record_of_extents(vec![("a", int()), ("b", option_extent())]);
+    let n = 2_500;
+    let none = UnionArm::new(
+        (0..n as usize).collect(),
+        Tile::Scalar(ColumnValue::Units(n as usize)),
+    );
+    let column = Tile::record(HashMap::from([
+        (
+            "a".into(),
+            Tile::Scalar(ColumnValue::Ints((0..n).collect())),
+        ),
+        (
+            "b".into(),
+            Tile::Union(TagMap::from_arms(vec![(tag("none"), none)])),
+        ),
+    ]));
+    let chain = [
+        Expr::proj_field("b"),
+        Expr::builtin(Builtin::VariantIs(tag("some"))),
+    ];
+    let fused = fuse(&chain, &input).expect("a test");
+    assert_eq!(
+        fused.program.eval(&column),
+        Tile::Scalar(ColumnValue::Bools(vec![false; n as usize]))
+    );
+}
