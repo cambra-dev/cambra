@@ -2632,7 +2632,7 @@ fn convert_impl_inner(
                         .to_string(),
                 )
             })?;
-            // A pointwise predicate over a column fuses to one program the filter applies to
+            // An element-wise predicate over a column fuses to one program the filter applies to
             // the input's own values, so the input is read once.
             let steps = match &argument.node {
                 TypedExprNode::Compose(elems) => elems.as_slice(),
@@ -2648,10 +2648,14 @@ fn convert_impl_inner(
                 );
                 return Ok(Arc::new(Filter::over_values(
                     upstream,
-                    FunctionDef::Scalar(fused.program),
-                    fused.domain,
+                    fused.program,
                     masked,
                 )));
+            }
+            // A predicate that reads a `Bool` from the element computes nothing, so it has no
+            // program: the column is the mask.
+            if let Some(path) = bool_column_path(steps, upstream.tiling(), ctx) {
+                return Ok(Arc::new(Filter::over_column(upstream, path, masked)));
             }
             // `Memo` the shared upstream: `Filter` pulls it as both the value stream
             // and (through the predicate) the boolean stream, and the transaction
@@ -6090,6 +6094,37 @@ fn fusable_prefix(
     scalar_expr::fuse_prefix(chain, &value_extent_at(input, level), &|ty| {
         ctx.extent_of(ty).ok()
     })
+}
+
+/// The path to the `Bool` that `steps` read from each element of `input`'s column at the level
+/// `ctx` converts at, when every step is `id` or a projection. An empty path is the element
+/// itself. The keys are named as `scalar_expr`'s parser names a projection.
+fn bool_column_path(
+    steps: &[Expr],
+    input: &Tiling,
+    ctx: &OpConversionContext,
+) -> Option<crate::interpreter::FieldPath> {
+    let level = ctx.level();
+    if matches!(input, Tiling::Record(_)) || input.values_at(level).holds_a_level() {
+        return None;
+    }
+    let mut extent = value_extent_at(input, level);
+    let mut path = Vec::new();
+    for step in steps {
+        match &step.node {
+            TypedExprNode::Builtin(Builtin::Id) => {}
+            TypedExprNode::Proj(key) => {
+                let name = match key {
+                    ProjKey::Index(i) => tuple_field(*i),
+                    ProjKey::Field(name) => name.runtime_key(),
+                };
+                extent = extent.record_fields()?.get(&name)?.clone();
+                path.push(name);
+            }
+            _ => return None,
+        }
+    }
+    matches!(extent, Extent::Base(BaseType::Bool)).then_some(path)
 }
 
 /// `MapResult(input, Constant(Scalar(expr)))`: one pass over the column the chain started from.

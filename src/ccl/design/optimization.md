@@ -774,37 +774,35 @@ boundary and is rejected.
 ### Element-wise chains
 
 `operator_conversion::fusable_prefix` reads each `Compose` chain at every position where an input
-operator exists. `convert_lifted` reads the function a node lifts over its input's elements (`𝑓`
-in `𝑓 ▷ map`) as a chain at the lifted level, of one element when it is not a `Compose`.
+operator exists. `convert_lifted` reads the function a node lifts over its input's elements (`𝑓` in
+`𝑓 ▷ map`) as a chain at the lifted level, of one element when it is not a `Compose`.
 `fusable_prefix` takes the longest prefix that is a function of the input column built from `id`,
 projections, closed constants (a literal, or a tuple, record or variant of them), binary and unary
 scalar builtins, std primitives, `variant_wrap`, `zip`s of such chains, and `let`s whose definiens
 and body are such chains, and reads of the variables they bind. It converts the prefix to
-`MapResult(input,
-Constant(FunctionDef::Scalar(program)))` (`interpreter/scalar_expr/parse.rs`, `fuse_prefix`). The
-program is a straight-line sequence of instructions over slots. Equal instructions share a slot, so
-a value is computed once however many times the chain expresses it, and a field path is read from
-the input as one slice. The arms of a `zip` in the prefix read the same input, so the fused chain
-has no `Memo`, `FanOut`, `Zip` or intermediate pair. A `let` in the prefix reads its definiens once,
-at the rows the `let` reads, and each read of its variable reads that value whatever the variable is
-applied to. Conversion compiles an unfused `let` the same way: it fans the input to the definiens
-and the body, and reads the variable off the bound operator. So the wrap lowering puts around a
-function's result, `let __output = 𝑒 in __output`, reads as `𝑒`, and a function call inlined into a
-chain fuses with it. An unfused `let` converts its definiens as a chain, of one element when it is
-not a composition, so a definiens fuses even where its body does not. A variable the prefix does
-not bind is read from an operator outside the program, so the prefix ends before it. A prefix is
-taken only when it holds at least two operations:
-`id`, a composition, a `let` and a variable count as none, a `zip` as two, and every other element
-as one. A `zip` alone meets the count, so `(x, x)` and the one-field `(a=x)` fuse. A lone unary
-operation keeps its own conversion, since it is one operator either way. A comparison of two
-records, `==` or `!=`, is read as one comparison per field both records carry, joined by `and` or
-`or`. Each record is read from the input, a constant, or built by a `zip` in the prefix. Two
-variants built in the prefix or held as constants compare their payloads when their tags agree, so
-the program builds no union. Two variants of different tags differ at every row, and two `unit`
-values are equal at every row, so those comparisons are decided while parsing. A decided field that
-cannot change the join is left out, and one that can decides the whole comparison. A comparison
-decided as a whole, a record against a non-record, a union read from the input, and an ordering of
-records or of variants have no program, and the prefix ends before them.
+`MapResult(input, Constant(FunctionDef::Scalar(program)))` (`interpreter/scalar_expr/parse.rs`,
+`fuse_prefix`). The program is a straight-line sequence of instructions over slots. Equal
+instructions share a slot, so a value is computed once however many times the chain expresses it,
+and a field path is read from the input as one slice. The arms of a `zip` in the prefix read the
+same input, so the fused chain has no `Memo`, `FanOut`, `Zip` or intermediate pair. A `let` in the
+prefix reads its definiens once, at the rows the `let` reads, and each read of its variable reads
+that value whatever the variable is applied to. Conversion compiles an unfused `let` the same way:
+it fans the input to the definiens and the body, and reads the variable off the bound operator. So
+the wrap lowering puts around a function's result, `let __output = 𝑒 in __output`, reads as `𝑒`, and
+a function call inlined into a chain fuses with it. An unfused `let` converts its definiens as a
+chain, of one element when it is not a composition, so a definiens fuses even where its body does
+not. A variable the prefix does not bind is read from an operator outside the program, so the prefix
+ends before it. A prefix of one operation fuses, so `neg x`, `not x`, a lone primitive, and a `zip`
+such as `(x, x)` or the one-field `(a=x)` are each one program. A prefix that ends at a read of the
+input or at a constant has no program, since it computes nothing. A comparison of two records, `==`
+or `!=`, is read as one comparison per field both records carry, joined by `and` or `or`. Each
+record is read from the input, a constant, or built by a `zip` in the prefix. Two variants built in
+the prefix or held as constants compare their payloads when their tags agree, so the program builds
+no union. Two variants of different tags differ at every row, and two `unit` values are equal at
+every row, so those comparisons are decided while parsing. A decided field that cannot change the
+join is left out, and one that can decides the whole comparison. A comparison decided as a whole, a
+record against a non-record, a union read from the input, and an ordering of records or of variants
+have no program, and the prefix ends before them.
 
 A ``variant_wrap(`𝑐)`` or a variant constant yields a union column with the one arm `𝑐`, which
 holds every row. An absent arm reads as an empty one, so the program builds no other arm. A union

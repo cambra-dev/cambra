@@ -76,11 +76,6 @@ struct Parser<'t> {
     /// instruction is one slot: a path read twice, a constant written twice, or an operation on
     /// the same slots computed twice ([`Parser::emit`]).
     slots: HashMap<Instr, Slot>,
-    /// How many operations the chain read so far. The identity, a composition of others, a `let`
-    /// and a variable count as none, a `zip` as two whatever its arity, and every other element
-    /// as one. A prefix is taken only when it reads two or more ([`fuse_prefix`]), so a `zip`
-    /// alone is taken.
-    ops: usize,
     /// How many `Tag` arms the parse opened, which numbers their payload placeholders.
     placeholders: usize,
     /// The value of each `let` variable in scope, innermost last ([`Parser::step`]).
@@ -94,7 +89,6 @@ impl<'t> Parser<'t> {
             extent_of,
             instrs: Vec::new(),
             slots: HashMap::new(),
-            ops: 0,
             placeholders: 0,
             lets: Vec::new(),
         }
@@ -396,18 +390,6 @@ impl<'t> Parser<'t> {
 
     /// Read `e` as a function applied to `cur`.
     fn step(&mut self, e: &Expr, cur: Val) -> Option<Val> {
-        self.ops += match &e.node {
-            TypedExprNode::Compose(_)
-            | TypedExprNode::Builtin(Builtin::Id)
-            | TypedExprNode::Let { .. }
-            | TypedExprNode::Var(_) => 0,
-            TypedExprNode::Apply { function, .. }
-                if matches!(function.node, TypedExprNode::Builtin(Builtin::Zip)) =>
-            {
-                2
-            }
-            _ => 1,
-        };
         match &e.node {
             TypedExprNode::Compose(elts) => elts.iter().try_fold(cur, |cur, e| self.step(e, cur)),
             TypedExprNode::Builtin(Builtin::Id) => Some(cur),
@@ -569,9 +551,9 @@ fn is_plain(extent: &Extent) -> bool {
 /// Return the longest prefix accepted by the scalar recognizer, or `None` if none is eligible.
 /// `input` is the extent of each input value, and `extent_of` gives the extent of a type.
 ///
-/// An eligible prefix ends at an operation, a product or a variant and meets [`Parser::ops`]'s
-/// minimum count of two. See `src/ccl/design/optimization.md`, "Element-wise chains", for supported
-/// forms and conversion boundaries.
+/// An eligible prefix ends at an operation, a product or a variant. See
+/// `src/ccl/design/optimization.md`, "Element-wise chains", for supported forms and conversion
+/// boundaries.
 pub fn fuse_prefix(
     chain: &[Expr],
     input: &Extent,
@@ -590,24 +572,22 @@ pub fn fuse_prefix(
             break;
         };
         cur = next;
-        if parser.ops >= 2 {
-            // Probing a product output emits instructions that later elements must not read.
-            // Discard them now and rebuild the output only for the chosen prefix.
-            let len = parser.instrs.len();
-            // A `Case` that constructs is emitted while its element is read, not while the output
-            // is probed, so a prefix whose output does not read it would hold an unread
-            // constructor.
-            if parser.root_of(&cur).is_some() {
-                let probed = ScalarProgram {
-                    instrs: std::mem::take(&mut parser.instrs),
-                };
-                if probed.constructors_build_only_the_result() {
-                    best = Some((k + 1, len, cur.clone()));
-                }
-                parser.instrs = probed.instrs;
+        // Probing a product output emits instructions that later elements must not read.
+        // Discard them now and rebuild the output only for the chosen prefix.
+        let len = parser.instrs.len();
+        // A `Case` that constructs is emitted while its element is read, not while the output
+        // is probed, so a prefix whose output does not read it would hold an unread
+        // constructor.
+        if parser.root_of(&cur).is_some() {
+            let probed = ScalarProgram {
+                instrs: std::mem::take(&mut parser.instrs),
+            };
+            if probed.constructors_build_only_the_result() {
+                best = Some((k + 1, len, cur.clone()));
             }
-            parser.truncate(len);
+            parser.instrs = probed.instrs;
         }
+        parser.truncate(len);
     }
     let (consumed, len, root) = best?;
     // Instructions past the prefix belong to an element the parse then abandoned.
