@@ -8388,6 +8388,15 @@ impl Checkpointed for TransactDriverProducer {
         state.restored_unemitted = true;
     }
 }
+impl crate::interpreter::tile_operators::Drive for TransactDriverProducer {
+    fn emitted_before_restore(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .restored_unemitted
+    }
+}
+
 impl TransactDriverProducer {
     /// The writer's acknowledgement of the newest row finishes the row's item: the drive drops it
     /// from its source and releases it there, as an operation of the store's group, so the
@@ -8537,6 +8546,10 @@ impl TileProducer for TransactDriverProducer {
 
     fn holding(&self) -> crate::interpreter::tile_operators::Holding {
         crate::interpreter::tile_operators::Holding::Ungated
+    }
+
+    fn as_drive(&self) -> Option<&dyn crate::interpreter::tile_operators::Drive> {
+        Some(self)
     }
 
     fn reader_event(&self, event: crate::interpreter::tile_operators::ReaderEvent<'_>) {
