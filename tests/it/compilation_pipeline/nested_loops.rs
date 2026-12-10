@@ -17,7 +17,7 @@
 
 use std::time::Duration;
 
-use cambra::interpreter::Value;
+use cambra::interpreter::{ColumnValue, Tile, Value};
 use indoc::{formatdoc, indoc};
 use rstest_log::rstest;
 
@@ -1745,6 +1745,44 @@ fn a_long_nest_holds_the_same_store_state_at_any_length() {
         short,
         "20 enclosing positions hold more than 5 do"
     );
+}
+
+/// A nest's inner stores hold the same state however many positions its inner loop runs. Each
+/// publication of an inner store widens the release of the slot its per-row final read reads
+/// through to the positions strictly below every row's frontier
+/// (`src/interpreter/design-operators.md`, "Reclaiming the changelog"). Over
+/// `for y in [1, …, 𝑛]` inside 5 enclosing positions, with 𝑛 of 5, 10 and 20, the stores and the
+/// fan-outs over them hold the same number of values at every length, and the total is right at
+/// each. Without that release the fan-outs hold four more values per inner position.
+#[rstest]
+#[timeout(Duration::from_secs(30))]
+fn a_long_inner_loop_holds_the_same_store_state_at_any_length() {
+    let held = |n: usize| {
+        let ys = (1..=n)
+            .map(|y| y.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let code = formatdoc! {"
+                total := 0
+                for x in source1():
+                    for y in [{ys}]:
+                        total += x * y
+                total
+            "};
+        let (peak, result) = peak_held_values_and_result(&code, 5);
+        // `source1()` delivers 1 through 5, so the total is (1 + … + 5) · (1 + … + n).
+        let expected = 15 * (n * (n + 1) / 2) as i64;
+        assert_eq!(
+            result,
+            Tile::Scalar(ColumnValue::Ints(vec![expected])),
+            "the total over {n} inner positions"
+        );
+        let of = |kind: &str| peak.get(kind).copied().unwrap_or_default();
+        (of("InductionStore"), of("FanOut"))
+    };
+    let short = held(5);
+    assert_eq!(held(10), short, "10 inner positions hold more than 5 do");
+    assert_eq!(held(20), short, "20 inner positions hold more than 5 do");
 }
 
 /// A flat loop's stores hold the same state however many positions it runs. Each publication of

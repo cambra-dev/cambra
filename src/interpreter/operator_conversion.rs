@@ -1436,6 +1436,17 @@ records one and the only site a `Transact` reaches"
         )
     }
 
+    /// A per-row current-value slot of the nested store `fan` for the reader `reader`, which
+    /// starts where [`Self::slot_read_by`] would ([`FanOut::current_slot_read_by`]).
+    fn current_slot_read_by(&self, fan: &FanOut, reader: &Expr) -> Arc<dyn TileOperator> {
+        let node = reader.node_id();
+        fan.current_slot_read_by(
+            SlotReader::new(node),
+            self.correspondence.previous(node).map(SlotReader::new),
+            &self.operator_map.version,
+        )
+    }
+
     /// Record `entry` under `node` as this compilation's.
     fn record(&mut self, node: NodeId, entry: Recorded) {
         self.operator_map.entries.insert(node, entry);
@@ -5709,7 +5720,8 @@ fn as_store_read(e: &Expr, ctx: &OpConversionContext) -> Option<(Name, Label)> {
 ///
 /// Shared by the two terminal reads, which differ in what mints them and not in what
 /// they sample: a surface `await_final` on a `Txn` key, and the trailing read of an
-/// induction accumulator.
+/// induction accumulator. Only a nested induction store reads per row: a commit store's tiling
+/// is a bare store with no levels above it, so `await_final` always reads its current slot.
 fn convert_store_settled_read(
     reader: &Expr,
     store_name: &Name,
@@ -5728,12 +5740,12 @@ fn convert_store_settled_read(
     // the levels standing above the stores are the store tiling's collection levels.
     let levels_above = fan.tiling().levels();
     Ok(Arc::new(StoreFinalRead::per_row_at(
-        // A scalar read takes the store's current value, which the fan-out retains for it, once in
-        // each version, so its slot replaces no reader; a read per row reads the rows its
-        // predecessor left.
+        // Both slots retain the store's current values and release its history as the store
+        // publishes. A scalar read takes the store's current value once in each version, so its
+        // slot replaces no reader; a read per row reads the rows its predecessor left.
         match levels_above {
             0 => fan.current_slot(),
-            _ => ctx.slot_read_by(&fan, reader),
+            _ => ctx.current_slot_read_by(&fan, reader),
         },
         runtime_key,
         value_extent,

@@ -478,7 +478,8 @@ pub struct StoreRead {
 #[derive(Clone)]
 pub struct Cycle {
     shared: Weak<RwLock<FanOutShared>>,
-    domain: Option<Extent>,
+    /// The store's tiling, the fan-out's.
+    tiling: Tiling,
 }
 
 impl Cycle {
@@ -498,7 +499,8 @@ impl Cycle {
     }
 
     /// Make `tile` the snapshot a re-entrant pull of the fan-out is answered from, as a
-    /// completed pull of the store does.
+    /// completed pull of the store does, and widen the release of every current-value slot by the
+    /// history its reader no longer needs (`commit_operator::current_values_release`).
     pub(crate) fn publish(&self, tile: &Tile) {
         let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
         {
@@ -512,12 +514,9 @@ impl Cycle {
                 .slots
                 .iter()
                 .any(|slot| slot.live() && slot.current_values)
-                && let Some(frontier) = crate::interpreter::commit_operator::store_frontier(tile)
+                && let Some(prefix) =
+                    crate::interpreter::commit_operator::current_values_release(tile, &self.tiling)
             {
-                let prefix = crate::interpreter::tiling::domain_prefix_over(
-                    vec![frontier.into_value()],
-                    std::slice::from_ref(self.domain.as_ref().expect("a flat store has a domain")),
-                );
                 for slot in state
                     .slots
                     .iter_mut()
@@ -711,6 +710,31 @@ impl FanOut {
             },
             false,
             None,
+        )
+    }
+
+    /// A per-row read of a nested store, for the reader `reader`, that retains each row's current
+    /// value without retaining the row's history. Each publication of the store widens the slot's
+    /// release to the positions below every row's frontier ([`Cycle::publish`]). The slot starts
+    /// at the release of `predecessor`'s slot, as [`Self::slot_read_by`] does.
+    pub(crate) fn current_slot_read_by(
+        &self,
+        reader: SlotReader,
+        predecessor: Option<SlotReader>,
+        version: &Version,
+    ) -> Arc<dyn TileOperator> {
+        assert!(
+            self.tiling.levels() > 0
+                && matches!(self.tiling.deepest_values(), Tiling::Store { .. }),
+            "a per-row current-value read reads a store under rows"
+        );
+        self.slot_holding(
+            FanHold::Reader {
+                shared: self.shared.clone(),
+                input: self.input.clone(),
+            },
+            true,
+            Some((Named::new(reader, version), predecessor)),
         )
     }
 
@@ -1168,10 +1192,7 @@ impl TileOperator for FanOutSlot {
             if let Some(cell) = cell {
                 cell.write().enter_cycle(Cycle {
                     shared: Arc::downgrade(&shared_rc),
-                    domain: match self.tiling() {
-                        Tiling::Store { domain, .. } => Some(domain.clone()),
-                        _ => None,
-                    },
+                    tiling: self.tiling().clone(),
                 });
             }
             // `_guard` drops here, resetting `subscribing_inner`.
