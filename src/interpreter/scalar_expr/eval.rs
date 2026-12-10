@@ -1,5 +1,6 @@
 //! Evaluate a [`ScalarProgram`] on a column, block by block.
 
+use crate::ccl::FieldKey;
 use crate::interpreter::Tile;
 use std::cell::RefCell;
 use std::mem::take as take_buffers;
@@ -139,13 +140,15 @@ impl Scratch<'_> {
                 .unwrap_or_else(|| panic!("the input at {path:?} is a column of a base type"))
                 .range(self.start..self.start + self.len),
             Instr::Const(value) => const_view(value, self.len),
-            Instr::Bin(..) | Instr::Un(..) | Instr::Prim(..) | Instr::Case { .. } => {
-                self.buffers.slots[slot]
-                    .as_ref()
-                    .unwrap_or_else(|| panic!("s{slot} is written before an instruction reads it"))
-                    .view()
-                    .unwrap_or_else(|| panic!("the result s{slot} is a column of a base type"))
-            }
+            Instr::Bin(..)
+            | Instr::Un(..)
+            | Instr::Is { .. }
+            | Instr::Prim(..)
+            | Instr::Case { .. } => self.buffers.slots[slot]
+                .as_ref()
+                .unwrap_or_else(|| panic!("s{slot} is written before an instruction reads it"))
+                .view()
+                .unwrap_or_else(|| panic!("the result s{slot} is a column of a base type")),
             Instr::Record(_) | Instr::Wrap { .. } => {
                 unreachable!("no instruction views the constructor s{slot}")
             }
@@ -222,6 +225,7 @@ impl Scratch<'_> {
             Instr::Un(op, a) => unaryop_result_column(*op, &self.view(program, *a as usize)),
             Instr::Bin(op, a, _) => binop_result_column(*op, &self.view(program, *a as usize)),
             Instr::Prim(p, _) => primitive_result_column(*p),
+            Instr::Is { .. } => Tile::Scalar(ColumnValue::Bools(Vec::new())),
             Instr::Input { .. }
             | Instr::Const(_)
             | Instr::Record(_)
@@ -276,9 +280,30 @@ impl Scratch<'_> {
                     self.append(program, *payload as usize, values)
                 });
             }
+            Instr::Is { tag, path } => self.append_is(tag, path, out),
             Instr::Case { .. } => self.append_case_block(program, slot, out),
             // An arm's body may answer with a value it reads: `else x`.
             Instr::Input { .. } | Instr::Const(_) => self.append(program, slot, out),
+        }
+    }
+
+    /// Append, for each row of the current block, whether the union column at `path` carries
+    /// `tag` there. A union numbers its rows across the whole column, and an arm lists its rows in
+    /// increasing order, so the block's rows of the arm are one run of them.
+    fn append_is(&self, tag: &FieldKey, path: &[SmolStr], out: &mut Tile) {
+        let Tile::Union(arms) = field(self.input, path) else {
+            panic!("`is` reads a union column at {path:?}")
+        };
+        let Tile::Scalar(ColumnValue::Bools(answers)) = out else {
+            panic!("`is` appends to a `Bool` column, got {out:?}")
+        };
+        let first = answers.len();
+        answers.resize(first + self.len, false);
+        let Some(arm) = arms.get(tag) else { return };
+        let end = self.start + self.len;
+        let from = arm.rows().partition_point(|&row| row < self.start);
+        for &row in arm.rows()[from..].iter().take_while(|&&row| row < end) {
+            answers[first + row - self.start] = true;
         }
     }
 
@@ -330,7 +355,9 @@ impl Scratch<'_> {
                     None => Captured::Column(column, self.start),
                 }
             }
-            Instr::Bin(..) | Instr::Un(..) => Captured::View(self.view(program, slot)),
+            Instr::Bin(..) | Instr::Un(..) | Instr::Is { .. } => {
+                Captured::View(self.view(program, slot))
+            }
             instr @ (Instr::Prim(..) | Instr::Case { .. }) if !instr.is_constructor() => {
                 Captured::View(self.view(program, slot))
             }
@@ -445,6 +472,7 @@ impl ScalarProgram {
                     binop_result_column(*op, &operand)
                 }
                 Instr::Prim(p, _) => primitive_result_column(*p),
+                Instr::Is { .. } => Tile::Scalar(ColumnValue::Bools(Vec::new())),
                 Instr::Record(fields) => Tile::record(
                     fields
                         .iter()
