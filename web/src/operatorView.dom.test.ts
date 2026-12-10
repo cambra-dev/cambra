@@ -12,15 +12,30 @@
 // here would assert the engine rather than the pane; what matters is that every
 // node it returns is drawn and every id stays addressable.
 
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 
-import { OperatorView, serializeOperatorGraph } from "./operatorView";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  GRAPH_KEY_OPEN_KEY,
+  OperatorView,
+  curveMidpoint,
+  curvePath,
+  labelledEdges,
+  layoutProperties,
+  layoutRequestOf,
+  serializeOperatorGraph,
+} from "./operatorView";
+import { BOX } from "./graph/box";
+import { FAMILIES, familyOf } from "./graph/family";
 import { drawGraphOf, isBackEdge } from "./graph/model";
 import { Store } from "./store";
 import { TreeView } from "./treeView";
-import type { GraphLayout, LayoutRequest, Placed } from "./graph/layout";
+import type { GraphLayout, LayoutEdge, LayoutRequest, Placed } from "./graph/layout";
 import type { Selection } from "./store";
 import type { OperatorPane, Snapshot } from "./types";
+import { roleLabel } from "./types";
 
 import {
   allDumped,
@@ -81,6 +96,7 @@ class RowLayout implements GraphLayout {
             { x: a ? a.x + a.width / 2 : 0, y: a ? a.y + a.height : 0 },
             { x: b ? b.x + b.width / 2 : 0, y: b ? b.y : 0 },
           ],
+          label: e.label && { ...e.label, x: b ? b.x - e.label.width : 0, y: b ? b.y : 0 },
         };
       }),
     };
@@ -108,6 +124,11 @@ class RecordingLayout extends RowLayout {
   }
 }
 
+/** A laid-out edge's role, which the model writes after the `|` in its id. */
+function roleOf(edge: LayoutEdge): string {
+  return edge.id.slice(edge.id.indexOf("|") + 1);
+}
+
 /** Let the draw the constructor started settle, success or failure. */
 function settled(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -116,12 +137,13 @@ function settled(): Promise<void> {
 async function mountGraph(
   snap: Snapshot,
   paneId: string,
+  storage: Pick<Storage, "getItem" | "setItem"> | null = null,
 ): Promise<{ store: Store; body: HTMLElement; pane: OperatorPane; view: OperatorView }> {
   const body = document.createElement("div");
   document.body.appendChild(body);
   const store = new Store(snap);
   const pane = operatorPaneById(snap, paneId);
-  const view = new OperatorView(body, store, pane, new RowLayout());
+  const view = new OperatorView(body, store, pane, new RowLayout(), storage);
   await view.draw();
   return { store, body, pane, view };
 }
@@ -220,7 +242,7 @@ describe("OperatorView", () => {
     document.body.appendChild(body);
     const store = new Store(polymorphic);
     const pane = operatorPaneById(polymorphic, "post-conversion");
-    const view = new OperatorView(body, store, pane, new RowLayout());
+    const view = new OperatorView(body, store, pane, new RowLayout(), null);
     await view.draw();
 
     const treeHost = document.createElement("div");
@@ -241,12 +263,6 @@ describe("OperatorView", () => {
     expect(treeHost.querySelectorAll(".tree-row.selected, .tree-row.linked").length)
       .toBeGreaterThan(0);
   });
-  it("shows each operator's tiling in its box", async () => {
-    const { body, pane } = await mountGraph(listMin, "post-conversion");
-    const tiled = pane.nodes.find((n) => n.tiling && n.label !== "Constant")!;
-    const box = body.querySelector<HTMLElement>(`.graph-node[data-node-id="${tiled.nodeId}"]`)!;
-    expect(box.querySelector(".node-type")?.textContent).toBe(tiled.tiling);
-  });
 
   it("drops a layout that resolves after a later one", async () => {
     const pending: ((placed: Placed) => void)[] = [];
@@ -256,7 +272,7 @@ describe("OperatorView", () => {
     const body = document.createElement("div");
     document.body.appendChild(body);
     const pane = operatorPaneById(listMin, "post-conversion");
-    const view = new OperatorView(body, new Store(listMin), pane, held);
+    const view = new OperatorView(body, new Store(listMin), pane, held, null);
     const second = view.draw();
     const request = drawGraphOf(pane).nodes.map((n) => ({ id: String(n.id), width: 80, height: 22 }));
     const placed = (width: number): Placed => ({
@@ -312,6 +328,98 @@ describe("every gallery program", () => {
     };
     expect(graph.nodes.every((n) => acyclic(n.id))).toBe(true);
   });
+
+  it.each(withOperators)(
+    "%s: draws each box's whole tiling, and the lines its height was sized for",
+    async (_, snap) => {
+      const { body, pane } = await mountGraph(snap, "post-conversion");
+      const byId = new Map(pane.nodes.map((n) => [n.nodeId, n]));
+      // The header and padding are the same for every box, so what a box's
+      // height holds beyond its lines is one number across the pane.
+      const fixed = new Set<number>();
+      for (const box of body.querySelectorAll<HTMLElement>(".graph-node[data-node-id]")) {
+        const node = byId.get(Number(box.dataset.nodeId))!;
+        const tiling = [...box.querySelectorAll(":scope > .graph-line.node-type")];
+        expect(tiling.map((l) => l.textContent).join("")).toBe(node.tiling ?? "");
+        const lines = box.querySelectorAll(":scope > .graph-line").length;
+        fixed.add(parseFloat(box.style.height) - BOX.line * lines);
+      }
+      expect(fixed.size).toBe(1);
+    },
+  );
+});
+
+describe("an operator's inputs", () => {
+  // Which operand an edge is: the port it enters at and the role beside it.
+  it.each(withOperators)("%s: enter at ports in the order the consumer holds them", (_, snap) => {
+    const pane = operatorPaneById(snap, "post-conversion");
+    const graph = drawGraphOf(pane);
+    const request = layoutRequestOf(graph, labelledEdges(graph));
+    const wire = new Map(pane.nodes.map((n) => [String(n.nodeId), n]));
+    const into = new Map<string, LayoutEdge[]>();
+    for (const e of request.edges) into.set(e.target, [...(into.get(e.target) ?? []), e]);
+    for (const [target, edges] of into) {
+      const ports = edges.map((e) => e.port).sort((a, b) => a - b);
+      expect(ports).toEqual(edges.map((_, i) => i));
+      // A drawn edge carries its wire input's role, so the role finds the
+      // input's position among the consumer's inputs.
+      const held = wire.get(target)!.inputs.map((i) => roleLabel(i.role));
+      const order = [...edges].sort((a, b) => a.port - b.port).map((e) => held.indexOf(roleOf(e)));
+      expect(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1]))).toBe(true);
+    }
+  });
+
+  it.each(withOperators)("%s: carry their role where the consumer draws two or more", (_, snap) => {
+    const graph = drawGraphOf(operatorPaneById(snap, "post-conversion"));
+    const labelled = labelledEdges(graph);
+    const drawn = new Map<number, number>();
+    for (const e of graph.edges) drawn.set(e.to, (drawn.get(e.to) ?? 0) + 1);
+    for (const e of graph.edges) expect(labelled.has(e.id)).toBe(drawn.get(e.to)! >= 2);
+    const request = layoutRequestOf(graph, labelled);
+    for (const e of request.edges) {
+      expect(e.label?.text).toBe(labelled.has(e.id) ? roleOf(e) : undefined);
+    }
+  });
+
+  // A back edge never reaches the layout, so the pane places its label itself.
+  // The program is the first whose graph labels one: a transaction's commit
+  // operator reads its decisions back through one.
+  it("draws every label, a back edge's included", async () => {
+    const [name, snap] = withOperators.find(([, snap]) => {
+      const graph = drawGraphOf(operatorPaneById(snap, "post-conversion"));
+      const labelled = labelledEdges(graph);
+      return graph.edges.some((e) => isBackEdge(e) && labelled.has(e.id));
+    }) ?? ["none", null];
+    expect(name).not.toBe("none");
+    const { body, pane } = await mountGraph(snap!, "post-conversion");
+    const graph = drawGraphOf(pane);
+    const labelled = labelledEdges(graph);
+    const drawn = [...body.querySelectorAll(".graph-role")].map((t) => t.textContent).sort();
+    const expected = graph.edges.filter((e) => labelled.has(e.id)).map((e) => e.role).sort();
+    expect(drawn).toEqual(expected);
+  });
+});
+
+describe("an operator's constants", () => {
+  it.each(withOperators)(
+    "%s: each takes a line in its reader, by role, in the reader's input order",
+    async (_, snap) => {
+      const { body, pane } = await mountGraph(snap, "post-conversion");
+      for (const reader of pane.nodes) {
+        const box = body.querySelector(`.graph-node[data-node-id="${reader.nodeId}"]`);
+        if (!box) continue;
+        const drawn = [...box.querySelectorAll<HTMLElement>(":scope > .graph-chip")].map((c) => [
+          Number(c.dataset.nodeId),
+          c.querySelector(".graph-chip-role")?.textContent,
+        ]);
+        const chips = new Set(drawn.map(([id]) => id));
+        const expected = reader.inputs
+          .filter((e) => chips.has(e.subscribed))
+          .map((e) => [e.subscribed, `${roleLabel(e.role)}: `]);
+        expect(drawn).toEqual(expected);
+      }
+    },
+  );
 });
 
 describe("the copy text", () => {
@@ -335,7 +443,7 @@ describe("a layout that fails", () => {
     const pane = operatorPaneById(polymorphic, "post-conversion");
     const reported = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    new OperatorView(body, store, pane, new FailingLayout());
+    new OperatorView(body, store, pane, new FailingLayout(), null);
     // Selected while the layout was still in flight, so this also pins that the
     // held selection is released by the fallback and not only by a drawing.
     const sink = pane.nodes.find((n) => n.role === "sink")!;
@@ -346,6 +454,8 @@ describe("a layout that fails", () => {
     reported.mockRestore();
 
     expect(body.querySelector(".graph-failed")?.textContent).toContain("Layout failed");
+    // The list draws no edges, so the key would describe nothing on screen.
+    expect(body.querySelector<HTMLElement>(".graph-key")?.hidden).toBe(true);
     // Every id the drawing would have carried is still a selection target.
     const drawn = new Set(idsOf(body, "[data-node-id]"));
     for (const node of pane.nodes) {
@@ -418,7 +528,7 @@ describe("a back edge and a late one", () => {
     document.body.appendChild(body);
     const snap = { ...listMin, panes: listMin.panes.map((p) => (p.id === pane.id ? pane : p)) };
     const layout = new RecordingLayout();
-    const view = new OperatorView(body, new Store(snap as Snapshot), pane, layout);
+    const view = new OperatorView(body, new Store(snap as Snapshot), pane, layout, null);
     await view.draw();
     const laidOut = layout.requests.flatMap((r) => r.edges.map((e) => `${e.source}>${e.target}`));
     return { body, laidOut };
@@ -479,21 +589,110 @@ describe("a back edge and a late one", () => {
   });
 
   // The SVG paints outside its box, but painted overflow is ink only: it does
-  // not extend the scrollable region, so a bow past the reserved width is
-  // unreachable once the graph is wider than the pane.
-  it("reserves the width its back edge bows into", async () => {
+  // not extend the scrollable region, so a bow past the reserved height is
+  // unreachable once the graph is taller than the pane.
+  it("reserves the height its back edge bows into", async () => {
     const { body } = await mountPane(store);
     const canvas = body.querySelector<HTMLElement>(".graph-canvas")!;
-    const reserved = Number.parseFloat(canvas.style.width);
+    const reserved = Number.parseFloat(canvas.style.height);
     const reach = [...body.querySelectorAll<SVGPathElement>(".graph-edge-back")].flatMap((path) =>
       (path.getAttribute("d") ?? "")
-        .split(/[ ,LM]+/)
+        .split(/[\s,A-Z]+/)
         .filter((n) => n !== "")
         .map(Number)
-        .filter((_, i) => i % 2 === 0),
+        .filter((_, i) => i % 2 === 1),
     );
     expect(reach.length).toBeGreaterThan(0);
     expect(Math.max(...reach)).toBeLessThanOrEqual(reserved);
+  });
+});
+
+describe("the graph's key", () => {
+
+  const keyTexts = (body: HTMLElement): string[] =>
+    [...body.querySelectorAll(".graph-key-text")].map((t) => t.textContent ?? "");
+
+  // Each item against the drawing's own elements: an item for something the
+  // graph does not draw explains nothing, and a missing one leaves a mark
+  // unexplained.
+  it.each(withOperators)("%s: keys exactly what the graph draws", async (_, snap) => {
+    const { body } = await mountGraph(snap, "post-conversion");
+    const drawn = (selector: string) => body.querySelector(`.graph-canvas ${selector}`) !== null;
+    const keyed = keyTexts(body);
+    expect(keyed.includes("owned input")).toBe(drawn(".graph-edge-value:not(.graph-edge-back)"));
+    expect(keyed.includes("shared input")).toBe(drawn(".graph-edge-share:not(.graph-edge-back)"));
+    expect(keyed.includes("wired late, closing a cycle")).toBe(drawn(".graph-edge-back"));
+    expect(keyed.includes("FanOutSlot")).toBe(drawn(".graph-glyph"));
+    expect(keyed.includes("constant read at fn")).toBe(drawn(".graph-chip"));
+    expect(keyed.includes("input the edge fills")).toBe(drawn(".graph-role"));
+    expect(keyed).toContain("selected");
+    expect(keyed).toContain("reached by a pane link");
+    for (const [family] of FAMILIES) {
+      const swatch = `.graph-swatch[data-family="${family}"]`;
+      expect(body.querySelector(`.graph-key ${swatch}`) !== null).toBe(drawn(swatch));
+    }
+  });
+
+  it.each(withOperators)("%s: marks each box with its operator's family", async (_, snap) => {
+    const { body } = await mountGraph(snap, "post-conversion");
+    for (const box of body.querySelectorAll<HTMLElement>(".graph-canvas .graph-node")) {
+      const label = box.querySelector(".node-label")!.textContent!;
+      expect(box.querySelector<HTMLElement>(".graph-swatch")?.dataset.family).toBe(familyOf(label));
+    }
+  });
+
+  // The samples share the drawing's styling rules but not its class names, so
+  // a query for the drawing's elements counts the drawing only.
+  it("holds nothing a query for the drawing would find", async () => {
+    const { body } = await mountGraph(polymorphic, "post-conversion");
+    const key = body.querySelector(".graph-key")!;
+    const drawing = ".graph-node, .graph-edge, .graph-glyph, [data-node-id]";
+    expect(key.querySelectorAll(drawing).length).toBe(0);
+  });
+
+  it("folds to its title, and stays folded across a reload", async () => {
+    const entries = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => entries.get(key) ?? null,
+      setItem: (key: string, value: string) => void entries.set(key, value),
+    };
+    const first = await mountGraph(polymorphic, "post-conversion", storage);
+    const toggle = first.body.querySelector<HTMLButtonElement>(".graph-key-toggle")!;
+    const keyBody = () => first.body.querySelector<HTMLElement>(".graph-key-body")!;
+    expect(keyBody().hidden).toBe(false);
+    toggle.click();
+    expect(keyBody().hidden).toBe(true);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(entries.get(GRAPH_KEY_OPEN_KEY)).toBe("closed");
+
+    const second = await mountGraph(polymorphic, "post-conversion", storage);
+    expect(second.body.querySelector<HTMLElement>(".graph-key-body")!.hidden).toBe(true);
+    second.body.querySelector<HTMLButtonElement>(".graph-key-toggle")!.click();
+    expect(entries.get(GRAPH_KEY_OPEN_KEY)).toBe("open");
+  });
+});
+
+describe("an edge's path", () => {
+  const p = (x: number, y: number) => ({ x, y });
+  const PAD = 12;
+
+  it("draws one cubic curve per three points after the first", () => {
+    expect(curvePath([p(0, 0), p(10, 0), p(10, 20), p(20, 20)])).toBe(
+      `M${PAD} ${PAD} C${10 + PAD} ${PAD} ${10 + PAD} ${20 + PAD} ${20 + PAD} ${20 + PAD}`,
+    );
+  });
+
+  it("falls back to a polyline for a route that is no chain of curves", () => {
+    expect(curvePath([p(0, 0), p(20, 20)])).toBe(`M${PAD} ${PAD} L${20 + PAD} ${20 + PAD}`);
+  });
+
+  it("puts a glyph at the join of the two middle curves", () => {
+    const chain = [p(0, 0), p(1, 0), p(2, 0), p(3, 3), p(4, 6), p(5, 6), p(6, 6)];
+    expect(curveMidpoint(chain)).toEqual(p(3, 3));
+  });
+
+  it("puts a glyph on the middle curve where the count is odd", () => {
+    expect(curveMidpoint([p(0, 0), p(0, 8), p(8, 8), p(8, 16)])).toEqual(p(4, 8));
   });
 });
 
@@ -516,5 +715,64 @@ describe("a constant behind a lone branch", () => {
     const graph = drawGraphOf(pane);
     expect(graph.viewItem(1)).toEqual({ kind: "node", id: 1 });
     expect(graph.viewItem(2)?.kind).toBe("glyph");
+  });
+});
+
+describe("the sizes the layout measures with", () => {
+  // A name on one side only draws nothing: `var()` of an unset property drops
+  // its declaration without an error, and jsdom lays nothing out to show it.
+  it("are the properties style.css reads, and no others", () => {
+    const css = readFileSync(resolve(__dirname, "style.css"), "utf8");
+    const read = new Set([...css.matchAll(/var\((--layout-[a-z-]+)\)/g)].map((m) => m[1]));
+    expect([...read].sort()).toEqual(Object.keys(layoutProperties()).sort());
+  });
+
+  it("are written around both the drawing and the key", async () => {
+    const { body } = await mountGraph(polymorphic, "post-conversion");
+    const view = body.querySelector<HTMLElement>(".graph-view")!;
+    expect(view.querySelector(".graph-canvas")).not.toBeNull();
+    expect(view.querySelector(".graph-key")).not.toBeNull();
+    for (const [name, value] of Object.entries(layoutProperties())) {
+      expect(view.style.getPropertyValue(name)).toBe(value);
+    }
+  });
+});
+
+describe("a box that cuts a line short", () => {
+  // jsdom lays nothing out, so each test sets the sizes a browser would read.
+  const withChips = withOperators.find(([, snap]) =>
+    drawGraphOf(operatorPaneById(snap, "post-conversion")).nodes.some((n) => n.chips.length > 0),
+  )![1];
+  const marked = (body: HTMLElement) => body.querySelectorAll(".graph-node[data-overflow]").length;
+  const scrollWidth = (selector: string) =>
+    vi.spyOn(Element.prototype, "scrollWidth", "get").mockImplementation(function (this: Element) {
+      return this.matches(selector) ? 200 : 0;
+    });
+  let warn: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("is marked when its lines are taller than the box, with one warning", async () => {
+    vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(100);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(50);
+    const { body } = await mountGraph(polymorphic, "post-conversion");
+    expect(marked(body)).toBe(body.querySelectorAll(".graph-canvas .graph-node").length);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("is marked when its name or a line of its tiling is cut", async () => {
+    scrollWidth(".node-label");
+    const { body } = await mountGraph(polymorphic, "post-conversion");
+    expect(marked(body)).toBe(body.querySelectorAll(".graph-canvas .graph-node").length);
+  });
+
+  it("is not marked for a constant's line, which is cut by design", async () => {
+    scrollWidth(".graph-chip");
+    const { body } = await mountGraph(withChips, "post-conversion");
+    expect(body.querySelectorAll(".graph-chip").length).toBeGreaterThan(0);
+    expect(marked(body)).toBe(0);
+    expect(warn).not.toHaveBeenCalled();
   });
 });
