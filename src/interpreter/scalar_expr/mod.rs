@@ -133,6 +133,13 @@ pub struct ScalarProgram {
 }
 
 impl ScalarProgram {
+    /// The program answering `value` at every row.
+    pub(crate) fn constant(value: Value) -> Self {
+        ScalarProgram {
+            instrs: vec![Instr::Const(value)],
+        }
+    }
+
     pub(crate) fn input_views<'a>(
         &self,
         input: &'a Tile,
@@ -171,7 +178,8 @@ impl ScalarProgram {
     /// Check that constructors are used only to build the result, never as operation operands:
     /// each is the last instruction or a field, payload or capture of a later constructor or
     /// `Case`. The last instruction must be an operation or a constructor, not a borrowed input or
-    /// constant. The programs of a `Case`'s arms are checked the same way, except that an arm's
+    /// constant. The parser builds only such programs; [`ScalarProgram::constant`] is the one
+    /// program of a bare constant, which a filter whose predicate is closed runs. The programs of a `Case`'s arms are checked the same way, except that an arm's
     /// body may answer with an input or a constant.
     fn constructors_build_only_the_result(&self) -> bool {
         let last = self.instrs.len() - 1;

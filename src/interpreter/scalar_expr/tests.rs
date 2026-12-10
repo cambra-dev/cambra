@@ -16,9 +16,12 @@ use crate::interpreter::{ColumnValue, UnionArm, tuple_field};
 
 /// [`fuse_prefix`] for a chain that holds no variant, which reads no type's extent.
 pub(super) fn fuse(chain: &[Expr], input: &Extent) -> Option<Fused> {
-    fuse_prefix(chain, input, &|ty| {
-        panic!("a chain without a variant reads no type's extent, read {ty}")
-    })
+    fuse_prefix(
+        chain,
+        input,
+        &|ty| panic!("a chain without a variant reads no type's extent, read {ty}"),
+        &[],
+    )
 }
 
 /// Count multiply instructions, including those outlined into conditional gates and bodies.
@@ -706,7 +709,8 @@ fn a_primitive_reads_a_slot_per_parameter() {
         _ => None,
     };
     let string_extent = Extent::Base(BaseType::String);
-    let fused = fuse_prefix(&chain, &string_extent, &extent_of).expect("a zip and two primitives");
+    let fused =
+        fuse_prefix(&chain, &string_extent, &extent_of, &[]).expect("a zip and two primitives");
     assert_eq!(fused.consumed, 3);
     let input = Tile::Scalar(ColumnValue::Strings(
         ["a-b", "", "--"].map(SmolStr::new).to_vec(),
@@ -715,7 +719,7 @@ fn a_primitive_reads_a_slot_per_parameter() {
         fused.program.eval(&input),
         Tile::Scalar(ColumnValue::Ints(vec![3, 0, 2]))
     );
-    let lone = fuse_prefix(&chain[2..], &string_extent, &extent_of).expect("one primitive");
+    let lone = fuse_prefix(&chain[2..], &string_extent, &extent_of, &[]).expect("one primitive");
     assert_eq!(
         lone.program.eval(&input),
         Tile::Scalar(ColumnValue::Ints(vec![3, 0, 2]))
@@ -742,14 +746,19 @@ fn a_primitive_answering_an_option_builds_the_result() {
             .with_ty(Type::fun(Type::Base(BaseType::String), option_type())),
     ];
     let string = Extent::Base(BaseType::String);
-    let fused = fuse_prefix(&chain, &string, &|ty| {
-        assert_eq!(
-            *ty,
-            option_type(),
-            "only the primitive's result type is read"
-        );
-        Some(option_extent())
-    })
+    let fused = fuse_prefix(
+        &chain,
+        &string,
+        &|ty| {
+            assert_eq!(
+                *ty,
+                option_type(),
+                "only the primitive's result type is read"
+            );
+            Some(option_extent())
+        },
+        &[],
+    )
     .expect("a concatenation and a primitive");
     assert_eq!(fused.consumed, 2);
     let words: Vec<SmolStr> = (0..2 * BLOCK_ROWS + 5)
@@ -1116,10 +1125,15 @@ pub(super) fn option_extent() -> Extent {
 
 /// [`fuse_prefix`] where every type read is [`option_type`].
 pub(super) fn fuse_options(chain: &[Expr], input: &Extent) -> Option<Fused> {
-    fuse_prefix(chain, input, &|ty| {
-        assert_eq!(*ty, option_type(), "only an option's extent is read");
-        Some(option_extent())
-    })
+    fuse_prefix(
+        chain,
+        input,
+        &|ty| {
+            assert_eq!(*ty, option_type(), "only an option's extent is read");
+            Some(option_extent())
+        },
+        &[],
+    )
 }
 
 /// ``variant_wrap(`tag) : Int ⇒ {`none | `some{Int}}``.
@@ -1242,15 +1256,20 @@ pub(super) fn fuse_typed(
     input: &Extent,
     types: &[(Type, Extent)],
 ) -> Option<Fused> {
-    fuse_prefix(chain, input, &|ty| {
-        let found = types.iter().find(|(t, _)| t == ty);
-        Some(
-            found
-                .unwrap_or_else(|| panic!("no extent for {ty}"))
-                .1
-                .clone(),
-        )
-    })
+    fuse_prefix(
+        chain,
+        input,
+        &|ty| {
+            let found = types.iter().find(|(t, _)| t == ty);
+            Some(
+                found
+                    .unwrap_or_else(|| panic!("no extent for {ty}"))
+                    .1
+                    .clone(),
+            )
+        },
+        &[],
+    )
 }
 
 /// ``variant_wrap(`name) : payload ⇒ union``.
@@ -1408,7 +1427,7 @@ fn a_wrap_over_no_rows_is_an_empty_union_column() {
 fn the_prefix_ends_before_a_wrap_with_no_column() {
     let chain = vec![arith(ArithmeticKind::Add, 1), wrap("some")];
     assert_eq!(
-        fuse_prefix(&chain, &int(), &|_| None).map(|f| f.consumed),
+        fuse_prefix(&chain, &int(), &|_| None, &[]).map(|f| f.consumed),
         Some(1)
     );
     let other = vec![arith(ArithmeticKind::Add, 1), wrap("other")];
@@ -1424,7 +1443,7 @@ fn the_prefix_ends_before_a_wrap_with_no_column() {
         ),
     ]));
     let consumed =
-        fuse_prefix(&chain, &int(), &|_| Some(with_a_collection.clone())).map(|f| f.consumed);
+        fuse_prefix(&chain, &int(), &|_| Some(with_a_collection.clone()), &[]).map(|f| f.consumed);
     assert_eq!(consumed, Some(1));
 }
 
@@ -2177,5 +2196,42 @@ fn a_variant_test_of_an_absent_arm_is_false() {
     assert_eq!(
         fused.program.eval(&column),
         Tile::Scalar(ColumnValue::Bools(vec![false; n as usize]))
+    );
+}
+
+/// A variable bound outside the chain to a closed value reads as that value's constant:
+/// `(id, c ▷ const) ▷ zip ≫ add` with `c = 10` outside adds 10. A `let` in the chain of the
+/// same name shadows it, so `let c = 𝑥 * 3 in (id, c ▷ const) ▷ zip ≫ add` has no program: its
+/// `c` holds a column, not a constant.
+#[test]
+fn a_variable_bound_outside_to_a_literal_reads_as_its_constant() {
+    let add_c = || {
+        Expr::compose(vec![
+            zip(vec![
+                id(),
+                Expr::apply(Expr::var("c"), Expr::builtin(Builtin::Const)),
+            ]),
+            binop(BinOpKind::Arithmetic(ArithmeticKind::Add)),
+        ])
+    };
+    let outside = [(crate::ccl::Name::from("c"), Value::Int(10))];
+    let no_types = |ty: &Type| -> Option<Extent> { panic!("reads no type's extent, read {ty}") };
+    let fused = fuse_prefix(&[add_c()], &int(), &no_types, &outside).expect("a constant add");
+    assert_eq!(
+        fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+        Tile::Scalar(ColumnValue::Ints(vec![11, 12]))
+    );
+    assert!(fuse_prefix(&[add_c()], &int(), &no_types, &[]).is_none());
+    let shadowed = Expr::let_bind(
+        "c",
+        Occurrence::mint(),
+        arith(ArithmeticKind::Mul, 3),
+        add_c(),
+    );
+    assert!(
+        fuse_prefix(&[shadowed], &int(), &no_types, &outside).is_none(),
+        "a chain's own `c` holds a column"
     );
 }

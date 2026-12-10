@@ -94,6 +94,19 @@ impl<'t> Parser<'t> {
         }
     }
 
+    /// The constant a `let` variable in scope holds, when `argument` names one: a variable
+    /// bound outside the chain to a closed value, seeded by [`fuse_prefix`]. A variable a `let`
+    /// in the chain binds to a column holds no constant.
+    fn constant_of(&self, argument: &Expr) -> Option<Val> {
+        let TypedExprNode::Var(name) = &argument.node else {
+            return None;
+        };
+        match self.lets.iter().rev().find(|(bound, _)| bound == name)? {
+            (_, value @ Val::Const(..)) => Some(value.clone()),
+            _ => None,
+        }
+    }
+
     /// The slot of `instr`: an equal instruction's slot when one was emitted, or a new one. An
     /// instruction's value is a function of its fields and of the slots it reads, so equal
     /// instructions compute equal columns. Constructors are always new, since a later constructor
@@ -465,7 +478,9 @@ impl<'t> Parser<'t> {
                 // value names only its own arm, so a value holding one takes its extent from the
                 // node's codomain.
                 TypedExprNode::Builtin(Builtin::Const) => {
-                    let value = expr_to_value(argument).ok()?;
+                    let Ok(value) = expr_to_value(argument) else {
+                        return self.constant_of(argument);
+                    };
                     let extent = match value_extent(&value) {
                         Some(extent) => extent,
                         None => (self.extent_of)(&e.ty.codomain()?)?,
@@ -565,6 +580,11 @@ fn is_plain(extent: &Extent) -> bool {
 
 /// Return the longest prefix accepted by the scalar recognizer, or `None` if none is eligible.
 /// `input` is the extent of each input value, and `extent_of` gives the extent of a type.
+/// `outside` holds each variable the chain reads that is bound outside it to a closed value, with
+/// that value. The parse starts with each as a `let` variable holding its constant, so `𝑣 ▷ const`
+/// of one reads as that constant, and a `let` in the chain of the same name shadows it. A variant
+/// value names only its own arm, so it has no extent before the parse reads a node's type, and
+/// such a variable is not seeded: `𝑣 ▷ const` of it ends the prefix.
 ///
 /// An eligible prefix ends at an operation, a product or a variant. See
 /// `src/ccl/design/optimization.md`, "Element-wise chains", for supported forms and conversion
@@ -573,11 +593,19 @@ pub fn fuse_prefix(
     chain: &[Expr],
     input: &Extent,
     extent_of: &dyn Fn(&Type) -> Option<Extent>,
+    outside: &[(Name, Value)],
 ) -> Option<Fused> {
     if !is_plain(input) {
         return None;
     }
     let mut parser = Parser::new(extent_of);
+    for (name, value) in outside {
+        if let Some(constant) =
+            value_extent(value).and_then(|extent| Parser::constant(value.clone(), extent))
+        {
+            parser.lets.push((name.clone(), constant));
+        }
+    }
     let mut cur = Val::Read(Vec::new(), input.clone());
     // The chosen prefix: how many elements it consumes, how many instructions it holds before
     // its output reads the fields of a product, and the value it ends at.

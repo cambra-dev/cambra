@@ -2233,3 +2233,57 @@ fn an_element_wise_filter_predicate_runs_inside_the_filter(
 fn a_fused_filter_predicate_keeps_the_passing_values(#[case] code: &str, #[case] expected: &str) {
     check_sink(code, expected);
 }
+
+/// A variable bound to a literal outside the chain reads as that literal's constant, so the
+/// chain compiles as it does with the literal written in place.
+#[rstest]
+#[case::filter(
+    indoc! {r"
+        c = 3
+        [[x for x in g if x > c] for g in groupby(source1(), \x -> x // 2)]
+    "},
+    "[[x for x in g if x > 3] for g in groupby(source1(), \\x -> x // 2)]"
+)]
+#[case::map(
+    indoc! {r"
+        c = 10
+        [x * c + 1 for x in source1()]
+    "},
+    "[x * 10 + 1 for x in source1()]"
+)]
+fn a_literal_bound_outside_a_chain_fuses_as_the_literal(#[case] bound: &str, #[case] inline: &str) {
+    assert_eq!(
+        operator_kinds_over_source1(bound),
+        operator_kinds_over_source1(inline)
+    );
+}
+
+/// The values a chain reading a literal bound outside it computes, and a filter whose predicate
+/// is a `Bool` bound outside it, which keeps every entry or none.
+#[rstest]
+#[case::filter(
+    indoc! {r"
+        out = test_sink()
+        c = 2
+        out << [[x for x in g if x > c] for g in groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)]
+    "},
+    "[(): [[], [2: 3], [3: 4, 4: 5], [5: 6]]]"
+)]
+#[case::keep_none(
+    indoc! {r"
+        lim = 15
+        t := 0
+        ch: Feed(_)
+        for i in [1, 2]:
+            t += i
+            for q in [10, 20]:
+                if not (lim > 1):
+                    ch << q + t
+        out = test_sink()
+        out << sum(ch)
+    "},
+    "[(): 0]"
+)]
+fn a_literal_bound_outside_a_chain_computes_its_values(#[case] code: &str, #[case] expected: &str) {
+    check_sink(code, expected);
+}

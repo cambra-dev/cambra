@@ -866,6 +866,9 @@ pub(crate) struct LetBinding {
     /// iterations opened since, stands under a comprehension's map, a `strength_over` or a
     /// `curry_over`, and is lifted over the keys beneath each row ([`lift_into_level`]).
     pub(crate) level: Option<CurryLevel>,
+    /// The value of a binding to a closed value compiled with no input, such as `c = 3`, which an
+    /// element-wise chain reads as a constant (`fusable_prefix`). `None` for any other binding.
+    pub(crate) literal: Option<Value>,
 }
 
 /// RAII scope guard for [`OpConversionContext`].
@@ -1217,6 +1220,9 @@ records one and the only site a `Transact` reaches"
             BindingKind::Free
         };
         let node = bound_expr.node_id();
+        let literal = (kind == BindingKind::Free)
+            .then(|| expr_to_value(bound_expr).ok())
+            .flatten();
         self.reuse.bound += 1;
         let correspondent = (kind == BindingKind::Free && self.reads_only_kept(bound_expr))
             .then(|| self.correspondent(bound_expr))
@@ -1244,6 +1250,7 @@ records one and the only site a `Transact` reaches"
                     depth,
                     narrowed: self.narrowed,
                     level: self.level,
+                    literal,
                 },
             );
             return Ok(());
@@ -1279,6 +1286,7 @@ records one and the only site a `Transact` reaches"
                 depth,
                 narrowed: self.narrowed,
                 level: self.level,
+                literal,
             },
         );
         Ok(())
@@ -2638,8 +2646,9 @@ fn convert_impl_inner(
                 TypedExprNode::Compose(elems) => elems.as_slice(),
                 _ => std::slice::from_ref(&**argument),
             };
-            if let Some(fused) = fusable_prefix(steps, upstream.tiling(), ctx)
-                .filter(|fused| fused.consumed == steps.len())
+            if let Some(fused) =
+                fusable_prefix(steps, upstream.tiling(), ctx, &outside_literals(steps, ctx))
+                    .filter(|fused| fused.consumed == steps.len())
             {
                 assert!(
                     matches!(fused.codomain, Extent::Base(BaseType::Bool)),
@@ -2651,6 +2660,19 @@ fn convert_impl_inner(
                     fused.program,
                     masked,
                 )));
+            }
+            // A predicate that is one closed `Bool`, a literal or a variable bound to one, keeps
+            // every entry or none.
+            match closed_predicate(steps, ctx) {
+                Some(true) => return Ok(upstream),
+                Some(false) => {
+                    return Ok(Arc::new(Filter::over_values(
+                        upstream,
+                        ScalarProgram::constant(Value::Bool(false)),
+                        masked,
+                    )));
+                }
+                None => {}
             }
             // A predicate that reads a `Bool` from the element computes nothing, so it has no
             // program: the column is the mask.
@@ -4294,6 +4316,7 @@ fn build_commit_store(
                 depth: scope.iterations.len(),
                 narrowed: scope.narrowed,
                 level: scope.level,
+                literal: None,
             };
             scope.scopes.bind(fed.name.clone(), binding);
         }
@@ -6034,12 +6057,14 @@ fn convert_chain(
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let mut result = input;
     let mut rest = chain;
+    // Read once for the whole chain: every prefix tried reads a subset of its variables.
+    let outside = outside_literals(chain, ctx);
     // The steps after one that narrows the keys see a subset of the chain's input.
     let mut narrowed_here = 0;
     while let [elem, after @ ..] = rest {
         if let Some(fused) = result
             .as_deref()
-            .and_then(|input| fusable_prefix(rest, input.tiling(), ctx))
+            .and_then(|input| fusable_prefix(rest, input.tiling(), ctx, &outside))
         {
             let input = result.take().expect("fusable_prefix read an input");
             // The map replaces the chain up to its last element, whose result it
@@ -6077,6 +6102,25 @@ fn convert_chain(
     Ok(result.expect("a chain with no input has an element"))
 }
 
+/// The variables `chain` reads that are bound outside it to a closed value, with their values
+/// ([`LetBinding::literal`]): what [`fusable_prefix`] reads as constants.
+fn outside_literals(chain: &[Expr], ctx: &OpConversionContext) -> Vec<(Name, Value)> {
+    let reads = crate::ccl::free_names::Reads {
+        types: false,
+        writes: false,
+    };
+    chain
+        .iter()
+        .flat_map(|e| crate::ccl::free_names::names(e, reads))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|name| {
+            let value = ctx.lookup(&name)?.literal.clone()?;
+            Some((name, value))
+        })
+        .collect()
+}
+
 /// The pointwise prefix of `chain` that fuses into one [`ScalarProgram`] map over `input`, when
 /// `input` holds a column of values at the level `ctx` converts at.
 ///
@@ -6086,14 +6130,40 @@ fn fusable_prefix(
     chain: &[Expr],
     input: &Tiling,
     ctx: &OpConversionContext,
+    outside: &[(Name, Value)],
 ) -> Option<scalar_expr::Fused> {
     let level = ctx.level();
     if matches!(input, Tiling::Record(_)) || input.values_at(level).holds_a_level() {
         return None;
     }
-    scalar_expr::fuse_prefix(chain, &value_extent_at(input, level), &|ty| {
-        ctx.extent_of(ty).ok()
-    })
+    scalar_expr::fuse_prefix(
+        chain,
+        &value_extent_at(input, level),
+        &|ty| ctx.extent_of(ty).ok(),
+        outside,
+    )
+}
+
+/// The `Bool` a predicate of one step `𝑐 ▷ const` answers at every row, where `𝑐` is a literal or
+/// a variable bound to one (`LetBinding::literal`).
+fn closed_predicate(steps: &[Expr], ctx: &OpConversionContext) -> Option<bool> {
+    let [step] = steps else { return None };
+    let TypedExprNode::Apply { argument, function } = &step.node else {
+        return None;
+    };
+    if as_builtin(function) != Some(Builtin::Const) {
+        return None;
+    }
+    let value = expr_to_value(argument)
+        .ok()
+        .or_else(|| match &argument.node {
+            TypedExprNode::Var(name) => ctx.lookup(name)?.literal.clone(),
+            _ => None,
+        })?;
+    match value {
+        Value::Bool(answer) => Some(answer),
+        _ => None,
+    }
 }
 
 /// The path to the `Bool` that `steps` read from each element of `input`'s column at the level
