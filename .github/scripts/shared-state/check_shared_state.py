@@ -245,6 +245,8 @@ EXPECTED_EXCEPTIONS = [
     ("src/interpreter/durability/committer.rs", "cell of `Option<Vec<u64>>`"),
     # The committer's queue, which every write and the commit thread reach; no operator reads it.
     ("src/interpreter/durability/committer.rs", "cell of `Queue`"),
+    # The storage's open record files, which every commit thread reaches; no operator reads it.
+    ("src/interpreter/durability/redb_storage.rs", "cell of `HashMap<CheckpointFile, Arc<RedbFile>>`"),
     # The gate's own record, which a release and the run's forward reach on any worker thread; no
     # operator reads it.
     ("src/interpreter/durability/gate.rs", "cell of `GateState`"),
