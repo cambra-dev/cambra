@@ -21,7 +21,7 @@ use crate::view::View;
 pub(super) const BLOCK_ROWS: usize = 1024;
 
 /// The column of `input` that `path` reads.
-fn field<'i>(input: &'i Tile, path: &[SmolStr]) -> &'i Tile {
+pub(crate) fn field<'i>(input: &'i Tile, path: &[SmolStr]) -> &'i Tile {
     path.iter().fold(input, |tile, name| {
         let Tile::Record { fields, absent } = tile else {
             panic!("a field projection requires a record")
