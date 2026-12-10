@@ -220,6 +220,17 @@ EXPECTED_EXCEPTIONS = [
     # `&self` traversal that would let the publisher collect per-producer buffers instead; what
     # crosses it is a rendered row, never a tile passed between operators.
     ("src/interpreter/value_probe.rs", "cell of `Option<ProbeTable>`"),
+    # The run's uncovered tokens, which an operation's begin, a commit and a gate's pass reach on
+    # any thread; no operator reads it.
+    ("src/interpreter/durability/committer.rs", "cell of `HashSet<u64>`"),
+    # The tokens waiting on a batch, which an operation's end adds to and the commit takes; no
+    # operator reads it.
+    ("src/interpreter/durability/committer.rs", "cell of `Option<Vec<u64>>`"),
+    # The committer's queue, which every write and the commit thread reach; no operator reads it.
+    ("src/interpreter/durability/committer.rs", "cell of `Queue`"),
+    # The gate's own record, which a release and the run's forward reach on any worker thread; no
+    # operator reads it.
+    ("src/interpreter/durability/gate.rs", "cell of `GateState`"),
 ]
 
 # Inner types that are legitimate by construction. Matched against the inner
