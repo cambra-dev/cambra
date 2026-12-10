@@ -2318,7 +2318,7 @@ fn convert_impl_inner(
             if as_builtin(function) == Some(Builtin::Const) =>
         {
             let input = expect_input(input, "const")?;
-            let const_op = convert_impl(argument, None, ctx)?;
+            let const_op = const_operand(argument, ctx)?;
             Ok(Arc::new(MapResultToConst::new_at(
                 input,
                 const_op,
@@ -2379,7 +2379,7 @@ fn convert_impl_inner(
                         && let Some(const_idx) = consts.iter().position(|c| c.is_some())
                         && !is_leaf_zip_arm(&elts[1 - const_idx], ctx)
                     {
-                        let const_arm = convert_impl(consts[const_idx].unwrap(), None, ctx)?;
+                        let const_arm = const_operand(consts[const_idx].unwrap(), ctx)?;
                         let mode = if const_idx == 0 {
                             MapResultToConstMode::ZipLeft
                         } else {
@@ -3343,18 +3343,7 @@ fn convert_impl_inner(
 
         // List literal: materialise as Function(UIntRange(n), T).
         TypedExprNode::List(elts) => {
-            // The element extent comes from the list's own type — see
-            // `compile_list_fn` for why a value cannot supply it.
-            let elt_extent = match ctx.extent_of(&expr.ty)? {
-                Extent::Function { codomain, .. } => *codomain,
-                other => {
-                    return Err(ConversionError::TypeError(format!(
-                        "a list literal's type is a function from its index set to its \
-                         element type, got extent {other}"
-                    )));
-                }
-            };
-            let fn_const = compile_list_fn(elts, elt_extent)?;
+            let fn_const = Arc::new(compile_list_fn(elts, &expr.ty, ctx)?);
             let index_stream = input.ok_or_else(|| {
                 ConversionError::Unsupported(
                     "list literal reached op-conversion without an input — planning \
@@ -3613,10 +3602,16 @@ fn expect_no_input(
 /// chain of aggregates collapse one level each.
 fn compile_list_fn(
     elts: &[Expr],
-    elt_extent: Extent,
-) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    ty: &Type,
+    ctx: &mut OpConversionContext,
+) -> Result<Constant, ConversionError> {
+    let Extent::Function { codomain, .. } = ctx.extent_of(ty)? else {
+        return Err(ConversionError::TypeError(format!(
+            "a list literal's type is a function from its index set to its element type, got {ty}"
+        )));
+    };
     let elts: Vec<&Expr> = elts.iter().collect();
-    let (values, values_tiling) = list_levels(&elts, &elt_extent)?;
+    let (values, values_tiling) = list_levels(&elts, &codomain)?;
     let domain = Extent::uint_range(uint_of_row(elts.len()));
     let tiling = Tiling::data_function(domain.clone(), values_tiling);
     let tile = Tile::data_function(
@@ -3630,7 +3625,7 @@ fn compile_list_fn(
         tile.check_from(&tiling),
         "a list literal's tile is its tiling's: {tile:?} vs {tiling}"
     );
-    Ok(Arc::new(Constant::collection(tile, tiling)))
+    Ok(Constant::collection(tile, tiling))
 }
 
 /// `expr` with a `box` around it removed. `box` has no runtime content: at the element
@@ -5389,11 +5384,27 @@ fn build_nested_induction_store(
     // drive's progress, which is what keeps a `Memo` off an iteration source.
     let enclosing_fan = Arc::new(FanOut::new(Arc::new(Memo::new(enclosing_input))));
 
-    // `ᴘ ⇒ (Pos ⥤ item)` against the enclosing positions: one inner collection per row. Both
-    // source shapes planning emits converge here — a `curry_over` for an inner source the
-    // enclosing position does not name, and a bare projection where the row *is* the
-    // collection — so neither is matched for.
-    let source_nested = convert_impl(&w.source, Some(enclosing_fan.slot()), ctx)?;
+    // The driver reads a collection per row even when every row shares one. The
+    // body can pair directly with the shared keys in that case.
+    let (source_nested, shared_keys): (Arc<dyn TileOperator>, _) =
+        if let TypedExprNode::Apply { argument, function } = &w.source.node
+            && as_builtin(function) == Some(Builtin::Const)
+        {
+            let collection = const_operand(argument, ctx)?;
+            let shared = Arc::new(FanOut::new(collection));
+            let nested = MapResultToConst::new_at(
+                enclosing_fan.slot(),
+                shared.slot(),
+                MapResultToConstMode::Replace,
+                ctx.level(),
+            );
+            (Arc::new(nested), Some(shared.slot()))
+        } else {
+            (
+                convert_impl(&w.source, Some(enclosing_fan.slot()), ctx)?,
+                None,
+            )
+        };
     // The two levels this `Transact` recurs over, and the levels above it that it leaves
     // standing, so a `Transact` inside a deeper nest pairs the loop it belongs to rather than
     // the outermost one. The standing levels are the ones the enclosing context already
@@ -5409,17 +5420,17 @@ fn build_nested_induction_store(
         )));
     };
     let source_fan = Arc::new(FanOut::new(Arc::new(Memo::new(source_nested))));
-    // The body takes `(ᴘ, Pos)`, so each row's parameter is paired with the keys of **its
-    // own** collection ([`Product::per_row_at`]).
-    // The `Transact`'s rows stand beneath the levels left standing, and the pairing adds the
-    // level beneath them: where the program puts this loop, not what the operands' tilings
-    // happen to hold.
     let paired = CurryLevel::new(standing.len() + 1);
+    let (inner_keys, side) = match shared_keys {
+        Some(keys) => (keys, InnerSide::Broadcast),
+        None => (source_fan.slot(), InnerSide::PerRow),
+    };
     let pairs = Arc::new(Uncurry::new_at(
-        Arc::new(Product::per_row_at(
+        Arc::new(Product::keys_at(
             enclosing_fan.slot(),
-            source_fan.slot(),
+            inner_keys,
             paired,
+            side,
         )),
         CurryLevel::new(standing.len()),
     ));
@@ -5848,6 +5859,21 @@ fn selects_a_tile(tiling: &Tiling, name: &str) -> bool {
     }
 }
 
+/// A list under `const` is the index-to-value collection itself. As a morphism in
+/// a chain, the same literal looks up the indices its input supplies.
+fn const_operand(
+    expr: &Expr,
+    ctx: &mut OpConversionContext,
+) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    if let TypedExprNode::List(elements) = &expr.node {
+        let _scope = crate::ccl::provenance::converting(expr.node_id());
+        return Ok(Arc::new(
+            compile_list_fn(elements, &expr.ty, ctx)?.into_key_source(),
+        ));
+    }
+    convert_impl(expr, None, ctx)
+}
+
 /// A strength pairs the input or its selected part with the source's values at `depth`.
 /// A leading `const` makes the source independent of the row. A per-row source shares
 /// the row input through a fan-out.
@@ -5867,7 +5893,7 @@ fn strength_over_at(
         && let TypedExprNode::Apply { argument, function } = &head.node
         && as_builtin(function) == Some(Builtin::Const)
     {
-        let collection = convert_impl(argument, None, ctx)?;
+        let collection = const_operand(argument, ctx)?;
         // The tail acts on the shared value as a whole. Its first map enters that
         // collection at level one.
         let enclosing = ctx.level.replace(CurryLevel::OUTERMOST);
