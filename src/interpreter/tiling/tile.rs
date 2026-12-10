@@ -9305,13 +9305,27 @@ mod tests {
         assert!(is_complete(&tile, 1), "1's arm holds a scalar: {tile:?}");
     }
 
-    /// An accumulator is complete once terminal, at the outermost level and beneath a key.
+    /// An accumulator is complete once terminal, at the outermost level and beneath a key. Both
+    /// cases hold the sums in a record field, where an accumulator under keys can still fold. An
+    /// aggregation that is a collection's own codomain is terminal at every key
+    /// (`Tile::whole_at_every_key`).
     #[test]
     fn a_running_sum_is_not_complete() {
-        let sums = |terminal: Vec<bool>| Tile::Aggregation {
-            kind: AggregateKind::Sum,
-            accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![1; terminal.len()]))),
-            terminal,
+        let sums = |terminal: Vec<bool>| {
+            Tile::record(
+                [(
+                    "s".into(),
+                    Tile::Aggregation {
+                        kind: AggregateKind::Sum,
+                        accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![
+                            1;
+                            terminal.len()
+                        ]))),
+                        terminal,
+                    },
+                )]
+                .into(),
+            )
         };
         let outermost = Tile::data_function(
             Tile::from_uints(vec![0, 1]),
