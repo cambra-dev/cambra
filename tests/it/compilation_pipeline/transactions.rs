@@ -3450,6 +3450,46 @@ fn a_write_in_a_later_conditions_call_is_refused() {
     assert!(errors.contains("elif take(q) > 0"), "{errors}");
 }
 
+/// A `for` in a `with begin():` block is refused, so a writer's body holds no nested loop: a
+/// recovered attempt names no position to ask one whether it decided the attempt's row
+/// (`Body::deliver_again`).
+#[test]
+fn a_loop_in_a_block_is_refused() {
+    check_compile_error(
+        indoc! {"
+            pool: Mut(Int, Txn) := 100
+            for x in [1, 2, 3]:
+                with begin():
+                    for y in [1, 2]:
+                        pool := pool - x * y
+            await_final(pool)
+        "},
+        "a `with begin():` block supports mutable writes",
+    );
+}
+
+/// A loop in a function a `with begin():` block calls is refused too: its mutable write is one the
+/// block reaches through a call and cannot order among its own, so no call puts a nested loop in a
+/// writer's body.
+#[test]
+fn a_loop_in_a_function_a_block_calls_is_refused() {
+    check_compile_error(
+        indoc! {"
+            pool: Mut(Int, Txn) := 100
+            def cost(n: Int) => Int:
+                total := 0
+                for y in [1, 2]:
+                    total += n * y
+                total
+            for x in [1, 2, 3]:
+                with begin():
+                    pool := pool - cost(x)
+            await_final(pool)
+        "},
+        "reached through a call in a `with begin():` block",
+    );
+}
+
 /// A block whose only call does nothing does nothing, which the block reports, once.
 #[test]
 fn a_block_calling_only_what_does_nothing_is_refused() {
