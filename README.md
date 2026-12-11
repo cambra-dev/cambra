@@ -102,10 +102,10 @@ Requires:
 
 The type checker decides refinement subtyping queries with [Z3](https://github.com/Z3Prover/z3),
 linked into the compiler. Running the compiler needs no external solver. The `z3-sys` crate builds
-Z3 from its bundled source with cmake on the first build of each Cargo profile. That adds about 4.5
-minutes to the build on an Apple M5 Pro and about 23 minutes on GitHub's 4-core `ubuntu-latest`
-runner. Cargo builds Z3 again after `cargo clean`, a Rust toolchain change, or a change to the
-profile settings Z3 builds with.
+Z3 from its bundled source with cmake on the first build of each Cargo profile in a target
+directory. That adds about 4.5 minutes to the build on an Apple M5 Pro and about 23 minutes on
+GitHub's 4-core `ubuntu-latest` runner. Cargo builds Z3 again after `cargo clean`, a Rust
+toolchain change, or a change to the profile settings Z3 builds with.
 
 On macOS, install the Xcode command-line tools for the compiler and cmake from Homebrew:
 
@@ -122,6 +122,22 @@ sudo apt install cmake g++
 
 Older releases package a cmake older than 3.26; install a newer one from
 [Kitware's APT repository](https://apt.kitware.com/) or with `pip install cmake`.
+
+Each clone or worktree of the repository has its own target directory, so each builds Z3 again.
+[ccache](https://ccache.dev/) shares the compiled objects between them. Install it
+(`brew install ccache`, or `sudo apt install ccache`) and add to `~/.cargo/config.toml`:
+
+```toml
+[env]
+CMAKE_C_COMPILER_LAUNCHER = "ccache"
+CMAKE_CXX_COMPILER_LAUNCHER = "ccache"
+# A directory that holds your clones and worktrees. Cargo does not expand `~`.
+CCACHE_BASEDIR = "/Users/you"
+```
+
+`z3-src` passes the launchers to cmake. ccache rewrites the absolute paths under `CCACHE_BASEDIR`
+relative to the build directory, so clones and worktrees at the same depth below it share their
+objects, and Z3 then builds in seconds.
 
 ```bash
 cargo build          # build

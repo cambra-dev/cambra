@@ -5,3 +5,9 @@
 # changes; `cargo clean -p z3-sys` rebuilds it.
 [env]
 MACOSX_DEPLOYMENT_TARGET = "13.3"
+
+# `cargo it <name>` runs the tests matching `<name>` in `cambra`'s library test build: its unit
+# tests and `tests/it/`. `--test cli` makes the run build the `cambra` executable that the suite's
+# command-line tests spawn (`tests/it/cli.rs`), which `--lib` alone does not.
+[alias]
+it = "test -p cambra --lib --test cli"
