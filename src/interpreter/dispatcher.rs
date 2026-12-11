@@ -2400,6 +2400,7 @@ pub(crate) fn in_a_run<R>(run: impl FnOnce() -> R) -> R {
 }
 
 /// Whether this thread is inside a compiled program's dispatched run ([`in_a_run`]).
+#[cfg(any(test, feature = "test-helpers"))]
 pub(crate) fn is_in_a_run() -> bool {
     IN_A_RUN.with(Cell::get)
 }

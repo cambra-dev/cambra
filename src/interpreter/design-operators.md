@@ -996,8 +996,9 @@ In debug builds, `TileProducer::get` compares consecutive outputs through
 Each check reads a level's statement through
 [Keys that follow the level beneath](#keys-that-follow-the-level-beneath).
 
-A violation panics with the producer tree. Store checks cover both semantic reads at decided
-positions and the component collections: seeds, frontiers, changelogs and decided positions.
+A violation panics with the producer tree. The diagnostic ends a branch at a producer whose
+lock is unavailable. Store checks cover both semantic reads at decided positions and the
+component collections: seeds, frontiers, changelogs and decided positions.
 Frontiers must not move backward. Store release guards name sequencing positions.
 
 For output assembled from multiple inputs, completeness requires all contributing inputs to

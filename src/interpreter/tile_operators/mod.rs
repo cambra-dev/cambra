@@ -2402,15 +2402,13 @@ pub trait TileProducer: Send + Sync {
                     completeness_violation(&self.name(), &last, &now, &withheld)
                 };
                 if let Some(violation) = violation {
-                    // Inspecting a feedback edge can reacquire the driver's lock while it
-                    // is reading this input. The violation already identifies the producer.
-                    if crate::interpreter::dispatcher::is_in_a_run() {
-                        panic!("{violation}");
-                    }
+                    drop(history);
+                    let options = VizOptions::default();
+                    let mut walk = Inspection::diagnostic(&options);
                     panic!(
                         "{violation}\nin the producer tree:\n{}",
                         crate::pretty_tree::render_with_max_depth(
-                            &self.inspect(&VizOptions::default()),
+                            &self.inspect_in(&mut walk),
                             Some(6)
                         )
                     );
@@ -2546,8 +2544,12 @@ pub trait TileProducer: Send + Sync {
 
     /// Build this subtree using the current inspection's shared-input history.
     fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
-        let node = InspectNode::new(self.name()).with_tiling(self.tiling().to_string());
-        let node = match self.state_info().values {
+        let node = walk.producer_node(self);
+        let node = match if walk.diagnostic {
+            0
+        } else {
+            self.state_info().values
+        } {
             0 => node,
             held => node.with_held_values(held),
         };
@@ -2558,6 +2560,13 @@ pub trait TileProducer: Send + Sync {
     /// [`add_inspect_children`](Self::add_inspect_children) lists by default. A producer with
     /// no input visits nothing.
     fn visit_input_producers(&self, _visit: &mut dyn FnMut(&str, &dyn TileProducer)) {}
+
+    /// Visit inputs without waiting for producer state. Return false if that state is busy.
+    /// The default visits the normal inputs. Override it when that visit can wait for a lock.
+    fn visit_diagnostic_inputs(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) -> bool {
+        self.visit_input_producers(visit);
+        true
+    }
 
     /// Walk subscribed inputs for execution. A cyclic fan-out stops at its recurrence
     /// edge and waits for access to an ordinary input.
@@ -2632,12 +2641,39 @@ pub trait TileProducer: Send + Sync {
     /// [`visit_input_producers`](Self::visit_input_producers) visits, under its role.
     fn add_inspect_children(&self, node: InspectNode, walk: &mut Inspection<'_>) -> InspectNode {
         let mut children = Vec::new();
-        self.visit_input_producers(&mut |role, input| {
+        let diagnostic = walk.diagnostic;
+        let mut visit = |role: &str, input: &dyn TileProducer| {
             children.push((role.to_string(), input.inspect_in(walk)));
-        });
+        };
+        if diagnostic {
+            if !self.visit_diagnostic_inputs(&mut visit) {
+                return node.annotate("busy");
+            }
+        } else {
+            self.visit_input_producers(&mut visit);
+        }
         children
             .into_iter()
             .fold(node, |node, (role, child)| node.child(role, child))
+    }
+}
+
+fn inspection_read<'a, T: ?Sized>(
+    lock: &'a RwLock<T>,
+    walk: &Inspection<'_>,
+) -> Result<std::sync::RwLockReadGuard<'a, T>, ()> {
+    if walk.diagnostic {
+        try_unpoison(lock.try_read())
+    } else {
+        Ok(lock.read().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+pub(crate) fn try_unpoison<T>(result: std::sync::TryLockResult<T>) -> Result<T, ()> {
+    match result {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => Err(()),
     }
 }
 

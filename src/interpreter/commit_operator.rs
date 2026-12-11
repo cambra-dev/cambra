@@ -63,7 +63,7 @@ use crate::interpreter::{
     tile_operators::{
         Breaker, BreakingProducer, Cycle, CycleSlot, Memo, ProducerBase, TileOperator,
         TileProducer, guard_minus, materialize_collections, materialized_row,
-        subscribe_forwarding_keeping_keys,
+        subscribe_forwarding_keeping_keys, try_unpoison,
     },
     tuple_field, uint_of_row,
 };
@@ -2590,6 +2590,14 @@ impl TileProducer for CommitProducer {
         self.visit_inputs_in_state(&state, visit);
     }
 
+    fn visit_diagnostic_inputs(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) -> bool {
+        let Ok(state) = try_unpoison(self.state.try_lock()) else {
+            return false;
+        };
+        self.visit_inputs_in_state(&state, visit);
+        true
+    }
+
     fn state_info(&self) -> ProducerStateInfo {
         let mut state_guard = self
             .state
@@ -3796,6 +3804,14 @@ impl TileProducer for InductionStoreProducer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.visit_inputs_in_state(&state, visit);
+    }
+
+    fn visit_diagnostic_inputs(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) -> bool {
+        let Ok(state) = try_unpoison(self.state.try_lock()) else {
+            return false;
+        };
+        self.visit_inputs_in_state(&state, visit);
+        true
     }
 
     fn state_info(&self) -> ProducerStateInfo {
@@ -5916,16 +5932,12 @@ impl InductionDriverProducer {
     }
 }
 
-impl TileProducer for InductionDriverProducer {
-    impl_producer_base!();
-
-    fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
+impl InductionDriverProducer {
+    fn visit_inputs_in_state(
+        &self,
+        state: &InductionDriverState,
+        visit: &mut dyn FnMut(&str, &dyn TileProducer),
+    ) {
         visit("store", &*state.store_producer);
         visit("source", &*state.source_producer);
         if let Some(nested) = &state.nested {
@@ -5934,6 +5946,26 @@ impl TileProducer for InductionDriverProducer {
         for seed in &state.seeds {
             visit("seed", &**seed);
         }
+    }
+}
+
+impl TileProducer for InductionDriverProducer {
+    impl_producer_base!();
+
+    fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
+        let state_guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.visit_inputs_in_state(&state_guard, visit);
+    }
+
+    fn visit_diagnostic_inputs(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) -> bool {
+        let Ok(state) = try_unpoison(self.state.try_lock()) else {
+            return false;
+        };
+        self.visit_inputs_in_state(&state, visit);
+        true
     }
 
     /// The drive reads its source again at its next step; it reads its other inputs at every one.
@@ -6910,6 +6942,17 @@ impl TransactDriverProducer {
     }
 }
 
+impl TransactDriverProducer {
+    fn visit_inputs_in_state(
+        &self,
+        state: &TransactionDriverState,
+        visit: &mut dyn FnMut(&str, &dyn TileProducer),
+    ) {
+        visit("store", &*state.store_producer);
+        visit("source", &*state.source_producer);
+    }
+}
+
 impl TileProducer for TransactDriverProducer {
     impl_producer_base!();
 
@@ -6926,14 +6969,19 @@ impl TileProducer for TransactDriverProducer {
     }
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
-        let mut state_guard = self
+        let state_guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
+        self.visit_inputs_in_state(&state_guard, visit);
+    }
 
-        visit("store", &*state.store_producer);
-        visit("source", &*state.source_producer);
+    fn visit_diagnostic_inputs(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) -> bool {
+        let Ok(state) = try_unpoison(self.state.try_lock()) else {
+            return false;
+        };
+        self.visit_inputs_in_state(&state, visit);
+        true
     }
 
     /// The drive reads its source again at its next pull; it reads its store at every one.
@@ -8059,6 +8107,18 @@ impl TransactWriterProducer {
     }
 }
 
+impl TransactWriterProducer {
+    fn visit_inputs_in_state(
+        &self,
+        state: &TransactionWriterState,
+        visit: &mut dyn FnMut(&str, &dyn TileProducer),
+    ) {
+        visit("store", &*state.store_producer);
+        visit("body", &*state.body_producer);
+        visit("driver", &*state.driver_producer);
+    }
+}
+
 impl TileProducer for TransactWriterProducer {
     impl_producer_base!();
 
@@ -8067,15 +8127,19 @@ impl TileProducer for TransactWriterProducer {
     }
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
-        let mut state_guard = self
+        let state_guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
+        self.visit_inputs_in_state(&state_guard, visit);
+    }
 
-        visit("store", &*state.store_producer);
-        visit("body", &*state.body_producer);
-        visit("driver", &*state.driver_producer);
+    fn visit_diagnostic_inputs(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) -> bool {
+        let Ok(state) = try_unpoison(self.state.try_lock()) else {
+            return false;
+        };
+        self.visit_inputs_in_state(&state, visit);
+        true
     }
 
     fn state_info(&self) -> ProducerStateInfo {
@@ -8462,6 +8526,73 @@ mod tests {
                     "a finished run leaves no seed entry assigned to an old pipeline"
                 );
             }
+        }
+
+        #[cfg(debug_assertions)]
+        #[rstest_log::rstest]
+        #[timeout(std::time::Duration::from_secs(10))]
+        fn completeness_diagnostic_crosses_an_induction_feedback_edge() {
+            use crate::interpreter::tile_operators::test_helpers::drive_of;
+            use std::panic::{AssertUnwindSafe, catch_unwind};
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            struct ChangingAnswer {
+                base: ProducerBase,
+                input: crate::interpreter::dispatcher::BreakerHandle,
+                answered: AtomicBool,
+            }
+
+            impl TileProducer for ChangingAnswer {
+                impl_producer_base!();
+
+                fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
+                    visit("input", &*self.input);
+                }
+
+                fn get_impl(&self, _: TileGuard) -> Tile {
+                    let value = i64::from(self.answered.swap(true, Ordering::Relaxed)) + 1;
+                    Tile::Scalar(ColumnValue::Ints(vec![value]))
+                }
+
+                fn release_impl(&self, _: TileGuard) {}
+            }
+
+            let fixture = Fixture::new();
+            let store = fixture.store.read();
+            let drive = drive_of(&**store);
+            let store = store.as_induction_store().expect("an induction store");
+            let _state = store.state.lock().unwrap();
+            let _feed = fixture.feed.write().unwrap();
+            let tiling = Tiling::cells(Extent::Base(BaseType::Int));
+            let producer = ChangingAnswer {
+                base: ProducerBase::unowned(ChangingAnswer::alloc_id(), &tiling),
+                input: drive,
+                answered: AtomicBool::new(false),
+            };
+
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                crate::interpreter::dispatcher::in_a_run(|| {
+                    producer.get(tiling.universal_guard());
+                    producer.get(tiling.universal_guard());
+                });
+            }))
+            .expect_err("the second pull changes a complete value");
+            let message = panic.downcast_ref::<String>().expect("a panic message");
+            assert!(message.contains("in the producer tree:"), "{message}");
+            assert!(message.contains("InductionDriver"), "{message}");
+            assert!(
+                message
+                    .lines()
+                    .any(|line| line.contains("InductionStore") && line.contains("busy")),
+                "{message}"
+            );
+            assert!(
+                message
+                    .lines()
+                    .any(|line| line.contains("MapResultWithSource") && line.contains("busy")),
+                "{message}"
+            );
+            assert!(message.contains("source:"), "{message}");
         }
 
         fn progress(store: &StoreCell) -> (Tile, TileGuard) {
