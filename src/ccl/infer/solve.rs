@@ -427,6 +427,10 @@ struct SpecializeFrame {
     /// definition's own type, so that each use is typed at an instance of the
     /// annotation ([`specialize_use`] pins a clone to it one way).
     bound_at_annotation: bool,
+    /// The type the binding is bound at, where it is bound at its exact annotation: the
+    /// annotation's body over the binding's own parameters. [`specialize_use`] pins a
+    /// specialization's instance of it to the use's type both ways.
+    annotation: Option<Type>,
     /// The binding's own type parameters, those of the polymorphic type annotating
     /// it: what a specialization's obligation copies stop assuming
     /// ([`TraitObligation::reset_for_specialization`](crate::ccl::infer::solver::traits::TraitObligation::reset_for_specialization)).
@@ -4593,10 +4597,23 @@ pub(super) fn specialize_use(
     // `x.unwrap_or(2)` with `x = Option::some(1)` annotated `{Int where _ == 1}`, the
     // payload variable would acquire `Int@1` and refuse the argument `Int@2`, where
     // the solver proves the result is `1` and the payload joins to `Int`.
+    //
+    // The clone's instance of the annotation is pinned both ways instead. The use's type is an
+    // instance of the annotation, so the two are one instance, and the pin identifies the
+    // clone's copies of the binding's own parameters with the use's instantiation of them, as
+    // the two-way pin of a definition bound at its own type identifies its variables. Without
+    // it, a parameter that only the annotation names keeps nothing in the clone but its bound:
+    // `\g -> …` checked against `FullMap(K, V) => Int` puts the annotation's domain below `g`,
+    // and the argument reaches `g` without reaching `V`, whose values the clone then reads as
+    // the bound on them.
     let ScopeEntry::Generalized(frame) = &ctx.scope[frame_idx] else {
         unreachable!("lookup_generalized returns indices of Generalized entries only");
     };
     let one_way = frame.bound_at_annotation;
+    let annotation = frame
+        .annotation
+        .as_ref()
+        .map(|a| freshen_above(solver, cutoff, a, target, &mut fresh));
     let mut cache = ConstrainCache::new();
     let use_origin = Some(crate::ccl::infer_var::Origin::Node(use_expr.node_id()));
     cache.at(use_origin, use_origin);
@@ -4619,6 +4636,25 @@ pub(super) fn specialize_use(
                 &ResolvingScope(&ctx.binders),
             )
         }
+    })
+    .and_then(|()| {
+        let Some(instance) = &annotation else {
+            return Ok(());
+        };
+        constrain_subtype_in(
+            solver,
+            instance,
+            &use_expr.ty,
+            &mut cache,
+            &ResolvingScope(&ctx.binders),
+        )?;
+        constrain_subtype_in(
+            solver,
+            &use_expr.ty,
+            instance,
+            &mut cache,
+            &ResolvingScope(&ctx.binders),
+        )
     });
     // Each of the binding's own type parameters that has a bound is below it in the clone,
     // as at an instantiation (`src/ccl/design/type-parameters.md`, "Specialization").
@@ -5400,6 +5436,7 @@ pub(super) fn coalesce_generalized_let(
         })
         .collect();
     let bound_at_annotation = ctx.bound_at_annotation.contains(&binding.name);
+    let annotation = bound_at_annotation.then(|| binding.ty.clone());
     let telescope = ctx
         .definition_telescopes
         .get(&binding.name)
@@ -5418,6 +5455,7 @@ pub(super) fn coalesce_generalized_let(
             def: *bound_expr,
             cutoff: level,
             bound_at_annotation,
+            annotation,
             own_params,
             telescope,
             members,
