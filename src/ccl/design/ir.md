@@ -470,20 +470,25 @@ substituting its place into a named parameter. No `Borrow` reaches channelizatio
 
 ### The program's outputs are a trailing `Record`
 
-A program that binds a sink ends in a `Record` of the sink-bound names, appended by lowering at
-the tail of the root `Let*` chain so each output is in scope of the bindings above it. The node is
-an ordinary `Record`, the same one a program whose trailing expression is a record literal ends
-in.
+A program's outputs are its sinks. A program that binds a sink ends in a `Record` of the
+sink-bound names, appended by lowering at the tail of the root `Let*` chain so each output is in
+scope of the bindings above it. The node is an ordinary `Record`, the one a record literal lowers
+to.
 
-Lowering appends it as the body of an `ExprStmt` whose effect is the program's own trailing
-expression, and `channelize` collapses that `ExprStmt` to its body (`drop_expr_stmts`). A sink
-program's trailing expression is therefore dropped, and the `Record` is what sits at the tail.
-Which conversion entry point runs is read off the sink registry, the same fact lowering read when
-it decided to append a `Record` at all.
+The `cambra` executable compiles a program for its sinks (`ProgramOutput::Sinks`). Lowering reads
+the root as a module, a chain of statements ending in the unit, and the `Record` replaces that unit
+(`append_outputs_at_tail`). A program that binds no sink has no output and converts to no
+operator. Which conversion entry point runs is read off the sink registry, the same fact lowering
+read when it decided to append a `Record` at all.
+
+A test can compile a program for its value instead (`ProgramOutput::Value`, in test builds only),
+which is its root's last statement. A program that binds no sink then has that one output, `main`,
+and no `Record`. One that binds a sink takes the `Record` as the body of an `ExprStmt` whose
+effect is the last statement, and `channelize` collapses that `ExprStmt` to its body
+(`drop_expr_stmts`), so the value is dropped.
 
 An output is an iteration site by the rule a product's components follow
-(`planning::iterate`'s `mark_component_source`). A pure program has one output and no `Record`:
-its trailing expression is that output.
+(`planning::iterate`'s `mark_component_source`).
 
 ### `Transact` — the domain-parameterized recurrence carrier
 

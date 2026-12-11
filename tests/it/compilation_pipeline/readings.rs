@@ -125,10 +125,7 @@ fn a_reading_in_a_filter_reads_each_position(#[case] root: &str) {
 "})]
 fn a_reading_in_a_refinement_under_a_loop_is_refused(#[case] root: &str) {
     use cambra::ccl::context::{GlobalContext, compile_program};
-    use cambra::interpreter::Consumer;
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let Err(errors) = compile_program(&mut GlobalContext::default(), &with_random(root), consumer)
-    else {
+    let Err(errors) = compile_program(&mut GlobalContext::default(), &with_random(root)) else {
         panic!("a reading in a refinement under a loop compiled");
     };
     let rendered = format!("{errors:?}");

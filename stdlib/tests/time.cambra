@@ -1,14 +1,23 @@
 # A program that imports `std::time` and records a deadline and elapsed duration per input line.
 
 import std::time
+import std::io::stdout
+import std::string
 
 import std::io::stdin
 
+reported: Feed(String)
 started = time::now()
 deadlines: Mut(Map(String, time::Instant), Txn) := empty_map()
 elapsed: Mut(Map(String, time::Duration), Txn) := empty_map()
 
 for line in stdin::lines():
     with begin():
-        deadlines[line] := time::now() + time::minutes(30)
-        elapsed[line] := time::now() - started
+        deadline = time::now() + time::minutes(30)
+        duration = time::now() - started
+        deadlines[line] := deadline
+        elapsed[line] := duration
+        reported << line + ": " + string::from_int(deadline.extract()) + " " + string::from_int(duration.extract())
+
+for row in reported:
+    stdout::writeln(row)

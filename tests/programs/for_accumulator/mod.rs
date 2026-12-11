@@ -10,9 +10,9 @@
 //! asserts as a dense `post-inference → post-channelize` window — so a change
 //! to this program's shape re-targets that assertion.
 
-use super::common::expect_scalar;
+use super::common::expect_stdout;
 
 #[test]
 fn for_accumulator_sums_to_15() {
-    expect_scalar(include_str!("program.cambra"), "15");
+    expect_stdout("for_accumulator", &["15"]);
 }

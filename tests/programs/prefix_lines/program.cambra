@@ -1,1 +1,4 @@
-["> " + x for x in ["hello", "world"]]
+import std::io::stdout
+
+for line in ["> " + x for x in ["hello", "world"]]:
+    stdout::writeln(line)

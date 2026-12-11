@@ -22,51 +22,59 @@ folds:
 == tests/programs/arithmetic/program.cambra
 diagnostics:
 symbols:
-  variable x 1:1-1:10 (name 1:1-1:2)
-  variable y 2:1-2:10 (name 2:1-2:2)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
+  variable x 4:1-4:10 (name 4:1-4:2)
+  variable y 5:1-5:10 (name 5:1-5:2)
 folds:
 == tests/programs/defer_generators/program.cambra
 diagnostics:
 symbols:
-  function doubled 1:1-3:20 (name 1:5-1:12)
-  function squared 5:1-7:20 (name 5:5-5:12)
-  variable readings 9:1-9:24 (name 9:1-9:9)
-  variable totals 11:1-11:16 (name 11:1-11:7)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
+  function doubled 4:1-6:20 (name 4:5-4:12)
+  function squared 8:1-10:20 (name 8:5-8:12)
+  variable readings 12:1-12:24 (name 12:1-12:9)
+  variable totals 14:1-14:16 (name 14:1-14:7)
 folds:
-  1-3
-  2-3
-  5-7
-  6-7
-  13-14
+  4-6
+  5-6
+  8-10
+  9-10
+  16-17
 == tests/programs/defer_lift/program.cambra
 diagnostics:
 symbols:
-  function make_totals 1:1-5:10 (name 1:5-1:16)
-  variable readings 7:1-7:24 (name 7:1-7:9)
-  variable initial 8:1-8:32 (name 8:1-8:8)
-  variable totals 9:1-9:18 (name 9:1-9:7)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
+  function make_totals 4:1-8:10 (name 4:5-4:16)
+  variable readings 10:1-10:24 (name 10:1-10:9)
+  variable initial 11:1-11:32 (name 11:1-11:8)
+  variable totals 12:1-12:18 (name 12:1-12:7)
 folds:
-  1-5
-  11-12
+  4-8
+  14-15
 == tests/programs/discount_contract/program.cambra
 diagnostics:
-  10:12-10:17 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
-    10:5-10:22 while parsing statement
-    10:5-10:11 while parsing expression
-  11:12-11:20 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
-    11:5-11:25 while parsing statement
-    11:5-11:11 while parsing expression
-  12:12-12:20 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
-    12:5-12:29 while parsing statement
-    12:5-12:11 while parsing expression
-  14:12-14:13 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
-    14:5-14:18 while parsing statement
+  13:12-13:17 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
+    13:5-13:22 while parsing statement
+    13:5-13:11 while parsing expression
+  14:12-14:20 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
+    14:5-14:25 while parsing statement
     14:5-14:11 while parsing expression
+  15:12-15:20 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
+    15:5-15:29 while parsing statement
+    15:5-15:11 while parsing expression
+  17:12-17:13 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
+    17:5-17:18 while parsing statement
+    17:5-17:11 while parsing expression
 symbols:
-  function discounted 9:1-15:6 (name 9:5-9:15)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
+  function discounted 12:1-18:6 (name 12:5-12:15)
 folds:
-  1-7 comment
-  9-15
+  4-10 comment
+  12-18
 == tests/programs/fanout/program.cambra
 diagnostics:
 symbols:
@@ -81,38 +89,52 @@ folds:
 == tests/programs/filter_and_aggregate/program.cambra
 diagnostics:
 symbols:
-  variable users 1:1-6:2 (name 1:1-1:6)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
+  variable users 4:1-9:2 (name 4:1-4:6)
 folds:
-  1-5
+  4-8
 == tests/programs/for_accumulator/program.cambra
 diagnostics:
 symbols:
-  variable acc 1:1-1:9 (name 1:1-1:4)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
+  variable acc 4:1-4:9 (name 4:1-4:4)
 folds:
-  2-3
+  5-6
 == tests/programs/generator_pipeline/program.cambra
 diagnostics:
 symbols:
-  function positives 1:1-4:20 (name 1:5-1:14)
-  function squared 6:1-8:20 (name 6:5-6:12)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
+  function positives 4:1-7:20 (name 4:5-4:14)
+  function squared 9:1-11:20 (name 9:5-9:12)
 folds:
-  1-4
-  2-4
-  3-4
-  6-8
-  7-8
+  4-7
+  5-7
+  6-7
+  9-11
+  10-11
 == tests/programs/groupby_filtered_rollup/program.cambra
 diagnostics:
 symbols:
-  variable sales 1:1-8:2 (name 1:1-1:6)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
+  variable sales 4:1-11:2 (name 4:1-4:6)
+  variable totals 13:1-13:134 (name 13:1-13:7)
 folds:
-  1-7
+  4-10
+  14-15
 == tests/programs/groupby_rollup/program.cambra
 diagnostics:
 symbols:
-  variable sales 1:1-7:2 (name 1:1-1:6)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
+  variable sales 4:1-10:2 (name 4:1-4:6)
+  variable totals 12:1-12:121 (name 12:1-12:7)
 folds:
-  1-6
+  4-9
+  13-14
 == tests/programs/hot_reload/program.cambra
 diagnostics:
 symbols:
@@ -191,26 +213,32 @@ folds:
 == tests/programs/inner_join/program.cambra
 diagnostics:
 symbols:
-  variable users 5:1-9:2 (name 5:1-5:6)
-  variable orders 11:1-16:2 (name 11:1-11:7)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
+  variable users 8:1-12:2 (name 8:1-8:6)
+  variable orders 14:1-19:2 (name 14:1-14:7)
+  variable joined 21:1-26:2 (name 21:1-21:7)
 folds:
-  1-3 comment
-  5-8
-  11-15
-  18-22
+  4-6 comment
+  8-11
+  14-18
+  21-25
+  27-28
 == tests/programs/join_then_groupby/program.cambra
 diagnostics:
 symbols:
-  variable users 7:1-11:2 (name 7:1-7:6)
-  variable orders 13:1-18:2 (name 13:1-13:7)
-  variable joined 20:1-25:3 (name 20:1-20:7)
-  variable grouped 27:1-27:69 (name 27:1-27:8)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
+  variable users 10:1-14:2 (name 10:1-10:6)
+  variable orders 16:1-21:2 (name 16:1-16:7)
+  variable joined 23:1-28:3 (name 23:1-23:7)
+  variable grouped 30:1-30:69 (name 30:1-30:8)
 folds:
-  1-5 comment
-  7-10
-  13-17
-  20-24
-  20-25
+  4-8 comment
+  10-13
+  16-20
+  23-27
+  23-28
 == tests/programs/ledger_balance/program.cambra
 diagnostics:
 symbols:
@@ -229,11 +257,17 @@ folds:
 == tests/programs/list_comp/program.cambra
 diagnostics:
 symbols:
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
 folds:
+  4-5
 == tests/programs/list_min/program.cambra
 diagnostics:
 symbols:
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
 folds:
+  4-5
 == tests/programs/nonneg_inventory/program.cambra
 diagnostics:
   11:12-11:15 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
@@ -257,14 +291,18 @@ folds:
 == tests/programs/polymorphic/program.cambra
 diagnostics:
 symbols:
-  variable dup 1:1-1:19 (name 1:1-1:4)
-  variable a 2:1-2:11 (name 2:1-2:2)
-  variable b 3:1-3:16 (name 3:1-3:2)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
+  variable dup 4:1-4:19 (name 4:1-4:4)
+  variable a 5:1-5:11 (name 5:1-5:2)
+  variable b 6:1-6:16 (name 6:1-6:2)
 folds:
 == tests/programs/prefix_lines/program.cambra
 diagnostics:
 symbols:
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
 folds:
+  3-4
 == tests/programs/reachability/program.cambra
 diagnostics:
   16:5-16:15 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
@@ -286,25 +324,31 @@ folds:
 == tests/programs/refinement/nested_refinement.cambra
 diagnostics:
 symbols:
-  function no_zero_no_one_div 1:1-2:18 (name 1:5-1:23)
-  variable y 4:1-4:29 (name 4:1-4:2)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
+  function no_zero_no_one_div 4:1-5:18 (name 4:5-4:23)
+  variable y 7:1-7:29 (name 7:1-7:2)
 folds:
-  1-2
+  4-5
 == tests/programs/source_accumulator/program.cambra
 diagnostics:
 symbols:
-  module std::io::stdin 8:1-8:22 (name 8:8-8:22)
-  variable seen 10:1-10:11 (name 10:1-10:5)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::io::stdin 10:1-10:22 (name 10:8-10:22)
+  variable seen 12:1-12:11 (name 12:1-12:5)
 folds:
-  1-6 comment
-  11-12
+  3-8 comment
+  13-14
 == tests/programs/source_shared/program.cambra
 diagnostics:
 symbols:
-  module std::io::stdin 1:1-1:22 (name 1:8-1:22)
-  variable tagged 3:1-3:50 (name 3:1-3:7)
-  variable shouted 4:1-4:50 (name 4:1-4:8)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::io::stdin 3:1-3:22 (name 3:8-3:22)
+  variable tagged 5:1-5:50 (name 5:1-5:7)
+  variable shouted 6:1-6:50 (name 6:1-6:8)
 folds:
+  8-9
+  10-11
 == tests/programs/source_two_runs/lines.cambra
 diagnostics:
 symbols:
@@ -314,9 +358,12 @@ folds:
 == tests/programs/source_two_runs/program.cambra
 diagnostics:
 symbols:
-  module a 1:1-1:15 (name 1:14-1:15)
-  module b 2:1-2:15 (name 2:14-2:15)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module a 3:1-3:15 (name 3:14-3:15)
+  module b 4:1-4:15 (name 4:14-4:15)
 folds:
+  6-7
+  8-9
 == tests/programs/storefront/v0.cambra
 diagnostics:
   41:23-41:25 found 'in', expected binary operator, comparison operator, boolean operator, postfix operation, 'if', '<<', '=>', '|=>', '**', '!', '}', or '::'
@@ -421,8 +468,10 @@ folds:
 == tests/programs/streaming_echo/program.cambra
 diagnostics:
 symbols:
-  module std::io::stdin 1:1-1:22 (name 1:8-1:22)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::io::stdin 3:1-3:22 (name 3:8-3:22)
 folds:
+  5-6
 == tests/programs/txn_kv/program.cambra
 diagnostics:
 symbols:
@@ -452,31 +501,40 @@ folds:
 == tests/programs/txn_multi_read/program.cambra
 diagnostics:
 symbols:
-  variable out 1:1-1:13 (name 1:1-1:4)
-  variable pool 2:1-2:27 (name 2:1-2:5)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
+  variable out 4:1-4:13 (name 4:1-4:4)
+  variable pool 5:1-5:27 (name 5:1-5:5)
 folds:
-  3-6
-  4-6
-  5-6
-  7-8 comment
+  6-9
+  7-9
+  8-9
+  10-11 comment
+  14-15
 == tests/programs/type_error/program.cambra
 diagnostics:
 symbols:
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
 folds:
+  3-4
 == tests/programs/udf_closure/program.cambra
 diagnostics:
 symbols:
-  variable g 1:1-1:7 (name 1:1-1:2)
-  function f 2:1-3:12 (name 2:5-2:6)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
+  variable g 4:1-4:7 (name 4:1-4:2)
+  function f 5:1-6:12 (name 5:5-5:6)
 folds:
-  2-3
+  5-6
 == tests/programs/while_counter/program.cambra
 diagnostics:
-  2:7-2:8 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'if', '<<', '<:', '^=', '=>', '|=>', '**', '=', '!', ',', ':', ':=', or '::'
-    2:1-2:6 while parsing statement
-    2:1-2:6 while parsing expression
+  5:7-5:8 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'if', '<<', '<:', '^=', '=>', '|=>', '**', '=', '!', ',', ':', ':=', or '::'
+    5:1-5:6 while parsing statement
+    5:1-5:6 while parsing expression
 symbols:
-  variable i 1:1-1:6 (name 1:1-1:2)
+  module std::io::stdout 1:1-1:23 (name 1:8-1:23)
+  module std::string 2:1-2:19 (name 2:8-2:19)
+  variable i 4:1-4:6 (name 4:1-4:2)
 folds:
 == editors/sample-lexes-only.cambra
 diagnostics:

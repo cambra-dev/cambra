@@ -1,7 +1,10 @@
 # A counter driven by commands on standard input: a live source and an ordered loop.
 #
 # printf 'inc\ninc\n\nreset\ninc\ndec\ninc\ninc\n' | cambra command_stream.cambra
-# Result: 2
+# Output: 2
+
+import std::io::stdout
+import std::string
 
 # `stdin::lines()` is a live source: one element per line, without its newline. A comprehension
 # over a live source streams, producing each element as its line arrives.
@@ -29,4 +32,4 @@ for c in commands:
 # source ends, so this program answers when standard input closes. Every aggregate over a live
 # source (`sum`, `max`, a lookup that must decide absence) waits the same way. A program that must
 # answer per input replies inside the loop instead, as an HTTP handler does.
-total
+stdout::writeln(string::from_int(total))

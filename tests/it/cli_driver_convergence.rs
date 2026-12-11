@@ -9,8 +9,8 @@ use std::time::Duration;
 
 fn drive_main_output(code: &str) -> Tile {
     let mut ctx = GlobalContext::default();
-    let mut compiled = compile_program(&mut ctx, &LoadedProgram::test(code), Box::new(|| {}))
-        .expect("program compiles");
+    let mut compiled =
+        compile_program(&mut ctx, &LoadedProgram::test(code)).expect("program compiles");
     cambra::interpreter::dispatcher::run_program(&mut compiled, 1)
         .expect("program dispatches")
         .main

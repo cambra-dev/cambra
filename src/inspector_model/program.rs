@@ -279,14 +279,12 @@ mod tests {
     use crate::ccl::context::{GlobalContext, compile_program};
     use crate::ccl::load::LoadedProgram;
     use crate::ccl::provenance::Nature;
-    use crate::interpreter::Consumer;
 
     /// Compile a CHL program for inspection. Returns the whole
     /// [`CompiledProgram`] so a [`InspectedProgram`] can borrow all its projections.
     fn compile(code: &str) -> CompiledProgram {
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        compile_program(&mut ctx, &LoadedProgram::test(code), consumer).expect("program compiles")
+        compile_program(&mut ctx, &LoadedProgram::test(code)).expect("program compiles")
     }
 
     /// The specialization-wrapper `Let`s that `coalesce_generalized_let`

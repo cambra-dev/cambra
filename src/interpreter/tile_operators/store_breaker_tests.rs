@@ -58,7 +58,7 @@ impl Compiled {
         let _sink = ctx.register_test_sink("out");
         setup(&mut ctx);
         let loaded = LoadedProgram::test(source);
-        let program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+        let program = compile_program(&mut ctx, &loaded)
             .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
         let operators = ctx.take_operator_map();
         let mut stores = operators

@@ -1353,7 +1353,7 @@ mod tests {
                          0 - e
             out << result
         "});
-        let program = compile_program(&mut ctx, &source, Box::new(|| {})).unwrap();
+        let program = compile_program(&mut ctx, &source).unwrap();
         let mut runs = ScopeRuns::new();
         let scope = Planner::root_row_loop(&program, &mut runs);
         let mut dispatcher = Dispatcher::new(vec![vec![]], usize::MAX);
@@ -1690,7 +1690,7 @@ mod tests {
             let mut ctx = GlobalContext::default();
             let _sink = ctx.register_test_sink("out");
             let loaded = LoadedProgram::test(source);
-            let program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+            let program = compile_program(&mut ctx, &loaded)
                 .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
             let operators = ctx.take_operator_map();
             let mut roots = operators.operators().into_iter().filter_map(|fan| {

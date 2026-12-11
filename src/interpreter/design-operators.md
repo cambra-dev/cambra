@@ -2140,9 +2140,8 @@ The pipeline always bottoms out at one of three consumer shapes:
    `Aggregate` + `ExtractAggregate`) or `Apply(Tuple([stream, default]), FinalOrDefault)`
    (compiles to `ExtractFinal`), or `final_read` of an accumulator's history (compiles to
    `StoreFinalRead`).
-2. A function-typed program result — `convert_to_operators` is the entry
-   point, the resulting tile is subscribed by the user-supplied `main_consumer`
-   at `compile_program`.
+2. A test program's trailing value — `convert_to_operators` builds its operator.
+   The test can pull the subscribed `main` producer or collect its values through the dispatcher.
 3. A trailing `Record` of sink-bound names — `convert_outputs_to_operators`
    compiles one operator per entry, sharing the scope (and therefore the
    `FanOut` / `Memo` of let-bound upstream) across every entry.  Each entry

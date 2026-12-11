@@ -3,11 +3,11 @@
 //! The inspector fixture `list_comp`: the only one carrying nodes the
 //! comprehension phase mints (`via: "Comprehension"`). A comprehension bound
 //! by a `let` is generalized and monomorphization re-tags its clone, so this
-//! one is the program's value.
+//! one appears directly as the loop's source.
 
-use super::common::expect_scalar;
+use super::common::expect_stdout;
 
 #[test]
 fn list_comp() {
-    expect_scalar(include_str!("program.cambra"), "Function [ 2, 3 ]");
+    expect_stdout("list_comp", &["2", "3"]);
 }

@@ -955,16 +955,13 @@ mod tests {
     use crate::ccl::panes::PANES;
     use crate::ccl::test_corpus::{spelled, spells_caret_operators, with_caret_operators};
     use crate::chl_parser::{FileId, SourceMap};
-    use crate::interpreter::Consumer;
     use indoc::indoc;
     use std::collections::{HashMap, HashSet};
 
     /// Inside [`with_caret_operators`] it compiles `code` spelled with `^` operators.
     fn compile(code: &str) -> CompiledProgram {
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        compile_program(&mut ctx, &LoadedProgram::test(spelled(code)), consumer)
-            .expect("program compiles")
+        compile_program(&mut ctx, &LoadedProgram::test(spelled(code))).expect("program compiles")
     }
 
     /// The span of the `n`-th (0-based) byte occurrence of `needle`, [`spelled`] as the
@@ -1827,11 +1824,7 @@ mod tests {
     #[test]
     fn a_parse_failure_ships_a_readable_message_and_a_span() {
         let code = "x = (1 + \n";
-        let compiled = compile_program(
-            &mut GlobalContext::default(),
-            &LoadedProgram::test(code),
-            Box::new(|| {}) as Box<dyn Consumer>,
-        );
+        let compiled = compile_program(&mut GlobalContext::default(), &LoadedProgram::test(code));
         let Err(errors) = compiled else {
             panic!("an unclosed paren must fail to compile")
         };
@@ -1921,11 +1914,7 @@ mod tests {
     #[test]
     fn a_degraded_payload_carries_diagnostics_and_no_panes() {
         let program = LoadedProgram::test("z + 1\n");
-        let compiled = compile_program(
-            &mut GlobalContext::default(),
-            &program,
-            Box::new(|| {}) as Box<dyn Consumer>,
-        );
+        let compiled = compile_program(&mut GlobalContext::default(), &program);
         let Err(errors) = compiled else {
             panic!("an unbound name must fail to compile")
         };
@@ -1956,11 +1945,7 @@ mod tests {
             .to_owned(),
         };
         let program = LoadedProgram::load(root, &mut InMemory::default().with("lib", "y = = 2\n"));
-        let Err(errors) = compile_program(
-            &mut GlobalContext::default(),
-            &program,
-            Box::new(|| {}) as Box<dyn Consumer>,
-        ) else {
+        let Err(errors) = compile_program(&mut GlobalContext::default(), &program) else {
             panic!("both files have a parse error")
         };
         let diagnostics = diagnostics_from_compile_errors(&errors, program.sources());

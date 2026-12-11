@@ -47,7 +47,7 @@ fn dispatched_with(
         .map(|name| ctx.register_test_sink(*name))
         .collect();
     let loaded = LoadedProgram::test(source);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     // The operators stay alive through the run: the map holds the fan-outs the chains share.
     let _operators = ctx.take_operator_map();
@@ -210,7 +210,7 @@ fn operator_graph(source: &str, live: bool) -> crate::interpreter::operator_grap
     }
     let _sink = ctx.register_test_sink("out");
     let loaded = LoadedProgram::test(source);
-    compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"))
         .operator_graph
 }
@@ -1100,7 +1100,7 @@ fn a_store_per_row_of_a_comprehension(
 ) {
     let loaded = LoadedProgram::test(source);
     let mut ctx = GlobalContext::default();
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let run = run_program(&mut program, rows).unwrap_or_else(|refused| panic!("{refused}"));
@@ -1127,7 +1127,6 @@ fn compiling_a_program_does_not_execute_its_sinks() {
     let mut program = compile_program(
         &mut ctx,
         &LoadedProgram::test("out = test_sink()\nout << 3\n"),
-        Box::new(|| {}),
     )
     .unwrap();
     assert!(matches!(
@@ -1497,7 +1496,7 @@ fn two_ready_writers_over_sources_of_different_lengths(#[values(1, 2, usize::MAX
     let mut ctx = GlobalContext::default();
     let sinks = [ctx.register_test_sink("a"), ctx.register_test_sink("b")];
     let loaded = LoadedProgram::test(source);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     run_program(&mut program, rows).unwrap_or_else(|refused| panic!("{refused}"));
@@ -1937,7 +1936,7 @@ fn a_live_product_writer_beside_an_independent_ready_writer(
                 out << pool
     "};
     let loaded = LoadedProgram::test(text);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap();
+    let mut program = compile_program(&mut ctx, &loaded).unwrap();
     let _operators = ctx.take_operator_map();
     let deliver = |side: usize, key: u64, value: i64| {
         let mut source = feeds[side].write().unwrap_or_else(PoisonError::into_inner);
@@ -2036,7 +2035,7 @@ fn a_ready_writer_commits_beside_an_idle_sibling_and_the_last_to_finish_settles_
                 out << pool
         settled << await_final(pool)
     "};
-    let mut program = compile_program(&mut ctx, &LoadedProgram::test(text), Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(text))
         .unwrap_or_else(|errors| panic!("{text} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let mut idle = 0;
@@ -2106,7 +2105,7 @@ fn interleaved_live_writers_keep_every_withdrawal(#[values(1, usize::MAX)] rows:
                 out << pool
         settled << await_final(pool)
     "};
-    let mut program = compile_program(&mut ctx, &LoadedProgram::test(text), Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(text))
         .unwrap_or_else(|errors| panic!("{text} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     // (source, key, amount), in delivery order: writer 1 takes 10, 20, 30 and 40, writer 2 takes
@@ -2373,7 +2372,7 @@ fn a_sink_fed_from_two_sites(#[values(1, usize::MAX)] rows: usize) {
     let mut ctx = GlobalContext::default();
     let sink = ctx.register_test_sink("out");
     let loaded = LoadedProgram::test(source);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     run_program(&mut program, rows).unwrap_or_else(|refused| panic!("{refused}"));
@@ -2438,7 +2437,7 @@ fn dispatched_live_observed_on(
     ctx.register_source(feed.clone());
     let sink = ctx.register_test_sink("out");
     let loaded = LoadedProgram::test(source);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let root = program
@@ -2546,7 +2545,7 @@ fn a_drained_boundary_comes_while_a_busy_source_still_has_a_backlog() {
         busy << [line for line in stdin::lines()]
         served << [x * 10 for x in source1()]
     "};
-    let program = compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {}))
+    let program = compile_program(&mut ctx, &LoadedProgram::test(source))
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let mut targets = Targets::default();
     targets.add_sinks(&program);
@@ -3261,8 +3260,8 @@ fn a_cartesian_product_of_two_live_sources(
         out = test_sink()
         out << sum([x * y for x in source1() for y in source2()])
     "};
-    let mut program = compile_program(&mut ctx, &LoadedProgram::test(text), Box::new(|| {}))
-        .expect("the product compiles");
+    let mut program =
+        compile_program(&mut ctx, &LoadedProgram::test(text)).expect("the product compiles");
     let _operators = ctx.take_operator_map();
     let mut stages = vec![(vec![1], false, vec![10], false)];
     if together {
@@ -3405,8 +3404,7 @@ fn a_loop_over_two_open_product_dimensions(#[values(1, usize::MAX)] rows: usize)
             total += pair.0 * pair.1
         out << total
     "};
-    let mut program =
-        compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap();
     a.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
@@ -3549,7 +3547,7 @@ fn dispatched_live_main(source: &str, rows: usize, batches: Vec<Batch>) -> LiveM
     );
     ctx.register_source(feed.clone());
     let loaded = LoadedProgram::test(source);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let mut batches = batches.into_iter();
@@ -3715,7 +3713,7 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
         crate::interpreter::Extent::Base(crate::interpreter::BaseType::Int),
     );
     ctx.register_source(feed.clone());
-    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source))
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let producer = program
@@ -4369,7 +4367,7 @@ fn a_parked_writer_finishes_while_an_unrelated_live_source_stays_open(
         settled << await_final(pool)
         other << sum(source2())
     "};
-    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source))
         .expect("two independent sinks compile");
     let _operators = ctx.take_operator_map();
     deliver_one(&feeds[0], 0, 7);
@@ -4430,8 +4428,7 @@ fn closing_a_key_without_a_new_commit_notifies_its_readers() {
         final_b << await_final(b)
         reply_sum << sum(replies)
     "};
-    let mut program =
-        compile_program(&mut ctx, &LoadedProgram::test(code), Box::new(|| {})).unwrap();
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(code)).unwrap();
     deliver_one(&feeds[0], 0, 3);
     deliver_one(&feeds[1], 0, 100);
     let close = |i: usize| {
@@ -4549,7 +4546,7 @@ fn a_stale_retry_waits_for_a_dependency_its_first_attempt_did_not_read(
                     pool := pool - sum(source1())
         settled << await_final(pool)
     "};
-    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source))
         .expect("two conditional writers compile");
     let _operators = ctx.take_operator_map();
     STALLS.with(|stalls| stalls.set(0));
@@ -4802,7 +4799,7 @@ fn a_store_over_a_live_source_reading_a_sum_of_another(
     ctx.register_source(second.clone());
     let sink = ctx.register_test_sink("out");
     let loaded = LoadedProgram::test(source);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let entries = |keys: std::ops::Range<u64>| {
@@ -4907,7 +4904,7 @@ fn a_transaction_takes_each_delivery_once_its_seed_is_final(#[values(1, usize::M
     ctx.register_source(seed.clone());
     let sink = ctx.register_test_sink("out");
     let loaded = LoadedProgram::test(source);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let entries = |keys: std::ops::Range<u64>| {
@@ -5008,7 +5005,7 @@ fn a_loop_seeded_from_a_static_store_takes_each_delivery(#[values(1, usize::MAX)
     ctx.register_source(items.clone());
     let sink = ctx.register_test_sink("out");
     let loaded = LoadedProgram::test(source);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let entries = |keys: std::ops::Range<u64>| {
@@ -5133,7 +5130,7 @@ fn a_reader_of_two_pipelines_decided_apart(
     ctx.register_source(list.clone());
     ctx.register_source(summed.clone());
     let sink = ctx.register_test_sink("out");
-    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source))
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let entries = |keys: std::ops::Range<u64>| {
@@ -5559,8 +5556,7 @@ fn a_fold_over_a_chain_refusing_its_inner_level_answers_at_each_dop() {
     let written = |workers: usize| {
         let mut ctx = GlobalContext::default();
         let sink = ctx.register_test_sink("out");
-        let mut program =
-            compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+        let mut program = compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap();
         let _operators = ctx.take_operator_map();
         crate::interpreter::dispatcher::run_program_with_workers(&mut program, 1, workers)
             .unwrap_or_else(|refused| panic!("{source} dispatches: {refused:?}"));

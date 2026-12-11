@@ -1,12 +1,7 @@
 //! Running a program a test talks to, and talking to it.
 //!
-//! Shared by the suites that drive a program rather than evaluating one: the
-//! gallery (`tests/programs/mod.rs`) and the hot-reload suite
-//! (`tests/it/hot_reload.rs`). It holds what both need — a compiled sink program, a
-//! scheduler pump, and an HTTP client built on `TcpStream` so no client crate
-//! becomes a dev dependency. The gallery's own expectation helpers
-//! (`expect_scalar` and its siblings) stay in `tests/programs/common/mod.rs`,
-//! which nothing else wants.
+//! HTTP clients shared by executable and in-process tests. The in-process tests also
+//! use a scheduler pump and a live program for direct control and state assertions.
 
 use std::sync::PoisonError;
 use std::{
@@ -19,8 +14,7 @@ use std::{
 
 use cambra::ccl::load::LoadedProgram;
 use cambra::{
-    ccl::context::{CompileResultExt, GlobalContext, compile_program},
-    interpreter::Consumer,
+    ccl::context::{CompileResultExt, GlobalContext},
     live_program::LiveProgram,
 };
 
@@ -28,30 +22,14 @@ use cambra::{
 // Sink programs (HTTP, etc.)
 // ---------------------------------------------------------------------------
 
-/// Compile a sink program and retain its resource context for dispatched execution.
-/// The sinks stop when the returned program is dropped.
-pub fn compile_sink(source: &str) -> SinkProgram {
-    let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let loaded = LoadedProgram::test(source);
-    let program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    SinkProgram {
-        _context: ctx,
-        program,
-    }
-}
-
 /// Start `source` as a [`LiveProgram`], for a test that replaces it with
 /// another version.
 ///
-/// [`compile_sink`] is the right helper when a test only runs one version. This
-/// one hands back the program, which [`LiveProgram::reload`] needs and which the
-/// caller must keep alive alongside the context.
+/// The program and its context must live together for [`LiveProgram::reload`].
 pub fn start_sink(source: &str) -> (GlobalContext, LiveProgram) {
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(source);
-    let program =
-        LiveProgram::start(&mut ctx, &loaded, &|| Box::new(|| {})).unwrap_or_render(&loaded);
+    let program = LiveProgram::start(&mut ctx, &loaded).unwrap_or_render(&loaded);
     (ctx, program)
 }
 
@@ -91,25 +69,80 @@ pub fn raw_http(port: u16, request: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Send `request` and return the whole response, status line and headers
-/// included.
+/// Send `request` and return the response, including its status line and headers.
+/// The body has its HTTP transfer framing removed.
 ///
 /// [`raw_http`] answers with the body, which is what a test about a program's
 /// output wants. Use this one where the status code is the contract — the control
 /// port distinguishes an accepted request from a rejected one by status, and a
 /// body-only reading cannot tell them apart.
 pub fn raw_http_response(port: u16, request: &str) -> String {
-    let mut stream =
-        TcpStream::connect(format!("127.0.0.1:{port}")).expect("failed to connect to test server");
+    let timeout = Duration::from_secs(20);
+    let mut stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout)
+        .expect("failed to connect to test server");
+    stream
+        .set_read_timeout(Some(timeout))
+        .expect("bounded HTTP read");
+    stream
+        .set_write_timeout(Some(timeout))
+        .expect("bounded HTTP write");
     stream
         .write_all(request.as_bytes())
         .expect("failed to write HTTP request");
     stream.flush().unwrap();
-    let mut raw = String::new();
+    let mut raw = Vec::new();
     stream
-        .read_to_string(&mut raw)
+        .read_to_end(&mut raw)
         .expect("failed to read HTTP response");
-    raw
+    decode_response(raw)
+}
+
+/// Large inspector snapshots use chunked transfer encoding. Decode before converting to UTF-8:
+/// a chunk boundary may lie inside a character.
+fn decode_response(raw: Vec<u8>) -> String {
+    let body_at = raw
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .expect("HTTP response headers")
+        + 4;
+    let head = std::str::from_utf8(&raw[..body_at]).expect("HTTP headers are text");
+    let chunked = head.lines().any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.eq_ignore_ascii_case("Transfer-Encoding")
+                && value.trim().eq_ignore_ascii_case("chunked")
+        })
+    });
+    if !chunked {
+        return String::from_utf8(raw).expect("HTTP response is text");
+    }
+    let mut decoded = raw[..body_at].to_vec();
+    let mut chunks = &raw[body_at..];
+    loop {
+        let end = chunks
+            .windows(2)
+            .position(|bytes| bytes == b"\r\n")
+            .expect("chunk size line");
+        let line = std::str::from_utf8(&chunks[..end]).expect("chunk size is text");
+        let size = usize::from_str_radix(line.split(';').next().unwrap().trim(), 16)
+            .expect("hexadecimal chunk size");
+        if size == 0 {
+            break;
+        }
+        let (data, rest) = chunks[end + 2..].split_at(size);
+        decoded.extend_from_slice(data);
+        chunks = rest.strip_prefix(b"\r\n").expect("chunk terminator");
+    }
+    String::from_utf8(decoded).expect("HTTP response is text")
+}
+
+#[test]
+fn chunked_response_can_split_a_utf8_character() {
+    let encoded =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n\xc3\r\n1\r\n\xa9\r\n0\r\n\r\n";
+    assert_eq!(
+        decode_response(encoded.to_vec()),
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\né",
+    );
 }
 
 /// Run `program` until `rx` delivers a value or `timeout` elapses.
@@ -152,19 +185,8 @@ pub fn dispatch_until_idle(program: &mut impl DispatchProgram) {
     program.dispatch(&mut Pause);
 }
 
-pub struct SinkProgram {
-    _context: GlobalContext,
-    program: cambra::ccl::context::CompiledProgram,
-}
-
 pub trait DispatchProgram {
     fn dispatch(&mut self, observer: &mut dyn cambra::interpreter::dispatcher::RunObserver);
-}
-
-impl DispatchProgram for SinkProgram {
-    fn dispatch(&mut self, observer: &mut dyn cambra::interpreter::dispatcher::RunObserver) {
-        self.program.dispatch(observer);
-    }
 }
 
 impl DispatchProgram for cambra::ccl::context::CompiledProgram {
@@ -233,11 +255,6 @@ where
     let (tx, rx) = mpsc::channel::<T>();
     thread::spawn(move || tx.send(requests()).unwrap());
     drive_until(program, &rx, Duration::from_secs(5))
-}
-
-/// The main-output consumer a sink-only program never uses.
-pub fn no_main() -> Box<dyn Consumer> {
-    Box::new(|| {})
 }
 
 /// A compiled program driven to a drained boundary, with its observed main output retained.

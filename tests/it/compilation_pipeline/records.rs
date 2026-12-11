@@ -12,8 +12,8 @@ use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
 use cambra::ccl::load::LoadedProgram;
 use cambra::interpreter::tile_operators::scalar_tile_to_column_value;
 use cambra::interpreter::{
-    BaseType, ColumnValue, Consumer, Extent, Predicate, TestDataSource, Tile, Value,
-    sort_function_by_domain, tuple_field,
+    BaseType, ColumnValue, Extent, Predicate, TestDataSource, Tile, Value, sort_function_by_domain,
+    tuple_field,
 };
 use indoc::indoc;
 use rstest_log::rstest;
@@ -388,10 +388,9 @@ fn test_datasource_named_record_join() {
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::from(1u64)));
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let code = "[(x.label, y.label) for x in src1() for y in src2() if x.id == y.id]";
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     // The match is answered while both sources are open, and closing them does not bring it twice.
@@ -726,7 +725,7 @@ fn a_source_opens_collection_fields(#[case] code: &str, #[case] expected: Vec<i6
     let mut ctx = GlobalContext::default();
     ctx.register_source(source.clone());
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut runner = crate::it::serving::ProgramRunner::new(compiled);
     let _ = runner.run();
     source.write().unwrap().add_data(&[(

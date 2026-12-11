@@ -1,3 +1,6 @@
+import std::io::stdout
+import std::string
+
 def make_totals(xs):
     t: Feed(_)
     t << sum(xs)
@@ -10,4 +13,5 @@ totals: Feed(Int)
 totals << max(initial)
 for x in readings:
     totals << x
-max(totals)
+
+stdout::writeln(string::from_int(max(totals)))

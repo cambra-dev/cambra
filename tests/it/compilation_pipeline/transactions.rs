@@ -22,9 +22,7 @@ use bit_set::BitSet;
 use cambra::ccl::Type;
 use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program, render_errors};
 use cambra::ccl::load::LoadedProgram;
-use cambra::interpreter::{
-    BaseType, ColumnValue, Consumer, Extent, Predicate, TestDataSource, Tile, Value,
-};
+use cambra::interpreter::{BaseType, ColumnValue, Extent, Predicate, TestDataSource, Tile, Value};
 use rstest_log::rstest;
 use smol_str::SmolStr;
 
@@ -35,9 +33,8 @@ use indoc::{formatdoc, indoc};
 /// `needle` (pins the specific failure).
 fn check_compile_error(code: &str, needle: &str) {
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::from_text("<transactional-test>", code);
-    let err = match compile_program(&mut ctx, &loaded, consumer) {
+    let err = match compile_program(&mut ctx, &loaded) {
         Ok(_) => panic!("expected a compile error containing {needle:?}; program compiled"),
         Err(e) => e,
     };
@@ -2489,9 +2486,8 @@ fn a_finite_mut_var_completes_despite_a_live_unrelated_writer() {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(src.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     assert_eq!(stores_in(&compiled.ast), vec!["Txn[a]", "Txn[b]"]);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
@@ -2549,9 +2545,8 @@ fn a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_transaction_with
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(src.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     assert_eq!(
         stores_in(&compiled.ast),
         vec!["Txn[a,b]"],
@@ -2609,7 +2604,7 @@ fn final_key_notifications_wait_for_every_requested_key() {
     );
     ctx.register_source(source.clone());
     let loaded = LoadedProgram::test(code);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     source
         .write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -2667,9 +2662,8 @@ fn a_read_only_mentioned_key_completes_while_a_live_writer_runs() {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(src.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     assert_eq!(
         stores_in(&compiled.ast),
         vec!["Txn[total,limit]"],
@@ -2759,8 +2753,7 @@ fn computed_live_cross_endpoint_read_compiles() {
 
     "#};
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let _ = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
+    let _ = compile_program(&mut ctx, &LoadedProgram::test(code))
         .expect("a computed live cross-endpoint read should compile");
 }
 
@@ -2791,8 +2784,7 @@ fn live_read_combining_request_and_store_compiles() {
 
     "#};
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let _ = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
+    let _ = compile_program(&mut ctx, &LoadedProgram::test(code))
         .expect("a live reply combining the request with a mutable variable read should compile");
 }
 
@@ -2828,9 +2820,8 @@ fn live_reply_combines_request_and_store() {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(src.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     // Drain the commit store first, with no request present: the reader pulls the
@@ -3823,9 +3814,8 @@ fn broadcast_off_async_source_sibling_loop() {
         .set_yield_predicate(Predicate::True);
     ctx.register_source(src.clone());
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     // Notification-gated re-pull to terminal, bounded so a lost-wakeup regression
@@ -3976,9 +3966,8 @@ fn live_read_progresses_past_deny() {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(src.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     // Request 0 (req = 100) arrives first and latches whatever the store has then.
@@ -4687,9 +4676,8 @@ fn a_checked_lookup_at_keys_off_a_source_in_a_writing_transaction() {
         .set_yield_predicate(Predicate::True);
     ctx.register_source(src.clone());
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     let mut result = producer.run();
     result.compact();
@@ -5655,9 +5643,8 @@ fn a_block_value_replies_while_its_source_is_open() {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(src.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     src.write()

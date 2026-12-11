@@ -42,14 +42,15 @@
 //! parameterized by an iteration input that is not part of the term, so the term
 //! does not identify it.
 
-use std::sync::RwLock;
+#[cfg(any(test, feature = "test-helpers"))]
+use std::sync::{
+    RwLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
 
 use crate::ccl::load::LoadedProgram;
@@ -63,26 +64,19 @@ use crate::ccl::{
 };
 use crate::chl_parser::SourceMap;
 use crate::control_port::phase_spelling;
+#[cfg(any(test, feature = "test-helpers"))]
+use crate::interpreter::{DataSink, sinks::ProducerSlot, tiling::Tile};
 use crate::interpreter::{
-    Consumer, DataSink, Value,
+    Value,
     dispatcher::{Ended, Refused, RunObserver, Targets},
     operator_conversion::{OperatorMap, ReuseTally, StateConflict, UnreadableInput, VarPath},
-    sinks::ProducerSlot,
     tile_operators::{FanOut, TileProducer},
-    tiling::Tile,
 };
 
 /// The branch a request that names none addresses: a control-port verb without
-/// a branch segment, the single-branch accessors, and the unlabelled output of
-/// the binary's driver. The process starts with a branch of this name, and the
-/// name means whichever branch holds it, so once that branch is deleted a
-/// branch created under the name takes its place.
+/// a branch segment and the single-branch accessors. The process starts with a branch of this
+/// name. A branch created under the name after deletion takes its place.
 pub const MAIN_BRANCH: &str = "main";
-
-/// Builds the consumer that wakes the driver for a program's `main` output.
-///
-/// Called once per version: each compilation subscribes its own.
-pub type MainConsumerFactory<'a> = &'a dyn Fn() -> Box<dyn Consumer>;
 
 /// Whether `name` is spelled as a branch name may be: a non-empty run of ASCII
 /// letters, digits, `-` and `_`, which is what one path segment of the control
@@ -197,11 +191,13 @@ fn driving(mut program: CompiledProgram) -> (CompiledProgram, Option<Box<dyn Til
 /// The `main` producers a run takes out of its branches, each in the slot the run reads it
 /// through, which it puts back into their branches when it drops: when the run returns, and when it
 /// unwinds, so a panic in the run loses no branch's `main`.
+#[cfg(any(test, feature = "test-helpers"))]
 struct TakenMains<'b> {
     branches: &'b mut [Branch],
     mains: Vec<(usize, ProducerSlot, Arc<MainOutput>)>,
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
 impl Drop for TakenMains<'_> {
     fn drop(&mut self) {
         for (at, slot, output) in self.mains.drain(..) {
@@ -221,11 +217,13 @@ impl Drop for TakenMains<'_> {
 /// A branch's `main` output in a dispatched run ([`LiveProgram::run`]): it hands each answer to
 /// the branch's printer and records whether one was terminal, after which no run pulls the output
 /// again.
+#[cfg(any(test, feature = "test-helpers"))]
 struct MainOutput {
     print: Arc<dyn DataSink>,
     finished: AtomicBool,
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
 impl DataSink for MainOutput {
     fn process(&self, tile: &Tile) {
         if tile.is_terminal() {
@@ -554,9 +552,8 @@ impl LiveProgram {
     pub fn start(
         ctx: &mut GlobalContext,
         loaded: &LoadedProgram,
-        main_consumer: MainConsumerFactory<'_>,
     ) -> Result<Self, Vec<CompileError>> {
-        let program = compile_program(ctx, loaded, main_consumer())?;
+        let program = compile_program(ctx, loaded)?;
         let (program, main_producer) = driving(program);
         let main = Branch {
             name: MAIN_BRANCH.to_string(),
@@ -620,6 +617,7 @@ impl LiveProgram {
     ///
     /// Where the run panics. Each branch keeps its `main` producer, and what else an unwind leaves
     /// is in `src/interpreter/design-dispatcher.md`, "A run that unwinds".
+    #[cfg(any(test, feature = "test-helpers"))]
     pub fn run(
         &mut self,
         morsel_rows: usize,
@@ -627,6 +625,18 @@ impl LiveProgram {
         observer: &mut dyn RunObserver,
     ) -> Result<Ended, Refused> {
         self.run_matching(morsel_rows, print, observer, |_| true)
+    }
+
+    pub(crate) fn run_sinks(
+        &self,
+        morsel_rows: usize,
+        observer: &mut dyn RunObserver,
+    ) -> Result<Ended, Refused> {
+        let mut targets = Targets::default();
+        for branch in &self.branches {
+            targets.add_sinks(&branch.program);
+        }
+        targets.run(morsel_rows, observer)
     }
 
     /// Drive one branch in tests that model another branch's readers lagging behind.
@@ -645,6 +655,7 @@ impl LiveProgram {
         self.run_matching(morsel_rows, print, observer, |branch| branch == name)
     }
 
+    #[cfg(any(test, feature = "test-helpers"))]
     fn run_matching(
         &mut self,
         morsel_rows: usize,
@@ -959,7 +970,6 @@ impl LiveProgram {
         ctx: &mut GlobalContext,
         name: &str,
         loaded: &LoadedProgram,
-        main_consumer: MainConsumerFactory<'_>,
     ) -> Result<ReloadReport, BranchError> {
         let at = self.index_of(name)?;
         let checked = {
@@ -990,14 +1000,8 @@ impl LiveProgram {
         // The tree the torn-down graph was built from is still here — a teardown
         // drops the producers, not the program — so the compile below can be
         // told which of its nodes the offer already has an operator for.
-        let program = compile_replacement(
-            ctx,
-            loaded,
-            main_consumer(),
-            &branch.program.ast,
-            &bound_elsewhere,
-        )
-        .expect("a version that compiled to Planning must compile to operators");
+        let program = compile_replacement(ctx, loaded, &branch.program.ast, &bound_elsewhere)
+            .expect("a version that compiled to Planning must compile to operators");
         let reuse = ctx.reuse();
         branch.install(program, ctx.take_operator_map(), reuse);
         Ok(ReloadReport {
@@ -1040,7 +1044,6 @@ impl LiveProgram {
         name: &str,
         parent: &str,
         loaded: &LoadedProgram,
-        main_consumer: MainConsumerFactory<'_>,
     ) -> Result<Created, BranchError> {
         if !is_branch_name(name) {
             return Err(BranchError::Refused(format!(
@@ -1068,14 +1071,8 @@ impl LiveProgram {
         let p = &self.branches[from];
         ctx.carry_release_from(&p.source_producers());
         ctx.offer_predecessor(&p.operator_map);
-        let program = compile_replacement(
-            ctx,
-            loaded,
-            main_consumer(),
-            &p.program.ast,
-            &bound_elsewhere,
-        )
-        .expect("a version that compiled to Planning must compile to operators");
+        let program = compile_replacement(ctx, loaded, &p.program.ast, &bound_elsewhere)
+            .expect("a version that compiled to Planning must compile to operators");
         let reuse = ctx.reuse();
         let origin = Origin {
             parent: p.name.clone(),

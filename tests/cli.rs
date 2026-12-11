@@ -2,7 +2,7 @@
 //!
 //! This target exists so that `cargo test` builds the executable: Cargo builds a package's
 //! executables for a test run only when the package has an integration-test target. The suite
-//! spawns that executable for every test of the command line (`tests/it/mod.rs`, `cli`).
+//! spawns that executable for every test of the command line (`tests/it/cli.rs`).
 
 use std::process::Command;
 

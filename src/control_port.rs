@@ -61,8 +61,8 @@ use crate::ccl::context::{CompileError, GlobalContext, Phase, ReuseTally};
 use crate::ccl::load::{LoadError, LoadedProgram};
 use crate::inspector_model::{Diagnostic, diagnostics_from_compile_errors};
 use crate::live_program::{
-    BranchError, LiveProgram, MAIN_BRANCH, MainConsumerFactory, ReloadError, ReloadReport,
-    is_branch_name, render_unreadable,
+    BranchError, LiveProgram, MAIN_BRANCH, ReloadError, ReloadReport, is_branch_name,
+    render_unreadable,
 };
 use crate::util::bound_port;
 
@@ -312,12 +312,11 @@ fn posted_rejection(error: &ReloadError, posted: &LoadedProgram) -> String {
 ///
 /// The main loop's half of the control port, a library function so a test can
 /// drive every verb without a socket. A reload or creation takes effect in the next
-/// [`LiveProgram::run`].
+/// dispatcher run.
 pub fn service(
     request: &ControlRequest,
     ctx: &mut GlobalContext,
     live: &mut LiveProgram,
-    main_consumer: MainConsumerFactory<'_>,
 ) -> ControlReply {
     match request {
         ControlRequest::Diff {
@@ -348,7 +347,7 @@ pub fn service(
         // is built, as the first compile's did; a created branch's do too.
         ControlRequest::Reload { branch, code } => {
             let posted = LoadedProgram::from_text(POSTED, code.as_str());
-            match live.reload(ctx, branch, &posted, main_consumer) {
+            match live.reload(ctx, branch, &posted) {
                 Ok(report) => ControlReply {
                     reuse: Some(report.reuse),
                     ..ControlReply::ok(render_reload(&report))
@@ -358,7 +357,7 @@ pub fn service(
         }
         ControlRequest::Branch { name, parent, code } => {
             let posted = LoadedProgram::from_text(POSTED, code.as_str());
-            match live.create_branch(ctx, name, parent, &posted, main_consumer) {
+            match live.create_branch(ctx, name, parent, &posted) {
                 Ok(created) => ControlReply {
                     reuse: Some(created.report.reuse),
                     ..ControlReply::ok(format!(

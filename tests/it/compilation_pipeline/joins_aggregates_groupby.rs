@@ -2021,8 +2021,11 @@ fn a_nested_for_over_a_groups_rows() {
     std::fs::write(
         &path,
         indoc::indoc! {r#"
+            import std::io::stdout
+            import std::string
             xs = [1, 2]
-            [r for g in groupby(xs, \s -> s) for r in g]
+            for row in [r for g in groupby(xs, \s -> s) for r in g]:
+                stdout::writeln(string::from_int(row))
             "#},
     )
     .expect("the program file is written");
@@ -2088,16 +2091,14 @@ fn a_set_of_key_dependent_elements(#[case] code: &str) {
 fn a_comprehension_over_a_group_reading_an_outer_value_pairs_the_groups_values() {
     use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
     use cambra::ccl::load::LoadedProgram;
-    use cambra::interpreter::Consumer;
     let code = r"[[sum([x + y for x in g]) for g in groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)] for y in [10, 20]]";
     check_sink(
         &format!("out = test_sink()\nout << {code}\n"),
         "[(): [[11, 25, 29, 16], [21, 45, 49, 26]]]",
     );
     let program = LoadedProgram::test(code);
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let compiled = compile_program(&mut GlobalContext::default(), &program, consumer)
-        .unwrap_or_render(&program);
+    let compiled =
+        compile_program(&mut GlobalContext::default(), &program).unwrap_or_render(&program);
     let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
     // The body reads only `y` of the enclosing value, so the strength pairs that part
     // (`src/ccl/design/optimization.md`, "A strength pairs only what its body reads").
@@ -2153,15 +2154,13 @@ fn a_generator_over_a_collection_its_scope_narrows(
 ) {
     use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
     use cambra::ccl::load::LoadedProgram;
-    use cambra::interpreter::Consumer;
     check_sink(
         &format!("{setup}\nout = test_sink()\nout << {result}\n"),
         expected,
     );
     let program = LoadedProgram::test(format!("{setup}\n{result}"));
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let compiled = compile_program(&mut GlobalContext::default(), &program, consumer)
-        .unwrap_or_render(&program);
+    let compiled =
+        compile_program(&mut GlobalContext::default(), &program).unwrap_or_render(&program);
     let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
     assert!(planned.contains(planned_site), "{planned}");
     assert!(!planned.contains("curry_over ▷ strength_over"), "{planned}");
@@ -2230,13 +2229,11 @@ fn a_filtered_generator_over_a_group_pairs_the_groups_values(
 ) {
     use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
     use cambra::ccl::load::LoadedProgram;
-    use cambra::interpreter::Consumer;
     let result = result.replace("GROUPS", r"groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)");
     check_sink(&format!("out = test_sink()\nout << {result}\n"), expected);
     let program = LoadedProgram::test(&result);
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let compiled = compile_program(&mut GlobalContext::default(), &program, consumer)
-        .unwrap_or_render(&program);
+    let compiled =
+        compile_program(&mut GlobalContext::default(), &program).unwrap_or_render(&program);
     let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
     assert!(planned.contains(planned_site), "{planned}");
     assert!(!planned.contains(absent), "{planned}");
@@ -2330,15 +2327,13 @@ fn a_filtered_generator_reading_a_constant(
 ) {
     use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
     use cambra::ccl::load::LoadedProgram;
-    use cambra::interpreter::Consumer;
     let code = code.replace("GROUPS", r"groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)");
     let code = format!("out = test_sink()\n{code}\n");
     check_sink(&code, expected);
     let program = LoadedProgram::test(&code);
     let mut ctx = GlobalContext::default();
     ctx.register_test_sink("out");
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let compiled = compile_program(&mut ctx, &program, consumer).unwrap_or_render(&program);
+    let compiled = compile_program(&mut ctx, &program).unwrap_or_render(&program);
     let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
     assert!(planned.contains(planned_site), "{planned}");
     assert!(!planned.contains(absent), "{planned}");

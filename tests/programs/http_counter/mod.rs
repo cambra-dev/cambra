@@ -10,25 +10,23 @@
 //! plain position-based HTTP dispatch on `String` values suffices — no
 //! `{id, payload}` records.
 
-use super::serving::{compile_sink, exchange, http_get, http_post, reserve_test_port};
+use super::common::Server;
 
 #[test]
 fn http_counter() {
-    let port = reserve_test_port();
-    let source = include_str!("program.cambra").replace("{PORT}", &port.to_string());
-    let mut ctx = compile_sink(&source);
+    let server = Server::start(include_str!("program.cambra"));
 
-    let got = exchange(&mut ctx, move || {
-        assert_eq!(http_get(port, "/get"), "(none)");
+    let got = {
+        assert_eq!(server.get("/get"), "(none)");
         // Two overwrites, then read: the live mutable variable must reflect the *latest*
         // committed value (`bob`) — not the init `(none)`, nor the first write
         // `alice`. Writes precede the read, so it isn't racing cross-endpoint
         // commit visibility.
-        http_post(port, "/set", "alice");
-        assert_eq!(http_get(port, "/get"), "alice");
-        http_post(port, "/set", "bob");
-        http_get(port, "/get")
-    });
+        server.post("/set", "alice");
+        assert_eq!(server.get("/get"), "alice");
+        server.post("/set", "bob");
+        server.get("/get")
+    };
     assert_eq!(got, "bob");
 }
 
@@ -39,14 +37,13 @@ fn http_counter() {
 /// being the map, not the value.)
 #[test]
 fn http_computed_live_read() {
-    let port = reserve_test_port();
-    let source = indoc::formatdoc!(
+    let source = indoc::indoc!(
         r#"
             import std::http as http_api
-            run std::http::serve(port="{port}", method="POST", path="/set") as setter
+            run std::http::serve(port="{PORT}", method="POST", path="/set") as setter
             setter_replies: Feed(http_api::Response)
             set_reqs = [request.body() for request in setter::requests]
-            run std::http::serve(port="{port}", method="GET", path="/get") as getter
+            run std::http::serve(port="{PORT}", method="GET", path="/get") as getter
             getter_replies: Feed(http_api::Response)
             get_reqs = [request.body() for request in getter::requests]
             latest: Mut(String, Txn) := "(none)"
@@ -61,14 +58,14 @@ fn http_computed_live_read() {
             getter::respond(getter_replies)
             "#
     );
-    let mut ctx = compile_sink(&source);
+    let server = Server::start(source);
 
-    let got = exchange(&mut ctx, move || {
+    let got = {
         // Overwrite to `bob`, then read the computed reply `bob!`.
-        http_post(port, "/set", "alice");
-        http_post(port, "/set", "bob");
-        http_get(port, "/get")
-    });
+        server.post("/set", "alice");
+        server.post("/set", "bob");
+        server.get("/get")
+    };
     assert_eq!(got.trim(), "bob!");
 }
 
@@ -79,14 +76,13 @@ fn http_computed_live_read() {
 /// values.
 #[test]
 fn http_multi_mut_var_live_read() {
-    let port = reserve_test_port();
-    let source = indoc::formatdoc!(
+    let source = indoc::indoc!(
         r#"
             import std::http as http_api
-            run std::http::serve(port="{port}", method="POST", path="/set") as setter
+            run std::http::serve(port="{PORT}", method="POST", path="/set") as setter
             setter_replies: Feed(http_api::Response)
             set_reqs = [request.body() for request in setter::requests]
-            run std::http::serve(port="{port}", method="GET", path="/get") as getter
+            run std::http::serve(port="{PORT}", method="GET", path="/get") as getter
             getter_replies: Feed(http_api::Response)
             get_reqs = [request.body() for request in getter::requests]
             a: Mut(String, Txn) := "a0"
@@ -103,11 +99,11 @@ fn http_multi_mut_var_live_read() {
             getter::respond(getter_replies)
             "#
     );
-    let mut ctx = compile_sink(&source);
+    let server = Server::start(source);
 
-    let got = exchange(&mut ctx, move || {
-        http_post(port, "/set", "x");
-        http_get(port, "/get")
-    });
+    let got = {
+        server.post("/set", "x");
+        server.get("/get")
+    };
     assert_eq!(got.trim(), "xx");
 }

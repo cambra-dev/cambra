@@ -2572,14 +2572,12 @@ mod tests {
     fn the_predicate_sweep_skips_this_many_nodes_over_the_corpus() {
         use crate::ccl::context::{GlobalContext, compile_program};
         use crate::ccl::test_corpus::pipeline_corpus;
-        use crate::interpreter::Consumer;
 
         let _ = take_predicate_sweep_skips();
         let mut total = 0usize;
         for (name, code) in pipeline_corpus() {
             let mut ctx = GlobalContext::default();
-            let consumer: Box<dyn Consumer> = Box::new(|| {});
-            let _ = compile_program(&mut ctx, &LoadedProgram::from_text(name, &code), consumer)
+            let _ = compile_program(&mut ctx, &LoadedProgram::from_text(name, &code))
                 .unwrap_or_else(|e| panic!("{name}: expected a successful compile, got {e:?}"));
             total += take_predicate_sweep_skips();
         }

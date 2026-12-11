@@ -146,11 +146,9 @@ fn assert_no_split(code: &str) {
 #[test]
 fn a_cast_target_does_not_carry_its_value_s_refinements() {
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn cambra::interpreter::Consumer> = Box::new(|| {});
     let compiled = compile_program(
         &mut ctx,
         &LoadedProgram::test("[a for a in [b for b in [1, 2, 3, 4] if b < 3] if a < 2]"),
-        consumer,
     )
     .expect("the nested filter compiles");
 

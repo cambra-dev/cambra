@@ -296,9 +296,9 @@ pub(super) fn lower_stmts_recovering(
 /// place, with the sinks the root declares, `sinks`, registered and every
 /// program's sink read at its tail. `stmts` are the root's statements.
 ///
-/// The final expression is wrapped so the program ends in
-/// `ExprStmt(<body>, Record{sink: Var(sink), …})`, built from the sink-bound
-/// names in sorted order for determinism. A run's sink is read through the
+/// The sink output record replaces the unit tail of an executable program. In a test with
+/// sinks, the record follows the last expression. The sink-bound names are sorted for
+/// determinism. A run's sink is read through the
 /// binder its chain minted, since its key is qualified by the run path
 /// ([`LoweringContext::sink_reads`]).
 pub(super) fn finish_program(
@@ -311,36 +311,42 @@ pub(super) fn finish_program(
     if ctx.sink_bindings.is_empty() {
         return (body, errors);
     }
-    let own: HashSet<&str> = registered.iter().map(|sink| sink.key.as_str()).collect();
-    errors.extend(sink_rebindings(stmts, &own));
+    if ctx.program_output != ProgramOutput::Sinks {
+        let own: HashSet<&str> = registered.iter().map(|sink| sink.key.as_str()).collect();
+        errors.extend(sink_rebindings(stmts, &own));
+    }
     for sink in &registered {
         let name = Name::raw(sink.binding.as_str());
         if sink.required {
             ctx.required_definitions.insert(name.clone());
         }
         ctx.sink_reads
-            .insert(sink.key.clone(), (name, sink.label.clone()));
+            .insert(sink.key.clone(), (name, sink.label.clone(), sink.name_span));
     }
 
     // The node, its output `Var`s, and the tail `ExprStmt` are program-owned
-    // plumbing with no owning statement; they carry the whole-program span.
+    // plumbing with no owning statement; they carry the whole-program span. Each label
+    // resolves to where its sink's declaration writes the name it spells.
     let program_span = stmts[0].span.join(stmts[stmts.len() - 1].span);
     let mut sink_names: Vec<String> = ctx.sink_bindings.keys().cloned().collect();
     sink_names.sort();
     let outs = sink_names
         .iter()
         .map(|n| {
-            let (name, label) = ctx.sink_reads.get(n).cloned().unwrap_or_else(|| {
-                let name = Name::raw(n.as_str());
-                let label = name.field_key();
-                (name, label)
-            });
+            let (name, label, label_occurrence) = match ctx.sink_reads.get(n).cloned() {
+                Some((name, label, named)) => (name, label, ctx.occurrence_at(named)),
+                None => {
+                    let name = Name::raw(n.as_str());
+                    let label = name.field_key();
+                    (name, label, Occurrence::mint())
+                }
+            };
             let var = ctx.tag_machinery(Expr::var(name), program_span, "lower.sink_outputs");
-            (label, var)
+            RecordEntry::new(label, label_occurrence, var)
         })
         .collect::<Vec<_>>();
     let outputs = ctx.tag_machinery(
-        Expr::new(TypedExprNode::Record(RecordEntry::minted(outs))),
+        Expr::new(TypedExprNode::Record(outs)),
         program_span,
         "lower.sink_outputs",
     );
@@ -350,95 +356,34 @@ pub(super) fn finish_program(
     (body, errors)
 }
 
-/// Walk to the innermost continuation below the program's `Let`, `MutDecl`, `DefGroup`,
-/// `ExprStmt` and `LetType` nodes and wrap it with `ExprStmt(current_tail, outputs)`.
-///
-/// Recurses through each of them: a for-loop in the middle
-/// of the program produces an `ExprStmt(effect, continuation)` where the
-/// continuation may contain further `Let` bindings from later
-/// statements.  Stopping at the first `ExprStmt` would place the outputs `Record`
-/// outside those inner bindings, making its names unbound.
-///
-/// The `ExprStmt` node "drives the feed": [`crate::ccl::channelize`] collapses
-/// it to its body once it has extracted all `Feed` nodes, leaving a clean
-/// `Let* Record{…}` shape that `compile_program` compiles one output at a
-/// time.
+/// Attach the sink record within the scope of every top-level binding. A test's final
+/// expression can contribute rows before channelization discards its value. A program whose
+/// outputs are its sinks is a chain ending in the unit, which the record replaces.
 fn append_outputs_at_tail(
-    expr: Expr,
+    mut expr: Expr,
     outputs: Expr,
     program_span: Span,
     ctx: &mut LoweringContext,
 ) -> Expr {
-    match expr.node {
-        TypedExprNode::Let {
-            binding,
-            bound_expr,
-            body,
-        } => {
-            let new_body = append_outputs_at_tail(*body, outputs, program_span, ctx);
-            Expr {
-                node: TypedExprNode::Let {
-                    binding,
-                    bound_expr,
-                    body: Box::new(new_body),
-                },
-                ..expr
-            }
-        }
-        TypedExprNode::MutDecl {
-            binding,
-            init,
-            body,
-        } => {
-            let new_body = append_outputs_at_tail(*body, outputs, program_span, ctx);
-            Expr {
-                node: TypedExprNode::MutDecl {
-                    binding,
-                    init,
-                    body: Box::new(new_body),
-                },
-                ..expr
-            }
-        }
-        TypedExprNode::DefGroup { bindings, body } => {
-            let new_body = append_outputs_at_tail(*body, outputs, program_span, ctx);
-            Expr {
-                node: TypedExprNode::DefGroup {
-                    bindings,
-                    body: Box::new(new_body),
-                },
-                ..expr
-            }
-        }
-        TypedExprNode::ExprStmt { expr: effect, body } => {
-            let new_body = append_outputs_at_tail(*body, outputs, program_span, ctx);
-            Expr {
-                node: TypedExprNode::ExprStmt {
-                    expr: effect,
-                    body: Box::new(new_body),
-                },
-                ..expr
-            }
-        }
-        // A type alias declared above a sink holds the sink's binding in its body.
-        TypedExprNode::LetType { name, ty, body } => {
-            let new_body = append_outputs_at_tail(*body, outputs, program_span, ctx);
-            Expr {
-                node: TypedExprNode::LetType {
-                    name,
-                    ty,
-                    body: Box::new(new_body),
-                },
-                ..expr
-            }
-        }
-        // Terminal continuation: wrap with ExprStmt so simplify can drop it.
-        _ => ctx.tag_machinery(
-            Expr::expr_stmt(expr, outputs),
+    let mut tail = &mut expr;
+    while modules::spine_body(tail).is_some() {
+        tail = modules::spine_body_mut(tail).expect("the node is on the module spine");
+    }
+    if ctx.program_output == ProgramOutput::Sinks {
+        assert!(
+            matches!(tail.node, TypedExprNode::Lit(Lit::Unit)),
+            "a program whose outputs are its sinks ends in the unit, so its record replaces no value"
+        );
+        *tail = outputs;
+    } else {
+        let written = std::mem::take(tail);
+        *tail = ctx.tag_machinery(
+            Expr::expr_stmt(written, outputs),
             program_span,
             "lower.sink_outputs",
-        ),
+        );
     }
+    expr
 }
 
 /// Lower a nonempty block with the lexical names in `outer_bindings` available to it.

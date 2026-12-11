@@ -7,9 +7,7 @@
 use cambra::ccl::Type;
 use cambra::ccl::context::{GlobalContext, compile_program, render_errors};
 use cambra::ccl::load::LoadedProgram;
-use cambra::interpreter::{
-    BaseType, Consumer, Extent, Predicate, SinkReadError, TestDataSource, Value,
-};
+use cambra::interpreter::{BaseType, Extent, Predicate, SinkReadError, TestDataSource, Value};
 use cambra::live_program::{LiveProgram, MAIN_BRANCH};
 use indoc::{formatdoc, indoc};
 use std::sync::PoisonError;
@@ -21,8 +19,7 @@ use std::sync::PoisonError;
 fn observe(source: &str, names: &[&str]) -> Vec<Result<Value, SinkReadError>> {
     let mut ctx = GlobalContext::default();
     let sinks: Vec<_> = names.iter().map(|n| ctx.register_test_sink(*n)).collect();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let mut program = match compile_program(&mut ctx, &LoadedProgram::test(source), consumer) {
+    let mut program = match compile_program(&mut ctx, &LoadedProgram::test(source)) {
         Ok(p) => p,
         Err(e) => panic!("compile failed: {e:?}"),
     };
@@ -40,8 +37,7 @@ fn compile_error(source: &str, names: &[&str]) -> String {
     for name in names {
         ctx.register_test_sink(*name);
     }
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    match compile_program(&mut ctx, &LoadedProgram::test(source), consumer) {
+    match compile_program(&mut ctx, &LoadedProgram::test(source)) {
         Ok(_) => String::new(),
         Err(errs) => format!("{errs:?}"),
     }
@@ -486,13 +482,12 @@ fn a_sink_accumulates_across_two_deliveries() {
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::UInt(0)));
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let code = indoc! {r#"
         out = test_sink()
         for x in nums():
             out << x * 10
     "#};
-    let mut program = match compile_program(&mut ctx, &LoadedProgram::test(code), consumer) {
+    let mut program = match compile_program(&mut ctx, &LoadedProgram::test(code)) {
         Ok(p) => p,
         Err(e) => panic!("compile failed: {e:?}"),
     };
@@ -532,7 +527,6 @@ fn a_sink_accumulates_across_a_reload() {
     );
     ctx.register_source(src.clone());
     let sink = ctx.register_test_sink("out");
-    let consumer = || -> Box<dyn Consumer> { Box::new(|| {}) };
     let version = |factor: i64| {
         formatdoc! {r#"
             out = test_sink()
@@ -541,8 +535,8 @@ fn a_sink_accumulates_across_a_reload() {
         "#}
     };
 
-    let mut live = LiveProgram::start(&mut ctx, &LoadedProgram::test(version(10)), &consumer)
-        .expect("v1 compiles");
+    let mut live =
+        LiveProgram::start(&mut ctx, &LoadedProgram::test(version(10))).expect("v1 compiles");
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
@@ -554,13 +548,8 @@ fn a_sink_accumulates_across_a_reload() {
         .set_yield_predicate(Predicate::at_or_below(Value::UInt(1)));
     crate::it::serving::dispatch_until_idle(&mut live);
 
-    live.reload(
-        &mut ctx,
-        MAIN_BRANCH,
-        &LoadedProgram::test(version(100)),
-        &consumer,
-    )
-    .expect("v2 replaces v1");
+    live.reload(&mut ctx, MAIN_BRANCH, &LoadedProgram::test(version(100)))
+        .expect("v2 replaces v1");
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
@@ -600,9 +589,8 @@ fn a_collection_fed_from_inside_a_loop_does_not_compile() {
     "#};
     let mut ctx = GlobalContext::default();
     ctx.register_test_sink("out");
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(source);
-    let Err(errs) = compile_program(&mut ctx, &loaded, consumer) else {
+    let Err(errs) = compile_program(&mut ctx, &loaded) else {
         panic!("expected a compile error");
     };
     // One refusal, pointing at the first element that reads the loop variable.
@@ -639,13 +627,12 @@ fn a_correlated_loop_over_a_streaming_source_waits_for_both_deliveries() {
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::UInt(0)));
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let code = indoc! {r#"
         out = test_sink()
         for i in [1, 2]:
             out << sum([x + i for x in nums()])
     "#};
-    let mut program = match compile_program(&mut ctx, &LoadedProgram::test(code), consumer) {
+    let mut program = match compile_program(&mut ctx, &LoadedProgram::test(code)) {
         Ok(p) => p,
         Err(e) => panic!("compile failed: {e:?}"),
     };
@@ -717,12 +704,11 @@ fn a_run_that_unwinds_keeps_the_main_producer() {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(src);
-    let consumer = || -> Box<dyn Consumer> { Box::new(|| {}) };
     let program = indoc! {"
         [x * 2 for x in nums()]
     "};
-    let mut live = LiveProgram::start(&mut ctx, &LoadedProgram::test(program), &consumer)
-        .expect("the program compiles");
+    let mut live =
+        LiveProgram::start(&mut ctx, &LoadedProgram::test(program)).expect("the program compiles");
     assert!(live.main_producer_mut(MAIN_BRANCH).is_some());
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let print = |_: &str| -> Arc<dyn DataSink> { Arc::new(Ignored) };

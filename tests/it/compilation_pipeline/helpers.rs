@@ -37,7 +37,7 @@ use cambra::ccl::load::LoadedProgram;
 use cambra::ccl::{Expr, FieldKey, Label, TagMap};
 use cambra::interpreter::tile_operators::scalar_tile_to_column_value;
 use cambra::interpreter::{
-    ColumnValue, Consumer, Predicate, Tile, Value, sort_function_by_domain, tuple_field,
+    ColumnValue, Predicate, Tile, Value, sort_function_by_domain, tuple_field,
 };
 use cambra::pretty_tree::InspectNode;
 
@@ -61,9 +61,8 @@ pub(crate) fn operator_kinds_over_source1(code: &str) -> Vec<&'static str> {
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
     ));
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let program = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &program, consumer).unwrap_or_render(&program);
+    let compiled = compile_program(&mut ctx, &program).unwrap_or_render(&program);
     // Nodes come in postorder, each sink after its output's root. An output reading a source
     // is a reuse boundary, a fan-out slot a reload hands its operator on through, which is no
     // part of the chain the output computes and is left out.
@@ -111,7 +110,7 @@ pub(crate) fn peak_held_values_and_result(
     );
     ctx.register_source(source.clone());
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut runner = crate::it::serving::ProgramRunner::new(compiled);
     let mut peak: HashMap<String, usize> = HashMap::new();
     for i in 0..rows {
@@ -165,7 +164,7 @@ pub(crate) fn run_program_with_ctx(
     ctx: &mut GlobalContext,
     loaded: &LoadedProgram,
 ) -> (Expr, Tile) {
-    let mut compiled = compile_program(ctx, loaded, Box::new(|| {})).unwrap_or_render(loaded);
+    let mut compiled = compile_program(ctx, loaded).unwrap_or_render(loaded);
     let tiling = compiled
         .main_mut()
         .and_then(|o| o.producer.as_ref())

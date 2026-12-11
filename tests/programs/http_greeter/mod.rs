@@ -1,28 +1,22 @@
 //! Three HTTP endpoints on the same port, sharing an outer `prefix` let —
 //! `GET /greet` (static), `POST /echo` (passthrough), `POST /shout` (templated).
 //!
-//! All three requests are sent on one background thread (sequentially, each
-//! blocking on its response) while the main thread drives the scheduler;
-//! that's the same pattern as `tests/it/http_server.rs`.
+//! The executable serves the routes; each request is sent after the previous reply.
 
-use super::serving::{compile_sink, exchange, http_get, http_post, reserve_test_port};
+use super::common::Server;
 
 #[test]
 fn http_greeter() {
-    let port = reserve_test_port();
-    let source = include_str!("program.cambra").replace("{PORT}", &port.to_string());
-    let mut ctx = compile_sink(&source);
+    let server = Server::start(include_str!("program.cambra"));
 
-    let actual = exchange(&mut ctx, move || {
-        vec![
-            http_get(port, "/greet"),
-            http_post(port, "/echo", "world"),
-            http_post(port, "/shout", "loud"),
-        ]
-    });
+    let actual = [
+        server.get("/greet"),
+        server.post("/echo", "world"),
+        server.post("/shout", "loud"),
+    ];
     assert_eq!(
         actual,
-        vec![
+        [
             "Hello, stranger!\n",
             "You said: world\n",
             "Hello, loud!!!\n",

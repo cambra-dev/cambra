@@ -83,6 +83,7 @@ pub(super) fn lower_stdout_feed(
     ctx.declared_sinks.push(DeclaredSink::Stdout {
         feed: name.clone(),
         span,
+        name_span: target.span,
     });
     Ok(ctx.tag_image(
         Expr::let_bind_annotated(name, occurrence, channel, body, annotation),

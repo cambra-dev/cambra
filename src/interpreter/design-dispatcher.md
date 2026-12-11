@@ -122,8 +122,8 @@ complete, and then removes the marked keys (`Tile::compact`). Removing the keys 
 answer is terminal unchanged, because an operator that marks a key it rejects also states that key
 complete (`Tile::reject_keys`). `sinks::live_rows` checks this in a debug build.
 
-Every sink reads each row it is handed. `Collected`, which `Run.main` reads, and the binary's
-`PrintedMain` would therefore print a marked key. `TestSink` and the HTTP sink check in a debug
+Every sink reads each row it is handed. `Collected`, which `Run.main` reads in tests, would
+therefore collect a marked key. `TestSink` and the HTTP sink check in a debug
 build, as each tile is handed to them, that it marks no row.
 
 The binary runs every program through the dispatcher, including under `--inspect` and `--control`.

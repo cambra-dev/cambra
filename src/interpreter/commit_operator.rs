@@ -8673,7 +8673,7 @@ mod tests {
             let mut ctx = GlobalContext::default();
             setup(&mut ctx);
             let out = ctx.register_test_sink("out");
-            let program = compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {}))
+            let program = compile_program(&mut ctx, &LoadedProgram::test(source))
                 .unwrap_or_else(|errors| panic!("{source}: {errors:?}"));
             let operators = ctx.take_operator_map();
             let mut stores = operators
@@ -8833,9 +8833,8 @@ mod tests {
                         total += x
                     out << total
                 "};
-                let program =
-                    compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {}))
-                        .expect("the induction loop compiles");
+                let program = compile_program(&mut ctx, &LoadedProgram::test(source))
+                    .expect("the induction loop compiles");
                 let operators = ctx.take_operator_map();
                 let mut stores: Vec<_> = operators
                     .operators()
@@ -8975,7 +8974,6 @@ mod tests {
                 extra = test_sink()
                 extra << 7
             "}),
-                Box::new(|| {}),
             )
             .expect("the preceding root compiles");
             let _extra_operators = extra_ctx.take_operator_map();
@@ -11033,8 +11031,7 @@ mod tests {
         let source = source.as_str();
         let mut ctx = GlobalContext::default();
         let sink = ctx.register_test_sink("out");
-        let mut program =
-            compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+        let mut program = compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap();
         use crate::interpreter::dispatcher::transaction_scope::STALLS;
         RETRIES.with(|retries| retries.set(0));
         STALLS.with(|stalls| stalls.set(0));
@@ -11698,8 +11695,7 @@ mod tests {
         "#});
         let mut ctx = GlobalContext::default();
         let sink = ctx.register_test_sink("out");
-        let mut program =
-            compile_program(&mut ctx, &LoadedProgram::test(&source), Box::new(|| {})).unwrap();
+        let mut program = compile_program(&mut ctx, &LoadedProgram::test(&source)).unwrap();
         crate::interpreter::dispatcher::run_program(&mut program, 1)
             .expect("bank transactions dispatch");
         let Value::Function(bindings) = sink.value().expect("a completed bank snapshot") else {

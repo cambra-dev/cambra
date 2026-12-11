@@ -1274,7 +1274,9 @@ impl<'a> ProgramLowering<'a> {
         ctx.root_value = self
             .program
             .root()
-            .filter(|root| root.file == file)
+            .filter(|root| {
+                root.file == file && ctx.program_output != crate::ccl::lower::ProgramOutput::Sinks
+            })
             .and_then(|root| root.body.last())
             .map(|last| last.span);
         let lowered = lower_module_body(ast, ctx);
@@ -1858,7 +1860,8 @@ impl<'a> ProgramLowering<'a> {
             if sink.required {
                 ctx.required_definitions.insert(name.clone());
             }
-            ctx.sink_reads.insert(sink.key, (name.clone(), sink.label));
+            ctx.sink_reads
+                .insert(sink.key, (name.clone(), sink.label, sink.name_span));
         }
         Some(Created {
             chain: uniquified,

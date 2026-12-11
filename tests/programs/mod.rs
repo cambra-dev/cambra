@@ -1,8 +1,8 @@
 //! Integration tests for the demo program gallery.
 //!
 //! Each subdirectory is one demo program: a `program.cambra` source plus a
-//! `mod.rs` containing the program's `#[test]` function(s).  Shared
-//! pipeline / HTTP-client glue lives in `common/`.
+//! `mod.rs` containing the program's `#[test]` function(s).  The tests run the
+//! executable entry point through the helpers in `common/`.
 //!
 //! To add a new program: create `tests/programs/<name>/` with a
 //! `program.cambra` and a `mod.rs`, then add a `mod <name>;` line below.
@@ -15,7 +15,7 @@
 //!
 //! For the human-facing gallery, see `docs/demo-programs.md`.
 
-mod common;
+pub(in crate::it) mod common;
 mod compile_timing;
 use crate::it::panic_message;
 use crate::it::quiet_panics;

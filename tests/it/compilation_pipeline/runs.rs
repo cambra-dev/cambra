@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
 use cambra::ccl::load::LoadedProgram;
-use cambra::interpreter::{Consumer, Value};
+use cambra::interpreter::Value;
 use indoc::{formatdoc, indoc};
 use rstest_log::rstest;
 
@@ -56,8 +56,7 @@ const EMIT: &str = indoc! {"
 fn observe(program: &LoadedProgram, sinks: &[&str]) -> Vec<String> {
     let mut ctx = GlobalContext::default();
     let handles: Vec<_> = sinks.iter().map(|n| ctx.register_test_sink(*n)).collect();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let mut compiled = compile_program(&mut ctx, program, consumer).unwrap_or_render(program);
+    let mut compiled = compile_program(&mut ctx, program).unwrap_or_render(program);
     cambra::interpreter::dispatcher::run_program(&mut compiled, 1).expect("sinks dispatch");
     assert!(compiled.done.try_recv().is_ok(), "sinks complete");
     handles
@@ -1088,8 +1087,7 @@ fn a_nominal_payload_keeps_the_source_domain_of_its_const_addressed_run() {
     "#},
         )],
     );
-    let _ = compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {}))
-        .unwrap_or_render(&loaded);
+    let _ = compile_program(&mut GlobalContext::default(), &loaded).unwrap_or_render(&loaded);
 }
 
 #[test]
@@ -1115,8 +1113,7 @@ fn a_route_rename_preserves_a_nominal_argument_declared_before_its_body() {
         "#},
         )],
     );
-    let _ = compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {}))
-        .unwrap_or_render(&loaded);
+    let _ = compile_program(&mut GlobalContext::default(), &loaded).unwrap_or_render(&loaded);
 }
 
 #[test]

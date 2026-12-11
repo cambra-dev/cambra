@@ -9,7 +9,7 @@ use indoc::indoc;
 
 use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program, render_errors};
 use cambra::ccl::load::LoadedProgram;
-use cambra::interpreter::{ColumnValue, Consumer, Predicate, Tile, Value};
+use cambra::interpreter::{ColumnValue, Predicate, Tile, Value};
 use rstest_log::rstest;
 
 use super::helpers::*;
@@ -688,9 +688,8 @@ fn a_mutable_variable_holds_the_join_of_its_writes(#[case] code: &str, #[case] e
 /// `needle`.
 fn expect_place_error(code: &str, needle: &str) {
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::from_text("<place-test>", code);
-    let errs = match compile_program(&mut ctx, &loaded, consumer) {
+    let errs = match compile_program(&mut ctx, &loaded) {
         Ok(_) => panic!("expected a place error containing {needle:?}, but the program compiled"),
         Err(e) => e,
     };
@@ -704,9 +703,8 @@ fn expect_place_error(code: &str, needle: &str) {
 /// Compile `code`, expect failure, and return the rendered errors.
 fn compile_errors(code: &str) -> String {
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::from_text("<compile-error-test>", code);
-    match compile_program(&mut ctx, &loaded, consumer) {
+    match compile_program(&mut ctx, &loaded) {
         Ok(_) => panic!("expected a compile error, but the program compiled"),
         Err(errs) => render_errors(&errs, loaded.sources()),
     }
@@ -1477,7 +1475,7 @@ fn tuple_of_mut_reads_compiles_as_values() {
         (x, y)"#};
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::from_text("<tuple-mut-reads>", code);
-    let _ = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let _ = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
 }
 
 /// A top-level mutable write as the program's *final* statement — no trailing
@@ -1492,7 +1490,7 @@ fn final_mutable_write_with_no_read_compiles_as_unit() {
         cnt += 1"#};
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::from_text("<final-mutable-write>", code);
-    let _ = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let _ = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
 }
 
 /// I1(a): a `Mut(…)` accumulator loop as the program's *final* statement, with
@@ -1509,7 +1507,7 @@ fn final_mutation_loop_with_no_read_compiles_as_unit() {
             total += i"#};
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::from_text("<final-mutation-loop>", code);
-    let _ = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let _ = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
 }
 
 // ===== Bottom-PR review regressions: Mut scoping / guards =====
@@ -1937,9 +1935,8 @@ fn trailing_hidden_writer_loop_compiles() {
         for x in [1, 2, 3]:
             bump(&cnt)"#};
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let result = compile_program(&mut ctx, &loaded, consumer);
+    let result = compile_program(&mut ctx, &loaded);
     assert!(
         result.is_ok(),
         "expected a trailing hidden-writer loop to compile, got:\n{}",

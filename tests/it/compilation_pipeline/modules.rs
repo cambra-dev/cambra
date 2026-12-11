@@ -1553,13 +1553,16 @@ fn a_diagnostic_qualifies_an_imported_member() {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 fn the_inspector_refuses_a_program_of_several_modules() {
-    let payload = cambra::inspector_server::snapshot_body_pretty(&program(
-        indoc! {"
+    let payload = cambra::inspector_server::snapshot_body_pretty(
+        &mut GlobalContext::default(),
+        &program(
+            indoc! {"
             import base
             base::n
         "},
-        &[("base", "pub n = 1\n")],
-    ));
+            &[("base", "pub n = 1\n")],
+        ),
+    );
     assert!(payload.contains(r#""payloadKind": "failed""#), "{payload}");
     assert!(
         payload.contains("a program of several modules is not supported yet"),

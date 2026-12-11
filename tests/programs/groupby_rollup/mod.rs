@@ -8,12 +8,9 @@
 //! and the element and re-splits it with `curry`, which operator conversion has
 //! no arm for.
 
-use super::common::expect_scalar;
+use super::common::expect_stdout;
 
 #[test]
 fn groupby_rollup() {
-    expect_scalar(
-        include_str!("program.cambra"),
-        r#"Function [ "east": 200, "south": 75, "west": 300 ]"#,
-    );
+    expect_stdout("groupby_rollup", &["east: 200", "south: 75", "west: 300"]);
 }

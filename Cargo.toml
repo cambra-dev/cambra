@@ -167,7 +167,7 @@ name = "cambra"
 path = "src/main.rs"
 test = false
 # Makes `cargo test` build the `cambra` executable, which the suite spawns for every test of the
-# command line (`tests/it/mod.rs`, `cli`): Cargo builds a package's executables for a test run
+# command line (`tests/it/cli.rs`): Cargo builds a package's executables for a test run
 # only when the package has an integration-test target. The executable needs the library
 # compiled without `cfg(test)`, so this target adds no compile of the library beyond that one.
 # It holds the one test that runs the executable without the suite.

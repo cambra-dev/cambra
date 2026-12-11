@@ -18,11 +18,8 @@ use std::{
 };
 
 use cambra::{
-    ccl::context::{
-        CompileError, GlobalContext, Phase, compile_program, compile_to, render_errors,
-    },
+    ccl::context::{CompileError, GlobalContext, Phase, compile_program, render_errors},
     ccl::load::LoadedProgram,
-    interpreter::Consumer,
 };
 
 use super::{panic_message::panic_message, quiet_panics, serving::reserve_test_port};
@@ -78,9 +75,8 @@ fn gallery_compile_timing() {
     time_gallery("compile", |source| {
         let loaded = LoadedProgram::from_text("<gallery>", source());
         whole(|| {
-            let mut ctx = GlobalContext::default();
-            let consumer: Box<dyn Consumer> = Box::new(|| {});
-            compile_program(&mut ctx, &loaded, consumer)
+            let mut ctx = GlobalContext::for_sinks();
+            compile_program(&mut ctx, &loaded)
         })
     });
 }
@@ -90,7 +86,11 @@ fn gallery_compile_timing() {
 fn gallery_infer_timing() {
     time_gallery("infer", |source| {
         let loaded = LoadedProgram::from_text("<gallery>", source());
-        whole(|| compile_to(&loaded, Phase::Infer))
+        whole(|| {
+            GlobalContext::for_sinks()
+                .sources_and_sinks()
+                .compile_to(&loaded, Phase::Infer)
+        })
     });
 }
 
@@ -109,8 +109,16 @@ fn gallery_post_infer_timing() {
             LoadedProgram::from_text("<gallery>", source()),
             LoadedProgram::from_text("<gallery>", source()),
         );
-        let inferred = whole(|| compile_to(&to_infer, Phase::Infer))?;
-        let planned = whole(|| compile_to(&to_planning, Phase::Planning))?;
+        let inferred = whole(|| {
+            GlobalContext::for_sinks()
+                .sources_and_sinks()
+                .compile_to(&to_infer, Phase::Infer)
+        })?;
+        let planned = whole(|| {
+            GlobalContext::for_sinks()
+                .sources_and_sinks()
+                .compile_to(&to_planning, Phase::Planning)
+        })?;
         Ok(Measured {
             // Saturating because the halves are separate measurements: on a
             // program whose post-inference phases cost less than the scheduling

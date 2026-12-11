@@ -33,6 +33,7 @@ const listMinJson = dumped("list_min");
 
 const listMin = fixture(listMinJson);
 const arithmetic = fixture(arithmeticJson);
+const listStart = listMin.source.text.indexOf("[1, 2, 3, 4]") + 1;
 // The tree-shaped panes. The layout draws every pane; these tests drive the
 // source<->tree link, and the operator pane's own rendering is covered in
 // operatorView.dom.test.ts.
@@ -90,7 +91,7 @@ describe("view integration: cross-pane source<->tree linking", () => {
   it("a tree-node selection highlights the source span AND the tree rows", () => {
     const { store, source, trees } = mountApp(listMin);
     const pre = irPaneById(listMin, "pre-inference");
-    const lit = theNode(pre, "Lit(Int(1))"); // span [1,2), identity across panes
+    const lit = theNode(pre, "Lit(Int(1))"); // identity across panes
 
     store.setSelection({ kind: "node", paneId: "pre-inference", nodeId: lit.nodeId });
 
@@ -123,13 +124,12 @@ describe("view integration: cross-pane source<->tree linking", () => {
     // leaves behind, and needs no layout — unlike posAtCoords.
     const { store, source, sourceView } = mountApp(listMin);
 
-    // `[1, 2, 3, 4]` — the three literals at [1,2), [4,5) and [7,8) lie inside
-    // [1,8); the enclosing List [1,12) does not, so it is not named.
-    sourceView.view.dispatch({ selection: { anchor: 1, head: 8 } });
+    // Drag from the first literal to the end of the third, excluding the enclosing list.
+    sourceView.view.dispatch({ selection: { anchor: listStart, head: listStart + 7 } });
     await Promise.resolve(); // `selectionSync` defers through a microtask
 
     const resolved = store.getResolved();
-    expect(resolved.selection).toEqual({ kind: "source", from: 1, to: 8 });
+    expect(resolved.selection).toEqual({ kind: "source", from: listStart, to: listStart + 7 });
 
     // Anchors live on the anchor pane now, not on every pane.
     const anchorPane = irPaneById(listMin, "post-inference");
@@ -143,20 +143,20 @@ describe("view integration: cross-pane source<->tree linking", () => {
     // pointed at, and a drag points at one contiguous run of text — the nodes
     // inside it are what it *resolved* to, and read as traces.
     expect(source.querySelectorAll(".cm-sel-node").length).toBe(1);
-    expect(resolved.pointedAt).toEqual({ from: 1, to: 8 });
+    expect(resolved.pointedAt).toEqual({ from: listStart, to: listStart + 7 });
   });
 
   it("a caret in the editor selects one node, as a click always did", async () => {
     const { store, sourceView } = mountApp(listMin);
-    sourceView.view.dispatch({ selection: { anchor: 1, head: 1 } });
+    sourceView.view.dispatch({ selection: { anchor: listStart, head: listStart } });
     await Promise.resolve();
 
     const resolved = store.getResolved();
-    expect(resolved.selection).toEqual({ kind: "source", from: 1, to: 1 });
+    expect(resolved.selection).toEqual({ kind: "source", from: listStart, to: listStart });
     // A caret points at the token under it — `1` — and resolves to the node
     // that token sits in. The node is an anchor; so are its images, which a
     // round trip can bring back into this pane, so containment is the claim.
-    expect(resolved.pointedAt).toEqual({ from: 1, to: 2 });
+    expect(resolved.pointedAt).toEqual({ from: listStart, to: listStart + 1 });
     const anchorPane = irPaneById(listMin, "post-inference");
     expect([...resolved.primaryByPane.get("post-inference")!]).toContain(
       theNode(anchorPane, "Lit(Int(1))").nodeId,
@@ -170,20 +170,19 @@ describe("view integration: cross-pane source<->tree linking", () => {
     // Widening one downstream twin reproduces the disagreement over a real
     // payload.
     //
-    // `[1, 2, 3, 4]` — the literal `1` is [1,2) in post-inference; its
-    // post-channelize twin is widened to [1,5) (`1, 2`). Clicking the literal
+    // Widen the literal `1`'s post-channelize twin to cover `1, 2`. Clicking the literal
     // must draw `1` strongly and the rest of the wider span lightly, not the
     // whole of `1, 2` strongly.
     const snap = structuredClone(listMin) as Snapshot;
     const twin = theNode(irPaneById(snap, "post-channelize"), "Lit(Int(1))");
-    twin.spans = [{ file: 0, start: 1, end: 5 }];
+    twin.spans = [{ file: 0, start: listStart, end: listStart + 4 }];
 
     const root = document.createElement("div");
     document.body.appendChild(root);
     const store = new Store(snap);
     new SourceView(root, store);
 
-    store.setSelection({ kind: "source", from: 1, to: 1 });
+    store.setSelection({ kind: "source", from: listStart, to: listStart });
 
     const strong = [...root.querySelectorAll(".cm-sel-node")].map((e) => e.textContent).join("");
     const light = [...root.querySelectorAll(".cm-link-node")].map((e) => e.textContent).join("");
@@ -195,8 +194,7 @@ describe("view integration: cross-pane source<->tree linking", () => {
     // `ExprStmt` is rewritten away by channelize, so a click on a statement has
     // no counterpart downstream: `post-channelize` lights up entirely as
     // traces. A pane of amber rows with no explanation reads as a fault, so the
-    // pane says which it is. `arithmetic` byte 7 is such a click — the pane
-    // holds nine highlights and no anchor.
+    // pane says which it is. The function declaration is such a selection.
     const snap = arithmetic;
     const root = document.createElement("div");
     document.body.appendChild(root);
@@ -212,7 +210,8 @@ describe("view integration: cross-pane source<->tree linking", () => {
     });
 
     // Highlights but no anchor: the pane says so.
-    store.setSelection({ kind: "source", from: 7, to: 7 });
+    const at = snap.source.text.indexOf("def f");
+    store.setSelection({ kind: "source", from: at, to: at });
     expect(latest!.result.highlightsByPane.get(pane.id)?.size ?? 0).toBeGreaterThan(0);
     expect(latest!.primaryByPane.get(pane.id)?.size ?? 0).toBe(0);
     expect(body.querySelector(".no-anchor-notice")).not.toBeNull();
@@ -418,12 +417,11 @@ describe("pane copy button", () => {
 
     const text = serializeOperatorGraph(pane);
     expect(writeText).toHaveBeenCalledWith(text);
-    // The serialized graph, not an empty string. This graph is all value edges,
-    // so its line count is exactly its node count; indentation carries the
-    // child relation. (Reference rows are pinned in operatorView.dom.test.ts.)
-    expect(text.split("\n").length).toBe(pane.nodes.length);
+    // Each operator has a row; shared inputs also have reference rows.
+    const rows = text.split("\n").filter((line) => !line.includes(": → "));
+    expect(rows.length).toBe(pane.nodes.length);
     expect(text).toMatch(/\n {4}\S/);
-    expect(text).toContain("Sink(main)");
+    expect(text).toContain("Sink(std::io::stdout::_stdout)");
   });
 
   it("reports a successful copy on the button", async () => {

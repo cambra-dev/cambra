@@ -1,8 +1,10 @@
-//! CLI output, incremental stdin delivery, and HTTP execution through the dispatcher.
+//! CLI output and incremental stdin delivery through the dispatcher.
 
 use indoc::indoc;
 use std::io::Write;
 use std::process::{Output, Stdio};
+
+use crate::it::cli::{self, RunningProgram, ScratchDir};
 
 fn run_with(name: &str, source: &str, rows: Option<&str>, input: &str) -> Output {
     run_with_modules(name, source, &[], rows, input)
@@ -16,26 +18,7 @@ fn run_with_modules(
     rows: Option<&str>,
     input: &str,
 ) -> Output {
-    let dir =
-        std::env::temp_dir().join(format!("cambra-dispatch-cli-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("scratch directory");
-    let path = dir.join("program.cambra");
-    std::fs::write(&path, source).expect("program");
-    for (module, text) in modules {
-        std::fs::write(dir.join(format!("{module}.cambra")), text).expect("module");
-    }
-    let input_path = dir.join("input");
-    std::fs::write(&input_path, input).expect("input");
-    let mut command = crate::it::cli::command();
-    command.arg(&path);
-    if let Some(rows) = rows {
-        command.env("CAMBRA_MORSEL_ROWS", rows);
-    }
-    let output = command
-        .stdin(std::fs::File::open(input_path).expect("input file"))
-        .output()
-        .expect("run binary");
-    std::fs::remove_dir_all(dir).expect("remove scratch directory");
+    let output = run_cli(source, modules, rows, input);
     assert!(
         output.status.success(),
         "{name}: {}",
@@ -44,53 +27,40 @@ fn run_with_modules(
     output
 }
 
-/// Integer value columns, excluding UInt domain keys, across printed output tiles.
-fn printed_ints(output: &Output) -> Vec<i64> {
-    let flat: String = String::from_utf8_lossy(&output.stdout)
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    flat.match_indices("Ints([")
-        .filter(|(at, _)| *at == 0 || flat.as_bytes()[at - 1] != b'U')
-        .flat_map(|(at, _)| {
-            flat[at + 6..]
-                .split(']')
-                .next()
-                .unwrap()
-                .split(',')
-                .filter(|v| !v.is_empty())
-                .map(|v| v.parse::<i64>().expect("integer value"))
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-fn printed_strings(output: &Output) -> Vec<String> {
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            line.trim()
-                .strip_prefix('"')?
-                .strip_suffix("\",")
-                .map(str::to_owned)
-        })
-        .collect()
+/// Run `source` through the executable, with each of `modules` written beside it as
+/// `<name>.cambra`.
+fn run_cli(source: &str, modules: &[(&str, &str)], rows: Option<&str>, input: &str) -> Output {
+    let dir = ScratchDir::new();
+    let path = dir.write("program.cambra", source);
+    for (module, text) in modules {
+        dir.write(&format!("{module}.cambra"), text);
+    }
+    let mut command = cli::command();
+    command.arg(path);
+    if let Some(rows) = rows {
+        command.env("CAMBRA_MORSEL_ROWS", rows);
+    }
+    cli::run_output(command, dir, input)
 }
 
+const OUTPUT_IMPORTS: &str = "import std::io::stdout\nimport std::string\n";
+
 #[rstest::rstest]
-#[case::scalar("scalar", "1 + 2", 3)]
+#[case::scalar("scalar", "stdout::writeln(string::from_int(1 + 2))", "3\n")]
 #[case::loop_sum("loop", indoc! {"
     total := 0
     for x in [1, 2, 3]:
         total += x
-    total * 2
-"}, 12)]
-#[case::sum("sum", "sum([x * x for x in [1, 2, 3, 4]])", 30)]
-fn a_pure_program_prints_its_value(
-    #[case] name: &str,
-    #[case] source: &str,
-    #[case] expected: i64,
-) {
-    assert_eq!(printed_ints(&run_with(name, source, None, "")), [expected]);
+    stdout::writeln(string::from_int(total * 2))
+"}, "12\n")]
+#[case::sum(
+    "sum",
+    "stdout::writeln(string::from_int(sum([x * x for x in [1, 2, 3, 4]])))",
+    "30\n"
+)]
+fn finite_programs_write_stdout(#[case] name: &str, #[case] source: &str, #[case] expected: &str) {
+    let output = run_with(name, &format!("{OUTPUT_IMPORTS}{source}"), None, "");
+    assert_eq!(output.stdout, expected.as_bytes());
 }
 
 #[rstest::rstest]
@@ -102,58 +72,69 @@ fn morsels_preserve_every_output_value(
     #[case] rows: Option<&str>,
 ) {
     let source = format!(
-        "[x * 10 for x in [{}]]",
+        "{OUTPUT_IMPORTS}for x in [{}]:\n    stdout::writeln(string::from_int(x * 10))\n",
         input
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ")
     );
-    assert_eq!(
-        printed_ints(&run_with(name, &source, rows, "")),
-        input.iter().map(|x| x * 10).collect::<Vec<_>>()
-    );
+    let output = run_with(name, &source, rows, "");
+    let mut actual: Vec<i64> = String::from_utf8(output.stdout)
+        .expect("stdout is UTF-8")
+        .lines()
+        .map(|line| line.parse().expect("integer line"))
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(actual, input.iter().map(|x| x * 10).collect::<Vec<_>>());
 }
 
 #[test]
 fn a_live_product_runs_dispatched() {
-    assert_eq!(
-        printed_ints(&run_with(
-            "live-product",
-            "import std::io::stdin\nsum([1 for line in stdin::lines() for s in [1, 2]])",
-            None,
-            "a\nb\n"
-        )),
-        [4]
+    let output = run_with(
+        "live-product",
+        &format!(
+            "{OUTPUT_IMPORTS}import std::io::stdin\nstdout::writeln(string::from_int(sum([1 for line in stdin::lines() for s in [1, 2]])))"
+        ),
+        None,
+        "a\nb\n",
     );
+    assert_eq!(output.stdout, b"4\n");
 }
 
 #[rstest::rstest]
-#[case::map("stdin_map", "import std::io::stdin\n[\"> \" + line for line in stdin::lines()]", &[], &["> a", "> b", "> c"])]
-#[case::filter("stdin_filter", "import std::io::stdin\nsum([1 for line in stdin::lines() if line != \"b\"])", &[2], &[])]
-#[case::sum("stdin_sum", "import std::io::stdin\nsum([1 for line in stdin::lines()])", &[3], &[])]
+#[case::map("stdin_map", indoc! {r#"
+    import std::io::stdin
+    for line in stdin::lines():
+        stdout::writeln("> " + line)
+"#}, &["> a", "> b", "> c"])]
+#[case::filter("stdin_filter", r#"import std::io::stdin
+stdout::writeln(string::from_int(sum([1 for line in stdin::lines() if line != "b"])))"#, &["2"])]
+#[case::sum("stdin_sum", "import std::io::stdin\nstdout::writeln(string::from_int(sum([1 for line in stdin::lines()])))", &["3"])]
 #[case::loop_count("stdin_loop", indoc! {"
     import std::io::stdin
     count := 0
     for line in stdin::lines():
         count += 1
-    count
-"}, &[3], &[])]
+    stdout::writeln(string::from_int(count))
+"}, &["3"])]
 fn stdin_programs_print_expected_values(
     #[case] name: &str,
     #[case] source: &str,
-    #[case] ints: &[i64],
-    #[case] strings: &[&str],
+    #[case] expected: &[&str],
 ) {
-    let output = run_with(name, source, None, "a\nb\nc\n");
-    assert_eq!(printed_ints(&output), ints);
-    assert_eq!(printed_strings(&output), strings);
+    let output = run_with(
+        name,
+        &format!("{OUTPUT_IMPORTS}{source}"),
+        None,
+        "a\nb\nc\n",
+    );
+    cli::assert_stdout_lines(&output.stdout, expected);
 }
 
 #[test]
 fn stdout_writes_raw_text_and_uses_runtime_row_order() {
-    let output = run_with(
-        "stdout",
+    let output = run_cli(
         indoc! {r#"
             import std::io::stdin
             import std::io::stdout use (write, writeln)
@@ -168,30 +149,53 @@ fn stdout_writes_raw_text_and_uses_runtime_row_order() {
                 if line != "skip":
                     writeln(line)
             writeln("a")
-            42
         "#},
+        &[],
         Some("1"),
         "a\nskip\nb\n",
     );
-    let output = String::from_utf8(output.stdout).expect("stdout is UTF-8");
-    let mut lines: Vec<_> = output.split_inclusive('\n').collect();
-    lines.sort_unstable();
-    assert_eq!(
-        lines,
-        [
-            "a\n",
-            "a\n",
-            "b\n",
-            "boxed\n",
-            "café\n",
-            "computed\n",
-            "raw\n"
-        ]
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    cli::assert_stdout_lines(
+        &output.stdout,
+        &["a", "a", "b", "boxed", "café", "computed", "raw"],
     );
 }
 
+#[test]
+fn the_executable_rejects_a_trailing_value_even_with_a_sink() {
+    for source in [
+        "42\n",
+        indoc! {r#"
+            import std::io::stdout
+            stdout::writeln("before")
+            42
+        "#},
+    ] {
+        let output = run_cli(source, &[], None, "");
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("causes nothing"), "{stderr}");
+    }
+}
+
+#[test]
+fn the_executable_runs_a_module_without_outputs() {
+    let output = run_cli("x = 42\n", &[], None, "");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+}
+
 /// Importing `std::io::stdout` binds its feed to the process's standard output whether or not
-/// anything writes it, and a program with an output writes only its outputs.
+/// anything writes it, so a program that writes nothing prints nothing.
 #[test]
 fn stdout_import_and_uncalled_writer_are_silent() {
     let output = run_with(
@@ -200,7 +204,7 @@ fn stdout_import_and_uncalled_writer_are_silent() {
             import std::io::stdout use writeln
             def report():
                 writeln(\"unused\")
-            42
+            x = 42
         "},
         None,
         "",
@@ -228,10 +232,7 @@ fn stdout_writes_through_functions_in_loops() {
         None,
         "",
     );
-    let output = String::from_utf8(output.stdout).expect("stdout is UTF-8");
-    let mut lines: Vec<_> = output.split_inclusive('\n').collect();
-    lines.sort_unstable();
-    assert_eq!(lines, ["-\n", "hello\n", "x1\n", "x2\n", "y1\n", "y2\n"]);
+    cli::assert_stdout_lines(&output.stdout, &["-", "hello", "x1", "x2", "y1", "y2"]);
 }
 
 /// A module that writes standard output only through the functions it exports is imported,
@@ -280,175 +281,63 @@ fn stdout_reads_the_committed_contributions_of_a_feed() {
         Some("1"),
         "",
     );
-    let output = String::from_utf8(output.stdout).expect("stdout is UTF-8");
-    let mut lines: Vec<_> = output.split_inclusive('\n').collect();
-    lines.sort_unstable();
-    assert_eq!(lines, ["caught\n", "committed\n"]);
+    cli::assert_stdout_lines(&output.stdout, &["caught", "committed"]);
 }
 
-/// A map over stdin at the `main` output prints each line's answer before the next line arrives,
-/// each line is written to the binary's stdin once the answer to the
-/// line before it is printed.
-#[rstest::rstest]
+/// Each input line is sent only after the previous line's answer arrives.
+#[test]
 fn a_map_over_stdin_prints_each_line_as_it_arrives() {
     use std::io::{BufRead, BufReader};
     use std::sync::mpsc;
     use std::time::Duration;
 
-    let source = "import std::io::stdin\n[\"> \" + line for line in stdin::lines()]\n";
-    let dir = std::env::temp_dir().join(format!(
-        "cambra-dispatch-cli-{}-stdin-stream",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("the temporary directory is writable");
-    let path = dir.join("stream.cambra");
-    std::fs::write(&path, source).expect("the program file is writable");
-    let mut child = crate::it::cli::command()
-        .arg(&path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the binary runs");
-    // The printed strings, one per line of the tiles' `Debug` rendering that holds one.
-    let stdout = child.stdout.take().expect("the binary's stdout is piped");
+    let dir = ScratchDir::new();
+    let path = dir.write(
+        "stream.cambra",
+        indoc! {r#"
+        import std::io::stdin
+        import std::io::stdout
+        for line in stdin::lines():
+            stdout::writeln("> " + line)
+        "#},
+    );
+    let stderr = dir.create("stderr");
+    let mut program = RunningProgram::spawn(
+        cli::command()
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(stderr),
+        dir,
+    );
+    let stdout = program
+        .child
+        .stdout
+        .take()
+        .expect("the binary's stdout is piped");
     let (printed, strings) = mpsc::channel();
     let reader = std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
-            let line = line.expect("the binary prints text");
-            if let Some(string) = line.trim().strip_suffix(',')
-                && let Some(string) = string.strip_prefix('"')
-                && let Some(string) = string.strip_suffix('"')
-                && printed.send(string.to_string()).is_err()
-            {
+            if printed.send(line.expect("the binary prints text")).is_err() {
                 return;
             }
         }
     });
-    let mut stdin = child.stdin.take().expect("the binary's stdin is piped");
+    let mut stdin = program
+        .child
+        .stdin
+        .take()
+        .expect("the binary's stdin is piped");
     for line in ["a", "b", "c"] {
         writeln!(stdin, "{line}").expect("the binary takes its input");
         stdin.flush().expect("the line reaches the binary");
         let answer = strings
             .recv_timeout(Duration::from_secs(20))
             .unwrap_or_else(|_| panic!("the answer to {line:?} prints within 20 s"));
-        assert_eq!(
-            answer,
-            format!("> {line}"),
-            "the answer to {line:?}, before the next line"
-        );
+        assert_eq!(answer, format!("> {line}"));
     }
     drop(stdin);
-    let output = child
-        .wait_with_output()
-        .expect("the binary runs to its end");
-    // The reader has sent every string the binary printed once it has read stdout to its end.
+    program.wait_for_success(Duration::from_secs(20));
     reader.join().expect("the reader reads stdout to its end");
-    std::fs::remove_dir_all(&dir).expect("the temporary directory is removable");
-    assert!(
-        output.status.success(),
-        "the binary exits once stdin closes"
-    );
-    assert_eq!(
-        strings.try_iter().collect::<Vec<_>>(),
-        Vec::<String>::new(),
-        "nothing prints after the last answer"
-    );
-}
-
-/// A server the test started, stopped and its program's directory removed when the guard drops,
-/// so a test that fails or times out leaves no server behind.
-struct Server {
-    child: Option<std::process::Child>,
-    dir: std::path::PathBuf,
-}
-
-impl Server {
-    /// Stop the server and answer what it wrote.
-    fn stop(mut self) -> Output {
-        let mut child = self.child.take().expect("the server runs until stopped");
-        child.kill().expect("the server is stopped");
-        child.wait_with_output().expect("the server exits")
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-/// An HTTP server program runs dispatched: its request sources are live sources whose
-/// deliveries the run notifies the routes' pipelines of, and each request is answered while the
-/// run polls. The connection and the answer share one 20-second bound.
-#[test]
-fn an_http_server_answers_requests_dispatched() {
-    use std::io::Read;
-    use std::net::TcpStream;
-    use std::time::{Duration, Instant};
-
-    let port = cambra::interpreter::http_server::reserve_test_port();
-    let source = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/programs/http_greeter/program.cambra"
-    ))
-    .expect("the greeter is readable")
-    .replace("{PORT}", &port.to_string());
-    let dir = std::env::temp_dir().join(format!("cambra-dispatch-http-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("the temporary directory is writable");
-    let path = dir.join("greeter.cambra");
-    std::fs::write(&path, source).expect("the program file is writable");
-    let server = Server {
-        child: Some(
-            crate::it::cli::command()
-                .arg(&path)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("the binary runs"),
-        ),
-        dir,
-    };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let left = || {
-        deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-            .expect("the server answers within 20 s")
-    };
-    let answer = loop {
-        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
-            stream
-                .set_write_timeout(Some(left()))
-                .expect("the write is bounded");
-            stream
-                .write_all(b"GET /greet HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                .expect("the request is sent");
-            // Each read waits at most what is left of the bound, so a server that answers a byte
-            // at a time cannot hold the test past it.
-            let mut answer = Vec::new();
-            let mut chunk = [0; 4096];
-            loop {
-                stream
-                    .set_read_timeout(Some(left()))
-                    .expect("the read is bounded");
-                match stream
-                    .read(&mut chunk)
-                    .expect("the server answers within 20 s")
-                {
-                    0 => break,
-                    read => answer.extend_from_slice(&chunk[..read]),
-                }
-            }
-            break String::from_utf8_lossy(&answer).into_owned();
-        }
-        left();
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    server.stop();
-    assert!(answer.contains("Hello, stranger!"), "the answer: {answer}");
+    assert_eq!(strings.try_iter().collect::<Vec<_>>(), Vec::<String>::new());
 }

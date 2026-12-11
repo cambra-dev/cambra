@@ -11,7 +11,7 @@ use crate::{
     control_port::{ControlMessage, ControlPort, ControlReply, ControlRequest, service},
     inspector_server::{ServedSnapshot, live::LiveChannel, serve_compiled},
     interpreter::{
-        Consumer, DataSink, SourceRegistry,
+        SourceRegistry,
         dispatcher::{self, Ended, RunObserver},
         operator_graph::source_nodes,
         tile_operators::Tile,
@@ -22,12 +22,12 @@ use crate::{
     },
     live_program::{LiveProgram, MAIN_BRANCH},
 };
+
 /// Keep retirement, inspector version advancement and source windows in one publication boundary.
 fn service_inspected(
     request: &ControlRequest,
     ctx: &mut GlobalContext,
     live: &mut LiveProgram,
-    main_consumer: &dyn Fn() -> Box<dyn Consumer>,
     inspection: Option<&mut Inspection>,
     publisher: Option<&Publisher>,
 ) -> ControlReply {
@@ -44,7 +44,7 @@ fn service_inspected(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     });
-    let reply = service(request, ctx, live, main_consumer);
+    let reply = service(request, ctx, live);
     if let Some(inspection) = inspection
         && inspection.follow(live)
         && let Some(publisher) = publisher
@@ -63,28 +63,24 @@ const MORSEL_ROWS_VAR: &str = "CAMBRA_MORSEL_ROWS";
 /// The rows a dispatched run's cut of a work package targets where [`MORSEL_ROWS_VAR`] is unset.
 const DEFAULT_MORSEL_ROWS: usize = 1 << 16;
 
-/// Compile and run `loaded` through the dispatcher, printing its `main` output.
+/// Compile and run `loaded` through the dispatcher.
 /// Compilation or planning errors return `Err(())`.
 ///
 /// # Panics
 ///
 /// Where [`MORSEL_ROWS_VAR`] is set to anything but a positive count.
-fn run_dispatched(loaded: &LoadedProgram) -> Result<(), ()> {
+fn run_dispatched(ctx: &mut GlobalContext, loaded: &LoadedProgram) -> Result<(), ()> {
     let rows = morsel_rows();
-    let mut ctx = GlobalContext::default();
-    let mut program = match compile_program(&mut ctx, loaded, Box::new(|| {})) {
+    let program = match compile_program(ctx, loaded) {
         Ok(program) => program,
         Err(errs) => {
             eprint_errors(&errs, loaded.sources());
             return Err(());
         }
     };
-    if let Err(refused) = dispatcher::run_program_into(
-        &mut program,
-        rows,
-        std::sync::Arc::new(PrintedMain),
-        &mut || thread::sleep(Duration::from_millis(1)),
-    ) {
+    let mut idle = || thread::sleep(Duration::from_millis(1));
+    let result = dispatcher::run_program_sinks(&program, rows, &mut idle);
+    if let Err(refused) = result {
         eprintln!("error: {refused}");
         return Err(());
     }
@@ -105,36 +101,6 @@ fn morsel_rows() -> usize {
             .filter(|rows| *rows > 0)
             .unwrap_or_else(|| panic!("{MORSEL_ROWS_VAR} is a positive count of rows: {rows}")),
         Err(_) => DEFAULT_MORSEL_ROWS,
-    }
-}
-
-/// Prints each `main` answer that holds a key or value, or states terminality.
-struct PrintedMain;
-
-impl DataSink for PrintedMain {
-    fn process(&self, tile: &Tile) {
-        if !tile_is_empty(tile) || tile.is_terminal() {
-            println!("Got value: {tile:#?}");
-        }
-    }
-}
-
-/// Prints a non-main branch's answers as `Got value from <branch>: …`.
-struct PrintedBranch(String);
-
-impl DataSink for PrintedBranch {
-    fn process(&self, tile: &Tile) {
-        if !tile_is_empty(tile) || tile.is_terminal() {
-            println!("Got value from {}: {tile:#?}", self.0);
-        }
-    }
-}
-
-/// The printer of a branch's `main` answers in a dispatched run.
-fn print_main(branch: &str) -> std::sync::Arc<dyn DataSink> {
-    match branch == MAIN_BRANCH {
-        true => std::sync::Arc::new(PrintedMain),
-        false => std::sync::Arc::new(PrintedBranch(branch.to_string())),
     }
 }
 
@@ -319,18 +285,16 @@ impl Published {
 /// rendered to stderr by [`eprint_errors`], so the caller's job is just to exit
 /// non-zero.
 ///
-/// Runs every branch through [`LiveProgram::run`] with cuts of work packages targeting `rows`
+/// Runs every branch through [`LiveProgram::run_sinks`] with cuts of work packages targeting `rows`
 /// rows.
 fn run_program(
+    ctx: &mut GlobalContext,
     loaded: &LoadedProgram,
     inspect_port: Option<u16>,
     control_port: Option<u16>,
     rows: usize,
 ) -> Result<(), ()> {
-    let main_consumer = || -> Box<dyn Consumer> { Box::new(|| {}) };
-
-    let mut ctx = GlobalContext::default();
-    let mut live = match LiveProgram::start(&mut ctx, loaded, &main_consumer) {
+    let mut live = match LiveProgram::start(ctx, loaded) {
         Ok(p) => p,
         Err(errs) => {
             eprint_errors(&errs, loaded.sources());
@@ -391,9 +355,8 @@ fn run_program(
             if let Some(message) = pending.take() {
                 let reply = service_inspected(
                     message.request(),
-                    &mut ctx,
+                    ctx,
                     &mut live,
-                    &main_consumer,
                     inspection.as_mut(),
                     publisher.as_ref(),
                 );
@@ -406,7 +369,7 @@ fn run_program(
                 publisher: publisher.as_ref(),
                 sources: ctx.source_registry(),
             };
-            let ended = live.run(rows, &print_main, &mut driver);
+            let ended = live.run_sinks(rows, &mut driver);
             match ended {
                 Ok(Ended::Paused(_)) => {}
                 Ok(Ended::Done(_)) if pending.is_none() && live.poll_finished() => break,
@@ -432,15 +395,6 @@ fn run_program(
             inspection.publish_final(ctx.source_registry());
         }
         Ok(())
-    }
-}
-
-fn tile_is_empty(tile: &Tile) -> bool {
-    match tile {
-        cv @ Tile::Scalar(_) => cv.is_empty(),
-        Tile::DataFunction { domain, .. } => domain.is_empty(),
-        Tile::Record { fields, .. } => fields.values().all(tile_is_empty),
-        _ => false,
     }
 }
 
@@ -627,7 +581,7 @@ pub fn main() {
             eprintln!("error: {e}");
             std::process::exit(1);
         });
-        match crate::ccl::context::check_program(&mut GlobalContext::default(), &loaded) {
+        match crate::ccl::context::check_program(&mut GlobalContext::for_sinks(), &loaded) {
             Ok(interface) => print!("{interface}"),
             Err(failed) => {
                 if let Some(interface) = failed.interface {
@@ -695,12 +649,16 @@ pub fn main() {
         std::process::exit(1);
     });
 
+    let mut ctx = GlobalContext::for_sinks();
     match mode {
         Mode::DumpSnapshot => {
-            println!("{}", crate::inspector_server::snapshot_body_pretty(&loaded));
+            println!(
+                "{}",
+                crate::inspector_server::snapshot_body_pretty(&mut ctx, &loaded)
+            );
         }
         Mode::InspectOnly { port } => {
-            if let Err(e) = crate::inspector_server::serve(&loaded, port) {
+            if let Err(e) = crate::inspector_server::serve(&mut ctx, &loaded, port) {
                 eprintln!("error: serving the inspector: {e}");
                 std::process::exit(1);
             }
@@ -711,9 +669,9 @@ pub fn main() {
         } => {
             let served = inspect_port.is_some() || control_port.is_some();
             let result = if served {
-                run_program(&loaded, inspect_port, control_port, morsel_rows())
+                run_program(&mut ctx, &loaded, inspect_port, control_port, morsel_rows())
             } else {
-                run_dispatched(&loaded)
+                run_dispatched(&mut ctx, &loaded)
             };
             if result.is_err() {
                 std::process::exit(1);
@@ -735,9 +693,34 @@ pub fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::run_program;
+    use super::GlobalContext;
     use crate::ccl::load::LoadedProgram;
     use test_log::test;
+
+    #[test]
+    fn executable_reload_rejects_a_trailing_value() {
+        use super::{ControlRequest, LiveProgram, MAIN_BRANCH, service};
+
+        let mut ctx = GlobalContext::for_sinks();
+        let loaded = LoadedProgram::test("x = 1");
+        let mut live = LiveProgram::start(&mut ctx, &loaded).expect("initial module compiles");
+        let reply = service(
+            &ControlRequest::Reload {
+                branch: MAIN_BRANCH.to_owned(),
+                code: "42".to_owned(),
+            },
+            &mut ctx,
+            &mut live,
+        );
+        assert!(reply.status >= 400, "{}", reply.body);
+        assert!(
+            reply
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("causes nothing"))
+        );
+        assert_eq!(live.program(MAIN_BRANCH).unwrap().0, 1);
+    }
 
     #[test]
     fn a_reload_waits_for_an_in_flight_probe_snapshot() {
@@ -754,8 +737,7 @@ mod tests {
         let probes = ctx.subscribe_context().probes().clone();
         probes.enable();
         let loaded = LoadedProgram::test("42");
-        let consumer = || -> Box<dyn Consumer> { Box::new(|| {}) };
-        let mut program = LiveProgram::start(&mut ctx, &loaded, &consumer).unwrap();
+        let mut program = LiveProgram::start(&mut ctx, &loaded).unwrap();
         let producer = program.main_producer_mut(MAIN_BRANCH).unwrap();
         producer.get(producer.tiling().universal_guard());
         let live = Arc::new(LiveServer::start());
@@ -827,7 +809,6 @@ mod tests {
             },
             &mut ctx,
             &mut program,
-            &consumer,
             Some(&mut inspection),
             Some(&publisher),
         );
@@ -862,10 +843,5 @@ mod tests {
         assert!(frame["nodes"].as_array().unwrap().is_empty());
         drop(socket);
         server_thread.join().unwrap();
-    }
-
-    #[test]
-    fn test_run_program() {
-        run_program(&LoadedProgram::test("x = 1; x"), None, None, 1).unwrap();
     }
 }

@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use cambra::ccl::context::{CompileError, GlobalContext, compile_program};
 use cambra::ccl::load::LoadedProgram;
-use cambra::interpreter::Consumer;
 use indoc::indoc;
 use rstest_log::rstest;
 
@@ -16,9 +15,8 @@ use rstest_log::rstest;
 /// underlines, in report order.
 fn underlined(code: &str) -> Vec<String> {
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let program = LoadedProgram::test(code);
-    let Err(errs) = compile_program(&mut ctx, &program, consumer) else {
+    let Err(errs) = compile_program(&mut ctx, &program) else {
         panic!("expected a compile error, but the program compiled");
     };
     errs.iter()
@@ -35,8 +33,7 @@ fn underlined(code: &str) -> Vec<String> {
 fn a_join_labels_the_types_of_its_contributing_values() {
     let code = r#"[1, "a"]"#;
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let errors = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
+    let errors = compile_program(&mut ctx, &LoadedProgram::test(code))
         .err()
         .unwrap();
     let [CompileError::Infer { related, .. }] = errors.as_slice() else {
@@ -516,9 +513,8 @@ fn an_unresolved_method_call_hides_no_operand_conflict() {
 /// report order.
 fn underlined_by_phase(code: &str) -> Vec<(&'static str, String)> {
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let program = LoadedProgram::test(code);
-    let Err(errs) = compile_program(&mut ctx, &program, consumer) else {
+    let Err(errs) = compile_program(&mut ctx, &program) else {
         panic!("expected a compile error, but the program compiled");
     };
     errs.iter()

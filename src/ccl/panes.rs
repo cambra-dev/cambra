@@ -289,14 +289,12 @@ mod tests {
     use crate::ccl::provenance::Link;
     use crate::ccl::test_corpus::{pipeline_corpus as corpus, spelled, with_caret_operators};
     use crate::chl_parser::ast::Span;
-    use crate::interpreter::Consumer;
 
     /// Compile `code` through the full pipeline, panicking on error. Inside
     /// [`with_caret_operators`] it compiles `code` spelled with `^` operators.
     fn compile_ok(code: &str) -> CompiledProgram {
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        match compile_program(&mut ctx, &LoadedProgram::test(spelled(code)), consumer) {
+        match compile_program(&mut ctx, &LoadedProgram::test(spelled(code))) {
             Ok(p) => p,
             Err(errs) => panic!("expected a successful compile, got {errs:?}"),
         }
@@ -477,8 +475,11 @@ mod tests {
     /// [`blame_reaches_the_provenance_map_labelled`].
     const RELATING_BOUNDARIES: &[&str] = &[
         "for_accumulator / post-inference → post-channelize",
+        "inner_join / post-inference → post-channelize",
         "inner_join / post-lambda-elim → post-planning",
         "join_then_groupby / post-lambda-elim → post-planning",
+        "prefix_lines / post-inference → post-channelize",
+        "streaming_echo / post-inference → post-channelize",
         "transaction / post-inference → post-channelize",
     ];
 
@@ -1048,7 +1049,7 @@ mod tests {
         for (program_name, code) in corpus() {
             let loaded = LoadedProgram::test(spelled(&code));
             let mut ctx = GlobalContext::default();
-            let program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+            let program = compile_program(&mut ctx, &loaded)
                 .unwrap_or_else(|errors| panic!("expected a successful compile, got {errors:?}"));
             for row in &program.resolved_names {
                 let at = |s: Span| &loaded.sources().text(s.file)[s.start..s.end];
@@ -1179,8 +1180,7 @@ mod tests {
             &mut InMemory::default().with("shop", &shop),
         );
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        let program = match compile_program(&mut ctx, &loaded, consumer) {
+        let program = match compile_program(&mut ctx, &loaded) {
             Ok(p) => p,
             Err(errs) => panic!("expected a successful compile, got {errs:?}"),
         };

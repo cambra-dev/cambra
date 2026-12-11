@@ -152,6 +152,21 @@ fn an_implemented_std_example_compiles(#[case] example: &str) {
         text: read(&std_tests().join(example)),
     };
     let loaded = LoadedProgram::load(root, &mut InMemory::default());
-    let _compiled = compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {}))
-        .unwrap_or_render(&loaded);
+    let _compiled =
+        compile_program(&mut GlobalContext::for_sinks(), &loaded).unwrap_or_render(&loaded);
+}
+
+#[rstest_log::rstest]
+#[case("encoding.cambra", "hello\n42\n", &["aGVsbG8= true", "NDI= true"])]
+#[case("math.cambra", "hello\n42\n", &["5 5", "2 2"])]
+#[case("string.cambra", "hello\n42\n", &["5 false", "2 true"])]
+#[case("hash.cambra", "hello\n", &["2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 3238736544897475342"])]
+#[case("http_target.cambra", "/foo?q=hello\n/bar\n", &[r#""/foo" "hello""#, r#""/bar" """#])]
+#[case("io.cambra", "", &["Cambra", "hello"])]
+fn an_std_example_writes_to_stdout(
+    #[case] example: &str,
+    #[case] input: &str,
+    #[case] expected: &[&str],
+) {
+    super::programs::common::expect_stdout_file(&std_tests().join(example), input, expected);
 }

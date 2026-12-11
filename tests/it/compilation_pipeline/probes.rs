@@ -47,8 +47,7 @@ fn every_probed_node_is_an_operator_of_the_served_graph() {
     ctx.register_source(lines.clone());
 
     let loaded = LoadedProgram::test(code);
-    let mut compiled =
-        compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     // After the subscribe, as `/api/live` switches it: every producer already
     // holds the slot this fills.
     ctx.subscribe_context().probes().enable();
