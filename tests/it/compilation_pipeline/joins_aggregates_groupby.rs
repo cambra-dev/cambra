@@ -2510,3 +2510,31 @@ fn each_group_s_sum_beside_a_loop_binder_accumulates() {
         "[(): 54]",
     );
 }
+
+/// The pushed group sum is shared across two outer rows. The rows read the balance on
+/// opposite sides of its write; weighting the first read distinguishes their order.
+#[test]
+fn aggregate_pushdown_preserves_reads_before_and_after_a_write() {
+    let code = indoc! {r"
+        balance: Mut(Int, Txn) := 3
+        results: Feed(Int)
+        with begin():
+            before = balance
+            balance := balance + 2
+            after = balance
+            ys = [10 * before if k == 0 else after for k in [0, 1]]
+            groups = groupby([1, 2, 3], \x -> x // 2)
+            results << sum([sum([sum(g) + y for g in groups]) for y in ys])
+        sum(results)
+    "};
+    let (plan, tile) = run_pipeline_with_ctx(&mut GlobalContext::default(), code);
+    let planned = cambra::ccl::symbolic::symbolic(&plan);
+    assert!(
+        planned.contains("≫ sum) ▷ const ▷ strength_over"),
+        "{planned}"
+    );
+    assert_eq!(
+        scalar_tile_to_column_value(tile).as_single().unwrap(),
+        Value::Int(82)
+    );
+}
