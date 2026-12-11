@@ -58,8 +58,10 @@ itself.
 
 The dispatcher polls each physical source of the registered range inputs once per pass.
 It takes one batch of appends and gap decisions per source and delivers that batch to all range inputs
-that read the source. A run opening or catching up after another run reads the retained keys in the
-region it missed. A union tags each arm’s arrivals and combines its arms’ decided regions.
+that read the source. A run claims its physical sources before planning and holds them until it exits.
+A second dispatcher that needs a claimed source gets a refusal naming the source.
+The first poll of each run delivers the current decision and the keys retained for each reader.
+A union tags each arm’s arrivals and combines its arms’ decided regions.
 The receiving pipeline subtracts its input release from each delivery.
 The iterator introduces no breaker or pipeline. When a product changes, an induction driver
 can emit the next delivered key once the source has decided all earlier keys in lexicographic

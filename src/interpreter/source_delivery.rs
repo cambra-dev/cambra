@@ -4,7 +4,7 @@ use super::{DataSourceDomainExtentImpl, Extent, Predicate, Tile, Value};
 use crate::ccl::TagMap;
 use itertools::Itertools;
 use smol_str::SmolStr;
-use std::sync::{Arc, PoisonError, RwLock, Weak};
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// The positions settled by a source, including the subset settled as gaps. That subset
 /// decides an entire slice of a product even for a reader that only receives decisions.
@@ -83,21 +83,16 @@ impl Membership {
         self.absent = self.absent.union(&fresh.absent);
     }
 
-    fn since(&self, old: &Self) -> Self {
-        Self {
-            decided: self.decided.minus(&old.decided),
-            absent: self.absent.minus(&old.absent),
-        }
-    }
-
     fn advance_to(&mut self, total: Self) -> Self {
-        let fresh = total.since(self);
+        let fresh = Self {
+            decided: total.decided.minus(&self.decided),
+            absent: total.absent.minus(&self.absent),
+        };
         *self = total;
         fresh
     }
 }
 
-#[derive(Default)]
 pub(super) struct Delta {
     pub(super) present: Vec<Value>,
     pub(super) membership: Membership,
@@ -106,11 +101,8 @@ pub(super) struct Delta {
 /// Membership of an append-only source and its one batch of changes since the last dispatch.
 #[derive(Default)]
 pub struct SourceChanges {
-    pub(crate) membership: Arc<Membership>,
-    pending: Delta,
-    // A run holds the boundary at which it last took a batch. With no run there, opening
-    // readers get the retained state directly and the source need not accumulate key rows.
-    boundary: Weak<Membership>,
+    pub(crate) membership: Membership,
+    pending: Option<Batch>,
 }
 
 impl SourceChanges {
@@ -144,47 +136,17 @@ impl SourceChanges {
         if fresh.decided.is_false() {
             return;
         }
-        Arc::make_mut(&mut self.membership).extend(&fresh);
-        if self.boundary.strong_count() > 0 {
-            self.pending.present.extend(keys());
-            self.pending.membership.extend(&fresh);
-        } else {
-            self.pending = Delta::default();
+        self.membership.extend(&fresh);
+        if let Some(batch) = &mut self.pending {
+            batch.membership.extend(&fresh);
+            if let Some(present) = &mut batch.keys {
+                present.extend(keys());
+            }
         }
-    }
-
-    fn take(&mut self, seen: &mut Option<Arc<Membership>>) -> Option<Batch> {
-        let old = seen.replace(self.membership.clone());
-        if old
-            .as_ref()
-            .is_some_and(|old| Arc::ptr_eq(old, &self.membership))
-        {
-            return None;
-        }
-        let pending = std::mem::take(&mut self.pending);
-        let boundary = std::mem::replace(&mut self.boundary, Arc::downgrade(&self.membership));
-        let batch = match old {
-            Some(old) if boundary.ptr_eq(&Arc::downgrade(&old)) => Batch {
-                keys: Some(pending.present),
-                membership: pending.membership,
-            },
-            // Another dispatcher may have taken a batch. Immutable keys let this run replay
-            // exactly the newly decided region, even if it missed several passes.
-            Some(old) => Batch {
-                keys: None,
-                membership: self.membership.since(&old),
-            },
-            None => Batch {
-                keys: None,
-                membership: (*self.membership).clone(),
-            },
-        };
-        (!batch.membership.decided.is_false()).then_some(batch)
     }
 }
 
-/// One physical source's contribution to the current pass. Opening and catch-up batches
-/// read the retained keys in their region, respecting each producer's release.
+/// The opening batch reads retained keys from its decided region. Later batches carry the new keys.
 struct Batch {
     keys: Option<Vec<Value>>,
     membership: Membership,
@@ -192,33 +154,82 @@ struct Batch {
 
 struct RunSource {
     source: Arc<RwLock<dyn DataSourceDomainExtentImpl>>,
-    seen: Option<Arc<Membership>>,
     batch: Option<Batch>,
 }
 
+impl RunSource {
+    fn claim(handle: Arc<RwLock<dyn DataSourceDomainExtentImpl>>) -> Result<Self, String> {
+        let mut source = handle.write().unwrap_or_else(PoisonError::into_inner);
+        if source.changes().pending.is_some() {
+            return Err(format!(
+                "physical source `{}` already has an active dispatcher",
+                source.get_id()
+            ));
+        }
+        let changes = source.changes_mut();
+        changes.pending = Some(Batch {
+            keys: None,
+            membership: changes.membership.clone(),
+        });
+        drop(source);
+        Ok(Self {
+            source: handle,
+            batch: None,
+        })
+    }
+}
+
+impl Drop for RunSource {
+    fn drop(&mut self) {
+        self.source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .changes_mut()
+            .pending = None;
+    }
+}
+
 /// Every range input referring to the same physical source reads the same slot in a pass.
-#[derive(Default)]
 pub(crate) struct RunSources(Vec<RunSource>);
 
 impl RunSources {
-    fn slot(&mut self, source: &Arc<RwLock<dyn DataSourceDomainExtentImpl>>) -> usize {
-        if let Some(i) = self.0.iter().position(|s| Arc::ptr_eq(&s.source, source)) {
-            return i;
+    pub(crate) fn claim<'a>(extents: impl IntoIterator<Item = &'a Extent>) -> Result<Self, String> {
+        let mut physical = Vec::new();
+        for extent in extents {
+            extent.note_sources(&mut physical);
         }
-        let slot = self.0.len();
-        self.0.push(RunSource {
-            source: source.clone(),
-            seen: None,
-            batch: None,
-        });
-        slot
+        // Each acquired slot drops its claim if a later source is already in use.
+        physical
+            .into_iter()
+            .map(RunSource::claim)
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+
+    fn slot(&self, source: &Arc<RwLock<dyn DataSourceDomainExtentImpl>>) -> usize {
+        self.0
+            .iter()
+            .position(|slot| Arc::ptr_eq(&slot.source, source))
+            .expect("a range reads a claimed source")
     }
 
     pub(crate) fn poll(&mut self) {
         for slot in &mut self.0 {
             let mut source = slot.source.write().unwrap_or_else(PoisonError::into_inner);
             source.check_for_new_data();
-            slot.batch = source.changes_mut().take(&mut slot.seen);
+            let pending = source
+                .changes_mut()
+                .pending
+                .as_mut()
+                .expect("the dispatcher owns this source");
+            let batch = std::mem::replace(
+                pending,
+                Batch {
+                    keys: Some(Vec::new()),
+                    membership: Membership::default(),
+                },
+            );
+            slot.batch = (!batch.membership.decided.is_false()).then_some(batch);
         }
     }
 
@@ -274,7 +285,7 @@ struct Part {
 }
 
 impl Part {
-    fn new(extent: &Extent, reader: Option<&str>, sources: &mut RunSources) -> Self {
+    fn new(extent: &Extent, reader: Option<&str>, sources: &RunSources) -> Self {
         Self {
             subscription: ExtentSubscription::new(Some(extent), reader, sources),
             membership: Membership::default(),
@@ -289,11 +300,7 @@ impl Part {
 }
 
 impl ExtentSubscription {
-    pub(super) fn new(
-        extent: Option<&Extent>,
-        reader: Option<&str>,
-        sources: &mut RunSources,
-    ) -> Self {
+    pub(super) fn new(extent: Option<&Extent>, reader: Option<&str>, sources: &RunSources) -> Self {
         let empty = extent.is_some_and(super::tile_operators::statically_empty);
         let input = match extent {
             Some(Extent::DataSourceDomain(source)) => Input::Source(sources.slot(source)),
@@ -313,13 +320,6 @@ impl ExtentSubscription {
                 Membership::default(),
             ),
             finite => {
-                // Pruning an empty product skips enumeration. Physical sources underneath
-                // still take their I/O poll along with the other sources in this range.
-                if let Some(extent) = finite {
-                    extent.for_each_source(&mut |source| {
-                        sources.slot(source);
-                    });
-                }
                 let present = finite.zip(reader).filter(|_| !empty).map_or_else(
                     Vec::new,
                     |(extent, name)| {
@@ -420,78 +420,62 @@ mod tests {
     };
 
     #[test]
-    fn one_batch_reaches_both_readers_and_a_slower_run_catches_up() {
-        let source = TestDataSource::new(
-            "source",
-            Type::Base(BaseType::Int),
-            Extent::Base(BaseType::Int),
+    fn one_dispatcher_owns_each_source_until_it_drops() {
+        let source = |name| {
+            TestDataSource::new(name, Type::Base(BaseType::Int), Extent::Base(BaseType::Int))
+        };
+        let (a, b) = (source("a"), source("b"));
+        let a_extent = Extent::DataSourceDomain(a.runtime());
+        let b_extent = Extent::DataSourceDomain(b.runtime());
+        let _readers = ["left", "right"].map(|name| a.write().unwrap().register_reader(name));
+        let append = |key| {
+            a.write()
+                .unwrap()
+                .add_data(&[(Value::UInt(key), Value::Int(1))])
+        };
+        append(5);
+        let mut run = RunSources::claim([&a_extent, &a_extent]).unwrap();
+        assert_eq!(run.0.len(), 1);
+        run.poll();
+        assert_eq!(
+            run.delivery(0, Some("right")).unwrap().present,
+            [Value::UInt(5)]
         );
-        let _readers = ["left", "right"].map(|name| source.write().unwrap().register_reader(name));
-        let handle: Arc<RwLock<dyn DataSourceDomainExtentImpl>> = source.runtime();
-        let mut fast = RunSources::default();
-        let slot = fast.slot(&handle);
-        assert_eq!(fast.slot(&handle), slot);
-        let mut slow = RunSources::default();
-        let other = slow.slot(&handle);
-        fast.poll();
-        slow.poll();
         let reads = || {
-            source
-                .read()
+            a.read()
                 .unwrap()
                 .key_reads
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
-        let append = |key| {
-            source
-                .write()
-                .unwrap()
-                .add_data(&[(Value::UInt(key), Value::Int(1))])
-        };
+        let before = reads();
         append(10);
-        source
-            .write()
+        let err = RunSources::claim([&b_extent, &a_extent])
+            .err()
+            .expect("a is busy");
+        assert!(err.contains("`a`"));
+        let independent = RunSources::claim([&b_extent]).expect("the failed claim returned b");
+        a.write()
             .unwrap()
             .release("left", Predicate::point(Value::UInt(10)));
-        fast.poll();
-        let left = fast.delivery(slot, Some("left")).unwrap();
+        run.poll();
+        append(20);
+        let left = run.delivery(0, Some("left")).unwrap();
         assert!(left.present.is_empty() && left.membership.decided.contains(&Value::UInt(10)));
         assert_eq!(
-            fast.delivery(slot, Some("right")).unwrap().present,
+            run.delivery(0, Some("right")).unwrap().present,
             [Value::UInt(10)]
         );
-        assert_eq!(reads(), 0, "ordinary dispatch uses the shared batch");
-        slow.poll();
-        assert_eq!(
-            slow.delivery(other, Some("right")).unwrap().present,
-            [Value::UInt(10)]
-        );
-        let replayed_left = slow.delivery(other, Some("left")).unwrap();
-        assert!(replayed_left.present.is_empty());
-        assert!(replayed_left.membership.decided.contains(&Value::UInt(10)));
-        let before = reads();
-        for key in [20, 30] {
-            append(key);
-            fast.poll();
-            assert_eq!(
-                fast.delivery(slot, Some("right")).unwrap().present,
-                [Value::UInt(key)]
-            );
-        }
         assert_eq!(reads(), before);
-        slow.poll();
-        append(40);
-        let caught_up = slow.delivery(other, Some("right")).unwrap();
-        assert_eq!(caught_up.present, [Value::UInt(20), Value::UInt(30)]);
-        assert!(!caught_up.membership.decided.contains(&Value::UInt(10)));
-        assert!(!caught_up.membership.decided.contains(&Value::UInt(40)));
-        slow.poll();
+        drop(run);
+        let mut reopened = RunSources::claim([&a_extent]).unwrap();
+        reopened.poll();
         assert_eq!(
-            slow.delivery(other, Some("right")).unwrap().present,
-            [Value::UInt(40)]
+            reopened.delivery(0, Some("right")).unwrap().present,
+            [Value::UInt(5), Value::UInt(10), Value::UInt(20)]
         );
-        slow.poll();
-        assert!(slow.delivery(other, Some("right")).is_none());
+        reopened.poll();
+        assert!(reopened.delivery(0, Some("right")).is_none());
+        drop(independent);
     }
 
     #[test]
@@ -511,8 +495,8 @@ mod tests {
             ),
             Extent::uint_range(1),
         ]));
-        let mut sources = RunSources::default();
-        let mut subscription = ExtentSubscription::new(Some(&extent), None, &mut sources);
+        let mut sources = RunSources::claim([&extent]).unwrap();
+        let mut subscription = ExtentSubscription::new(Some(&extent), None, &sources);
         source.write().unwrap().set_has_data(true);
         sources.poll();
         assert!(!source.write().unwrap().check_for_new_data());
@@ -538,8 +522,8 @@ mod tests {
                 .into(),
             ),
         )]));
-        let mut sources = RunSources::default();
-        let mut first = ExtentSubscription::new(Some(&extent), Some("range"), &mut sources);
+        let mut sources = RunSources::claim([&extent]).unwrap();
+        let mut first = ExtentSubscription::new(Some(&extent), Some("range"), &sources);
         a.write().unwrap().add_data(&[]);
         sources.poll();
         assert!(first.take(Some("range"), &sources).is_none());
@@ -559,9 +543,6 @@ mod tests {
         let opening = first.take(Some("range"), &sources).unwrap();
         assert_eq!(opening.present, [pair(10, 3)]);
         assert!(opening.membership.decided.contains(&pair(10, 3)));
-        let mut other_run = RunSources::default();
-        let mut second = ExtentSubscription::new(Some(&extent), Some("range"), &mut other_run);
-        let mut decisions = ExtentSubscription::new(Some(&extent), None, &mut other_run);
         a.write()
             .unwrap()
             .add_data(&[(Value::UInt(5), Value::Int(3))]);
@@ -575,6 +556,10 @@ mod tests {
             assert!(fresh.present.contains(&key) && fresh.membership.decided.contains(&key));
         }
         assert!(!fresh.membership.decided.contains(&pair(10, 3)));
+        drop(sources);
+        let mut other_run = RunSources::claim([&extent]).unwrap();
+        let mut second = ExtentSubscription::new(Some(&extent), Some("range"), &other_run);
+        let mut decisions = ExtentSubscription::new(Some(&extent), None, &other_run);
         other_run.poll();
         assert_eq!(
             second
@@ -586,24 +571,16 @@ mod tests {
         );
         let only = decisions.take(None, &other_run).unwrap();
         assert!(only.present.is_empty());
-        sources.poll();
         other_run.poll();
-        assert!(
-            first.take(Some("range"), &sources).is_none()
-                && second.take(Some("range"), &other_run).is_none()
-        );
+        assert!(second.take(Some("range"), &other_run).is_none());
         a.write()
             .unwrap()
             .set_yield_predicate(Predicate::at_or_below(Value::UInt(10)));
-        sources.poll();
-        let gap = first.take(Some("range"), &sources).unwrap();
-        assert!(gap.present.is_empty());
-        assert!(gap.membership.decided.contains(&pair(6, 90)));
-        assert!(!gap.membership.decided.contains(&pair(5, 90)));
         other_run.poll();
         let only = decisions.take(None, &other_run).unwrap();
         assert!(only.present.is_empty());
         assert!(only.membership.decided.contains(&pair(6, 90)));
+        assert!(!only.membership.decided.contains(&pair(5, 90)));
         assert!(extent.complete_region().contains(&pair(6, 90)));
         assert!(second.take(None, &other_run).unwrap().present.is_empty());
         let Input::Union(arms, _) = &second.input else {

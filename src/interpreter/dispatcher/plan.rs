@@ -17,6 +17,7 @@ use super::*;
 use crate::ccl::context::CompiledProgram;
 use crate::interpreter::CurryLevel;
 use crate::interpreter::sinks::ProducerSlot;
+use crate::interpreter::source_delivery::RunSources;
 use crate::interpreter::subscribe_context::{RangeDelivery, SourceSubscriptions};
 use crate::interpreter::tile_operators::SinkOutput;
 use crate::interpreter::tile_operators::StoreCell;
@@ -60,7 +61,8 @@ use crate::interpreter::{BaseType, DataSink, DataSourceDomainExtentImpl, Extent}
 /// Where planning encounters an unsupported program shape, before execution and with no entry or
 /// sink left placed: live ranges whose arrivals cannot be routed to
 /// a supported input projection; incompatible direct shared reads; a breaker with no consuming
-/// mode; or a store refused by [`Planner::store_pipeline`].
+/// mode; or a store refused by [`Planner::store_pipeline`]. A run also refuses a physical source
+/// already claimed by another active dispatcher.
 ///
 /// # Panics
 ///
@@ -223,8 +225,8 @@ fn run_into(
         workers,
         &mut Idle(on_idle),
     )
-    .map(|ended| match ended {
-        Ended::Done(planned) => planned,
+    .map(|(ended, claims)| match ended {
+        Ended::Done(planned) => (planned, claims),
         Ended::Paused(_) => unreachable!("an observer that never breaks pauses no run"),
     });
     drop(returned);
@@ -240,7 +242,7 @@ fn run_into(
         );
         program.outputs[*at].producer = producer;
     }
-    let planned = result?;
+    let (planned, _claims) = result?;
     complete_sinks(&targets);
     Ok(planned)
 }
@@ -376,7 +378,7 @@ impl Targets {
         workers: usize,
         observer: &mut dyn RunObserver,
     ) -> Result<Ended, Refused> {
-        let ended = run_targets(
+        let (ended, _claims) = run_targets(
             &self.roots,
             &self.subscriptions,
             morsel_rows,
@@ -434,13 +436,15 @@ impl DataSink for Collected {
 /// Run the pipelines under `targets`' producers, each a root its sink breaker pulls: a sink's,
 /// whose consumer is placed in the sink's pipeline, or a `main` output's, whose entry is placed in
 /// the output's pipeline.
+/// The caller holds the returned claims through its final sink pulls and completion callbacks.
 fn run_targets(
     targets: &[RunTarget],
     subscriptions: &SourceSubscriptions,
     morsel_rows: usize,
     workers: usize,
     observer: &mut dyn RunObserver,
-) -> Result<Ended, Refused> {
+) -> Result<(Ended, RunSources), Refused> {
+    let mut sources = subscriptions.claim_sources().map_err(Refused)?;
     let mut runs = ScopeRuns::new();
     let _sinks = SinksUnplacedOnUnwind(targets);
     let mut planner = Planner::default();
@@ -785,7 +789,7 @@ fn run_targets(
                     &execution,
                     &workers,
                     &mut live,
-                    subscriptions,
+                    (subscriptions, &mut sources),
                     observer,
                 ),
             })
@@ -815,14 +819,15 @@ fn run_targets(
             }
         }
     }
-    Ok(match done {
+    let ended = match done {
         true => Ended::Done(planned),
         false => {
             // The next run plans the graph afresh and places what it reaches.
             unplace(&planner.placements, targets);
             Ended::Paused(planned)
         }
-    })
+    };
+    Ok((ended, sources))
 }
 
 /// Owns installed scheduling metadata from planning through every run exit, including unwinding.
@@ -1313,7 +1318,7 @@ fn unplace(placements: &[Vec<Placement>], targets: &[RunTarget]) {
     }
 }
 
-/// Why the planner refuses a program before any pipeline runs.
+/// Why the dispatcher refuses a run before executing its pipelines.
 #[derive(Debug)]
 pub struct Refused(String);
 
@@ -2752,15 +2757,6 @@ fn store_items(input: &Tiling, leaves: &[LiveLeaf]) -> Option<StoreItems> {
     })
 }
 
-/// Add each source `extent` reads to `sources`, once.
-fn note_sources(extent: &Extent, sources: &mut Vec<LiveSource>) {
-    extent.for_each_source(&mut |source| {
-        if !sources.iter().any(|seen| Arc::ptr_eq(seen, source)) {
-            sources.push(source.clone());
-        }
-    });
-}
-
 /// How the run notifies a live pipeline of what its sources deliver ([`LivePipeline::poll`]).
 enum Notifies {
     /// Of the region a push of a delivery's keys through the range's consumer brings the
@@ -2874,11 +2870,11 @@ impl LivePipeline {
                         ))
                         .guard(&self.input),
                     );
-                    note_sources(&leaf.extent, &mut fresh_sources);
+                    leaf.extent.note_sources(&mut fresh_sources);
                 }
                 Notifies::Arrivals => {}
                 Notifies::Items { arms: None } => {
-                    note_sources(&leaf.extent, &mut fresh_sources);
+                    leaf.extent.note_sources(&mut fresh_sources);
                     positions = positions.union(&fresh);
                 }
             }
@@ -2951,16 +2947,16 @@ fn drive_live(
     execution: &Execution,
     workers: &WorkerPool,
     live: &mut [LivePipeline],
-    subscriptions: &SourceSubscriptions,
+    (subscriptions, sources): (&SourceSubscriptions, &mut RunSources),
     observer: &mut dyn RunObserver,
 ) -> bool {
-    let (mut sources, mut deliveries) = subscriptions.deliveries();
+    let mut deliveries = subscriptions.deliveries(sources);
     let mut starting = true;
     loop {
         sources.poll();
         observer.polled();
         for delivery in deliveries.values_mut() {
-            delivery.deliver(&sources);
+            delivery.deliver(sources);
         }
         let mut changed = false;
         for at in live.iter_mut() {
@@ -3025,7 +3021,8 @@ mod tests {
         let id = Arc::as_ptr(&reader) as *const () as usize;
         let mut range = LiveLeaf::new(reader, extent);
         let mut replay = range.clone();
-        let (mut sources, mut deliveries) = subscriptions.deliveries();
+        let mut sources = subscriptions.claim_sources().unwrap();
+        let mut deliveries = subscriptions.deliveries(&sources);
         let delivery = deliveries.get_mut(&id).unwrap();
         for (source, keys) in [(&x, &[1][..]), (&b, &[0, 1][..])] {
             let mut source = source.write().unwrap();
@@ -3082,7 +3079,8 @@ mod tests {
 
         source.write().unwrap().set_yield_predicate(Predicate::True);
         for selected in [&*first, &*second, &both] {
-            let (mut sources, mut deliveries) = selected.deliveries();
+            let mut sources = selected.claim_sources().unwrap();
+            let mut deliveries = selected.deliveries(&sources);
             assert_eq!(deliveries.len(), 1);
             let range = deliveries.values_mut().next().unwrap();
             sources.poll();
@@ -3150,7 +3148,9 @@ mod tests {
             TargetEntry::Main(placement),
         );
         assert!(matches!(
-            run_targets(&[target], &reopened, 65536, workers, &mut Idle(&mut || {})).unwrap(),
+            run_targets(&[target], &reopened, 65536, workers, &mut Idle(&mut || {}))
+                .unwrap()
+                .0,
             Ended::Done(_)
         ));
         let Tile::DataFunction {
@@ -3387,7 +3387,10 @@ mod tests {
                 &execution,
                 &workers,
                 &mut live,
-                &SourceSubscriptions::default(),
+                (
+                    &SourceSubscriptions::default(),
+                    &mut RunSources::claim([]).unwrap()
+                ),
                 &mut Idle(&mut || panic!("an exhausted source finishes on its first poll"))
             )));
             WorkerPool::join(handles);
@@ -3863,6 +3866,102 @@ mod tests {
             dispatcher.finish(dispatcher.pushes(pipeline));
         }
         assert!(dispatcher.states[step.0].phase.load() == Phase::Finished);
+    }
+
+    #[test]
+    fn the_source_stays_claimed_during_terminal_sink_processing() {
+        use crate::interpreter::{
+            SubscribeContext, TestDataSource,
+            sinks::{DoneNotifier, SinkConsumer},
+            tile_operators::IterateExtent,
+        };
+        struct Sink(Extent);
+        impl DataSink for Sink {
+            fn process(&self, _tile: &Tile) {
+                assert!(RunSources::claim([&self.0]).is_err());
+            }
+        }
+        let source = TestDataSource::new(
+            "nums",
+            crate::ccl::Type::Base(BaseType::Int),
+            Extent::Base(BaseType::Int),
+        );
+        source.write().unwrap().set_yield_predicate(Predicate::True);
+        let extent = Extent::DataSourceDomain(source.runtime());
+        let op = IterateExtent::over(extent.clone());
+        let guard = op.tiling().universal_guard();
+        let (mut notifiers, done) = DoneNotifier::create(1);
+        let (consumer, slot) =
+            SinkConsumer::new(Arc::new(Sink(extent.clone())), notifiers.pop().unwrap());
+        let consumer = Arc::new(consumer);
+        let (producer, subscriptions) = SubscribeContext::new().capture_subscriptions(|cx| {
+            op.subscribe(guard, Box::new(Arc::downgrade(&consumer)), cx)
+        });
+        *slot.write().unwrap() = Some(producer);
+        let mut targets = Targets::default();
+        targets.subscriptions.include(&subscriptions);
+        targets
+            .roots
+            .push((slot, consumer.sink(), TargetEntry::Sink(consumer)));
+        assert!(matches!(
+            targets
+                .run(1, &mut Idle(&mut || panic!("source is closed")))
+                .unwrap(),
+            Ended::Done(_)
+        ));
+        assert!(done.try_recv().is_ok());
+        assert!(RunSources::claim([&extent]).is_ok());
+    }
+
+    #[test]
+    fn a_refused_dispatcher_can_retry_after_the_owner_unwinds() {
+        use crate::ccl::{
+            Type,
+            context::{GlobalContext, compile_program},
+            load::LoadedProgram,
+        };
+        use crate::interpreter::TestDataSource;
+
+        let source = TestDataSource::new(
+            "nums",
+            Type::Base(BaseType::Int),
+            Extent::Base(BaseType::Int),
+        );
+        let compile = || {
+            let mut ctx = GlobalContext::default();
+            ctx.register_source(source.clone());
+            compile_program(
+                &mut ctx,
+                &LoadedProgram::test("[x for x in nums()]"),
+                Box::new(|| {}),
+            )
+            .unwrap()
+        };
+        let (mut owner, mut competitor) = (compile(), compile());
+        let mut refusal = None;
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_program_polling(&mut owner, 1, &mut || {
+                refusal = run_program_polling(&mut competitor, 1, &mut || {
+                    panic!("a refused run cannot poll")
+                })
+                .err();
+                panic!("unwind the owning dispatcher");
+            })
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(
+            refusal
+                .expect("the second dispatcher is refused")
+                .to_string(),
+            "physical source `nums` already has an active dispatcher"
+        );
+        {
+            let mut source = source.write().unwrap();
+            source.add_data(&[(Value::UInt(10), Value::Int(7))]);
+            source.set_yield_predicate(Predicate::True);
+        }
+        let retried = run_program(&mut competitor, 1).unwrap();
+        assert_eq!(retried.main.unwrap().row_paths_at(1).len(), 1);
     }
 
     /// A run that unwinds hands the `main` output's producer back to the program: here the run's

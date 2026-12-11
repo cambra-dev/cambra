@@ -1,7 +1,6 @@
 mod tests {
     use super::super::*;
     use crate::interpreter::RecordPredicate;
-    use crate::interpreter::source_delivery::RunSources;
     use crate::{ccl::Type, interpreter::TestDataSource};
 
     fn source(name: &str) -> crate::ccl::SourceDefinition<TestDataSource> {
@@ -61,7 +60,8 @@ mod tests {
         head: &dyn TileProducer,
         subscriptions: &crate::interpreter::SourceSubscriptions,
     ) -> Predicate {
-        let (mut sources, mut deliveries) = subscriptions.deliveries();
+        let mut sources = subscriptions.claim_sources().unwrap();
+        let mut deliveries = subscriptions.deliveries(&sources);
         sources.poll();
         let reader = head.base().downstream.as_ref().unwrap();
         let delivery = deliveries
@@ -492,11 +492,11 @@ mod tests {
             &dispatcher,
             crate::interpreter::dispatcher::PipelineId(0),
         );
-        let mut sources = RunSources::default();
+        let mut sources = subscriptions.claim_sources().unwrap();
         let mut subscriptions_in_run: Vec<_> = subscriptions
             .inputs(p.base().downstream.as_ref().unwrap())
             .iter()
-            .map(|input| input.bind(&mut sources))
+            .map(|input| input.bind(&sources))
             .collect();
         for key in [0, 1] {
             if key == 1 {
@@ -612,7 +612,8 @@ mod tests {
             ),
         ]));
         let (p, subscriptions) = head(field, Extent::uint_range(1));
-        let (mut sources, mut deliveries) = subscriptions.deliveries();
+        let mut sources = subscriptions.claim_sources().unwrap();
+        let mut deliveries = subscriptions.deliveries(&sources);
         let delivery = deliveries.values_mut().next().unwrap();
         let count = || p.get(p.tiling().universal_guard()).row_paths_at(1).len();
         let source_reads = || {
@@ -652,7 +653,8 @@ mod tests {
     fn appended_keys_decide_their_product_rows() {
         let a = source("a");
         let (p, subscriptions) = head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(2));
-        let (mut sources, mut deliveries) = subscriptions.deliveries();
+        let mut sources = subscriptions.claim_sources().unwrap();
+        let mut deliveries = subscriptions.deliveries(&sources);
         let delivery = deliveries.values_mut().next().unwrap();
         let read = || {
             let tile = p.get(p.tiling().universal_guard());
@@ -762,8 +764,8 @@ mod tests {
         );
         consumer.notify(&Projection::Everything, &mut probe);
         for input in subscriptions.inputs(p.base().downstream.as_ref().unwrap()) {
-            let mut sources = RunSources::default();
-            let mut subscription = input.bind(&mut sources);
+            let mut sources = subscriptions.claim_sources().unwrap();
+            let mut subscription = input.bind(&sources);
             sources.poll();
             input.deliver(&mut subscription, &sources, &mut probe);
         }

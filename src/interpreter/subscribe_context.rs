@@ -58,10 +58,7 @@ impl SourceSubscription {
         }
     }
 
-    pub(super) fn bind(
-        &self,
-        sources: &mut RunSources,
-    ) -> super::source_delivery::ExtentSubscription {
+    pub(super) fn bind(&self, sources: &RunSources) -> super::source_delivery::ExtentSubscription {
         super::source_delivery::ExtentSubscription::new(
             self.source.as_ref(),
             self.key_reader(),
@@ -161,12 +158,21 @@ impl SourceSubscriptions {
         }
     }
 
-    pub(crate) fn deliveries(&self) -> (RunSources, HashMap<usize, RangeDelivery<'_>>) {
-        let mut sources = RunSources::default();
-        let ranges = self
-            .groups()
-            .into_iter()
-            .flat_map(|group| &group.ranges)
+    fn ranges(&self) -> impl Iterator<Item = &RegisteredRange> {
+        self.groups().into_iter().flat_map(|group| &group.ranges)
+    }
+
+    pub(crate) fn claim_sources(&self) -> Result<RunSources, String> {
+        RunSources::claim(self.ranges().flat_map(|range| {
+            range
+                .inputs
+                .iter()
+                .filter_map(|input| input.source.as_ref())
+        }))
+    }
+
+    pub(crate) fn deliveries(&self, sources: &RunSources) -> HashMap<usize, RangeDelivery<'_>> {
+        self.ranges()
             .map(|range| {
                 (
                     Arc::as_ptr(&range.reader) as *const () as usize,
@@ -175,14 +181,13 @@ impl SourceSubscriptions {
                         inputs: range
                             .inputs
                             .iter()
-                            .map(|input| input.bind(&mut sources))
+                            .map(|input| input.bind(sources))
                             .collect(),
                         published: Predicate::False,
                     },
                 )
             })
-            .collect();
-        (sources, ranges)
+            .collect()
     }
 
     #[cfg(test)]

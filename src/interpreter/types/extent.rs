@@ -118,7 +118,6 @@ impl Extent {
                 .unwrap_or_else(PoisonError::into_inner)
                 .changes()
                 .membership
-                .as_ref()
                 .clone(),
             Self::Record(fields) => {
                 let parts: Vec<_> = fields
@@ -230,6 +229,18 @@ impl Extent {
             Extent::Restricted { base, .. } => base.for_each_source(f),
             Extent::Base(_) | Extent::Function { .. } | Extent::UIntRange(_) => {}
         }
+    }
+
+    /// Add each physical source in this extent once across all the extents visited.
+    pub(crate) fn note_sources(
+        &self,
+        sources: &mut Vec<Arc<RwLock<dyn DataSourceDomainExtentImpl>>>,
+    ) {
+        self.for_each_source(&mut |source| {
+            if !sources.iter().any(|seen| Arc::ptr_eq(seen, source)) {
+                sources.push(source.clone());
+            }
+        });
     }
 
     /// Whether this extent includes all of `other` (i.e. `self` is a supertype of `other`,
