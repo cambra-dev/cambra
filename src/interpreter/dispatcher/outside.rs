@@ -26,6 +26,9 @@ pub(super) fn consume(
     if let Some(through) = through {
         if let Err(refused) = store.wait_durable(&OutsideOperations(())) {
             dispatcher.fail_with(refused.to_string());
+            // A validation can queue a retry before its storage wait. A failed dispatcher
+            // discards the package's pending notifications when they land.
+            dispatcher.land(pushes);
             return;
         }
         let held = store.write();
@@ -45,6 +48,53 @@ mod tests {
     use super::*;
     use crate::interpreter::dispatcher::{InputId, Next, PipelineId, in_a_run};
     use crate::interpreter::{FunctionGuard, Predicate, TileGuard, Value};
+
+    #[test]
+    fn a_refused_store_checkpoint_discards_the_pending_retry() {
+        use crate::interpreter::durability::CheckpointCommitter;
+        use std::sync::Arc;
+        let committer = Arc::new(CheckpointCommitter::in_memory());
+        crate::interpreter::commit_operator::with_two_ready_proposals(committer.clone(), |store| {
+            let id = PipelineId(0);
+            let dispatcher = Dispatcher::new(vec![vec![], vec![id.0]], 1);
+            let writers = store
+                .read()
+                .as_breaking()
+                .unwrap()
+                .input_tiling(InputId::ONLY);
+            dispatcher.queue_for(id, &writers.universal_guard());
+            let Next::Package(both) = dispatcher.try_claim(None) else {
+                panic!("both writers have a proposal ready for validation")
+            };
+            committer.fail_commits();
+            in_a_run(|| {
+                consume(
+                    &store,
+                    &dispatcher,
+                    &mut |_, call| {
+                        call(store.write().as_breaking().unwrap(), InputId::ONLY);
+                    },
+                    both,
+                )
+            });
+            let failure = dispatcher
+                .failure()
+                .expect("the refused checkpoint fails the run");
+            assert!(
+                failure.contains("the disk is full"),
+                "the caller receives the storage error"
+            );
+            assert!(
+                store
+                    .read()
+                    .as_transaction_store()
+                    .unwrap()
+                    .unpublished_through()
+                    .is_some(),
+                "the refused checkpoint leaves the commit unpublished"
+            );
+        });
+    }
 
     #[test]
     fn a_store_package_holds_its_claim_until_the_checkpoint_is_durable() {
