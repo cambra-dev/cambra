@@ -504,6 +504,11 @@ fn compose_dependent_generator(expr: &mut Expr, scope: &Scope) -> bool {
         || reads_a_local
         || !rebindable
         || type_holds_the_indexed_source(&expr.ty, &param.name, source)
+        // A filter can be the element's only read of an enclosing row. Keep the
+        // generator paired so its domain is narrowed under that row during abstraction.
+        || scope.local.iter().any(|name| {
+            builds_domain_reading(name, element) && !is_free_in_value(name, element)
+        })
         || holds_a_correlated_dependent_generator(element, &scope.local)
     {
         return false;

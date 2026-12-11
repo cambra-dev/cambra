@@ -2101,6 +2101,12 @@ fn a_set_of_key_dependent_elements(#[case] code: &str) {
     "[(): [[2], [1: 7, 2: 8], [3: 13, 4: 14]]]",
     "id ▷ strength_over"
 )]
+#[case::a_group_filter_is_the_only_read_of_the_outer_row(
+    r#"rows = [(n=1, ok=True, s="a"), (n=2, ok=False, s="bb"), (n=3, ok=True, s="a"), (n=4, ok=True, s="ccc")]"#,
+    r"[[sum([r.n for r in g if r.n > y]) for g in groupby(rows, \e -> e.n // 2)] for y in [1, 3]]",
+    "[(): [[0, 5, 4], [0, 0, 4]]]",
+    "▷ curry_over"
+)]
 #[case::a_loop_writer_over_a_filtered_list(
     indoc! {"
         ys = [1, 2, 3, 4]
