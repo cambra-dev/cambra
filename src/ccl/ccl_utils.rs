@@ -3752,11 +3752,15 @@ pub fn free_names_in_value(expr: &Expr) -> BTreeSet<Name> {
 /// one's `__elem^𝑛`: a domain that a binding outside it narrows, as a group's keys read the
 /// group's key, or a filter over a let-bound list reads the list.
 pub fn refinement_reads_its_scope(ty: &Type) -> bool {
-    ty.refinements().iter().any(|r| {
+    let reads_scope = |r: &Refinement| {
         free_names(&r.predicate)
             .iter()
             .any(|name| name.elem_index().is_none())
-    })
+    };
+    match ty {
+        Type::Let(_) => ty.standalone_refinements().iter().any(reads_scope),
+        _ => ty.own_refinements().iter().any(reads_scope),
+    }
 }
 
 /// Every name free in `expr`, in its term structure **and** inside the
@@ -4357,6 +4361,36 @@ mod tests {
     use super::*;
     use crate::ccl::ty::TypeKind;
     use crate::ccl::{AggregateKind, CompareKind};
+
+    #[test]
+    fn a_refinement_reads_past_its_type_let_only_through_its_definition() {
+        use crate::ccl::ty::{HeldTerm, TypeLet};
+
+        let limit = Name::fresh("limit");
+        let outer = Name::fresh("outer");
+        let int = Type::Base(BaseType::Int);
+        let predicate = Expr::binop(
+            Expr::var(Name::elem()).with_ty(int.clone()),
+            BinOpKind::Compare(CompareKind::Greater),
+            Expr::var(&limit).with_ty(int.clone()),
+        )
+        .with_ty(Type::Base(BaseType::Bool));
+        let refined = Type::refined_one(int.clone(), Refinement::born(HeldTerm::new(predicate)));
+
+        let domain = |definition| {
+            Type::Let(Rc::new(TypeLet::new(
+                limit.clone(),
+                HeldTerm::new(definition),
+                refined.clone(),
+            )))
+        };
+        assert!(!refinement_reads_its_scope(&domain(
+            Expr::lit(Lit::Int(0)).with_ty(int.clone())
+        )));
+        assert!(refinement_reads_its_scope(&domain(
+            Expr::var(outer).with_ty(int)
+        )));
+    }
 
     #[test]
     fn normalization_keeps_an_outer_element_outside_a_nested_filter() {
