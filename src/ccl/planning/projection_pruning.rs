@@ -41,6 +41,7 @@
 
 use crate::ccl::Duplicate;
 use crate::ccl::ccl_utils::{apply_primitive, is_builtin};
+use crate::ccl::generalize::regeneralized;
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::lambda_elim::{id, strength_over_part};
 use crate::ccl::planning::{replace_constant_domain_type, set_domain_ty};
@@ -145,10 +146,6 @@ fn prune_source_projections(elts: &mut Vec<Expr>) {
         let drop_head = match prune(source, head) {
             Some(plan) => is_identity(head, &plan),
             None => {
-                if let Some((strength, map)) = super::strength_values::factor(source, head) {
-                    *source = strength;
-                    *head = map;
-                }
                 pair_strength_part(source, head);
                 false
             }
@@ -417,20 +414,6 @@ fn component(ty: &Type, key: &ProjKey) -> Option<Type> {
             .find(|(label, _)| label == name)
             .map(|(_, ty)| ty.clone()),
         _ => None,
-    }
-}
-
-/// `body` under the quantifier of `like`, if `like` is generalized; `body` itself otherwise.
-pub(super) fn regeneralized(like: &Type, body: Type) -> Type {
-    match like {
-        Type::Poly(p) if p.is_generalized() => {
-            let mut like = like.clone();
-            if let Type::Poly(p) = &mut like {
-                std::rc::Rc::make_mut(p).body = body;
-            }
-            like
-        }
-        _ => body,
     }
 }
 
@@ -1450,64 +1433,6 @@ mod strength_part_tests {
             pruned(chain(body)),
             ".2 ▷ strength_over ≫ (.0 ≫ ((.2, .0 ≫ .0) ▷ strength_over ≫ .0 ▷ map)) ▷ map"
         );
-    }
-
-    /// Each row supplies a different collection of pairs. Only the first field of each
-    /// value and the scalar part of the enclosing row reach the strength.
-    #[test]
-    fn both_sides_of_a_per_row_strength_project_before_pairing() {
-        let collection = data_fun_ty(Type::UIntRange(3), pair_ty());
-        let outer = tuple_ty(vec![int_ty(), collection.clone()]);
-        let row = tuple_ty(vec![outer.clone(), pair_ty()]);
-        let project =
-            |index, domain, result| Expr::proj_index(index).with_ty(fun_ty(domain, result));
-        let source = project(1, outer.clone(), collection);
-        let strength = strength_over(source, &FunKind::Compute);
-        let path = |first, domain: Type| {
-            Expr::compose(vec![
-                project(first, row.clone(), domain.clone()),
-                project(0, domain, int_ty()),
-            ])
-            .with_ty(fun_ty(row.clone(), int_ty()))
-        };
-        let body = crate::ccl::lambda_elim::zip_pair(
-            path(1, pair_ty()),
-            path(0, outer.clone()),
-            &FunKind::Compute,
-        );
-        let mapped = data_fun_ty(Type::UIntRange(3), pair_ty());
-        let map = apply_primitive(
-            body,
-            Builtin::Map,
-            fun_ty(strength.ty.codomain().unwrap(), mapped.clone()),
-        );
-        let term = Expr::compose(vec![strength, map]).with_ty(fun_ty(outer, mapped));
-        assert_eq!(
-            pruned(term),
-            "(.1 ≫ .0 ▷ map, .0) ▷ strength_over ≫ (.1, .0) ▷ zip ▷ map"
-        );
-    }
-
-    #[test]
-    fn computing_both_value_fields_keeps_a_two_field_product() {
-        let collection = data_fun_ty(Type::UIntRange(3), pair_ty());
-        let row = tuple_ty(vec![collection.clone(), pair_ty()]);
-        let field = |i| {
-            Expr::compose(vec![
-                Expr::proj_index(1).with_ty(fun_ty(row.clone(), pair_ty())),
-                Expr::proj_index(i).with_ty(fun_ty(pair_ty(), int_ty())),
-            ])
-            .with_ty(fun_ty(row.clone(), int_ty()))
-        };
-        let body = crate::ccl::lambda_elim::zip_pair(field(1), field(0), &FunKind::Compute);
-        let source = id().with_ty(fun_ty(collection.clone(), collection.clone()));
-        let strength = strength_over(source, &FunKind::Compute);
-        let map = apply_primitive(
-            body,
-            Builtin::Map,
-            fun_ty(strength.ty.codomain().unwrap(), collection),
-        );
-        assert!(super::super::strength_values::factor(&strength, &map).is_none());
     }
 
     /// A single path read alone is the part, and the read becomes `.0`.
