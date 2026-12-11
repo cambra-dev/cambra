@@ -154,16 +154,11 @@ how a supported output level maps to each input.
 
 ## The planner
 
-A loop nested in another runs as a scope inside the outer loop's scope, queued a row of its store
-per outer round: the inner scope's rounds are the positions `(k, j)` of row `k` the inner drive
-emits, and a round at the row closes it.
-
-A round of a nested loop pulls each operator at the round's paths, beneath the outermost keys. An
-operator that does not restate the level a pull names is pulled at the nearest level it restates
-(`Projection::restated_by`), and the answer is cut to the round's paths (`TileProducer::get`). A
-`Memo` beneath it on a path to a recurrence slot caches positions of later rounds from the store's
-snapshot, and reads them again before the store's next step
-([A store as a breaker](design-operators.md#a-store-as-a-breaker)).
+A nested driver's input paths identify the enclosing rows. Its store publishes each decided
+position and each completed row at its own level. A reader maps that change into its input
+coordinates. An operator that cannot restate the level a pull names reads the nearest level it
+can restate (`Projection::restated_by`) and cuts its answer to the requested paths
+(`TileProducer::get`).
 
 A live source's arrivals are notified as the region they restate at the entry of the pipeline that
 stands for the range, at any level (`LivePipeline::poll`). A feed of a collection read from a live

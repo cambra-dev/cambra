@@ -1,30 +1,12 @@
 //! Transaction requests and attempts on the run's shared dispatcher.
 //!
-//! As for loop rounds, request and step handlers control the recurrence boundary. The
+//! Request and step handlers control transaction attempts. The
 //! driver, body breakers and proposal writer are ordinary pipelines between those handlers.
 
-use super::loop_scope::{Body, RoundWork};
+use super::writer_body::{Body, RoundWork};
 use super::*;
 use crate::interpreter::commit_operator::CommitProducer;
 use crate::interpreter::tile_operators::{StoreBorrow, StoreCell};
-
-/// A seed claim owns the store through its breaker call. The borrow ends before the
-/// resulting pushes land, since a reader can reach the same store.
-pub(super) struct ReservedSeed<'a> {
-    pub(super) store: StoreBorrow<'a>,
-    pub(super) input: InputId,
-}
-
-impl ReservedSeed<'_> {
-    pub(super) fn reach(self, call: &mut Call<'_>) {
-        call(
-            self.store
-                .as_breaking()
-                .expect("a transaction seed breaker"),
-            self.input,
-        );
-    }
-}
 
 #[cfg(test)]
 thread_local! {
@@ -45,7 +27,7 @@ impl TransactionRun {
     /// The planned driver is stable for the run even while another worker is pulling its fan-out.
     pub(crate) fn writer_driver(&self, writer: usize) -> &BreakerHandle {
         let body = &self.writers[writer];
-        let loop_scope::Member::Chain(driver) = &body.members[body.driver.0] else {
+        let writer_body::Member::Chain(driver) = &body.members[body.driver.0] else {
             unreachable!("a transaction driver is a chain")
         };
         driver

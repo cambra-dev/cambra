@@ -156,8 +156,12 @@ impl TileProducer for ConstantProducer {
 
     impl_producer_base!();
 
-    fn add_inspect_children(&self, node: InspectNode, _walk: &mut Inspection<'_>) -> InspectNode {
-        node.annotate(format!("{}", self.tiling()))
+    fn add_inspect_children(&self, node: InspectNode, walk: &mut Inspection<'_>) -> InspectNode {
+        if walk.diagnostic {
+            node
+        } else {
+            node.annotate(format!("{}", self.tiling()))
+        }
     }
 
     /// It holds its whole tile, so it cuts a projection at any level: an outermost `Uncurry`
