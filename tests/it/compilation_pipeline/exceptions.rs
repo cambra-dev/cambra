@@ -1028,17 +1028,16 @@ fn caught_inside_a_block(#[case] code: &str, #[case] expected: i64) {
     );
 }
 
-/// A block that calls a function which may raise, then writes a second transactional variable,
-/// and answers with a value computed from the loop's element. Of two requests for the one pen,
-/// the first reserves it and the second answers `"sold out: pen"`, so one answer is
-/// `"reserved pen"`.
+/// A block that calls a function which may raise, then writes a second cell, and answers with a
+/// value computed from the loop's element. Of two requests for the one pen, the first reserves it
+/// and the second answers `"sold out: pen"`, so one answer is `"reserved pen"`.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 fn a_block_writes_a_second_variable_after_a_call_that_may_raise() {
     check_scalar(
         indoc! {r#"
-            stock: Mut(Map(String, Int), Txn) := box(map(["pen": 1]))
-            last_sold: Mut(String, Txn) := "(none)"
+            stock: Cell(Map(String, Int)) := box(map(["pen": 1]))
+            last_sold: Cell(String) := "(none)"
             type OutOfStock = {sku: String}
 
             def take(sku: String):
