@@ -2083,6 +2083,7 @@ impl Subst {
         let mut out = self.clone();
         out.binders.retain(|k, m| {
             free.contains(k)
+                || named_by_a_capability_variable(ty, k)
                 || Subst::of_binders(BTreeMap::from([(k.clone(), m.clone())]))
                     .acts_on_a_var_in_type(vars, ty)
         });
@@ -5667,7 +5668,7 @@ pub fn references_binder_within(ty: &Type, within: u32) -> bool {
                     .iter()
                     .any(|w| w.types().iter().any(|t| ty_scan(t, depth, within, visited)))
                     || ty_scan(domain, depth, within, visited)
-                    || capabilities.known_set().is_some_and(|set| {
+                    || capabilities.stated_set().is_some_and(|set| {
                         set.key_names().iter().any(|n| {
                             n.pi_bound_index()
                                 .is_some_and(|i| i > depth && i - depth - 1 < within)
@@ -8238,4 +8239,19 @@ mod locally_nameless_tests {
         assert_eq!(predicate_of(&kept).node_id(), root);
         assert_ne!(predicate_of(&fresh).node_id(), root);
     }
+}
+
+/// Whether a function type in `ty` has a capability variable whose telescope binds `k`: its
+/// bounds name entry keys by it, which a substitution entry for `k` restates.
+fn named_by_a_capability_variable(ty: &Type, k: &Binder) -> bool {
+    use crate::ccl::capabilities::Repr;
+    if let Type::Fun { capabilities, .. } = ty
+        && let Repr::Var(v) = capabilities.repr()
+        && v.binds_key(k)
+    {
+        return true;
+    }
+    let mut found = false;
+    ty.walk_children(|c| found |= !found && named_by_a_capability_variable(c, k));
+    found
 }

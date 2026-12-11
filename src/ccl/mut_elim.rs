@@ -3709,7 +3709,11 @@ impl<'a> WriterWalk<'a> {
                 let site = StmtSite::new(stmt_id, effect_id);
                 let is_feed_loop = crate::ccl::ccl_utils::loop_parts(&effect).is_some()
                     || matches!(effect.node, TypedExprNode::Compose(_));
-                let discarded_value = effect.capabilities.set().causes.is_empty();
+                // A statement that is an atom makes no write whatever its stated capabilities
+                // claim: a clause (`causes only WriteCell(x)`) may name a write the body never
+                // makes, and the atom the spliced body ends in is then a discarded value too.
+                let discarded_value = effect.capabilities.set().causes.is_empty()
+                    || crate::ccl::anf::is_atomic_term(&effect);
                 match effect.node {
                     TypedExprNode::Case {
                         scrutinee: None,
@@ -3900,7 +3904,7 @@ impl<'a> WriterWalk<'a> {
                     // The discarded terminal of a spliced writer body that ends in a value,
                     // where its call is a statement: `def add(c: Mut(Int), n): c += n; n`
                     // called as `add(t, x)` in a loop body leaves `n` before the call site's
-                    // continuation. Its capabilities cause nothing, so it is a no-op.
+                    // continuation. It is a no-op.
                     _ if discarded_value => self.walk_chain(*body, kept),
                     other => panic!(
                         "writer walk: unexpected statement: {}",

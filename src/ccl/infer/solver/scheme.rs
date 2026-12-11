@@ -1107,6 +1107,18 @@ fn freshen_filter(
             keys,
         )));
     }
+    // A constraint's substitutions name the copied definition's binders, in their keys and in
+    // the actual arguments they discharge to: the copy's edge names the copy's.
+    if let Some(crate::ccl::capabilities::KeyTransport::Edge { source, holder }) =
+        filter.keys.as_deref()
+    {
+        let source = freshen_subst_payloads(solver, lim, source, target, cache);
+        let holder = freshen_subst_payloads(solver, lim, holder, target, cache);
+        filter.keys = Some(Rc::new(crate::ccl::capabilities::KeyTransport::Edge {
+            source,
+            holder,
+        }));
+    }
     filter
 }
 
@@ -1247,11 +1259,26 @@ impl Copied for Capabilities {
             {
                 *used_at = None;
             }
+            // The bound states the definition's own binders in its keys, which the copy names
+            // afresh.
             upper.set.requires = upper
                 .set
                 .requires
                 .into_iter()
-                .map(|r| freshen_requirement(solver, lim, &r, target, cache))
+                .map(|r| {
+                    let r = freshen_requirement(solver, lim, &r, target, cache);
+                    match cache.renamed_capability(&Capability::Requires(r)) {
+                        Capability::Requires(r) => r,
+                        _ => unreachable!("renaming a requirement keeps it a requirement"),
+                    }
+                })
+                .collect();
+            upper.set.causes = std::mem::take(&mut upper.set.causes)
+                .into_iter()
+                .map(|e| match cache.renamed_capability(&Capability::Causes(e)) {
+                    Capability::Causes(e) => e,
+                    _ => unreachable!("renaming an effect keeps it an effect"),
+                })
                 .collect();
             for param in std::mem::take(&mut upper.set.params) {
                 if !param.except.is_empty() {
