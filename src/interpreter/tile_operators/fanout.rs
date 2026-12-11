@@ -308,14 +308,13 @@ pub(crate) type StoreCell = Arc<Store>;
 #[derive(Default)]
 struct PendingStore {
     release: Option<TileGuard>,
-    waiters: Vec<std::task::Waker>,
 }
 
 /// A cyclic store and releases waiting for its current mutable operation to end.
 pub(crate) struct Store {
     // shared-state-ok: the store producer owned by its cyclic fan-out, never a tile channel.
     producer: RwLock<Box<dyn TileProducer>>,
-    // shared-state-ok: deferred input release and wake handles for scope checks waiting for this store.
+    // shared-state-ok: deferred input releases while a store borrow is active.
     pending: RwLock<PendingStore>,
 }
 
@@ -354,24 +353,6 @@ impl Store {
         Ok(StoreBorrow {
             producer: Some(try_unpoison(self.producer.try_write())?),
             pending: &self.pending,
-        })
-    }
-
-    /// Recheck under the same lock used to release the last borrow. Either this
-    /// visit gets the store or the unlock that makes it available queues a successor.
-    pub(crate) fn try_write_or_wake(
-        &self,
-        wake: impl FnOnce() -> std::task::Waker,
-    ) -> Result<StoreBorrow<'_>, ()> {
-        if let Ok(store) = self.try_write() {
-            return Ok(store);
-        }
-        let mut pending = self.pending.write().unwrap_or_else(PoisonError::into_inner);
-        self.try_write().inspect_err(|()| {
-            let wake = wake();
-            if !pending.waiters.iter().any(|w| w.will_wake(&wake)) {
-                pending.waiters.push(wake);
-            }
         })
     }
 
@@ -449,11 +430,6 @@ impl Drop for StoreBorrow<'_> {
                 // Hand off atomically: a new release either joins this drain or
                 // observes an unlocked producer and starts its own drain.
                 drop(self.producer.take());
-                let waiters = std::mem::take(&mut pending.waiters);
-                drop(pending);
-                for waiter in waiters {
-                    waiter.wake();
-                }
                 return;
             };
             drop(pending);
@@ -485,16 +461,6 @@ impl Cycle {
     /// The consumers of the fan-out's live reader slots, which the store's pushes reach.
     pub(crate) fn readers(&self) -> Vec<SharedConsumer> {
         reader_consumers(&self.shared)
-    }
-
-    /// The id of the fan-out, which its recurrence slots answer ([`TileProducer::recurrence_of`]).
-    pub(crate) fn fan(&self) -> usize {
-        self.shared
-            .upgrade()
-            .expect(DEAD_RECURRENCE)
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .id
     }
 
     /// Make `tile` the snapshot a re-entrant pull of the fan-out is answered from, as a
@@ -1296,6 +1262,24 @@ impl TileProducer for FanOutProducer {
             .acknowledged
             .union(&obsolete_guard)
             .closed_over(tiling);
+    }
+
+    fn transaction_retry(&self) -> Option<SharedConsumer> {
+        let FanHold::Reader { shared, .. } = &self.hold else {
+            return None;
+        };
+        let input = shared
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .producer
+            .clone();
+        let Inner::Owned(input) = input? else {
+            return None;
+        };
+        input
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .transaction_retry()
     }
 
     fn inherited_completion(&self) -> Option<(SharedConsumer, Projection)> {
@@ -2610,8 +2594,8 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_retries_unclaimed_inheritance_and_leaves_nested_work_for_its_scope() {
-        use crate::interpreter::dispatcher::{Dispatcher, Entry, Landing, Offers, PipelineId};
+    fn a_new_plan_replays_unclaimed_inheritance() {
+        use crate::interpreter::dispatcher::{Dispatcher, Entry, Landing, PipelineId};
         let fan = keyed_fan();
         let mut cx = SubscribeContext::new();
         let old = a_reader();
@@ -2645,19 +2629,10 @@ mod tests {
             // Pause at a drained boundary with the package still unclaimed.
         }
 
-        let mut plan = Dispatcher::new(vec![vec![]], 1);
-        plan.restrict_ingress(pipeline, 0..1);
-        let intake = Offers::default();
-        place.set_scope(Some(intake.clone()));
-        assert!(announce(&plan).is_empty());
-        assert_eq!(plan.outstanding(pipeline), 0);
-        let (at, guard) = intake
-            .lock()
-            .unwrap()
-            .grown
-            .pop()
-            .expect("the next round takes the statement");
-        assert_eq!(at, pipeline);
+        let plan = Dispatcher::new(vec![vec![]], 1);
+        let mut arrivals = announce(&plan);
+        assert_eq!(arrivals.len(), 1);
+        let guard = arrivals.pop().unwrap().guard;
         assert_eq!(guard, first);
         reader.release(guard);
         assert!(reader.inherited_completion().is_none());
@@ -3754,103 +3729,6 @@ mod projection_tests {
             ProjectionSpy::new(ints_by_position(&values, true), ints());
         let memo = MemoProducer::over(Box::new(upstream), &ints());
         (memo, pulled, released)
-    }
-
-    /// A producer over `input` that records each input [`read_again`](TileProducer::read_again)
-    /// names, for a test of the walk toward a producer.
-    struct Rereading {
-        base: ProducerBase,
-        input: Box<dyn TileProducer>,
-        read_again: Arc<RwLock<Vec<String>>>,
-    }
-
-    impl Rereading {
-        fn over(input: Box<dyn TileProducer>) -> (Self, Arc<RwLock<Vec<String>>>) {
-            let read_again = Arc::new(RwLock::new(Vec::new()));
-            let producer = Self {
-                base: ProducerBase::unowned(Self::alloc_id(), &ints()),
-                input,
-                read_again: read_again.clone(),
-            };
-            (producer, read_again)
-        }
-    }
-
-    impl TileProducer for Rereading {
-        impl_producer_base!();
-
-        fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
-            visit("input", &*self.input);
-        }
-
-        fn read_again(&self, input: &str) {
-            self.read_again
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(input.to_owned());
-        }
-
-        fn get_impl(&self, _guard: TileGuard) -> Tile {
-            self.tiling().empty_tile()
-        }
-
-        fn release_impl(&self, _guard: TileGuard) {}
-    }
-
-    /// A spy over the stream of `0..ROWS`.
-    fn stream() -> Box<dyn TileProducer> {
-        let values: Vec<i64> = (0..ROWS as i64).collect();
-        Box::new(ProjectionSpy::new(ints_by_position(&values, true), ints()).0)
-    }
-
-    /// A walk toward a producer has a producer on a path to it read that input again, and leaves
-    /// a producer on no path to it as it is.
-    #[test]
-    fn a_walk_toward_a_producer_has_the_producer_above_it_read_again() {
-        let address =
-            |producer: &dyn TileProducer| std::ptr::from_ref(producer).cast::<()>() as usize;
-        let (above, read_again) = Rereading::over(stream());
-        let input = address(&*above.input);
-        let is_input = |producer: &dyn TileProducer| (address(producer) == input).then_some(true);
-        assert!(read_again_toward(&above, &is_input));
-        assert_eq!(
-            *read_again.read().unwrap_or_else(PoisonError::into_inner),
-            ["input"]
-        );
-
-        let (other, read_again) = Rereading::over(stream());
-        assert!(!read_again_toward(&other, &is_input));
-        assert!(
-            read_again
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty()
-        );
-    }
-
-    /// A walk does not descend beneath a producer its target stops at, as it stops at the
-    /// recurrence slot of another loop's store: a producer above it reads nothing again.
-    #[test]
-    fn a_walk_stops_beneath_a_producer_its_target_stops_at() {
-        let address =
-            |producer: &dyn TileProducer| std::ptr::from_ref(producer).cast::<()>() as usize;
-        let (inner, inner_read_again) = Rereading::over(stream());
-        let (outer, read_again) = Rereading::over(Box::new(inner));
-        let inner = address(&*outer.input);
-        let stop = |producer: &dyn TileProducer| (address(producer) == inner).then_some(false);
-        assert!(!read_again_toward(&outer, &stop));
-        assert!(
-            read_again
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty()
-        );
-        assert!(
-            inner_read_again
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty()
-        );
     }
 
     /// A memo consumed at a morsel reads its input over that morsel and releases only that, so the

@@ -197,11 +197,32 @@ impl TileOperator for RecordWrap {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
+        self.subscribe_input(consumer, cx, TileOperator::subscribe)
+    }
+    fn subscribe_present(
+        self: Arc<Self>,
+        _intent_guard: TileGuard,
+        consumer: Box<dyn Consumer>,
+        cx: &mut SubscribeContext,
+    ) -> Box<dyn TileProducer> {
+        self.subscribe_input(consumer, cx, TileOperator::subscribe_present)
+    }
+}
+
+impl RecordWrap {
+    fn subscribe_input(
+        self: Arc<Self>,
+        consumer: Box<dyn Consumer>,
+        cx: &mut SubscribeContext,
+        read: SubscribeInput,
+    ) -> Box<dyn TileProducer> {
         let consumer = crate::interpreter::notifications::through_values(self.level, consumer);
-        let input =
-            self.input
-                .clone()
-                .subscribe(self.input.tiling().universal_guard(), consumer, cx);
+        let input = read(
+            self.input.clone(),
+            self.input.tiling().universal_guard(),
+            consumer,
+            cx,
+        );
         forwarding_subscription(RecordWrapProducer {
             base: ProducerBase::new(
                 RecordWrapProducer::alloc_id(),

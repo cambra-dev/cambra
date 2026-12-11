@@ -21,6 +21,10 @@ struct BreakerReader {
 impl TileProducer for BreakerReader {
     impl_producer_base!();
 
+    fn transaction_retry(&self) -> Option<SharedConsumer> {
+        self.handle.transaction_retry()
+    }
+
     fn shared_breaker(&self) -> Option<&BreakerHandle> {
         Some(&self.handle)
     }

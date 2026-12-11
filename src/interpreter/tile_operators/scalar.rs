@@ -302,9 +302,29 @@ impl TileOperator for VariantWrap {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
+        self.subscribe_input(consumer, cx, TileOperator::subscribe)
+    }
+    fn subscribe_present(
+        self: Arc<Self>,
+        _intent_guard: TileGuard,
+        consumer: Box<dyn Consumer>,
+        cx: &mut SubscribeContext,
+    ) -> Box<dyn TileProducer> {
+        self.subscribe_input(consumer, cx, TileOperator::subscribe_present)
+    }
+}
+
+impl VariantWrap {
+    fn subscribe_input(
+        self: Arc<Self>,
+        consumer: Box<dyn Consumer>,
+        cx: &mut SubscribeContext,
+        read: SubscribeInput,
+    ) -> Box<dyn TileProducer> {
         // A payload stream is pulled at the projection; a collection payload is one union column.
         let keeps_keys = self.tiling().is_data_function();
-        let input = self.input.clone().subscribe(
+        let input = read(
+            self.input.clone(),
             self.input.tiling().universal_guard(),
             consumer_keeping_keys_if(keeps_keys, consumer),
             cx,
