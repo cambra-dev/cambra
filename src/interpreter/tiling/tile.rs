@@ -9374,6 +9374,32 @@ mod tests {
         )
     }
 
+    #[test]
+    fn memo_closes_a_finite_domain_when_its_only_row_arrives_complete_in_parts() {
+        use crate::ccl::BaseType;
+        use crate::interpreter::Projection;
+        use intervalsets::Interval;
+
+        let first = Predicate::point(uint(0));
+        let mut delivery = part_of_row_zero(0, first.clone(), true);
+        delivery.merge(part_of_row_zero(1, Predicate::True.minus(&first), false));
+        assert!(is_complete(&delivery, 0));
+        assert!(!delivery.level_statement().contains(&uint(0)));
+
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let items = Tiling::data_function(Extent::Base(BaseType::UInt), int.clone());
+        let ty = Tiling::data_function(
+            Extent::UIntRange(Interval::closed(0, 0).into()),
+            Tiling::Record([("k".into(), int), ("items".into(), items)].into()),
+        );
+        let mut cache = ty.empty_tile();
+        cache.append(delivery, &Projection::Everything, &ty, &ty.empty_guard());
+        assert!(
+            cache.is_terminal(),
+            "key 0 covers the entire domain: {cache:?}"
+        );
+    }
+
     /// A row completed in parts stays complete after its scalar field is released. A gap
     /// in its collection leaves it open both before and after the release.
     #[rstest::rstest]
