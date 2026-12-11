@@ -2557,6 +2557,36 @@ fn field_sums_move_before_strength(
     );
 }
 
+#[rstest]
+#[case::record(
+    "boxes = [(values=[1, 2]), (values=[4, 5])]",
+    "b.values",
+    ".values ≫ sum) ▷ strength_over"
+)]
+#[case::nominal(
+    "type Boxed = {values: Array(2, Int)}\nboxes = [Boxed::new(values=[1, 2]), Boxed::new(values=[4, 5])]",
+    "b.extract().values",
+    "variant_project(`new) ≫ .values ≫ sum) ▷ strength_over"
+)]
+fn sum_of_a_collection_field_moves_before_strength(
+    #[case] setup: &str,
+    #[case] values: &str,
+    #[case] site: &str,
+) {
+    use cambra::ccl::context::{CompileResultExt, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    let result = format!("[[sum({values}) + y for y in [10, 20]] for b in boxes]");
+    check_sink(
+        &format!("{setup}\nout = test_sink()\nout << {result}\n"),
+        "[(): [[13, 23], [19, 29]]]",
+    );
+    let program = LoadedProgram::test(format!("{setup}\n{result}"));
+    let compiled = compile_program(&mut GlobalContext::default(), &program, Box::new(|| {}))
+        .unwrap_or_render(&program);
+    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    assert!(planned.contains(site), "{planned}");
+}
+
 /// Nested generators over one dependent source, read as a variable or as a projection, compose
 /// each with the source without one chain capturing the other's key: each chain rebinds the
 /// source's type under a fresh binder (`src/ccl/design/optimization.md`, "A generator over a

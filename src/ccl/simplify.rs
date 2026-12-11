@@ -1026,9 +1026,22 @@ fn try_compose_with_strength(expr: &mut Expr) -> bool {
 fn narrows_domain_irrecoverably(expr: &Expr) -> bool {
     match &expr.node {
         TypedExprNode::Apply { function, .. } => is_builtin(function, Builtin::FilterValues),
-        TypedExprNode::Builtin(Builtin::VariantProject(_)) => true,
+        TypedExprNode::Builtin(Builtin::VariantProject(_)) => !projects_only_constructor(expr),
         _ => false,
     }
+}
+
+/// Extracting the payload of the only possible constructor preserves every input key.
+pub(crate) fn projects_only_constructor(expr: &Expr) -> bool {
+    let TypedExprNode::Builtin(Builtin::VariantProject(crate::ccl::FieldKey::Name(tag))) =
+        &expr.node
+    else {
+        return false;
+    };
+    expr.ty.domain().is_some_and(|domain| {
+        matches!(domain.peel_refinements(), Type::Nominal(decl, _)
+            if decl.ctor_count() == 1 && decl.ctor(tag.name()).is_some())
+    })
 }
 
 /// Whether `expr`'s domain is one whose keys only a collection holds: a projected witness,
