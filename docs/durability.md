@@ -40,12 +40,15 @@ Two conditions follow:
 This document separates what the model requires ([The model](#the-model)) from how a runtime meets
 it ([Runtime obligations](#runtime-obligations), [Implementation](#implementation)).
 
-**Status.** Nothing here is implemented. The runtime persists nothing today: a restart starts every
-source at position `0` and every store at its declared initializer. The model is **[Tentative]**
-except where a section marks a point **[Decided]**. Sites are on main for feeds, yields and calls.
-The effects work, in pull requests #656 and #691 and not yet merged, adds readings (`__now`,
-`__random`), the spec's position, and sites for stores and loops. This document uses
-those terms provisionally, as [Terms](#terms) defines them, until their definitions land on main. A
+**Status.** The single-process observation log is implemented (`src/durability/log.rs`): entries
+in LSN order, a durable prefix, group commit, an exclusive lock taken before recovery, and
+recovery of that prefix alone. The runtime does not call it. A restart of a program still starts
+every source at position `0` and every store at its declared initializer. Checkpoints, sources,
+sinks, and recovery catch-up are not implemented. The model is **[Tentative]** except where a
+section marks a point **[Decided]**. Sites are on main for feeds, yields and calls. The effects
+work, in pull requests #656 and #691 and not yet merged, adds readings (`__now`, `__random`),
+the spec's position, and sites for stores and loops. This document uses those terms
+provisionally, as [Terms](#terms) defines them, until their definitions land on main. A
 transaction has no site in either.
 
 ## Terms
@@ -793,7 +796,8 @@ The **observation log** holds every observation the run takes, as a sequence of 
 order the run takes them, persisted in that order. It is the write-ahead log of the observation
 points ([Terms](#terms)), and distinct from a commit store's per-key changelogs. Each entry is a key
 and what its observation point needs to recover the observation at that key, which is the
-observation point's choice ([Checkpoints](#checkpoints)).
+observation point's choice ([Checkpoints](#checkpoints)). One process's storage of this log is
+`src/durability/log.rs`.
 
 A commit clock's entry holds the decision and its commit record
 ([Observations](#observations)). The record is computed, not observed, and the entry holds it so
@@ -825,6 +829,17 @@ well-formed maps, each one entry larger than the one before, and the last holds 
 The observation log is **durable through** `𝐿` when every entry before `𝐿` is persisted. Each write
 to stable storage appends entries in LSN order and records the LSN through which the observation log
 is durable, so recovery finds one durable prefix.
+
+A commit syncs the appended bytes, then replaces the record of the durable-through point. The
+record is durable once the directory entry that names it is synced. If that sync fails, the commit
+leaves the durable prefix where it is and returns an error. The retry syncs the directory entry
+and does not write the tail again. A crash after the bytes are synced and before the
+directory entry is synced leaves the bytes past the recorded end. Recovery truncates that tail, and
+the next entry takes the sequence number the tail held. Recovery refuses a durable record whose
+checksum, magic, or version is wrong, a record whose offset lies past the end of the data, and a
+prefix that does not parse. A prefix does not parse when a frame checksum does not match, a frame
+tag is unknown, a key or a sequence number is repeated, or an entry's sequence number lies outside
+the recorded prefix.
 
 **An output escapes once the observation log is durable through every entry appended before the
 output was produced.** The observations taken before an output was computed hold a support for it,

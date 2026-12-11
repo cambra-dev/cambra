@@ -6,6 +6,7 @@ pub mod cli;
 // `crate::chl_parser` name it.
 pub use chl_parser;
 pub mod control_port;
+pub mod durability;
 pub mod inspector_model;
 pub mod inspector_server;
 pub mod interpreter;
