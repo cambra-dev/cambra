@@ -438,7 +438,7 @@ again by key. For a group-by, that plan evaluates the `converse` twice: once for
 for the lookup.
 
 `lambda_elim::compose_dependent_generator` composes such a generator,
-`λ k → (k ▷ 𝑆) ▷ 𝑓 ⟹ 𝑆 ≫ 𝑓[k ↦ b]`, under five conditions:
+`λ k → (k ▷ 𝑆) ▷ 𝑓 ⟹ 𝑆 ≫ 𝑓[k ↦ b]`, under six conditions:
 - `k` is free in `𝑓` only through its types, not in its value;
 - `k` ranges over exactly the domain of `𝑆`;
 - `𝑆` reads no name bound under a lambda, in a `match` arm or by a local `let`, in its value or in
@@ -447,6 +447,9 @@ for the lookup.
 - the generator's own type holds no term `k ▷ 𝑆`. A group-by of each group, `groupby(g, …)` for
   `g` in `𝑆`, has a type that spells each group that way. After the composition the groups arrive
   as the composition's output, and a collection's invariant domain refuses the two spellings;
+- `𝑓` reads each local name in its value if a refinement that narrows a collection built by `𝑓`
+  reads that name. A read confined to such a refinement keeps the site correlated so abstraction
+  can narrow the domain in that scope;
 - `𝑓` holds no generator over a dependent source that reads a local name, or a name `𝑓` binds
   around it. That generator keeps its correlated site, and its types keep the spelling of the
   enclosing values that the composition replaces, so the same refusal follows. A group-by keyed by

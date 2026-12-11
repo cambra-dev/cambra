@@ -638,11 +638,7 @@ fn retargeted_domain(fun_ty: &Type, reach: Reach, input: &Type, plan: &Plan) -> 
                     Type::Tuple(vec![plan.value.clone(), pair[1].clone()])
                 }
                 _ => {
-                    debug_assert!(
-                        false,
-                        "a function reading the pair's first component takes the pair: {fun_ty}"
-                    );
-                    input.clone()
+                    panic!("a function reading the pair's first component takes the pair: {fun_ty}")
                 }
             }
         }
@@ -1507,6 +1503,50 @@ mod strength_part_tests {
             let before = crate::ccl::symbolic::symbolic(&term);
             assert_eq!(pruned(term), before);
         }
+    }
+
+    #[test]
+    fn a_generalized_body_reading_a_group_keeps_the_whole_enclosing_value() {
+        use crate::ccl::generalize::requantify;
+        use crate::ccl::{PolyParam, TypeParam};
+
+        let key = TypeParam::generalized("K", None);
+        let group = data_fun_ty(Type::Param(key.clone()), int_ty());
+        let params = [PolyParam::with_bound(key, None, None)];
+        let enclosing = tuple_ty(vec![group.clone(), int_ty()]);
+        let row = tuple_ty(vec![enclosing.clone(), int_ty()]);
+        let source = Expr::proj_index(0).with_ty(fun_ty(enclosing.clone(), group.clone()));
+        let mut strength = strength_over(source, &FunKind::Compute);
+        let body = Expr::compose(vec![
+            Expr::proj_index(0).with_ty(fun_ty(row.clone(), enclosing.clone())),
+            Expr::proj_index(0).with_ty(fun_ty(enclosing.clone(), group.clone())),
+        ])
+        .with_ty(requantify(&params, fun_ty(row, group.clone())));
+        let mut reads = Vec::new();
+        assert!(collect_reads(&body, Reach::First, &mut reads));
+        assert_eq!(keys_of(&reads[0]), [ProjKey::Index(0)]);
+
+        let strength_ty = strength.ty.clone();
+        let mut map = apply_primitive(
+            body,
+            Builtin::Map,
+            fun_ty(
+                strength_ty.codomain().unwrap(),
+                data_fun_ty(group.domain().unwrap(), group),
+            ),
+        );
+        let before = crate::ccl::symbolic::symbolic(&strength);
+        pair_strength_part(&mut strength, &mut map);
+
+        let TypedExprNode::Apply { argument, .. } = &strength.node else {
+            panic!("expected a strength application");
+        };
+        assert!(matches!(
+            argument.node,
+            TypedExprNode::Proj(ProjKey::Index(0))
+        ));
+        assert_eq!(crate::ccl::symbolic::symbolic(&strength), before);
+        assert_eq!(strength.ty, strength_ty);
     }
 
     /// A path ends before a dependent projection, whose type names its input: the part is the
