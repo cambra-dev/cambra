@@ -244,8 +244,9 @@ and uniqueness within the consuming record. Hashing cannot recover either proper
 
 ### Order-insensitivity where the language is
 
-The hash folds record fields as sorted label/hash pairs, `DisjointJoin` operands as sorted child
-hashes, and refinement sets as sorted predicate hashes. These operations ignore a permutation of
+The hash folds record fields as sorted label/hash pairs, `DisjointJoin` operands and `Realized` legs
+as sorted child hashes, and refinement sets as sorted predicate hashes.
+`TypedExprNode::has_unordered_children` lists these nodes. These operations ignore a permutation of
 the entries they sort. They do not flatten nested joins or prove general algebraic equivalence.
 
 Tuples, lists, `Compose` chains and `Copair` operands retain position order. In particular,
@@ -255,7 +256,7 @@ copair operand order determines the coproduct tags; it is not the same operation
 The matcher handles unordered children in two places:
 
 - `map_isomorphic` pairs free children by equal hash, not physical position.
-- `align_children` skips the order test for `Record` and `DisjointJoin` parents.
+- `align_children` skips the order test for `Record`, `DisjointJoin` and `Realized` parents.
 
 A cast has a separate convention. `cast_target_predicates` exposes predicates only when its
 target is a function with an immediately refined domain. It returns those predicates sorted by
