@@ -182,9 +182,9 @@ impl TileOperator for IterateExtent {
             if live {
                 subscriptions.register_range(
                     leaf.clone(),
-                    vec![crate::interpreter::SourceSubscription::new(
+                    vec![crate::interpreter::SourceSubscription::range(
                         leaf.clone(),
-                        &self.extent,
+                        Some(self.extent.clone()),
                     )],
                 );
             } else {
@@ -218,7 +218,6 @@ impl TileOperator for IterateExtent {
             });
             if let Some(fields) = &mut cx.record_dimensions {
                 let field = Arc::new(DimensionDelivery {
-                    op: self.clone(),
                     reader: name.clone(),
                     keys: RwLock::new(DeliveredKeys {
                         tile: self.tiling().empty_tile(),
@@ -254,38 +253,33 @@ struct DeliveredKeys {
     captured: Predicate,
 }
 
-/// The field's input boundary takes its keys from the source on delivery.
+/// The key rows retained by one subscribed source dimension.
 struct DimensionDelivery {
-    op: Arc<IterateExtent>,
     reader: String,
     // shared-state-ok: this source consumer fills the keys its own producer reads.
     keys: RwLock<DeliveredKeys>,
 }
 
 impl crate::interpreter::subscribe_context::RecordDimension for DimensionDelivery {
-    fn capture(&self, path: &[SmolStr], decided: Predicate) -> Predicate {
+    fn key_reader(&self, path: &[SmolStr]) -> Option<(&str, Predicate)> {
+        debug_assert!(path.is_empty(), "a source dimension receives its own keys");
+        let keys = self.keys.read().unwrap_or_else(PoisonError::into_inner);
+        Some((&self.reader, Predicate::True.minus(&keys.captured)))
+    }
+
+    fn capture(&self, path: &[SmolStr], present: Option<Tile>, decided: Predicate) -> Predicate {
         debug_assert!(path.is_empty(), "a source dimension receives its own keys");
         let mut keys = self.keys.write().unwrap_or_else(PoisonError::into_inner);
-        let pending = Predicate::True.minus(&keys.captured);
-        let mut absent = Predicate::False;
-        if !pending.is_false() {
-            let values = match &self.op.extent {
-                Extent::DataSourceDomain(source) => source
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get_elements_in(&self.reader, &pending),
-                extent => {
-                    let mut values = iterate_extent(extent, &self.reader);
-                    let keep: Vec<_> = (0..values.len())
-                        .map(|i| pending.contains(&values.index_at(i)))
-                        .collect();
-                    values.retain(&keep);
-                    values
-                }
-            };
-            let present = Predicate::from_column_value(&values);
-            absent = decided.minus(&keys.captured).minus(&present);
-            keys.captured = keys.captured.union(&decided).union(&present);
+        let mut absent = decided.minus(&keys.captured);
+        if let Some(mut values) = present {
+            // A release or another run may have claimed part of the batch since the source read.
+            let keep: Vec<_> = (0..values.len())
+                .map(|i| !keys.captured.contains(&values.index_at(i)))
+                .collect();
+            values.retain(&keep);
+            let held = Predicate::from_column_value(&values);
+            absent = absent.minus(&held);
+            keys.captured = keys.captured.union(&held);
             let arrived = Tile::data_function(
                 values.clone(),
                 Box::new(values),
@@ -294,6 +288,7 @@ impl crate::interpreter::subscribe_context::RecordDimension for DimensionDeliver
             );
             keys.tile.merge(arrived);
         }
+        keys.captured = keys.captured.union(&decided);
         let Tile::DataFunction {
             domain_predicate, ..
         } = &mut keys.tile
@@ -419,7 +414,7 @@ fn release_extent(extent: &mut Extent, pred: &Predicate, releaser: &str) {
 }
 
 /// Produce all values for the given extent.
-fn iterate_extent(extent: &Extent, producer: &str) -> Tile {
+pub(crate) fn iterate_extent(extent: &Extent, producer: &str) -> Tile {
     match extent {
         Extent::Base(BaseType::Unit) => Tile::Scalar(ColumnValue::Units(1)),
         Extent::UIntRange(remaining) => {

@@ -28,6 +28,8 @@ pub struct TestDataSource {
     has_data: bool,
     data: BTreeMap<Position, Value>,
     releases: ProducerReleases,
+    #[cfg(test)]
+    pub(crate) full_key_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl TestDataSource {
@@ -44,6 +46,8 @@ impl TestDataSource {
                 has_data: false,
                 data: BTreeMap::new(),
                 releases: ProducerReleases::default(),
+                #[cfg(test)]
+                full_key_reads: std::sync::atomic::AtomicUsize::new(0),
             },
             output_type,
         )
@@ -92,6 +96,9 @@ impl DataSourceDomainExtentImpl for TestDataSource {
     }
 
     fn get_elements(&self, producer: &str) -> Tile {
+        #[cfg(test)]
+        self.full_key_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.get_elements_in(producer, &Predicate::True)
     }
 

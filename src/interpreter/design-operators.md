@@ -41,9 +41,11 @@ keys maps back to paths through the dimensions. Tuple fields follow position ord
 fields follow name order. In a static extent, an empty dimension makes the product empty before any
 earlier dimensions are paired.
 
-A live record is one scheduling range. Each field subscription delivers its decisions in the
-field's own keys. On opening, a field retains keys its source already holds, including keys whose
-decision is pending. The record publishes newly decided record keys. A fresh run replays the
+A live record is one scheduling range. Each field subscription delivers newly present keys and
+newly decided regions in the field's own coordinates. Keys already held when the range opens
+arrive in its first batch. A later batch can add keys while the decided region stays the same.
+A field with neither change sends nothing. A statically empty factor decides the whole product
+as soon as the range opens. The record publishes newly decided record keys. A fresh run replays the
 retained decision to its subscriber.
 A record key is decided when every field is decided or any field's key is known to be absent.
 For instance, if A's first key is 1 and A has decided through 1, all pairs with outer key 0 are
@@ -53,9 +55,9 @@ a flat product of the remaining fields, so an empty later dimension never expand
 earlier keys. The products read the retained dimensions and the output maps each record key to
 itself.
 
-The dispatcher polls every physical source in a live range's extent once per pass. A union combines
-its arms' decided regions under their tags. The receiving pipeline subtracts its input release from
-each delivery.
+The dispatcher polls each physical source of the registered range inputs once per pass.
+A union combines its arms' decided regions under their tags.
+The receiving pipeline subtracts its input release from each delivery.
 The iterator introduces no breaker or pipeline. When a product changes, an induction driver
 can emit the next delivered key once the source has decided all earlier keys in lexicographic
 order. A live trailing dimension can extend the current row. Closing that dimension allows

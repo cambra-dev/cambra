@@ -1,4 +1,5 @@
 mod record_keys;
+pub(crate) use record_keys::RecordInput;
 
 use crate::interpreter::Tile;
 #[cfg(test)]

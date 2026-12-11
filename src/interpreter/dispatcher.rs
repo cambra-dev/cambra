@@ -2101,21 +2101,13 @@ impl Landing<'_> {
         }
     }
 
-    /// Deliver the first region to each shared consumer, including an empty opening. On later
-    /// visits in this landing, deliver only the part the consumer has yet to see. A planner's
-    /// probe or route walk follows every path.
+    /// Deliver the part of a region this shared consumer has yet to see in the landing. A
+    /// planner's probe or route walk follows every path.
     pub(crate) fn unjoined(&mut self, join: usize, region: &Projection) -> Option<Projection> {
         if !self.is_delivery() {
             return Some(region.clone());
         }
-        let passed = match self.joined.entry(join) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                // Even an empty first delivery lets a product observe keys its source already holds.
-                slot.insert(region.clone());
-                return Some(region.clone());
-            }
-            std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
-        };
+        let passed = self.joined.entry(join).or_insert(Projection::Nothing);
         let new = region.minus(passed);
         if new == Projection::Nothing {
             return None;

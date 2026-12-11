@@ -55,7 +55,11 @@ impl Uncurry {
                 dimensions,
                 progress: RwLock::new(RecordProgress {
                     axes: undecided(&extent),
-                    decided: Predicate::False,
+                    decided: if empty_factor {
+                        Predicate::True
+                    } else {
+                        Predicate::False
+                    },
                 }),
                 empty_factor,
                 extent,
@@ -65,7 +69,11 @@ impl Uncurry {
                 parent.push(field.clone());
             } else if let Some(subscriptions) = &mut cx.subscriptions {
                 let mut inputs = Vec::new();
-                field.subscribe_fields(&field.extent, &mut Vec::new(), &reader, &mut inputs);
+                if empty_factor {
+                    inputs.push(SourceSubscription::range(reader.clone(), None));
+                } else {
+                    field.subscribe_fields(&field.extent, &mut Vec::new(), &reader, &mut inputs);
+                }
                 subscriptions.register_range(reader.clone(), inputs);
             }
             base = base.leaf(reader);
@@ -199,31 +207,24 @@ fn undecided(extent: &Extent) -> Predicate {
 }
 
 /// One source field of a record. Its notification names keys of that field.
-struct RecordInput {
+pub(crate) struct RecordInput {
     record: Arc<RecordDelivery>,
     path: Vec<SmolStr>,
     reader: SharedConsumer,
 }
 
-impl Consumer for RecordInput {
-    fn notify(
+impl RecordInput {
+    pub(crate) fn key_reader(&self) -> Option<(&str, Predicate)> {
+        self.record.key_reader(&self.path)
+    }
+
+    pub(crate) fn receive(
         &self,
-        region: &Projection,
+        present: Option<Tile>,
+        decided: Predicate,
         landing: &mut crate::interpreter::dispatcher::Landing<'_>,
     ) {
-        if !landing.is_delivery() {
-            return;
-        }
-        let keys = match region {
-            Projection::Everything => Predicate::True,
-            Projection::Keys {
-                level: CurryLevel::OUTERMOST,
-                keys,
-            } => keys.clone(),
-            Projection::Nothing => Predicate::False,
-            other => unreachable!("a source field publishes its keys: {other:?}"),
-        };
-        let decision = self.record.receive(&self.path, keys);
+        let decision = self.record.receive(&self.path, present, decided);
         landing.publish(
             &self.reader,
             &Projection::admitting(decision.decided),
@@ -240,8 +241,16 @@ struct RecordChange {
 }
 
 impl RecordDimension for RecordDelivery {
-    fn capture(&self, path: &[SmolStr], decided: Predicate) -> Predicate {
-        self.receive(path, decided).absent
+    fn key_reader(&self, path: &[SmolStr]) -> Option<(&str, Predicate)> {
+        let (names, dimension) = self
+            .dimensions
+            .iter()
+            .find(|(names, _)| names.contains(&path[0]))?;
+        dimension.key_reader(if names.len() == 1 { &path[1..] } else { path })
+    }
+
+    fn capture(&self, path: &[SmolStr], present: Option<Tile>, decided: Predicate) -> Predicate {
+        self.receive(path, present, decided).absent
     }
 }
 
@@ -262,31 +271,23 @@ impl RecordDelivery {
                 path.pop();
             }
         } else {
-            let input: SharedConsumer = Arc::new(RecordInput {
+            let input = RecordInput {
                 record: self.clone(),
                 path: path.clone(),
                 reader: downstream.clone(),
-            });
-            subscriptions.push(SourceSubscription::new(input, extent));
+            };
+            subscriptions.push(SourceSubscription::field(input, extent));
         }
     }
 
     /// Keep each field's decision even while another field's empty region makes the
     /// Cartesian product of the decisions empty.
-    fn receive(&self, path: &[SmolStr], keys: Predicate) -> RecordChange {
+    fn receive(&self, path: &[SmolStr], present: Option<Tile>, keys: Predicate) -> RecordChange {
         let mut progress = self
             .progress
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         let before = progress.decided.clone();
-        if self.empty_factor {
-            progress.decided = Predicate::True;
-            return RecordChange {
-                absent: Predicate::True.minus(&before),
-                decided: Predicate::True,
-                previous: before,
-            };
-        }
         let mut axis = &mut progress.axes;
         for name in path {
             let Predicate::Record(RecordPredicate::Factorized(fields)) = axis else {
@@ -304,7 +305,7 @@ impl RecordDelivery {
         {
             // A nested record owns its field name. A flattened suffix shares the parent's names.
             let field_path = if names.len() == 1 { &path[1..] } else { path };
-            let missing = dimension.capture(field_path, keys);
+            let missing = dimension.capture(field_path, present, keys);
             if !missing.is_false() {
                 absent = axis_slice(
                     &missing,

@@ -64,7 +64,7 @@ mod tests {
             head.base().downstream.as_ref().unwrap(),
             |landing| {
                 for input in subscriptions.inputs(head.base().downstream.as_ref().unwrap()) {
-                    input.deliver(&mut None, landing);
+                    input.deliver(&mut crate::interpreter::SourceCursor::new(), landing);
                 }
             },
         )
@@ -491,12 +491,11 @@ mod tests {
             &dispatcher,
             crate::interpreter::dispatcher::PipelineId(0),
         );
-        let mut seen = vec![
-            None;
-            subscriptions
-                .inputs(p.base().downstream.as_ref().unwrap())
-                .len()
-        ];
+        let mut cursors: Vec<_> = subscriptions
+            .inputs(p.base().downstream.as_ref().unwrap())
+            .iter()
+            .map(|_| crate::interpreter::SourceCursor::new())
+            .collect();
         for key in [0, 1] {
             if key == 1 {
                 add(&c, &[1], prefix(1));
@@ -510,7 +509,7 @@ mod tests {
             for (input, delivered) in subscriptions
                 .inputs(p.base().downstream.as_ref().unwrap())
                 .iter()
-                .zip(&mut seen)
+                .zip(&mut cursors)
             {
                 input.deliver(delivered, &mut landing);
             }
@@ -569,6 +568,106 @@ mod tests {
                 .get_released_predicate()
                 .is_true()
         );
+    }
+
+    #[test]
+    fn a_stale_delivery_cannot_duplicate_or_restore_a_key() {
+        let mut cx = SubscribeContext::new();
+        cx.record_dimensions = Some(Vec::new());
+        let op = IterateExtent::over(Extent::DataSourceDomain(source("a").runtime()));
+        let producer =
+            op.clone()
+                .subscribe(op.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+        let dimension = cx.record_dimensions.unwrap().pop().unwrap();
+        let present = Tile::from_uints(vec![7]);
+        let key = Predicate::point(Value::UInt(7));
+        dimension.capture(&[], Some(present.clone()), Predicate::False);
+        dimension.capture(&[], Some(present.clone()), Predicate::False);
+        assert_eq!(
+            producer
+                .get(producer.tiling().universal_guard())
+                .row_paths_at(1)
+                .len(),
+            1
+        );
+        producer.release(TileGuard::Function(FunctionGuard::Domain(key.clone())));
+        dimension.capture(&[], Some(present), key);
+        assert_eq!(producer.state_info().values, 0);
+    }
+
+    #[test]
+    fn a_union_field_delivers_early_keys_beside_its_static_arm() {
+        let a = source("a");
+        let field = Extent::Union(TagMap::from_arms(vec![
+            (
+                crate::ccl::FieldKey::Name("fixed".into()),
+                Extent::uint_range(2),
+            ),
+            (
+                crate::ccl::FieldKey::Name("live".into()),
+                Extent::DataSourceDomain(a.runtime()),
+            ),
+        ]));
+        let (p, subscriptions) = head(field, Extent::uint_range(1));
+        let mut deliveries = subscriptions.deliveries();
+        let delivery = deliveries.values_mut().next().unwrap();
+        let count = || p.get(p.tiling().universal_guard()).row_paths_at(1).len();
+        let full_reads = || {
+            a.read()
+                .unwrap()
+                .full_key_reads
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        delivery.poll();
+        assert_eq!(count(), 2);
+        let initial = delivery.published.clone();
+        for (key, rows) in [(0, 3), (1, 4)] {
+            add(&a, &[key], Predicate::False);
+            delivery.poll();
+            assert_eq!(count(), rows);
+            assert_eq!(delivery.published, initial);
+            let before_idle = full_reads();
+            delivery.poll();
+            assert_eq!(
+                full_reads(),
+                before_idle,
+                "an idle poll keeps the compound keys"
+            );
+            assert_eq!(count(), rows);
+        }
+        add(&a, &[], Predicate::True);
+        delivery.poll();
+        assert!(delivery.published.is_true());
+        assert_eq!(count(), 4);
+    }
+
+    #[test]
+    fn present_keys_arrive_while_the_decision_is_unchanged() {
+        let a = source("a");
+        let (p, subscriptions) = head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(2));
+        let mut deliveries = subscriptions.deliveries();
+        let delivery = deliveries.values_mut().next().unwrap();
+        let read = || {
+            let tile = p.get(p.tiling().universal_guard());
+            let Tile::DataFunction { domain, .. } = tile else {
+                panic!("product rows")
+            };
+            domain.len()
+        };
+        delivery.poll();
+        assert_eq!(read(), 0);
+        for (key, count) in [(0, 2), (1, 4)] {
+            add(&a, &[key], Predicate::False);
+            delivery.poll();
+            assert!(delivery.published.is_false());
+            assert_eq!(read(), count);
+            delivery.poll();
+            assert_eq!(read(), count);
+        }
+        add(&a, &[], Predicate::True);
+        delivery.poll();
+        assert!(delivery.published.is_true());
+        assert_eq!(read(), 4);
     }
 
     #[rstest::rstest]
@@ -647,7 +746,7 @@ mod tests {
         );
         consumer.notify(&Projection::Everything, &mut probe);
         for input in subscriptions.inputs(p.base().downstream.as_ref().unwrap()) {
-            input.deliver(&mut None, &mut probe);
+            input.deliver(&mut crate::interpreter::SourceCursor::new(), &mut probe);
         }
         let before = p.read_in_pipeline(p.tiling().universal_guard());
         let Tile::DataFunction { domain, .. } = before else {
