@@ -2548,7 +2548,9 @@ mod tests {
             input: Box::new(TestTileProducer::new(input, input_tiling.clone())),
             name: "a".into(),
         };
-        let out = producer.read_in_pipeline(producer.tiling().universal_guard());
+        let mut out = producer.read_in_pipeline(producer.tiling().universal_guard());
+        assert!(!out.to_guard().covers_path(&[Value::UInt(0)]));
+        out.compact();
         let Tile::DataFunction {
             domain, codomain, ..
         } = &out

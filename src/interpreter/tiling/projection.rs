@@ -1670,6 +1670,7 @@ impl Tile {
                 fn layout(tile: &Tile) -> Tiling {
                     let extent = || Extent::Base(crate::interpreter::BaseType::Int);
                     match tile {
+                        Tile::Sparse { cells, .. } => layout(cells),
                         Tile::Scalar(_) => Tiling::cells(extent()),
                         Tile::Union(arms) => Tiling::Union(arms.map(|_, arm| layout(&arm.tile))),
                         Tile::Record { fields, .. } => Tiling::Record(
@@ -1857,6 +1858,15 @@ impl Tile {
         use super::guard::Parts;
         let parts = Parts::of(guard);
         match (self, tiling) {
+            (Tile::Sparse { absent, cells }, shape) => {
+                let paths = super::tile::present_rows(rows, absent);
+                let mut held = cells
+                    .cut_guard(guard, shape, &paths, whole, closed)
+                    .into_iter();
+                (0..rows.len())
+                    .map(|r| !absent.contains(r) && held.next().unwrap())
+                    .collect()
+            }
             (
                 tile @ Tile::DataFunction { .. },
                 Tiling::DataFunction {

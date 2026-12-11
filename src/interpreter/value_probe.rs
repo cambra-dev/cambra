@@ -506,6 +506,19 @@ struct Rendered {
 /// The last `limit` rows of `tile`, rendered.
 fn render(tile: &Tile, limit: usize) -> Rendered {
     match tile {
+        Tile::Sparse { .. } => Rendered {
+            shape: "Sparse",
+            completeness: None,
+            note: None,
+            total: tile.rows(),
+            rows: tail(tile.rows(), limit)
+                .map(|i| ReadingRow {
+                    key: None,
+                    value: position(tile, i),
+                    deleted: false,
+                })
+                .collect(),
+        },
         column @ Tile::Scalar(_) => {
             let total = column.len();
             Rendered {
@@ -724,6 +737,12 @@ fn write_cell(column: &Tile, i: usize, out: &mut Bounded) -> fmt::Result {
 /// cell was given. The budget is what bounds the rendering, not the depth.
 fn write_position(tile: &Tile, i: usize, out: &mut Bounded) -> fmt::Result {
     match tile {
+        Tile::Sparse { cells, absent } => {
+            match crate::interpreter::types::field_slot(Some(absent), i) {
+                Some(slot) => write_position(cells, slot, out),
+                None => out.write_str("<absent>"),
+            }
+        }
         column @ Tile::Scalar(_) => write_cell(column, i, out),
         Tile::Record { fields, .. } => {
             let mut names: Vec<&SmolStr> = fields.keys().collect();

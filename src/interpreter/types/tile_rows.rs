@@ -29,6 +29,14 @@ impl<'a> TileRows<'a> {
             len: tile.rows(),
             positions: None,
         }
+        .unpack()
+    }
+
+    fn unpack(self) -> Self {
+        match self.column {
+            Tile::Sparse { absent, cells } => self.packed(cells, Some(absent)),
+            _ => self,
+        }
     }
 
     fn parent(&self, slot: usize) -> usize {
@@ -92,6 +100,10 @@ impl<'a> TileRows<'a> {
 
     pub(crate) fn field(self, name: &SmolStr) -> Option<Self> {
         let (column, absent) = self.column.record_field(name)?;
+        Some(self.packed(column, absent))
+    }
+
+    fn packed(self, column: &'a Tile, absent: Option<&bit_set::BitSet>) -> Self {
         let len = column.rows();
         let positions = match absent {
             Some(missing) if !missing.is_empty() => Some(Cow::Owned(
@@ -102,12 +114,13 @@ impl<'a> TileRows<'a> {
             )),
             _ => self.positions,
         };
-        Some(Self {
+        Self {
             root: self.root,
             column,
             len,
             positions,
-        })
+        }
+        .unpack()
     }
 
     pub(crate) fn arm<'t>(self, tag: &FieldKey, union: &'t Tiling) -> Option<ArmRows<'a, 't>> {
@@ -126,7 +139,8 @@ impl<'a> TileRows<'a> {
                 column: arm.values(),
                 len: arm.rows().len(),
                 positions: Some(positions),
-            },
+            }
+            .unpack(),
             layout,
         })
     }
@@ -171,6 +185,8 @@ impl Tile {
     /// separately checks what the producer has stated complete.
     pub(crate) fn has_materializable_row(&self, row: usize) -> bool {
         match self {
+            Tile::Sparse { absent, cells } => super::field_slot(Some(absent), row)
+                .is_some_and(|slot| cells.has_materializable_row(slot)),
             Tile::Record { fields, .. } => {
                 !fields.is_empty()
                     && fields.keys().all(|name| {

@@ -63,6 +63,9 @@ impl<'a> Record<'a> {
 impl<'a> Row<'a> {
     fn cell(self) -> Option<Cell<'a>> {
         Some(match self {
+            Self::Column(Tile::Sparse { absent, cells }, i) => {
+                return Row::Column(cells, field_slot(Some(absent), i)?).cell();
+            }
             Self::Column(Tile::Scalar(c), i) => match c {
                 ColumnValue::Units(n) if i < *n => Cell::Unit,
                 ColumnValue::Units(_) => return None,

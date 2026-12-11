@@ -221,7 +221,7 @@ impl ColumnValue {
     }
 }
 
-pub(super) fn field_slot(missing: Option<&bit_set::BitSet>, row: usize) -> Option<usize> {
+pub(crate) fn field_slot(missing: Option<&bit_set::BitSet>, row: usize) -> Option<usize> {
     match missing {
         Some(mask) if mask.contains(row) => None,
         Some(mask) => Some(row - mask.iter().take_while(|&i| i < row).count()),
@@ -243,6 +243,7 @@ impl Tile {
     /// The rows and their order stay the same.
     pub(crate) fn retain_declared_fields(&mut self, extent: &Extent) {
         match (&mut *self, extent) {
+            (Tile::Sparse { cells, .. }, extent) => cells.retain_declared_fields(extent),
             (
                 Tile::Record {
                     fields: values,
@@ -278,6 +279,9 @@ impl Tile {
     /// Whether a whole value is available, without allocating that value.
     pub(crate) fn has_value_at(&self, row: usize) -> bool {
         match self {
+            Tile::Sparse { absent, cells } => {
+                field_slot(Some(absent), row).is_some_and(|slot| cells.has_value_at(slot))
+            }
             Tile::Record { fields, .. } => {
                 !fields.is_empty()
                     && fields.keys().all(|field| {
@@ -296,6 +300,7 @@ impl Tile {
     /// Materialize one complete value. A released field affects only its own row.
     pub(crate) fn value_at(&self, i: usize) -> Option<Value> {
         match self {
+            Tile::Sparse { absent, cells } => cells.value_at(field_slot(Some(absent), i)?),
             Tile::Scalar(ColumnValue::Units(n)) => (i < *n).then_some(Value::Unit),
             Tile::Scalar(ColumnValue::Bools(v)) => v.get(i).copied().map(Value::Bool),
             Tile::Scalar(ColumnValue::Ints(v)) => v.get(i).copied().map(Value::Int),
@@ -531,7 +536,9 @@ impl Tile {
             Tile::Scalar(ColumnValue::Variants(v)) => Tile::Scalar(ColumnValue::Variants(
                 indices.map(|i| v[i].clone()).collect(),
             )),
-            Tile::Record { .. } => self.select_rows(&indices.collect::<Vec<_>>()),
+            Tile::Record { .. } | Tile::Sparse { .. } => {
+                self.select_rows(&indices.collect::<Vec<_>>())
+            }
             Tile::Union(arms) => {
                 // `sel[j]` is the original row landing at new row `j`. For each arm,
                 // keep the selected rows that belong to it; the arm's own `rows`
@@ -898,6 +905,9 @@ impl Tile {
 
     pub fn append_column(&mut self, other: Tile) {
         match (self, other) {
+            (this @ Tile::Sparse { .. }, other) | (this, other @ Tile::Sparse { .. }) => {
+                this.merge_rows(other)
+            }
             (Tile::Scalar(ColumnValue::Units(s)), Tile::Scalar(ColumnValue::Units(o))) => *s += o,
             (Tile::Scalar(ColumnValue::Ints(s)), Tile::Scalar(ColumnValue::Ints(mut o))) => {
                 s.append(&mut o)
@@ -955,6 +965,7 @@ impl Tile {
             "mask length must match column length"
         );
         match self {
+            Tile::Sparse { .. } => self.retain_rows(mask),
             Tile::Scalar(ColumnValue::Units(_)) => {
                 *self = Tile::Scalar(ColumnValue::Units(
                     mask.iter().filter(|&&keep| keep).count(),

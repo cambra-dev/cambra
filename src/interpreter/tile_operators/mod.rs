@@ -518,6 +518,15 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
         entries: &mut HashMap<EntryKey, Entry>,
     ) {
         match tile {
+            Tile::Sparse { cells, absent } => {
+                let present = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(r, _)| !absent.contains(*r))
+                    .map(|(_, p)| p.clone())
+                    .collect::<Vec<_>>();
+                walk(cells, label, level, &present, above, nodes, entries);
+            }
             Tile::DataFunction {
                 row_starts,
                 domain,

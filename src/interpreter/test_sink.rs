@@ -101,6 +101,7 @@ impl DataSink for TestSink {
 /// at the top level, and a collection's key count beneath one.
 fn tile_rows(tile: &Tile, rows: usize) -> Result<Vec<Value>, SinkReadError> {
     match tile {
+        Tile::Sparse { .. } => Err(SinkReadError::Incomplete),
         cv @ Tile::Scalar(_) => {
             // An empty column is one that has not arrived ("not ready" in `valid_over`),
             // not one that contradicts its row count.

@@ -88,6 +88,7 @@ the root and the parent collection's key count inside a codomain.
 | Variant | Stored state |
 | --- | --- |
 | `Scalar(ColumnValue)` | Scalar cells in row order. An empty root column denotes an unknown scalar; a known root scalar has one cell. |
+| `Sparse { absent, cells }` | A projected field over its original rows. The bitmap names rows with no cell and the packed tile owns the other cells in order. |
 | `Record { fields, absent }` | A tile per field over the same rows. `absent` records released field cells while sibling fields keep their rows live. |
 | `Union(arms)` | Per tag, the rows carrying it and a tile of their payloads over those rows. |
 | `DataFunction { row_starts, domain, codomain, domain_predicate, deleted }` | Collection keys grouped by enclosing row, their value tiles, completion information and logical deletions. |
@@ -131,9 +132,11 @@ enclosing key with an empty group, which is distinct from deleting that key.
 
 A fused filter keeps each known rejection in its group's `deleted` bitset. A pending
 predicate omits the row from the answer. `SelectField` projects the payload and carries the
-enclosing key columns, marks and completion predicates through to the consumer.
-`to_guard` names each marked key whole even while its payload is missing. A sink builds
-this guard before compacting and hands the live rows to its target (`sinks::live_rows`).
+enclosing key columns, marks and completion predicates through to the consumer. A projected
+field carries its packed cells and their absence bitmap. The sink builds `to_guard` on this
+answer. A deleted key is releasable whole even when its cell is missing. A live key whose
+selected cell was already released contributes no held value. The sink then compacts for
+delivery (`sinks::live_rows`).
 
 `deleted_keys_guard` names nested deletions by their complete key paths, preserving an equal key
 under another parent. It returns `None` when no rows are deleted. It panics on a tile that has

@@ -441,10 +441,12 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::column_has_not_arrived(false)]
-    #[case::sibling_has_its_payload(true)]
-    fn sink_releases_a_filtered_key_whose_selected_field_has_not_arrived(
+    #[case::column_has_not_arrived(false, false)]
+    #[case::sibling_has_its_payload(true, false)]
+    #[case::live_keys_cell_was_released(true, true)]
+    fn sink_projects_a_partially_arrived_field(
         #[case] sibling_ready: bool,
+        #[case] first_is_live: bool,
     ) {
         use crate::interpreter::tile_operators::test_helpers::ProjectionSpyOp;
         let uint = Extent::Base(BaseType::UInt);
@@ -456,18 +458,25 @@ mod tests {
             .into(),
         );
         let tiling = Tiling::data_function(uint.clone(), Tiling::data_function(uint, fields));
-        // Key 7 occurs in two groups. Only its occurrence in group 1 was rejected.
+        // Key 7 occurs in two groups. The first group has no payload cell.
         let payload = if sibling_ready { vec![42] } else { vec![] };
         let rows = Tile::Record {
             fields: [
                 (
                     "keep".into(),
-                    Tile::Scalar(ColumnValue::Bools(vec![false, true])),
+                    Tile::Scalar(ColumnValue::Bools(vec![first_is_live, true])),
                 ),
-                ("payload".into(), Tile::from_ints(payload.clone())),
+                (
+                    "payload".into(),
+                    Tile::from_ints(if first_is_live {
+                        vec![17, 42]
+                    } else {
+                        payload.clone()
+                    }),
+                ),
             ]
             .into(),
-            absent: if sibling_ready {
+            absent: if sibling_ready && !first_is_live {
                 [("payload".into(), [0].into_iter().collect())].into()
             } else {
                 Default::default()
@@ -480,12 +489,27 @@ mod tests {
             Predicate::False,
             Default::default(),
         );
-        let input = Tile::data_function(
+        let mut input = Tile::data_function(
             Tile::from_uints(vec![1, 2]),
             Box::new(members),
             Predicate::False,
             Default::default(),
         );
+        if first_is_live {
+            let path = Predicate::exactly(&[Value::UInt(1), Value::UInt(7)]);
+            input.remove_guarded(
+                CurryLevel::new(2).wrap_guard(TileGuard::Record(
+                    [
+                        ("keep".into(), TileGuard::Scalar(Predicate::False)),
+                        (
+                            "payload".into(),
+                            TileGuard::Scalar(Predicate::qualified(path, Predicate::True)),
+                        ),
+                    ]
+                    .into(),
+                )),
+            );
+        }
         let (source, _, releases) = ProjectionSpyOp::new(input, tiling);
         let filter = Filter::over_column(Arc::new(source), vec!["keep".into()], CurryLevel::new(1));
         let selected = Arc::new(SelectField::new(Arc::new(filter), "payload"));
@@ -505,10 +529,24 @@ mod tests {
         else {
             unreachable!()
         };
-        assert_eq!(deleted.iter().collect::<Vec<_>>(), [0]);
+        assert_eq!(deleted.contains(0), !first_is_live);
+        assert_eq!(deleted.len(), usize::from(!first_is_live));
+        if sibling_ready {
+            let Tile::Sparse { absent, cells } = answer.deepest_values() else {
+                panic!("projecting the field keeps its packed cells and their row mapping");
+            };
+            assert_eq!(absent.iter().collect::<Vec<_>>(), [0]);
+            assert_eq!(**cells, Tile::from_ints(vec![42]));
+        } else {
+            assert_eq!(*answer.deepest_values(), Tile::from_ints(vec![]));
+        }
         assert!(domain_predicate.is_false());
         assert!(answer.level_statement().is_false());
-        let groups = if sibling_ready { vec![1, 2] } else { vec![1] };
+        let groups = match (first_is_live, sibling_ready) {
+            (true, _) => vec![2],
+            (false, true) => vec![1, 2],
+            (false, false) => vec![1],
+        };
         let expected = CurryLevel::new(1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(
             Predicate::qualified(
                 Predicate::from_column_value(&Tile::from_uints(groups)),
