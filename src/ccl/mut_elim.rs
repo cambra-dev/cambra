@@ -5487,6 +5487,10 @@ mod tests {
 
     /// The join keeps a refinement every incoming value carries at a component, at whatever depth
     /// of tuple or record it stands, and joins the ones the values disagree on by disjunction.
+    /// The product's own refinement is the disjunction of what each value states, which keeps
+    /// which components' refinements occurred together (`docs/chl-spec.md`, "Joining tuples and
+    /// records"): what a value states of a component the component's own type already gives is
+    /// left out.
     #[test]
     fn joined_ty_keeps_the_refinements_shared_at_each_component() {
         let value = |first: &str, field: &str| {
@@ -5503,6 +5507,16 @@ mod tests {
                 )),
             )
         };
+        let tag = |t: &str| Expr::var(Name::from(t)).with_ty(Type::Base(BaseType::Bool));
+        let or = crate::ccl::BinOpKind::BoolLogic(crate::ccl::LogicKind::Or);
+        let both = |first: &str, second: &str| {
+            Expr::binop(
+                tag(first),
+                crate::ccl::BinOpKind::BoolLogic(crate::ccl::LogicKind::And),
+                tag(second),
+            )
+            .with_ty(Type::Base(BaseType::Bool))
+        };
         let expected = Type::refined_one(
             Type::Tuple(vec![
                 Type::Tuple(vec![
@@ -5515,7 +5529,8 @@ mod tests {
                 ]),
             ]),
             crate::ccl::Refinement::born(Rc::new(
-                Expr::var(Name::from("outer")).with_ty(Type::Base(BaseType::Bool)),
+                Expr::binop(both("one", "outer"), or, both("two", "outer"))
+                    .with_ty(Type::Base(BaseType::Bool)),
             )),
         );
         assert_eq!(

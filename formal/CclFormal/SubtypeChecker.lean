@@ -3,12 +3,14 @@ import CclFormal.Subtyping
 /-!
 # The executable concrete subtype checker
 
-`subtypeCheck ask` is the Bool-valued decision procedure for `Subtyping` — the mirror of
-`constrain_go`'s concrete control flow, and the executable half of the subtype differential oracle
-(`subtypeCheck` vs `constrain_subtype` on concrete pairs). `ask` answers the theory's two questions
-(`Ask`), as the solver answers them for the Rust. Soundness and completeness against `Subtyping T`,
-for an `ask` that decides `T`, are proved in `CclFormal/SubtypeCheckDecidesSubtyping.lean`, so the
-relation is decidable in every theory a check can ask. The `#guard`s below ask the free theory
+`subtypeCheck ask` is the Bool-valued decision procedure for `Subtyping`, and the executable half
+of the subtype differential oracle (`subtypeCheck` vs `constrain_subtype` on concrete pairs).
+`structCheck` mirrors `constrain_go`'s concrete control flow. `withinCheck` asks one question per
+frame: whether the lhs's lifted refinements entail what the deficit leaves of the rhs's lifted
+refinements and range demands, at the lhs's leaves. `ask` answers it (`Ask`), as the solver
+answers it for the Rust. Soundness and completeness against `Subtyping T`, for an `ask` that
+decides `T`, are proved in `CclFormal/SubtypeCheckDecidesSubtyping.lean`, so the relation is
+decidable in every theory a check can ask. The `#guard`s below ask the free theory
 (`freeAsk`), so each is a fact about `Subtyping Theory.free`.
 -/
 
@@ -20,20 +22,102 @@ def kindOkBool : FunKind → FunKind → Bool
   | .data, .data => true
   | _, _ => false
 
-variable (ask : Ask)
+/-- The demand the leaf `0..𝑛` at `π` puts on a wider leaf: `range_bound 𝑛` read at `π`. -/
+def rangeBoundAt (π : Path) (n : Nat) : List Predicate := (rangeBound n).map (·.lift π)
 
 mutual
 
-/-- Decide `Subtyping lhs rhs`, arm for arm with `constrain_go`'s concrete
-fragment. Concrete types are closed, so there are no morphisms to thread —
-codomains (and their index-spelled refinements) compare directly. The refinement arm is
-`constrain_refined`'s: a range demand is the solver's whole question, and otherwise the deficit
-decides first and the solver only where a demand is left unsupplied. -/
-def subtypeCheck (lhs rhs : Ty) : Bool :=
+/-- The range demands of `rhs` on `lhs`, both at the path `π`: the bound of each rhs range leaf
+whose lhs leaf is wider, read at the root. -/
+def rangeDemandsAt (π : Path) (lhs rhs : Ty) : List Predicate :=
   match lhs, rhs with
+  | .refined b _, r => rangeDemandsAt π b r
+  | l, .refined b _ => rangeDemandsAt π l b
+  | .base .int, .uintRange n => rangeBoundAt π n
+  | .uintRange m, .uintRange n => if n < m then rangeBoundAt π n else []
+  | .tuple a, .tuple b => rangeDemandsSeq π 0 a b
+  | .tuple a, .openTuple b => rangeDemandsSeq π 0 a b
+  | .openTuple a, .openTuple b => rangeDemandsSeq π 0 a b
+  | .record a, .record b => rangeDemandsFields π a b
+  | _, _ => []
+termination_by sizeOf lhs + sizeOf rhs
+
+/-- The range demands of the positions `b` on `a`, the first at position `i`. -/
+def rangeDemandsSeq (π : Path) (i : Nat) (a b : List Ty) : List Predicate :=
+  match a, b with
+  | t0 :: a', t1 :: b' => rangeDemandsAt (π ++ [.idx i]) t0 t1 ++ rangeDemandsSeq π (i + 1) a' b'
+  | _, _ => []
+termination_by sizeOf a + sizeOf b
+
+/-- The range demands of the fields `b` on the fields of `a` it names. -/
+def rangeDemandsFields (π : Path) (a b : List (String × Ty)) : List Predicate :=
+  match b with
+  | [] => []
+  | (n, t1) :: rest =>
+      (match _h : lookupBy a n with
+        | some t0 => rangeDemandsAt (π ++ [.name n]) t0 t1
+        | none => []) ++
+      rangeDemandsFields π a rest
+termination_by sizeOf a + sizeOf b
+decreasing_by
+  all_goals simp_wf
+  · have := lookupBy_sizeOf _h
+    omega
+  · omega
+
+end
+
+/-- What the deficit leaves out is entailed, so entailing the deficit is entailing every demand. -/
+theorem Theory.entails_deficit_iff {T : Theory} {t : Ty} {H D : List Predicate} :
+    T.Entails t H (deficit H D) ↔ T.Entails t H D := by
+  constructor
+  · intro h p hp hH
+    rw [Predicate.allHold_iff] at hH ⊢
+    intro r hr
+    by_cases hd : r ∈ deficit H D
+    · exact (Predicate.allHold_iff _ _).mp (h p hp ((Predicate.allHold_iff _ _).mpr hH)) r hd
+    · have hsup : deficit H [r] = [] := by
+        simp only [deficit, List.filter_cons, List.filter_nil]
+        have : ¬ (!(H.contains r || entailsStructurally H r)) = true := by
+          intro hc
+          exact hd (List.mem_filter.mpr ⟨hr, hc⟩)
+        simp only [this, Bool.false_eq_true, ite_false]
+      have := CoherentEntails_of_deficit_eq_nil hsup (T.atom p) (T.atom_coherent p).coherent
+        ((Predicate.allHold_iff _ _).mpr hH)
+      simpa [Predicate.allHold] using this
+  · intro h p hp hH
+    rw [Predicate.allHold_iff]
+    intro r hr
+    exact (Predicate.allHold_iff _ _).mp (h p hp hH) r (List.mem_filter.mp hr).1
+
+variable (ask : Ask)
+
+/-- The semantic part of a frame's edge: the lhs's whole lifted description entails the rhs's
+lifted refinements and its range demands. The deficit under that whole description decides first
+(`constrain.rs :: supplied`), and the theory only where it leaves a demand. -/
+def withinCheck (lhs rhs : Ty) : Bool :=
+  let H := lhs.liftedRefinements []
+  let d := deficit H (rhs.liftedRefinements [] ++ rangeDemandsAt [] lhs rhs)
+  d.isEmpty || ask lhs H d
+
+mutual
+
+/-- Decide `Subtyping lhs rhs`: the structural walk, and the frame's semantic question. -/
+def subtypeCheck (lhs rhs : Ty) : Bool :=
+  structCheck lhs rhs && withinCheck ask lhs rhs
+termination_by (sizeOf lhs + sizeOf rhs, 1)
+
+/-- Decide `StructurallyBelow lhs rhs`, arm for arm with `constrain_go`'s concrete fragment. A
+refinement layer is passed over, the lhs's first. Concrete types are closed, so there are no
+morphisms to thread: codomains compare directly. -/
+def structCheck (lhs rhs : Ty) : Bool :=
+  match lhs, rhs with
+  | .refined b _, r => structCheck b r
+  | l, .refined b _ => structCheck l b
   | .base a, .base b => a == b
-  | .uintRange a, .uintRange b => decide (a ≤ b)
+  | .uintRange _, .uintRange _ => true
   | .uintRange _, .base .int => true
+  | .base .int, .uintRange _ => true
   | .dataSource a, .dataSource b => a == b
   | .txn, .txn => true
   | .fn _ k0 d0 c0, .fn _ k1 d1 c1 =>
@@ -43,57 +127,43 @@ def subtypeCheck (lhs rhs : Ty) : Bool :=
       else
         subtypeCheck d1 d0) &&
       subtypeCheck c0 c1
-  | .tuple a, .tuple b => a.length == b.length && subtypeSeq a b
-  | .tuple a, .openTuple b => subtypeSeq a b
-  | .openTuple a, .openTuple b => subtypeSeq a b
-  | .record a, .record b => subtypeFields a b
+  | .tuple a, .tuple b => a.length == b.length && structSeq a b
+  | .tuple a, .openTuple b => structSeq a b
+  | .openTuple a, .openTuple b => structSeq a b
+  | .record a, .record b => structFields a b
   | .variant a, .variant b => subtypeTags b a
-  | lhs, rhs =>
-      -- The refinement arm doubles as the mismatch catch-all: with no
-      -- refinement layer on either side this is `constrain_go`'s final
-      -- `Mismatch`.
-      if _h : lhs.peel.2 = [] ∧ rhs.peel.2 = [] then false
-      else if rangeDemand lhs.peel.1 rhs.peel.1 then
-        ask lhs.peel.1 (some rhs.peel.1) lhs.peel.2 rhs.peel.2
-      else
-        ((deficit lhs.peel.2 rhs.peel.2).isEmpty ||
-          ask lhs.peel.1 none lhs.peel.2 rhs.peel.2) &&
-        subtypeCheck lhs.peel.1 rhs.peel.1
-termination_by sizeOf lhs + sizeOf rhs
-decreasing_by
-  all_goals simp_wf
-  all_goals first
-    | omega
-    | exact Ty.peel_sum_lt _ _ _h
+  | _, _ => false
+termination_by (sizeOf lhs + sizeOf rhs, 0)
 
 /-- Tuple positions, in demand (rhs) order: every position `b` lists exists in `a` and is below
 it. The closed-tuple arm adds the equal-width check. -/
-def subtypeSeq (a b : List Ty) : Bool :=
+def structSeq (a b : List Ty) : Bool :=
   match a, b with
   | _, [] => true
   | [], _ :: _ => false
-  | t0 :: a', t1 :: b' => subtypeCheck t0 t1 && subtypeSeq a' b'
-termination_by sizeOf a + sizeOf b
-decreasing_by all_goals (simp_wf; omega)
+  | t0 :: a', t1 :: b' => structCheck t0 t1 && structSeq a' b'
+termination_by (sizeOf a + sizeOf b, 0)
 
 /-- Record fields the rhs demands, looked up find-first in the lhs. -/
-def subtypeFields (a : List (String × Ty)) (b : List (String × Ty)) : Bool :=
+def structFields (a : List (String × Ty)) (b : List (String × Ty)) : Bool :=
   match b with
   | [] => true
   | (n, t1) :: rest =>
       (match _h : lookupBy a n with
-        | some t0 => subtypeCheck t0 t1
+        | some t0 => structCheck t0 t1
         | none => false) &&
-      subtypeFields a rest
-termination_by sizeOf a + sizeOf b
+      structFields a rest
+termination_by (sizeOf a + sizeOf b, 0)
 decreasing_by
   all_goals simp_wf
   · have := lookupBy_sizeOf _h
+    left
     omega
-  · omega
+  · left
+    omega
 
-
-/-- Variant tags the lhs may produce, looked up find-first in the rhs. -/
+/-- Variant tags the lhs may produce, looked up find-first in the rhs: each payload below the rhs
+one in its own frame. -/
 def subtypeTags (b a : List (FieldKey × Ty)) : Bool :=
   match a with
   | [] => true
@@ -102,12 +172,14 @@ def subtypeTags (b a : List (FieldKey × Ty)) : Bool :=
         | some t1 => subtypeCheck t0 t1
         | none => false) &&
       subtypeTags b rest
-termination_by sizeOf b + sizeOf a
+termination_by (sizeOf b + sizeOf a, 0)
 decreasing_by
   all_goals simp_wf
   · have := lookupBy_sizeOf _h
+    left
     omega
-  · omega
+  · left
+    omega
 
 end
 
@@ -173,6 +245,40 @@ theory never does. -/
 #guard subtypeCheck freeAsk (.refined (.base .int) [.elem]) (.uintRange 3) = false
 /- An empty range has no value, so every refinement holds of it. -/
 #guard subtypeCheck freeAsk (.uintRange 0) (.refined (.uintRange 0) [.elem]) = true
+
+/- A refinement reads a product through paths, and a position's refinement is a fact about the
+whole value: `({Int | __elem >= 1}, Int) <: {(Int, Int) | __elem.0 >= 0}`, and the reverse
+direction with the refinement on the product. A bound on one position says nothing of another. -/
+#guard subtypeCheck freeAsk
+  (.tuple [.refined (.base .int) [.binop "ge" .elem (.litInt 1)], .base .int])
+  (.refined (.tuple [.base .int, .base .int]) [.binop "ge" (.proj .elem (.idx 0)) (.litInt 0)])
+  = true
+#guard subtypeCheck freeAsk
+  (.refined (.tuple [.base .int, .base .int]) [.binop "ge" (.proj .elem (.idx 0)) (.litInt 1)])
+  (.tuple [.refined (.base .int) [.binop "ge" .elem (.litInt 0)], .base .int]) = true
+#guard subtypeCheck freeAsk
+  (.refined (.tuple [.base .int, .base .int]) [.binop "ge" (.proj .elem (.idx 0)) (.litInt 1)])
+  (.tuple [.base .int, .refined (.base .int) [.binop "ge" .elem (.litInt 0)]]) = false
+/- A range position bounds the value at its path, and a product refinement bounding a position is
+below the range there: `(0..3, Int) <: {(Int, Int) | __elem.0 < 3}`, and
+`{(Int, Int) | __elem.0 >= 0 and __elem.0 < 3} <: (0..3, Int)` but not without the upper bound. -/
+#guard subtypeCheck freeAsk
+  (.tuple [.uintRange 3, .base .int])
+  (.refined (.tuple [.base .int, .base .int]) [.binop "lt" (.proj .elem (.idx 0)) (.litInt 3)])
+  = true
+#guard subtypeCheck freeAsk
+  (.refined (.tuple [.base .int, .base .int])
+    [.binop "ge" (.proj .elem (.idx 0)) (.litInt 0),
+      .binop "lt" (.proj .elem (.idx 0)) (.litInt 3)])
+  (.tuple [.uintRange 3, .base .int]) = true
+#guard subtypeCheck freeAsk
+  (.refined (.tuple [.base .int, .base .int]) [.binop "ge" (.proj .elem (.idx 0)) (.litInt 0)])
+  (.tuple [.uintRange 3, .base .int]) = false
+/- Record fields read by name: `{a: {Int | __elem >= 2}, b: Int} <: {{a: Int} | __elem.a >= 1}`. -/
+#guard subtypeCheck freeAsk
+  (.record [("a", .refined (.base .int) [.binop "ge" .elem (.litInt 2)]), ("b", .base .int)])
+  (.refined (.record [("a", .base .int)]) [.binop "ge" (.proj .elem (.name "a")) (.litInt 1)])
+  = true
 
 /- Record width: more fields flow to fewer, never the reverse. -/
 #guard subtypeCheck freeAsk

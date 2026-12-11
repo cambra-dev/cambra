@@ -179,9 +179,10 @@ instance : FromJson Ty := ⟨Ty.fromJson?⟩
 `CompactTy` is the merge model's mirror of `CompactType` (`CclFormal/Merge.lean`), and this codec is
 the contract `tests/differential_oracle.rs` serializes a real `CompactType` to. The abstractions
 the model makes are applied *by the encoder*, so the wire carries only what the model can express:
-the domain slot is `some d` for a single alternative and `null` for two or more, a conflicted
-slot's domain payload is `null` because coalesce reads it only for a diagnostic, and a conflicted
-tuple width drops the two widths Rust keeps for its diagnostic. Variable identities and history
+the domain slot is `some d` for a single alternative and `null` for two or more, a product's rows
+ride beside its map (`rows`), a conflicted slot's domain payload is `null` because coalesce reads
+it only for a diagnostic, and a conflicted tuple width drops the two widths Rust keeps for its
+diagnostic. Variable identities and history
 slots have no field — the model drops both. -/
 
 def KindMerge.toWire : KindMerge → String
@@ -242,7 +243,11 @@ partial def toJson : CompactTy → Json
         Json.arr (m.map fun (k, w) => Json.arr #[Lean.toJson k, toJson w]).toArray
       Json.mkObj
         [("atoms", Json.arr (atoms.map Atom.toJson).toArray),
-         ("rec", match recF with | none => Json.null | some m => mapJson m),
+         ("rec", match recF with | none => Json.null | some (m, _) => mapJson m),
+         -- A product's rows, each a list of conjuncts; `null` exactly where `rec` is.
+         ("rows", match recF with
+                  | none => Json.null
+                  | some (_, L) => Json.arr (L.map fun row => Lean.toJson row).toArray),
          ("var", match varT with | none => Json.null | some m => mapJson m),
          ("fn", match fn with
                 | none => Json.null
@@ -261,7 +266,11 @@ mutual
 
 partial def fromJson? (j : Json) : Except String CompactTy := do
   let atoms ← (← (← j.getObjVal? "atoms").getArr?).toList.mapM Atom.fromJson?
-  let recF ← optMap (← j.getObjVal? "rec")
+  let recF ← match ← optMap (← j.getObjVal? "rec") with
+    | none => pure none
+    | some m => do
+      let rows : List (List Predicate) ← Lean.fromJson? (← j.getObjVal? "rows")
+      pure (some (m, rows))
   let varT ← optMap (← j.getObjVal? "var")
   let fn ← match ← j.getObjVal? "fn" with
     | Json.null => pure none
@@ -379,20 +388,21 @@ private def cRoundTrips (t : CompactTy) : Bool :=
   (some [.binop "eq" .elem (.litInt 1)]) none)
 -- Every slot at once, including a conflicted kind, whose domain rides along like any other.
 #guard cRoundTrips (.mk [.prim .bool]
-  (some [(.idx 0, .mk [.prim .int] none none none (some []) none)])
+  (some ([(.idx 0, .mk [.prim .int] none none none (some []) none)],
+    [[.binop "eq" (.proj .elem (.idx 0)) (.litInt 1)], []]))
   (some [(.name "tag", .mk [] none none none none none)])
   (some (.conflict, .mk [] none none none none none,
     .mk [.prim .string] none none none (some []) none))
   (some []) (some (.exactly 1)))
 #guard cRoundTrips (.mk [] none none
   (some (.unknown, .mk [.prim .int, .prim .bool] none none none (some []) none,
-    .mk [] (some []) none none none none)) (some []) none)
+    .mk [] (some ([], [[]])) none none none none)) (some []) none)
 -- Each width round-trips, and two that differ only in the closed width under an open one are
 -- distinct.
-#guard cRoundTrips (.mk [] (some [(.idx 0, .mk [] none none none none none)]) none none (some [])
-  (some (.atLeast 1 none)))
-#guard cRoundTrips (.mk [] (some [(.idx 0, .mk [] none none none none none)]) none none (some [])
-  (some (.atLeast 1 (some 3))))
+#guard cRoundTrips (.mk [] (some ([(.idx 0, .mk [] none none none none none)], [[]])) none none
+  (some []) (some (.atLeast 1 none)))
+#guard cRoundTrips (.mk [] (some ([(.idx 0, .mk [] none none none none none)], [[]])) none none
+  (some []) (some (.atLeast 1 (some 3))))
 #guard cRoundTrips (.mk [] none none none (some []) (some .conflict))
 #guard !CompactTy.equiv (.mk [] none none none (some []) (some (.atLeast 1 none)))
   (.mk [] none none none (some []) (some (.atLeast 1 (some 3))))

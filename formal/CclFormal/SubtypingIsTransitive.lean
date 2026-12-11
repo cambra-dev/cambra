@@ -3,26 +3,15 @@ import CclFormal.SubtypeCheckDecidesSubtyping
 /-!
 # Transitivity of the concrete subtype relation
 
-`Subtyping` is transitive on well-formed types — stated directly, with no fragment restriction and
-no environment side conditions, in every theory. Two refinement edges compose their entailments
-through the middle base, which holds every point of the lhs base (`Theory.Entails.trans`); where
-either edge is a range demand the composite is one too, or an entailment at the lhs base, and the
-two edges' facts assemble it at the leaves.
+`Subtyping` is transitive over any three types, in every theory (`subtyping_trans`). The semantic
+part composes by `Theory.Within.trans`. The structural part composes on the peeled types
+(`StructurallyBelow.peel_iff`), shape by shape, and each frame's components compose by
+transitivity at a smaller size (`structurallyBelow_trans_aux`).
 
-The history is the point (see `src/ccl/design/type-inference.md`, "Scoped inference variables:
-stored fragments close against a telescope"). With refinements referencing their binders by *name*,
-chaining dependent codomains produced premises that viewed the middle type under different renames,
-composing only through a reconciliation morphism — the σ-gap, the model analogue of `constrain.rs ::
-bridge_holder_gap` — and transitivity was provable only for a canonical-spelling fragment under
-identity-acting environments. With refinements closed into indices at construction
-(`Predicate.piBound`), the relation carries no environments, two α-variant function types are the
-same term, and the gap is not dissolved but never formed: this file's statement quantifies over
-nothing but the three types.
-
-Well-formedness is the one hypothesis, and only its refinements-non-emptiness is load-bearing here:
-a degenerate `refined b []` is a distinct term that peels to its base, so the re-wrap step could not
-restate it — and it is not a type (`Type::refined` never builds one; it is not even reflexive, since
-`Subtyping.refined`'s guard demands a real layer).
+Refinements reference their binders by index (`Predicate.piBound`), so the relation carries no
+environments, and two α-variant function types are the same term. The statement quantifies over the
+three types alone (see `src/ccl/design/type-inference.md`, "Scoped inference variables: stored
+fragments close against a telescope").
 -/
 
 namespace CclFormal
@@ -38,476 +27,171 @@ theorem not_and_or' {a b : Prop} [Decidable a] (h : ¬(a ∧ b)) : ¬a ∨ ¬b :
 theorem one_le_sizeOf (t : Ty) : 1 ≤ sizeOf t := by
   cases t <;> simp <;> omega
 
-/-- Shape inversion: a bare type below a function type is a function type. -/
-theorem subtyping_fn_rhs_shape {x : Ty} {nm km dm cm}
-    (h : Subtyping T x (.fn nm km dm cm)) (hx : x.peel.2 = []) :
-    ∃ n0 k0 d0 c0, x = .fn n0 k0 d0 c0 := by
-  cases h with
-  | fnCompute _ _ _ _ => exact ⟨_, _, _, _, rfl⟩
-  | fnData _ _ _ => exact ⟨_, _, _, _, rfl⟩
-  | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-      rw [hpl] at hx
-      simp only [Ty.peel, Prod.mk.injEq] at hpr hx
-      obtain ⟨-, hr⟩ := hpr
-      subst hr
-      rcases hg with hg | hg
-      · exact absurd hx hg
-      · exact absurd rfl hg
-
-/-- Shape inversion: a bare type above a function type is a function type. -/
-theorem subtyping_fn_lhs_shape {z : Ty} {nm km dm cm}
-    (h : Subtyping T (.fn nm km dm cm) z) (hz : z.peel.2 = []) :
-    ∃ n1 k1 d1 c1, z = .fn n1 k1 d1 c1 := by
-  cases h with
-  | fnCompute _ _ _ _ => exact ⟨_, _, _, _, rfl⟩
-  | fnData _ _ _ => exact ⟨_, _, _, _, rfl⟩
-  | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-      rw [hpr] at hz
-      simp only [Ty.peel, Prod.mk.injEq] at hpl hz
-      obtain ⟨-, hl⟩ := hpl
-      subst hl
-      rcases hg with hg | hg
-      · exact absurd rfl hg
-      · exact absurd hz hg
-
-/-- Bundled induction hypothesis: transitivity for anything smaller. -/
-def TransitivityIH (T : Theory) (n : Nat) : Prop :=
+/-- Bundled induction hypothesis: structural transitivity for anything smaller. -/
+def StructuralTransIH (T : Theory) (n : Nat) : Prop :=
   ∀ (a b c : Ty), sizeOf a + sizeOf b + sizeOf c ≤ n →
-    a.WellFormed → b.WellFormed → c.WellFormed → Subtyping T a b → Subtyping T b c →
-      Subtyping T a c
-
-/-- The function case, factored out so the three ways of concluding a
-function edge are handled once. -/
-theorem subtyping_trans_fn {n : Nat} {n0 k0 d0 c0 nm km dm cm : _} {z : Ty}
-    (IH : TransitivityIH T n)
-    (hbound : sizeOf (Ty.fn n0 k0 d0 c0) + sizeOf (Ty.fn nm km dm cm)
-      + sizeOf z ≤ n + 1)
-    (hx : Ty.WellFormed (.fn n0 k0 d0 c0)) (hy : Ty.WellFormed (.fn nm km dm cm))
-    (hz : Ty.WellFormed z) (hzb : z.peel.2 = [])
-    (h1 : Subtyping T (.fn n0 k0 d0 c0) (.fn nm km dm cm))
-    (h2 : Subtyping T (.fn nm km dm cm) z) :
-    Subtyping T (.fn n0 k0 d0 c0) z := by
-  obtain ⟨n1, k1, d1, c1, rfl⟩ := subtyping_fn_lhs_shape h2 hzb
-  have hdom_sz : sizeOf d1 + sizeOf dm + sizeOf d0 ≤ n := by
-    simp only [Ty.fn.sizeOf_spec] at hbound
-    omega
-  have hcod_sz : sizeOf c0 + sizeOf cm + sizeOf c1 ≤ n := by
-    simp only [Ty.fn.sizeOf_spec] at hbound
-    omega
-  cases h1 with
-  | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-      simp only [Ty.peel, Prod.mk.injEq] at hpl hpr
-      obtain ⟨-, hl⟩ := hpl
-      obtain ⟨-, hr⟩ := hpr
-      subst hl; subst hr
-      rcases hg with hg | hg <;> exact absurd rfl hg
-  | fnCompute hok1 hnd1 hdom1 hcod1 =>
-      cases h2 with
-      | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-          simp only [Ty.peel, Prod.mk.injEq] at hpl hpr
-          obtain ⟨-, hl⟩ := hpl
-          obtain ⟨-, hr⟩ := hpr
-          subst hl; subst hr
-          rcases hg with hg | hg <;> exact absurd rfl hg
-      | fnCompute hok2 hnd2 hdom2 hcod2 =>
-          have hdom := IH d1 dm d0 hdom_sz hz.fn_domain hy.fn_domain hx.fn_domain
-            hdom2 hdom1
-          have hcod := IH c0 cm c1 hcod_sz hx.fn_codomain hy.fn_codomain hz.fn_codomain
-            hcod1 hcod2
-          refine Subtyping.fnCompute (kindOk_trans hok1 hok2) ?_ hdom hcod
-          rintro ⟨rfl, rfl⟩
-          have hkm : km ≠ FunKind.data := fun h => hnd1 ⟨rfl, h⟩
-          cases km with
-          | data => exact hkm rfl
-          | compute => exact hok2
-      | fnData _ _ _ =>
-          have hk0 : k0 ≠ FunKind.data := fun h => hnd1 ⟨h, rfl⟩
-          cases k0 with
-          | data => exact absurd rfl hk0
-          | compute => exact absurd hok1 (by simp [kindOk])
-  | fnData hdom1a hdom1b hcod1 =>
-      cases h2 with
-      | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-          simp only [Ty.peel, Prod.mk.injEq] at hpl hpr
-          obtain ⟨-, hl⟩ := hpl
-          obtain ⟨-, hr⟩ := hpr
-          subst hl; subst hr
-          rcases hg with hg | hg <;> exact absurd rfl hg
-      | fnCompute hok2 hnd2 hdom2 hcod2 =>
-          have hdom := IH d1 dm d0 hdom_sz hz.fn_domain hy.fn_domain hx.fn_domain
-            hdom2 hdom1a
-          have hcod := IH c0 cm c1 hcod_sz hx.fn_codomain hy.fn_codomain hz.fn_codomain
-            hcod1 hcod2
-          refine Subtyping.fnCompute hok2 ?_ hdom hcod
-          rintro ⟨-, rfl⟩
-          exact hnd2 ⟨rfl, rfl⟩
-      | fnData hdom2a hdom2b hcod2 =>
-          have hdomA := IH d1 dm d0 hdom_sz hz.fn_domain hy.fn_domain hx.fn_domain
-            hdom2a hdom1a
-          have hdomB := IH d0 dm d1 (by omega) hx.fn_domain hy.fn_domain hz.fn_domain
-            hdom1b hdom2b
-          have hcod := IH c0 cm c1 hcod_sz hx.fn_codomain hy.fn_codomain hz.fn_codomain
-            hcod1 hcod2
-          exact Subtyping.fnData hdomA hdomB hcod
+    StructurallyBelow T a b → StructurallyBelow T b c → StructurallyBelow T a c
 
 /-- The positional half of every tuple chain: the middle tuple lists at least the positions the
 last one does, so each position of the outer pair composes through the middle one. -/
-theorem subtyping_trans_positions {n : Nat} (IH : TransitivityIH T n) {as bs cs : List Ty}
+theorem positions_trans {n : Nat} (IH : StructuralTransIH T n) {as bs cs : List Ty}
     (hsz : sizeOf as + sizeOf bs + sizeOf cs ≤ n)
-    (hwa : ∀ t ∈ as, t.WellFormed) (hwb : ∀ t ∈ bs, t.WellFormed) (hwc : ∀ t ∈ cs, t.WellFormed)
     (hlen2 : cs.length ≤ bs.length)
-    (hpt1 : ∀ (i : Nat) t0 t1, as[i]? = some t0 → bs[i]? = some t1 → Subtyping T t0 t1)
-    (hpt2 : ∀ (i : Nat) t0 t1, bs[i]? = some t0 → cs[i]? = some t1 → Subtyping T t0 t1) :
-    ∀ (i : Nat) t0 t1, as[i]? = some t0 → cs[i]? = some t1 → Subtyping T t0 t1 := by
+    (hpt1 : ∀ (i : Nat) t0 t1, as[i]? = some t0 → bs[i]? = some t1 → StructurallyBelow T t0 t1)
+    (hpt2 : ∀ (i : Nat) t0 t1, bs[i]? = some t0 → cs[i]? = some t1 → StructurallyBelow T t0 t1) :
+    ∀ (i : Nat) t0 t1, as[i]? = some t0 → cs[i]? = some t1 → StructurallyBelow T t0 t1 := by
   intro i t0 t1 h0 h1'
   have hi1 : i < cs.length := by
     obtain ⟨hlt, -⟩ := List.getElem?_eq_some_iff.mp h1'
     exact hlt
   have hi2 : i < bs.length := Nat.lt_of_lt_of_le hi1 hlen2
   have hb : bs[i]? = some bs[i] := List.getElem?_eq_getElem hi2
-  have hm0 : t0 ∈ as := List.mem_of_getElem? h0
-  have hmm : bs[i] ∈ bs := List.getElem_mem hi2
-  have hm1 : t1 ∈ cs := List.mem_of_getElem? h1'
-  have s0 := List.sizeOf_lt_of_mem hm0
-  have sm := List.sizeOf_lt_of_mem hmm
-  have s1 := List.sizeOf_lt_of_mem hm1
-  exact IH t0 bs[i] t1 (by omega) (hwa _ hm0) (hwb _ hmm) (hwc _ hm1) (hpt1 i t0 bs[i] h0 hb)
-    (hpt2 i bs[i] t1 hb h1')
+  have s0 := List.sizeOf_lt_of_mem (List.mem_of_getElem? h0)
+  have sm := List.sizeOf_lt_of_mem (List.getElem_mem hi2)
+  have s1 := List.sizeOf_lt_of_mem (List.mem_of_getElem? h1')
+  exact IH t0 bs[i] t1 (by omega) (hpt1 i t0 bs[i] h0 hb) (hpt2 i bs[i] t1 hb h1')
 
-/-! ## Range demands through a chain
+/-- The structural edge out of a leaf of the `Int` chain goes to another, on unrefined types. -/
+theorem StructurallyBelow.inIntChain_right {y z : Ty} (h : StructurallyBelow T y z)
+    (hy : inIntChain y = true) (hz : z.isRefined = false) : inIntChain z = true := by
+  cases h <;> simp_all [inIntChain, Ty.isRefined]
 
-A range demand relates two leaves, so a chain through one has leaves at every link. These three
-lemmas read the leaves off: the outer pair of a chain either makes a range demand itself or is
-already related by a leaf rule.
--/
+/-- One step of structural transitivity on unrefined types, every component edge composing by the
+hypothesis. -/
+theorem unrefined_trans {n : Nat} (IH : StructuralTransIH T n) {x y z : Ty}
+    (hsz : sizeOf x + sizeOf y + sizeOf z ≤ n + 1)
+    (hx : x.isRefined = false) (hy : y.isRefined = false) (hz : z.isRefined = false)
+    (h1 : StructurallyBelow T x y) (h2 : StructurallyBelow T y z) : StructurallyBelow T x z := by
+  cases h1 with
+  | refinedL _ => simp [Ty.isRefined] at hx
+  | refinedR _ => simp [Ty.isRefined] at hy
+  | chain ha hb => exact .chain ha (h2.inIntChain_right hb hz)
+  | base b =>
+      cases h2 with
+      | base _ => exact .base b
+      | chain ha hc => exact .chain ha hc
+      | refinedR _ => simp [Ty.isRefined] at hz
+  | dataSource s =>
+      cases h2 with
+      | dataSource _ => exact .dataSource s
+      | chain ha _ => simp [inIntChain] at ha
+      | refinedR _ => simp [Ty.isRefined] at hz
+  | txn =>
+      cases h2 with
+      | txn => exact .txn
+      | chain ha _ => simp [inIntChain] at ha
+      | refinedR _ => simp [Ty.isRefined] at hz
+  | @fnCompute n0 n1 k0 k1 d0 c0 d1 c1 hok1 hnd1 hd1 hwd1 hc1 hwc1 =>
+      cases h2 with
+      | @fnCompute _ n2 _ k2 _ _ d2 c2 hok2 hnd2 hd2 hwd2 hc2 hwc2 =>
+          simp only [Ty.fn.sizeOf_spec] at hsz
+          refine .fnCompute (kindOk_trans hok1 hok2) ?_
+            (IH d2 d1 d0 (by omega) hd2 hd1) (hwd2.trans hwd1)
+            (IH c0 c1 c2 (by omega) hc1 hc2) (hwc1.trans hwc2)
+          rintro ⟨rfl, rfl⟩
+          cases k1 <;> simp_all [kindOk]
+      | fnData =>
+          cases k0 <;> simp_all [kindOk]
+      | chain ha _ => simp [inIntChain] at ha
+      | refinedR _ => simp [Ty.isRefined] at hz
+  | @fnData n0 n1 d0 c0 d1 c1 hd1 hwd1 hd1' hwd1' hc1 hwc1 =>
+      cases h2 with
+      | fnCompute hok2 hnd2 =>
+          rename_i k2 _ _ _ _
+          cases k2 <;> simp_all [kindOk]
+      | @fnData _ n2 _ _ d2 c2 hd2 hwd2 hd2' hwd2' hc2 hwc2 =>
+          simp only [Ty.fn.sizeOf_spec] at hsz
+          exact .fnData (IH d2 d1 d0 (by omega) hd2 hd1) (hwd2.trans hwd1)
+            (IH d0 d1 d2 (by omega) hd1' hd2') (hwd1'.trans hwd2')
+            (IH c0 c1 c2 (by omega) hc1 hc2) (hwc1.trans hwc2)
+      | chain ha _ => simp [inIntChain] at ha
+      | refinedR _ => simp [Ty.isRefined] at hz
+  | @tuple a b hlen1 hpt1 =>
+      cases h2 with
+      | @tuple _ c hlen2 hpt2 =>
+          simp only [Ty.tuple.sizeOf_spec] at hsz
+          exact .tuple (hlen1.trans hlen2) (positions_trans IH (by omega) (by omega) hpt1 hpt2)
+      | @tupleOpen _ c hlen2 hpt2 =>
+          simp only [Ty.tuple.sizeOf_spec, Ty.openTuple.sizeOf_spec] at hsz
+          exact .tupleOpen (by omega) (positions_trans IH (by omega) hlen2 hpt1 hpt2)
+      | chain ha _ => simp [inIntChain] at ha
+      | refinedR _ => simp [Ty.isRefined] at hz
+  | @tupleOpen a b hlen1 hpt1 =>
+      cases h2 with
+      | @openTuple _ c hlen2 hpt2 =>
+          simp only [Ty.tuple.sizeOf_spec, Ty.openTuple.sizeOf_spec] at hsz
+          exact .tupleOpen (by omega) (positions_trans IH (by omega) hlen2 hpt1 hpt2)
+      | chain ha _ => simp [inIntChain] at ha
+      | refinedR _ => simp [Ty.isRefined] at hz
+  | @openTuple a b hlen1 hpt1 =>
+      cases h2 with
+      | @openTuple _ c hlen2 hpt2 =>
+          simp only [Ty.openTuple.sizeOf_spec] at hsz
+          exact .openTuple (by omega) (positions_trans IH (by omega) hlen2 hpt1 hpt2)
+      | chain ha _ => simp [inIntChain] at ha
+      | refinedR _ => simp [Ty.isRefined] at hz
+  | @record a b hsome1 hsub1 =>
+      cases h2 with
+      | @record _ c hsome2 hsub2 =>
+          simp only [Ty.record.sizeOf_spec] at hsz
+          refine .record (fun n t2 hm => ?_) (fun n t0 t2 hm hl0 => ?_)
+          · obtain ⟨t1, hl1⟩ := Option.isSome_iff_exists.mp (hsome2 n t2 hm)
+            exact hsome1 n t1 (lookupBy_mem hl1)
+          · obtain ⟨t1, hl1⟩ := Option.isSome_iff_exists.mp (hsome2 n t2 hm)
+            have s0 := lookupBy_sizeOf hl0
+            have s1 := lookupBy_sizeOf hl1
+            have s2 : sizeOf t2 < sizeOf c := by
+              have h' := List.sizeOf_lt_of_mem hm
+              rw [Prod.mk.sizeOf_spec] at h'
+              omega
+            exact IH t0 t1 t2 (by omega) (hsub1 n t0 t1 (lookupBy_mem hl1) hl0)
+              (hsub2 n t1 t2 hm hl1)
+      | chain ha _ => simp [inIntChain] at ha
+      | refinedR _ => simp [Ty.isRefined] at hz
+  | @variant a b hsome1 hsub1 hw1 =>
+      cases h2 with
+      | @variant _ c hsome2 hsub2 hw2 =>
+          simp only [Ty.variant.sizeOf_spec] at hsz
+          have step : ∀ k t0, (k, t0) ∈ a → ∃ t1, lookupBy b k = some t1 ∧ (k, t1) ∈ b :=
+            fun k t0 hm => by
+              obtain ⟨t1, hl1⟩ := Option.isSome_iff_exists.mp (hsome1 k t0 hm)
+              exact ⟨t1, hl1, lookupBy_mem hl1⟩
+          refine .variant (fun k t0 hm => ?_) (fun k t0 t2 hm hl2 => ?_)
+            (fun k t0 t2 hm hl2 => ?_)
+          · obtain ⟨t1, -, hm1⟩ := step k t0 hm
+            exact hsome2 k t1 hm1
+          · obtain ⟨t1, hl1, hm1⟩ := step k t0 hm
+            have s0 : sizeOf t0 < sizeOf a := by
+              have h' := List.sizeOf_lt_of_mem hm
+              rw [Prod.mk.sizeOf_spec] at h'
+              omega
+            have s1 := lookupBy_sizeOf hl1
+            have s2 := lookupBy_sizeOf hl2
+            exact IH t0 t1 t2 (by omega) (hsub1 k t0 t1 hm hl1) (hsub2 k t1 t2 hm1 hl2)
+          · obtain ⟨t1, hl1, hm1⟩ := step k t0 hm
+            exact (hw1 k t0 t1 hm hl1).trans (hw2 k t1 t2 hm1 hl2)
+      | chain ha _ => simp [inIntChain] at ha
+      | refinedR _ => simp [Ty.isRefined] at hz
 
-/-- Two unrefined types a refinement rule relates are absurd: the rule's guard wants a layer. -/
-theorem Subtyping.unrefined_guard {a b lb rb : Ty} {lrefs rrefs : List Predicate}
-    (ha : a.isRefined = false) (hb : b.isRefined = false) (hpl : a.peel = (lb, lrefs))
-    (hpr : b.peel = (rb, rrefs)) (hg : lrefs ≠ [] ∨ rrefs ≠ []) : False := by
-  rw [Ty.peel_of_not_refined ha] at hpl
-  rw [Ty.peel_of_not_refined hb] at hpr
-  simp only [Prod.mk.injEq] at hpl hpr
-  rcases hg with hg | hg
-  · exact hg hpl.2.symm
-  · exact hg hpr.2.symm
+/-- Fuel-bounded structural transitivity. -/
+theorem structurallyBelow_trans_aux : (n : Nat) → StructuralTransIH T n
+  | 0 => fun a _ _ hsz _ _ => by have := one_le_sizeOf a; omega
+  | n + 1 => fun x y z hsz h1 h2 => by
+      rw [StructurallyBelow.peel_iff] at h1 h2 ⊢
+      have := Ty.peel_fst_sizeOf_le x
+      have := Ty.peel_fst_sizeOf_le y
+      have := Ty.peel_fst_sizeOf_le z
+      exact unrefined_trans (structurallyBelow_trans_aux n) (by omega)
+        (Ty.peel_fst_not_refined x) (Ty.peel_fst_not_refined y) (Ty.peel_fst_not_refined z) h1 h2
 
-/-- A range demand of a base's supertype: the base makes the same demand, or is a range inside the
-target. -/
-theorem rangeDemand_below {a b c : Ty} (h : Subtyping T a b) (ha : a.isRefined = false)
-    (hb : b.isRefined = false) (hd : rangeDemand b c = true) :
-    rangeDemand a c = true ∨ Subtyping T a c := by
-  cases h with
-  | base _ => exact .inl hd
-  | uintRange hmn =>
-      rename_i m n
-      cases c with
-      | uintRange k =>
-          by_cases hk : k < m
-          · exact .inl (by simp [rangeDemand, hk])
-          · exact .inr (.uintRange (by omega))
-      | _ => simp [rangeDemand] at hd
-  | uintRangeInt m =>
-      cases c with
-      | uintRange k =>
-          by_cases hk : k < m
-          · exact .inl (by simp [rangeDemand, hk])
-          · exact .inr (.uintRange (by omega))
-      | _ => simp [rangeDemand] at hd
-  | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-      exact (Subtyping.unrefined_guard ha hb hpl hpr hg).elim
-  | _ => simp [rangeDemand] at hd
+theorem StructurallyBelow.trans {x y z : Ty} (h1 : StructurallyBelow T x y)
+    (h2 : StructurallyBelow T y z) : StructurallyBelow T x z :=
+  structurallyBelow_trans_aux _ x y z (Nat.le_refl _) h1 h2
 
-/-- A range demand into a base's subtype: the demand reaches the base's supertype, or the source is
-already below it. -/
-theorem rangeDemand_above {a b c : Ty} (hd : rangeDemand a b = true) (h : Subtyping T b c)
-    (hb : b.isRefined = false) (hc : c.isRefined = false) :
-    rangeDemand a c = true ∨ Subtyping T a c := by
-  cases h with
-  | uintRange hkn =>
-      rename_i k n
-      match a, hd with
-      | .base .int, _ => exact .inl rfl
-      | .uintRange m, hd =>
-          have hkm : k < m := of_decide_eq_true hd
-          by_cases hn : n < m
-          · exact .inl (by simp [rangeDemand, hn])
-          · exact .inr (.uintRange (by omega))
-  | uintRangeInt _ =>
-      match a, hd with
-      | .base .int, _ => exact .inr (.base .int)
-      | .uintRange m, _ => exact .inr (.uintRangeInt m)
-  | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-      exact (Subtyping.unrefined_guard hb hc hpl hpr hg).elim
-  | base b' =>
-      match a, b', hd with
-      | .base .int, _, hd | .uintRange _, _, hd => simp [rangeDemand] at hd
-  | _ =>
-      match a, hd with
-      | .base .int, hd | .uintRange _, hd => simp [rangeDemand] at hd
-
-/-- Two range demands compose: each narrows to a smaller range. -/
-theorem rangeDemand_trans {a b c : Ty} (h1 : rangeDemand a b = true)
-    (h2 : rangeDemand b c = true) : rangeDemand a c = true := by
-  match a, b, c, h1, h2 with
-  | .base .int, .uintRange _, .uintRange _, _, _ => rfl
-  | .uintRange m, .uintRange k, .uintRange n, h1, h2 =>
-      have h1 : k < m := of_decide_eq_true h1
-      have h2 : n < k := of_decide_eq_true h2
-      exact decide_eq_true (Nat.lt_trans h2 h1)
-
-/-- A composite that entails its outer range closes by `refinedRange` where the outer bases make a
-range demand, and by `refined` where they are related. -/
-theorem of_peel_or_at {x z : Ty} (hx : x.WellFormed) (hz : z.WellFormed)
-    (hor : rangeDemand x.peel.1 z.peel.1 = true ∨ Subtyping T x.peel.1 z.peel.1)
-    (hent : T.EntailsAt x.peel.1 z.peel.1 x.peel.2 z.peel.2) : Subtyping T x z := by
-  rcases hor with hrd | hbase
-  · exact Subtyping.of_peel_at hrd hent
-  · exact Subtyping.of_peel hx hz hbase fun p hp hX => (hent p hp hX).2
-
-/-- Fuel-bounded transitivity. -/
-theorem subtyping_trans_aux : (n : Nat) → TransitivityIH T n
-  | 0 => by
-      intro x y z hn _ _ _ _ _
-      have := one_le_sizeOf x
-      have := one_le_sizeOf y
-      have := one_le_sizeOf z
-      omega
-  | n + 1 => by
-    intro x y z hn hx hy hz h1 h2
-    have IH : TransitivityIH T n := subtyping_trans_aux n
-    by_cases hbare : x.peel.2 = [] ∧ y.peel.2 = [] ∧ z.peel.2 = []
-    · obtain ⟨hxb, hyb, hzb⟩ := hbare
-      cases h1 with
-      | base b =>
-          cases h2 with
-          | base _ => exact .base b
-          | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-              rw [hpr] at hzb
-              simp only [Ty.peel, Prod.mk.injEq] at hpl hzb
-              obtain ⟨-, hl⟩ := hpl
-              subst hl
-              rcases hg with hg | hg
-              · exact absurd rfl hg
-              · exact absurd hzb hg
-      | uintRange h12 =>
-          cases h2 with
-          | uintRange h23 => exact .uintRange (Nat.le_trans h12 h23)
-          | uintRangeInt _ => exact .uintRangeInt _
-          | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-              rw [hpr] at hzb
-              simp only [Ty.peel, Prod.mk.injEq] at hpl hzb
-              obtain ⟨-, hl⟩ := hpl
-              subst hl
-              rcases hg with hg | hg
-              · exact absurd rfl hg
-              · exact absurd hzb hg
-      | uintRangeInt m =>
-          cases h2 with
-          | base _ => exact .uintRangeInt m
-          | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-              rw [hpr] at hzb
-              simp only [Ty.peel, Prod.mk.injEq] at hpl hzb
-              obtain ⟨-, hl⟩ := hpl
-              subst hl
-              rcases hg with hg | hg
-              · exact absurd rfl hg
-              · exact absurd hzb hg
-      | dataSource s =>
-          cases h2 with
-          | dataSource _ => exact .dataSource s
-          | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-              rw [hpr] at hzb
-              simp only [Ty.peel, Prod.mk.injEq] at hpl hzb
-              obtain ⟨-, hl⟩ := hpl
-              subst hl
-              rcases hg with hg | hg
-              · exact absurd rfl hg
-              · exact absurd hzb hg
-      | txn =>
-          cases h2 with
-          | txn => exact .txn
-          | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-              rw [hpr] at hzb
-              simp only [Ty.peel, Prod.mk.injEq] at hpl hzb
-              obtain ⟨-, hl⟩ := hpl
-              subst hl
-              rcases hg with hg | hg
-              · exact absurd rfl hg
-              · exact absurd hzb hg
-      | fnCompute a b c d' =>
-          exact subtyping_trans_fn IH (by omega) hx hy hz hzb
-            (.fnCompute a b c d') h2
-      | fnData a b c =>
-          exact subtyping_trans_fn IH (by omega) hx hy hz hzb
-            (.fnData a b c) h2
-      | tuple hlen1 hpt1 =>
-          rename_i as bs
-          cases h2 with
-          | tuple hlen2 hpt2 =>
-              rename_i cs
-              simp only [Ty.tuple.sizeOf_spec] at hn
-              exact Subtyping.tuple (hlen1.trans hlen2)
-                (subtyping_trans_positions IH (by omega) (fun _ h => hx.tuple_mem h)
-                  (fun _ h => hy.tuple_mem h) (fun _ h => hz.tuple_mem h)
-                  (Nat.le_of_eq hlen2.symm) hpt1 hpt2)
-          | tupleOpen hlen2 hpt2 =>
-              rename_i cs
-              simp only [Ty.tuple.sizeOf_spec, Ty.openTuple.sizeOf_spec] at hn
-              exact Subtyping.tupleOpen (Nat.le_trans hlen2 (Nat.le_of_eq hlen1.symm))
-                (subtyping_trans_positions IH (by omega) (fun _ h => hx.tuple_mem h)
-                  (fun _ h => hy.tuple_mem h) (fun _ h => hz.openTuple_mem h) hlen2 hpt1 hpt2)
-          | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-              rw [hpr] at hzb
-              simp only [Ty.peel, Prod.mk.injEq] at hpl hzb
-              obtain ⟨-, hl⟩ := hpl
-              subst hl
-              rcases hg with hg | hg
-              · exact absurd rfl hg
-              · exact absurd hzb hg
-      | tupleOpen hlen1 hpt1 =>
-          rename_i as bs
-          cases h2 with
-          | openTuple hlen2 hpt2 =>
-              rename_i cs
-              simp only [Ty.tuple.sizeOf_spec, Ty.openTuple.sizeOf_spec] at hn
-              exact Subtyping.tupleOpen (Nat.le_trans hlen2 hlen1)
-                (subtyping_trans_positions IH (by omega) (fun _ h => hx.tuple_mem h)
-                  (fun _ h => hy.openTuple_mem h) (fun _ h => hz.openTuple_mem h) hlen2 hpt1
-                  hpt2)
-          | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-              rw [hpr] at hzb
-              simp only [Ty.peel, Prod.mk.injEq] at hpl hzb
-              obtain ⟨-, hl⟩ := hpl
-              subst hl
-              rcases hg with hg | hg
-              · exact absurd rfl hg
-              · exact absurd hzb hg
-      | openTuple hlen1 hpt1 =>
-          rename_i as bs
-          cases h2 with
-          | openTuple hlen2 hpt2 =>
-              rename_i cs
-              simp only [Ty.openTuple.sizeOf_spec] at hn
-              exact Subtyping.openTuple (Nat.le_trans hlen2 hlen1)
-                (subtyping_trans_positions IH (by omega) (fun _ h => hx.openTuple_mem h)
-                  (fun _ h => hy.openTuple_mem h) (fun _ h => hz.openTuple_mem h) hlen2 hpt1
-                  hpt2)
-          | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-              rw [hpr] at hzb
-              simp only [Ty.peel, Prod.mk.injEq] at hpl hzb
-              obtain ⟨-, hl⟩ := hpl
-              subst hl
-              rcases hg with hg | hg
-              · exact absurd rfl hg
-              · exact absurd hzb hg
-      | record hsome1 hsub1 =>
-          cases h2 with
-          | record hsome2 hsub2 =>
-              rename_i as bs cs
-              refine Subtyping.record (fun nkey t1 hm => ?_) (fun nkey t0 t1 hm hlk => ?_)
-              · have h2s := hsome2 nkey t1 hm
-                obtain ⟨tm, htm⟩ := Option.isSome_iff_exists.mp h2s
-                exact hsome1 nkey tm (lookupBy_mem htm)
-              · have h2s := hsome2 nkey t1 hm
-                obtain ⟨tm, htm⟩ := Option.isSome_iff_exists.mp h2s
-                have hmm : (nkey, tm) ∈ bs := lookupBy_mem htm
-                have hm0 : (nkey, t0) ∈ as := lookupBy_mem hlk
-                have s0 := List.sizeOf_lt_of_mem hm0
-                have sm := List.sizeOf_lt_of_mem hmm
-                have s1 := List.sizeOf_lt_of_mem hm
-                refine IH t0 tm t1 ?_ (hx.record_mem hm0) (hy.record_mem hmm)
-                  (hz.record_mem hm) (hsub1 nkey t0 tm hmm hlk)
-                  (hsub2 nkey tm t1 hm htm)
-                simp only [Ty.record.sizeOf_spec] at hn
-                simp only [Prod.mk.sizeOf_spec] at s0 sm s1
-                omega
-          | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-              rw [hpr] at hzb
-              simp only [Ty.peel, Prod.mk.injEq] at hpl hzb
-              obtain ⟨-, hl⟩ := hpl
-              subst hl
-              rcases hg with hg | hg
-              · exact absurd rfl hg
-              · exact absurd hzb hg
-      | variant hsome1 hsub1 =>
-          cases h2 with
-          | variant hsome2 hsub2 =>
-              rename_i as bs cs
-              refine Subtyping.variant (fun key t0 hm => ?_) (fun key t0 t1 hm hlk => ?_)
-              · have h1s := hsome1 key t0 hm
-                obtain ⟨tm, htm⟩ := Option.isSome_iff_exists.mp h1s
-                exact hsome2 key tm (lookupBy_mem htm)
-              · have h1s := hsome1 key t0 hm
-                obtain ⟨tm, htm⟩ := Option.isSome_iff_exists.mp h1s
-                have hmm : (key, tm) ∈ bs := lookupBy_mem htm
-                have hm1 : (key, t1) ∈ cs := lookupBy_mem hlk
-                have s0 := List.sizeOf_lt_of_mem hm
-                have sm := List.sizeOf_lt_of_mem hmm
-                have s1 := List.sizeOf_lt_of_mem hm1
-                refine IH t0 tm t1 ?_ (hx.variant_mem hm) (hy.variant_mem hmm)
-                  (hz.variant_mem hm1) (hsub1 key t0 tm hm htm)
-                  (hsub2 key tm t1 hmm hlk)
-                simp only [Ty.variant.sizeOf_spec] at hn
-                simp only [Prod.mk.sizeOf_spec] at s0 sm s1
-                omega
-          | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-              rw [hpr] at hzb
-              simp only [Ty.peel, Prod.mk.injEq] at hpl hzb
-              obtain ⟨-, hl⟩ := hpl
-              subst hl
-              rcases hg with hg | hg
-              · exact absurd rfl hg
-              · exact absurd hzb hg
-      | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-          rw [hpl] at hxb
-          rw [hpr] at hyb
-          simp at hxb hyb
-          rcases hg with hg | hg
-          · exact absurd hxb hg
-          · exact absurd hyb hg
-    · -- Some side carries a refinement layer: peel all three and compose the two edges. Each edge
-      -- either relates its bases and entails its refinements, or makes a range demand and
-      -- entails the range with the refinements; a composite with a range demand in it entails the
-      -- outer range, and its outer bases make the demand or relate already.
-      have hux := Ty.peel_fst_not_refined x
-      have huy := Ty.peel_fst_not_refined y
-      have huz := Ty.peel_fst_not_refined z
-      rcases subtyping_peel_inv h1 with ⟨he1, hs1⟩ | ⟨hd1, he1⟩ <;>
-        rcases subtyping_peel_inv h2 with ⟨he2, hs2⟩ | ⟨hd2, he2⟩
-      · have hlt : sizeOf x.peel.1 + sizeOf y.peel.1 + sizeOf z.peel.1
-            < sizeOf x + sizeOf y + sizeOf z := by
-          have hax := Ty.peel_fst_sizeOf_le x
-          have hay := Ty.peel_fst_sizeOf_le y
-          have haz := Ty.peel_fst_sizeOf_le z
-          rcases not_and_or' hbare with h' | h'
-          · have := Ty.peel_fst_sizeOf_lt x h'; omega
-          · rcases not_and_or' h' with h'' | h''
-            · have := Ty.peel_fst_sizeOf_lt y h''; omega
-            · have := Ty.peel_fst_sizeOf_lt z h''; omega
-        have hbase := IH x.peel.1 y.peel.1 z.peel.1 (by omega)
-          hx.peel_fst hy.peel_fst hz.peel_fst hs1 hs2
-        exact Subtyping.of_peel hx hz hbase
-          (he1.trans (fun _ hp => hs1.inBase_mono hux huy hp) he2)
-      · exact of_peel_or_at hx hz (rangeDemand_below hs1 hux huy hd2)
-          fun p hp hX => he2 p (hs1.inBase_mono hux huy hp) (he1 p hp hX)
-      · exact of_peel_or_at hx hz (rangeDemand_above hd1 hs2 huy huz)
-          fun p hp hX =>
-            have ⟨hpy, hY⟩ := he1 p hp hX
-            ⟨hs2.inBase_mono huy huz hpy, he2 p hpy hY⟩
-      · exact Subtyping.of_peel_at (rangeDemand_trans hd1 hd2)
-          fun p hp hX =>
-            have ⟨hpy, hY⟩ := he1 p hp hX
-            he2 p hpy hY
-
-/-- **Transitivity**, with no fragment restriction: any chain of well-formed
-types composes. The former canonical-fragment statement and its six identity-acting environments are
-subsumed — closing into indices leaves the
-relation nothing to reconcile. -/
-theorem subtyping_trans {x y z : Ty} (hx : x.WellFormed) (hy : y.WellFormed) (hz : z.WellFormed)
-    (h1 : Subtyping T x y) (h2 : Subtyping T y z) : Subtyping T x z :=
-  subtyping_trans_aux (sizeOf x + sizeOf y + sizeOf z) x y z (Nat.le_refl _)
-    hx hy hz h1 h2
+/-- **Transitivity**: any chain of types composes. -/
+theorem subtyping_trans {x y z : Ty} (h1 : Subtyping T x y) (h2 : Subtyping T y z) :
+    Subtyping T x z :=
+  ⟨h1.1.trans h2.1, h1.2.trans h2.2⟩
 
 /-! ## Claim order is not observable
 
@@ -519,54 +203,55 @@ on either side of the relation. Reordering, duplicating, and widening by an enta
 instances (`PropEntails.of_subset`).
 -/
 
+theorem Theory.inBase_refined {p : T.Point} {b : Ty} {ps qs : List Predicate} :
+    T.inBase p (.refined b ps) ↔ T.inBase p (.refined b qs) := by
+  simp [Theory.inBase, Ty.leaves]
+
+/-- A refinement layer's list replaced by one that entails it: the structural part reads no list. -/
+theorem StructurallyBelow.refined_left {b z : Ty} {ps qs : List Predicate}
+    (h : StructurallyBelow T (.refined b ps) z) : StructurallyBelow T (.refined b qs) z :=
+  (StructurallyBelow.peel_iff (x := .refined b qs)).mpr
+    ((StructurallyBelow.peel_iff (x := .refined b ps)).mp h)
+
+theorem StructurallyBelow.refined_right {x b : Ty} {ps qs : List Predicate}
+    (h : StructurallyBelow T x (.refined b ps)) : StructurallyBelow T x (.refined b qs) :=
+  (StructurallyBelow.peel_iff (y := .refined b qs)).mpr
+    ((StructurallyBelow.peel_iff (y := .refined b ps)).mp h)
+
 /-- Strengthening the **supplied** refinements preserves the relation. -/
 theorem subtyping_refinements_left {b z : Ty} {ps qs : List Predicate}
-    (hne : qs ≠ []) (hsupp : PropEntails qs ps)
-    (h : Subtyping T (.refined b ps) z) : Subtyping T (.refined b qs) z := by
-  have hlift : ∀ (p : T.Point), Predicate.allHold (T.atom p) (qs ++ b.peel.2) = true →
-      Predicate.allHold (T.atom p) (ps ++ b.peel.2) = true := by
-    intro p hq
-    rw [Predicate.allHold_append, Bool.and_eq_true] at hq ⊢
-    exact ⟨hsupp _ hq.1, hq.2⟩
-  have hguard : (Ty.refined b qs).peel.2 ≠ [] ∨ z.peel.2 ≠ [] := .inl (by simp [Ty.peel, hne])
-  rcases subtyping_peel_inv h with ⟨hent, hbase⟩ | ⟨hrd, hent⟩
-  · exact .refined rfl rfl hguard (fun p hp hq => hent p hp (hlift p hq)) hbase
-  · exact .refinedRange rfl rfl hguard hrd (fun p hp hq => hent p hp (hlift p hq))
+    (hsupp : PropEntails qs ps) (h : Subtyping T (.refined b ps) z) :
+    Subtyping T (.refined b qs) z := by
+  refine ⟨h.1.refined_left, fun p hp hq => h.2 p (Theory.inBase_refined.mp hp) ?_⟩
+  rw [Ty.liftedRefinements_refined_nil, Predicate.allHold_append, Bool.and_eq_true] at hq ⊢
+  exact ⟨hsupp _ hq.1, hq.2⟩
 
 /-- Weakening the **demanded** refinements preserves the relation. -/
 theorem subtyping_refinements_right {x b : Ty} {ps qs : List Predicate}
-    (hne : qs ≠ []) (hdem : PropEntails ps qs)
-    (h : Subtyping T x (.refined b ps)) : Subtyping T x (.refined b qs) := by
-  have hlift : ∀ (p : T.Point), Predicate.allHold (T.atom p) (ps ++ b.peel.2) = true →
-      Predicate.allHold (T.atom p) (qs ++ b.peel.2) = true := by
-    intro p hq
-    rw [Predicate.allHold_append, Bool.and_eq_true] at hq ⊢
-    exact ⟨hdem _ hq.1, hq.2⟩
-  have hguard : x.peel.2 ≠ [] ∨ (Ty.refined b qs).peel.2 ≠ [] := .inr (by simp [Ty.peel, hne])
-  rcases subtyping_peel_inv h with ⟨hent, hbase⟩ | ⟨hrd, hent⟩
-  · exact .refined rfl rfl hguard (fun p hp hX => hlift p (hent p hp hX)) hbase
-  · exact .refinedRange rfl rfl hguard hrd fun p hp hX =>
-      have ⟨hr, hD⟩ := hent p hp hX
-      ⟨hr, hlift p hD⟩
+    (hdem : PropEntails ps qs) (h : Subtyping T x (.refined b ps)) :
+    Subtyping T x (.refined b qs) := by
+  refine ⟨h.1.refined_right, fun p hp hX => ?_⟩
+  obtain ⟨hy, hr⟩ := h.2 p hp hX
+  refine ⟨Theory.inBase_refined.mp hy, ?_⟩
+  rw [Ty.liftedRefinements_refined_nil, Predicate.allHold_append, Bool.and_eq_true] at hr ⊢
+  exact ⟨hdem _ hr.1, hr.2⟩
 
 /-- **Claim order is not observable**: two propositionally equivalent refinement lists are
 interchangeable on either side of the relation, so the arrival order two bounds happened to meet in
 cannot reach typing. -/
 theorem subtyping_refinements_perm {b z : Ty} {ps qs : List Predicate}
-    (hne : qs ≠ []) (hequiv : propEquiv ps qs = true) :
+    (hequiv : propEquiv ps qs = true) :
     Subtyping T (.refined b ps) z ↔ Subtyping T (.refined b qs) z := by
   have hv := propEquiv_iff.mp hequiv
-  have hpne : ps ≠ [] := fun h => hne ((propEquiv_nil_iff hequiv).mp h)
-  exact ⟨subtyping_refinements_left hne fun v h => (hv v) ▸ h,
-         subtyping_refinements_left hpne fun v h => (hv v).symm ▸ h⟩
+  exact ⟨subtyping_refinements_left fun v h => (hv v) ▸ h,
+         subtyping_refinements_left fun v h => (hv v).symm ▸ h⟩
 
 /-- The same, in demand position. -/
 theorem subtyping_refinements_perm_right {x b : Ty} {ps qs : List Predicate}
-    (hne : qs ≠ []) (hequiv : propEquiv ps qs = true) :
+    (hequiv : propEquiv ps qs = true) :
     Subtyping T x (.refined b ps) ↔ Subtyping T x (.refined b qs) := by
   have hv := propEquiv_iff.mp hequiv
-  have hpne : ps ≠ [] := fun h => hne ((propEquiv_nil_iff hequiv).mp h)
-  exact ⟨subtyping_refinements_right hne fun v h => (hv v).symm ▸ h,
-         subtyping_refinements_right hpne fun v h => (hv v) ▸ h⟩
+  exact ⟨subtyping_refinements_right fun v h => (hv v).symm ▸ h,
+         subtyping_refinements_right fun v h => (hv v) ▸ h⟩
 
 end CclFormal

@@ -23,6 +23,7 @@ import CclFormal.Merge
 import CclFormal.Coalesce
 import CclFormal.MaterializedMergeIsABound
 import CclFormal.MaterializedMergeIsTheLeastBound
+import CclFormal.MergeIsExact
 -- The wire codec the differential oracle speaks.
 import CclFormal.Json
 -- Every headline result's axiom list, gated against its docstring.

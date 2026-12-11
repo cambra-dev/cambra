@@ -277,8 +277,8 @@ fn simplify_analyze(
     }
 
     // Recurse into record fields (same polarity) and function (flip domain polarity).
-    if let Some(fields) = &ct.rec {
-        for v in fields.values() {
+    if let Some(record) = &ct.rec {
+        for v in record.fields.values() {
             simplify_analyze(
                 v,
                 pol,
@@ -439,11 +439,13 @@ fn simplify_reconstruct(
         })
         .collect();
 
-    let new_rec = ct.rec.map(|fields| {
-        fields
+    let new_rec = ct.rec.map(|record| super::compact::CompactRecord {
+        fields: record
+            .fields
             .into_iter()
             .map(|(k, v)| (k, simplify_reconstruct(v, var_subst)))
-            .collect()
+            .collect(),
+        rows: record.rows,
     });
 
     // Rebuilding the payloads leaves the arm set's shape — and so its
@@ -583,7 +585,7 @@ fn stands_outside_invariant_sites(ct: &CompactType, v: InferVarId, invariant_sit
         return true;
     }
     let below = |c: &CompactType| stands_outside_invariant_sites(c, v, false);
-    ct.rec.iter().flat_map(|r| r.values()).any(below)
+    ct.rec.iter().flat_map(|r| r.fields.values()).any(below)
         || ct.dep_tuple.iter().flat_map(|d| &d.components).any(below)
         || ct
             .family

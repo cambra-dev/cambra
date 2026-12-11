@@ -747,6 +747,7 @@ fn associated_members(
     for (v, spelling) in slots {
         let in_requirements: usize = term.rec.as_mut().map_or(0, |parts| {
             parts
+                .fields
                 .iter_mut()
                 .filter(|(key, _)| match key {
                     crate::ccl::ty::FieldKey::Index(k) => (1..=requirements.len()).contains(k),
@@ -772,10 +773,11 @@ fn associated_slot(
     count: usize,
 ) -> Option<&mut CompactType> {
     use crate::ccl::ty::FieldKey;
-    let part = term.rec.as_mut()?.get_mut(&FieldKey::Index(i + 1))?;
+    let part = term.rec.as_mut()?.fields.get_mut(&FieldKey::Index(i + 1))?;
     let slots = &mut part
         .rec
         .as_mut()?
+        .fields
         .get_mut(&FieldKey::Index(args))?
         .fun
         .as_mut()?
@@ -783,7 +785,7 @@ fn associated_slot(
     if slots.rec.is_none() {
         return (count == 1).then_some(slots);
     }
-    slots.rec.as_mut()?.get_mut(&FieldKey::Index(j))
+    slots.rec.as_mut()?.fields.get_mut(&FieldKey::Index(j))
 }
 
 /// The variable `ct` holds, where it holds one and nothing else.

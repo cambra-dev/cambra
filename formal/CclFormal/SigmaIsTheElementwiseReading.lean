@@ -82,11 +82,8 @@ theorem swapped_premise_is_unsound :
 transitivity on the element premise. Recorded because a chain of consumers is the shape every
 conditional collection reaches: an arm below a join below a consumer. -/
 theorem SigmaBelow.trans {ds : List Ty} {v0 v1 v2 : Ty} {k1 k2 : TypeKind}
-    (hds : ∀ d ∈ ds, Ty.WellFormed d) (hk1 : k1.WellFormed) (hk2 : k2.WellFormed)
-    (hv0 : Ty.WellFormed v0) (hv1 : Ty.WellFormed v1) (hv2 : Ty.WellFormed v2)
     (h1 : SigmaBelow T ds v0 k1 v1) (h2 : ContainedIn T k1 k2 ∧ Subtyping T v1 v2) :
     SigmaBelow T ds v0 k2 v2 :=
-  ⟨ContainedIn.trans (.candidates hds) hk1 hk2 h1.1 h2.1,
-   subtyping_trans hv0 hv1 hv2 h1.2 h2.2⟩
+  ⟨ContainedIn.trans h1.1 h2.1, subtyping_trans h1.2 h2.2⟩
 
 end CclFormal

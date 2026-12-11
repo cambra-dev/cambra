@@ -622,6 +622,12 @@ impl Raised {
     /// The type this exception is raised at, once emission has resolved it. `None` while it
     /// does not resolve.
     pub fn resolved(&self, vars: &mut dyn Vars) -> Option<crate::ccl::Type> {
+        // Outside a typing run no solver holds a variable the type could name, so a type without
+        // one is its own resolution. Resolving it in a fresh solver would rebuild it, minting
+        // nodes for a decision that keeps none of them.
+        if vars.run().is_none() {
+            return (!crate::ccl::subst::type_contains_infer(&self.ty)).then(|| self.ty.clone());
+        }
         vars.solving(|solver| crate::ccl::infer::solve::resolve_var_type(solver, &self.ty))
             .ok()
             .filter(|ty| !crate::ccl::subst::type_contains_infer(ty))

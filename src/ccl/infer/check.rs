@@ -210,6 +210,7 @@ impl CheckCtx {
         instances: Rc<InstanceTable>,
         mode: CheckMode,
     ) -> Self {
+        solver.root = Some(root);
         // Level 0 matches inference (Stage 1 holds the level at 0) and the
         // scheme quantification level, so instantiated schemes mint vars at
         // the same level Check's `fresh` does.

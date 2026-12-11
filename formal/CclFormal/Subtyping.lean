@@ -16,10 +16,16 @@ machinery that mirrored `Subst::extended_rename` modeled the solver's name-spell
 which closure keeps out of concrete types. The `fn` binder slot survives in the grammar as the
 opening address (the solver's descent and application open at it), but the relation never reads it.
 
-The relation is read in a theory `T` (`Theory.lean`): a refinement demand holds where `T` entails
-it at the lhs base, the question `constrain_refined` puts to the solver. Every theory entails what
-holds propositionally, so the free theory's relation is contained in every theory's
-(`Subtyping.of_free`).
+The relation is read in a theory `T` (`Theory.lean`). `Subtyping T x y` holds where `x` is
+structurally below `y` (`StructurallyBelow`) and every value of `x` is one of `y` in `T`
+(`Theory.Within`). The structural part compares shapes: the widths, keys and kinds that no theory
+reads, and any two leaves of the `Int` chain. The semantic part reads each type's leaves and
+refinements at the root, through the paths of its positions and fields, so a refinement on a product
+and the refinements of its positions are read together and one predicate can relate several
+positions. A function's domain and codomain and a variant's payloads are not paths: each pair is
+related in its own frame, structurally and semantically, by the rule that relates the two
+functions or variants. Every theory entails what holds in the free theory, so the free theory's
+relation is contained in every theory's (`Subtyping.of_free`).
 
 ## Deliberate departures from `constrain_go` (each is a tracked decision)
 
@@ -225,217 +231,170 @@ theorem kindOk_trans {k0 km k1 : FunKind}
     (h1 : kindOk k0 km) (h2 : kindOk km k1) : kindOk k0 k1 := by
   cases k0 <;> cases km <;> cases k1 <;> simp_all [kindOk]
 
-/-- The declarative concrete subtype relation, in the theory `T` of the refinement predicates. One
-constructor per `constrain_go` arm (concrete fragment); rule order in the Rust `match` is irrelevant
-here because the conclusions are syntactically disjoint — every constructor pins both sides' head
-constructors, `refined` and `refinedRange` require a refinement layer on at least one side, and
-`refinedRange` requires a range demand, which no base edge `refined` needs has. -/
-inductive Subtyping (T : Theory) : Ty → Ty → Prop where
+/-- The structural part of the subtype relation, in the theory `T`: the shapes no theory reads.
+One constructor per `constrain_go` arm on concrete types, with the refinement arm split into a
+layer on either side, which the structural part passes over. Two leaves of the `Int` chain are
+structurally related whatever their ranges; the semantic part (`Theory.Within`) reads the ranges. A
+function's domain and codomain and a variant's payloads are each related in their own frame,
+structurally and semantically. -/
+inductive StructurallyBelow (T : Theory) : Ty → Ty → Prop where
   /-- Leaves match by equality — `(Base(a), Base(b)) if a == b`. -/
-  | base (b : BaseTy) : Subtyping T (.base b) (.base b)
-  /-- A range is below every range that includes it: `0..𝑚` is the `Int`s from 0 below `𝑚` —
-  `(Type::UIntRange(a), Type::UIntRange(b)) if a <= b`. -/
-  | uintRange {m n : Nat} (h : m ≤ n) : Subtyping T (.uintRange m) (.uintRange n)
-  /-- Every range is below `Int`: `0..𝑛` is the `Int`s from 0 below `𝑛` —
-  `(Type::UIntRange(_), Type::Base(BaseType::Int))`. -/
-  | uintRangeInt (n : Nat) : Subtyping T (.uintRange n) (.base .int)
-  | dataSource (s : String) : Subtyping T (.dataSource s) (.dataSource s)
-  | txn : Subtyping T .txn .txn
-  /-- Function edge, non-`data`-`data` kinds: the two kinds are equal (so both
-  are `compute`), the domain is contravariant, and the codomains compare directly — a refinement's
-  binding is its index, so the edge needs no binder
-  correspondence. -/
+  | base (b : BaseTy) : StructurallyBelow T (.base b) (.base b)
+  /-- Two leaves of the `Int` chain: `Int` and the ranges `0..𝑛`, which are sets of `Int`s. Which
+  values the lower holds is the semantic part's question. -/
+  | chain {a b : Ty} : inIntChain a = true → inIntChain b = true → StructurallyBelow T a b
+  | dataSource (s : String) : StructurallyBelow T (.dataSource s) (.dataSource s)
+  | txn : StructurallyBelow T .txn .txn
+  /-- Function edge, non-`data`-`data` kinds: the two kinds are equal (so both are `compute`), the
+  domain is contravariant, and the codomains compare directly — a refinement's binding is its
+  index, so the edge needs no binder correspondence. -/
   | fnCompute {n0 n1 k0 k1 d0 c0 d1 c1} :
       kindOk k0 k1 →
       ¬(k0 = .data ∧ k1 = .data) →
-      Subtyping T d1 d0 →
-      Subtyping T c0 c1 →
-      Subtyping T (.fn n0 k0 d0 c0) (.fn n1 k1 d1 c1)
-  /-- Function edge, `data`-`data`: the domain *is* the data, so it is
-  **invariant** — both directions, spelled the only order-independent way
-  (`constrain_go`: "Data domains are invariant"). -/
+      StructurallyBelow T d1 d0 → T.Within d1 d0 →
+      StructurallyBelow T c0 c1 → T.Within c0 c1 →
+      StructurallyBelow T (.fn n0 k0 d0 c0) (.fn n1 k1 d1 c1)
+  /-- Function edge, `data`-`data`: the domain is the data, so it is **invariant** — both
+  directions (`constrain_go`: "Data domains are invariant"). -/
   | fnData {n0 n1 d0 c0 d1 c1} :
-      Subtyping T d1 d0 →
-      Subtyping T d0 d1 →
-      Subtyping T c0 c1 →
-      Subtyping T (.fn n0 .data d0 c0) (.fn n1 .data d1 c1)
+      StructurallyBelow T d1 d0 → T.Within d1 d0 →
+      StructurallyBelow T d0 d1 → T.Within d0 d1 →
+      StructurallyBelow T c0 c1 → T.Within c0 c1 →
+      StructurallyBelow T (.fn n0 .data d0 c0) (.fn n1 .data d1 c1)
   /-- Closed tuples: the width is part of the type, so the two widths are equal and each lhs
-  position is covariantly below the rhs one. -/
+  position is structurally below the rhs one. -/
   | tuple {a b} :
       a.length = b.length →
-      (∀ (i : Nat) t0 t1, a[i]? = some t0 → b[i]? = some t1 → Subtyping T t0 t1) →
-      Subtyping T (.tuple a) (.tuple b)
+      (∀ (i : Nat) t0 t1, a[i]? = some t0 → b[i]? = some t1 → StructurallyBelow T t0 t1) →
+      StructurallyBelow T (.tuple a) (.tuple b)
   /-- A closed tuple below an open one: every position the open tuple lists exists in the closed
-  one and is covariantly below it. -/
+  one and is structurally below it. -/
   | tupleOpen {a b} :
       b.length ≤ a.length →
-      (∀ (i : Nat) t0 t1, a[i]? = some t0 → b[i]? = some t1 → Subtyping T t0 t1) →
-      Subtyping T (.tuple a) (.openTuple b)
-  /-- Two open tuples: the lower lists at least the upper's positions, each covariantly below.
-  No rule puts an open tuple below a closed one, since an open tuple fixes no width. -/
+      (∀ (i : Nat) t0 t1, a[i]? = some t0 → b[i]? = some t1 → StructurallyBelow T t0 t1) →
+      StructurallyBelow T (.tuple a) (.openTuple b)
+  /-- Two open tuples: the lower lists at least the upper's positions. No rule puts an open tuple
+  below a closed one, since an open tuple fixes no width. -/
   | openTuple {a b} :
       b.length ≤ a.length →
-      (∀ (i : Nat) t0 t1, a[i]? = some t0 → b[i]? = some t1 → Subtyping T t0 t1) →
-      Subtyping T (.openTuple a) (.openTuple b)
-  /-- Named width: every field the rhs demands is present (find-first) in
-  the lhs and covariantly below it. -/
+      (∀ (i : Nat) t0 t1, a[i]? = some t0 → b[i]? = some t1 → StructurallyBelow T t0 t1) →
+      StructurallyBelow T (.openTuple a) (.openTuple b)
+  /-- Named width: every field the rhs demands is present (find-first) in the lhs and structurally
+  below it. -/
   | record {a b} :
       (∀ n t1, (n, t1) ∈ b → (lookupBy a n).isSome) →
-      (∀ n t0 t1, (n, t1) ∈ b → lookupBy a n = some t0 → Subtyping T t0 t1) →
-      Subtyping T (.record a) (.record b)
-  /-- Variant width is the dual: every tag the lhs may produce is accepted
-  (find-first) by the rhs, payloads covariant. -/
+      (∀ n t0 t1, (n, t1) ∈ b → lookupBy a n = some t0 → StructurallyBelow T t0 t1) →
+      StructurallyBelow T (.record a) (.record b)
+  /-- Variant width is the dual: every tag the lhs may produce is accepted (find-first) by the rhs,
+  and each payload is below the rhs one in its own frame. -/
   | variant {a b} :
       (∀ k t0, (k, t0) ∈ a → (lookupBy b k).isSome) →
-      (∀ k t0 t1, (k, t0) ∈ a → lookupBy b k = some t1 → Subtyping T t0 t1) →
-      Subtyping T (.variant a) (.variant b)
-  /-- Refinement arm: peel both sides fully; the lhs refinements entail the rhs refinements at the
-  lhs base, and the bases compare directly. `constrain_refined` decides the entailment by the
-  deficit first (`deficit`), and asks the solver (`smt_sub_guarded`) where that leaves a demand
-  unsupplied. Covers refinement dropping (`{T | p} <: T`), and makes the base **covariant**
-  (`{T | p} <: {U | p}` iff `T <: U`). A refinement is conjured (`T <: {T | p}`) only where the
-  theory proves `p` of every value of `T`.
+      (∀ k t0 t1, (k, t0) ∈ a → lookupBy b k = some t1 → StructurallyBelow T t0 t1) →
+      (∀ k t0 t1, (k, t0) ∈ a → lookupBy b k = some t1 → T.Within t0 t1) →
+      StructurallyBelow T (.variant a) (.variant b)
+  /-- A refinement layer on the lhs: its predicates are the semantic part's. -/
+  | refinedL {b ps y} : StructurallyBelow T b y → StructurallyBelow T (.refined b ps) y
+  /-- A refinement layer on the rhs. -/
+  | refinedR {x b ps} : StructurallyBelow T x b → StructurallyBelow T x (.refined b ps)
 
-  The guard (a refinement layer on at least one side) keeps the rule disjoint from the
-  head-constructor rules, exactly as the Rust arm's position after them does. The concrete fragment
-  has no variable-base
-  deficit-flow sub-case (that is an `Infer` arm). -/
-  | refined {lhs rhs lb lrefs rb rrefs} :
-      lhs.peel = (lb, lrefs) →
-      rhs.peel = (rb, rrefs) →
-      (lrefs ≠ [] ∨ rrefs ≠ []) →
-      T.Entails lb lrefs rrefs →
-      Subtyping T lb rb →
-      Subtyping T lhs rhs
-  /-- Refinement arm over a range demand: a refined `Int` or wider range is below a range exactly
-  when its refinements put every value in the range and entail the range's own refinements. The
-  bases are leaves, so the entailment is the whole edge (`smt_sub_at`). -/
-  | refinedRange {lhs rhs lb lrefs rb rrefs} :
-      lhs.peel = (lb, lrefs) →
-      rhs.peel = (rb, rrefs) →
-      (lrefs ≠ [] ∨ rrefs ≠ []) →
-      rangeDemand lb rb = true →
-      T.EntailsAt lb rb lrefs rrefs →
-      Subtyping T lhs rhs
-
-/-! ## Peeling both sides of an edge -/
+/-- The declarative concrete subtype relation, in the theory `T` of the refinement predicates:
+structurally below, and every value of the lhs is one of the rhs. -/
+def Subtyping (T : Theory) (x y : Ty) : Prop := StructurallyBelow T x y ∧ T.Within x y
 
 variable {T : Theory}
 
-/-- Universal peel inversion: **every** rule relates the peeled sides by one of the two refinement
-arms' premises. For the head-constructor rules both peels are `(t, [])`, so this is the derivation
-itself beside an entailment of nothing; for the refinement rules it is exactly their premises. -/
-theorem subtyping_peel_inv {x y : Ty} (h : Subtyping T x y) :
-    (T.Entails x.peel.1 x.peel.2 y.peel.2 ∧ Subtyping T x.peel.1 y.peel.1) ∨
-      (rangeDemand x.peel.1 y.peel.1 = true ∧
-        T.EntailsAt x.peel.1 y.peel.1 x.peel.2 y.peel.2) := by
-  cases h with
-  | base b => exact .inl ⟨Theory.Entails.nil _ _, .base b⟩
-  | uintRange h => exact .inl ⟨Theory.Entails.nil _ _, .uintRange h⟩
-  | uintRangeInt n => exact .inl ⟨Theory.Entails.nil _ _, .uintRangeInt n⟩
-  | dataSource s => exact .inl ⟨Theory.Entails.nil _ _, .dataSource s⟩
-  | txn => exact .inl ⟨Theory.Entails.nil _ _, .txn⟩
-  | fnCompute h1 h2 h3 h4 => exact .inl ⟨Theory.Entails.nil _ _, .fnCompute h1 h2 h3 h4⟩
-  | fnData h1 h2 h3 => exact .inl ⟨Theory.Entails.nil _ _, .fnData h1 h2 h3⟩
-  | tuple h1 h2 => exact .inl ⟨Theory.Entails.nil _ _, .tuple h1 h2⟩
-  | tupleOpen h1 h2 => exact .inl ⟨Theory.Entails.nil _ _, .tupleOpen h1 h2⟩
-  | openTuple h1 h2 => exact .inl ⟨Theory.Entails.nil _ _, .openTuple h1 h2⟩
-  | record h1 h2 => exact .inl ⟨Theory.Entails.nil _ _, .record h1 h2⟩
-  | variant h1 h2 => exact .inl ⟨Theory.Entails.nil _ _, .variant h1 h2⟩
-  | refined hpl hpr _ hent hbase =>
-      rw [hpl, hpr]
-      exact .inl ⟨hent, hbase⟩
-  | refinedRange hpl hpr _ hrd hent =>
-      rw [hpl, hpr]
-      exact .inr ⟨hrd, hent⟩
+/-- Two function types relate semantically wherever they relate structurally: a function is a
+leaf the theory does not read, and it carries no lifted refinement. -/
+theorem Theory.within_fn {n0 n1 : Option String} {k0 k1 : FunKind} {d0 c0 d1 c1 : Ty} :
+    T.Within (.fn n0 k0 d0 c0) (.fn n1 k1 d1 c1) := by
+  intro p _ _
+  refine ⟨fun e he => ?_, by simp [Ty.liftedRefinements, Predicate.allHold]⟩
+  simp only [Ty.leaves, List.mem_singleton] at he
+  subst he
+  trivial
 
-/-- An edge into a type whose base is not a range relates the two peeled bases. -/
-theorem subtyping_peel_base {x y : Ty} (h : Subtyping T x y) (hy : ∀ n, y.peel.1 ≠ .uintRange n) :
-    Subtyping T x.peel.1 y.peel.1 := by
-  rcases subtyping_peel_inv h with ⟨_, hb⟩ | ⟨hrd, _⟩
-  · exact hb
-  · rw [rangeDemand_of_not_range hy] at hrd
-    cases hrd
+/-- Function edge, non-`data`-`data` kinds, from its frames' edges. -/
+theorem Subtyping.fnCompute {n0 n1 k0 k1 d0 c0 d1 c1} (hok : kindOk k0 k1)
+    (hnd : ¬(k0 = .data ∧ k1 = .data)) (hd : Subtyping T d1 d0) (hc : Subtyping T c0 c1) :
+    Subtyping T (.fn n0 k0 d0 c0) (.fn n1 k1 d1 c1) :=
+  ⟨.fnCompute hok hnd hd.1 hd.2 hc.1 hc.2, Theory.within_fn⟩
 
-/-- No range demand relates two bases one is below the other. -/
-theorem Subtyping.rangeDemand_eq_false {a b : Ty} (h : Subtyping T a b)
-    (ha : a.isRefined = false) (hb : b.isRefined = false) : rangeDemand a b = false := by
-  cases h with
-  | base b => cases b <;> rfl
-  | uintRange hmn => simp [rangeDemand, Nat.not_lt.mpr hmn]
-  | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-      rw [Ty.peel_of_not_refined ha] at hpl
-      rw [Ty.peel_of_not_refined hb] at hpr
-      simp only [Prod.mk.injEq] at hpl hpr
-      rcases hg with hg | hg
-      · exact absurd hpl.2.symm hg
-      · exact absurd hpr.2.symm hg
-  | _ => rfl
+/-- Function edge, `data`-`data`, from its frames' edges. -/
+theorem Subtyping.fnData {n0 n1 d0 c0 d1 c1} (hd : Subtyping T d1 d0) (hd' : Subtyping T d0 d1)
+    (hc : Subtyping T c0 c1) : Subtyping T (.fn n0 .data d0 c0) (.fn n1 .data d1 c1) :=
+  ⟨.fnData hd.1 hd.2 hd'.1 hd'.2 hc.1 hc.2, Theory.within_fn⟩
 
-/-- An edge between two bases carries every point of the lower into the upper: the leaf rules
-relate ranges that include one another, and the theory reads nothing of a compound base. -/
-theorem Subtyping.inBase_mono {a b : Ty} (h : Subtyping T a b)
-    (ha : a.isRefined = false) (hb : b.isRefined = false) {p : T.Point}
-    (hp : T.inBase p a) : T.inBase p b := by
-  cases h with
-  | base _ => exact hp
-  | uintRange hmn => exact T.below_mono hp hmn
-  | uintRangeInt _ => exact T.below_int hp
-  | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
-      rw [Ty.peel_of_not_refined ha] at hpl
-      rw [Ty.peel_of_not_refined hb] at hpr
-      simp only [Prod.mk.injEq] at hpl hpr
-      rcases hg with hg | hg
-      · exact absurd hpl.2.symm hg
-      · exact absurd hpr.2.symm hg
-  | _ => trivial
+/-! ## Peeling both sides of a structural edge -/
 
-/-- Two peeled sides related by the `refined` premises are related, whether or not either side
-carries a layer: with neither, each type is its base. -/
-theorem Subtyping.of_peel {x z : Ty} (hx : x.WellFormed) (hz : z.WellFormed)
-    (hbase : Subtyping T x.peel.1 z.peel.1) (hent : T.Entails x.peel.1 x.peel.2 z.peel.2) :
-    Subtyping T x z := by
-  cases hX : x.peel.2 with
-  | cons _ _ => exact .refined rfl rfl (.inl (by simp [hX])) hent hbase
-  | nil =>
-      cases hZ : z.peel.2 with
-      | cons _ _ => exact .refined rfl rfl (.inr (by simp [hZ])) hent hbase
-      | nil =>
-          rw [Ty.peel_nil_self hx hX, Ty.peel_nil_self hz hZ] at hbase
-          exact hbase
+theorem StructurallyBelow.of_peel_left : {x y : Ty} →
+    StructurallyBelow T x.peel.1 y → StructurallyBelow T x y
+  | .refined _ _, _, h => .refinedL (StructurallyBelow.of_peel_left h)
+  | .base _, _, h | .uintRange _, _, h | .dataSource _, _, h | .txn, _, h | .fn .., _, h
+  | .tuple _, _, h | .openTuple _, _, h | .record _, _, h | .variant _, _, h => h
 
-/-- Two peeled sides related by the `refinedRange` premises are related: a range demand between
-two bare bases has a point outside the range, so some side carries a layer. -/
-theorem Subtyping.of_peel_at {x z : Ty} (hrd : rangeDemand x.peel.1 z.peel.1 = true)
-    (hent : T.EntailsAt x.peel.1 z.peel.1 x.peel.2 z.peel.2) : Subtyping T x z := by
-  cases hX : x.peel.2 with
-  | cons _ _ => exact .refinedRange rfl rfl (.inl (by simp [hX])) hrd hent
-  | nil =>
-      cases hZ : z.peel.2 with
-      | cons _ _ => exact .refinedRange rfl rfl (.inr (by simp [hZ])) hrd hent
-      | nil =>
-          obtain ⟨p, hp, hnp⟩ := rangeDemand_escapes T hrd
-          rw [hX] at hent
-          exact absurd (hent p hp rfl).1 hnp
+theorem StructurallyBelow.of_peel_right : {x y : Ty} →
+    StructurallyBelow T x y.peel.1 → StructurallyBelow T x y
+  | _, .refined _ _, h => .refinedR (StructurallyBelow.of_peel_right h)
+  | _, .base _, h | _, .uintRange _, h | _, .dataSource _, h | _, .txn, h | _, .fn .., h
+  | _, .tuple _, h | _, .openTuple _, h | _, .record _, h | _, .variant _, h => h
 
-/-- The free theory entails least: a derivation in it is a derivation in every theory, since every
-theory's point reads as a free point (`Theory.Entails.of_free`, `Theory.EntailsAt.of_free`). -/
-theorem Subtyping.of_free {x y : Ty} (h : Subtyping Theory.free x y) : Subtyping T x y := by
+/-- A leaf of the `Int` chain carries no refinement layer. -/
+theorem Ty.isRefined_of_inIntChain {t : Ty} (h : inIntChain t = true) : t.isRefined = false := by
+  match t, h with
+  | .base .int, _ | .uintRange _, _ => rfl
+
+/-- Peeling both sides keeps a structural edge: the structural part passes over every layer. -/
+theorem StructurallyBelow.peel {x y : Ty} (h : StructurallyBelow T x y) :
+    StructurallyBelow T x.peel.1 y.peel.1 := by
   induction h with
+  | refinedL _ ih => exact ih
+  | refinedR _ ih => exact ih
+  | chain ha hb =>
+      rw [Ty.peel_of_not_refined (Ty.isRefined_of_inIntChain ha),
+        Ty.peel_of_not_refined (Ty.isRefined_of_inIntChain hb)]
+      exact .chain ha hb
   | base b => exact .base b
-  | uintRange h => exact .uintRange h
-  | uintRangeInt n => exact .uintRangeInt n
   | dataSource s => exact .dataSource s
   | txn => exact .txn
-  | fnCompute hk hnd _ _ ihd ihc => exact .fnCompute hk hnd ihd ihc
-  | fnData _ _ _ ih1 ih2 ih3 => exact .fnData ih1 ih2 ih3
+  | fnCompute h1 h2 h3 h4 h5 h6 => exact .fnCompute h1 h2 h3 h4 h5 h6
+  | fnData h1 h2 h3 h4 h5 h6 => exact .fnData h1 h2 h3 h4 h5 h6
+  | tuple h1 h2 => exact .tuple h1 h2
+  | tupleOpen h1 h2 => exact .tupleOpen h1 h2
+  | openTuple h1 h2 => exact .openTuple h1 h2
+  | record h1 h2 => exact .record h1 h2
+  | variant h1 h2 h3 => exact .variant h1 h2 h3
+
+theorem StructurallyBelow.peel_iff {x y : Ty} :
+    StructurallyBelow T x y ↔ StructurallyBelow T x.peel.1 y.peel.1 :=
+  ⟨StructurallyBelow.peel, fun h => .of_peel_left (.of_peel_right h)⟩
+
+/-! ## The free theory entails least -/
+
+/-- A free structural edge holds in every theory: its frames' `Within`s do
+(`Theory.Within.of_free`). -/
+theorem StructurallyBelow.of_free {x y : Ty} (h : StructurallyBelow Theory.free x y) :
+    StructurallyBelow T x y := by
+  induction h with
+  | base b => exact .base b
+  | chain ha hb => exact .chain ha hb
+  | dataSource s => exact .dataSource s
+  | txn => exact .txn
+  | fnCompute hk hnd _ hwd _ hwc ihd ihc =>
+      exact .fnCompute hk hnd ihd (Theory.Within.of_free hwd) ihc (Theory.Within.of_free hwc)
+  | fnData _ h1 _ h2 _ h3 ih1 ih2 ih3 =>
+      exact .fnData ih1 (Theory.Within.of_free h1) ih2 (Theory.Within.of_free h2) ih3
+        (Theory.Within.of_free h3)
   | tuple hlen _ ih => exact .tuple hlen ih
   | tupleOpen hlen _ ih => exact .tupleOpen hlen ih
   | openTuple hlen _ ih => exact .openTuple hlen ih
   | record hsome _ ih => exact .record hsome ih
-  | variant hsome _ ih => exact .variant hsome ih
-  | refined hpl hpr hg hent _ ih => exact .refined hpl hpr hg (Theory.Entails.of_free hent) ih
-  | refinedRange hpl hpr hg hrd hent =>
-      exact .refinedRange hpl hpr hg hrd (Theory.EntailsAt.of_free hrd hent)
+  | variant hsome _ hw ih =>
+      exact .variant hsome ih fun k t0 t1 hm hl => Theory.Within.of_free (hw k t0 t1 hm hl)
+  | refinedL _ ih => exact .refinedL ih
+  | refinedR _ ih => exact .refinedR ih
+
+/-- The free theory entails least: a derivation in it is one in every theory. -/
+theorem Subtyping.of_free {x y : Ty} (h : Subtyping Theory.free x y) : Subtyping T x y :=
+  ⟨StructurallyBelow.of_free h.1, Theory.Within.of_free h.2⟩
 
 end CclFormal

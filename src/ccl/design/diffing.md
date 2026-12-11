@@ -193,14 +193,16 @@ its constructor. A changed refinement predicate can therefore change the fingerp
 changing the enclosing expression's term structure. The exclusions for `own_hash` are listed
 under [Three hashes, three questions](#three-hashes-three-questions).
 
-Refinement predicates are terms and are hashed by `hash_rel` with the current term environment
-and free-variable policy. Their hashes are sorted before folding. Record and variant fields
-likewise contribute sorted hashes of their key/type pairs; variant openness also participates.
-Tuple fields remain positional. A `ChanDom` contributes its channel's spelling, not its uid or
-channel level. Function Pi-binder names are not hashed. A nominal type contributes its
-declaration's identity, its module path and name, and its declaration's body: each constructor's
-name and parameter types. Two versions that declare one name with different constructors
-therefore hash differently wherever a value of the type appears.
+Refinement predicates are terms and are hashed by `hash_rel` with the current term environment and
+free-variable policy. Their hashes are sorted before folding. A predicate is shared by allocation
+across the type slots that hold it, so one hash walks each predicate allocation once for each term
+and witness environment it reaches it under (`Hashing::predicates`). Record and variant fields
+likewise contribute sorted hashes of their key/type pairs; variant openness also participates. Tuple
+fields remain positional. A `ChanDom` contributes its channel's spelling, not its uid or channel
+level. Function Pi-binder names are not hashed. A nominal type contributes its declaration's
+identity, its module path and name, and its declaration's body: each constructor's name and
+parameter types. Two versions that declare one name with different constructors therefore hash
+differently wherever a value of the type appears.
 
 A function contributes its `FunKind` discriminant. A funkind variable additionally contributes its
 resolved kind, but not its allocation identity. Sum binders contribute their count, kinds and

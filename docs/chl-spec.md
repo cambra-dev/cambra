@@ -2747,31 +2747,49 @@ For ergonomics, an initialising `:=` alone marks a variable mutable
 
 ### Joining the types of several values
 
-Several constructs yield one of several values without saying which. Each is typed by
-the **join** of the values it could yield: the type that holds of all of them and says
-nothing more.
+Several constructs yield one of several values without saying which. Each is typed by the
+**join** of the values it could yield.
 
 | Construct | The values joined |
 |---|---|
-| ternary `a if c else b` (§3.6) | the two branches |
-| `if`/`elif`/`else` used for a value (§4.5) | every branch, `else` included |
-| `match` (§4.10) | every arm's result |
-| a collection literal or comprehension (§3.11, §3.12) | the elements |
-| a mutable variable (§8.1) | every value written to it |
-| a feed (§3.7) | every `<<` statement's contribution, each typed at its loop position |
+| ternary `a if c else b` ([3.6 Ternary](#36-ternary)) | the two branches |
+| `if`/`elif`/`else` used for a value ([4.5 `if` / `elif` / `else`](#45-if--elif--else)) | every branch, `else` included |
+| `match` ([4.10 `match` — tag dispatch](#410-match--tag-dispatch)) | every arm's result |
+| a collection literal or comprehension ([3.11 List, tuple, record literals](#311-list-tuple-record-literals), [3.12 Comprehensions](#312-comprehensions)) | the elements |
+| a mutable variable ([8.1 Mutation is explicit: the `:=` operator](#81-mutation-is-explicit-the--operator)) | every value written to it |
+| a feed ([3.7 Feed operator `<<`](#37-feed-operator-)) | every `<<` statement's contribution, each typed at its loop position |
 
-A refinement that every value's type carries survives as it is. The others survive as
-one disjunction, which holds of each joined value: `5 if c else 5` is `Int@5` (§3.1),
-`1 if c else 2` is `{Int where _ == 1 or _ == 2}`, and `[5, 6]` has element type
-`{Int where _ == 5 or _ == 6}`.
+The join holds of each joined value. A refinement that holds of each joined value also holds of
+every value of the join when two conditions hold. The join drops no record field
+([Dropping a field drops what reads it](#dropping-a-field-drops-what-reads-it)), and the
+refinement reads the values only at their tuple positions and record fields, not inside a
+variant's payload, a collection or a function found there
+([Joining tuples and records](#joining-tuples-and-records)). Types join by their form:
+
+- **Refinements of one base type.** A refinement that every value's type carries survives as it
+  is. The others survive as one disjunction, which holds of each joined value: `5 if c else 5` is
+  `Int@5` ([3.1 Literals](#31-literals)), `1 if c else 2` is `{Int where _ == 1 or _ == 2}`, and
+  `[5, 6]` has element type `{Int where _ == 5 or _ == 6}`.
+- **Tuples and records** join position by position and field by field, and the join also keeps
+  which values occurred together ([Joining tuples and records](#joining-tuples-and-records)).
+- **Variants** keep every tag either side has, and at a tag both have, the payloads join.
+  `` `some(1) if c else `none `` is ``{`some{Int@1} | `none}``.
+- **Functions** join to a function that accepts the arguments both accept, returns the join of
+  their results, and causes what either causes.
+- **Collections** over one domain join their values. Two collections over different domains have
+  no join (below).
+- **A nominal type** joins only with itself and its refinements, argument by argument
+  ([Declaring a nominal type](#declaring-a-nominal-type)). Values of type parameters, and values
+  of a family at different keys, join at their bounds ([Type parameters](#type-parameters),
+  [Family parameters](#family-parameters)).
 
 **Where the values establish nothing in common there is no join, and the construct is
 a compile-time error.** `1 if c else "x"` is rejected rather than given some
 `Int`-or-`String` type, and the same holds for a `match` whose arms disagree or a
 mutable variable written at two unrelated types. Cambra has no anonymous union type to
-fall back on; to carry values of several types in one place, say which by tagging them
-— a variant (§6.5) if the tags are meaningful to the program, `box` (§7.4) if they
-are not.
+fall back on. To carry values of several types in one place, tag them to say which: a variant
+([6.5 Variants](#65-variants)) if the tags are meaningful to the program, `box`
+([7.4 `box`](#74-box)) if they are not.
 
 > **Direction [Planned] — joining two collections.** Two collections that are not the
 > same collection — `xs if c else ys` over lists of different length — establish
@@ -2779,8 +2797,48 @@ are not.
 > disagree about which indices exist. The two answers a program might want differ: one
 > keeps both possibilities and which occurred, the other forgets which collection it is
 > and with it the length. Neither is the default, so the program says which. `box` asks
-> for the first (§7.4); a `List(T)` or `Collection(T)` annotation asks for the second
-> (§6.3).
+> for the first ([7.4 `box`](#74-box)); a `List(T)` or `Collection(T)` annotation asks for the
+> second ([Collection types](#63-direction-collection-types-decided)).
+
+#### Joining tuples and records
+
+Two tuples of one width join position by position. Tuples of two widths have no join
+([Tuple width](#tuple-width)). Two records join field by field over the fields both have, and a
+field that only one of them has is dropped: `(a=1, b=2) if c else (a=3)` is
+`{a: {Int where _ == 1 or _ == 3}}`.
+
+The join also keeps which values occurred together: it is refined by the disjunction of what the
+two sides state. What a side states is its own refinement and the refinements of its positions and
+fields, read through `.0`, `.1` and field names to any depth of nested tuples and records.
+`[(0, 0), (1, 1)]` has element type
+`{{{Int where _ == 0 or _ == 1}, {Int where _ == 0 or _ == 1}} where _.0 == 0 and _.1 == 0 or
+_.0 == 1 and _.1 == 1}`, so `x.0 == x.1` holds of each element `x`. The positions' joins alone,
+`{Int where _ == 0 or _ == 1}` each, also admit `(0, 1)`.
+
+A variant's payloads, a nominal type's arguments, a collection type and a function type are not
+read through. A refinement inside one of them joins as part of that type alone, so
+``(0, `a(0)) if c else (1, `a(1))`` is
+``{{Int where _ == 0 or _ == 1}, {`a{Int where _ == 0 or _ == 1}}}``, which does not relate
+position 0 to the payload of `` `a ``.
+
+#### Dropping a field drops what reads it
+
+Where a join of records drops a field, each side contributes to the disjunction only what it
+states of the fields the join keeps. A side's statement is read as `and`s and `or`s of other
+expressions, and each of those expressions that reads a dropped field counts as `True`. With
+
+```python
+Span = {{lo: Int, mid: Int, hi: Int} where _.lo <= _.mid and _.mid <= _.hi}
+```
+
+and `s: Span`, both comparisons read `mid`, so `s if c else (lo=0, hi=5)` is
+`{lo: Int, hi: Int}`. `r.lo <= r.hi` does not follow for a value `r` of that type, although it
+holds of both joined values. That join is not the least type that holds of both:
+`{{lo: Int, hi: Int} where _.lo <= _.hi}` holds of both and is a strict subtype of it.
+
+The join depends on how a side's refinement is written, not only on the values it admits. With
+`and _.lo <= _.hi` added to `Span`'s predicate, which admits the same values, `s`'s side states
+`_.lo <= _.hi`, and `r.lo <= r.hi` follows.
 
 ### 6.3 Direction: collection types [Decided]
 
