@@ -626,6 +626,51 @@ fn a_method_call_takes_its_receivers_copy() {
     );
 }
 
+/// An associated function that lends module state with `&` reaches it, as one that reads or
+/// writes it does.
+#[rstest]
+#[case::state(
+    indoc! {"
+        stock := 0
+        def bump(c: Mut(Int)):
+            c += 1
+        pub type Price = Int
+        pub def Price::get(self) => Int:
+            bump(&stock)
+            1
+    "},
+    indoc! {"
+        run shop as s
+        s::Price::new(5).get()
+    "},
+    "reads `stock`, a mutable variable of its module;"
+)]
+#[case::feed(
+    indoc! {"
+        events: Feed(_)
+        def emit(out: Feed(Int)):
+            out << 1
+        pub type Price = Int
+        pub def Price::log(self) => Int:
+            emit(&events)
+            1
+    "},
+    indoc! {"
+        run shop as s
+        s::Price::new(5).log()
+    "},
+    "reads `events`, a feed of its module;"
+)]
+#[timeout(Duration::from_secs(10))]
+fn an_associated_function_reaches_what_it_borrows(
+    #[case] shop: &str,
+    #[case] root: &str,
+    #[case] needle: &str,
+) {
+    let errors = compile_errors(&program(root, &[("shop", shop)]));
+    assert!(errors.contains(needle), "{errors}");
+}
+
 /// A module with a transactional variable, so it is run and not imported.
 const INNER: &str = indoc! {"
     visits: Mut(Int, Txn) := 0

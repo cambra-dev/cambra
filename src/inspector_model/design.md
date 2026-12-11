@@ -307,31 +307,33 @@ regardless, because the pane links name their ids.
 
 An occurrence is the id the compiler gives a name the IR holds in a field rather than as a node, and
 to the type expression a binder's annotation writes
-([provenance.md](../ccl/design/provenance.md#name-occurrences)). It is one of five kinds:
+([provenance.md](../ccl/design/provenance.md#name-occurrences)). It is one of six kinds:
 
 - a **binding occurrence**, the name a binder introduces: `p` in `def f(p)`;
 - an **applied occurrence** held as a field, a use of a binder bound elsewhere: `out` in `out << v`,
-  which a `Feed`, `Define` or `MutWrite` holds;
+  which a `Feed` or `Define` holds, and the root of the place a `MutWrite` writes or a `Borrow`
+  lends;
 - a **label occurrence**, a record literal's label or a variant constructor's tag: `x` in
   `(x=1, y=2)`;
 - a **head occurrence**, the tag or constructor a `match` arm matches: `rect` in
   `case Shape::rect(w, h)`;
+- a **projection occurrence**, the field key of a place path: `a` in `&s.a` and in `s.a := 1`;
 - an **annotation occurrence**, the type a binder's annotation writes: `String` in
   `x: String = 5`.
 
 A use held as a node, the `g` in `p + g`, is a `Var` and ships as one already, and so does the `.x`
 of a field access. Every pane ships each of its occurrences as an entry of the node table, because
 the pane links name their ids. An occurrence entry is a child of the node that holds it: the
-binding node for a binding or annotation occurrence, the `Feed`, `Define` or `MutWrite` for an
-applied occurrence, the `Record` or `VariantCtor` for a label occurrence, and the `Case` for a head
-occurrence.
+binding node for a binding or annotation occurrence, the `Feed`, `Define`, `MutWrite` or `Borrow`
+for an applied or projection occurrence, the `Record` or `VariantCtor` for a label occurrence, and
+the `Case` for a head occurrence.
 
 A child carries a `kind`:
 
 | `kind` | the child is |
 |---|---|
 | `value` | a value child |
-| `binder`, `use`, `label`, `head` or `annotation` | an occurrence the parent holds, of that kind: binding, applied, label, head or annotation |
+| `binder`, `use`, `label`, `head` or `annotation` | an occurrence the parent holds, of that kind: binding, applied, label, head or annotation; a projection occurrence ships as `label` |
 | `predicate` | a refinement predicate riding one of the parent's type slots |
 
 Children ship value children first, then occurrences in `walk_occurrences` order, then predicates
@@ -350,11 +352,12 @@ An occurrence entry carries the fields every tree node carries:
 | `children` | empty | empty |
 | edge label in a tree pane | `binder` | `use` |
 
-The other three kinds differ in `label` and `type`; every other field is as above:
+The other four kinds differ in `label` and `type`; every other field is as above:
 
 | kind | `label` | `type` | edge label |
 |---|---|---|---|
 | label occurrence (`x` in `(x=1, y=2)`) | `Label(x)` | the type of the entry's value, or of the tag's payload | `label` |
+| projection occurrence (`a` in `&s.a`) | `Projection(a)` | `_` | `label` |
 | head occurrence (`rect` in `case Shape::rect(w, h)`) | `Head(rect)` | the type of the arm's payload binding | `head` |
 | annotation occurrence (`String` in `x: String = 5`) | `Annotation` | the annotation's `Type`, rendered | `annotation` |
 
@@ -372,7 +375,7 @@ holding it, so it wins on extent; one the source does not write, such as `__resu
 recorded at its holder's span and does not take a click on `def` from the lambda that holds it.
 
 Both wire validators check that `kind` is `value`, `predicate`, or one of the five occurrence
-kinds, that an occurrence entry has no children, and that one child edge names each occurrence.
+wire kinds, that an occurrence entry has no children, and that one child edge names each occurrence.
 `kind` replaced a boolean `predicate`, and the five occurrence kinds replaced a single `occurrence`,
 without a [schema version](#the-schema-version) bump, which the rule leaves at 1 while no durable
 consumer exists.
