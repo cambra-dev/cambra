@@ -13,7 +13,7 @@ not the region of the upstream operator that originally announced it.
 A source pipeline receives packages from the run's source driver. A dependent pipeline receives
 regions restated through its input chain. A pipeline can receive both kinds of work. Several readers
 of one producer require a fan-out so one reader's release cannot reclaim another reader's input.
-The pipeline dependency graph is acyclic; loop requests represent recurrences within that graph.
+An induction driver reads its store through a feedback edge. Its first carry comes from its seed.
 
 A package consumes the requested region and releases the input the breaker has taken. A breaker
 that publishes while consuming then announces its held output and completeness before the package
@@ -21,14 +21,13 @@ is acknowledged. The driver lands those pushes after releasing its borrow of the
 No tile passes through a dispatcher queue.
 
 A breaker that does not publish while consuming acknowledges individual packages before a later
-held-output publication pass. A loop waits for that pass before releasing step dependencies: package
-acknowledgement alone does not settle the round.
+held-output publication pass.
 
 The morsel size controls cuts where a region has an enumerable ordered set of held keys or finite
 runs of source positions. Regions that cannot be cut this way remain whole. It is not a hard limit
 on all package sizes, bytes, or nested values. Cuts partition a region exactly; keys known absent
 remain covered, and keys released whole are excluded. A reader reached along several paths queues
-each region once, except the explicit repeated reads of loop closing rounds.
+each region once, even when several inputs of a reader use the same source.
 
 An ordered pipeline consumes one package at a time in queue order. A source's optional outstanding
 package limit delays admission while the limit is reached. One admitted notification can contain
@@ -39,7 +38,7 @@ several morsels, so the limit bounds admission rather than the size of that noti
 The planner walks the subscribed producer graph from its sinks and main outputs. Each consuming
 breaker ends a pipeline. The nearest upstream breakers supply its dependencies; a shared breaker
 has one identity across all paths that reach it. A transaction store has a pipeline for each input,
-and an induction store has request, body and step pipelines.
+and an induction store consumes its body decisions in one pipeline.
 
 The plan holds each ordinary breaker through its subscription's shared cell. The producer chain
 holds a forwarding reader of that cell; package consumption and publication borrow the cell
@@ -59,10 +58,8 @@ routing landing (`Landing::route`) over the regions `pushes_of` builds from the 
 each collection level the path of one key per level, and beneath the outermost level one key under
 every key above it (`routes_to`). The walk records each entry a push reaches. The planner reads the
 routes for two decisions. A pipeline that no route reaches takes no push of that read, so it is
-queued its whole input once every source yields everything. A loop's scope whose reads' pushes reach
-its drive as the drive's own positions takes its positions from those pushes
-(`keys_arrive_as_themselves`). A probe landing (`Landing::probe`) records where a region lands
-without queuing it; a loop's round uses one to name the row each inner pipeline takes (`row_for`).
+queued its whole input once every source yields everything. A probe landing (`Landing::probe`)
+records the input region a notification reaches during planning.
 
 The dispatcher records, per reader, whether the walk of each pipeline it reads reached it
 (`Dispatcher::plan_route`). A push from a pipeline whose walk did not reach the reader fails the run
@@ -79,7 +76,7 @@ record is whole. A reader takes each row once. A store steps only the positions 
 decided and leaves the rest of a package unreleased.
 
 A pipeline consumes one breaker input, and an entry lands regions of its own input's tiling. A
-breaker with several inputs, as a loop's scope with its seed, has entries of an input its pipeline
+breaker with several inputs, as an induction driver with a seed, has entries of an input its pipeline
 does not consume. A chain between an entry and its breaker can reshape the input, as a zip makes a
 record of its arms. A region of a tiling other than the consumed input's names every row of the
 consumed input (`rows_named_in`). The planner records each pipeline's consumed input
@@ -131,8 +128,8 @@ The binary runs every program through the dispatcher, including under `--inspect
 `CAMBRA_MORSEL_ROWS` selects a positive morsel size, defaulting to 65,536. Compilation builds the
 graph without executing sinks. A planning refusal reports an error before execution.
 
-Transaction and induction drivers sample the store's committed snapshot. The planner waits for
-seed opening before admitting their source items. Transaction replies commit as taps and are
+An induction driver reads each accumulator's seed directly for its first position. Its store reads
+the same seeds on separate subscriptions. Transaction drivers sample the committed store. Transaction replies commit as taps and are
 rekeyed from commit ticks to their original source positions.
 
 A transaction store is notified of a delivery's keys as its writer's items, read off the extents of
@@ -154,23 +151,12 @@ A live collection inside a record or a nested row reaches its reader once that r
 
 A control request is serviced at a drained boundary. The dispatcher and its run-local scheduling
 metadata are then discarded. Retained breakers keep their accumulated values, snapshots and input
-releases. Store finish counts restart for each run. A flat induction store publishes a ready seed at
-a drained boundary even before its first source position, so an idle version can hand its carried
-value to a later version. A new plan starts with fresh queue and publication records.
+releases. Store finish counts restart for each run. A flat induction store opens when its seed is ready, so an idle version can hand its carried
+value to a later version even before its first source position. A new plan starts with fresh queue and publication records.
 
-A drained boundary has no claim in flight (`RunObserver::drained`): no package is claimed and
-unacknowledged, and no pipeline's finish is claimed and incomplete. A claimed package's consume or a
-claimed finish has begun on breaker state, and the reconstruction below does not repeat it. A loop
-scope's open request is its store pipeline's claimed package and its pending finish is that
-pipeline's claimed finish, so the condition covers every scope, nested ones included. A package
-queued or waiting for its inputs that no claim took is rebuilt by the reconstruction. `drive_live`
-reaches the boundary once nothing is claimable and `WorkerPool::settle` makes no progress. A root,
-body or step claim completes within the claim. An open request completes only through further
-rounds, steps or settlements, so one still open at the boundary is a loop that cannot progress. A
-debug build asserts the condition at every drained boundary, whether the run pauses there or
-continues (`Execution::assert_nothing_in_flight`). Each loop's opening step
-(`LoopSchedule`) is run-local, so the next run repeats it; a loop paused between batches
-answers each position once (`a_run_paused_at_every_boundary_answers_each_arrival_once`).
+At a drained boundary every claimed package and finish has completed. Each induction driver retains
+its emitted cursor and window. Each store retains its seeds, decisions and frontier. A paused
+driver can resume waiting for its last emitted position to be decided.
 
 To reconstruct runnable work, retained breakers publish what they still hold and sources announce
 what they have yielded. Each breaker filters input announcements by its own releases. Dispatcher
@@ -214,23 +200,17 @@ Control waits for one pass. `drive_live` polls each live source once, then claim
 `Next::Wait` with no outstanding scope check or worker activity. During a
 dispatched run the binary reads the control port only in its observer's `drained`
 (`Driver::drained` in `src/main.rs`). Everything the poll admitted, what it causes downstream, and
-every round of a loop request it opened run before a control request is seen. `CAMBRA_MORSEL_ROWS`
+every downstream decision it enables run before a control request is seen. `CAMBRA_MORSEL_ROWS`
 sets the size a package is cut to where its region can be cut, and a region that cannot be cut stays
 one package ([The dispatcher](#the-dispatcher)). It bounds no pass, and no live run sets a source's
 limit on outstanding packages (`Dispatcher::limit`).
 
-Between two claims the serial driver may retain a loop or transaction scope's open request.
-A loop request's state is the scope's `LoopSchedule`, which the plan's `Scope` holds and drops with
-the plan. A pause between claims would have to keep it with the store and re-key its package, which
-names a queue index in the old plan, to a region of the store's input. This is a conjecture;
-nothing implements a pause between claims.
-
 ### A run that unwinds
 
 A run that unwinds restores the graph's ownership and nothing more. `ClearsPlacements` clears the
-placements a loop's planning pass sets for its probes, `Planner`'s `Drop` clears the entries the
+placements a transaction writer's planning pass sets for its probes, `Planner`'s `Drop` clears the entries the
 planner placed, `SinksUnplacedOnUnwind` unplaces the sink consumers, `ScopeRuns` drops each
-loop's and each transaction writer's run, `run_program_into` puts the `main` output's producer
+transaction writer's run, `run_program_into` puts the `main` output's producer
 back (`MainGivenBackOnUnwind`), and `LiveProgram::run` puts each branch's back (`TakenMains`).
 The state an operator advanced before the unwind, a cache, a consuming breaker's accumulation, a
 store, or the region each queue consumed, stays as it was, so the graph can be planned again, but a
@@ -241,15 +221,8 @@ as `run_targets` leaves them, and a scope's body is unplaced once it finishes
 
 ## Waiting for input completion
 
-A scope holds the positions a round or attempt could not decide as waiting for inputs
-(`Offered::retry`). A loop's round decides nothing at a position whose body read an input that is
-not final yet, as a sum over a live source. A writer's attempt is held the same way once it has
-tried the current store epoch without progress. The request then ends with those positions
-unreleased, so a drained boundary holds no claim of it. A flat loop's request that ends before its
-drive's source delivers the positions it covers leaves its undecided positions waiting until the
-store is terminal (`InductionStoreProducer::keep_undecided`). The drive reads its source by pull, so
-the entry in front of the source queues nothing, and the push that delivers a position wakes the
-scope instead.
+A transaction writer can hold the positions an attempt could not decide while it waits for a new
+input or store epoch (`Offered::retry`). Its request ends with these positions unreleased.
 
 A scope's body entries are placed, and marked the scope's, when the scope is attached for a run
 (`Execution::attach_body`), so a push that arrives before the scope's first request, as a live
@@ -260,31 +233,13 @@ A push that reaches one of the scope's entries and that no pipeline there takes 
 its one retry guard from parked to ready. Fresh input is recorded separately. An ordinary request
 already in the ordered queue takes the retry at its start. Otherwise, admission queues the ready
 guard together with any fresh input. While that request is outstanding, later wakes record input
-growth without queuing another retry. A placed entry also records which body input grew (`Offered::grown`). The
-next request takes the retry guard once (`Body::take_waited`). Its first round or attempt queues
-what grew on each affected pipeline. A closing round queues what grew too: it runs its rows'
-readers, a nested loop's among them, and a nested loop is offered only the positions its readers
-have read. A loop first steps its store over the waiting positions, so its drive emits past the ones
-now decided, and runs again the round it left undecided. A push can wake the scope while no position
-waits (`Offered::woken`). Positions that begin to wait after such a push are offered once
-(`Body::set_waiting`), since the push may have grown an input after the request that left them
-undecided read it. The scope's pipeline stays open while positions wait (`Body::queue_offered`).
+growth without queuing another retry. Each placed entry records the body input that grew
+(`Offered::grown`). The next request takes the retry guard once (`Body::take_waited`) and
+queues the changes on those inputs. A wake that precedes a stall can also supply the retry
+(`Body::set_waiting`). The writer stays open while a position waits.
 
-A nested loop holds each row the round around it gives it until its drive's source delivers the row
-(`ParentRows::ready`). The round around a nested loop steps once the loop has no request queued or
-open, no delivered row held and no ready retry (`Body::children_have_work`). A held row the source
-has not delivered does not hold back the round around it, which steps and leaves its own position
-waiting. A woken nested loop can retry an earlier row before the loop around it gives it another.
-Its intake queues the ready retry alone or with the delivered rows, and never closes its pipeline
-(`Body::queue_offered`). The loop around it settles its body between requests too
-([A loop in rounds](#a-loop-in-rounds)).
-
-Waiting positions and the round to rerun belong to the plan. A pause drops both, but keeps
-the loop driver's window and the store. A reload that retains those operators can retry the same
-way. On the first request, the store takes as waiting the positions the driver has emitted or
-read past and the store has yet to decide (`InductionStoreProducer::emitted_undecided`). It steps
-the store and reruns the body at those positions, which can still read their rows from the
-driver's window. See `a_reload_retries_a_parked_row_once_when_its_input_closes`.
+A retained induction driver keeps an emitted position in its window until the body releases it.
+A resumed store can therefore decide that position when a body input grows.
 
 A rebuilt driver inherits its predecessor's cursor and starts with an empty window. The release
 guard identifies positions the driver read, but cannot supply a previously emitted row to its
@@ -329,8 +284,8 @@ rows is such a case.
 
 An operator replacing a value preserves notifications above that value's level. A change beneath
 it names the enclosing rows. A complete region beneath it passes only where it decides the whole
-value. A nested store publishes completed enclosing rows; a final read retains those row keys and
-participates in the body's pipeline dependencies, so the outer step waits for the read's value.
+value. An induction store publishes each decided position. A final read uses its row's completion to
+determine when its value is ready.
 
 Static ranges are complete at the start. Live ranges publish their complete extent as it grows.
 Breakers that publish while consuming announce their complete regions after each consume; breakers
@@ -389,16 +344,13 @@ Four records are authoritative:
   unless that release covers every guard the pipeline acknowledged (`finish_pipeline`): a region
   acknowledged and not released holds cells that never arrived.
 
-The dispatcher keeps no completion per dependency and no region of work waiting for inputs. A
-position that cannot be decided yet waits in its scope ([Waiting for input
-completion](#waiting-for-input-completion)), and the scope queues it again once a push wakes it. A
-loop's rounds queue their rows again as packages of their own.
+Transaction writers retain pending attempts. An induction driver advances its own cursor on input
+notifications. A delayed body input wakes the pipeline that reads it.
 
 A pipeline reading both a live source and another pipeline can receive source arrivals and distinct
 rows contributed by that pipeline. A widened push does not supply another copy of source rows.
 
-Closing rounds are explicit repeated reads. The last value of a nested row does not establish the
-row's end, and an empty row still has completeness to deliver.
+A store can complete an empty row when its body decides the row and its seed is available.
 
 Ordered pipelines claim only while the queue's in-flight map is empty. Acknowledgement records
 consumption and updates its counter before removing the entry and unlocking the next claim.
@@ -407,17 +359,9 @@ an acknowledged package can enter a newly composed graph.
 
 ## Transaction requests and attempts
 
-A writer's request retains the delivered source region while an attempt runs. As for a loop
-scope, request and step handlers bound the recurrence. Both kinds of scope are a `Scope`
-(`scope.rs`). The scope's own pipeline has the handler `Handler::Request`, and its step has
-`Handler::Step`, which names the scope's pipeline. A scope's request and round or attempt state
-sits in a cell of its own, which its request and step handlers advance one at a time: a loop's
-`LoopSchedule`, a writer's `WriterPhase`. Both kinds keep their inner pipelines in a `Body`
-(`loop_scope.rs`): the planned graph, its members and entries, the driver, and where execution
-appends the graph to the run's shared dispatcher (`Execution::attach_body`). The driver, body
-breakers and writer are ordinary pipelines planned by the same dependency and notification rules as
-other pipelines. The main claim loop consumes them; transaction control queues work and never
-claims or consumes a body pipeline itself.
+Each transaction writer's request and step handlers advance its `WriterPhase`. Its `Body` holds
+the planned pipelines, entries and driver. Execution appends them to the shared dispatcher, and
+workers consume their packages as they consume other pipelines' work (`Execution::attach_body`).
 
 The driver samples the committed store and publishes attempt rows. Each row carries its source
 item's position and the sampled frontier. Body pipelines publish the decision, and the writer
@@ -472,111 +416,49 @@ attempt settles, the writer enters `Draining`, closes its inner sources and its 
 continues to release their followers. The step reads every inner pipeline, so it finishes after
 them. The step's finish then finishes the writer's request pipeline exactly once
 (`Scope::finish_step`).
-Run cleanup removes the transaction metadata and its placements, as it does for loop scopes.
+Run cleanup removes the transaction metadata and its placements.
 Transaction control retains no dispatcher handle and constructs no additional producer instances.
 
-## A loop in rounds
+## Induction pipelines
 
-An induction store owns its accumulator, published snapshot and optional run-local body
-(`InductionRun`). The loop's `Scope` owns its request and round state (`LoopSchedule`): an active
-round holds its request, and a loop between rounds can retain the emitted positions it left
-undecided to retry. The request, body and store-step pipelines share the program's dispatcher. The
-run's handlers hold the store cell, and the store holds no handle to its own cell.
+The driver, body breakers and induction store run as pipelines in the same graph.
+The driver subscribes to the source, the store and the seed for each accumulator it reads.
+A nested driver also subscribes to its enclosing parameters. The store subscribes to its seeds
+and the body's decisions. The planner registers the store before walking its inputs so the
+driver's recurrence slot resolves to the same store pipeline.
 
-A request remains unacknowledged until all its positions and any closing round have stepped. Each
-position first runs the body, publishes held output, and then steps the store. The next position
-cannot pass that step. A nested request remains outstanding until its row finishes, so the outer
-step cannot pass an unfinished inner row. Other independent work remains claimable.
+In the root graph, the dispatcher queues one initial poll for the induction driver. Its source
+may already hold positions or be complete and empty without a notification or a planned start
+region. The first read lets the driver emit a position or publish completion for an empty source.
+The dispatcher also polls the induction store. A flat store opens at its seed as soon as the
+seed is available, even while the first body decision waits for input. A seed already available
+at startup may produce no notification.
 
-A loop opens a closing round only while some position in the request remains unreleased
-and the round can advance it. The loop and writer both compute that region by subtracting
-the input release from the request. A request can end without producing a row.
+On a delivery the driver considers the smallest available position beyond its cursor.
+It can emit that position when every earlier path is decided by the source, the previous
+position has been decided by the store, and the inputs for the new position are present.
+The first position in each row takes its carry from the row's seeds. Later positions
+read the store's current values. Missing keys that the source has decided count toward
+the ordered prefix.
 
-Each scope checks its body’s direct chains for runnable work, active packages and finishes.
-Once they drain, it releases the followers if the hold version still matches.
-The step also waits for the body’s upstream dependencies and any nested request.
-A connected group chooses one eligible step at a time. A nested loop publishes through its own scope
-when its request completes. A loop settles its body from its first request until its step
-finishes, between requests too (`LoopSchedule::publishing`).
+For example, A has decided keys 0 and 1, and B has decided through its first key 10.
+The driver can emit (0, 10). When B decides through 20, it can emit (0, 20) after the store
+decides (0, 10). While B is open another key could still extend row 0. Closing B settles
+that suffix and lets the driver enter row 1 while A stays live.
 
-The request and step are ordered dispatcher pipelines. Any admitted worker can claim them directly.
-The loop schedule or writer phase serializes that scope's transitions. A handler releases its store
-before queuing the new body's work.
-
-Any claimant can settle a body and queue its next step. It tries the schedule lock and store, then
-checks the dispatcher queues for the body’s direct chains. A running claim or a runnable body
-package keeps the followers on hold. Both execution paths land a body package's pending output
-and invalidate an earlier follower-release decision before acknowledging that package. A
-closure-only delivery counts even when it queues no downstream row.
-
-Scopes connected by reads, follows, containment or a shared store belong to one settlement group.
-A claimant admits ready requests across the group and lets its runnable body packages drain.
-It then queues one eligible step, starting after the previous winner. This keeps a peer commit
-from advancing the snapshot while a writer is still processing its previous attempt. Each group has
-its own cursor. An unrelated group can publish, queue and run its next step while another group's
-handler is busy.
-A parked request resumes through its scope's intake when input or peer progress wakes it.
-
-The first request initializes the store after its drive has read the source. A flat store can
-publish its seed before then, once the pipelines its loop reads have consumed what they were queued
-(`InductionStoreProducer::initialize_seed_if`). The last feeder checks this during admission.
-A seed updates the carry snapshot. Its first downstream position arrives when a round decides it.
-A scope check retries admission if the feeder found the scope busy. A position package emits only
-the next covered position. A nested row needs a closing round while part of the request remains unreleased, including
-an empty row whose end the body has yet to consume. A repeated request for a fully released
-row has no closing work. A flat delivery that establishes absence or source completion can require a closing
-round without emitting a position.
-
-An ordinary scope drive queues an offered request only once every pipeline its pipeline reads is quiescent
-(`Body::queue_offered`). The push that offers positions also queues packages on the pipelines the
-drive pulls its source through, which a worker may still consume. A request begun before they have
-would find no position and run a closing round over positions the drive emits later.
-
-A parent-fed loop admits only the intersection of its held parent rows and delivered drive
-rows, or the exact region of a previously attempted request that a wake made eligible again.
-Neither path admits a closing round. A wake gives the retry permission to check those same
-positions again. It supplies no new row or completion. At claim time the ordered request
-still waits for the pipelines it follows to drain. If a pushed input remains undecided when
-read, the attempt parks the unresolved positions again.
-
-A scope's pipeline that reads pipelines and no live source closes once those reads have finished
-and the scope has queued what was offered (`Execution::close_on_reads`). Each read's finish counts
-down after its final pushes have landed, and the finish then asks its reading scopes to admit what
-was offered. An admission that misses the last count finds it on a later one (`Body::intake`).
-A scope's pipeline that reads no pipeline and no live source, a loop's or a transaction writer's,
-starts with its whole input and stays open (`Execution::start_whole`). Its scope closes it once no
-position waits, as it closes a live loop's pipeline. Other sources close when they start
-(`Dispatcher::start_source`).
-
-A loop begins its finish only between requests, with no round left undecided
-(`LoopSchedule::BetweenRounds` with no `rerun`) and no position waiting for inputs
-(`Offered::retry`). `InductionStoreProducer::begin_shared_finish` asserts it. A root loop's
-pipeline closes through its scope whether it reads pipelines (`Execution::close_on_reads`), reads
-nothing (`Execution::start_whole`) or reads a live source. In each case the scope closes it only
-while no position waits (`Body::queue_offered`), so the pipeline is still open when a wake queues
-the waiting positions' retry.
-
-A nested loop's pipeline reads pipelines of the loop around it and closes when they finish, in that
-loop's drain, whatever its own positions wait for. A row the nested loop leaves waiting leaves the
-outer round's position undecided, so the outer loop's position waits too, and the outer loop does
-not begin its finish.
-
-The finish of a loop's pipeline closes its body's sources and its step's arrivals. The step reads
-every inner pipeline, so its queue closes after their final pushes have landed. The step's finish
-then publishes the store's final output and completes the loop's pipeline (`Scope::finish_step`).
-Run cleanup clears the loop's run metadata and entry placements on completion, pause, refusal or
-unwinding; it preserves the store's values and releases.
-
-Nested rounds use projections naming full paths. An operator pulled inside a round at a level it
-does not restate is pulled at the nearest level above that it restates, and its answer is cut to
-the round's paths (`TileProducer::get`). See
-[Projections that name a path](design-path-projections.md).
+The store publishes its tile's decided positions and enclosing row completions. A final-value
+reader wakes on a change within its row and reads the value once the store closes that row.
+A driver reads the frontier on each delivery. Once a complete source has supplied its last position, the driver
+can publish complete output and the body can deliver its last decision.
 
 ## One finish per pipeline
 
 A pipeline accepts work until all its input feeds close. A source has one arrival feed; a dependent
 pipeline waits for its dependencies, and a pipeline receiving both also waits for its arrivals to
-close. Closure prevents further reservations.
+close. The induction driver and store can close their queues on complete output to break
+their finish dependency cycle. An enclosing transaction writer keeps its body open across
+attempts. Its induction pipelines can retire once the writer begins draining. Later deliveries
+to a retired queue create no packages. Already accepted packages still drain.
 
 A finish can be claimed once the queue is closed and every reserved package is acknowledged. Exactly
 one claimant moves the pipeline to finishing. The breaker must have released every consumed input
@@ -736,12 +618,9 @@ runs the finish.
 
 ### Bodies on workers
 
-A scope queues a round's packages, and a writer an attempt's, after it releases its store. The scope
-computes the round under the store and answers it as a `RoundWork`, which the handler queues once
-the store guard has dropped (`Scope::begin`, `Scope::step`). A reader that finds the store held is
-answered from the snapshot the store published after its last step (`consume_store`), which is the
-store's state until its next step. A reader of the round's first packages therefore finds the store
-free and pulls the round's state, not the snapshot from before the round.
+A transaction writer prepares an attempt while holding its store. It returns the attempt's
+packages in `RoundWork`. The handler queues them once the store guard has dropped
+(`Scope::begin`, `Scope::step`), so a reader can pull the new store snapshot.
 
 Each body claim lands its output and re-holds its own followers before acknowledging its
 package. The coordinator and the workers use the same ownership rule. The scope reads the
@@ -749,7 +628,7 @@ hold version before checking the body queues. If another claim re-holds the body
 check, the version changes and the release fails (`Dispatcher::release_followers_if`).
 A follower can claim queued work once its hold is open and every upstream package it follows
 has acknowledged. If an upstream queue has closed, its finish must also have delivered its
-last notifications. Open queues can receive more work in a later round. The hold version
+last notifications. Open queues can receive more work in a later attempt. The hold version
 records a concurrent body claim even when that claim produced no rows. The dispatcher
 therefore needs no copy of the regions the store has already released.
 
@@ -757,14 +636,13 @@ therefore needs no copy of the regions the store has already released.
 
 A live run replays retained output before starting workers and polling sources.
 The run offers one initial readiness check for each scope group after starting its
-sources. This covers a flat loop that can open its seed before receiving a position.
+sources.
 
 The plan records which groups depend on each pipeline, including transitive reads, follows,
 nested bodies and writers sharing a store. Completing a package or finish, or a live source
-delivering new input or closing, wakes the affected groups. For an independent loop the caller
-checks readiness directly and queues the ordinary step package when its body has drained.
-One caller owns the check. A concurrent wake records one recheck for that owner before it
-returns. Writers and connected scopes still take turns through dispatcher visits.
+delivering new input or closing, wakes the affected transaction groups. Dispatcher visits check
+whether a writer can start or settle an attempt. A concurrent wake records a recheck for the
+worker performing that visit.
 
 A check that finds a store borrowed registers its wake under the same lock that protects
 deferred releases. It tries the borrow again under that lock to cover an unlock during

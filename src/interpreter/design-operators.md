@@ -43,9 +43,10 @@ without ingesting arrivals. The output is the identity over record keys.
 The dispatcher polls every physical source in a live range's extent once per pass. The extent's
 decided region is the conjunction of record fields or the tagged regions of a union. Each range
 announces its new region through its consumer; the receiving pipeline subtracts its input release.
-The iterator introduces no breaker or pipeline. A loop receives compound arrivals as rounds only
-when all dimensions after the first are static and the first yields an ordered prefix. Other
-compound loop sources are read whole once their sources close.
+The iterator introduces no breaker or pipeline. When a product changes, an induction driver
+can emit the next delivered key once the source has decided all earlier keys in lexicographic
+order. A live trailing dimension can extend the current row. Closing that dimension allows
+the driver to move to later rows.
 
 The retained tiles include each field's decided predicate, including keys that hold no value.
 Each output projection is cut from the product of the retained keys, with the accumulated output
@@ -995,8 +996,9 @@ In debug builds, `TileProducer::get` compares consecutive outputs through
 Each check reads a level's statement through
 [Keys that follow the level beneath](#keys-that-follow-the-level-beneath).
 
-A violation panics with the producer tree. Store checks cover both semantic reads at decided
-positions and the component collections: seeds, frontiers, changelogs and decided positions.
+A violation panics with the producer tree. The diagnostic ends a branch at a producer whose
+lock is unavailable. Store checks cover both semantic reads at decided positions and the
+component collections: seeds, frontiers, changelogs and decided positions.
 Frontiers must not move backward. Store release guards name sequencing positions.
 
 For output assembled from multiple inputs, completeness requires all contributing inputs to
@@ -1042,7 +1044,7 @@ is detected per thread: `notify_shared` marks a `SharedConsumer` as being notifi
 thread, and a notification that reaches a marked consumer calls `Landing::reentered` instead of
 notifying it.
 
-Direct reads schedule no continuation. Dispatcher packages and loop rounds advance execution.
+Direct reads schedule no continuation. Dispatcher packages advance execution.
 `release` declares which values a reader no longer needs; it does not announce new input.
 
 A store also announces the keys whose writers have all finished. Final-read routes declare the
@@ -1232,11 +1234,12 @@ stays until the consumer releases the output, which is all or nothing.
 
 A transaction store (`CommitProducer`, `commit_operator.rs`) is the breaker of one pipeline per
 writer (`Breaker::inputs`): a writer's cycle, the store, the writer and its drive, is the pipeline
-of the writer's input. Operators inside that pipeline read their inputs during its execution. An induction store
-(`InductionStoreProducer`) owns both accumulator state and optional per-run control. Its request and
-ordered step pipelines target that same producer. The loop runs in rounds
-([A loop in rounds](design-dispatcher.md#a-loop-in-rounds)), and its store steps once per round. A nested request covers
-one row of its store per enclosing round. A cyclic `FanOut` holds its store in a cell of its own (`Inner::Store`,
+of the writer's input. Operators inside that pipeline read their inputs during its execution. An induction store consumes body decisions in its own pipeline. The driver
+takes a seed directly for its first carry and subscribes to store progress for subsequent carries.
+The store owns the accumulator state and remembers the frontier in each row.
+[Induction pipelines](design-dispatcher.md#induction-pipelines) describes admission in source order.
+
+A cyclic `FanOut` holds its store in a cell of its own (`Inner::Store`,
 `tile_operators/fanout.rs`) and hands the store a `Cycle` when it subscribes it
 (`TileProducer::enter_cycle`). The call that steps the store holds the store's cell, so the
 recurrence's pull of the store finds the cell borrowed and is answered from the snapshot the store
@@ -1247,33 +1250,26 @@ including a direct dispatcher operation or a borrow mapped to concrete induction
 borrows defer settlement until the last read borrow ends. Settlement drains releases queued by
 release callbacks before returning.
 
-A store's input is what a morsel names: an induction store's body, its decision stream, whose
-positions are the loop's, and a transaction store's input 𝑘, writer 𝑘's source, whose positions are
-its items. `consume_impl` steps the store until the input has released the morsel. Before each step
-the store has the operators inside its cycle read again (`read_cycle_again`, `commit_operator.rs`):
-every producer in its chain on a path to a recurrence slot of its fan-out reads that input again at
-its next pull (`TileProducer::read_again`, through `read_again_toward`). A drive reads its source
-again where that input is on such a path. Reads through the recurrence answer the published
-snapshot. After the step the store publishes its snapshot (`Cycle::publish`). A store is queued a
-morsel only for positions its input can release, so a step that changes neither the store nor its
-input's release panics, and so does a store not terminal at its finish. A transaction's deny
-validates its read set and commits an empty write set.
+An induction store reads the body and its seeds whenever either changes. It applies the
+body's whole decisions in order, then publishes its snapshot. A decision waiting for its
+row's seed stays in the body until a seed delivery wakes the store.
 
-An induction store with no rows above it holds the positions it has run and decided, its decided
-region (`Tile::to_guard`), and everything once it is terminal, so its loop's scope pushes them at
-each finish and a feed read from the store streams. A store that resumed its predecessor's run holds
-none of the positions through `resumed_after`, which its consumers took from the predecessor. A
-nested store publishes completed enclosing rows. A store over concatenation's tagged positions
-publishes only once terminal (`pushes_complete_positions`). A transaction store
+A transaction writer's input positions name items of its source. Its request schedules
+the attempts that read the store and submit decisions. A deny validates its read set and
+commits an empty write set.
+
+An induction store publishes the exact position prefix of each row and the enclosing rows its
+body has completed (`Tile::induction_completion`). On resume the store inherits the release
+through its predecessor's last position. A transaction store
 holds the commit ticks it has decided, through its watermark (`store_frontier`), and everything once
 it is terminal, and it pushes the ticks each consume decides (`pushes_while_consuming` answers
-`true`). A store pushes to its reader slots and not its recurrence slots (`FanOutInput::push`).
+`true`). Store publications reach each subscribed reader through its fan-out.
 `StoreValueStream`, a reader of a transaction store's changelog, keeps the store's keys and cuts its
 answer to the ticks a pull names, so a feed inside a transaction takes the ticks as they are
 decided. `StoreDenseRead` answers every decided position its reader has not released. A store's
 `final_guard` names the store's publishable output. A release of a store with no rows above it names the positions a reader
 reads no more and removes nothing from the store tile; a nested store's offer cuts the rows its
-readers released ([A loop in rounds](design-dispatcher.md#a-loop-in-rounds)). A consuming store answers a pull from its
+readers released ([Induction pipelines](design-dispatcher.md#induction-pipelines)). A consuming store answers a pull from its
 snapshot. Its first consume opens it, and a pull before that answers the unopened store, which
 states nothing final. It steps only at its pipeline's consumes, or its scope's. A transaction
 store's writers decide only against a tile it published.
@@ -1287,9 +1283,8 @@ decision is stepped, at every level above its positions: the release through the
 the row's positions only, not its paths past the last of them. A consuming store wakes no reader
 outside its cycle: its readers there take the rows it closes from its pushes, and the planner
 refuses a store read inside the cycle of a store that steps itself (`Planner::beneath_cycle`). An
-induction store's seed sits behind an entry placed in the pipeline of the loop's scope, which takes
-no push of it, since the store reads it by pull at a step, and records what the seed has decided. A
-transaction store reads its seeds as its input 0 instead (below). A drive with no
+induction store and driver subscribe to the same seed through separate slots. Either pipeline can
+read its seed when its input changes. A transaction store reads its seeds as input 0. A drive with no
 rows above it states complete every position below its next one that its source calls complete along
 with every position before, so a position it reads past, one the source filtered out or holds
 nothing at, is stated as one it emitted. This progress is a region over the source extent,
@@ -1313,8 +1308,7 @@ opens the store. A store opens before it steps, so each writer's pipeline reads 
 sibling, and takes no package before input 0's has finished
 ([Waiting for input completion](design-dispatcher.md#waiting-for-input-completion)). A store's
 decided push that reaches its own
-pipelines around its recurrence is no read and records nothing. An induction store runs in a loop's
-scope instead ([A loop in rounds](design-dispatcher.md#a-loop-in-rounds)). A reader of a store reads every pipeline of
+pipelines around its recurrence is no read and records nothing. An induction store has a single pipeline ([Induction pipelines](design-dispatcher.md#induction-pipelines)). A reader of a store reads every pipeline of
 it, so its queue closes once the last of them has finished. The pipelines of
 one store share one record of what the store has pushed (`Dispatcher::share_pushes`), so no tick is
 pushed twice, and `plan_edges` plans their edges into one reader as one. A transaction key can
@@ -1325,8 +1319,7 @@ widens the region to its whole value.
 
 The planner refuses:
 
-- outside a loop's scope, a nested transaction store, one per enclosing row, whose frontier a flat
-  morsel does not name;
+- a nested transaction store whose frontier is per enclosing row;
 - a store inside the cycle of a store that steps itself, which no round reaches.
 
 The source positions of different transaction writers need no common ordering.
@@ -2747,6 +2740,6 @@ deferred releases, per-worker producer graphs, read contexts, or worker-local ag
 
 Control producers implement their native methods directly. Their mutexes hold plain mutable
 data, without another producer implementation or a second `ProducerBase`. Immutable
-configuration stays on the producer; loop and transaction scopes stay on the canonical store.
+configuration stays on the producer. A transaction store holds the state of its writers.
 Helpers borrow the already locked data rather than reacquiring its mutex. Completion pushes
 happen after the data lock is dropped.
