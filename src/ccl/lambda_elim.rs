@@ -494,6 +494,10 @@ fn compose_dependent_generator(expr: &mut Expr, scope: &Scope) -> bool {
         TypedExprNode::Lambda { .. } => !is_free(binder, element),
         _ => matches!(source.ty, Type::Fun { .. }),
     };
+    let projects_partial_payload = match &element.node {
+        TypedExprNode::Lambda { body, .. } => projects_a_payload(body),
+        _ => projects_a_payload(element),
+    };
     // A generator whose own type spells a value of `𝑆` as `k ▷ 𝑆` keeps that spelling after the
     // composition, while the values then arrive as the composition's output, and an invariant
     // domain refuses the two spellings of one collection. A generator over a dependent source
@@ -504,6 +508,15 @@ fn compose_dependent_generator(expr: &mut Expr, scope: &Scope) -> bool {
         || reads_a_local
         || !rebindable
         || type_holds_the_indexed_source(&expr.ty, &param.name, source)
+        // A filter can be the element's only read of an enclosing row. Keep the
+        // generator paired so its domain is narrowed under that row during abstraction.
+        || scope.local.iter().any(|name| {
+            builds_domain_reading(name, element) && !is_free_in_value(name, element)
+        })
+        // A partial branch result must stay under its group key during abstraction.
+        // Pulling the element into a separate stage can leave its group type free
+        // in the map built to carry the branch restriction.
+        || projects_partial_payload
         || holds_a_correlated_dependent_generator(element, &scope.local)
     {
         return false;
