@@ -2131,7 +2131,7 @@ fn released_over_keys(
 /// Compact `answer`, an input's answer, and return the guard naming the rows it dropped
 /// ([`Tile::deleted_keys_guard`]), or `None` when it dropped none.
 ///
-/// A dropped row needs no release of its own. Every deleted row is stated complete or withheld
+/// To compact before building a release, each dropped row must be stated complete or withheld
 /// (`src/interpreter/design-operators.md`, "A deleted row is stated complete or withheld").
 /// `released` is the input's withheld region ([`TileProducer::withheld_guard`]) in the answer's
 /// coordinates. A consumer releases the rows the output states complete ([`Tile::to_guard`]), and
@@ -2169,6 +2169,12 @@ pub(crate) fn compact_answer(
 /// Created by [`TileOperator::subscribe`], a producer services `get` queries
 /// and accepts `release` notifications from its consumer.
 pub trait TileProducer: Send + Sync {
+    /// Keep predicate-rejected keys in answers for a consumer that builds its release before
+    /// compacting. A forwarding operator opts in only when its input supports this handoff.
+    fn preserve_rejected_keys(&mut self) -> bool {
+        false
+    }
+
     /// The entry before `input`, where an enclosing breaker's planner can receive that input's
     /// pushes in its own keys. Unplaced inputs remain read by pull.
     fn input_entry(&self, _input: &str) -> Option<crate::interpreter::dispatcher::Placement> {

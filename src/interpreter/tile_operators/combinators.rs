@@ -1133,7 +1133,7 @@ impl<S> FilterPredicate<S> {
 
     /// Keep a key aligned with its predicate operands as fields arrive independently.
     /// Missing operands leave the input's completion statement in force.
-    fn filter_keys(&self, collection: &mut Tile) {
+    fn filter_keys(&self, collection: &mut Tile, preserve_rejections: bool) {
         let Tile::DataFunction {
             domain, codomain, ..
         } = collection
@@ -1166,7 +1166,18 @@ impl<S> FilterPredicate<S> {
             }
         }
         let mask = self.mask(collection.deepest_values());
-        collection.retain_keys(&mask);
+        if preserve_rejections {
+            let Tile::DataFunction { deleted, .. } = collection else {
+                unreachable!()
+            };
+            deleted.extend(
+                mask.iter()
+                    .enumerate()
+                    .filter_map(|(i, pass)| (!pass).then_some(i)),
+            );
+        } else {
+            collection.retain_keys(&mask);
+        }
     }
 
     /// One answer per row of `column`, the input's values beneath the masked level. Panics on
@@ -1300,6 +1311,7 @@ impl TileOperator for Filter {
                     cx,
                 );
                 return forwarding_subscription(FilterProducer {
+                    preserve_rejections: false,
                     base: ProducerBase::new(
                         FilterProducer::alloc_id(),
                         self.tiling(),
@@ -1332,6 +1344,7 @@ impl TileOperator for Filter {
         let input_producer = side(0, &self.input, cx);
         let predicate_producer = side(1, predicate, cx);
         forwarding_subscription(FilterProducer {
+            preserve_rejections: false,
             base: ProducerBase::new(FilterProducer::alloc_id(), self.tiling(), self.clone(), cx),
             input: input_producer,
             predicate: FilterPredicate::Stream(predicate_producer),
@@ -1345,6 +1358,7 @@ impl TileOperator for Filter {
 }
 
 struct FilterProducer {
+    preserve_rejections: bool,
     base: ProducerBase,
     input: Box<dyn TileProducer>,
     predicate: FilterPredicate<Box<dyn TileProducer>>,
@@ -1353,6 +1367,11 @@ struct FilterProducer {
 
 impl TileProducer for FilterProducer {
     impl_producer_base!();
+
+    fn preserve_rejected_keys(&mut self) -> bool {
+        self.preserve_rejections = !matches!(self.predicate, FilterPredicate::Stream(_));
+        self.preserve_rejections
+    }
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("input", &*self.input);
@@ -1469,7 +1488,7 @@ impl FilterProducer {
     ) -> Tile {
         let mut input = self.input.get(projection.guard(self.input.tiling()));
         compact_answer(&mut input, || self.input.withheld_guard());
-        predicate.filter_keys(input.values_at_mut(self.level));
+        predicate.filter_keys(input.values_at_mut(self.level), self.preserve_rejections);
         input
     }
 
@@ -2687,6 +2706,7 @@ mod tests {
     fn filter_by(predicate: TestTileProducer, input: Tile, levels: usize) -> Tile {
         let tiling = uint_tiling(levels);
         let mut filter = FilterProducer {
+            preserve_rejections: false,
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
             input: Box::new(TestTileProducer::new(input, tiling.clone())),
             predicate: FilterPredicate::Stream(Box::new(predicate)),
@@ -2876,6 +2896,7 @@ mod tests {
             bool_to_bool(),
         ));
         let mut filter = FilterProducer {
+            preserve_rejections: false,
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
             input: Box::new(TestTileProducer::new(input, tiling.clone())),
             predicate: FilterPredicate::Stream(keep_false.subscribe(
@@ -4599,6 +4620,7 @@ mod filter_projection_tests {
         let (predicate, predicate_pulled, _) = ProjectionSpy::new(answers, pred_tiling);
         (
             FilterProducer {
+                preserve_rejections: false,
                 base: ProducerBase::unowned(FilterProducer::alloc_id(), &in_tiling),
                 input: Box::new(input),
                 predicate: FilterPredicate::Stream(Box::new(predicate)),
@@ -4622,6 +4644,7 @@ mod filter_projection_tests {
         let tiling = Tiling::data_function(keys.clone(), Tiling::data_function(keys, row));
         let (input, _, released) = ProjectionSpy::new(tiling.empty_tile(), tiling.clone());
         let filter = FilterProducer {
+            preserve_rejections: false,
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
             input: Box::new(input),
             predicate: FilterPredicate::Column(vec!["ok".into()]),
@@ -4710,6 +4733,7 @@ mod filter_projection_tests {
             );
             let (input, next) = ScriptedProducer::new(waiting, tiling.clone());
             let mut filter = FilterProducer {
+                preserve_rejections: false,
                 base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
                 input: Box::new(input),
                 predicate,
@@ -4771,6 +4795,7 @@ mod filter_projection_tests {
             [0].into_iter().collect(),
         );
         let mut filter = FilterProducer {
+            preserve_rejections: false,
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
             input: Box::new(TestTileProducer::new(input, tiling.clone())),
             predicate: FilterPredicate::Program(program),
@@ -4924,6 +4949,7 @@ mod filter_projection_tests {
             pred_tiling,
         );
         let mut filter = FilterProducer {
+            preserve_rejections: false,
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &in_tiling),
             input: Box::new(input),
             predicate: FilterPredicate::Stream(Box::new(predicate)),
@@ -5019,6 +5045,7 @@ mod filter_projection_tests {
             two_level_tiling(BaseType::Bool),
         );
         FilterProducer {
+            preserve_rejections: false,
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
             input: Box::new(input),
             predicate: FilterPredicate::Stream(Box::new(predicate)),
@@ -5069,6 +5096,7 @@ mod filter_projection_tests {
                 level(level(level(Tiling::cells(Extent::Base(BaseType::Bool))))),
             );
             Box::new(FilterProducer {
+                preserve_rejections: false,
                 base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
                 input: Box::new(input),
                 predicate: FilterPredicate::Stream(Box::new(predicate)),
@@ -5100,6 +5128,7 @@ mod filter_projection_tests {
             Tiling::cells(Extent::Base(BaseType::Bool)),
         );
         let by_function = FilterProducer {
+            preserve_rejections: false,
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
             input: Box::new(input),
             predicate: FilterPredicate::Stream(Box::new(predicate)),

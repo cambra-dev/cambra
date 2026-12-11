@@ -177,24 +177,35 @@ impl SinkBreaker {
     /// The breaker of the sink that hands what it pulls of `producer`, which `subscribe` has
     /// filled, to `sink`, one answer per package.
     pub(crate) fn new(producer: ProducerSlot, sink: impl Into<SinkOutput>) -> Self {
-        Self {
-            producer,
-            sink: sink.into(),
-            hands: Mutex::new(Hands::EachPackage),
-        }
+        Self::with_hands(producer, sink.into(), Hands::EachPackage)
     }
 
-    /// The breaker of a `main` output, which hands what it pulls of `producer` to `sink` once, at
-    /// its finish ([`Hands::Main`]).
+    /// The breaker of a `main` output, whose driver reads the live rows.
     pub(crate) fn main(producer: ProducerSlot, sink: impl Into<SinkOutput>) -> Self {
-        Self {
+        Self::with_hands(
             producer,
-            sink: sink.into(),
-            hands: Mutex::new(Hands::Main {
+            sink.into(),
+            Hands::Main {
                 each_package: false,
                 answer: None,
                 handed_terminal: false,
-            }),
+            },
+        )
+    }
+
+    fn with_hands(producer: ProducerSlot, sink: SinkOutput, hands: Hands) -> Self {
+        if !sink.target.consumes_whole_rows()
+            && let Some(root) = producer
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+        {
+            root.preserve_rejected_keys();
+        }
+        Self {
+            producer,
+            sink,
+            hands: Mutex::new(hands),
         }
     }
 
@@ -438,6 +449,111 @@ mod tests {
                 .expect("no hand-off panics")
                 .push(tile.clone());
         }
+    }
+
+    #[rstest::rstest]
+    #[case::column_has_not_arrived(false)]
+    #[case::sibling_has_its_payload(true)]
+    fn sink_releases_a_filtered_key_whose_selected_field_has_not_arrived(
+        #[case] sibling_ready: bool,
+    ) {
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpyOp;
+        let uint = Extent::Base(BaseType::UInt);
+        let fields = Tiling::Record(
+            [
+                ("keep".into(), Tiling::cells(Extent::Base(BaseType::Bool))),
+                ("payload".into(), Tiling::cells(Extent::Base(BaseType::Int))),
+            ]
+            .into(),
+        );
+        let tiling = Tiling::data_function(uint.clone(), Tiling::data_function(uint, fields));
+        // Key 7 occurs in two groups. Only its occurrence in group 1 was rejected.
+        let payload = if sibling_ready { vec![42] } else { vec![] };
+        let rows = Tile::Record {
+            fields: [
+                (
+                    "keep".into(),
+                    Tile::Scalar(ColumnValue::Bools(vec![false, true])),
+                ),
+                ("payload".into(), Tile::from_ints(payload.clone())),
+            ]
+            .into(),
+            absent: if sibling_ready {
+                [("payload".into(), [0].into_iter().collect())].into()
+            } else {
+                Default::default()
+            },
+        };
+        let members = Tile::grouped(
+            vec![0, 1],
+            Tile::from_uints(vec![7, 7]),
+            Box::new(rows),
+            Predicate::False,
+            Default::default(),
+        );
+        let input = Tile::data_function(
+            Tile::from_uints(vec![1, 2]),
+            Box::new(members),
+            Predicate::False,
+            Default::default(),
+        );
+        let (source, _, releases) = ProjectionSpyOp::new(input, tiling);
+        let filter = Filter::over_column(Arc::new(source), vec!["keep".into()], CurryLevel::new(1));
+        let selected = Arc::new(SelectField::new(Arc::new(filter), "payload"));
+        let all = selected.tiling().universal_guard();
+        let subscribe = || {
+            selected
+                .clone()
+                .subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new())
+        };
+        let slot: ProducerSlot = Arc::new(RwLock::new(Some(subscribe())));
+        let sink = Arc::new(Recording::default());
+        let breaker = SinkBreaker::new(slot.clone(), sink.clone());
+        let answer = slot
+            .write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .read_in_pipeline(all.clone());
+        let Tile::DataFunction {
+            deleted,
+            domain_predicate,
+            ..
+        } = answer.values_at(CurryLevel::new(1))
+        else {
+            unreachable!()
+        };
+        assert_eq!(deleted.iter().collect::<Vec<_>>(), [0]);
+        assert!(domain_predicate.is_false());
+        assert!(answer.level_statement().is_false());
+        let groups = if sibling_ready { vec![1, 2] } else { vec![1] };
+        let expected = CurryLevel::new(1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(
+            Predicate::qualified(
+                Predicate::from_column_value(&Tile::from_uints(groups)),
+                Predicate::point(Value::UInt(7)),
+            ),
+        )));
+        let guard = answer.to_guard();
+        assert!(
+            guard.subsumes(&expected) && expected.subsumes(&guard),
+            "{guard:?} vs {expected:?}"
+        );
+        breaker.consume_in_pipeline(InputId::ONLY, all.clone());
+        assert_eq!(
+            releases.read().unwrap().as_slice(),
+            std::slice::from_ref(&guard)
+        );
+        let delivered = sink.0.lock().unwrap();
+        assert_eq!(
+            delivered[0].row_paths_at(2),
+            [vec![Value::UInt(2), Value::UInt(7)]]
+        );
+        assert_eq!(*delivered[0].deepest_values(), Tile::from_ints(payload));
+        assert!(!delivered[0].holds_deleted_rows());
+        let mut fresh = subscribe();
+        assert!(fresh.preserve_rejected_keys());
+        fresh.release(guard.clone());
+        assert_eq!(*releases.read().unwrap(), [guard.clone(), guard]);
     }
 
     /// A `main` output over the scripted producer, its sink, and the producer's script: key 0

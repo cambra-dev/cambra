@@ -1440,10 +1440,7 @@ impl Tile {
 
     /// Mark the keys `mask` does **not** name deleted, and state them complete in
     /// `domain_predicate`: a rejected key holds no element, now or in a later answer, so it is
-    /// absent. This and [`remove_guarded`](Self::remove_guarded) are the only operations that
-    /// originate a deleted key in an answer; every other operator carries a deleted key with its
-    /// statement or withheld region (`src/interpreter/design-operators.md`, "A deleted row is
-    /// stated complete or withheld").
+    /// absent. The statement covers the rejection when a reader compacts before release.
     ///
     /// Physical arrays are untouched, so `to_guard` still reports every key that was ever
     /// present. [`compact`](Self::compact) drops the keys.
@@ -1735,10 +1732,8 @@ impl Tile {
     /// For DataFunction: `Domain` over the keys whose groups are whole, plus
     /// `Codomain(...)` over what the values hold under the keys that are not.
     ///
-    /// Important note around logical deletes: we don't release eagerly when logically
-    /// deleting keys via `deleted`, so `to_guard` includes logically-deleted keys when
-    /// constructing the guards. Doing it this way significantly reduces the fragmentation of
-    /// the obsolete guards, which lets them use smaller representations.
+    /// A logically deleted key is releasable whole, even while its payload is missing.
+    /// Including it here lets the consumer release it together with the rest of the answer.
     pub fn to_guard(&self) -> TileGuard {
         #[cfg(test)]
         memo::check_cache_snapshot(self);
@@ -1797,7 +1792,10 @@ impl Tile {
             // a `Codomain` guard reads. A collection in a record's field is a level under the
             // key like any other ([`Tile::holds_a_level`]).
             Tile::DataFunction {
-                domain, codomain, ..
+                domain,
+                codomain,
+                deleted,
+                ..
             } => {
                 let complete = self.level_statement();
                 let domain_predicate = &complete;
@@ -1831,6 +1829,16 @@ impl Tile {
                         held.union(domain_predicate),
                     ));
                 }
+                // A deleted key is releasable even if its value is missing. In the
+                // dense-column path above, the held-key region already includes it.
+                let complete = if deleted.is_empty() {
+                    complete
+                } else {
+                    complete.union(&Predicate::from_column_value(
+                        &domain.select_indices(deleted.iter(), deleted.len()),
+                    ))
+                };
+                let domain_predicate = &complete;
                 if !codomain.holds_a_level() || codomain.has_record_state() {
                     return TileGuard::flatten_or(vec![
                         codomain.stated_by_path(1),
@@ -2958,6 +2966,7 @@ impl Tile {
                 domain,
                 codomain,
                 domain_predicate,
+                deleted,
                 ..
             } => {
                 if codomain.whole_at_every_key(domain.len()) {
@@ -2968,7 +2977,9 @@ impl Tile {
                 }
                 let key_paths = self.key_paths(row_paths);
                 let complete = (0..key_paths.len())
-                    .map(|key| domain_predicate.contains_path(&key_paths[key]))
+                    .map(|key| {
+                        deleted.contains(key) || domain_predicate.contains_path(&key_paths[key])
+                    })
                     .collect::<Vec<bool>>();
                 let complete_keys = key_paths
                     .iter()
@@ -3221,6 +3232,7 @@ impl Tile {
             domain,
             codomain,
             domain_predicate,
+            deleted,
             ..
         } = self
         else {
@@ -3294,9 +3306,11 @@ impl Tile {
                 above: Vec::new(),
             });
         }
-        // A last key the statement calls whole is released by its own key: the prefix of its
-        // group would name less than the statement makes releasable.
-        let mut held = if !codomain.holds_a_level() || statement.contains(&last_key) {
+        // A whole or deleted last key is releasable by its own key, including its whole group.
+        let mut held = if !codomain.holds_a_level()
+            || deleted.contains(last_index)
+            || statement.contains(&last_key)
+        {
             HeldPrefix::Staircase {
                 path: vec![last_key],
                 above: Vec::new(),
@@ -7626,6 +7640,21 @@ mod tests {
                 "the guard of {statement:?} names {named:?}, not {expected:?}"
             );
         }
+    }
+
+    #[test]
+    fn to_guard_releases_a_deleted_outer_key_with_no_payload() {
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![1, 2]),
+            Box::new(Tile::from_ints(vec![])),
+            Predicate::False,
+            [0].into_iter().collect(),
+        );
+        assert_eq!(
+            tile.to_guard(),
+            TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(1))))
+        );
+        assert!(tile.level_statement().is_false());
     }
 
     /// A single open group holds a prefix of itself, and the guard names it as the path to
