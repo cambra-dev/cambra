@@ -803,8 +803,13 @@ the strength that pairs it with the enclosing row. Group-by recognition then pla
 inside the resulting producer. Correlated pairing applies the same rule to a strength it creates.
 If the body factors as `𝑏(𝑥, 𝑣) = ℎ(𝑥, 𝑞(𝑣))`, planning maps
 `𝑞` over the values of `𝐹(𝑥)` under their original keys and maps `ℎ` over the new pairs.
-For a constant collection it composes the collection with `𝑞` inside the existing `const`.
-The broadcast still reads its constant only when a live enclosing row demands it.
+For `sum([x + 1 for x in g]) + y`, `𝑞` maps the increment over the group and sums it,
+and `ℎ` adds the resulting scalar to the enclosing value. A constant collection can share
+this computation across enclosing rows when at least one row is guaranteed. Planning
+recognizes an unfiltered, nonempty index range at the program root, optionally followed by
+a literal list. Otherwise it maps the compound computation over the groups of each live
+row before strength. This preserves empty outer iterations even when element arithmetic
+can fail. Direct aggregate reads keep their existing placement inside a constant source.
 
 By planning, transaction and mutation lowering have encoded ordered reads and writes in the
 dataflow, and channelization has routed feeds ([Discharging capabilities](type-inference.md#discharging-capabilities)).
@@ -818,8 +823,10 @@ its dependency on the writer. Independent folds may run in either order.
 ```
 
 `aggregate_pushdown` reads the head of compositions and the arms of eager zips. Every read
-starting with `.1` must directly apply an aggregate with a bounded scalar result and an
-identity on empty input. Each distinct aggregate is computed once. Operations following
+starting with `.1` must reach an aggregate with a bounded scalar result and an identity on
+empty input. The prefix can compose group-local projections, scalar primitives, eager zips,
+maps and filters. Identical typed prefixes share a result. Different element maps or filter
+predicates give distinct results even when they end in the same fold. Operations following
 the aggregate stay in the mapped body. A plain field read, a conditional read, or a
 narrowing in the body keeps the original plan.
 Each collection keeps its key binder and function kind. The strength builtin's input and

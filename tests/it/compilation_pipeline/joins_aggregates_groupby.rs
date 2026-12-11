@@ -2348,6 +2348,72 @@ fn a_filtered_generator_reading_a_constant(
     "▷ map ≫ sum) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map",
     1
 )]
+#[case::map_the_group_before_its_sum(
+    "[[sum([x + 1 for x in g]) + y for g in GROUPS] for y in [10, 20]]",
+    "[(): [[12, 17, 21, 17], [22, 27, 31, 27]]]",
+    "add) ▷ map ≫ sum) ▷ const ▷ strength_over",
+    1
+)]
+#[case::a_direct_fold_and_a_mapped_fold_keep_their_own_values(
+    "[[(sum([x + 1 for x in g]) + y) - sum(g) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[11, 12, 12, 11], [21, 22, 22, 21]]]",
+    "add) ▷ map ≫ sum, sum) ▷ zip) ▷ const ▷ strength_over",
+    1
+)]
+#[case::distinct_maps_feeding_the_same_fold(
+    "[[(sum([x + 1 for x in g]) + y) - sum([x * 2 for x in g]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[10, 7, 3, 5], [20, 17, 13, 15]]]",
+    "mul) ▷ map ≫ sum) ▷ zip) ▷ const ▷ strength_over",
+    1
+)]
+#[case::a_group_filter_before_the_map_and_fold(
+    "[[sum([x + 1 for x in g if x > 2]) + y for g in GROUPS] for y in [10, 20]]",
+    "[(): [[10, 14, 21, 17], [20, 24, 31, 27]]]",
+    "add) ▷ map ≫ sum) ▷ const ▷ strength_over",
+    1
+)]
+#[case::same_map_and_fold_shared_in_two_arms(
+    "[[(sum([x + 1 for x in g]) + y) - sum([x + 1 for x in g]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[10, 10, 10, 10], [20, 20, 20, 20]]]",
+    "add) ▷ map ≫ sum) ▷ const ▷ strength_over",
+    1
+)]
+#[case::different_group_filters_keep_distinct_sums(
+    "[[(sum([x + 1 for x in g if x > 2]) + y) - sum([x + 1 for x in g if x > 4]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[10, 14, 15, 10], [20, 24, 25, 20]]]",
+    "sum) ▷ zip) ▷ const ▷ strength_over",
+    1
+)]
+#[case::empty_outer_rows_do_not_demand_the_group_map(
+    "[[sum([x + 9223372036854775807 for x in g]) + y for g in GROUPS] for y in [1, 2] if y < 0]",
+    "[(): []]",
+    "add) ▷ map ≫ sum) ▷ map) ▷ strength_over",
+    1
+)]
+#[case::an_empty_outer_iteration_skips_integer_division(
+    "[[sum([x // (x - 1) for x in g]) + y for g in GROUPS] for y in [1, 2] if y < 0]",
+    "[(): []]",
+    "floor_div) ▷ map ≫ sum) ▷ map) ▷ strength_over",
+    1
+)]
+#[case::filtered_outer_rows_get_the_mapped_group_sums(
+    "[[sum([x + 1 for x in g]) + y for g in GROUPS] for y in [10, 20] if y > 10]",
+    "[(): [1: [22, 27, 31, 27]]]",
+    "add) ▷ map ≫ sum) ▷ map) ▷ strength_over",
+    1
+)]
+#[case::a_conditional_mapped_fold_keeps_its_guard(
+    "[[sum([x + 1 for x in g]) + y if y > 0 else 0 for g in GROUPS] for y in [0, 1]]",
+    "[(): [[0, 0, 0, 0], [3, 8, 12, 8]]]",
+    "▷ map) ▷ const ▷ strength_over",
+    1
+)]
+#[case::a_row_dependent_inner_filter_keeps_the_fold_with_its_row(
+    "[[sum([x + 1 for x in g if x > y]) + y for g in GROUPS] for y in [2, 4]]",
+    "[(): [[2, 6, 13, 9], [4, 4, 10, 11]]]",
+    "▷ map) ▷ const ▷ strength_over",
+    1
+)]
 #[case::two_scalar_reads_of_the_group(
     "[[(sum(g) + y) - max(g) for g in GROUPS] for y in [10, 20]]",
     "[(): [[10, 12, 14, 10], [20, 22, 24, 20]]]",
