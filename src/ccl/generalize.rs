@@ -2027,7 +2027,7 @@ mod tests {
             value = Expr::cast(value, target).with_ty(result);
         }
         let held = Expr::lambda("g", crate::ccl::Occurrence::mint(), source_ty, value);
-        crate::ccl::infer::check(&held).unwrap();
+        crate::ccl::infer::check_against_std(&held).unwrap();
         let mut ty = Type::FamilyApp(crate::ccl::ty::FamilyApp::new(
             crate::ccl::ty::TypeParam::generalized_family("F".to_owned(), None, 1),
             vec![Rc::new(held)],
@@ -2058,7 +2058,7 @@ mod tests {
         assert_eq!(param.ty.domain().unwrap(), d);
         assert_eq!(target.domain().unwrap().refinements().len(), 1);
         assert_eq!(body.ty.domain().unwrap().refinements().len(), filters);
-        crate::ccl::infer::check(held).unwrap();
+        crate::ccl::infer::check_against_std(held).unwrap();
     }
 
     #[test]

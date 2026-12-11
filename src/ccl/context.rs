@@ -26,7 +26,7 @@ use crate::{
         Expr, Home, Name, Type, TypedExprNode, anf, channelize, comprehension, erase_refinements,
         infer::{
             CheckMode, Contract, InferError, LocatedInferError, TypeInferenceContext, check_module,
-            check_pre_channelize_located, infer, solver::traits::InstanceTable, typecheck_in,
+            check_pre_channelize, infer, solver::traits::InstanceTable, typecheck,
             typecheck_planned,
         },
         inline, lambda_elim,
@@ -1911,7 +1911,7 @@ fn pre_channelize_wall(
     instances: &Rc<InstanceTable>,
     mode: CheckMode,
 ) -> Result<(), Vec<CompileError>> {
-    check_pre_channelize_located(expr, instances, mode).map_err(|errs| {
+    check_pre_channelize(expr, instances, mode).map_err(|errs| {
         if errs.iter().all(|e| {
             matches!(
                 e.error,
@@ -1981,9 +1981,9 @@ fn settle(
         Check::PreChannelizeReportingAmbiguity(blame) => {
             return pre_channelize_wall(ir, boundary, blame, instances, mode);
         }
-        Check::PreChannelize => check_pre_channelize_located(ir, instances, mode)
+        Check::PreChannelize => check_pre_channelize(ir, instances, mode)
             .map_err(|errs| errs.into_iter().map(|e| e.error).collect()),
-        Check::Typed => typecheck_in(ir, instances, mode),
+        Check::Typed => typecheck(ir, instances, mode),
         Check::Planned(sources) => typecheck_planned(ir, sources, instances, mode),
     };
     outcome.unwrap_or_else(|errs| invalid_tree(ir, boundary, &errs));
@@ -2134,9 +2134,9 @@ fn run_frontend(
     };
 
     // Empty program: surface a properly-spanned error before lowering, so the
-    // user sees the whole file underlined rather than `lower_stmts`'s catch-all
-    // 0..0 fallback. (The catch-all stays in place to defend against direct
-    // callers of `lower_stmts` that don't go through this path.)
+    // user sees the whole file underlined rather than lowering's catch-all 0..0
+    // fallback. (The catch-all stays in place for a caller that lowers without
+    // this check.)
     if module.body.is_empty() {
         errors.push(CompileError::Lower(LoweringError::unsupported(
             Span::new(root, 0, code.len()),
@@ -3394,8 +3394,8 @@ fn run_passes(
     // still-defer-bearing tree (Defer/Feed nodes and `Feed` types present) via
     // the defer-aware `Subst` engine (which renames a fed-to place on
     // beta-reduction) and preserves defer-returning generators, so the
-    // post-inline wall is the relaxed `check_pre_channelize`, not strict
-    // `typecheck`.
+    // post-inline wall is the relaxed `check_pre_channelize`, not
+    // strict `typecheck`.
     // Retain the post-inference IR for the inspector before `inline` consumes
     // `expr`. This is the source-shaped, fully-typed anchor (lambdas intact, not
     // yet point-free; inline/transact/letrec/channelize/lambda_elim/planning have
@@ -3657,7 +3657,7 @@ fn run_passes(
         crate::ccl::generalize::close_free_params(&mut recognized);
         crate::ccl::generalize::generalize_out_of_scope(&mut recognized).map_err(|u| u.0)?;
         debug!("Letrec recognized CCL:\n{}", symbolic(&recognized));
-        if let Err(errs) = typecheck_in(&recognized, &instances, CheckMode::RefinementBlind) {
+        if let Err(errs) = typecheck(&recognized, &instances, CheckMode::RefinementBlind) {
             invalid_tree(&recognized, "letrec recognition", &errs);
         }
         // Planning reads generic types by their bodies and builds types of its own, some

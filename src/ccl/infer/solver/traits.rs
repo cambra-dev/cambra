@@ -1399,21 +1399,10 @@ pub fn function_over(inputs: &[Type], output: Type) -> Type {
     }
 }
 
-thread_local! {
-    /// [`InstanceTable::std`], built once per thread.
-    static STD_TABLE: Rc<InstanceTable> = Rc::new(crate::ccl::lower::std_instances());
-}
-
 impl InstanceTable {
-    /// The table of a program that declares nothing of its own: `std`'s traits and
-    /// instances, which the prelude reaches. A pass over a tree no program lowered, as a
-    /// test builds, reads this one; a compilation reads its program's.
-    pub fn std() -> Rc<InstanceTable> {
-        STD_TABLE.with(Rc::clone)
-    }
-
     /// Whether the table holds `std`'s traits: whether `std` has lowered into it.
-    pub fn has_std(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn has_std(&self) -> bool {
         !self.std_traits.is_empty()
     }
 
@@ -1912,25 +1901,8 @@ struct AssocPosition {
 
 impl TraitObligation {
     /// Record an instance of `trait_` whose associated names stand at the given type
-    /// positions, with every instance the compiler provides still a candidate.
-    pub fn new(
-        trait_: Trait,
-        assoc: Vec<(Assoc, Type)>,
-        operator_node_id: provenance::NodeId,
-        required_at: crate::ccl::infer_var::Origin,
-    ) -> Rc<TraitObligation> {
-        Self::new_in(
-            &InstanceTable::std(),
-            trait_,
-            assoc,
-            operator_node_id,
-            required_at,
-        )
-    }
-
-    /// Record an instance of `trait_` whose associated names stand at the given type
     /// positions, with every instance `table` holds of it still a candidate.
-    pub fn new_in(
+    pub fn new(
         table: &Rc<InstanceTable>,
         trait_: Trait,
         assoc: Vec<(Assoc, Type)>,
@@ -3326,7 +3298,7 @@ impl TraitObligation {
             })
             .collect();
         for at_field in &slots {
-            let condition = TraitObligation::new_in(
+            let condition = TraitObligation::new(
                 &self.table,
                 self.trait_.clone(),
                 Vec::new(),
@@ -3776,7 +3748,7 @@ impl TraitObligation {
                 )
             })
             .collect();
-        let condition = TraitObligation::new_in(
+        let condition = TraitObligation::new(
             &self.table,
             requirement.trait_.clone(),
             assoc.clone(),
@@ -5579,11 +5551,6 @@ mod tests {
     use crate::ccl::Refinement;
     use crate::ccl::infer::solver::fresh_var;
 
-    /// The trait `std` declares as `named`, from the table of a program of `std` alone.
-    fn std_trait(named: StdTrait) -> Trait {
-        InstanceTable::std().std_trait(named)
-    }
-
     /// The operand expressions an obligation substitutes into an instance's
     /// refinement template.
     fn operands() -> Vec<TypedExpr> {
@@ -5600,8 +5567,10 @@ mod tests {
             let node = provenance::NodeId::fresh();
             let original_value = fresh_var(solver, 0);
             let copied_value = fresh_var(solver, 0);
+            let instances = Rc::new(crate::ccl::lower::std_instances());
             let original = TraitObligation::new(
-                std_trait(StdTrait::Addable),
+                &instances,
+                instances.std_trait(StdTrait::Addable),
                 vec![(Assoc::output(), original_value.clone())],
                 node,
                 crate::ccl::infer_var::Origin::Node(node),
@@ -5625,8 +5594,10 @@ mod tests {
         let solver = &mut Solver::new();
         let node_id = provenance::NodeId::fresh();
         let out = fresh_var(solver, 0);
+        let instances = Rc::new(crate::ccl::lower::std_instances());
         let ob = TraitObligation::new(
-            std_trait(StdTrait::Addable),
+            &instances,
+            instances.std_trait(StdTrait::Addable),
             vec![(Assoc::output(), out.clone())],
             node_id,
             crate::ccl::infer_var::Origin::Node(node_id),
@@ -5657,8 +5628,10 @@ mod tests {
         let solver = &mut Solver::new();
         let node_id = provenance::NodeId::fresh();
         let out = fresh_var(solver, 0);
+        let instances = Rc::new(crate::ccl::lower::std_instances());
         let ob = TraitObligation::new(
-            std_trait(StdTrait::Addable),
+            &instances,
+            instances.std_trait(StdTrait::Addable),
             vec![(Assoc::output(), out.clone())],
             node_id,
             crate::ccl::infer_var::Origin::Node(node_id),
@@ -5706,8 +5679,10 @@ mod tests {
         );
         let v = InferVar::fresh_over(solver, 0, &telescope, kind);
         let operand = Type::Infer(Rc::clone(&v));
+        let instances = Rc::new(crate::ccl::lower::std_instances());
         let ob = TraitObligation::new(
-            std_trait(StdTrait::Addable),
+            &instances,
+            instances.std_trait(StdTrait::Addable),
             vec![(Assoc::output(), fresh_var(solver, 0))],
             node_id,
             crate::ccl::infer_var::Origin::Node(node_id),
@@ -5767,10 +5742,12 @@ mod tests {
     #[test]
     fn only_the_refining_addition_carries_a_predicate() {
         let solver = &mut Solver::new();
+        let instances = Rc::new(crate::ccl::lower::std_instances());
         let mut deposited = |trait_: Trait, refined: bool| {
             let node_id = provenance::NodeId::fresh();
             let out = fresh_var(solver, 0);
             let ob = TraitObligation::new(
+                &instances,
                 trait_,
                 vec![(Assoc::output(), out.clone())],
                 node_id,
@@ -5801,9 +5778,12 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        assert_eq!(deposited(std_trait(StdTrait::Addable), false), vec!["Int"]);
         assert_eq!(
-            deposited(std_trait(StdTrait::AddableRefined), true),
+            deposited(instances.std_trait(StdTrait::Addable), false),
+            vec!["Int"]
+        );
+        assert_eq!(
+            deposited(instances.std_trait(StdTrait::AddableRefined), true),
             vec!["{Int | __elem == 1 + 2}"],
         );
     }
@@ -5819,8 +5799,10 @@ mod tests {
     fn a_comparison_associates_nothing() {
         let solver = &mut Solver::new();
         let node_id = provenance::NodeId::fresh();
+        let instances = Rc::new(crate::ccl::lower::std_instances());
         let ob = TraitObligation::new(
-            std_trait(StdTrait::Equatable),
+            &instances,
+            instances.std_trait(StdTrait::Equatable),
             Vec::new(),
             node_id,
             crate::ccl::infer_var::Origin::Node(node_id),
@@ -5848,8 +5830,10 @@ mod tests {
         let solver = &mut Solver::new();
         let node_id = provenance::NodeId::fresh();
         let out = fresh_var(solver, 0);
+        let instances = Rc::new(crate::ccl::lower::std_instances());
         let ob = TraitObligation::new(
-            std_trait(StdTrait::Orderable),
+            &instances,
+            instances.std_trait(StdTrait::Orderable),
             vec![(Assoc::output(), out)],
             node_id,
             crate::ccl::infer_var::Origin::Node(node_id),
@@ -5872,7 +5856,7 @@ mod tests {
         else {
             panic!("expected NoTraitInstance, got {err:?}");
         };
-        assert_eq!(trait_, std_trait(StdTrait::Orderable));
+        assert_eq!(trait_, instances.std_trait(StdTrait::Orderable));
         assert_eq!(position, 1);
         assert_eq!(found, Type::Base(BaseType::String));
         assert_eq!(accepted, vec![Type::Base(BaseType::Int)]);
@@ -5886,8 +5870,10 @@ mod tests {
         let solver = &mut Solver::new();
         use crate::ccl::infer::solver::constrain_subtype;
         let node_id = provenance::NodeId::fresh();
+        let instances = Rc::new(crate::ccl::lower::std_instances());
         let ob = TraitObligation::new(
-            std_trait(StdTrait::Equatable),
+            &instances,
+            instances.std_trait(StdTrait::Equatable),
             Vec::new(),
             node_id,
             crate::ccl::infer_var::Origin::Node(node_id),
@@ -5973,8 +5959,10 @@ mod tests {
     fn a_base_and_a_product_exclude_each_other(#[case] base_first: bool) {
         let solver = &mut Solver::new();
         let node_id = provenance::NodeId::fresh();
+        let instances = Rc::new(crate::ccl::lower::std_instances());
         let ob = TraitObligation::new(
-            std_trait(StdTrait::Equatable),
+            &instances,
+            instances.std_trait(StdTrait::Equatable),
             Vec::new(),
             node_id,
             crate::ccl::infer_var::Origin::Node(node_id),
@@ -6003,9 +5991,10 @@ mod tests {
     /// many types it is over, and which types it associates.
     #[test]
     fn every_trait_has_a_consistent_shape() {
-        for trait_ in StdTrait::ALL.map(std_trait) {
+        let instances = crate::ccl::lower::std_instances();
+        for trait_ in StdTrait::ALL.map(|named| instances.std_trait(named)) {
             let (arity, assocs) = (trait_.arity(), trait_.assocs());
-            for row in &InstanceTable::std().instances(&trait_) {
+            for row in &instances.instances(&trait_) {
                 assert_eq!(
                     row.operands.len(),
                     arity,

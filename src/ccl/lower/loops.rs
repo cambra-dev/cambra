@@ -2181,7 +2181,7 @@ mod tests {
     )]
     fn test_lower_generator_fn(#[case] code: &str, #[case] expected: &str) {
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         assert_eq!(symbolic(&ccl), expected);
@@ -2299,7 +2299,7 @@ mod tests {
                 for j in [10, 20]:
             {inner}"};
         let stmts = parse_module(&code);
-        let lowered = lower_stmts(&stmts, &mut LoweringContext::default()).into_result();
+        let lowered = lower_stmts(&stmts, &mut std_context()).into_result();
         match gap {
             None => {
                 lowered.expect("lowering failed");
@@ -2326,7 +2326,7 @@ mod tests {
                     for j in [10, 20]:
                         yield j
             g"#};
-        let err = expect_one_lowering_error(&parse_module(code));
+        let err = expect_one_lowering_error(code);
         let LoweringError::Internal { message, .. } = &err else {
             panic!("expected an internal error, got {err:?}")
         };
@@ -2343,8 +2343,7 @@ mod tests {
                 for x in xs:
                     x += 1
             bad"#};
-        let stmts = parse_module(code);
-        let err = expect_one_lowering_error(&stmts);
+        let err = expect_one_lowering_error(code);
         assert!(matches!(err, LoweringError::Unsupported { .. }));
     }
 
@@ -2364,7 +2363,7 @@ mod tests {
                     yield total
             running_totals"#};
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("running_totals should lower as a direct-mirror generator loop");
         let s = symbolic(&ccl);
@@ -2401,8 +2400,7 @@ mod tests {
                     n = n + 1
                     yield n
             bad"#};
-        let stmts = parse_module(code);
-        let err = expect_one_lowering_error(&stmts);
+        let err = expect_one_lowering_error(code);
         let LoweringError::Unsupported { message: msg, .. } = &err else {
             panic!("expected an unsupported error, got {err:?}")
         };
@@ -2427,8 +2425,7 @@ mod tests {
                         y = y + z
                         yield y
             bad"#};
-        let stmts = parse_module(code);
-        let err = expect_one_lowering_error(&stmts);
+        let err = expect_one_lowering_error(code);
         let LoweringError::Unsupported { message: msg, .. } = &err else {
             panic!("expected an unsupported error, got {err:?}")
         };
@@ -2448,8 +2445,7 @@ mod tests {
             for i in [1, 2, 3]:
                 x = x + i
             x"#};
-        let stmts = parse_module(code);
-        let err = expect_one_lowering_error(&stmts);
+        let err = expect_one_lowering_error(code);
         let LoweringError::Unsupported { message: msg, .. } = &err else {
             panic!("expected an unsupported error, got {err:?}")
         };
@@ -2478,7 +2474,7 @@ mod tests {
                     x := x - i
             x"#};
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("conditional if/else induction write should lower");
         let s = symbolic(&ccl);
@@ -2506,7 +2502,7 @@ mod tests {
                         yield 0
             bad"#};
         let stmts = parse_module(code);
-        lower_stmts(&stmts, &mut LoweringContext::default())
+        lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("if/else in a generator for-loop body should lower");
     }
@@ -2522,7 +2518,7 @@ mod tests {
                     yield x + a
             f"#};
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         let s = symbolic(&ccl);
@@ -2546,7 +2542,7 @@ mod tests {
                     x += i
             x"#};
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("conditional induction write should lower");
         let s = symbolic(&ccl);

@@ -39,7 +39,9 @@ use crate::util::ScopeStack;
 ///
 /// Scopes are entered and exited exclusively via [`enter_scope`](TypeInferenceContext::enter_scope);
 /// each lambda body and let binding gets its own scope.
-#[derive(Default)]
+///
+/// A context holds the instance table of the program it infers, so the only public way to build
+/// one is [`with_instances`](TypeInferenceContext::with_instances), which takes the table.
 pub struct TypeInferenceContext {
     /// Lexical scopes mapping variable names to their types.
     scopes: ScopeStack<Name, Type>,
@@ -99,19 +101,25 @@ impl<'a> Drop for TypeInferenceContextGuard<'a> {
 }
 
 impl TypeInferenceContext {
-    /// Create a new, empty context with no scopes and no registered sources, for a tree no
-    /// program lowered: its traits and instances are `std`'s ([`InstanceTable::std`]).
-    pub fn new() -> Self {
+    /// An empty context with no scopes and no registered sources, for a tree of a program declaring
+    /// `instances`.
+    pub fn with_instances(instances: impl Into<Rc<InstanceTable>>) -> Self {
         TypeInferenceContext {
-            instances: InstanceTable::std(),
-            ..Self::default()
+            scopes: ScopeStack::default(),
+            source_types: HashMap::new(),
+            instances: instances.into(),
+            marks: HashMap::new(),
+            root_public: HashSet::new(),
+            inert: Vec::new(),
+            root_reported: HashSet::new(),
+            root_schemes: Default::default(),
         }
     }
 
-    /// [`Self::new`] for a program, whose compilation sets the traits and instances its
-    /// lowering found.
+    /// A context for a program, whose compilation sets the instances its lowering found before
+    /// inference reads them. Until then its table is empty.
     pub(crate) fn for_program() -> Self {
-        Self::default()
+        Self::with_instances(InstanceTable::default())
     }
 
     /// Push a fresh lexical scope and return a guard that pops it on drop.
@@ -3524,8 +3532,8 @@ fn collect_type_errors(
     ty.walk_children(|c| collect_type_errors(c, context_sym, strictness, errors, seen_refinements));
 }
 
-/// Check that the types in a fully-annotated expression tree are semantically
-/// consistent.
+/// Check that the types in a fully-annotated expression tree of a program declaring `instances`
+/// are semantically consistent, in `mode`.
 ///
 /// Valid on both the lambda-bearing form produced by inference and the
 /// lambda-free form produced by [`crate::ccl::lambda_elim`] and
@@ -3545,32 +3553,24 @@ fn collect_type_errors(
 /// precondition self-enforcing rather than an implicit caller obligation.
 /// Returns `Ok(())` if no errors are found, or all discovered errors as
 /// `Err(errs)`.
-///
-/// Checks in [`CheckMode::Full`], for a tree before refinement erasure; [`typecheck_in`] takes
-/// the mode.
-pub fn typecheck(expr: &Expr) -> Result<(), Vec<InferError>> {
-    typecheck_in(expr, &InstanceTable::std(), CheckMode::Full)
-}
-
-/// [`typecheck`] of a program declaring `instances`, in `mode`.
-pub(crate) fn typecheck_in(
+pub(crate) fn typecheck(
     expr: &Expr,
     instances: &Rc<InstanceTable>,
     mode: CheckMode,
 ) -> Result<(), Vec<InferError>> {
     check_fully_typed(expr)?;
-    crate::ccl::infer::check::check_located(expr, instances, mode).map_err(unlocated)
+    crate::ccl::infer::check::check(expr, instances, mode).map_err(unlocated)
 }
 
-/// [`typecheck_in`] of a term that reads binders outside it, with each in scope
-/// ([`crate::ccl::infer::check::check_fragment_located`]).
+/// [`typecheck`] of a term that reads binders outside it, with each in scope
+/// ([`crate::ccl::infer::check::check_fragment`]).
 pub(crate) fn typecheck_fragment(
     expr: &Expr,
     instances: &Rc<InstanceTable>,
     mode: CheckMode,
 ) -> Result<(), Vec<InferError>> {
     check_fully_typed(expr)?;
-    crate::ccl::infer::check::check_fragment_located(expr, instances, mode).map_err(unlocated)
+    crate::ccl::infer::check::check_fragment(expr, instances, mode).map_err(unlocated)
 }
 
 /// [`typecheck`] for planning's output, at [`Strictness::Planned`], where a refinement predicate
@@ -3585,41 +3585,44 @@ pub(crate) fn typecheck_planned(
     mode: CheckMode,
 ) -> Result<(), Vec<InferError>> {
     check_annotated(expr, Strictness::Planned).map_err(unlocated)?;
-    crate::ccl::infer::check::check_located_against(expr, Some(sources), instances, mode)
-        .map_err(unlocated)
+    crate::ccl::infer::check::check_against(expr, Some(sources), instances, mode).map_err(unlocated)
 }
 
-/// [`typecheck`] against the types of the registered data sources ([`typecheck_planned`]
-/// without its planning-only strictness), in [`CheckMode::Full`].
-pub fn typecheck_against(
+/// [`typecheck`] of a tree declaring no instance of its own, against `std`'s instances lowered
+/// afresh ([`crate::ccl::lower::std_instances`]), in [`CheckMode::Full`].
+#[cfg(test)]
+pub(crate) fn typecheck_against_std(expr: &Expr) -> Result<(), Vec<InferError>> {
+    typecheck(
+        expr,
+        &Rc::new(crate::ccl::lower::std_instances()),
+        CheckMode::Full,
+    )
+}
+
+/// [`typecheck_planned`] of a tree declaring no instance of its own, against `std`'s instances
+/// lowered afresh ([`crate::ccl::lower::std_instances`]), in [`CheckMode::Full`].
+#[cfg(test)]
+pub(crate) fn typecheck_planned_against_std(
     expr: &Expr,
     sources: &HashMap<String, Type>,
 ) -> Result<(), Vec<InferError>> {
-    check_fully_typed(expr)?;
-    crate::ccl::infer::check::check_located_against(
+    typecheck_planned(
         expr,
-        Some(sources),
-        &InstanceTable::std(),
+        sources,
+        &Rc::new(crate::ccl::lower::std_instances()),
         CheckMode::Full,
     )
-    .map_err(unlocated)
 }
 
-/// [`typecheck`] for the window between inference and `channelize`:
-/// the same hole-freeness and semantic checks, but transient histories
-/// (`Feed` channels with a `ChanDom` domain, `Overwrite`s with an `Infer` domain)
-/// are permitted — the unified phase and `channelize` erase them (see
-/// [`Strictness::PreChannelize`]). Checks in [`CheckMode::Full`].
-pub fn check_pre_channelize(expr: &Expr) -> Result<(), Vec<InferError>> {
-    check_pre_channelize_located(expr, &InstanceTable::std(), CheckMode::Full).map_err(unlocated)
-}
-
-/// [`check_pre_channelize`] of a program declaring `instances`, in `mode`, keeping the node
-/// each error was raised at.
+/// [`typecheck`] for the window between inference and `channelize`, keeping the node each
+/// error was raised at: the same hole-freeness and semantic checks, but transient histories
+/// (`Feed` channels with a `ChanDom` domain, `Overwrite`s with an `Infer` domain) are
+/// permitted, since the unified phase and `channelize` erase them (see
+/// [`Strictness::PreChannelize`]).
 ///
 /// The pipeline's post-inference check reports a residual `Type::Infer` as an
 /// ambiguous program, a user error, so it needs the node to point at.
-pub(crate) fn check_pre_channelize_located(
+pub(crate) fn check_pre_channelize(
     expr: &Expr,
     instances: &Rc<InstanceTable>,
     mode: CheckMode,
@@ -3635,7 +3638,7 @@ pub(crate) fn check_pre_channelize_located(
         Strictness::Strict
     };
     check_annotated(expr, strictness)?;
-    crate::ccl::infer::check::check_located(expr, instances, mode)
+    crate::ccl::infer::check::check(expr, instances, mode)
 }
 
 /// The errors of a located list, for a caller whose errors are compiler bugs:
@@ -4290,7 +4293,7 @@ mod tests {
     /// [`infer_bare`] the payload assertions use.)
     #[test]
     fn infer_pairs_each_error_with_its_blame_node() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::binop(
             Expr::var("x"),
             BinOpKind::Arithmetic(ArithmeticKind::Add),
@@ -4327,8 +4330,11 @@ mod tests {
             TypedExprNode::Tuple(elts) => elts[1].node_id(),
             other => panic!("expected a Tuple, got {other:?}"),
         };
-        let errors =
-            infer(&mut expr, &mut TypeInferenceContext::new()).expect_err("`nope` is unbound");
+        let errors = infer(
+            &mut expr,
+            &mut TypeInferenceContext::with_instances(crate::ccl::lower::std_instances()),
+        )
+        .expect_err("`nope` is unbound");
         assert_eq!(errors[0].node_id, var_id);
         assert!(matches!(errors[0].error, InferError::UnboundVariable(_)));
 
@@ -4342,8 +4348,11 @@ mod tests {
             bound_expr: Box::new(Expr::lit(Lit::Int(1))),
             body: Box::new(Expr::var("x")),
         });
-        let errors = infer(&mut expr, &mut TypeInferenceContext::new())
-            .expect_err("Int bound to a String annotation");
+        let errors = infer(
+            &mut expr,
+            &mut TypeInferenceContext::with_instances(crate::ccl::lower::std_instances()),
+        )
+        .expect_err("Int bound to a String annotation");
         assert_eq!(errors[0].node_id, annotation_id);
         assert!(matches!(
             errors[0].error,
@@ -4358,8 +4367,11 @@ mod tests {
             Expr::lit(Lit::Int(2)),
         );
         let binop_id = expr.node_id();
-        let errors = infer(&mut expr, &mut TypeInferenceContext::new())
-            .expect_err("`and` over Int operands");
+        let errors = infer(
+            &mut expr,
+            &mut TypeInferenceContext::with_instances(crate::ccl::lower::std_instances()),
+        )
+        .expect_err("`and` over Int operands");
         assert_eq!(errors[0].node_id, binop_id);
     }
 
@@ -4369,7 +4381,7 @@ mod tests {
 
     #[test]
     fn test_infer_literals() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         assert_eq!(
             infer(&mut Expr::lit(Lit::Int(42)), &mut ctx),
             Ok(int_lit_ty(42))
@@ -4390,7 +4402,7 @@ mod tests {
 
     #[test]
     fn test_infer_annotated_lambda() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // λ x : Int → x  =>  Fun(Int, Int)
         let mut expr = Expr::lambda(
             "x",
@@ -4414,7 +4426,7 @@ mod tests {
     #[test]
     fn test_infer_apply_annotates_lambda() {
         let solver = &mut Solver::new();
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // Apply(λ x → x, 42) should annotate x : 42 and return 42 — the identity
         // returns its argument, so the argument's own type flows all the way out.
         let mut expr = Expr::apply(
@@ -4436,7 +4448,7 @@ mod tests {
 
     #[test]
     fn test_infer_list() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // [10, 20]  =>  Fun(UIntRange(2), Int)
         let mut expr = Expr::list(vec![Expr::lit(Lit::Int(10)), Expr::lit(Lit::Int(20))]);
         let ty = infer(&mut expr, &mut ctx).unwrap();
@@ -4456,7 +4468,7 @@ mod tests {
     /// anything of it.
     #[test]
     fn test_infer_list_empty() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::list(vec![]);
         let ty = infer(&mut expr, &mut ctx).unwrap();
         assert_eq!(
@@ -4467,7 +4479,7 @@ mod tests {
 
     #[test]
     fn test_infer_unbound_var() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let result = infer_bare(&mut Expr::var("y"), &mut ctx);
         assert_eq!(result, Err(vec![InferError::UnboundVariable("y".into())]));
     }
@@ -4482,7 +4494,7 @@ mod tests {
             Expr::mut_write("ghost", Occurrence::mint(), Expr::lit(Lit::Int(1))),
         ];
         for mut expr in cases {
-            let mut ctx = TypeInferenceContext::new();
+            let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
             let target_form = expr.node_id();
             let errors = infer(&mut expr, &mut ctx).expect_err("`ghost` is unbound");
             assert_eq!(errors.len(), 1, "{expr:?}");
@@ -4498,7 +4510,7 @@ mod tests {
     #[test]
     fn test_infer_cannot_infer_param() {
         let solver = &mut Solver::new();
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // λ x → x  — standalone; x is referenced but never used as an Apply argument.
         // inference permits unconstrained lambdas; returns Fun(Infer, Infer).
         let mut expr = Expr::lambda("x", Occurrence::mint(), Type::infer(solver), Expr::var("x"));
@@ -4515,7 +4527,7 @@ mod tests {
     /// `Fun` rather than refusing the partly inferred parameter.
     #[test]
     fn test_cannot_infer_nested_tuple_param() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let body = Expr::apply(Expr::var("p"), Expr::proj_index(0));
         let mut expr = TypedExpr::new(TypedExprNode::Lambda {
             params: vec![TypedBinding {
@@ -4566,7 +4578,7 @@ mod tests {
             "x",
             Expr::var("x"),
         );
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         infer(&mut expr, &mut ctx).unwrap();
 
         assert_eq!(
@@ -4585,7 +4597,7 @@ mod tests {
             "x",
             Expr::lit(Lit::Int(42)),
         );
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         infer(&mut expr, &mut ctx).unwrap();
 
         assert_eq!(
@@ -4609,7 +4621,7 @@ mod tests {
             "x",
             body,
         );
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         infer(&mut expr, &mut ctx).unwrap();
 
         assert_eq!(
@@ -4632,7 +4644,7 @@ mod tests {
         let outer_comp = list_comp_unannotated(solver, inner_comp, "y", Expr::var("y"));
         // Lowering uniquifies before inference, which binds every name once.
         let mut outer_comp = crate::ccl::uniquify::run(outer_comp);
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         infer(&mut outer_comp, &mut ctx).unwrap();
 
         assert_eq!(
@@ -4671,7 +4683,7 @@ mod tests {
         // Both constraints are Int → infers x : Int.
         let mut expr =
             double_apply_lambda(solver, Type::Base(BaseType::Int), Type::Base(BaseType::Int));
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let ty = infer(&mut expr, &mut ctx).unwrap();
         assert_eq!(
             ty,
@@ -4718,7 +4730,7 @@ mod tests {
                 Expr::apply(Expr::var("x"), g),
             ),
         );
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let ty = infer(&mut expr, &mut ctx).unwrap();
         // TODO: pinned on `^+`: the codomain records the sum, so it names `x` and the function
         // type takes a named binder.
@@ -4736,7 +4748,7 @@ mod tests {
     #[test]
     fn test_infer_list_param_consumed_by_aggregate() {
         let solver = &mut Solver::new();
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = TypedExpr::new(TypedExprNode::Lambda {
             params: vec![TypedBinding {
                 parameter_mode: Default::default(),
@@ -4771,7 +4783,7 @@ mod tests {
     #[test]
     fn test_infer_list_to_list_ascription() {
         let solver = &mut Solver::new();
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = TypedExpr::new(TypedExprNode::Lambda {
             params: vec![TypedBinding {
                 parameter_mode: Default::default(),
@@ -4796,7 +4808,7 @@ mod tests {
         infer(&mut expr, &mut ctx).expect("list-to-list ascription type-checks via the Σ rule");
 
         // The codomain still flows: a List(Int) is not a List(Str).
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut bad = TypedExpr::new(TypedExprNode::Lambda {
             params: vec![TypedBinding {
                 parameter_mode: Default::default(),
@@ -4834,7 +4846,7 @@ mod tests {
     #[test]
     fn test_infer_list_param_annotation_round_trips() {
         let solver = &mut Solver::new();
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = TypedExpr::new(TypedExprNode::Lambda {
             params: vec![TypedBinding {
                 parameter_mode: Default::default(),
@@ -4879,7 +4891,7 @@ mod tests {
             Type::map_of(Type::Base(BaseType::Int), Type::Base(BaseType::String)),
             Type::set_of(Type::Base(BaseType::Int)),
         ] {
-            let mut ctx = TypeInferenceContext::new();
+            let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
             let mut expr = TypedExpr::new(TypedExprNode::Lambda {
                 params: vec![TypedBinding {
                     parameter_mode: Default::default(),
@@ -4923,7 +4935,7 @@ mod tests {
     /// pair of data functions — exactly the implicit join `box` exists to surface.
     #[test]
     fn test_infer_collection_node_annotation_needs_box() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let ints = vec![
             Expr::lit(Lit::Int(1)),
             Expr::lit(Lit::Int(2)),
@@ -4942,7 +4954,7 @@ mod tests {
     #[test]
     fn test_infer_collection_param_and_consume() {
         let solver = &mut Solver::new();
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut ident = TypedExpr::new(TypedExprNode::Lambda {
             params: vec![TypedBinding {
                 parameter_mode: Default::default(),
@@ -4968,7 +4980,7 @@ mod tests {
         assert!(domain.sum().is_some(), "param is the Σ: {domain}");
         assert!(codomain.sum().is_some(), "body returns the Σ: {codomain}");
 
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut consume = TypedExpr::new(TypedExprNode::Lambda {
             params: vec![TypedBinding {
                 parameter_mode: Default::default(),
@@ -5005,7 +5017,7 @@ mod tests {
     /// with no sum involved.
     #[test]
     fn test_infer_list_node_annotation_needs_box() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let ints = vec![
             Expr::lit(Lit::Int(1)),
             Expr::lit(Lit::Int(2)),
@@ -5021,7 +5033,7 @@ mod tests {
         );
 
         // A `List(Str)` annotation over an int list is a conflict.
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut bad = Expr::new(TypedExprNode::List(vec![Expr::lit(Lit::Int(1))]))
             .with_user_annotation(Type::list_of(Type::Base(BaseType::String)));
         assert!(
@@ -5033,7 +5045,7 @@ mod tests {
     #[test]
     fn test_infer_let_mismatch() {
         let solver = &mut Solver::new();
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // let x : String = 42 in x  =>  AnnotationMismatch
         let mut expr = TypedExpr::new(TypedExprNode::Let {
             binding: TypedBinding {
@@ -5066,7 +5078,7 @@ mod tests {
     /// lowering registry)").
     #[test]
     fn mut_write_to_non_mutable_rejected() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // let x = 0 in (x := 5)  =>  MutWriteToNonMutable
         let write = Expr::mut_write("x", Occurrence::mint(), Expr::lit(Lit::Int(5)));
         let write_id = write.node_id();
@@ -5084,7 +5096,7 @@ mod tests {
     /// A `MutWrite` to a mutable variable is accepted.
     #[test]
     fn mut_write_to_mutable_ok() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // x := 0; x := 5  =>  Ok
         let mut expr = Expr::mut_decl(
             "x",
@@ -5101,7 +5113,7 @@ mod tests {
 
     #[test]
     fn test_infer_apply_mismatch() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // (λ x : String → x)(42)  =>  TypeMismatch
         let mut expr = TypedExpr::new(TypedExprNode::Apply {
             function: Box::new(Expr::lambda(
@@ -5126,7 +5138,7 @@ mod tests {
         // Inferring the body fails with UnboundVariable. The scope pushed for
         // the lambda parameter must be popped even on error; otherwise "x"
         // remains visible in `ctx` after the call returns.
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::lambda(
             "x",
             Occurrence::mint(),
@@ -5175,7 +5187,7 @@ mod tests {
         );
         // Lowering uniquifies before inference, which binds every name once.
         let mut expr = crate::ccl::uniquify::run(expr);
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // inference catches the mismatch at the Apply site.
         let errs = infer_bare(&mut expr, &mut ctx)
             .expect_err("expected TypeMismatch Int/String under inference");
@@ -5211,7 +5223,7 @@ mod tests {
             Type::Base(BaseType::Int),
             Type::Base(BaseType::String),
         );
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let errs = infer_bare(&mut expr, &mut ctx).expect_err("expected an Int/String conflict");
         assert!(
             errs.iter().any(|e| matches!(
@@ -5229,7 +5241,7 @@ mod tests {
 
     #[test]
     fn test_infer_binop_compare_returns_bool() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // 1 < 2  =>  Bool
         let mut expr = Expr::binop(
             Expr::lit(Lit::Int(1)),
@@ -5241,7 +5253,7 @@ mod tests {
 
     #[test]
     fn test_infer_binop_compare_returns_bool_with_caret_operators() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::binop(
             Expr::lit(Lit::Int(1)),
             BinOpKind::Compare(CompareKind::LessRefined),
@@ -5257,7 +5269,7 @@ mod tests {
 
     #[test]
     fn test_infer_binop_bool_logic_returns_bool() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // True and False  =>  Bool
         let mut expr = Expr::binop(
             Expr::lit(Lit::Bool(true)),
@@ -5269,7 +5281,7 @@ mod tests {
 
     #[test]
     fn test_infer_binop_bool_logic_returns_bool_with_caret_operators() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::binop(
             Expr::lit(Lit::Bool(true)),
             BinOpKind::BoolLogic(LogicKind::AndRefined),
@@ -5285,7 +5297,7 @@ mod tests {
 
     #[test]
     fn test_infer_string_add_infers_string() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // "hello" + "world"  =>  String, and the operator runs the `Addable(String, String)`
         // instance's primitive, `Concat`.
         let mut expr = Expr::binop(
@@ -5308,7 +5320,7 @@ mod tests {
 
     #[test]
     fn test_binop_int_add() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // Int + Int → Int, left and right constrained equal.
         let mut expr = Expr::binop(
             Expr::lit(Lit::Int(1)),
@@ -5320,7 +5332,7 @@ mod tests {
 
     #[test]
     fn test_binop_int_add_with_caret_operators() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::binop(
             Expr::lit(Lit::Int(1)),
             BinOpKind::Arithmetic(ArithmeticKind::AddRefined),
@@ -5336,7 +5348,7 @@ mod tests {
 
     #[test]
     fn test_binop_type_mismatch() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // Int + Bool → type error; Int ⊔ Bool is inexpressible under inference.
         let mut expr = Expr::binop(
             Expr::lit(Lit::Int(1)),
@@ -5351,7 +5363,7 @@ mod tests {
 
     #[test]
     fn test_binop_compare_bool_result() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // 1 < 2 → Bool.
         let mut expr = Expr::binop(
             Expr::lit(Lit::Int(1)),
@@ -5363,7 +5375,7 @@ mod tests {
 
     #[test]
     fn test_binop_compare_bool_result_with_caret_operators() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::binop(
             Expr::lit(Lit::Int(1)),
             BinOpKind::Compare(CompareKind::LessRefined),
@@ -5388,7 +5400,7 @@ mod tests {
         // The cast Apply arm must *construct* the refined result, so inference
         // yields `Fun(Refinement(Int, _), Int)`. The target's predicate is a
         // bare Bool over the implicit refinement binder.
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let int = || Type::Base(BaseType::Int);
         let value = Expr::lambda(
             "x",
@@ -5433,7 +5445,7 @@ mod tests {
     /// resolves the result to `Int`.
     #[test]
     fn test_infer_aggregate_sum_int_list() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::aggregate(
             Expr::list(vec![
                 Expr::lit(Lit::Int(1)),
@@ -5451,7 +5463,7 @@ mod tests {
     /// type (the codomain of the input function), which here is `Int`.
     #[test]
     fn test_infer_aggregate_max_int_list() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::aggregate(
             Expr::list(vec![Expr::lit(Lit::Int(10)), Expr::lit(Lit::Int(20))]),
             AggregateKind::Max,
@@ -5464,7 +5476,7 @@ mod tests {
     /// `Max` is defined for any base type; codomain of the list is `String`.
     #[test]
     fn test_infer_aggregate_max_string_list() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::aggregate(
             Expr::list(vec![
                 Expr::lit(Lit::String("a".into())),
@@ -5481,7 +5493,7 @@ mod tests {
     /// the mismatch as `TypeMismatch` (String ≠ Int) rather than `Unsupported`.
     #[test]
     fn test_infer_aggregate_sum_string_unsupported() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::aggregate(
             Expr::list(vec![
                 Expr::lit(Lit::String("x".into())),
@@ -5501,7 +5513,7 @@ mod tests {
     /// `𝛼 ⤇ Int`, and the input `42` is an `Int`.
     #[test]
     fn test_infer_aggregate_non_function_input_mismatch() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::aggregate(Expr::lit(Lit::Int(42)), AggregateKind::Sum);
         // `map_constrain_err` reports a non-function where a function is expected as
         // `ExpectedFunction`.
@@ -5523,7 +5535,7 @@ mod tests {
     #[test]
     fn test_infer_aggregate_sum_over_list_comp() {
         let solver = &mut Solver::new();
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // The list-comp CCL: λ __list_comp_var → __list_comp_var ▷ [1, 2] ▷ (λ x → x)
         let comp = list_comp_unannotated(
             solver,
@@ -5544,7 +5556,7 @@ mod tests {
     #[test]
     fn test_infer_aggregate_input_type_inferred_from_call_site() {
         let solver = &mut Solver::new();
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // let total = λ xs → sum(xs) in total([1, 2, 3])
         let total_fn = Expr::lambda(
             "xs",
@@ -5598,7 +5610,7 @@ mod tests {
                 Expr::apply(Expr::apply(Expr::var("p"), Expr::proj_index(2)), g),
             ),
         );
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // Body inference constrains p, but the And of Int and Bool is a type error.
         assert!(infer_bare(&mut expr, &mut ctx).is_err_and(|errs| {
             errs.iter()
@@ -5644,7 +5656,7 @@ mod tests {
                 Expr::apply(Expr::apply(Expr::var("p"), Expr::proj_index(0)), g),
             ),
         );
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let errs = infer_bare(&mut expr, &mut ctx).expect_err("no type meets Int and String");
         let [
             InferError::IncompatibleBounds {
@@ -5674,7 +5686,7 @@ mod tests {
     #[test]
     fn test_lambda_type_inferred_from_call_site() {
         let solver = &mut Solver::new();
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let g_lambda = Expr::lambda("x", Occurrence::mint(), Type::infer(solver), Expr::var("x"));
         let t0g = Expr::apply(
             Expr::apply(Expr::var("t"), Expr::proj_index(0)),
@@ -5730,7 +5742,7 @@ mod tests {
     fn test_infer_param_annotation_conflict() {
         let solver = &mut Solver::new();
         let mut param_annotation = |ann: Type| {
-            let mut ctx = TypeInferenceContext::new();
+            let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
             let inner = Expr::lambda(
                 "s",
                 Occurrence::mint(),
@@ -5782,7 +5794,7 @@ mod tests {
     #[test]
     fn test_infer_apply_annotation_mismatch() {
         let solver = &mut Solver::new();
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = TypedExpr::new(TypedExprNode::Apply {
             function: Box::new(TypedExpr::new(TypedExprNode::Lambda {
                 params: vec![TypedBinding {
@@ -5819,7 +5831,7 @@ mod tests {
     #[test]
     fn test_infer_annotation_used_when_no_body_constraint() {
         let solver = &mut Solver::new();
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = TypedExpr::new(TypedExprNode::Lambda {
             params: vec![TypedBinding {
                 parameter_mode: Default::default(),
@@ -5859,7 +5871,7 @@ mod tests {
     /// A registered `Expr::Source` infers to the type it was registered with.
     #[test]
     fn test_infer_source_returns_registered_type() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         ctx.register_source_type("mystream", Type::Base(BaseType::String));
         // Registration constructs the source's data function from the element type.
         let source_ty = Type::Fun {
@@ -5876,7 +5888,7 @@ mod tests {
     /// An `Expr::Source` whose name was never registered produces `UnboundVariable`.
     #[test]
     fn test_infer_source_unregistered_is_unbound() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::new(TypedExprNode::Source("ghost".into(), Vec::new()));
         assert_eq!(
             infer_bare(&mut expr, &mut ctx),
@@ -5890,7 +5902,7 @@ mod tests {
         paths: Vec<Vec<crate::ccl::ProjKey>>,
         stamped: Type,
     ) -> (Expr, TypeInferenceContext) {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         ctx.register_source_type(
             "pairs",
             Type::Tuple(vec![
@@ -5909,11 +5921,14 @@ mod tests {
     fn test_typecheck_projected_source_has_the_type_of_its_leaf() {
         let one = vec![vec![crate::ccl::ProjKey::Index(1)]];
         let (expr, ctx) = projected_pairs(one.clone(), Type::Base(BaseType::String));
-        assert_eq!(typecheck_against(&expr, ctx.source_types()), Ok(()));
+        assert_eq!(
+            typecheck_planned_against_std(&expr, ctx.source_types()),
+            Ok(())
+        );
 
         // A stamped type that is not the leaf's is rejected as a mismatch.
         let (expr, ctx) = projected_pairs(one, Type::Base(BaseType::Int));
-        let errs = typecheck_against(&expr, ctx.source_types())
+        let errs = typecheck_planned_against_std(&expr, ctx.source_types())
             .expect_err("a `String` leaf is not stamped as `Int`");
         assert!(
             errs.iter()
@@ -5931,7 +5946,10 @@ mod tests {
             Type::Base(BaseType::String),
         ]);
         let (expr, ctx) = projected_pairs(both, tuple);
-        assert_eq!(typecheck_against(&expr, ctx.source_types()), Ok(()));
+        assert_eq!(
+            typecheck_planned_against_std(&expr, ctx.source_types()),
+            Ok(())
+        );
     }
 
     /// Paths reach nested tuples and records, and `ProjKey::Field("_0")` names position 0 of a
@@ -5942,7 +5960,7 @@ mod tests {
         use crate::ccl::ProjKey;
         let int = || Type::Base(BaseType::Int);
         let string = || Type::Base(BaseType::String);
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // `(Int, {name: String, age: Int})`.
         ctx.register_source_type(
             "people",
@@ -5959,14 +5977,14 @@ mod tests {
         let by_position = vec![ProjKey::Field("_0".into())];
         let leaves = Type::Tuple(vec![string(), int()]);
         assert_eq!(
-            typecheck_against(
+            typecheck_planned_against_std(
                 &source(vec![nested.clone(), by_position], leaves),
                 ctx.source_types()
             ),
             Ok(())
         );
 
-        let errs = typecheck_against(&source(vec![nested], int()), ctx.source_types())
+        let errs = typecheck_planned_against_std(&source(vec![nested], int()), ctx.source_types())
             .expect_err("a `String` leaf is not stamped as `Int`");
         assert!(
             errs.iter()
@@ -5975,7 +5993,7 @@ mod tests {
         );
 
         let missing = vec![ProjKey::Index(1), ProjKey::Field("height".into())];
-        let errs = typecheck_against(&source(vec![missing], int()), ctx.source_types())
+        let errs = typecheck_planned_against_std(&source(vec![missing], int()), ctx.source_types())
             .expect_err("a record without the field is reported");
         assert!(
             errs.iter()
@@ -5992,7 +6010,7 @@ mod tests {
     #[should_panic(expected = "non-empty, sorted, and none inside another")]
     fn test_typecheck_projected_source_with_overlapping_paths_is_a_bug() {
         use crate::ccl::ProjKey;
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         ctx.register_source_type(
             "nested",
             Type::Tuple(vec![Type::Tuple(vec![Type::Base(BaseType::Int); 2])]),
@@ -6007,7 +6025,7 @@ mod tests {
                 Type::DataSource("nested".into()),
                 Type::Tuple(vec![inner, Type::Base(BaseType::Int)]),
             ));
-        let _ = typecheck_against(&expr, ctx.source_types());
+        let _ = typecheck_planned_against_std(&expr, ctx.source_types());
     }
 
     /// A path through a field the registered type does not carry is a missing field, and a
@@ -6018,7 +6036,7 @@ mod tests {
             vec![vec![crate::ccl::ProjKey::Index(5)]],
             Type::Base(BaseType::Int),
         );
-        let errs = typecheck_against(&expr, ctx.source_types())
+        let errs = typecheck_planned_against_std(&expr, ctx.source_types())
             .expect_err("a position the source's values lack is reported");
         assert!(
             errs.iter()
@@ -6035,7 +6053,7 @@ mod tests {
             Type::Base(BaseType::Int),
         ));
         assert_eq!(
-            typecheck_against(&ghost, &HashMap::new()),
+            typecheck_planned_against_std(&ghost, &HashMap::new()),
             Err(vec![InferError::UnboundVariable("ghost".into())])
         );
     }
@@ -6044,7 +6062,7 @@ mod tests {
     /// to its own type independently.
     #[test]
     fn test_infer_multiple_sources_resolve_independently() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         ctx.register_source_type("ints", Type::Base(BaseType::Int));
         ctx.register_source_type("strs", Type::Base(BaseType::String));
         let int_ty = Type::Fun {
@@ -6074,7 +6092,7 @@ mod tests {
 
     #[test]
     fn test_unary_neg_int() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         use crate::ccl::UnaryOpKind;
         let mut expr = Expr::unary(UnaryOpKind::Neg, Expr::lit(Lit::Int(5)));
         assert_eq!(infer(&mut expr, &mut ctx), Ok(Type::Base(BaseType::Int)));
@@ -6082,7 +6100,7 @@ mod tests {
 
     #[test]
     fn test_unary_not_bool() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         use crate::ccl::UnaryOpKind;
         let mut expr = Expr::unary(UnaryOpKind::Not, Expr::lit(Lit::Bool(true)));
         assert_eq!(infer(&mut expr, &mut ctx), Ok(Type::Base(BaseType::Bool)));
@@ -6090,7 +6108,7 @@ mod tests {
 
     #[test]
     fn test_unary_not_bool_with_caret_operators() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         use crate::ccl::UnaryOpKind;
         let mut expr = Expr::unary(UnaryOpKind::NotRefined, Expr::lit(Lit::Bool(true)));
         // TODO: pinned on `^not`, whose result records its operation. Restate what this test
@@ -6103,7 +6121,7 @@ mod tests {
 
     #[test]
     fn test_unary_neg_wrong_type() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         use crate::ccl::UnaryOpKind;
         // `-true`: negation states `Negatable`, so the rejection names the trait and
         // the type it will not accept rather than reporting a mismatch against a
@@ -6130,7 +6148,7 @@ mod tests {
     /// value's own type — so the literals' singletons, not their bases.
     #[test]
     fn test_infer_record_literal() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::new(TypedExprNode::Record(vec![
             RecordEntry::new("x", Occurrence::mint(), Expr::lit(Lit::Int(1))),
             RecordEntry::new("y", Occurrence::mint(), Expr::lit(Lit::String("hi".into()))),
@@ -6152,7 +6170,7 @@ mod tests {
     /// not valid types (`docs/chl-spec.md`, "6.6 The empty product is unit").
     #[test]
     fn test_infer_record_empty() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::new(TypedExprNode::Record(vec![]));
         let ty = infer(&mut expr, &mut ctx).unwrap();
         assert_eq!(ty, Type::Base(BaseType::Unit));
@@ -6166,7 +6184,7 @@ mod tests {
     /// "expected (), found ()".
     #[test]
     fn test_infer_tuple_empty_is_unit() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::new(TypedExprNode::Tuple(vec![]));
         let ty = infer(&mut expr, &mut ctx).unwrap();
         assert_eq!(ty, Type::Base(BaseType::Unit));
@@ -6180,7 +6198,7 @@ mod tests {
     /// bound via `Let` and used in arithmetic — the arm result is `Int`.
     #[test]
     fn test_infer_case_let_binding_in_arm() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // { true → let x = 42 in x + 1 }
         let mut expr = Expr::new(TypedExprNode::Case {
             scrutinee: None,
@@ -6206,7 +6224,7 @@ mod tests {
 
     #[test]
     fn test_infer_case_let_binding_in_arm_with_caret_operators() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // { true → let x = 42 in x ^+ 1 }
         let mut expr = Expr::new(TypedExprNode::Case {
             scrutinee: None,
@@ -6235,7 +6253,7 @@ mod tests {
     /// A `Case`'s type is the join of its branch types: branches `1` and `2` join to `Int`.
     #[test]
     fn test_infer_case_branches_unified() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // { true → 1; true → 2 }
         let mut expr = Expr::new(TypedExprNode::Case {
             scrutinee: None,
@@ -6260,7 +6278,7 @@ mod tests {
     /// An empty `Case` (no branches) is a malformed AST; inference returns [`InferError::EmptyCase`].
     #[test]
     fn test_infer_case_no_branches() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::new(TypedExprNode::Case {
             scrutinee: None,
             branches: vec![],
@@ -6485,7 +6503,7 @@ mod tests {
     /// `Proj(Index(2))` applied to a 3-tuple infers the third element type.
     #[test]
     fn test_infer_proj_index_2_on_3_tuple() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // Apply((1, "hello", true), .2)  =>  Bool
         let mut expr = Expr::apply(
             Expr::new(TypedExprNode::Tuple(vec![
@@ -6502,7 +6520,7 @@ mod tests {
     /// `Proj(Field("x"))` applied to a record infers the field type.
     #[test]
     fn test_infer_proj_field_on_record() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // Apply({x: 42, y: "hi"}, .x)  =>  42 — projection selects the field's type
         // whole, singleton included.
         let mut expr = Expr::apply(
@@ -6523,79 +6541,79 @@ mod tests {
     /// A valid fully-inferred expression passes `typecheck` without errors.
     #[test]
     fn test_typecheck_valid_arithmetic() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::binop(
             Expr::lit(Lit::Int(1)),
             BinOpKind::Arithmetic(ArithmeticKind::Add),
             Expr::lit(Lit::Int(2)),
         );
         infer(&mut expr, &mut ctx).unwrap();
-        assert_eq!(typecheck(&expr), Ok(()));
+        assert_eq!(typecheck_against_std(&expr), Ok(()));
     }
 
     /// A valid boolean logic expression passes `typecheck`.
     #[test]
     fn test_typecheck_valid_bool_logic() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::binop(
             Expr::lit(Lit::Bool(true)),
             BinOpKind::BoolLogic(LogicKind::And),
             Expr::lit(Lit::Bool(false)),
         );
         infer(&mut expr, &mut ctx).unwrap();
-        assert_eq!(typecheck(&expr), Ok(()));
+        assert_eq!(typecheck_against_std(&expr), Ok(()));
     }
 
     /// A valid comparison expression passes `typecheck`.
     #[test]
     fn test_typecheck_valid_compare() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::binop(
             Expr::lit(Lit::Int(1)),
             BinOpKind::Compare(CompareKind::Less),
             Expr::lit(Lit::Int(2)),
         );
         infer(&mut expr, &mut ctx).unwrap();
-        assert_eq!(typecheck(&expr), Ok(()));
+        assert_eq!(typecheck_against_std(&expr), Ok(()));
     }
 
     /// A valid `not` expression passes `typecheck`.
     #[test]
     fn test_typecheck_valid_unary_not() {
         use crate::ccl::UnaryOpKind;
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::unary(UnaryOpKind::Not, Expr::lit(Lit::Bool(true)));
         infer(&mut expr, &mut ctx).unwrap();
-        assert_eq!(typecheck(&expr), Ok(()));
+        assert_eq!(typecheck_against_std(&expr), Ok(()));
     }
 
     /// A valid negation expression passes `typecheck`.
     #[test]
     fn test_typecheck_valid_unary_neg() {
         use crate::ccl::UnaryOpKind;
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::unary(UnaryOpKind::Neg, Expr::lit(Lit::Int(5)));
         infer(&mut expr, &mut ctx).unwrap();
-        assert_eq!(typecheck(&expr), Ok(()));
+        assert_eq!(typecheck_against_std(&expr), Ok(()));
     }
 
     /// A homogeneous list passes `typecheck`.
     #[test]
     fn test_typecheck_valid_list() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::list(vec![
             Expr::lit(Lit::Int(1)),
             Expr::lit(Lit::Int(2)),
             Expr::lit(Lit::Int(3)),
         ]);
         infer(&mut expr, &mut ctx).unwrap();
-        assert_eq!(typecheck(&expr), Ok(()));
+        assert_eq!(typecheck_against_std(&expr), Ok(()));
     }
 
     /// A function application with matching types passes `typecheck`.
     #[test]
     fn test_typecheck_valid_apply() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::apply(
             Expr::lit(Lit::Int(42)),
             Expr::lambda(
@@ -6606,7 +6624,7 @@ mod tests {
             ),
         );
         infer(&mut expr, &mut ctx).unwrap();
-        assert_eq!(typecheck(&expr), Ok(()));
+        assert_eq!(typecheck_against_std(&expr), Ok(()));
     }
 
     /// Corrupting a `BinOp::BoolLogic` operand type to `Int` is caught by `typecheck`.
@@ -6622,11 +6640,11 @@ mod tests {
     fn typecheck_surfaces_a_propagated_error() {
         let empty_case =
             Expr::match_expr(Expr::lit(Lit::Int(1)), Vec::new()).with_ty(Type::Base(BaseType::Int));
-        let errs = super::super::check(&empty_case)
+        let errs = crate::ccl::infer::check_against_std(&empty_case)
             .expect_err("an empty Case must be reported, not silently accepted");
         assert!(
             errs.iter()
-                .any(|e| matches!(e, InferError::EmptyCase { .. })),
+                .any(|e| matches!(e.error, InferError::EmptyCase { .. })),
             "expected EmptyCase, got {errs:?}"
         );
     }
@@ -6634,7 +6652,7 @@ mod tests {
     /// Corrupting a `BoolLogic` operand type away from `Bool` is caught by `typecheck`.
     #[test]
     fn test_typecheck_bool_logic_wrong_operand_type() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::binop(
             Expr::lit(Lit::Bool(true)),
             BinOpKind::BoolLogic(LogicKind::And),
@@ -6645,7 +6663,7 @@ mod tests {
         if let TypedExprNode::BinOp { left, .. } = &mut expr.node {
             left.ty = Type::Base(BaseType::Int);
         }
-        let result = typecheck(&expr);
+        let result = typecheck_against_std(&expr);
         assert!(result.is_err(), "expected typecheck to report an error");
         let errs = result.unwrap_err();
         assert!(
@@ -6657,7 +6675,7 @@ mod tests {
     /// Corrupting a `Compare` result type away from `Bool` is caught by `typecheck`.
     #[test]
     fn test_typecheck_compare_wrong_result_type() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::binop(
             Expr::lit(Lit::Int(1)),
             BinOpKind::Compare(CompareKind::Less),
@@ -6666,7 +6684,7 @@ mod tests {
         infer(&mut expr, &mut ctx).unwrap();
         // Corrupt the node type to Int instead of Bool.
         expr.ty = Type::Base(BaseType::Int);
-        let result = typecheck(&expr);
+        let result = typecheck_against_std(&expr);
         assert!(result.is_err());
         let errs = result.unwrap_err();
         assert!(
@@ -6679,13 +6697,13 @@ mod tests {
     #[test]
     fn test_typecheck_unary_not_wrong_operand_type() {
         use crate::ccl::UnaryOpKind;
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::unary(UnaryOpKind::Not, Expr::lit(Lit::Bool(true)));
         infer(&mut expr, &mut ctx).unwrap();
         if let TypedExprNode::UnaryOp(_, inner, _) = &mut expr.node {
             inner.ty = Type::Base(BaseType::Int);
         }
-        let result = typecheck(&expr);
+        let result = typecheck_against_std(&expr);
         assert!(result.is_err());
         assert!(
             result
@@ -6713,7 +6731,7 @@ mod tests {
             capabilities: crate::ccl::capabilities::Capabilities::none(),
         };
         let expr = Expr::new(TypedExprNode::List(vec![int_elem, str_elem])).with_ty(list_ty);
-        let result = typecheck(&expr);
+        let result = typecheck_against_std(&expr);
         assert!(
             result.is_err(),
             "expected typecheck to catch heterogeneous list"
@@ -6756,7 +6774,7 @@ mod tests {
             argument: Box::new(Expr::lit(Lit::Int(42)).with_ty(Type::Base(BaseType::Int))),
         })
         .with_ty(Type::Base(BaseType::String));
-        let result = typecheck(&expr);
+        let result = typecheck_against_std(&expr);
         assert!(
             result.is_err(),
             "expected typecheck to catch domain mismatch"
@@ -6771,7 +6789,7 @@ mod tests {
     /// A valid lambda and application combination passes `typecheck` end-to-end.
     #[test]
     fn test_typecheck_lambda_and_apply_valid() {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::apply(
             Expr::lit(Lit::String("hello".into())),
             Expr::lambda(
@@ -6782,7 +6800,7 @@ mod tests {
             ),
         );
         infer(&mut expr, &mut ctx).unwrap();
-        assert_eq!(typecheck(&expr), Ok(()));
+        assert_eq!(typecheck_against_std(&expr), Ok(()));
     }
 
     /// A lambda that applies two different projections to the same parameter infers an open
@@ -6790,7 +6808,7 @@ mod tests {
     #[test]
     fn test_infer_lambda_two_proj_on_same_param() {
         let solver = &mut Solver::new();
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // λ p → ((p ► .0) + 0, p ► .1)
         // p ► .0 feeds into Int addition → p.0 : Int
         // p ► .1 is unconstrained
@@ -6942,14 +6960,10 @@ mod tests {
             refined,
             Expr::lit(Lit::Int(1)).with_ty(int_lit_ty(1)),
         );
-        typecheck(&tree).expect("before planning, a predicate holding a `defer` is source form");
-        let errs = typecheck_planned(
-            &tree,
-            &HashMap::new(),
-            &InstanceTable::std(),
-            CheckMode::Full,
-        )
-        .expect_err("a feed place in a predicate passed");
+        typecheck_against_std(&tree)
+            .expect("before planning, a predicate holding a `defer` is source form");
+        let errs = typecheck_planned_against_std(&tree, &HashMap::new())
+            .expect_err("a feed place in a predicate passed");
         assert!(
             errs.iter()
                 .any(|e| format!("{e:?}").contains("feed place type survived channelize")),
@@ -6972,12 +6986,7 @@ mod tests {
         let bound = Expr::lit(Lit::Int(1)).with_ty(int_lit_ty(1));
         let tree = Expr::let_bind("y", Occurrence::mint(), bound, body)
             .with_ty(Type::Base(BaseType::String));
-        let errs = typecheck_planned(
-            &tree,
-            &HashMap::new(),
-            &InstanceTable::std(),
-            CheckMode::Full,
-        );
+        let errs = typecheck_planned_against_std(&tree, &HashMap::new());
         assert!(
             errs.is_err(),
             "a `let` typed `String` over an `Int` body passed the check"
@@ -7005,14 +7014,7 @@ mod tests {
             Expr::let_bind("y", Occurrence::mint(), bound.duplicate(), body.duplicate())
                 .with_ty(recorded)
         };
-        let check = |tree: &Expr| {
-            typecheck_planned(
-                tree,
-                &HashMap::new(),
-                &InstanceTable::std(),
-                CheckMode::Full,
-            )
-        };
+        let check = |tree: &Expr| typecheck_planned_against_std(tree, &HashMap::new());
         let one = Expr::lit(Lit::Int(1)).with_ty(int_lit_ty(1));
         let two = Expr::lit(Lit::Int(2)).with_ty(int_lit_ty(2));
         check(&let_bound(equals(one))).expect("the closed body type is the recorded one");

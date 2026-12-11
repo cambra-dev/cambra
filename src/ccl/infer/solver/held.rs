@@ -360,7 +360,7 @@ mod tests {
     fn walking_and_rewriting_visit_the_same_held_state() {
         use crate::ccl::capabilities::{Capability, CapabilitySet, Effect, Every, Raised, Repr};
         use crate::ccl::expr::Duplicate;
-        use crate::ccl::infer::solver::traits::{InstanceTable, StdTrait};
+        use crate::ccl::infer::solver::traits::StdTrait;
         use crate::ccl::infer_var::{Origin, Telescope};
         use crate::ccl::{BinOpKind, CompareKind, Refinement};
         use std::collections::HashSet;
@@ -408,8 +408,10 @@ mod tests {
             TypedExpr::var("y"),
         );
         let node = pred.node_id();
+        let table = Rc::new(crate::ccl::lower::std_instances());
         let obligation = TraitObligation::new(
-            InstanceTable::std().std_trait(StdTrait::Equatable),
+            &table,
+            table.std_trait(StdTrait::Equatable),
             Vec::new(),
             node,
             Origin::Node(node),
