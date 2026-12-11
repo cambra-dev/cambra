@@ -1004,6 +1004,35 @@ pub(crate) struct RecordedAnswer {
     pub(crate) tile: Tile,
 }
 
+/// A source and the subscriber to which it delivers its decisions. A finite input delivers
+/// everything when its subscription opens.
+#[derive(Clone)]
+pub(crate) enum SourceSubscription {
+    /// A statement already decided when this input was subscribed.
+    Available(SharedConsumer, Projection),
+    /// A source supplies new statements as its extent advances.
+    Live(SharedConsumer, Extent),
+}
+
+impl SourceSubscription {
+    /// Deliver the opening statement, then each new decision. An open source can hold keys
+    /// before it has decided a region. Its first delivery lets its reader capture those keys.
+    pub(crate) fn deliver(
+        &self,
+        seen: &mut Option<Projection>,
+        landing: &mut crate::interpreter::dispatcher::Landing<'_>,
+    ) {
+        let (reader, available) = match self {
+            Self::Available(reader, region) => (reader, region.clone()),
+            Self::Live(reader, extent) => (reader, Projection::admitting(extent.complete_region())),
+        };
+        if seen.as_ref() != Some(&available) {
+            landing.publish(reader, &available, seen.as_ref());
+            *seen = Some(available);
+        }
+    }
+}
+
 /// Identity, output shape, release state and notification/probe handles for a producer.
 pub struct ProducerBase {
     /// Instance-unique ID, allocated by [`TileProducer::alloc_id`].
@@ -1039,6 +1068,7 @@ pub struct ProducerBase {
     /// its reader's chain; for a range (`IterateExtent`), the consumer a planner pushes its region
     /// through once. `None` for every other producer.
     pub(crate) downstream: Option<SharedConsumer>,
+    pub(crate) subscriptions: Vec<SourceSubscription>,
     /// For a pipeline breaker, the pipeline the [`Entry`](crate::interpreter::dispatcher::Entry)
     /// at its input queues for, which a planner sets. `None` for every other producer.
     pub(crate) placement: Option<crate::interpreter::dispatcher::Placement>,
@@ -1110,6 +1140,7 @@ impl ProducerBase {
             last_output: RwLock::new(Vec::new()),
             answers_recorded: std::sync::atomic::AtomicU64::new(0),
             downstream: None,
+            subscriptions: Vec::new(),
             placement: None,
         }
     }
@@ -1156,6 +1187,7 @@ impl ProducerBase {
             last_output: RwLock::new(Vec::new()),
             answers_recorded: std::sync::atomic::AtomicU64::new(0),
             downstream: None,
+            subscriptions: Vec::new(),
             placement: Some(crate::interpreter::dispatcher::Placement::default()),
         }
     }
@@ -2217,11 +2249,6 @@ pub trait TileProducer: Send + Sync {
         producer_name::<Self>(self.producer_id())
     }
 
-    /// The subscription of a finite input whose value is available before its pipeline runs.
-    fn ready_input(&self) -> Option<SharedConsumer> {
-        None
-    }
-
     /// Whole keys this subscription inherits as complete, with the reader to announce them to
     /// at plan startup. A later plan can retry until the reader releases them.
     fn inherited_completion(&self) -> Option<(SharedConsumer, Projection)> {
@@ -2564,12 +2591,6 @@ pub trait TileProducer: Send + Sync {
     /// Empty for every other producer.
     fn data_sources(&self) -> Vec<Arc<RwLock<dyn DataSourceDomainExtentImpl>>> {
         Vec::new()
-    }
-
-    /// A range whose keys determine its completion captures its sources when polled. Other
-    /// ranges state their completion directly through their extent.
-    fn source_progress(&self) -> Option<Arc<dyn Fn() -> Predicate + Send + Sync>> {
-        None
     }
 
     /// The canonical subscription this forwarding reader exposes to the execution plan.

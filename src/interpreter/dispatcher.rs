@@ -1611,7 +1611,7 @@ impl Dispatcher {
         for push in pending {
             match (push, to) {
                 (Push::Reader(reader, region), _) => {
-                    crate::interpreter::notifications::notify_shared(reader, region, &mut landing);
+                    landing.publish(reader, region, None);
                 }
                 (Push::Morsel(morsel), Some(to)) => {
                     let region = Projection::of(morsel).unwrap_or_else(|why| {
@@ -2022,6 +2022,8 @@ impl Drop for Pushes<'_> {
 /// it; and the pipeline that pushed it.
 pub struct Landing<'d> {
     target: Target<'d>,
+    /// Deliveries reaching this range subscriber in the current batch, before cutting morsels.
+    range: Option<(usize, Projection)>,
     from: usize,
     /// Per shared consumer this landing has notified, by address, the region it passed on
     /// ([`unjoined`](Self::unjoined)).
@@ -2079,6 +2081,7 @@ impl Landing<'_> {
     fn new(target: Target<'_>, from: usize) -> Landing<'_> {
         Landing {
             target,
+            range: None,
             from,
             joined: Vec::new(),
         }
@@ -2148,6 +2151,60 @@ impl Landing<'_> {
             },
             from.0,
         )
+    }
+
+    /// Deliver the new statement to a subscriber. A range collecting its source batch takes the
+    /// retained statement so that each run can replay the part its own reader has yet to receive.
+    pub(crate) fn publish(
+        &mut self,
+        reader: &SharedConsumer,
+        retained: &Projection,
+        previous: Option<&Projection>,
+    ) {
+        debug_assert!(
+            previous.is_none_or(|old| old.minus(retained) == Projection::Nothing),
+            "source decisions grow"
+        );
+        if let Some((target, batch)) = &mut self.range
+            && *target == Arc::as_ptr(reader) as *const () as usize
+        {
+            *batch = batch.union(retained);
+            return;
+        }
+        match previous {
+            None => reader.notify(retained, self),
+            Some(previous) => {
+                let fresh = retained.minus(previous);
+                if fresh != Projection::Nothing {
+                    reader.notify(&fresh, self);
+                }
+            }
+        }
+    }
+
+    /// Collect a batch of source deliveries at the range's subscriber. The dispatcher
+    /// delivers the resulting keys in morsels after all fields have taken their inputs.
+    pub(crate) fn range_deliveries(
+        dispatcher: &Dispatcher,
+        from: PipelineId,
+        reader: &SharedConsumer,
+        deliver: impl FnOnce(&mut Landing<'_>),
+    ) -> Predicate {
+        let mut landing = Landing::push(dispatcher, from);
+        landing.range = Some((
+            Arc::as_ptr(reader) as *const () as usize,
+            Projection::Nothing,
+        ));
+        deliver(&mut landing);
+        match landing.range.expect("a range subscription").1 {
+            Projection::Nothing => Predicate::False,
+            Projection::Everything => Predicate::True,
+            Projection::Keys {
+                level: crate::interpreter::CurryLevel::OUTERMOST,
+                keys,
+            } => keys,
+            other => unreachable!("a source publishes outer keys: {other:?}"),
+        }
     }
 
     /// What a [`push`](Self::push) brought to its own pipeline's entry.

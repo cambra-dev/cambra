@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 /// Capture one dimension's delivery and return the keys newly known to be absent in that dimension.
 pub(crate) trait RecordDimension: Send + Sync {
-    fn capture(&self, decided: Predicate) -> Predicate;
+    fn capture(&self, path: &[smol_str::SmolStr], decided: Predicate) -> Predicate;
 }
 
 /// What a `subscribe` records about the producers it builds: the probe slot each takes, and the

@@ -627,9 +627,11 @@ therefore needs no copy of the regions the store has already released.
 
 A live run replays retained output before starting workers and polling sources.
 The run offers one initial readiness check for each scope group after starting its
-sources. A dependent pipeline receives a delivery for each independent finite input already
-available at placement. A constant seed can therefore open an induction store before the
-source yields its first position. A live seed delivers its value when it becomes available.
+sources. A source registers its subscriber when the graph is built. An independent finite input
+delivers its current decision after placement. A live input delivers each new part of its
+decided region through the same consumer interface. A constant seed can open an induction store
+before the source yields its first position. A live seed delivers its value when it becomes
+available.
 
 The plan records which groups depend on each pipeline, including transitive reads, follows,
 nested bodies and writers sharing a store. Completing a package or finish, or a live source

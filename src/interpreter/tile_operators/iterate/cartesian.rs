@@ -50,25 +50,18 @@ mod tests {
             &mut SubscribeContext::new(),
         )
     }
-    fn deliver(head: &dyn TileProducer) {
-        head.source_progress().expect("a live record range")();
-        // Deliver the sources' keys as source polling does, a push of the yielded region through
-        // the iterator's consumer, before reading.
+    fn deliver(head: &dyn TileProducer) -> Predicate {
         let dispatcher = crate::interpreter::dispatcher::Dispatcher::new(vec![vec![]], 1);
-        let consumer = head
-            .base()
-            .downstream
-            .clone()
-            .expect("an iterator's source consumer");
-        let mut landing = crate::interpreter::dispatcher::Landing::push(
+        crate::interpreter::dispatcher::Landing::range_deliveries(
             &dispatcher,
             crate::interpreter::dispatcher::PipelineId(0),
-        );
-        crate::interpreter::notifications::notify_shared(
-            &consumer,
-            &Projection::Everything,
-            &mut landing,
-        );
+            head.base().downstream.as_ref().unwrap(),
+            |landing| {
+                for input in &head.base().subscriptions {
+                    input.deliver(&mut None, landing);
+                }
+            },
+        )
     }
     fn rows(head: &mut dyn TileProducer) -> usize {
         deliver(head);
@@ -239,7 +232,7 @@ mod tests {
             )])),
             Extent::DataSourceDomain(b.runtime()),
         );
-        let decided = p.source_progress().unwrap()();
+        let decided = deliver(&*p);
         let pair = |x| {
             Value::Record(HashMap::from([
                 (
@@ -253,11 +246,27 @@ mod tests {
         assert!(!decided.contains(&pair(1)));
     }
 
-    #[test]
-    fn a_statically_empty_axis_decides_every_pair_before_its_partner_yields() {
+    #[rstest::rstest]
+    fn a_statically_empty_axis_decides_every_pair_before_its_partner_yields(
+        #[values(false, true)] under_live_union: bool,
+    ) {
         let b = source("b");
-        let p = head(Extent::uint_range(0), Extent::DataSourceDomain(b.runtime()));
-        assert!(p.source_progress().unwrap()().is_true());
+        let empty = if under_live_union {
+            Extent::Union(TagMap::from_arms(vec![(
+                crate::ccl::FieldKey::Name("only".into()),
+                Extent::Record(HashMap::from([
+                    ("empty".into(), Extent::uint_range(0)),
+                    (
+                        "live".into(),
+                        Extent::DataSourceDomain(source("a").runtime()),
+                    ),
+                ])),
+            )]))
+        } else {
+            Extent::uint_range(0)
+        };
+        let p = head(empty, Extent::DataSourceDomain(b.runtime()));
+        assert!(deliver(&*p).is_true());
         assert!(
             p.get(p.tiling().universal_guard())
                 .to_guard()
@@ -278,10 +287,9 @@ mod tests {
             Box::new(|| {}),
             &mut SubscribeContext::new(),
         );
-        let poll = p.source_progress().unwrap();
-        assert!(poll().is_false());
+        assert!(deliver(&*p).is_false());
         add(&b, &[], Predicate::True);
-        assert!(poll().is_true());
+        assert!(deliver(&*p).is_true());
     }
 
     #[rstest::rstest]
@@ -459,8 +467,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn two_morsels_in_one_landing_capture_later_dimensions() {
+    #[rstest::rstest]
+    fn field_subscriptions_publish_new_product_keys(
+        #[values(false, true)] separate_landings: bool,
+    ) {
         let (a, c) = (source("a"), source("c"));
         add(&a, &[0, 1], prefix(1));
         add(&c, &[0], prefix(0));
@@ -470,26 +480,47 @@ mod tests {
             ("c".into(), Extent::DataSourceDomain(c.runtime())),
         ])));
         let all = op.tiling().universal_guard();
-        let mut p = op.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
-        let target = p.base().downstream.clone().unwrap();
+        let (reader, log) = test_helpers::RegionLog::new();
+        let mut p = op.subscribe(all.clone(), Box::new(reader), &mut SubscribeContext::new());
         let dispatcher = crate::interpreter::dispatcher::Dispatcher::new(vec![vec![]], 1);
         let mut landing = crate::interpreter::dispatcher::Landing::push(
             &dispatcher,
             crate::interpreter::dispatcher::PipelineId(0),
         );
+        let mut seen = vec![None; p.base().subscriptions.len()];
         for key in [0, 1] {
             if key == 1 {
                 add(&c, &[1], prefix(1));
+                if separate_landings {
+                    landing = crate::interpreter::dispatcher::Landing::push(
+                        &dispatcher,
+                        crate::interpreter::dispatcher::PipelineId(0),
+                    );
+                }
             }
-            let region = Projection::admitting(Predicate::record(HashMap::from([
-                ("a".into(), Predicate::point(Value::UInt(key))),
-                ("b".into(), Predicate::True),
-                ("c".into(), Predicate::True),
-            ])));
-            p.source_progress().expect("a live record range")();
-            target.as_ref().notify(&region, &mut landing);
+            for (input, delivered) in p.base().subscriptions.iter().zip(&mut seen) {
+                input.deliver(delivered, &mut landing);
+            }
             let tile = p.read_in_pipeline(all.clone());
             assert_eq!(tile.row_paths_at(1).len(), 4 * (key as usize + 1));
+            let published = log
+                .write()
+                .unwrap()
+                .drain(..)
+                .fold(Projection::Nothing, |a, b| a.union(&b));
+            let published = published.collection_guard().whole_keys();
+            let pair = |c| {
+                Value::Record(HashMap::from([
+                    ("a".into(), Value::UInt(1)),
+                    ("b".into(), Value::UInt(0)),
+                    ("c".into(), Value::UInt(c)),
+                ]))
+            };
+            if key == 1 {
+                assert!(!published.contains(&pair(0)));
+            }
+            assert!(published.contains(&pair(key)));
+            assert!(!published.contains(&pair(key + 1)));
         }
     }
 
@@ -527,12 +558,26 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_key_delivered_before_its_decision_does_not_hide_later_progress() {
+    #[rstest::rstest]
+    fn a_key_delivered_before_its_decision_does_not_hide_later_progress(
+        #[values(false, true)] live_partner: bool,
+    ) {
         let a = source("a");
         add(&a, &[0], Predicate::False);
-        let mut p = head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(2));
+        let b = source("b");
+        add(&b, &[0, 1], Predicate::False);
+        let partner = if live_partner {
+            Extent::DataSourceDomain(b.runtime())
+        } else {
+            Extent::uint_range(2)
+        };
+        let mut p = head(Extent::DataSourceDomain(a.runtime()), partner);
         assert_eq!(rows(&mut *p), 2);
+        let before = p.get(p.tiling().universal_guard());
+        assert!(!before.to_guard().is_universal());
+        if live_partner {
+            add(&b, &[], prefix(1));
+        }
         a.write()
             .unwrap_or_else(PoisonError::into_inner)
             .set_yield_predicate(prefix(0));
@@ -588,6 +633,9 @@ mod tests {
             crate::interpreter::dispatcher::PipelineId(0),
         );
         consumer.notify(&Projection::Everything, &mut probe);
+        for input in &p.base().subscriptions {
+            input.deliver(&mut None, &mut probe);
+        }
         let before = p.read_in_pipeline(p.tiling().universal_guard());
         let Tile::DataFunction { domain, .. } = before else {
             panic!("product rows")

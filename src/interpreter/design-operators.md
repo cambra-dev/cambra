@@ -41,7 +41,10 @@ keys maps back to paths through the dimensions. Tuple fields follow position ord
 fields follow name order. In a static extent, an empty dimension makes the product empty before any
 earlier dimensions are paired.
 
-A live record is one scheduling range. A poll captures each live dimension's keys and decision.
+A live record is one scheduling range. Each field subscription delivers its decisions in the
+field's own keys. On opening, a field retains keys its source already holds, including keys whose
+decision is pending. The record publishes newly decided record keys. A fresh run replays the
+retained decision to its subscriber.
 A record key is decided when every field is decided or any field's key is known to be absent.
 For instance, if A's first key is 1 and A has decided through 1, all pairs with outer key 0 are
 absent even while B is open. The range announces the newly decided region. Reads and planning

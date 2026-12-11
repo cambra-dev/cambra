@@ -139,15 +139,18 @@ impl TileOperator for Constant {
             cx,
         );
         let consumer = crate::interpreter::notifications::shared_consumer(consumer);
-        let base = if self.key_source {
+        let mut base = if self.key_source {
             base.leaf(consumer.clone())
         } else {
             base
         };
+        base.subscriptions.push(SourceSubscription::Available(
+            consumer,
+            Projection::Everything,
+        ));
         Box::new(ConstantProducer {
             base,
             operator: self.clone(),
-            consumer,
         })
     }
 
@@ -164,14 +167,9 @@ impl TileOperator for Constant {
 struct ConstantProducer {
     base: ProducerBase,
     operator: Arc<Constant>,
-    consumer: SharedConsumer,
 }
 
 impl TileProducer for ConstantProducer {
-    fn ready_input(&self) -> Option<SharedConsumer> {
-        Some(self.consumer.clone())
-    }
-
     fn state_info(&self) -> ProducerStateInfo {
         ProducerStateInfo::holding(self.operator.tile.cell_count())
     }
@@ -2017,7 +2015,6 @@ mod projection_tests {
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
         ConstantProducer {
-            consumer: Arc::new(|| {}),
             base: ProducerBase::unowned(ConstantProducer::alloc_id(), &tiling),
             operator: Arc::new(Constant::collection(tile, tiling)),
         }
@@ -2077,7 +2074,6 @@ mod projection_tests {
     fn a_scalar_constant_is_read_whole_or_not_at_all() {
         let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let mut seven = ConstantProducer {
-            consumer: Arc::new(|| {}),
             base: ProducerBase::unowned(ConstantProducer::alloc_id(), &tiling),
             operator: Arc::new(Constant::new(Value::Int(7), Extent::Base(BaseType::Int))),
         };

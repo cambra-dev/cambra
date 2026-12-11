@@ -187,6 +187,14 @@ impl TileOperator for IterateExtent {
             extent: RwLock::new(self.extent.clone()),
             delivered: None,
         });
+        producer
+            .base
+            .subscriptions
+            .push(if self.extent.reads_a_source() {
+                SourceSubscription::Live(leaf, self.extent.clone())
+            } else {
+                SourceSubscription::Available(leaf, Projection::Everything)
+            });
         if self.extent.reads_a_source() {
             Self::add_all_source_handles(&self.extent, cx);
             let name = producer.name();
@@ -247,7 +255,8 @@ struct DimensionDelivery {
 }
 
 impl crate::interpreter::subscribe_context::RecordDimension for DimensionDelivery {
-    fn capture(&self, decided: Predicate) -> Predicate {
+    fn capture(&self, path: &[SmolStr], decided: Predicate) -> Predicate {
+        debug_assert!(path.is_empty(), "a source dimension receives its own keys");
         let mut keys = self.keys.write().unwrap_or_else(PoisonError::into_inner);
         let pending = Predicate::True.minus(&keys.captured);
         let mut absent = Predicate::False;
@@ -460,15 +469,6 @@ fn iterate_record(fields: &HashMap<SmolStr, Extent>, producer: &str) -> Tile {
 }
 
 impl TileProducer for IterateExtentProducer {
-    fn ready_input(&self) -> Option<SharedConsumer> {
-        (!self
-            .extent
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .reads_a_source())
-        .then(|| self.base.downstream.clone().expect("a range subscription"))
-    }
-
     impl_producer_base!();
 
     fn state_info(&self) -> ProducerStateInfo {
