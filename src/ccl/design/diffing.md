@@ -246,8 +246,9 @@ and uniqueness within the consuming record. Hashing cannot recover either proper
 
 The hash folds record fields as sorted label/hash pairs, `DisjointJoin` operands and `Realized` legs
 as sorted child hashes, and refinement sets as sorted predicate hashes.
-`TypedExprNode::has_unordered_children` lists these nodes. These operations ignore a permutation of
-the entries they sort. They do not flatten nested joins or prove general algebraic equivalence.
+`TypedExprNode::has_unordered_children` names the nodes among these: `Record`, `DisjointJoin` and
+`Realized`. These operations ignore a permutation of the entries they sort. They do not flatten
+nested joins or prove general algebraic equivalence.
 
 Tuples, lists, `Compose` chains and `Copair` operands retain position order. In particular,
 copair operand order determines the coproduct tags; it is not the same operation as
@@ -264,9 +265,10 @@ standalone content hash, after the cast's value child. This gives the ordered ma
 canonical predicate enumeration under the hash assumptions. It is not a traversal of every
 predicate in every type slot, and colliding predicate hashes have no structural tie-break.
 
-`records_are_order_insensitive_tuples_are_not`, `disjoint_join_is_order_insensitive` and
-`copair_is_order_sensitive` test the corresponding hash cases. Reversed-refinement-order tests
-exercise independence from a refinement set's physical order; they are not a collision proof.
+`records_are_order_insensitive_tuples_are_not`, `disjoint_join_is_order_insensitive`,
+`realized_leg_permutation_is_identical` and `copair_is_order_sensitive` test the corresponding hash
+cases. Reversed-refinement-order tests exercise independence from a refinement set's physical order;
+they are not a collision proof.
 
 ### Scoping comes from one place
 
