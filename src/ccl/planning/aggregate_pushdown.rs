@@ -7,13 +7,22 @@ use crate::ccl::subst::is_dependent;
 use crate::ccl::{BaseType, Builtin, Duplicate, Expr, ProjKey, Type, TypedExprNode as Node};
 
 /// Push eligible value computations through adjacent strength and map steps in each chain.
-pub(super) fn run(expr: &mut Expr) {
-    at_chain(expr);
-    expr.walk_children_mut(run);
+pub(super) fn run(expr: &mut Expr, root: super::Root) {
+    // A standalone data function enumerates its own domain. A nested morphism may
+    // receive no rows even if its domain type admits some.
+    let live_domain = root == super::Root::Program
+        && matches!(expr.ty.fun_kind(), Some(crate::ccl::FunKind::Data(None)))
+        && matches!(expr.ty.domain(), Some(Type::UIntRange(n)) if n > 0);
+    visit(expr, live_domain);
+}
+
+fn visit(expr: &mut Expr, live_domain: bool) {
+    at_chain(expr, live_domain);
+    expr.walk_children_mut(|child| visit(child, false));
 }
 
 /// Apply the rule at one chain. Correlated pairing also calls this when it creates a strength.
-pub(super) fn at_chain(expr: &mut Expr) {
+pub(super) fn at_chain(expr: &mut Expr, live_domain: bool) {
     let site = expr.node_id();
     if let Node::Compose(steps) = &mut expr.node {
         let _recording = provenance::enter(
@@ -23,8 +32,18 @@ pub(super) fn at_chain(expr: &mut Expr) {
         );
         for i in 1..steps.len() {
             let (before, after) = steps.split_at_mut(i);
+            // A literal list maps every index in its domain to a value. Other prefixes
+            // can filter the rows, even when the initial domain is inhabited.
+            let live_rows = live_domain
+                && matches!(
+                    &before[..i - 1],
+                    [] | [Expr {
+                        node: Node::List(_),
+                        ..
+                    }]
+                );
             let (strength, map) = (&mut before[i - 1], &mut after[0]);
-            if let Some((pushed, residual)) = factor(strength, map) {
+            if let Some((pushed, residual)) = factor(strength, map, live_rows) {
                 *strength = pushed;
                 *map = residual;
             }
@@ -69,9 +88,45 @@ fn eligible_aggregate(step: &Expr) -> bool {
             .is_some_and(|result| bounded_scalar(&result))
 }
 
-/// Distinct aggregates directly applied to the collection value in eager arms of the body.
+/// The point-free value transformations that can travel with a group fold. The initial
+/// `.1` supplies the group, so projections and zipped arms here read that group or its
+/// elements. A row-dependent map instead starts by pairing the enclosing row with them.
+fn prepares_group(expr: &Expr) -> bool {
+    match &expr.node {
+        Node::Proj(_)
+        | Node::Builtin(Builtin::Id | Builtin::NotFn | Builtin::Neg | Builtin::BinOp(_)) => true,
+        Node::Compose(steps) => steps.iter().all(prepares_group),
+        Node::Apply { argument, function } => match &function.node {
+            Node::Builtin(Builtin::Map | Builtin::FilterValues) => prepares_group(argument),
+            Node::Builtin(Builtin::Const) => matches!(argument.node, Node::Lit(_) | Node::Var(_)),
+            Node::Builtin(Builtin::Zip) => match &argument.node {
+                Node::Tuple(arms) => arms.iter().all(prepares_group),
+                Node::Record(fields) => fields.iter().all(|field| prepares_group(&field.value)),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Split immediately after the first eligible aggregate reached from the group projection.
+/// The suffix still runs on the paired row.
+fn aggregate_prefix(steps: &[Expr]) -> Option<(&[Expr], &[Expr])> {
+    for (i, step) in steps.iter().enumerate() {
+        if eligible_aggregate(step) {
+            return Some(steps.split_at(i + 1));
+        }
+        if !prepares_group(step) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Distinct group-to-scalar chains used in eager arms of the body.
 #[derive(Default)]
-struct Reads<'a>(Vec<&'a Expr>);
+struct Reads<'a>(Vec<&'a [Expr]>);
 
 impl<'a> Reads<'a> {
     fn collect(&mut self, body: &'a Expr) {
@@ -79,8 +134,7 @@ impl<'a> Reads<'a> {
             Node::Compose(steps) => {
                 if let Some((head, rest)) = steps.split_first() {
                     if matches!(head.node, Node::Proj(ProjKey::Index(1))) {
-                        if let Some(read) = rest.first()
-                            && eligible_aggregate(read)
+                        if let Some((read, _)) = aggregate_prefix(rest)
                             && self.position(read).is_none()
                         {
                             self.0.push(read);
@@ -101,19 +155,27 @@ impl<'a> Reads<'a> {
         }
     }
 
-    fn position(&self, read: &Expr) -> Option<usize> {
-        self.0.iter().position(|other| {
-            crate::ccl::ty::eq_term_modulo_ty_slots(other, read)
-                && other.ty.codomain() == read.ty.codomain()
-        })
+    fn position(&self, read: &[Expr]) -> Option<usize> {
+        self.0.iter().position(|other| *other == read)
     }
 
     fn morphism(&self) -> Option<Expr> {
-        let first = *self.0.first()?;
-        if self.0.len() == 1 {
-            return Some(first.duplicate());
+        let mut arms = Vec::new();
+        for &read in &self.0 {
+            let arm = match read {
+                [fold] => fold.duplicate(),
+                [first, .., fold] => {
+                    let ty = yielding(&first.ty, fold.ty.codomain()?)?;
+                    Expr::compose(read.iter().map(Duplicate::duplicate).collect()).with_ty(ty)
+                }
+                [] => return None,
+            };
+            arms.push(arm);
         }
-        let arms: Vec<_> = self.0.iter().map(|read| read.duplicate()).collect();
+        if arms.len() == 1 {
+            return arms.pop();
+        }
+        let first = arms.first()?;
         let outputs = arms
             .iter()
             .map(|arm| arm.ty.codomain())
@@ -145,9 +207,7 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
         Node::Compose(steps) => {
             let (head, rest) = steps.split_first()?;
             let (head, tail) = if matches!(head.node, Node::Proj(ProjKey::Index(1))) {
-                let (read, tail) = rest
-                    .split_first()
-                    .filter(|(read, _)| eligible_aggregate(read))?;
+                let (read, tail) = aggregate_prefix(rest)?;
                 let position = reads.position(read)?;
                 let field_ty = quantified_body(&head.ty);
                 if is_dependent(field_ty) {
@@ -158,7 +218,7 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
                     &head.ty,
                     Type::fun_like(field_ty, field_domain, value.clone()),
                 ));
-                let leaf = read.ty.codomain()?;
+                let leaf = read.last()?.ty.codomain()?;
                 let project = match reads.0.len() {
                     1 => field,
                     _ => Expr::compose(vec![
@@ -225,9 +285,9 @@ fn source_type(ty: &Type, value: &Type) -> Option<Type> {
     yielding(ty, yielding(&ty.codomain()?, value.clone())?)
 }
 
-/// For a constant collection, map its values inside the existing lazy broadcast. For a
-/// per-row collection, map the values within the row that produced them.
-fn mapped_source(source: &Expr, step: &Expr, value: &Type) -> Option<Expr> {
+/// Map inside a constant source when the computation can be shared. Otherwise map its
+/// values under the enclosing rows: an empty outer iteration supplies no groups to fold.
+fn mapped_source(source: &Expr, step: &Expr, value: &Type, share: bool) -> Option<Expr> {
     let src_ty = quantified_body(&source.ty);
     if is_dependent(src_ty) {
         return None;
@@ -237,6 +297,7 @@ fn mapped_source(source: &Expr, step: &Expr, value: &Type) -> Option<Expr> {
     let output = yielding(&source.ty, mapped.clone())?;
     if let Node::Apply { argument, function } = &source.node
         && is_builtin(function, Builtin::Const)
+        && share
     {
         let ty = yielding(&argument.ty, value.clone())?;
         let chain =
@@ -253,7 +314,7 @@ fn mapped_source(source: &Expr, step: &Expr, value: &Type) -> Option<Expr> {
 
 /// `strength_over(F) ≫ map(b)` with `b(x,v) = h(x,q(v))` becomes
 /// `strength_over(F ≫ map(q)) ≫ map(h)`, including a strength with an enclosing projection.
-fn factor(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
+fn factor(strength: &Expr, map: &Expr, live_rows: bool) -> Option<(Expr, Expr)> {
     let Node::Apply {
         argument,
         function: builtin,
@@ -279,6 +340,7 @@ fn factor(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
     }
     let mut reads = Reads::default();
     reads.collect(body);
+    let share = live_rows || reads.0.iter().all(|read| read.len() == 1);
     let step = reads.morphism()?;
     let value = step.ty.codomain()?;
     let body = residual(body, &reads, &value)?;
@@ -288,11 +350,11 @@ fn factor(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
                 return None;
             };
             typed_tuple(vec![
-                mapped_source(source, &step, &value)?,
+                mapped_source(source, &step, &value, share)?,
                 part.duplicate(),
             ])
         }
-        _ => mapped_source(argument, &step, &value)?,
+        _ => mapped_source(argument, &step, &value, share)?,
     };
     let paired_collection = |c: &Type| yielding(c, row_with_value(&c.codomain()?, &value)?);
     let signature = quantified_body(&builtin.ty);
@@ -360,7 +422,7 @@ mod tests {
             fun_ty(strength.ty.codomain().unwrap(), mapped.clone()),
         );
         let mut term = Expr::compose(vec![strength, map]).with_ty(fun_ty(outer, mapped));
-        run(&mut term);
+        run(&mut term, super::super::Root::Program);
         assert_eq!(
             symbolic(&term),
             "(.1 ≫ sum ▷ map) ▷ strength_over ≫ (.1, .0 ≫ .0) ▷ zip ▷ map"
