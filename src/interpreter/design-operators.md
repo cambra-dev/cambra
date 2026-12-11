@@ -2162,7 +2162,9 @@ never forms one, leaving a `const` that is computed once and broadcast.
 
 When the inner source is independent of the row, planning emits
 `const(𝐾) ▷ strength_over ≫ map(𝑔)` (`src/ccl/planning/correlated.rs`).
-A strength whose source starts with `const` compiles to a broadcast `Product`. A pull with live
+A constant source, optionally followed by projections or maps of projections, compiles to a
+broadcast `Product`. Computations such as a mapped aggregate after `const` stay per row so
+an empty outer input skips their evaluation. A pull with live
 projected rows reads the collection once and pairs its values with those rows. A pair is complete
 where its outer value is whole and the shared collection states the key complete. A live row stays
 open while the collection can gain keys. A release reaches the shared collection once it covers all
