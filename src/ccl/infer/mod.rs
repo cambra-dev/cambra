@@ -28,6 +28,7 @@ mod check;
 mod context;
 mod emit;
 mod schemes;
+mod selection;
 pub(crate) mod solve;
 pub mod solver;
 mod typing;

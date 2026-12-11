@@ -205,7 +205,7 @@ impl LoweringContext {
                     let borrows = parameter
                         .and_then(Parameter::annotation)
                         .is_some_and(Type::is_place);
-                    let borrowed = super::super::exprs::borrowed_place(&arg.value).is_some();
+                    let borrowed = arg.value.node.is_borrowed_path();
                     if parameter.is_some() && borrows != borrowed {
                         let message = if borrows {
                             format!(
@@ -220,8 +220,9 @@ impl LoweringContext {
                         };
                         return Err(LoweringError::unsupported(arg.value.span, message));
                     }
-                    if let Some(place) = super::super::exprs::borrowed_place(&arg.value)
-                        && self.is_root_cell(&place_root(&place))
+                    if let Some(place) = arg.value.node.borrowed_root()
+                        && let chl_parser::ast::Expr::Name(root) = &place.node
+                        && self.is_root_cell(root)
                     {
                         return Err(LoweringError::unsupported(
                             arg.value.span,
@@ -748,16 +749,4 @@ pub(super) fn wrap_parameter(chain: &mut Expr, parameter: &str, wrap: impl FnOnc
     let at = parameter_let(chain, parameter);
     let this = std::mem::take(at);
     *at = wrap(this);
-}
-
-/// The name a place expression starts from: `x` in `x`, `x.f` and `x[k]`.
-fn place_root(place: &Spanned<ChlExpr>) -> String {
-    let mut place = place;
-    loop {
-        match &place.node {
-            ChlExpr::Attribute { target, .. } | ChlExpr::Subscript { target, .. } => place = target,
-            ChlExpr::Name(id) => return id.to_string(),
-            _ => return String::new(),
-        }
-    }
 }

@@ -2673,27 +2673,14 @@ impl Subst {
         self.retarget(name).unwrap_or_else(|| name.clone())
     }
 
-    /// `capabilities` under this substitution. A capability names a mutable variable or a feed: one
-    /// mapped to a variable or lent path is retargeted to that root. A discharge to a value
-    /// eliminates the capability's place, as when `mut_elim` replaces an induction variable by
-    /// what it holds.
+    /// `capabilities` under this substitution ([`Self::retarget_capabilities`]), restated in the
+    /// family of a root cell where a parameter is retargeted to one: `Write(p)` becomes
+    /// `WriteCell(c)` and a read of `p` a read of the cell's history.
     fn apply_capabilities(
         &self,
         capabilities: &crate::ccl::capabilities::Capabilities,
     ) -> crate::ccl::capabilities::Capabilities {
-        if !self.binders.keys().any(|k| capabilities.names(k)) {
-            return capabilities.clone();
-        }
-        let mapped = capabilities.mapped(&|name: &Name| match self.binders.get(name) {
-            None => Some(name.clone()),
-            Some(Mapping::Discharge(term)) if matches!(term.node, TypedExprNode::Borrow(_)) => {
-                let TypedExprNode::Borrow(place) = &term.node else {
-                    unreachable!()
-                };
-                Some(place.root.clone())
-            }
-            Some(mapping) => mapping.var_target(),
-        });
+        let retargeted = self.retarget_capabilities(capabilities);
         let cells: Vec<Name> = self
             .binders
             .values()
@@ -2717,10 +2704,33 @@ impl Subst {
             })
             .collect();
         if cells.is_empty() {
-            mapped
+            retargeted
         } else {
-            mapped.in_cell_family(&|x| cells.contains(x))
+            retargeted.in_cell_family(&|x| cells.contains(x))
         }
+    }
+
+    /// `capabilities` under this substitution. A capability names a mutable variable or a feed: one
+    /// mapped to a variable or lent path is retargeted to that root. A discharge to a value
+    /// eliminates the capability's place, as when `mut_elim` replaces an induction variable by
+    /// what it holds.
+    fn retarget_capabilities(
+        &self,
+        capabilities: &crate::ccl::capabilities::Capabilities,
+    ) -> crate::ccl::capabilities::Capabilities {
+        if !self.binders.keys().any(|k| capabilities.names(k)) {
+            return capabilities.clone();
+        }
+        capabilities.mapped(&|name: &Name| match self.binders.get(name) {
+            None => Some(name.clone().into()),
+            Some(Mapping::Discharge(term)) if matches!(term.node, TypedExprNode::Borrow(_)) => {
+                let TypedExprNode::Borrow(place) = &term.node else {
+                    unreachable!()
+                };
+                Some(place.footprint())
+            }
+            Some(mapping) => mapping.var_target().map(Into::into),
+        })
     }
 
     /// Apply this substitution to a term **in place** — the pass-level mode
