@@ -964,11 +964,11 @@ pub(crate) struct InferState {
     /// The lower and upper bounds.
     pub(crate) bounds: InferBounds,
     /// Trait obligations this variable is an operand of, with the position it
-    /// occupies in each. Every lower bound recorded here is delivered to them by
-    /// `notify_lower` (`src/ccl/infer/solver/traits.rs`), which is how an operator's
-    /// requirement is resolved incrementally rather than by a pass that goes
+    /// occupies in each. Every lower bound recorded here is delivered to each that takes this
+    /// variable's lower bounds by `notify_lower` (`src/ccl/infer/solver/traits.rs`), which is
+    /// how an operator's requirement is resolved incrementally rather than by a pass that goes
     /// looking for obligations once solving has stopped.
-    pub(crate) watches: Vec<(Rc<crate::ccl::infer::solver::traits::TraitObligation>, u8)>,
+    pub(crate) watches: Vec<crate::ccl::infer::solver::traits::Watch>,
     /// The variables standing for this one under a substitution, one per substitution
     /// (`Subst::suspended`): `𝛼[σ]` is one type, so every occurrence of `𝛼` under `σ` is
     /// the one variable. Two variables for it would each take their own bounds and could
@@ -1372,7 +1372,7 @@ impl InferVar {
     pub fn watches<'s>(
         &self,
         solver: &'s Solver,
-    ) -> &'s [(Rc<crate::ccl::infer::solver::traits::TraitObligation>, u8)] {
+    ) -> &'s [crate::ccl::infer::solver::traits::Watch] {
         &solver.infer_state(self).watches
     }
 
@@ -1380,7 +1380,7 @@ impl InferVar {
     pub fn watches_mut<'s>(
         &self,
         solver: &'s mut Solver,
-    ) -> &'s mut Vec<(Rc<crate::ccl::infer::solver::traits::TraitObligation>, u8)> {
+    ) -> &'s mut Vec<crate::ccl::infer::solver::traits::Watch> {
         &mut solver.infer_state_mut(self).watches
     }
 

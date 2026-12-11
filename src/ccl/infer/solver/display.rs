@@ -636,7 +636,9 @@ impl Reach {
                 let bounds = v.bounds(solver);
                 pending.extend(bounds.lower().iter().map(|b| b.ty.clone()));
                 pending.extend(bounds.upper().iter().map(|b| b.ty.clone()));
-                for (obligation, _) in v.watches(solver).iter() {
+                for crate::ccl::infer::solver::traits::Watch { obligation, .. } in
+                    v.watches(solver).iter()
+                {
                     if seen_obligations.insert(obligation.uid) {
                         reach.obligations.push(Rc::clone(obligation));
                         pending.extend(obligation.watched_operands());
