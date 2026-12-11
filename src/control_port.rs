@@ -279,6 +279,9 @@ fn branch_error(error: BranchError, posted: &LoadedProgram) -> ControlReply {
             ControlReply::not_found(format!("no branch named `{name}`\n"))
         }
         BranchError::Refused(why) => ControlReply::rejected(why),
+        BranchError::DurableRun(name) => ControlReply::rejected(format!(
+            "branch `{name}` holds an operator a durable run has served\n"
+        )),
         BranchError::Reload(e) => {
             let mut reply = ControlReply::rejected(posted_rejection(&e, posted));
             if let ReloadError::Compile(errs) = &e {

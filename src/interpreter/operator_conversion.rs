@@ -29,6 +29,7 @@ use crate::{
         FunctionDef,
         Position,
         Predicate,
+        Prefix,
         ScalarProgram,
         Tile,
         UnaryOpKind,
@@ -575,6 +576,11 @@ pub struct OperatorMap {
     version: Version,
 }
 
+/// A durable graph cannot change hands. A diff also fails where it needs a position
+/// that the recorded release cannot establish.
+#[derive(Debug)]
+pub struct DurableRunServed;
+
 /// What a compilation is offered by the version it replaces: that version's
 /// operator map with every fan reopened, and the value each mutable variable
 /// held at handover. Built only by [`OperatorMap::handover`].
@@ -613,13 +619,32 @@ impl OperatorMap {
     ///
     /// By reference, because the map offered to branch-and-reload is the
     /// parent's, which stays the parent's.
-    pub fn handover(&self) -> Offer {
+    ///
+    /// Refused, before any fan is reopened, where a durable run has served the
+    /// version ([`refuse_durable_run`](Self::refuse_durable_run)).
+    pub fn handover(&self) -> Result<Offer, DurableRunServed> {
+        self.refuse_durable_run()?;
         for entry in self.entries.values() {
             entry.fan().reopen();
         }
-        Offer {
+        Ok(Offer {
             operators: self.clone(),
             mutable_state: self.live_state(),
+        })
+    }
+
+    /// Refuse a version that a durable run has served, as far as this map shows:
+    /// one whose map holds a fan-out the run marked ([`FanOut::in_durable_run`]).
+    /// New operators would have no release gates or checkpoint records. Where the
+    /// map holds no fan-out, `LiveProgram` checks the outputs for captured roots.
+    pub fn refuse_durable_run(&self) -> Result<(), DurableRunServed> {
+        match self
+            .entries
+            .values()
+            .any(|entry| entry.fan().in_durable_run())
+        {
+            true => Err(DurableRunServed),
+            false => Ok(()),
         }
     }
 
@@ -1667,7 +1692,7 @@ in it has a correspondent",
         predecessor: &OperatorMap,
         previous: &Expr,
         planned: &Expr,
-    ) -> Vec<UnreadableInput> {
+    ) -> Result<Vec<UnreadableInput>, DurableRunServed> {
         // Diffing two planned trees costs more than the rest of this put together, and
         // only a variable this version adds to a loop that already carries one needs the
         // answer. A reload whose state all carries forward asks for none, so the
@@ -1723,39 +1748,17 @@ in it has a correspondent",
                         .get(&prev)
                         .map(|entry| (entry.fan(), SlotReader::new(prev)))
                 });
-                let kept = kept_fan.and_then(|(fan, reader)| fan.released_position_of(reader));
-                // The predecessor's release is exact, so where it is no prefix of the input the
-                // positions it names are what this loop will not see, holes and all.
-                let region = kept_fan.and_then(|(fan, reader)| {
-                    let released = fan.released_by(reader)?.whole_keys();
-                    let domain = fan.tiling().domain_extent();
-                    released
-                        .as_prefix_in(domain.as_ref())
-                        .is_none()
-                        .then_some(released)
-                });
-                // Where the loop will begin past. A stream index is reported as an element
-                // count; any other domain's positions have no count, so the last one released
-                // is what is reported.
-                let missing = |p: Position| match p.into_value() {
-                    Value::UInt(n) => MissingRegion::Elements(n + 1),
-                    through => MissingRegion::Through(through),
-                };
-                let missing = match (region, kept) {
-                    (Some(region), _) => Some(MissingRegion::Region(region)),
-                    (None, Some(released)) => Some(missing(released)),
-                    // Read off the input's own domain rather than the store's,
-                    // because the two store kinds are told this differently and
-                    // both read the same elements. An induction drive is based at
-                    // the source's first offered position; a commit drive is
-                    // based at `0` and scans up to it. Where the loop begins is
-                    // the source's answer either way.
-                    (None, None) => source
+                let kept = kept_fan
+                    .map(|(fan, reader)| MissingRegion::of_reader(fan, reader))
+                    .transpose()?
+                    .flatten();
+                let missing = kept.or_else(|| {
+                    source
                         .ty
                         .domain()
                         .and_then(|d| source_start(&strip_refinements(&d), self))
-                        .map(missing),
-                };
+                        .map(MissingRegion::through)
+                });
                 let Some(missing) = missing else {
                     continue;
                 };
@@ -1767,7 +1770,7 @@ in it has a correspondent",
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
         out.dedup();
-        out
+        Ok(out)
     }
 
     /// Hand this compilation's operator map to the branch that runs it, leaving
@@ -5090,6 +5093,48 @@ pub enum MissingRegion {
     Through(Value),
     /// The positions this predicate names, which are no prefix of the input.
     Region(Predicate),
+}
+
+impl MissingRegion {
+    fn through(position: Position) -> Self {
+        match position.into_value() {
+            Value::UInt(n) if n < u64::MAX => Self::Elements(n + 1),
+            through => Self::Through(through),
+        }
+    }
+
+    /// The report needs only whole rows. A release with holes names the exact region
+    /// the new variable misses. Only a universal release can erase the last position
+    /// without leaving a region bounded above.
+    pub(super) fn of_reader(
+        fan: &FanOut,
+        reader: SlotReader,
+    ) -> Result<Option<Self>, DurableRunServed> {
+        let Some(guard) = fan.released_by(reader) else {
+            return Ok(None);
+        };
+        let domain = fan.tiling().domain_extent();
+        if !fan.in_durable_run() {
+            // Match the guard and cursor that iteration_input hands over.
+            let rows = guard.whole_keys();
+            return Ok(if rows.as_prefix_in(domain.as_ref()).is_none() {
+                Some(Self::Region(rows))
+            } else {
+                fan.released_position_of(reader).map(Self::through)
+            });
+        }
+        let rows = super::tile_operators::released_rows(&guard).ok_or(DurableRunServed)?;
+        match rows.as_prefix_in(domain.as_ref()) {
+            None => Ok(Some(Self::Region(rows))),
+            Some(Prefix::Through(last)) => Ok(Some(Self::through(last))),
+            Some(Prefix::Nothing) => Ok(None),
+            Some(Prefix::All) if domain == Some(Extent::uint_range(0)) => Ok(None),
+            Some(Prefix::All) => fan
+                .released_position_of(reader)
+                .map(|last| Some(Self::through(last)))
+                .ok_or(DurableRunServed),
+        }
+    }
 }
 
 impl std::fmt::Display for UnreadableInput {

@@ -2883,6 +2883,13 @@ pub trait TileProducer: Send + Sync {
     /// without a fan-out receives none.
     fn reader_event(&self, _event: ReaderEvent<'_>) {}
 
+    /// Mark this producer as one a durable run has served, where it keeps state that a reload
+    /// reads and the run's recovery rebuilds differently: a fan-out slot marks its fan-out, and a
+    /// reload of a version holding that fan-out is refused. Every other producer ignores it.
+    /// [`DurableRun::start`](crate::interpreter::durability::DurableRun::start) calls it on every
+    /// producer it reaches before it replays the recorded releases.
+    fn join_durable_run(&self) {}
+
     /// How a durable run treats this producer's releases ([`Holding`]).
     fn holding(&self) -> Holding {
         Holding::ByShape

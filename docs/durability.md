@@ -989,16 +989,17 @@ domino effect. The induction loop, `InductionDriver` and `InductionStore` throug
 `FanOut`, has no observation point to hold its steps, and checkpoints before each release inside
 the loop ([Open questions](#open-questions)).
 
-At a reload, the runtime appends the reload's entry to the observation log, and each term the reload
-pairs persists its state at its boundary guard, in the same write as the entry or before it. The
-boundary guard covers what the term holds and what its consumers have released to it, so the write
-holds the term's unreleased values inside the guard, and a rebuilt store's seed. An output of the
-new version waits for that write as for any entry ([The observation log](#the-observation-log)).
-Recovery installs the version the latest reload entry of each branch names, and recovers each
-producer from a state persisted under that version, so it never runs a retired version's
-operators. Without that write, a producer whose latest persisted state predates the boundary would
-need the retired version's operators to compute again what that version decided after the state was
-written.
+A durable run refuses reloads ([Release gates](#release-gates)). The proposed protocol for a
+reload appends an entry to the observation log. Each term the reload pairs persists its state at
+its boundary guard in the same write as the entry or before it. The boundary guard covers what
+the term holds and what its consumers have released to it. The write holds the term's unreleased
+values inside the guard and a rebuilt store's seed. An output of the new version waits for that
+write as for any entry
+([The observation log](#the-observation-log)). Recovery installs the version the latest reload entry
+of each branch names, and recovers each producer from a state persisted under that version, so it
+never runs a retired version's operators. Without that write, a producer whose latest persisted
+state predates the boundary would need the retired version's operators to compute again what that
+version decided after the state was written.
 
 Recovery starts each producer from its latest checkpoint, or from `⊥` where it has none, and each
 observation point from the observation log. Each recovered consumer issues its
@@ -1075,9 +1076,13 @@ Only a holder's reclaim waits for a gate. The one producer whose progress waits 
 transaction drive, has no gate.
 
 Only the run's start installs a gate, the publication gates of its transaction stores included. A
-run subscribes each producer while its program compiles, and a durable run refuses a reload, so it
-creates no holder and no store after its start. Each pass asserts that every holder and store it
-reaches has a gate (`assert_gated_at_start` in `src/interpreter/durability/mod.rs`).
+run subscribes each producer while its program compiles. The start marks every fan-out it reaches
+(`TileProducer::join_durable_run`) after the records fit and before it installs them. Each output
+root keeps its capture even where the operator map holds no fan-out. A reload or a branch creation
+would attach new operators to the graph without giving them gates and checkpoint records.
+`LiveProgram` refuses both before teardown or compilation if the version holds a marked fan-out or
+a captured root. A read-only diff leaves the graph intact
+([A recovered fan-out slot's position](#a-recovered-fan-out-slots-position)).
 
 ##### Records and tokens
 
@@ -1321,6 +1326,27 @@ write. Lowering refuses a `for` in a `with begin():` block, and the transaction 
 write that a call in the block reaches where the block cannot order it, which includes a write in a
 called function's loop (`src/ccl/transact_phase.rs`).
 
+###### A recovered fan-out slot's position
+
+A diff reports which input positions a new variable in a continuing loop would miss. Recovery
+replays the reader's accumulated release. A row is settled for that reader when the release covers
+every path through the row. The diff uses the same rule as the enclosing store, applied to the
+one slot the loop reads.
+
+- A prefix of whole rows gives the last settled position. A release through row 3 and part of
+  row 4 places the reader after row 3.
+- A release through row 3 and of row 5 leaves a gap at row 4. The diff reports the exact set
+  of released rows. It needs no cursor for that set.
+- An empty range has no missing positions. A nonempty finite range of stream indices supplies
+  its last index when the reader releases everything. On an unbounded stream the reader keeps
+  the last position it saw before the universal release. Replaying only that release loses the
+  position, so a diff that needs it fails.
+- A release of individual fields can leave the set of whole rows unknown. A diff that needs
+  that set fails.
+
+A diff that asks for no such position succeeds. A reload still requires a checkpoint of the
+version change ([Release gates](#release-gates)).
+
 ##### Tests
 
 The recovery test (`a_run_recovered_from_a_checkpoint_answers_as_one_run` in `program_run_tests.rs`)
@@ -1398,6 +1424,10 @@ skipped.
 
 ### Recovery catch-up
 
+A durable run refuses reloads ([Release gates](#release-gates)). The following protocol would
+allow one after recovery. A read-only diff can already report released rows
+([A recovered fan-out slot's position](#a-recovered-fan-out-slots-position)).
+
 A reload after recovery waits until each sink's release covers its recovery set
 ([Runtime obligations](#runtime-obligations)). The recovery set is what `𝐹(𝑂ᵣ)` decides at the
 sink, and no producer holds it as a value, so the runtime checks it edge by edge from the
@@ -1432,6 +1462,10 @@ on its inputs it has produced every tick `𝑂ᵣ` decides.
 
 Each term records in memory the guard of what it had produced when it caught up on its inputs.
 Intake and outputs continue during the check, and only a reload waits for it.
+
+Catch-up can close a gap in a slot's release by supplying the missing rows. It cannot recover
+the last index that a universal release over an unbounded stream erased
+([A recovered fan-out slot's position](#a-recovered-fan-out-slots-position)).
 
 **A reload can replace the version catch-up runs under.** A version that crashes deterministically
 during catch-up crashes again after each recovery, so a reload that waits for catch-up never

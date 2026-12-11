@@ -5729,6 +5729,74 @@ impl crate::interpreter::DataSink for KeepsFirst {
     }
 }
 
+/// A durable run's start marks every fan-out of the program's operator map that the graph holds as
+/// one the run has served (`FanOut::in_durable_run`). A map can record a fan-out that no reader
+/// subscribed, and no replay reaches one. The cases are a transaction store's cyclic fan-out, an
+/// induction store's, whose recurrence slot closes its cycle, the stores of a nested loop, and a
+/// binding that only a loop's body reads, which the walk reaches only through the store's read.
+#[rstest::rstest]
+#[case::a_transaction(indoc! {"
+    xs = [1, 2, 3]
+    pool: Cell(Int) := 100
+    for x in xs:
+        with begin():
+            pool := pool - x
+    await_final(pool)
+"})]
+#[case::an_induction_loop(indoc! {"
+    out = test_sink()
+    xs = [1, 2, 3]
+    total := 0
+    for x in xs:
+        total += x
+    out << total
+"})]
+#[case::a_nested_loop_over_a_binding_its_body_reads(indoc! {"
+    out = test_sink()
+    ys = [1, 2]
+    total := 0
+    for x in [1, 2, 3]:
+        for y in ys:
+            total += x * y
+    out << total
+"})]
+fn every_fan_out_of_a_started_durable_run_is_marked(#[case] source: &str) {
+    let mut ctx = GlobalContext::default();
+    let _out = ctx.register_test_sink("out");
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {}))
+        .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
+    let operators = ctx.take_operator_map().operators();
+    assert!(
+        operators.iter().any(|fan| fan.cached_tile().is_some()),
+        "the map holds a store's cyclic fan-out: {source}"
+    );
+    assert!(
+        operators.iter().any(|fan| fan.cached_tile().is_none()),
+        "the map holds a binding's fan-out: {source}"
+    );
+    assert!(operators.iter().all(|fan| !fan.in_durable_run()));
+    let mut roots: Vec<crate::interpreter::sinks::ProducerSlot> = program
+        .outputs
+        .iter()
+        .filter_map(|output| output.sink_consumer.as_ref())
+        .map(|consumer| consumer.producer_slot().clone())
+        .collect();
+    if let Some(producer) = program.main_mut().and_then(|output| output.producer.take()) {
+        roots.push(std::sync::Arc::new(std::sync::RwLock::new(Some(producer))));
+    }
+    let committer =
+        std::sync::Arc::new(crate::interpreter::durability::CheckpointCommitter::in_memory());
+    let _durable_run = crate::interpreter::durability::DurableRun::start(committer, 0, &roots)
+        .expect("empty storage starts a run");
+    assert!(
+        operators
+            .iter()
+            .filter(|fan| fan.subscribed())
+            .all(|fan| fan.in_durable_run()),
+        "every fan-out the graph holds is marked: {source}"
+    );
+}
+
 /// A compilation of `source` over a source `source1` holding `entries` with `yielded`, and the
 /// run of its `main` output into `main`.
 fn compiled_over_source1(

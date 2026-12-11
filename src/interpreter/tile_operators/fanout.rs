@@ -99,6 +99,9 @@ pub(crate) struct FanOutShared {
     /// long as this fan-out does. What a program branch that holds this fan-out
     /// holds of each source is read off it ([`FanOut::source_producers`]).
     source_producers: Vec<String>,
+    /// A durable run has attached its gates and captures to this graph. A new version
+    /// cannot reuse it with those gates still attached.
+    durable: bool,
 }
 
 /// The reader a fan-out slot serves across a reload: the node of the term whose conversion minted
@@ -197,7 +200,8 @@ struct ReaderHistory {
     predecessors: Option<TileGuard>,
     /// Releases made by this reader since subscription, including keys it inherited.
     acknowledged: TileGuard,
-    /// Last ordered prefix, kept even after a universal release no longer names a position.
+    /// The prefix a handover can resume after. On a durable graph only a prefix of
+    /// the accumulated release supplies a position. A terminal release keeps it.
     position: Option<Position>,
 }
 
@@ -857,6 +861,7 @@ impl FanOut {
             reentrancy,
 
             source_producers: Vec::new(),
+            durable: false,
         }));
         Self {
             input,
@@ -1055,6 +1060,25 @@ impl FanOut {
             .is_universal()
     }
 
+    /// Whether a slot's subscription has built this fan-out's input producer, so that the graph
+    /// holds it. A map can record a fan-out no reader subscribed.
+    #[cfg(test)]
+    pub(crate) fn subscribed(&self) -> bool {
+        self.shared
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .producer
+            .is_some()
+    }
+
+    /// Whether a durable run has served this fan-out ([`FanOutShared::durable`]).
+    pub fn in_durable_run(&self) -> bool {
+        self.shared
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .durable
+    }
+
     /// The last position the slot that served `reader` released as a prefix, for an output
     /// that is a function of an ordered domain.
     ///
@@ -1064,9 +1088,9 @@ impl FanOut {
     ///
     /// `None` when that slot released no prefix, when no slot served `reader`, and when the
     /// output is not position-domained, which are one answer to the caller: there is no
-    /// position to start above. A drive that finished the iteration is not one of those cases:
-    /// the position it got to is kept past the universal release that closed it
-    /// ([`ReaderHistory::position`]).
+    /// position to start above. During an uninterrupted run,
+    /// the slot retains its position past the universal release that closes it
+    /// ([`ReaderHistory::position`]). Replay of that release alone can lose the position.
     pub fn released_position_of(&self, reader: SlotReader) -> Option<Position> {
         let shared = self.shared.read().unwrap_or_else(PoisonError::into_inner);
         shared
@@ -1569,6 +1593,14 @@ impl TileProducer for FanOutProducer {
         self.inherited.as_ref()
     }
 
+    /// Mark the fan-out this slot reads ([`FanOutShared::durable`]).
+    fn join_durable_run(&self) {
+        self.shared()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .durable = true;
+    }
+
     /// Visit the shared input when both its handle and its producer can be read immediately.
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         let shared = match &self.hold {
@@ -1814,6 +1846,7 @@ impl TileProducer for FanOutProducer {
         // delivered data grows monotonically.  Replacing (instead of union-ing)
         // would forget previously-released ranges, causing FanOutSlot to
         // re-deliver data that a consumer has already released.
+        let durable = shared.durable;
         let slot = &mut shared.slots[index];
         let accumulated = slot.release.union(&obsolete_guard);
         trace!(
@@ -1821,34 +1854,42 @@ impl TileProducer for FanOutProducer {
             self.name(),
             slot.release
         );
-        // The slot's position rises to the last position of whichever of its accumulated
-        // release and this increment is a prefix: a drive that releases position by position
-        // releases no prefix each time but accumulates one, and a release of keys absent above
-        // the drive's cursor leaves the accumulated release no prefix while the drive's own
-        // increments still are.
         if let Some(history) = slot.history.as_mut() {
             let domain = self.tiling().domain_extent();
-            let through = |guard: &TileGuard| match guard {
-                TileGuard::Function(FunctionGuard::Domain(pred)) => {
-                    match pred.as_prefix_in(domain.as_ref()) {
-                        Some(Prefix::Through(position)) => Some(position),
-                        _ => None,
+            let through = |guard: &TileGuard| {
+                let prefix = match guard {
+                    TileGuard::Function(FunctionGuard::Domain(rows)) => {
+                        rows.as_prefix_in(domain.as_ref())
                     }
+                    _ if durable && domain.is_some() => {
+                        released_rows(guard)?.as_prefix_in(domain.as_ref())
+                    }
+                    _ => None,
+                };
+                match prefix {
+                    Some(Prefix::Through(last)) => Some(last),
+                    _ => None,
                 }
-                _ => None,
             };
-            // The release wrapper hands the universal guard once everything is released, the call
-            // that releases the last position included, and the universal guard names no position.
-            // Over a finite range of positions everything is through the range's last position,
-            // which is where a drive that finished stands.
-            let finished = obsolete_guard
-                .is_universal()
-                .then(|| domain.as_ref().and_then(last_position_of_range))
-                .flatten();
-            let position = through(&accumulated)
-                .max(through(&obsolete_guard))
-                .max(finished);
-            history.position = history.position.clone().max(position);
+            if obsolete_guard.is_universal() {
+                // A finite range supplies its own last index. An open stream keeps the
+                // position proved by the last release before the terminal one.
+                if let Some(last) = domain.as_ref().and_then(last_position_of_range) {
+                    history.position = Some(last);
+                }
+            } else if durable {
+                // A durable diff reports the accumulated release. A gap or an unknown
+                // set of rows invalidates the old prefix until a new one is proved.
+                history.position = through(&accumulated);
+            } else {
+                // A handover also needs the drive's own prefix when absent keys
+                // above it leave holes in the accumulated release.
+                history.position = history
+                    .position
+                    .clone()
+                    .max(through(&accumulated))
+                    .max(through(&obsolete_guard));
+            }
         }
         slot.release = accumulated;
         slot.tokens.released = crate::interpreter::durability::current();
@@ -1861,6 +1902,18 @@ impl TileProducer for FanOutProducer {
                 .reader_event(ReaderEvent::Released(&obsolete_guard));
         }
         release_shared(&shared_rc);
+    }
+}
+
+/// Whole rows of a release over collection keys. An unsupported shape leaves
+/// the set unknown, so a durable diff that needs those rows must fail.
+pub(crate) fn released_rows(guard: &TileGuard) -> Option<Predicate> {
+    let selection = Projection::of(guard).ok()?;
+    match selection {
+        Projection::Everything | Projection::Nothing | Projection::Keys { .. } => {
+            Some(selection.whole_keys_at(CurryLevel::OUTERMOST))
+        }
+        _ => None,
     }
 }
 
@@ -4093,6 +4146,37 @@ mod tests {
             Some(Value::UInt(3)),
             "the universal release over an unbounded domain names no position, so the last one \
              stands"
+        );
+    }
+
+    #[test]
+    fn a_durable_diff_keeps_a_known_position_when_the_reader_finishes() {
+        use crate::interpreter::operator_conversion::MissingRegion;
+        let tiling = Tiling::data_function(Extent::Base(BaseType::UInt), positions());
+        let (input, _, _) = test_helpers::ProjectionSpyOp::new(tiling.empty_tile(), tiling.clone());
+        let fan = FanOut::new(Arc::new(input));
+        let reader = a_reader();
+        let version = Version::default();
+        let read = fan.slot_read_by(reader, None, &version).subscribe(
+            tiling.empty_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        read.join_durable_run();
+        read.release(released_through(0));
+        let partial = CurryLevel::new(1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(
+            Predicate::qualified(
+                Predicate::point(Value::UInt(4)),
+                Predicate::point(Value::UInt(0)),
+            ),
+        )));
+        read.release(released_through(3).union(&partial));
+        read.release(released_through(2));
+        read.release(tiling.universal_guard());
+        assert_eq!(
+            MissingRegion::of_reader(&fan, reader).unwrap(),
+            Some(MissingRegion::Elements(4)),
+            "the slot retains the prefix it saw before the terminal release"
         );
     }
 
