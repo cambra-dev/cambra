@@ -23,7 +23,7 @@ use crate::ccl::provenance::NodeId;
 use crate::ccl::subst::{JoinSite, Subst};
 use crate::ccl::symbolic::symbolic;
 use crate::ccl::{
-    Expr, FieldKey, HistoryKind, InferVarId, Name, Type, TypedBinding, TypedExprNode,
+    Duplicate, Expr, FieldKey, HistoryKind, InferVarId, Name, Type, TypedBinding, TypedExprNode,
 };
 use crate::util::ScopeStack;
 
@@ -829,6 +829,8 @@ pub enum InferError {
 pub enum PlaceDefect {
     /// Two exclusive borrows of one place in one call.
     BorrowedTwice,
+    /// Two loans of one place in one call whose indices the compiler cannot show differ.
+    IndicesNotShownDistinct,
     /// Two parts of one statement that nothing orders access a place, and one writes it.
     Unordered,
     /// A function writes an induction variable it captures.
@@ -841,9 +843,6 @@ pub enum PlaceDefect {
     BorrowMissing,
     /// A `&` lends a value variable, or a path from one: only a place can be lent.
     BorrowsAValue,
-    /// A `&` lends a path from a place variable, `&s.a`, which is planned
-    /// (`docs/chl-spec.md`, "Places and values").
-    BorrowsPartOfAPlace,
 }
 
 impl InferError {
@@ -2367,6 +2366,12 @@ impl std::fmt::Debug for InferError {
                         "{place} is reached twice in one call, by two `&` arguments or by a \
                          borrow and captured access; a mutable borrow is exclusive"
                     ),
+                    PlaceDefect::IndicesNotShownDistinct => write!(
+                        f,
+                        "{place} is reached twice in one call, and the compiler cannot show \
+                         that the indices of the two `&` arguments differ; a mutable borrow is \
+                         exclusive, so state the difference in a guard such as `if i != j:`"
+                    ),
                     PlaceDefect::Unordered => write!(
                         f,
                         "{place} is written by one part of this statement and used by another, \
@@ -2396,11 +2401,6 @@ impl std::fmt::Debug for InferError {
                     PlaceDefect::BorrowsAValue => write!(
                         f,
                         "cannot borrow {place}: it is a value, and `&` lends a Mut or Feed place"
-                    ),
-                    PlaceDefect::BorrowsPartOfAPlace => write!(
-                        f,
-                        "this `&` lends part of {place}; lending a projected part of a place is \
-                         planned and not supported yet, so a borrow lends a whole place variable"
                     ),
                     PlaceDefect::FeedTargetNotAPlace => write!(
                         f,
@@ -3712,25 +3712,34 @@ fn has_pre_channelize_artifacts(expr: &Expr) -> bool {
 /// places declared outside it. Every binder is bound at one site, so one map from each name to
 /// its place's kind serves every tree.
 pub fn check_places(expr: &Expr, checked_alone: &[Expr]) -> Result<(), Vec<LocatedInferError>> {
-    fn collect_places(expr: &Expr, places: &mut HashMap<Name, crate::ccl::place::PlaceKind>) {
+    fn collect_places(
+        expr: &Expr,
+        places: &mut HashMap<Name, crate::ccl::place::PlaceKind>,
+        indexed: &mut bool,
+    ) {
         expr.walk_binders(|binding| {
             if let Some(place) = binding.ty.as_place() {
                 places.insert(binding.name.clone(), place.kind);
             }
         });
-        expr.walk_children(|child| collect_places(child, places));
+        if let TypedExprNode::Borrow(place) = &expr.node {
+            *indexed |= place.indices().next().is_some();
+        }
+        expr.walk_children(|child| collect_places(child, places, indexed));
     }
     let trees = || std::iter::once(expr).chain(checked_alone);
     let mut places = HashMap::new();
+    let mut indexed = false;
     for tree in trees() {
-        collect_places(tree, &mut places);
+        collect_places(tree, &mut places, &mut indexed);
     }
     let mut errors = Vec::new();
     for tree in trees() {
         debug_assert_no_mut_var_let(tree);
         let mut found = Vec::new();
         check_places_go(tree, false, &mut found);
-        exclusive_borrows(tree, &places, &mut found);
+        let mut scope = crate::ccl::infer::solver::smt::BinderScope::default();
+        exclusive_borrows(tree, &places, &mut found, &mut scope, indexed);
         unordered_accesses(tree, &places, &mut found);
         captured_induction_writes(tree, &places, &mut found);
         // A function returning a mutable variable carries it at the lambda, its binding and
@@ -4006,13 +4015,30 @@ fn exclusive_borrows(
     expr: &Expr,
     places: &HashMap<Name, crate::ccl::place::PlaceKind>,
     errors: &mut Vec<LocatedInferError>,
+    scope: &mut crate::ccl::infer::solver::smt::BinderScope,
+    indexed: bool,
 ) {
-    fn parts(argument: &Expr) -> Vec<&Expr> {
+    fn parts<'a>(
+        argument: &'a Expr,
+        scope: &mut crate::ccl::infer::solver::smt::BinderScope,
+        indexed: bool,
+        pushed: &mut usize,
+    ) -> Vec<&'a Expr> {
         match &argument.node {
             TypedExprNode::Arguments(components) | TypedExprNode::Tuple(components) => {
                 components.iter().collect()
             }
-            TypedExprNode::Let { body, .. } => parts(body),
+            TypedExprNode::Let {
+                binding,
+                bound_expr,
+                body,
+            } => {
+                if indexed {
+                    scope.push_let(binding, bound_expr);
+                    *pushed += 1;
+                }
+                parts(body, scope, indexed, pushed)
+            }
             _ => vec![argument],
         }
     }
@@ -4029,13 +4055,14 @@ fn exclusive_borrows(
         ty.walk_children(|t| reached(t, out));
     }
     if let TypedExprNode::Apply { function, argument } = &expr.node {
-        let parts = parts(argument);
+        let mut pushed = 0;
+        let parts = parts(argument, scope, indexed, &mut pushed);
         let mut borrowed: Vec<&crate::ccl::place::Place> = Vec::new();
-        let mut twice = |name: &Name| {
+        let mut report = |name: &Name, defect| {
             errors.push(LocatedInferError::new(
                 InferError::Place {
                     name: name.source_spelling().unwrap_or_default().to_string(),
-                    defect: PlaceDefect::BorrowedTwice,
+                    defect,
                 },
                 expr.node_id(),
             ));
@@ -4046,8 +4073,20 @@ fn exclusive_borrows(
                     .get(&place.root)
                     .is_some_and(|kind| kind.is_exclusive())
             {
-                if borrowed.iter().any(|earlier| earlier.may_overlap(place)) {
-                    twice(&place.root);
+                if let Some(earlier) = borrowed
+                    .iter()
+                    .find(|earlier| loans_overlap(earlier, place, scope))
+                {
+                    // Loans that differ only in their indices overlap because the compiler
+                    // could not show the indices differ.
+                    if earlier
+                        .overlap_keys(place)
+                        .is_some_and(|keys| !keys.is_empty())
+                    {
+                        report(&place.root, PlaceDefect::IndicesNotShownDistinct);
+                    } else {
+                        report(&place.root, PlaceDefect::BorrowedTwice);
+                    }
                 } else {
                     borrowed.push(place);
                 }
@@ -4056,7 +4095,7 @@ fn exclusive_borrows(
         if let Some(capabilities) = function_capabilities(&function.ty) {
             for place in &borrowed {
                 if capabilities.names(&place.root) {
-                    twice(&place.root);
+                    report(&place.root, PlaceDefect::BorrowedTwice);
                 }
             }
         }
@@ -4067,11 +4106,115 @@ fn exclusive_borrows(
             let mut names = Vec::new();
             reached(&part.ty, &mut names);
             if let Some(place) = borrowed.iter().find(|b| names.contains(&b.root)) {
-                twice(&place.root);
+                report(&place.root, PlaceDefect::BorrowedTwice);
             }
         }
+        for _ in 0..pushed {
+            scope.pop();
+        }
     }
-    expr.walk_children(|c| exclusive_borrows(c, places, errors));
+    if !indexed {
+        expr.walk_children(|c| exclusive_borrows(c, places, errors, scope, indexed));
+        return;
+    }
+    use crate::ccl::scope::{ScopedItem, for_each_scoped_item};
+    for_each_scoped_item(expr, &mut |item| {
+        let ScopedItem::Child {
+            expr: child,
+            binders,
+        } = item
+        else {
+            return;
+        };
+        if let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            ..
+        } = &expr.node
+            && binders.shadows(&binding.name)
+        {
+            scope.under_let(binding, bound_expr, |scope| {
+                exclusive_borrows(child, places, errors, scope, indexed);
+            });
+            return;
+        }
+        let mut pushed = 0;
+        if let TypedExprNode::For { position, iter, .. } = &expr.node
+            && binders.shadows(position)
+            && let Some(ty) = iter.ty.domain()
+        {
+            scope.push(position, ty);
+            pushed += 1;
+        }
+        expr.walk_binders(|binding| {
+            if binders.shadows(&binding.name) {
+                scope.push(&binding.name, binding.ty.clone());
+                pushed += 1;
+            }
+        });
+        let mut facts = Vec::new();
+        // A `Case` takes the first branch whose guard holds, so a branch also assumes the
+        // negation of every guard before it.
+        if let TypedExprNode::Case { branches, .. } = &expr.node
+            && let Some(at) = branches.iter().position(|b| std::ptr::eq(&b.body, child))
+        {
+            facts.push(branches[at].guard.clone_preserving_ids());
+            for earlier in &branches[..at] {
+                facts.push(
+                    Expr::throwaway(TypedExprNode::UnaryOp(
+                        crate::ccl::UnaryOpKind::Not,
+                        Box::new(earlier.guard.clone_preserving_ids()),
+                        Default::default(),
+                    ))
+                    .with_ty(Type::Base(crate::ccl::BaseType::Bool)),
+                );
+            }
+        }
+        scope.assuming(facts, |scope| {
+            exclusive_borrows(child, places, errors, scope, indexed);
+        });
+        for _ in 0..pushed {
+            scope.pop();
+        }
+    });
+}
+
+/// A structural overlap is possible exactly when its shared index terms can all be equal.
+fn loans_overlap(
+    a: &crate::ccl::place::Place,
+    b: &crate::ccl::place::Place,
+    scope: &dyn crate::ccl::infer::solver::smt::ScopeEnv,
+) -> bool {
+    use crate::ccl::infer::solver::smt::{WithFacts, refuted};
+    let Some(keys) = a.overlap_keys(b) else {
+        return false;
+    };
+    if keys.is_empty() {
+        return true;
+    }
+    let equalities: Vec<_> = keys
+        .into_iter()
+        .map(|(a, b)| {
+            Expr::throwaway(TypedExprNode::BinOp {
+                left: Box::new(a.clone_preserving_ids()),
+                op: crate::ccl::BinOpKind::Compare(crate::ccl::CompareKind::Equals),
+                right: Box::new(b.clone_preserving_ids()),
+                obligation: Default::default(),
+            })
+            .with_ty(Type::Base(crate::ccl::BaseType::Bool))
+        })
+        .collect();
+    // Failure to encode or prove a contradiction is not a disjointness proof.
+    !matches!(
+        refuted(
+            &mut crate::ccl::infer::solver::Solver::new(),
+            &WithFacts {
+                inner: scope,
+                facts: &equalities
+            }
+        ),
+        Ok(true)
+    )
 }
 
 /// Two parts of one statement that neither orders must not access overlapping places where either

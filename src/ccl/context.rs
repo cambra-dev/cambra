@@ -2934,7 +2934,8 @@ fn normalized(error: &InferError) -> InferError {
     use std::cell::RefCell;
     fn rename(expr: &mut Expr) {
         for_each_scoped_item_mut(expr, &mut |item| match item {
-            ScopedItemMut::VarRef(name) => {
+            ScopedItemMut::VarRef(name)
+            | ScopedItemMut::PlaceRef(crate::ccl::place::Place { root: name, .. }) => {
                 if let Name::Unique { base, .. } = name {
                     *name = Name::raw(base.clone());
                 }
