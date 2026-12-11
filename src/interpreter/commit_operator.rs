@@ -1276,13 +1276,12 @@ impl Checkpointed for InductionStoreProducer {
         }
         if saved.opened {
             let tile = self.render_store(state);
-            state
-                .breaker
-                .cycle
-                .as_ref()
-                .unwrap_or_else(|| panic!("{} is its cyclic fan-out's input", self.name()))
-                .publish_restored(&tile);
-            state.breaker.snapshot = Some(tile);
+            assert!(
+                state.breaker.cycle.is_some(),
+                "{} restores through its cyclic fan-out",
+                self.name()
+            );
+            state.breaker.publish(tile);
         }
     }
 }
@@ -1574,13 +1573,12 @@ impl Checkpointed for CommitProducer {
         }
         if saved.opened {
             let tile = self.render_store(state);
-            state
-                .breaker
-                .cycle
-                .as_ref()
-                .unwrap_or_else(|| panic!("{} is its cyclic fan-out's input", self.name()))
-                .publish_restored(&tile);
-            state.breaker.snapshot = Some(tile);
+            assert!(
+                state.breaker.cycle.is_some(),
+                "{} restores through its cyclic fan-out",
+                self.name()
+            );
+            state.breaker.publish(tile);
         }
     }
 
@@ -2266,39 +2264,16 @@ pub fn store_frontier(tile: &Tile) -> Option<Position> {
     }
 }
 
-/// The history of `store`, over `tiling`, that a reader of current values no longer needs, or
-/// `None` where no running row has decided a position. A flat store releases through its frontier.
-/// Under rows, each row still running releases its positions strictly below its frontier.
+/// The history a current-value reader can release from this snapshot. A flat store
+/// releases through its frontier. Each held row of a nested store releases strictly
+/// below its own frontier, even after the row completes. A row without a frontier
+/// contributes nothing.
 ///
-/// Neither release strands a fold at the frontier, because `CommitEngine::gc_released_prefix`
-/// keeps each key's carry source (`src/interpreter/design-operators.md`, "Reclaiming the
-/// changelog"). A row's release keeps the frontier position: a release that names every position
-/// of a row releases the row whole, and the store then reclaims a row the per-row read has not
-/// yet answered (`groups_read_at_the_keys_of_nested_for_loops`). Nor does it release a completed
-/// row whole: the read answers a row once the row is complete, and the consumer releases the row
-/// whole once it takes it.
-///
-/// A complete row names nothing further where `including_complete` is false, which is every
-/// publication but a restored store's first. It keeps what the publications while it ran left
-/// unreleased until its consumer releases it whole, and the slot's release, which only grows,
-/// keeps what they released. The frontier is read off the vectorized store per row, so a
-/// publication costs one predicate arm per running row.
-///
-/// A restored store's first publication passes `including_complete` (`Cycle::publish_restored`).
-/// A complete row then names its positions strictly below its restored frontier, as a running row
-/// does. A recovered slot starts with no publication's release, and recovery releases a holder
-/// only through releases it issues again (`crate::interpreter::durability`), so a release a gate
-/// passed on before the crash must come again from this publication. That release named the
-/// row's positions strictly below the frontier of a publication while the row ran. The restored
-/// frontier is at least that frontier, so this release covers it. It can name more: the positions
-/// from that frontier up to the restored one. No current-value reader reads them: the reader reads
-/// the frontier, which stays, and `CommitEngine::gc_released_prefix` keeps each key's carry
-/// source. The row stays for the per-row read, as under a running row's release.
-pub(crate) fn current_values_release(
-    store: &Tile,
-    tiling: &Tiling,
-    including_complete: bool,
-) -> Option<TileGuard> {
+/// Reclaim keeps each key's carry source ([`CommitEngine::gc_released_prefix`]). Keeping
+/// the frontier itself under rows prevents a prefix from releasing the whole row before
+/// the reader takes its final value. A restored snapshot gives the same release as a
+/// live one (`docs/durability.md`, "Recovery").
+pub(crate) fn current_values_release(store: &Tile, tiling: &Tiling) -> Option<TileGuard> {
     let levels = path_levels(tiling);
     assert!(!levels.is_empty(), "a current-value slot reads a store");
     let above = levels.len() - 1;
@@ -2307,7 +2282,6 @@ pub(crate) fn current_values_release(
             .map(|frontier| domain_prefix_over(vec![frontier.into_value()], &levels));
     }
     let rows = CurryLevel::new(above - 1);
-    let complete = store.completion_at(rows);
     let paths = store.paths_at(rows);
     let Tile::DataFunction {
         codomain: stores, ..
@@ -2323,10 +2297,9 @@ pub(crate) fn current_values_release(
         paths.len(),
         "a vectorized store's frontier holds one row per store"
     );
-    let running: Predicate = paths
+    let prefixes: Predicate = paths
         .iter()
         .enumerate()
-        .filter(|(_, path)| including_complete || !complete.contains_path(path))
         .filter_map(|(k, path)| {
             Some(Predicate::qualified(
                 Predicate::exactly(path),
@@ -2334,8 +2307,8 @@ pub(crate) fn current_values_release(
             ))
         })
         .collect();
-    (!running.is_false()).then(|| {
-        CurryLevel::new(above).wrap_guard(TileGuard::Function(FunctionGuard::Domain(running)))
+    (!prefixes.is_false()).then(|| {
+        CurryLevel::new(above).wrap_guard(TileGuard::Function(FunctionGuard::Domain(prefixes)))
     })
 }
 
@@ -10034,10 +10007,10 @@ mod tests {
         );
     }
 
-    /// A store under two levels of rows releases, under each running row, the positions
-    /// strictly below that row's frontier, and nothing of a row the store states complete.
+    /// Completing a row changes which final values can be read. Its frontier alone
+    /// determines the prefix its reader releases, at any nesting depth.
     #[test]
-    fn current_values_release_names_each_running_row_below_its_frontier_at_any_depth() {
+    fn current_values_release_names_each_held_row_below_its_frontier_at_any_depth() {
         let uint = || Extent::Base(BaseType::UInt);
         let tiling = Tiling::data_function(
             uint(),
@@ -10056,8 +10029,8 @@ mod tests {
         }
         let path = |p: [u64; 3]| p.map(Value::UInt);
         let released = |complete: &[Predicate]| {
-            current_values_release(&render_engines(&engines, &tiling, complete), &tiling, false)
-                .expect("a running row has decided a position")
+            current_values_release(&render_engines(&engines, &tiling, complete), &tiling)
+                .expect("a held row has decided a position")
         };
         let running = released(&[Predicate::False, Predicate::False, Predicate::False]);
         for (named, p) in [
@@ -10069,16 +10042,13 @@ mod tests {
         ] {
             assert_eq!(running.covers_path(&path(p)), named, "{p:?} in {running:?}");
         }
-        // Row (0, 0) complete: its prefix is an earlier publication's, so this one names none
-        // of it.
         let complete = [
             Predicate::False,
             Predicate::exactly(&[Value::UInt(0), Value::UInt(0)]),
             Predicate::False,
         ];
         let one_done = released(&complete);
-        assert!(!one_done.covers_path(&path([0, 0, 0])), "{one_done:?}");
-        assert!(one_done.covers_path(&path([0, 1, 0])), "{one_done:?}");
+        assert_eq!(one_done, running, "completion preserves every row's prefix");
     }
 
     /// Depth is not counted anywhere: a second level of rows is the same arm again, which
@@ -14203,9 +14173,8 @@ mod tests {
     }
 
     /// A per-row current-value slot that replaces a reader across a reload starts at the
-    /// predecessor's release, publications included: the replacement withholds the prefix a
-    /// publication released for its predecessor, though a complete row names nothing in later
-    /// publications.
+    /// predecessor's release. A later publication extends it through the last position
+    /// below the completed row's frontier.
     #[test]
     fn a_per_row_current_slot_inherits_the_release_its_publications_widened() {
         let uint = || Extent::Base(BaseType::UInt);
@@ -14267,8 +14236,7 @@ mod tests {
             withheld.covers_path(&at(1)) && !withheld.covers_path(&at(2)),
             "the replacement starts at its predecessor's release: {withheld:?}"
         );
-        // The row runs to position 3 and completes; the publication names nothing of it, and
-        // the replacement keeps what it inherited.
+        // The row completes at position 3, so its reader can now release position 2.
         step(&mut engines, 3);
         publish(&render_engines(
             &engines,
@@ -14277,71 +14245,123 @@ mod tests {
         ));
         let withheld = replacement.withheld_guard();
         assert!(
-            withheld.covers_path(&at(1)) && !withheld.covers_path(&at(3)),
-            "{withheld:?}"
+            (0..3).all(|p| withheld.covers_path(&at(p))) && !withheld.covers_path(&at(3)),
+            "the last publication extends the inherited prefix and keeps the frontier: {withheld:?}"
         );
     }
 
-    /// A restored store's first publication names a complete row's positions strictly below its
-    /// frontier, which an ordinary publication leaves out: the slot's release before the crash
-    /// held them, and a recovered slot starts with none of it. The frontier stays, so the per-row
-    /// read still answers the row.
+    /// Subscribe a current-value reader and return the cycle the test publishes through.
+    fn current_reader(tiling: &Tiling, tile: &Tile) -> (Box<dyn TileProducer>, Cycle) {
+        let cycle = Arc::new(RwLock::new(None));
+        let fan = FanOut::new_cyclic(Arc::new(RecordingSource {
+            tiling: tiling.clone(),
+            tile: tile.clone(),
+            released: Arc::new(RwLock::new(Vec::new())),
+            cycle: cycle.clone(),
+        }));
+        let slot = if tiling.levels() == 0 {
+            fan.current_slot()
+        } else {
+            fan.current_slot_read_by(SlotReader::new(NodeId::fresh()), None, &Version::default())
+        };
+        let read = slot.subscribe(
+            tiling.universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let published = cycle
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("the fan hands its store a cycle");
+        (read, published)
+    }
+
+    #[cfg(debug_assertions)]
     #[test]
-    fn a_restored_store_names_a_complete_rows_prefix_at_its_first_publication() {
+    #[should_panic(expected = "a current-value publication covers the previous release")]
+    fn a_flat_publication_cannot_move_its_frontier_backwards() {
+        let snapshot = |n| {
+            store_tile(
+                &["acc"],
+                &[("acc", 0)],
+                &[(n, &[("acc", 1)])],
+                Predicate::at_or_below(Value::UInt(n)),
+            )
+        };
+        let first = snapshot(2);
+        let (_read, cycle) = current_reader(&store_tiling(&["acc"]), &first);
+        cycle.publish(&first);
+        cycle.publish(&snapshot(1));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a current-value publication covers the previous release")]
+    fn a_publication_cannot_forget_a_prefix_before_the_reader_releases_the_row() {
         let uint = || Extent::Base(BaseType::UInt);
         let tiling = nested_store_tiling(uint(), uint(), store_values(&["acc"]));
         let mut engines = Engines::unopened(&tiling);
-        for p in 0..=3 {
-            engines
-                .store_at(&[Value::UInt(0)], &mut || {
-                    CommitEngine::seeded_at(None, balances(&[("acc", 0)]))
-                })
-                .step(pos(p), Some(balances(&[("acc", p as i64)])));
+        let open = [Predicate::False, Predicate::False];
+        let before = render_engines(&engines, &tiling, &open);
+        let engine = engines.store_at(&[Value::UInt(0)], &mut || {
+            CommitEngine::seeded_at(None, balances(&[("acc", 0)]))
+        });
+        for p in 0..=2 {
+            engine.step(pos(p), Some(balances(&[("acc", p as i64)])));
         }
-        let complete = render_engines(
-            &engines,
-            &tiling,
-            &[Predicate::point(Value::UInt(0)), Predicate::False],
-        );
+        let first = render_engines(&engines, &tiling, &open);
+        let (_read, cycle) = current_reader(&tiling, &first);
+        cycle.publish(&first);
+        cycle.publish(&before);
+    }
+
+    /// The first publication can already hold a complete row, as it does on recovery.
+    #[test]
+    fn a_first_publication_releases_a_complete_rows_prefix_and_keeps_its_frontier() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let tiling = nested_store_tiling(uint(), uint(), store_values(&["acc"]));
+        let mut engines = Engines::unopened(&tiling);
+        let row = engines.store_at(&[Value::UInt(0)], &mut || {
+            CommitEngine::seeded_at(None, balances(&[("acc", 0)]))
+        });
+        row.step(pos(0), Some(balances(&[("acc", 1)])));
+        row.step(pos(1), Some(balances(&[("acc", 42)])));
+        row.step(pos(2), None);
+        row.step(pos(3), None);
+        let done = [Predicate::point(Value::UInt(0)), Predicate::False];
+        let complete = render_engines(&engines, &tiling, &done);
         let at = |p: u64| [Value::UInt(0), Value::UInt(p)];
-        let withheld = |restored: bool| {
-            let cycle = Arc::new(RwLock::new(None));
-            let fan = FanOut::new_cyclic(Arc::new(RecordingSource {
-                tiling: tiling.clone(),
-                tile: complete.clone(),
-                released: Arc::new(RwLock::new(Vec::new())),
-                cycle: cycle.clone(),
-            }));
-            let slot = fan.current_slot_read_by(
-                SlotReader::new(NodeId::fresh()),
-                None,
-                &Version::default(),
-            );
-            let read = slot.clone().subscribe(
-                slot.tiling().universal_guard(),
-                Box::new(|| {}),
-                &mut SubscribeContext::new(),
-            );
-            let guard = cycle
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let cycle = guard.as_ref().expect("the fan hands its store a cycle");
-            match restored {
-                true => cycle.publish_restored(&complete),
-                false => cycle.publish(&complete),
-            }
-            read.withheld_guard()
-        };
-        let ordinary = withheld(false);
-        assert!(!ordinary.covers_path(&at(0)), "{ordinary:?}");
-        let restored = withheld(true);
+        let (read, cycle) = current_reader(&tiling, &complete);
+        cycle.publish(&complete);
+        let release = read.withheld_guard();
         assert!(
-            (0..3).all(|p| restored.covers_path(&at(p))),
-            "the restore names the complete row's prefix: {restored:?}"
+            (0..3).all(|p| release.covers_path(&at(p))),
+            "the first publication releases the completed row's prefix: {release:?}"
         );
         assert!(
-            !restored.covers_path(&at(3)),
-            "the restore keeps the row's frontier: {restored:?}"
+            !release.covers_path(&at(3)),
+            "the final read still needs the row's frontier: {release:?}"
+        );
+        engines.reclaim_released(&release, &mut None);
+        let reclaimed = render_engines(&engines, &tiling, &done);
+        assert_eq!(
+            store_value_now(&current_row_store(&reclaimed), &acct("acc")),
+            Some(int(42)),
+            "the frontier carries the last write from the released prefix"
+        );
+        read.release(TileGuard::Function(FunctionGuard::Domain(
+            Predicate::point(Value::UInt(0)),
+        )));
+        engines.reclaim_released(&read.withheld_guard(), &mut None);
+        assert!(
+            engines.get(&[Value::UInt(0)]).is_none(),
+            "a whole-row release removes the engine"
+        );
+        cycle.publish(&render_engines(&engines, &tiling, &done));
+        assert!(
+            read.withheld_guard().covers_path(&[Value::UInt(0)]),
+            "the reader's whole-row release survives removal of the row"
         );
     }
 

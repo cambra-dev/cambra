@@ -693,19 +693,6 @@ impl Cycle {
     /// completed pull of the store does, and widen the release of every current-value slot by the
     /// history its reader no longer needs (`commit_operator::current_values_release`).
     pub(crate) fn publish(&self, tile: &Tile) {
-        self.publish_with(tile, false);
-    }
-
-    /// [`publish`](Self::publish) for a store restored from its checkpoint record. The release
-    /// also names each complete row's positions strictly below its restored frontier. That covers
-    /// what publications while the row ran released before the crash, and names at most the
-    /// positions up to the restored frontier besides, which no current-value reader reads
-    /// (`commit_operator::current_values_release`).
-    pub(crate) fn publish_restored(&self, tile: &Tile) {
-        self.publish_with(tile, true);
-    }
-
-    fn publish_with(&self, tile: &Tile, including_complete: bool) {
         let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
         {
             let mut state = shared.write().unwrap_or_else(PoisonError::into_inner);
@@ -714,24 +701,40 @@ impl Cycle {
                 .as_mut()
                 .expect("a store's fan-out is cyclic")
                 .cached_tile = Arc::new(tile.clone());
-            if state
+            let mut readers = state
                 .slots
-                .iter()
-                .any(|slot| slot.live() && slot.current_values)
-                && let Some(prefix) = crate::interpreter::commit_operator::current_values_release(
-                    tile,
-                    &self.tiling,
-                    including_complete,
-                )
-            {
+                .iter_mut()
+                .filter(|slot| slot.live() && slot.current_values)
+                .peekable();
+            if readers.peek().is_some() {
+                let prefix =
+                    crate::interpreter::commit_operator::current_values_release(tile, &self.tiling);
                 let tokens = crate::interpreter::durability::current();
-                for slot in state
-                    .slots
-                    .iter_mut()
-                    .filter(|slot| slot.live() && slot.current_values)
-                {
-                    slot.release = slot.release.union(&prefix);
-                    slot.tokens.published = tokens.clone();
+                for slot in readers {
+                    // A reader can release whole rows between publications. Those rows
+                    // can leave the store. Check the remaining prefixes before union
+                    // with the old release could hide a retreat.
+                    #[cfg(debug_assertions)]
+                    {
+                        let rows = crate::interpreter::tiling::through_shared_levels(
+                            slot.release.clone(),
+                            self.tiling.levels(),
+                            &self.tiling,
+                        );
+                        let next = match &prefix {
+                            Some(prefix) => rows.union(prefix),
+                            None => rows,
+                        };
+                        debug_assert!(
+                            next.subsumes(&slot.release),
+                            "a current-value publication covers the previous release on every retained row: previous {:?}, next {next:?}",
+                            slot.release
+                        );
+                    }
+                    if let Some(prefix) = &prefix {
+                        slot.release = slot.release.union(prefix);
+                        slot.tokens.published = tokens.clone();
+                    }
                 }
             }
         }

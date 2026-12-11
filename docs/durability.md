@@ -1257,18 +1257,23 @@ If the store has consumed the step, the writer still holds it, and the store has
 it, the driver retries the corresponding current attempt from its retained source row.
 A body still waiting for input and a proposal still waiting for validation keep their snapshot.
 
-Recovery releases each holder through the replayed releases of breakers and roots alone, and
-through each restored store's publication. A store's publication widens the release of its
-current-value slots, and no record holds a slot's release. The restore's publication names each
-complete row's history strictly below its restored frontier, which an ordinary publication leaves
-out (`Cycle::publish_restored`). The publications while the row ran released the history below
-their own frontiers before the crash, and the restored frontier is at least each of them, so the
-restore covers what they released. The history between those frontiers and the restored one is
-released besides, and no current-value reader reads it: the reader reads the frontier, and the
-store keeps each key's carry source. A row an input deleted is stated complete or withheld in the
-input's answer, so a consumer's release names it (`compact_answer`). A non-breaker's release from
-state it built on a pull has no record: a `Converse` group by value. A recovered holder can
-therefore keep a region its gate passed on before the crash, until a later release covers it. A
+**Release across recovery.** Each operator translates its readers' accumulated releases and its
+own state into a release of its inputs. When the translation is monotone in both, replaying the
+releases against state at least as advanced as the state that justified a release covers
+everything the gate passed on before the crash. Recovery replays the releases of breakers and
+roots and publishes each restored store through its usual fan-out.
+
+A store's current-value slots illustrate the rule. No record holds the slots' releases. A flat
+store releases through its frontier. Each row a nested store still holds releases strictly below
+its frontier, including after the row completes. A later frontier covers the earlier prefix. A
+row that leaves the store has already been released whole by its readers. Replaying their
+releases covers that row, and publishing the restored store covers every remaining prefix.
+The frontier stays available to the final read, and reclaim keeps each key's carry source.
+
+An input states a deleted row complete or withholds it, so a consumer's release names it
+(`compact_answer`). A non-breaker can also release a region from state it built on a pull, such
+as a `Converse` group by value. No record holds that release. A recovered holder can therefore
+keep a region its gate passed on before the crash until a later release covers it. A
 `Converse` releases such a region again at its first release after a pull that reads it. The module
 documentation of `src/interpreter/durability/mod.rs` names a run where no breaker's or root's
 release covers a `Converse` release.

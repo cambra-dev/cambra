@@ -2695,20 +2695,13 @@ through the same seed decode and decision merge.
 The compiler subscribes a store's final reads through a current-value slot: a flat store's through
 `FanOut::current_slot`, and a nested store's per-row reads through `FanOut::current_slot_read_by`.
 Each publication of the store widens these slots' release (`Cycle::publish`). A flat store's slot
-releases through the current frontier. A nested store's slot releases, under each running row, the
-positions strictly below that row's frontier. A release that named every position of a row would
-release the row whole, and the store would reclaim a row the per-row read has not yet answered. A
-complete row names nothing further, and holds what its last publications left until its consumer
-releases it whole (`commit_operator::current_values_release`). The first publication of a store
-restored from its checkpoint record names each complete row's positions strictly below its
-restored frontier as well (`Cycle::publish_restored`). A recovered slot starts with none of the
-release the publications made while the row ran, and a durable run's gate can have passed that
-release on before the crash, so the restore issues it again (`src/interpreter/durability/mod.rs`).
-That release named the positions below the frontier of a publication while the row ran, which is
-at most the restored frontier, so the restore's release covers it. The positions between the two
-frontiers are released besides. No current-value reader reads them: it reads the frontier, which
-stays, and `CommitEngine::gc_released_prefix` keeps each key's carry source. The release meet still
-includes every historical reader, and the store preserves the carry values needed to read its
+releases through the current frontier. A nested store's slot releases the positions strictly below
+each held row's frontier (`commit_operator::current_values_release`). A complete row still needs
+its frontier until the consumer takes the final value and releases the row whole. Publishing a
+restored store covers the earlier prefixes of the rows it still holds. Replaying reader releases
+covers the rows it dropped ([Recovery](../../docs/durability.md#recovery)).
+`CommitEngine::gc_released_prefix` keeps each key's carry source. The release meet includes
+every historical reader, and the store preserves the carry values needed to read its
 current state. A final read therefore retains its eventual value without pinning every preceding
 change while its source stays open. The slot's answer leaves out the history it released this way,
 which its reader never released, so the slot's `TileProducer::withheld_guard` names it, and the

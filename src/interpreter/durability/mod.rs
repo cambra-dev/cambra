@@ -51,12 +51,12 @@
 //! passes it on
 //! ([`TileProducer::release_past_gate`](crate::interpreter::tile_operators::TileProducer::release_past_gate)).
 //!
-//! Recovery releases a holder only through the replayed releases of breakers and roots, which reach
-//! it through non-breakers that have read nothing. A non-breaker can also release a region from
-//! state it built on a pull, which recovery does not rebuild: a `Converse` group by value. No
-//! record holds such a release, so a recovered holder can keep a region its gate passed on before
-//! the crash. A row its input deleted is no such state: the answer states it complete or its input
-//! withholds it, so a consumer's release names it
+//! Recovery publishes restored stores and replays the releases of breakers and roots. These
+//! releases reach holders through non-breakers that have read nothing. A non-breaker can also
+//! release a region from state it built on a pull, such as a `Converse` group by value.
+//! Recovery does not rebuild that state. No record holds such a release, so a recovered holder
+//! can keep a region its gate passed on before the crash. An input states a deleted row complete
+//! or withholds it, so a consumer's release names it
 //! (`crate::interpreter::tile_operators::compact_answer`).
 //! `sum([1 for g in groupby(source1(), \x -> x // 2)])`, crashed after its second step over a
 //! committer that makes each step's batch durable, is such a run: the holder beneath the
@@ -376,12 +376,9 @@ impl DurableRun {
     /// does and reclaims from it as during the run. The one release in the first pass is a
     /// store's: its restore publishes through its cyclic fan-out, which releases into the store
     /// once the store is no longer borrowed, after the store and the breakers in its cycle hold
-    /// their state. That publication names a complete row's history below its restored frontier
-    /// too (`Cycle::publish_restored`). No record holds a slot's release, and the publications
-    /// while the row ran released the history below their own frontiers, each at most the restored
-    /// one. The restore's release covers theirs, and the history it names besides is below the
-    /// frontier, which no current-value reader reads. A breaker with no record keeps the state it was
-    /// compiled with and releases nothing.
+    /// their state. The ordinary publication covers the history below each held row's frontier,
+    /// including complete rows (`docs/durability.md`, "Recovery"). A breaker with no record
+    /// keeps the state it was compiled with and releases nothing.
     ///
     /// # Errors
     ///
