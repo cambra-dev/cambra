@@ -2603,9 +2603,10 @@ set during structural normalization does not itself infer those expression trees
 
 #### A shared hole naming a domain states an equation
 
-Lowering uses a shared hole to identify a comprehension's domain with the domain of the
-collection it walks. The forward annotation constraint alone places one bound at the contravariant
-domain position; it does not establish equality between all domains mentioning that variable.
+Lowering uses a shared hole to identify the domain of a comprehension's lambda, a loop or a
+group-by's group with the domain of the collection it walks. The forward annotation constraint
+alone places one bound at the contravariant domain position; it does not establish equality
+between all domains mentioning that variable.
 
 The variable a shared hole normalizes to when it is written as a function annotation's domain
 names one domain (`InferVar::names_domain`, marked by `normalize_annotation`). An edge between
@@ -2754,6 +2755,11 @@ for two binders. Every binding site inference sees binds a name that no other si
 - A predicate shared by allocation across several type slots is one term, bound once. Emission
   types it once per occurrence (`emit_bare_predicate`), and each typing is its own problem, so each
   freshens the binders of the copy it types.
+- A held term that binds a name a rename maps holds a copy of the renamed binder. The rename gives
+  that binder the new name before it freshens the rebuilt term (`Renamer::retarget_held` in
+  `src/ccl/scope.rs`). An instantiation renames a copied function type's binder before the rename
+  reaches the names its codomain reads, and a held function's parameter and its type's binder then
+  share the new name.
 - Closing or opening a function's binder (`PiWalk`) converts a predicate that reads the binder
   into a new term. A converted term that holds no inference variable renames the binders it
   introduces. A converted term that holds one keeps their names, because the variables it shares
@@ -3782,10 +3788,11 @@ domain of `[y for y in [x for x in xs if x > 1] if t]` is a variable bounded by 
 comprehension's filtered domain, refined by `t`. Tying it to the base of a sibling arm
 `[x for x in xs if t]`, whose layers match, would give the sibling the inner filter, and the two
 arms would agree. Arms whose filters differ report `DomainJoinConflict`, naming each
-domain as the program wrote it: a domain variable both arms reach unions their filters, and keeps
-the two sets it met (`met_refinements`) for the report. Arms with the same filter join, whether
-written inline, bound by `let` or passed as parameters: A-normalization names a variable's
-collection read once in scope (`share_collection_reads`), so the two filters hold one temp.
+domain as the program wrote it: a domain variable both arms reach merges their filters into a set
+that is neither, and keeps the two sets it combined (`combined_refinements`) for the report. Arms
+with the same filter join, whether written inline, bound by `let` or passed as parameters:
+A-normalization names a variable's collection read once in scope (`share_collection_reads`), so
+the two filters hold one temp.
 
 ## 4.7 Dependent sums
 

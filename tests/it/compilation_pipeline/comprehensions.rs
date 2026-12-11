@@ -1253,6 +1253,21 @@ fn a_product_enumerates_a_keyed_component_s_present_keys(
     );
 }
 
+/// A filtered comprehension is over its source's domain. The keys of `c` carry both the
+/// parameters' `_ > 0` and their membership in `c`, and the filter keeps the entry 2 alone.
+#[test]
+fn a_filter_over_refined_keys_keeps_their_refinement() {
+    check_scalar(
+        indoc! {r#"
+            def total(a: {Int where _ > 0}, b: {Int where _ > 0}) => Int:
+                c = map([(a, 1), (b, 2)])
+                sum([v for v in c if v > 1])
+            total(1, 2)
+        "#},
+        Value::int(2),
+    );
+}
+
 /// A filtered collection standing as one component of a product keeps its filter there.
 /// `xs` keeps 2 and 3 of [1, 2, 3], at positions 1 and 2.
 #[rstest]

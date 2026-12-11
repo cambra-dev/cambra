@@ -624,8 +624,27 @@ fn lower_groupby(
         Expr::var("__gb_k"),
     );
     let gb = "lower.groupby";
+    // Before the cast narrows it to one key's members, the group is over exactly the
+    // collection's domain, and the `▷` records only `__gb_i <: dom(collection)`: one shared
+    // hole states the equality on the two domains, as a comprehension's does
+    // (`src/ccl/design/type-inference.md`, "A shared hole naming a domain states an
+    // equation").
+    let group_domain = ctx.fresh_shared_hole();
+    let collection = collection.into_inner();
+    assert!(
+        collection.user_annotation.is_none(),
+        "a group-by's collection carries no annotation of its own, found {}",
+        crate::ccl::symbolic::symbolic(&collection)
+    );
+    let collection = collection.with_user_annotation(Type::Fun {
+        binder: crate::ccl::FunBinder::Whole(Name::fresh("__src_k")),
+        fun_kind: crate::ccl::ty::FunKind::Data(None),
+        domain: Box::new(group_domain.clone()),
+        codomain: Box::new(Type::Hole),
+        capabilities: crate::ccl::capabilities::Capabilities::none(),
+    });
     let inner_var = ctx.tag_machinery(Expr::var("__gb_i"), span, gb);
-    let inner_body = ctx.tag_machinery(Expr::apply(inner_var, collection.into_inner()), span, gb);
+    let inner_body = ctx.tag_machinery(Expr::apply(inner_var, collection), span, gb);
     // The group is a **collection** — the members sharing one key — so the lambda under
     // the cast carries the same `Data` stamp the outer function does. The cast target's
     // `Data` alone is not enough: a cast re-views its value at the target's kind, so an
@@ -633,7 +652,7 @@ fn lower_groupby(
     // function is, and it is the one elimination reads when it point-frees the group.
     let unrefined_inner = ctx.tag_machinery(
         Expr::lambda("__gb_i", Occurrence::mint(), Type::Hole, inner_body)
-            .with_user_annotation(Type::data_fun(Type::Hole, Type::Hole)),
+            .with_user_annotation(Type::data_fun(group_domain, Type::Hole)),
         span,
         gb,
     );
