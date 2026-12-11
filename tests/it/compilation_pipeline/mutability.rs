@@ -1166,7 +1166,7 @@ fn test_mutability(#[case] code: &str, #[case] expected: Tile) {
                 inner := `err(j)
         match inner:
             case `ok(_):
-                pass
+                ()
             case `err(e):
                 t := t + e
     t
@@ -1482,30 +1482,94 @@ fn an_introduction_in_a_loop_carrying_only_transactional_writes_is_rejected() {
 }
 
 /// A `for` nested in a mutation loop that neither feeds nor writes a mutable variable declared
-/// outside it has no recurrence to fold and contributes nothing, and is refused at lowering.
-/// One that feeds is a feed-only loop (`tests/it/differential_interp.rs`).
+/// outside it has no recurrence to fold, and is a feed-only loop: one that only binds causes
+/// nothing and is refused as inert (`docs/chl-spec.md`, "4.8 Expression statement"), and one
+/// that introduces a mutable variable is refused as a feed-only loop's body is. One that feeds
+/// is a feed-only loop (`tests/it/differential_interp.rs`), and so is one that raises
+/// (`a_nested_loop_that_only_raises_is_a_feed_only_loop`).
 #[rstest]
-#[case::binds_only(indoc! {r#"
+#[case::binds_only(
+    indoc! {r#"
+        t := 0
+        for i in [1, 2]:
+            for j in [10, 20]:
+                k = j
+            t += i
+        t
+    "#},
+    "this statement causes nothing"
+)]
+#[case::writes_its_own(
+    indoc! {r#"
+        t := 0
+        for i in [1, 2]:
+            t += i
+            for j in [10, 20]:
+                z := j
+                z += 1
+        t
+    "#},
+    "`z` is a mutable variable introduced inside a for-loop body"
+)]
+fn a_nested_loop_neither_feeding_nor_writing_outside_it_is_rejected(
+    #[case] code: &str,
+    #[case] needle: &str,
+) {
+    expect_compile_error(code, needle);
+}
+
+/// A `for` nested in a mutation loop whose body only raises is a feed-only loop, as one whose body
+/// feeds is: its iterations carry nothing, and the `try` around the mutation loop catches what
+/// it raises.
+#[rstest]
+#[case::writing_the_outer_variable(indoc! {r#"
     t := 0
-    for i in [1, 2]:
-        t += i
-        for j in [10, 20]:
-            k = j
+    try:
+        for i in [1, 2]:
+            t += i
+            for j in [10, 20]:
+                if j > 15:
+                    raise j
+    except Int as e:
+        t += e
     t
 "#})]
-#[case::writes_its_own(indoc! {r#"
-    t := 0
-    for i in [1, 2]:
-        t += i
-        for j in [10, 20]:
-            z := j
-            z += 1
-    t
+#[case::feeding(indoc! {r#"
+    out: Feed(_)
+    try:
+        for i in [1, 2]:
+            out << i
+            for j in [10, 20]:
+                if j > 15:
+                    raise j
+    except Int as e:
+        out << e
+    sum(out)
 "#})]
-fn a_nested_loop_neither_feeding_nor_writing_outside_it_is_rejected(#[case] code: &str) {
-    expect_compile_error(
-        code,
-        "a nested `for` loop must write a mutable variable declared outside it",
+fn a_nested_loop_that_only_raises_is_a_feed_only_loop(#[case] code: &str) {
+    check_scalar(code, Value::int(21));
+}
+
+/// A raise-only loop in a feeding loop whose condition reads the outer loop's element, so a row
+/// ends in one arm of the condition and the next row starts in the other. The inner loop's
+/// induction store is nested under the outer loop's map, as in
+/// `a_try_around_a_loop_raising_on_the_outer_element` (`exceptions.rs`), whose inner loop also
+/// feeds.
+#[test]
+fn a_raise_only_loop_raising_on_the_outer_element() {
+    check_scalar(
+        indoc! {r#"
+            out: Feed(_)
+            for a in [1, 2, 3]:
+                try:
+                    for b in [1, 2]:
+                        if a + b > 3:
+                            raise a
+                except Int as e:
+                    out << e * 10
+            sum(out)
+        "#},
+        Value::int(50),
     );
 }
 
@@ -2900,7 +2964,7 @@ fn test_statement_if_accumulates() {
             0
     t"})]
 #[case(indoc! {"
-    acc := 0
+    out: Feed(_)
     for j in [1]:
         t = if True:
                 s := 0
@@ -2909,8 +2973,8 @@ fn test_statement_if_accumulates() {
                 s
             else:
                 0
-        yield t
-    3"})]
+        out << t
+    sum(out)"})]
 fn test_block_right_hand_side_writes_its_own_mutable(#[case] code: &str) {
     check_scalar(code, Value::int(3));
 }
@@ -3954,7 +4018,7 @@ fn a_store_waits_for_every_accumulators_seed() {
 /// An inner loop whose only statement is a call that writes nothing is dropped, as a flat
 /// one is, leaving the enclosing loop on its own. The call is of a parameter, which only each use
 /// knows to be pure: a call the definition knows does nothing is refused (`docs/chl-spec.md`,
-/// "4.9 Expression statement").
+/// "4.8 Expression statement").
 #[test]
 fn an_inner_loop_calling_a_pure_function_is_dropped() {
     check_scalar(

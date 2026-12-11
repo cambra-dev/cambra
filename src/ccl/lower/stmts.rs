@@ -51,7 +51,9 @@ pub(super) fn lower_chain_recovering(
     let ordered = value_parameters_first(stmts);
     let stmts = &ordered[..];
     let placeholder = ctx.tag_machinery(module_body(), span, "lower.module_body");
-    let body = contributing_stmts(stmts)
+    let body = stmts
+        .iter()
+        .enumerate()
         .rev()
         .fold(
             placeholder,
@@ -245,9 +247,9 @@ pub(super) fn lower_stmts_recovering(
     pre_register_cell_decls(stmts, ctx);
     let ordered = value_parameters_first(stmts);
     let stmts = &ordered[..];
-    // This block's value is its last *contributing* statement ([`contributing_stmts`]),
-    // and the statements above that one are its prefix.
-    let terminal = contributing_stmts(stmts).next_back();
+    // This block's value is its last statement, and the statements above that one are its
+    // prefix.
+    let terminal = stmts.iter().enumerate().next_back();
     let rest = &stmts[..terminal.map_or(0, |(ix, _)| ix)];
 
     // Final statement: recover by substituting Expr::error() on failure.
@@ -259,12 +261,14 @@ pub(super) fn lower_stmts_recovering(
                 ctx.tag_image(Expr::error(), last.span)
             }
         },
-        None => pass_block_value(stmts, ctx),
+        None => unreachable!("lower_stmts_recovering: a module has at least one statement"),
     };
 
     // Middle statements, each over the chain below it ([`lower_around_module_body`]); a failed one
     // is a stand-in over that chain.
-    let body = contributing_stmts(rest)
+    let body = rest
+        .iter()
+        .enumerate()
         .rev()
         .fold(final_expr, |acc, (i, stmt)| match lower_around_module_body(
             stmt,
@@ -397,12 +401,10 @@ pub(super) fn lower_stmts_inner(
 
     if !is_top_level {
         refuse_nested_cells(stmts)?;
-        ctx.note_block(stmts);
     }
 
-    // Filter `pass` before selecting the result; an all-pass value block's value is `()`.
-    let Some((last_ix, last)) = contributing_stmts(stmts).next_back() else {
-        return Ok(pass_block_value(stmts, ctx));
+    let Some((last_ix, last)) = stmts.iter().enumerate().next_back() else {
+        unreachable!("lower_stmts_inner: a block has at least one statement (parser invariant)");
     };
     let rest = &stmts[..last_ix];
     // A `type` inside a block is refused as a nested declaration wherever it stands, its
@@ -442,7 +444,7 @@ fn in_block_scope(
     result
 }
 
-/// Wrap `body` in the contributing statements of `stmts`, innermost first.
+/// Wrap `body` in the statements of `stmts`, innermost first.
 fn lower_statements_over(
     stmts: &[Spanned<ChlStmt>],
     body: Expr,
@@ -450,17 +452,36 @@ fn lower_statements_over(
     ctx: &mut LoweringContext,
     is_top_level: bool,
 ) -> Result<Expr, LoweringError> {
-    contributing_stmts(stmts)
+    stmts
+        .iter()
+        .enumerate()
         .rev()
         .try_fold(body, |acc, (i, stmt)| {
             lower_middle_stmt(stmt, &stmts[..i], acc, outer_bindings, ctx, is_top_level)
         })
 }
 
-/// Lower the block's last contributing statement, whose value is the block's.
+/// Lower the block's last statement, whose value is the block's.
 /// Value expressions and conditionals produce their result. Supported terminal loops,
 /// writes and transactions use their effect/Unit paths. Any other statement is not an
 /// expression, so its value is `()`: it is lowered over `()` as one above the last is.
+/// Whether `stmt`, ending a block, lowers as the block's value: a bare expression, a `raise`, an
+/// `if`, `match` or `try`, or a `with begin():` block. A feed and a `yield` are expressions whose value is `()`, and the
+/// statement chains of loop bodies and `with begin():` blocks sequence them, so `mut_elim` and
+/// `transact_phase` find them where they look. Any other last statement leaves its block the
+/// value `()`.
+pub(super) fn ends_in_value(stmt: &Spanned<ChlStmt>) -> bool {
+    match &stmt.node {
+        ChlStmt::Expr(value) => !matches!(&value.node, ChlExpr::Feed { .. } | ChlExpr::Yield(_)),
+        ChlStmt::Raise(_)
+        | ChlStmt::If { .. }
+        | ChlStmt::Match { .. }
+        | ChlStmt::Try { .. }
+        | ChlStmt::With { .. } => true,
+        _ => false,
+    }
+}
+
 pub(super) fn lower_final_stmt(
     last: &Spanned<ChlStmt>,
     preceding: &[Spanned<ChlStmt>],
@@ -559,8 +580,8 @@ pub(super) fn lower_final_stmt(
                 // a mutable variable through a borrowed parameter where lowering cannot see it
                 // (`for x in xs: bump(&cnt)`), is a direct-mirror `For` as well
                 // ([`carries_state`]). `mut_elim` classifies it once the call is inlined: a
-                // call that writes makes it an accumulator loop, and a loop that neither writes
-                // nor feeds is dropped as a no-op.
+                // call that writes makes it an accumulator loop. Inference refuses a loop that
+                // causes nothing first (`docs/chl-spec.md`, "4.8 Expression statement").
                 if !for_body_has_feed(for_body) || carries_state(for_body, &[]) {
                     let unit =
                         ctx.tag_machinery(Expr::lit(Lit::Unit), last.span, "lower.loop_unit");
@@ -583,7 +604,7 @@ pub(super) fn lower_final_stmt(
             // collection its composition builds (`src/ccl/design/lowering.md`, "Generator
             // functions and feed-only loops").
             let unit = ctx.tag_machinery(Expr::lit(Lit::Unit), last.span, "lower.loop_unit");
-            Ok(ctx.tag_machinery(Expr::expr_stmt(for_expr, unit), last.span, "lower.stmt_seq"))
+            Ok(ctx.loop_before(for_expr, unit, last.span))
         }
         // A `+=` as the final statement is a mutable write — a borrowing
         // writer body (`def bump(c): c += 1`) or a program ending in a mutable-variable
@@ -644,15 +665,11 @@ pub(super) fn lower_final_stmt(
                 ctx,
             )
         }
-        // A standalone `with begin():` as the program's final statement: one
-        // transaction whose value is `Unit` (a trailing transaction produces no
-        // value — its replies ride the feed, and a program that wants a committed
-        // value reads it inside a `with begin():` block that feeds it out).
+        // A `with begin():` block ending a block is its value, as an `if` is.
         ChlStmt::With { .. } => {
-            let unit = ctx.tag_machinery(Expr::lit(Lit::Unit), last.span, "lower.txn_unit");
             let mut scope = outer_bindings.clone();
             collect_stmt_names(preceding, &mut scope);
-            lower_standalone_transaction(last, unit, &scope, ctx)
+            lower_with_block(last, &scope, ctx)
         }
         // A run as the program's final statement: its chain around `Unit`, since
         // a run has no value of its own.
@@ -708,7 +725,7 @@ pub(super) fn lower_block_value(
     if let ChlStmt::With { .. } = stmt.node {
         let mut scope = outer_bindings.clone();
         collect_stmt_names(preceding, &mut scope);
-        return lower_valued_with_block(stmt, &scope, ctx);
+        return lower_with_block(stmt, &scope, ctx);
     }
     lower_final_stmt(stmt, preceding, outer_bindings, ctx, false)
 }
@@ -1193,10 +1210,10 @@ pub(super) fn lower_middle_stmt(
             // before inference, so it cannot see the write inside the call. A loop whose body
             // holds a bare call, or that neither feeds nor yields, is a direct-mirror `For`
             // ([`carries_state`]), and `mut_elim` classifies it once the call is inlined: a
-            // call that writes makes it an accumulator loop, and a loop that neither writes nor
-            // feeds is dropped as a no-op. (`Expr::for_loop` builds a *`Compose`*, a stateless
-            // map that cannot thread the accumulator, so a hidden writer must take the `For`
-            // path, not that one.)
+            // call that writes makes it an accumulator loop. Inference refuses a loop that
+            // causes nothing first (`docs/chl-spec.md`, "4.8 Expression statement").
+            // (`Expr::for_loop` builds a *`Compose`*, a stateless map that cannot thread the
+            // accumulator, so a hidden writer must take the `For` path, not that one.)
             if carries_state(for_body, &[])
                 || (!for_body_has_yield(for_body) && !for_body_has_feed(for_body))
             {
@@ -1214,7 +1231,7 @@ pub(super) fn lower_middle_stmt(
             // A feed/yield loop with no accumulator is a side-effecting
             // `Compose` (channelize routes its feeds).
             let for_expr = lower_generator_for(target, iter, for_body, &scope, stmt.span, ctx)?;
-            Ok(ctx.tag_machinery(Expr::expr_stmt(for_expr, body), stmt.span, "lower.stmt_seq"))
+            Ok(ctx.loop_before(for_expr, body, stmt.span))
         }
         // An expression whose value nothing reads is an expression statement, judged by what it
         // causes, except the last statement of a root compiled for its value, which is that
@@ -1229,7 +1246,7 @@ pub(super) fn lower_middle_stmt(
             let label = if ctx.root_value == Some(stmt.span) {
                 "lower.stmt_seq"
             } else {
-                ctx.expression_statement(stmt.span)
+                EXPRESSION_STATEMENT
             };
             Ok(ctx.tag_machinery(Expr::expr_stmt(effect, body), stmt.span, label))
         }
@@ -5390,44 +5407,6 @@ fn sink_rebindings(stmts: &[Spanned<ChlStmt>], sinks: &HashSet<&str>) -> Vec<Low
     errors
 }
 
-/// A block's contributing statements, paired with their positions in it.
-///
-/// `pass` contributes no statement (`docs/chl-spec.md`, "4.7 `pass`"), so no statement
-/// grammar has an arm for it: every block walker drops it here. A block that contributes no
-/// statement has the value `()` ([`pass_block_value`]). A `for`-loop body, a mirror loop body
-/// and a `with begin():` block whose value nothing reads start their chains from `()` already,
-/// which leaves a transaction with no footprint for `lower_tx_block`'s must-do-something rule
-/// to report.
-///
-/// The position is the statement's index in `stmts`. A walker slices the statements
-/// above one with it, and those slices stay unfiltered, because they carry binder names
-/// ([`collect_stmt_names`]) and a dropped statement binds nothing either way.
-pub(super) fn contributing_stmts(
-    stmts: &[Spanned<ChlStmt>],
-) -> impl DoubleEndedIterator<Item = (usize, &Spanned<ChlStmt>)> + Clone {
-    stmts
-        .iter()
-        .enumerate()
-        .filter(|(_, stmt)| !matches!(stmt.node, ChlStmt::Pass))
-}
-
-/// The value of a block that contributes no statement, every statement in it a `pass`: `()`
-/// (`docs/chl-spec.md`, "4.7 `pass`").
-pub(super) fn pass_block_value(stmts: &[Spanned<ChlStmt>], ctx: &mut LoweringContext) -> Expr {
-    let (Some(first), Some(last)) = (stmts.first(), stmts.last()) else {
-        unreachable!("pass_block_value: a block has at least one statement");
-    };
-    debug_assert!(
-        contributing_stmts(stmts).next().is_none(),
-        "pass_block_value: a block of `pass` alone"
-    );
-    ctx.tag_machinery(
-        Expr::lit(Lit::Unit),
-        first.span.join(last.span),
-        "lower.pass_block",
-    )
-}
-
 /// Lower a block with its own type aliases in scope, restoring the enclosing
 /// block's on the way out.
 ///
@@ -6575,7 +6554,7 @@ pub(super) fn lower_match_over(
     ))
 }
 
-/// Whether `arm`'s whole body is `unreachable` (`docs/chl-spec.md`, "4.10 `match` — tag
+/// Whether `arm`'s whole body is `unreachable` (`docs/chl-spec.md`, "4.9 `match` — tag
 /// dispatch").
 fn is_unreachable_arm(arm: &MatchArm) -> bool {
     matches!(arm.body.as_slice(), [stmt]

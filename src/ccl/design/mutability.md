@@ -515,7 +515,7 @@ for req in adds:
             case Option::some(s):
                 s->cart->items[req.sku]! += req.qty
             case Option::none:
-                pass                                      # unknown session: no write
+                ()                                        # unknown session: no write
 ```
 
 The transaction in the `adds` loop reads a `Session` cell allocated in `logins` and writes the path
@@ -3353,8 +3353,14 @@ or commit-order a reply, put it inside the transaction.
 ### A block in value position
 
 `x = with begin(): …` lowers to `let x = Begin{block} in rest`, whose block ends in its value
-rather than in `unit` (CHL spec, [A block is also the value it
-computes](../../../docs/chl-spec.md#a-block-is-also-the-value-it-computes)).
+(CHL spec, [A block is also the value it
+computes](../../../docs/chl-spec.md#a-block-is-also-the-value-it-computes)). A block a statement
+sequences ends in its value too until inlining has run, and in `unit` after it
+([`if`, `match` and `try`](lowering.md#if-match-and-try)). A block that ends a function body is the
+value of a call. Inlining keeps a binding of a call that runs a transaction where A-normalization
+put it (`runs_a_transaction`), so the block reaches this phase bound, sequenced, or ending a chain.
+`strip_node` binds a block that ends a chain, `let __block = Begin{block} in __block`, and strips
+the binding.
 `transact_phase::strip_valued_block` makes the block a commit site whose spine ends in a feed of
 that value to a defer no channel declares, `let __v = tail in __block_value << 𝑝`. The writer walk
 merges a tail `Case` that writes as it merges a bound one, so the feed sits on the spine. Every

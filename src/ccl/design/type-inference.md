@@ -5873,35 +5873,41 @@ for the run's state, which binds only run-owned variables, and the one the funct
 `Mut` or `Feed` parameter. A `Transaction` the top level requires is supplied by nothing, since only a block's
 body supplies one, so each read or write of a root cell that no block encloses,
 directly or through a call, is refused at the node it entered the top level at
-(`InferError::TransactionOutsideBlock`). A block whose body causes nothing does nothing, and is
-refused as an inert statement is (`InferCtx::does_nothing`, `InferError::EmptyTransaction`); a
-statement inside such a block is not reported again.
+(`InferError::TransactionOutsideBlock`). A block that a statement discards does nothing when its
+body causes nothing, and is refused as an inert statement is (`Typing::discarded_block`,
+`InferCtx::does_nothing`, `InferError::EmptyTransaction`). A block whose value is used produces that
+value.
 
-**Statements.** An expression statement whose value nothing reads gets a capability variable of its
-own around its expression's. That is one written before its block's last statement, or one at a
-module's top level, the last included, since a module has no value (`docs/chl-spec.md`, "9.17 No
-trailing expressions"). An `if` chain, a `match` or a `try` is an expression like any other
-(`docs/chl-spec.md`, "4.9 Expression statement"). The root of a program a test compiles for its
-value is the exception: its last statement is that value (`LoweringContext::root_value`). The
-variable keeps every capability, the enclosing function's own variables' included, as every node's
-does (`Typing::statement`; lowering labels each such statement `lower::EXPRESSION_STATEMENT`, which
-`lower::marked_nodes` reads). A block's last statement supplies its block's value, so it is not
-labeled, whichever walker lowers it (`LoweringContext::last_statements`). A parameter's capability
-is bound by its function: it reaches the statement's variable and no type of that function. A
-statement whose variable causes nothing is inert (`InferError::InertStatement`), unless it reaches
-an open input each use adds to (`CapabilityVar::open_to_each_use`, `InferCtx::does_nothing`). An
-open input (`CapabilityVar::open_input`) is what calling a function no value of the definition flows
-into causes, such as a parameter's (`Typing::apply`), and what a written clause ending in `_` leaves
-to each use (`InferCtx::normalize_capabilities`). Each use adds to it while nothing flows into it
-and no upper bound closes its effects: a clause bounding a `_` has the hole hold what the bound
-admits. The items a written clause states beside its `_` are recorded on the variable, and each use
-adds the rest. In `def p(f: (Int => Int causes _), x: Int)` and in
+**Statements.** A statement whose value nothing uses is accepted only where it causes something
+(`docs/chl-spec.md`, "4.8 Expression statement"). An expression statement gets a capability variable
+of its own around its expression's, and so does every `for` loop without `yield`, whose value is
+always `()`. An expression statement is one sequenced before the rest of its block: one written
+before its block's last statement, one at a module's top level, the last included, since a module
+has no value (`docs/chl-spec.md`, "9.17 No trailing expressions"), and the last statement of a loop
+body, whose value a loop never reads. Any other block's last statement is its block's value, so an
+`if` chain, a `match` or a `try` that a statement discards is judged as a whole. The root of a
+program a test compiles for its value is the exception: an expression ending it is that value
+(`LoweringContext::root_value`). The variable keeps every capability, the enclosing function's own
+variables' included, as every node's does (`Typing::statement`; lowering labels each such statement
+`lower::EXPRESSION_STATEMENT`, or `lower::LOOP_STATEMENT` for a loop, which `lower::marked_nodes`
+reads). A parameter's capability is bound by its function: it reaches the statement's variable and
+no type of that function. A statement whose variable causes nothing is inert
+(`InferError::InertStatement`), unless it reaches an open input each use adds to
+(`CapabilityVar::open_to_each_use`, `InferCtx::does_nothing`). An open input
+(`CapabilityVar::open_input`) is what calling a function no value of the definition flows into
+causes, such as a parameter's (`Typing::apply`), and what a written clause ending in `_` leaves to
+each use (`InferCtx::normalize_capabilities`). Each use adds to it while nothing flows into it and
+no upper bound closes its effects: a clause bounding a `_` has the hole hold what the bound admits.
+The items a written clause states beside its `_` are recorded on the variable, and each use adds the
+rest. In `def p(f: (Int => Int causes _), x: Int)` and in
 `def p(f: (Int => Int requires ReadCell(stock) causes _), x: Int)`, a statement `f(x)` is kept, and
-under `causes nothing` it is inert. Inference returns the inert statements, and the compile reports
-them only where inference reports no error: an argument lent wrongly, which inference refuses, is
-the more precise diagnosis. The last statement of a block ending a function body is the function's
-value, which lowering builds as a statement: where its type is not `unit`, inference refuses it as
-not compiled rather than inert (`values_ending_function_blocks`).
+under `causes nothing` it is inert. Of nested statements and blocks that do nothing, only the
+outermost is reported. Each records the statement or block body it stands in
+(`InferCtx::enclosing_judged`), across the functions made inside it, a loop's body among them:
+removing the outer one removes the inner. A block runs a transaction, so the statement around it is
+never inert. Inference returns the inert statements, and the compile reports them only where
+inference reports no error: an argument lent wrongly, which inference refuses, is the more precise
+diagnosis.
 
 **Public members.** Every function nested in a public member's type is checked, including functions
 in products and returned functions. Its capabilities naming an induction variable the top level

@@ -2458,7 +2458,7 @@ pub(super) fn refuse_nested(span: Span, decl: &TypeDecl) -> LoweringError {
 
 /// The nominal type a `match`'s constructor arms name, once each arm is checked against
 /// it: every arm names a constructor of that one type and binds one name per declared
-/// parameter (`docs/chl-spec.md`, "4.10 `match` — tag dispatch").
+/// parameter (`docs/chl-spec.md`, "4.9 `match` — tag dispatch").
 pub(super) fn constructor_arms_type(
     arms: &[MatchArm],
     ctx: &LoweringContext,

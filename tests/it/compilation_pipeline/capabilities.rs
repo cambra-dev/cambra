@@ -959,9 +959,10 @@ fn an_unsupported_or_misplaced_clause_is_refused(#[case] code: &str, #[case] nee
     assert!(errors.contains(needle), "{errors}");
 }
 
-/// An expression statement before its block's last statement, or anywhere in a loop body, is
-/// evaluated only for what it causes, so one that causes nothing is refused (`docs/chl-spec.md`,
-/// "4.9 Expression statement"), in every module of the program.
+/// A statement whose value nothing reads is evaluated only for what it causes, so one that causes
+/// nothing is refused (`docs/chl-spec.md`, "4.8 Expression statement"), in every module of the
+/// program: an expression statement, an `if`, a `match` or a `try` before its block's last
+/// statement or at a module's top level, and a `for` loop in the same positions.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::a_pure_call(
@@ -1071,51 +1072,280 @@ fn an_unsupported_or_misplaced_clause_is_refused(#[case] code: &str, #[case] nee
     "},
     ""
 )]
-fn an_expression_statement_that_causes_nothing_is_refused(#[case] root: &str, #[case] lib: &str) {
+// A loop whose body only binds.
+#[case::a_loop_that_only_binds(
+    indoc! {"
+        for i in [1, 2]:
+            y = i + 1
+        2
+    "},
+    ""
+)]
+// An `if` with no `else` whose branch only binds.
+#[case::an_if_that_only_binds(
+    indoc! {"
+        out: Feed(_)
+        if 1 > 0:
+            y = 1
+        out << 1
+        sum(out)
+    "},
+    ""
+)]
+#[case::a_match_whose_arms_only_bind(
+    indoc! {"
+        v = `a(1) if 1 > 0 else `b(2)
+        match v:
+            case `a(n):
+                y = n
+            case `b(n):
+                y = n + 1
+        2
+    "},
+    ""
+)]
+// A `try` whose clause catches all its block raises, and does nothing.
+#[case::a_try_that_causes_nothing(
+    indoc! {"
+        try:
+            raise 3
+        except Int as e:
+            y = e
+        2
+    "},
+    ""
+)]
+// Inside a `with begin():` block that writes: the block does something, and the `if` before its
+// write does nothing.
+#[case::an_if_in_a_transaction(
+    indoc! {"
+        b: Cell(Int) := 0
+        for i in [1, 2]:
+            with begin():
+                if i > 1:
+                    y = i
+                b := b + i
+        await_final(b)
+    "},
+    ""
+)]
+// A loop before a `match` arm's feed, beside an arm whose loop feeds.
+#[case::a_loop_in_an_arm(
+    indoc! {"
+        vs = [`a(1) if x > 0 else `b(2) for x in [0]]
+        out: Feed(_)
+        for v in vs:
+            match v:
+                case `a(_):
+                    for y in [10, 20]:
+                        out << y
+                case `b(_):
+                    for z in [0, 0]:
+                        y = z
+                    out << 0
+        sum(out)
+    "},
+    ""
+)]
+// A loop whose body only computes: the loop is refused, the outermost of it and its body's last
+// statement, whose value nothing uses.
+#[case::a_loop_whose_body_only_computes(
+    indoc! {"
+        for x in [1, 2]:
+            x + 1
+        2
+    "},
+    ""
+)]
+// A call of a function whose body ends in a loop that causes nothing: the loop is refused, and so
+// is the call, which its function's type judges.
+#[case::calling_a_function_whose_loop_causes_nothing(
+    indoc! {"
+        def emit(xs):
+            for x in xs:
+                y = x
+        emit([1, 2])
+        2
+    "},
+    ""
+)]
+// A loop ending a `match` arm whose `match` feeds: a loop's value is `()`, so nothing uses what
+// it computes.
+#[case::a_loop_ending_an_arm(
+    indoc! {"
+        vs = [`a(1) if x > 0 else `b(2) for x in [0]]
+        out: Feed(_)
+        for v in vs:
+            match v:
+                case `a(_):
+                    for y in [10, 20]:
+                        out << y
+                case `b(_):
+                    for z in [0, 0]:
+                        y = z
+        sum(out)
+    "},
+    ""
+)]
+// An expression ending a loop body: a loop's value is `()`, so nothing uses its body's.
+#[case::an_expression_ending_a_loop_body(
+    indoc! {"
+        out: Feed(_)
+        for n in [1, 2]:
+            out << n
+            n + 1
+        sum(out)
+    "},
+    ""
+)]
+fn a_statement_that_causes_nothing_is_refused(#[case] root: &str, #[case] lib: &str) {
     let modules: &[(&str, &str)] = if lib.is_empty() { &[] } else { &[("lib", lib)] };
     let errors = super::modules::compile_errors(&program(root, modules));
-    assert!(
-        errors.contains("this statement causes nothing and its value is discarded"),
-        "{errors}"
-    );
-}
-
-// BUG: a loop whose body only computes causes nothing, so it does nothing (`docs/chl-spec.md`, "4.9
-// Expression statement"). Its body's last statement is the body's value, which is not judged on its
-// own, and nothing judges the loop as a whole yet, so the program compiles. Remove `should_panic`
-// when a loop is judged as a statement.
-#[test]
-#[should_panic(expected = "expected the program not to compile")]
-fn a_loop_whose_body_only_computes_is_refused() {
-    let errors = super::modules::compile_errors(&program(
-        indoc! {"
-            for x in [1, 2]:
-                x + 1
-            2
-        "},
-        &[],
-    ));
     assert!(errors.contains("this statement causes nothing"), "{errors}");
 }
 
-/// An inert statement's refusal says what to write instead.
-#[test]
-fn an_inert_statements_refusal_says_what_to_write_instead() {
-    let errors = super::modules::compile_errors(&program(
-        indoc! {"
-            out: Feed(_)
-            if 1 > 0:
-                2
-                out << 1
-            out << 1
-            sum(out)
-        "},
-        &[],
-    ));
+/// A block's last statement is its block's value, so it is judged with the expression its block
+/// belongs to, and not on its own (`docs/chl-spec.md`, "4.8 Expression statement"): each of these
+/// statements feeds or writes, and the values its blocks end in are discarded with it.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::an_if_ending_a_transaction(
+    indoc! {"
+        b: Cell(Int) := 0
+        for i in [1, 2]:
+            with begin():
+                b := b + i
+                if i > 1:
+                    y = i
+        await_final(b)
+    "},
+    3
+)]
+#[case::a_value_ending_a_transaction(
+    indoc! {"
+        b: Cell(Int) := 0
+        for i in [1, 2]:
+            with begin():
+                b := b + i
+                b
+        await_final(b)
+    "},
+    3
+)]
+#[case::an_if_ending_a_discarded_branch(
+    indoc! {"
+        out: Feed(_)
+        for x in [1, 2]:
+            if x > 1:
+                out << x
+                if x > 5:
+                    y = x
+        sum(out)
+    "},
+    2
+)]
+#[case::a_value_a_discarded_if_selects(
+    indoc! {"
+        out: Feed(_)
+        for n in [1, 2]:
+            if n > 1:
+                out << n
+                n + 1
+            else:
+                0
+        sum(out)
+    "},
+    2
+)]
+#[case::a_block_ending_a_discarded_branch(
+    indoc! {"
+        b: Cell(Int) := 100
+        for r in [10, 20, 5]:
+            if r > 7:
+                with begin():
+                    b := b - r
+                    b
+            else:
+                0
+        await_final(b)
+    "},
+    70
+)]
+fn a_blocks_last_statement_is_judged_with_its_block(#[case] root: &str, #[case] expected: i64) {
+    super::helpers::check_program_scalar(&program(root, &[]), Value::int(expected));
+}
+
+/// Of nested statements and `with begin():` blocks that cause nothing, only the outermost is
+/// reported: removing it removes the others. A block runs a transaction, so a statement around
+/// one is not inert.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_loop_in_a_loop(indoc! {"
+    for i in [1, 2]:
+        for j in [1, 2]:
+            k = j
+    2
+"})]
+#[case::an_expression_statement_in_a_loop(indoc! {"
+    for i in [1, 2]:
+        i + 1
+    2
+"})]
+#[case::an_if_in_an_if(indoc! {"
+    if 1 > 0:
+        if 2 > 1:
+            y = 1
+    2
+"})]
+#[case::a_loop_in_an_arm_in_a_loop(indoc! {"
+    for i in [1, 2]:
+        v = `a(i) if i > 1 else `b(i)
+        match v:
+            case `a(_):
+                for z in [0, 0]:
+                    y = z
+            case `b(n):
+                y = n
+    2
+"})]
+fn only_the_outermost_statement_that_causes_nothing_is_reported(#[case] root: &str) {
+    let errors = super::modules::compile_errors(&program(root, &[]));
+    assert_eq!(super::modules::report_count(&errors), 1, "{errors}");
+    assert!(errors.contains("this statement causes nothing"), "{errors}");
     assert!(
-        errors.contains("so it does nothing: remove it, or write `_ = …`"),
-        "{errors}"
+        errors.contains(":1:1]"),
+        "the report is the first line's: {errors}"
     );
+}
+
+/// An inert statement's refusal says what to write instead: an expression statement is removed or
+/// kept as `_ = …`, and a loop, which has no value to keep, is removed.
+#[rstest]
+#[case::an_expression_statement(
+    indoc! {"
+        out: Feed(_)
+        if 1 > 0:
+            2
+            out << 1
+        out << 1
+        sum(out)
+    "},
+    "this statement causes nothing and its value is discarded, so it does nothing: remove it, or \
+     write `_ = …` to compute it and keep nothing"
+)]
+#[case::a_loop(
+    indoc! {"
+        out: Feed(_)
+        for i in [1, 2]:
+            y = i + 1
+        out << 1
+        sum(out)
+    "},
+    "this statement causes nothing, so it does nothing: remove it"
+)]
+fn an_inert_statements_refusal_says_what_to_write_instead(#[case] root: &str, #[case] fix: &str) {
+    let errors = super::modules::compile_errors(&program(root, &[]));
+    assert!(errors.contains(fix), "{errors}");
 }
 
 /// A program compiled for its value ends in it, so checking it keeps the root's last statement.
@@ -1149,9 +1379,9 @@ fn a_sink_programs_last_statement_is_a_statement() {
     );
 }
 
-/// An `if` chain or a `match` written as a statement is an expression statement, so one that
+/// An `if` chain or a `match` whose value nothing reads is an expression statement, so one that
 /// causes nothing is refused, by `cambra check` and by a compile for the program's sinks
-/// (`docs/chl-spec.md`, "4.9 Expression statement"). Each case has one: at a sink program's end,
+/// (`docs/chl-spec.md`, "4.8 Expression statement"). Each case has one: at a sink program's end,
 /// before another statement, and in a `def` body.
 #[rstest]
 #[case::trailing_if(indoc! {r#"
@@ -1206,10 +1436,71 @@ fn a_statement_if_or_match_that_causes_nothing_is_refused(#[case] source: &str) 
         );
     }
 }
+/// A loop ending the root is a statement whose value is `unit`, so `cambra check` refuses one
+/// that causes nothing, as running the program does.
+#[test]
+fn check_and_run_refuse_a_root_ending_in_an_inert_loop() {
+    let root = indoc! {"
+        for i in [1, 2]:
+            y = i + 1
+    "};
+    let checked = errors_of(root);
+    assert!(
+        checked.contains("this statement causes nothing"),
+        "{checked}"
+    );
+    let ran = super::modules::compile_errors(&program(root, &[]));
+    assert!(ran.contains("this statement causes nothing"), "{ran}");
+}
+
+/// A call is judged by its function's type, not by its body: a function whose body does nothing
+/// may state what it will cause in its `causes` clause, and a statement calling it causes that, by
+/// running the program and by `cambra check` alike.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::calling_a_function_that_states_its_effect(indoc! {"
+    def emit(xs) causes AffectWorld:
+        ()
+    emit([1, 2])
+    2
+"})]
+#[case::calling_a_function_that_states_it_raises(indoc! {"
+    def emit(xs) causes Raise(Int):
+        ()
+    def twice(xs) causes Raise(Int):
+        emit(xs)
+        2
+    try:
+        twice([1, 2])
+    except Int as e:
+        e
+"})]
+fn a_call_is_judged_by_its_functions_type(#[case] root: &str) {
+    super::helpers::check_program_scalar(&program(root, &[]), Value::int(2));
+    interface_of(root);
+}
+
+/// A root ending in a `try` has the `try`'s value for its value, and running it answers `20`.
+/// Checking the root as a module keeps the `try`, the root's value, as running it does.
+#[test]
+fn check_keeps_a_root_ending_in_a_try() {
+    let root = indoc! {"
+        try:
+            for j in [10, 20]:
+                if j > 15:
+                    raise j
+            0
+        except Int as e:
+            e
+    "};
+    super::helpers::check_program_scalar(&program(root, &[]), Value::int(20));
+    interface_of(root);
+}
 
 /// A statement calling a function parameter does what the function each use passes does,
 /// which the definition does not know, so the definition does not refuse it. A statement passing
-/// the parameter on to another definition's call does what that call does with it.
+/// the parameter on to another definition's call does what that call does with it, and so does a
+/// loop calling it.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::calling_it(
@@ -1247,6 +1538,19 @@ fn a_statement_if_or_match_that_causes_nothing_is_refused(#[case] source: &str) 
         await_final(stock)
     "},
     2
+)]
+#[case::a_loop_calling_it(
+    indoc! {"
+        def each(f, xs):
+            for x in xs:
+                f(x)
+        out: Feed(_)
+        def put(x: Int):
+            out << x
+        each(put, [1, 2])
+        sum(out)
+    "},
+    3
 )]
 fn a_statement_calling_a_parameter_is_kept(#[case] root: &str, #[case] expected: i64) {
     super::helpers::check_program_scalar(&program(root, &[]), Value::int(expected));

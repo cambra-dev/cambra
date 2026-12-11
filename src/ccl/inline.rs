@@ -588,6 +588,19 @@ fn writes_a_variable_bound_outside(definiens: &Expr) -> bool {
     })
 }
 
+/// Whether evaluating `definiens` runs a transaction: a `with begin():` block, or a call of a
+/// function ending in one. `transact_phase` strips a block where a binding or a statement holds
+/// it; moved into its use, such as a feed's value, the block stands where it strips none
+/// (`src/ccl/design/mutability.md`, "A block in value position").
+fn runs_a_transaction(definiens: &Expr) -> bool {
+    definiens
+        .capabilities
+        .set()
+        .causes
+        .iter()
+        .any(|c| matches!(c, crate::ccl::capabilities::Effect::RunTransaction))
+}
+
 /// A read moved past a write reports the variable's value at the wrong position:
 /// in `x := 1; a = x; x += 4; [a, 2]` the element is `1`, the value when `a` was
 /// bound, not `5`. This asks [`is_mut_written`]'s question over every name the
@@ -1366,14 +1379,16 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
             // The conditions are [`flatten_anf_bindings`]': an `AnfTemp`
             // binder, one occurrence (a refinement predicate's counted), and no
             // read of a variable the body writes; no write of a variable the body
-            // reads or writes ([`writes_what_the_body_touches`]); and no write of a
-            // variable the definiens does not declare ([`writes_a_variable_bound_outside`]).
+            // reads or writes ([`writes_what_the_body_touches`]); no write of a
+            // variable the definiens does not declare ([`writes_a_variable_bound_outside`]);
+            // and no transaction ([`runs_a_transaction`]).
             if !binder_spelled_in_a_type
                 && binding.name.is_anf_temp()
                 && count_free(&binding.name, &body) == 1
                 && !reads_a_variable_written_in(&bound_expr, &body)
                 && !writes_what_the_body_touches(&bound_expr, &body)
                 && !writes_a_variable_bound_outside(&bound_expr)
+                && !runs_a_transaction(&bound_expr)
                 && !stands_in_a_value_former(&binding.name, &body)
                 && !may_raise(&bound_expr)
                 && !effect_past_a_raise(&bound_expr, &body)

@@ -35,7 +35,7 @@
       "action": { "indent": "indent" }
     },
     {
-      "beforeText": "^\\s*(?:return|pass)\\b(?!.*[(\\[{]\\s*(?:#.*)?$).*$",
+      "beforeText": "^\\s*return\\b(?!.*[(\\[{]\\s*(?:#.*)?$).*$",
       "action": { "indent": "outdent" }
     }
   ]

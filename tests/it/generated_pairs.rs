@@ -670,7 +670,7 @@ fn skeletons() -> Vec<Skeleton> {
                     with begin():
                         log := log + r
                 except Int:
-                    pass
+                    ()
             out << await_final(log)
         "#}},
         Skeleton { name: "mut_init", hole: Ty::Int, scope: &[], body: indoc! {r#"

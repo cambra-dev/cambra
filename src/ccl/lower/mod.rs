@@ -762,15 +762,12 @@ pub struct LoweringContext {
     /// [`begin_module`](Self::begin_module).
     pub(super) module: modules::ModuleScope,
     /// The root's last statement, where the root is checked as a module and the program is
-    /// compiled for its value ([`ProgramOutput`]): the program's value, as it is where the
-    /// program runs, so not an expression statement ([`EXPRESSION_STATEMENT`]). A program whose
-    /// outputs are its sinks has no value, so its last statement is a statement like any other,
-    /// refused if it causes nothing, as running the program refuses it.
+    /// compiled for its value ([`ProgramOutput`]). An expression there is the program's value, as
+    /// it is where the program runs, so not an expression statement ([`EXPRESSION_STATEMENT`]); a
+    /// loop there is judged as at any top level. A program whose outputs are its sinks has no
+    /// value, so its last statement is a statement like any other, refused if it causes nothing, as
+    /// running the program refuses it.
     pub(super) root_value: Option<Span>,
-    /// The last contributing statement ([`stmts::contributing_stmts`]) of each block below a
-    /// module's top level ([`Self::note_block`]). Its value is its block's, so it is not an
-    /// expression statement ([`EXPRESSION_STATEMENT`]), whichever walker lowers the block.
-    pub(super) last_statements: HashSet<Span>,
     /// Each reference to a name a run's `use` clause binds, by its node, with
     /// where it is written ([`Self::reference`]).
     pub(super) run_use_reads: HashMap<crate::ccl::provenance::NodeId, Span>,
@@ -1675,13 +1672,20 @@ impl LoweringContext {
 }
 
 /// The rewrite label of the `ExprStmt` an expression statement lowers to, which inference refuses
-/// when it causes nothing (`docs/chl-spec.md`, "4.9 Expression statement"). An expression
-/// statement is one whose value nothing reads: one before its block's last statement, or one at a
-/// module's top level. An `if`, a `match`, a `try` or a `raise` is an expression like any other,
-/// and a statement lowering builds for a loop is not. Every copy of the statement keeps its label,
-/// so the statements of each run and shared import of a module are found by it
+/// when it causes nothing (`docs/chl-spec.md`, "4.8 Expression statement"). An expression
+/// statement is one whose value nothing reads: one before its block's last statement, one at a
+/// module's top level, or one ending a loop body, whose value a loop never reads. An `if`, a
+/// `match`, a `try` or a `raise` is an expression like any other.
+/// Every copy of the statement keeps its label, so the statements of each run and shared import of
+/// a module are found by it
 /// ([`marked_nodes`]).
 pub(crate) const EXPRESSION_STATEMENT: RewriteLabel = "lower.expression_statement";
+
+/// The rewrite label of the `ExprStmt` a `for` loop without `yield` lowers to, wherever it stands.
+/// Its value is always `()`, so a loop ending its block gives the block nothing a loop before the
+/// block's end would not. Inference refuses it when it causes nothing, as it refuses an expression
+/// statement ([`EXPRESSION_STATEMENT`]).
+pub(crate) const LOOP_STATEMENT: RewriteLabel = "lower.loop_statement";
 
 /// The rewrite label of the `Defer` a sink binding lowers to: `out = test_sink()`, the response
 /// Feed `std::http::serve` declares, or standard output's Feed in `std::io::stdout`. A
@@ -1695,6 +1699,8 @@ pub(crate) const SINK_BINDING: RewriteLabel = "lower.sink_binding";
 pub(crate) enum Mark {
     /// An expression statement's `ExprStmt` ([`EXPRESSION_STATEMENT`]).
     ExpressionStatement,
+    /// A loop statement's `ExprStmt` ([`LOOP_STATEMENT`]).
+    LoopStatement,
     /// A sink binding's `Defer` ([`SINK_BINDING`]).
     Sink,
 }
@@ -1707,6 +1713,7 @@ pub(crate) fn marked_nodes(
         .iter()
         .filter_map(|(&id, attribution)| match attribution.rewritten.label {
             EXPRESSION_STATEMENT => Some((id, Mark::ExpressionStatement)),
+            LOOP_STATEMENT => Some((id, Mark::LoopStatement)),
             SINK_BINDING => Some((id, Mark::Sink)),
             _ => None,
         })
@@ -1744,31 +1751,21 @@ pub(crate) fn sink_feeds(
 }
 
 impl LoweringContext {
-    /// Record the last contributing statement of `stmts`, a block below a module's top level
-    /// ([`Self::last_statements`]).
-    pub(super) fn note_block(&mut self, stmts: &[Spanned<ChlStmt>]) {
-        if let Some((_, last)) = contributing_stmts(stmts).next_back() {
-            self.last_statements.insert(last.span);
-        }
-    }
-
-    /// The label of the `ExprStmt` the expression at `span`, sequenced before the rest of its
-    /// block, lowers to: [`EXPRESSION_STATEMENT`], unless it is its block's last statement
-    /// ([`Self::last_statements`]). A walker that sequences a block's last statement before a
-    /// manufactured `unit`, as a loop body's does, reaches here with it, and its value is still
-    /// its block's.
-    pub(super) fn expression_statement(&self, span: Span) -> RewriteLabel {
-        if self.last_statements.contains(&span) {
-            "lower.stmt_seq"
-        } else {
-            EXPRESSION_STATEMENT
-        }
-    }
-
     /// The compiler-owned deferred outputs the program must define: each HTTP route's response
     /// collection.
     pub(crate) fn required_definitions(&self) -> &HashSet<Name> {
         &self.required_definitions
+    }
+
+    /// `statement`, the `if`, `match` or `try` at `span`, before `rest`, labelled as an expression
+    /// statement ([`EXPRESSION_STATEMENT`]).
+    pub(super) fn expression_before(&mut self, statement: Expr, rest: Expr, span: Span) -> Expr {
+        self.tag_machinery(Expr::expr_stmt(statement, rest), span, EXPRESSION_STATEMENT)
+    }
+
+    /// `statement`, the `for` loop at `span`, before `rest`, labelled [`LOOP_STATEMENT`].
+    pub(super) fn loop_before(&mut self, statement: Expr, rest: Expr, span: Span) -> Expr {
+        self.tag_machinery(Expr::expr_stmt(statement, rest), span, LOOP_STATEMENT)
     }
 
     /// How a diagnostic names the deferred binding `name`: the call a minted channel stands
@@ -2572,7 +2569,7 @@ mod tests {
                     for x in xs:
                         yield x
                     else:
-                        pass
+                        ()
                 bad"#},
         ];
         for code in cases {

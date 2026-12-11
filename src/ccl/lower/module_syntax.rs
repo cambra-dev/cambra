@@ -333,10 +333,7 @@ impl Refusals {
                     self.expr(&arg.value);
                 }
             }
-            ChlStmt::Return(None)
-            | ChlStmt::Pass
-            | ChlStmt::BuiltinType { .. }
-            | ChlStmt::Error { .. } => {}
+            ChlStmt::Return(None) | ChlStmt::BuiltinType { .. } | ChlStmt::Error { .. } => {}
         }
     }
 

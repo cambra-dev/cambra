@@ -1374,7 +1374,7 @@ fn a_group_valued_lookup_returns_its_group(
 /// into every row.
 ///
 /// `match` is a statement, so the arms are reached through a `def`, which is the spelling
-/// `docs/chl-spec.md`, "4.10 `match` — tag dispatch" gives for per-element dispatch.
+/// `docs/chl-spec.md`, "4.9 `match` — tag dispatch" gives for per-element dispatch.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::both_present("sum([or_zero(m[k]) for k in [1, 2]])", Value::int(30))]

@@ -771,7 +771,7 @@ fn error_messages_use_readable_symbols_not_debug_names() {
         (
             indoc::indoc! {r#"
             if 1 + 2:
-                pass
+                ()
             =
             "#},
             &["'='"],

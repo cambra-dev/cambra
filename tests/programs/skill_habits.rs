@@ -684,6 +684,32 @@ const ROWS: &[Row] = &[
         ],
     ),
     row(
+        "`pass`",
+        &[
+            refused(
+                indoc! {"
+                    def todo(x):
+                        pass
+                    todo(1)
+                "},
+                "Unbound variable: 'pass'",
+            ),
+            writes(
+                indoc! {r#"
+                    import std::io::stdout
+                    import std::string
+                    for m in [`a(2), `b(3)]:
+                        match m:
+                            case `a(n):
+                                stdout::writeln(string::from_int(n))
+                            case `b(_):
+                                ()
+                "#},
+                &["2"],
+            ),
+        ],
+    ),
+    row(
         "a recursive `def`",
         &[refused(
             indoc! {"
@@ -1041,6 +1067,31 @@ const ROWS: &[Row] = &[
         )],
     ),
     row(
+        "a loop or `if` that only computes locals, `for x in xs: y = x + 1`",
+        &[
+            refused(
+                indoc! {r#"
+                    import std::io::stdout
+                    c = 1 > 0
+                    if c:
+                        y = 1
+                    stdout::writeln("done")
+                "#},
+                "this statement causes nothing and its value is discarded, so it does nothing: \
+                 remove it, or write `_ = …` to compute it and keep nothing",
+            ),
+            refused(
+                indoc! {r#"
+                    import std::io::stdout
+                    for x in [1, 2]:
+                        y = x + 1
+                    stdout::writeln("done")
+                "#},
+                "this statement causes nothing, so it does nothing: remove it",
+            ),
+        ],
+    ),
+    row(
         "`print(line)`",
         &[refused(
             "print(\"hello\")\n",
@@ -1321,13 +1372,13 @@ const ROWS: &[Row] = &[
         ],
     ),
     row(
-        "`with begin(): pass`",
+        "`with begin(): ()`",
         &[refused(
             indoc! {"
                 x: Cell(Int) := 0
                 for i in [1]:
                     with begin():
-                        pass
+                        ()
                 await_final(x)
             "},
             "this `with begin():` block does nothing",

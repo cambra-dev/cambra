@@ -508,7 +508,6 @@ impl LoweringContext {
                     let term = self.const_term(value, start)?;
                     self.constants.locals.push((local.clone(), term));
                 }
-                ChlStmt::Pass => {}
                 _ => {
                     return Err(refused(
                         stmt.span,

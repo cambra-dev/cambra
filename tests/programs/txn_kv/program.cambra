@@ -32,7 +32,7 @@ for req in set_route::requests:
         # missing and both insert — the read-modify-write is atomic.
         match store[req.body.key]:
             case `some(_):
-                pass
+                ()
             case `none:    put(&store, req.body.key, req.body.value)
     set_route_replies[req.id] = "ok\n"
 

@@ -15,8 +15,9 @@ tokens:
   3:8-3:9 Colon
   3:9-4:1 Newline
   4:1-4:5 Indent
-  4:5-4:9 Pass
-  4:9-5:1 Newline
+  4:5-4:6 LParen
+  4:6-4:7 RParen
+  4:7-5:1 Newline
   5:1-5:1 Dedent
 lex errors:
   1:6-1:7 bracket is never closed

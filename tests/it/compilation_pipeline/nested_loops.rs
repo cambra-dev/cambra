@@ -254,7 +254,7 @@ fn a_mutable_variable_may_be_introduced_between_the_loops() {
                     if i == 2:
                         st := `err(i)
                 case `err(_):
-                    pass
+                    ()
         t
     "},
     60
@@ -346,7 +346,7 @@ fn a_conditional_on_a_loop_in_a_comprehension_element(#[case] program: &str, #[c
                         if i == 2:
                             st := `err(j)
                     case `err(_):
-                        pass
+                        ()
         t
     "},
     70
@@ -364,7 +364,7 @@ fn a_conditional_on_a_loop_in_a_comprehension_element(#[case] program: &str, #[c
                         if i == 2:
                             st := `err(j)
                     case `err(_):
-                        pass
+                        ()
         t
     "},
     40
@@ -2165,7 +2165,7 @@ fn a_constant_guard_operand_leaves_the_sum_unchanged(#[case] guard: &str, #[case
                     with begin():
                         t := t + v
                 case `none:
-                    pass
+                    ()
     await_final(t)
 "})]
 #[case::under_a_value_position_if(indoc! {r"

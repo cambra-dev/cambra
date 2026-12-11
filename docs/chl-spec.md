@@ -136,7 +136,6 @@ for    in
 def    return yield
 with
 match  case
-pass
 where
 forall requires causes only   nothing
 raise  try    except
@@ -329,7 +328,6 @@ statement       ::= simple_stmt NEWLINE
                  |  compound_stmt
 
 simple_stmt     ::= return_stmt
-                 |  pass_stmt
                  |  import_stmt
                  |  run_stmt
                  |  param_stmt
@@ -342,7 +340,6 @@ simple_stmt     ::= return_stmt
                  |  expr_stmt
 
 return_stmt     ::= "return" [ expression ]
-pass_stmt       ::= "pass"
 
 assign_stmt     ::= assign_target "=" expression
 ann_assign_stmt ::= assign_target ":" expression "=" expression
@@ -1356,7 +1353,7 @@ _!   : (o: {Option(T) where not _.is_none()}) => {T where _ ≡ o.value()}
 
 `x!` is the `match` over `x` with the arms `case Option::some(v): v` and
 `case Option::none: unreachable`, so `x` must be an `Option` that `none` did not build
-([4.10 `match` — tag dispatch](#410-match--tag-dispatch)).
+([4.9 `match` — tag dispatch](#49-match--tag-dispatch)).
 
 `Option` is a nominal type ([6.8 Nominal types and methods](#68-nominal-types-and-methods)),
 so presence is stated by a term predicate over it rather than by a subtype naming one constructor.
@@ -1742,9 +1739,9 @@ error and `y: Option(Int) = Option::some(1)` is the spelling.
 A CHL program is a [top-level block](#21-top-level-block) of statements. Every statement has a
 value. An expression's value is its own, and an `if`'s, a `match`'s or a `try`'s is the value of the
 block it selects. An assignment, a declaration, a definition and a loop without `yield` each have
-the value `()`. A block takes its value from its final contributing statement. The statements before
-it introduce bindings, perform effects ([feeds and effecting calls](#49-expression-statement)), or
-contribute nothing (`pass`). A program that registers sinks, such as an HTTP route's, instead has an
+the value `()`. A block takes its value from its final statement. The statements before it introduce
+bindings or perform effects ([feeds and effecting calls](#48-expression-statement)). A block that
+does nothing is `()`. A program that registers sinks, such as an HTTP route's, instead has an
 implicit record of those sinks as its program value.
 
 For example:
@@ -1800,11 +1797,10 @@ A function whose body contains a `yield` expression anywhere is a
 rest of this section apply to **non-generator** functions, whose body
 must produce a value explicitly.
 
-A non-generator function's body is a non-empty block whose last contributing statement supplies its
-result, by the rule of [4. Statement semantics](#4-statement-semantics). A `with begin():` block
-that ends the body supplies its value by the
-[block-value rule](#a-block-is-also-the-value-it-computes) (**[Decided]**). `return` is
-**[Planned]** ([4.8 `return`](#48-return)).
+A non-generator function's body is a non-empty block whose last statement supplies its result, by
+the rule of [4. Statement semantics](#4-statement-semantics). A `with begin():` block that ends the
+body supplies its value by the [block-value rule](#a-block-is-also-the-value-it-computes).
+`return` is **[Planned]** ([4.7 `return`](#47-return)).
 
 A function value captures the values of free names in its surrounding scope at definition time
 (lexical capture). Capturing an ordinary read of a place captures data
@@ -1849,7 +1845,7 @@ branch, and so on. The function has no explicit return value — its
 result is the bag of yields. (A bare `return` with no operand
 is to be permitted as an early exit, and `return e` with a value
 rejected inside a generator; lowering refuses every `return` today,
-[4.8 `return`](#48-return).)
+[4.7 `return`](#47-return).)
 
 The returned collection participates in any downstream comprehension,
 aggregate, or feed just like a list literal would. The key difference
@@ -2087,9 +2083,9 @@ for [short-circuit Boolean operators](#35-short-circuit-not-and-or).
 An `if` chain is an expression. Its value is the selected branch's value, and a missing `else` is a
 branch whose value is `()`, so the chain's type is the join of its branches' values. A branch's value
 is its block's ([4. Statement semantics](#4-statement-semantics)), so a branch may end in any
-statement or contain only `pass`. The [ternary expression](#36-ternary) provides the one-line form
-of this choice. Where nothing reads the chain's value, it is an
-[expression statement](#49-expression-statement), rejected when it causes nothing.
+statement. The [ternary expression](#36-ternary) provides the one-line form of this choice. Where
+nothing reads the chain's value, it is an
+[expression statement](#48-expression-statement), rejected when it causes nothing.
 
 ### 4.6 `for` — iteration
 
@@ -2144,12 +2140,10 @@ argument's own instance. An ordered loop requires `Orderable` of its source's po
 loop-carried accumulator (below), or an exception escaping the body, sequences them in the
 source's position order ([Ordered loops](#ordered-loops)).
 
-A bare `for` loop in a non-generator context is an **effect
-statement**: its purpose is to feed values into feeds as it
-iterates. The body must contain at least one `<<` feed expression;
-otherwise the loop would be inert (produces no value, has no effects)
-and is rejected. The canonical effect-for-loop is the `http_greeter`
-request handler:
+A bare `for` loop in a non-generator context is a statement, evaluated only for what its iterations
+cause: feeds, writes of mutable variables declared outside it, and the other effects [4.8 Expression
+statement](#48-expression-statement) lists. A loop that causes nothing is inert and is rejected,
+wherever it stands. The canonical effect-for-loop is the `http_greeter` request handler:
 
 ```python
 for req in greet_reqs:
@@ -2285,31 +2279,7 @@ every iteration.
 *Currently unsupported* (see §13): a mutable variable introduced inside a
 `with begin():` block, and `while` loops.
 
-### 4.7 `pass`
-
-`pass` contributes no binding, value or effect. For example, it can leave one match arm empty:
-
-```python
-total := 0
-for m in [`debit(3), `credit(4)]:
-    match m:
-        case `debit(d):
-            total += d
-        case `credit(c):
-            pass
-total                 # 3
-```
-
-An `if` with no `else` does nothing where its guards fail. A `match`'s arms partition the
-scrutinee's tags, so a tag handled with no action still has an arm, and `pass` is its body.
-
-Removing `pass` does not change a block's meaning, including when it is the last statement.
-A block uses its last remaining statement, and a block containing only `pass` has the value `()`.
-A loop containing only `pass` has no body effect and still iterates over its source. A transaction
-containing only `pass` is rejected because a transaction must write or feed
-([8.2 Transactions: `with begin():`](#82-transactions-with-begin)).
-
-### 4.8 `return`
+### 4.7 `return`
 
 In a non-generator function:
 
@@ -2320,12 +2290,12 @@ return expression
 
 **[Planned]** — `return` parses, and lowering refuses it in every position
 (`` `return` is not supported: a block's value is its last statement's value ``). Without `return`,
-a function body's last contributing statement supplies its result, by the rule of
-[4.1 `def` — function definition](#41-def--function-definition).
+a function body's last statement supplies its result, by the rule of [4.1 `def` — function
+definition](#41-def--function-definition).
 
 `return e` supplies a function result; bare `return` supplies unit. It does not perform an
-early exit. It must be the final contributing statement of the function body or of each branch
-of a terminal `if`/`else`. Further contributing statements after `return` are rejected.
+early exit. It must be the final statement of the function body or of each branch of a terminal
+`if`/`else`. Statements after `return` are rejected.
 
 The continuation is an explicit alternative rather than an early return followed by fallthrough:
 
@@ -2340,26 +2310,33 @@ def choose(cond, a, b):
 Generator functions have a separate rule for bare `return`, specified under
 [generator functions](#42-def--generator-function).
 
-### 4.9 Expression statement
+### 4.8 Expression statement
 
-A block's final statement supplies the block's value ([4. Statement
-semantics](#4-statement-semantics)). An expression statement before it is one whose value nothing
-reads, and so is each expression statement at a module's top level, the last included, since the top
-level has no value ([9.17 No trailing expressions](#917-no-trailing-expressions)). An `if` chain, a
-`match` and a `try` are expressions too. A block's final statement is judged with the expression
-around its block and not on its own: in ``case `credit(c): ()``, the arm's value is `()`, and the
-`match` is judged by what it causes as a whole. An expression statement whose value nothing reads is
+A block's final statement supplies the block's value
+([4. Statement semantics](#4-statement-semantics)). A statement whose value nothing uses is
 evaluated only for what it causes ([6.9 Capabilities](#69-capabilities)), so one that causes nothing
-is inert and is rejected. A statement that writes a variable, appends to a feed, commits a
-transaction, causes `AffectWorld` or may raise an exception is not inert. What it requires does not
-count: a call that only reads the clock is inert. In a polymorphic `def`, a statement that calls a
-function parameter, directly or through a call it passes the parameter to, causes whatever that
-function does. Each use decides that, so the definition does not reject the statement. See
+is inert and is rejected. Nothing uses the value of a statement before its block's final statement,
+nor of a statement at a module's top level, the last included, since the top level has no value
+([9.17 No trailing expressions](#917-no-trailing-expressions)). A `for` loop without `yield` has the
+value `()` and keeps nothing its body computes, so a loop is judged by what it causes wherever it
+stands, and so is its body's final statement. Any other block's final statement is used as its
+block's value, so it is judged with the `if`, `match`, `try` or `with begin():` that the block
+belongs to: where nothing uses that expression's value, the expression is judged as a whole.
+
+Before its block's final statement, `x + 1` and `if c: y = 1` are inert, and
+`for x in xs: y = x + 1` is inert wherever it stands. In
+``match v: case `a(x): out << x; case `b(_): ()``, nothing uses the `match`'s value and its `` `a ``
+arm feeds, so the `match` is accepted. Of nested statements that cause nothing, the outermost is
+rejected. A statement that writes a variable declared outside it, appends to a feed, commits a
+transaction, causes `AffectWorld` or may raise an exception past it is not inert. What it requires
+does not count: a call that only reads the clock is inert. In a polymorphic `def`, a statement that
+calls a function parameter, directly or through a call it passes the parameter to, causes whatever
+that function does. Each use decides that, so the definition does not reject the statement. See
 [Mutability, transactions, and feeds](#8-mutability-transactions-and-feeds).
 
 ---
 
-### 4.10 `match` — tag dispatch
+### 4.9 `match` — tag dispatch
 
 `match` selects a block by a variant's tag. Each tagged `case` names one tag and optionally
 binds its payload within that arm:
@@ -3633,7 +3610,7 @@ value.
   A join of two different nominal types, or of a nominal type and a type that is neither it nor a
   refinement of it, is an error at the join.
 - **A nominal value is built only by its constructors and taken apart only by them.** A `match` over
-  its constructors ([4.10 `match` — tag dispatch](#410-match--tag-dispatch)), a constructor pattern
+  its constructors ([4.9 `match` — tag dispatch](#49-match--tag-dispatch)), a constructor pattern
   ([4.3.1 Destructuring patterns](#431-destructuring-patterns)), `extract`, and the type's own
   functions are the only ways in. A nominal value has no fields: `p.amount` is an error, and
   `p.extract().amount` is the projection.
@@ -3887,7 +3864,7 @@ transaction. A capability passes from a callee to each of its calls, whichever d
 and leaves only at the construct that discharges it ([Discharging requirements and
 effects](#discharging-requirements-and-effects)). Where direction matters, in which pieces of an
 evaluation are ordered ([8.5 Ordering and concurrency](#85-ordering-and-concurrency)) and in whether
-a statement is inert ([4.9 Expression statement](#49-expression-statement)), each capability's own
+a statement is inert ([4.8 Expression statement](#48-expression-statement)), each capability's own
 direction decides, not the clause that lists it.
 
 The capabilities in the tables are every capability there is, and a program declares none of its
@@ -4277,7 +4254,7 @@ def checked_or_zero(qty):
 - **A call causes each `Raise(E)` its callee causes** and does not catch.
 - **An exception is an output.** An expression that may raise raises whether its value is used or
   not, and a statement whose only effect is an exception is not inert
-  ([4.9 Expression statement](#49-expression-statement)).
+  ([4.8 Expression statement](#48-expression-statement)).
 - **`try` catches by type.** `except T` catches each `Raise(S)` its `try` block causes with `S` a
   subtype of `T`. Where the block raises such an exception, the first clause catching it runs, with
   the exception bound to the name after `as` at type `T`, and its value is the statement's. The
@@ -6019,16 +5996,12 @@ type is fixed by the function supplied there.
 >   or in an expression such as a feed's value;
 > - a block in a loop that reads a variable its loop accumulates into or a binding computed from
 >   one.
->
-> A function body that ends in a block whose last statement has a value other than `unit`
-> (**[Decided]**, [4.1 `def` — function definition](#41-def--function-definition)) is not compiled
-> either.
 
-A `with begin():` block on an assignment's right-hand side is the value of its last statement, by
-the rule a function body follows
+A `with begin():` block is the value of its last statement, by the rule a function body follows
 ([4.1 `def` — function definition](#41-def--function-definition)): an expression, or an `if`,
-`match` or `try` whose blocks each end in a value. The binding carries the value past the block's
-end, so a handler scoped minimally replies outside the block with a value computed inside it:
+`match` or `try` whose blocks each end in a value. A block that ends a function body is the
+function's value. A binding of a block carries the value past the block's end, so a handler scoped
+minimally replies outside the block with a value computed inside it:
 
 ```python
 for req in withdraw_reqs:
@@ -7732,7 +7705,7 @@ constructors
 ### 9.17 No trailing expressions
 
 A module's top level is a sequence of statements. Its final expression follows the same rule as
-any other [expression statement](#49-expression-statement) and must cause an effect. To write a
+any other [expression statement](#48-expression-statement) and must cause an effect. To write a
 computed string, call `std::io::stdout::writeln` ([10. Sinks](#10-sinks)).
 
 A program outputs only what causes `AffectWorld`

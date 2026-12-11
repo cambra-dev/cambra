@@ -869,7 +869,7 @@ fn a_grouped_inner_loop_remembers_the_gap_before_its_first_key() {
                     case `some(xs):
                         total := total + sum(xs)
                     case `none:
-                        pass
+                        ()
         out << total
     "};
     for workers in [1, 4] {
