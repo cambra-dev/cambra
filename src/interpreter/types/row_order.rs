@@ -155,11 +155,9 @@ impl<'a> Row<'a> {
             _ if order != natural => None,
             (Cell::Union(tag, a), Cell::Union(other_tag, b)) => match tag.partial_cmp(other_tag)? {
                 Ordering::Equal => match tag {
-                    FieldKey::Name(label) if let Some(decl) = label.decl() => a.compare(
-                        b,
-                        crate::ccl::nominal::payload_order(decl, label.name())?.as_ref(),
-                        None,
-                    ),
+                    FieldKey::Name(label) if let Some(order) = label.payload_order() => {
+                        a.compare(b, order.as_ref(), None)
+                    }
                     _ => a.compare(b, natural, None),
                 },
                 unequal => (a.complete() && b.complete()).then_some(unequal),
