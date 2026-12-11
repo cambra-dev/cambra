@@ -2345,7 +2345,31 @@ fn a_filtered_generator_reading_a_constant(
 #[case::each_group_s_sum_beside_the_outer_value(
     "[[sum(g) + y for g in GROUPS] for y in [10, 20]]",
     "[(): [[11, 15, 19, 16], [21, 25, 29, 26]]]",
-    "▷ map) ▷ const ▷ strength_over ≫ ((.1 ≫ sum, .0) ▷ zip ≫ add) ▷ map",
+    "▷ map ≫ sum) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map",
+    1
+)]
+#[case::two_scalar_reads_of_the_group(
+    "[[(sum(g) + y) - max(g) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[10, 12, 14, 10], [20, 22, 24, 20]]]",
+    "(sum, max) ▷ zip) ▷ const ▷ strength_over",
+    1
+)]
+#[case::repeated_reads_share_one_group_sum(
+    "[[(sum(g) + y) * (sum(g) - y) for g in GROUPS] for y in [1, 2]]",
+    "[(): [[0, 24, 80, 35], [-3, 21, 77, 32]]]",
+    "≫ sum) ▷ const ▷ strength_over ≫ (((.1, .0) ▷ zip ≫ add, (.1, .0) ▷ zip ≫ sub) ▷ zip ≫ mul) ▷ map",
+    1
+)]
+#[case::a_conditional_group_sum_keeps_its_gate(
+    "[[sum(g) + y if y > 0 else 0 for g in GROUPS] for y in [0, 1]]",
+    "[(): [[0, 0, 0, 0], [2, 6, 10, 7]]]",
+    "▷ map) ▷ const ▷ strength_over",
+    1
+)]
+#[case::an_empty_outer_iteration_keeps_its_broadcast_guard(
+    "[[sum(g) + y for g in GROUPS] for y in [1, 2] if y < 0]",
+    "[(): []]",
+    "≫ sum) ▷ const ▷ strength_over",
     1
 )]
 #[case::a_filter_reading_the_outer_value(
@@ -2381,13 +2405,13 @@ fn a_filtered_generator_reading_a_constant(
 #[case::each_group_s_sum_beside_a_field_of_the_enclosing_record(
     "[[sum(g) + r.a for g in GROUPS] for r in [(a=1, b=2), (a=3, b=4)]]",
     "[(): [[2, 6, 10, 7], [4, 8, 12, 9]]]",
-    ", .a) ▷ strength_over ≫ ((.1 ≫ sum, .0) ▷ zip ≫ add) ▷ map",
+    "≫ sum) ▷ const, .a) ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map",
     1
 )]
 #[case::each_collection_s_sum_beside_a_field_of_the_enclosing_record(
     "[[sum(g) + r.a for g in [[z for z in [1, 2, 3, 4, 5, 6] if z > k] for k in [1, 2, 3]]] for r in [(a=1, b=2), (a=3, b=4)]]",
     "[(): [[21, 19, 16], [23, 21, 18]]]",
-    ", .a) ▷ strength_over ≫ ((.1 ≫ sum, .0) ▷ zip ≫ add) ▷ map",
+    "≫ sum) ▷ const, .a) ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map",
     0
 )]
 fn a_generator_over_a_dependent_collection_composes_with_it(

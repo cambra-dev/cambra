@@ -796,6 +796,27 @@ its parameter would be the source's where the body names its own. A composition 
 source makes the bodies of the strengths over its values generalized ([A generator over a dependent
 source composes with its source](#a-generator-over-a-dependent-source-composes-with-its-source)).
 
+A strength can also compute what the body needs from each collection value before it pairs the
+value with the enclosing row. If the body factors as `𝑏(𝑥, 𝑣) = ℎ(𝑥, 𝑞(𝑣))`, planning maps
+`𝑞` over the values of `𝐹(𝑥)` under their original keys and maps `ℎ` over the new pairs.
+For a constant collection it composes the collection with `𝑞` inside the existing `const`.
+The broadcast still reads its constant only when a live enclosing row demands it.
+
+```text
+𝐶 ▷ const ▷ strength_over ≫ ((.1 ≫ sum, .0) ▷ zip ≫ add) ▷ map
+    ⟹  (𝐶 ≫ sum) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map
+```
+
+`strength_values` reads the head of compositions and the arms of eager zips. Every read
+starting with `.1` must factor through a total computation yielding a bounded scalar. The
+pass recognizes product projections, total folds at those scalar types, and comparisons
+and boolean operations on bounded scalar pairs. It keeps each distinct result once. For a
+fixed-width product the results must occupy fewer scalar fields than the original value. A
+whole-value read, a conditional read, or a narrowing in the body keeps the original plan.
+Each collection keeps its key binder and function kind. The strength builtin's input and
+result share its quantifier, and each retargeted body node keeps its own. A per-row source
+whose result type depends on the enclosing row keeps its original strength.
+
 ---
 
 ## Compilation

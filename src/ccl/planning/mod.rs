@@ -47,6 +47,7 @@ mod loops;
 mod per_group_filter;
 mod predicates;
 mod projection_pruning;
+mod strength_values;
 
 use crate::ccl::Duplicate;
 use conditionals::Witnesses;
