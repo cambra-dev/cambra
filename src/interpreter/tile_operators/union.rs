@@ -1,7 +1,6 @@
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
-#[cfg(test)]
 use std::sync::PoisonError;
 
 use super::*;
@@ -29,6 +28,7 @@ use crate::{
 /// already computed, by inference, and stamped on the union node as its value
 /// type. It is passed in rather than re-derived here (see [`new`](Self::new)).
 pub struct UnionOperator {
+    arm_domains: Option<Arc<FlatDomains>>,
     base: OperatorBase,
     /// Input operators; each must have a `DataFunction` tiling.
     inputs: Vec<Arc<dyn TileOperator>>,
@@ -76,6 +76,7 @@ impl UnionOperator {
             inputs,
             tags,
             flat: false,
+            arm_domains: None,
             level: CurryLevel::OUTERMOST,
         }
     }
@@ -357,6 +358,7 @@ impl UnionOperator {
         );
         let tiling = with_values_at(inputs[0].tiling(), level, merged);
         Self {
+            arm_domains: FlatDomains::new(&tiling, &inputs).map(Arc::new),
             base: OperatorBase::new(tiling),
             tags: positional(inputs.len()),
             inputs,
@@ -598,6 +600,7 @@ impl TileOperator for UnionOperator {
             inputs: input_producers,
             tags: self.tags.clone(),
             flat: self.flat,
+            arm_domains: self.arm_domains.clone(),
             level: self.level,
         })
     }
@@ -607,6 +610,7 @@ impl TileOperator for UnionOperator {
 /// into a single tile with a `Tile::Union` domain and interleaved codomain.
 struct UnionProducer {
     base: ProducerBase,
+    arm_domains: Option<Arc<FlatDomains>>,
     /// The level the union merges at — see [`UnionOperator::new_flat_at`].
     level: CurryLevel,
     inputs: Vec<Box<dyn TileProducer>>,
@@ -616,7 +620,230 @@ struct UnionProducer {
     flat: bool,
 }
 
+/// For each collection level, the paths that can occur in an arm and in any arm.
+struct FlatDomains {
+    levels: Vec<ArmDomains>,
+}
+
+struct ArmDomains {
+    arms: Vec<Predicate>,
+    covered: Predicate,
+}
+
+impl FlatDomains {
+    fn new(output: &Tiling, inputs: &[Arc<dyn TileOperator>]) -> Option<Self> {
+        fn domain(tiling: &Tiling, depth: usize) -> &Extent {
+            let Tiling::DataFunction { domain, .. } = tiling.values_at(CurryLevel::new(depth))
+            else {
+                unreachable!("a shared collection level has a domain")
+            };
+            domain
+        }
+        let depths = 0..output.levels();
+        if depths.clone().all(|d| {
+            inputs
+                .iter()
+                .all(|op| domain(op.tiling(), d) == domain(output, d))
+        }) {
+            return None;
+        }
+        let mut paths = vec![Predicate::True; inputs.len()];
+        let levels = depths
+            .map(|depth| {
+                let bound = domain(output, depth);
+                for (path, input) in paths.iter_mut().zip(inputs) {
+                    *path = Predicate::qualified(
+                        path.clone(),
+                        Self::keys(domain(input.tiling(), depth), bound),
+                    );
+                }
+                ArmDomains {
+                    covered: Self::covered(&paths, bound),
+                    arms: paths.clone(),
+                }
+            })
+            .collect();
+        Some(Self { levels })
+    }
+
+    /// Combine tagged masks by tag so a release covering every declared tag can close.
+    /// Paths qualified by an enclosing key must keep that qualification.
+    fn covered(paths: &[Predicate], bound: &Extent) -> Predicate {
+        if paths.iter().any(Predicate::is_true) {
+            return Predicate::True;
+        }
+        if let Extent::Union(tags) = bound {
+            let per_tag = tags
+                .keys()
+                .map(|tag| {
+                    let under = paths
+                        .iter()
+                        .map(|path| path.under_tag(tag))
+                        .collect::<Option<Predicate>>()?;
+                    Some((tag.clone(), under))
+                })
+                .collect::<Option<_>>();
+            if let Some(per_tag) = per_tag {
+                // Keep the tag boundary when subtracting unreleased paths. The final guard
+                // closes over the output tiling once those paths have been subtracted.
+                return Predicate::tagged(per_tag, false);
+            }
+        }
+        paths.iter().cloned().collect()
+    }
+
+    /// The arm's static key space inside the declared bound. Dynamic sources and
+    /// restrictions can change membership while the subscription lives.
+    fn keys(arm: &Extent, bound: &Extent) -> Predicate {
+        use intervalsets::{Bounding, Interval, IntervalSet, Side};
+        if arm == bound {
+            return Predicate::True;
+        }
+        match (arm, bound) {
+            (Extent::Union(arms), Extent::Union(bounds)) => Predicate::tagged(
+                arms.map(|tag, ty| Self::keys(ty, bounds.get(tag).expect("bound includes arm"))),
+                false,
+            ),
+            (Extent::Record(fields), Extent::Record(bounds)) => Predicate::record(
+                fields
+                    .iter()
+                    .map(|(key, ty)| (key.clone(), Self::keys(ty, &bounds[key])))
+                    .collect(),
+            ),
+            (Extent::UIntRange(values), _) => {
+                Predicate::intervals(IntervalSet::from_iter(values.intervals().iter().map(|i| {
+                    let value = |x: &u64| Value::UInt(*x);
+                    match (
+                        i.left().map(|b| b.map(value)),
+                        i.right().map(|b| b.map(value)),
+                    ) {
+                        (Some(lo), Some(hi)) => Interval::new_finite(lo, hi),
+                        (Some(lo), None) => Interval::new_half_bounded(Side::Left, lo),
+                        (None, Some(hi)) => Interval::new_half_bounded(Side::Right, hi),
+                        (None, None) => Interval::unbounded(),
+                    }
+                })))
+            }
+            (_, Extent::Restricted { base, .. }) => Self::keys(arm, base),
+            (Extent::Restricted { base, .. }, _) => Self::keys(base, bound),
+            (Extent::DataSourceDomain(source), _) => Self::keys(
+                &source
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .element_extent(),
+                bound,
+            ),
+            _ => Predicate::True,
+        }
+    }
+}
+
 impl UnionProducer {
+    fn common_release(&self) -> TileGuard {
+        let releases = self
+            .inputs
+            .iter()
+            .map(|input| self.whole_positions(input.obsolete_guard()));
+        let Some(domains) = &self.arm_domains else {
+            return releases
+                .reduce(|a, b| a.intersect(&b))
+                .unwrap_or_else(|| self.tiling().empty_guard());
+        };
+        // At a key shared by several arms every one must have released it. A key
+        // belonging to no arm can only have a release in the union's local record.
+        let releases: Vec<_> = releases.collect();
+        TileGuard::flatten_or(
+            domains
+                .levels
+                .iter()
+                .enumerate()
+                .map(|(depth, level)| {
+                    let missing: Predicate = level
+                        .arms
+                        .iter()
+                        .zip(&releases)
+                        .map(|(arm, release)| arm.minus(&released_at(release, &[], depth)))
+                        .collect();
+                    Projection::keys_at(CurryLevel::new(depth), level.covered.minus(&missing))
+                        .guard(self.tiling())
+                })
+                .collect(),
+        )
+        .closed_over(self.tiling())
+    }
+
+    fn whole_positions(&self, guard: TileGuard) -> TileGuard {
+        crate::interpreter::tiling::through_shared_levels(
+            guard,
+            self.tiling().levels(),
+            self.tiling(),
+        )
+    }
+
+    fn release_flat(&self, guard: TileGuard) {
+        let whole = self.whole_positions(guard.clone());
+        let positions = if whole == guard {
+            whole
+        } else {
+            let mut local = self
+                .base
+                .release_record()
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let before = self.whole_positions(local.clone());
+            *local = local.union(&guard).closed_over(self.tiling());
+            guard_minus(&self.whole_positions(local.clone()), &before)
+        };
+        for (arm, input) in self.inputs.iter().enumerate() {
+            let release = self.arm_positions(&positions, arm);
+            input.release(release);
+        }
+        if positions.is_empty() {
+            return;
+        }
+        // Each synchronous release has now taken responsibility for this callback's
+        // positions in its own domain. Other callbacks can still be in flight.
+        let represented = match &self.arm_domains {
+            Some(domains) => {
+                let outside = positions
+                    .map_level_predicates(&mut |depth, keys| {
+                        keys.minus(&domains.levels[depth].covered)
+                    })
+                    .closed_over(self.tiling());
+                if !outside.is_empty() {
+                    let mut local = self
+                        .base
+                        .release_record()
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    *local = local.union(&outside);
+                }
+                positions.map_level_predicates(&mut |depth, keys| {
+                    keys.intersect(&domains.levels[depth].covered)
+                })
+            }
+            None => positions,
+        };
+        if let Some(record) = self.base.local_release.get() {
+            let keep = Projection::Everything
+                .minus(&represented.projection_for(self))
+                .guard(self.tiling());
+            let mut local = record.write().unwrap_or_else(PoisonError::into_inner);
+            *local = local.intersect(&keep);
+        }
+    }
+
+    fn arm_positions(&self, positions: &TileGuard, arm: usize) -> TileGuard {
+        match &self.arm_domains {
+            Some(domains) if !positions.is_universal() => {
+                positions.map_level_predicates(&mut |depth, keys| {
+                    keys.intersect(&domains.levels[depth].arms[arm])
+                })
+            }
+            _ => positions.clone(),
+        }
+    }
+
     /// [`flat_merge`] once per row of the standing levels, reassembled beneath them.
     ///
     /// A row's group is a collection in its own right, so retaining it leaves exactly the
@@ -931,6 +1158,14 @@ impl TileProducer for UnionProducer {
                 self.name()
             ),
         };
+        // A release can move from the local record to the inputs during a pull.
+        // Snapshot the local side first so an earlier arm snapshot cannot resurrect a field.
+        let local = self.base.local_release.get().map(|record| {
+            record
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        });
         let tiles: Vec<Tile> = self
             .inputs
             .iter()
@@ -956,6 +1191,19 @@ impl TileProducer for UnionProducer {
                     return released;
                 }
                 match &tags {
+                    None if let Some(domains) = &self.arm_domains => {
+                        let mut tile =
+                            p.get(self.arm_positions(&projection.guard(p.tiling()), arm));
+                        // Outside this arm's domain the absence of a row is already decided.
+                        tile.map_level_predicates(&mut |depth, stated| match domains
+                            .levels
+                            .get(depth)
+                        {
+                            Some(level) => stated.union(&Predicate::True.minus(&level.arms[arm])),
+                            None => stated.clone(),
+                        });
+                        tile
+                    }
                     None => p.get(projection.guard(p.tiling())),
                     Some(pred) => {
                         let under = pred
@@ -972,7 +1220,11 @@ impl TileProducer for UnionProducer {
             })
             .collect();
         let mut merged = self.combine(tiles);
-        self.base.remove_locally_released(&mut merged);
+        if let Some(local) = local
+            && !local.is_empty()
+        {
+            merged.remove_guarded(local);
+        }
         merged.restrict_to(&projection, self.tiling());
         merged
     }
@@ -980,19 +1232,10 @@ impl TileProducer for UnionProducer {
     fn obsolete_guard(&self) -> TileGuard {
         if self.flat {
             // A flat domain is shared: a key can still arrive from any one of the inputs.
-            let common = self
-                .inputs
-                .iter()
-                .map(|input| {
-                    crate::interpreter::tiling::through_shared_levels(
-                        input.obsolete_guard(),
-                        self.tiling().levels(),
-                        self.tiling(),
-                    )
-                })
-                .reduce(|a, b| a.intersect(&b))
-                .unwrap_or_else(|| self.tiling().empty_guard());
-            return including_local_release(self, common);
+            let local = self.base.recorded_release();
+            return local
+                .union(&self.common_release())
+                .closed_over(self.tiling());
         }
         let mut released = self.tiling().empty_guard();
         for (tag, input) in self.tags.iter().zip(&self.inputs) {
@@ -1010,15 +1253,14 @@ impl TileProducer for UnionProducer {
     }
 
     fn forward_release(&self, guard: TileGuard) {
-        if self.flat {
-            release_over_keys(self, guard, self.tiling().levels());
-        } else {
-            assert!(guard.check_from(self.tiling()));
-            self.release_impl(TileGuard::flatten_or(vec![guard]));
-        }
+        assert!(guard.check_from(self.tiling()));
+        self.release_impl(TileGuard::flatten_or(vec![guard]));
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
+        if self.flat {
+            return self.release_flat(obsolete_guard);
+        }
         match obsolete_guard {
             g if g.is_empty() => {}
             g if g.is_universal() => {
@@ -1028,35 +1270,13 @@ impl TileProducer for UnionProducer {
             }
             // Strip the outer arm tag from every qualified path, including releases
             // beneath the outermost keys and inside record fields.
-            g if !self.flat => {
+            g => {
                 for (tag, input) in self.tags.iter().zip(self.inputs.iter()) {
                     input.release(
                         g.map_level_predicates(&mut |depth, pred| under_arm(pred, depth, tag)),
                     );
                 }
             }
-            // A **flat** union has one flat domain (not per-variant tags), so a released
-            // region over it forwards to every arm — each arm holds a disjoint subset of
-            // it and ignores the rest. The release names every key the consumer held,
-            // including keys outside what an arm has decided, which is sound only because
-            // the arms are disjoint: an arm that later delivered a key a sibling held would
-            // lose it to this release, as released data. That holds whatever shape the region takes: a
-            // prefix of the positions, the `Codomain` half of a nested release, or the
-            // `Or` of the two that `to_guard` emits for a collection of collections.
-            // The arms share the flat domain's keys and may hold their values in different
-            // representations, so a release reaches each arm's values only whole.
-            g if self.flat => {
-                let levels = self.tiling().levels();
-                for input in &self.inputs {
-                    let guard = crate::interpreter::tiling::through_shared_levels(
-                        g.clone(),
-                        levels,
-                        input.tiling(),
-                    );
-                    input.release(guard);
-                }
-            }
-            other => panic!("UnionProducer::release_impl: unexpected guard {other:?}"),
         }
     }
 }
@@ -1185,6 +1405,7 @@ mod tests {
         let (input, _, _) = ProjectionSpy::new(arm(vec![1, 2, 3]), arm_tiling.clone());
         let (sibling, _, _) = ProjectionSpy::new(arm(vec![4, 5, 6]), arm_tiling.clone());
         let mut union = UnionProducer {
+            arm_domains: None,
             base: ProducerBase::unowned(UnionProducer::alloc_id(), &arm_tiling),
             inputs: vec![Box::new(input), Box::new(sibling)],
             tags: positional(2),
@@ -1256,6 +1477,7 @@ mod tests {
             inner,
         );
         let mut union = UnionProducer {
+            arm_domains: None,
             base: ProducerBase::unowned(UnionProducer::alloc_id(), &tiling),
             inputs: vec![
                 Box::new(OuterOnly {
@@ -1823,6 +2045,7 @@ mod tests {
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let mut producer = UnionProducer {
+            arm_domains: None,
             base: ProducerBase::unowned(UnionProducer::alloc_id(), &union_tiling),
             inputs,
             // Tagged, not flat-merged: the assertions below read per-arm
@@ -1907,6 +2130,7 @@ mod tests {
         );
 
         let producer = UnionProducer {
+            arm_domains: None,
             level: CurryLevel::OUTERMOST,
             base: ProducerBase::unowned(UnionProducer::alloc_id(), &union_tiling),
             inputs: vec![
@@ -2011,6 +2235,7 @@ mod tests {
         let spy = || ProjectionSpy::new(int_function_tile(), int_function_tiling());
         let ((arm0, pulled0, released0), (arm1, pulled1, released1)) = (spy(), spy());
         let producer = UnionProducer {
+            arm_domains: None,
             level: CurryLevel::OUTERMOST,
             base: ProducerBase::unowned(UnionProducer::alloc_id(), &union_tiling),
             inputs: vec![Box::new(arm0), Box::new(arm1)],
@@ -2284,6 +2509,7 @@ mod tests {
             BitSet::new(),
         );
         let producer = UnionProducer {
+            arm_domains: None,
             base: ProducerBase::unowned(UnionProducer::alloc_id(), &output_tiling),
             level: CurryLevel::OUTERMOST,
             inputs: vec![Box::new(TestTileProducer::new(input, input_tiling))],
@@ -2303,6 +2529,541 @@ mod tests {
         };
         assert!(domain_predicate.contains_path(&[outer.clone(), Value::UInt(8)]));
         assert!(!domain_predicate.contains_path(&[outer, Value::UInt(9)]));
+    }
+
+    #[test]
+    fn flat_release_oracle_tracks_each_cell_and_arm_callback() {
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpyOp;
+        let uint = Extent::Base(BaseType::UInt);
+        let tag_domain = |tags: &[usize]| {
+            Extent::Union(TagMap::from_arms(
+                tags.iter()
+                    .map(|&tag| (FieldKey::Index(tag), uint.clone()))
+                    .collect(),
+            ))
+        };
+        let record = Extent::Record(["a", "b"].map(|name| (name.into(), uint.clone())).into());
+        let key = |tag: usize| Value::Union {
+            tag: FieldKey::Index(tag),
+            inner: Box::new(Value::UInt(7)),
+        };
+        // Both arms can represent tag 1. Only the first holds its row. Tag 3 is
+        // in the declared domain but belongs to neither arm.
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2]] {
+            let mut logs = Vec::new();
+            let inputs = [(&[0, 1][..], &[0, 1][..]), (&[1, 2][..], &[2][..])]
+                .into_iter()
+                .map(|(domain, rows)| {
+                    let extent = tag_domain(domain);
+                    let layout =
+                        Tiling::data_function(extent.clone(), Tiling::cells(record.clone()));
+                    let values = Tile::record(
+                        ["a", "b"]
+                            .map(|name| (name.into(), Tile::from_uints(vec![7; rows.len()])))
+                            .into(),
+                    );
+                    let tile = Tile::data_function(
+                        Tile::from_values(rows.iter().copied().map(key).collect(), &extent),
+                        Box::new(values),
+                        Predicate::True,
+                        BitSet::new(),
+                    );
+                    let (op, _, log) = ProjectionSpyOp::new(tile, layout);
+                    logs.push(log);
+                    Arc::new(op) as Arc<dyn TileOperator>
+                })
+                .collect();
+            let op = Arc::new(UnionOperator::new_flat_over(
+                inputs,
+                Some(tag_domain(&[0, 1, 2, 3])),
+                record.clone(),
+                CurryLevel::OUTERMOST,
+            ));
+            let all = op.tiling().universal_guard();
+            let reader = op.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+            for tag in 0..4 {
+                let wanted =
+                    Projection::admitting(Predicate::point(key(tag))).guard(reader.tiling());
+                let answer = reader.get(wanted);
+                assert!(
+                    answer.level_statement().contains(&key(tag)),
+                    "tag {tag} must be decided"
+                );
+                assert_eq!(
+                    answer.paths_at(CurryLevel::OUTERMOST),
+                    if tag < 3 {
+                        vec![vec![key(tag)]]
+                    } else {
+                        vec![]
+                    }
+                );
+            }
+            let mut released = [[false; 2]; 4];
+            let field = |tag, column| {
+                TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+                    ["a", "b"]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, name)| {
+                            (
+                                name.into(),
+                                TileGuard::Scalar(if i == column {
+                                    Predicate::qualified(
+                                        Predicate::point(key(tag)),
+                                        Predicate::True,
+                                    )
+                                } else {
+                                    Predicate::False
+                                }),
+                            )
+                        })
+                        .collect(),
+                ))))
+            };
+            for column in 0..2 {
+                for &tag in &order {
+                    reader.release(field(tag, column));
+                    released[tag][column] = true;
+                    for (arm, log) in logs.iter().enumerate() {
+                        let log = log.read().unwrap();
+                        let forwarded = log.last().unwrap();
+                        let expected = column == 1 && [0..=1, 1..=2][arm].contains(&tag);
+                        assert_eq!(forwarded.covers_path(&[key(tag)]), expected);
+                        if !expected {
+                            assert!(forwarded.is_empty());
+                        }
+                    }
+                    let reported = reader.obsolete_guard();
+                    let answer = reader.get(all.clone());
+                    for (k, row) in released.iter().enumerate() {
+                        assert_eq!(reported.covers_path(&[key(k)]), row.iter().all(|&x| x));
+                        for (c, &gone) in row.iter().enumerate() {
+                            assert_eq!(answer.contains_guarded(&field(k, c)), k < 3 && !gone);
+                        }
+                        if k < 3 && row.iter().all(|&x| x) {
+                            assert!(!reader.base().recorded_release().covers_path(&[key(k)]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_sparse_union_row_is_forwarded_only_when_its_second_field_is_released() {
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpyOp;
+        let uint = Extent::Base(BaseType::UInt);
+        let record =
+            Extent::Record([("a".into(), uint.clone()), ("b".into(), uint.clone())].into());
+        let layout = Tiling::data_function(uint, Tiling::cells(record.clone()));
+        let mut logs = Vec::new();
+        let inputs = [vec![7, 101], vec![39]]
+            .into_iter()
+            .map(|keys| {
+                let values = Tile::record(
+                    ["a", "b"]
+                        .into_iter()
+                        .map(|name| (name.into(), Tile::from_uints(keys.clone())))
+                        .collect(),
+                );
+                let tile = Tile::data_function(
+                    Tile::from_uints(keys),
+                    Box::new(values),
+                    Predicate::True,
+                    BitSet::new(),
+                );
+                let (op, _, releases) = ProjectionSpyOp::new(tile, layout.clone());
+                logs.push(releases);
+                Arc::new(op) as Arc<dyn TileOperator>
+            })
+            .collect();
+        let op = Arc::new(UnionOperator::new_flat(inputs, record));
+        let all = op.tiling().universal_guard();
+        let reader = op.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        let mut expected = Vec::new();
+        for key in [7, 39, 101] {
+            let keys = Predicate::point(Value::UInt(key));
+            let field = |name| {
+                TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+                    ["a", "b"]
+                        .into_iter()
+                        .map(|n| {
+                            (
+                                n.into(),
+                                TileGuard::Scalar(if name == n {
+                                    Predicate::qualified(keys.clone(), Predicate::True)
+                                } else {
+                                    Predicate::False
+                                }),
+                            )
+                        })
+                        .collect(),
+                ))))
+            };
+            reader.release(field("a"));
+            let partial = reader.get(all.clone());
+            assert!(!partial.contains_guarded(&field("a")));
+            assert!(partial.contains_guarded(&field("b")));
+            reader.release(field("b"));
+            expected.extend([
+                layout.empty_guard(),
+                TileGuard::Function(FunctionGuard::Domain(keys)),
+            ]);
+            for log in &logs {
+                assert_eq!(*log.read().unwrap(), expected);
+            }
+            assert!(reader.base().recorded_release().is_empty());
+        }
+    }
+
+    #[test]
+    fn nested_flat_release_oracle_restricts_each_component_of_a_path() {
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpyOp;
+        let uint = Extent::Base(BaseType::UInt);
+        let tags = |indices: &[usize]| {
+            Extent::Union(TagMap::from_arms(
+                indices
+                    .iter()
+                    .map(|&i| (FieldKey::Index(i), uint.clone()))
+                    .collect(),
+            ))
+        };
+        let outer = |i| Value::Union {
+            tag: FieldKey::Index(i),
+            inner: Box::new(Value::UInt(17)),
+        };
+        let inner = |extent| Tiling::data_function(extent, Tiling::cells(uint.clone()));
+        let mut logs = Vec::new();
+        let inputs = [(&[0, 1][..], 2), (&[1, 2][..], 3)]
+            .into_iter()
+            .map(|(indices, limit)| {
+                let layout = Tiling::data_function(tags(indices), inner(Extent::uint_range(limit)));
+                let (op, _, log) = ProjectionSpyOp::new(layout.empty_tile(), layout);
+                logs.push(log);
+                Arc::new(op) as Arc<dyn TileOperator>
+            })
+            .collect();
+        let op = Arc::new(UnionOperator::new_flat_over(
+            inputs,
+            Some(tags(&[0, 1, 2])),
+            inner(Extent::uint_range(3)).extent(),
+            CurryLevel::OUTERMOST,
+        ));
+        let layout = op.tiling().clone();
+        let reader = op.subscribe(
+            layout.universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let mut expected = [[false; 3]; 3];
+        for (tag, child) in [
+            (0, Some(2)),
+            (2, Some(2)),
+            (1, Some(1)),
+            (0, None),
+            (1, None),
+            (2, None),
+        ] {
+            let path = match child {
+                Some(c) => vec![outer(tag), Value::UInt(c)],
+                None => vec![outer(tag)],
+            };
+            reader.release(Projection::of_path(&path).guard(&layout));
+            for (i, log) in logs.iter().enumerate() {
+                let allowed =
+                    [0..=1, 1..=2][i].contains(&tag) && child.is_none_or(|c| c < [2, 3][i]);
+                assert_eq!(
+                    log.read().unwrap().last().unwrap().covers_path(&path),
+                    allowed
+                );
+            }
+            for (c, done) in expected[tag].iter_mut().enumerate() {
+                *done |= child.is_none_or(|key| key == c as u64);
+            }
+            let reported = reader.obsolete_guard();
+            for (t, row) in expected.iter().enumerate() {
+                for (c, done) in row.iter().enumerate() {
+                    assert_eq!(
+                        reported.covers_path(&[outer(t), Value::UInt(c as u64)]),
+                        *done
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_flat_release_oracle_only_retires_the_finished_callback() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct Arm {
+            base: ProducerBase,
+            entered: Arc<Barrier>,
+            resume: Arc<Barrier>,
+            snapshots: Arc<AtomicUsize>,
+        }
+        impl TileProducer for Arm {
+            impl_producer_base!();
+            fn get_impl(&self, _: TileGuard) -> Tile {
+                self.tiling().empty_tile()
+            }
+            fn obsolete_guard(&self) -> TileGuard {
+                self.snapshots.fetch_add(1, Ordering::Relaxed);
+                self.base.recorded_release()
+            }
+            fn forward_release(&self, guard: TileGuard) {
+                if guard.covers_path(&[Value::UInt(1)]) {
+                    self.entered.wait();
+                    self.resume.wait();
+                }
+                accumulate_release(self, guard);
+            }
+            fn release_impl(&self, _: TileGuard) {}
+        }
+        let uint = Extent::Base(BaseType::UInt);
+        let record = Extent::Record(["a", "b"].map(|n| (n.into(), uint.clone())).into());
+        let layout = Tiling::data_function(uint, Tiling::cells(record));
+        let entered = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        let snapshots = Arc::new(AtomicUsize::new(0));
+        let reader = UnionProducer {
+            base: ProducerBase::unowned(UnionProducer::alloc_id(), &layout),
+            level: CurryLevel::OUTERMOST,
+            flat: true,
+            arm_domains: None,
+            tags: vec![],
+            inputs: vec![Box::new(Arm {
+                base: ProducerBase::unowned(Arm::alloc_id(), &layout),
+                entered: entered.clone(),
+                resume: resume.clone(),
+                snapshots: snapshots.clone(),
+            })],
+        };
+        let field = |key, col| {
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+                ["a", "b"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, n)| {
+                        (
+                            n.into(),
+                            TileGuard::Scalar(if i == col {
+                                Predicate::qualified(
+                                    Predicate::point(Value::UInt(key)),
+                                    Predicate::True,
+                                )
+                            } else {
+                                Predicate::False
+                            }),
+                        )
+                    })
+                    .collect(),
+            ))))
+        };
+        // Call the forwarding hook directly so the counter isolates handoff reads
+        // from the public wrapper's debug-only check of the union's reported guard.
+        reader.forward_release(field(1, 0));
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| reader.forward_release(field(1, 1)));
+            entered.wait();
+            for key in (3..35).step_by(2) {
+                reader.forward_release(field(key, 0));
+                reader.forward_release(field(key, 1));
+            }
+            let pending = reader.base.recorded_release();
+            resume.wait();
+            first.join().unwrap();
+            assert!(pending.covers_path(&[Value::UInt(1)]));
+            for key in (3..35).step_by(2) {
+                assert!(!pending.covers_path(&[Value::UInt(key)]));
+            }
+        });
+        assert!(reader.base.recorded_release().is_empty());
+        // The arm's own public release checks its report once per call in debug builds.
+        assert_eq!(
+            snapshots.load(Ordering::Relaxed),
+            if cfg!(debug_assertions) { 34 } else { 0 }
+        );
+    }
+
+    #[test]
+    fn an_arm_snapshot_during_handoff_keeps_the_previously_released_field_hidden() {
+        use std::sync::Barrier;
+        struct PausedArm {
+            base: ProducerBase,
+            snapshot: Arc<Barrier>,
+            resume: Arc<Barrier>,
+            tile: Tile,
+        }
+        impl TileProducer for PausedArm {
+            impl_producer_base!();
+            fn get_impl(&self, _: TileGuard) -> Tile {
+                let mut tile = self.tile.clone();
+                tile.remove_guarded(self.obsolete_guard());
+                self.snapshot.wait();
+                self.resume.wait();
+                tile
+            }
+            fn release_impl(&self, _: TileGuard) {}
+        }
+        let uint = Extent::Base(BaseType::UInt);
+        let record =
+            Extent::Record([("a".into(), uint.clone()), ("b".into(), uint.clone())].into());
+        let layout = Tiling::data_function(uint, Tiling::cells(record));
+        let snapshot = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        let arm = PausedArm {
+            base: ProducerBase::unowned(PausedArm::alloc_id(), &layout),
+            snapshot: snapshot.clone(),
+            resume: resume.clone(),
+            tile: Tile::data_function(
+                Tile::from_uints(vec![7]),
+                Box::new(Tile::record(
+                    ["a", "b"]
+                        .into_iter()
+                        .map(|n| (n.into(), Tile::from_uints(vec![5])))
+                        .collect(),
+                )),
+                Predicate::True,
+                BitSet::new(),
+            ),
+        };
+        let empty = ProjectionSpy::new(layout.empty_tile(), layout.clone()).0;
+        let reader = UnionProducer {
+            arm_domains: None,
+            base: ProducerBase::unowned(UnionProducer::alloc_id(), &layout),
+            level: CurryLevel::OUTERMOST,
+            inputs: vec![Box::new(arm), Box::new(empty)],
+            tags: vec![],
+            flat: true,
+        };
+        let field = |name| {
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+                ["a", "b"]
+                    .into_iter()
+                    .map(|n| {
+                        (
+                            n.into(),
+                            TileGuard::Scalar(if n == name {
+                                Predicate::qualified(
+                                    Predicate::point(Value::UInt(7)),
+                                    Predicate::True,
+                                )
+                            } else {
+                                Predicate::False
+                            }),
+                        )
+                    })
+                    .collect(),
+            ))))
+        };
+        reader.release(field("a"));
+        std::thread::scope(|scope| {
+            let pull = scope.spawn(|| {
+                crate::interpreter::dispatcher::in_a_run(|| reader.get(layout.universal_guard()))
+            });
+            snapshot.wait();
+            reader.release(field("b"));
+            resume.wait();
+            assert!(!pull.join().unwrap().contains_guarded(&field("a")));
+        });
+    }
+
+    #[rstest::rstest]
+    fn complementary_field_releases_retire_a_flat_union_row_on_each_arm(
+        #[values(false, true)] copied_key: bool,
+    ) {
+        let uint = Extent::Base(BaseType::UInt);
+        let record = Extent::Record([("a".into(), uint.clone()), ("b".into(), uint)].into());
+        let keys = |a, b| {
+            Tile::record(
+                [
+                    ("a".into(), Tile::from_uints(vec![a])),
+                    ("b".into(), Tile::from_uints(vec![b])),
+                ]
+                .into(),
+            )
+        };
+        let arm = |a, b| -> Arc<dyn TileOperator> {
+            if !copied_key {
+                return Arc::new(Constant::collection(
+                    Tile::data_function(
+                        Tile::from_uints(vec![a]),
+                        Box::new(keys(a, b)),
+                        Predicate::True,
+                        BitSet::new(),
+                    ),
+                    Tiling::data_function(
+                        Extent::Base(BaseType::UInt),
+                        Tiling::cells(record.clone()),
+                    ),
+                ));
+            }
+            // MapDomain copies the key. Its output has the union's layout,
+            // but releasing one of that key's fields upstream is invalid.
+            Arc::new(MapDomain::new(Arc::new(Constant::collection(
+                Tile::data_function(
+                    keys(a, b),
+                    Box::new(Tile::from_ints(vec![1])),
+                    Predicate::True,
+                    BitSet::new(),
+                ),
+                Tiling::data_function(record.clone(), Tiling::cells(Extent::Base(BaseType::Int))),
+            ))))
+        };
+        let union = Arc::new(UnionOperator::new_flat(vec![arm(7, 3), arm(9, 4)], record));
+        let all = union.tiling().universal_guard();
+        let mut reader =
+            union.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        let key = |a, b| {
+            if copied_key {
+                keys(a, b).index_at(0)
+            } else {
+                Value::UInt(a)
+            }
+        };
+        let first = key(7, 3);
+        let second = key(9, 4);
+        let field = |name| {
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+                ["a", "b"]
+                    .into_iter()
+                    .map(|n| {
+                        (
+                            n.into(),
+                            TileGuard::Scalar(if n == name {
+                                Predicate::qualified(
+                                    Predicate::point(first.clone()),
+                                    Predicate::True,
+                                )
+                            } else {
+                                Predicate::False
+                            }),
+                        )
+                    })
+                    .collect(),
+            ))))
+        };
+        reader.release(field("a"));
+        let answer = reader.read_in_pipeline(all.clone());
+        assert!(!answer.contains_guarded(&field("a")));
+        assert!(answer.contains_guarded(&field("b")));
+        reader.release(field("b"));
+        reader.visit_input_producers(&mut |_, arm| {
+            assert!(
+                arm.obsolete_guard()
+                    .covers_path(std::slice::from_ref(&first))
+            );
+            assert!(
+                !arm.obsolete_guard()
+                    .covers_path(std::slice::from_ref(&second))
+            );
+        });
+        let mut answer = reader.read_in_pipeline(all);
+        answer.compact();
+        assert_eq!(answer.paths_at(CurryLevel::OUTERMOST), [vec![second]]);
     }
 
     #[test]
@@ -2387,6 +3148,7 @@ mod tests {
             BitSet::new(),
         );
         let mut producer = UnionProducer {
+            arm_domains: None,
             base: ProducerBase::unowned(UnionProducer::alloc_id(), &tiling),
             level: CurryLevel::new(1),
             inputs: vec![
@@ -2487,6 +3249,7 @@ mod projection_tests {
         let (even, even_pulled) = arm((0..ROWS).filter(|k| k % 2 == 0), |k| k as i64 * 10);
         let (odd, odd_pulled) = arm((0..ROWS).filter(|k| k % 2 == 1), |k| k as i64);
         let producer = UnionProducer {
+            arm_domains: None,
             base: ProducerBase::unowned(UnionProducer::alloc_id(), &stream_tiling()),
             level: CurryLevel::OUTERMOST,
             inputs: vec![Box::new(even), Box::new(odd)],
@@ -2571,6 +3334,7 @@ mod projection_tests {
         let (odd, odd_cell) =
             ScriptedProducer::new(int_column(vec![1, 3], through_3.clone()), stream_tiling());
         let mut union = UnionProducer {
+            arm_domains: None,
             base: ProducerBase::unowned(UnionProducer::alloc_id(), &stream_tiling()),
             level: CurryLevel::OUTERMOST,
             inputs: vec![Box::new(even), Box::new(odd)],

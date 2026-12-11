@@ -102,6 +102,18 @@ fn morsels_preserve_every_output_value(
 }
 
 #[test]
+fn a_directly_returned_flat_union_finishes_after_releasing_every_tag() {
+    // Binding the conditional before returning it puts a memo between the sink and the union.
+    let source = indoc! {"
+        x: Map({`a | `b{Int}}, Int) = box(map([(`b(0), 1), (`b(1), 2)]))
+        x if True else box(map([(`a, 0)]))
+    "};
+    let output = run_with("flat-union-tag-release", source, Some("1"), "");
+    // The printed map holds the payloads of its b keys, then the corresponding values.
+    assert_eq!(printed_ints(&output), [0, 1, 1, 2]);
+}
+
+#[test]
 fn a_live_product_runs_dispatched() {
     assert_eq!(
         printed_ints(&run_with(
