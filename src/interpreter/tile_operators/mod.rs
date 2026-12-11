@@ -506,6 +506,8 @@ enum EntryValue {
 /// into the arm of a union under its tag.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum LabelStep {
+    StoreFrontier,
+    StoreWatermark,
     Field(SmolStr),
     Arm(crate::ccl::FieldKey),
 }
@@ -645,6 +647,8 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                     l.push(LabelStep::Field(SmolStr::new(name)));
                     l
                 };
+                let mut frontier_label = label.to_vec();
+                frontier_label.push(LabelStep::StoreFrontier);
                 for (row, path) in rows.iter().enumerate() {
                     let Some(path) = path else { continue };
                     let one = tile.select_rows(&[row]);
@@ -655,7 +659,7 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                     let complete = true;
                     let entry = |value: EntryValue| Entry { value, complete };
                     entries.insert(
-                        (part("frontier"), path.clone()),
+                        (frontier_label.clone(), path.clone()),
                         Entry {
                             value: EntryValue::Frontier(store_frontier(&one)),
                             complete: false,
@@ -712,15 +716,9 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                     nodes,
                     entries,
                 );
-                walk(
-                    frontier,
-                    &part("#frontier"),
-                    level,
-                    rows,
-                    above,
-                    nodes,
-                    entries,
-                );
+                let mut watermark = label.to_vec();
+                watermark.push(LabelStep::StoreWatermark);
+                walk(frontier, &watermark, level, rows, above, nodes, entries);
             }
             // An aggregation is one accumulator per row, compared row by row. Beneath no
             // level nothing is complete, and a row it has not reached holds nothing yet.
@@ -776,7 +774,7 @@ fn union_arm<'g>(
 ) -> Option<&'g TileGuard> {
     match step {
         LabelStep::Arm(tag) => arms.get(tag),
-        LabelStep::Field(_) => None,
+        LabelStep::Field(_) | LabelStep::StoreWatermark | LabelStep::StoreFrontier => None,
     }
 }
 
@@ -787,7 +785,7 @@ fn record_field<'g>(
 ) -> Option<&'g TileGuard> {
     match step {
         LabelStep::Field(field) => fields.get(field),
-        LabelStep::Arm(_) => None,
+        LabelStep::Arm(_) | LabelStep::StoreWatermark | LabelStep::StoreFrontier => None,
     }
 }
 
@@ -985,7 +983,7 @@ fn overlapping_violation(
         (&a_nodes, &a_entries, a_released, &b_entries),
         (&b_nodes, &b_entries, b_released, &a_entries),
     ] {
-        for key @ (label, path) in other.keys() {
+        for (key @ (label, path), entry) in other {
             if path.is_empty() || held.contains_key(key) {
                 continue;
             }
@@ -993,6 +991,23 @@ fn overlapping_violation(
                 && node.complete.contains_path(path)
                 && !released_at(released, label, path.len() - 1).contains_path(path)
             {
+                // Each store row holds its latest watermark. A running watermark can be
+                // replaced by a greater one before the overlapping read sees the row close.
+                if let Some((LabelStep::StoreWatermark, parent)) = label.split_last()
+                    && !entry.complete
+                    && let Some((tick, row)) = path.split_last()
+                {
+                    let mut frontier_label = parent.to_vec();
+                    frontier_label.push(LabelStep::StoreFrontier);
+                    if let Some(Entry {
+                        value: EntryValue::Frontier(Some(final_tick)),
+                        ..
+                    }) = held.get(&(frontier_label, row.to_vec()))
+                        && final_tick.value() > tick
+                    {
+                        continue;
+                    }
+                }
                 return Some(format!(
                     "{name} returned both absence and a held value at {label:?} {path:?}"
                 ));
@@ -3374,6 +3389,66 @@ pub(crate) mod test_helpers {
                 && message.contains("beneath a path it had called complete"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn overlapping_store_pulls_can_straddle_the_final_watermark() {
+        use crate::interpreter::commit_operator::{CommitEngine, full_store_tiling};
+        use crate::interpreter::{BaseType, Extent, Position, Predicate, Value};
+        let tiling = full_store_tiling(
+            Extent::Base(BaseType::UInt),
+            std::collections::HashMap::new(),
+        );
+        let mut engine = CommitEngine::unopened();
+        let mut step = |at| {
+            engine.step(Position::new(Value::UInt(at)), None);
+            engine.render_full_store_tile(&tiling)
+        };
+        let earlier = step(0);
+        let later = step(1);
+        let close = |mut tile: Tile| {
+            let Tile::Store { frontier, .. } = &mut tile else {
+                unreachable!()
+            };
+            let Tile::DataFunction {
+                domain_predicate, ..
+            } = &mut **frontier
+            else {
+                unreachable!()
+            };
+            *domain_predicate = Predicate::True;
+            tile
+        };
+        let final_tile = close(later.clone());
+        let release = tiling.empty_guard();
+        assert_eq!(
+            super::completeness_violation("ordered", &earlier, &final_tile, &release),
+            None
+        );
+        let low_final = close(earlier.clone());
+        assert!(
+            super::overlapping_violation(
+                "lower terminal",
+                (&low_final, &release),
+                (&later, &release)
+            )
+            .is_some()
+        );
+        assert!(
+            super::overlapping_violation(
+                "different terminals",
+                (&low_final, &release),
+                (&final_tile, &release)
+            )
+            .is_some()
+        );
+        for (one, other) in [(&earlier, &final_tile), (&final_tile, &earlier)] {
+            assert_eq!(
+                super::overlapping_violation("overlap", (one, &release), (other, &release)),
+                None,
+                "overlapping reads can see a running watermark and its later terminal value"
+            );
+        }
     }
 
     /// A value in a record's field filled in beneath a key already called complete is an
