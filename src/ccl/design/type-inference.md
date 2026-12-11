@@ -2716,7 +2716,9 @@ for two binders. Every binding site inference sees binds a name that no other si
 - A term placed at more than one position is copied with fresh names for the binders it introduces
   (`scope::freshen_bound_names`). Lowering's `MintedTerm::copy`, a comprehension's filter nest,
   inlining's copy of a function at each use, and a substitution's discharge at each occurrence it
-  replaces copy this way.
+  replaces copy this way. Two copies of one binding site in the term take one fresh name; only a
+  term past inference holds such copies ([ir.md, "Structured names and α-uniquification
+  (Barendregt convention)"](ir.md#structured-names-and-α-uniquification-barendregt-convention)).
 - A run copies its module's statement chain. The copy renames the binders each definition
   introduces (`scope::freshen_definitions`), and the run's uniquify scope renames the chain's own
   binders.

@@ -63,8 +63,8 @@ pub(crate) fn unit_expr() -> Expr {
     u
 }
 
-/// Rewrite a tag-dispatching `Case` into the boolean-guard `Case` its two
-/// consumers are built from ([`Builtin::VariantIs`](crate::ccl::Builtin::VariantIs)
+/// Rewrite a tag-dispatching `Case` into the boolean-guard `Case` the writer walk
+/// is built from ([`Builtin::VariantIs`](crate::ccl::Builtin::VariantIs)
 /// for why the guard is a total test rather than a projection).
 ///
 /// Each arm's `Pattern` becomes a `variant_is(tag)` guard over the scrutinee, and
@@ -75,20 +75,17 @@ pub(crate) fn unit_expr() -> Expr {
 /// the decision commits at every position where a guard-`Case` leaves the
 /// changelog sparse.
 ///
-/// Both consumers dispatch on a guard and neither reads a `Pattern`: the
-/// induction writer merges the arms into one decision ([`crate::ccl::mut_elim`]'s
-/// `WriterWalk`), and the feed fan-out refines the loop source once per
-/// feeding arm ([`crate::ccl::channelize`]'s `try_extract_fanout_feed`). The
-/// rewrite runs in a phase rather than at lowering because both builtins are
-/// minted after inference.
+/// The writer walk ([`crate::ccl::mut_elim`]'s `WriterWalk`) dispatches on a guard and
+/// reads no `Pattern`. It merges a writer's arms into one decision, and it gives each
+/// feed of a loop's step the guards of the path it fires on, by which `channelize`
+/// restricts the loop's source. The rewrite runs in a phase rather than at lowering
+/// because both builtins are minted after inference.
 ///
-/// The scrutinee is substituted too, not bound. Each consumer lifts a
-/// sub-expression out of the arm — the fan-out composes the arm's feed value onto
-/// a refined source, the writer hoists it into a `__to_<feed>` decision field — so a
-/// `let` inside the arm strands its binder there, and a `let` around the `Case`
-/// puts its name in the write set, where it escapes the writer lambda. A loop's
-/// `match` scrutinee is the iteration variable or a projection of it, so the
-/// copies are reads.
+/// The scrutinee is substituted too, not bound. The writer hoists a sub-expression of
+/// the arm into a `__to_<feed>` decision field, so a `let` inside the arm strands its
+/// binder there, and a `let` around the `Case` puts its name in the write set, where it
+/// escapes the writer lambda. A loop's `match` scrutinee is the iteration variable or a
+/// projection of it, so the copies are reads.
 pub(crate) fn tag_case_to_guard_case_in(vars: &mut dyn Vars, case: Expr) -> Expr {
     let case_ty = case.ty.clone();
     let TypedExprNode::Case {
@@ -434,11 +431,10 @@ pub fn history_ty(domain_ty: &Type, value_ty: &Type) -> Type {
 /// consumers read ([`tag_case_to_guard_case`]).
 ///
 /// Applied to a whole body when that body has more than one consumer, rather than
-/// at each consumption point: the induction writer converts as it walks
-/// ([`crate::ccl::mut_elim`]'s `WriterWalk`), but a feed-only loop body goes
-/// to `channelize`'s fan-out and a transaction block goes to both a footprint scan
-/// and a decision walk, and a consumer left un-taught reads a `Pattern` it has no
-/// arm for.
+/// at each consumption point: the writer walk converts as it walks
+/// ([`crate::ccl::mut_elim`]'s `WriterWalk`), for a recurrence's writer and a feed-only
+/// loop's step alike, but a transaction block goes to both a footprint scan and a
+/// decision walk, and a consumer left un-taught reads a `Pattern` it has no arm for.
 ///
 /// **Statement position only**, which the `Unit` type identifies: an arm in
 /// statement position is a chain of effects ending in `unit`, and a `match`

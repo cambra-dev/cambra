@@ -6864,17 +6864,6 @@ fn a_block_value_replies_while_its_source_is_open() {
         out << take(r)
     out
 "})]
-#[case::inside_a_nested_loop(indoc! {"
-    pool: Cell(Int) := 100
-    out: Feed(_)
-    for i in [1, 2]:
-        for r in [10, 20]:
-            left = with begin():
-                pool := pool - r
-                pool
-            out << left
-    out
-"})]
 fn a_block_value_under_a_lambda_is_refused(#[case] code: &str) {
     check_compile_error(
         code,

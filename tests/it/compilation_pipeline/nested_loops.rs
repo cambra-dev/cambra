@@ -584,18 +584,31 @@ fn collections_whose_tuple_keys_differ_in_a_component_are_refused(#[case] code: 
 /// block, so an inner loop around a transaction contributes no accumulator and its own
 /// iteration is simply lost. The program then commits one outer row's writes and
 /// answers 30 where 60 is right. When a nested `Transact` keys its own commit sites this
-/// becomes a value test expecting 60.
-#[test]
-fn a_nested_loop_around_a_transaction_is_refused() {
+/// becomes a value test expecting 60. The refusal holds whatever the enclosing loop does,
+/// including only feeding.
+#[rstest]
+#[case::in_a_mutation_loop(indoc! {r"
+    t: Cell(Int) := 0
+    for x in [1, 2]:
+        for y in [10, 20]:
+            with begin():
+                t := t + y
+    await_final(t)
+"})]
+#[case::in_a_feed_only_loop(indoc! {"
+    pool: Cell(Int) := 100
+    out: Feed(_)
+    for i in [1, 2]:
+        for r in [10, 20]:
+            left = with begin():
+                pool := pool - r
+                pool
+            out << left
+    out
+"})]
+fn a_nested_loop_around_a_transaction_is_refused(#[case] code: &str) {
     check_compile_error(
-        indoc! {r"
-            t: Cell(Int) := 0
-            for x in [1, 2]:
-                for y in [10, 20]:
-                    with begin():
-                        t := t + y
-            await_final(t)
-        "},
+        code,
         "a `with begin():` transaction inside a nested `for` is not supported",
     );
 }

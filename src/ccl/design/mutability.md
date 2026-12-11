@@ -1848,25 +1848,25 @@ The value-`Case` positions ride the same union-of-restricts:
   gates the fed value instead ([A condition the channel's type cannot
   state](#a-condition-the-channels-type-cannot-state)).
 - **Loop-sourced conditional feeds** (`if c: good << i else: bad << i` in a `for` body) —
-  *implemented* (`channelize`): each feeding arm becomes a channel over the iteration source
-  restricted to that arm's first-match predicate, rather than the gated `Unit` lift above. One
-  `Case` fans out once per deferred collection it feeds, and each pass leaves the arms it did
-  not take (`channelize`'s `residual_after_fanout`), so two defers fed from complementary arms
-  are two channels over one conditional. An arm is a statement spine: a feed's value and its
-  restriction each take the `let`s ahead of the feed they read, each feed is a site of its own, and a conditional inside the arm adds its
-  first-match predicate to the restriction of each feed in it. The fan-out reads a pattern arm
-  through the tag-to-guard rewrite, which puts `variant_is` in the arm's refinement predicate
-  and `variant_project` in its channel value; the rewrite runs on a copy, so the arm in the
-  tree keeps its scrutinee and its pattern for the next defer's pass to read. A restriction
-  reading a value the channel's type cannot state gates the arm's values over the unrestricted
+  *implemented* (`channelize`): each feed under a conditional becomes a channel over the iteration
+  source restricted to the path the feed fires on, rather than the gated `Unit` lift above.
+  `channelize` reads the loop's step with `mut_elim`'s writer walk, the one that builds a
+  recurrence's writer (`step_feeds`). The walk gives each feed its path, the first-match predicates
+  of the conditionals around it, and closes the path and the fed value over the `let`s of the step
+  that they read. Each feed is a site of its own. Each pass takes the feeds of one deferred
+  collection and erases only those from the step, so two defers fed from complementary arms are two
+  channels over one conditional. The walk reads a pattern arm through the tag-to-guard rewrite,
+  which puts `variant_is` in the path and `variant_project` in the fed value. The walk takes the
+  step's own nodes, so a refusal of a fed value points at the source, and the step left in the tree
+  is a copy, which keeps its scrutinee and its pattern for the next defer's pass. A restriction
+  reading a value the channel's type cannot state gates the feed's values over the unrestricted
   source instead ([A condition the channel's type cannot
   state](#a-condition-the-channels-type-cannot-state)).
 
   A conditional feed in a loop has **two representations**, chosen by whether the loop carries a
-  mutable variable. A loop that does reaches `mut_elim`, where a feed becomes a `__to_<defer>_<n>`
-  tap on the writer's decision record whose `fire` is the arm's guard conjunction
-  (`Name::defer_tap_field`), and the `Case` is never fanned out. A loop that does not has only the
-  per-arm channels above. Extending one leaves the other's cases uncovered.
+  mutable variable, and one walk finds the feeds of both. A loop that does is folded by `mut_elim`,
+  where a feed becomes a `__to_<defer>_<n>` tap on the writer's decision record whose `fire` is its
+  path (`Name::defer_tap_field`). A loop that does not has the channels above.
 - **Comprehension over / with a conditional** — *implemented*. A conditional **element**
   (`[a if g(x) else b for x in xs]`) stays a value `Case` in the element's lambda, and lambda
   elimination compiles it as it compiles every per-element conditional:

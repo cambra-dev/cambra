@@ -122,10 +122,10 @@
 //! variable at its entering value, so the write is lost.
 //!
 //! `Feed` and `Define` are recognized the same way and get the same
-//! treatment. `mut_elim`'s `collect_feed_only` walks an unwrapped `with
-//! begin():` block expecting each statement's effect to *be* the `Feed`, and
-//! `WriterWalk` the same on a loop body; a binding sealed around one
-//! plants a `Let` in the effect slot neither sees through. Threading the
+//! treatment. `mut_elim`'s `WriterWalk` walks a loop body, an unwrapped `with
+//! begin():` block's included, expecting each statement's effect to be the
+//! `Feed`; a binding sealed around one plants a `Let` in the effect slot it
+//! does not see through. Threading the
 //! binding past the `ExprStmt` reorders nothing — the feeds keep their
 //! positions on the spine, which is what `channelize`'s outermost-first
 //! collection reads — and it is the shape a programmer writing `tmp = e`
@@ -1227,8 +1227,8 @@ fn atomize_list(elts: Vec<Expr>, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, Vec
 /// A feed-only loop's `Compose` is threaded too, for `crate::ccl::mut_read` (see its arm).
 ///
 /// `Case`, `Feed` and `Define` carry the same contract and get the same treatment: `mut_elim`
-/// requires the effect to be the writing `Case`, and its `collect_feed_only` and `WriterWalk`
-/// require it to be the `Feed`. Threading reorders nothing, because what moves is the hoisted
+/// requires the effect to be the writing `Case`, and its `WriterWalk` requires it to be the
+/// `Feed`. Threading reorders nothing, because what moves is the hoisted
 /// binding and not the statements: the feeds keep their spine positions, which is what
 /// `channelize`'s outermost-first collection reads.
 /// `mut_elim`'s `flatten_spine` leaves a `Feed`/`Define`-headed `ExprStmt`

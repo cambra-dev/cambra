@@ -2535,12 +2535,8 @@ pub(super) struct ParameterBind {
     pub(super) index: usize,
 }
 
-/// `body` with each of `binds` replaced by its position of the tuple `payload` names.
-///
-/// Substituted rather than bound: an arm whose body is a bare feed keeps that shape, which
-/// the feed fan-out over a loop's `match` reads (`channelize`'s
-/// `try_extract_fanout_feed`). The payload's name is minted, so no binder in `body` can
-/// capture it.
+/// `body` with each of `binds` replaced by its position of the tuple `payload` names. The
+/// payload's name is minted, so no binder in `body` can capture it.
 pub(super) fn bind_parameters(
     payload: &Name,
     binds: Vec<ParameterBind>,

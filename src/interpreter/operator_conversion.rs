@@ -5204,8 +5204,8 @@ fn build_induction_store(
     ctx: &mut OpConversionContext,
 ) -> Result<StoreReadInfo, ConversionError> {
     let n_accs = keys.len();
-    // At least one accumulator: an accumulator-free loop routes through
-    // `transform_feed_only_loop` in the phase and never reaches here.
+    // At least one accumulator: `mut_elim` turns an accumulator-free loop into a map over its
+    // source, which never reaches here.
     debug_assert!(
         n_accs >= 1,
         "an induction store has at least one accumulator"
