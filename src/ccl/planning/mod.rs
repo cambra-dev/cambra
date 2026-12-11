@@ -6,7 +6,7 @@
 //!
 //! - [`predicates`] — refinement-predicate compilation (the lambda-elim →
 //!   simplify sub-pipeline run on each predicate).
-//! - [`function_pushdown`] — move a mapped function of the collection value before strength.
+//! - [`function_pushdown`] — aggregate collection values before strength.
 //! - [`groupby`] — the pointful group-by recognizer/rewrite.
 //! - [`iterate`] — the iteration-site materialisation walk
 //!   ([`iterate::insert_iterate_markers`]) and its per-site strategy dispatch.
@@ -184,7 +184,7 @@ pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result
 /// lifted (`src/ccl/design/optimization.md`, "Planning a lifted term").
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) enum PlanningPhase {
-    /// Factor value-only computations out of a strength's mapped body while its collection
+    /// Factor aggregates of collection values out of a strength's mapped body while its collection
     /// still has the point-free form lambda elimination produced.
     FunctionPushdown,
     /// Rewrite every collection-valued value-`Case` into its gated union

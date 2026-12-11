@@ -798,7 +798,7 @@ source composes with its source](#a-generator-over-a-dependent-source-composes-w
 
 ### Function pushdown
 
-After loop recognition, function pushdown moves a computation on each collection value before
+After loop recognition, function pushdown moves a total aggregate of each collection value before
 the strength that pairs it with the enclosing row. Group-by recognition then plans the grouping
 inside the resulting producer. Correlated pairing applies the same rule to a strength it creates.
 If the body factors as `𝑏(𝑥, 𝑣) = ℎ(𝑥, 𝑞(𝑣))`, planning maps
@@ -812,11 +812,10 @@ The broadcast still reads its constant only when a live enclosing row demands it
 ```
 
 `function_pushdown` reads the head of compositions and the arms of eager zips. Every read
-starting with `.1` must factor through a total computation yielding a bounded scalar. The
-pass recognizes product projections, total folds at those scalar types, and comparisons
-and boolean operations on bounded scalar pairs. It keeps each distinct result once. For a
-fixed-width product the results must occupy fewer scalar fields than the original value. A
-whole-value read, a conditional read, or a narrowing in the body keeps the original plan.
+starting with `.1` must directly apply an aggregate with a bounded scalar result and an
+identity on empty input. Each distinct aggregate is computed once. Operations following
+the aggregate stay in the mapped body. A plain field read, a conditional read, or a
+narrowing in the body keeps the original plan.
 Each collection keeps its key binder and function kind. The strength builtin's input and
 result share its quantifier, and each retargeted body node keeps its own. A per-row source
 whose result type depends on the enclosing row keeps its original strength.

@@ -1,12 +1,10 @@
-//! Map a strength's collection values to the parts its row body consumes.
+//! Aggregate collection values before strength when the mapped body only uses their aggregates.
 use crate::ccl::ccl_utils::{apply_primitive, is_builtin};
 use crate::ccl::generalize::{body as quantified_body, regeneralized};
 use crate::ccl::lambda_elim::typed_tuple;
 use crate::ccl::provenance;
 use crate::ccl::subst::is_dependent;
-use crate::ccl::{
-    BaseType, BinOpKind, Builtin, Duplicate, Expr, ProjKey, Type, TypedExprNode as Node,
-};
+use crate::ccl::{BaseType, Builtin, Duplicate, Expr, ProjKey, Type, TypedExprNode as Node};
 
 /// Push eligible value computations through adjacent strength and map steps in each chain.
 pub(super) fn run(expr: &mut Expr) {
@@ -61,56 +59,19 @@ fn bounded_scalar(ty: &Type) -> bool {
     )
 }
 
-/// The number of scalar fields in a fixed-width product. A collection or an unbounded
-/// field has no such width. A tuple of computed reads must shrink a known-width input.
-fn fixed_width(ty: &Type) -> Option<usize> {
-    match ty.peel_refinements() {
-        scalar if bounded_scalar(scalar) => Some(1),
-        Type::Tuple(fields) => fields.iter().map(fixed_width).sum(),
-        Type::Record(fields) => fields.iter().map(|(_, ty)| fixed_width(ty)).sum(),
-        Type::DepTuple(fields) => fields.iter().map(|(_, ty)| fixed_width(ty)).sum(),
-        _ => None,
-    }
+/// A fold moved across strength must be defined for every group, including an empty one.
+fn eligible_aggregate(step: &Expr) -> bool {
+    matches!(&step.node, Node::Builtin(op) if op.as_aggregate().is_some_and(|fold| !fold.is_partial()))
+        && !is_dependent(quantified_body(&step.ty))
+        && step
+            .ty
+            .codomain()
+            .is_some_and(|result| bounded_scalar(&result))
 }
 
-/// Read product fields until a projection or a total computation yields a bounded scalar.
-/// A fold's merge must be total and its result must have an identity on an empty group.
-/// In particular, an extreme over an unbounded product cannot be taken speculatively on
-/// the way to projecting one of its fields.
-fn scalar_read(steps: &[Expr]) -> Option<&[Expr]> {
-    for (i, step) in steps.iter().enumerate() {
-        if is_dependent(quantified_body(&step.ty)) {
-            return None;
-        }
-        let domain = step.ty.domain()?;
-        let result = step.ty.codomain()?;
-        let total = match &step.node {
-            Node::Proj(_) => matches!(
-                domain.peel_refinements(),
-                Type::Tuple(_) | Type::Record(_) | Type::DepTuple(_)
-            ),
-            Node::Builtin(Builtin::BinOp(BinOpKind::Compare(_) | BinOpKind::BoolLogic(_))) => {
-                matches!(domain.peel_refinements(), Type::Tuple(fields) if fields.iter().all(bounded_scalar))
-            }
-            Node::Builtin(op) => {
-                bounded_scalar(&result) && op.as_aggregate().is_some_and(|fold| !fold.is_partial())
-            }
-            _ => false,
-        };
-        if !total {
-            return None;
-        }
-        if bounded_scalar(&result) {
-            return Some(&steps[..=i]);
-        }
-    }
-    None
-}
-
-/// Collect distinct scalar reads from the eager inputs of the body. Several reads become
-/// a tuple on the value side. The residual verifies that these serve every use of the pair.
+/// Distinct aggregates directly applied to the collection value in eager arms of the body.
 #[derive(Default)]
-struct Reads<'a>(Vec<&'a [Expr]>);
+struct Reads<'a>(Vec<&'a Expr>);
 
 impl<'a> Reads<'a> {
     fn collect(&mut self, body: &'a Expr) {
@@ -118,7 +79,8 @@ impl<'a> Reads<'a> {
             Node::Compose(steps) => {
                 if let Some((head, rest)) = steps.split_first() {
                     if matches!(head.node, Node::Proj(ProjKey::Index(1))) {
-                        if let Some(read) = scalar_read(rest)
+                        if let Some(read) = rest.first()
+                            && eligible_aggregate(read)
                             && self.position(read).is_none()
                         {
                             self.0.push(read);
@@ -139,32 +101,19 @@ impl<'a> Reads<'a> {
         }
     }
 
-    fn position(&self, read: &[Expr]) -> Option<usize> {
+    fn position(&self, read: &Expr) -> Option<usize> {
         self.0.iter().position(|other| {
-            other.len() == read.len()
-                && other
-                    .iter()
-                    .zip(read)
-                    .all(|(a, b)| crate::ccl::ty::eq_term_modulo_ty_slots(a, b))
-                && other.last().and_then(|e| e.ty.codomain())
-                    == read.last().and_then(|e| e.ty.codomain())
+            crate::ccl::ty::eq_term_modulo_ty_slots(other, read)
+                && other.ty.codomain() == read.ty.codomain()
         })
     }
 
     fn morphism(&self) -> Option<Expr> {
-        let mut arms = Vec::new();
-        for &read in &self.0 {
-            let ty = yielding(&read.first()?.ty, read.last()?.ty.codomain()?)?;
-            let arm = match read {
-                [only] => only.duplicate(),
-                _ => Expr::compose(read.iter().map(Duplicate::duplicate).collect()).with_ty(ty),
-            };
-            arms.push(arm);
+        let first = *self.0.first()?;
+        if self.0.len() == 1 {
+            return Some(first.duplicate());
         }
-        let first = arms.first()?;
-        if arms.len() == 1 {
-            return arms.pop();
-        }
+        let arms: Vec<_> = self.0.iter().map(|read| read.duplicate()).collect();
         let outputs = arms
             .iter()
             .map(|arm| arm.ty.codomain())
@@ -196,7 +145,9 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
         Node::Compose(steps) => {
             let (head, rest) = steps.split_first()?;
             let (head, tail) = if matches!(head.node, Node::Proj(ProjKey::Index(1))) {
-                let read = scalar_read(rest)?;
+                let (read, tail) = rest
+                    .split_first()
+                    .filter(|(read, _)| eligible_aggregate(read))?;
                 let position = reads.position(read)?;
                 let field_ty = quantified_body(&head.ty);
                 if is_dependent(field_ty) {
@@ -207,7 +158,7 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
                     &head.ty,
                     Type::fun_like(field_ty, field_domain, value.clone()),
                 ));
-                let leaf = read.last()?.ty.codomain()?;
+                let leaf = read.ty.codomain()?;
                 let project = match reads.0.len() {
                     1 => field,
                     _ => Expr::compose(vec![
@@ -216,7 +167,7 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
                     ])
                     .with_ty(regeneralized(&e.ty, Type::fun_like(ty, domain, leaf))),
                 };
-                (project, &rest[read.len()..])
+                (project, tail)
             } else {
                 (residual(head, reads, value)?, rest)
             };
@@ -329,9 +280,6 @@ fn factor(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
     let mut reads = Reads::default();
     reads.collect(body);
     let step = reads.morphism()?;
-    if fixed_width(&step.ty.domain()?).is_some_and(|width| width <= reads.0.len()) {
-        return None;
-    }
     let value = step.ty.codomain()?;
     let body = residual(body, &reads, &value)?;
     let source = match &argument.node {
@@ -376,7 +324,7 @@ fn factor(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
 mod tests {
     use super::*;
     use crate::ccl::FunKind;
-    use crate::ccl::lambda_elim::{id, strength_over};
+    use crate::ccl::lambda_elim::strength_over;
     use crate::ccl::planning::test_helpers::{data_fun_ty, fun_ty, int_ty, tuple_ty};
     use crate::ccl::symbolic::symbolic;
 
@@ -384,29 +332,27 @@ mod tests {
         tuple_ty(vec![int_ty(), int_ty()])
     }
 
-    /// Each row supplies a different collection of pairs. Only the first field of each
-    /// value and the scalar part of the enclosing row reach the strength.
+    /// Each enclosing row supplies its own groups. The group sum moves across strength,
+    /// and projection pruning then narrows the enclosing row to its first field.
     #[test]
-    fn both_sides_of_a_per_row_strength_project_before_pairing() {
-        let collection = data_fun_ty(Type::UIntRange(3), pair_ty());
-        let outer = tuple_ty(vec![int_ty(), collection.clone()]);
-        let row = tuple_ty(vec![outer.clone(), pair_ty()]);
-        let project =
-            |index, domain, result| Expr::proj_index(index).with_ty(fun_ty(domain, result));
-        let source = project(1, outer.clone(), collection);
+    fn sums_move_before_a_per_row_strength_and_its_outer_projection() {
+        let group = data_fun_ty(Type::UIntRange(2), int_ty());
+        let groups = data_fun_ty(Type::UIntRange(3), group.clone());
+        let outer = tuple_ty(vec![int_ty(), groups.clone()]);
+        let row = tuple_ty(vec![outer.clone(), group.clone()]);
+        let source = Expr::proj_index(1).with_ty(fun_ty(outer.clone(), groups));
         let strength = strength_over(source, &FunKind::Compute);
-        let path = |first, domain: Type| {
-            Expr::compose(vec![
-                project(first, row.clone(), domain.clone()),
-                project(0, domain, int_ty()),
-            ])
-            .with_ty(fun_ty(row.clone(), int_ty()))
-        };
-        let body = crate::ccl::lambda_elim::zip_pair(
-            path(1, pair_ty()),
-            path(0, outer.clone()),
-            &FunKind::Compute,
-        );
+        let sum = Expr::compose(vec![
+            Expr::proj_index(1).with_ty(fun_ty(row.clone(), group.clone())),
+            Expr::builtin(Builtin::Sum).with_ty(fun_ty(group, int_ty())),
+        ])
+        .with_ty(fun_ty(row.clone(), int_ty()));
+        let field = Expr::compose(vec![
+            Expr::proj_index(0).with_ty(fun_ty(row.clone(), outer.clone())),
+            Expr::proj_index(0).with_ty(fun_ty(outer.clone(), int_ty())),
+        ])
+        .with_ty(fun_ty(row, int_ty()));
+        let body = crate::ccl::lambda_elim::zip_pair(sum, field, &FunKind::Compute);
         let mapped = data_fun_ty(Type::UIntRange(3), pair_ty());
         let map = apply_primitive(
             body,
@@ -417,7 +363,7 @@ mod tests {
         run(&mut term);
         assert_eq!(
             symbolic(&term),
-            "(.1 ≫ .0 ▷ map) ▷ strength_over ≫ (.1, .0 ≫ .0) ▷ zip ▷ map"
+            "(.1 ≫ sum ▷ map) ▷ strength_over ≫ (.1, .0 ≫ .0) ▷ zip ▷ map"
         );
         super::super::projection_pruning::run(&mut term);
         super::super::FragmentChecker::default()
@@ -425,12 +371,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             symbolic(&term),
-            "(.1 ≫ .0 ▷ map, .0) ▷ strength_over ≫ (.1, .0) ▷ zip ▷ map"
+            "(.1 ≫ sum ▷ map, .0) ▷ strength_over ≫ (.1, .0) ▷ zip ▷ map"
         );
     }
 
     #[test]
-    fn correlated_pairing_pushes_a_read_of_one_key_field() {
+    fn correlated_pairing_keeps_a_plain_key_projection_after_strength() {
         let field = Type::UIntRange(2);
         let key = tuple_ty(vec![field.clone(), field.clone()]);
         let row = tuple_ty(vec![int_ty(), key.clone()]);
@@ -448,43 +394,36 @@ mod tests {
         ctx.checker.check(&term).unwrap();
         assert_eq!(
             symbolic(&term),
-            "(iterate ≫ .0) ▷ const ▷ strength_over ≫ (.0, .1) ▷ zip ▷ map"
+            "iterate ▷ const ▷ strength_over ≫ (.0, .1 ≫ .0) ▷ zip ▷ map"
         );
     }
 
     #[test]
-    fn computing_both_value_fields_keeps_a_two_field_product() {
-        let collection = data_fun_ty(Type::UIntRange(3), pair_ty());
-        let row = tuple_ty(vec![collection.clone(), pair_ty()]);
-        let field = |i| {
-            Expr::compose(vec![
-                Expr::proj_index(1).with_ty(fun_ty(row.clone(), pair_ty())),
-                Expr::proj_index(i).with_ty(fun_ty(pair_ty(), int_ty())),
-            ])
-            .with_ty(fun_ty(row.clone(), int_ty()))
-        };
-        let body = crate::ccl::lambda_elim::zip_pair(field(1), field(0), &FunKind::Compute);
-        let source = id().with_ty(fun_ty(collection.clone(), collection.clone()));
-        let strength = strength_over(source, &FunKind::Compute);
-        let map = apply_primitive(
-            body,
-            Builtin::Map,
-            fun_ty(strength.ty.codomain().unwrap(), collection),
-        );
-        assert!(factor(&strength, &map).is_none());
+    fn ordinary_scalar_functions_stay_after_strength() {
+        use crate::ccl::{BinOpKind, CompareKind, LogicKind};
+
+        let boolean = Type::Base(BaseType::Bool);
+        let equals = Builtin::BinOp(BinOpKind::Compare(CompareKind::Equals));
+        let and = Builtin::BinOp(BinOpKind::BoolLogic(LogicKind::And));
+        for step in [
+            Expr::proj_index(0).with_ty(fun_ty(pair_ty(), int_ty())),
+            Expr::builtin(equals).with_ty(fun_ty(pair_ty(), boolean.clone())),
+            Expr::builtin(and).with_ty(fun_ty(tuple_ty(vec![boolean.clone(); 2]), boolean)),
+        ] {
+            assert!(!eligible_aggregate(&step));
+        }
     }
 
     #[test]
-    fn a_partial_fold_and_a_partial_intermediate_stay_on_the_demanded_rows() {
+    fn partial_and_unbounded_folds_stay_on_the_demanded_rows() {
         let sole =
             Expr::builtin(Builtin::Sole).with_ty(fun_ty(data_fun_ty(int_ty(), int_ty()), int_ty()));
-        assert!(scalar_read(&[sole]).is_none());
+        assert!(!eligible_aggregate(&sole));
 
         // The lexicographic minimum of this product has no identity on an empty group.
         let pair = Type::Tuple(vec![int_ty(), Type::Base(BaseType::String)]);
-        let min = Expr::builtin(Builtin::Min)
-            .with_ty(fun_ty(data_fun_ty(int_ty(), pair.clone()), pair.clone()));
-        let first = Expr::proj_index(0).with_ty(fun_ty(pair, int_ty()));
-        assert!(scalar_read(&[min, first]).is_none());
+        let min =
+            Expr::builtin(Builtin::Min).with_ty(fun_ty(data_fun_ty(int_ty(), pair.clone()), pair));
+        assert!(!eligible_aggregate(&min));
     }
 }
