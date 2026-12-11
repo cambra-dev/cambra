@@ -48,10 +48,18 @@ refinements, and other solver behavior are outside this schematic account.
 
 When both sides are variables at the same level, the left-variable arm takes precedence. For
 `v <: w`, it records `w` as an upper bound of `v`, then checks `v`'s existing lower bounds against
-`w`. It does not immediately add the reciprocal type-bound edge to `w`. Later traversal of the
-bounds graph during type compaction (`compact_type`) recovers transitive bounds. This same-level
-case is not a rule for every variable pair: different levels may select another branch or require
-extrusion and retry (`constrain_go` in `src/ccl/infer/solver/constrain.rs`).
+`w`. It also records `v` in `w`'s incoming variable adjacency, distinct from `w`'s content bounds.
+The source has already delivered the content to the receiver. A rendering reads the adjacency to
+name parameters; compaction follows it for a recursive-type check. The graph stores variables,
+not bounding types, and has no substitution. An expansion memo cannot answer a read under an
+active adjacency cycle that was absent from the earlier expansion.
+
+An edge under a substitution states a fact about an instance of `w`, so it stays on `v` alone.
+Across levels, the deeper variable alone holds the content edge. A positive proxy carries
+adjacency at its own level to the corresponding source proxies, without adding content bounds.
+Lowering a receiving variable below an adjacent source drops that adjacency entry.
+Different levels may also require extrusion before recording the edge
+(`constrain_go` in `src/ccl/infer/solver/constrain.rs`).
 
 Constraint-order independence is an intended property: applying the same constraint set in
 different orders should either coalesce to equivalent variable types or reject in every order. The
@@ -130,6 +138,19 @@ it does not control that level increment (`in_let_rhs` in `infer/context.rs`, `i
   polarity-appropriate bound (`infer/solver/constrain.rs`). The level it compares counts each
   function type's funkind and capability variables (`type_level`), and each of those above
   the shallower level gets a proxy too.
+- Every sort crosses levels by one rule (`proxy_of`, the `Proxied` trait). A proxy is a fresh
+  variable at the shallower level, related to its original by an edge in each direction asked
+  for: a positive proxy (`original <: proxy`) holds what flows into the original, a negative one
+  (`proxy <: original`) what the original demands, an invariant position both. A sort says how
+  its proxy is minted and what crossing the edge gives it: a type variable's proxy copies the
+  bounds on that side, a funkind variable's the knowledge on that side, and a capability
+  variable's takes what the edge pushes. One proxy stands for an original at a level in a
+  direction while the scope that minted it is live, and a proxy for one direction is given the
+  others it is asked for rather than another being minted (`solver/proxies.rs`). During emission a
+  scope at a level is a `let`'s right-hand side, which closes when its variables are generalized
+  at the binding; a later scope at that level is another, and a proxy minted inside a closed one
+  stands in nowhere else. After emission every walk of the graph is a scope of its own, so a
+  proxy one specialization's pin related carries nothing into another's.
 
 For a schematic `let id = λ x → x`, if `x` has type `α` above the binding cutoff, separate uses
 receive independent copies such as `β ⇒ β` and `γ ⇒ γ`. See
@@ -813,8 +834,8 @@ also returns unknown. Either case limits reuse to the same whole substitution.
 Closing rewrites references to enclosing binders in refinements and held terms
 (`RefinementScope::close` and `close_held`). When `consulted_below` finds that a substitution
 leaves every read unchanged, the key represents each unread enclosing binder as an unnamed
-crossing. This preserves the distances to the binders the walk reads. Display compaction also
-follows bounds held by partner variables, so it keeps the whole substitution and all binder names.
+crossing. This preserves the distances to the binders the walk reads. The read summary includes
+incoming adjacency when compaction follows it.
 
 The stamp pass shares one walk state (`FixedGraph`, entered through `reading_fixed_graph` in
 `infer/solver/compact.rs`) across ordinary compactions of the fixed graph.
@@ -1120,10 +1141,11 @@ above the binding's cutoff (`FreshenCache`). Every handle goes through one rule 
 
 An ordering requirement is the exception to the order of step 3: it is built from its copied
 positions, source and capabilities, so it records itself once built. A cycle back to it from those
-parts would copy it twice. In debug builds, `FreshenCache::record_copy` asserts that one freshening
-records one copy per original. Two copies of one original would leave one of them out of the map,
-and `rename_instance_binders`, which renames what the map holds, would leave that copy naming the
-definition's binders.
+parts would copy it twice, so a capability naming it while it is built is recorded on its copy once
+it is registered (`FreshenCache::waiting`). In debug builds, `FreshenCache::record_copy` asserts
+that one freshening records one copy per original. Two copies of one original would leave one of
+them out of the map, and `rename_instance_binders`, which renames what the map holds, would leave
+that copy naming the definition's binders.
 
 A solver variable, an inference, barrier, funkind or capability variable, stands above the cutoff
 where its level is above it. A handle with no level is copied wherever freshening reaches it: an
@@ -1135,13 +1157,36 @@ variable's copy is minted and registered by one function for every sort, and car
 records (`copy_var`, [One solver variable](#one-solver-variable)). An ordering requirement's copy
 and an obligation's are their own (`copy_ordering`, `copy_obligation`). Each carries what is
 recorded on the original, copied through the same rule. A capability set a type or a node states is
-copied through the rule too (`freshen_capabilities`): its variables, and a known set's requirements
-and raised types, as a copied variable's own capabilities are. Written clauses hold nothing of a run
-and are kept.
+copied through the rule too (`transport_capabilities`, below): its variables, and a known set's
+requirements and raised types, as a copied variable's own capabilities are. Written clauses hold
+nothing of a run and are kept.
 
 `freshen_level` returns a type unchanged when nothing it holds is above the cutoff, so it reads the
 same state the rule copies: a function's kind and capabilities, a known set's contents, where an
 ordering requirement counts as above every cutoff.
+
+Freshening and extrusion walk a type, a term and a substitution by one structural walk
+(`transport` in `solver/transport.rs`). The walk fixes which positions each constructor has and
+the side each position stands on: a domain flips the side, a data domain, a history's function and
+a sum's candidates stand on both sides, and a nominal argument stands where its variance puts it.
+A mode (`Transport`) decides what stands for each variable, name and held term. Freshening
+(`Copying`) copies each handle above the cutoff by the rule above, renames the binders its
+definition binds, and reads no side. Extrusion (`Extruding`) relates each variable deeper than its
+target to its proxy there on the position's side (`proxy_of`) and keeps every name, since a proxy
+is its original read at a shallower level. Freshening copies the held terms' solver state for each
+use. Extrusion checks the bound's level and keeps the same predicate and projection expressions.
+Their expression types describe values in their original scope. Both modes walk a known capability
+set's raised types and requirements. The walk carries a capability set the same way in both modes
+(`transport_capabilities`): a raised type at the set's side, since `Raise` is covariant, and a trait
+requirement's types on both sides. A mode decides only what stands for a capability variable, for
+an ordering requirement, which it copies or keeps whole, and for a raised exception at its new
+type. A held term's capabilities stand on the positive side: they are what evaluating the term
+does. A mode's parts that hold types, a polymorphic annotation, a family and a parameter's bound,
+are walked by the same mode, so one copy treats every part it reaches alike.
+
+Extrusion keeps a bound's substitutions as the original's bound holds them. A discharged term or
+type in one can name a variable deeper than the proxy holding the bound. Freshening copies those
+payloads (`transport_subst`).
 
 ### 3.1 Let-Polymorphism is Freshening (Instantiation)
 
@@ -1295,12 +1340,14 @@ the coalesce walk asks whether the name resolves to a specialization frame (`loo
 
 A `let` that `scoped_let` does not generalize is bound at its type as seen from the binding's level
 (`lower_levels` in `infer/solver/constrain.rs`): every variable the type reaches moves down to that
-level, transitively through bounds and kinds, and a declared feed's channel name is at that level
-too. The right-hand side is emitted one level up, where a generalized sibling's is, so without the
-move the sibling's scheme would quantify the binding's variables and each of the sibling's uses
-would get a disconnected copy: beside `out: Feed(_)`, every call of `def put(x): out << x` would
-feed a channel of its own. Bound at its own level, the binding is one type every use shares, the
-sibling's included, and a type parameter reaching it escapes
+level, transitively through bounds, kinds and capability edges, and a declared feed's channel name
+is at that level too. A capability variable moves with each deeper variable an edge stored on it
+reaches and with the types its capabilities name (`lower_capability_levels`), so an edge stored on
+a variable still names nothing deeper than it. The right-hand side is emitted one level up, where a
+generalized sibling's is, so without the move the sibling's scheme would quantify the binding's
+variables and each of the sibling's uses would get a disconnected copy: beside `out: Feed(_)`, every
+call of `def put(x): out << x` would feed a channel of its own. Bound at its own level, the binding
+is one type every use shares, the sibling's included, and a type parameter reaching it escapes
 ([type-parameters.md, "Levels"](type-parameters.md#levels)).
 
 #### Checking a definition alone
@@ -1474,8 +1521,8 @@ compaction keeps it ([Tuple width](#tuple-width)), so a closed tuple and an open
 same positions do not share a clone.
 
 A barrier variable keys as its resolution in both reads: its lower bounds, each read at positive
-polarity, with the refinements at their covariant positions dropped (`KeyView`'s
-`drop_covariant_refinements` in `solver/spec_key.rs`). It is not an undetermined position. It stands
+polarity. `KeyView::hide_opaque` in `solver/spec_key.rs` removes covariant refinements that read
+the barrier's opaque binders. The barrier stands
 in every instantiation of an opaque-binding function's type, so two uses of one generic definition
 applied to functions whose barrier variables resolve to `Int` and `Bool` key apart
 (`uses_differing_only_in_a_barrier_variable_resolution_specialize_apart` in
@@ -1736,7 +1783,7 @@ when equal, so two equal filters written in two places keep their own terms.
 
 #### One known exception, scoped and unfixed: generic instantiation
 
-`freshen_refinement_predicate` in `infer/solver/scheme.rs` clones the predicate, freshens its
+`transport_refinement` in `infer/solver/transport.rs` clones the predicate, freshens its
 type slots, and installs an unconditional new `Rc`. It does not use a `PredMemo`.
 Occurrences that shared an allocation before instantiation can therefore emerge as separate
 allocations, including inside one specialization clone.
@@ -1837,15 +1884,12 @@ upper bounds. A function that records takes `&mut Solver`, and so does one that 
 a capability variable, which can record as it reads: a suspension, a funkind variable's binder ids.
 A read that records nothing takes `&Solver`.
 
-Every write to state a cached answer reads goes through an accessor that moves that state's count of
-facts: a solver variable's `Solver::var_state_mut`, through its sort's `Recorded::note_write`,
-`Solver::pin_classes_mut` for the classes kind edges form, `Solver::funkind_names_mut` for the
-binder names a funkind variable settles on, and `Solver::capability_run_mut` for the run's own
-record of capabilities (`state::Revisions`). No write is counted by a line of its own beside it. A
-cached answer records the revision of each kind of state it reads. The solver reuses the answer
-while those revisions hold. A funkind variable's resolution is a read of its pin class and is not
-cached. Its component reads only funkind state (`Solver::funkind_revision`). Its binder positions
-and a component's names also read the binder names (`Solver::funkind_names_revision`). Capability
+Every write to state a cached answer reads goes through an accessor that moves that state's count
+of facts: a solver variable's `Solver::var_state_mut`, through its sort's `Recorded::note_write`,
+`Solver::capability_run_mut` for the run's own record of capabilities (`state::Revisions`). No
+write is counted by a line of its own beside it. A cached answer records the revision of each kind of
+state it reads. The solver reuses the answer while those revisions hold. A funkind variable's
+resolution reads its pin class directly. Capability
 resolution reads capability state and funkind state because an edge's filter can depend on a kind
 being data. It reads inference state because bounds and catches compare exception and position
 types. It reads each ordering requirement's proof state because a bound admits a satisfied
@@ -1969,6 +2013,15 @@ mints the copy at the target's level for the original's, in the copy of the orig
 registers it, and then carries what the run recorded on the original (`Copied`). Registration comes
 before any of the original's state is freshened, so a cycle back to the original finds the copy;
 no sort orders the two itself.
+
+A copy carries what its original stores, freshened, and records nothing on a variable that stays: an
+inference variable's bounds, a funkind variable's edges, and a capability variable's edges, the
+variables pushing into it and what they pushed. An edge to a variable that stays is carried on the
+copy alone, so that variable does not receive what the copy holds when it is made, only what reaches
+the copy afterwards. What reached that variable from the original was extruded at its level: each
+deeper variable stands there as its proxy, and every copy carries its edge to that proxy, so what
+reaches a copy's variable reaches the proxy. A type flowing into a shallower variable is extruded,
+and so is a capability ([Capabilities cross levels by push](#capabilities-cross-levels-by-push)).
 
 An inference variable's funkind variable is part of its handle, so the copy of the variable is
 minted over a copy of the funkind variable (`mint_copy`). Recording on the funkind variable's copy
@@ -2641,11 +2694,10 @@ Refinement sets are reattached through `Type::refined`. An empty set yields the 
 type. No physical predicate order becomes part of that type's equality.
 
 The solver has no occurs check, but materialization rejects retained recursive-variable definitions
-with `RecursiveType`. Self-application alone does not establish that condition: one-way application
-constraints can infer an unapplied self-applicator with unresolved positions.
-`test_self_application_types` checks its function-shaped domain;
-`self_application_rejected_without_panic` checks misuse against
-a non-function. Those cases do not prove that every emission path avoids cyclic bounds.
+with `RecursiveType`. A self-applicator `\x -> x(x)` is one: its parameter's type `𝑇` flows into
+its own domain, `𝑇 <: 𝑇 ⇒ 𝑅`, so it is refused whether or not anything calls it
+(`test_self_application_is_refused`). `self_application_rejected_without_panic` checks that
+applying one to a non-function fails cleanly.
 
 ---
 
@@ -3277,7 +3329,7 @@ inner domain refers to `k`: the inner binder is not in scope in its own domain.
 The same outer reference inside the inner codomain would have index 1.
 
 Freshening preserves these indices and function names while copying eligible inference variables.
-`freshen_refinement_predicate` freshens predicate type slots without renaming its term structure.
+`transport_refinement` freshens predicate type slots without renaming its term structure.
 Captured outer names remain names and continue to reference the definition's environment.
 This does not guarantee predicate allocation sharing; the
 [generic-instantiation exception](#one-known-exception-scoped-and-unfixed-generic-instantiation)
@@ -3339,12 +3391,11 @@ likewise reconstructs from the tree it receives, not from a pre-transformation h
 
 #### A lambda's codomain drops the body's opaque binders
 
-A lambda whose body binds an opaque variable reports as its codomain the body's type with every
-refinement at a positive position dropped. An opaque binder the body introduced stands for one value
-per call, so a refinement naming it would relate the results of `f(1)` and `f(2)` through one `r`.
-The dropped type is a supertype of the body's, so every result the function produces inhabits the
-codomain. The drop covers every refinement at a positive position, including one that names no
-opaque binder.
+Each call gives a body's opaque binders fresh values. A function's inferred result type drops a
+positive refinement when its predicate reads one of those binders. Other refinements survive. For
+example, a function that reads and writes a borrowed place and then returns an immutable argument
+preserves that argument's refinements. A predicate equating the result to the private read would
+give callers a name for a value local to one call.
 
 A refinement at a negative position, such as the domain of a returned function, is kept: dropping
 it widens what the codomain accepts, so the codomain would not be a supertype of the body's type. A
@@ -3358,8 +3409,13 @@ that names no such binder (`return_opaque_annotated_function_from_unannotated_fu
 
 `opaque_output::run` runs before inference and rewrites such a lambda to
 `λ 𝑥 → let __output : 𝐻 = body in __output`, where `𝐻` is a `Type::BarrierHole` naming the
-opaque binders the body binds. Normalization replaces it with a barrier variable: an inference
-variable at the annotation's level that stands in the annotation's telescope with those binders
+opaque binders the body binds. A copy of the body renames the barrier's list with its binding sites.
+When the body returns an ordinary inference variable whose telescope contains none of those names,
+annotation completion keeps that variable. Every bound on it must close in its telescope. A `let`
+whose binder lies outside the variable's scope can return the variable directly when it already
+denotes a value. An argument returned unchanged therefore keeps its type before the first call.
+Otherwise normalization replaces the hole with a barrier variable. This variable has the
+annotation's level and stands in the annotation's telescope with those binders
 entered (`InferVar::barrier`, `InferVar::opaque`). Its bounds are closed against that telescope
 when recorded, as any variable's are, so its lower bounds name the opaque binders and nothing out
 of scope. A substitution acting on a binder in its telescope suspends on it, as on any variable.
@@ -3368,13 +3424,15 @@ Inference records each edge into a barrier variable from a type other than an or
 variable as a lower bound and each such edge out of it as an upper bound, and closes neither
 against the other. An edge between a barrier variable and an ordinary inference variable is
 recorded on the ordinary one, which closes it against its own bounds. A barrier variable resolves to
-the join of its lower bounds with the refinements at positive positions dropped
+the join of its lower bounds with opaque-dependent positive refinements removed
 (`CompactType::resolve_barrier_refinements` in `solver/compact.rs`). Its proxy in an extrusion is a
 barrier variable over the same opaque binders, and its copy in a freshening is one over the copies
 of its opaque binders.
 
 `solver::barrier::solve_barrier_vars` checks each barrier variable against its resolution. It
-reports the escape above, or checks each upper bound against the resolution. A failed check is
+reports the escape above, or checks each upper bound against the resolution. The deferred check
+can use facts in the resolution itself. For example, a result equal to 3 meets the demand for a
+positive integer. It assumes nothing about free names at the checking site. A failed check is
 blamed on the node that recorded the bound and raises the error that bound's edge raises when it
 fails as it is drawn: an annotation's edge raises `InferError::AnnotationMismatch`, and an edge drawn
 with a label raises the constraint error under that label. The edge's caller gives each upper bound
@@ -4195,23 +4253,11 @@ function is incompatible there. Relations between funkind variables propagate re
 
 #### Kind edges form pin classes
 
-A kind edge equates the pins of its two ends. The kind lattice is flat, so an edge fixes both ends
-to one point, whichever side it was recorded on and under whatever substitution. The run holds the
-funkind variables its edges relate as union-find classes (`PinClasses`, on the `Solver`). A class's
-root holds the join of its members' points: each member's construction stamp, a data stamp since,
-and each concrete or lowering-minted kind an edge relates a member to. `FunKindVar::resolved_in`
-reads the root.
-
-Only the pin is a class. A binder's range is directional: `var_binder_kind` joins the ranges that
-arrived below a kind, so two sources that feed one kind keep their ranges apart
-(`a_source_shared_between_two_joins_keeps_the_joins_apart`). A binder's position is read through
-each edge's substitution. Both stay on the edges. A copy is in no class with its original, since a
-pin the definition acquires later must not reach the instantiation.
-
-An edge to a funkind variable a freshening leaves in place is recorded on both ends
-([Funkind variables are copied by level](#funkind-variables-are-copied-by-level)), so each use's
-copy joins the kept variable's class. Classes join smaller into larger, so a member is at most
-`log₂ 𝑛` steps from the root of a class of `𝑛` members, however many uses' copies it holds.
+A kind edge equates the pins of its two ends. The kind lattice is flat, so either direction and
+any substitution fixes both ends to one point. `KindClasses` holds the joined pin at the root of
+each class. A separate union-find shares witness positions among related kinds and their copies.
+A copy's pin is independent of its original, so the definition's later pins do not reach that use.
+A binder's range remains directional and is read from the bounds that supply it.
 
 #### A consumer's binders are a scope, not a name
 
@@ -4401,14 +4447,42 @@ the freshening's cutoff and leaves one at or below it in place, as freshening tr
 variable.
 `lower_levels` lowers a function type's funkind variable to the binding's level, including when
 its domain and codomain contain no variable above that level. Extrusion gives a funkind variable
-above the destination level a proxy there instead (`extrude_kind`). The proxy is related to the
-original as the extrusion's polarity relates a type variable's proxy, and in both directions at an
-invariant position. The proxy binds the original's binders, which makes the original its binders
-owner (`FunKindVar::proxy`): the function type's parts name them, and so do the telescopes of the
-variables in those parts. A copy of the proxy binds the binders of its binders owner's copy, or of
-the binders owner itself where the freshening leaves it in place (`Copied::copy_fixed` for
-`FunKind`). The binders owner is the copy's fixed-field dependency, minted before it
-([One solver variable](#one-solver-variable)).
+above the destination level a proxy there instead (`proxy_of`), and a type variable's proxy
+stands over its original's kind's proxy. The proxy is related to the original as the extrusion's
+polarity relates a type variable's proxy, and in both directions at an invariant position. The
+proxy binds the original's binders (`FunKindVar::proxy`), as a type variable's proxy keeps its
+original's telescope: binder names belong to the function, and a proxy changes only the level it
+is read at. The function type's parts name them, and so do the telescopes of the variables in
+those parts, so nothing an extrusion carries is renamed, and content reaching the original back
+from the proxy is already in the original's names. A binder reference is a name rather than a
+stored variable, so the shared names hold the level invariant. A proxied type variable is placed
+under the proxies of the kinds its original is placed under. A copy of the proxy binds the binders
+of the copy of the original (`Copied::copy_fixed` for `FunKind`). A fixed-field dependency is
+minted before its owner but installs its records only after the owner has registered. Type-variable
+records are installed by a worklist at the outermost copy. A kind's witness names are installed
+before the types that read them.
+
+An edge between funkind variables within one level is recorded on both ends. A kind names nothing
+deeper than itself, so an edge between kinds at two levels is recorded on the deeper one alone, as
+a type variable's bound to a shallower variable is, and the shallower kind relates to the deeper
+one's proxy at its own level instead (`FunKindVar::record_under`, `proxy_of`). A proxy's link to its
+original is such an edge. The proxy starts with what the original knows on the link's side: its
+lowers for a positive proxy and concrete uppers for a negative one. The receiver records each
+incoming route and how many bounds it has read. A new bound or a move to a shallower level delivers
+the remaining bounds to its proxy in its own binder frame. Other kinds read those ranges through
+the substitutions on their edges to the proxy. Lowering delivers after the walk settles the
+levels, since a source can move with its receiver. Copying delivers once the copy installs its
+type-variable bounds and renames its binders. A kind's range can mention a copied type variable,
+and extrusion reads that variable's bounds when it makes the range available to the receiver.
+
+Kinds an edge relates are one kind, so what they resolve to and which binder each position is are
+facts of a class, held by the solver (`KindClasses`), and not walked for. A pin class, over kind
+edges, joins its members' points (`FunKindVar::resolved_in`). A name class, over kind edges and copies, holds each minted binder's
+position and the members (`FunKindVar::binder_position`, `same_component`, `component_binder_ids`).
+Each witness identity has one position throughout a name class. Insertions and class merges
+assert that repeated names agree at that position.
+A copy shares which binder each position is with its original, and not what the kind resolves to, so
+a copy joins its original's name class and not its pin class (`FunKindVar::copied_from`).
 
 A funkind variable also stands in a telescope, given when it is minted: a type variable's own
 funkind variable in the variable's telescope, and a demand's or an annotation's in the walk's scope
@@ -4418,9 +4492,9 @@ original would (`FreshenCache::copied_telescope`), so an instantiation renames t
 binders in funkind telescopes as in type variables'.
 
 A copy carries the data stamp and both bound lists, with fresh binder IDs.
-An edge to a neighboring funkind variable left in place is recorded on both ends: the neighbor
-gains the copy beside the original, through the edge it already had to the original
-(`copy_var`). So a closure's scheme instantiated inside a definition relates its copies
+The edges shallower kinds drew to the original, held on it, are recorded from each such kind, its
+copy or itself where it stays, to the copy, and `FunKindVar::record_under` places each where the
+two stand (`copy_var`). So a closure's scheme instantiated inside a definition relates its copies
 to the funkind variables the definition owns, the bound `_ |=> 𝑉` on an associated type among
 them, and a specialization of the definition copies both sides with the correspondence between
 them. A copied bound's substitution names the copies too: `freshen_subst_payloads` freshens each
@@ -4455,19 +4529,6 @@ Freshening preserves an obligation's operand separately from the watches propaga
 `TraitObligation::copy_watch` copies each watch and its frame, and registers the copy as an operand
 only if the original variable was that operand. Redelivery reads the copied operand's bounds in
 its own frame.
-
-A kind-component walk tracks visited kind identities in a hash set while retaining discovery order
-in its result. Each related kind is tested once per edge rather than against every kind already
-reached. The component is cached at the current funkind revision through weak references. Its binder
-names are cached separately at the binder-name revision, so a new binder is visible without changing
-a kind edge. A content query that already finds a mapped term name, or whose content reads no
-witness, need not enumerate those binder names.
-
-Witness-position lookups cache the position of each reachable binder, including binders on
-concrete sum bounds and on originals a kind was copied from. Collection preserves the lookup's
-existing depth-first precedence and visits each kind identity once. Both the funkind and
-binder-name revisions invalidate the cache, including negative lookups. A freshened kind
-starts without its original's cache.
 
 ### Implementation limits
 
@@ -5770,26 +5831,21 @@ the copies one use makes agree without a table relating them.
 ### Polymorphism and materialization
 
 **Levels.** A capability variable is minted at the emission level. `type_level` counts it as it
-counts every solver variable, including those in known capability payloads, so a definition whose
-type holds a capability variable above the binding level generalizes (`should_generalize`), as one
-holding a type variable there does. A type becoming a bound of a variable at a shallower level
-gives each capability variable above that level a proxy there (`extrude_capabilities`). At a
-positive position the original flows into the proxy, at a negative one the proxy flows into the
-original, and at an invariant one both. A negative proxy of
-an open input is an open input (`CapabilityVar::open_input`): what each use supplies to the
-original, it supplies to the proxy. A monomorphic binding lowers its capability variables with its
-other variables (`lower_levels`). An edge is recorded on both of its variables
-(`CapabilityVar::flows_from`, `CapabilityVar::outgoing`). Instantiation copies a capability variable
-above the scheme's cutoff with its capabilities, its upper bounds, the edges into it, and its edges
-into variables the copy leaves in place (`copy_var`), so two uses of one polymorphic function
-collect their capabilities apart, and a proxy below the cutoff collects both. `freshen_level` counts
-a function type's capability variable, so a type whose only quantified part is its capabilities is
-copied rather than shared. The bound and copy levels read the same walk of the solver state a type
-holds ([Solver state a value holds](#solver-state-a-value-holds)): a bound's level leaves out the
-type slots of the terms a type holds, channel levels and ordering requirements, and a copy's level
-counts them, since each use copies them (`levels::bound_level`, `levels::copy_level`). A raised
-type extrudes with the polarity of its position. A requirement's arguments, an exclusion's types
-and a catch's types are invariant.
+counts every solver variable, including those in known capability payloads, so a definition whose type holds a capability variable above the
+binding level generalizes (`should_generalize`), as one holding a type variable there does. A type
+becoming a bound of a variable at a shallower level gives each capability variable above that level
+a proxy there (`proxy_of`). A positive proxy holds what flows into the original, a
+negative one flows into the original, and an invariant position does both. A negative proxy of an
+open input is an open input (`CapabilityVar::open_input`): what each use supplies to the original,
+it supplies to the proxy. A monomorphic binding lowers its capability variables with its other
+variables (`lower_levels`). Instantiation copies a capability variable above the scheme's cutoff
+with its capabilities, its upper bounds and the edges it stores (`copy_var`), so two uses of one
+polymorphic function collect their capabilities apart, and a proxy below the cutoff collects both.
+`freshen_level` counts a function type's capability variable, so a type whose only quantified part
+is its capabilities is copied rather than shared. The bound and copy levels read the same held-state inventory. Bound
+levels exclude held term annotations and run-global proofs, while copy levels include them.
+Raised types extrude with their polarity; requirement arguments, exclusions and catch types are
+invariant.
 
 **A clone takes its use's capabilities.** A clone's capability variables are its use's copies, and
 uses whose functions resolve to different capabilities get separate clones ([Capabilities on every
@@ -5813,6 +5869,60 @@ relates them, and is printed: its requirements as a parameter `R <: Context` and
 inputs alone is dropped, as a type variable at one polarity is. The variables standing together at
 one input are printed as one: `def twice(f, x): f(f(x))` calls `f` twice, and each call's variable
 stands for what `f` does.
+
+#### Capabilities cross levels by push
+
+A negative capability proxy is an input of its original. It inherits the input declaration and
+reads later changes to that declaration. Its own incoming capabilities determine whether the
+input remains open. A freshening carries the relation only when it copies both variables.
+
+
+A capability edge is stored as an inference variable's bound is (`relate`), and a variable names no
+variable deeper than itself. An edge into a variable at the source's level or a shallower one is
+stored on the source (`out`), and what the source holds is pushed along it as it arrives
+(`push_into`), as type closure pushes a lower bound to the variable's upper bounds. An edge from a
+shallower variable into a deeper one is stored on the deeper one (`incoming`), which reads the
+shallower one where it is resolved. Such an edge composes with each edge out of the deeper variable,
+so what arrives at the shallower one later reaches each variable downstream.
+
+What crosses into a variable shallower than the one it leaves is extruded at the shallower level
+(`Pushed::across`), as a type flowing into a shallower variable is: each type a capability names
+stands there as its proxy, and an exception keeps its site and instance (`Extruding`). A guard keeps
+the steps it names, as a guarded bound keeps its guard (`extrude_guarded`). An open-input or hole
+marker keeps its variable. Each of these names the step or the variable whose state a check reads.
+
+What is pushed only grows: each step makes its decision as it is crossed, and what crosses forgets
+the path it took (`Pushed`). A decision waiting on a fact still open rides along instead, as the
+step making it, in the entry's guard, and is made where the capability is read (`Step::waits`): an
+edge waiting on a kind not yet settled, an exception whose type a bound, a `try` or a stated clause
+decides, a requirement whose answer is open, and every step leaving a hole, whose bounds its
+definition sets when its body closes. An exception's current resolved type can change as a use
+adds bounds, so a filter deciding it is deferred. A guard on an individual capability is a
+conjunction of tests (`Guard::Tests`). A top or clause parameter can also have items subtracted
+from it. Once a step on one is deferred, subsequent steps that subtract or read the result of a
+subtraction form an ordered composition (`Guard::Transformations`). A step that subtracts nothing
+and checks nothing a subtraction changes is decided as it is crossed (`Step::order_free`). A written bound
+precedes any outgoing edge from its variable, except on holes (`CapabilityVar::bound_above`).
+
+The checks that read the graph's shape read markers pushed beside the capabilities: an open input
+(`Pushed::Open`, with the steps an ordering input waits on) and a hole with what the edges crossed
+discharge (`Pushed::Hole`), for `reaches_open_input`, `has_open_ordering_input` and
+`holes_reaching`. A variable also records each variable with an edge stored on it into this one
+(`pushed_from`), since it stores no edge from that variable. `reaching` walks back over these and
+over the shallower variables each variable reads, and reports the variables at the reader's level
+or shallower, since a type at that level names no deeper variable. `empty` counts them, so a
+variable fed only by pushes is not empty.
+
+A copy carries what its original stores, as every sort's copy does ([One solver
+variable](#one-solver-variable)): its own capabilities and written bounds, the edges the original
+stores, each to the copy of the variable at the far end or to that variable where it stays, the
+variables pushing into the original, and what they pushed, freshened. A copied filter reads the
+copy's kind, exception types and capability exclusions. Nothing is pushed again: a
+variable that stays holds what the original pushed into it, extruded at its level, and each copy
+reaches it through the edge the copy carries. Only a variable at the original's level or deeper
+pushes into it, so what was pushed came from variables the freshening copies too, and each pushed
+capability is freshened as its variable's copy freshens it as its own. A copy is not a written hole,
+so no hole reaching the original reaches the copy.
 
 ### Capabilities on every expression
 

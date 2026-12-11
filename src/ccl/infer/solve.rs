@@ -4362,7 +4362,7 @@ pub(super) fn specialize_use(
     // This clone re-mints the `walk_children` domain only: a predicate rides its
     // type slot behind an `Rc` that `Type`'s `Clone` shares.
     // `freshen_expr_type_slots` below re-mints those interiors separately,
-    // through `freshen_refinement_predicate`, and its copies are captured by this
+    // through `transport_refinement`, and its copies are captured by this
     // same recording.
     let mut clone = frame.def.duplicate();
     let mut origins = HashMap::new();
@@ -4408,41 +4408,47 @@ pub(super) fn specialize_use(
     };
     #[cfg(debug_assertions)]
     let before = crate::ccl::infer::solver::scheme::Minted::now();
-    fresh.name_definition_binders(crate::ccl::scope::bound_names(&clone));
-    freshen_expr_type_slots(solver, &mut clone, cutoff, target, &mut fresh);
-    if !fresh.binders.is_empty() {
-        crate::ccl::infer::solver::scheme::rename_instance_binders(solver, &fresh);
-        let renames: crate::ccl::scope::Renames = fresh
-            .binders
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        crate::ccl::scope::rename_binders(&mut clone, &renames, crate::ccl::Ids::Fresh);
-        // A type slot holding a variable the clone shares with the definition reads it under the
-        // renames, as an instantiation's types do.
-        fn read_shared(solver: &mut Solver, e: &mut Expr, renames: &crate::ccl::scope::Renames) {
-            e.walk_type_slots_mut(|t| {
-                *t = crate::ccl::infer::solver::scheme::instance_type(solver, t, renames);
-            });
-            e.walk_children_mut(|c| read_shared(solver, c, renames));
+    super::solver::constrain::with_deferred_kind_delivery(solver, |solver| {
+        fresh.name_definition_binders(crate::ccl::scope::bound_names(&clone));
+        freshen_expr_type_slots(solver, &mut clone, cutoff, target, &mut fresh);
+        if !fresh.binders.is_empty() {
+            crate::ccl::infer::solver::scheme::rename_instance_binders(solver, &fresh);
+            let renames: crate::ccl::scope::Renames = fresh
+                .binders
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            crate::ccl::scope::rename_binders(&mut clone, &renames, crate::ccl::Ids::Fresh);
+            // A type slot holding a variable the clone shares with the definition reads it under the
+            // renames, as an instantiation's types do.
+            fn read_shared(
+                solver: &mut Solver,
+                e: &mut Expr,
+                renames: &crate::ccl::scope::Renames,
+            ) {
+                e.walk_type_slots_mut(|t| {
+                    *t = crate::ccl::infer::solver::scheme::instance_type(solver, t, renames);
+                });
+                e.walk_children_mut(|c| read_shared(solver, c, renames));
+            }
+            read_shared(solver, &mut clone, &renames);
+            // What coalescing records of a binding by its name, the clone's binding under its own
+            // name: where a generalized definition stands, whether it is bound at its annotation, and
+            // whether it is an instance's function.
+            for (from, to) in &renames {
+                if let Some(telescope) = ctx.definition_telescopes.get(from).cloned() {
+                    let copied = fresh.copied_telescope(&telescope);
+                    ctx.definition_telescopes.insert(to.clone(), copied);
+                }
+                if ctx.bound_at_annotation.contains(from) {
+                    ctx.bound_at_annotation.insert(to.clone());
+                }
+                if ctx.instance_functions.contains(from) {
+                    ctx.instance_functions.insert(to.clone());
+                }
+            }
         }
-        read_shared(solver, &mut clone, &renames);
-        // What coalescing records of a binding by its name, the clone's binding under its own
-        // name: where a generalized definition stands, whether it is bound at its annotation, and
-        // whether it is an instance's function.
-        for (from, to) in &renames {
-            if let Some(telescope) = ctx.definition_telescopes.get(from).cloned() {
-                let copied = fresh.copied_telescope(&telescope);
-                ctx.definition_telescopes.insert(to.clone(), copied);
-            }
-            if ctx.bound_at_annotation.contains(from) {
-                ctx.bound_at_annotation.insert(to.clone());
-            }
-            if ctx.instance_functions.contains(from) {
-                ctx.instance_functions.insert(to.clone());
-            }
-        }
-    }
+    });
     // The clone is this use's own: nothing above the cutoff is shared with the definition.
     #[cfg(debug_assertions)]
     crate::ccl::infer::solver::scheme::assert_copied_apart_from(
@@ -7357,14 +7363,10 @@ mod tests {
     fn self_application_rejected_without_panic() {
         // let g = λy. y(y) in g(1)
         //
-        // The unapplied self-applicator itself types cleanly (MLsub:
-        // `(α ∧ (α ⇒ β)) ⇒ β` — see `test_self_application_types`), but
-        // feeding it a non-function must fail: the argument edge propagates
-        // `Int` into `y`'s `domain ⇒ codomain` upper bound, surfacing
-        // `ExpectedFunction`. The point here is that the handling of the
-        // self-referential bounds — `extrude`'s `(uid, pol)` cache and
-        // coalesce's cycle break — must surface a clean error, never panic
-        // or loop.
+        // Feeding a self-applicator a non-function fails: the argument edge propagates `Int`
+        // into `y`'s `domain ⇒ codomain` upper bound, surfacing `ExpectedFunction`. The point
+        // here is that the handling of the self-referential bounds (`extrude`'s `(uid, pol)`
+        // cache and coalesce's cycle break) surfaces a clean error, never a panic or a loop.
         let g_def = TypedExpr::lambda(
             "y",
             crate::ccl::Occurrence::mint(),

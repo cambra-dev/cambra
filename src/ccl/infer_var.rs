@@ -469,6 +469,8 @@ impl Bound {
 pub struct InferBounds {
     lower: Rc<Vec<Bound>>,
     upper: Rc<Vec<Bound>>,
+    // Incoming same-level variable relations whose content is already propagated.
+    incoming_variables: Option<Rc<Vec<Rc<InferVar>>>>,
     /// **Kinding** constraints — `α :: 𝐾`, the kinds whatever this variable resolves
     /// to must inhabit.
     ///
@@ -525,6 +527,7 @@ impl Default for InferBounds {
         NO_BOUNDS.with(|empty| InferBounds {
             lower: Rc::clone(empty),
             upper: Rc::clone(empty),
+            incoming_variables: None,
             type_kinds: Vec::new(),
             guarded_upper: Vec::new(),
         })
@@ -544,6 +547,32 @@ impl InferBounds {
     /// Shared like [`lower`](Self::lower).
     pub fn upper(&self) -> &Rc<Vec<Bound>> {
         &self.upper
+    }
+
+    /// Variables below this variable whose content has already been propagated to it.
+    pub(crate) fn incoming_variables(&self) -> &[Rc<InferVar>] {
+        self.incoming_variables
+            .as_deref()
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn record_incoming(&mut self, other: Rc<InferVar>) {
+        let entries = self
+            .incoming_variables
+            .get_or_insert_with(|| Rc::new(Vec::new()));
+        if !entries.iter().any(|v| v.uid == other.uid) {
+            Rc::make_mut(entries).push(other);
+        }
+    }
+
+    /// Remove adjacency entries that now cross the receiving variable's level.
+    pub(crate) fn retain_incoming(&mut self, keep: impl FnMut(&Rc<InferVar>) -> bool) {
+        if let Some(entries) = &mut self.incoming_variables {
+            Rc::make_mut(entries).retain(keep);
+            if entries.is_empty() {
+                self.incoming_variables = None;
+            }
+        }
     }
 
     /// The lower bounds, for mutation — copy-on-write against any reader still
@@ -940,8 +969,8 @@ pub struct TypeVarFixed {
     /// resolution does not: those the lambda body it annotates binds
     /// (`src/ccl/design/type-inference.md`, "A lambda's codomain drops the body's opaque
     /// binders"). It stands under them, so its telescope holds them. Its lower bounds are not
-    /// closed against its upper bounds: it resolves to their join with the refinements at its
-    /// positive positions dropped, and `solver::barrier::solve_barrier_vars` checks each upper
+    /// closed against its upper bounds: it resolves to their join with opaque-dependent positive
+    /// refinements removed, and `solver::barrier::solve_barrier_vars` checks each upper
     /// bound against that resolution. `None` for every other variable.
     opaque: Option<Rc<[Name]>>,
 }
@@ -1129,36 +1158,6 @@ pub(crate) fn has_suspended_memberships(solver: &Solver, var: &InferVar) -> bool
 /// The memberships recorded on suspensions so far this run.
 pub(crate) fn take_suspended_memberships(solver: &mut Solver) -> Vec<SuspendedMembership> {
     std::mem::take(&mut solver.suspended_memberships).recorded
-}
-
-/// What [`var_edges_held_elsewhere`] gives each variable: the variables recorded below it on
-/// their own side, then those recorded above it.
-pub(crate) type HeldElsewhere = HashMap<InferVarId, (Vec<Rc<InferVar>>, Vec<Rc<InferVar>>)>;
-
-/// The variable-to-variable edges of the active run, indexed by the variable each names as its
-/// bound: for `v`, the variables that hold `u <: v` as their own upper bound, and those that
-/// hold `v <: u` as their own lower bound. Inference records an edge between two variables on
-/// one of them, whichever their levels pick, so a reader asking what stands below or above
-/// `v` needs both ends ([`crate::ccl::infer::solver::compact::compact_type_for_display`]). An
-/// edge under a substitution states a fact about an instance, not the variable, and is left
-/// out.
-pub(crate) fn var_edges_held_elsewhere(solver: &Solver) -> HeldElsewhere {
-    let mut index = HeldElsewhere::new();
-    for u in solver.infer_vars() {
-        let s = u.bounds(solver);
-        for (holds_upper, list) in [(true, s.upper()), (false, s.lower())] {
-            for b in list.iter() {
-                if let Type::Infer(v) = &b.ty
-                    && b.self_subst.is_id()
-                    && b.ty_subst.is_id()
-                {
-                    let (below, above) = index.entry(v.uid).or_default();
-                    if holds_upper { below } else { above }.push(Rc::clone(u));
-                }
-            }
-        }
-    }
-    index
 }
 
 impl InferVar {
@@ -1366,6 +1365,23 @@ impl InferVar {
     pub fn bounds_mut<'s>(&self, solver: &'s mut Solver) -> &'s mut InferBounds {
         solver.note_bounds_write(self);
         &mut solver.infer_state_mut(self).bounds
+    }
+
+    /// Record the incoming adjacency of a same-level variable relation. A content bound is
+    /// recorded separately on its source, or delivered through the original's proxy.
+    pub(crate) fn record_incoming_variable(&self, solver: &mut Solver, other: Rc<InferVar>) {
+        assert!(
+            !self.is_barrier() && !other.is_barrier(),
+            "only ordinary variables have adjacency"
+        );
+        assert_eq!(
+            self.level(solver),
+            other.level(solver),
+            "adjacency is recorded at one level"
+        );
+        if self.uid != other.uid {
+            self.bounds_mut(solver).record_incoming(other);
+        }
     }
 
     /// The trait obligations watching this variable ([`InferState::watches`]).
