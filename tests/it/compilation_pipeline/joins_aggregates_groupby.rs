@@ -2336,6 +2336,18 @@ fn a_filtered_generator_reading_a_constant(
     "▷ map) ▷ const ▷ strength_over",
     1
 )]
+#[case::aggregates_from_both_sides_of_strength(
+    "[[sum([x + 1 for x in g]) - max(h) for h in GROUPS] for g in GROUPS]",
+    "[(): [[1, -1, -3, -4], [6, 4, 2, 1], [10, 8, 6, 5], [6, 4, 2, 1]]]",
+    "≫ max) ▷ const, ((id, 1 ▷ const) ▷ zip ≫ add) ▷ map ≫ sum) ▷ strength_over ≫ ((.0, .1) ▷ zip ≫ sub) ▷ map",
+    2
+)]
+#[case::correlated_inner_source_reads_the_original_outer_group(
+    "[[sum(g) - x for x in g] for g in GROUPS]",
+    "[(): [[0], [1: 3, 2: 2], [3: 5, 4: 4], [5: 0]]]",
+    "(id, sum) ▷ strength_over ≫ ((.0, .1) ▷ zip ≫ sub) ▷ map",
+    1
+)]
 #[case::each_group_s_sum_beside_the_outer_value(
     "[[sum(g) + y for g in GROUPS] for y in [10, 20]]",
     "[(): [[11, 15, 19, 16], [21, 25, 29, 26]]]",
