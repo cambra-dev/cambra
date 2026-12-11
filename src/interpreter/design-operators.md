@@ -1572,7 +1572,7 @@ A release removes every accumulator whose complete path it covers. An unreleased
 in the output with nothing beneath once no accumulator remains beneath it. A key whose remaining
 groups all still fold is held back, as a key whose only groups fold is.
 Each held group contributes one to the count at each ancestor. Releasing its last descendant
-removes that count. Pulls, completion, and morsel cuts use the same output paths. Completion
+leaves a zero count until the ancestor itself is released. Pulls, completion, and morsel cuts use the same output paths. Completion
 combines the enclosing level statements with the closed groups' paths. A closed group covers its
 whole final value, including a collection returned by `Sole`. A pull copies only groups under the
 outermost keys it touches. Input release is restated through the
