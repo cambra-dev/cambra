@@ -2029,10 +2029,14 @@ it selects `else` when present; otherwise it produces no value or binding. Guard
 selected branch need not be defined, and unselected blocks contribute no effects. These are
 semantic selection rules, as for [short-circuit Boolean operators](#35-short-circuit-not-and-or).
 
-An `if` chain produces a value when used as a block's final contributing statement or on an
-[assignment's right-hand side](#43-assignment-forms). In those positions it requires an `else`,
-and every branch must end in a value-producing statement. The chain's value is the selected
+An `if` chain produces a value when used as a value-producing block's final contributing statement
+or on an [assignment's right-hand side](#43-assignment-forms). In those positions it requires an
+`else`, and every branch must end in a value-producing statement. The chain's value is the selected
 branch's value. The [ternary expression](#36-ternary) provides the one-line form of this choice.
+
+In any other position an `if` chain is a statement, and its value is `Unit`. It needs no `else`.
+Its branches do not require a result value: a branch may end in any statement or contain only
+`pass`.
 
 ### 4.6 `for` — iteration
 
@@ -2102,6 +2106,9 @@ for req in greet_reqs:
 Inside a generator function (§4.2) the body uses `yield` instead of
 `<<` — `yield` plays the same role as `<<` but feeds into the
 generator's implicit result collection.
+
+A `for` loop without `yield` is a statement in every position, a block's final statement
+included, and its value is `Unit`.
 
 **Loop-carried accumulators.** A `:=` write (§4.3, §8.1) to a non-transactional name introduced
 *before* the loop — a pre-loop `:=`, a function argument, or any binding from an enclosing frame —
@@ -2247,9 +2254,9 @@ Removing `pass` does not change a block's meaning, including when it is the last
 A value-producing block uses its last remaining statement. A function body containing only
 `pass` is therefore rejected: it has no result.
 
-Loop bodies, transaction bodies, and statement-position branches within them do not require
-a result value. A loop containing only `pass` has no body effect and still iterates over its
-source. A transaction containing only `pass` is rejected because a transaction must write or feed
+Loop bodies, transaction bodies and statement-position branches do not require a result value. A
+loop containing only `pass` has no body effect and still iterates over its source. A transaction
+containing only `pass` is rejected because a transaction must write or feed
 ([8.2 Transactions: `with begin():`](#82-transactions-with-begin)).
 
 ### 4.8 `return`
@@ -2280,14 +2287,14 @@ Generator functions have a separate rule for bare `return`, specified under
 
 ### 4.9 Expression statement
 
-A final expression statement supplies its block's value. A nonterminal expression statement is
-evaluated only for what it causes
-([6.9 Capabilities](#69-capabilities)), so one that causes
-nothing is inert and is rejected. A statement that writes a variable, appends to a feed, commits a
-transaction, causes `AffectWorld` or may raise an exception is not inert. What it requires does not
-count: a call that only reads the clock is inert. In a polymorphic `def`, a statement calling a
-function parameter causes whatever that function does, which each use decides, so the definition
-does not reject it. See [Mutability, transactions, and feeds](#8-mutability-transactions-and-feeds).
+A value-producing block's final expression statement supplies the block's value. Every other
+expression statement, the last one of a statement-position branch included, is evaluated only for
+what it causes ([6.9 Capabilities](#69-capabilities)), so one that causes nothing is inert and is
+rejected. A statement that writes a variable, appends to a feed, commits a transaction, causes
+`AffectWorld` or may raise an exception is not inert. What it requires does not count: a call that
+only reads the clock is inert. In a polymorphic `def`, a statement calling a function parameter
+causes whatever that function does, which each use decides, so the definition does not reject it.
+See [Mutability, transactions, and feeds](#8-mutability-transactions-and-feeds).
 
 ---
 
@@ -2348,9 +2355,11 @@ scrutinee; the scrutinee is still checked for name resolution and type correctne
 > not rule out is a type error at the `match`.
 
 In a value position, including an assignment's right-hand side, every arm must produce a
-value. A statement-position match is also allowed in a loop or transaction body. An arm may
-contribute a yield or feed where the enclosing context permits it; the value can use the
-payload binder and enclosing loop accumulators.
+value. In any other position a `match` is a statement, its value is `Unit`, and its arms do not
+require a result value, as a statement `if`'s branches do not
+([4.5 `if` / `elif` / `else`](#45-if--elif--else)). An arm may contribute a yield or feed where
+the enclosing context permits it; the value can use the payload binder and enclosing loop
+accumulators.
 
 #### An arm on its `case` line
 
@@ -4139,8 +4148,9 @@ def checked_or_zero(qty):
   subtype of `T`. Where the block raises such an exception, the first clause catching it runs, with
   the exception bound to the name after `as` at type `T`, and its value is the statement's. The
   statement causes what its `try` block causes, less what its clauses catch, and what its clauses'
-  blocks cause. In value position its type is the join of its blocks' values, as an `if`'s is. A
-  clause that catches nothing its `try` block causes is an error.
+  blocks cause. In value position its type is the join of its blocks' values, as an `if`'s is. In
+  any other position its value is `Unit`, and its blocks do not require a result value. A clause
+  that catches nothing its `try` block causes is an error.
 - **A clause takes an exception type whole or not at all.** For each `Raise(S)` a `try` block
   causes, the first clause `except T` whose `T` does not exclude `S` covers it, `S <: T`, and a
   clause that would catch some exceptions of type `S` and not others is an error. To tell such

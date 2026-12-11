@@ -301,8 +301,9 @@ fn test_multi_arg_param_in_filter_predicate() {
 // A statement that contributes nothing (`docs/chl-spec.md`, "4.7 `pass`"). Every block
 // walker drops it on entry (`contributing_stmts`), so it reaches no statement grammar at
 // any position, and each block is left with the one question its own shape answers: what
-// a block that contributes nothing is. A value block rejects it, a `for`-loop body is
-// `unit`, and a `with begin():` block has no footprint for the transaction rule.
+// a block that contributes nothing is. A value block rejects it, a statement-position
+// branch and a `for`-loop body are `unit`, and a `with begin():` block has no footprint for
+// the transaction rule.
 // ---------------------------------------------------------------------------
 
 #[rstest]
@@ -356,6 +357,72 @@ fn test_multi_arg_param_in_filter_predicate() {
         acc
     "#},
     Value::Int(2)
+)]
+// As a statement-position branch, which has no value: an `if` with no `else`, an `else`
+// beside a feeding branch, a `match` arm, and an `except` clause, at the top level, and an
+// `if` branch in a function body.
+#[case(
+    indoc! {r#"
+        out: Feed(_)
+        if 1 > 0:
+            pass
+        out << 1
+        sum(out)
+    "#},
+    Value::Int(1)
+)]
+#[case(
+    indoc! {r#"
+        out: Feed(_)
+        if 1 > 2:
+            pass
+        else:
+            out << 2
+        out << 1
+        sum(out)
+    "#},
+    Value::Int(3)
+)]
+#[case(
+    indoc! {r#"
+        out: Feed(_)
+        v = `a(1) if 1 > 0 else `b(2)
+        match v:
+            case `a(_):
+                out << 1
+            case `b(_):
+                pass
+        sum(out)
+    "#},
+    Value::Int(1)
+)]
+#[case(
+    indoc! {r#"
+        out: Feed(_)
+        try:
+            out << 1
+            raise 3
+        except Int as e:
+            pass
+        out << 2
+        sum(out)
+    "#},
+    Value::Int(3)
+)]
+#[case(
+    indoc! {r#"
+        def f(o: Feed(Int), x):
+            if x > 0:
+                pass
+            else:
+                o << x
+            o << 100
+        out: Feed(Int)
+        f(&out, 1)
+        f(&out, -3)
+        sum(out)
+    "#},
+    Value::Int(197)
 )]
 // As a loop body's whole content: the loop runs, and its body has no effect.
 #[case(

@@ -956,13 +956,22 @@ fn lower_for_body_stmt(
             let inner_body = ctx.with_shadowed([inner_var.clone()], |ctx| {
                 lower_for_body_stmts(body, defer_name, &inner_mutation_scope, inner_frame, ctx)
             })?;
-            Ok(tagged_for_loop(
+            let inner_loop = tagged_for_loop(
                 inner_var,
                 target.span,
                 inner_source,
                 inner_body,
                 stmt.span,
                 ctx,
+            );
+            // The nested loop is a statement: the body's value is `Unit`, not the collection
+            // the inner composition builds (`src/ccl/design/lowering.md`, "Generator functions
+            // and feed-only loops").
+            let unit = ctx.tag_machinery(Expr::lit(Lit::Unit), stmt.span, "lower.loop_unit");
+            Ok(ctx.tag_machinery(
+                Expr::expr_stmt(inner_loop, unit),
+                stmt.span,
+                "lower.stmt_seq",
             ))
         }
         // ``match m: case `tag(w): …`` — tag dispatch, the `match` counterpart of
@@ -2101,7 +2110,7 @@ mod tests {
             cross"#},
         indoc::indoc! {r#"
             let cross : (((_, _): (_, _)) ⇒ _) = λ (xs, ys) → let __result_0 = defer
-            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → ys ▷ Iterable::elements ▷ unbox ≫ (λ y → feed(__result_0, x + y))); __result_0
+            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → ys ▷ Iterable::elements ▷ unbox ≫ (λ y → feed(__result_0, x + y)); unit); __result_0
             in cross"#}
     )]
     // Three-level nested for.
@@ -2115,7 +2124,7 @@ mod tests {
             triple"#},
         indoc::indoc! {r#"
             let triple : (((_, _, _): (_, _, _)) ⇒ _) = λ (xs, ys, zs) → let __result_0 = defer
-            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → ys ▷ Iterable::elements ▷ unbox ≫ (λ y → zs ▷ Iterable::elements ▷ unbox ≫ (λ z → feed(__result_0, x + y + z)))); __result_0
+            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → ys ▷ Iterable::elements ▷ unbox ≫ (λ y → zs ▷ Iterable::elements ▷ unbox ≫ (λ z → feed(__result_0, x + y + z)); unit); unit); __result_0
             in triple"#}
     )]
     // Guard before inner for: Case wraps the nested For node.
@@ -2129,7 +2138,7 @@ mod tests {
             cross_filtered"#},
         indoc::indoc! {r#"
             let cross_filtered : (((_, _): (_, _)) ⇒ _) = λ (xs, ys) → let __result_0 = defer
-            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → { x > 0 → ys ▷ Iterable::elements ▷ unbox ≫ (λ y → feed(__result_0, y)); true → unit }); __result_0
+            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → { x > 0 → ys ▷ Iterable::elements ▷ unbox ≫ (λ y → feed(__result_0, y)); unit; true → unit }); __result_0
             in cross_filtered"#}
     )]
     // Let-binding in generator body: y is a fresh local per iteration.
@@ -2170,7 +2179,7 @@ mod tests {
             dep"#},
         indoc::indoc! {r#"
             let dep : (_ ⇒ _) = λ xss → let __result_0 = defer
-            in xss ▷ Iterable::elements ▷ unbox ≫ (λ xs → xs ▷ Iterable::elements ▷ unbox ≫ (λ x → feed(__result_0, x))); __result_0
+            in xss ▷ Iterable::elements ▷ unbox ≫ (λ xs → xs ▷ Iterable::elements ▷ unbox ≫ (λ x → feed(__result_0, x)); unit); __result_0
             in dep"#}
     )]
     // Let inside an if-guard body.

@@ -1034,8 +1034,6 @@ fn an_oversized_http_body_is_rejected_before_the_upload_finishes(
     run std::http::serve(port="{PORT}", method="POST", path="/typed") as server
     if enabled:
         server::respond([http::ok_text(r.body()) for r in server::requests])
-    else:
-        ()
     0
 "#}, "<<= must occur as a top-level statement")]
 #[case::repeated_connection(indoc! {r#"
