@@ -43,7 +43,8 @@ earlier dimensions are paired.
 
 A live record is one scheduling range. Each field subscription delivers newly present keys and
 newly decided regions in the field's own coordinates. Keys already held when the range opens
-arrive in its first batch. A later batch can add keys while the decided region stays the same.
+arrive in its first batch. Appending a row decides its key immediately. A source can also settle
+a gap or close without adding a row.
 A field with neither change sends nothing. A statically empty factor decides the whole product
 as soon as the range opens. The record publishes newly decided record keys. A fresh run replays the
 retained decision to its subscriber.
@@ -56,7 +57,8 @@ earlier keys. The products read the retained dimensions and the output maps each
 itself.
 
 The dispatcher polls each physical source of the registered range inputs once per pass.
-A union combines its arms' decided regions under their tags.
+Each source sends appends and gap decisions to its active subscriptions. A union tags each arm’s
+arrivals and combines its arms’ decided regions.
 The receiving pipeline subtracts its input release from each delivery.
 The iterator introduces no breaker or pipeline. When a product changes, an induction driver
 can emit the next delivered key once the source has decided all earlier keys in lexicographic

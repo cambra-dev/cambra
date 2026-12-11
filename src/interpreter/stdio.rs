@@ -143,7 +143,7 @@ impl DataSourceDomainExtentImpl for StdinDataSource {
                 }
                 Ok(StdinMessage::Eof) => {
                     debug!("EOF reached on stdin");
-                    self.buf.eof_reached = true;
+                    self.buf.finish();
                     got_data = true;
                     break;
                 }
@@ -158,12 +158,16 @@ impl DataSourceDomainExtentImpl for StdinDataSource {
         got_data
     }
 
-    fn get_yield_predicate(&self) -> Predicate {
-        self.buf.get_yield_predicate()
-    }
-
     fn get_elements(&self, producer: &str) -> Tile {
         self.buf.get_elements(producer)
+    }
+
+    fn listeners(&self) -> &crate::interpreter::SourceListeners {
+        &self.buf.listeners
+    }
+
+    fn listeners_mut(&mut self) -> &mut crate::interpreter::SourceListeners {
+        &mut self.buf.listeners
     }
 
     fn get_elements_in(&self, producer: &str, region: &Predicate) -> Tile {
@@ -381,7 +385,7 @@ mod tests {
             Predicate::at_or_below(Value::UInt(2)),
             source.get_yield_predicate()
         );
-        source.buf.eof_reached = true;
+        source.buf.finish();
         source.buf.close();
         assert_eq!(None, source.buf.get_opt(0));
         assert_eq!(None, source.buf.get_opt(1));

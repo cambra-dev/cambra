@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 /// Capture one dimension's delivery and return the keys newly known to be absent in that dimension.
 pub(crate) trait RecordDimension: Send + Sync {
-    fn key_reader(&self, path: &[smol_str::SmolStr]) -> Option<(&str, Predicate)>;
+    fn key_reader(&self, path: &[smol_str::SmolStr]) -> Option<&str>;
     fn capture(
         &self,
         path: &[smol_str::SmolStr],
@@ -35,48 +35,6 @@ enum SourceInput {
     Field(super::tile_operators::RecordInput),
 }
 
-pub(crate) struct SourceCursor {
-    decided: Predicate,
-    /// Keys read or decided at each physical source of a compound field, in its extent's walk order.
-    physical: Vec<Predicate>,
-}
-
-impl SourceCursor {
-    pub(crate) fn new() -> Self {
-        Self {
-            decided: Predicate::False,
-            physical: Vec::new(),
-        }
-    }
-
-    /// The first poll also enumerates the compound field's finite arms. Later polls need only
-    /// check for new physical keys until one of them can add a key of the field.
-    fn compound_keys_changed(&mut self, extent: &Extent, reader: &str) -> bool {
-        let mut changed = self.physical.is_empty();
-        let mut at = 0;
-        extent.for_each_source(&mut |source| {
-            if at == self.physical.len() {
-                self.physical.push(Predicate::False);
-            }
-            let captured = &mut self.physical[at];
-            at += 1;
-            if captured.is_true() {
-                return;
-            }
-            let source = source
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let fresh = source.get_elements_in(reader, &Predicate::True.minus(captured));
-            if !fresh.is_empty() {
-                changed = true;
-                *captured = captured.union(&Predicate::from_column_value(&fresh));
-            }
-            *captured = captured.union(&source.get_yield_predicate());
-        });
-        changed
-    }
-}
-
 impl SourceSubscription {
     pub(crate) fn range(reader: SharedConsumer, source: Option<Extent>) -> Self {
         Self {
@@ -92,64 +50,43 @@ impl SourceSubscription {
         }
     }
 
-    pub(crate) fn deliver(
-        &self,
-        cursor: &mut SourceCursor,
-        landing: &mut super::dispatcher::Landing<'_>,
-    ) {
-        if !landing.is_delivery() || cursor.decided.is_true() {
-            return;
-        }
-        let keys = match &self.input {
+    pub(super) fn bind(&self) -> super::source_delivery::ExtentSubscription {
+        let reader = match &self.input {
             SourceInput::Field(field) => field.key_reader(),
             SourceInput::Range(_) => None,
         };
-        let (decided, present) = match (&self.source, keys) {
-            (Some(Extent::DataSourceDomain(source)), Some((reader, pending))) => {
-                let source = source
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let present =
-                    (!pending.is_false()).then(|| source.get_elements_in(reader, &pending));
-                (source.get_yield_predicate(), present)
-            }
-            (Some(extent), Some((reader, pending))) => {
-                // A compound extent can span sources. Read decisions first so every key that
-                // belongs to those decisions is already visible when its source is read.
-                let decided = extent.complete_region();
-                let present = (!pending.is_false() && cursor.compound_keys_changed(extent, reader))
-                    .then(|| {
-                        let mut keys = super::tile_operators::iterate_extent(extent, reader);
-                        let keep: Vec<_> = (0..keys.len())
-                            .map(|i| pending.contains(&keys.index_at(i)))
-                            .collect();
-                        keys.retain(&keep);
-                        keys
-                    });
-                (decided, present)
-            }
-            (extent, None) => (
-                extent
-                    .as_ref()
-                    .map_or(Predicate::True, Extent::complete_region),
-                None,
-            ),
-            (None, Some(_)) => unreachable!("a key reader belongs to a live field"),
-        };
-        let present = present.filter(|keys| !keys.is_empty());
-        let fresh = decided.minus(&cursor.decided);
-        if fresh.is_false() && present.is_none() {
+        super::source_delivery::ExtentSubscription::new(self.source.as_ref(), reader)
+    }
+
+    pub(super) fn deliver(
+        &self,
+        subscription: &mut super::source_delivery::ExtentSubscription,
+        landing: &mut super::dispatcher::Landing<'_>,
+    ) {
+        if !landing.is_delivery() {
             return;
         }
+        let keep_keys =
+            matches!(&self.input, SourceInput::Field(field) if field.key_reader().is_some());
+        let Some(super::source_delivery::Delta {
+            present: keys,
+            membership,
+        }) = subscription.take(keep_keys)
+        else {
+            return;
+        };
+        let decided = membership.decided;
         match &self.input {
-            SourceInput::Range(reader) => landing.publish(
-                reader,
-                &Projection::admitting(decided.clone()),
-                Some(&Projection::admitting(cursor.decided.clone())),
-            ),
-            SourceInput::Field(field) => field.receive(present, fresh, landing),
+            SourceInput::Range(reader) => {
+                landing.publish(reader, &Projection::admitting(decided), None)
+            }
+            SourceInput::Field(field) => {
+                let present = (!keys.is_empty()).then(|| {
+                    Tile::from_values(keys, self.source.as_ref().expect("a live dimension"))
+                });
+                field.receive(present, decided, landing);
+            }
         }
-        cursor.decided = decided;
     }
 }
 
@@ -161,7 +98,7 @@ struct RegisteredRange {
 /// Each run tracks the decisions its range subscriptions have delivered.
 pub(crate) struct RangeDelivery<'a> {
     range: &'a RegisteredRange,
-    cursors: Vec<SourceCursor>,
+    inputs: Vec<super::source_delivery::ExtentSubscription>,
     pub(crate) published: Predicate,
 }
 
@@ -176,8 +113,8 @@ impl RangeDelivery<'_> {
     pub(crate) fn poll(&mut self) {
         let published =
             super::dispatcher::Landing::range_deliveries(&self.range.reader, |landing| {
-                for (input, cursor) in self.range.inputs.iter().zip(&mut self.cursors) {
-                    input.deliver(cursor, landing);
+                for (input, subscription) in self.range.inputs.iter().zip(&mut self.inputs) {
+                    input.deliver(subscription, landing);
                 }
             });
         self.published = self.published.union(&published);
@@ -230,7 +167,7 @@ impl SourceSubscriptions {
                     Arc::as_ptr(&range.reader) as *const () as usize,
                     RangeDelivery {
                         range,
-                        cursors: range.inputs.iter().map(|_| SourceCursor::new()).collect(),
+                        inputs: range.inputs.iter().map(SourceSubscription::bind).collect(),
                         published: Predicate::False,
                     },
                 )

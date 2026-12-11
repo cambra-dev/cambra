@@ -51,6 +51,7 @@ pub(crate) struct UIntStreamBuffer<T = SmolStr> {
     /// What each producer has released, and where one registering from now on
     /// starts.
     pub(crate) releases: ProducerReleases,
+    pub(crate) listeners: super::SourceListeners,
 }
 
 impl<T> UIntStreamBuffer<T> {
@@ -62,6 +63,7 @@ impl<T> UIntStreamBuffer<T> {
             eof_reached: false,
             closed: false,
             releases: ProducerReleases::default(),
+            listeners: super::SourceListeners::default(),
         }
     }
 
@@ -74,7 +76,22 @@ impl<T> UIntStreamBuffer<T> {
         } else {
             self.buffer.push(value);
         }
+        let index = self.ready_size;
         self.ready_size += 1;
+        let gaps = if index == 0 {
+            Predicate::at_or_below(Value::UInt(0))
+        } else {
+            Predicate::False
+        };
+        self.listeners
+            .append(Tile::from_uints(vec![index]), gaps, |name| {
+                self.releases.of(name).unwrap_or(Predicate::True)
+            });
+    }
+
+    pub(crate) fn finish(&mut self) {
+        self.eof_reached = true;
+        self.listeners.settle(&Predicate::True);
     }
 
     pub(crate) fn get_opt(&self, i: u64) -> Option<&T> {
@@ -110,18 +127,6 @@ impl<T> UIntStreamBuffer<T> {
         self.closed = true;
         self.buffer.clear();
         self.start_idx = self.ready_size;
-    }
-
-    pub(crate) fn get_yield_predicate(&self) -> Predicate {
-        let predicate = if self.eof_reached {
-            Predicate::True
-        } else if self.ready_size == 0 {
-            Predicate::False
-        } else {
-            Predicate::at_or_below(Value::UInt(self.ready_size - 1))
-        };
-        trace!("UIntStreamBuffer yielding {predicate:?}");
-        predicate
     }
 
     /// The buffered indices.

@@ -214,7 +214,7 @@ pub(crate) struct RecordInput {
 }
 
 impl RecordInput {
-    pub(crate) fn key_reader(&self) -> Option<(&str, Predicate)> {
+    pub(crate) fn key_reader(&self) -> Option<&str> {
         self.record.key_reader(&self.path)
     }
 
@@ -241,7 +241,7 @@ struct RecordChange {
 }
 
 impl RecordDimension for RecordDelivery {
-    fn key_reader(&self, path: &[SmolStr]) -> Option<(&str, Predicate)> {
+    fn key_reader(&self, path: &[SmolStr]) -> Option<&str> {
         let (names, dimension) = self
             .dimensions
             .iter()

@@ -124,7 +124,7 @@ impl IterateExtent {
 }
 
 /// An empty factor decides the whole product before any prefix is materialized.
-pub(super) fn statically_empty(extent: &Extent) -> bool {
+pub(crate) fn statically_empty(extent: &Extent) -> bool {
     match extent {
         Extent::UIntRange(range) => range.is_empty(),
         Extent::Record(fields) => fields.values().any(statically_empty),
@@ -261,10 +261,10 @@ struct DimensionDelivery {
 }
 
 impl crate::interpreter::subscribe_context::RecordDimension for DimensionDelivery {
-    fn key_reader(&self, path: &[SmolStr]) -> Option<(&str, Predicate)> {
+    fn key_reader(&self, path: &[SmolStr]) -> Option<&str> {
         debug_assert!(path.is_empty(), "a source dimension receives its own keys");
         let keys = self.keys.read().unwrap_or_else(PoisonError::into_inner);
-        Some((&self.reader, Predicate::True.minus(&keys.captured)))
+        (!keys.captured.is_true()).then_some(self.reader.as_str())
     }
 
     fn capture(&self, path: &[SmolStr], present: Option<Tile>, decided: Predicate) -> Predicate {

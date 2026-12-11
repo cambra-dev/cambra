@@ -14,7 +14,9 @@ mod primitive_op;
 mod producer_releases;
 mod scalar_expr;
 pub mod sinks;
+mod source_delivery;
 mod stdio;
+pub use source_delivery::SourceListeners;
 mod stream_buffer;
 mod subscribe_context;
 // Test-only surface: `test_sink()` exists for tests to observe a program through, so it is

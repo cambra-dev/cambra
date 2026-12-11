@@ -440,6 +440,14 @@ impl UnopenedRoute {
 }
 
 impl DataSourceDomainExtentImpl for UnopenedRoute {
+    fn listeners(&self) -> &crate::interpreter::SourceListeners {
+        unreachable!("an unopened route has no subscribers")
+    }
+
+    fn listeners_mut(&mut self) -> &mut crate::interpreter::SourceListeners {
+        unreachable!("an unopened route has no subscribers")
+    }
+
     fn get_id(&self) -> &str {
         &self.id
     }
@@ -962,12 +970,16 @@ impl DataSourceDomainExtentImpl for HttpServerDataSource {
         got_data
     }
 
-    fn get_yield_predicate(&self) -> Predicate {
-        self.buf.get_yield_predicate()
-    }
-
     fn get_elements(&self, producer: &str) -> Tile {
         self.buf.get_elements(producer)
+    }
+
+    fn listeners(&self) -> &crate::interpreter::SourceListeners {
+        &self.buf.listeners
+    }
+
+    fn listeners_mut(&mut self) -> &mut crate::interpreter::SourceListeners {
+        &mut self.buf.listeners
     }
 
     fn get_elements_in(&self, producer: &str, region: &Predicate) -> Tile {

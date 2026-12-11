@@ -64,7 +64,7 @@ mod tests {
             head.base().downstream.as_ref().unwrap(),
             |landing| {
                 for input in subscriptions.inputs(head.base().downstream.as_ref().unwrap()) {
-                    input.deliver(&mut crate::interpreter::SourceCursor::new(), landing);
+                    input.deliver(&mut input.bind(), landing);
                 }
             },
         )
@@ -491,10 +491,10 @@ mod tests {
             &dispatcher,
             crate::interpreter::dispatcher::PipelineId(0),
         );
-        let mut cursors: Vec<_> = subscriptions
+        let mut subscriptions_in_run: Vec<_> = subscriptions
             .inputs(p.base().downstream.as_ref().unwrap())
             .iter()
-            .map(|_| crate::interpreter::SourceCursor::new())
+            .map(|input| input.bind())
             .collect();
         for key in [0, 1] {
             if key == 1 {
@@ -509,7 +509,7 @@ mod tests {
             for (input, delivered) in subscriptions
                 .inputs(p.base().downstream.as_ref().unwrap())
                 .iter()
-                .zip(&mut cursors)
+                .zip(&mut subscriptions_in_run)
             {
                 input.deliver(delivered, &mut landing);
             }
@@ -596,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn a_union_field_delivers_early_keys_beside_its_static_arm() {
+    fn a_union_field_delivers_each_append_beside_its_static_arm() {
         let a = source("a");
         let field = Extent::Union(TagMap::from_arms(vec![
             (
@@ -620,12 +620,12 @@ mod tests {
         };
         delivery.poll();
         assert_eq!(count(), 2);
-        let initial = delivery.published.clone();
+        let initial_reads = full_reads();
         for (key, rows) in [(0, 3), (1, 4)] {
             add(&a, &[key], Predicate::False);
             delivery.poll();
             assert_eq!(count(), rows);
-            assert_eq!(delivery.published, initial);
+            assert_eq!(full_reads(), initial_reads);
             let before_idle = full_reads();
             delivery.poll();
             assert_eq!(
@@ -642,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn present_keys_arrive_while_the_decision_is_unchanged() {
+    fn appended_keys_decide_their_product_rows() {
         let a = source("a");
         let (p, subscriptions) = head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(2));
         let mut deliveries = subscriptions.deliveries();
@@ -656,10 +656,17 @@ mod tests {
         };
         delivery.poll();
         assert_eq!(read(), 0);
-        for (key, count) in [(0, 2), (1, 4)] {
+        for (key, count) in [(10, 2), (5, 4)] {
             add(&a, &[key], Predicate::False);
             delivery.poll();
-            assert!(delivery.published.is_false());
+            assert!(delivery.published.contains(&Value::Record(HashMap::from([
+                ("a".into(), Value::UInt(key)),
+                ("b".into(), Value::UInt(0))
+            ]))));
+            assert!(!delivery.published.contains(&Value::Record(HashMap::from([
+                ("a".into(), Value::UInt(9)),
+                ("b".into(), Value::UInt(0)),
+            ]))));
             assert_eq!(read(), count);
             delivery.poll();
             assert_eq!(read(), count);
@@ -671,9 +678,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn a_key_delivered_before_its_decision_does_not_hide_later_progress(
-        #[values(false, true)] live_partner: bool,
-    ) {
+    fn point_decisions_keep_later_prefix_progress(#[values(false, true)] live_partner: bool) {
         let a = source("a");
         add(&a, &[0], Predicate::False);
         let b = source("b");
@@ -746,7 +751,7 @@ mod tests {
         );
         consumer.notify(&Projection::Everything, &mut probe);
         for input in subscriptions.inputs(p.base().downstream.as_ref().unwrap()) {
-            input.deliver(&mut crate::interpreter::SourceCursor::new(), &mut probe);
+            input.deliver(&mut input.bind(), &mut probe);
         }
         let before = p.read_in_pipeline(p.tiling().universal_guard());
         let Tile::DataFunction { domain, .. } = before else {

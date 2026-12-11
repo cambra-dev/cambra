@@ -24,10 +24,10 @@ use crate::{
 pub struct TestDataSource {
     name: String,
     output_extent: Extent,
-    yield_predicate: Predicate,
     has_data: bool,
     data: BTreeMap<Position, Value>,
     releases: ProducerReleases,
+    listeners: super::SourceListeners,
     #[cfg(test)]
     pub(crate) full_key_reads: std::sync::atomic::AtomicUsize,
 }
@@ -42,10 +42,10 @@ impl TestDataSource {
             Self {
                 name: name.to_string(),
                 output_extent,
-                yield_predicate: Predicate::False,
                 has_data: false,
                 data: BTreeMap::new(),
                 releases: ProducerReleases::default(),
+                listeners: super::SourceListeners::default(),
                 #[cfg(test)]
                 full_key_reads: std::sync::atomic::AtomicUsize::new(0),
             },
@@ -53,17 +53,10 @@ impl TestDataSource {
         )
     }
 
-    /// Set the yield predicate, describing the region of domain values currently available.
-    ///
-    /// A change is news to the source's readers as new data is: it moves what the source
-    /// calls complete, and closing the source is one. So it notifies them on the next
-    /// check, as a real source does at its end of input. Setting the predicate it already
-    /// has changes nothing and notifies no one.
+    /// Extend the settled region over gaps. Passing `True` closes the source.
     pub fn set_yield_predicate(&mut self, predicate: Predicate) {
-        if predicate != self.yield_predicate {
-            self.has_data = true;
-        }
-        self.yield_predicate = predicate;
+        self.has_data |= !self.listeners.membership.decided.subsumes(&predicate);
+        self.listeners.settle(&predicate);
     }
 
     pub fn set_has_data(&mut self, has_data: bool) {
@@ -71,11 +64,28 @@ impl TestDataSource {
     }
 
     pub fn add_data(&mut self, data: &[(Value, Value)]) {
-        for (k, v) in data.iter() {
-            self.data.insert(Position::new(k.clone()), v.clone());
-        }
-        // Mark that new data is available so check_for_new_data() returns true.
-        self.has_data = true;
+        let rows: BTreeMap<_, _> = data
+            .iter()
+            .map(|(key, value)| (Position::new(key.clone()), value.clone()))
+            .collect();
+        assert_eq!(rows.len(), data.len(), "duplicate keys in a source append");
+        let keys = rows
+            .keys()
+            .map(|position| {
+                let key = position.value();
+                assert!(
+                    !self.listeners.membership.decided.contains(key),
+                    "source position {key:?} is already decided"
+                );
+                key.clone()
+            })
+            .collect();
+        let tile = Tile::from_values(keys, &self.element_extent());
+        self.has_data |= !rows.is_empty();
+        self.data.extend(rows);
+        self.listeners.append(tile, Predicate::False, |name| {
+            self.releases.of(name).unwrap_or(Predicate::True)
+        });
     }
 
     /// Returns a predicate corresponding to the data that has been entirely released from the source.
@@ -85,6 +95,14 @@ impl TestDataSource {
 }
 
 impl DataSourceDomainExtentImpl for TestDataSource {
+    fn listeners(&self) -> &super::SourceListeners {
+        &self.listeners
+    }
+
+    fn listeners_mut(&mut self) -> &mut super::SourceListeners {
+        &mut self.listeners
+    }
+
     fn get_id(&self) -> &str {
         &self.name
     }
@@ -203,10 +221,6 @@ impl DataSourceDomainExtentImpl for TestDataSource {
         self.output_extent.clone()
     }
 
-    fn get_yield_predicate(&self) -> Predicate {
-        self.yield_predicate.clone()
-    }
-
     fn release(&mut self, producer: &str, obsolete: Predicate) {
         trace!(
             "TestDataSource::release: {obsolete:?} with {:?}",
@@ -252,6 +266,25 @@ mod tests {
     use crate::interpreter::{BaseType, tiling::Predicate};
     use std::collections::HashMap;
     use test_log::test;
+
+    #[test]
+    fn a_rejected_batch_keeps_the_source_unchanged() {
+        let source = TestDataSource::new(
+            "source",
+            Type::Base(BaseType::Int),
+            Extent::Base(BaseType::Int),
+        );
+        let mut source = source.write().unwrap();
+        let row = |key| (Value::UInt(key), Value::Int(1));
+        source.add_data(&[row(10)]);
+        for batch in [[row(5), row(10)], [row(5), row(5)]] {
+            let rejected =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| source.add_data(&batch)));
+            assert!(rejected.is_err());
+            assert_eq!(source.data.len(), 1);
+            assert!(!source.get_yield_predicate().contains(&Value::UInt(5)));
+        }
+    }
 
     /// `get_fields` is what projecting `get`'s records gives: the whole value for no fields, one
     /// field's column for one, and for several the column of tuples in the order asked, where a

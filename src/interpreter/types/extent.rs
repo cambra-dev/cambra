@@ -107,21 +107,30 @@ impl Extent {
 
     /// The iteration region whose presence or absence is decided by every source it reads.
     pub(crate) fn complete_region(&self) -> Predicate {
+        self.membership().decided
+    }
+
+    fn membership(&self) -> crate::interpreter::source_delivery::Membership {
+        use crate::interpreter::source_delivery::Membership;
         match self {
             Self::DataSourceDomain(source) => source
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
-                .get_yield_predicate(),
-            Self::Record(fields) => Predicate::record(
-                fields
+                .listeners()
+                .membership
+                .clone(),
+            Self::Record(fields) => {
+                let parts: Vec<_> = fields
                     .iter()
-                    .map(|(name, extent)| (name.clone(), extent.complete_region()))
-                    .collect(),
-            ),
-            Self::Union(arms) => {
-                Predicate::over_every_tag(arms.map(|_, extent| extent.complete_region()))
+                    .map(|(name, extent)| (name, extent.membership()))
+                    .collect();
+                Membership::record(parts.iter().map(|(name, part)| (*name, part)))
             }
-            _ => Predicate::True,
+            Self::Union(arms) => {
+                let parts = arms.map(|_, extent| extent.membership());
+                Membership::tagged(&parts, |part| part)
+            }
+            _ => Membership::finite(crate::interpreter::tile_operators::statically_empty(self)),
         }
     }
 
@@ -386,12 +395,18 @@ pub fn project_leaves(mut values: Tile, paths: &[FieldPath]) -> Tile {
     }
 }
 
+/// An append-only domain. Appending a row decides that key and fixes its value for the
+/// lifetime of the source. Releases limit what readers retain.
 pub trait DataSourceDomainExtentImpl: Send + Sync {
+    /// Subscriptions that receive each append and each newly settled region.
+    fn listeners(&self) -> &crate::interpreter::SourceListeners;
+    fn listeners_mut(&mut self) -> &mut crate::interpreter::SourceListeners;
     fn get_id(&self) -> &str;
     fn check_for_new_data(&mut self) -> bool;
-    /// Returns the current yield predicate: the region of domain values
-    /// available to consume.
-    fn get_yield_predicate(&self) -> Predicate;
+    /// Every position settled as present or absent, including positions readers have released.
+    fn get_yield_predicate(&self) -> Predicate {
+        self.listeners().membership.decided.clone()
+    }
     /// Partition a receiving input's `region` in this source's key space. A source with known
     /// cut points places at most `rows` held keys in each piece, in key order. The default keeps
     /// the region whole.
@@ -401,7 +416,7 @@ pub trait DataSourceDomainExtentImpl: Send + Sync {
     /// Returns the current set of domain elements as a Tile, according to the stored
     /// obsolete predicate of the producer.
     fn get_elements(&self, producer: &str) -> Tile;
-    /// The retained keys in `region`. A record dimension reads only keys it has yet to capture.
+    /// The retained keys in `region` for this producer.
     fn get_elements_in(&self, producer: &str, region: &Predicate) -> Tile {
         let mut keys = self.get_elements(producer);
         let keep: Vec<_> = (0..keys.len())
