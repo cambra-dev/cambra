@@ -1571,8 +1571,11 @@ path as a key with nothing beneath.
 A release removes every accumulator whose complete path it covers. An unreleased ancestor key stays
 in the output with nothing beneath once no accumulator remains beneath it. A key whose remaining
 groups all still fold is held back, as a key whose only groups fold is.
-`complete` uses only the keys and level statements for scalar results. For structured results it
-also reads statements inside the final values. A pull copies only groups under the outermost keys it touches. Input release is restated through the
+Each held group contributes one to the count at each ancestor. Releasing its last descendant
+removes that count. Pulls, completion, and morsel cuts use the same output paths. Completion
+combines the enclosing level statements with the closed groups' paths. A closed group covers its
+whole final value, including a collection returned by `Sole`. A pull copies only groups under the
+outermost keys it touches. Input release is restated through the
 unchanged enclosing levels with `through_shared_levels`, since an output accumulator replaces an
 input collection. A universal release clears the accumulators and retained ancestor keys and
 releases the input universally.
