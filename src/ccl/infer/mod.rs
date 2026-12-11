@@ -742,7 +742,7 @@ pub(crate) fn singleton_predicate(lit: &Lit) -> Option<Rc<TypedExpr>> {
 /// on a literal carrying what it is.
 #[cfg(test)]
 pub(crate) fn int_lit_ty(n: i64) -> Type {
-    lit_singleton(&Lit::Int(n))
+    lit_singleton(&Lit::int(n))
 }
 
 /// Test shorthand for a string literal's type — see [`int_lit_ty`].
@@ -2044,7 +2044,7 @@ pub(crate) mod test_helpers {
     use crate::ccl::{Name, TypedExprNode};
 
     pub(crate) fn lit_int(n: i64) -> TypedExpr {
-        TypedExpr::new(TypedExprNode::Lit(Lit::Int(n)))
+        TypedExpr::new(TypedExprNode::Lit(Lit::int(n)))
     }
 
     pub(crate) fn lit_string(s: &str) -> TypedExpr {
@@ -2183,7 +2183,7 @@ mod tests {
         let compare = |l: TypedExpr, op, r: TypedExpr| {
             TypedExpr::binop(l, BinOpKind::Compare(op), r).with_ty(bool_())
         };
-        let lit = |n| TypedExpr::lit(Lit::Int(n)).with_ty(int());
+        let lit = |n: i64| TypedExpr::lit(Lit::int(n)).with_ty(int());
         let mut atoms = Vec::new();
         for (i, a) in fields.iter().enumerate() {
             atoms.push(compare(lit(1), CompareKind::LessOrEq, field(a)));

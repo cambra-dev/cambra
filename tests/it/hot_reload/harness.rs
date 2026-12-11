@@ -1313,7 +1313,7 @@ pub(crate) fn int_value_across_a_reload_over_a_live_source(
     v2: &str,
     before: &[i64],
     after: &[i64],
-) -> i64 {
+) -> cambra::int::Int {
     use cambra::{
         ccl::load::LoadedProgram,
         ccl::{Type, context::GlobalContext},
@@ -1334,7 +1334,7 @@ pub(crate) fn int_value_across_a_reload_over_a_live_source(
         values
             .iter()
             .enumerate()
-            .map(|(i, v)| (Value::uint_from_row(from + i), Value::Int(*v)))
+            .map(|(i, v)| (Value::uint_from_row(from + i), Value::int(*v)))
             .collect()
     };
     let pull = |_ctx: &mut GlobalContext, live: &mut LiveProgram| -> Tile {
@@ -1372,7 +1372,7 @@ pub(crate) fn int_value_across_a_reload_over_a_live_source(
     let Tile::Scalar(ColumnValue::Ints(v)) = tile else {
         panic!("an integer value")
     };
-    v[0]
+    v.get(0).expect("the final integer")
 }
 
 pub(super) fn source_prefix(

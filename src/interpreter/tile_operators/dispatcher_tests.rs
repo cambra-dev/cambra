@@ -228,7 +228,7 @@ fn an_aggregate_folds_what_the_memo_below_it_pushed() {
     let Tile::Aggregation { accumulator, .. } = sum.get(sum_tiling().universal_guard()) else {
         panic!("an aggregation")
     };
-    assert_eq!(*accumulator, Tile::Scalar(ColumnValue::Ints(vec![total])));
+    assert_eq!(*accumulator, Tile::Scalar(ColumnValue::ints(vec![total])));
 }
 
 /// A breaker whose consumer released part of its state pushes only what is left.
@@ -797,8 +797,8 @@ fn an_aggregate_over_a_memo_becomes_terminal_at_every_morsel_size() {
         else {
             panic!("an aggregation")
         };
-        let total = SPARSE.iter().copied().map(value).sum();
-        assert_eq!(*accumulator, Tile::Scalar(ColumnValue::Ints(vec![total])));
+        let total: i64 = SPARSE.iter().copied().map(value).sum();
+        assert_eq!(*accumulator, Tile::Scalar(ColumnValue::ints(vec![total])));
         assert_eq!(terminal, vec![true], "at morsels of {rows}");
     }
 }
@@ -810,7 +810,7 @@ fn an_extraction_over_a_memo_extracts_at_every_morsel_size() {
         let (_, _, extract, _) = run_chain(Top::Final, rows);
         assert_eq!(
             extract.get(int().universal_guard()),
-            Tile::Scalar(ColumnValue::Ints(vec![value(11)])),
+            Tile::Scalar(ColumnValue::ints(vec![value(11)])),
             "at morsels of {rows}"
         );
     }
@@ -1401,7 +1401,7 @@ fn an_aggregate_pushes_its_value_once_it_is_final() {
     let total: i64 = (0..6).map(value).sum();
     assert_eq!(
         extract.get(scalar.universal_guard()),
-        Tile::Scalar(ColumnValue::Ints(vec![total]))
+        Tile::Scalar(ColumnValue::ints(vec![total]))
     );
 }
 

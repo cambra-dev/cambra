@@ -4046,7 +4046,7 @@ mod tests {
             target.node
         );
         assert!(
-            matches!(value.node, Expr::Lit(Lit::Int(2))),
+            matches!(value.node, Expr::Lit(Lit::Int(ref n)) if *n == 2),
             "and the value is what follows `<<`, got {:?}",
             value.node
         );
@@ -4128,7 +4128,7 @@ mod tests {
             let Expr::Tuple(parts) = entry.node else {
                 panic!("expected an entry pair");
             };
-            assert!(matches!(parts[0].node, Expr::Lit(Lit::Int(1))));
+            assert_eq!(parts[0].node, Expr::Lit(Lit::Int(1.into())));
         }
         let _ = parse_e("[(1, 10), (1, 20),]");
         let _ = parse_e("[[1: 10], [2: 20]]");
@@ -4722,7 +4722,7 @@ mod tests {
 
     #[test]
     fn int_literal() {
-        assert_eq!(parse_e("42").node, Expr::Lit(Lit::Int(42)));
+        assert_eq!(parse_e("42").node, Expr::Lit(Lit::Int(42.into())));
     }
 
     #[test]
@@ -4740,7 +4740,7 @@ mod tests {
                 left,
                 right,
             } => {
-                assert_eq!(left.node, Expr::Lit(Lit::Int(1)));
+                assert_eq!(left.node, Expr::Lit(Lit::Int(1.into())));
                 assert!(matches!(right.node, Expr::BinOp { op: BinOp::Mul, .. }));
             }
             other => panic!("expected Add, got {other:?}"),
@@ -4773,7 +4773,7 @@ mod tests {
         else {
             panic!("expected Pow, got {:?}", parse_e("2 ** 3 ** 2").node);
         };
-        assert_eq!(left.node, Expr::Lit(Lit::Int(2)));
+        assert_eq!(left.node, Expr::Lit(Lit::Int(2.into())));
         assert!(matches!(right.node, Expr::BinOp { op: BinOp::Pow, .. }));
 
         // `-2 ** 2` is `-(2 ** 2)`.
@@ -4835,7 +4835,7 @@ mod tests {
     #[test]
     fn tuple_vs_paren_group() {
         // `(1)` is just `1`, not a tuple.
-        assert_eq!(parse_e("(1)").node, Expr::Lit(Lit::Int(1)));
+        assert_eq!(parse_e("(1)").node, Expr::Lit(Lit::Int(1.into())));
         // `(1,)` is a single-element tuple.
         assert!(matches!(parse_e("(1,)").node, Expr::Tuple(v) if v.len() == 1));
         // `(1, 2)` is a tuple.
@@ -5725,7 +5725,7 @@ mod tests {
                 assert_eq!(tag.as_str(), "some");
                 match payload.expect("payload") {
                     VariantPayload::Term(p) => {
-                        assert!(matches!(p.node, Expr::Lit(Lit::Int(1))))
+                        assert!(matches!(p.node, Expr::Lit(Lit::Int(ref n)) if *n == 1))
                     }
                     other => panic!("expected a term payload, got {other:?}"),
                 }

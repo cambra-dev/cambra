@@ -10,6 +10,7 @@ repository = "https://github.com/cambra-dev/cambra"
 ariadne = "0.4"
 chumsky = "1.0.0-alpha.8"
 logos = "0.14"
+chl-int = { path = "../chl-int" }
 serde = { version = "1", features = ["derive"] }
 smol_str = "0.3.6"
 

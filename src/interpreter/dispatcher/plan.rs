@@ -15,6 +15,7 @@ use super::transaction_scope::WriterPhase;
 use super::workers::{WorkerBreaker, WorkerPipeline, WorkerPool, WorkerTarget};
 use super::*;
 use crate::ccl::context::CompiledProgram;
+use crate::int::Int;
 use crate::interpreter::CurryLevel;
 use crate::interpreter::sinks::ProducerSlot;
 use crate::interpreter::tile_operators::SinkOutput;
@@ -1933,7 +1934,7 @@ pub(super) fn pushes_of(output: &Tiling) -> Vec<Projection> {
     fn keys(extent: &Extent) -> Option<Vec<Value>> {
         Some(match extent {
             Extent::Base(base) => vec![match base {
-                BaseType::Int => Value::Int(0),
+                BaseType::Int => Value::Int(Int::ZERO),
                 BaseType::UInt => Value::UInt(0),
                 BaseType::String => Value::String(SmolStr::default()),
                 BaseType::Bool => Value::Bool(false),
@@ -3851,7 +3852,7 @@ mod tests {
         let source = PipelineId(0);
         let sink = PipelineId(1);
         let tiling = Tiling::cells(Extent::Base(BaseType::Int));
-        let tile = Tile::Scalar(ColumnValue::Ints(vec![42]));
+        let tile = Tile::Scalar(ColumnValue::ints(vec![42]));
         let (input, _, _) = ProjectionSpy::new(tile.clone(), tiling.clone());
         let mut memo = MemoProducer::over(Box::new(input), &tiling);
         memo.base_mut()

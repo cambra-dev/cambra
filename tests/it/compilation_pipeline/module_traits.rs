@@ -49,21 +49,21 @@ fn stateful_shapes() -> String {
         import shapes use Area, Circle
         summon(Area(_))::area(Circle::new(2))
     "},
-    Value::Int(12)
+    Value::int(12)
 )]
 #[case::summoned_through_the_qualifier(
     indoc! {"
         import shapes
         summon(shapes::Area(_))::area(shapes::Circle::new(1))
     "},
-    Value::Int(3)
+    Value::int(3)
 )]
 #[case::the_module_s_generic_definition(
     indoc! {"
         import shapes
         shapes::twice(shapes::Circle::new(1))
     "},
-    Value::Int(6)
+    Value::int(6)
 )]
 #[case::an_instance_of_its_trait_for_the_importer_s_type(
     indoc! {"
@@ -76,21 +76,21 @@ fn stateful_shapes() -> String {
             summon(shapes::Area(_))::area(s)
         total(Square::new(4)) + total(shapes::Circle::new(1))
     "},
-    Value::Int(19)
+    Value::int(19)
 )]
 #[case::through_a_renaming_use(
     indoc! {"
         import shapes use Area as Sized, Circle
         summon(Sized(_))::area(Circle::new(2))
     "},
-    Value::Int(12)
+    Value::int(12)
 )]
 #[case::its_operator_instance(
     indoc! {"
         import shapes use Money
         (Money::new(2) + Money::new(3)).extract()
     "},
-    Value::Int(5)
+    Value::int(5)
 )]
 #[case::its_comparison_instance(
     indoc! {"
@@ -108,14 +108,14 @@ fn stateful_shapes() -> String {
                 q.extract()
         summon(s::Area(_))::area(Square::new(5))
     "},
-    Value::Int(5)
+    Value::int(5)
 )]
 #[case::through_a_run(
     indoc! {"
         run shapes as s
         summon(s::Area(_))::area(s::Circle::new(2))
     "},
-    Value::Int(12)
+    Value::int(12)
 )]
 #[timeout(Duration::from_secs(10))]
 fn a_trait_of_another_module_is_reached(#[case] root: &str, #[case] expected: Value) {
@@ -139,7 +139,7 @@ fn two_runs_share_an_instance() {
     "};
     check_program_scalar(
         &program(root, &[("shapes", &stateful_shapes())]),
-        Value::Int(15),
+        Value::int(15),
     );
 }
 
@@ -466,7 +466,7 @@ fn a_definition_of_another_module_does_not_reach_the_importer_s_instance(
 /// none is shared.
 #[rstest]
 #[case::reaching_the_parameter("pub type Circle = T", None)]
-#[case::reaching_nothing("pub type Circle = Int", Some(Value::Int(14)))]
+#[case::reaching_nothing("pub type Circle = Int", Some(Value::int(14)))]
 #[timeout(Duration::from_secs(10))]
 fn an_instance_in_a_module_with_a_type_parameter(
     #[case] circle: &str,

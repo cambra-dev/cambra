@@ -298,11 +298,14 @@ impl<'t> Parser<'t> {
     fn operation(&mut self, op: InterpreterBinOp, a: &Val, b: &Val) -> Option<(Slot, Extent)> {
         let InterpreterBinOp::Compare(kind @ (CompareKind::Equals | CompareKind::NotEquals)) = op
         else {
-            let ((a, _), (b, _)) = (self.column(a)?, self.column(b)?);
-            return Some((self.emit(Instr::Bin(op, a, b)), binop_output_extent(&op)));
+            let ((a, left), (b, _)) = (self.column(a)?, self.column(b)?);
+            return Some((
+                self.emit(Instr::Bin(op, a, b)),
+                binop_output_extent(op, &left),
+            ));
         };
         match self.comparison(kind, a, b)? {
-            Comparison::Computed(slot) => Some((slot, binop_output_extent(&op))),
+            Comparison::Computed(slot) => Some((slot, Extent::Base(BaseType::Bool))),
             Comparison::Decided(_) => None,
         }
     }
@@ -649,7 +652,7 @@ mod tests {
         let no_types = |ty: &Type| panic!("no type is read, read {ty}");
         let mut parser = Parser::new(&no_types);
         let x = parser.emit(Instr::Input { path: Vec::new() });
-        let one = parser.emit(Instr::Const(Value::Int(1)));
+        let one = parser.emit(Instr::Const(Value::int(1)));
         let add = InterpreterBinOp::from(BinOpKind::Arithmetic(ArithmeticKind::Add));
         let sum = parser.emit(Instr::Bin(add, x, one));
         assert!(parser.root_of(&Val::Slot(sum, int())).is_some());

@@ -30,7 +30,7 @@ fn int() -> Type {
 /// The type of the integer literal `n` — its **singleton**, `{Int | __elem == n}`
 /// (rendered `n`). A literal is typed by which literal it is.
 fn int_lit(n: i64) -> Type {
-    cambra::ccl::infer::lit_singleton(&Lit::Int(n))
+    cambra::ccl::infer::lit_singleton(&Lit::int(n))
 }
 /// The type of the string literal `s` — see [`int_lit`].
 fn str_lit_ty_local(s: &str) -> Type {
@@ -75,7 +75,7 @@ fn arm(tag: &str, binding: &str, guard: Option<TypedExpr>, body: TypedExpr) -> B
 }
 
 fn lit_int(n: i64) -> TypedExpr {
-    TypedExpr::lit(Lit::Int(n))
+    TypedExpr::lit(Lit::int(n))
 }
 fn lit_string(s: &str) -> TypedExpr {
     TypedExpr::lit(Lit::String(s.into()))

@@ -327,7 +327,7 @@ mod tests {
     /// released at what the answer states.
     #[test]
     fn a_package_reaches_the_sink_and_releases_what_it_answered() {
-        let (breaker, sink) = sink_over(Tile::Scalar(ColumnValue::Ints(vec![3])));
+        let (breaker, sink) = sink_over(Tile::Scalar(ColumnValue::ints(vec![3])));
         breaker.consume_in_pipeline(
             InputId::ONLY,
             breaker.input_tiling(InputId::ONLY).universal_guard(),
@@ -344,8 +344,8 @@ mod tests {
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
             Predicate::True,
             bit_set::BitSet::new(),
         );
@@ -353,7 +353,7 @@ mod tests {
         let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
         let sink = Arc::new(Counting::default());
         let breaker = SinkBreaker::new(producer, sink.clone());
-        let one = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![1])));
+        let one = Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(vec![1])));
         let domain = |keys: Predicate| TileGuard::Function(FunctionGuard::Domain(keys));
         breaker.consume_in_pipeline(InputId::ONLY, domain(one.clone()));
         assert!(
@@ -392,8 +392,8 @@ mod tests {
         let mut deleted = bit_set::BitSet::new();
         deleted.insert(1);
         let answer = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2, 3])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20, 30]))),
             Predicate::False,
             deleted,
         );
@@ -415,7 +415,7 @@ mod tests {
         };
         assert_eq!(
             *domain,
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 3]))),
             "{handed:?}"
         );
         assert!(deleted.is_empty(), "{handed:?}");
@@ -424,7 +424,7 @@ mod tests {
         else {
             panic!("a collection's release names its keys")
         };
-        assert!(released.contains(&Value::Int(2)), "{released:?}");
+        assert!(released.contains(&Value::int(2)), "{released:?}");
     }
 
     /// A sink that keeps each tile it is handed.
@@ -456,8 +456,8 @@ mod tests {
     fn input(keys: Vec<i64>, complete: Predicate) -> Tile {
         let values = keys.iter().map(|key| key * 10).collect();
         Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(keys)),
-            Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+            Tile::Scalar(ColumnValue::ints(keys)),
+            Box::new(Tile::Scalar(ColumnValue::ints(values))),
             complete,
             bit_set::BitSet::new(),
         )
@@ -465,12 +465,12 @@ mod tests {
 
     fn keys(keys: Vec<i64>) -> TileGuard {
         TileGuard::Function(FunctionGuard::Domain(Predicate::from_column_value(
-            &Tile::Scalar(ColumnValue::Ints(keys)),
+            &Tile::Scalar(ColumnValue::ints(keys)),
         )))
     }
 
     fn through(key: i64) -> Predicate {
-        Predicate::at_or_below(Value::Int(key))
+        Predicate::at_or_below(Value::int(key))
     }
 
     /// Consume key 0, then keys 2 and 3 once the producer states everything complete, and
@@ -497,7 +497,7 @@ mod tests {
             .map(|tile| match tile {
                 Tile::DataFunction { domain, .. } => (
                     match domain.as_ref() {
-                        Tile::Scalar(ColumnValue::Ints(keys)) => keys.clone(),
+                        Tile::Scalar(ColumnValue::Ints(keys)) => keys.as_small().unwrap().to_vec(),
                         _ => panic!("expected integer keys"),
                     },
                     tile.is_terminal(),
@@ -580,7 +580,7 @@ mod tests {
     #[test]
     fn finishing_a_scalar_main_sends_the_value_from_its_package() {
         let tiling = Tiling::cells(Extent::Base(BaseType::Int));
-        let value = Tile::Scalar(ColumnValue::Ints(vec![42]));
+        let value = Tile::Scalar(ColumnValue::ints(vec![42]));
         let (spy, pulls, _) = ProjectionSpy::new(value.clone(), tiling.clone());
         let slot: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
         let sink = Arc::new(Recording::default());
@@ -645,8 +645,8 @@ mod tests {
             else {
                 panic!("expected a collection: {package:?}")
             };
-            assert_eq!(**domain, Tile::Scalar(ColumnValue::Ints(vec![key])));
-            assert_eq!(**codomain, Tile::Scalar(ColumnValue::Ints(vec![100 * key])));
+            assert_eq!(**domain, Tile::Scalar(ColumnValue::ints(vec![key])));
+            assert_eq!(**codomain, Tile::Scalar(ColumnValue::ints(vec![100 * key])));
         }
         assert!(last.is_terminal() && last.is_empty());
         assert!(
@@ -680,7 +680,7 @@ mod tests {
         let output = SinkOutput::new(Arc::new(Recording::default()));
         let mut group = tagged_group(10, 0, &[1]);
         let release = group.to_guard();
-        assert!(!release.whole_keys().contains(&Value::Int(10)));
+        assert!(!release.whole_keys().contains(&Value::int(10)));
         output.record(&group, &release);
         assert!(
             !output.already_delivered(&group),
@@ -751,16 +751,16 @@ mod tests {
         *slot.write().unwrap() = Some(Box::new(spy));
         let member = Projection::keys_at(
             CurryLevel::new(1),
-            Predicate::exactly(&[Value::Int(10), Value::Int(1)]),
+            Predicate::exactly(&[Value::int(10), Value::int(1)]),
         )
         .guard(&tiling);
         let breaker = SinkBreaker::new(slot.clone(), consumer.sink());
         breaker.consume_in_pipeline(InputId::ONLY, member.clone());
         assert!(obsolete(&slot).subsumes(&member));
-        assert!(!obsolete(&slot).covers_path(&[Value::Int(10)]));
+        assert!(!obsolete(&slot).covers_path(&[Value::int(10)]));
         assert_eq!(
             sink.0.lock().unwrap()[0].paths_at(CurryLevel::new(1)),
-            [vec![Value::Int(10), Value::Int(1)]]
+            [vec![Value::int(10), Value::int(1)]]
         );
         *script.write().unwrap() = group(
             if unseen { vec![10, 11] } else { vec![10] },

@@ -194,7 +194,7 @@ or a function type. A nominal type declaration also takes a `requires` clause.
 
 | Form | Token | Notes |
 |---|---|---|
-| `0`, `42`, `1_000_000` | `Int(i64)` | Decimal only; no hex/bin/oct, no negation in the token (`-3` is `UnaryOp(Neg, 3)`). A `_` digit separator stands between two digits and does not change the value, as in Python and Go: `1_000` is `1000`. A misplaced separator (`1_`, `1__0`) makes the run of digits and separators one invalid token ([11.1 Lex errors](#111-lex-errors)). |
+| `0`, `42`, `1_000_000` | `Int` | An integer of any size, as an `Int` holds ([6. Types](#6-types-informal-sketch)): `18446744073709551616` is `2 ** 64`. Decimal only; no hex/bin/oct, no negation in the token (`-3` is `UnaryOp(Neg, 3)`). A `_` digit separator stands between two digits and does not change the value, as in Python and Go: `1_000` is `1000`. A misplaced separator (`1_`, `1__0`) makes the run of digits and separators one invalid token ([11.1 Lex errors](#111-lex-errors)). |
 | `"hello\n"`, `'world'` | `String` | Double- or single-quoted. Escapes: `\n \t \r \\ \" \' \0`. Unknown escapes are preserved verbatim (the `\` is kept). A literal closes on the line it opens on: a raw newline before the closing quote is the lex error `UnterminatedString` ([11.1 Lex errors](#111-lex-errors)), so there are no multi-line strings. No triple-quoted `"""..."""`, no f-strings, no raw `r"..."`. |
 | `True`, `False` | `Bool` | |
 
@@ -870,9 +870,10 @@ runs only where no part written before it raised, so the first exception in writ
 ### Partiality is not yet defined [Open]
 
 CHL has not defined the result of partial operations such as out-of-range indexing, missing-key
-lookup, division by zero, or integer overflow. A runtime trap, divergence, or static rejection by
-refinement types remain possible decisions. None permits C-style undefined behaviour: an
-implementation cannot assign arbitrary behaviour to an accepted program.
+lookup, division by zero, or `UInt` overflow. `Int` arithmetic has no overflow: an `Int` holds
+every integer ([6. Types](#6-types-informal-sketch)). A runtime trap, divergence, or static
+rejection by refinement types remain possible decisions. None permits C-style undefined
+behaviour: an implementation cannot assign arbitrary behaviour to an accepted program.
 
 This gap differs from unordered collections and unspecified evaluation order, which are defined
 parts of the language. The planned result of an aggregate over an empty collection is covered in
@@ -919,8 +920,8 @@ not supported. Mutual recursion between top-level functions is **[Planned]**.
 
 | Operator | Meaning |
 |---|---|
-| `a + b`, `a - b`, `a * b` | Integer addition, subtraction, and multiplication. `+` also joins two strings. |
-| `a // b` | Integer division rounded toward negative infinity: `-7 // 3` is `-3`, not `-2`. This matches [Python's floor division](https://docs.python.org/3/reference/expressions.html#binary-arithmetic-operations), so the shared syntax retains its meaning. Division by zero and overflow are not defined (see [Partiality](#3-expression-semantics)). |
+| `a + b`, `a - b`, `a * b` | Integer addition, subtraction, and multiplication, exact at every size on `Int`s. The difference of two `UInt`s is an `Int`, negative where the right is larger. A `UInt` sum or product above the largest `UInt` is not defined (see [Partiality](#3-expression-semantics)). `+` also joins two strings. |
+| `a // b` | Integer division rounded toward negative infinity: `-7 // 3` is `-3`, not `-2`. This matches [Python's floor division](https://docs.python.org/3/reference/expressions.html#binary-arithmetic-operations), so the shared syntax retains its meaning. Division by zero is not defined (see [Partiality](#3-expression-semantics)). |
 | `a ** b` | Integer exponentiation. The exponent must be provably non-negative. |
 | `-a` | Signed integer negation. |
 | `a & b`, `a \| b`, `a ^ b` | Boolean conjunction, disjunction, and exclusive-or. Both operands must be `Bool`; these are not integer bitwise operators. |
@@ -2461,7 +2462,7 @@ parameters and `x: T = e` bindings. As everywhere in this document,
 an **unmarked** entry is accepted in annotation position today; a
 marked one carries its status per "How to read this document".)
 
-- `Int` — signed 64-bit integer.
+- `Int` — an integer, of any size: no arithmetic on `Int`s overflows.
 - `UInt` — unsigned 64-bit integer.
 - `Real` — a fractional number (**[Tentative]**, §3.3). The checker has no
   fractional type, there is no fractional literal (§1.7), and `/` is not
@@ -4418,7 +4419,8 @@ trait requirement names one as it names these, which `std` declares and the prel
 two operands of one listed type. A tuple or record satisfies `Equatable` only against the same
 product, and a tuple satisfies `Orderable` only against a tuple of the same length
 ([3.4 Comparisons](#34-comparisons)). A listed instance's `Output` is its operand type, so the sum
-of two `Int`s is an `Int`. A nominal type satisfies these traits where its module declares an
+of two `Int`s is an `Int`, except `Subtractable(UInt, UInt)`, whose `Output` is `Int`. A nominal
+type satisfies these traits where its module declares an
 instance ([Equality and order](#equality-and-order)).
 
 - **An operator calls its trait's function.** `a + b` is `summon(Addable(_, _))::add(a, b)`, and
@@ -5303,7 +5305,8 @@ is written as `int_to_uint` of an `Int` literal.
 
 `int_eq_uint` appears only in this type; a program cannot write it in a refinement.
 
-A negative `x` has no `UInt` equal to it. Applying `int_to_uint` to one is a runtime error.
+The argument must be between 0 and 2⁶⁴ − 1, inclusive. An argument outside this range causes a
+runtime error.
 
 ### 7.7 Strings
 
@@ -5315,7 +5318,11 @@ module imports it, `import std::string`, and calls each function qualified: `str
 - **Every function is total.** It answers every argument of its parameter types, except
   `string::repeat`, and `string::pad_start` and `string::pad_end` through it, where the result
   would be longer than the largest string an implementation holds. That result is not defined, as
-  integer overflow is not ([Partiality is not yet defined](#partiality-is-not-yet-defined-open)).
+  division by zero is not ([Partiality is not yet defined](#partiality-is-not-yet-defined-open)).
+- **A position or count of any size is accepted.** `string::slice` clamps each position to the
+  string, so one beyond the largest `i64` answers as the largest does. `string::from_code_point`
+  answers `Option::none` above the last code point, and `string::repeat` of a count beyond what
+  any string holds is not defined, as above.
 - **No function normalizes.** Two strings are equal when they hold the same characters in the same
   order ([3.4 Comparisons](#34-comparisons)).
 
@@ -5467,7 +5474,7 @@ function qualified: `hash::sha256_hex(s)`.
 - **A hash is fixed by its algorithm.** It is the same in every run of every program, so a value
   computed from one can be stored and compared later.
 - **Every function is total.**
-- **No function answers a digest's bytes.** `hash::sha256_hex` and `hash::sha256_int64` answer text
+- **No function answers a digest's bytes.** `hash::sha256_hex` and `hash::sha256_int` answer text
   and an `Int`, so a program cannot compute a base64-encoded digest. An HMAC tag is the exception:
   an `HmacSha256` holds 32 bytes, and `hash::hmac_tag_to_base64` writes them as base64.
 - **An HMAC key and tag are nominal types, not strings.** `hash::HmacKey` and `hash::HmacSha256`
@@ -5488,12 +5495,12 @@ function qualified: `hash::sha256_hex(s)`.
 | `hash::hmac_tag_from_base64(s: String) => Option(HmacSha256)` | `Option::some` of the tag that `s` writes as the base64 of its 32 bytes, and `Option::none` where `s` is not that encoding of 32 bytes. |
 | `hash::hmac_tag_to_hex(tag: HmacSha256) => String` | `tag` in lowercase hexadecimal, 64 digits. |
 | `hash::hmac_tag_to_base64(tag: HmacSha256) => String` | `tag` as the base64 of its 32 bytes, with the standard alphabet and `=` padding. |
-| `hash::sha256_int64(s: String) => {Int where _ >= 0 and _ <= 9223372036854775807}` | The first eight bytes of the SHA-256 digest of `s`, read as a big-endian integer with its highest bit cleared. |
+| `hash::sha256_int(s: String) => {Int where _ >= 0 and _ <= 115792089237316195423570985008687907853269984665640564039457584007913129639935}` | The SHA-256 digest of `s`, read as one big-endian integer: `hash::sha256_hex(s)` read as a number. |
 
 Each hexadecimal result holds 64 digits: `hash::sha256_hex("abc")` is
-`"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"`. `hash::sha256_int64(s)` is
-from `0` through `9223372036854775807`. Distinct strings can share a `hash::sha256_int64`: among
-_n_ strings, the probability that two share one is at most _n_²/2⁶⁴.
+`"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"`. `hash::sha256_int(s)` is
+that text read as a hexadecimal number, from `0` through 2²⁵⁶ − 1. Two strings share a
+`hash::sha256_int` only where SHA-256 collides.
 
 A webhook body signed with a base64 tag is checked by reading the tag and the key, each by its
 encoding:
@@ -5507,22 +5514,21 @@ def authentic(secret: String, body: String, header: String) => Bool:
         case _: false
 ```
 
-Dividing by 2⁶⁰ keeps the top three bits of a `hash::sha256_int64`, so `partition` answers `0`
-through `7`:
+Dividing by 2²⁵² keeps the top four bits of a `hash::sha256_int`, so `partition` answers `0`
+through `15`:
 
 ```python
 import std::hash
 
 def partition(key: String) => Int:
-    hash::sha256_int64(key) // 2 ** 60
+    hash::sha256_int(key) // 2 ** 252
 ```
 
 ### 7.10 Math
 
 `std::math` holds functions of `Int`s beyond the operators. A module imports it,
 `import std::math`, and calls each function qualified: `math::abs(n)`. Each function answers every
-argument of its parameter types except `math::abs` of the least `Int`, whose absolute value is
-not representable ([Partiality is not yet defined](#partiality-is-not-yet-defined-open)).
+argument of its parameter types.
 
 | Function | Result |
 |---|---|
@@ -5531,7 +5537,7 @@ not representable ([Partiality is not yet defined](#partiality-is-not-yet-define
 | `math::max_of(a: Int, b: Int) => Int` | The larger of `a` and `b`. |
 | `math::min_of(a: Int, b: Int) => Int` | The smaller of `a` and `b`. |
 | `math::clamp(n: Int, low: Int, high: Int) => Int` | `math::max_of(low, math::min_of(n, high))`: `n` where it is from `low` through `high`, `low` where it is below, and `high` where it is above. Where `low > high`, the result is `low`. |
-| `math::mod(a: Int, b: {Int where _ != 0}) => Int` | The remainder of floor division: `0` or of `b`'s sign, smaller in magnitude than `b`. |
+| `math::mod(a: Int, b: {Int where _ != 0}) => Int` | The remainder of floor division, `a - (a // b) * b`, which has the sign of `b`. |
 
 `max` and `min` are the aggregates over a collection's elements ([7.1 Aggregates](#71-aggregates)),
 so the functions of two `Int`s are `math::max_of` and `math::min_of`. `math::mod(a, b)` is Python's

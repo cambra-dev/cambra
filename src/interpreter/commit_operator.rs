@@ -8859,8 +8859,8 @@ mod tests {
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 feed.add_data(&[
-                    (Value::UInt(0), Value::Int(1)),
-                    (Value::UInt(1), Value::Int(2)),
+                    (Value::UInt(0), Value::int(1)),
+                    (Value::UInt(1), Value::int(2)),
                 ]);
                 feed.set_yield_predicate(Predicate::at_or_below(Value::UInt(1)));
             }
@@ -8987,7 +8987,7 @@ mod tests {
                     .feed
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                feed.add_data(&[(Value::UInt(2), Value::Int(3))]);
+                feed.add_data(&[(Value::UInt(2), Value::int(3))]);
                 feed.set_yield_predicate(Predicate::True);
             }
             let mut observer = AtBoundary {
@@ -9003,10 +9003,10 @@ mod tests {
             assert!(progress(&fixture.store).0.is_terminal());
             let written = fixture.sink.value().unwrap();
             assert_eq!(written.as_function().len(), 1);
-            assert_eq!(written.as_function()[0].output, Value::Int(6));
+            assert_eq!(written.as_function()[0].output, Value::int(6));
             assert_eq!(
                 extra_sink.value().unwrap().as_function()[0].output,
-                Value::Int(7)
+                Value::int(7)
             );
         }
 
@@ -9050,7 +9050,7 @@ mod tests {
     }
 
     fn int(n: i64) -> Value {
-        Value::Int(n)
+        Value::int(n)
     }
 
     /// A position of a store's domain, which every engine here runs on a `UInt`
@@ -9214,7 +9214,7 @@ mod tests {
         assert!(name_ticks.is_empty(), "nothing wrote `name` after its seed");
         assert_eq!(*name_values, Tile::Scalar(ColumnValue::Strings(Vec::new())));
         assert_eq!(*count_ticks, Tile::from_uints(vec![1]));
-        assert_eq!(*count_values, Tile::Scalar(ColumnValue::Ints(vec![1])));
+        assert_eq!(*count_values, Tile::Scalar(ColumnValue::ints(vec![1])));
         let Tile::Store { seed, .. } = &tile else {
             panic!("a render is a store: {tile:?}")
         };
@@ -9225,7 +9225,7 @@ mod tests {
             seeds["name"],
             Tile::Scalar(ColumnValue::Strings(vec!["a".into()]))
         );
-        assert_eq!(seeds["count"], Tile::Scalar(ColumnValue::Ints(vec![0])));
+        assert_eq!(seeds["count"], Tile::Scalar(ColumnValue::ints(vec![0])));
     }
 
     /// Position-driven induction: `x := 0; for i in [1,2,3,4]: if i > 2: x += i`.
@@ -9635,7 +9635,7 @@ mod tests {
                 };
                 rows.push(decision_value(
                     &self.key,
-                    (i > self.threshold).then(|| int(p + i)),
+                    (i > self.threshold).then(|| Value::Int(p + i)),
                 ));
             }
             Tile::data_function(
@@ -9809,7 +9809,7 @@ mod tests {
         };
         (0..col.len())
             .map(|i| match col.index_at(i) {
-                Value::Int(v) => v,
+                Value::Int(v) => v.to_i64().unwrap(),
                 other => panic!("dense read value is an Int, got {other:?}"),
             })
             .collect()
@@ -9909,7 +9909,7 @@ mod tests {
             };
             (0..domain.len())
                 .map(|i| match (domain.index_at(i), col.index_at(i)) {
-                    (Value::UInt(p), Value::Int(v)) => (p, v),
+                    (Value::UInt(p), Value::Int(v)) => (p, v.to_i64().unwrap()),
                     other => panic!("unexpected dense read entry {other:?}"),
                 })
                 .collect()
@@ -10337,6 +10337,7 @@ mod tests {
             let Value::Int(prev) = e.read_as_of(&snap, &acct("n")).unwrap() else {
                 unreachable!()
             };
+            let prev = prev.to_i64().unwrap();
             assert_eq!(
                 e.attempt(Proposal {
                     snapshot: snap.clone(),
@@ -10381,7 +10382,7 @@ mod tests {
         const KEYS: u64 = 4;
         let key = |i: usize| store_key(&Label::new(format!("k{i}")));
         let read_int = |m: &HashMap<Value, Value>, k: usize| match &m[&key(k)] {
-            Value::Int(n) => *n,
+            Value::Int(n) => n.to_i64().unwrap(),
             other => unreachable!("key holds an int, got {other:?}"),
         };
 
@@ -10408,7 +10409,7 @@ mod tests {
                 .collect();
 
             let init: HashMap<Value, Value> = (0..KEYS as usize)
-                .map(|i| (key(i), Value::Int(0)))
+                .map(|i| (key(i), Value::int(0)))
                 .collect();
             let mut engine = CommitEngine::new(init.clone());
 
@@ -10433,7 +10434,7 @@ mod tests {
                         let writes: HashMap<Value, Value> = t
                             .writes
                             .iter()
-                            .map(|&k| (key(k), Value::Int(sum + 1)))
+                            .map(|&k| (key(k), Value::int(sum + 1)))
                             .collect();
                         (
                             ti,
@@ -10469,7 +10470,7 @@ mod tests {
                 let t = &txns[ti];
                 let sum: i64 = t.reads.iter().map(|&k| read_int(&serial, k)).sum();
                 for &k in &t.writes {
-                    serial.insert(key(k), Value::Int(sum + 1));
+                    serial.insert(key(k), Value::int(sum + 1));
                 }
             }
 
@@ -10619,7 +10620,7 @@ mod tests {
     fn store_at(tile: &Tile, key: &Value) -> Option<(Position, i64)> {
         let (frontier, entries) = decode_store(tile)?;
         match state_as_of(&entries, &frontier).get(key) {
-            Some(Value::Int(v)) => Some((frontier, *v)),
+            Some(Value::Int(v)) => Some((frontier, v.to_i64().unwrap())),
             _ => None,
         }
     }
@@ -10687,6 +10688,7 @@ mod tests {
             let Value::Int(item) = item else {
                 panic!("expected an integer item")
             };
+            let item = item.to_i64().unwrap();
             assert!(pending.remove(&item), "unexpected or repeated item {item}");
             let site = if item < 0 {
                 current = 0;
@@ -11055,7 +11057,7 @@ mod tests {
         let [binding] = &bindings[..] else {
             panic!("the sink holds one value: {bindings:?}")
         };
-        assert_eq!(binding.output, Value::Int(94), "{source}");
+        assert_eq!(binding.output, Value::int(94), "{source}");
     }
 
     /// Have `driver` read its inputs and advance, and answer what it emits.
@@ -11574,14 +11576,14 @@ mod tests {
             let resolved = match decode_store(&store) {
                 Some((frontier, entries)) if frontier >= pos(self.t) => {
                     match state_as_of(&entries, &pos(self.t)).get(&self.key) {
-                        Some(Value::Int(v)) => Some(*v),
+                        Some(Value::Int(v)) => Some(v.clone()),
                         _ => None,
                     }
                 }
                 _ => None,
             };
             match resolved {
-                Some(v) => Tile::from_ints(vec![v]),
+                Some(v) => Tile::Scalar(ColumnValue::from_int_values(vec![v])),
                 None => Tile::from_ints(vec![]),
             }
         }
@@ -11715,7 +11717,7 @@ mod tests {
                 let Value::Int(value) = value else {
                     panic!("an account holds an integer")
                 };
-                (name.clone(), *value)
+                (name.clone(), value.to_i64().unwrap())
             })
             .collect()
     }
@@ -12485,7 +12487,7 @@ mod tests {
                 .into_iter()
                 .map(|b| match (b.input, b.output) {
                     (Value::String(k), Value::Record(fields)) => match fields["units"] {
-                        Value::Int(n) => (k.to_string(), n),
+                        Value::Int(ref n) => (k.to_string(), n.to_i64().unwrap()),
                         ref other => panic!("`units` is an Int, got {other:?}"),
                     },
                     other => panic!("expected String to a record, got {other:?}"),
@@ -12648,7 +12650,7 @@ mod tests {
             None
         );
         assert_eq!(
-            store_frontier(&Tile::Scalar(ColumnValue::Ints(vec![1]))),
+            store_frontier(&Tile::Scalar(ColumnValue::ints(vec![1]))),
             None
         );
     }
@@ -12892,7 +12894,7 @@ mod tests {
         };
         (0..col.len())
             .map(|i| match col.index_at(i) {
-                Value::Int(v) => v,
+                Value::Int(v) => v.to_i64().unwrap(),
                 other => panic!("unexpected dense value {other:?}"),
             })
             .collect()
@@ -12927,7 +12929,7 @@ mod tests {
         };
         let got: Vec<i64> = (0..col.len())
             .map(|i| match col.index_at(i) {
-                Value::Int(v) => v,
+                Value::Int(v) => v.to_i64().unwrap(),
                 other => panic!("unexpected dense value {other:?}"),
             })
             .collect();
@@ -13691,7 +13693,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     vec![0, 1],
                     Tile::from_uints(vec![0, 0]),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![7, 8]))),
                     Predicate::False,
                     BitSet::new(),
                 )),
@@ -13727,7 +13729,7 @@ mod tests {
                         Tile::grouped(
                             vec![0, 1],
                             Tile::from_uints(vec![0, 0]),
-                            Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
+                            Box::new(Tile::Scalar(ColumnValue::ints(vec![7, 8]))),
                             Predicate::True,
                             BitSet::new(),
                         ),

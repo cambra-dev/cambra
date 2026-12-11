@@ -24,11 +24,11 @@ use super::helpers::*;
 #[case(indoc::indoc! {r#"
     def inc(x):
         x + 1
-    inc(4)"#}, Value::Int(5))]
+    inc(4)"#}, Value::int(5))]
 #[case(indoc::indoc! {r#"
     def add(x, y):
         x + y
-    add(3, 4)"#}, Value::Int(7))]
+    add(3, 4)"#}, Value::int(7))]
 fn test_function_def_scalar(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -47,7 +47,7 @@ fn test_function_def_scalar(#[case] code: &str, #[case] expected: Value) {
             h(1)
         apply_to(inc)
     "},
-    Value::Int(2),
+    Value::int(2),
 )]
 #[case::function_first(
     indoc! {"
@@ -57,7 +57,7 @@ fn test_function_def_scalar(#[case] code: &str, #[case] expected: Value) {
             h(v)
         apply_to(inc, 1)
     "},
-    Value::Int(2),
+    Value::int(2),
 )]
 #[case::function_second(
     indoc! {"
@@ -67,7 +67,7 @@ fn test_function_def_scalar(#[case] code: &str, #[case] expected: Value) {
             h(v)
         apply_to(1, inc)
     "},
-    Value::Int(2),
+    Value::int(2),
 )]
 #[case::lambda_argument(
     indoc! {r"
@@ -75,7 +75,7 @@ fn test_function_def_scalar(#[case] code: &str, #[case] expected: Value) {
             h(v)
         apply_to(\x -> x + 1, 1)
     "},
-    Value::Int(2),
+    Value::int(2),
 )]
 #[case::two_functions(
     indoc! {"
@@ -87,7 +87,7 @@ fn test_function_def_scalar(#[case] code: &str, #[case] expected: Value) {
             g(f(3))
         apply_to(inc, dbl)
     "},
-    Value::Int(8),
+    Value::int(8),
 )]
 fn test_function_passed_as_an_argument(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -103,9 +103,9 @@ fn test_function_passed_as_an_argument(#[case] code: &str, #[case] expected: Val
             \y -> x + y
         add(1)(2)
     "},
-    Value::Int(3),
+    Value::int(3),
 )]
-#[case::lambda_in_call_position(r"(\x -> x + 1)(41)", Value::Int(42))]
+#[case::lambda_in_call_position(r"(\x -> x + 1)(41)", Value::int(42))]
 fn test_expression_callee(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -206,28 +206,28 @@ fn a_call_to_a_function_chosen_at_run_time_is_refused(#[case] code: &str, #[case
     def zero() => Int:
         0
     zero() + 1
-"}, Value::Int(1))]
+"}, Value::int(1))]
 #[case::a_block_body(indoc! {"
     def total():
         xs = [1, 2, 3]
         sum(xs) * 2
     total()
-"}, Value::Int(12))]
+"}, Value::int(12))]
 #[case::a_lambda(indoc! {"
     three = \\ -> 3
     three() + three()
-"}, Value::Int(6))]
+"}, Value::int(6))]
 #[case::in_an_iteration(indoc! {"
     def two():
         2
     sum([x * two() for x in [1, 2, 3]])
-"}, Value::Int(12))]
+"}, Value::int(12))]
 #[case::an_associated_function(indoc! {"
     type Price = Int
     def Price::zero() => Price:
         Price::new(0)
     Price::zero().extract() + 5
-"}, Value::Int(5))]
+"}, Value::int(5))]
 #[case::a_trait_function(indoc! {"
     type Circle = Int
     trait One(S):
@@ -236,11 +236,11 @@ fn a_call_to_a_function_chosen_at_run_time_is_refused(#[case] code: &str, #[case
         def one() => Circle:
             Circle::new(1)
     summon(One(Circle))::one().extract() + 1
-"}, Value::Int(2))]
+"}, Value::int(2))]
 #[case::a_field(indoc! {"
     r = (f=\\ -> 4, n=1)
     (r.f)() + r.n
-"}, Value::Int(5))]
+"}, Value::int(5))]
 fn a_function_of_no_parameters(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -255,24 +255,24 @@ fn a_function_of_no_parameters(#[case] code: &str, #[case] expected: Value) {
         p.0 + p.1
     pair = (3, 4)
     sum_of(pair) + sum_of((1, 2))
-"}, Value::Int(10))]
+"}, Value::int(10))]
 #[case::a_written_parameter_list(indoc! {"
     def add(a: Int, b: Int) => Int:
         a + b
     f: (Int, Int) => Int = add
     f(1, 2)
-"}, Value::Int(3))]
+"}, Value::int(3))]
 #[case::a_written_empty_list(indoc! {"
     def zero() => Int:
         0
     f: () => Int = zero
     f() + 1
-"}, Value::Int(1))]
+"}, Value::int(1))]
 #[case::a_parameter_list_through_a_parameter(indoc! {"
     def apply(f: (Int, Int) => Int, a: Int, b: Int) => Int:
         f(a, b)
     apply(\\x, y -> x * y, 3, 4)
-"}, Value::Int(12))]
+"}, Value::int(12))]
 fn a_parameter_list_is_not_a_tuple(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -350,26 +350,26 @@ fn test_function_def_polymorphic_used_at_two_types() {
 // Differs only in the second argument — the position the old key could not see.
 #[case(indoc::indoc! {r#"
     h = \a, b -> a + b
-    h(1, 2) + h(1, 5)"#}, Value::Int(9))]
+    h(1, 2) + h(1, 5)"#}, Value::int(9))]
 // Differs in the first argument: keyed apart even before the fix.
 #[case(indoc::indoc! {r#"
     h = \a, b -> a + b
-    h(2, 1) + h(5, 1)"#}, Value::Int(9))]
+    h(2, 1) + h(5, 1)"#}, Value::int(9))]
 // Three call sites, two of them differing only in an invisible position.
 #[case(indoc::indoc! {r#"
     h = \a, b -> a + b
-    h(1, 2) + h(1, 5) + h(1, 9)"#}, Value::Int(19))]
+    h(1, 2) + h(1, 5) + h(1, 9)"#}, Value::int(19))]
 // Identical calls: one specialization, shared.
 #[case(indoc::indoc! {r#"
     h = \a, b -> a + b
-    h(1, 2) + h(1, 2)"#}, Value::Int(6))]
+    h(1, 2) + h(1, 2)"#}, Value::int(6))]
 // A single-argument UDF, where the shared clone's body carried the first call's
 // singleton on its parameter reference (`λ x : Int → x:<1> + 1`). That happened
 // to compile to the right answer, so this case pins the *result* while the
 // unit-level `SpecKey` tests pin the keying.
 #[case(indoc::indoc! {r#"
     f = \x -> x + 1
-    f(1) + f(2)"#}, Value::Int(5))]
+    f(1) + f(2)"#}, Value::int(5))]
 fn test_polymorphic_udf_calls_differing_only_in_a_literal(
     #[case] code: &str,
     #[case] expected: Value,
@@ -473,7 +473,7 @@ fn test_polymorphic_udf_calls_differing_only_in_a_literal(
                 if x > n:
                     yield x
         positives([-1, 2, -3, 4])"#},
-    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![1, 3])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 4]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![1, 3])), Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 4]))), Predicate::True, BitSet::new())
 )]
 fn test_generator_function(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
@@ -511,7 +511,7 @@ fn test_generator_with_loop_carried_mutation(#[case] code: &str, #[case] expecte
             for x in xs:
                 yield x * 2
         sum(doubles([1, 2, 3]))"#},
-    Value::Int(12)
+    Value::int(12)
 )]
 fn test_generator_function_with_aggregate(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -534,7 +534,7 @@ fn test_generator_polymorphic_over_element_type() {
             for x in xs:
                 yield 1
         sum(ones([1, 2, 3])) + sum(ones(["a", "b"]))"#};
-    check_scalar(code, Value::Int(5));
+    check_scalar(code, Value::int(5));
 }
 
 // ---------------------------------------------------------------------------
@@ -564,8 +564,8 @@ fn test_poly_calls_poly_at_two_types() {
 // the enclosing scope. Called and uncalled.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::called("sum(f(1))", Value::Int(0))]
-#[case::uncalled("1", Value::Int(1))]
+#[case::called("sum(f(1))", Value::int(0))]
+#[case::uncalled("1", Value::int(1))]
 fn test_empty_list_read_inside_a_generalized_definition(
     #[case] tail: &str,
     #[case] expected: Value,
@@ -590,7 +590,7 @@ fn an_unread_lambda_parameter_takes_its_type_from_the_join() {
             f = (\x -> 1) if c else (\y -> y + 2)
             3
         "},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -703,7 +703,7 @@ fn test_poly_calls_poly_list_body() {
         g = \y -> f(y)
         sum(g(5))
     "};
-    check_scalar(code, Value::Int(10));
+    check_scalar(code, Value::int(10));
 }
 
 // Collection (comprehension) UDF chained through a poly wrapper at one
@@ -727,7 +727,7 @@ fn test_collection_udf_through_poly_wrapper_two_element_types() {
         f = \xs -> [1 for x in xs]
         g = \ys -> f(ys)
         sum(g([1, 2, 3])) + sum(g(["a", "b"]))"#};
-    check_scalar(code, Value::Int(5));
+    check_scalar(code, Value::int(5));
 }
 
 // Generator `def` chained through a poly wrapper at two element types — the
@@ -746,7 +746,7 @@ fn test_generator_def_through_poly_wrapper_two_element_types() {
                 yield 1
         wrap = \ys -> ones(ys)
         sum(wrap([1, 2, 3])) + sum(wrap(["a", "b"]))"#};
-    check_scalar(code, Value::Int(5));
+    check_scalar(code, Value::int(5));
 }
 
 // Triple chain (poly → poly → poly) with a concrete leaf use.
@@ -758,7 +758,7 @@ fn test_triple_poly_chain_collection() {
             g = \ys -> f(ys)
             h = \zs -> g(zs)
             sum(h([1, 2, 3]))"#};
-    check_scalar(code, Value::Int(6));
+    check_scalar(code, Value::int(6));
 }
 
 // Triple chain at two concrete leaf types: every layer specializes twice.
@@ -827,7 +827,7 @@ fn test_filter_udf_through_poly_wrapper() {
         code,
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -849,7 +849,7 @@ fn test_predicate_udf_used_inside_poly_wrapper_filter() {
         code,
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -865,7 +865,7 @@ fn test_poly_chain_with_extra_param() {
         f = \xs -> [x for x in xs]
         g = \ys, n -> sum(f(ys)) + n
         g([1, 2], 10)"#};
-    check_scalar(code, Value::Int(13));
+    check_scalar(code, Value::int(13));
 }
 
 // A generalized definition the program never exercises at a concrete type is
@@ -907,7 +907,7 @@ fn test_unexercised_generic_definition_is_an_error_not_a_panic() {
             for x in xs:
                 yield x * 2
         doubles(add_one([1, 2, 3]))"#},
-    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 6, 8]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])), Box::new(Tile::Scalar(ColumnValue::ints(vec![4, 6, 8]))), Predicate::True, BitSet::new())
 )]
 // sum(doubles(add_one([1,2,3]))) == 18
 #[case(
@@ -919,7 +919,7 @@ fn test_unexercised_generic_definition_is_an_error_not_a_panic() {
             for x in xs:
                 yield x * 2
         sum(doubles(add_one([1, 2, 3])))"#},
-    Tile::Scalar(ColumnValue::Ints(vec![18]))
+    Tile::Scalar(ColumnValue::ints(vec![18]))
 )]
 fn test_nested_generator_functions(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
@@ -981,7 +981,7 @@ fn a_parameter_iterated_as_a_collection_resolves_data() {
             f([1, 2, 3])"#},
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -1002,7 +1002,7 @@ fn destructuring_a_collection_does_not_demand_a_compute_function() {
         "[x for x in [1, 2, 3] if x > 1]",
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -1056,7 +1056,7 @@ fn destructuring_a_collection_does_not_demand_a_compute_function() {
         plus = add
         1
     "},
-    Value::Int(1),
+    Value::int(1),
 )]
 #[case::of_a_lambda_binding(
     indoc! {r#"
@@ -1093,7 +1093,7 @@ fn alias_of_a_generator() {
             twice = doubled
             sum(twice([1, 2, 3]))
         "},
-        Value::Int(12),
+        Value::int(12),
     );
 }
 
@@ -1257,7 +1257,7 @@ fn a_definition_applied_to_each_group(
 fn a_type_parameter_instantiated_at_nested_groups(#[case] code: &str) {
     check_scalar(
         &format!("{code}\nsum([sum([sum(inner) for inner in outer]) for outer in n])"),
-        Value::Int(10),
+        Value::int(10),
     );
 }
 
@@ -1291,7 +1291,7 @@ fn a_type_parameter_instantiated_at_nested_groups(#[case] code: &str) {
             0
 "})]
 fn a_definition_applied_under_a_pattern_binder_it_reads(#[case] code: &str) {
-    check_scalar(code, Value::Int(14));
+    check_scalar(code, Value::int(14));
 }
 
 /// **A specialization stands under the binders its arguments read**, not only those its resolved
@@ -1314,7 +1314,7 @@ fn a_definition_specialized_for_an_argument_reading_a_binder_stands_under_it() {
             ys: List(Int) = box([1, 2, 3])
             g(box([x + 1 for x in ys]))
         "},
-        Value::Int(9),
+        Value::int(9),
     );
     check_scalar(
         indoc! {r"
@@ -1324,7 +1324,7 @@ fn a_definition_specialized_for_an_argument_reading_a_binder_stands_under_it() {
                 f(c)
             g(box([x + 1 for x in box([1, 2, 3])]))
         "},
-        Value::Int(9),
+        Value::int(9),
     );
     let msg = compile_panic(indoc! {r"
         def f(c: List(Int)):
@@ -1352,6 +1352,6 @@ fn a_returned_comprehension_reading_a_parameter_beside_its_source() {
             y = sum(keep([0, 1, 2], 0)) + sum(keep([0, 1], 3))
             y
         "},
-        Value::Int(9),
+        Value::int(9),
     );
 }

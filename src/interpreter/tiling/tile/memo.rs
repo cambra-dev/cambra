@@ -1243,7 +1243,7 @@ mod tests {
     fn ints(keys: &[u64], values: &[i64]) -> Tile {
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(keys.to_vec())),
-            Box::new(Tile::Scalar(ColumnValue::Ints(values.to_vec()))),
+            Box::new(Tile::Scalar(ColumnValue::ints(values.to_vec()))),
             Predicate::False,
             BitSet::new(),
         )
@@ -1276,7 +1276,7 @@ mod tests {
     #[test]
     fn bulk_memo_row_keys_agree_with_the_union_of_exact_paths() {
         let uint = Value::UInt;
-        let int = Value::Int;
+        let int = Value::int;
         for paths in [
             vec![],
             vec![vec![]],
@@ -1303,9 +1303,11 @@ mod tests {
                 Some([Value::UInt(_)]) => MemoRows::Outer(Box::new(Tile::from_uints(
                     paths.iter().map(|p| p[0].as_uint()).collect(),
                 ))),
-                Some([Value::Int(_)]) => MemoRows::Outer(Box::new(Tile::from_ints(
-                    paths.iter().map(|p| p[0].as_int()).collect(),
-                ))),
+                Some([Value::Int(_)]) => {
+                    MemoRows::Outer(Box::new(Tile::Scalar(ColumnValue::from_int_values(
+                        paths.iter().map(|p| p[0].as_int().clone()).collect(),
+                    ))))
+                }
                 _ => MemoRows::Paths(paths),
             };
             assert_eq!(rows.keys(), expected);
@@ -1332,7 +1334,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     (0..keys.len()).collect(),
                     Tile::from_uints(vec![1; keys.len()]),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![11; keys.len()]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![11; keys.len()]))),
                     Predicate::False,
                     BitSet::new(),
                 )),
@@ -1388,7 +1390,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     starts.to_vec(),
                     Tile::Scalar(ColumnValue::UInts(keys.to_vec())),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(values.to_vec()))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(values.to_vec()))),
                     Predicate::False,
                     BitSet::new(),
                 )),
@@ -1550,7 +1552,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0, 2, 3, 4],
                 Tile::from_uints(vec![0, 1, 0, 0, 0]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![90, 91, 70, 120, 160]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![90, 91, 70, 120, 160]))),
                 Predicate::False,
                 BitSet::new(),
             )),
@@ -1595,8 +1597,8 @@ mod tests {
     fn a_closure_only_delivery_closes_just_its_cached_day_of_records() {
         let record = Tile::record(
             [
-                ("sku".into(), Tile::Scalar(ColumnValue::Ints(vec![812]))),
-                ("qty".into(), Tile::Scalar(ColumnValue::Ints(vec![3]))),
+                ("sku".into(), Tile::Scalar(ColumnValue::ints(vec![812]))),
+                ("qty".into(), Tile::Scalar(ColumnValue::ints(vec![3]))),
             ]
             .into(),
         );
@@ -1660,7 +1662,7 @@ mod tests {
         let Tile::Record { fields, absent } = &mut item else {
             unreachable!()
         };
-        fields.insert("sku".into(), Tile::Scalar(ColumnValue::Ints(vec![812])));
+        fields.insert("sku".into(), Tile::Scalar(ColumnValue::ints(vec![812])));
         absent.insert("qty".into(), [0].into_iter().collect());
         let item_ty = if tagged {
             let tag = crate::ccl::FieldKey::Name("sale".into());
@@ -1708,7 +1710,7 @@ mod tests {
                 Tile::Scalar(ColumnValue::UInts(vec![7])),
                 Box::new(Tile::Aggregation {
                     kind: AggregateKind::Sum,
-                    accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![amount]))),
+                    accumulator: Box::new(Tile::Scalar(ColumnValue::ints(vec![amount]))),
                     terminal: vec![true],
                 }),
                 Predicate::False,
@@ -1731,7 +1733,7 @@ mod tests {
         let history = Tile::grouped(
             starts.to_vec(),
             Tile::Scalar(ColumnValue::UInts(keys.to_vec())),
-            Box::new(Tile::Scalar(ColumnValue::Ints(amounts.to_vec()))),
+            Box::new(Tile::Scalar(ColumnValue::ints(amounts.to_vec()))),
             Predicate::False,
             BitSet::new(),
         );
@@ -1901,7 +1903,7 @@ mod tests {
             column(
                 vec![0, 2],
                 vec![0, 1, 0],
-                Tile::Scalar(ColumnValue::Ints(vec![70, 71, 90])),
+                Tile::Scalar(ColumnValue::ints(vec![70, 71, 90])),
             ),
         );
         let batch = column(
@@ -1909,7 +1911,7 @@ mod tests {
             vec![7, 9],
             Tile::record(
                 [
-                    ("id".into(), Tile::Scalar(ColumnValue::Ints(vec![7, 9]))),
+                    ("id".into(), Tile::Scalar(ColumnValue::ints(vec![7, 9]))),
                     ("history".into(), days),
                 ]
                 .into(),

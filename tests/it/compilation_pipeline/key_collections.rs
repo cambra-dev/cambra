@@ -30,9 +30,9 @@ fn plan_and_run(code: &str) -> (String, cambra::interpreter::Tile) {
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(0), Value::Int(0)),
-            (Value::UInt(1), Value::Int(10)),
-            (Value::UInt(2), Value::Int(20)),
+            (Value::UInt(0), Value::int(0)),
+            (Value::UInt(1), Value::int(10)),
+            (Value::UInt(2), Value::int(20)),
         ]);
     source
         .write()

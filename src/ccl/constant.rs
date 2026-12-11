@@ -113,7 +113,10 @@ impl ConstPrimitive {
         self.operation
     }
 
-    fn evaluate(&self, values: &[ScalarValue]) -> Option<ConstTerm> {
+    fn evaluate(
+        &self,
+        values: &[ScalarValue],
+    ) -> Result<ConstTerm, crate::constant_eval::ConstEvalError> {
         let literal = |value| {
             ConstTerm::Lit(match value {
                 ScalarValue::Int(n) => Lit::Int(n),
@@ -121,7 +124,7 @@ impl ConstPrimitive {
                 ScalarValue::String(s) => Lit::String(s),
             })
         };
-        Some(match self.operation.evaluate(values)? {
+        Ok(match self.operation.evaluate(values)? {
             ScalarResult::Base(value) => literal(value),
             ScalarResult::Option(value) => {
                 let (none, some) = self
@@ -392,8 +395,9 @@ impl ConstTerm {
     ///
     /// # Errors
     ///
-    /// An operation over values that has no result: an integer overflow, a division by
-    /// zero, a missing field, an index past the end, or an index into a tuple.
+    /// An operation over values that has no result: a division by zero, a missing field, an
+    /// index past the end, or an index into a tuple; or one whose result is larger than the
+    /// compiler builds ([`binop`]).
     pub fn normalized(self) -> Result<Self, NoValue> {
         match self {
             ConstTerm::BinOp(op, l, r) => match (&*l, &*r) {
@@ -407,10 +411,7 @@ impl ConstTerm {
                 _ => Ok(ConstTerm::BinOp(op, l, r)),
             },
             ConstTerm::Neg(t) => match *t {
-                ConstTerm::Lit(Lit::Int(n)) => n
-                    .checked_neg()
-                    .map(|n| ConstTerm::Lit(Lit::Int(n)))
-                    .ok_or_else(|| NoValue(format!("`-{n}` overflows an `Int`"))),
+                ConstTerm::Lit(Lit::Int(n)) => Ok(ConstTerm::Lit(Lit::Int(-n))),
                 t => Ok(ConstTerm::Neg(Box::new(t))),
             },
             ConstTerm::Not(t) => match *t {
@@ -439,8 +440,8 @@ impl ConstTerm {
             ConstTerm::Element(t, i) => match (*t, *i) {
                 (ConstTerm::List(items), ConstTerm::Lit(Lit::Int(i))) => {
                     let len = items.len();
-                    usize::try_from(i)
-                        .ok()
+                    i.to_u64()
+                        .and_then(|i| usize::try_from(i).ok())
                         .and_then(|i| items.into_iter().nth(i))
                         .ok_or_else(|| {
                             NoValue(format!("index {i} is past the end of {len} elements"))
@@ -457,18 +458,20 @@ impl ConstTerm {
                 let values = args
                     .iter()
                     .map(|arg| match arg {
-                        ConstTerm::Lit(Lit::Int(n)) => Some(ScalarValue::Int(*n)),
+                        ConstTerm::Lit(Lit::Int(n)) => Some(ScalarValue::Int(n.clone())),
                         ConstTerm::Lit(Lit::Bool(b)) => Some(ScalarValue::Bool(*b)),
                         ConstTerm::Lit(Lit::String(s)) => Some(ScalarValue::String(s.clone())),
                         _ => None,
                     })
                     .collect::<Option<Vec<_>>>();
                 values
+                    .ok_or(crate::constant_eval::ConstEvalError::Undefined)
                     .and_then(|values| p.evaluate(&values))
-                    .ok_or_else(|| {
+                    .map_err(|reason| {
                         NoValue(format!(
-                            "`{}` has no value at these arguments",
-                            p.operation().spelling()
+                            "`{}` {} at these arguments",
+                            p.operation().spelling(),
+                            reason.explanation(),
                         ))
                     })
             }
@@ -488,10 +491,16 @@ fn is_equality(op: BinOpKind) -> bool {
     )
 }
 
-/// `a op b` as the runtime's operator computes it, or `None` when it has no result.
-/// `+` lowers to `Arithmetic(Add)` for every operand type, and the runtime picks the
-/// operation by the operands: on strings it concatenates.
+/// An optional fold for callers that can leave the computation in place.
 pub fn fold_binop(op: BinOpKind, a: &Lit, b: &Lit) -> Option<Lit> {
+    evaluate_binop(op, a, b).ok()
+}
+
+fn evaluate_binop(
+    op: BinOpKind,
+    a: &Lit,
+    b: &Lit,
+) -> Result<Lit, crate::constant_eval::ConstEvalError> {
     let op = match (op.unrefined(), a, b) {
         (BinOpKind::Arithmetic(ArithmeticKind::Add), Lit::String(_), Lit::String(_)) => {
             BinOpKind::Concat
@@ -501,14 +510,14 @@ pub fn fold_binop(op: BinOpKind, a: &Lit, b: &Lit) -> Option<Lit> {
     crate::ccl::planning::eval_binop(op, a, b)
 }
 
-/// `a op b` ([`fold_binop`]), or the reason it has no result.
 fn binop(op: BinOpKind, a: &Lit, b: &Lit) -> Result<Lit, NoValue> {
-    fold_binop(op, a, b).ok_or_else(|| {
+    evaluate_binop(op, a, b).map_err(|reason| {
         NoValue(format!(
-            "`{} {} {}` has no value",
+            "`{} {} {}` {}",
             ConstTerm::Lit(a.clone()),
             op.chl_sym(),
-            ConstTerm::Lit(b.clone())
+            ConstTerm::Lit(b.clone()),
+            reason.explanation(),
         ))
     })
 }
@@ -591,7 +600,7 @@ mod tests {
     use rstest::rstest;
 
     fn int(n: i64) -> ConstTerm {
-        ConstTerm::Lit(Lit::Int(n))
+        ConstTerm::Lit(Lit::int(n))
     }
 
     fn op(kind: ArithmeticKind, l: ConstTerm, r: ConstTerm) -> ConstTerm {

@@ -1,0 +1,12 @@
+[package]
+name = "chl-int"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The exact integer type shared by the CHL parser and Cambra runtime"
+repository = "https://github.com/cambra-dev/cambra"
+
+[dependencies]
+num-bigint = "0.5"
+num-integer = "0.1"
+num-traits = "0.2"

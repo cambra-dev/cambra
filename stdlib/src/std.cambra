@@ -165,7 +165,7 @@ instance Subtractable(Int, Int):
     Output = Int
 @Builtin
 instance Subtractable(UInt, UInt):
-    Output = UInt
+    Output = Int
 
 @Builtin
 instance Multipliable(Int, Int):

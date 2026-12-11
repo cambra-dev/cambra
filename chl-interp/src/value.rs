@@ -7,9 +7,12 @@
 use std::cmp::Ordering;
 use std::fmt;
 
+use num_bigint::BigInt;
+
 #[derive(Clone, Debug)]
 pub enum Value {
-    Int(i64),
+    /// An integer, of any size: `Int` and `UInt` alike.
+    Int(BigInt),
     Str(String),
     Bool(bool),
     Unit,
@@ -70,7 +73,7 @@ impl Collection {
             entries: values
                 .into_iter()
                 .enumerate()
-                .map(|(i, v)| (Value::Int(i as i64), v))
+                .map(|(i, v)| (Value::Int(BigInt::from(i)), v))
                 .collect(),
         }
     }
@@ -229,7 +232,7 @@ impl fmt::Display for Value {
                     .sorted()
                     .iter()
                     .enumerate()
-                    .all(|(i, (k, _))| matches!(k, Value::Int(n) if *n == i as i64));
+                    .all(|(i, (k, _))| matches!(k, Value::Int(n) if *n == BigInt::from(i)));
                 let body: Vec<String> = c
                     .sorted()
                     .iter()

@@ -836,7 +836,7 @@ fn with_src() -> (GlobalContext, cambra::ccl::SourceDefinition<TestDataSource>) 
 fn add(src: &cambra::ccl::SourceDefinition<TestDataSource>, from: u64, values: &[i64]) {
     let rows: Vec<(Value, Value)> = (from..)
         .zip(values)
-        .map(|(i, v)| (Value::UInt(i), Value::Int(*v)))
+        .map(|(i, v)| (Value::UInt(i), Value::int(*v)))
         .collect();
     let last = from + u64::try_from(values.len()).expect("fits in u64") - 1;
     let mut src = src.write().unwrap_or_else(PoisonError::into_inner);
@@ -854,7 +854,7 @@ fn pull(_ctx: &mut GlobalContext, live: &mut LiveProgram, name: &str) {
 fn x_of(live: &LiveProgram, name: &str) -> i64 {
     let state = live.held_state(name).expect("the branch exists");
     match state.iter().find(|(p, _)| p.to_string() == "`x`") {
-        Some((_, Value::Int(n))) => *n,
+        Some((_, Value::Int(n))) => n.to_i64().unwrap(),
         other => panic!("{name}'s `x` is an int, got {other:?}"),
     }
 }
