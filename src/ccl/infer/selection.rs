@@ -16,7 +16,7 @@ use crate::ccl::{
     Expr, Name, TypedBinding,
     capabilities::{Capability, CapabilityVar, Requirement},
     mut_read::selections::{Step, copies, selects},
-    place::{Footprint, FootprintStep, literal_key},
+    place::{EvaluatedKey, Footprint, FootprintStep},
 };
 
 use super::context::InferCtx;
@@ -87,12 +87,12 @@ impl InferCtx {
             Step::Entry(key) => selection
                 .region
                 .path
-                .push(FootprintStep::Index(literal_key(key))),
+                .push(FootprintStep::Index(EvaluatedKey::of(key))),
             Step::Checked(key) => {
                 selection
                     .region
                     .path
-                    .push(FootprintStep::Index(literal_key(key)));
+                    .push(FootprintStep::Index(EvaluatedKey::of(key)));
                 self.demand(selection);
                 return None;
             }

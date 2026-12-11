@@ -1802,10 +1802,45 @@ impl InferCtx {
     /// `item` as a capability recorded at the current node, bound where the variable it names
     /// binds.
     fn capability(&mut self, item: Capability) -> LocatedCapability {
+        let item = item.map_keys(&|name| self.readable_access_key(name));
         LocatedCapability {
             at: Some(self.current_node_id),
             ..self.stated_capability(item)
         }
+    }
+
+    /// [`Self::access_key`], or `None` where the key names the value a read of a mutable
+    /// variable or a cell gave: it is no immutable value outside the statement that reads it, so
+    /// the access ranges over every entry.
+    fn readable_access_key(&self, name: &Name) -> Option<crate::ccl::place::EvaluatedKey> {
+        let reads_a_place = (name.is_anf_temp() || name.is_mut_read())
+            && matches!(
+                self.scope_exits.get(name).and_then(|exits| exits.last()),
+                Some(ScopeExit::Keep)
+            );
+        (!reads_a_place).then(|| self.access_key(name))
+    }
+
+    /// A transparent binder of an atom denotes that atom wherever its key is read.
+    /// In particular a compound write names its index before its read and replacement.
+    fn access_key(&self, name: &Name) -> crate::ccl::place::EvaluatedKey {
+        use crate::ccl::place::EvaluatedKey;
+        let mut key = EvaluatedKey::Value(name.clone());
+        while let EvaluatedKey::Value(name) = &key {
+            let Some(ScopeExit::Discharge(definition)) =
+                self.scope_exits.get(name).and_then(|exits| exits.last())
+            else {
+                break;
+            };
+            let Some(restated) = EvaluatedKey::of(definition) else {
+                break;
+            };
+            if restated == key {
+                break;
+            }
+            key = restated;
+        }
+        key
     }
 
     /// `item`, a read or a write of a variable, as the capability of its family: `ReadCell(x)`

@@ -1200,8 +1200,10 @@ fn rename_capability_names(
     if !slots.renames_any(set.names().into_iter()) {
         return false;
     }
-    *capabilities = capabilities
-        .mapped(&|n: &Name| Some(slots.get(n).cloned().unwrap_or_else(|| n.clone()).into()));
+    let renamed = |n: &Name| slots.get(n).cloned().unwrap_or_else(|| n.clone());
+    *capabilities = capabilities.mapped(&|n: &Name| Some(renamed(n).into()), &|n: &Name| {
+        Some(crate::ccl::place::EvaluatedKey::Value(renamed(n)))
+    });
     true
 }
 

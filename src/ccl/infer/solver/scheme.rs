@@ -763,11 +763,7 @@ impl FreshenCache {
     /// `item` with each of the copied definition's own binders it names under this copy's name
     /// for it ([`Self::instance_renames`]).
     fn renamed_capability(&mut self, item: &Capability) -> Capability {
-        let names: Vec<crate::ccl::Name> = match item {
-            Capability::Requires(r) => r.footprint().map(|f| f.root.clone()).into_iter().collect(),
-            Capability::Causes(e) => e.variable().cloned().into_iter().collect(),
-            Capability::Param(_) | Capability::Every(_) => Vec::new(),
-        };
+        let names = item.mentioned_names();
         let renames = self.instance_renames(names);
         if renames.is_empty() {
             return item.clone();
