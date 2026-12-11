@@ -436,7 +436,7 @@ const ROWS: &[Row] = &[
             ),
             refused(
                 indoc! {r#"
-                    m: Mut(Map(String, Int), Txn) := map(["a": 1])
+                    m: Cell(Map(String, Int)) := map(["a": 1])
                     for x in ["a"]:
                         with begin():
                             m[x] := 2
@@ -472,7 +472,7 @@ const ROWS: &[Row] = &[
             ),
             value(
                 indoc! {r#"
-                    counts: Mut(Map(String, Int), Txn) := empty_map()
+                    counts: Cell(Map(String, Int)) := empty_map()
                     for x in ["a"]:
                         with begin():
                             counts[x] := 1
@@ -676,7 +676,7 @@ const ROWS: &[Row] = &[
         &[
             refused(
                 indoc! {"
-                    x: Mut(Int, Txn) := 0
+                    x: Cell(Int) := 0
                     def bump(n: Int):
                         x += n
                         n
@@ -691,7 +691,7 @@ const ROWS: &[Row] = &[
             ),
             value(
                 indoc! {"
-                    x: Mut(Int, Txn) := 0
+                    x: Cell(Int) := 0
                     def bump(n: Int):
                         x += n
                         n
@@ -706,7 +706,7 @@ const ROWS: &[Row] = &[
             ),
             value(
                 indoc! {"
-                    x: Mut(Int, Txn) := 0
+                    x: Cell(Int) := 0
                     def bump(n: Int):
                         x += n
                         n
@@ -952,7 +952,7 @@ const ROWS: &[Row] = &[
         &[
             refused(
                 indoc! {"
-                    x: Mut(Int, Txn) := 0
+                    x: Cell(Int) := 0
                     for i in [1]:
                         x += i
                     await_final(x)
@@ -961,7 +961,7 @@ const ROWS: &[Row] = &[
             ),
             value(
                 indoc! {"
-                    x: Mut(Int, Txn) := 0
+                    x: Cell(Int) := 0
                     for i in [1, 2]:
                         with begin():
                             x += i
@@ -1020,7 +1020,7 @@ const ROWS: &[Row] = &[
             ).with(&[(
                 "m",
                 indoc! {"
-                    pub x: Mut(Int, Txn) := 0
+                    pub x: Cell(Int) := 0
                     for i in [1]:
                         with begin():
                             x += i
@@ -1039,7 +1039,7 @@ const ROWS: &[Row] = &[
             .with(&[(
                 "m",
                 indoc! {"
-                    x: Mut(Int, Txn) := 0
+                    x: Cell(Int) := 0
                     pub def add(n: Int):
                         x += n
                         n
@@ -1053,7 +1053,7 @@ const ROWS: &[Row] = &[
         "a helper that opens its own transaction, called from another",
         &[refused(
             indoc! {"
-                x: Mut(Int, Txn) := 0
+                x: Cell(Int) := 0
                 def bump(n):
                     with begin():
                         x += n
@@ -1070,7 +1070,7 @@ const ROWS: &[Row] = &[
         &[
             refused(
                 indoc! {"
-                    x: Mut(Int, Txn) := 0
+                    x: Cell(Int) := 0
                     for i in [1]:
                         with begin():
                             for j in [1, 2]:
@@ -1081,7 +1081,7 @@ const ROWS: &[Row] = &[
             ),
             value(
                 indoc! {"
-                    x: Mut(Int, Txn) := 0
+                    x: Cell(Int) := 0
                     for i in [1]:
                         with begin():
                             x += sum([j for j in [1, 2]])
@@ -1102,12 +1102,12 @@ const ROWS: &[Row] = &[
                             counter::bump(i)
                     1
                 "},
-                "module `counter` is run, since its top level causes `WriteTxn(count)`, so importing it is an error: run it instead",
+                "module `counter` is run, since its top level causes `WriteCell(count)`, so importing it is an error: run it instead",
             )
             .with(&[(
                 "counter",
                 indoc! {"
-                    count: Mut(Int, Txn) := 0
+                    count: Cell(Int) := 0
                     pub def bump(n: Int):
                         count += n
                         n
@@ -1128,7 +1128,7 @@ const ROWS: &[Row] = &[
             .with(&[(
                 "counter",
                 indoc! {"
-                    count: Mut(Int, Txn) := 0
+                    count: Cell(Int) := 0
                     pub def bump(n: Int):
                         count += n
                         n
@@ -1143,7 +1143,7 @@ const ROWS: &[Row] = &[
         &[
             refused(
                 indoc! {"
-                    x: Mut(Int, Txn) := 0
+                    x: Cell(Int) := 0
                     for i in [1]:
                         with begin():
                             got = x + 1
@@ -1155,7 +1155,7 @@ const ROWS: &[Row] = &[
             ),
             value(
                 indoc! {"
-                    x: Mut(Int, Txn) := 5
+                    x: Cell(Int) := 5
                     out: Feed(_)
                     for i in [1]:
                         v = with begin():
@@ -1172,7 +1172,7 @@ const ROWS: &[Row] = &[
         "`with begin(): pass`",
         &[refused(
             indoc! {"
-                x: Mut(Int, Txn) := 0
+                x: Cell(Int) := 0
                 for i in [1]:
                     with begin():
                         pass
@@ -1195,7 +1195,7 @@ const ROWS: &[Row] = &[
         "`with lock as t:`, `abort()`",
         &[refused(
             indoc! {"
-                x: Mut(Int, Txn) := 0
+                x: Cell(Int) := 0
                 for i in [1]:
                     with t = begin():
                         x += i
@@ -1208,7 +1208,7 @@ const ROWS: &[Row] = &[
         "`del state` across a deploy",
         &[refused(
             indoc! {"
-                x: Mut(Int, Txn) := 0
+                x: Cell(Int) := 0
                 @Discard
                 y
                 for i in [1]:
