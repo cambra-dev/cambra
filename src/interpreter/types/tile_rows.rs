@@ -51,6 +51,26 @@ impl<'a> TileRows<'a> {
         slot < self.len && self.column.has_value_at(slot)
     }
 
+    /// Mark the logical rows where every input path of a scalar expression has a value.
+    pub(crate) fn select_readable_paths<'p>(
+        input: &'a Tile,
+        paths: impl IntoIterator<Item = &'p super::FieldPath>,
+        keep: &mut [bool],
+    ) {
+        let views: Option<Vec<_>> = paths
+            .into_iter()
+            .map(|path| {
+                path.iter()
+                    .try_fold(Self::new(input), |rows, name| rows.field(name))
+            })
+            .collect();
+        for (row, selected) in keep.iter_mut().enumerate() {
+            *selected = views
+                .as_ref()
+                .is_some_and(|reads| reads.iter().all(|v| v.has_value_at(row)));
+        }
+    }
+
     /// The original row positions where this view can supply a whole value.
     /// A dense view borrows the entire existing batch without a mask.
     pub(crate) fn whole_value_selection(

@@ -1,7 +1,7 @@
-use crate::interpreter::Tile;
 use crate::interpreter::scalar_expr::ScalarProgram;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
+use crate::interpreter::{Tile, TileRows};
 use bit_set::BitSet;
 use log::trace;
 use std::collections::HashMap;
@@ -1131,6 +1131,44 @@ impl<S> FilterPredicate<S> {
         }
     }
 
+    /// Keep a key aligned with its predicate operands as fields arrive independently.
+    /// Missing operands leave the input's completion statement in force.
+    fn filter_keys(&self, collection: &mut Tile) {
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = collection
+        else {
+            unreachable!("a filter masks the keys of a collection")
+        };
+        let keys = domain.len();
+        if keys == 0 {
+            return;
+        }
+        // A whole column can still be empty while its keys are already present.
+        if codomain.rows() == 0 {
+            collection.retain_keys(&vec![false; keys]);
+            return;
+        }
+        if !codomain.is_complete_column() {
+            let mut ready = vec![false; keys];
+            match self {
+                Self::Program(program) => {
+                    TileRows::select_readable_paths(codomain, program.input_paths(), &mut ready)
+                }
+                Self::Column(path) => TileRows::select_readable_paths(codomain, [path], &mut ready),
+                Self::Stream(_) => unreachable!("a stream predicate answers on its own"),
+            }
+            if ready.contains(&false) {
+                collection.retain_keys(&ready);
+                if !ready.contains(&true) {
+                    return;
+                }
+            }
+        }
+        let mask = self.mask(collection.deepest_values());
+        collection.retain_keys(&mask);
+    }
+
     /// One answer per row of `column`, the input's values beneath the masked level. Panics on
     /// a stream, whose answers come from its own producer.
     fn mask(&self, column: &Tile) -> Vec<bool> {
@@ -1420,14 +1458,8 @@ impl FilterProducer {
         projection: &Projection,
     ) -> Tile {
         let mut input = self.input.get(projection.guard(self.input.tiling()));
-        let Tile::DataFunction { domain: keys, .. } = input.values_at(self.level) else {
-            unreachable!("the input's tiling holds a collection at {}", self.level)
-        };
-        if keys.is_empty() {
-            return input;
-        }
-        let mask = predicate.mask(input.values_at(CurryLevel::new(self.level.index() + 1)));
-        input.values_at_mut(self.level).retain_keys(&mask);
+        compact_answer(&mut input, || self.input.withheld_guard());
+        predicate.filter_keys(input.values_at_mut(self.level));
         input
     }
 
@@ -4565,6 +4597,145 @@ mod filter_projection_tests {
             input_pulled,
             predicate_pulled,
         )
+    }
+
+    #[test]
+    fn fused_filters_wait_for_their_operands_at_each_key() {
+        use crate::ccl::{Builtin, Expr};
+        use crate::interpreter::scalar_expr::fuse_prefix;
+        use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+
+        let extent = Extent::Record(
+            [
+                ("ok".into(), Extent::Base(BaseType::Bool)),
+                ("n".into(), Extent::Base(BaseType::Int)),
+            ]
+            .into(),
+        );
+        let tiling = Tiling::data_function(Extent::uint_range(3), Tiling::cells(extent.clone()));
+        let program = fuse_prefix(
+            &[Expr::proj_field("ok"), Expr::builtin(Builtin::NotFn)],
+            &extent,
+            &|_| None,
+        )
+        .unwrap()
+        .program;
+        for (predicate, pass) in [
+            (FilterPredicate::Column(vec!["ok".into()]), true),
+            (FilterPredicate::Program(program), false),
+        ] {
+            let input_at = |arrived| {
+                let rows = Tile::Record {
+                    fields: [
+                        (
+                            "ok".into(),
+                            Tile::Scalar(ColumnValue::Bools(if arrived {
+                                vec![pass, pass, !pass]
+                            } else {
+                                vec![pass, !pass]
+                            })),
+                        ),
+                        ("n".into(), Tile::from_ints(vec![10, 30])),
+                    ]
+                    .into(),
+                    // Key 0 receives its predicate later. Key 1 can pass even without n.
+                    absent: if arrived {
+                        [("n".into(), [1].into_iter().collect())].into()
+                    } else {
+                        [
+                            ("ok".into(), [0].into_iter().collect()),
+                            ("n".into(), [1].into_iter().collect()),
+                        ]
+                        .into()
+                    },
+                };
+                Tile::data_function(
+                    Tile::from_uints(vec![0, 1, 2]),
+                    Box::new(rows),
+                    Predicate::False,
+                    BitSet::new(),
+                )
+            };
+            let waiting = Tile::data_function(
+                Tile::from_uints(vec![0, 1, 2]),
+                Box::new(Tiling::cells(extent.clone()).empty_at_no_rows()),
+                Predicate::False,
+                BitSet::new(),
+            );
+            let (input, next) = ScriptedProducer::new(waiting, tiling.clone());
+            let mut filter = FilterProducer {
+                base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
+                input: Box::new(input),
+                predicate,
+                level: CurryLevel::OUTERMOST,
+            };
+            let waiting = filter.read_in_pipeline(tiling.universal_guard());
+            assert!(waiting.row_paths_at(1).is_empty());
+            assert!(waiting.complete_keys().is_false());
+            *next.write().unwrap() = input_at(false);
+            let first = filter.read_in_pipeline(tiling.universal_guard());
+            assert_eq!(first.row_paths_at(1), [vec![Value::UInt(1)]]);
+            assert!(!first.complete_keys().contains(&Value::UInt(0)));
+            *next.write().unwrap() = input_at(true);
+            let later = filter.read_in_pipeline(tiling.universal_guard());
+            assert_eq!(
+                later.row_paths_at(1),
+                [vec![Value::UInt(0)], vec![Value::UInt(1)]]
+            );
+        }
+    }
+
+    #[test]
+    fn a_fused_predicate_skips_deleted_keys_at_every_level_before_division() {
+        use crate::ccl::{ArithmeticKind, BinOpKind, Builtin, CompareKind, Expr, Lit};
+        use crate::interpreter::scalar_expr::fuse_prefix;
+        use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
+
+        let int = Extent::Base(BaseType::Int);
+        let constant = |n| Expr::apply(Expr::lit(Lit::Int(n)), Expr::builtin(Builtin::Const));
+        let zip = |arms| Expr::apply(Expr::tuple(arms), Expr::builtin(Builtin::Zip));
+        let id = || Expr::builtin(Builtin::Id);
+        // 10 // d > 1
+        let chain = [
+            zip(vec![constant(10), id()]),
+            Expr::builtin(Builtin::from(BinOpKind::Arithmetic(
+                ArithmeticKind::FloorDiv,
+            ))),
+            zip(vec![id(), constant(1)]),
+            Expr::builtin(Builtin::from(BinOpKind::Compare(CompareKind::Greater))),
+        ];
+        let program = fuse_prefix(&chain, &int, &|_| None).unwrap().program;
+        let keys = Extent::Base(BaseType::UInt);
+        let tiling = Tiling::data_function(
+            keys.clone(),
+            Tiling::data_function(keys, Tiling::cells(int)),
+        );
+        // The first zero belongs to a deleted parent, the second is itself deleted.
+        let inner = Tile::grouped(
+            vec![0, 1],
+            Tile::from_uints(vec![0, 0, 1, 2]),
+            Box::new(Tile::from_ints(vec![0, 0, 2, 20])),
+            Predicate::True,
+            [1].into_iter().collect(),
+        );
+        let input = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(inner),
+            Predicate::True,
+            [0].into_iter().collect(),
+        );
+        let mut filter = FilterProducer {
+            base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
+            input: Box::new(TestTileProducer::new(input, tiling.clone())),
+            predicate: FilterPredicate::Program(program),
+            level: CurryLevel::new(1),
+        };
+        let answer = filter.read_in_pipeline(tiling.universal_guard());
+        assert_eq!(
+            answer.row_paths_at(2),
+            [vec![Value::UInt(1), Value::UInt(1)]]
+        );
+        assert_eq!(*answer.deepest_values(), Tile::from_ints(vec![2]));
     }
 
     #[test]

@@ -120,23 +120,13 @@ pub struct ScalarProgram {
 }
 
 impl ScalarProgram {
-    pub(crate) fn input_views<'a>(
-        &self,
-        input: &'a Tile,
-    ) -> Option<Vec<crate::interpreter::TileRows<'a>>> {
+    pub(crate) fn input_paths(&self) -> impl Iterator<Item = &FieldPath> {
         self.instrs
             .iter()
             .filter_map(|instruction| match instruction {
                 Instr::Input { path } => Some(path),
                 _ => None,
             })
-            .map(|path| {
-                path.iter()
-                    .try_fold(crate::interpreter::TileRows::new(input), |rows, name| {
-                        rows.field(name)
-                    })
-            })
-            .collect()
     }
 
     /// The input fields this program reads, other than [`PAYLOAD`]: the first segment of each

@@ -145,12 +145,7 @@ impl FunctionDef {
                 }
             }
             Self::Scalar(program) => {
-                let Some(reads) = program.input_views(input) else {
-                    return Some(keep);
-                };
-                for (row, present) in keep.iter_mut().enumerate() {
-                    *present = reads.iter().all(|v| v.has_value_at(row));
-                }
+                super::TileRows::select_readable_paths(input, program.input_paths(), &mut keep);
             }
             Self::UnaryOp(_) => {
                 for (row, present) in keep.iter_mut().enumerate() {
