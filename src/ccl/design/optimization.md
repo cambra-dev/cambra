@@ -804,12 +804,10 @@ inside the resulting producer. Correlated pairing applies the same rule to a str
 If the body factors as `𝑏(𝑥, 𝑣) = ℎ(𝑥, 𝑞(𝑣))`, planning maps
 `𝑞` over the values of `𝐹(𝑥)` under their original keys and maps `ℎ` over the new pairs.
 For `sum([x + 1 for x in g]) + y`, `𝑞` maps the increment over the group and sums it,
-and `ℎ` adds the resulting scalar to the enclosing value. A constant collection can share
-this computation across enclosing rows when at least one row is guaranteed. Planning
-recognizes an unfiltered, nonempty index range at the program root, optionally followed by
-a literal list. Otherwise it maps the compound computation over the groups of each live
-row before strength. This preserves empty outer iterations even when element arithmetic
-can fail. Direct aggregate reads keep their existing placement inside a constant source.
+and `ℎ` adds the resulting scalar to the enclosing value. A constant collection shares the mapped fold across enclosing
+rows, including when a filter on the enclosing generator selects no rows. A filter on
+group elements travels with their map and fold. A predicate that reads the enclosing
+row needs the paired input, and a fold used inside a conditional stays in that branch.
 
 By planning, transaction and mutation lowering have encoded ordered reads and writes in the
 dataflow, and channelization has routed feeds ([Discharging capabilities](type-inference.md#discharging-capabilities)).

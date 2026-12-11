@@ -328,7 +328,7 @@ fn run_phases(
     let memo = PredMemo::new();
     for phase in phases {
         match phase {
-            PlanningPhase::AggregatePushdown => aggregate_pushdown::run(&mut term, root),
+            PlanningPhase::AggregatePushdown => aggregate_pushdown::run(&mut term),
             PlanningPhase::RealizeConditionals => {
                 conditionals::realize_conditional_collections(&mut term, &mut ctx.witnesses);
                 if root == Root::Lifted {

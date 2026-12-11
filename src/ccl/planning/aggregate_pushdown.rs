@@ -7,22 +7,13 @@ use crate::ccl::subst::is_dependent;
 use crate::ccl::{BaseType, Builtin, Duplicate, Expr, ProjKey, Type, TypedExprNode as Node};
 
 /// Push eligible value computations through adjacent strength and map steps in each chain.
-pub(super) fn run(expr: &mut Expr, root: super::Root) {
-    // A standalone data function enumerates its own domain. A nested morphism may
-    // receive no rows even if its domain type admits some.
-    let live_domain = root == super::Root::Program
-        && matches!(expr.ty.fun_kind(), Some(crate::ccl::FunKind::Data(None)))
-        && matches!(expr.ty.domain(), Some(Type::UIntRange(n)) if n > 0);
-    visit(expr, live_domain);
-}
-
-fn visit(expr: &mut Expr, live_domain: bool) {
-    at_chain(expr, live_domain);
-    expr.walk_children_mut(|child| visit(child, false));
+pub(super) fn run(expr: &mut Expr) {
+    at_chain(expr);
+    expr.walk_children_mut(run);
 }
 
 /// Apply the rule at one chain. Correlated pairing also calls this when it creates a strength.
-pub(super) fn at_chain(expr: &mut Expr, live_domain: bool) {
+pub(super) fn at_chain(expr: &mut Expr) {
     let site = expr.node_id();
     if let Node::Compose(steps) = &mut expr.node {
         let _recording = provenance::enter(
@@ -32,18 +23,8 @@ pub(super) fn at_chain(expr: &mut Expr, live_domain: bool) {
         );
         for i in 1..steps.len() {
             let (before, after) = steps.split_at_mut(i);
-            // A literal list maps every index in its domain to a value. Other prefixes
-            // can filter the rows, even when the initial domain is inhabited.
-            let live_rows = live_domain
-                && matches!(
-                    &before[..i - 1],
-                    [] | [Expr {
-                        node: Node::List(_),
-                        ..
-                    }]
-                );
             let (strength, map) = (&mut before[i - 1], &mut after[0]);
-            if let Some((pushed, residual)) = factor(strength, map, live_rows) {
+            if let Some((pushed, residual)) = factor(strength, map) {
                 *strength = pushed;
                 *map = residual;
             }
@@ -285,9 +266,9 @@ fn source_type(ty: &Type, value: &Type) -> Option<Type> {
     yielding(ty, yielding(&ty.codomain()?, value.clone())?)
 }
 
-/// Map inside a constant source when the computation can be shared. Otherwise map its
-/// values under the enclosing rows: an empty outer iteration supplies no groups to fold.
-fn mapped_source(source: &Expr, step: &Expr, value: &Type, share: bool) -> Option<Expr> {
+/// Map the fold over the shared groups inside a constant source, or over the groups
+/// produced by each row for a per-row source.
+fn mapped_source(source: &Expr, step: &Expr, value: &Type) -> Option<Expr> {
     let src_ty = quantified_body(&source.ty);
     if is_dependent(src_ty) {
         return None;
@@ -297,7 +278,6 @@ fn mapped_source(source: &Expr, step: &Expr, value: &Type, share: bool) -> Optio
     let output = yielding(&source.ty, mapped.clone())?;
     if let Node::Apply { argument, function } = &source.node
         && is_builtin(function, Builtin::Const)
-        && share
     {
         let ty = yielding(&argument.ty, value.clone())?;
         let chain =
@@ -314,7 +294,7 @@ fn mapped_source(source: &Expr, step: &Expr, value: &Type, share: bool) -> Optio
 
 /// `strength_over(F) ≫ map(b)` with `b(x,v) = h(x,q(v))` becomes
 /// `strength_over(F ≫ map(q)) ≫ map(h)`, including a strength with an enclosing projection.
-fn factor(strength: &Expr, map: &Expr, live_rows: bool) -> Option<(Expr, Expr)> {
+fn factor(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
     let Node::Apply {
         argument,
         function: builtin,
@@ -340,7 +320,6 @@ fn factor(strength: &Expr, map: &Expr, live_rows: bool) -> Option<(Expr, Expr)> 
     }
     let mut reads = Reads::default();
     reads.collect(body);
-    let share = live_rows || reads.0.iter().all(|read| read.len() == 1);
     let step = reads.morphism()?;
     let value = step.ty.codomain()?;
     let body = residual(body, &reads, &value)?;
@@ -350,11 +329,11 @@ fn factor(strength: &Expr, map: &Expr, live_rows: bool) -> Option<(Expr, Expr)> 
                 return None;
             };
             typed_tuple(vec![
-                mapped_source(source, &step, &value, share)?,
+                mapped_source(source, &step, &value)?,
                 part.duplicate(),
             ])
         }
-        _ => mapped_source(argument, &step, &value, share)?,
+        _ => mapped_source(argument, &step, &value)?,
     };
     let paired_collection = |c: &Type| yielding(c, row_with_value(&c.codomain()?, &value)?);
     let signature = quantified_body(&builtin.ty);
@@ -422,7 +401,7 @@ mod tests {
             fun_ty(strength.ty.codomain().unwrap(), mapped.clone()),
         );
         let mut term = Expr::compose(vec![strength, map]).with_ty(fun_ty(outer, mapped));
-        run(&mut term, super::super::Root::Program);
+        run(&mut term);
         assert_eq!(
             symbolic(&term),
             "(.1 ≫ sum ▷ map) ▷ strength_over ≫ (.1, .0 ≫ .0) ▷ zip ▷ map"
