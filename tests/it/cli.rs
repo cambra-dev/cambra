@@ -40,8 +40,8 @@ fn find_executable() -> PathBuf {
     let path = dir.join(format!("cambra{}", std::env::consts::EXE_SUFFIX));
     assert!(
         path.is_file(),
-        "no `cambra` executable at {}: `cargo test --lib` does not build it. Run `cargo test` \
-         without `--lib`, or add `--test cli`, which builds it.",
+        "no `cambra` executable at {}: `cargo test --lib` does not build it. Run \
+         `cargo it <name>`, which builds it, or `cargo test` without `--lib`.",
         path.display()
     );
     assert_current(
@@ -103,8 +103,8 @@ fn assert_current(executable: &Path, deps: &Path, root: &Path) {
             assert!(
                 modified(&source).is_none_or(|at| at <= built),
                 "the `cambra` executable at {} is older than {}, which it compiles from: this run \
-                 did not build it, as `cargo test --lib` does not. Run `cargo test` without \
-                 `--lib`, or add `--test cli`, which builds it.",
+                 did not build it, as `cargo test --lib` does not. Run `cargo it <name>`, which \
+                 builds it, or `cargo test` without `--lib`.",
                 executable.display(),
                 source.display()
             );

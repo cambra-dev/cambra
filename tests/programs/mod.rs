@@ -7,7 +7,8 @@
 //! To add a new program: create `tests/programs/<name>/` with a
 //! `program.cambra` and a `mod.rs`, then add a `mod <name>;` line below.
 //! Every `mod.rs`'s `#[test]` items are part of the library's test build, under
-//! `it::programs::` (`cargo test -p cambra --lib programs::`).
+//! `it::programs::`, and they spawn the `cambra` executable, which `cargo it programs::` builds
+//! (`.cargo/config.toml`).
 //!
 //! `compile_timing.rs` is the gallery's ignored compile-time driver rather than
 //! a program: it discovers the `.cambra` files itself, so a new program needs

@@ -111,7 +111,8 @@ This changes provenance recording, not every snapshot or operator-graph cost.
 Add a source and `mod.rs` under `tests/programs/<name>/`, register its module in
 [tests/programs/mod.rs](../tests/programs/mod.rs), and add a row to [Programs](#programs).
 Registration makes its tests part of the library's test build, under `programs::`. They run the
-`cambra` executable, which `--test cli` builds: `cargo test -p cambra --lib --test cli programs::`.
+`cambra` executable, which `--test cli` builds: `cargo it programs::` runs them, the alias
+`.cargo/config.toml` defines for `cargo test -p cambra --lib --test cli programs::`.
 
 [common/mod.rs](../tests/programs/common/mod.rs) provides `expect_stdout`,
 `expect_stdin_program`, `expect_compile_error` and `Server`. The correctness tests run the
