@@ -2163,10 +2163,10 @@ An unsatisfiable result proves entailment; a satisfying model refutes it under t
 assumptions. `unknown` and a script the solver rejects return `SmtError`, not `false`.
 
 Z3, built from source by the `z3-sys` crate and linked into the compiler, decides each query in
-process as one self-contained SMT-LIB script. Each thread owns one Z3 context and runs each script
-between a `push` and a `pop`, so no query sees another's declarations. A query has a fixed Z3
-resource limit (`:rlimit`) and answers `unknown` past it. Running the compiler needs no external
-solver.
+process as one self-contained SMT-LIB script. Each typing run's solver holds one Z3 context, created
+at the run's first query, and runs each script between a `push` and a `pop`, so no query sees
+another's declarations. A query has a fixed Z3 resource limit (`:rlimit`) and answers `unknown` past
+it. Running the compiler needs no external solver.
 
 The expression encoder accepts integer and boolean literals, scalar variables and projected
 fields, unary negation and boolean negation, addition and subtraction, multiplication with a

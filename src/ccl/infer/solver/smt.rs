@@ -61,7 +61,8 @@
 //! self-contained SMT-LIB script: the `declare-sort` and `declare-const` commands for what it
 //! reads, its assertions, and one `check-sat`. `easy_smt` builds the script's s-expressions and
 //! renders them as text, which Z3 parses and decides ([`decide`]). No state carries
-//! from one query to the next.
+//! from one query to the next. The contexts both run in belong to the typing run's [`Solver`]
+//! ([`Smt`]), so they are dropped with the run.
 //!
 //! The scripts use quantifier-free linear integer arithmetic, `Bool`, uninterpreted sorts with
 //! equality, and Z3's built-in `String` sort.
@@ -693,7 +694,9 @@ pub fn smt_sub_guarded(
     if rhs.is_empty() {
         return Ok(true);
     }
-    with_context(|ctx| check(solver, ctx, base, None, lhs, guard, rhs, scope))
+    with_smt(solver, |solver, smt| {
+        check(solver, smt, base, None, lhs, guard, rhs, scope)
+    })
 }
 
 /// Whether every value of `base` satisfying all of `lhs` is a value of `target` satisfying
@@ -712,7 +715,9 @@ pub fn smt_sub_at(
     rhs: &[Refinement],
     scope: &dyn ScopeEnv,
 ) -> Result<bool, SmtError> {
-    with_context(|ctx| check(solver, ctx, base, Some(target), lhs, &[], rhs, scope))
+    with_smt(solver, |solver, smt| {
+        check(solver, smt, base, Some(target), lhs, &[], rhs, scope)
+    })
 }
 
 /// Whether `scope`'s binders and facts are contradictory: whether `Γ` entails `false`.
@@ -725,10 +730,10 @@ pub fn refuted(solver: &mut Solver, scope: &dyn ScopeEnv) -> Result<bool, SmtErr
         .with_ty(Type::Base(BaseType::Bool));
     let goal = Refinement::born(std::rc::Rc::new(goal));
     let base = Type::Base(BaseType::Bool);
-    with_context(|ctx| {
+    with_smt(solver, |solver, smt| {
         check(
             solver,
-            ctx,
+            smt,
             &base,
             None,
             &[],
@@ -762,12 +767,12 @@ impl ScopeEnv for WithFacts<'_> {
 /// One query: encode it, render it as a script ("The solver"), and decide the script.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the run's solver, the s-expression context, and the query's base, target and \
-              three refinement lists"
+    reason = "the run's solver, its SMT state, and the query's base, target and three \
+              refinement lists"
 )]
 fn check(
     solver: &mut Solver,
-    ctx: &mut Context,
+    smt: &mut Smt,
     base: &Type,
     target: Option<&Type>,
     lhs: &[Refinement],
@@ -775,13 +780,14 @@ fn check(
     rhs: &[Refinement],
     scope: &dyn ScopeEnv,
 ) -> Result<bool, SmtError> {
+    let ctx = &mut smt.sexprs;
     let mut enc = Encode::new(ctx, scope, base);
     let formula = enc.query(solver, target, lhs, assumed, rhs)?;
     let decls = enc.decls;
     let commands = script(ctx, decls, formula);
     let text = render(ctx, &commands);
     log::debug!("check\n{text}");
-    decide(&text)
+    decide(&smt.z3, &text)
 }
 
 /// The query's commands, without the `check-sat`: one `declare-sort` per uninterpreted sort
@@ -827,25 +833,23 @@ fn render(ctx: &Context, commands: &[SExpr]) -> String {
 /// Decide a script [`render`] produced: `Ok(true)` when it is unsatisfiable, which proves the
 /// entailment, and `Ok(false)` when it is satisfiable.
 ///
-/// The script runs on this thread's Z3 context ([`Z3`]) between a `(push)` and a `(pop)`. The
+/// The script runs on the run's Z3 context ([`Smt::z3`]) between a `(push)` and a `(pop)`. The
 /// `pop` removes every declaration and assertion the script made (SMT-LIB 2.6, with
 /// `:global-declarations` off), so no query sees another's. A script Z3 rejects, or answers
 /// with anything but one verdict, may leave the scope stack anywhere, so the context is
 /// `(reset)` after one.
-fn decide(script: &str) -> Result<bool, SmtError> {
-    Z3.with(|z3| {
-        let message = match z3.eval(&format!("(push)\n{script}(pop)\n")) {
-            Ok(output) => match output.trim() {
-                "unsat" => return Ok(true),
-                "sat" => return Ok(false),
-                "unknown" => return Err(SmtError::SolverReportedUnknown),
-                other => other.to_string(),
-            },
-            Err(message) => message,
-        };
-        z3.reset();
-        Err(SmtError::SolverError { message })
-    })
+fn decide(z3: &Z3Context, script: &str) -> Result<bool, SmtError> {
+    let message = match z3.eval(&format!("(push)\n{script}(pop)\n")) {
+        Ok(output) => match output.trim() {
+            "unsat" => return Ok(true),
+            "sat" => return Ok(false),
+            "unknown" => return Err(SmtError::SolverReportedUnknown),
+            other => other.to_string(),
+        },
+        Err(message) => message,
+    };
+    z3.reset();
+    Err(SmtError::SolverError { message })
 }
 
 /// The resource limit of one `check-sat`, in Z3's deterministic resource units (`:rlimit`).
@@ -853,10 +857,38 @@ fn decide(script: &str) -> Result<bool, SmtError> {
 /// past the limit answers `unknown`.
 const RLIMIT: u64 = 1_000_000;
 
-thread_local! {
-    /// This thread's Z3 context. A context is not safe to share across threads; each thread
-    /// owns one and reuses it for every query it decides.
-    static Z3: Z3Context = Z3Context::new();
+/// The state every SMT query of one typing run shares, held by the run's [`Solver`]
+/// ([`with_smt`]) and dropped with it.
+pub(crate) struct Smt {
+    /// The context each query builds its s-expressions in. Its arena interns every atom and
+    /// list once, so later queries of the run reuse what earlier ones built.
+    sexprs: Context,
+    /// The Z3 context that decides each query ([`decide`]).
+    z3: Z3Context,
+}
+
+impl Smt {
+    fn new() -> Self {
+        Smt {
+            sexprs: ContextBuilder::new()
+                .without_solver()
+                .build()
+                .expect("a context without a solver spawns no process, which is all that can fail"),
+            z3: Z3Context::new(),
+        }
+    }
+}
+
+/// Run `f` against `solver`'s SMT state, which the run's first query creates.
+///
+/// The state is taken out of the solver for the call, since `f` needs both mutably. A query
+/// does not raise another query, so no call nests inside `f`.
+fn with_smt<T>(solver: &mut Solver, f: impl FnOnce(&mut Solver, &mut Smt) -> T) -> T {
+    let mut smt = solver.smt.take().unwrap_or_else(|| Box::new(Smt::new()));
+    let out = f(solver, &mut smt);
+    debug_assert!(solver.smt.is_none(), "an SMT query nested inside another");
+    solver.smt = Some(smt);
+    out
 }
 
 /// A Z3 context that evaluates SMT-LIB text (`Z3_eval_smtlib2_string`).
@@ -886,7 +918,7 @@ impl Z3Context {
     /// Z3's output for `script`, or its error message.
     fn eval(&self, script: &str) -> Result<String, String> {
         let script = std::ffi::CString::new(script).expect("a rendered script has no NUL");
-        // SAFETY: the context is live and owned by this thread; the returned string is Z3's
+        // SAFETY: the context is live and has one owner; the returned string is Z3's
         // and valid until the next call on the context, so it is copied before returning.
         unsafe {
             let output = z3_sys::Z3_eval_smtlib2_string(self.0, script.as_ptr());
@@ -1739,22 +1771,6 @@ fn is_int_literal(e: &TypedExpr) -> bool {
     })
 }
 
-thread_local! {
-    /// The context each query on this thread builds its s-expressions in. Its arena interns
-    /// every atom and list once, so later queries reuse what earlier ones built.
-    static CONTEXT: std::cell::RefCell<Context> = std::cell::RefCell::new(
-        ContextBuilder::new()
-            .without_solver()
-            .build()
-            .expect("a context without a solver spawns no process, which is all that can fail"),
-    );
-}
-
-/// Run `f` against this thread's context.
-fn with_context<T>(f: impl FnOnce(&mut Context) -> T) -> T {
-    CONTEXT.with_borrow_mut(f)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2092,7 +2108,7 @@ mod tests {
         );
     }
 
-    /// An encoding failure sends nothing, so it leaves the thread's solver usable
+    /// An encoding failure sends nothing, so it leaves the run's Z3 context usable
     /// for the next query.
     #[test]
     fn an_encoding_failure_does_not_poison_the_solver() {
@@ -2114,7 +2130,7 @@ mod tests {
         );
     }
 
-    /// A query sees nothing an earlier query on the same thread declared or asserted: each
+    /// A query sees nothing an earlier query on the same context declared or asserted: each
     /// answer below holds only if every earlier step's declarations and assertions are gone.
     #[test]
     fn no_declaration_or_assertion_survives_a_query() {
@@ -2140,13 +2156,14 @@ mod tests {
             ("(declare-fun f (Int) Int)(assert (= (f 1) 2))", Ok(false)),
             ("(declare-fun f (Int Int) Bool)(assert (f 1 2))", Ok(false)),
         ];
+        let z3 = Z3Context::new();
         for (body, expected) in steps {
-            let answer = decide(&format!("{body}\n(check-sat)\n")).map_err(|_| ());
+            let answer = decide(&z3, &format!("{body}\n(check-sat)\n")).map_err(|_| ());
             assert_eq!(answer, expected, "{body}");
         }
     }
 
-    /// A query past the resource limit is `unknown`, and the next query on the thread is
+    /// A query past the resource limit is `unknown`, and the next query on the context is
     /// decided under its own limit. Nine pigeons in eight holes takes Z3 about 70M units.
     #[test]
     fn a_query_past_the_resource_limit_is_unknown() {
@@ -2155,13 +2172,15 @@ mod tests {
             .collect::<String>();
         let distinct = (0..9).map(|i| format!(" p{i}")).collect::<String>();
         let script = format!("{pigeons}(assert (distinct{distinct}))\n(check-sat)\n");
+        let z3 = Z3Context::new();
         for _ in 0..2 {
             assert!(matches!(
-                decide(&script),
+                decide(&z3, &script),
                 Err(SmtError::SolverReportedUnknown)
             ));
             assert_eq!(
                 decide(
+                    &z3,
                     "(declare-const x Int)(assert (= x (* 2 x)))(assert (> x 0))\n(check-sat)\n"
                 )
                 .ok(),
