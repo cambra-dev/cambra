@@ -3250,6 +3250,21 @@ impl TypedExpr {
         }
     }
 
+    /// Every name a node anywhere in this tree binds, of any kind: each node's
+    /// [`walk_bound_names`](Self::walk_bound_names), through
+    /// [`walk_children`](Self::walk_children).
+    pub fn all_bound_names(&self) -> std::collections::HashSet<Name> {
+        fn collect(e: &TypedExpr, out: &mut std::collections::HashSet<Name>) {
+            e.walk_bound_names(|n| {
+                out.insert(n.clone());
+            });
+            e.walk_children(|c| collect(c, out));
+        }
+        let mut out = std::collections::HashSet::new();
+        collect(self, &mut out);
+        out
+    }
+
     /// Invoke `f` on each [`Occurrence`] this node holds, with what it is the
     /// occurrence of: each binder [`walk_binders`](Self::walk_binders) reaches and its
     /// annotation, then the name a `Feed` or `Define` names, the root and each field key of
