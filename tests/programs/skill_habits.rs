@@ -24,7 +24,6 @@ use indoc::indoc;
 use super::common::tile_to_canonical;
 use super::panic_message::panic_message;
 use super::quiet_panics::quietly;
-use super::skill_examples::on_large_stack;
 
 const TABLE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -1579,32 +1578,29 @@ fn failure(case: &Case, table: &TableRow) -> Option<String> {
 
 #[test]
 fn every_row_holds_on_main() {
-    on_large_stack(|| {
-        let table = table_rows();
-        let mut failures = Vec::new();
-        for row in ROWS {
-            let Some(table_row) = table.iter().find(|table_row| table_row.habit == row.habit)
-            else {
-                // `every_row_is_checked` reports a row the table does not have.
-                continue;
-            };
-            for case in row.cases {
-                if let Some(why) = failure(case, table_row) {
-                    failures.push(format!(
-                        "python-habits.md:{} {}\n    {why}",
-                        table_row.line, row.habit
-                    ));
-                }
+    let table = table_rows();
+    let mut failures = Vec::new();
+    for row in ROWS {
+        let Some(table_row) = table.iter().find(|table_row| table_row.habit == row.habit) else {
+            // `every_row_is_checked` reports a row the table does not have.
+            continue;
+        };
+        for case in row.cases {
+            if let Some(why) = failure(case, table_row) {
+                failures.push(format!(
+                    "python-habits.md:{} {}\n    {why}",
+                    table_row.line, row.habit
+                ));
             }
         }
-        assert!(
-            failures.is_empty(),
-            "{} case(s) of `.claude/skills/cambra-coding/references/python-habits.md` do not hold \
-             on this build. Correct the row, and the case in `ROWS` with it:\n\n{}\n",
-            failures.len(),
-            failures.join("\n\n")
-        );
-    });
+    }
+    assert!(
+        failures.is_empty(),
+        "{} case(s) of `.claude/skills/cambra-coding/references/python-habits.md` do not hold \
+         on this build. Correct the row, and the case in `ROWS` with it:\n\n{}\n",
+        failures.len(),
+        failures.join("\n\n")
+    );
 }
 
 #[test]
