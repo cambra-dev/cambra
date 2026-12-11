@@ -972,11 +972,12 @@ fn keys_only_in_the_data(expr: &Expr) -> bool {
 }
 
 /// Whether the morphism `expr`, composed after a collection, drops some of its keys: a
-/// [`narrows_domain_irrecoverably`] step or a `restrict`, or a chain, a `zip` or a `let` body
-/// holding one. A `zip` intersects its arms' keys, so one narrowing arm narrows the pair:
-/// `⟨id, 𝑠 ≫ variant_project(𝑐)⟩` holds only the positions tagged `𝑐`.
+/// [`narrows_domain_irrecoverably`] step, a `restrict`, an [`applies_a_collection`] step, or a
+/// chain, a `zip` or a `let` body holding one. A `zip` intersects its arms' keys, so one
+/// narrowing arm narrows the pair: `⟨id, 𝑠 ≫ variant_project(𝑐)⟩` holds only the positions
+/// tagged `𝑐`.
 pub(crate) fn narrows_keys(expr: &Expr) -> bool {
-    if narrows_domain_irrecoverably(expr) {
+    if narrows_domain_irrecoverably(expr) || applies_a_collection(expr) {
         return true;
     }
     match &expr.node {
@@ -1001,6 +1002,20 @@ pub(crate) fn narrows_keys(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` is an `apply` step, `⟨𝑥, 𝑓⟩ ≫ apply`, whose function `𝑓` is not a compute
+/// function. Such an `𝑓` is a collection, and applying it looks `𝑥` up in its keys, so the
+/// position drops where `𝑥` is not one of them: `⟨.1, curry(.0 ≫ .0) ≫
+/// map(variant_project(𝑐))⟩ ≫ apply` holds only where `.0` is tagged `𝑐`. An `𝑓` whose type
+/// does not show a compute function counts as a collection.
+fn applies_a_collection(expr: &Expr) -> bool {
+    is_builtin(expr, Builtin::Apply)
+        && !matches!(
+            expr.ty.domain().as_ref().map(Type::peel_refinements),
+            Some(Type::Tuple(parts))
+                if matches!(parts.get(1).and_then(Type::fun_kind), Some(FunKind::Compute))
+        )
+}
+
 /// Whether the morphism `expr`, composed after a collection, leaves that collection's keys as
 /// they were: no key is dropped and none is added.
 ///
@@ -1009,7 +1024,8 @@ pub(crate) fn narrows_keys(expr: &Expr) -> bool {
 /// (`src/interpreter/design-operators.md`, "Tile Operators", on a scrutinee `Case`'s outer-binder
 /// arms): one arm that narrows narrows the pair, as `⟨id, s ≫ variant_project(c)⟩` holds
 /// only the positions tagged `c`. The literals, projections and lookups it accepts are
-/// functions of the key that hold at every key the collection has;
+/// functions of the key that hold at every key the collection has. An `apply` step that looks
+/// its argument up in a collection is not one ([`applies_a_collection`]).
 /// [`builtin_preserves_domain`] decides every builtin, with no wildcard, so a new builtin needs
 /// a decision here.
 fn preserves_domain(expr: &Expr) -> bool {
@@ -1026,7 +1042,9 @@ fn preserves_domain(expr: &Expr) -> bool {
             }
             _ => false,
         },
-        TypedExprNode::Builtin(builtin) => builtin_preserves_domain(builtin),
+        TypedExprNode::Builtin(builtin) => {
+            builtin_preserves_domain(builtin) && !applies_a_collection(expr)
+        }
         TypedExprNode::Proj(_)
         | TypedExprNode::Lit(_)
         | TypedExprNode::List(_)
@@ -1289,13 +1307,32 @@ fn try_product_beta(expr: &mut Expr) -> bool {
 /// - `(𝑠 ≫ ⟨𝑡 ▷ const, curry(𝑔)⟩ ≫ compose) ▷ uncurry ⟹ (.0 ≫ 𝑠, .1 ≫ 𝑡) ▷ zip ≫ 𝑔`, both
 ///   `𝑔(𝑠(𝑎), 𝑡(𝑏))`: a generator over a sum composed with its source;
 /// - `(𝑠 ≫ 𝑐 ▷ const) ▷ uncurry ⟹ .1 ≫ 𝑐`, both `𝑐(𝑏)`: an inner collection reading nothing of
-///   the outer element. The pair's domain is the type's, so dropping `𝑠` keeps it.
+///   the outer element. Where `𝑠` holds every outer key, the pair's domain is the type's, so
+///   dropping `𝑠` keeps it. Where `𝑠` drops some ([`narrows_keys`]), it stays as a gate:
+///   `⟨.0 ≫ 𝑠, .1⟩ ≫ .1 ≫ 𝑐`.
 ///
 /// At `𝑛 > 2` each law pairs the first two keys as it does at `𝑛 = 2` and leaves
 /// `uncurry(𝑛 − 1)` of what remains, over that pair beside the other keys: `𝑔` becomes
 /// `(⟨…⟩, .2, …, .(𝑛−1)) ▷ zip ≫ (𝑔 ▷ uncurry(𝑛 − 1))`, and the constant inner collection
 /// `(.1, …, .(𝑛−1)) ▷ zip ≫ (𝑐 ▷ uncurry(𝑛 − 1))`.
 fn try_uncurry_curried(expr: &mut Expr) -> bool {
+    /// The steps `elts` as one morphism: none, the only step, or their chain.
+    fn chain(elts: Vec<Expr>) -> Option<Expr> {
+        match <[Expr; 1]>::try_from(elts) {
+            Ok([only]) => Some(only),
+            Err(elts) if elts.is_empty() => None,
+            Err(elts) => {
+                let ty = match (
+                    elts.first().and_then(|e| e.ty.domain()),
+                    elts.last().and_then(|e| e.ty.codomain()),
+                ) {
+                    (Some(d), Some(c)) => Type::fun(d, c),
+                    _ => Type::Hole,
+                };
+                Some(Expr::compose(elts).with_ty(ty))
+            }
+        }
+    }
     /// The chain's elements before the curried tail, whether the tail composes a collection
     /// in front of the curried morphism, as a count of the elements it spans.
     fn tail(elts: &[Expr]) -> Option<usize> {
@@ -1356,7 +1393,26 @@ fn try_uncurry_curried(expr: &mut Expr) -> bool {
             zip_of((1..n).map(proj).collect(), &kind)
         };
         let inner = flattened(c, n - 1, &parts[2..]);
-        *expr = Expr::compose(vec![read, inner]).with_ty(ty);
+        // The pair `⟨.0 ≫ 𝑠, read⟩` holds only the keys both arms hold, and product beta keeps
+        // it because `𝑠` narrows.
+        let reading = if narrows_keys(argument) {
+            let TypedExprNode::Compose(elts) = &argument.node else {
+                unreachable!("only a chain of steps before the constant narrows the keys")
+            };
+            let before_c = elts[..elts.len() - 1].iter();
+            let s = chain(before_c.map(Expr::clone_preserving_ids).collect())
+                .expect("a narrowing chain has a step before the constant");
+            let s_codomain = s.ty.codomain().unwrap_or(Type::Hole);
+            let gate = Expr::compose(vec![proj(0), s]).with_ty(Type::fun(keys.clone(), s_codomain));
+            let read_codomain = read.ty.codomain().unwrap_or(Type::Hole);
+            let pair = zip_pair(gate, read, &kind);
+            let pair_codomain = pair.ty.codomain().unwrap_or(Type::Hole);
+            let second = Expr::proj_index(1).with_ty(Type::fun(pair_codomain, read_codomain));
+            vec![pair, second]
+        } else {
+            vec![read]
+        };
+        *expr = Expr::compose(reading.into_iter().chain([inner]).collect()).with_ty(ty);
         return true;
     }
     let spans = match &argument.node {
@@ -1398,21 +1454,7 @@ fn try_uncurry_curried(expr: &mut Expr) -> bool {
             Expr::compose(vec![p, c]).with_ty(Type::fun(keys.clone(), c_codomain))
         }
     };
-    let s = match <[Expr; 1]>::try_from(elts) {
-        Ok([only]) => Some(only),
-        Err(elts) if elts.is_empty() => None,
-        Err(elts) => {
-            let s_ty = match (
-                elts.first().and_then(|e| e.ty.domain()),
-                elts.last().and_then(|e| e.ty.codomain()),
-            ) {
-                (Some(d), Some(c)) => Type::fun(d, c),
-                _ => Type::Hole,
-            };
-            Some(Expr::compose(elts).with_ty(s_ty))
-        }
-    };
-    let pairing = zip_pair(read(proj(0), s), read(proj(1), t), &kind);
+    let pairing = zip_pair(read(proj(0), chain(elts)), read(proj(1), t), &kind);
     let reshaped = if n == 2 {
         pairing
     } else {

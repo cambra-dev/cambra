@@ -2099,10 +2099,11 @@ map's values.
 
 A reference made after a step that drops keys reads an `Aligned` binding at the keys its input
 holds, as `zip(input, 𝑣) ≫ .1`, which `Zip` intersects. The steps are a value-`Case` arm's
-`filter_values`, a `variant_project`, a `restrict`, and a chain, `zip` or `let` holding one
-(`simplify::narrows_keys`). `LetBinding::narrowed` counts the steps standing above the binding,
-and a reference converted under more of them pairs. Read through instead, an arm of a disjoint
-join returns the binding at every key, and the join claims a key twice.
+`filter_values`, a `variant_project`, a `restrict`, an `apply` that looks its argument up in a
+collection, and a chain, `zip` or `let` holding one (`simplify::narrows_keys`).
+`LetBinding::narrowed` counts the steps standing above the binding, and a reference converted under
+more of them pairs. Read through instead, an arm of a disjoint join returns the binding at every
+key, and the join claims a key twice.
 
 ### Fan-out and sharing
 

@@ -447,7 +447,10 @@ rewrites `uncurry` of the result into a morphism of the pair `(𝑎, 𝑏)` (`tr
 - `(𝑠 ≫ 𝑐 ▷ const) ▷ uncurry ⟹ .1 ≫ 𝑐`, an inner collection that reads nothing of the outer
   element.
 
-The last law drops `𝑠`, so the pairs are enumerated from the domain the type states. It does not
+The last law drops `𝑠`, so the pairs are enumerated from the domain the type states. Where `𝑠`
+drops some of the outer keys (`narrows_keys`), the pair `(𝑎, 𝑏)` exists only where `𝑠` holds `𝑎`,
+so the law keeps `𝑠` as a gate beside the read: `(𝑠 ≫ 𝑐 ▷ const) ▷ uncurry ⟹ ⟨.0 ≫ 𝑠, .1⟩ ≫ .1 ≫ 𝑐`.
+Product beta leaves that pair in place, because its dropped arm narrows the keys. The law does not
 fire where a component's keys only a collection holds (`keys_only_in_the_data`): a witness
 projection, which no extent enumerates, or a membership in a collection, whose keys a source
 planning built enumerates and no type does once planning is done. Planning enumerates those pairs
