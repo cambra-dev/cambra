@@ -196,6 +196,32 @@ fn a_public_associated_function_is_called_through_its_module(
     );
 }
 
+#[rstest]
+#[case::imported(indoc! {r#"
+    import shop
+    c: Mut(shop::Counter) := shop::Counter::new(1)
+    &c.inc(2)
+    c.extract()
+"#}, "")]
+#[case::run(indoc! {r#"
+    run shop as s
+    c: Mut(s::Counter) := s::Counter::new(1)
+    &c.inc(2)
+    c.extract()
+"#}, "visits: Mut(Int, Txn) := 0
+")]
+fn borrowed_methods_through_a_module(#[case] root: &str, #[case] state: &str) {
+    let shop = format!(
+        "{}{state}",
+        indoc! {r#"
+        pub type Counter = Int
+        pub def Counter::inc(self: Mut(Counter), n: Int):
+            self := Counter::new(self.extract() + n)
+    "#}
+    );
+    check_program_scalar(&program(root, &[("shop", &shop)]), Value::Int(3));
+}
+
 /// A `use` name names another module's type, its constructors and its methods, under the
 /// type's name or another.
 #[rstest]

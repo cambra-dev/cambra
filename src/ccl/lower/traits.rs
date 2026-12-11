@@ -2090,7 +2090,7 @@ fn lower_instance_def(
         def.span,
         declared,
         &spans,
-        &params,
+        ParameterList::new(&params),
         Some(&output),
         Some(signature_bound(
             &function.signature.capabilities,
