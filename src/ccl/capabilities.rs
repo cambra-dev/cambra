@@ -986,7 +986,8 @@ pub fn assert_monotone_in(
         crate::ccl::symbolic::symbolic(expr)
     );
     // A top of the node's holds what it holds, which a normalized set keeps no copy of, and an
-    // exception of the node's holds one of a subtype.
+    // exception of the node's holds one of a subtype. `AffectWorld` holds `Append` of a feed a
+    // sink binds, as a feed's own effect above states either.
     let raises: BTreeSet<Capability> = total
         .causes
         .iter()
@@ -997,6 +998,8 @@ pub fn assert_monotone_in(
         total.states(vars, &item)
             || (matches!(item, Capability::Causes(Effect::Raise(_)))
                 && taken_away(vars, &item, &raises))
+            || (matches!(&item, Capability::Causes(Effect::Append(name)) if sinks.contains(name))
+                && total.causes.contains(&Effect::AffectWorld))
     };
     let check = |vars: &mut dyn Vars, part: CapabilitySet, of: &dyn Fn() -> String| {
         let missing = CapabilitySet {

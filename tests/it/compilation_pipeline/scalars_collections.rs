@@ -989,6 +989,39 @@ fn a_let_bound_union_generator_beside_a_second_generator() {
     );
 }
 
+/// A `++` whose arm is filtered, iterated by a consumer that reads no element. The consumer
+/// iterates the union's keys, and those are each arm's keys, a filtered arm's restricted by its
+/// filter.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::comprehension("sum([1 for y in [z for z in [1] if z > 2] ++ [7]])", Value::int(1))]
+#[case::beside_a_second_generator(
+    "sum([1 for a in [z for z in [1] if z > 2] ++ [7] for b in [1, 2]])",
+    Value::int(2)
+)]
+#[case::twice(
+    indoc! {r"
+        xs = [z for z in [1, 5] if z > 2] ++ [7]
+        sum([1 for a in xs for b in xs])"},
+    Value::int(4)
+)]
+fn a_union_s_keys_are_its_arms_keys(#[case] code: &str, #[case] expected: Value) {
+    check_scalar(code, expected);
+}
+
+/// The loop form of [`a_union_s_keys_are_its_arms_keys`], with both arms filtered.
+#[test]
+fn a_loop_over_a_union_of_filtered_arms_runs_at_the_kept_keys() {
+    check_sink(
+        indoc! {r"
+            out = test_sink()
+            xs = [z for z in [1, 5] if z > 2] ++ [z for z in [3, 9] if z < 4]
+            for x in xs:
+                out << 5"},
+        "[`0(1): 5, `1(0): 5]",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Let bindings
 // ---------------------------------------------------------------------------

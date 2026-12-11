@@ -74,7 +74,10 @@ a specialization clone's argument and the body of another clone of the same defi
 copies of one value under one writer. A rewrite that moves a `let` binder into a scope it did not
 occupy therefore renames it first (`refresh_let_binder` in `ccl_utils.rs`): the binder gets a fresh
 `uid` of the same kind (`Name::refreshed`), and its reads follow, in terms and in type slots. The
-kind stays because later rules read it, such as `Name::is_anf_temp`.
+kind stays because later rules read it, such as `Name::is_anf_temp`. A substitution that copies a
+term holding two copies of one binding site gives both one fresh name
+(`scope::freshen_bound_names`), so the copies stay copies of one site: `channelize` leaves a loop's
+binder in the loop and in each channel it builds over the loop's source.
 
 At the post-`uniquify` checkpoint, every binding site must be `Name::Unique`, not merely a minted
 name. A surviving `Synthetic` binder there indicates that a pass minted it too early. The check

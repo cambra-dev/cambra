@@ -500,6 +500,33 @@ fn an_unreachable_arm_payload_takes_its_type_from_the_join() {
     );
 }
 
+/// A definition's arm whose payload is its parameter is reachable. Checking the definition
+/// alone, no value reaches the payload, and only `` `b ``, the tag the scrutinee does not
+/// carry, is unreachable.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::one_tag("`a(x)", Value::int(5))]
+#[case::a_conditional("`a(x) if x == 3 else `b(2)", Value::int(6))]
+fn an_arm_whose_payload_is_a_parameter_is_reachable(
+    #[case] scrutinee: &str,
+    #[case] expected: Value,
+) {
+    check_scalar(
+        &indoc::formatdoc!(
+            r#"
+            def f(x):
+                match {scrutinee}:
+                    case `a(p):
+                        5
+                    case `b(q):
+                        6
+            f(2)
+            "#
+        ),
+        expected,
+    );
+}
+
 /// A variant inside a product joins component by component, with one tag or with two, and
 /// whichever arm runs.
 #[rstest]

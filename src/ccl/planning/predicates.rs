@@ -399,9 +399,14 @@ fn compile_predicates_in_type(
                 &mut opened,
                 crate::ccl::Ids::Fresh,
             );
-            for ((_, component), (_, t)) in components.iter_mut().zip(opened) {
-                *component = t;
-            }
+            // A compiled predicate can stop reading the component it read, as one compiled to a
+            // constant does, which leaves the plain tuple.
+            let closed = components
+                .iter()
+                .zip(opened)
+                .map(|((name, _), (_, t))| (name.clone(), t))
+                .collect();
+            *ty = Type::closed_dep_tuple(&mut Closed::default(), closed, crate::ccl::Ids::Fresh);
         }
         // A family's body is compiled under its binders' names, as a codomain is.
         Type::Family { binders, body } => {

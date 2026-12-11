@@ -1039,10 +1039,6 @@ fn a_nested_loop_with_a_condition(#[case] source: &str, #[case] expected: &str) 
             total += acc
     out << total
 "}, "16")]
-#[cfg_attr(
-    debug_assertions,
-    should_panic(expected = "a dependent tuple with no component reading an earlier one")
-)]
 #[case::a_comprehension_of_tuples(indoc! {"
     out = test_sink()
     xs = [1, 2, 3]

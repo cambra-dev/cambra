@@ -307,8 +307,314 @@ fn straight_line(#[case] code: &str, #[case] expected: Value) {
             e
     r
 "}, 10)]
+// A loop that only feeds or yields is a feed-only loop although its body raises or catches.
+#[case::a_feeding_loop_nested_in_a_raising_one(indoc! {"
+    out: Feed(_)
+    try:
+        for x in [1, 2]:
+            for y in [10, 20, 30]:
+                if x * y > 30:
+                    raise y
+                out << x * y
+    except Int as e:
+        out << 1000 * e
+    sum(out)
+"}, 20080)]
+#[case::a_generator_whose_body_catches(indoc! {"
+    def gen(xs):
+        for x in xs:
+            try:
+                if x > 2:
+                    raise 7
+                yield x
+            except Int as e:
+                yield 100 * e
+    sum(gen([1, 2, 3]))
+"}, 703)]
+#[case::a_generator_whose_inner_loop_catches(indoc! {"
+    def gen(xs):
+        for x in xs:
+            for y in [10, 20]:
+                try:
+                    if x > 2:
+                        raise 7
+                    yield x * y
+                except Int as e:
+                    yield e
+    sum(gen([1, 2, 3]))
+"}, 104)]
 fn loops(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::int(expected));
+}
+
+/// A `try` around a loop that feeds and raises: each feed fires on the paths that reach it, the
+/// loop's up to the iteration that raises, and the clause's and the rest's after it.
+#[rstest]
+#[case::raising_at_the_first_position(indoc! {"
+    try:
+        for x in [1, 2]:
+            out << x
+            raise 0
+    except Int as e:
+        pass
+    out << 0
+"}, "[`out<<(0): 1, `out<<#1(()): 0]")]
+#[case::raising_at_a_later_position(indoc! {"
+    try:
+        for x in [1, 2, 3]:
+            out << x
+            if x > 1:
+                raise 0
+    except Int as e:
+        pass
+    out << 0
+"}, "[`out<<(0): 1, `out<<(1): 2, `out<<#1(()): 0]")]
+#[case::over_groups(indoc! {"
+    try:
+        for g in groupby([1, 2, 3], \\k -> k // 2):
+            out << 0
+            raise 0
+    except Int as e:
+        pass
+    out << 0
+"}, "[`out<<(0): 0, `out<<#1(()): 0]")]
+#[case::raising_before_the_loop(indoc! {"
+    try:
+        if True:
+            raise 0
+        for x in [1, 2]:
+            out << x
+            raise 0
+    except Int as e:
+        out << 9
+    out << 0
+"}, "[`out<<#1(()): 9, `out<<#2(()): 0]")]
+#[case::in_a_called_function(indoc! {"
+    def emit(o: Feed(Int)):
+        try:
+            if True:
+                raise 0
+            for x in [1, 2]:
+                o << x
+                raise 0
+        except Int as e:
+            o << 9
+        o << 0
+    emit(&out)
+    out << 0
+"}, "[`emit()/emit.o<<#1(()): 9, `emit()/emit.o<<#2(()): 0, `out<<(()): 0]")]
+#[case::in_a_loop_that_writes(indoc! {"
+    t := 0
+    for a in [1, 2]:
+        try:
+            for b in [1, 2]:
+                out << b
+                if b == a:
+                    raise 0
+        except Int as e:
+            out << a
+        t += 1
+    out << t
+"}, "[`out<<((_0: 0, _1: 0)): 1, `out<<((_0: 1, _1: 0)): 1, `out<<((_0: 1, _1: 1)): 2, \
+     `out<<#1(0): 1, `out<<#1(1): 2, `out<<#2(()): 2]")]
+fn a_try_around_a_feeding_loop(#[case] code: &str, #[case] expected: &str) {
+    check_sink(&format!("out = test_sink()\n{code}"), expected);
+}
+
+/// A loop whose body catches what it raises and writes no mutable variable declared outside it
+/// is a feed-only loop, as one that does not raise is. Its step binds what the clause feeds.
+#[rstest]
+#[case::a_clause_feeding_a_binding_of_the_outer_step(indoc! {"
+    for a in [1, 2]:
+        s = a + 1
+        for x in [s for y in [5]]:
+            try:
+                if x > 2:
+                    raise 0
+            except Int as e:
+                out << x
+"}, "[(_0: 1, _1: 0): 3]")]
+#[case::a_clause_feeding_a_group_s_aggregate(indoc! {r#"
+    for g in groupby([1, 6, 3], \k -> k // 2):
+        s = sum(g)
+        for x in [s for y in [5]]:
+            try:
+                if x > 3:
+                    raise 0
+            except Int as e:
+                out << s
+"#}, "[(_0: 3, _1: 0): 6]")]
+#[case::a_clause_feeding_a_row_s_sum(indoc! {"
+    for g in [[1, 2], [3, 4]]:
+        s = sum(g)
+        for x in [s for y in [5]]:
+            try:
+                if x > 3:
+                    raise 0
+            except Int as e:
+                out << s
+"}, "[(_0: 1, _1: 0): 7]")]
+#[case::over_an_empty_group(indoc! {r#"
+    for g in groupby([], \k -> k // 2):
+        s = sum(g)
+        for x in [s for y in [] if y == 5]:
+            try:
+                if False:
+                    raise 0
+            except Int as e:
+                out << s
+"#}, "[]")]
+fn a_loop_that_catches_what_it_raises_only_feeds(#[case] code: &str, #[case] expected: &str) {
+    check_sink(&format!("out = test_sink()\n{code}"), expected);
+}
+
+/// A `try` around a loop that raises, in a loop that feeds and writes no mutable variable
+/// declared outside it. The inner loop's recurrence is a binding of the outer loop's step, and
+/// every feed reading it reads the step's shared value, which binds it once
+/// (`src/ccl/design/mutability.md`, "A loop step's shared value").
+#[rstest]
+#[case::a_clause_that_feeds(indoc! {"
+    for a in [1, 2]:
+        try:
+            for b in [1, 2]:
+                out << b
+                raise 0
+        except Int as e:
+            out << 9
+"}, "[`out<<((_0: 0, _1: 0)): 1, `out<<((_0: 1, _1: 0)): 1, `out<<#1(0): 9, `out<<#1(1): 9]")]
+#[case::a_feed_after_the_try(indoc! {"
+    for a in [1, 2]:
+        try:
+            for b in [1, 2]:
+                out << b
+                raise 0
+        except Int as e:
+            pass
+        out << 9
+"}, "[`out<<((_0: 0, _1: 0)): 1, `out<<((_0: 1, _1: 0)): 1, `out<<#1(0): 9, `out<<#1(1): 9]")]
+#[case::in_a_called_function(indoc! {"
+    def emit(o: Feed(Int)):
+        try:
+            for b in [1, 2]:
+                o << b
+                raise 0
+        except Int as e:
+            o << 9
+    for a in [1, 2]:
+        emit(&out)
+"}, "[`emit()/emit.o<<((_0: 0, _1: 0)): 1, `emit()/emit.o<<((_0: 1, _1: 0)): 1, \
+     `emit()/emit.o<<#1(0): 9, `emit()/emit.o<<#1(1): 9]")]
+#[case::the_inner_loop_reads_the_element(indoc! {"
+    for a in [1, 2, 3]:
+        try:
+            for b in [1, 2]:
+                out << a + b
+                raise 0
+        except Int as e:
+            out << a * 10
+"}, "[`out<<((_0: 0, _1: 0)): 2, `out<<((_0: 1, _1: 0)): 3, `out<<((_0: 2, _1: 0)): 4, \
+     `out<<#1(0): 10, `out<<#1(1): 20, `out<<#1(2): 30]")]
+#[case::a_raise_before_the_inner_loop(indoc! {"
+    for a in [1, 2]:
+        try:
+            if a > 1:
+                raise 0
+            for b in [1, 2]:
+                out << b
+                raise 0
+        except Int as e:
+            out << 9
+"}, "[`out<<((_0: 0, _1: 0)): 1, `out<<#1(0): 9, `out<<#1(1): 9]")]
+#[case::outside_every_loop(indoc! {"
+    def emit(o: Feed(Int), n: Int):
+        try:
+            if n > 1:
+                raise 0
+            for b in [1, 2]:
+                o << b
+                raise 0
+        except Int as e:
+            o << 9
+    try:
+        for a in [1, 2]:
+            emit(&out, a)
+        raise 0
+    except Int as e:
+        out << 5
+"}, "[`emit()/emit.o<<((_0: 0, _1: 0)): 1, `emit()/emit.o<<#1(0): 9, `emit()/emit.o<<#1(1): 9, \
+     `out<<(()): 5]")]
+#[case::a_conditional_raise_before_the_loop(indoc! {"
+    v = 0
+    try:
+        if v > 1:
+            raise 0
+        for a in [1, 2]:
+            try:
+                for b in [1, 2]:
+                    out << b
+                    raise 0
+            except Int as e:
+                out << 9
+    except Int as e:
+        out << 5
+"}, "[`out<<((_0: 0, _1: 0)): 1, `out<<((_0: 1, _1: 0)): 1, `out<<#1(0): 9, `out<<#1(1): 9]")]
+#[case::a_branch_outside_every_loop(indoc! {"
+    v = 0
+    if v > 1:
+        out << 5
+    else:
+        for a in [1, 2]:
+            try:
+                for b in [1, 2]:
+                    out << b
+                    raise 0
+            except Int as e:
+                out << 9
+"}, "[`out<<#1((_0: 0, _1: 0)): 1, `out<<#1((_0: 1, _1: 0)): 1, `out<<#2(0): 9, `out<<#2(1): 9]")]
+#[case::a_conditional_raise_and_a_branching_handler(indoc! {"
+    v = 0
+    try:
+        if v > 1:
+            raise 0
+        for a in [1, 2]:
+            try:
+                if a > 1:
+                    raise 0
+                for b in [1, 2]:
+                    out << b
+                    raise 0
+            except Int as e:
+                out << 9
+    except Int as e:
+        if v > 3:
+            out << 7
+        else:
+            out << 11
+"}, "[`out<<((_0: 0, _1: 0)): 1, `out<<#1(0): 9, `out<<#1(1): 9]")]
+fn a_try_around_a_raising_loop_in_a_feeding_loop(#[case] code: &str, #[case] expected: &str) {
+    check_sink(&format!("out = test_sink()\n{code}"), expected);
+}
+
+/// A raise in an inner loop's conditional that reads the outer loop's element, so a row ends in
+/// one arm of the conditional and the next row starts in the other. The inner loop's induction
+/// store is nested under the outer loop's map.
+#[test]
+fn a_try_around_a_loop_raising_on_the_outer_element() {
+    check_sink(
+        indoc! {"
+            out = test_sink()
+            for a in [1, 2, 3]:
+                try:
+                    for b in [1, 2]:
+                        if a + b > 3:
+                            raise a
+                        out << b
+                except Int as e:
+                    out << e * 10
+        "},
+        "[`out<<((_0: 0, _1: 0)): 1, `out<<((_0: 0, _1: 1)): 2, `out<<((_0: 1, _1: 0)): 1, \
+         `out<<#1(1): 20, `out<<#1(2): 30]",
+    );
 }
 
 /// A comprehension whose elements may raise raises the exception of its first raising
@@ -678,6 +984,28 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
                 out << e
         "},
         "[`out<<#1(()): 7]",
+    );
+}
+
+/// A `try` whose block raises on every path runs its clause, which feeds under a condition on the
+/// caught value, and the feed after the `try` runs after the clause.
+#[test]
+fn a_clause_after_a_block_that_always_raises_feeds_under_a_condition() {
+    check_sink(
+        indoc! {"
+            out = test_sink()
+            try:
+                if True:
+                    raise 0
+                raise 1
+            except Int as e:
+                if 3 > e:
+                    out << 0
+                else:
+                    out << 1
+            out << 0
+        "},
+        "[`out<<(()): 0, `out<<#2(()): 0]",
     );
 }
 
@@ -1284,6 +1612,41 @@ fn a_clause_after_a_block_in_a_loop_feeds(#[case] code: &str, #[case] expected: 
 }
 
 /// A clause inside a block feeds through the commit, as a feed on any path of the block does.
+/// A clause at the top level that feeds and ends in a statement: an `if` that causes nothing, and
+/// feeds that read one binding of the clause.
+#[rstest]
+#[case::ending_in_an_if_that_does_nothing(
+    indoc! {"
+        out = test_sink()
+        try:
+            if 2 == 2:
+                raise 5
+        except Int as e:
+            out << 1
+            if e > 2:
+                v = e
+        out << 0
+    "},
+    "[`out<<(()): 1, `out<<#1(()): 0]"
+)]
+#[case::two_feeds_reading_one_binding(
+    indoc! {"
+        out = test_sink()
+        try:
+            v = 6
+            raise v
+            out << v
+        except Int as e:
+            w = e + 1
+            out << w
+            out << e + w
+    "},
+    "[`out<<#1(()): 7, `out<<#2(()): 13]"
+)]
+fn a_clause_at_the_top_level_feeds(#[case] code: &str, #[case] expected: &str) {
+    check_sink(code, expected);
+}
+
 #[test]
 fn a_clause_inside_a_block_feeds() {
     check_sink(

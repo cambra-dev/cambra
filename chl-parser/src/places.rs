@@ -111,9 +111,25 @@ pub fn places(module: &[SmolStr], body: &[Spanned<Stmt>]) -> HashMap<Span, Place
         bindings: Vec::new(),
         counts: HashMap::new(),
         places: HashMap::new(),
+        lent: Vec::new(),
     };
     walk.stmts(body);
     walk.places
+}
+
+/// The root name of each place `&` lends beneath `body`, `acc` in `bump(&acc)` and in
+/// `&acc.add(v)`, in source order. A call writes a mutable variable of its caller only through
+/// such a loan (`docs/chl-spec.md`, "Places and values").
+pub fn lent_roots(body: &[Spanned<Stmt>]) -> Vec<SmolStr> {
+    let mut walk = Walk {
+        module: Arc::from([]),
+        bindings: Vec::new(),
+        counts: HashMap::new(),
+        places: HashMap::new(),
+        lent: Vec::new(),
+    };
+    walk.stmts(body);
+    walk.lent
 }
 
 struct Walk {
@@ -121,6 +137,8 @@ struct Walk {
     bindings: Vec<SmolStr>,
     counts: HashMap<(Vec<SmolStr>, PlaceKind, SmolStr), u32>,
     places: HashMap<Span, Place>,
+    /// The root names of the places `&` lends ([`lent_roots`]).
+    lent: Vec<SmolStr>,
 }
 
 impl Walk {
@@ -455,9 +473,13 @@ impl Walk {
                 self.expr(left);
                 self.expr(right);
             }
-            Expr::Borrow(operand) | Expr::UnaryOp { operand, .. } | Expr::Unwrap(operand) => {
+            Expr::Borrow(operand) => {
+                if let Some(root) = operand.node.place_root_name() {
+                    self.lent.push(SmolStr::new(root));
+                }
                 self.expr(operand)
             }
+            Expr::UnaryOp { operand, .. } | Expr::Unwrap(operand) => self.expr(operand),
             Expr::BoolOp { operands, .. } => operands.iter().for_each(|o| self.expr(o)),
             Expr::Compare {
                 left, comparators, ..

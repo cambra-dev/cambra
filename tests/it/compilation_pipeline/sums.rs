@@ -328,12 +328,9 @@ fn a_comprehension_over_each_jagged_row(#[case] row: &str, #[case] expected: &st
 }
 
 /// A collection per element of each jagged row, each holding the row's elements greater than
-/// the element. It panics in substitution. It answers `[[[1: 2, 2: 3], [2: 3], []], [[1: 5], []]]`.
+/// the element.
 #[test]
-#[should_panic(
-    expected = "Barendregt violation: substitution range mentions binder `Synthetic { kind: Pair"
-)]
-fn a_collection_per_element_of_each_jagged_row_not_compiled_yet() {
+fn a_collection_per_element_of_each_jagged_row() {
     check_sink(
         indoc! {r"
             out = test_sink()

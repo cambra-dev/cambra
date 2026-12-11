@@ -2560,7 +2560,8 @@ read out of a `letrec` the declaration encloses, and a `let` reading one
 (`channelize::recursive_values`).
 
 A feed under a condition reading such a value gates its values instead, as a tap of a recurrence or
-a transaction does. Its contribution keeps the source's unrefined domain:
+a transaction does. So does a feed under a condition holding the recurrence of a loop in the step,
+which a refinement predicate cannot hold. Its contribution keeps the source's unrefined domain:
 
 ``source ≫ (λ 𝑝 → {𝑐 → `fired(𝑣); true → `idle} ▷ variant_project(`fired))``
 
@@ -2579,6 +2580,40 @@ and the `let`s ahead of the feed. A dependent payload keeps the refined-source p
 condition permits it. Under a condition reading a recursive value, `channelize` still refuses
 such a feed as not compiled yet (`DeferError::GatedValueReadsItsIteration`), for example
 `out << [y for y in ys if y < r]` in a loop over `r`.
+
+### A loop step's shared value
+
+A feed of a feed-only loop's step leaves the step closed over the step's bindings it reads
+(`mut_elim::step_feeds`). Two feeds may read one binding, counting a feed's value and its path as
+two readers. Such feeds leave in slots of the step's shared value instead: at each position, the
+tuple `(𝑠₀, …, 𝑠ₙ)` of their slots, closed over the step's bindings once. A feed on every path holds
+its value `𝑣` in its slot. A feed on a path `𝑐` holds its tap, ``{𝑐 → `fired(𝑣); true → `idle}``,
+which evaluates `𝑣` only where the feed fires.
+
+A binding holding a recurrence puts its readers in slots even when one feed reads it. That binding
+is an inner loop's recurrence group, or a `let` whose value holds one, such as a `try`'s outcome
+over a raising loop. Closed into one feed's contribution, the recurrence would stand in the loop's
+step over the source, or in the refinement stating the feed's condition.
+
+`channelize` binds the shared value as `__step = source ≫ (λ 𝑝 → (𝑠₀, …, 𝑠ₙ))` around the channel's
+assembly (`channelize::share_out`). The feed of slot `𝑖` contributes `__step ≫ (λ 𝑡 → 𝑡.𝑖)`, and
+the feed of a tap contributes ``__step ≫ (λ 𝑡 → 𝑡.𝑖 ▷ variant_project(`fired))``. The second
+restricts `__step` to the positions where `𝑐` holds, as a feed restricts its source, and gates
+where the channel's type cannot state `𝑐` ([A condition the channel's type cannot
+state](#a-condition-the-channels-type-cannot-state)). A slot under loops of the step holds one
+collection per level, and its contribution reads each level as a loop over that collection
+(`feed_nest::as_generators`).
+
+A branch of the step's conditionals whose leaving value reads a recurrence the branch binds leaves
+the way a branch of a writer's decision does (`WriterWalk::merge_as_tuple`). The branch's values
+leave as one tuple, `__merge`, first-match over the branch guards and closed over each branch's
+bindings once. `__merge` is a binding of the step, and the feeds reading it read their slots of it.
+Each feed leaving any other branch takes the branch's bindings it reads along.
+
+A binding that one feed reads and that holds no recurrence moves into that feed's contribution. The
+refinement of a restricted contribution restates the condition, closed over the bindings it reads.
+Each deferred collection builds its channels in a pass of its own, so a step feeding two
+collections binds a shared value for each.
 
 ### Product cell keys
 
@@ -2880,10 +2915,9 @@ and its binder is a `SyntheticKind::TopPosition` name. A loop over it is recogni
 `mut_elim` puts a statement `Case` whose branches write, and which does not merge in place, in the
 body of a loop over the top position (`put_case_in_top_position`, `in_top_position`). The writer
 walk merges the `Case`'s writes there as it merges a loop body's. The writes leave the loop as a
-loop's do, and the statements after the `Case` stay outside and run once. `channelize` fans a
-feeding `Case` outside every loop out over the top position, as it fans one in a loop body out
-over the loop's positions ([Value-selecting `Case` and conditional induction
-writes](#value-selecting-case-and-conditional-induction-writes)).
+loop's do, and the statements after the `Case` stay outside and run once. `channelize` reads a
+feeding `Case` outside every loop as the step of a loop over the top position, as it reads a
+loop's step (`channelize::top_position_contributions`).
 
 A feed in the top position itself is keyed by `()`, as a feed outside every loop is. A loop in it
 runs at that one position, and its feeds are keyed by its own positions alone: for both passes,
@@ -3637,8 +3671,9 @@ The value-`Case` positions ride the same union-of-restricts:
 - **Scalar / compute-typed selection** (a ternary, a per-key merge inside a decision body)
   — *implemented* (`lambda_elim::build_value_case_cform`): restricts of gated one-shot lifts over
   the `UIntRange(1)` driver, extracted by the rewrite itself —
-  `((unit | π̂₀ ≫ const 𝑒₀) ⧺ … ⧺ (unit | π̂ₙ ≫ const 𝑒ₙ), 𝑒ₙ) ▷ final_or_default` — exhaustive by
-  the trailing `true` arm, so the union has exactly one element and the outer type is unchanged.
+  `((unit | π̂₀ ≫ const 𝑒₀) ⧺ … ⧺ (unit | π̂ₙ ≫ const 𝑒ₙ)) ▷ final_or_default` — exhaustive by the
+  trailing `true` arm, so the union has exactly one element, `final_or_default` needs no default,
+  and the outer type is unchanged.
   The gate is constant in the driver element; the existing `Restrict` masks the extent by the
   constant boolean directly (no new runtime capability).
 - **Data-typed selection** (`zs = xs if c else ys`) — *implemented*
@@ -3657,36 +3692,34 @@ The value-`Case` positions ride the same union-of-restricts:
   variable, so the result is a sum over the same witness
   (type-inference.md, "Consuming a sum: pinning the consumer's kind").
 - **Loop-sourced conditional feeds** (`if c: good << i else: bad << i` in a `for` body) —
-  *implemented* (`channelize`): each feeding arm becomes a channel over the iteration source
-  restricted to that arm's first-match predicate. One `Case` fans out once per deferred collection
-  it feeds, and each pass leaves the arms it did not take (`channelize`'s `residual_after_fanout`),
-  so two defers fed from complementary arms are two channels over one conditional. An arm is a
-  statement spine: a feed's value and its restriction each take the `let`s ahead of the feed they
-  read, and each feed is a site of its own. A conditional inside the arm adds its first-match
-  predicate to the restriction of each feed in it. A loop in the arm runs at each position the arm
-  keeps, and its feeds are keyed by its positions under the arm's. A pattern arm's guard is its tag
-  test, `variant_is`, and its payload stays bound around each of its feeds,
-  ``(𝑠 ▷ variant_project(`𝑡)) ▷ (λ 𝑥 → 𝑣)``. Lambda elimination keeps that projection a stage
-  over the arm's positions ([optimization.md](optimization.md#output-nodes-introduced)), so what the
-  arm computes from its payload runs only where the scrutinee carries the arm's tag. A restriction
-  reading a value the channel's type cannot state gates the arm's values over the unrestricted
+  *implemented* (`channelize`): each feed under a conditional becomes a channel over the iteration
+  source restricted to the path the feed fires on, rather than the gated `Unit` lift above.
+  `channelize` reads the loop's step with `mut_elim`'s writer walk, the one that builds a
+  recurrence's writer (`step_feeds`). The walk gives each feed its path, the first-match predicates
+  of the conditionals around it, and closes the path and the fed value over the `let`s of the step
+  that they read. Each feed is a site of its own. Each pass takes the feeds of one deferred
+  collection and erases only those from the step, so two defers fed from complementary arms are two
+  channels over one conditional. The walk reads a pattern arm through the tag-to-guard rewrite,
+  which puts `variant_is` in the path and `variant_project` in the fed value. The walk takes the
+  step's own nodes, so a refusal of a fed value points at the source, and the step left in the tree
+  is a copy, which keeps its scrutinee and its pattern for the next defer's pass. A restriction
+  reading a value the channel's type cannot state gates the feed's values over the unrestricted
   source instead ([A condition the channel's type cannot
   state](#a-condition-the-channels-type-cannot-state)).
 - **Conditional feeds outside every loop** (`if c: o << 1 else: o << 2`) — *implemented*
   (`channelize`): the `Case` stands at the top position, `()` ([The top
-  position](#the-top-position)), and fans out over that position as a `Case` in a loop body fans
-  out over the loop's. An arm's channel is one row, `λ _ : {Unit | 𝑝} → 𝑣`, where `𝑝` is the
-  arm's first-match predicate. A feed in an arm is keyed
-  by `()`, as a feed outside every loop is. A loop in an arm runs at the position the arm keeps,
-  and its feeds are keyed by its own positions alone: `drop_unit_level` removes the `()` level. A
-  `match` whose value the program reads (`r = match m: …`) is read the same way, and its arms'
-  values stay in the `Case`.
+  position](#the-top-position)), and `channelize` reads it as the step of a loop over that position
+  (`top_position_contributions`), as it reads a loop's step.
+  A feed's channel is one row, `λ _ : {Unit | 𝑝} → 𝑣`, where `𝑝` is the path the feed fires on. A
+  feed in an arm is keyed by `()`, as a feed outside every loop is. A loop in an arm runs at the
+  position the arm keeps, and its feeds are keyed by its own positions alone: `drop_unit_level`
+  removes the `()` level. A `match` whose value the program reads (`r = match m: …`) is read as
+  that value's binding, and its arms' values stay in the `Case`.
 
   A conditional feed in a loop has **two representations**, chosen by whether the loop carries a
-  mutable variable. A loop that does reaches `mut_elim`, where a feed becomes a `__to_<defer>_<n>`
-  tap on the writer's decision record whose `fire` is the arm's guard conjunction
-  (`Name::defer_tap_field`), and the `Case` is never fanned out. A loop that does not has only the
-  per-arm channels above. Extending one leaves the other's cases uncovered.
+  mutable variable, and one walk finds the feeds of both. A loop that does is folded by `mut_elim`,
+  where a feed becomes a `__to_<defer>_<n>` tap on the writer's decision record whose `fire` is its
+  path (`Name::defer_tap_field`). A loop that does not has the channels above.
 - **Comprehension over / with a conditional** — *implemented*. A conditional **element**
   (`[a if g(x) else b for x in xs]`) stays a value `Case` in the element's lambda, and lambda
   elimination compiles it as it compiles every per-element conditional:

@@ -238,16 +238,9 @@ pub(super) fn insert_iterate_recurse(
             wrap_with_iterate(argument, ctx, memo, "checked-lookup-collection")?;
         }
         // `𝑐 ▷ const` compiles `𝑐` with `input=None` and broadcasts what it produces over
-        // the input (`MapResultToConst`), so `𝑐` is an iteration site exactly when it holds
-        // a collection, as a product's component is.
-        // A `let` there is compiled with `input=None` as one at the program's root is, so its
-        // bound collections are iteration sites too.
+        // the input (`MapResultToConst`).
         TypedExprNode::Apply { argument, function } if is_builtin(function, Builtin::Const) => {
-            if matches!(argument.node, TypedExprNode::Let { .. }) {
-                wrap_with_iterate(argument, ctx, memo, "const-let")?;
-            } else {
-                mark_component_source(argument, ctx, memo)?;
-            }
+            mark_unfed_value(argument, ctx, memo, "const-let")?;
         }
         // The remaining input-internalising builtins all compile their
         // (single) argument with `input=None` — wrap it uniformly.
@@ -304,6 +297,25 @@ pub(super) fn insert_iterate_recurse(
         _ => {}
     }
     Ok(())
+}
+
+/// Mark a value that op-conversion compiles with `input=None` and no stream of its own:
+/// `const`'s argument, and `final_or_default`'s default.
+///
+/// The value is an iteration site exactly when it holds a collection, as a product's component
+/// is. A `let` there is compiled with `input=None` as one at the program's root is, so its bound
+/// collections are iteration sites too.
+fn mark_unfed_value(
+    value: &mut Expr,
+    ctx: &mut PlanningCtx,
+    memo: &PredMemo<Type>,
+    site: &str,
+) -> Result<(), String> {
+    if matches!(value.node, TypedExprNode::Let { .. }) {
+        wrap_with_iterate(value, ctx, memo, site)
+    } else {
+        mark_component_source(value, ctx, memo)
+    }
 }
 
 /// Mark a product's `component` as an iteration site when it holds a collection
@@ -953,7 +965,7 @@ fn domain_keys(
 /// keys in turn: the first component's keys, each later one's broadcast as a `const` family
 /// over them, and `uncurry` back to the one level of tuple keys the domain states. A component
 /// reads no other (a dependence is a `Type::DepTuple`), so the `const` family is exact. Any
-/// other product keeps its one extent.
+/// other product keeps its one extent. A sum with such an arm is its arms' keys, copaired.
 ///
 /// `uncompiled` is `base` before its predicates were compiled, as in [`domain_keys`].
 fn base_keys(
@@ -1110,6 +1122,34 @@ fn base_keys(
                 Type::data_fun(base.clone(), base.clone()),
             ))
         }
+        // **A sum's keys are its arms' keys**, each arm's tagged with the arm's tag and the arms
+        // copaired back onto the sum. One `iterate` over the whole sum would enumerate every
+        // arm's extent, including the positions a refined arm's filter leaves out.
+        Type::Variant(arms, _) if arms.iter().any(|(_, arm)| extent_overstates_keys(arm)) => {
+            let Type::Variant(uncompiled_arms, _) = uncompiled else {
+                return Err(format!(
+                    "compiling a domain's predicates keeps its structure, but the sum {base} \
+                     compiled from {uncompiled} [{site}]"
+                ));
+            };
+            if arms.len() < 2 {
+                return Err(format!(
+                    "the keys of a one-arm sum whose arm's extent holds keys the arm does not \
+                     are not planned yet [{site}]: {base}"
+                ));
+            }
+            let operands = arms
+                .iter()
+                .zip(uncompiled_arms)
+                .map(|((tag, arm), (_, uncompiled_arm))| {
+                    let keys = domain_keys(arm, uncompiled_arm, ctx, site)?;
+                    let wrap = Expr::builtin(Builtin::VariantWrap(tag.clone()))
+                        .with_ty(Type::fun(arm.clone(), base.clone()));
+                    Ok(typed_compose(vec![keys, wrap]))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok(Expr::copair(operands).with_ty(Type::data_fun(base.clone(), base.clone())))
+        }
         _ => Ok(make_iterate(trivially_true_predicate(base.clone()))),
     }
 }
@@ -1133,11 +1173,13 @@ fn component_of(tuple: &Type, of: &Expr, j: usize, opened: &Type) -> Expr {
 
 /// Whether `ty`'s extent holds keys `ty` does not: a refinement narrows the keys, a
 /// projection's keys are the ones its collection holds, and a dependent tuple's later
-/// components' keys are a family over the earlier ones.
+/// components' keys are a family over the earlier ones. A product or a sum overstates its keys
+/// when one of its components or arms does.
 pub(super) fn extent_overstates_keys(ty: &Type) -> bool {
     match ty {
         Type::Refinement(..) | Type::WitnessProjection(_) | Type::DepTuple(_) => true,
         Type::Tuple(cs) => cs.iter().any(extent_overstates_keys),
+        Type::Variant(arms, _) => arms.iter().any(|(_, arm)| extent_overstates_keys(arm)),
         _ => false,
     }
 }

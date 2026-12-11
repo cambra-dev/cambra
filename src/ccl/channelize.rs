@@ -46,17 +46,20 @@
 //! (`docs/chl-spec.md`, "8.4 Deferred collections";
 //! [`crate::ccl::feed_nest`]). How many levels are positions is the number of loops the walk
 //! crossed to reach the feed ([`Contribution`]), never read off a type. Each
-//! contribution is recorded as the product of the `Feed` it came from (`channelize.feed`).
+//! contribution is recorded as the product of the feed it came from (`channelize.feed`), and
+//! one fed in a loop's step blames the loop as well.
 //!
-//! A feeding `Case`, an `if`/`elif` chain or a `match`, fans out into one refined-source channel
-//! per feeding arm ([`try_extract_fanout_feed`]). In a loop body each arm restricts the loop's
-//! positions. Outside every loop of the defer's scope each arm restricts the top position, `()`
-//! (`src/ccl/design/mutability.md`, "The top position"). A `match` arm's payload stays bound
-//! around each of its feeds, so what the arm computes from the payload is computed at the
-//! positions the arm keeps ([`GuardedArm::contributions`]). One `Case` fans out once per
-//! deferred collection it feeds, and each pass leaves the arms it did not take for the pass that
-//! will ([`residual_after_fanout`]), so two defers fed from complementary arms are two channels
-//! over one conditional.
+//! The feeds in a loop's step contribute over the loop's source ([`step_contributions`]).
+//! The writer walk reads the step ([`crate::ccl::mut_elim::step_feeds`]) and gives each feed
+//! the path it fires on through the step's conditionals, `if`/`elif` chains and `match`es. A
+//! feed on a path restricts the source to the positions where the path holds. Feeds that share
+//! a binding of the step read their slots of the step's shared value, which binds it once
+//! (`src/ccl/design/mutability.md`, "A loop step's shared value"). Each pass takes
+//! the feeds of one deferred collection and erases only those from the step
+//! ([`erase_feeds`]), so two defers fed from complementary arms are two channels over one
+//! conditional. A `Case` outside every loop of the defer's scope stands at the top position, `()`
+//! (`src/ccl/design/mutability.md`, "The top position"), and its feeds are the step's of a loop
+//! over that position ([`top_position_contributions`]).
 //!
 //! # Vocabulary
 //!
@@ -127,10 +130,9 @@ use crate::ccl::ccl_utils::{
 use crate::ccl::feed_nest::{FeedValue, LoopFeed, index_chain, key_by_positions};
 use crate::ccl::subst::Subst;
 use crate::ccl::{
-    BaseType, BinOpKind, BindingTransparency, Branch, Builtin, Expr, FieldKey, FunKind,
-    HistoryKind, Lit, LogicKind, Name, PredicateId, Refinement, Type, TypedBinding, TypedExpr,
-    TypedExprNode,
-    ccl_utils::{synthesize_arm_predicate, tag_test, typed_compose, unit_expr},
+    BaseType, BindingTransparency, Branch, Expr, FieldKey, FunKind, HistoryKind, Lit, Name,
+    PredicateId, Refinement, Type, TypedBinding, TypedExpr, TypedExprNode,
+    ccl_utils::{typed_compose, unit_expr},
     letrec::check_letrec_causal,
     provenance::{self, Located, NodeId},
 };
@@ -262,555 +264,325 @@ impl DeferError {
     }
 }
 
-/// What is left of a fanned-out `Case` once `defer_name`'s feeds are extracted: the
-/// same `Case` with that defer's feed arms replaced by `Unit`, and every other arm
-/// left alone.
-///
-/// Collapsing the whole body to `Unit` instead drops a sibling defer's feeds, which
-/// the cluster reports as [`DeferError::NoFeedOrDefine`].
-///
-/// Rebuilt from the **original** body rather than from the guard form
-/// [`try_extract_fanout_feed`] matched on, so a `match` keeps its scrutinee and its
-/// arm patterns for the next pass to convert at its own consumption point.
-///
-/// The `Case`'s own type carries across the swap: a `Feed` types as `Unit`
-/// (`ccl::infer`'s `emit` module, the `Feed` rule), so replacing one with `unit` leaves
-/// every arm at the type the `Case` already has.
-///
-/// Takes the body by value. The caller drops it, and a duplicate ([`Duplicate::duplicate`])
-/// mints a fresh id per node, so duplicating would re-identify the whole residual once per
-/// defer.
-fn residual_after_fanout(body: Expr, defer_name: &Name) -> Expr {
-    let TypedExpr {
-        node:
-            TypedExprNode::Case {
-                scrutinee,
-                branches,
-                refuted,
-            },
-        ty,
-        user_annotation,
-        capabilities,
-        own_capabilities,
-        node_id,
-        site,
-    } = body
-    else {
-        unreachable!(
-            "residual_after_fanout: the caller reached here through \
-             `try_extract_fanout_feed`, which destructures a `Case`"
-        )
-    };
-    let branches = branches
-        .into_iter()
-        .map(|b| Branch {
-            body: erase_arm_feeds(b.body, defer_name),
-            pattern: b.pattern,
-            guard: b.guard,
-        })
-        .collect();
-    TypedExpr {
-        node: TypedExprNode::Case {
-            scrutinee,
-            branches,
-            refuted,
-        },
-        ty,
-        user_annotation,
-        capabilities,
-        own_capabilities,
-        node_id,
-        site,
-    }
+/// A loop's step, `body` in the loop `prefix ≫ (λ param → body)`, the node `loop_id`.
+/// `position` names the loop's position where the loop is indexed by it. A `Case` outside every
+/// loop is the step of the top position ([`crate::ccl::mut_elim::top_position`];
+/// `src/ccl/design/mutability.md`, "The top position"), which no loop node iterates, and has no
+/// `loop_id`.
+struct Step<'a> {
+    body: Expr,
+    param: &'a TypedBinding,
+    prefix: &'a [Expr],
+    position: Option<&'a Name>,
+    loop_id: Option<NodeId>,
 }
 
-/// Recognize a guard-only `Case` that feeds `defer_name` in one or more arms —
-/// the channelize-stage counterpart of `lambda_elim`'s `is_filter_case_body`.
+/// Each feed of the deferred collection that the loop's step makes: a contribution of its own
+/// over the loop's source, in written order. Returns the step less those feeds, each replaced by
+/// `unit`.
 ///
-/// Shape (as lowered from `if g₀: d << v₀ elif g₁: d << v₁ … [else: d << vₑ]` in
-/// a for-loop body): `Case { None, [g₀ → body₀; …; true → bodyₜ] }`, where each
-/// `bodyᵢ` is a statement spine of `let`s, feeds, `Unit`s and conditionals of the same
-/// shape ([`arm_contributions`]). The trailing `true`-guarded arm is the `else` body when
-/// present or the implicit fallthrough (`Unit`) when absent — both are ordinary arms here,
-/// so an `else` that feeds fans out just like a guard arm (its first-match predicate is
-/// `¬⋁ⱼ gⱼ`).
+/// The writer walk reads the step ([`crate::ccl::mut_elim::step_feeds`]), as it reads a
+/// recurrence's: it gives each feed the path it fires on through the conditionals around it, the
+/// fed value, and the number of loops inside the step around it. A feed on every path maps the
+/// source through its value. A feed on a path restricts the source to the positions where the
+/// path holds ([`restricted_contribution`]). Feeds that share a binding of the step read their
+/// slots of the step's shared value instead, one more contribution over the source, which
+/// [`share_out`] binds around the channel ([`slot_contribution`]). The loop is
+/// one more level of the contribution's keys either way, and a conditional adds none
+/// (`docs/chl-spec.md`, "8.4 Deferred collections").
 ///
-/// **An arm feeding another deferred collection is a non-feeding arm here**, which is
-/// what leaves `if c: good << i else: bad << i` fannable for either defer.
-///
-/// Returns each arm's guard and its feeds of the defer in source order, each a site of the
-/// channel with the condition a conditional inside the arm adds and its contribution at a
-/// position of the loop around the `Case`. An arm with no feed still has its guard take part
-/// in later arms' predicate synthesis ([`synthesize_arm_predicate`]). Returns `None` (not
-/// fannable) if the trailing guard is not `true` or an arm binds the defer's name.
-///
-/// A `Case` in a loop body that this answers `None` for reaches the `Case` arm of
-/// [`extract_for_defer`], which reads it at the scope's one position and panics on the same
-/// `None`.
-fn try_extract_fanout_feed(
-    body: &Expr,
-    cx: &Extract<'_>,
-) -> Result<Option<Vec<FannedArm>>, Located<DeferError>> {
-    let Some(arms) = guarded_arms(body) else {
-        return Ok(None);
-    };
-    if arms.len() < 2 {
-        return Ok(None);
-    }
-    // The trailing arm is the fallthrough / `else` — its guard must be `true`.
-    if !matches!(
-        &arms.last().expect("len >= 2").guard.node,
-        TypedExprNode::Lit(Lit::Bool(true))
-    ) {
-        return Ok(None);
-    }
-    let mut fanned = Vec::with_capacity(arms.len());
-    let mut any_feed = false;
-    for arm in arms {
-        let Some(values) = arm.contributions(cx)? else {
-            return Ok(None);
-        };
-        any_feed |= !values.is_empty();
-        fanned.push((arm.guard, values));
-    }
-    Ok(any_feed.then_some(fanned))
-}
-
-/// The contributions the feeding arms `fanout_arms` of `case` make, `case` being the body of
-/// the loop over `prefix` at `param`, under the `let`s `lets` ahead of it
-/// ([`try_extract_fanout_feed`]). Each arm keeps the positions where its first-match predicate
-/// holds, and each feed in it is keyed by those positions and the loops in the arm around it
-/// ([`crate::ccl::mut_elim::keyed_by_loops`]).
+/// Each contribution is the product of its feed, and blames the loop: the loop iterates, and
+/// what it iterates for is its feeds, so the loop answers for their products without having
+/// produced them.
 ///
 /// The top position ([`crate::ccl::mut_elim::is_top_position`]; `src/ccl/design/mutability.md`,
-/// "The top position") is a scope's one position, and no source: an arm's channel there is one
-/// row at `param`, `λ param : {Unit | predicate} → value`, as a feed outside every conditional is
-/// ([`FeedValue::one_row`]).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the loop's parts, the `Case` and the walk's context and output"
-)]
-fn fanned_out_contributions(
-    fanout_arms: Vec<FannedArm>,
-    case: &Expr,
-    prefix: &[Expr],
-    param: &TypedBinding,
-    position: Option<&Name>,
-    lets: &[(TypedBinding, Expr)],
+/// "The top position") is a scope's one position, and no source: a feed there on a path is one
+/// row at `param`, `λ param : {Unit | 𝑝} → 𝑣`, as a feed outside every conditional is
+/// ([`FeedValue::one_row`]). A feed under a loop in the step is keyed by that loop's positions
+/// alone ([`crate::ccl::mut_elim::keyed_by_loops`]).
+fn step_contributions(
+    Step {
+        body: step,
+        param,
+        prefix,
+        position,
+        loop_id,
+    }: Step<'_>,
     cx: &Extract<'_>,
     feeds: &mut Vec<Contribution>,
-) -> Result<(), Located<DeferError>> {
+) -> Result<Expr, Located<DeferError>> {
     let defer_name = cx.defer_name;
-    let TypedExprNode::Case {
-        branches: original_branches,
-        ..
-    } = &case.node
-    else {
-        unreachable!("`try_extract_fanout_feed` returned `Some`, which destructures a `Case`")
+    if let Some(define) = define_of(&step, defer_name) {
+        return Err(Located::new(
+            DeferError::NestedDefinition(defer_name.clone()),
+            define,
+        ));
+    }
+    // The walk takes the step apart, so the residual is a copy of the step, and the
+    // contributions keep the step's own nodes: a refusal of a fed value points at what the
+    // program wrote.
+    let fed = count_feeds(&step, defer_name);
+    let (residual, crate::ccl::mut_elim::StepFeeds { own, shared }) = {
+        let _g = provenance::enter(
+            step.node_id(),
+            "channelize.feed",
+            provenance::Nature::Expansion,
+        );
+        let residual = erase_feeds(step.duplicate(), defer_name);
+        (residual, crate::ccl::mut_elim::step_feeds(step, defer_name))
     };
     assert_eq!(
-        fanout_arms
-            .iter()
-            .map(|(_, values)| values.len())
-            .sum::<usize>(),
-        original_branches
-            .iter()
-            .map(|b| arm_feed_count(&b.body, defer_name))
-            .sum::<usize>(),
-        "the fan-out extracts and the residual erases the same feeds"
+        own.len() + shared.as_ref().map_or(0, |s| s.slots.len()),
+        fed,
+        "the walk of a loop's step reaches each feed of `{defer_name}` that erasing them removes"
     );
-    // Every feeding arm composes its own restriction onto a clone of this prefix, so N defers
-    // off one conditional compile to N restricted scans of the same source and N evaluations of
-    // the guard — with a data source and a UDF condition, one UDF call per defer per element.
-    // No downstream pass collapses the shared prefix. That is the accepted cost of giving each
-    // defer a channel whose domain is its own arms' restriction: the restrictions are disjoint
-    // by first-match, so there is no one domain the arms could share a scan over.
-    let source_prefix = match prefix {
-        [source] if crate::ccl::mut_elim::is_top_position(source) => None,
-        [source] => Some(source.duplicate()),
-        _ => Some(typed_compose(
-            prefix.iter().map(Duplicate::duplicate).collect(),
-        )),
+    let source = if prefix.len() == 1 {
+        prefix[0].duplicate()
+    } else {
+        typed_compose(prefix.iter().map(Duplicate::duplicate).collect())
     };
-    let src_domain = match &source_prefix {
-        Some(source) => source.ty.domain().unwrap_or(Type::Hole),
-        None => param.ty.clone(),
-    };
-    let mut prior: Vec<Expr> = Vec::new();
-    for (guard, values) in fanout_arms {
-        for (
-            condition,
-            Contribution {
-                value,
-                levels,
-                feed,
-                site,
-            },
-        ) in values
-        {
-            let _g = provenance::enter(feed, "channelize.feed", provenance::Nature::Expansion);
-            let taken = synthesize_arm_predicate(&guard, &prior);
-            let condition = match condition {
-                Some(condition) => conjunction(taken, condition),
-                None => taken,
-            };
-            let pred = under_lets(lets, condition.duplicate());
-            let elem = Expr::var(Name::elem()).with_ty(src_domain.clone());
-            let item_at_elem = match &source_prefix {
-                Some(source) => {
-                    // The item at the element: a family's item reads its key.
-                    let item = match source.ty.peel_refinements() {
-                        Type::Fun {
-                            binder: crate::ccl::FunBinder::Whole(key),
-                            codomain,
-                            ..
-                        } => crate::ccl::subst::discharge_codomain(key, &elem, codomain),
-                        _ => source.ty.codomain().unwrap_or(Type::Hole),
-                    };
-                    Expr::apply(elem, source.duplicate()).with_ty(item)
-                }
-                None => elem,
-            };
-            let mut pred_lambda = Expr::lambda(
-                &param.name,
-                param.occurrence.duplicate(),
-                param.ty.clone(),
-                pred,
-            );
-            // The predicate's element is the loop's position, which the element's type may
-            // read.
-            if let Some(position) = position {
-                pred_lambda = Subst::rename(position, Name::elem()).apply_expr(&pred_lambda);
+    if let Some(crate::ccl::mut_elim::SharedFeeds { value, slots }) = shared {
+        // The step's value at each position, mapped over the source as a feed on every path
+        // is: one level, the loop's.
+        let feed = slots[0].site.effect();
+        let g = slots[0]
+            .site
+            .enter("channelize.feed", provenance::Nature::Expansion);
+        if let Some(loop_id) = loop_id {
+            g.blame(&[loop_id]);
+        }
+        let value = value
+            .lambda(param, None)
+            .after(prefix.iter().map(Duplicate::duplicate).collect());
+        drop(g);
+        let binding = crate::ccl::mut_elim::binding(Name::fresh("__step"), value.value.ty.clone());
+        let read = FeedValue::new(
+            Expr::var(&binding.name).with_ty(binding.ty.clone()),
+            value.row.clone(),
+        );
+        feeds.push(Contribution {
+            value,
+            levels: 1,
+            feed,
+            role: Role::Shared(Box::new(binding)),
+        });
+        for (index, slot) in slots.into_iter().enumerate() {
+            let feed = slot.site.effect();
+            let g = slot
+                .site
+                .enter("channelize.feed", provenance::Nature::Expansion);
+            if let Some(loop_id) = loop_id {
+                g.blame(&[loop_id]);
             }
-            let pred_on_source =
-                Expr::apply(item_at_elem, pred_lambda).with_ty(Type::Base(BaseType::Bool));
-            // The channel's type is stamped at construction, `Fun(refined-domain, value)` off
-            // the two elements' concrete types; no later pass fills a `Hole` in.
-            let read = crate::ccl::subst::type_free_vars(&value.row);
-            let reads_iteration =
-                read.contains(&param.name) || lets.iter().any(|(b, _)| read.contains(&b.name));
-            let channel_expr = if reads_any(&pred_on_source, cx.recursive_values)
-                || (!reads_iteration && has_aggregate(&condition))
-            {
-                // Value gating currently accepts a uniform payload type, independent of the
-                // step and its locals.
-                if reads_iteration {
-                    return Err(Located::new(
-                        DeferError::GatedValueReadsItsIteration(defer_name.clone()),
-                        feed,
-                    ));
+            let value = slot_contribution(&read, index, &slot, &source, param, position, cx, feed)?;
+            // A slot's loops iterate the collections the step's value holds, so each level
+            // reads the one around it. Below the top position the cluster indexes such levels
+            // ([`crate::ccl::feed_nest::key_by_positions`]). The top position's level is dropped
+            // here, which leaves the cluster no level to read them from.
+            let value = match prefix {
+                [only] if slot.levels > 0 && crate::ccl::mut_elim::is_top_position(only) => {
+                    value.indexed(slot.levels + 1)
                 }
-                gated_contribution(
-                    source_prefix.as_ref().map(Duplicate::duplicate),
-                    param,
-                    lets,
-                    condition,
-                    value,
-                )
-            } else {
-                let refinement = Refinement::born(Rc::new(pred_on_source));
-                let value = under_feed_lets(lets, value);
-                match &source_prefix {
-                    Some(source) => {
-                        let mut refined_prefix = source.duplicate();
-                        refine_source_domain(&mut refined_prefix, refinement);
-                        value.lambda(param, None).after(vec![refined_prefix])
-                    }
-                    None => {
-                        let row = TypedBinding {
-                            ty: crate::ccl::ccl_utils::refine_with_bare(
-                                param.ty.clone(),
-                                &refinement.predicate,
-                            ),
-                            ..param.duplicate()
-                        };
-                        value.lambda(&row, Some(&prefix[0].ty))
-                    }
-                }
+                _ => value,
             };
-            // The loop keys the feed by its positions: one more level.
             let (value, levels) =
-                crate::ccl::mut_elim::keyed_by_loops(channel_expr, levels + 1, prefix);
+                crate::ccl::mut_elim::keyed_by_loops(value, slot.levels + 1, prefix);
             feeds.push(Contribution {
                 value,
                 levels,
                 feed,
-                site,
+                role: Role::Fed(slot.fed_at),
             });
         }
-        prior.push(guard);
     }
-    Ok(())
-}
-
-/// One arm of a conditional the fan-out reads ([`guarded_arms`]).
-struct GuardedArm<'e> {
-    /// The arm's own guard: a `match` arm's is its tag test.
-    guard: Expr,
-    /// A `match` arm's payload binder, with the payload it binds, `𝑠 ▷ variant_project(𝑡)`.
-    payload: Option<(&'e TypedBinding, Expr)>,
-    /// The arm's body, or `None` for the `unit` a statement's `match` falls through to.
-    body: Option<&'e Expr>,
-}
-
-impl GuardedArm<'_> {
-    /// [`arm_contributions`] of the arm's body. A `match` arm's binder stays bound around each
-    /// value and each condition, `(𝑠 ▷ variant_project(𝑡)) ▷ (λ 𝑥 → 𝑣)`. The contribution is a
-    /// function of the arm's positions, so the payload is read only where the arm's guard holds,
-    /// and what the arm computes from it is a function of the payload: lambda elimination
-    /// composes that function onto the payload's stage
-    /// (`src/ccl/design/optimization.md`, "Output nodes introduced").
-    fn contributions(&self, cx: &Extract<'_>) -> Result<Option<Vec<ArmFeed>>, Located<DeferError>> {
-        let Some(body) = self.body else {
-            return Ok(Some(Vec::new()));
+    for f in own {
+        let feed = f.site.effect();
+        let g = f
+            .site
+            .enter("channelize.feed", provenance::Nature::Expansion);
+        if let Some(loop_id) = loop_id {
+            g.blame(&[loop_id]);
+        }
+        let value = if matches!(f.fire.node, TypedExprNode::Lit(Lit::Bool(true))) {
+            // `Expr::lambda` stamps `Fun(param.ty, v.ty)`; the param carries the matched
+            // lambda's own (concrete) type, so the companion value lambda is fully typed. The
+            // compose type is `Fun(prefix-domain, v.ty)`; a prefix that is itself a defer read
+            // carries its place's rigid `ChanDom` domain, closed by the final
+            // `erase_chan_domains` substitution.
+            f.value
+                .lambda(param, None)
+                .after(prefix.iter().map(Duplicate::duplicate).collect())
+        } else {
+            restricted_contribution(&source, param, position, f.fire, f.value, cx, feed)?
         };
-        let Some(contributions) = arm_contributions(body, cx)? else {
-            return Ok(None);
-        };
-        let Some((binder, payload)) = &self.payload else {
-            return Ok(Some(contributions));
-        };
-        Ok(Some(
-            contributions
-                .into_iter()
-                .map(|(condition, mut contribution)| {
-                    let _g = provenance::enter(
-                        contribution.feed,
-                        "channelize.feed",
-                        provenance::Nature::Expansion,
-                    );
-                    let condition = condition.map(|condition| {
-                        let ty = condition.ty.clone();
-                        let at_payload =
-                            crate::ccl::feed_nest::contribution_lambda(binder, condition, None);
-                        Expr::apply(payload.duplicate(), at_payload).with_ty(ty)
-                    });
-                    contribution.value = std::mem::replace(
-                        &mut contribution.value,
-                        FeedValue::new(Expr::default(), Type::Base(BaseType::Unit)),
-                    )
-                    .lambda(binder, None)
-                    .apply_to(payload.duplicate());
-                    (condition, contribution)
-                })
-                .collect(),
-        ))
-    }
-}
-
-/// The arms of the conditional `case` as guards, in order. A `match` arm's guard is its tag
-/// test, and its payload stays bound ([`GuardedArm::contributions`]); a statement `match` with no
-/// `case _` falls through to a trailing `true` arm, as
-/// [`crate::ccl::ccl_utils::tag_case_to_guard_case`] gives it. `None` for anything but a `Case`.
-fn guarded_arms(case: &Expr) -> Option<Vec<GuardedArm<'_>>> {
-    let TypedExprNode::Case {
-        scrutinee,
-        branches,
-        ..
-    } = &case.node
-    else {
-        return None;
-    };
-    let Some(scrut) = scrutinee else {
-        return branches
-            .iter()
-            .map(|b| {
-                b.pattern.is_none().then(|| GuardedArm {
-                    guard: b.guard.duplicate(),
-                    payload: None,
-                    body: Some(&b.body),
-                })
-            })
-            .collect();
-    };
-    let mut arms: Vec<GuardedArm<'_>> = branches
-        .iter()
-        .map(|b| match &b.pattern {
-            Some(pat) => {
-                let payload_ty = pat.binding.ty.clone();
-                let project = Expr::builtin(Builtin::VariantProject(FieldKey::Name(pat.tag())))
-                    .with_ty(Type::fun(scrut.ty.clone(), payload_ty.clone()));
-                GuardedArm {
-                    guard: tag_test(scrut, pat.tag()),
-                    payload: Some((
-                        &pat.binding,
-                        Expr::apply((**scrut).duplicate(), project).with_ty(payload_ty),
-                    )),
-                    body: Some(&b.body),
-                }
-            }
-            None => GuardedArm {
-                guard: b.guard.duplicate(),
-                payload: None,
-                body: Some(&b.body),
-            },
-        })
-        .collect();
-    if branches.last().is_none_or(|b| b.pattern.is_some()) {
-        arms.push(GuardedArm {
-            guard: Expr::lit(Lit::Bool(true)).with_ty(Type::Base(BaseType::Bool)),
-            payload: None,
-            body: None,
+        // The loop keys the feed by its positions: one more level.
+        let (value, levels) = crate::ccl::mut_elim::keyed_by_loops(value, f.levels + 1, prefix);
+        feeds.push(Contribution {
+            value,
+            levels,
+            feed,
+            role: Role::Fed(f.fed_at),
         });
     }
-    Some(arms)
+    Ok(residual)
 }
 
-/// One feed of a fanned-out `Case`'s arm ([`arm_contributions`]): the condition a conditional
-/// inside the arm adds, if one does, and what the feed contributes at a position of the loop
-/// around the `Case`: its value, keyed by no level, or under loops in the arm a collection keyed
-/// by their positions.
-type ArmFeed = (Option<Expr>, Contribution);
-
-/// A fanned-out `Case`'s arm: its own guard, and its feeds of the defer in written order.
-type FannedArm = (Expr, Vec<ArmFeed>);
-
-/// What one arm of a fanned-out `Case` feeds the defer: each of its feeds of the defer in
-/// written order, each a site of the channel, as the condition under which the arm reaches
-/// it and its contribution. Each stands under the `let`s ahead of the feed it reads
-/// ([`under_lets`]).
+/// The feeds of the defer that `case` makes, a `Case` outside every loop of the defer's scope:
+/// the step of a loop over the top position, `()` (`src/ccl/design/mutability.md`, "The top
+/// position"). Returns `case` less those feeds.
 ///
-/// The arm is a statement spine of `let`s and statements ([`arm_spine`]). A conditional on
-/// the spine is read the same way, arm by arm, and its arm's first-match predicate joins the
-/// condition of each feed in it; a feed straight on the spine has no condition of its own. A loop
-/// on the spine runs at each position the arm keeps, and its feeds are keyed by its positions
-/// there, as a loop's in a loop body are ([`extract_for_defer`]). A `let` whose definition feeds
-/// gives that definition's feeds as a statement on the spine does, and binds what is left of it.
-/// Another defer's feed and a `Unit` contribute nothing to this defer's channel. `None` is an arm
-/// that binds the defer's name.
-fn arm_contributions(
-    body: &Expr,
+/// A `Case` whose value the program reads (`r = match m: …`) is walked as that value's binding,
+/// which the writer walk merges as it merges a bound `Case` in a loop body, and its arms' values
+/// stay in the `Case`.
+fn top_position_contributions(
+    case: Expr,
     cx: &Extract<'_>,
-) -> Result<Option<Vec<ArmFeed>>, Located<DeferError>> {
-    let defer_name = cx.defer_name;
-    let mut lets: Vec<(TypedBinding, Expr)> = Vec::new();
-    let mut contributions = Vec::new();
-    let under = |lets: &[(TypedBinding, Expr)], mut contribution: Contribution| {
-        let _g = provenance::enter(
-            contribution.feed,
-            "channelize.feed",
-            provenance::Nature::Expansion,
-        );
-        contribution.value = under_feed_lets(
-            lets,
-            std::mem::replace(
-                &mut contribution.value,
-                FeedValue::new(Expr::default(), Type::Base(BaseType::Unit)),
-            ),
-        );
-        contribution
+    feeds: &mut Vec<Contribution>,
+) -> Result<Expr, Located<DeferError>> {
+    let top = crate::ccl::mut_elim::top_position();
+    let param = crate::ccl::mut_elim::binding(Name::fresh("__top"), Type::Base(BaseType::Unit));
+    let has_value = !matches!(case.ty, Type::Base(BaseType::Unit));
+    let body = if has_value {
+        let value = crate::ccl::mut_elim::binding(Name::fresh("__value"), case.ty.clone());
+        Expr::let_in(value, case, unit_expr())
+    } else {
+        case
     };
-    for step in arm_spine(body) {
-        match step {
-            SpineStep::Let(binding, bound) => {
-                if &binding.name == defer_name {
-                    return Ok(None);
-                }
-                if !feeds_defer(bound, defer_name) {
-                    lets.push((binding.duplicate(), bound.duplicate()));
-                    continue;
-                }
-                // A definition that feeds, such as a call that feeds and returns a value: its
-                // feeds are read as a feeding statement's are, and the `let` binds what is left
-                // of it, which reads no feed.
-                let mut inner = Vec::new();
-                let mut define = None;
-                let rest = extract_for_defer(
-                    bound.clone_preserving_ids(),
-                    cx,
-                    &mut inner,
-                    &mut define,
-                    true,
-                )?;
-                no_inner_define(define);
-                for contribution in inner {
-                    contributions.push((None, under(&lets, contribution)));
-                }
-                lets.push((binding.duplicate(), rest));
-            }
-            SpineStep::Statement(e) => match &e.node {
-                TypedExprNode::Feed {
-                    name, value, row, ..
-                } if name == defer_name => {
-                    let value = {
-                        let _g = provenance::enter(
-                            e.node_id(),
-                            "channelize.feed",
-                            provenance::Nature::Expansion,
-                        );
-                        FeedValue::new((**value).duplicate(), row.clone())
-                    };
-                    let contribution = Contribution {
-                        value,
-                        levels: 0,
-                        feed: e.node_id(),
-                        site: feed_site(e),
-                    };
-                    contributions.push((None, under(&lets, contribution)));
-                }
-                TypedExprNode::Case { .. } if feeds_defer(e, defer_name) => {
-                    let Some(inner) = case_contributions(e, cx)? else {
-                        return Ok(None);
-                    };
-                    for (condition, contribution) in inner {
-                        contributions.push((
-                            Some(under_lets(&lets, condition)),
-                            under(&lets, contribution),
-                        ));
-                    }
-                }
-                _ if feeds_defer(e, defer_name) => {
-                    // The statement's own feeds, as the loop body around the `Case` would take
-                    // them were the statement on its spine. What is left of it stays in the
-                    // `Case` ([`residual_after_fanout`]).
-                    let mut inner = Vec::new();
-                    let mut define = None;
-                    extract_for_defer(e.clone_preserving_ids(), cx, &mut inner, &mut define, true)?;
-                    no_inner_define(define);
-                    for contribution in inner {
-                        contributions.push((None, under(&lets, contribution)));
-                    }
-                }
-                _ => {}
-            },
-        }
+    let step = Step {
+        body,
+        param: &param,
+        prefix: std::slice::from_ref(&top),
+        position: None,
+        loop_id: None,
+    };
+    let residual = step_contributions(step, cx, feeds)?;
+    if !has_value {
+        return Ok(residual);
     }
-    Ok(Some(contributions))
+    let TypedExprNode::Let { bound_expr, .. } = residual.node else {
+        unreachable!("erasing feeds keeps the binding of the `Case`'s value")
+    };
+    Ok(*bound_expr)
 }
 
-/// [`arm_contributions`] of each arm of the `Case` `case`, each feed's condition joined by its
-/// arm's first-match predicate. A `match` reads as the guards it converts to.
-fn case_contributions(
-    case: &Expr,
+/// The contribution of a feed of `value` at the positions of the loop
+/// `source ≫ (λ param → …)` where `condition` holds: the source restricted to those positions,
+/// mapped through the value.
+///
+/// The restriction is a refinement of the source's domain, the element predicate
+/// `__elem ▷ source ▷ (λ param → condition)`, the form a filtered comprehension builds
+/// (`crate::ccl::comprehension`), so planning restricts the iteration to the positions that pass.
+/// The predicate reads the domain element `__elem`: planning's `compile_refinement_predicates`
+/// η-expands `λ 𝑒 → pred[__elem ↦ 𝑒]` and lambda-eliminates it, so a predicate constant in `𝑒`
+/// collapses to `const(_)` and drops the per-element test. It is typed here, since a
+/// `Refinement` predicate is immutable and no later pass re-derives it.
+///
+/// A condition the channel's type cannot state gates the values instead
+/// ([`gated_contribution`]): one reading a value bound after the deferred collection is declared,
+/// one holding the recurrence of a loop in the step, or one computing an aggregate where the fed
+/// type reads no iteration binding.
+///
+/// Every feed restricts its own copy of the source, so `𝑁` feeds under one conditional compile
+/// to `𝑁` restricted scans of the same source and `𝑁` evaluations of the condition. The
+/// restrictions of feeds in different branches are disjoint by first match, so there is no one
+/// domain their channels could share a scan over.
+///
+/// At the top position ([`crate::ccl::mut_elim::is_top_position`]) the restriction refines
+/// `param`'s own type, and the contribution is one row at `param`.
+fn restricted_contribution(
+    source: &Expr,
+    param: &TypedBinding,
+    position: Option<&Name>,
+    condition: Expr,
+    value: FeedValue,
     cx: &Extract<'_>,
-) -> Result<Option<Vec<(Expr, Contribution)>>, Located<DeferError>> {
-    let mut prior: Vec<Expr> = Vec::new();
-    let mut contributions = Vec::new();
-    let Some(arms) = guarded_arms(case) else {
-        return Ok(None);
+    feed: NodeId,
+) -> Result<FeedValue, Located<DeferError>> {
+    let top = crate::ccl::mut_elim::is_top_position(source);
+    let reads_iteration = crate::ccl::subst::type_free_vars(&value.row).contains(&param.name);
+    let Some(refinement) =
+        domain_restriction(source, param, position, &condition, reads_iteration, cx)
+    else {
+        // Value gating accepts a uniform payload type, independent of the step and its locals.
+        if reads_iteration {
+            return Err(Located::new(
+                DeferError::GatedValueReadsItsIteration(cx.defer_name.clone()),
+                feed,
+            ));
+        }
+        return Ok(gated_contribution(
+            (!top).then(|| source.duplicate()),
+            param,
+            condition,
+            value,
+        ));
     };
-    for arm in arms {
-        let taken = synthesize_arm_predicate(&arm.guard, &prior);
-        let Some(feeds) = arm.contributions(cx)? else {
-            return Ok(None);
+    if top {
+        let row = TypedBinding {
+            ty: crate::ccl::ccl_utils::refine_with_bare(param.ty.clone(), &refinement.predicate),
+            ..param.duplicate()
         };
-        for (condition, contribution) in feeds {
-            let condition = match condition {
-                Some(condition) => conjunction(taken.duplicate(), condition),
-                None => taken.duplicate(),
-            };
-            contributions.push((condition, contribution));
-        }
-        prior.push(arm.guard);
+        // The top position is a collection, and so is the row at it.
+        return Ok(value.lambda(&row, Some(&source.ty)));
     }
-    Ok(Some(contributions))
+    let mut refined = source.duplicate();
+    refine_source_domain(&mut refined, refinement);
+    Ok(value.lambda(param, None).after(vec![refined]))
 }
 
-/// `a ∧ b`.
-fn conjunction(a: Expr, b: Expr) -> Expr {
-    let mut conj = Expr::binop(a, BinOpKind::BoolLogic(LogicKind::And), b);
-    conj.ty = Type::Base(BaseType::Bool);
-    conj
+/// The refinement of the domain of the loop `source ≫ (λ param → …)` to the positions where
+/// `condition` holds: the element predicate `__elem ▷ source ▷ (λ param → condition)`, which
+/// [`restricted_contribution`] says more of. `None` where the channel's type cannot state the
+/// condition, which `reads_iteration`, whether the fed row reads `param`, decides for a
+/// condition computing an aggregate.
+fn domain_restriction(
+    source: &Expr,
+    param: &TypedBinding,
+    position: Option<&Name>,
+    condition: &Expr,
+    reads_iteration: bool,
+    cx: &Extract<'_>,
+) -> Option<Refinement> {
+    let top = crate::ccl::mut_elim::is_top_position(source);
+    let src_domain = if top {
+        param.ty.clone()
+    } else {
+        source.ty.domain().unwrap_or(Type::Hole)
+    };
+    let elem = Expr::var(Name::elem()).with_ty(src_domain);
+    let source_at_elem = if top {
+        elem
+    } else {
+        // The item at the element: a family's item reads its key.
+        let item_at_elem = match source.ty.peel_refinements() {
+            Type::Fun {
+                binder: crate::ccl::FunBinder::Whole(key),
+                codomain,
+                ..
+            } => crate::ccl::subst::discharge_codomain(key, &elem, codomain),
+            _ => source.ty.codomain().unwrap_or(Type::Hole),
+        };
+        Expr::apply(elem, source.duplicate()).with_ty(item_at_elem)
+    };
+    let mut pred_lambda = Expr::lambda(
+        &param.name,
+        param.occurrence.duplicate(),
+        param.ty.clone(),
+        condition.duplicate(),
+    );
+    // The predicate's element is the loop's position, which the element's type may read.
+    if let Some(position) = position {
+        pred_lambda = Subst::rename(position, Name::elem()).apply_expr(&pred_lambda);
+    }
+    let pred_on_source =
+        Expr::apply(source_at_elem, pred_lambda).with_ty(Type::Base(BaseType::Bool));
+    if reads_any(&pred_on_source, cx.recursive_values)
+        || holds_recurrence(condition)
+        || (!reads_iteration && has_aggregate(condition))
+    {
+        return None;
+    }
+    Some(Refinement::born(Rc::new(pred_on_source)))
 }
 
 /// Whether `e` feeds `defer_name` anywhere.
@@ -818,127 +590,41 @@ fn feeds_defer(e: &Expr, defer_name: &Name) -> bool {
     collect_feed_target_names(e).contains(defer_name)
 }
 
-/// One step of an arm's statement spine ([`arm_spine`]).
-enum SpineStep<'e> {
-    /// `let 𝑛 = 𝑒 in …`.
-    Let(&'e TypedBinding, &'e Expr),
-    /// A statement, or the term the spine ends in.
-    Statement(&'e Expr),
-}
-
-/// The spine of `body`: its `let`s and statements in written order, then the term it ends in.
-fn arm_spine(body: &Expr) -> Vec<SpineStep<'_>> {
-    let mut steps = Vec::new();
-    let mut end = body;
-    loop {
-        match &end.node {
-            TypedExprNode::Let {
-                binding,
-                bound_expr,
-                body,
-            } => {
-                steps.push(SpineStep::Let(binding, bound_expr));
-                end = body;
-            }
-            TypedExprNode::ExprStmt { expr, body } => {
-                steps.push(SpineStep::Statement(expr));
-                end = body;
-            }
-            _ => {
-                steps.push(SpineStep::Statement(end));
-                return steps;
-            }
-        }
+/// The first `<<=` of `defer_name` in `e`.
+fn define_of(e: &Expr, defer_name: &Name) -> Option<NodeId> {
+    if matches!(&e.node, TypedExprNode::Define { name, .. } if name == defer_name) {
+        return Some(e.node_id());
     }
+    let mut found = None;
+    e.walk_children(|child| {
+        if found.is_none() {
+            found = define_of(child, defer_name);
+        }
+    });
+    found
 }
 
-/// The feeds of `defer_name` in `body`: the feeds [`arm_contributions`] reads.
-fn arm_feed_count(body: &Expr, defer_name: &Name) -> usize {
+/// How many feeds of `defer_name` `e` holds.
+fn count_feeds(e: &Expr, defer_name: &Name) -> usize {
     let own =
-        usize::from(matches!(&body.node, TypedExprNode::Feed { name, .. } if name == defer_name));
+        usize::from(matches!(&e.node, TypedExprNode::Feed { name, .. } if name == defer_name));
     let mut inner = 0;
-    body.walk_children(|child| inner += arm_feed_count(child, defer_name));
+    e.walk_children(|child| inner += count_feeds(child, defer_name));
     own + inner
 }
 
-/// `body` with each feed of `defer_name` replaced by `unit`, every other node keeping its
-/// identity: what is left of an arm whose feeds [`arm_contributions`] took.
-fn erase_arm_feeds(mut body: Expr, defer_name: &Name) -> Expr {
-    if matches!(&body.node, TypedExprNode::Feed { name, .. } if name == defer_name) {
-        return unit_expr();
+/// `e` with each feed of `defer_name` replaced by `unit` at the feed's node, each node above
+/// one doing what its children now do.
+fn erase_feeds(mut e: Expr, defer_name: &Name) -> Expr {
+    if matches!(&e.node, TypedExprNode::Feed { name, .. } if name == defer_name) {
+        // A `Feed` types as `Unit` ([`crate::ccl::infer::emit`], the `Feed` rule), so `unit`
+        // takes its place at its type.
+        e.node = TypedExprNode::Lit(Lit::Unit);
+        e.own_capabilities = crate::ccl::capabilities::Capabilities::none();
+        return e.absorbing_children_capabilities();
     }
-    body.map_children(|child| erase_arm_feeds(child, defer_name));
-    body
-}
-
-/// The `let`s `body` binds ahead of what it ends in, outermost first, and that end:
-/// `let 𝑛₁ = 𝑒₁ in … let 𝑛ₖ = 𝑒ₖ in 𝑒`. The chain stops at a `let` that rebinds `defer_name`
-/// or whose definition feeds it, which the fan-out must see as a statement of the body.
-fn let_chain<'e>(body: &'e Expr, defer_name: &Name) -> (Vec<(TypedBinding, Expr)>, &'e Expr) {
-    let mut lets = Vec::new();
-    let mut end = body;
-    while let TypedExprNode::Let {
-        binding,
-        bound_expr,
-        body,
-    } = &end.node
-    {
-        if &binding.name == defer_name || collect_feed_target_names(bound_expr).contains(defer_name)
-        {
-            break;
-        }
-        lets.push((binding.duplicate(), (**bound_expr).duplicate()));
-        end = body;
-    }
-    (lets, end)
-}
-
-/// `term` under the `let`s of a [`let_chain`] it reads, directly or through one another, typed
-/// as `term`. A `let` it does not read stays out: a condition that reads no block's value takes
-/// no binding of one, whose value its store computes (`src/ccl/design/mutability.md`, "A block in
-/// value position").
-fn under_lets(lets: &[(TypedBinding, Expr)], term: Expr) -> Expr {
-    lets.iter().rev().fold(term, |body, (binding, def)| {
-        if crate::ccl::ccl_utils::free_reads(&body).contains(&binding.name) {
-            Expr::let_in(binding.duplicate(), def.duplicate(), body)
-        } else {
-            body
-        }
-    })
-}
-
-fn under_feed_lets(lets: &[(TypedBinding, Expr)], mut value: FeedValue) -> FeedValue {
-    for (binding, definition) in lets.iter().rev() {
-        value.bind_let(binding.duplicate(), definition.duplicate());
-    }
-    value
-}
-
-/// `body` with the end of its first `depth` `let`s replaced by `f` of it, each `let` keeping
-/// its identity and taking its new body's type.
-fn map_let_chain_tail(body: Expr, depth: usize, f: impl FnOnce(Expr) -> Expr) -> Expr {
-    if depth == 0 {
-        return f(body);
-    }
-    let TypedExpr {
-        node:
-            TypedExprNode::Let {
-                binding,
-                bound_expr,
-                body,
-            },
-        node_id,
-        ..
-    } = body
-    else {
-        unreachable!("`let_chain` counted {depth} more `let`s here")
-    };
-    Expr::let_in_preserving(
-        node_id,
-        binding,
-        *bound_expr,
-        map_let_chain_tail(*body, depth - 1, f),
-    )
+    e.map_children(|child| erase_feeds(child, defer_name));
+    e.absorbing_children_capabilities()
 }
 
 /// The defer-returning lift's output.
@@ -1194,8 +880,20 @@ struct Contribution {
     /// The `Feed` this contribution is what became of, which records each node built
     /// around it as its product.
     feed: NodeId,
-    /// That feed's site, which tags its contributions in the channel ([`crate::ccl::site`]).
-    site: Option<Rc<crate::ccl::site::Site>>,
+    role: Role,
+}
+
+/// What a [`Contribution`]'s value is.
+enum Role {
+    /// The values a feed feeds, tagged in the channel by the feed's site
+    /// ([`crate::ccl::site`]).
+    Fed(Option<Rc<crate::ccl::site::Site>>),
+    /// The value a loop's step shares among the feeds that read its bindings
+    /// ([`crate::ccl::mut_elim::SharedFeeds`]), which their contributions read by this binder
+    /// ([`slot_contribution`]). It is bound once, where the contributions are assembled
+    /// ([`share_out`]), and each scope the walk wraps around the contributions wraps it too.
+    /// Boxed: a step has one, and its feeds' many contributions are the other variant.
+    Shared(Box<TypedBinding>),
 }
 
 impl Contribution {
@@ -1243,19 +941,20 @@ impl Contribution {
 
 /// The contributions a feed-only loop makes, one per feed in it, each with the deferred
 /// collection it feeds: what channelization assembles a loop's channel from, here for a loop
-/// that feeds from inside a recurrence. Each is in
-/// [`crate::ccl::feed_nest::indexed_nest`]'s form, a collection per position of the recurrence,
-/// with the number of loops it is keyed by. `mut_elim` takes each
-/// as a tap of the recurrence and hoists it ([`crate::ccl::mut_elim::hoist_feeds`]), which
-/// flattens the levels. A feed is a tap of its own rather than combined with the loop's other
-/// feeds of the same collection, because feeds at different depths are keyed by different
-/// numbers of positions.
+/// inside another loop's step, which a writer walk reaches
+/// ([`crate::ccl::mut_elim::WriterWalk`]). Each is a chain over the loop's source with the
+/// number of loops it is keyed by. A recurrence holds each as a tap, a collection per position
+/// of the recurrence ([`crate::ccl::feed_nest::indexed_nest`]), and hoists it
+/// ([`crate::ccl::mut_elim::hoist_feeds`]), which flattens the levels. A feed is a tap of its
+/// own rather than combined with the loop's other feeds of the same collection, because feeds
+/// at different depths are keyed by different numbers of positions.
 ///
 /// `feed_loop` is a loop, `λ 𝑟 → (𝑟 ▷ 𝑠) ▷ (λ 𝑥 → body)`, with no mutable variable written in
 /// `body`.
 ///
 /// Extraction lifts the fed value and its row through the same loop scopes.
-pub(crate) fn loop_contributions(feed_loop: Expr) -> Vec<LoopFeed> {
+pub(crate) fn loop_contributions(feed_loop: Expr) -> (Vec<(TypedBinding, Expr)>, Vec<LoopFeed>) {
+    let mut shared = Vec::new();
     let mut contributions = Vec::new();
     let mut rest = feed_loop;
     for defer in collect_feed_target_names(&rest) {
@@ -1280,22 +979,27 @@ pub(crate) fn loop_contributions(feed_loop: Expr) -> Vec<LoopFeed> {
             define.is_none(),
             "a `<<=` inside a loop defines its collection once per iteration"
         );
+        let (bindings, feeds) = share_out(feeds);
+        shared.extend(bindings.into_iter().map(|b| (b.binding, b.value)));
         for Contribution {
             value,
             levels,
-            site,
+            role,
             ..
         } in feeds
         {
+            let Role::Fed(site) = role else {
+                unreachable!("`share_out` leaves the contributions of feeds alone")
+            };
             contributions.push(LoopFeed {
                 defer: defer.clone(),
-                view: value.indexed(levels),
+                view: value,
                 levels,
                 site,
             });
         }
     }
-    contributions
+    (shared, contributions)
 }
 
 /// Return `true` if `expr` contains any `Feed(target, …)` or
@@ -1980,6 +1684,13 @@ fn reads_any(e: &Expr, names: &HashSet<Name>) -> bool {
             .any(|n| names.contains(n))
 }
 
+/// Whether `e` holds a recurrence group: an inner loop's, which a condition closed over the step's
+/// bindings takes with it ([`crate::ccl::mut_elim::step_feeds`]). A refinement predicate cannot
+/// hold one.
+pub(crate) fn holds_recurrence(e: &Expr) -> bool {
+    matches!(e.node, TypedExprNode::LetRec { .. }) || e.any_child(holds_recurrence)
+}
+
 /// Whether a condition computes an aggregate, whose collection filters belong in code
 /// rather than being copied into every occurrence of the channel's domain type.
 fn has_aggregate(e: &Expr) -> bool {
@@ -1989,10 +1700,9 @@ fn has_aggregate(e: &Expr) -> bool {
 }
 
 /// A conditional feed's contribution where its condition cannot be a refinement of the
-/// channel's domain: `source ≫ (λ 𝑝 → {𝑐 → `fired(𝑣); true → `idle} ▷ variant_project(`fired))`,
-/// with the `let`s ahead of the feed bound around both. With no `source`, at a scope's one
-/// position, the step is one row at `param`, and the projection keeps it where `𝑐` holds
-/// ([`crate::ccl::ccl_utils::gate_values`]).
+/// channel's domain: `source ≫ (λ 𝑝 → {𝑐 → `fired(𝑣); true → `idle} ▷ variant_project(`fired))`.
+/// With no `source`, at a scope's one position, the step is one row at `param`, and the
+/// projection keeps it where `𝑐` holds ([`crate::ccl::ccl_utils::gate_values`]).
 ///
 /// A refinement is a type, and the channel's type stands where the deferred collection is
 /// declared ([`recursive_values`]). A condition reading a value bound after that, such as a value
@@ -2005,21 +1715,10 @@ fn has_aggregate(e: &Expr) -> bool {
 fn gated_contribution(
     source: Option<Expr>,
     param: &TypedBinding,
-    lets: &[(TypedBinding, Expr)],
     condition: Expr,
     value: FeedValue,
 ) -> FeedValue {
-    let row = lets
-        .iter()
-        .rev()
-        .fold(value.row, |row, (binding, definition)| {
-            crate::ccl::ccl_utils::closed_let_type(
-                &mut crate::ccl::infer::solver::Closed::default(),
-                binding,
-                definition,
-                row,
-            )
-        });
+    let row = value.row;
     let fun_kind = if source.is_some() {
         FunKind::Compute
     } else {
@@ -2031,7 +1730,7 @@ fn gated_contribution(
         fun_kind,
         condition,
         value.value,
-        |tap| under_lets(lets, tap),
+        |tap| tap,
     );
     let row = Type::fun_like(
         &value.ty,
@@ -2154,9 +1853,6 @@ struct Extract<'a> {
 /// is: the guard form a `match` converts to reads the payload off the scrutinee, as the arm's
 /// `variant_project` does.
 fn recursive_values(expr: &Expr) -> HashSet<Name> {
-    fn holds_a_letrec(e: &Expr) -> bool {
-        matches!(e.node, TypedExprNode::LetRec { .. }) || e.any_child(holds_a_letrec)
-    }
     fn walk(expr: &Expr, out: &mut HashSet<Name>) {
         match &expr.node {
             TypedExprNode::Let {
@@ -2171,7 +1867,7 @@ fn recursive_values(expr: &Expr) -> HashSet<Name> {
                 ..
             } => {
                 walk(value, out);
-                if holds_a_letrec(value) || reads_any(value, out) {
+                if holds_recurrence(value) || reads_any(value, out) {
                     out.insert(binding.name.clone());
                 }
                 walk(body, out);
@@ -2715,16 +2411,23 @@ fn channelize_cluster(
     }
     let escaped = spine_after_cluster(&rewritten, defer_names.iter().map(|(name, _)| name));
     for (name, feeds, define) in extracted {
-        let (sites, feeds): (Vec<_>, Vec<Expr>) = feeds
+        let feeds = feeds
             .into_iter()
             .map(|contribution| under_spine(contribution, &escaped))
+            .collect();
+        let (shared, feeds) = share_out(feeds);
+        let (sites, feeds): (Vec<_>, Vec<Expr>) = feeds
+            .into_iter()
             .map(
                 |Contribution {
                      value,
                      levels,
                      feed,
-                     site,
+                     role,
                  }| {
+                    let Role::Fed(site) = role else {
+                        unreachable!("`share_out` leaves the contributions of feeds alone")
+                    };
                     // Keying the contribution by the tuple of its positions is still building
                     // what its `Feed` became.
                     let _g =
@@ -2739,7 +2442,11 @@ fn channelize_cluster(
             }
             (true, None) => empty_channel(name, elements.get(name), ctx)?,
             (true, Some((_, d))) => d,
-            (false, None) => combine_feed_values(feeds, &sites, elements.get(name)),
+            // Each step's shared value is bound once, around the contributions that read it.
+            (false, None) => shared.into_iter().rev().fold(
+                combine_feed_values(feeds, &sites, elements.get(name)),
+                |channel, shared| shared.around(channel),
+            ),
             (false, Some((define_id, _))) => {
                 return Err(Located::new(
                     DeferError::FeedsAndDefinesMixed(name.clone()),
@@ -2946,6 +2653,151 @@ fn under_spine(mut contribution: Contribution, escaped: &[SpineBinding]) -> Cont
         }
     }
     contribution
+}
+
+/// A loop step's shared value, bound where its feeds' contributions are assembled
+/// ([`share_out`]).
+struct SharedBinding {
+    /// The feed of the step's first slot, whose product the binding is.
+    feed: NodeId,
+    binding: TypedBinding,
+    value: Expr,
+}
+
+impl SharedBinding {
+    /// `body` under the binding.
+    fn around(self, body: Expr) -> Expr {
+        let _g = provenance::enter(self.feed, "channelize.feed", provenance::Nature::Expansion);
+        Expr::let_in(self.binding, self.value, body)
+    }
+}
+
+/// `contributions` less each loop step's shared value ([`Role::Shared`]), returned as the
+/// binding its feeds' contributions read it by, at the type its value has where it is bound.
+fn share_out(contributions: Vec<Contribution>) -> (Vec<SharedBinding>, Vec<Contribution>) {
+    let mut bindings = Vec::new();
+    let mut fed = Vec::with_capacity(contributions.len());
+    for contribution in contributions {
+        match contribution.role {
+            Role::Shared(mut binding) => {
+                binding.ty = contribution.value.value.ty.clone();
+                bindings.push(SharedBinding {
+                    feed: contribution.feed,
+                    binding: *binding,
+                    value: contribution.value.value,
+                });
+            }
+            Role::Fed(_) => fed.push(contribution),
+        }
+    }
+    (bindings, fed)
+}
+
+/// The contribution of the feed that reads slot `index` of `shared`, a read of a loop step's
+/// shared value ([`crate::ccl::mut_elim::SharedFeeds`]), over the loop `source ≫ (λ param → …)`:
+/// `shared ≫ (λ 𝑡 → 𝑡.𝑖)` for a slot holding the fed value. A slot holding the feed's tap is read
+/// where the feed fires, `` shared ≫ (λ 𝑡 → 𝑡.𝑖 ▷ variant_project(`fired)) ``, over `shared`
+/// restricted to the positions where the feed's condition holds, as a feed restricts its source
+/// ([`restricted_contribution`]). Where the channel's type cannot state the condition, the
+/// projection alone keeps those positions, as a gated contribution does ([`gated_contribution`]).
+///
+/// A slot under loops of the step holds a collection per level, which the contribution reads
+/// as a generator per level ([`crate::ccl::feed_nest::as_generators`]): every level of a
+/// contribution is a loop.
+#[allow(clippy::too_many_arguments)]
+fn slot_contribution(
+    shared: &FeedValue,
+    index: usize,
+    slot: &crate::ccl::mut_elim::StepSlot,
+    source: &Expr,
+    param: &TypedBinding,
+    position: Option<&Name>,
+    cx: &Extract<'_>,
+    feed: NodeId,
+) -> Result<FeedValue, Located<DeferError>> {
+    let reads_iteration = crate::ccl::subst::type_free_vars(&slot.row).contains(&param.name);
+    let slots_read_position = matches!(
+        shared.value.ty.peel_refinements(),
+        Type::Fun { binder: crate::ccl::FunBinder::Whole(position), codomain, .. }
+            if crate::ccl::subst::codomain_depends_on(position, codomain)
+    );
+    let refinement = match &slot.condition {
+        None => None,
+        Some(condition) => {
+            let restriction =
+                domain_restriction(source, param, position, condition, reads_iteration, cx);
+            if restriction.is_none() && (reads_iteration || slots_read_position) {
+                return Err(Located::new(
+                    DeferError::GatedValueReadsItsIteration(cx.defer_name.clone()),
+                    feed,
+                ));
+            }
+            restriction
+        }
+    };
+    // `𝑡.𝑖`, or the value its tap holds, at `tuple`, whose row is `rows`.
+    let project = |tuple: Expr, rows: &Type| -> FeedValue {
+        let component = |t: &Type| match t.peel_refinements() {
+            Type::Tuple(components) => components[index].clone(),
+            other => unreachable!("a step's shared value holds a tuple of slots, not `{other}`"),
+        };
+        let slot_ty = component(&tuple.ty);
+        let proj = Expr::proj_index(index).with_ty(Type::fun(tuple.ty.clone(), slot_ty.clone()));
+        let read = Expr::apply(tuple, proj).with_ty(slot_ty);
+        let read = if slot.condition.is_some() {
+            FeedValue::new(
+                Expr::apply(read, crate::ccl::ccl_utils::fired_project(slot.row.clone()))
+                    .with_ty(slot.row.clone()),
+                slot.row.clone(),
+            )
+        } else {
+            FeedValue::new(read, component(rows))
+        };
+        crate::ccl::feed_nest::as_generators(read, slot.levels)
+    };
+    let mut collection = shared.value.duplicate();
+    if slots_read_position {
+        // The projection binds the position, which the slots' type reads.
+        let domain = collection
+            .ty
+            .read_view()
+            .domain()
+            .expect("a step's shared value is a collection");
+        let domain = match &refinement {
+            Some(refinement) => {
+                crate::ccl::ccl_utils::refine_with_bare(domain, &refinement.predicate)
+            }
+            None => domain,
+        };
+        let at = crate::ccl::mut_elim::binding(Name::fresh("__at"), domain);
+        let exemplar = collection.ty.clone();
+        let tuple = FeedValue::new(collection, shared.row.clone())
+            .apply_to(Expr::var(&at.name).with_ty(at.ty.clone()));
+        let t = crate::ccl::mut_elim::binding(Name::fresh("__slots"), tuple.value.ty.clone());
+        let body = project(Expr::var(&t.name).with_ty(t.ty.clone()), &tuple.row);
+        return Ok(body
+            .lambda(&t, None)
+            .apply_to(tuple.value)
+            .lambda(&at, Some(&exemplar)));
+    }
+    if let Some(refinement) = refinement {
+        refine_source_domain(&mut collection, refinement);
+    }
+    let items = shared
+        .value
+        .ty
+        .read_view()
+        .codomain()
+        .expect("a step's shared value is a collection");
+    let t = crate::ccl::mut_elim::binding(Name::fresh("__slots"), items.clone());
+    let rows = shared
+        .row
+        .read_view()
+        .codomain()
+        .expect("a step's shared value's row is a collection");
+    Ok(project(Expr::var(&t.name).with_ty(items), &rows)
+        .lambda(&t, None)
+        .after(vec![collection]))
 }
 
 /// Walk `expr` through `Let` / `ExprStmt` bodies to the scope where the
@@ -3290,14 +3142,6 @@ fn collect_feed_target_names(expr: &Expr) -> Vec<Name> {
     sorted
 }
 
-/// The site of the feed `e` is.
-fn feed_site(e: &Expr) -> Option<Rc<crate::ccl::site::Site>> {
-    match &e.node {
-        TypedExprNode::Feed { site, .. } => site.clone(),
-        _ => None,
-    }
-}
-
 /// The tag of each contribution of a channel fed from several places: its feed's site
 /// ([`crate::ccl::site`]), which an edit elsewhere in the program leaves alone
 /// (`src/ccl/design/sites.md`, "Stability").
@@ -3572,7 +3416,7 @@ fn extract_for_defer_impl(
                     value,
                     levels: 0,
                     feed,
-                    site: fed_at.clone(),
+                    role: Role::Fed(fed_at.clone()),
                 }
             } else {
                 // The channel is a collection — inference says so on the place, and every
@@ -3582,7 +3426,7 @@ fn extract_for_defer_impl(
                     value: value.one_row(Type::Base(BaseType::Unit)),
                     levels: 1,
                     feed,
-                    site: fed_at.clone(),
+                    role: Role::Fed(fed_at.clone()),
                 }
             };
             feeds.push(contribution);
@@ -3730,7 +3574,7 @@ fn extract_for_defer_impl(
                     value: v,
                     levels,
                     feed,
-                    site,
+                    role,
                 } in lambda_feeds
                 {
                     let _g =
@@ -3746,7 +3590,7 @@ fn extract_for_defer_impl(
                         value: channel,
                         levels,
                         feed,
-                        site,
+                        role,
                     });
                 }
                 let new_function = TypedExpr {
@@ -3838,20 +3682,11 @@ fn extract_for_defer_impl(
                 .collect::<Result<_, _>>()?,
         ),
         TypedExprNode::Compose(elts) => {
-            // Composes commonly carry Lambdas whose bodies contain feeds —
-            // e.g. `src ≫ (λ x → Feed(d, x*N))` lowered from `for x in src:
-            // d << x*N`.  When that happens the feed value references the
-            // lambda's param, which is only in scope inside the lambda.  To
-            // expose this value to the enclosing defer-bind site, we build
-            // a *companion* Compose for each per-iteration feed: take the
-            // prefix of compose elements before the lambda, append
-            // `Lambda(x, V)`, and emit that Compose as a feed
-            // contribution.  The original lambda's body has its feeds
-            // replaced with `Unit`.
-            //
-            // Non-lambda elements (and lambdas without inner feeds) recurse
-            // normally — feeds picked up there will be directly bound at
-            // the surrounding scope.
+            // A lambda in a chain is a loop's step over the elements before it, its source:
+            // `src ≫ (λ x → d << x * 𝑁)` from `for x in src: d << x * 𝑁`. A feed in the step
+            // reads the step's binder, which is in scope only inside it, so the step's feeds
+            // leave it as contributions over the source ([`step_contributions`]) and the step
+            // keeps `unit` in their place. Any other element is walked as it is anywhere.
             let mut new_elts: Vec<Expr> = Vec::with_capacity(elts.len());
             for elt in elts.into_iter() {
                 let elt_ty = elt.ty.clone();
@@ -3863,134 +3698,25 @@ fn extract_for_defer_impl(
                         if &crate::ccl::one_param(&params).name != defer_name =>
                     {
                         let param = crate::ccl::into_one_param(params);
-                        // Feeding `λ p → Case({g₀ → Feed(d, v₀); …; true → Unit})`
-                        // becomes one refined-source channel per feeding arm
-                        // plus a Lambda whose body collapses to `Unit`.  See
-                        // [`try_extract_fanout_feed`].
-                        // The `let`s the body binds ahead of the `Case` stay around each arm's
-                        // guard and value and around the residual, so a guard reading one is
-                        // still a filter on this loop's source.
-                        let (lets, case) = let_chain(&body, defer_name);
-                        if let Some(fanout_arms) = try_extract_fanout_feed(case, cx)? {
-                            // Fan the feeding arms out into one refined-source
-                            // channel each (unioned via `++` at the cluster bind
-                            // site), encoding the `Case`'s first-match order:
-                            // arm `i`'s source is restricted to `gᵢ ∧ ¬⋁ⱼ<ᵢ gⱼ`
-                            // ([`synthesize_arm_predicate`]). The two-arm
-                            // `if g: d << v` shape is the degenerate
-                            // one-feeding-arm case.
-                            //
-                            // Each channel's restriction is the *bare* element
-                            // predicate `__elem ▷ source ▷ (λ p → predᵢ)`
-                            // referencing the domain element `__elem` (the same
-                            // form a filtered comprehension builds — see
-                            // `crate::ccl::comprehension`), then wraps the source's
-                            // *domain* in `Refinement(_, pred)` so planning
-                            // restricts the iteration to passing indices. The
-                            // predicate MUST reference `__elem` in this element
-                            // form: planning's `compile_refinement_predicates`
-                            // η-expands `λ 𝑒 → pred[__elem ↦ 𝑒]` and lambda-eliminates
-                            // it, so a predicate constant in `𝑒` (e.g. a
-                            // point-free `source ≫ guard`) collapses to
-                            // `const(_)` and drops the per-element test. It is
-                            // also fully typed here — a `Refinement` predicate is
-                            // immutable, so no later pass re-derives it (channel
-                            // reads type concretely at inference against their
-                            // rigid `ChanDom`; there is no re-typing pass).
-                            // Two traversals decide which arms are this defer's. The
-                            // fan-out decided on the guard form
-                            // `tag_case_to_guard_case` produces, where a pattern
-                            // payload is already substituted; the residual decides on
-                            // the original, by matching a `Feed`'s name. An arm counted
-                            // by one and not the other is either left standing with its
-                            // value already taken into the channel, or erased with its
-                            // value lost, and nothing downstream reports either.
-                            fanned_out_contributions(
-                                fanout_arms,
-                                case,
-                                &new_elts,
-                                &param,
+                        // A step that feeds this deferred collection contributes a channel per
+                        // feed over the loop's source ([`step_contributions`]), and keeps its
+                        // other statements.
+                        let body = if feeds_defer(&body, defer_name) {
+                            let step = Step {
+                                body: *body,
+                                param: &param,
+                                prefix: &new_elts,
                                 position,
-                                &lets,
-                                cx,
-                                feeds,
-                            )?;
-                            // Every feed for this defer is extracted, so its arms
-                            // are what the residual drops. A `Case` feeding another
-                            // defer keeps that arm for the pass that extracts it;
-                            // one feeding only this defer residues to arms that are
-                            // all `Unit`, which after lambda elim composes with the
-                            // unrefined source to a no-op iteration.
-                            let new_lambda = TypedExpr {
-                                node: TypedExprNode::Lambda {
-                                    params: vec![param],
-                                    body: Box::new(map_let_chain_tail(*body, lets.len(), |case| {
-                                        residual_after_fanout(case, defer_name)
-                                    })),
-                                },
-                                ty: elt_ty,
-                                user_annotation: elt_user_ann,
-                                capabilities: crate::ccl::capabilities::Capabilities::none(),
-                                own_capabilities: crate::ccl::capabilities::Capabilities::none(),
-                                // TODO(preserve): hand-rolled preserve — fold into `Expr::preserve`.
-                                node_id: elt_node_id,
-                                site: elt_site,
+                                loop_id: Some(node_id),
                             };
-                            new_elts.push(new_lambda);
-                            continue;
-                        }
-                        let mut lambda_feeds: Vec<Contribution> = Vec::new();
-                        let mut lambda_define: Option<(NodeId, Expr)> = None;
-                        let new_body = extract_for_defer(
-                            *body,
-                            cx,
-                            &mut lambda_feeds,
-                            &mut lambda_define,
-                            true,
-                        )?;
-                        no_inner_define(lambda_define);
-                        // Emit per-feed companion composes BEFORE pushing
-                        // the rewritten lambda — `new_elts` is the prefix
-                        // up to (but not including) this element, which is
-                        // exactly the surrounding context the feed value
-                        // needs.
-                        for Contribution {
-                            value: v,
-                            levels,
-                            feed,
-                            site,
-                        } in lambda_feeds
-                        {
-                            let _g = provenance::enter(
-                                feed,
-                                "channelize.feed",
-                                provenance::Nature::Expansion,
-                            );
-                            // `Expr::lambda` stamps `Fun(param.ty, v.ty)`; the
-                            // param carries the matched lambda's own (concrete)
-                            // type, so the companion value lambda is fully typed.
-                            // The compose type is `Fun(prefix-domain, v.ty)`;
-                            // a prefix that is itself a defer read carries its
-                            // place's rigid `ChanDom` domain, closed by the
-                            // final `erase_chan_domains` substitution.
-                            let channel_expr = v.lambda(&param, None).after(new_elts.duplicate());
-                            // The loop keys the feed by its positions: one more level.
-                            let (value, levels) = crate::ccl::mut_elim::keyed_by_loops(
-                                channel_expr,
-                                levels + 1,
-                                &new_elts,
-                            );
-                            feeds.push(Contribution {
-                                value,
-                                levels,
-                                feed,
-                                site,
-                            });
-                        }
+                            step_contributions(step, cx, feeds)?
+                        } else {
+                            *body
+                        };
                         new_elts.push(TypedExpr {
                             node: TypedExprNode::Lambda {
                                 params: vec![param],
-                                body: Box::new(new_body),
+                                body: Box::new(body),
                             },
                             ty: elt_ty,
                             user_annotation: elt_user_ann,
@@ -4049,13 +3775,53 @@ fn extract_for_defer_impl(
                 extract_for_defer(*body, cx, &mut local_feeds, &mut local_define, true)?
             };
             no_inner_define(local_define);
+            // A step's shared value is one level deeper too, so the contributions reading it read
+            // it at the lambda's parameter.
+            let mut at_param = Vec::new();
+            let local_feeds: Vec<Contribution> = local_feeds
+                .into_iter()
+                .map(|mut contribution| {
+                    let Role::Shared(binding) = &contribution.role else {
+                        return contribution;
+                    };
+                    let name = binding.name.clone();
+                    let _g = provenance::enter(
+                        contribution.feed,
+                        "channelize.feed",
+                        provenance::Nature::Expansion,
+                    );
+                    contribution.value = contribution.value.lambda(&param, Some(&ty));
+                    let shared_ty = contribution.value.value.ty.clone();
+                    let read = Expr::var(&name).with_ty(shared_ty.clone());
+                    let at = Expr::var(&param.name).with_ty(param.ty.clone());
+                    let read_ty = crate::ccl::ccl_utils::applied_type(&shared_ty, &at);
+                    at_param.push(Subst::discharge(
+                        name,
+                        Expr::apply(at, read).with_ty(read_ty),
+                    ));
+                    contribution
+                })
+                .collect();
             for Contribution {
-                value: v,
+                value: mut v,
                 levels,
                 feed,
-                site,
+                role,
             } in local_feeds
             {
+                if let Role::Shared(_) = role {
+                    // Wrapped above.
+                    feeds.push(Contribution {
+                        value: v,
+                        levels: levels + 1,
+                        feed,
+                        role,
+                    });
+                    continue;
+                }
+                for subst in &at_param {
+                    v.substitute(subst);
+                }
                 let _g = provenance::enter(feed, "channelize.feed", provenance::Nature::Expansion);
                 // The channel contribution is this lambda with the fed value for its body, so
                 // it is a collection or a compute function as the lambda was — `Expr::lambda`
@@ -4066,7 +3832,7 @@ fn extract_for_defer_impl(
                     value: wrapped,
                     levels: levels + 1,
                     feed,
-                    site,
+                    role,
                 });
             }
             TypedExprNode::Lambda {
@@ -4079,12 +3845,10 @@ fn extract_for_defer_impl(
             branches,
             refuted,
         } => {
-            // A `Case` the walk reaches outside every loop of the defer's scope stands at the
-            // scope's one position, `()`, as a `Case` in a loop body stands at the loop's
-            // positions: its arms keep the position where their first-match predicates hold, and
-            // a feed in an arm is keyed by `()` or by the loops in the arm around it
-            // ([`fanned_out_contributions`]). What is left of the `Case` once its feeds are taken
-            // is its value.
+            // A `Case` the walk reaches stands outside every loop of the defer's scope: a loop's
+            // step takes its feeds whole ([`step_contributions`]). It stands at the scope's one
+            // position, `()`, as a `Case` in a loop body stands at the loop's positions
+            // ([`top_position_contributions`]).
             let case = TypedExpr {
                 node: TypedExprNode::Case {
                     scrutinee,
@@ -4099,26 +3863,7 @@ fn extract_for_defer_impl(
                 site: site.clone(),
             };
             let case = if feeds_defer(&case, defer_name) {
-                let Some(fanout_arms) = try_extract_fanout_feed(&case, cx)? else {
-                    panic!(
-                        "channelize: the fan-out does not read a `Case` feeding `{defer_name}`: {}",
-                        crate::ccl::symbolic::symbolic(&case)
-                    )
-                };
-                let top = crate::ccl::mut_elim::top_position();
-                let param =
-                    crate::ccl::mut_elim::binding(Name::fresh("__top"), Type::Base(BaseType::Unit));
-                fanned_out_contributions(
-                    fanout_arms,
-                    &case,
-                    std::slice::from_ref(&top),
-                    &param,
-                    None,
-                    &[],
-                    cx,
-                    feeds,
-                )?;
-                residual_after_fanout(case, defer_name)
+                top_position_contributions(case, cx, feeds)?
             } else {
                 case
             };
@@ -4128,7 +3873,7 @@ fn extract_for_defer_impl(
                 refuted,
             } = case.node
             else {
-                unreachable!("rebuilt as a `Case` above")
+                unreachable!("erasing a `Case`'s feeds leaves a `Case`")
             };
             // Each arm is an inner scope: a definition in one is refused there.
             let mut branch_feeds = Vec::new();
@@ -4159,7 +3904,7 @@ fn extract_for_defer_impl(
                 .collect::<Result<Vec<_>, Located<DeferError>>>()?;
             assert!(
                 branch_feeds.is_empty(),
-                "the fan-out takes every feed of the defer in a `Case`'s arms"
+                "the top position's step takes every feed of the defer in a `Case`'s arms"
             );
             TypedExprNode::Case {
                 scrutinee,
@@ -4304,7 +4049,7 @@ mod tests {
             } else {
                 Expr::binop(
                     var("item"),
-                    BinOpKind::Arithmetic(crate::ccl::ArithmeticKind::AddRefined),
+                    crate::ccl::BinOpKind::Arithmetic(crate::ccl::ArithmeticKind::AddRefined),
                     lit(1),
                 )
             };

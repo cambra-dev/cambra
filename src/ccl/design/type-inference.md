@@ -1670,7 +1670,7 @@ give the same value at every argument the term is applied at.
   folding reduces to `¬𝑔₀`; that reads back as the guard `true`. A type holding a conditional
   chosen per row then compares equal to the point-free definition lambda elimination wrote for it;
 - a value `Case` that lambda elimination compiled to one position per arm,
-  `(⊎ᵢ (𝑒ᵢ ▷ const) : {0..1 | π̂ᵢ} ⤇ 𝑉, 𝑒ₙ) ▷ final_or_default`, reads back as `{ 𝑔ᵢ → 𝑒ᵢ }`. Each
+  `(⊎ᵢ (𝑒ᵢ ▷ const) : {0..1 | π̂ᵢ} ⤇ 𝑉) ▷ final_or_default`, reads back as `{ 𝑔ᵢ → 𝑒ᵢ }`. Each
   arm's gate `π̂ᵢ` is in its type alone, the refinement of its one-position domain, and its guard
   `𝑔ᵢ` peels off the earlier guards as above. A type holding a `let`-bound conditional then
   compares equal to the definition lambda elimination wrote for it;
@@ -2771,7 +2771,10 @@ for two binders. Every binding site inference sees binds a name that no other si
   (`scope::freshen_bound_names`). Lowering's `MintedTerm::copy`, a comprehension's filter nest,
   inlining's copy of a function at each use, and a substitution's discharge at each occurrence it
   replaces copy this way. A discharge that keeps ids (`Ids::Kept`) keeps the names too: its source
-  and copy never both stay in one tree, so the copy is the term's one position.
+  and copy never both stay in one tree, so the copy is the term's one position. Two copies of one
+  binding site in the term take one fresh name; only a term past inference holds such copies
+  ([ir.md, "Structured names and α-uniquification
+  (Barendregt convention)"](ir.md#structured-names-and-α-uniquification-barendregt-convention)).
 - A run copies its module's statement chain. The copy renames the binders each definition
   introduces (`scope::freshen_definitions`), and the run's uniquify scope renames the chain's own
   binders.
@@ -6395,6 +6398,11 @@ A pattern payload that no value reaches is a pin site of
 [An unobservable variable takes the type of its position](#an-unobservable-variable-takes-the-type-of-its-position).
 Upper bounds and trait requirements do not establish that a value reaches it, so `value_reaches`
 reads the lower side alone.
+
+An arm whose tag the scrutinee's value carries is not a pin site (`carries_tag`). Its payload can be
+a definition's parameter, which no value reaches while the definition is checked alone: in
+``def f(𝑥): match `a(𝑥): …``, the `` `a `` arm is reachable, and its payload is what each use
+supplies.
 
 `payload_pin` chooses the payload's type:
 

@@ -267,6 +267,14 @@ fn skeletons() -> Vec<Skeleton> {
             for i in [1, 2]:
                 out << {}
         "#}},
+        // A `let` the loop's step binds and its feed reads once: the feed's value is the `let`'s
+        // definition, which a filler's own loop inside it puts in the step twice.
+        Skeleton { name: "let_in_feed_loop", hole: Ty::Int, scope: &[("i", Ty::Int)], body: indoc! {r#"
+            out = test_sink()
+            for i in [1, 2]:
+                v = {}
+                out << v
+        "#}},
         // A filter on a `let` the loop body binds, so the guard is not the loop body itself.
         Skeleton { name: "loop_let_filter", hole: Ty::Bool, scope: &[("i", Ty::Int), ("n", Ty::Int)], body: indoc! {r#"
             out = test_sink()

@@ -536,6 +536,24 @@ fn test_generator_polymorphic_over_element_type() {
     check_scalar(code, Value::int(5));
 }
 
+/// A loop over a generator runs once per yield that fires: the generator's keys are each yield
+/// site's, and a site under a conditional has the keys where its path holds, here none.
+#[test]
+fn a_loop_over_a_generator_skips_a_yield_that_does_not_fire() {
+    check_sink(
+        indoc! {r"
+            def gen(xs):
+                for x in xs:
+                    if x > 3:
+                        yield 100
+                    yield 7
+            out = test_sink()
+            for y in gen([1]):
+                out << 5"},
+        "[`gen()/gen.yield#1(0): 5]",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Chained monomorphization — a polymorphic UDF used only inside another
 // polymorphic UDF's definition. Such a use becomes concrete only inside the

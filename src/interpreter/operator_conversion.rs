@@ -2224,8 +2224,10 @@ fn convert_impl(
     // `channelize`).
     crate::util::ensure_sufficient_stack(|| {
         // A conversion with no input is a root: it starts a stream of its own, whose values
-        // stand at level 1 when it is a collection and at level 0 when it is a scalar.
-        let enclosing = input.is_none().then(|| {
+        // stand at level 1 when it is a collection and at level 0 when it is a scalar. A nested
+        // store's read takes no input and starts no stream: it is a morphism of the enclosing
+        // position, one inner history per row of the level it is converted at.
+        let enclosing = (input.is_none() && as_nested_store_read(expr, ctx).is_none()).then(|| {
             ctx.level
                 .replace(CurryLevel::new(usize::from(expr.ty.is_collection())))
         });
@@ -2782,11 +2784,11 @@ fn convert_impl_inner(
         // directly to the `ExtractFinal` tile operator.
         //
         // **Two argument shapes.** A 2-element `Tuple([stream, default])` falls back
-        // to `default` when the stream is empty — the guard-`Case` C-form, whose
-        // trailing `true` arm supplies it, and the mutation loop whose pre-loop
-        // accumulator does. A **bare stream** declares the source *total*: an
-        // exhaustive tag partition always covers exactly one position, so there is
-        // no empty case and no default value has to be invented.
+        // to `default` when the stream is empty — a scalar `match`'s `case _:` arm
+        // supplies it. A **bare stream** declares the source *total*: an exhaustive
+        // tag partition, or a value `Case`'s first-match arms, always covers exactly
+        // one position, so there is no empty case and no default value has to be
+        // invented.
         TypedExprNode::Apply { argument, function }
             if as_builtin(function) == Some(Builtin::FinalOrDefault) =>
         {
@@ -5426,8 +5428,8 @@ fn build_induction_store(
     ctx: &mut OpConversionContext,
 ) -> Result<StoreReadInfo, ConversionError> {
     let n_accs = keys.len();
-    // At least one accumulator: an accumulator-free loop routes through
-    // `transform_feed_only_loop` in the phase and never reaches here.
+    // At least one accumulator: `mut_elim` turns an accumulator-free loop into a map over its
+    // source, which never reaches here.
     debug_assert!(
         n_accs >= 1,
         "an induction store has at least one accumulator"

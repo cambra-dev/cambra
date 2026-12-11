@@ -2346,6 +2346,19 @@ fn value_reaches(solver: &mut Solver, ty: &Type) -> bool {
     !matches!(coalesce_positive(solver, ty), Ok(Type::Infer(_)))
 }
 
+/// Whether a value that has reached the variant `ty` carries the arm `tag`, read on the value
+/// side alone as [`value_reaches`] reads it.
+fn carries_tag(solver: &mut Solver, ty: &Type, tag: &Label) -> bool {
+    let Ok(resolved) = coalesce_positive(solver, ty) else {
+        return false;
+    };
+    let Type::Variant(arms, _) = crate::ccl::ccl_utils::strip_refinements(&resolved) else {
+        return false;
+    };
+    arms.iter()
+        .any(|(key, _)| *key == crate::ccl::FieldKey::Name(tag.clone()))
+}
+
 /// Whether `ty`, a type read by the values that reached it ([`coalesce_positive`]), holds a
 /// variable at a position of polarity `pol` that is an output: one no value reached.
 ///
@@ -3156,10 +3169,18 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
                     || scrutinee
                         .as_ref()
                         .is_some_and(|s| value_reaches(solver, &s.ty));
+                // An arm whose tag the scrutinee's value carries is reachable. No value reaches
+                // its payload when the payload is a definition's parameter and the walk checks
+                // the definition alone (`` match `a(𝑥): … `` in `def f(𝑥)`).
                 let pinned_tags: Vec<Label> = branches
                     .iter()
                     .filter_map(|b| b.pattern.as_ref())
-                    .filter(|p| pin && pin_unobservable_arm_payload(solver, p, ctx))
+                    .filter(|p| {
+                        pin && !scrutinee
+                            .as_ref()
+                            .is_some_and(|s| carries_tag(solver, &s.ty, &p.tag()))
+                            && pin_unobservable_arm_payload(solver, p, ctx)
+                    })
                     .map(|p| p.tag())
                     .collect();
                 #[cfg(debug_assertions)]

@@ -496,31 +496,55 @@ impl Predicate {
     /// Close a union from the inside out. A tag can cover its entire payload
     /// before the other tags cover theirs.
     pub(crate) fn close_over_tags(&mut self, tiling: &Tiling) {
-        fn close(keys: &mut Predicate, arms: &TagMap<Extent>) {
-            let Predicate::Union { tags, rest } = keys else {
-                return;
-            };
-            for (tag, under) in tags.iter_mut() {
-                if let Some(Extent::Union(inner)) = arms.get(tag) {
-                    close(under, inner);
+        if let Some(domain) = tiling.domain_extent() {
+            self.close_over_extent(&domain);
+        }
+    }
+
+    /// Close this predicate over `extent`, a union's tags and a product's fields from the inside
+    /// out. A union predicate that admits every tag of the extent whole is `True`, and one that
+    /// admits none is `False`. A factorized product admits every combination of its fields, so it
+    /// is `True` where each field is and `False` where one is.
+    fn close_over_extent(&mut self, extent: &Extent) {
+        let closed = match (&mut *self, extent) {
+            (Predicate::Union { tags, rest }, Extent::Union(arms)) => {
+                for (tag, under) in tags.iter_mut() {
+                    if let Some(payload) = arms.get(tag) {
+                        under.close_over_extent(payload);
+                    }
+                }
+                if arms
+                    .keys()
+                    .all(|tag| tags.get(tag).map_or(*rest, Predicate::is_true))
+                {
+                    Some(Predicate::True)
+                } else if arms
+                    .keys()
+                    .all(|tag| tags.get(tag).map_or(!*rest, Predicate::is_false))
+                {
+                    Some(Predicate::False)
+                } else {
+                    None
                 }
             }
-            if arms
-                .keys()
-                .all(|tag| tags.get(tag).map_or(*rest, Predicate::is_true))
-            {
-                *keys = Predicate::True;
-            } else if arms
-                .keys()
-                .all(|tag| tags.get(tag).map_or(!*rest, Predicate::is_false))
-            {
-                *keys = Predicate::False;
+            (Predicate::Record(RecordPredicate::Factorized(fields)), Extent::Record(extents)) => {
+                for (name, field) in fields.iter_mut() {
+                    if let Some(field_extent) = extents.get(name) {
+                        field.close_over_extent(field_extent);
+                    }
+                }
+                if fields.values().all(Predicate::is_true) {
+                    Some(Predicate::True)
+                } else if fields.values().any(Predicate::is_false) {
+                    Some(Predicate::False)
+                } else {
+                    None
+                }
             }
-        }
-        if matches!(self, Predicate::Union { .. })
-            && let Some(Extent::Union(arms)) = tiling.domain_extent()
-        {
-            close(self, &arms);
+            _ => None,
+        };
+        if let Some(closed) = closed {
+            *self = closed;
         }
     }
 

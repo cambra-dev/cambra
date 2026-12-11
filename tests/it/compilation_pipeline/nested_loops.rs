@@ -600,18 +600,31 @@ fn collections_whose_tuple_keys_differ_in_a_component_are_refused(#[case] code: 
 /// block, so an inner loop around a transaction contributes no accumulator and its own
 /// iteration is simply lost. The program then commits one outer row's writes and
 /// answers 30 where 60 is right. When a nested `Transact` keys its own commit sites this
-/// becomes a value test expecting 60.
-#[test]
-fn a_nested_loop_around_a_transaction_is_refused() {
+/// becomes a value test expecting 60. The refusal holds whatever the enclosing loop does,
+/// including only feeding.
+#[rstest]
+#[case::in_a_mutation_loop(indoc! {r"
+    t: Cell(Int) := 0
+    for x in [1, 2]:
+        for y in [10, 20]:
+            with begin():
+                t := t + y
+    await_final(t)
+"})]
+#[case::in_a_feed_only_loop(indoc! {"
+    pool: Cell(Int) := 100
+    out: Feed(_)
+    for i in [1, 2]:
+        for r in [10, 20]:
+            left = with begin():
+                pool := pool - r
+                pool
+            out << left
+    out
+"})]
+fn a_nested_loop_around_a_transaction_is_refused(#[case] code: &str) {
     check_compile_error(
-        indoc! {r"
-            t: Cell(Int) := 0
-            for x in [1, 2]:
-                for y in [10, 20]:
-                    with begin():
-                        t := t + y
-            await_final(t)
-        "},
+        code,
         "a `with begin():` transaction inside a nested `for` is not supported",
     );
 }
@@ -1700,6 +1713,204 @@ fn a_feed_only_loop_filters_by_a_match_arm_binder_around_it() {
         "},
         "[(_0: 0, _1: 1): 2, (_0: 0, _1: 2): 3, (_0: 1, _1: 2): 3]",
     );
+}
+
+/// A loop over a comprehension whose element reads a `groupby` group runs once per group. The
+/// group's type reads its key, so the nest's uncurried form reads the key from its first
+/// component.
+#[rstest]
+#[case::the_element_reads_the_group(indoc! {r#"
+    for g in groupby([1, 6, 3], \k -> k // 2):
+        for x in [sum(g) for y in [5]]:
+            out << x
+"#})]
+#[case::a_filtered_comprehension_reads_a_bound_aggregate(indoc! {r#"
+    for g in groupby([1, 6, 3], \k -> k // 2):
+        s = sum(g)
+        for x in [s for y in [5] if y == 5]:
+            out << s
+"#})]
+fn a_loop_over_a_comprehension_reading_a_group(#[case] code: &str) {
+    check_sink(
+        &format!("out = test_sink()\n{code}"),
+        "[(_0: 0, _1: 0): 1, (_0: 1, _1: 0): 3, (_0: 3, _1: 0): 6]",
+    );
+}
+
+/// A loop over a comprehension of a value the step binds, under a condition: the condition
+/// narrows the inner loop's positions, so their type reads the binding. A group's aggregate is
+/// a value whose type reads the group's key.
+#[rstest]
+#[case::a_condition_on_the_element(indoc! {r#"
+    for g in groupby([1, 6, 3], \k -> k // 2):
+        s = sum(g)
+        for x in [s for y in [5]]:
+            if x > 3:
+                out << s
+"#}, "[(_0: 3, _1: 0): 6]")]
+#[case::a_condition_on_the_binding(indoc! {r#"
+    for g in groupby([1, 6, 3], \k -> k // 2):
+        s = sum(g)
+        for x in [s for y in [5]]:
+            if s > 3:
+                out << x
+"#}, "[(_0: 3, _1: 0): 6]")]
+#[case::over_rows(indoc! {"
+    for g in [[1, 2], [3, 4]]:
+        s = sum(g)
+        for x in [s for y in [5]]:
+            if x > 3:
+                out << s
+"}, "[(_0: 1, _1: 0): 7]")]
+#[case::a_condition_that_never_holds(indoc! {r#"
+    for g in groupby([1, 6, 3], \k -> k // 2):
+        s = sum(g)
+        for x in [s for y in [5] if y == 5]:
+            if False:
+                out << s
+"#}, "[]")]
+fn a_loop_over_a_comprehension_of_a_binding_under_a_condition(
+    #[case] code: &str,
+    #[case] expected: &str,
+) {
+    check_sink(&format!("out = test_sink()\n{code}"), expected);
+}
+
+/// A loop nested in a mutation loop is not compiled yet where its source reads a binding of the
+/// mutation loop's body or a mutable variable the loops write, or where a filter of a feed-only
+/// loop a called function holds reads a value the body computes. A call writes the place its `&`
+/// lends.
+#[rstest]
+#[case::a_feeding_loop_whose_source_reads_a_binding_of_the_body(indoc! {"
+    acc := 0
+    for x in [1, 2]:
+        m = x + 1
+        for y in [5 for z in [1] if m < 3]:
+            out << 0
+            acc += 1
+"}, "a loop whose source reads a binding in the mutation loop's body or a mutable variable the \
+     loops write, nested in a mutation loop and feeding, is not compiled yet")]
+#[case::a_feeding_loop_whose_source_reads_what_it_writes(indoc! {"
+    acc := 0
+    for x in [1, 2]:
+        for y in [5 for z in [1] if acc < 3]:
+            out << 0
+            acc += 1
+"}, "a loop whose source reads a binding in the mutation loop's body or a mutable variable the \
+     loops write, nested in a mutation loop and feeding, is not compiled yet")]
+#[case::a_feeding_loop_whose_source_reads_what_a_call_in_it_writes(indoc! {"
+    def bump(c: Mut(Int), n: Int):
+        c += n
+    acc := 0
+    for x in [1]:
+        for y in [5 for z in [1] if acc < 3]:
+            out << 0
+            bump(&acc, 8)
+"}, "a loop whose source reads a binding in the mutation loop's body or a mutable variable the \
+     loops write, nested in a mutation loop and feeding, is not compiled yet")]
+#[case::a_feed_only_loop_whose_source_reads_what_a_call_before_it_writes(indoc! {"
+    def bump(c: Mut(Int), n: Int):
+        c += n
+    acc := 0
+    for x in [1, 2]:
+        bump(&acc, 1)
+        for y in [5 for z in [1] if acc < 3]:
+            out << 0
+"}, "a loop whose source reads a binding in the mutation loop's body or a mutable variable an \
+     enclosing loop writes, nested in a mutation loop and only feeding, is not compiled yet")]
+#[case::a_feed_only_loop_whose_source_reads_what_a_call_after_it_writes(indoc! {"
+    def bump(c: Mut(Int), n: Int):
+        c += n
+    acc := 0
+    for x in [1, 2]:
+        for y in [5 for z in [1] if acc < 3]:
+            out << 0
+        bump(&acc, 1)
+"}, "a loop whose source reads a binding in the mutation loop's body or a mutable variable an \
+     enclosing loop writes, nested in a mutation loop and only feeding, is not compiled yet")]
+#[case::a_called_function_filtering_by_a_computed_argument(indoc! {"
+    def emit(o: Feed(Int), n: Int):
+        for y in [1]:
+            if n > 4:
+                o << 0
+    acc := 0
+    for g in groupby([1, 2], \\k -> k // 2):
+        s = sum(g)
+        emit(&out, s)
+        acc += 1
+"}, "a filter that reads a value the mutation loop's body computes, in a feed-only loop nested \
+     in it, is not compiled yet")]
+#[case::a_called_function_matching_on_a_computed_argument(indoc! {"
+    def emit(o: Feed(Int), n: Int):
+        for y in [1]:
+            m = `a(n) if 5 > 4 else `b(6)
+            match m:
+                case `a(p):
+                    o << 0
+                case `b(q):
+                    v = 0
+    acc := 0
+    for g in groupby([1, 2], \\k -> k // 2):
+        s = sum(g)
+        emit(&out, s)
+        acc += 1
+"}, "a filter that reads a value the mutation loop's body computes, in a feed-only loop nested \
+     in it, is not compiled yet")]
+fn a_nested_loop_reading_what_the_mutation_loop_computes_is_refused(
+    #[case] code: &str,
+    #[case] needle: &str,
+) {
+    check_compile_error(&format!("out: Feed(Int)\n{code}\nout"), needle);
+}
+
+/// A loop nested in a mutation loop compiles where its source reads a value bound outside the
+/// mutation loop, and where a filter of a feed-only loop a called function holds reads the
+/// mutation loop's element or a constant argument.
+#[rstest]
+#[case::a_source_reading_a_value_bound_outside(indoc! {"
+    def bump(c: Mut(Int), n: Int):
+        c += n
+    acc := 0
+    v = 2
+    for x in [1, 2]:
+        for y in [5 for z in [1] if v < 3]:
+            out << 0
+            bump(&acc, 1)
+    out << acc
+"}, "[`out<<((_0: 0, _1: 0)): 0, `out<<((_0: 1, _1: 0)): 0, `out<<#1(()): 2]")]
+#[case::a_called_function_matching_on_the_element(indoc! {"
+    def emit(o: Feed(Int), n: Int):
+        for y in [1]:
+            m = `a(n) if 5 > 4 else `b(6)
+            match m:
+                case `a(p):
+                    o << 0
+                case `b(q):
+                    v = 0
+    acc := 0
+    for x in [1, 2]:
+        emit(&out, x)
+        acc += 1
+"}, "[(_0: 0, _1: 0): 0, (_0: 1, _1: 0): 0]")]
+#[case::a_called_function_matching_on_a_constant(indoc! {"
+    def emit(o: Feed(Int), n: Int):
+        for y in [1]:
+            m = `a(n) if 5 > 4 else `b(6)
+            match m:
+                case `a(p):
+                    o << 0
+                case `b(q):
+                    v = 0
+    acc := 0
+    for g in groupby([1, 2], \\k -> k // 2):
+        emit(&out, 1)
+        acc += 1
+"}, "[(_0: 0, _1: 0): 0, (_0: 1, _1: 0): 0]")]
+fn a_nested_loop_reading_what_stands_outside_the_mutation_loop_compiles(
+    #[case] code: &str,
+    #[case] expected: &str,
+) {
+    check_sink(&format!("out = test_sink()\n{code}"), expected);
 }
 
 /// A `match` arm that reads the loop's variable and not its payload keeps the positions its tag
