@@ -1183,9 +1183,18 @@ impl GlobalContext {
     /// keeps strong source handles across versions for inspection and route retirement
     /// ([`SourceRegistry::add_source_handle`]); retiring a route removes its handle with
     /// [`SourceRegistry::forget_source`].
-    pub fn offer_predecessor(&mut self, predecessor: &OperatorMap) {
+    ///
+    /// Refused where a durable run has served `predecessor`
+    /// ([`OperatorMap::refuse_durable_run`]), which leaves this context as it
+    /// was.
+    pub fn offer_predecessor(
+        &mut self,
+        predecessor: &OperatorMap,
+    ) -> Result<(), crate::interpreter::operator_conversion::DurableRunServed> {
+        let offer = predecessor.handover()?;
         self.conversion = OpConversionContext::new();
-        self.conversion.accept_offer(predecessor.handover());
+        self.conversion.accept_offer(offer);
+        Ok(())
     }
 
     /// The operator map of what the last compilation built and kept, for the
@@ -1250,7 +1259,8 @@ impl GlobalContext {
         predecessor: &OperatorMap,
         previous: &Expr,
         planned: &Expr,
-    ) -> Vec<UnreadableInput> {
+    ) -> Result<Vec<UnreadableInput>, crate::interpreter::operator_conversion::DurableRunServed>
+    {
         self.conversion
             .unreadable_inputs(predecessor, previous, planned)
     }
