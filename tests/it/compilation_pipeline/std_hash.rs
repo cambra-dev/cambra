@@ -91,8 +91,10 @@ fn check(expr: &str, expected: Value) {
     "#},
     Value::int(2)
 )]
+// The divisor is 2 ** 252 written out: `//` demands a divisor known to be nonzero, which a
+// literal is.
 #[case::per_element(
-    r#"sum([hash::sha256_int(s) // 2 ** 252 for s in ["", "abc", "héllo"]])"#,
+    r#"sum([hash::sha256_int(s) // 7237005577332262213973186563042994240829374041602535252466099000494570602496 for s in ["", "abc", "héllo"]])"#,
     Value::int(28)
 )]
 #[timeout(Duration::from_secs(10))]

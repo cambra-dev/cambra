@@ -467,23 +467,36 @@ fn a_collection_reading_element_is_rejected() {
 #[timeout(Duration::from_secs(10))]
 #[case("sum([7 // 2])", 3)]
 #[case("sum([(0 - 7) // 2])", -4)]
-#[case("sum([7 // (0 - 2)])", -4)]
-#[case("sum([(0 - 7) // (0 - 2)])", 3)]
-#[case("sum([6 // (0 - 2)])", -3)]
-#[case("sum([0 // (0 - 2)])", 0)]
+#[case("sum([7 // -2])", -4)]
+#[case("sum([(0 - 7) // -2])", 3)]
+#[case("sum([6 // -2])", -3)]
+#[case("sum([0 // -2])", 0)]
 #[case("sum([(-9223372036854775807 - 1) // 3])", -3_074_457_345_618_258_603)]
-#[case("sum([1 // (-9223372036854775807 - 1)])", -1)]
+#[case("sum([1 // -9223372036854775808])", -1)]
 fn signed_floor_division_elements_fold(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::int(expected));
 }
 
-/// An operation with **no result** is left for the runtime, which is where it faults.
-///
-/// Folding it would answer where the runtime does not: `// 0` panics.
+/// A zero divisor is refused by type, so a quotient with no result never reaches folding.
 #[test]
-#[should_panic(expected = "constant folding did not reduce this one")]
-fn an_element_with_no_result_is_rejected() {
-    run_pipeline("sum([1 // 0])");
+fn a_zero_divisor_is_rejected() {
+    check_compile_error(
+        "sum([1 // 0])",
+        "annotated as {Int where _ != 0}, but inferred as {Int where _ == 0}",
+    );
+}
+
+// BUG: a comprehension's filter is no fact for its element, so a divisor the filter proves
+// nonzero is refused. Remove `should_panic` when the element assumes its filter.
+#[test]
+#[should_panic(
+    expected = "annotated as {Int where _ != 0}, but inferred as {Int where _ == 0 or _ == 1 or _ == 2}"
+)]
+fn bug_a_filter_does_not_prove_a_divisor_nonzero() {
+    check_scalar(
+        "sum([10 // d for d in [0, 1, 2] if d != 0])",
+        Value::int(15),
+    );
 }
 
 /// An element whose `Int` lies outside `i64` folds, as a collection literal's element must: a
@@ -491,7 +504,7 @@ fn an_element_with_no_result_is_rejected() {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::product("sum([9223372036854775807 * 2])", (1 << 64) - 2)]
-#[case::quotient("sum([(-9223372036854775807 - 1) // (0 - 1)])", 1 << 63)]
+#[case::quotient("sum([(-9223372036854775807 - 1) // -1])", 1 << 63)]
 fn an_element_past_i64_folds(#[case] code: &str, #[case] expected: i128) {
     check_scalar(code, Value::Int(Int::from(expected)));
 }
@@ -677,11 +690,16 @@ fn a_provably_non_negative_exponent_is_accepted(#[case] code: &str, #[case] expe
     check_scalar(code, expected);
 }
 
-/// A comprehension's exponent meets the non-negative bound by its source's element type:
-/// the join of the elements, `{Int where _ == 1 or _ == 2 or _ == 3}`.
-#[test]
-fn a_comprehension_exponent_meets_its_bound_by_the_elements_join() {
-    check_scalar("sum([2 ** x for x in [1, 2, 3]])", Value::int(14));
+/// A comprehension's exponent or divisor meets its bound by its source's element type: the join
+/// of the elements, `{Int where _ == 1 or _ == 2 or _ == 3}`.
+#[rstest]
+#[case::exponent("sum([2 ** x for x in [1, 2, 3]])", 14)]
+#[case::divisor("sum([10 // x for x in [1, 2, 3]])", 18)]
+fn a_comprehension_operand_meets_its_bound_by_the_elements_join(
+    #[case] code: &str,
+    #[case] expected: i64,
+) {
+    check_scalar(code, Value::int(expected));
 }
 
 /// A negative element is rejected as a type error, not an internal invariant failure.
@@ -709,7 +727,7 @@ fn a_negative_comprehension_element_is_rejected_as_an_exponent() {
 #[case::back_inside("(9223372036854775807 + 1) - 2", (i64::MAX - 1) as i128)]
 #[case::per_element_sum("sum([x + 1 for x in [9223372036854775807]])", 1 << 63)]
 #[case::per_element_product("sum([x * x for x in [-9223372036854775807 - 1]])", 1 << 126)]
-#[case::per_element_quotient("sum([x // (0 - 1) for x in [-9223372036854775807 - 1]])", 1 << 63)]
+#[case::per_element_quotient("sum([x // -1 for x in [-9223372036854775807 - 1]])", 1 << 63)]
 #[case::per_element_power("sum([x ** 70 for x in [2]])", 1 << 70)]
 #[case::aggregate("sum([9223372036854775807, 9223372036854775807, 2])", 1 << 64)]
 #[case::aggregate_back_inside("sum([9223372036854775807, 1, -2])", (i64::MAX - 1) as i128)]
@@ -762,11 +780,11 @@ fn a_literal_past_i64_compares_by_value(#[case] code: &str, #[case] expected: bo
 
 /// A constant whose value is larger than constant folding builds is computed at run time, and
 /// is the same integer: `2 ** 1000000` has a million bits, past the fold's cap
-/// (`src/ccl/planning/const_fold.rs`, "What does not fold").
+/// (`src/ccl/planning/const_fold.rs`, "What does not fold"), and its lowest bits survive.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 fn a_constant_past_the_fold_cap_is_computed_at_run_time() {
-    check_scalar("2 ** 1000000 // 2 ** 999999", Value::int(2));
+    check_scalar("(2 ** 1000000 + 2) - 2 ** 1000000", Value::int(2));
 }
 
 // ---------------------------------------------------------------------------
