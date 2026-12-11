@@ -84,7 +84,7 @@ fn bound_names(
                 }
             }
         }
-        AssignTarget::Subscript { .. } | AssignTarget::Qualified(_) => {}
+        AssignTarget::Projected(_) | AssignTarget::Qualified(_) => {}
     }
 }
 

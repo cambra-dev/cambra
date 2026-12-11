@@ -98,8 +98,9 @@ breaker's input has not released. Subsequent polls announce additional progress.
 of one source do not turn one delivered position into several loop requests.
 
 A record of values is read field by field, so a pipeline whose input is one is queued, at the
-start, each field that no push, arrival or range names (`unnamed_fields`): such a field holds values
-its own chain computes, as a constant does, and nothing else reads it.
+start, each field that no push, arrival or range names (`unnamed_fields`). The rule descends through
+nested products. If a push names `.a.y`, the unmentioned field `.a.x` still needs a start.
+Within a collection, the arrival's region determines its positions; the rule adds none.
 
 A route that preserves source positions can admit them as they arrive. A route that widens them
 names every row of the input ([A widened push](#a-widened-push)). A loop or transaction whose source

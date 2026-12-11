@@ -1053,7 +1053,7 @@ pub fn top_level_bindings(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBinding> {
                     .flatten()
                     .filter_map(|b| Some((b.node.clone()?, b.span))),
             ),
-            AssignTarget::Subscript { .. } | AssignTarget::Qualified(_) => {}
+            AssignTarget::Projected(_) | AssignTarget::Qualified(_) => {}
         }
     }
     let mut out = Vec::new();

@@ -3640,7 +3640,7 @@ fn declaration_order(expr: &Expr, txn_mut_vars: &HashSet<Name>) -> Vec<Name> {
 ///
 /// A key a transaction writes joins the read set where the transaction reads it, which the block's
 /// type may not state: a read after its own write within the transaction, or a keyed write
-/// `m[k] := v`, desugared to `m := insert(m, k, v)` (`mut_elim::desugar_keyed_writes`), which
+/// `m[k] := v`, desugared to `m := insert(m, k, v)` (`mut_elim::prepare_mutable_writes`), which
 /// commits the whole collection, whose other keys come from the snapshot. `block`, the block's
 /// transactional remainder, decides it. A key a transaction writes and never reads needs no
 /// snapshot: a path that leaves it alone writes nothing to it

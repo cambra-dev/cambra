@@ -28,7 +28,7 @@ use super::common::expect_compile_error_past;
 fn txn_kv_currently_blocked_at_indexed_response() {
     expect_compile_error_past(
         include_str!("program.cambra"),
-        "`m[k]` is a keyed write",
+        "a projected target writes a place",
         "parse error",
     );
 }

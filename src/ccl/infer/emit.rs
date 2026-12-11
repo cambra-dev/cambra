@@ -348,7 +348,10 @@ fn emit_node_inner(
             binding,
             bound_expr,
             body,
-        } => emit_let(binding, bound_expr, body, reads, ctx)?,
+        } => {
+            presence_of_compound_target(body, ctx)?;
+            emit_let(binding, bound_expr, body, reads, ctx)?
+        }
 
         TypedExprNode::LetType { .. } => {
             unreachable!("uniquify removes every `LetType`")
@@ -565,7 +568,6 @@ fn emit_node_inner(
         // lowering produces (a polymorphic init would under-constrain the
         // write and surface as `UnresolvedInfer`).
         TypedExprNode::MutWrite { place, value } => {
-            use crate::ccl::place::Projection;
             let name = &place.root;
             let var_ty = ctx.instantiate_binding(name)?;
             ctx.record_capability(Capability::Causes(Effect::Write(name.clone())));
@@ -589,31 +591,20 @@ fn emit_node_inner(
             // between two mutable variables writes `a`'s current value into `b`.
             // The key is an ordinary value position, like the written value: a mutable
             // variable mentioned there reads rather than lending its place along.
-            let key_ty = match place.path.as_mut_slice() {
-                [Projection::Index(key)] => Some(emit_value_read(key, ctx)?),
-                [] => None,
-                _ => unreachable!("lowering emits only whole or single-index writes"),
-            };
+            let compound = place.reads_entry;
+            let target = emit_write_path(&mut place.path, mut_val, &place.root, compound, ctx)?;
             let value_ty = emit_value_read(value, ctx)?;
             ctx.note_handed_out(name, &value_ty, false);
-            let write_label = name.clone();
-            // The written value flows in as one contribution to the mutable variable's
-            // value type. A refinement is a fact about *a value*, and a mutable variable is
-            // not one value — it is the sequence its seed and every write produce — so its
-            // value type is the join over all of them. Across writes the lattice already
-            // *is* that join: every contribution is a lower bound of the mutable variable's
-            // value variable, and a positive-position read intersects refinement sets.
-            // Across the values one write takes — a write in a loop, once per iteration —
-            // the edge joins over the binders it crosses (`require_contribution`).
-            match key_ty {
-                None => ctx.require_contribution(name, &value_ty, mut_val, &|| {
-                    format!("write to mutable variable `{write_label}`")
-                })?,
-                // The key *term* is not needed: a write states its obligation on the
-                // value, and the one shape that would discharge against the key — a
-                // key-dependent codomain — has no write.
-                Some(_) => emit_keyed_write(mut_val, &key_ty, &value_ty, &write_label, ctx)?,
-            }
+            ctx.require_contribution(name, &value_ty, &target, &|| {
+                if matches!(
+                    place.path.last(),
+                    Some(crate::ccl::place::Projection::Index(_))
+                ) {
+                    format!("keyed write to mutable variable `{name}`")
+                } else {
+                    format!("write to mutable variable `{name}`")
+                }
+            })?;
             Type::Base(BaseType::Unit)
         }
 
@@ -1893,23 +1884,127 @@ fn stamped_option(ty: &Type) -> std::rc::Rc<crate::ccl::nominal::NominalDecl> {
     }
 }
 
-/// Type a **keyed write** `m[k] := v`: check `k` against the collection's key type and
-/// `v` against the value type at that key.
-///
-/// One rule with the checked lookup ([`keyed_access_value`]), so `m[k]` names the same
-/// value type whether it is being read or written. Neither is an application: a read is
-/// reached when the key is not known to be present, and a write is what *makes* it
-/// present, so demanding a presence proof of the key being written would be backwards.
-fn emit_keyed_write(
-    collection: &Type,
-    key_ty: &Option<Type>,
-    value_ty: &Type,
-    label: &Name,
+/// A compound write `p op= v` reads the entry it replaces through a binding emitted before the
+/// write, so a key a partial map cannot show present is refused here, with the message the
+/// write's own path gives (`emit_write_path`), before that read fails as a type mismatch.
+fn presence_of_compound_target(
+    mut body: &Expr,
     ctx: &mut InferCtx,
 ) -> Result<(), LocatedInferError> {
-    let key_ty = key_ty
-        .as_ref()
-        .expect("a keyed write emits its key's type alongside the key");
+    use crate::ccl::place::Projection;
+    while let TypedExprNode::Let { body: inner, .. } = &body.node {
+        body = inner;
+    }
+    let TypedExprNode::MutWrite { place, .. } = &body.node else {
+        return Ok(());
+    };
+    if !place.reads_entry {
+        return Ok(());
+    }
+    let root_ty = ctx.instantiate_binding(&place.root)?;
+    let Some(mut content) = root_ty.mut_value_type().cloned() else {
+        return Ok(());
+    };
+    for step in &place.path {
+        match step {
+            Projection::Field { key, .. } => match field_of(&content, key) {
+                Ok(field) => content = field.clone(),
+                Err(_) => return Ok(()),
+            },
+            Projection::Index(key) => {
+                if content.sum().is_some() {
+                    return Err(LocatedInferError::new(
+                        InferError::Unsupported(PRESENCE_NEEDED.to_string()),
+                        key.node_id(),
+                    ));
+                }
+                let Some((_, _, value)) = keyed_access_types(ctx.solver(), &content) else {
+                    return Ok(());
+                };
+                content = value;
+            }
+        }
+    }
+    Ok(())
+}
+
+const PRESENCE_NEEDED: &str =
+    "writing through a map entry needs a proof that the key is present in this map";
+
+/// Walk the path against the place's content type. A field replacement preserves
+/// the types of its siblings, and a terminal index may introduce an entry, unless the write
+/// `reads_entry` (a compound write), which then needs the key present as a continuing path does.
+fn emit_write_path(
+    path: &mut [crate::ccl::place::Projection],
+    content: &Type,
+    root: &Name,
+    reads_entry: bool,
+    ctx: &mut InferCtx,
+) -> Result<Type, LocatedInferError> {
+    use crate::ccl::place::Projection;
+    let Some((step, rest)) = path.split_first_mut() else {
+        return Ok(content.clone());
+    };
+    if matches!(content, Type::Refinement(..)) {
+        let at = match step {
+            Projection::Field { occurrence, .. } => occurrence.id(),
+            Projection::Index(key) => key.node_id(),
+        };
+        return Err(LocatedInferError::new(
+            InferError::Unsupported(
+                "a projected write must preserve the containing value's refinement".to_string(),
+            ),
+            at,
+        ));
+    }
+    match step {
+        Projection::Field { key, occurrence } => {
+            if matches!(content, Type::Infer(_) | Type::Hole) {
+                return Err(LocatedInferError::new(
+                    InferError::Unsupported(format!(
+                        "projected write to `{root}` needs the product's type at this point — annotate its introduction"
+                    )),
+                    occurrence.id(),
+                ));
+            }
+            if matches!(content, Type::DepTuple(..)) {
+                return Err(LocatedInferError::new(
+                    InferError::Unsupported("a projected write must preserve the containing product's refinement or dependent field types".to_string()),
+                    occurrence.id(),
+                ));
+            }
+            let field = field_of(content, key).map_err(|(key, found)| {
+                LocatedInferError::new(
+                    InferError::MissingField {
+                        key,
+                        found: Box::new(found),
+                        at: format!("write to `{root}`"),
+                    },
+                    occurrence.id(),
+                )
+            })?;
+            emit_write_path(rest, &field, root, reads_entry, ctx)
+        }
+        Projection::Index(key) => {
+            let key_ty = emit_value_read(key, ctx)?;
+            if (!rest.is_empty() || reads_entry) && content.sum().is_some() {
+                return Err(LocatedInferError::new(
+                    InferError::Unsupported(PRESENCE_NEEDED.to_string()),
+                    key.node_id(),
+                ));
+            }
+            let child = keyed_write_type(content, &key_ty, root, ctx)?;
+            emit_write_path(rest, &child, root, reads_entry, ctx)
+        }
+    }
+}
+
+fn keyed_write_type(
+    collection: &Type,
+    key_ty: &Type,
+    label: &Name,
+    ctx: &mut InferCtx,
+) -> Result<Type, LocatedInferError> {
     let (keys, binder, value) = keyed_access_types(ctx.solver(), collection)
         .ok_or_else(|| {
             if matches!(collection, Type::Infer(_) | Type::Hole) {
@@ -1939,16 +2034,11 @@ fn emit_keyed_write(
     }
     // A write is `Unit`-valued, so nothing downstream would resolve a fresh variable
     // standing in for the value type; the obligation is stated here directly.
-    let expected = keyed_access_value(
-        &keys,
-        value,
-        key_ty,
-        &|| format!("keyed write key of `{label}`"),
-        ctx,
-    )?;
-    ctx.require_contribution(label, value_ty, &expected, &|| {
-        format!("keyed write to mutable variable `{label}`")
-    })
+    // The instantiated domain of an abstract map is its declared key type.
+    // An explicit domain is the set of existing keys. Inserting outside that
+    // domain would change the collection's type.
+    ctx.require_sub(key_ty, &keys, &|| format!("keyed write key of `{label}`"))?;
+    Ok(value)
 }
 
 /// Describe a target that `keyed_access_types` could not expose.
@@ -5614,18 +5704,7 @@ pub(super) fn projected_source_type(
 
 /// The type of the field `key` of a tuple or a record of type `ty`.
 fn field_of(ty: &Type, key: &ProjKey) -> Result<Type, (FieldKey, Type)> {
-    let found = match (ty.peel_refinements(), key) {
-        (Type::Tuple(fields), ProjKey::Index(i)) => fields.get(*i),
-        (Type::Record(fields), ProjKey::Field(name)) => {
-            fields.iter().find(|(n, _)| n == name).map(|(_, t)| t)
-        }
-        (Type::Tuple(fields), ProjKey::Field(name)) => name
-            .name()
-            .strip_prefix('_')
-            .and_then(|n| n.parse::<usize>().ok())
-            .and_then(|i| fields.get(i)),
-        _ => None,
-    };
+    let found = ty.product_field(key).map(|(_, field)| field);
     found.cloned().ok_or_else(|| {
         let key = match key {
             ProjKey::Index(i) => FieldKey::Index(*i),
