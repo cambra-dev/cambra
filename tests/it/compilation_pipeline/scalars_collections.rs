@@ -230,6 +230,79 @@ fn a_loop_over_the_empty_list_keeps_its_seed() {
     );
 }
 
+// A `match` over the empty list's elements fixes the element to the variant it demands, and
+// no value reaches that variant's payloads. The literal's pin fixes each payload, as it fixes
+// a tuple's components, so an arm that binds its payload to `_` reads a pinned type. The pin
+// reaches a variant at any depth of the element: in a record field, or in another payload.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_feed(
+    indoc! {r#"
+        out: Feed(_)
+        for v in []:
+            match v:
+                case `a(_):
+                    out << 0
+        sum(out)
+    "#},
+    Value::int(0)
+)]
+#[case::an_accumulator(
+    indoc! {r#"
+        x := 7
+        for v in []:
+            match v:
+                case `a(_):
+                    x += 1
+                case `b(_):
+                    x += 2
+        x
+    "#},
+    Value::int(7)
+)]
+#[case::over_a_record_field(
+    indoc! {r#"
+        out: Feed(_)
+        for r in []:
+            match r.v:
+                case `a(_):
+                    out << 0
+        sum(out)
+    "#},
+    Value::int(0)
+)]
+#[case::over_a_payload(
+    indoc! {r#"
+        out: Feed(_)
+        for v in []:
+            match v:
+                case `a(w):
+                    match w:
+                        case `c(_):
+                            out << 0
+        sum(out)
+    "#},
+    Value::int(0)
+)]
+fn a_match_over_the_empty_list_pins_its_payloads(#[case] code: &str, #[case] expected: Value) {
+    check_scalar(code, expected);
+}
+
+// Over a tuple component of the element, the pin fixes the variant's payloads too, and the
+// element stays an open tuple: nothing gives it a width.
+#[test]
+fn a_match_over_a_tuple_component_of_the_empty_list_leaves_its_width_open() {
+    let code = indoc! {r#"
+        out: Feed(_)
+        for t in []:
+            match t.0:
+                case `a(_):
+                    out << 0
+        sum(out)
+    "#};
+    check_compile_error(code, "is never fixed");
+}
+
 // ---------------------------------------------------------------------------
 // `empty_map()`
 // ---------------------------------------------------------------------------
