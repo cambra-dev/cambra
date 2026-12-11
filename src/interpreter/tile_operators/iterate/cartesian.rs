@@ -34,37 +34,46 @@ mod tests {
             ("b".into(), b),
         ]))))
     }
-    fn head(a: Extent, b: Extent) -> Box<dyn TileProducer> {
+    type SubscribedRange = (
+        Box<dyn TileProducer>,
+        Arc<crate::interpreter::SourceSubscriptions>,
+    );
+
+    fn head(a: Extent, b: Extent) -> SubscribedRange {
         subscribe_head(a, b, false)
     }
-    fn subscribe_head(a: Extent, b: Extent, direct_constructor: bool) -> Box<dyn TileProducer> {
+    fn subscribe_head(a: Extent, b: Extent, direct_constructor: bool) -> SubscribedRange {
         let extent = Extent::Record(HashMap::from([("a".into(), a), ("b".into(), b)]));
         let op: Arc<dyn TileOperator> = if direct_constructor {
             Arc::new(IterateExtent::new(extent))
         } else {
             IterateExtent::over(extent)
         };
-        op.clone().subscribe(
-            op.tiling().universal_guard(),
-            Box::new(|| {}),
-            &mut SubscribeContext::new(),
-        )
+        subscribe(op, Box::new(|| {}))
     }
-    fn deliver(head: &dyn TileProducer) -> Predicate {
-        let dispatcher = crate::interpreter::dispatcher::Dispatcher::new(vec![vec![]], 1);
+
+    fn subscribe(op: Arc<dyn TileOperator>, reader: Box<dyn Consumer>) -> SubscribedRange {
+        let guard = op.tiling().universal_guard();
+        SubscribeContext::new().capture_subscriptions(|cx| op.subscribe(guard, reader, cx))
+    }
+    fn deliver(
+        head: &dyn TileProducer,
+        subscriptions: &crate::interpreter::SourceSubscriptions,
+    ) -> Predicate {
         crate::interpreter::dispatcher::Landing::range_deliveries(
-            &dispatcher,
-            crate::interpreter::dispatcher::PipelineId(0),
             head.base().downstream.as_ref().unwrap(),
             |landing| {
-                for input in head.source_subscriptions() {
+                for input in subscriptions.inputs(head.base().downstream.as_ref().unwrap()) {
                     input.deliver(&mut None, landing);
                 }
             },
         )
     }
-    fn rows(head: &mut dyn TileProducer) -> usize {
-        deliver(head);
+    fn rows(
+        head: &mut dyn TileProducer,
+        subscriptions: &crate::interpreter::SourceSubscriptions,
+    ) -> usize {
+        deliver(head, subscriptions);
         let mut tile = head.read_in_pipeline(head.tiling().universal_guard());
         tile.compact();
         let Tile::DataFunction { domain, .. } = tile else {
@@ -78,11 +87,11 @@ mod tests {
         let (a, b) = (source("a"), source("b"));
         add(&a, &[0], prefix(0));
         add(&b, &[0], prefix(0));
-        let mut p = head(
+        let (mut p, subscriptions) = head(
             Extent::DataSourceDomain(a.runtime()),
             Extent::DataSourceDomain(b.runtime()),
         );
-        assert_eq!(rows(&mut *p), 1);
+        assert_eq!(rows(&mut *p, &subscriptions), 1);
         p.release(product(prefix(0), prefix(0)));
         assert!(
             a.read()
@@ -98,7 +107,7 @@ mod tests {
         );
         add(&a, &[1], prefix(1));
         add(&b, &[1], prefix(1));
-        assert_eq!(rows(&mut *p), 3);
+        assert_eq!(rows(&mut *p, &subscriptions), 3);
         p.release(p.tiling().universal_guard());
         assert!(
             a.read()
@@ -118,8 +127,9 @@ mod tests {
     fn a_released_slice_reclaims_only_its_dimension() {
         let a = source("a");
         add(&a, &[0], prefix(0));
-        let mut p = head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(2));
-        assert_eq!(rows(&mut *p), 2);
+        let (mut p, subscriptions) =
+            head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(2));
+        assert_eq!(rows(&mut *p, &subscriptions), 2);
         p.release(product(prefix(0), Predicate::True));
         assert!(
             a.read()
@@ -128,7 +138,7 @@ mod tests {
                 .contains(&Value::UInt(0))
         );
         add(&a, &[1], prefix(1));
-        assert_eq!(rows(&mut *p), 2);
+        assert_eq!(rows(&mut *p, &subscriptions), 2);
     }
 
     #[test]
@@ -136,11 +146,11 @@ mod tests {
         let (a, b) = (source("a"), source("b"));
         add(&a, &[0, 1], prefix(1));
         add(&b, &[0, 1], prefix(1));
-        let mut p = head(
+        let (mut p, subscriptions) = head(
             Extent::DataSourceDomain(a.runtime()),
             Extent::DataSourceDomain(b.runtime()),
         );
-        assert_eq!(rows(&mut *p), 4);
+        assert_eq!(rows(&mut *p, &subscriptions), 4);
         p.release(product(prefix(0), prefix(0)));
         assert!(b.read().unwrap().get_released_predicate().is_false());
         p.release(product(Predicate::True.minus(&prefix(0)), prefix(0)));
@@ -158,11 +168,11 @@ mod tests {
         let (a, b) = (source("a"), source("b"));
         add(&a, &[0], prefix(0));
         add(&b, &[0, 1], prefix(1));
-        let mut p = head(
+        let (mut p, subscriptions) = head(
             Extent::DataSourceDomain(a.runtime()),
             Extent::DataSourceDomain(b.runtime()),
         );
-        assert_eq!(rows(&mut *p), 2);
+        assert_eq!(rows(&mut *p, &subscriptions), 2);
         p.release(product(Predicate::True, prefix(0)));
         assert!(
             b.read()
@@ -172,7 +182,7 @@ mod tests {
         );
         assert!(a.read().unwrap().get_released_predicate().is_false());
         add(&a, &[1], prefix(1));
-        assert_eq!(rows(&mut *p), 2);
+        assert_eq!(rows(&mut *p, &subscriptions), 2);
     }
 
     #[rstest::rstest]
@@ -181,12 +191,12 @@ mod tests {
     ) {
         let a = source("a");
         add(&a, &[0, 1], prefix(1));
-        let mut p = subscribe_head(
+        let (mut p, subscriptions) = subscribe_head(
             Extent::DataSourceDomain(a.runtime()),
             Extent::DataSourceDomain(a.runtime()),
             direct_constructor,
         );
-        assert_eq!(rows(&mut *p), 4);
+        assert_eq!(rows(&mut *p, &subscriptions), 4);
         p.release(product(prefix(0), Predicate::True));
         assert!(
             !a.read()
@@ -195,7 +205,7 @@ mod tests {
                 .contains(&Value::UInt(0))
         );
         add(&a, &[2], prefix(2));
-        assert_eq!(rows(&mut *p), 6);
+        assert_eq!(rows(&mut *p, &subscriptions), 6);
     }
 
     #[test]
@@ -203,11 +213,11 @@ mod tests {
         let (a, b) = (source("a"), source("b"));
         add(&a, &[0, 2], prefix(2));
         add(&b, &[0], prefix(0));
-        let mut p = head(
+        let (mut p, subscriptions) = head(
             Extent::DataSourceDomain(a.runtime()),
             Extent::DataSourceDomain(b.runtime()),
         );
-        assert_eq!(rows(&mut *p), 2);
+        assert_eq!(rows(&mut *p, &subscriptions), 2);
         let held = p.read_in_pipeline(p.tiling().universal_guard()).to_guard();
         let pair = |x, y| {
             Value::Record(HashMap::from([
@@ -225,14 +235,14 @@ mod tests {
         let (x, b) = (source("x"), source("b"));
         add(&x, &[1], prefix(1));
         add(&b, &[10], prefix(10));
-        let p = head(
+        let (p, subscriptions) = head(
             Extent::Record(HashMap::from([(
                 "x".into(),
                 Extent::DataSourceDomain(x.runtime()),
             )])),
             Extent::DataSourceDomain(b.runtime()),
         );
-        let decided = deliver(&*p);
+        let decided = deliver(&*p, &subscriptions);
         let pair = |x| {
             Value::Record(HashMap::from([
                 (
@@ -265,8 +275,8 @@ mod tests {
         } else {
             Extent::uint_range(0)
         };
-        let p = head(empty, Extent::DataSourceDomain(b.runtime()));
-        assert!(deliver(&*p).is_true());
+        let (p, subscriptions) = head(empty, Extent::DataSourceDomain(b.runtime()));
+        assert!(deliver(&*p, &subscriptions).is_true());
         assert!(
             p.get(p.tiling().universal_guard())
                 .to_guard()
@@ -282,14 +292,10 @@ mod tests {
             ("b".into(), Extent::DataSourceDomain(b.runtime())),
             ("c".into(), Extent::DataSourceDomain(c.runtime())),
         ])));
-        let p = op.clone().subscribe(
-            op.tiling().universal_guard(),
-            Box::new(|| {}),
-            &mut SubscribeContext::new(),
-        );
-        assert!(deliver(&*p).is_false());
+        let (p, subscriptions) = subscribe(op, Box::new(|| {}));
+        assert!(deliver(&*p, &subscriptions).is_false());
         add(&b, &[], Predicate::True);
-        assert!(deliver(&*p).is_true());
+        assert!(deliver(&*p, &subscriptions).is_true());
     }
 
     #[rstest::rstest]
@@ -316,8 +322,9 @@ mod tests {
 
         let a = source("a");
         add(&a, &[0, 1], prefix(1));
-        let mut p = head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(4));
-        deliver(&*p);
+        let (mut p, subscriptions) =
+            head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(4));
+        deliver(&*p, &subscriptions);
         let batch = |b| {
             Predicate::from_column_value(&Tile::record(HashMap::from([
                 ("a".into(), Tile::from_uints(vec![0, 1])),
@@ -354,8 +361,9 @@ mod tests {
     fn overlapping_product_regions_offer_each_requested_pair_once() {
         let a = source("a");
         add(&a, &[0, 1, 2], prefix(2));
-        let mut p = head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(3));
-        assert_eq!(rows(&mut *p), 9);
+        let (mut p, subscriptions) =
+            head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(3));
+        assert_eq!(rows(&mut *p, &subscriptions), 9);
         let guard = product(prefix(1), prefix(0)).union(&product(prefix(0), prefix(1)));
         let mut tile = p.read_in_pipeline(guard.clone());
         tile.compact();
@@ -367,7 +375,7 @@ mod tests {
             assert!(guard.covers_path(&[domain.index_at(row)]));
         }
         p.release(guard);
-        assert_eq!(rows(&mut *p), 6);
+        assert_eq!(rows(&mut *p, &subscriptions), 6);
     }
 
     #[test]
@@ -381,12 +389,8 @@ mod tests {
             ("b".into(), Extent::DataSourceDomain(b.runtime())),
             ("c".into(), Extent::DataSourceDomain(c.runtime())),
         ])));
-        let mut p = op.clone().subscribe(
-            op.tiling().universal_guard(),
-            Box::new(|| {}),
-            &mut SubscribeContext::new(),
-        );
-        assert_eq!(rows(&mut *p), 8);
+        let (mut p, subscriptions) = subscribe(op, Box::new(|| {}));
+        assert_eq!(rows(&mut *p, &subscriptions), 8);
         p.release(TileGuard::Function(FunctionGuard::Domain(
             Predicate::record(HashMap::from([
                 ("a".into(), prefix(0)),
@@ -413,7 +417,7 @@ mod tests {
                 .is_false()
         );
         add(&a, &[2], prefix(2));
-        assert_eq!(rows(&mut *p), 8);
+        assert_eq!(rows(&mut *p, &subscriptions), 8);
     }
 
     #[rstest::rstest]
@@ -430,7 +434,7 @@ mod tests {
         ]));
         let op = IterateExtent::over(extent);
         let all = op.tiling().universal_guard();
-        let p = op.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        let (p, subscriptions) = subscribe(op, Box::new(|| {}));
         if empty_static {
             add(&late, &[0], prefix(0));
         }
@@ -452,7 +456,7 @@ mod tests {
         // Every outer factor is a single dimension, so an empty last factor cannot
         // cause the two 100-key prefixes to be paired before we discover it.
         assert_eq!(check_factors(&*p), 3);
-        deliver(&*p);
+        deliver(&*p, &subscriptions);
         assert!(p.get(all).row_paths_at(1).is_empty());
         if empty_static {
             p.visit_input_producers(&mut |_, input| {
@@ -481,13 +485,18 @@ mod tests {
         ])));
         let all = op.tiling().universal_guard();
         let (reader, log) = test_helpers::RegionLog::new();
-        let mut p = op.subscribe(all.clone(), Box::new(reader), &mut SubscribeContext::new());
+        let (mut p, subscriptions) = subscribe(op, Box::new(reader));
         let dispatcher = crate::interpreter::dispatcher::Dispatcher::new(vec![vec![]], 1);
         let mut landing = crate::interpreter::dispatcher::Landing::push(
             &dispatcher,
             crate::interpreter::dispatcher::PipelineId(0),
         );
-        let mut seen = vec![None; p.source_subscriptions().len()];
+        let mut seen = vec![
+            None;
+            subscriptions
+                .inputs(p.base().downstream.as_ref().unwrap())
+                .len()
+        ];
         for key in [0, 1] {
             if key == 1 {
                 add(&c, &[1], prefix(1));
@@ -498,7 +507,11 @@ mod tests {
                     );
                 }
             }
-            for (input, delivered) in p.source_subscriptions().iter().zip(&mut seen) {
+            for (input, delivered) in subscriptions
+                .inputs(p.base().downstream.as_ref().unwrap())
+                .iter()
+                .zip(&mut seen)
+            {
                 input.deliver(delivered, &mut landing);
             }
             let tile = p.read_in_pipeline(all.clone());
@@ -532,8 +545,8 @@ mod tests {
             ("x".into(), Extent::DataSourceDomain(a.runtime())),
             ("y".into(), Extent::uint_range(2)),
         ]));
-        let mut p = head(nested, Extent::uint_range(2));
-        assert_eq!(rows(&mut *p), 8);
+        let (mut p, subscriptions) = head(nested, Extent::uint_range(2));
+        assert_eq!(rows(&mut *p, &subscriptions), 8);
         p.release(product(
             Predicate::record(HashMap::from([
                 ("x".into(), prefix(0)),
@@ -548,7 +561,7 @@ mod tests {
                 .contains(&Value::UInt(0))
         );
         add(&a, &[2], prefix(2));
-        assert_eq!(rows(&mut *p), 8);
+        assert_eq!(rows(&mut *p, &subscriptions), 8);
         p.release(p.tiling().universal_guard());
         assert!(
             a.read()
@@ -571,8 +584,8 @@ mod tests {
         } else {
             Extent::uint_range(2)
         };
-        let mut p = head(Extent::DataSourceDomain(a.runtime()), partner);
-        assert_eq!(rows(&mut *p), 2);
+        let (mut p, subscriptions) = head(Extent::DataSourceDomain(a.runtime()), partner);
+        assert_eq!(rows(&mut *p, &subscriptions), 2);
         let before = p.get(p.tiling().universal_guard());
         assert!(!before.to_guard().is_universal());
         if live_partner {
@@ -581,7 +594,7 @@ mod tests {
         a.write()
             .unwrap_or_else(PoisonError::into_inner)
             .set_yield_predicate(prefix(0));
-        deliver(&*p);
+        deliver(&*p, &subscriptions);
         let tile = p.read_in_pipeline(p.tiling().universal_guard());
         let Tile::DataFunction {
             domain_predicate,
@@ -603,7 +616,7 @@ mod tests {
         let (a, b) = (source("a"), source("b"));
         add(&a, &[0], prefix(0));
         add(&b, &[0], prefix(0));
-        let mut p = head(
+        let (mut p, subscriptions) = head(
             Extent::DataSourceDomain(a.runtime()),
             Extent::DataSourceDomain(b.runtime()),
         );
@@ -611,10 +624,10 @@ mod tests {
         p.visit_input_producers(&mut |_, input| inputs.push(input.name()));
         assert_eq!(inputs.len(), 1);
         assert!(inputs[0].starts_with("Product#"));
-        assert_eq!(rows(&mut *p), 1);
+        assert_eq!(rows(&mut *p, &subscriptions), 1);
         add(&a, &[1], prefix(1));
-        assert_eq!(rows(&mut *p), 2);
-        assert_eq!(rows(&mut *p), 2);
+        assert_eq!(rows(&mut *p, &subscriptions), 2);
+        assert_eq!(rows(&mut *p, &subscriptions), 2);
     }
     #[rstest::rstest]
     fn source_delivery_ingests_domains_while_reads_and_probes_only_observe(
@@ -623,7 +636,7 @@ mod tests {
         let (a, b) = (source("a"), source("b"));
         add(&a, &[0], prefix(0));
         add(&b, &[0], prefix(0));
-        let mut p = subscribe_head(
+        let (mut p, subscriptions) = subscribe_head(
             Extent::DataSourceDomain(a.runtime()),
             Extent::DataSourceDomain(b.runtime()),
             direct_constructor,
@@ -633,7 +646,7 @@ mod tests {
             crate::interpreter::dispatcher::PipelineId(0),
         );
         consumer.notify(&Projection::Everything, &mut probe);
-        for input in p.source_subscriptions() {
+        for input in subscriptions.inputs(p.base().downstream.as_ref().unwrap()) {
             input.deliver(&mut None, &mut probe);
         }
         let before = p.read_in_pipeline(p.tiling().universal_guard());
@@ -645,7 +658,7 @@ mod tests {
             0,
             "planning probes and reads do not ingest source data"
         );
-        assert_eq!(rows(&mut *p), 1);
+        assert_eq!(rows(&mut *p, &subscriptions), 1);
         add(&a, &[1], prefix(1));
         let before_delivery = p.read_in_pipeline(p.tiling().universal_guard());
         let Tile::DataFunction { domain, .. } = before_delivery else {
@@ -656,6 +669,6 @@ mod tests {
             1,
             "a read observes only delivered source news"
         );
-        assert_eq!(rows(&mut *p), 2);
+        assert_eq!(rows(&mut *p, &subscriptions), 2);
     }
 }

@@ -144,9 +144,11 @@ impl TileOperator for Constant {
         } else {
             base
         };
+        if let Some(subscriptions) = &mut cx.subscriptions {
+            subscriptions.register_finite(consumer);
+        }
         Box::new(ConstantProducer {
             base,
-            subscription: SourceSubscription::Available(consumer, Projection::Everything),
             operator: self.clone(),
         })
     }
@@ -163,15 +165,10 @@ impl TileOperator for Constant {
 
 struct ConstantProducer {
     base: ProducerBase,
-    subscription: SourceSubscription,
     operator: Arc<Constant>,
 }
 
 impl TileProducer for ConstantProducer {
-    fn source_subscriptions(&self) -> &[SourceSubscription] {
-        std::slice::from_ref(&self.subscription)
-    }
-
     fn state_info(&self) -> ProducerStateInfo {
         ProducerStateInfo::holding(self.operator.tile.cell_count())
     }
@@ -1285,6 +1282,23 @@ mod nested_projection_tests {
 mod tests {
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::{ReleaseSpy, TestTileProducer};
+
+    #[test]
+    fn dropping_a_direct_constant_subscription_releases_its_consumer() {
+        let op = Arc::new(Constant::new(Value::Int(1), Extent::Base(BaseType::Int)));
+        let token = Arc::new(());
+        let observer = Arc::downgrade(&token);
+        let mut cx = SubscribeContext::new();
+        let producer = op.clone().subscribe(
+            op.tiling().universal_guard(),
+            Box::new(move || {
+                let _ = &token;
+            }),
+            &mut cx,
+        );
+        drop(producer);
+        assert!(observer.upgrade().is_none());
+    }
 
     /// A test operator that yields one fixed tile, so a `VariantProject`/union
     /// chain can be `subscribe`d and driven end-to-end.

@@ -238,7 +238,12 @@ impl Projection {
         }
         // Cells beneath keys, as a record whose collection field is complete through some rows:
         // the keys of the level above, each within the part of its values the cells name.
-        if level > 0 && matches!(node, TileGuard::Record(_) | TileGuard::Scalar(_)) {
+        if level > 0
+            && matches!(
+                node,
+                TileGuard::Record(_) | TileGuard::Union(_) | TileGuard::Scalar(_)
+            )
+        {
             return within_of_cells(node, CurryLevel::new(level - 1), |part| Self::of(part).ok())
                 .ok_or_else(|| format!("{guard:?} names cells this projection has no part for"));
         }
@@ -2918,6 +2923,24 @@ mod tests {
         assert_eq!(fields["id"], Tile::from_uints(vec![7, 9]));
         assert_eq!(fields["qty"], Tile::from_uints(vec![90]));
         assert!(absent["qty"].contains(0));
+    }
+
+    #[test]
+    fn a_projection_of_a_tagged_payload_under_keys_round_trips() {
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let ty = Tiling::data_function(
+            Extent::uint_range(4),
+            Tiling::Union(TagMap::from_positional(vec![int.clone(), int])),
+        );
+        let at = Projection::within(
+            CurryLevel::OUTERMOST,
+            Predicate::point(Value::UInt(1)),
+            Projection::of_arms(TagMap::from_positional(vec![
+                Projection::Nothing,
+                Projection::Everything,
+            ])),
+        );
+        assert_eq!(Projection::of(&at.guard(&ty)).unwrap(), at);
     }
 
     #[test]

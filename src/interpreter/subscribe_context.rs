@@ -1,11 +1,150 @@
 //! What a `TileOperator::subscribe` records about the producers it builds.
 
-use super::{Predicate, SourceRegistry, value_probe::ProbeSlot};
+use super::{
+    Extent, Predicate, Projection, SharedConsumer, SourceRegistry, value_probe::ProbeSlot,
+};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Capture one dimension's delivery and return the keys newly known to be absent in that dimension.
 pub(crate) trait RecordDimension: Send + Sync {
     fn capture(&self, path: &[smol_str::SmolStr], decided: Predicate) -> Predicate;
+}
+
+/// Deliveries registered by an output and the shared inputs it reads.
+#[derive(Default)]
+pub(crate) struct SourceSubscriptions {
+    finite: Vec<SharedConsumer>,
+    ranges: Vec<RegisteredRange>,
+    shared: Vec<Arc<Self>>,
+}
+
+pub(crate) struct SourceSubscription {
+    reader: SharedConsumer,
+    source: Option<Extent>,
+}
+
+impl SourceSubscription {
+    pub(crate) fn new(reader: SharedConsumer, extent: &Extent) -> Self {
+        Self {
+            reader,
+            source: extent.reads_a_source().then(|| extent.clone()),
+        }
+    }
+
+    pub(crate) fn deliver(
+        &self,
+        seen: &mut Option<Projection>,
+        landing: &mut super::dispatcher::Landing<'_>,
+    ) {
+        let available = self
+            .source
+            .as_ref()
+            .map_or(Projection::Everything, |extent| {
+                Projection::admitting(extent.complete_region())
+            });
+        if seen.as_ref() != Some(&available) {
+            landing.publish(&self.reader, &available, seen.as_ref());
+            *seen = Some(available);
+        }
+    }
+}
+
+struct RegisteredRange {
+    reader: SharedConsumer,
+    inputs: Vec<SourceSubscription>,
+}
+
+/// Each run starts with an opening delivery to every registered field.
+pub(crate) struct RangeDelivery<'a> {
+    range: &'a RegisteredRange,
+    seen: Vec<Option<Projection>>,
+    pub(crate) published: Predicate,
+}
+
+impl RangeDelivery<'_> {
+    pub(crate) fn sources(&self) -> impl Iterator<Item = &Extent> {
+        self.range
+            .inputs
+            .iter()
+            .filter_map(|input| input.source.as_ref())
+    }
+
+    pub(crate) fn poll(&mut self) {
+        let published =
+            super::dispatcher::Landing::range_deliveries(&self.range.reader, |landing| {
+                for (input, seen) in self.range.inputs.iter().zip(&mut self.seen) {
+                    input.deliver(seen, landing);
+                }
+            });
+        self.published = self.published.union(&published);
+    }
+}
+
+impl SourceSubscriptions {
+    pub(crate) fn include(&mut self, shared: &Arc<Self>) {
+        self.shared.push(shared.clone());
+    }
+
+    pub(crate) fn register_finite(&mut self, reader: SharedConsumer) {
+        self.finite.push(reader);
+    }
+
+    pub(crate) fn register_range(
+        &mut self,
+        reader: SharedConsumer,
+        inputs: Vec<SourceSubscription>,
+    ) {
+        self.ranges.push(RegisteredRange { reader, inputs });
+    }
+
+    /// A shared input can reach several selected outputs or several slots of a single output.
+    fn groups(&self) -> Vec<&Self> {
+        let mut groups = Vec::new();
+        let mut pending = vec![self];
+        let mut seen = HashSet::new();
+        while let Some(group) = pending.pop() {
+            if seen.insert(std::ptr::from_ref(group)) {
+                pending.extend(group.shared.iter().map(Arc::as_ref));
+                groups.push(group);
+            }
+        }
+        groups
+    }
+
+    pub(crate) fn finite(&self) -> impl Iterator<Item = (&SharedConsumer, &Projection)> {
+        self.groups()
+            .into_iter()
+            .flat_map(|group| &group.finite)
+            .map(|reader| (reader, &Projection::Everything))
+    }
+
+    pub(crate) fn deliveries(&self) -> HashMap<usize, RangeDelivery<'_>> {
+        self.groups()
+            .into_iter()
+            .flat_map(|group| &group.ranges)
+            .map(|range| {
+                (
+                    Arc::as_ptr(&range.reader) as *const () as usize,
+                    RangeDelivery {
+                        range,
+                        seen: vec![None; range.inputs.len()],
+                        published: Predicate::False,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inputs(&self, reader: &SharedConsumer) -> &[SourceSubscription] {
+        &self
+            .ranges
+            .iter()
+            .find(|range| Arc::ptr_eq(&range.reader, reader))
+            .expect("a directly subscribed test range")
+            .inputs
+    }
 }
 
 /// What a `subscribe` records about the producers it builds: the probe slot each takes, and the
@@ -14,6 +153,7 @@ pub(crate) trait RecordDimension: Send + Sync {
 #[derive(Default)]
 pub struct SubscribeContext {
     pub(crate) probes: ProbeSlot,
+    pub(crate) subscriptions: Option<SourceSubscriptions>,
     /// The source producers registered under each subscription still in progress, innermost last
     /// ([`begin_source_producers`](Self::begin_source_producers)).
     producer_frames: Vec<Vec<String>>,
@@ -24,6 +164,20 @@ pub struct SubscribeContext {
 }
 
 impl SubscribeContext {
+    pub(crate) fn capture_subscriptions<T>(
+        &mut self,
+        subscribe: impl FnOnce(&mut Self) -> T,
+    ) -> (T, Arc<SourceSubscriptions>) {
+        let outer = self.subscriptions.replace(SourceSubscriptions::default());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| subscribe(self)));
+        let captured =
+            std::mem::replace(&mut self.subscriptions, outer).expect("an open subscription frame");
+        match result {
+            Ok(value) => (value, Arc::new(captured)),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

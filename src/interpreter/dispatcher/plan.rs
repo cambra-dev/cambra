@@ -17,8 +17,9 @@ use super::*;
 use crate::ccl::context::CompiledProgram;
 use crate::interpreter::CurryLevel;
 use crate::interpreter::sinks::ProducerSlot;
+use crate::interpreter::subscribe_context::{RangeDelivery, SourceSubscriptions};
+use crate::interpreter::tile_operators::SinkOutput;
 use crate::interpreter::tile_operators::StoreCell;
-use crate::interpreter::tile_operators::{SinkOutput, SourceSubscription};
 use crate::interpreter::tiling::Tile;
 use crate::interpreter::{BaseType, DataSink, DataSourceDomainExtentImpl, Extent};
 
@@ -184,16 +185,19 @@ fn run_into(
 ) -> Result<Vec<Planned>, Refused> {
     // A `main` output's producer is the driver's to pull; the run takes it into a slot, as a
     // sink's sits in one, and hands it back after. A program has at most one.
+    let mut subscriptions = SourceSubscriptions::default();
     let mut taken = None;
     let mut targets: Vec<RunTarget> = Vec::new();
     for (at, output) in program.outputs.iter_mut().enumerate() {
         if let Some(consumer) = &output.sink_consumer {
+            subscriptions.include(&output.subscriptions);
             targets.push((
                 consumer.producer_slot().clone(),
                 consumer.sink(),
                 TargetEntry::Sink(consumer.clone()),
             ));
         } else if let Some(producer) = output.producer.take() {
+            subscriptions.include(&output.subscriptions);
             assert!(taken.is_none(), "a program has at most one `main` output");
             let placement = output
                 .main_entry
@@ -212,11 +216,17 @@ fn run_into(
         outputs: &mut program.outputs,
         taken: taken.clone(),
     };
-    let result =
-        run_targets(&targets, morsel_rows, workers, &mut Idle(on_idle)).map(|ended| match ended {
-            Ended::Done(planned) => planned,
-            Ended::Paused(_) => unreachable!("an observer that never breaks pauses no run"),
-        });
+    let result = run_targets(
+        &targets,
+        &subscriptions,
+        morsel_rows,
+        workers,
+        &mut Idle(on_idle),
+    )
+    .map(|ended| match ended {
+        Ended::Done(planned) => planned,
+        Ended::Paused(_) => unreachable!("an observer that never breaks pauses no run"),
+    });
     drop(returned);
     if let Some((at, slot)) = &taken {
         let producer = slot.write().unwrap_or_else(PoisonError::into_inner).take();
@@ -303,14 +313,18 @@ pub enum Ended {
 
 /// The roots of a run over one compiled program's outputs, which `program` keeps.
 #[derive(Default)]
-pub struct Targets(Vec<RunTarget>);
+pub struct Targets {
+    roots: Vec<RunTarget>,
+    subscriptions: SourceSubscriptions,
+}
 
 impl Targets {
     /// Every sink output of `program`.
     pub fn add_sinks(&mut self, program: &CompiledProgram) {
         for output in &program.outputs {
             if let Some(consumer) = &output.sink_consumer {
-                self.0.push((
+                self.subscriptions.include(&output.subscriptions);
+                self.roots.push((
                     consumer.producer_slot().clone(),
                     consumer.sink(),
                     TargetEntry::Sink(consumer.clone()),
@@ -331,11 +345,13 @@ impl Targets {
         slot: ProducerSlot,
         sink: Arc<dyn DataSink>,
     ) {
-        let placement = program
-            .main()
-            .and_then(|output| output.main_entry.clone())
-            .expect("a `main` output keeps the placement of the entry before its consumer");
-        self.0
+        let output = program.main().expect("a main output");
+        let placement = output
+            .main_entry
+            .clone()
+            .expect("the main output keeps its entry placement");
+        self.subscriptions.include(&output.subscriptions);
+        self.roots
             .push((slot, SinkOutput::new(sink), TargetEntry::Main(placement)));
     }
 
@@ -360,9 +376,15 @@ impl Targets {
         workers: usize,
         observer: &mut dyn RunObserver,
     ) -> Result<Ended, Refused> {
-        let ended = run_targets(&self.0, morsel_rows, workers, observer)?;
+        let ended = run_targets(
+            &self.roots,
+            &self.subscriptions,
+            morsel_rows,
+            workers,
+            observer,
+        )?;
         if let Ended::Done(_) = ended {
-            complete_sinks(&self.0);
+            complete_sinks(&self.roots);
         }
         Ok(ended)
     }
@@ -414,6 +436,7 @@ impl DataSink for Collected {
 /// the output's pipeline.
 fn run_targets(
     targets: &[RunTarget],
+    subscriptions: &SourceSubscriptions,
     morsel_rows: usize,
     workers: usize,
     observer: &mut dyn RunObserver,
@@ -575,7 +598,6 @@ fn run_targets(
         let input = input.expect("a reach calls the breaker it reaches");
         let mut starts: Vec<TileGuard> = Vec::new();
         let mut at_close: Vec<TileGuard> = Vec::new();
-        let mut constants: Vec<SharedConsumer> = Vec::new();
         let special = match members.located[pipeline] {
             Located::Store { .. } if inherits => Some(Notifies::Items { arms: None }),
             // A transaction store places the entry before its writer's source, so its items are a
@@ -622,16 +644,6 @@ fn run_targets(
                         )));
                     }
                 }
-                // An IterateExtent of the pipeline's own over a domain no source holds pushes its
-                // whole domain with the first poll ([`LivePipeline::poll`]).
-                for (leaf, _) in &members.leaves[pipeline] {
-                    if !planner
-                        .initial
-                        .contains_key(&(Arc::as_ptr(leaf) as *const () as usize))
-                    {
-                        constants.push(leaf.clone());
-                    }
-                }
                 // A pipeline notified of arrivals takes no package but theirs and its ranges', so
                 // a pipeline it reads whose pushes arrive as its own keys brings rows no arrival
                 // names.
@@ -646,14 +658,7 @@ fn run_targets(
                         .fold(input.empty_guard(), |region, arrival| {
                             region.union(&rows_named_in(&input, &arrival.guard))
                         });
-                    // What the arrivals, the pushes of the pipelines it reads and its constant
-                    // domains name.
-                    let mut named = constants
-                        .iter()
-                        .flat_map(|leaf| probe(leaf, PipelineId(pipeline), &everything, pipeline))
-                        .fold(arrived_region.clone(), |named, arrival| {
-                            named.union(&rows_named_in(&input, &arrival.guard))
-                        });
+                    let mut named = arrived_region.clone();
                     for &read in &members.reads[pipeline] {
                         let (pusher, _, _) = pushing_end(&mut reach, PipelineId(read));
                         named = probe(&pusher, PipelineId(read), &everything, pipeline)
@@ -684,7 +689,6 @@ fn run_targets(
         live.push(LivePipeline::new(
             PipelineId(pipeline),
             held,
-            constants,
             notifies,
             input,
             starts,
@@ -733,10 +737,17 @@ fn run_targets(
             execution.close_on_reads(&mut dispatcher, PipelineId(pipeline));
         }
     }
-    let initial = Landing::initial_arrivals(&dispatcher, planner.initial.values())
-        .into_iter()
-        // A finite source starts with its whole input when the dispatcher starts it.
-        .filter(|a| !dispatcher.is_source(a.pipeline) || planned[a.pipeline.0].live);
+    let initial = Landing::initial_arrivals(
+        &dispatcher,
+        planner
+            .initial
+            .values()
+            .map(|(reader, region)| (reader, region))
+            .chain(subscriptions.finite()),
+    )
+    .into_iter()
+    // A finite source starts with its whole input when the dispatcher starts it.
+    .filter(|a| !dispatcher.is_source(a.pipeline) || planned[a.pipeline.0].live);
     for (pipeline, guard) in startup_packages(&dispatcher, &start_regions, initial) {
         if !execution.offer_request(pipeline, &guard) {
             dispatcher.queue_for(pipeline, &guard);
@@ -773,6 +784,7 @@ fn run_targets(
                     &execution,
                     &workers,
                     &mut live,
+                    subscriptions,
                     observer,
                 ),
             })
@@ -1883,7 +1895,7 @@ pub(super) struct Members<'p> {
 /// configured for each group; attachment later remaps those groups into the shared dispatcher.
 #[derive(Default)]
 pub(super) struct Planner {
-    /// Finite input deliveries and retained reader statements to replay after placement.
+    /// Retained reader statements to replay after placement.
     initial: std::collections::BTreeMap<usize, (SharedConsumer, Projection)>,
     /// Per discovered pipeline, its dependencies before scoped graph projection.
     reads: Vec<Vec<usize>>,
@@ -1929,8 +1941,6 @@ impl Drop for Planner {
 /// What a chain holds beneath a producer, up to the nearest breakers.
 #[derive(Default)]
 struct Beneath {
-    /// Finite inputs with no intervening pipeline or live operand.
-    initial: Vec<(SharedConsumer, Projection)>,
     /// The pipelines of the nearest breakers, each once, and whether that breaker is the producer
     /// itself rather than beneath it.
     pipelines: Vec<(usize, bool)>,
@@ -1950,33 +1960,23 @@ pub(super) type RangeLeaf = (SharedConsumer, Vec<Projection>);
 /// A live iteration range: its consumer and the full extent whose complete region is announced.
 #[derive(Clone)]
 pub(super) struct LiveLeaf {
-    /// Physical inputs of this subscription and the region each has delivered in this run.
-    inputs: Vec<(SourceSubscription, Option<Projection>)>,
     notified: Predicate,
     pub(super) consumer: SharedConsumer,
     pub(super) extent: Extent,
 }
 
 impl LiveLeaf {
-    fn new(consumer: SharedConsumer, extent: Extent, inputs: &[SourceSubscription]) -> Self {
+    fn new(consumer: SharedConsumer, extent: Extent) -> Self {
         Self {
-            inputs: inputs.iter().cloned().map(|s| (s, None)).collect(),
-            notified: Predicate::False,
             consumer,
             extent,
+            notified: Predicate::False,
         }
     }
 
-    /// The range's new decisions in this batch. Retain the published region itself, so a
-    /// universal decision closes the range even when its delta has several pieces.
-    fn deliver(&mut self, dispatcher: &Dispatcher, holder: PipelineId) -> Predicate {
-        let published = Landing::range_deliveries(dispatcher, holder, &self.consumer, |landing| {
-            for (input, delivered) in &mut self.inputs {
-                input.deliver(delivered, landing);
-            }
-        });
+    fn receive(&mut self, published: &Predicate) -> Predicate {
         let fresh = published.minus(&self.notified);
-        self.notified = self.notified.union(&published);
+        self.notified = published.clone();
         fresh
     }
 
@@ -2020,16 +2020,6 @@ impl Planner {
     /// Refuse the program for `why`, where nothing refused it before.
     fn refuse(&mut self, why: String) {
         self.refused.get_or_insert(Refused(why));
-    }
-
-    /// A finite source takes its input through `start_source`. A dependent breaker with an
-    /// independent finite input receives that subscription's initial delivery after placement.
-    fn place_subscriptions(&mut self, below: &mut Beneath) {
-        if !below.pipelines.is_empty() {
-            for (reader, region) in below.initial.drain(..) {
-                self.replay(reader, region);
-            }
-        }
     }
 
     fn replay(&mut self, reader: SharedConsumer, region: Projection) {
@@ -2090,7 +2080,6 @@ impl Planner {
         producer.visit_chain_inputs(&mut |role, input| {
             inputs += 1;
             let under = self.pipelines_under(input, role, producer.shared_breaker());
-            below.initial.extend(under.initial);
             below.read_once(under.pipelines);
             below.leaves.extend(under.leaves);
             below.unprobed.extend(under.unprobed);
@@ -2121,30 +2110,13 @@ impl Planner {
             return Beneath::default();
         }
         let (leaf, live) = match (leaf, extent) {
-            (Some(consumer), Some(extent)) if !sources.is_empty() => (
-                None,
-                Some(LiveLeaf::new(
-                    consumer,
-                    extent,
-                    producer.source_subscriptions(),
-                )),
-            ),
+            (Some(consumer), Some(extent)) if !sources.is_empty() => {
+                (None, Some(LiveLeaf::new(consumer, extent)))
+            }
             (leaf, _) => (leaf, None),
         };
-        if live.is_none() {
-            for subscription in producer.source_subscriptions() {
-                if let SourceSubscription::Available(reader, region) = subscription {
-                    below.initial.push((reader.clone(), region.clone()));
-                }
-            }
-        }
         below.live.extend(live);
         let Some(_) = producer.as_breaking() else {
-            // A literal inside a changing expression is an operand. The expression's reads
-            // supply its positions; only an independent finite input supplies its own.
-            if !below.live.is_empty() || !below.pipelines.is_empty() {
-                below.initial.clear();
-            }
             below
                 .leaves
                 .extend(leaf.map(|consumer| (consumer, pushes_of(producer.tiling()))));
@@ -2217,7 +2189,6 @@ impl Planner {
             let mut below = Beneath::default();
             store.visit_chain_inputs(&mut |role, input| {
                 let found = self.pipelines_under(input, role, None);
-                below.initial.extend(found.initial);
                 below.read_once(found.pipelines);
                 below.leaves.extend(found.leaves);
                 below.live.extend(found.live);
@@ -2227,7 +2198,6 @@ impl Planner {
                     self.direct.push((dep, id));
                 }
             }
-            self.place_subscriptions(&mut below);
             self.reads[id] = below.pipelines.into_iter().map(|(dep, _)| dep).collect();
             self.leaves[id] = below.leaves;
             self.live[id] = below.live;
@@ -2413,9 +2383,8 @@ impl Planner {
         located: Located,
         name: String,
         within: Option<usize>,
-        mut below: Beneath,
+        below: Beneath,
     ) -> usize {
-        self.place_subscriptions(&mut below);
         let pipeline = self.located.len();
         // A source reads its input whole, so it consumes whatever keys a constant brings. A
         // reader of pushes takes only what the pushes and the ranges' probes name.
@@ -2868,13 +2837,9 @@ enum Notifies {
 /// keys it has been notified of.
 struct LivePipeline {
     pipeline: PipelineId,
-    /// Each range the pipeline polls, with the pipeline whose chain holds it and the keys it has
-    /// yielded so far. A scope that inherits the ranges of a pipeline it reads polls them, but
-    /// their keys are that pipeline's push.
+    /// Each range's published decisions reach this pipeline through the pipeline that holds
+    /// the range. Each reader tracks how much of that publication it has consumed.
     leaves: Vec<(PipelineId, LiveLeaf)>,
-    /// The consumers of the pipeline's own IterateExtents over domains no source holds, each of
-    /// which pushes its whole domain with the first poll, and none after.
-    constants: Vec<SharedConsumer>,
     notifies: Notifies,
     /// The pipeline's breaker's input, which a notification is a guard of.
     input: Tiling,
@@ -2892,7 +2857,6 @@ impl LivePipeline {
     fn new(
         pipeline: PipelineId,
         leaves: Vec<(PipelineId, LiveLeaf)>,
-        constants: Vec<SharedConsumer>,
         notifies: Notifies,
         input: Tiling,
         starts: Vec<TileGuard>,
@@ -2902,7 +2866,6 @@ impl LivePipeline {
             at_close,
             pipeline,
             leaves,
-            constants,
             notifies,
             input,
             starts,
@@ -2919,24 +2882,15 @@ impl LivePipeline {
         dispatcher: &Dispatcher,
         execution: &Execution,
         reach: &mut Reach<'_>,
+        deliveries: &HashMap<usize, RangeDelivery<'_>>,
     ) -> bool {
         if self.closed {
             return false;
         }
-        let mut changed = !self.starts.is_empty() || !self.constants.is_empty();
+        let mut changed = !self.starts.is_empty();
         let mut arrivals = self.input.empty_guard();
         for start in std::mem::take(&mut self.starts) {
             arrivals = arrivals.union(&start);
-        }
-        for constant in std::mem::take(&mut self.constants) {
-            for guard in push_region(
-                dispatcher,
-                &constant,
-                self.pipeline,
-                &Projection::Everything,
-            ) {
-                arrivals = arrivals.union(&guard.closed_over(&self.input));
-            }
         }
         let mut complete = true;
         // What the pipeline's own ranges newly yielded, one guard per morsel its source cut.
@@ -2946,7 +2900,11 @@ impl LivePipeline {
         let mut positions = Predicate::False;
         let mut fresh_sources: Vec<LiveSource> = Vec::new();
         for (index, (holder, leaf)) in self.leaves.iter_mut().enumerate() {
-            let fresh = leaf.deliver(dispatcher, *holder);
+            let published = &deliveries
+                .get(&(Arc::as_ptr(&leaf.consumer) as *const () as usize))
+                .expect("every planned live range has a subscription from a selected output")
+                .published;
+            let fresh = leaf.receive(published);
             complete &= leaf.notified.is_true();
             if fresh.is_false() {
                 continue;
@@ -3031,7 +2989,7 @@ impl LivePipeline {
             }
         }
         // Each poll announces what its ranges newly yielded, morsel by morsel, and the first poll
-        // also what its constants and starts bring.
+        // also what its start regions bring.
         if !arrivals.is_empty() {
             notify_unreleased(dispatcher, execution, reach, self.pipeline, &arrivals);
         }
@@ -3106,6 +3064,7 @@ fn drive_live(
     execution: &Execution,
     workers: &WorkerPool,
     live: &mut [LivePipeline],
+    subscriptions: &SourceSubscriptions,
     observer: &mut dyn RunObserver,
 ) -> bool {
     for (pipeline, info) in dispatcher.infos.iter().take(execution.roots).enumerate() {
@@ -3118,16 +3077,13 @@ fn drive_live(
             execution.start_whole(dispatcher, PipelineId(pipeline), &input, &released);
         }
     }
+    let mut deliveries = subscriptions.deliveries();
+    let mut sources = Vec::new();
+    for extent in deliveries.values().flat_map(RangeDelivery::sources) {
+        note_sources(extent, &mut sources);
+    }
     let mut starting = true;
     loop {
-        let mut sources: Vec<LiveSource> = Vec::new();
-        for (_, leaf) in live.iter().flat_map(|at| &at.leaves) {
-            leaf.extent.for_each_source(&mut |source| {
-                if !sources.iter().any(|seen| Arc::ptr_eq(seen, source)) {
-                    sources.push(source.clone());
-                }
-            });
-        }
         for source in &sources {
             source
                 .write()
@@ -3135,9 +3091,12 @@ fn drive_live(
                 .check_for_new_data();
         }
         observer.polled();
+        for delivery in deliveries.values_mut() {
+            delivery.poll();
+        }
         let mut changed = false;
         for at in live.iter_mut() {
-            if at.poll(dispatcher, execution, reach) {
+            if at.poll(dispatcher, execution, reach, &deliveries) {
                 changed = true;
                 workers.wake_scopes(at.pipeline);
             }
@@ -3190,18 +3149,16 @@ mod tests {
             ("b".into(), Extent::DataSourceDomain(b.runtime())),
         ]));
         let op = IterateExtent::over(extent.clone());
-        let p = op.clone().subscribe(
-            op.tiling().universal_guard(),
-            Box::new(|| {}),
-            &mut SubscribeContext::new(),
-        );
-        let mut range = LiveLeaf::new(
-            p.base().downstream.clone().unwrap(),
-            extent,
-            p.source_subscriptions(),
-        );
+        let (p, subscriptions) = SubscribeContext::new().capture_subscriptions(|cx| {
+            op.clone()
+                .subscribe(op.tiling().universal_guard(), Box::new(|| {}), cx)
+        });
+        let reader = p.base().downstream.clone().unwrap();
+        let id = Arc::as_ptr(&reader) as *const () as usize;
+        let mut range = LiveLeaf::new(reader, extent);
         let mut replay = range.clone();
-        let dispatcher = Dispatcher::new(vec![vec![]], 1);
+        let mut deliveries = subscriptions.deliveries();
+        let delivery = deliveries.get_mut(&id).unwrap();
         for (source, keys) in [(&x, &[1][..]), (&b, &[0, 1][..])] {
             let mut source = source.write().unwrap();
             source.add_data(
@@ -3212,15 +3169,55 @@ mod tests {
             );
             source.set_yield_predicate(Predicate::at_or_below(Value::UInt(1)));
         }
-        let first = range.deliver(&dispatcher, PipelineId(0));
+        delivery.poll();
+        let first = range.receive(&delivery.published);
         assert!(!first.is_false() && !first.is_true());
         for source in [x, b] {
             source.write().unwrap().set_yield_predicate(Predicate::True);
         }
-        assert!(!range.deliver(&dispatcher, PipelineId(0)).is_false());
+        delivery.poll();
+        assert!(!range.receive(&delivery.published).is_false());
         assert!(range.notified.is_true());
-        assert!(range.deliver(&dispatcher, PipelineId(0)).is_false());
-        assert!(replay.deliver(&dispatcher, PipelineId(0)).is_true());
+        assert!(range.receive(&delivery.published).is_false());
+        assert!(replay.receive(&delivery.published).is_true());
+    }
+
+    #[test]
+    fn either_fanout_slot_supplies_the_shared_range_subscription() {
+        use crate::interpreter::{
+            SubscribeContext, TestDataSource,
+            tile_operators::{FanOut, IterateExtent},
+        };
+        let source = TestDataSource::new(
+            "x",
+            crate::ccl::Type::Base(BaseType::Int),
+            Extent::Base(BaseType::Int),
+        );
+        let fan = FanOut::new(IterateExtent::over(Extent::DataSourceDomain(
+            source.runtime(),
+        )));
+        let mut cx = SubscribeContext::new();
+        let mut slot = || {
+            cx.capture_subscriptions(|cx| {
+                let op = fan.slot();
+                let guard = op.tiling().universal_guard();
+                op.subscribe(guard, Box::new(|| {}), cx)
+            })
+        };
+        let (_first, first) = slot();
+        let (_second, second) = slot();
+        let mut both = SourceSubscriptions::default();
+        both.include(&first);
+        both.include(&second);
+
+        source.write().unwrap().set_yield_predicate(Predicate::True);
+        for selected in [&*first, &*second, &both] {
+            let mut deliveries = selected.deliveries();
+            assert_eq!(deliveries.len(), 1);
+            let range = deliveries.values_mut().next().unwrap();
+            range.poll();
+            assert!(range.published.is_true());
+        }
     }
 
     #[rstest::rstest]
@@ -3271,7 +3268,8 @@ mod tests {
         let sum = Arc::new(MapResult::new_at(fan.slot(), add, CurryLevel::new(1)));
         let (entry, placement) = Entry::unplaced(sum.tiling().clone());
         let guard = sum.tiling().universal_guard();
-        let producer = sum.subscribe(guard, Box::new(entry), &mut cx);
+        let (producer, reopened) =
+            cx.capture_subscriptions(|cx| sum.subscribe(guard, Box::new(entry), cx));
         fan.settle_handover();
 
         let sink = Arc::new(Collected::default());
@@ -3281,7 +3279,7 @@ mod tests {
             TargetEntry::Main(placement),
         );
         assert!(matches!(
-            run_targets(&[target], 65536, workers, &mut Idle(&mut || {})).unwrap(),
+            run_targets(&[target], &reopened, 65536, workers, &mut Idle(&mut || {})).unwrap(),
             Ended::Done(_)
         ));
         let Tile::DataFunction {
@@ -3442,7 +3440,6 @@ mod tests {
         let mut live = [LivePipeline::new(
             source,
             vec![],
-            vec![],
             Notifies::Arrivals,
             tiling,
             vec![],
@@ -3463,6 +3460,7 @@ mod tests {
                 &execution,
                 &workers,
                 &mut live,
+                &SourceSubscriptions::default(),
                 &mut Idle(&mut || panic!("an exhausted source finishes on its first poll"))
             )));
             WorkerPool::join(handles);

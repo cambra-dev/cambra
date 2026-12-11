@@ -1337,6 +1337,7 @@ impl Default for GlobalContext {
 /// externally-managed [`DataSink`](crate::interpreter::DataSink)s such as
 /// an HTTP route's response Feed.
 pub struct CompiledOutput {
+    pub(crate) subscriptions: Arc<crate::interpreter::SourceSubscriptions>,
     /// Output name.  `"main"` for the program's primary output; otherwise the
     /// name of a registered sink binding.
     pub name: String,
@@ -3915,9 +3916,9 @@ fn compile_version(
                 .expect("multiple `main` outputs in the program's trailing record");
             let (entry, placement) =
                 crate::interpreter::dispatcher::Entry::unplaced(op.tiling().clone());
-            let producer =
-                op.clone()
-                    .subscribe(universal, Box::new(entry), ctx.subscribe_context());
+            let (producer, subscriptions) = ctx
+                .subscribe_context()
+                .capture_subscriptions(|cx| op.clone().subscribe(universal, Box::new(entry), cx));
             debug!(
                 "Main producer:\n{}",
                 pretty_tile_producer_with(
@@ -3929,6 +3930,7 @@ fn compile_version(
                 )
             );
             outputs.push(CompiledOutput {
+                subscriptions,
                 name,
                 op,
                 producer: Some(producer),
@@ -3948,11 +3950,11 @@ fn compile_version(
             // strong owner, and dropping the program stops the sink
             // (`src/ccl/design/program-evolution.md`, "A subscription lasts as long as its
             // producer").
-            let sink_producer = op.clone().subscribe(
-                universal,
-                Box::new(Arc::downgrade(&consumer_rc)),
-                ctx.subscribe_context(),
-            );
+            let (sink_producer, subscriptions) =
+                ctx.subscribe_context().capture_subscriptions(|cx| {
+                    op.clone()
+                        .subscribe(universal, Box::new(Arc::downgrade(&consumer_rc)), cx)
+                });
             debug!(
                 "Sink producer for {name}:\n{}",
                 pretty_tile_producer_with(
@@ -3967,6 +3969,7 @@ fn compile_version(
                 .write()
                 .unwrap_or_else(PoisonError::into_inner) = Some(sink_producer);
             outputs.push(CompiledOutput {
+                subscriptions,
                 name,
                 op,
                 producer: None,

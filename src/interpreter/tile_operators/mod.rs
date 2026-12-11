@@ -1004,35 +1004,6 @@ pub(crate) struct RecordedAnswer {
     pub(crate) tile: Tile,
 }
 
-/// A source and the subscriber to which it delivers its decisions. A finite input delivers
-/// everything when its subscription opens.
-#[derive(Clone)]
-pub enum SourceSubscription {
-    /// A statement already decided when this input was subscribed.
-    Available(SharedConsumer, Projection),
-    /// A source supplies new statements as its extent advances.
-    Live(SharedConsumer, Extent),
-}
-
-impl SourceSubscription {
-    /// Deliver the opening statement, then each new decision. An open source can hold keys
-    /// before it has decided a region. Its first delivery lets its reader capture those keys.
-    pub(crate) fn deliver(
-        &self,
-        seen: &mut Option<Projection>,
-        landing: &mut crate::interpreter::dispatcher::Landing<'_>,
-    ) {
-        let (reader, available) = match self {
-            Self::Available(reader, region) => (reader, region.clone()),
-            Self::Live(reader, extent) => (reader, Projection::admitting(extent.complete_region())),
-        };
-        if seen.as_ref() != Some(&available) {
-            landing.publish(reader, &available, seen.as_ref());
-            *seen = Some(available);
-        }
-    }
-}
-
 /// Identity, output shape, release state and notification/probe handles for a producer.
 pub struct ProducerBase {
     /// Instance-unique ID, allocated by [`TileProducer::alloc_id`].
@@ -2581,11 +2552,6 @@ pub trait TileProducer: Send + Sync {
     /// edge and waits for access to an ordinary input.
     fn visit_chain_inputs(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         self.visit_input_producers(visit);
-    }
-
-    /// The source registrations this producer owns, in delivery order.
-    fn source_subscriptions(&self) -> &[SourceSubscription] {
-        &[]
     }
 
     /// The data sources this producer reads its keys from, where it is a range over a source's

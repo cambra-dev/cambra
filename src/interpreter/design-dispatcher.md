@@ -627,13 +627,12 @@ therefore needs no copy of the regions the store has already released.
 
 A live run replays retained output before starting workers and polling sources.
 The run offers one initial readiness check for each scope group after starting its
-sources. Constants and direct extent iterators each own one source registration. The outermost
-live record range owns the field registrations for the whole record, including nested fields.
-The planner discovers these registrations through the producer.
-An independent finite input delivers its current decision after placement. A live input delivers
-each new part of its decided region through the same consumer interface. A constant seed can open an
-induction store before the source yields its first position. A live seed delivers its value when
-it becomes available.
+sources. Constants and extent iterators register their consumers during subscription. Each output
+keeps the registrations of its input chain, including shared fan-outs. After placement, a finite
+input delivers its current decision. A constant seed can therefore open an induction store before
+the loop source yields its first position. A live record range registers a consumer for each field.
+On each poll, those consumers combine the field decisions before the dispatcher cuts the resulting
+record keys into morsels.
 
 The plan records which groups depend on each pipeline, including transitive reads, follows,
 nested bodies and writers sharing a store. Completing a package or finish, or a live source

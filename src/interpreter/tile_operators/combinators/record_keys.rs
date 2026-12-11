@@ -1,7 +1,7 @@
 //! Uncurry the dimensions of an identity collection into one named record key.
 
 use super::*;
-use crate::interpreter::subscribe_context::RecordDimension;
+use crate::interpreter::subscribe_context::{RecordDimension, SourceSubscription};
 use crate::interpreter::tiling::RecordPredicate;
 use smol_str::SmolStr;
 
@@ -33,7 +33,6 @@ impl Uncurry {
             self.clone(),
             cx,
         );
-        let mut subscriptions = Vec::new();
         let (input, delivered) = if extent.reads_a_source() {
             // The dispatcher polls a record as one range, so a round sees all of its dimensions
             // as of the same delivery. Products subscribe their outer input before their inner.
@@ -64,8 +63,10 @@ impl Uncurry {
             let reader = shared_consumer(consumer);
             if let Some(parent) = &mut cx.record_dimensions {
                 parent.push(field.clone());
-            } else {
-                field.subscribe_fields(&field.extent, &mut Vec::new(), &reader, &mut subscriptions);
+            } else if let Some(subscriptions) = &mut cx.subscriptions {
+                let mut inputs = Vec::new();
+                field.subscribe_fields(&field.extent, &mut Vec::new(), &reader, &mut inputs);
+                subscriptions.register_range(reader.clone(), inputs);
             }
             base = base.leaf(reader);
             (input, Some(field))
@@ -84,7 +85,6 @@ impl Uncurry {
         };
         Box::new(RecordKeysProducer {
             base,
-            subscriptions,
             input,
             fields,
             delivered,
@@ -267,11 +267,7 @@ impl RecordDelivery {
                 path: path.clone(),
                 reader: downstream.clone(),
             });
-            subscriptions.push(if extent.reads_a_source() {
-                SourceSubscription::Live(input, extent.clone())
-            } else {
-                SourceSubscription::Available(input, Projection::Everything)
-            });
+            subscriptions.push(SourceSubscription::new(input, extent));
         }
     }
 
@@ -366,7 +362,6 @@ fn axis_slice(keys: &Predicate, axis: &[SmolStr], fields: &HashMap<SmolStr, Exte
 
 struct RecordKeysProducer {
     base: ProducerBase,
-    subscriptions: Vec<SourceSubscription>,
     input: Box<dyn TileProducer>,
     fields: Arc<[Vec<SmolStr>]>,
     delivered: Option<Arc<RecordDelivery>>,
@@ -431,10 +426,6 @@ impl RecordKeysProducer {
 }
 
 impl TileProducer for RecordKeysProducer {
-    fn source_subscriptions(&self) -> &[SourceSubscription] {
-        &self.subscriptions
-    }
-
     impl_producer_base!();
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {

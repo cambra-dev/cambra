@@ -176,6 +176,21 @@ impl TileOperator for IterateExtent {
         }
         let leaf = shared_consumer(consumer);
         let live = self.extent.reads_a_source();
+        if cx.record_dimensions.is_none()
+            && let Some(subscriptions) = &mut cx.subscriptions
+        {
+            if live {
+                subscriptions.register_range(
+                    leaf.clone(),
+                    vec![crate::interpreter::SourceSubscription::new(
+                        leaf.clone(),
+                        &self.extent,
+                    )],
+                );
+            } else {
+                subscriptions.register_finite(leaf.clone());
+            }
+        }
         let mut producer = Box::new(IterateExtentProducer {
             base: ProducerBase::new(
                 IterateExtentProducer::alloc_id(),
@@ -184,11 +199,6 @@ impl TileOperator for IterateExtent {
                 cx,
             )
             .leaf(leaf.clone()),
-            subscription: if live {
-                SourceSubscription::Live(leaf, self.extent.clone())
-            } else {
-                SourceSubscription::Available(leaf, Projection::Everything)
-            },
             _retirements: Vec::new(),
             extent: RwLock::new(self.extent.clone()),
             delivered: None,
@@ -232,7 +242,6 @@ impl TileOperator for IterateExtent {
 /// Producer for [`IterateExtent`]: emits an identity function tile.
 struct IterateExtentProducer {
     base: ProducerBase,
-    subscription: SourceSubscription,
     // shared-state-ok: this producer alone narrows its remaining extent on release.
     extent: RwLock<Extent>,
     delivered: Option<Arc<DimensionDelivery>>,
@@ -468,10 +477,6 @@ fn iterate_record(fields: &HashMap<SmolStr, Extent>, producer: &str) -> Tile {
 }
 
 impl TileProducer for IterateExtentProducer {
-    fn source_subscriptions(&self) -> &[SourceSubscription] {
-        std::slice::from_ref(&self.subscription)
-    }
-
     impl_producer_base!();
 
     fn state_info(&self) -> ProducerStateInfo {

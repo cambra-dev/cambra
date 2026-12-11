@@ -99,6 +99,7 @@ pub(crate) struct FanOutShared {
     /// long as this fan-out does. What a program branch that holds this fan-out
     /// holds of each source is read off it ([`FanOut::source_producers`]).
     source_producers: Vec<String>,
+    subscriptions: Option<Arc<crate::interpreter::SourceSubscriptions>>,
 }
 
 /// The reader a fan-out slot serves across a reload: the node of the term whose conversion minted
@@ -647,6 +648,7 @@ impl FanOut {
             reentrancy,
 
             source_producers: Vec::new(),
+            subscriptions: None,
         }));
         Self {
             input,
@@ -1168,13 +1170,15 @@ impl TileOperator for FanOutSlot {
             let _guard = SubscribingInnerGuard { shared: &shared_rc };
             let shared_weak = Arc::downgrade(&shared_rc);
             cx.begin_source_producers();
-            let inner = self.hold.subscribe_input(
-                intent_guard,
-                Box::new(FanOutInput {
-                    shared: shared_weak,
-                }),
-                cx,
-            );
+            let (inner, subscriptions) = cx.capture_subscriptions(|cx| {
+                self.hold.subscribe_input(
+                    intent_guard,
+                    Box::new(FanOutInput {
+                        shared: shared_weak,
+                    }),
+                    cx,
+                )
+            });
             let producers = cx.end_source_producers();
             let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
             let (held, cell) = match shared.reentrancy.is_some() {
@@ -1186,6 +1190,7 @@ impl TileOperator for FanOutSlot {
             };
             shared.producer = Some(held);
             shared.source_producers = producers;
+            shared.subscriptions = Some(subscriptions);
             drop(shared);
             if let Some(cell) = cell {
                 cell.write().enter_cycle(Cycle {
@@ -1194,6 +1199,15 @@ impl TileOperator for FanOutSlot {
                 });
             }
             // `_guard` drops here, resetting `subscribing_inner`.
+        }
+
+        if let Some(outer) = &mut cx.subscriptions
+            && let Some(subscriptions) = &shared_rc
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .subscriptions
+        {
+            outer.include(subscriptions);
         }
 
         // The fan-out's own id rather than a fresh one, so every slot's
@@ -2628,7 +2642,10 @@ mod tests {
         place.set(Some(pipeline));
         let announce = |plan: &Dispatcher| {
             let pending: Vec<_> = reader.inherited_completion().into_iter().collect();
-            Landing::initial_arrivals(plan, &pending)
+            Landing::initial_arrivals(
+                plan,
+                pending.iter().map(|(reader, region)| (reader, region)),
+            )
         };
         {
             let plan = Dispatcher::new(vec![vec![]], 1);

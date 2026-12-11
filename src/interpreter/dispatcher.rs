@@ -2022,8 +2022,6 @@ impl Drop for Pushes<'_> {
 /// it; and the pipeline that pushed it.
 pub struct Landing<'d> {
     target: Target<'d>,
-    /// Deliveries reaching this range subscriber in the current batch, before cutting morsels.
-    range: Option<(usize, Projection)>,
     from: usize,
     /// Per shared consumer this landing has notified, by address, the region it passed on
     /// ([`unjoined`](Self::unjoined)).
@@ -2032,6 +2030,8 @@ pub struct Landing<'d> {
 
 /// What a [`Landing`] does with the regions that reach an [`Entry`].
 enum Target<'d> {
+    /// A range collects its field deliveries before its keys are cut into morsels.
+    Range(&'d SharedConsumer, Projection),
     /// Queues each in the reader's queue. A region that reaches the pushing pipeline's own entry,
     /// pushed by a range in that pipeline's chain, is collected in `own` for the pipeline to queue
     /// once it has dropped what its input released ([`Landing::push`]).
@@ -2070,18 +2070,21 @@ impl Landing<'_> {
             }
             Target::Startup(dispatcher, ..) => dispatcher.infos[pipeline.0].ingress.is_none(),
             Target::Probe(_) | Target::Route { .. } => true,
+            Target::Range(..) => unreachable!("a source field publishes to its range"),
         }
     }
 
     /// Whether consumers should process this notification as an actual delivery.
     pub(crate) fn is_delivery(&self) -> bool {
-        matches!(self.target, Target::Queue { .. } | Target::Startup(..))
+        matches!(
+            self.target,
+            Target::Queue { .. } | Target::Startup(..) | Target::Range(..)
+        )
     }
 
     fn new(target: Target<'_>, from: usize) -> Landing<'_> {
         Landing {
             target,
-            range: None,
             from,
             joined: Vec::new(),
         }
@@ -2124,7 +2127,7 @@ impl Landing<'_> {
     /// delivery in its intake for the next round or attempt.
     pub(crate) fn initial_arrivals<'a>(
         dispatcher: &Dispatcher,
-        pending: impl IntoIterator<Item = &'a (SharedConsumer, Projection)>,
+        pending: impl IntoIterator<Item = (&'a SharedConsumer, &'a Projection)>,
     ) -> Vec<Arrival> {
         // All inherited regions are already readable before this delivery. Paths that
         // reconverge can announce their common region once, as in a single fan-out push.
@@ -2165,8 +2168,8 @@ impl Landing<'_> {
             previous.is_none_or(|old| old.minus(retained) == Projection::Nothing),
             "source decisions grow"
         );
-        if let Some((target, batch)) = &mut self.range
-            && *target == Arc::as_ptr(reader) as *const () as usize
+        if let Target::Range(target, batch) = &mut self.target
+            && Arc::ptr_eq(target, reader)
         {
             *batch = batch.union(retained);
             return;
@@ -2185,18 +2188,15 @@ impl Landing<'_> {
     /// Collect a batch of source deliveries at the range's subscriber. The dispatcher
     /// delivers the resulting keys in morsels after all fields have taken their inputs.
     pub(crate) fn range_deliveries(
-        dispatcher: &Dispatcher,
-        from: PipelineId,
         reader: &SharedConsumer,
         deliver: impl FnOnce(&mut Landing<'_>),
     ) -> Predicate {
-        let mut landing = Landing::push(dispatcher, from);
-        landing.range = Some((
-            Arc::as_ptr(reader) as *const () as usize,
-            Projection::Nothing,
-        ));
+        let mut landing = Landing::new(Target::Range(reader, Projection::Nothing), usize::MAX);
         deliver(&mut landing);
-        match landing.range.expect("a range subscription").1 {
+        let Target::Range(_, published) = landing.target else {
+            unreachable!()
+        };
+        match published {
             Projection::Nothing => Predicate::False,
             Projection::Everything => Predicate::True,
             Projection::Keys {
@@ -2226,7 +2226,7 @@ impl Landing<'_> {
     pub(crate) fn arrivals(self) -> Vec<Arrival> {
         match self.target {
             Target::Probe(arrivals) | Target::Startup(_, arrivals, _) => arrivals,
-            Target::Queue { .. } | Target::Route { .. } => {
+            Target::Queue { .. } | Target::Route { .. } | Target::Range(..) => {
                 panic!("only probe and startup landings record arrivals")
             }
         }
@@ -2264,6 +2264,7 @@ impl Landing<'_> {
                 });
                 return;
             }
+            Target::Range(..) => unreachable!("a source field publishes to its range"),
             Target::Route { routes, .. } => {
                 routes.push(Route { pipeline: reader });
                 return;
@@ -2305,7 +2306,7 @@ impl Landing<'_> {
             Target::Queue { dispatcher, .. } | Target::Startup(dispatcher, ..) => {
                 dispatcher.ensure(false, || message)
             }
-            Target::Probe(_) | Target::Route { .. } => {
+            Target::Probe(_) | Target::Route { .. } | Target::Range(..) => {
                 panic!("{message}")
             }
         }
