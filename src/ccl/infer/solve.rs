@@ -711,12 +711,16 @@ fn pin_empty_list_element(solver: &mut Solver, list_ty: &Type, ctx: &mut Coalesc
     }
 }
 
-/// Pin each component of a pinned tuple that no value reaches, as the tuple was: a position
-/// can fix an empty literal's element to a product, `map`'s pair, whose components only
-/// demands reach.
+/// Pin each component of a pinned type that no value reaches, as the type was: a position can
+/// fix an empty literal's element to a product, `map`'s pair, or to a sum, the variant a
+/// `match` over its elements demands, whose components only demands reach. The components are
+/// a tuple's components, a record's fields and a variant's payloads.
 fn pin_open_components(solver: &mut Solver, chosen: &Type, ctx: &mut CoalesceCtx) {
-    let Type::Tuple(components) = chosen.peel_refinements() else {
-        return;
+    let components: Vec<&Type> = match chosen.peel_refinements() {
+        Type::Tuple(components) => components.iter().collect(),
+        Type::Record(fields) => fields.iter().map(|(_, t)| t).collect(),
+        Type::Variant(arms, _) => arms.iter().map(|(_, t)| t).collect(),
+        _ => return,
     };
     for component in components {
         if value_reaches(solver, component) {

@@ -217,6 +217,39 @@ fn a_loop_over_the_empty_list_keeps_its_seed() {
     );
 }
 
+// A `match` over the empty list's elements fixes the element to the variant it demands, and
+// no value reaches that variant's payloads. The literal's pin fixes each payload, as it fixes
+// a tuple's components, so an arm that binds its payload to `_` reads a pinned type.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_feed(
+    indoc! {r#"
+        out: Feed(_)
+        for v in []:
+            match v:
+                case `a(_):
+                    out << 0
+        sum(out)
+    "#},
+    Value::Int(0)
+)]
+#[case::an_accumulator(
+    indoc! {r#"
+        x := 7
+        for v in []:
+            match v:
+                case `a(_):
+                    x += 1
+                case `b(_):
+                    x += 2
+        x
+    "#},
+    Value::Int(7)
+)]
+fn a_match_over_the_empty_list_pins_its_payloads(#[case] code: &str, #[case] expected: Value) {
+    check_scalar(code, expected);
+}
+
 // ---------------------------------------------------------------------------
 // `empty_map()`
 // ---------------------------------------------------------------------------
