@@ -1694,15 +1694,12 @@ impl TileProducer for MapResultWithSourceProducer {
     }
 
     fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
-        InspectNode::new(self.name())
-            .annotate(
-                self.source
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get_id()
-                    .to_string(),
-            )
-            .with_tiling(self.tiling().to_string())
+        let node = walk.producer_node(self);
+        let source = match inspection_read(&self.source, walk) {
+            Ok(source) => source.get_id().to_string(),
+            Err(()) => return node.annotate("busy"),
+        };
+        node.annotate(source)
             .child("input", self.input.inspect_in(walk))
     }
 

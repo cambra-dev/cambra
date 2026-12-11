@@ -155,7 +155,6 @@ fn serves(names: &[Named], reader: SlotReader) -> bool {
 struct Subscription {
     consumer: SharedConsumer,
     release: TileGuard,
-    recurrence: bool,
     current_values: bool,
     /// The producer owns the strong token. Compaction writes its new index through this handle.
     subscriber: Weak<std::sync::atomic::AtomicUsize>,
@@ -274,14 +273,6 @@ impl FanOutShared {
     }
 }
 
-fn try_unpoison<T>(result: std::sync::TryLockResult<T>) -> Result<T, ()> {
-    match result {
-        Ok(guard) => Ok(guard),
-        Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
-        Err(std::sync::TryLockError::WouldBlock) => Err(()),
-    }
-}
-
 /// A fan-out's input producer, as [`FanOutShared::producer`] holds it.
 #[derive(Clone)]
 enum Inner {
@@ -331,6 +322,14 @@ impl Store {
     pub(crate) fn read(&self) -> StoreRef<'_> {
         self.try_read()
             .expect("a store is not mutably borrowed while read")
+    }
+
+    fn inspect_diagnostic(&self, walk: &mut Inspection<'_>) -> InspectNode {
+        // Dropping a StoreRef can settle deferred releases and acquire the producer again.
+        match try_unpoison(self.producer.try_read()) {
+            Ok(producer) => producer.inspect_in(walk),
+            Err(()) => InspectNode::leaf("store, busy"),
+        }
     }
 
     pub(crate) fn try_read(&self) -> Result<StoreRef<'_>, ()> {
@@ -560,7 +559,7 @@ fn reader_consumers(fan: &Weak<RwLock<FanOutShared>>) -> Vec<SharedConsumer> {
     shared
         .slots
         .iter()
-        .filter(|slot| slot.live() && !slot.recurrence)
+        .filter(|slot| slot.live())
         .map(|slot| slot.consumer.clone())
         .collect()
 }
@@ -1128,7 +1127,6 @@ impl TileOperator for FanOutSlot {
                 consumer: Arc::from(consumer),
                 release: seed.clone(),
                 history,
-                recurrence: matches!(self.hold, FanHold::Recurrence { .. }),
                 current_values: self.current_values,
             });
             (seed, inherited)
@@ -1417,9 +1415,12 @@ impl TileProducer for FanOutProducer {
 
     fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
         if walk.first_fanout(self.producer_id()) {
+            let node = walk.producer_node(self);
             let (held, input) = {
                 let shared = self.shared();
-                let shared = shared.read().unwrap_or_else(PoisonError::into_inner);
+                let Ok(shared) = inspection_read(&shared, walk) else {
+                    return node.annotate("busy");
+                };
                 (
                     shared.cached_values(),
                     shared
@@ -1428,16 +1429,16 @@ impl TileProducer for FanOutProducer {
                         .expect("an inspected slot is subscribed"),
                 )
             };
-            let node = InspectNode::new(self.name()).with_tiling(self.tiling().to_string());
             let node = match held {
                 0 => node,
                 held => node.with_held_values(held),
             };
             let input = match input {
-                Inner::Owned(input) => input
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .inspect_in(walk),
+                Inner::Owned(input) => match inspection_read(&input, walk) {
+                    Ok(input) => input.inspect_in(walk),
+                    Err(()) => InspectNode::leaf("input, busy"),
+                },
+                Inner::Store(cell) if walk.diagnostic => cell.inspect_diagnostic(walk),
                 // A store stepping itself has its cell borrowed, and is drawn as a leaf then.
                 Inner::Store(cell) => match cell.try_read() {
                     Ok(store) => store.inspect_in(walk),
@@ -2284,6 +2285,7 @@ mod nested_projection_tests {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::SharedCounter as Cell;
     use std::collections::VecDeque;
@@ -2295,6 +2297,20 @@ mod tests {
     use crate::interpreter::tile_operators::test_helpers::QuietSpy;
     use crate::interpreter::tile_operators::{Constant, SubscribeContext};
     use crate::interpreter::{BaseType, ColumnValue, Extent, Value};
+
+    #[rstest_log::rstest]
+    #[timeout(std::time::Duration::from_secs(10))]
+    fn diagnostic_store_read_does_not_settle_pending_releases() {
+        use super::test_helpers::TestTileProducer;
+
+        let tiling = Tiling::cells(Extent::Base(BaseType::Int));
+        let producer = TestTileProducer::new(tiling.empty_tile(), tiling);
+        let store = Store::new(Box::new(producer));
+        let _pending = store.pending.write().unwrap();
+        let options = VizOptions::default();
+        let tree = store.inspect_diagnostic(&mut Inspection::diagnostic(&options));
+        assert!(crate::pretty_tree::render(&tree).contains("TestTile"));
+    }
 
     #[test]
     fn inspection_expands_the_first_slot_reached_from_its_root() {
@@ -5305,10 +5321,9 @@ mod cycle_tests {
         assert_eq!(fan.cached_tile(), Some(int(2)));
     }
 
-    /// A push through a cyclic fan-out reaches its reader slots and skips its recurrence slots,
-    /// whose operators read the store within its own pipeline.
+    /// A push through a cyclic fan-out reaches its readers and its recurrence slots.
     #[test]
-    fn a_push_through_a_cyclic_fan_out_skips_its_recurrence_slots() {
+    fn a_push_through_a_cyclic_fan_out_reaches_its_recurrence_slots() {
         let (fan, wiring) = cyclic(int(2), |_| Box::new(Entry::new(PipelineId(2), ints())));
         let mut cx = SubscribeContext::new();
         let _reader = fan.slot().clone().subscribe(
@@ -5328,11 +5343,12 @@ mod cycle_tests {
             &Projection::Everything,
             &mut landing,
         );
-        let reached: Vec<_> = landing
+        let mut reached: Vec<_> = landing
             .arrivals()
             .into_iter()
             .map(|arrival| arrival.pipeline)
             .collect();
-        assert_eq!(reached, [PipelineId(1)]);
+        reached.sort_by_key(|id| id.0);
+        assert_eq!(reached, [PipelineId(1), PipelineId(2)]);
     }
 }

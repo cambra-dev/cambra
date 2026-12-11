@@ -1914,6 +1914,31 @@ impl Tile {
         }
     }
 
+    /// The decided positions of an induction store and the enclosing rows it has completed.
+    /// Each engine states its position prefix under its own row path.
+    pub(crate) fn induction_completion(&self) -> TileGuard {
+        match self {
+            Tile::DataFunction { codomain, .. } => {
+                let rows = TileGuard::Function(FunctionGuard::Domain(self.level_statement()));
+                let positions = TileGuard::Function(FunctionGuard::Codomain(Box::new(
+                    codomain.induction_completion(),
+                )));
+                TileGuard::flatten_or(vec![rows, positions])
+            }
+            Tile::Store {
+                decided, closures, ..
+            } => {
+                let positions = if closures.terminal() {
+                    Predicate::True
+                } else {
+                    decided.level_statement()
+                };
+                TileGuard::Function(FunctionGuard::Domain(positions))
+            }
+            _ => unreachable!("an induction store holds one store per enclosing row"),
+        }
+    }
+
     /// Every position at which this store records a write, ascending and deduplicated: the
     /// union of its keys' changelogs. A position is a change of the store when any one key's
     /// changelog carries it, so a carry-forward read emits a position at each.

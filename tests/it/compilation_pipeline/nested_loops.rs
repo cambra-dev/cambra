@@ -115,6 +115,22 @@ fn nesting_is_unbounded(#[case] program: &str, #[case] total: i64) {
     check_scalar(program, Value::Int(total));
 }
 
+#[test]
+fn three_nested_loops_accumulate_a_conditional_sum() {
+    check_sink(
+        indoc! {r"
+            acc := 0
+            for i in [1, 2]:
+                for j in [1, 2]:
+                    for q in [1, 2, 3]:
+                        acc := acc + sum(box([1, 2]) if i > 1 else box([3, 4, 5]))
+            out = test_sink()
+            out << acc
+        "},
+        "[(): 90]",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Accumulators at different depths in one nest
 // ---------------------------------------------------------------------------

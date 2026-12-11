@@ -45,6 +45,7 @@ pub struct VizOptions {
 pub struct Inspection<'a> {
     pub options: &'a VizOptions,
     seen_fanouts: std::collections::HashSet<usize>,
+    pub(crate) diagnostic: bool,
 }
 
 impl<'a> Inspection<'a> {
@@ -52,6 +53,24 @@ impl<'a> Inspection<'a> {
         Self {
             options,
             seen_fanouts: Default::default(),
+            diagnostic: false,
+        }
+    }
+
+    pub(crate) fn diagnostic(options: &'a VizOptions) -> Self {
+        Self {
+            diagnostic: true,
+            ..Self::new(options)
+        }
+    }
+
+    pub(crate) fn producer_node(&self, producer: &(impl TileProducer + ?Sized)) -> InspectNode {
+        let node = InspectNode::new(producer.name());
+        if self.diagnostic {
+            // A live source's extent takes the source lock to format.
+            node
+        } else {
+            node.with_tiling(producer.tiling().to_string())
         }
     }
 

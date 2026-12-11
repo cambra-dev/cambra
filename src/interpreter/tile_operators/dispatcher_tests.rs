@@ -379,7 +379,7 @@ fn a_reader_takes_nothing_before_the_pipeline_it_follows_is_quiescent() {
 #[test]
 fn loop_steps_are_held_independently_in_one_dispatcher() {
     let mut dispatcher = Dispatcher::new(vec![vec![], vec![], vec![0], vec![1]], 1);
-    let [first, second] = [2, 3].map(|step| dispatcher.add_hold_group([PipelineId(step)]));
+    let [first, second] = [2, 3].map(|step| dispatcher.add_hold_group([], PipelineId(step)));
     for (step, body) in [(2, 0), (3, 1)] {
         dispatcher.order(PipelineId(step));
         dispatcher.follow(PipelineId(step), PipelineId(body));
@@ -629,9 +629,9 @@ fn a_package_of_another_tiling_is_refused() {
 }
 
 #[test]
-#[should_panic(expected = "cycle")]
-fn pipelines_that_read_each_other_are_refused() {
-    Dispatcher::new(vec![vec![1], vec![0]], UNBOUNDED);
+fn a_feedback_edge_does_not_make_work_ready_on_its_own() {
+    let dispatcher = Dispatcher::new(vec![vec![1], vec![0]], UNBOUNDED);
+    assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -1271,6 +1271,39 @@ fn a_notified_guard_of_no_positions_is_one_package() {
     let dispatcher = Dispatcher::new(vec![vec![]], 2);
     dispatcher.notify(PipelineId(0), &ints().universal_guard());
     assert_eq!(drain(&dispatcher, 0), vec![ints().universal_guard()]);
+}
+
+/// A complete source pipeline stays open until its feed closes.
+#[test]
+fn a_complete_source_waits_for_its_feed_to_close() {
+    let source = PipelineId(0);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![]], UNBOUNDED);
+    let breakers = [breaker_with_readers(
+        Scripted::holding(ints().universal_guard()),
+        &[],
+    )];
+    dispatcher.notify(source, &keys_between(0, 0));
+    let package = dispatcher
+        .claim_of(source)
+        .expect("the first delivery is queued");
+    hand_over(&dispatcher, &breakers, package);
+    assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
+    assert!(matches!(
+        dispatcher.try_notify(source, &keys_between(1, 1)),
+        Admission::Queued
+    ));
+    assert_eq!(drain(&dispatcher, source.0), vec![keys_between(1, 1)]);
+    assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
+    dispatcher.close(source);
+    let Next::Finish { pipeline } = dispatcher.try_claim(None) else {
+        panic!("the closed source can finish");
+    };
+    assert_eq!(pipeline, source);
+    dispatcher.finish(dispatcher.pushes(source));
+    assert!(
+        matches!(dispatcher.try_claim(None), Next::Wait(_)),
+        "only the other source remains open"
+    );
 }
 
 /// A closed source takes no more of its input.
