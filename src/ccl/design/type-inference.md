@@ -5696,10 +5696,11 @@ an open input that only each use supplies (`CapabilityVar::supplied_only_by_uses
 `InferCtx::does_nothing`). An open input (`CapabilityVar::open_input`) is what calling a function
 no value of the definition flows into causes, such as a parameter's (`Typing::apply`), and what a
 written clause ending in `_` leaves to each use (`InferCtx::normalize_capabilities`). Each use
-supplies it only while nothing flows into it, nothing is recorded on it, and no upper bound closes
-its effects: a clause bounding a `_` has the hole hold what the bound admits. In
-`def p(f: (Int => Int causes _), x: Int)`, a statement `f(x)` is kept, and under `causes nothing`
-it is inert. Inference returns the inert statements, and the compile reports them only where
+supplies it while nothing flows into it and no upper bound closes its effects: a clause bounding a
+`_` has the hole hold what the bound admits. The items a written clause states beside its `_` are
+recorded on the variable and leave the rest open. In `def p(f: (Int => Int causes _), x: Int)` and
+in `def p(f: (Int => Int requires ReadTxn(stock) causes _), x: Int)`, a statement `f(x)` is kept,
+and under `causes nothing` it is inert. Inference returns the inert statements, and the compile reports them only where
 inference reports no error: an argument lent wrongly, which inference refuses, is the more precise
 diagnosis. The last statement of a block ending a function body is the function's value, which
 lowering builds as a statement: where its type is not `unit`, inference refuses it as not compiled
