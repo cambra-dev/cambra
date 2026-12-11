@@ -560,23 +560,28 @@ fn compose_dependent_generator(expr: &mut Expr, scope: &Scope) -> bool {
 /// whose source reads a name in `local` or one the element binds around it.
 fn holds_a_correlated_dependent_generator(element: &Expr, local: &[Name]) -> bool {
     fn go(e: &Expr, bound: &mut Vec<Name>) -> bool {
-        if let TypedExprNode::Lambda { params, body } = &e.node {
-            if let [param] = params.as_slice()
-                && let Some((source, _)) = dependent_indexed_source(param, body)
-                && crate::ccl::ccl_utils::free_names(source)
-                    .iter()
-                    .any(|name| bound.contains(name))
-            {
-                return true;
-            }
-            let at = bound.len();
-            bound.extend(params.iter().map(|p| p.name.clone()));
-            let found = go(body, bound);
-            bound.truncate(at);
-            return found;
+        use crate::ccl::scope::{ScopedItem, for_each_scoped_item};
+
+        if let TypedExprNode::Lambda { params, body } = &e.node
+            && let [param] = params.as_slice()
+            && let Some((source, _)) = dependent_indexed_source(param, body)
+            && crate::ccl::ccl_utils::free_names(source)
+                .iter()
+                .any(|name| bound.contains(name))
+        {
+            return true;
         }
         let mut found = false;
-        e.walk_children(|child| found = found || go(child, bound));
+        for_each_scoped_item(e, &mut |item| {
+            if let ScopedItem::Child { expr, binders } = item
+                && !found
+            {
+                let at = bound.len();
+                bound.extend(binders.names().cloned());
+                found = go(expr, bound);
+                bound.truncate(at);
+            }
+        });
         found
     }
     go(element, &mut local.to_vec())
@@ -4537,6 +4542,58 @@ mod tests {
                 Expr::var(n.clone()).with_ty(Type::Base(BaseType::Bool)),
             ))),
         )
+    }
+
+    #[test]
+    fn dependent_generator_reads_a_local_source_only_in_its_scope() {
+        let key = Name::raw("key");
+        let source_ty = dependent_morphism(&Name::raw("index"));
+        let generator = || {
+            let indexed = Expr::apply(
+                Expr::var(key.clone()),
+                var("groups").with_ty(source_ty.clone()),
+            );
+            // The element reads the key in its type alone, the dependent generator shape.
+            let element = Expr::builtin(Builtin::Id).with_ty(fun_ty(keys_reading(&key), int_ty()));
+            Expr::lambda(
+                key.clone(),
+                Occurrence::mint(),
+                int_ty(),
+                Expr::apply(indexed, element),
+            )
+        };
+        let depends = |element: Expr| holds_a_correlated_dependent_generator(&element, &[]);
+        let source = var("source").with_ty(source_ty.clone());
+        assert!(depends(Expr::let_bind(
+            "groups",
+            Occurrence::mint(),
+            source,
+            generator()
+        )));
+        assert!(!depends(Expr::let_bind(
+            "groups",
+            Occurrence::mint(),
+            generator(),
+            var("groups")
+        )));
+
+        let case = |branches| {
+            Expr::new(TypedExprNode::Case {
+                scrutinee: Some(Box::new(var("scrutinee"))),
+                branches,
+                refuted: vec![],
+            })
+        };
+        assert!(depends(case(vec![arm(
+            "some",
+            "groups",
+            source_ty.clone(),
+            generator()
+        )])));
+        assert!(!depends(case(vec![
+            arm("some", "groups", source_ty.clone(), var("groups")),
+            arm("other", "unused", source_ty.clone(), generator()),
+        ])));
     }
 
     /// Under `λ 𝑖`, rows whose domains read `𝑖` differ for each `𝑖` though the outer domain
