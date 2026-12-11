@@ -679,8 +679,8 @@ mod tests {
     #[test]
     fn differing_typed_views_of_a_definition_are_not_shared_at_the_root() {
         let name = Name::fresh("definition");
-        let a = HeldTerm::new(TypedExpr::lit(Lit::Int(1)).with_ty(Type::Base(BaseType::Int)));
-        let b = HeldTerm::new(TypedExpr::lit(Lit::Int(1)).with_ty(Type::Base(BaseType::UInt)));
+        let a = HeldTerm::new(TypedExpr::lit(Lit::int(1)).with_ty(Type::Base(BaseType::Int)));
+        let b = HeldTerm::new(TypedExpr::lit(Lit::int(1)).with_ty(Type::Base(BaseType::UInt)));
         let mut found = Found::default();
         found.hold(name.clone(), Rc::clone(&a));
         found.hold(name.clone(), Rc::clone(&a));

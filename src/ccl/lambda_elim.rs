@@ -44,6 +44,7 @@ use crate::ccl::Occurrence;
 use crate::ccl::RecordEntry;
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::infer::solver::Vars;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crate::ccl::Duplicate;
@@ -332,11 +333,8 @@ fn split_filtered_generator(expr: &mut Expr, scope: &Scope) {
     // reads no name besides the program's constants ([`Scope::local`]).
     let filter_reads_only_its_element = cast_target_refinement(target).is_some_and(|refinements| {
         refinements.iter().all(|r| {
-            element_filter(&r.predicate, source).is_some_and(|filter| {
-                crate::ccl::ccl_utils::free_names(filter)
-                    .iter()
-                    .all(|name| !scope.local.contains(name))
-            })
+            element_filter_reads(&r.predicate, source)
+                .is_some_and(|reads| reads.iter().all(|name| !scope.local.contains(name)))
         })
     });
     let element_reads_beyond_the_source = crate::ccl::ccl_utils::free_names(element)
@@ -392,15 +390,33 @@ fn split_filtered_generator(expr: &mut Expr, scope: &Scope) {
     *expr = typed_compose(vec![filtered, *element]);
 }
 
-/// The filter function `𝑞` of a filtered generator's refinement `__elem ▷ 𝑆 ▷ 𝑞`: `source` read
-/// at the refinement's own element, then `𝑞`. `None` for any other predicate. A predicate that
-/// reads the source any other way, as `max(g)` in `x >= max(g)`, aggregates the whole source, and
-/// a filter of that kind is not one planning materializes per value.
-fn element_filter<'a>(predicate: &'a Expr, source: &Expr) -> Option<&'a Expr> {
+/// The names read by the filter function `𝑞` of a filtered generator's refinement
+/// `__elem ▷ 𝑆 ▷ 𝑞`: `source` read at the refinement's own element, then `𝑞`. `None` for any
+/// other predicate. A predicate that reads the source any other way, as `max(g)` in
+/// `x >= max(g)`, aggregates the whole source, and a filter of that kind is not one planning
+/// materializes per value.
+///
+/// A refinement taken from under a type `let` stands under a term `let` for each definition it
+/// reads ([`crate::ccl::ty::TypeLet::refinement_under`]), as `let 𝑥 = 𝑒 in __elem ▷ 𝑆 ▷ 𝑞`.
+/// The predicate is read under those `let`s. Where `𝑞` reads a binder `𝑥`, it reads what `𝑒`
+/// reads. A `let` that binds a name `source` reads leaves the predicate unmatched, since `𝑆` there
+/// is not `source`.
+fn element_filter_reads(predicate: &Expr, source: &Expr) -> Option<BTreeSet<Name>> {
+    let mut lets = Vec::new();
+    let mut under = predicate;
+    while let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        body,
+    } = &under.node
+    {
+        lets.push((&binding.name, &**bound_expr));
+        under = body;
+    }
     let TypedExprNode::Apply {
         argument: indexed,
         function: filter,
-    } = &predicate.node
+    } = &under.node
     else {
         return None;
     };
@@ -411,8 +427,20 @@ fn element_filter<'a>(predicate: &'a Expr, source: &Expr) -> Option<&'a Expr> {
     else {
         return None;
     };
-    (matches!(&element.node, TypedExprNode::Var(name) if name.is_elem()) && same_read(read, source))
-        .then_some(filter)
+    let source_reads = crate::ccl::ccl_utils::free_names(source);
+    if !matches!(&element.node, TypedExprNode::Var(name) if name.is_elem())
+        || !same_read(read, source)
+        || lets.iter().any(|(name, _)| source_reads.contains(*name))
+    {
+        return None;
+    }
+    let mut reads = crate::ccl::ccl_utils::free_names(filter);
+    for (name, definition) in lets.iter().rev() {
+        if reads.remove(*name) {
+            reads.extend(crate::ccl::ccl_utils::free_names(definition));
+        }
+    }
+    Some(reads)
 }
 
 /// Whether `a` and `b` read the same collection: one variable, through the same fields, either

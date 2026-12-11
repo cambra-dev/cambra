@@ -3463,9 +3463,9 @@ fn a_feed_reading_its_iteration_under_a_gated_condition_is_refused(#[case] sourc
     );
 }
 
-/// Which conditions a channel's type states: one reading a plain `let` declared after the
-/// channel keeps the refinement, its type holding the binder's definition, and one reading a
-/// value a recursive group computes gates the fed values over the unrefined source
+/// A channel's refinement reads a plain `let` in scope where the channel is bound. If an
+/// earlier read puts the channel before that `let`, the type carries its definition. A
+/// condition reading a recursive value gates the fed values over the unrefined source
 /// (`src/ccl/design/mutability.md`, "A condition the channel's type cannot state").
 #[rstest]
 #[case::a_plain_let(indoc! {"
@@ -3475,6 +3475,17 @@ fn a_feed_reading_its_iteration_under_a_gated_condition_is_refused(#[case] sourc
         if x > t:
             out << x
     out
+"}, indoc! {"
+    let t : Int = Sum([1, 2])
+    in letrec out : ({0..4 | __elem ▷ [1, 2, 3, 4] ▷ (λ x : Int → x > t)} ⤇ Int)"}, false)]
+#[case::after_a_read(indoc! {"
+    out: Feed(_)
+    total = sum(out)
+    t = sum([1, 2])
+    for x in [1, 2, 3, 4]:
+        if x > t:
+            out << x
+    total + total
 "}, "letrec out : (let t = Sum([1, 2]) in {0..4 | ", false)]
 #[case::a_final_value(indoc! {"
     out: Feed(_)

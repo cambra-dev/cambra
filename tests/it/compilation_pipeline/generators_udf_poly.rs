@@ -295,7 +295,7 @@ fn a_function_called_in_a_type_outside_its_scope() {
         "#},
         Tile::data_function(
             Tile::Scalar(ColumnValue::Strings(vec!["cy".into()])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![151]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![151]))),
             Predicate::True,
             BitSet::new(),
         ),

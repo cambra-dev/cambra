@@ -4537,7 +4537,7 @@ mod tests {
                 0,
                 &Telescope::empty().extended(name.clone()),
             ));
-            let lit = |n| TypedExpr::lit(Lit::Int(n)).with_ty(int.clone());
+            let lit = |n: i64| TypedExpr::lit(Lit::int(n)).with_ty(int.clone());
             for n in [7, 8] {
                 let demand = nominal(defined_as(solver, int.clone(), &lit(n)));
                 let produced = Type::Let(Rc::new(TypeLet::new(
