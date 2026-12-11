@@ -1426,9 +1426,19 @@ impl TileProducer for FilterProducer {
             FilterPredicate::Stream(predicate) if predicate.tiling().is_data_function() => {
                 predicate
             }
-            // A function predicate is read whole, and one over the input's values holds nothing,
-            // so only the input has rows to release.
-            _ => {
+            // A function predicate is read whole. Only its data input has rows to release.
+            FilterPredicate::Stream(_) => {
+                self.input.release(guard);
+                return;
+            }
+            FilterPredicate::Program(_) | FilterPredicate::Column(_) => {
+                // A later pull still needs the predicate operands for every surviving field.
+                // Normalize so a release naming all fields of a row counts as its whole key.
+                let guard = TileGuard::flatten_or(vec![guard]);
+                assert!(
+                    names_whole_keys(&guard),
+                    "a fused filter can only forward whole-row releases, got {guard:?}"
+                );
                 self.input.release(guard);
                 return;
             }
@@ -4597,6 +4607,42 @@ mod filter_projection_tests {
             input_pulled,
             predicate_pulled,
         )
+    }
+
+    #[test]
+    fn fused_filter_only_forwards_whole_row_releases() {
+        let keys = Extent::Base(BaseType::UInt);
+        let row = Tiling::Record(
+            [
+                ("ok".into(), Tiling::cells(Extent::Base(BaseType::Bool))),
+                ("n".into(), Tiling::cells(Extent::Base(BaseType::Int))),
+            ]
+            .into(),
+        );
+        let tiling = Tiling::data_function(keys.clone(), Tiling::data_function(keys, row));
+        let (input, _, released) = ProjectionSpy::new(tiling.empty_tile(), tiling.clone());
+        let filter = FilterProducer {
+            base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
+            input: Box::new(input),
+            predicate: FilterPredicate::Column(vec!["ok".into()]),
+            level: CurryLevel::new(1),
+        };
+        let row = Predicate::exactly(&[Value::UInt(1), Value::UInt(2)]);
+        let cell = TileGuard::Scalar(Predicate::qualified(row.clone(), Predicate::True));
+        let fields = |n| {
+            CurryLevel::new(2).wrap_guard(TileGuard::Record(
+                [("ok".into(), cell.clone()), ("n".into(), n)].into(),
+            ))
+        };
+        let partial = fields(TileGuard::Scalar(Predicate::False));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| filter.release(partial)));
+        assert!(result.is_err());
+        assert!(released.read().unwrap().is_empty());
+
+        filter.release(fields(cell.clone()));
+        let key = CurryLevel::new(1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(row)));
+        assert_eq!(*released.read().unwrap(), [key]);
     }
 
     #[test]
