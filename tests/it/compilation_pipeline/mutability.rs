@@ -3514,6 +3514,83 @@ x
     )
 }
 
+/// Each use of a definition inlines its own copy of the definition's mutable variable, under
+/// the declaration's one name and at the type of that use's specialization. Each write reads the
+/// declaration in scope (`mut_elim::Declared`), so the tuple copy and the `Int` copy keep their
+/// own types.
+#[test]
+fn copies_of_one_definition_keep_their_mutable_variables_apart() {
+    check_scalar(
+        indoc! {r#"
+def lastof(c, d):
+    last := d
+    for v in c:
+        last := v
+    last
+lastof([(1, 2)], (0, 0)).0 + lastof([1, 5, 2], 0)
+"#},
+        Value::int(3),
+    )
+}
+
+/// BUG: a value `if` whose condition calls a function with a loop fails to compile. Inlining
+/// copies the loop into the condition, and `lambda_elim` makes the condition a refinement
+/// predicate, which holds no statement shape. The debug build rejects the predicate there; the
+/// release build fails later, comparing the predicate's `letrec`. Binding the call to a name
+/// before the `if` compiles. The expected result is `1`. Remove `should_panic` when fixed; the
+/// assertion then checks the language result.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "a refinement predicate holds a `LetRec`")
+)]
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "which no term this walk compares holds")
+)]
+fn bug_a_value_if_condition_calling_a_loop() {
+    check_scalar(
+        indoc! {r#"
+def lastof(c, d):
+    last := d
+    for v in c:
+        last := v
+    last
+1 if lastof(["a", "b"], "z") == "b" else 0
+"#},
+        Value::int(1),
+    )
+}
+
+/// BUG: a comprehension filter that calls a function with a loop fails to compile. The filter is
+/// a refinement of the source's domain, and inlining copies the loop into that predicate, which
+/// holds no statement shape. The debug build rejects the predicate there; the release build
+/// fails after inlining, at the mutable variable the predicate declares. The filter reads the
+/// element, so no binding outside the comprehension can stand for the call. The expected result
+/// is `6`. Remove `should_panic` when fixed; the assertion then checks the language result.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "a refinement predicate holds a `MutDecl`")
+)]
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "mutable place type survived the unified phase")
+)]
+fn bug_a_comprehension_filter_calling_a_loop() {
+    check_scalar(
+        indoc! {r#"
+def lastof(c, d):
+    last := d
+    for v in c:
+        last := v
+    last
+sum([x for x in [1, 2, 3] if lastof([x, 7], 0) > 5])
+"#},
+        Value::int(6),
+    )
+}
+
 /// The same shape with the opaque binder written by hand rather than minted by
 /// `mut_read`: one rule covers both, since what admits the contribution is the
 /// binder's opacity and not which pass introduced it.
