@@ -361,8 +361,8 @@ elimination leaves `⟨𝑆, curry(𝑔)⟩ ≫ compose` with `𝑔` over `(𝑋
 pairs each input with each value of its own collection under that value's key, so the witness binds
 once, by the outer sum, and no dependent pair is needed. An `𝑆` whose keys are a projection through
 its input, `(𝑥 : 𝐴) ⇒ (σ(𝑥 ▷ 𝑝) ⤇ 𝑉)`, keeps its binder, and `map(𝑔)` reads the projection by it.
-Operator conversion compiles `strength_over` to `Product::values_at`. A source starting with
-`const` supplies one shared collection. Other sources supply one collection per row.
+Operator conversion compiles `strength_over` to `Product::values_at`. A constant source with an optional tail of
+projections or mapped projections supplies one shared collection. Other tails compute under each live row.
 Both rules are scoped to a generator's source
 (`a_generator_source`), because planning's recurrence recognition reads a history through the
 unrewritten form. A generator's source is a morphism to a sum, one ending in `unbox`, or a read

@@ -5836,6 +5836,21 @@ fn selects_a_tile(tiling: &Tiling, name: &str) -> bool {
     }
 }
 
+/// A projection or a map of projections can read the shared input directly. Computing
+/// other tails there can start a pipeline even when the product has no outer rows.
+fn projects_shared_input(step: &Expr) -> bool {
+    match &step.node {
+        TypedExprNode::Proj(_) | TypedExprNode::Builtin(Builtin::Id) => true,
+        TypedExprNode::Compose(steps) => steps.iter().all(projects_shared_input),
+        TypedExprNode::Apply { argument, function }
+            if as_builtin(function) == Some(Builtin::Map) =>
+        {
+            projects_shared_input(argument)
+        }
+        _ => false,
+    }
+}
+
 /// A strength pairs the input or its selected part with the source's values at `depth`.
 /// A leading `const` makes the source independent of the row. A per-row source shares
 /// the row input through a fan-out.
@@ -5854,6 +5869,7 @@ fn strength_over_at(
     let (row_input, collections, side) = if let [head, tail @ ..] = steps
         && let TypedExprNode::Apply { argument, function } = &head.node
         && as_builtin(function) == Some(Builtin::Const)
+        && tail.iter().all(projects_shared_input)
     {
         let collection = convert_impl(argument, None, ctx)?;
         // The tail acts on the shared value as a whole. Its first map enters that
