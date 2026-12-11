@@ -90,9 +90,9 @@ fn check_compile_error(code: &str, needle: &str) {
 // `check_scope_valid` reports a `ScopeViolation` on a well-typed program.
 //
 // A plain `-` write is the second: `pool := pool - r` under `if pool - r >= 0`
-// types the written value `Int`, which does not entail `__elem >= 0`. Reading the
-// guard as a refinement on its branch is path sensitivity, which the type system
-// does not do.
+// types the written value `Int`, which does not entail `__elem >= 0`. The guard
+// holds in its branch, but a guard reaches a refinement only through a name's value
+// (`src/ccl/design/type-inference.md`, "Guard facts"), and `pool - r` is computed.
 
 // Two writers over one mutable variable: the operator serializes + retries, conserving the
 // total: 100 − 30 − 40 = 30.
