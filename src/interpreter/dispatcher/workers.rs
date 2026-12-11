@@ -1553,11 +1553,27 @@ mod tests {
     /// second one and advances it another round without waiting for the first.
     #[test]
     fn independent_transaction_stores_consume_concurrently() {
-        use super::super::{PipelineId, STORE_CONSUME_PROBE};
+        use super::super::{
+            Dispatcher, Ended, PipelineId, RunObserver, StoreConsumeProbe, Targets,
+        };
+        use std::ops::ControlFlow;
         use std::sync::{Arc, Condvar, Mutex};
         use std::time::Duration;
 
-        let source = indoc::indoc! {"
+        struct ObserveStoreConsumes(StoreConsumeProbe);
+
+        impl RunObserver for ObserveStoreConsumes {
+            fn configure_dispatcher(&mut self, dispatcher: &mut Dispatcher) {
+                dispatcher.set_store_consume_probe(self.0.clone());
+            }
+
+            fn drained(&mut self, _: bool) -> ControlFlow<()> {
+                ControlFlow::Continue(())
+            }
+        }
+
+        let source = indoc::indoc! {r#"
+                out = test_sink()
                 a: Cell(Int) := 0
                 b: Cell(Int) := 0
                 for x in [1, 2, 3]:
@@ -1566,9 +1582,8 @@ mod tests {
                 for y in [4, 5]:
                     with begin():
                         b := b + y
-                await_final(a) + await_final(b)
-            "};
-        let expected = evaluate(source, 1).main.expect("a serial result");
+                out << await_final(a) + await_final(b)
+            "#};
         let entered = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
         let observed = entered.clone();
         let probe = Arc::new(move |pipeline: PipelineId| {
@@ -1591,10 +1606,21 @@ mod tests {
                 "an independent store must consume twice before this handler exits"
             );
         });
-        STORE_CONSUME_PROBE.set(Some(probe));
-        let run = evaluate(source, 2);
-        STORE_CONSUME_PROBE.set(None);
-        assert_eq!(run.main, Some(expected));
+        let mut context = GlobalContext::default();
+        let sink = context.register_test_sink("out");
+        let program =
+            compile_program(&mut context, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+        let mut targets = Targets::default();
+        targets.add_sinks(&program);
+        let run = targets
+            .run_with_workers(8, 2, &mut ObserveStoreConsumes(probe))
+            .unwrap();
+        assert!(matches!(run, Ended::Done(_)));
+        let written = sink.value().unwrap();
+        let [binding] = written.as_function().as_slice() else {
+            panic!("expected one result, got {written:?}");
+        };
+        assert_eq!(binding.output, crate::interpreter::Value::Int(15));
         let entries = entered.0.lock().unwrap();
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[1].0, entries[2].0);

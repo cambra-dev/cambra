@@ -267,6 +267,10 @@ fn complete_sinks(targets: &[RunTarget]) {
 /// (`dispatcher::in_a_run`): a pass of a run over live sources polls them, then runs until nothing
 /// is claimable. A run with no live source has no boundary.
 pub trait RunObserver {
+    /// A test configures its dispatcher before the first claim, including in finite runs.
+    #[cfg(test)]
+    fn configure_dispatcher(&mut self, _dispatcher: &mut Dispatcher) {}
+
     /// The pass has polled its live sources and notified no pipeline yet.
     fn polled(&mut self) {}
     /// No package or finish is claimed and incomplete, and none is claimable. `changed` says
@@ -616,6 +620,8 @@ fn run_targets(
     if !live.is_empty() {
         in_a_run(|| replay_retained(&dispatcher, &mut reach));
     }
+    #[cfg(test)]
+    observer.configure_dispatcher(&mut dispatcher);
     let done = thread::scope(|scope| {
         let threads = workers.start(scope, &dispatcher);
         // Caught so a worker's panic, which failed the run first, is the one resumed: the

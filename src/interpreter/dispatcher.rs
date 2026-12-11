@@ -402,11 +402,6 @@ type TransitionHook = Box<dyn FnOnce() + Send>;
 
 #[cfg(test)]
 type StoreConsumeProbe = Arc<dyn Fn(PipelineId) + Sync + Send>;
-#[cfg(test)]
-thread_local! {
-    // Test runs copy their own probe into the dispatcher before starting workers.
-    static STORE_CONSUME_PROBE: std::cell::RefCell<Option<StoreConsumeProbe>> = const { std::cell::RefCell::new(None) };
-}
 
 /// The graph of pipelines, the work packages queued for each pipeline, and what each has consumed.
 pub struct Dispatcher {
@@ -543,12 +538,17 @@ impl Dispatcher {
             #[cfg(test)]
             recording: true,
             #[cfg(test)]
-            store_consume_probe: STORE_CONSUME_PROBE.with_borrow(Clone::clone),
+            store_consume_probe: None,
             #[cfg(test)]
             transition_hooks: std::array::from_fn(|_| OnceLock::new()),
             #[cfg(test)]
             quiescence_reads: AtomicUsize::new(0),
         }
+    }
+
+    #[cfg(test)]
+    fn set_store_consume_probe(&mut self, probe: StoreConsumeProbe) {
+        self.store_consume_probe = Some(probe);
     }
 
     /// The count of the dispatcher's changes so far ([`Generation`]): an equal count read twice
