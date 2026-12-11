@@ -1,30 +1,18 @@
-//! Loop and transaction scopes: their request and step handlers, and the settlement of each
-//! scope's body. See `src/interpreter/design-dispatcher.md`, "A loop in rounds".
+//! Transaction writer requests, attempts and completion of the writer's body.
 
-use super::loop_scope::{Body, LoopSchedule, Member, induction};
 use super::transaction_scope::{self, WriterPhase};
+use super::writer_body::Body;
 use super::*;
 use crate::interpreter::tile_operators::{StoreBorrow, StoreCell};
 
 /// A scope whose inner pipelines run on the run's shared dispatcher, between its request and
 /// step handlers. Each scope's request and round or attempt state sits in a cell of its own,
 /// which its request and step handlers advance one at a time.
-pub(super) enum Scope {
-    /// A loop: the store's rounds.
-    Loop {
-        store: StoreCell,
-        // shared-state-ok: the loop's request and step handlers take turns advancing it; what
-        // crosses it is the loop's request and round guards, never a tile.
-        schedule: Mutex<LoopSchedule>,
-    },
-    /// One writer of a transaction store: its attempts.
-    Writer {
-        store: StoreCell,
-        writer: usize,
-        // shared-state-ok: the writer's request and step handlers take turns advancing it; what
-        // crosses it is the writer's request and attempt guards, never a tile.
-        phase: Mutex<WriterPhase>,
-    },
+pub(super) struct Scope {
+    pub(super) store: StoreCell,
+    pub(super) writer: usize,
+    // shared-state-ok: request and step handlers take turns advancing the writer's attempt.
+    pub(super) phase: Mutex<WriterPhase>,
 }
 
 fn scope_state<T>(state: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -47,14 +35,9 @@ pub(super) fn complete_request(
 
 impl Scope {
     pub(super) fn reach(&self, call: &mut Call<'_>) {
-        match self {
-            Scope::Loop { store, .. } => call(&mut *induction(store), InputId::ONLY),
-            Scope::Writer { store, writer, .. } => {
-                let mut producer = transaction_scope::transaction(store);
-                let input = producer.writer_input(*writer);
-                call(&mut *producer, input);
-            }
-        }
+        let producer = transaction_scope::transaction(&self.store);
+        let input = producer.writer_input(self.writer);
+        call(&*producer, input);
     }
 
     /// Call `f` with the scope's inner pipelines.
@@ -63,72 +46,37 @@ impl Scope {
     }
 
     fn body_in<'a>(&self, store: &'a mut StoreBorrow<'_>) -> &'a mut Body {
-        match self {
-            Self::Loop { .. } => store
-                .as_induction_store_mut()
-                .expect("a loop store")
-                .body_mut(),
-            Self::Writer { writer, .. } => store
-                .as_transaction_store_mut()
-                .expect("a transaction store")
-                .writer_body_mut(*writer),
-        }
+        store
+            .as_transaction_store_mut()
+            .expect("a transaction store")
+            .writer_body_mut(self.writer)
     }
 
     fn store(&self) -> &StoreCell {
-        match self {
-            Self::Loop { store, .. } | Self::Writer { store, .. } => store,
-        }
+        &self.store
     }
 
     /// Open the request `package`, a claim of the scope's own pipeline.
     pub(super) fn begin(&self, dispatcher: &Dispatcher, package: WorkPackage) {
-        match self {
-            Scope::Loop { store, schedule } => {
-                scope_state(schedule).begin(store, dispatcher, package)
-            }
-            Scope::Writer {
-                store,
-                writer,
-                phase,
-            } => scope_state(phase).begin(store, *writer, dispatcher, package),
-        }
+        scope_state(&self.phase).begin(&self.store, self.writer, dispatcher, package);
     }
 
     /// End the round or attempt whose step claimed `package`, and start the next or complete
     /// the request.
     pub(super) fn step(&self, dispatcher: &Dispatcher, package: WorkPackage) {
-        match self {
-            Scope::Loop { store, schedule } => {
-                scope_state(schedule).step(store, dispatcher, package)
-            }
-            Scope::Writer {
-                store,
-                writer,
-                phase,
-            } => scope_state(phase).step(store, *writer, dispatcher, package),
-        }
+        scope_state(&self.phase).step(&self.store, self.writer, dispatcher, package);
     }
 
     /// Begin the finish of the scope's pipeline: it drains the body, and its step's finish ends
     /// it ([`finish_step`](Self::finish_step)).
     pub(super) fn begin_finish(&self, dispatcher: &Dispatcher) {
-        match self {
-            Scope::Loop { store, schedule } => {
-                let mut schedule = scope_state(schedule);
-                induction(store).begin_shared_finish(&mut schedule, dispatcher);
-            }
-            Scope::Writer {
-                store,
-                writer,
-                phase,
-            } => {
-                let mut phase = scope_state(phase);
-                let work = transaction_scope::transaction(store)
-                    .begin_transaction_finish(&mut phase, dispatcher, *writer);
-                work.queue(dispatcher);
-            }
-        }
+        let mut phase = scope_state(&self.phase);
+        let work = transaction_scope::transaction(&self.store).begin_transaction_finish(
+            &mut phase,
+            dispatcher,
+            self.writer,
+        );
+        work.queue(dispatcher);
     }
 
     /// Finish the step `step` and then the scope's own pipeline, whose finish began first. The step
@@ -141,23 +89,10 @@ impl Scope {
         step: PipelineId,
     ) -> Option<PipelineId> {
         dispatcher.finish(dispatcher.pushes(step));
-        let finished = match self {
-            Scope::Loop { store, schedule } => {
-                let mut schedule = scope_state(schedule);
-                schedule.take_finish(induction(store).body_mut(), dispatcher)
-            }
-            Scope::Writer {
-                store,
-                writer,
-                phase,
-            } => {
-                let mut phase = scope_state(phase);
-                phase.take_finish(
-                    transaction_scope::transaction(store).writer_body(*writer),
-                    dispatcher,
-                )
-            }
-        };
+        let finished = scope_state(&self.phase).take_finish(
+            transaction_scope::transaction(&self.store).writer_body(self.writer),
+            dispatcher,
+        );
         let Some(request) = finished else {
             assert!(
                 dispatcher.has_failed(),
@@ -175,40 +110,16 @@ impl Scope {
     /// holding the store; the intake then stays for the queued group check, including after its last
     /// read finished.
     pub(super) fn try_queue_requests(&self, dispatcher: &Dispatcher) -> bool {
-        // A loop may open its seed here. Use the same schedule-then-store order
-        // as a queued check, including when the last feeder calls us directly.
-        let admit = || {
-            self.store()
-                .try_write()
-                .is_ok_and(|mut store| self.admit(dispatcher, &mut store))
-        };
-        match self {
-            Self::Loop { schedule, .. } => schedule.try_lock().is_ok_and(|_schedule| admit()),
-            Self::Writer { .. } => admit(),
-        }
+        self.store
+            .try_write()
+            .is_ok_and(|mut store| self.admit(dispatcher, &mut store))
     }
 
     fn admit(&self, dispatcher: &Dispatcher, store: &mut StoreBorrow<'_>) -> bool {
-        match self {
-            Self::Loop { .. } => {
-                let induction = store.as_induction_store_mut().expect("a loop store");
-                let request = induction.body_mut().attached().pipeline;
-                let opened = dispatcher.states[request.0].phase.load() == Phase::Running
-                    && induction.initialize_seed_if(|| {
-                        dispatcher.quiescent(dispatcher.infos[request.0].reads.iter().copied())
-                    });
-                if opened {
-                    // The seed changes the carry snapshot before the first position.
-                    // Only a decided position or a close produces a downstream region.
-                    dispatcher.wake_claimants();
-                }
-                induction.body_mut().queue_offered(dispatcher, true) || opened
-            }
-            Self::Writer { writer, .. } => store
-                .as_transaction_store_mut()
-                .expect("a transaction store")
-                .queue_requests(dispatcher, *writer),
-        }
+        store
+            .as_transaction_store_mut()
+            .expect("a transaction store")
+            .queue_requests(dispatcher, self.writer)
     }
 }
 
@@ -216,7 +127,6 @@ impl Scope {
 pub(super) enum ScopePipeline {
     Request(Arc<Scope>),
     Step(Arc<Scope>),
-    Seed(StoreCell, InputId),
 }
 
 impl ScopePipeline {
@@ -226,7 +136,6 @@ impl ScopePipeline {
         &self,
         dispatcher: &Dispatcher,
         pipeline: PipelineId,
-        reach: &mut Reach<'_>,
     ) -> Option<PipelineId> {
         match self {
             Self::Request(scope) => {
@@ -234,23 +143,13 @@ impl ScopePipeline {
                 None
             }
             Self::Step(scope) => scope.finish_step(dispatcher, pipeline),
-            Self::Seed(..) => {
-                finish_with(dispatcher, reach, pipeline);
-                Some(pipeline)
-            }
         }
     }
 
-    pub(super) fn consume(
-        &self,
-        dispatcher: &Dispatcher,
-        package: WorkPackage,
-        reach: &mut Reach<'_>,
-    ) {
+    pub(super) fn consume(&self, dispatcher: &Dispatcher, package: WorkPackage) {
         match self {
             Self::Request(scope) => scope.begin(dispatcher, package),
             Self::Step(scope) => scope.step(dispatcher, package),
-            Self::Seed(..) => consume_with(dispatcher, reach, package),
         }
     }
 }
@@ -357,7 +256,6 @@ impl ScopeSteps {
                             .members
                             .iter()
                             .enumerate()
-                            .filter(|(_, member)| matches!(member, Member::Chain(_)))
                             .map(|(i, _)| body.global(PipelineId(i)))
                             .collect(),
                     }
@@ -400,35 +298,23 @@ impl ScopeSteps {
         None
     }
 
-    pub(super) fn wake(&self, dispatcher: &Dispatcher, pipeline: PipelineId) {
+    pub(super) fn wake(&self, pipeline: PipelineId) {
         if let Some(groups) = self.affected.get(pipeline.0) {
             for &group in groups {
-                self.wake_group(dispatcher, group);
+                self.groups[group].ready.offer();
             }
         }
     }
 
-    pub(super) fn start(&self, dispatcher: &Dispatcher) {
-        for group in 0..self.groups.len() {
-            self.wake_group(dispatcher, group);
-        }
-    }
-
-    fn wake_group(&self, dispatcher: &Dispatcher, group: usize) {
-        let target = &self.groups[group];
-        if target.ready.notify(target.independent_loop()) {
-            self.check(dispatcher, group);
+    pub(super) fn start(&self) {
+        for group in &self.groups {
+            group.ready.offer();
         }
     }
 
     pub(super) fn check(&self, dispatcher: &Dispatcher, group: usize) {
         let group = &self.groups[group];
-        loop {
-            let advanced = group.check(dispatcher);
-            if !group.ready.finish_check(advanced, group.independent_loop()) {
-                break;
-            }
-        }
+        group.ready.finish_check(group.check(dispatcher));
     }
 
     #[cfg(test)]
@@ -472,31 +358,21 @@ impl ScopeReady {
     }
 
     fn offer(&self) {
-        self.notify(false);
-    }
-
-    /// Claim the check on this thread if requested. A wake during a check belongs to its owner.
-    fn notify(&self, inline: bool) -> bool {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
         match &mut *phase {
             CheckPhase::Checking(after) => {
                 *after = AfterCheck::Recheck;
-                return false;
+                return;
             }
-            CheckPhase::Pending if !inline => return false,
-            CheckPhase::Pending | CheckPhase::WaitingForStore => {}
+            CheckPhase::Pending => return,
+            CheckPhase::WaitingForStore => {}
             CheckPhase::Idle => {
                 self.signal.scope_work.fetch_add(1, Ordering::SeqCst);
             }
         }
-        if inline {
-            *phase = CheckPhase::Checking(AfterCheck::Idle);
-        } else {
-            *phase = CheckPhase::Pending;
-            drop(phase);
-            self.signal.advance();
-        }
-        inline
+        *phase = CheckPhase::Pending;
+        drop(phase);
+        self.signal.advance();
     }
 
     pub(super) fn claim(&self) -> bool {
@@ -508,31 +384,25 @@ impl ScopeReady {
         false
     }
 
-    /// Hand back ownership under the same lock that records wakes. An independent loop
-    /// can keep the claim for a recheck. Peer groups yield so other groups can run.
-    pub(super) fn finish_check(&self, progressed: bool, inline: bool) -> bool {
+    /// Release the claim and schedule another visit if progress or a wake calls for one.
+    pub(super) fn finish_check(&self, progressed: bool) {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
         let CheckPhase::Checking(after) = *phase else {
             unreachable!("only the owner finishes a scope check")
         };
         if matches!(after, AfterCheck::Recheck) || progressed {
-            if inline {
-                *phase = CheckPhase::Checking(AfterCheck::Idle);
-                return true;
-            }
             *phase = CheckPhase::Pending;
         } else if matches!(after, AfterCheck::WaitForStore) {
             *phase = CheckPhase::WaitingForStore;
-            return false;
+            return;
         } else {
             *phase = CheckPhase::Idle;
             if self.signal.scope_work.fetch_sub(1, Ordering::SeqCst) != 1 {
-                return false;
+                return;
             }
         }
         drop(phase);
         self.signal.advance();
-        false
     }
 }
 
@@ -562,10 +432,6 @@ impl ScopeReady {
 }
 
 impl StepGroup {
-    fn independent_loop(&self) -> bool {
-        matches!(&self.scopes[..], [one] if matches!(&*one.scope, Scope::Loop { .. }))
-    }
-
     fn check(&self, dispatcher: &Dispatcher) -> bool {
         let ready = &self.ready;
         if let [scope] = &self.scopes[..] {
@@ -599,16 +465,11 @@ impl StepGroup {
 
 impl LocalSteps {
     fn with_schedule(&self, f: impl FnOnce(bool, Option<&TileGuard>) -> bool) -> bool {
-        match self.scope.as_ref() {
-            Scope::Loop { schedule, .. } => schedule
-                .try_lock()
-                .ok()
-                .is_some_and(|state| f(state.publishing(), state.step_guard())),
-            Scope::Writer { phase, .. } => phase
-                .try_lock()
-                .ok()
-                .is_some_and(|state| f(state.open(), state.step_guard())),
-        }
+        self.scope
+            .phase
+            .try_lock()
+            .ok()
+            .is_some_and(|state| f(state.open(), state.step_guard()))
     }
 
     // A peer commit may move the snapshot used by every writer in the store. Let their
@@ -643,11 +504,9 @@ impl LocalSteps {
         guard: &TileGuard,
         ready: &Arc<ScopeReady>,
     ) -> bool {
-        ready.borrow(self.scope.store()).is_ok_and(|mut store| {
-            self.scope
-                .body_in(&mut store)
-                .queue_step(dispatcher, guard, ready)
-        })
+        ready
+            .borrow(self.scope.store())
+            .is_ok_and(|mut store| self.scope.body_in(&mut store).queue_step(dispatcher, guard))
     }
 
     fn check_body(&self, dispatcher: &Dispatcher, queue: bool, ready: &Arc<ScopeReady>) -> bool {
@@ -680,7 +539,7 @@ impl LocalSteps {
         // Each claim lands its output before acknowledging. A concurrent claim
         // that re-holds the body invalidates the version we observed above.
         let released = dispatcher.release_followers_if(hold, held);
-        let queued = guard.is_some_and(|g| body.queue_step(dispatcher, g, ready));
+        let queued = guard.is_some_and(|g| body.queue_step(dispatcher, g));
         released || queued || admitted
     }
 }
@@ -690,25 +549,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_inline_check_keeps_a_concurrent_wake_until_it_rechecks() {
+    fn a_check_keeps_a_concurrent_wake_until_it_rechecks() {
         let ready = ScopeReady::new(Arc::default());
-        assert!(ready.notify(true));
+        ready.offer();
+        assert!(ready.claim());
         thread::scope(|threads| {
             threads.spawn(|| {
-                assert!(!ready.notify(true));
-                ready.offer(); // The store also became available during the check.
+                ready.offer();
+                ready.offer();
             });
         });
         assert!(!ready.claim(), "the owner still holds the check");
-        assert!(
-            ready.finish_check(false, true),
-            "the owner must check again"
-        );
-        assert!(
-            !ready.finish_check(false, true),
-            "both wakes shared one retry"
-        );
-        assert!(!ready.claim(), "no separate visit was queued");
+        ready.finish_check(false);
+        assert!(ready.claim(), "a wake schedules a recheck");
+        ready.finish_check(false);
+        assert!(!ready.claim(), "both wakes shared one retry");
         assert_eq!(ready.signal.scope_work.load(Ordering::SeqCst), 0);
     }
 }

@@ -2,8 +2,8 @@
 //! from the run's dispatcher. See `src/interpreter/design-dispatcher.md`, "Shared native pipeline
 //! execution".
 use super::scope::{ScopePipeline, ScopeSteps};
-use super::transaction_scope::ReservedSeed;
 use super::*;
+use crate::interpreter::tile_operators::{StoreBorrow, StoreCell};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -19,7 +19,26 @@ pub(super) struct WorkerTarget {
     pub(super) concurrent: bool,
 }
 
+/// A store claim owns the store through its breaker call. The borrow ends before the
+/// resulting pushes land, since a reader can reach the same store.
+pub(super) struct ReservedStore<'a> {
+    pub(super) store: StoreBorrow<'a>,
+    pub(super) input: InputId,
+}
+
+impl ReservedStore<'_> {
+    pub(super) fn reach(self, call: &mut Call<'_>) {
+        call(
+            self.store
+                .as_breaking()
+                .expect("a planned store is a breaker"),
+            self.input,
+        );
+    }
+}
+
 pub(super) enum WorkerPipeline {
+    Store(StoreCell, InputId),
     Breaker(WorkerTarget),
     Scope(ScopePipeline),
 }
@@ -121,7 +140,7 @@ impl WorkerPool {
             .iter()
             .enumerate()
             .filter(|(_, p)| match p {
-                Some(WorkerPipeline::Scope(_)) => true,
+                Some(WorkerPipeline::Scope(_) | WorkerPipeline::Store(..)) => true,
                 Some(WorkerPipeline::Breaker(target)) => !target.concurrent,
                 None => false,
             })
@@ -157,14 +176,12 @@ impl WorkerPool {
 
     /// Reserve a seed's store only after its package or finish is ready. A busy
     /// store leaves the work available and the claimant continues scanning.
-    fn reserve_seed(&self, id: PipelineId) -> Result<Option<ReservedSeed<'_>>, ()> {
+    fn reserve_store(&self, id: PipelineId) -> Result<Option<ReservedStore<'_>>, ()> {
         match &self.pipelines[id.0] {
-            Some(WorkerPipeline::Scope(ScopePipeline::Seed(store, input))) => {
-                Ok(Some(ReservedSeed {
-                    store: store.try_write()?,
-                    input: *input,
-                }))
-            }
+            Some(WorkerPipeline::Store(store, input)) => Ok(Some(ReservedStore {
+                store: store.try_write()?,
+                input: *input,
+            })),
             _ => Ok(None),
         }
     }
@@ -176,13 +193,13 @@ impl WorkerPool {
         admits: &dyn Fn(PipelineId) -> bool,
     ) -> (
         Next<WorkerPackage>,
-        (Option<ReservedSeed<'a>>, Option<ActiveClaim<'a>>),
+        (Option<ReservedStore<'a>>, Option<ActiveClaim<'a>>),
     ) {
         let activity = || self.threaded().then(|| self.active_claim(dispatcher));
         dispatcher.try_claim_with(
             preferred,
             admits,
-            &|p| Some((self.reserve_seed(p).ok()?, activity())),
+            &|p| Some((self.reserve_store(p).ok()?, activity())),
             || {
                 self.scope_steps
                     .claim_visit(dispatcher)
@@ -226,13 +243,13 @@ impl WorkerPool {
                         self.count_claim(dispatcher, &package, worker);
                         let pipeline = package.pipeline;
                         self.consume(dispatcher, package, &mut reach_seed);
-                        self.wake_scopes(dispatcher, pipeline);
+                        self.wake_scopes(pipeline);
                         #[cfg(test)]
                         self.collect_counters();
                     }
                     Next::Finish { pipeline } => {
                         self.finish(dispatcher, pipeline, &mut reach_seed);
-                        self.wake_scopes(dispatcher, pipeline);
+                        self.wake_scopes(pipeline);
                     }
                     Next::Done | Next::Failed => break,
                     Next::Wait(generation) => dispatcher.wait(generation),
@@ -243,12 +260,12 @@ impl WorkerPool {
         self.collect_counters();
     }
 
-    pub(super) fn start_scopes(&self, dispatcher: &Dispatcher) {
-        self.scope_steps.start(dispatcher);
+    pub(super) fn start_scopes(&self) {
+        self.scope_steps.start();
     }
 
-    pub(super) fn wake_scopes(&self, dispatcher: &Dispatcher, pipeline: PipelineId) {
-        self.scope_steps.wake(dispatcher, pipeline);
+    pub(super) fn wake_scopes(&self, pipeline: PipelineId) {
+        self.scope_steps.wake(pipeline);
     }
 
     pub(super) fn run_visit(&self, dispatcher: &Dispatcher, visit: ScopeVisit) {
@@ -309,7 +326,12 @@ impl WorkerPool {
             .as_ref()
             .expect("an admitted pipeline")
         {
-            WorkerPipeline::Scope(action) => return action.consume(dispatcher, package, reach),
+            WorkerPipeline::Scope(action) => return action.consume(dispatcher, package),
+            WorkerPipeline::Store(..) => {
+                consume_with(dispatcher, reach, package);
+                self.admit_readers(dispatcher, pipeline);
+                return;
+            }
             WorkerPipeline::Breaker(target) => target,
         };
         let mut pushes = dispatcher.pushes(pipeline);
@@ -336,8 +358,13 @@ impl WorkerPool {
     ) {
         let target = match &self.pipelines[pipeline.0] {
             Some(WorkerPipeline::Breaker(target)) => target,
+            Some(WorkerPipeline::Store(..)) => {
+                finish_with(dispatcher, reach, pipeline);
+                self.admit_readers(dispatcher, pipeline);
+                return;
+            }
             Some(WorkerPipeline::Scope(scope)) => {
-                if let Some(published) = scope.finish(dispatcher, pipeline, reach) {
+                if let Some(published) = scope.finish(dispatcher, pipeline) {
                     self.admit_readers(dispatcher, published);
                 }
                 return;
@@ -1499,7 +1526,7 @@ mod tests {
             Arc::new(Output(sent)),
         ));
         let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], 16);
-        let execution = plan::Execution::new(&[None, None], &mut dispatcher);
+        let execution = plan::Execution::new(2);
         let workers = execution.worker_pool(&mut dispatcher, 2, |id| {
             Some(if id == source.0 {
                 chain.clone()
@@ -1593,14 +1620,13 @@ mod tests {
 
     /// The first handler holds its schedule and its store until a distinct worker enters the
     /// second one and advances it another round without waiting for the first.
-    #[rstest_log::rstest]
-    fn independent_scope_steps_overlap(#[values(false, true)] transactions: bool) {
+    #[test]
+    fn independent_transaction_steps_overlap() {
         use super::super::{PipelineId, STEP_PROBE};
         use std::sync::{Arc, Condvar, Mutex};
         use std::time::Duration;
 
-        let source = if transactions {
-            indoc::indoc! {"
+        let source = indoc::indoc! {"
                 a: Mut(Int, Txn) := 0
                 b: Mut(Int, Txn) := 0
                 for x in [1, 2, 3]:
@@ -1610,18 +1636,7 @@ mod tests {
                     with begin():
                         b := b + y
                 await_final(a) + await_final(b)
-            "}
-        } else {
-            indoc::indoc! {"
-                a := 0
-                b := 0
-                for x in [1, 2, 3]:
-                    a += x
-                for y in [4, 5]:
-                    b += y
-                a + b
-            "}
-        };
+            "};
         let expected = evaluate(source, 1).main.expect("a serial result");
         let entered = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
         let observed = entered.clone();
@@ -1759,12 +1774,11 @@ mod tests {
             for _ in 0..4 {
                 let run = evaluate(&source, dop);
                 assert_eq!(run.main, expected, "DOP {dop}");
-                // Each of the 256 rounds gives the body's breakers a package each, counted under
-                // the loop's request pipeline.
+                // The store consumes a body decision for each of the 256 positions.
                 let body: usize = run
                     .planned
                     .iter()
-                    .filter(|planned| planned.name.starts_with("InductionRequest"))
+                    .filter(|planned| planned.name.starts_with("InductionStore"))
                     .map(|planned| planned.worker_claims)
                     .sum();
                 assert!(

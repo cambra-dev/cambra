@@ -629,9 +629,9 @@ fn a_package_of_another_tiling_is_refused() {
 }
 
 #[test]
-#[should_panic(expected = "cycle")]
-fn pipelines_that_read_each_other_are_refused() {
-    Dispatcher::new(vec![vec![1], vec![0]], UNBOUNDED);
+fn a_feedback_edge_does_not_make_work_ready_on_its_own() {
+    let dispatcher = Dispatcher::new(vec![vec![1], vec![0]], UNBOUNDED);
+    assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
 }
 
 // ----------------------------------------------------------------------------------------------

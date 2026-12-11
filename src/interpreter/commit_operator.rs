@@ -62,7 +62,7 @@ use crate::interpreter::{
     forwarding_consumer_keeping_keys, shared_consumer,
     tile_operators::{
         Breaker, BreakingProducer, Cycle, CycleSlot, Memo, ProducerBase, TileOperator,
-        TileProducer, guard_minus, materialize_collections, materialized_row, subscribe_forwarding,
+        TileProducer, guard_minus, materialize_collections, materialized_row,
         subscribe_forwarding_keeping_keys,
     },
     tuple_field, uint_of_row,
@@ -837,15 +837,6 @@ impl BreakerState {
         self.snapshot.as_ref().is_some_and(Tile::is_terminal)
     }
 
-    /// Everything once the store is terminal, and nothing before: a reader pulls the store tile,
-    /// which `restrict_to` cannot cut to the positions decided so far.
-    fn held(&self, tiling: &Tiling) -> TileGuard {
-        match self.terminal() {
-            true => tiling.universal_guard(),
-            false => tiling.empty_guard(),
-        }
-    }
-
     fn offer(&self) -> Tile {
         self.snapshot
             .clone()
@@ -853,159 +844,28 @@ impl BreakerState {
     }
 }
 
-/// A store that steps itself as a pipeline breaker, an induction store or a transaction store:
-/// its own step, and the state [`consume_store`] and [`finish_store`] keep for it.
-trait SteppedStore: BreakingProducer {
-    type State;
-    const STORE: &'static str;
-    fn breaker(state: &Self::State) -> &BreakerState;
-    fn breaker_mut(state: &mut Self::State) -> &mut BreakerState;
-    fn step_store(&self, state: &mut Self::State, input: InputId) -> Tile;
-    fn settle(&self, _state: &mut Self::State) {}
-    fn input_released_in_state(&self, state: &mut Self::State, input: InputId) -> TileGuard;
-    fn inputs_in_state(&self, state: &mut Self::State) -> usize;
-    fn read_cycle_inputs(&self, state: &mut Self::State, cycle: &Cycle);
-    /// Open the store where it can open, and answer whether it is open: a transaction store opens
-    /// once its whole seed has arrived, and steps nothing before.
-    fn opened(&self, _state: &mut Self::State) -> bool {
+/// Settle the transaction store once every writer and seed input has finished.
+fn finish_store(store: &CommitProducer, state: &mut CommitState) {
+    state.breaker.last_finishes += 1;
+    if state.breaker.last_finishes == store.inputs_in_state(state) {
+        store.settle_ready(state);
+        assert!(
+            state.breaker.terminal(),
+            "a transaction store finishes the run terminal: it stands at {:?}",
+            state.breaker.snapshot.as_ref().and_then(store_frontier)
+        );
+    }
+}
+
+/// An induction store consumes the decisions its body publishes, in position order.
+impl Breaker for InductionStoreProducer {
+    fn poll_at_start(&self) -> bool {
         true
     }
-}
 
-/// Step `store` until its input `input` has released `guard`, or until a step changes neither the
-/// store nor its input's release: the next position `guard` names is not decided yet, and the rest
-/// of `guard` stays unreleased until a later consume. Before each step the store has the
-/// operators inside its cycle read again ([`SteppedStore::read_cycle_inputs`]), and after it publishes the
-/// snapshot a re-entrant pull reads. The first consume opens the store with a step, so a pull
-/// answers from the snapshot from then on, whatever the morsel names.
-///
-/// A step wakes no reader outside the cycle. Such a reader is a pipeline, which takes what a step
-/// decides from the store's pushes, or an inline operator inside the cycle of a loop around
-/// this one, which that loop's rounds have read again. The planner refuses a store read inside the
-/// cycle of a store that steps itself (`Planner::beneath_cycle`).
-///
-/// # Panics
-///
-/// For a store that is no cyclic fan-out's input, whose cycle no step can read again or publish
-/// to.
-fn consume_store<S: SteppedStore>(
-    store: &S,
-    state: &mut S::State,
-    input: InputId,
-    guard: TileGuard,
-) {
-    let cycle = S::breaker(state).cycle.clone().unwrap_or_else(|| {
-        panic!(
-            "{} steps itself only as its cyclic fan-out's input",
-            S::STORE
-        )
-    });
-    // A store not yet open steps nothing, and the package stays unreleased until it is.
-    if !store.opened(state) {
-        return;
-    }
-    let step = |state: &mut S::State| {
-        store.read_cycle_inputs(state, &cycle);
-        store.step_store(state, input)
-    };
-    if S::breaker(state).snapshot.is_none() {
-        let tile = step(state);
-        S::breaker_mut(state).publish(tile);
-    }
-    loop {
-        let released = store.input_released_in_state(state, input);
-        if guard_minus(&guard, &released).is_empty() {
-            return;
-        }
-        let tile = step(state);
-        // The step's tile is compared with the snapshot before `publish` replaces it.
-        let changed = S::breaker(state).snapshot.as_ref() != Some(&tile);
-        S::breaker_mut(state).publish(tile);
-        let progressed = changed || store.input_released_in_state(state, input) != released;
-        // A position its input has not decided yet stops the steps: the package's rest stays
-        // unreleased, and the scope keeps it waiting for inputs until a push brings what decides
-        // it (`Offered::retry`).
-        if !progressed {
-            return;
-        }
-    }
-}
-
-/// Finish one of `store`'s inputs: push what the store has decided. At the finish of the last
-/// input to finish, the store settles first ([`SteppedStore::settle`]).
-///
-/// # Panics
-///
-/// At the finish of the last input to finish, where the store is not terminal: nothing steps
-/// the store after it.
-fn finish_store<S: SteppedStore>(store: &S, state: &mut S::State) {
-    S::breaker_mut(state).last_finishes += 1;
-    let settled = S::breaker(state).last_finishes == store.inputs_in_state(state);
-    if settled {
-        store.settle(state);
-    }
-    assert!(
-        !settled || S::breaker(state).terminal(),
-        "{} finishes the run terminal: it stands at {:?}",
-        S::STORE,
-        S::breaker(state).snapshot.as_ref().and_then(store_frontier)
-    );
-}
-
-impl SteppedStore for InductionStoreProducer {
-    type State = InductionState;
-    const STORE: &'static str = "an induction store";
-    fn breaker(state: &Self::State) -> &BreakerState {
-        &state.breaker
-    }
-    fn breaker_mut(state: &mut Self::State) -> &mut BreakerState {
-        &mut state.breaker
-    }
-    fn input_released_in_state(&self, state: &mut Self::State, input: InputId) -> TileGuard {
-        InductionStoreProducer::input_released_in_state(self, state, input)
-    }
-    fn inputs_in_state(&self, _state: &mut Self::State) -> usize {
-        InductionStoreProducer::inputs_in_state(self)
-    }
-    fn read_cycle_inputs(&self, state: &mut Self::State, cycle: &Cycle) {
-        InductionStoreProducer::read_cycle_inputs(self, state, cycle);
-    }
-    fn step_store(&self, state: &mut Self::State, input: InputId) -> Tile {
-        debug_assert_eq!(input.0, 0, "an induction store has one input, its body");
-        self.step(state)
-    }
-}
-
-/// An induction store consumes its body's decision stream. Planned requests retain their guards
-/// in per-run control; ordered step packages consume one settled round at a time. Nested requests
-/// cover one row and include a closing round before releasing that row. See
-/// `src/interpreter/design-dispatcher.md`, "A loop in rounds".
-impl Breaker for InductionStoreProducer {
     /// A store steps its positions in order.
     fn consumes_concurrently(&self) -> bool {
         false
-    }
-
-    /// A loop runs its positions in order, and takes a request none of whose positions is next as
-    /// one that only closes positions absent from its source. The store's pipeline and every
-    /// pipeline it reads, transitively, therefore publish in position order: each has one package
-    /// in flight (`order_inputs_of_ordered_breakers`). The store's step and the body it reads are
-    /// not ordered by this.
-    fn requires_ordered_input(&self) -> bool {
-        true
-    }
-
-    fn begin_run(&self) {
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        state.breaker.last_finishes = 0;
-
-        drop(state_guard);
-        self.begin_loop_run();
     }
 
     fn input_tiling(&self, _: InputId) -> Tiling {
@@ -1032,94 +892,36 @@ impl Breaker for InductionStoreProducer {
         Some(self)
     }
 
-    /// A planned run finishes after its body and step pipelines, so it only checks terminality
-    /// and pushes. An unplanned breaker finishes through [`finish_store`].
+    /// Finish the store after its body has supplied the final decision.
     fn finish(&self, _input: InputId, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
-        if self.run.is_some() {
-            assert!(
-                self.final_guard().is_universal(),
-                "{} finishes the run terminal",
-                self.name()
-            );
-            pushes.push_final(self);
-            return;
-        }
-
         let mut state_guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
-        finish_store(self, state);
+        assert!(
+            state.breaker.terminal(),
+            "an induction store finishes the run terminal"
+        );
         drop(state_guard);
+        for placement in &self.seed_placements {
+            placement.set(None);
+        }
         pushes.push_final(self);
     }
 
-    /// Steps the store until the body has released `guard` ([`consume_store`]).
-    ///
-    /// # Panics
-    ///
-    /// As [`consume_store`].
-    fn consume_impl(&self, input: InputId, guard: TileGuard) {
-        let mut state_guard = self
+    /// Re-read all dependencies on a change to the body or a seed. A seed can settle
+    /// after the body has released the entire region named by the wake.
+    fn consume_impl(&self, _: InputId, _: TileGuard) {
+        let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        consume_store(self, state, input, guard);
+        let tile = self.step(&mut state);
+        state.breaker.publish(tile);
     }
 }
-impl InductionStoreProducer {
-    fn input_released_in_state(&self, state: &InductionState, _: InputId) -> TileGuard {
-        state.body_producer.obsolete_guard().clone()
-    }
-}
-
 impl BreakingProducer for InductionStoreProducer {
-    /// Everything once the store is terminal. Before it is terminal, the positions the store has
-    /// run and decided, which its pushes name as its rounds decide them, so a feed read from the
-    /// store streams: a store that resumed its predecessor's run holds none of the positions
-    /// through `resumed_after`, since its consumers took those from the predecessor
-    /// ([`CommitEngine::seeded_at`]). A nested store publishes completed enclosing rows;
-    /// a store over concatenation's tagged positions publishes only at terminality.
-    fn final_guard(&self) -> TileGuard {
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        if matches!(state.engines, Engines::Rows(_)) && !state.breaker.terminal() {
-            return TileGuard::flatten_or(
-                state
-                    .complete_rows
-                    .iter()
-                    .take(self.tiling().levels())
-                    .enumerate()
-                    .map(|(level, complete)| {
-                        CurryLevel::new(level).wrap_guard(TileGuard::Function(
-                            FunctionGuard::Domain(complete.clone()),
-                        ))
-                    })
-                    .collect(),
-            );
-        }
-        if state.breaker.terminal() || !pushes_complete_positions(self.tiling()) {
-            return state.breaker.held(self.tiling());
-        }
-        let decided = self.complete_in_state(state);
-        match &self.resumed_after {
-            Some(resumed) => guard_minus(
-                &decided,
-                &TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
-                    resumed.value().clone(),
-                ))),
-            ),
-            None => decided,
-        }
-    }
-
     fn seed_placements(&self) -> Vec<crate::interpreter::dispatcher::Placement> {
         self.seed_placements.clone()
     }
@@ -1134,39 +936,10 @@ impl BreakingProducer for InductionStoreProducer {
         let state = &mut *state_guard;
 
         match &state.breaker.snapshot {
-            Some(tile) => tile.to_guard(),
+            Some(tile) => tile.induction_completion(),
             None => self.tiling().empty_guard(),
         }
     }
-
-    /// The store publishes decided positions or completed enclosing rows after each round
-    /// its loop's scope consumes ([`final_guard`](BreakingProducer::final_guard)).
-    fn pushes_while_consuming(&self) -> bool {
-        true
-    }
-}
-impl InductionStoreProducer {
-    fn complete_in_state(&self, state: &InductionState) -> TileGuard {
-        match &state.breaker.snapshot {
-            Some(tile) => tile.to_guard(),
-            None => self.tiling().empty_guard(),
-        }
-    }
-}
-
-/// Whether an induction store over `tiling` pushes its positions as it decides them: a flat store
-/// over positions a prefix of which has a spelling. A nested store publishes completed rows
-/// instead. A concatenation's tagged positions require the domain's tags to spell a prefix.
-pub(crate) fn pushes_complete_positions(tiling: &Tiling) -> bool {
-    fn tagged(extent: &Extent) -> bool {
-        match extent {
-            Extent::Union(_) => true,
-            Extent::Restricted { base, .. } => tagged(base),
-            Extent::Record(fields) => fields.values().any(tagged),
-            _ => false,
-        }
-    }
-    matches!(tiling, Tiling::Store { domain, .. } if !tagged(domain))
 }
 
 /// The source of the transaction drive under `producer`, a writer of a transaction store: the
@@ -1253,43 +1026,6 @@ impl CommitProducer {
         }
         drive_source(&*state.writer_producers[writer], &mut visit)
             .expect("a transaction writer reads its drive, which reads a source")
-    }
-}
-
-impl SteppedStore for CommitProducer {
-    type State = CommitState;
-    const STORE: &'static str = "a transaction store";
-    fn breaker(state: &Self::State) -> &BreakerState {
-        &state.breaker
-    }
-    fn breaker_mut(state: &mut Self::State) -> &mut BreakerState {
-        &mut state.breaker
-    }
-    fn input_released_in_state(&self, state: &mut Self::State, input: InputId) -> TileGuard {
-        CommitProducer::input_released_in_state(self, state, input)
-    }
-    fn inputs_in_state(&self, state: &mut Self::State) -> usize {
-        CommitProducer::inputs_in_state(self, state)
-    }
-    fn read_cycle_inputs(&self, state: &mut Self::State, cycle: &Cycle) {
-        CommitProducer::read_cycle_inputs(self, state, cycle);
-    }
-    fn opened(&self, state: &mut Self::State) -> bool {
-        self.open_store(state)
-    }
-    /// A seed step opens the store. A writer's attempts run as its transaction scope's pipelines,
-    /// never as a step.
-    fn step_store(&self, state: &mut Self::State, input: InputId) -> Tile {
-        match self.writer_of(input) {
-            Some(_) => unreachable!("writer attempts are dispatcher pipelines"),
-            None => {
-                self.open_store(state);
-                self.render_store(state)
-            }
-        }
-    }
-    fn settle(&self, state: &mut Self::State) {
-        self.settle_ready(state);
     }
 }
 
@@ -1421,13 +1157,8 @@ impl Breaker for CommitProducer {
         self.push_store(pushes);
     }
 
-    /// Steps the store over its seed input `input` ([`consume_store`]); a writer's requests run
-    /// through its transaction scope.
-    ///
-    /// # Panics
-    ///
-    /// Where `input` is a writer's, and as [`consume_store`].
-    fn consume_impl(&self, input: InputId, guard: TileGuard) {
+    /// Open the store when its seeds settle. Writer requests run through their transaction scope.
+    fn consume_impl(&self, input: InputId, _: TileGuard) {
         let mut state_guard = self
             .state
             .lock()
@@ -1438,7 +1169,16 @@ impl Breaker for CommitProducer {
             self.writer_of(input).is_none(),
             "writer requests run through their transaction scope"
         );
-        consume_store(self, state, input, guard);
+        if self.open_store(state) && state.breaker.snapshot.is_none() {
+            let cycle = state
+                .breaker
+                .cycle
+                .clone()
+                .expect("a transaction store has a cyclic fan-out");
+            self.read_cycle_inputs(state, &cycle);
+            let tile = self.render_store(state);
+            state.breaker.publish(tile);
+        }
     }
 }
 impl CommitProducer {
@@ -2601,8 +2341,7 @@ impl TileOperator for CommitOperator {
         // instead bounds a program by how far its seed's input can advance before the
         // runtime has started ([`InductionStore::subscribe`] says the same). As a pipeline
         // breaker the store reads its seeds as its input 0, before any writer's: each seed is
-        // subscribed behind an entry a planner places in that input's pipeline, and a push of a
-        // seed queues the input whole, since the store reads every seed whole when it opens.
+        // subscribed behind an entry that wakes the store when its seed changes.
         let mut seed_placements = Vec::new();
         let seed_producers = self
             .seed_ops
@@ -3490,14 +3229,22 @@ impl TileOperator for InductionStore {
         // The body is the store's input as a pipeline breaker: the entry in front of it queues
         // what a pipeline beneath pushes for the store's pipeline once a planner places it, and
         // stops every push before then.
-        let (body_producer, placement) = subscribe_behind_entry(&body_op, cx);
+        let (entry, placement) =
+            crate::interpreter::dispatcher::Entry::unplaced(body_op.tiling().clone());
+        let body_producer = body_op.clone().subscribe(
+            body_op.tiling().universal_guard(),
+            crate::interpreter::notifications::through_values(
+                CurryLevel::new(body_op.tiling().levels()),
+                Box::new(entry),
+            ),
+            cx,
+        );
         // A seed stays subscribed rather than being drained here: it is ordinary dataflow, so a
         // seed computed from a loop settles over as many pulls as that loop takes, and the
         // pull it settles on is the one that opens the store. Draining at subscribe
         // instead bounds a seed by how many positions its input can deliver before the
         // runtime has started. The store reads a seed by pull at a step. Each seed is
-        // subscribed behind an entry a planner places in the pipeline of the loop's scope, which
-        // takes no push of it and records what it has decided.
+        // subscribed behind an entry that wakes the store when its seed changes.
         let mut seed_placements = Vec::new();
         let seed_producers = self
             .seed_ops
@@ -3508,14 +3255,21 @@ impl TileOperator for InductionStore {
                 (key.clone(), seed)
             })
             .collect();
+        let mut base = ProducerBase::new(
+            InductionStoreProducer::alloc_id(),
+            self.tiling(),
+            self.clone(),
+            cx,
+        )
+        .breaking(consumer, placement);
+        if let Some(position) = &self.resumed_after {
+            base.inherit_release(domain_prefix_over(
+                vec![position.value().clone()],
+                &path_levels(self.tiling()),
+            ));
+        }
         Box::new(InductionStoreProducer {
-            base: ProducerBase::new(
-                InductionStoreProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            )
-            .breaking(consumer.clone(), placement),
+            base,
             seed_placements,
             resumed_after: self.resumed_after.clone(),
             write_keys: self.write_keys.clone(),
@@ -3536,7 +3290,6 @@ impl TileOperator for InductionStore {
                 #[cfg(debug_assertions)]
                 stepped_through: None,
             }),
-            run: None,
         })
     }
 }
@@ -3545,17 +3298,15 @@ impl TileOperator for InductionStore {
 pub struct InductionStoreProducer {
     base: ProducerBase,
     /// Per seed stream, the placement of the entry it is subscribed behind, which a planner sets
-    /// to the pipeline of the loop's scope.
+    /// to this store's pipeline.
     seed_placements: Vec<crate::interpreter::dispatcher::Placement>,
     /// The last position a predecessor store reached, which this one's store is decided
     /// through from the moment it opens. Only an induction store with no rows above it resumes —
-    /// a nested one's rows belong to the store around it — so this is `None` wherever the
-    /// engine tree has levels, and every row opens undecided.
+    /// a nested store opens each row undecided.
     resumed_after: Option<Position>,
     write_keys: Vec<Value>,
     tap_fields: Vec<SmolStr>,
     state: std::sync::Mutex<InductionState>,
-    pub(crate) run: Option<crate::interpreter::dispatcher::loop_scope::InductionRun>,
 }
 struct InductionState {
     /// Per accumulator key, the per-row seed stream. An induction store with no rows above it has
@@ -3658,28 +3409,6 @@ impl InductionStoreProducer {
         walk(&state.engines).map(Path::from)
     }
 
-    /// Publish a flat store's seed before its source delivers the first loop position, once
-    /// `inputs_ready` answers that the loop's inputs have consumed what they were queued.
-    /// A carried seed must remain available to the next handover while the source is idle.
-    pub(crate) fn initialize_seed_if(&mut self, inputs_ready: impl FnOnce() -> bool) -> bool {
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-        if !matches!(state.engines, Engines::Store(None)) || !inputs_ready() {
-            return false;
-        }
-        let row = Path::default();
-        let Some(seed) = self.row_seeds(state).remove(&row) else {
-            return false;
-        };
-        self.open_at(state, &row, &seed);
-        let tile = self.render_store(state);
-        state.breaker.publish(tile);
-        true
-    }
-
     /// Each row's value before any of its positions, read from the per-key seed streams.
     ///
     /// A seed stream is keyed the way the body it was compiled against is. An induction store with
@@ -3699,12 +3428,19 @@ impl InductionStoreProducer {
     /// seed to arrive would leave a key whose own seed settles later standing at no value
     /// at all — and nothing asks again. Two accumulators in one loop settle at different
     /// pulls whenever one of their seeds reads a loop and the other is a literal.
-    fn row_seeds(&self, state: &mut InductionState) -> HashMap<Path, HashMap<Value, Value>> {
+    fn row_seeds(
+        &self,
+        state: &mut InductionState,
+        ready: &mut [Predicate],
+    ) -> HashMap<Path, HashMap<Value, Value>> {
         let levels_above = self.tiling().levels();
         let keys = state.seed_producers.len();
         let mut seeds: HashMap<Path, HashMap<Value, Value>> = HashMap::new();
         for (key, producer) in &mut state.seed_producers {
             let tile = producer.get(producer.tiling().universal_guard());
+            for (level, at) in ready.iter_mut().enumerate() {
+                *at = at.intersect(&tile.completion_at(CurryLevel::new(level)));
+            }
             for (row, value) in decode_row_seeds(&tile, levels_above) {
                 let at = seeds.entry(row.clone()).or_default();
                 match at.get(key) {
@@ -3748,17 +3484,12 @@ impl InductionStoreProducer {
     /// positions the body has decided, release what the store has consumed, and render the
     /// store. A dispatcher consume makes as many steps as its morsel requires.
     fn step(&self, state: &mut InductionState) -> Tile {
-        // Read the seeds before the body. A store opens the moment both its row and its
-        // seed are known, and for the store at the empty path, an induction store with no rows
-        // above it, the row is known from the start, so it opens here. It has to: the driver reads the
-        // accumulator's value before the first position out of this store, and a store
-        // that is not open carries none. A nested store's rows open below, at a row's first
-        // decision or once the body calls it complete, so none of its seeds lands at the
-        // empty path.
-        // An open store of its own has read its seed, and nothing more of it is wanted.
+        // The flat store opens as soon as its seed is available. Enclosing positions
+        // identify nested stores, so their seeds stay keyed by row.
+        let mut seeds_ready = vec![Predicate::True; self.tiling().levels()];
         let row_seeds = match &state.engines {
             Engines::Store(Some(_)) => HashMap::new(),
-            _ => self.row_seeds(state),
+            _ => self.row_seeds(state, &mut seeds_ready),
         };
         if let Some(seed) = row_seeds.get(&Path::default()) {
             let seed = seed.clone();
@@ -3767,6 +3498,9 @@ impl InductionStoreProducer {
             for (_, producer) in &mut state.seed_producers {
                 producer.release(producer.tiling().universal_guard());
             }
+        }
+        if matches!(state.engines, Engines::Store(None)) {
+            return self.render_store(state);
         }
         let body_tile = state
             .body_producer
@@ -3813,6 +3547,7 @@ impl InductionStoreProducer {
         let Some((body_tile, decisions)) = whole_decisions(&body_tile) else {
             return self.render_store(state);
         };
+        let mut waiting_for_seed = false;
         for (path, idx) in decided_paths(&body_tile) {
             let Some((rows, inner)) = path.split_position() else {
                 unreachable!("a decision's path names a store and a position in it")
@@ -3843,7 +3578,10 @@ impl InductionStoreProducer {
                 Some(_) => HashMap::new(),
                 None => match row_seeds.get(&row) {
                     Some(seed) => seed.clone(),
-                    None => break,
+                    None => {
+                        waiting_for_seed = true;
+                        break;
+                    }
                 },
             };
             #[cfg(debug_assertions)]
@@ -3881,6 +3619,9 @@ impl InductionStoreProducer {
             state.body_producer.release(self.consumed_guard(&decided));
             self.release_seeds_through(state, &decided);
         }
+        if waiting_for_seed {
+            return self.render_store(state);
+        }
         // The body says what is complete at every level of its decision stream, and the
         // store publishes each level on its own so a read can answer a row as a whole. Every
         // level is read: a standing level's rows are not the induction store's, the loop around a
@@ -3901,7 +3642,13 @@ impl InductionStoreProducer {
             else {
                 continue;
             };
-            state.complete_rows[level] = state.complete_rows[level].union(domain_predicate);
+            let ready = seeds_ready.get(level).cloned().unwrap_or_else(|| {
+                seeds_ready
+                    .last()
+                    .map_or(Predicate::True, |rows| rows.descend(1))
+            });
+            state.complete_rows[level] =
+                state.complete_rows[level].union(&domain_predicate.intersect(&ready));
         }
         // A row whose keys the level beneath states complete in full is complete: the body states
         // a row's last position, and the level beneath it whole, before the level above learns
@@ -3924,7 +3671,11 @@ impl InductionStoreProducer {
         // releases it whole. Its release through the decided path alone never names a position
         // the loop's source filtered out, and a dispatcher's finish checks that the body has
         // released every morsel the store consumed.
-        if body_tile.is_terminal() && !state.body_producer.obsolete_guard().is_universal() {
+        let seeds_complete = seeds_ready.first().is_none_or(Predicate::is_true);
+        if seeds_complete
+            && body_tile.is_terminal()
+            && !state.body_producer.obsolete_guard().is_universal()
+        {
             let through = self.decided_path(state);
             let undecided = decided_paths(&body_tile)
                 .into_iter()
@@ -3941,15 +3692,8 @@ impl InductionStoreProducer {
                     .release(state.body_producer.tiling().universal_guard());
             }
         }
-        // A consuming nested store releases whole each row the body calls complete, a row of no
-        // position among them, once it holds no decision the store has not stepped. A loop's
-        // scope closes a row by stepping the store until its body has released the row
-        // (`src/interpreter/design-dispatcher.md`, "A loop in rounds"), and the release through
-        // the decided path names the row's positions only, not the keys past them.
+        // Release each complete enclosing row after consuming its decisions.
         if by_rows {
-            // A loop's scope queues this store rows of the level directly above its positions,
-            // and a scope around that one rows of a level above, so the release covers every
-            // level above the positions.
             let through = self.decided_path(state);
             let unstepped: Vec<Path> = decided_paths(&body_tile)
                 .into_iter()
@@ -4014,14 +3758,14 @@ impl InductionStoreProducer {
         // go (`release_seeds_through`); the rest go once the body is done, since a row that
         // ran no position answers from the enclosing position's default instead. The induction
         // store's own store released its seed when it opened.
-        if body_tile.is_terminal() && matches!(state.engines, Engines::Rows(_)) {
+        if seeds_complete && body_tile.is_terminal() && matches!(state.engines, Engines::Rows(_)) {
             for (_, producer) in &mut state.seed_producers {
                 producer.release(producer.tiling().universal_guard());
             }
         }
         // A finite input's last consumed prefix closes its release to the whole extent.
         // That release settles every decision even when the last tile states only the prefix.
-        if state.body_producer.obsolete_guard().is_universal() {
+        if seeds_complete && state.body_producer.obsolete_guard().is_universal() {
             state.complete_rows.fill(Predicate::True);
         }
         self.render_store(state)
@@ -4091,21 +3835,6 @@ impl TileProducer for InductionStoreProducer {
 
     fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         Some(self)
-    }
-
-    fn read_cycle_again(&mut self) {
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        let cycle = state
-            .breaker
-            .cycle
-            .clone()
-            .expect("an induction store's round reads its cyclic fan-out's cycle again");
-        self.read_cycle_inputs(state, &cycle);
     }
 
     fn enter_cycle(&mut self, cycle: Cycle) {
@@ -5634,12 +5363,10 @@ impl DriverWindow {
     }
 }
 
-/// Driver subscriptions and control handles. The source entry records arrivals in source keys;
-/// store progress forwards to the driver's consumer so its published snapshot can be read again.
-struct DriverInputs {
+/// Inputs of a transaction driver. Its request pipeline receives source arrivals.
+struct TransactionDriverInputs {
     consumer: SharedConsumer,
-    /// The source entry, placed in an induction scope's request pipeline or a transaction
-    /// store's writer pipeline.
+    /// The source entry assigned to the writer's request pipeline.
     placement: crate::interpreter::dispatcher::Placement,
     /// Where the entry in front of the source records a decided push while unplaced.
     decides: crate::interpreter::dispatcher::CompletionTarget,
@@ -5698,30 +5425,25 @@ fn subscribe_deciding(
     };
     let producer = op
         .clone()
-        .clone()
         .subscribe(op.tiling().universal_guard(), consumer, cx);
     (producer, placement, decides)
 }
 
-fn subscribe_driver_inputs(
+fn subscribe_transaction_driver_inputs(
     store_op: &std::sync::Arc<dyn TileOperator>,
     source_op: &std::sync::Arc<dyn TileOperator>,
     item_level: CurryLevel,
     consumer: Box<dyn Consumer>,
     cx: &mut SubscribeContext,
-) -> DriverInputs {
+) -> TransactionDriverInputs {
     let consumer = shared_consumer(consumer);
     let source_news = crate::interpreter::tile_operators::Arrivals::new();
     source_news.record(&Projection::Everything);
-    // The source entry receives pushes in source keys. The planner places it in the induction
-    // scope's request pipeline or transaction store's writer pipeline; otherwise it stops pushes
-    // and the source is read by pull.
     let (source_producer, placement, decides) =
         subscribe_deciding(source_op, Some(&source_news), Some(item_level), cx);
-    // The store's progress changes what the drive renders — the next position it may
-    // emit, and which rows it calls complete — so its notifications reach the drive's consumer.
-    let store_producer = subscribe_forwarding(store_op, &consumer, cx);
-    DriverInputs {
+    // The writer schedules its attempts. Each attempt pulls its store snapshot.
+    let store_producer = subscribe_pulled(store_op, cx);
+    TransactionDriverInputs {
         consumer,
 
         placement,
@@ -5743,9 +5465,6 @@ pub struct NestedDrive<T> {
     /// `Fun((outer, inner), (ᴘ, Pos))` — each position's enclosing parameter, which the
     /// body reads and which the reseeds are compiled over.
     pub pairs: T,
-    /// Per read key, `Fun((outer, inner), V)` — where that accumulator restarts at an
-    /// enclosing position boundary.
-    pub reseeds: Vec<T>,
 }
 
 /// A nested drive's inputs for one pull, keyed by the paths they answer at.
@@ -5809,6 +5528,7 @@ pub struct InductionDriver {
     source_op: std::sync::Arc<dyn TileOperator>,
     /// `None` for a drive whose body takes the position alone.
     nested: Option<NestedDrive<std::sync::Arc<dyn TileOperator>>>,
+    seeds: Vec<std::sync::Arc<dyn TileOperator>>,
     /// Accumulator keys the body reads, in body-parameter order.
     read_keys: Vec<Value>,
     read_extents: Vec<Extent>,
@@ -5829,6 +5549,7 @@ impl InductionDriver {
         store_op: std::sync::Arc<dyn TileOperator>,
         source_op: std::sync::Arc<dyn TileOperator>,
         nested: Option<NestedDrive<std::sync::Arc<dyn TileOperator>>>,
+        seeds: Vec<std::sync::Arc<dyn TileOperator>>,
         read_keys: Vec<Value>,
         read_extents: Vec<Extent>,
         item_extent: Extent,
@@ -5840,12 +5561,7 @@ impl InductionDriver {
             read_extents.len(),
             "each read key carries its own value extent"
         );
-        assert!(
-            nested
-                .as_ref()
-                .is_none_or(|n| n.reseeds.len() == read_keys.len()),
-            "each accumulator says where it restarts at an enclosing boundary"
-        );
+        assert_eq!(seeds.len(), read_keys.len(), "each carry has one seed");
         assert!(
             resumed_after.is_none() || nested.is_none(),
             "a drive with rows above it does not resume: its predecessor is the drive of \
@@ -5877,6 +5593,7 @@ impl InductionDriver {
             // the first pull and the replacement starts past the end.
             source_op,
             nested,
+            seeds,
             read_keys,
             read_extents,
             item,
@@ -5892,7 +5609,6 @@ impl InductionDriver {
     /// enclosing component is the level of the induction store's rows.
     pub fn nested_parts(
         pairs_op: std::sync::Arc<dyn TileOperator>,
-        reseed_ops: Vec<std::sync::Arc<dyn TileOperator>>,
         standing: Vec<Extent>,
         pair_domain: &Extent,
     ) -> (NestedDrive<std::sync::Arc<dyn TileOperator>>, Extent) {
@@ -5908,20 +5624,13 @@ impl InductionDriver {
             // every enclosing level multiply. Unlike the source, nothing reads their
             // release as a position, so a `Memo` costs the drive nothing it owes.
             pairs: std::sync::Arc::new(Memo::new(pairs_op)) as std::sync::Arc<dyn TileOperator>,
-            reseeds: reseed_ops
-                .into_iter()
-                .map(|seed| {
-                    std::sync::Arc::new(Memo::new(seed)) as std::sync::Arc<dyn TileOperator>
-                })
-                .collect(),
         };
         (nested, inner)
     }
 }
 
 impl TileOperator for InductionDriver {
-    /// The drive's positions arrive one per round, whether or not a data source lies beneath the
-    /// drive's source.
+    /// The driver publishes positions as their predecessors are decided.
     fn keys_arrive_by_push(&self) -> bool {
         true
     }
@@ -5933,9 +5642,9 @@ impl TileOperator for InductionDriver {
         visit(value("source_op", &*self.source_op));
         if let Some(nested) = &self.nested {
             visit(value("pairs_op", &*nested.pairs));
-            for (i, seed) in nested.reseeds.iter().enumerate() {
-                visit(value_keyed(format!("seed_{i}"), &**seed));
-            }
+        }
+        for (i, seed) in self.seeds.iter().enumerate() {
+            visit(value_keyed(format!("seed_{i}"), &**seed));
         }
     }
 
@@ -5945,23 +5654,27 @@ impl TileOperator for InductionDriver {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        let inputs = subscribe_driver_inputs(
-            &self.store_op,
-            &self.source_op,
-            CurryLevel::new(self.nested.as_ref().map_or(1, |n| n.body.rows.len() + 1)),
-            consumer,
+        let source_news = crate::interpreter::tile_operators::Arrivals::new();
+        source_news.record(&Projection::Everything);
+        let (entry, placement) =
+            crate::interpreter::dispatcher::Entry::unplaced(self.source_op.tiling().clone());
+        let source_producer = self.source_op.clone().subscribe(
+            self.source_op.tiling().universal_guard(),
+            source_news.consumer(Box::new(entry)),
             cx,
         );
-        let consumer = inputs.consumer;
+        let mut subscribe = |op: &std::sync::Arc<dyn TileOperator>| {
+            let entry =
+                crate::interpreter::dispatcher::Entry::at(placement.clone(), op.tiling().clone());
+            op.clone()
+                .subscribe(op.tiling().universal_guard(), Box::new(entry), cx)
+        };
+        let store_producer = subscribe(&self.store_op);
         let nested = self.nested.as_ref().map(|n| NestedDrive {
             body: n.body.clone(),
-            pairs: subscribe_pulled(&n.pairs, cx),
-            reseeds: n
-                .reseeds
-                .iter()
-                .map(|op| subscribe_pulled(op, cx))
-                .collect(),
+            pairs: subscribe(&n.pairs),
         });
+        let seeds = self.seeds.iter().map(subscribe).collect();
         let rendered = self.tiling().empty_tile();
         crate::interpreter::tile_operators::share_breaker(InductionDriverProducer {
             base: ProducerBase::new(
@@ -5970,15 +5683,16 @@ impl TileOperator for InductionDriver {
                 self.clone(),
                 cx,
             )
-            .breaking(consumer.clone(), inputs.placement),
-            decides: inputs.decides,
+            .breaking(shared_consumer(consumer), placement),
             read_keys: self.read_keys.clone(),
             state: std::sync::Mutex::new(InductionDriverState {
-                store_producer: inputs.store_producer,
-                source_producer: inputs.source_producer,
-                source_news: inputs.source_news,
+                store_producer,
+                source_producer,
+                source_news,
                 source: DecodedSource::default(),
                 nested,
+                seeds,
+                first_position: true,
                 window: DriverWindow::new(
                     self.positions.clone(),
                     self.nested.as_ref().map(|n| n.body.clone()),
@@ -5992,7 +5706,7 @@ impl TileOperator for InductionDriver {
                 // and what the store's frontier is checked against. `None` for a driver
                 // starting with its source, which has emitted nothing.
                 emitted_through: self.resumed_after.clone().map(one_component),
-                decided_through: None,
+                decided_through: self.resumed_after.clone().map(one_component),
                 // And inherits the release cursor with it. A resuming driver has no
                 // interest in the prefix below the position it starts at, which is
                 // what this cursor records; leaving it empty would have this driver
@@ -6080,8 +5794,6 @@ impl DecodedSource {
 
 struct InductionDriverProducer {
     base: ProducerBase,
-    /// Where the entry in front of the source records a decided push while unplaced.
-    decides: crate::interpreter::dispatcher::CompletionTarget,
     read_keys: Vec<Value>,
     state: std::sync::Mutex<InductionDriverState>,
 }
@@ -6094,6 +5806,8 @@ struct InductionDriverState {
     source: DecodedSource,
     /// `None` for a drive whose body takes the position alone.
     nested: Option<NestedDrive<Box<dyn TileProducer>>>,
+    seeds: Vec<Box<dyn TileProducer>>,
+    first_position: bool,
     /// The emitted rows and the body-input tile they render. This is the
     /// producer's own output, not recurrence state: a row is never read back to
     /// compute a later one.
@@ -6202,7 +5916,7 @@ impl InductionDriverProducer {
                     .pairs
                     .release(domain_prefix_over(pair_keyed(&through), &levels));
                 if let Some((row, _)) = through.split_position() {
-                    for reseed in &mut nested.reseeds {
+                    for reseed in &mut state.seeds {
                         let levels = path_levels(reseed.tiling());
                         reseed.release(domain_prefix_over(row.to_vec(), &levels));
                     }
@@ -6216,9 +5930,12 @@ impl InductionDriverProducer {
                 .source_producer
                 .release(TileGuard::Function(FunctionGuard::Domain(Predicate::True)));
             if let Some(nested) = state.nested.as_mut() {
-                for input in std::iter::once(&mut nested.pairs).chain(&mut nested.reseeds) {
-                    input.release(input.tiling().universal_guard());
-                }
+                nested
+                    .pairs
+                    .release(nested.pairs.tiling().universal_guard());
+            }
+            for seed in &mut state.seeds {
+                seed.release(seed.tiling().universal_guard());
             }
             state.source_fully_released = true;
         }
@@ -6239,9 +5956,9 @@ impl TileProducer for InductionDriverProducer {
         visit("source", &*state.source_producer);
         if let Some(nested) = &state.nested {
             visit("pairs", &*nested.pairs);
-            for reseed in &nested.reseeds {
-                visit("reseed", &**reseed);
-            }
+        }
+        for seed in &state.seeds {
+            visit("seed", &**seed);
         }
     }
 
@@ -6272,12 +5989,12 @@ impl TileProducer for InductionDriverProducer {
         Some(self)
     }
 
-    /// A loop run in rounds asks it for one position's path, at the level of the position.
+    /// A reader can pull any level of the emitted positions.
     fn restates(&self) -> Restates {
         Restates::Every
     }
 
-    /// A step reads its source, the store and the nested inputs whole, whatever a round asks.
+    /// A step reads its source, the store and the nested inputs whole.
     fn input_level(&self, _role: &str, _level: CurryLevel) -> Option<CurryLevel> {
         None
     }
@@ -6300,24 +6017,6 @@ impl TileProducer for InductionDriverProducer {
         )
     }
 
-    fn next_position(&self) -> Option<Option<Vec<Value>>> {
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        let next = state
-            .source
-            .next_delivered(state.emitted_through.as_ref())
-            .map(|path| path.to_vec());
-        Some(next)
-    }
-
-    fn completes_through(&self) -> Option<crate::interpreter::dispatcher::CompletionTarget> {
-        Some(self.decides.clone())
-    }
-
     fn release_impl(&self, obsolete_guard: TileGuard) {
         let mut state_guard = self
             .state
@@ -6332,11 +6031,12 @@ impl TileProducer for InductionDriverProducer {
     }
 }
 
-/// The drive of a loop run in rounds is the pipeline breaker a round starts: a package names
-/// the position the round runs, the next its source delivers, and a consume emits it where the
-/// store has decided the position before it. See `src/interpreter/design-dispatcher.md`, "A loop in
-/// rounds".
+/// A change to the source, seeds, enclosing parameters or store wakes the driver.
 impl Breaker for InductionDriverProducer {
+    fn poll_at_start(&self) -> bool {
+        true
+    }
+
     /// A loop drives its positions in order.
     fn consumes_concurrently(&self) -> bool {
         false
@@ -6369,23 +6069,12 @@ impl Breaker for InductionDriverProducer {
         Some(self)
     }
 
-    /// One step at `guard`, emitting a position only inside the region it names: a drive with
-    /// rows above it is asked for a path of every level.
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
-        let mut state_guard = self
+    fn consume_impl(&self, _: InputId, _: TileGuard) {
+        let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        let asked = guard.projection_for(self);
-        // A consume at no position is a loop's scope asking the drive to read its source: the
-        // source of a loop nested in another is read through pipelines of the scope around it,
-        // which take their packages by the dispatcher and notify no one.
-        if asked == Projection::Nothing {
-            state.source_news.record(&Projection::Everything);
-        }
-        state.rendered = self.step(state, &asked);
+        state.rendered = self.step(&mut state);
     }
 }
 
@@ -6403,10 +6092,9 @@ impl BreakingProducer for InductionDriverProducer {
 }
 
 impl InductionDriverProducer {
-    /// One step of the drive: read the source where it has news, the store and the nested
-    /// inputs, emit the next position where `asked` names it and the store has decided the one
-    /// before, release what the store has consumed, and render the body's input.
-    fn step(&self, state: &mut InductionDriverState, asked: &Projection) -> Tile {
+    /// Emit the next safe position when the store has decided its predecessor, then
+    /// release the consumed inputs and render the body's input.
+    fn step(&self, state: &mut InductionDriverState) -> Tile {
         // The driver is over once it has universally released the source: pulling it
         // again would break that release's promise, and every position has already
         // been emitted, so the live window is the whole remaining answer. The driver
@@ -6443,7 +6131,7 @@ impl InductionDriverProducer {
                 );
             }
             // The rows of one level the source will gain no more items beneath — one of the
-            // two halves of a row being answerable as a whole, `rows_folded_at` below being
+            // two halves of a row being answerable as a whole, `rows_without_pending_positions` below being
             // the other. Read at the level itself: a standing level's rows are not the level
             // beneath's, and each level's completion is its own statement.
             for level in 0..state.source_producer.tiling().levels() {
@@ -6502,8 +6190,8 @@ impl InductionDriverProducer {
                 pairs: read(&mut n.pairs).into_iter().collect(),
                 // A reseed is a morphism of the enclosing position, so it is keyed by the
                 // row the position stands in rather than by the position.
-                reseeds: n
-                    .reseeds
+                reseeds: state
+                    .seeds
                     .iter_mut()
                     .map(|p| {
                         let tile = p.get(p.tiling().universal_guard());
@@ -6575,38 +6263,18 @@ impl InductionDriverProducer {
         let settled = (0..=levels_above)
             .map(|level| source_complete_at(CurryLevel::new(level)).descend(levels_above - level))
             .collect::<Predicate>();
-        // A position is emitted only inside the region `asked` names, keys of the positions' own
-        // level read on the position's path. An inline query asks for everything; a loop run in rounds
-        // asks for one position per round, and a round at a row of a nested loop emits none.
         if frontier == state.emitted_through
             && let Some(pos) = state
                 .source
                 .next_delivered(state.emitted_through.as_ref())
                 .cloned()
-            && match asked {
-                part @ (Projection::Within { .. } | Projection::Or(_)) => {
-                    Projection::refuse_part_of_values("InductionDriverProducer::step", part)
-                }
-                Projection::Everything => true,
-                Projection::Nothing => false,
-                Projection::Keys { level, keys } => {
-                    level.index() + 1 == pos.len() && keys.contains_path(&pos)
-                }
-                Projection::Fields { .. } | Projection::Arms(_) => {
-                    unreachable!("a drive's positions are keys, not the fields of a record")
-                }
-            }
         {
             // **The reseed.** A position whose enclosing components differ from the last
             // one emitted opens a new row, so the accumulator restarts where that row's
             // reseed says rather than carrying from the row before. Everything else
             // carries, which is the store's own fold: the previous accumulator is that
             // key's value as of the frontier, the position the predecessor iteration's
-            // decision occupies, or the store's seed before the first. A drive with no
-            // rows above it has no reseed stream and reads the carry at every position,
-            // its store opening at its own seed — the cycle hands back an unopened store
-            // until then, and that tile carries no value, so this emits nothing rather
-            // than feeding the body one it does not have.
+            // decision occupies. Each driver reads the seed directly for its first carry.
             let boundary = state.emitted_through.as_ref().is_none_or(|e| {
                 e.split_position().map(|(rows, _)| rows)
                     != pos.split_position().map(|(rows, _)| rows)
@@ -6635,11 +6303,15 @@ impl InductionDriverProducer {
                             .unwrap_or_else(|| unreachable!("a delivered path names a position"));
                         n.reseeds[i].get(&Path::from(row.to_vec())).cloned()
                     }
+                    None if state.first_position && state.nested.is_none() => {
+                        let seed = &state.seeds[i];
+                        seed_value(&seed.get(seed.tiling().universal_guard()))
+                    }
                     None => store_value_now(&store, k),
                 })
                 .collect();
             debug_assert!(
-                snapshot.is_some() || frontier.is_none() || boundary,
+                snapshot.is_some() || state.first_position || frontier.is_none() || boundary,
                 "a store that has decided a position carries every accumulator's value, \
                  so a carrying read of it resolves"
             );
@@ -6670,43 +6342,26 @@ impl InductionDriverProducer {
                     inner,
                     None,
                 );
+                if state.first_position && state.nested.is_none() {
+                    for seed in &mut state.seeds {
+                        seed.release(seed.tiling().universal_guard());
+                    }
+                }
+                state.first_position = false;
                 state.source.items.remove(&pos);
                 state.emitted_through = Some(pos);
             }
         }
 
-        // A row's accumulator is final once the row has stopped gaining items **and** the
-        // store has folded every one of them. Those come apart: a literal source is
-        // complete over every row on the pull that delivers it, while the fold reaches one
-        // position per pull, so publishing the source's predicate alone answers rows whose
-        // positions are still being decided — and the reader that takes a row's final value
-        // stops there, with the fold part-done.
-        //
-        // A row is folded once no position under it is left to decide. The drive is sequential
-        // and positions run in order, so everything at or below the store's frontier is decided.
-        // What is left is the positions the source has delivered and this drive has not
-        // emitted, and an emitted position past the frontier: an emitted position is released
-        // back to the source, so the source no longer shows it while the store may not yet have
-        // decided it. A row with no position under it, including every row while the source
-        // holds none, is folded as soon as it arrives: left unfolded, the loop around it would
-        // wait on it forever. Each level answers for its own rows, so a nest never waits on a
-        // last row that only the level above can call whole. Reading the frontier here is not
-        // circular: the frontier advances from the body's decisions, which never consult this
-        // predicate.
-        //
-        // A row stays complete once stated: `source_complete_at` only accumulates, and a source
-        // puts no position under a row it has called complete. A source that did would withdraw
-        // the completion, which the check in `tile_operators/mod.rs` reports ("withdrew
-        // completion").
-        let undecided = undecided_positions(
-            state.source.items.keys(),
-            state.emitted_through.as_ref(),
-            frontier.as_ref(),
-        );
+        // A driver's row is complete once its source has closed the row and its last
+        // position has been emitted. The store decides that position when the body supplies
+        // its value, just as it does for the final position of the whole source.
+        let pending_positions =
+            unissued_positions(state.source.items.keys(), state.emitted_through.as_ref());
         let complete_rows: Vec<Predicate> = (0..levels_above)
             .map(|level| {
                 source_complete_at(CurryLevel::new(level))
-                    .intersect(&rows_folded_at(level, &undecided))
+                    .intersect(&rows_without_pending_positions(level, &pending_positions))
             })
             .collect();
 
@@ -6717,13 +6372,7 @@ impl InductionDriverProducer {
         // restricted source needs asked, since the position one past the cursor may simply
         // not be in its domain.
         //
-        // Not "and the store has decided them all", though the store owes a decision on
-        // whatever was emitted this pull. The store is this drive's caller — it pulls the
-        // body, which pulls this — so a position emitted here is decided before that same
-        // store pull renders, and waiting for the frontier to show it would cost a lap per
-        // loop. The store asserts the other side of that (a terminal decision stream it
-        // has not fully consumed), which is where a body that failed to decide is caught.
-        //
+        // The last emitted position can still be passing through the body to the store.
         let pending = state
             .source
             .next_delivered(state.emitted_through.as_ref())
@@ -6766,10 +6415,7 @@ impl InductionDriverProducer {
             })
             .cloned();
         self.reclaim_consumed(state, frontier.as_ref(), read_through, done);
-        // A row the drive calls complete has every position emitted and decided, so the drive reads
-        // no more of it and releases it from its source whole. A
-        // loop's scope closes a row of a nested loop by a round at the row
-        // (`src/interpreter/design-dispatcher.md`, "A loop in rounds").
+        // Release each completed row from the source once all its positions are decided.
         let rows: Vec<TileGuard> = complete_rows
             .iter()
             .enumerate()
@@ -6891,8 +6537,7 @@ impl TransactDriver {
 }
 
 impl TileOperator for TransactDriver {
-    /// The drive's positions arrive one per round, whether or not a data source lies beneath the
-    /// drive's source.
+    /// The driver publishes positions as their predecessors are decided.
     fn keys_arrive_by_push(&self) -> bool {
         true
     }
@@ -6910,7 +6555,7 @@ impl TileOperator for TransactDriver {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        let inputs = subscribe_driver_inputs(
+        let inputs = subscribe_transaction_driver_inputs(
             &self.store_op,
             &self.source_op,
             CurryLevel::new(1),
@@ -7298,10 +6943,6 @@ impl TileProducer for TransactDriverProducer {
 
     fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         Some(self)
-    }
-
-    fn next_position(&self) -> Option<Option<Vec<Value>>> {
-        Some(None)
     }
 
     fn completes_through(&self) -> Option<crate::interpreter::dispatcher::CompletionTarget> {
@@ -8543,29 +8184,20 @@ impl TileProducer for TransactWriterProducer {
     }
 }
 
-/// The positions a nested drive has yet to see decided: the `delivered` ones above the
-/// `emitted_through` cursor, and the emitted position itself while the store's `frontier` has
-/// not reached it.
-///
-/// A delivered path at or below the cursor is not undecided: the source may honour the drive's
-/// release a pull late, so its decode can still show a position the drive has emitted. The
-/// drive emits only when the frontier is at its last emitted position, so the emitted position
-/// is the only one that can be past the frontier. `delivered` is in path order.
-fn undecided_positions<'a>(
+/// Delivered positions above the cursor. A source may still show a position after release.
+fn unissued_positions<'a>(
     delivered: impl Iterator<Item = &'a Path>,
-    emitted_through: Option<&'a Path>,
-    frontier: Option<&Path>,
+    cursor: Option<&Path>,
 ) -> Vec<&'a Path> {
     delivered
-        .filter(|p| emitted_through.is_none_or(|e| *p > e))
-        .chain(emitted_through.filter(|e| frontier.is_none_or(|f| *e > f)))
+        .filter(|p| cursor.is_none_or(|last| *p > last))
         .collect()
 }
 
 /// The rows at `level` with no undecided position under them: every row of the level less the
 /// row each undecided position lies in, named by its full prefix of enclosing rows. A row no
 /// position names is in the predicate, including every row when `undecided` is empty.
-fn rows_folded_at(level: usize, undecided: &[&Path]) -> Predicate {
+fn rows_without_pending_positions(level: usize, undecided: &[&Path]) -> Predicate {
     let mut rows_of_undecided: Vec<&[Value]> = undecided
         .iter()
         .map(|p| {
@@ -8586,30 +8218,6 @@ fn rows_folded_at(level: usize, undecided: &[&Path]) -> Predicate {
         })
 }
 
-impl InductionStoreProducer {
-    fn inputs_in_state(&self) -> usize {
-        1
-    }
-}
-impl InductionStoreProducer {
-    fn read_cycle_inputs(&self, state: &mut InductionState, cycle: &Cycle) {
-        let fan = cycle.fan();
-        self.read_inputs_again(state, &|producer| {
-            producer.recurrence_of().map(|through| through == fan)
-        });
-    }
-}
-impl InductionStoreProducer {
-    fn read_inputs_again(
-        &self,
-        state: &mut InductionState,
-        target: &dyn Fn(&dyn TileProducer) -> Option<bool>,
-    ) {
-        self.visit_inputs_in_state(state, &mut |_, input| {
-            read_again_toward(input, target);
-        });
-    }
-}
 impl CommitProducer {
     fn read_cycle_inputs(&self, state: &mut CommitState, cycle: &Cycle) {
         let fan = cycle.fan();
@@ -8772,7 +8380,7 @@ mod tests {
         crate::interpreter::tile_operators::test_helpers::drive_of(&**cell.read())
     }
 
-    /// Step an induction store through `positions` as its loop's scope does: open the store with
+    /// Step the driver and store through `positions`: open the store with
     /// a consume at no position, then at each position consume the drive, which emits it into the
     /// body once the store has decided the position before, and then the store.
     fn step_induction(fan: &Arc<FanOut>, positions: std::ops::Range<u64>) {
@@ -8875,15 +8483,6 @@ mod tests {
                 let mut store = self.store.write();
                 let store = store.as_induction_store_mut().expect("an induction store");
                 assert!(
-                    store.run.is_none(),
-                    "the completed execution plan leaves no scheduling state on its producer"
-                );
-                assert_eq!(
-                    store.state.get_mut().unwrap().breaker.last_finishes,
-                    0,
-                    "planned induction runs retain no finish count between execution plans"
-                );
-                assert!(
                     store
                         .seed_placements
                         .iter()
@@ -8933,15 +8532,6 @@ mod tests {
 
         impl RunObserver for AtBoundary {
             fn drained(&mut self, _: bool) -> ControlFlow<()> {
-                assert!(
-                    self.store
-                        .write()
-                        .as_induction_store_mut()
-                        .expect("an induction store")
-                        .run
-                        .is_some(),
-                    "round control belongs to the active execution plan"
-                );
                 self.observed = Some(progress(&self.store));
                 assert!(!self.panic, "intentional induction boundary failure");
                 ControlFlow::Break(())
@@ -9091,6 +8681,31 @@ mod tests {
             None,
             "an induction row is undecided until it steps"
         );
+    }
+
+    #[test]
+    fn nested_store_completion_preserves_each_rows_frontier() {
+        let uint = Extent::Base(BaseType::UInt);
+        let tiling = nested_store_tiling(uint.clone(), uint, store_values(&["acc"]));
+        let mut engines = Engines::unopened(&tiling);
+        for (row, at) in [(0, 10), (1, 3)] {
+            engines
+                .store_at(&[Value::UInt(row)], &mut || {
+                    CommitEngine::seeded_at(None, balances(&[("acc", 0)]))
+                })
+                .step(pos(at), None);
+        }
+
+        let snapshot = render_engines(&engines, &tiling, &[Predicate::False, Predicate::False]);
+        let complete = snapshot.induction_completion();
+        let covers = |path: &[u64]| {
+            complete.covers_path(&path.iter().copied().map(Value::UInt).collect::<Vec<_>>())
+        };
+        assert!(covers(&[0, 10]));
+        assert!(covers(&[1, 3]));
+        assert!(!covers(&[1, 10]));
+        assert!(!covers(&[0, 20]));
+        assert!(!covers(&[0]));
     }
 
     /// Each row carries its own engine, so a write in one is not readable from another.
@@ -9477,6 +9092,7 @@ mod tests {
             fan.slot(),
             Arc::new(source),
             None,
+            vec![Arc::new(Constant::new(int(0), value_extent()))],
             vec![acc.clone()],
             vec![value_extent()],
             value_extent(),
@@ -12580,35 +12196,6 @@ mod tests {
     /// A flat induction store over untagged positions pushes its positions as it decides them; a
     /// store with rows above its positions, and one over a concatenation's tagged positions at
     /// the top or inside a record, holds nothing short of terminal.
-    #[test]
-    fn only_a_flat_store_over_untagged_positions_pushes_what_it_decides() {
-        let store = |domain: Extent| Tiling::Store {
-            domain,
-            codomain: Box::new(Tiling::Record(HashMap::new())),
-        };
-        let tagged = Extent::Union(TagMap::from_positional(vec![
-            Extent::Base(BaseType::UInt),
-            Extent::Base(BaseType::UInt),
-        ]));
-        let record = Extent::Record(
-            [
-                (SmolStr::new("_0"), Extent::Base(BaseType::UInt)),
-                (SmolStr::new("_1"), tagged.clone()),
-            ]
-            .into_iter()
-            .collect(),
-        );
-        assert!(pushes_complete_positions(&store(Extent::Base(
-            BaseType::UInt
-        ))));
-        assert!(!pushes_complete_positions(&store(tagged)));
-        assert!(!pushes_complete_positions(&store(record)));
-        let nested = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            store(Extent::Base(BaseType::UInt)),
-        );
-        assert!(!pushes_complete_positions(&nested));
-    }
 
     #[test]
     fn store_frontier_reads_watermark_and_terminal() {
@@ -12996,47 +12583,19 @@ mod tests {
         folded.contains_path(&row.iter().map(|c| Value::UInt(*c)).collect::<Vec<_>>())
     }
 
-    /// An emitted position the store has not decided keeps its row unfolded, and one the
-    /// frontier has reached does not: with no frontier, or one before it, the position is
-    /// undecided.
-    #[test]
-    fn an_emitted_position_is_undecided_until_the_frontier_reaches_it() {
-        let emitted = position_path(&[0, 3]);
-        for (frontier, undecided) in [
-            (None, true),
-            (Some(position_path(&[0, 2])), true),
-            (Some(position_path(&[0, 3])), false),
-            (Some(position_path(&[1, 0])), false),
-        ] {
-            let positions =
-                undecided_positions(std::iter::empty(), Some(&emitted), frontier.as_ref());
-            assert_eq!(
-                positions.len(),
-                usize::from(undecided),
-                "frontier {frontier:?}"
-            );
-            assert_eq!(
-                row_folded(&rows_folded_at(0, &positions), &[0]),
-                !undecided,
-                "frontier {frontier:?}"
-            );
-        }
-    }
-
     /// A delivered path at or below the cursor is a position the drive already emitted that the
     /// source has not yet dropped, so it keeps no row unfolded.
     #[test]
     fn a_stale_delivered_path_at_or_below_the_cursor_is_not_undecided() {
         let emitted = position_path(&[0, 2]);
-        let frontier = position_path(&[0, 2]);
         let delivered = [
             position_path(&[0, 1]),
             position_path(&[0, 2]),
             position_path(&[1, 0]),
         ];
-        let positions = undecided_positions(delivered.iter(), Some(&emitted), Some(&frontier));
+        let positions = unissued_positions(delivered.iter(), Some(&emitted));
         assert_eq!(positions, [&position_path(&[1, 0])]);
-        let folded = rows_folded_at(0, &positions);
+        let folded = rows_without_pending_positions(0, &positions);
         assert!(row_folded(&folded, &[0]) && !row_folded(&folded, &[1]));
     }
 
@@ -13045,10 +12604,10 @@ mod tests {
     #[test]
     fn a_row_with_no_position_under_it_is_folded() {
         let delivered = [position_path(&[1, 4, 0])];
-        let positions = undecided_positions(delivered.iter(), None, None);
-        let level0 = rows_folded_at(0, &positions);
+        let positions = unissued_positions(delivered.iter(), None);
+        let level0 = rows_without_pending_positions(0, &positions);
         assert!(row_folded(&level0, &[0]) && !row_folded(&level0, &[1]));
-        let level1 = rows_folded_at(1, &positions);
+        let level1 = rows_without_pending_positions(1, &positions);
         assert!(
             row_folded(&level1, &[1, 3]),
             "a sibling row at the level below"
@@ -13058,9 +12617,12 @@ mod tests {
             "the same key under another enclosing row"
         );
         assert!(!row_folded(&level1, &[1, 4]));
-        let none = undecided_positions(std::iter::empty(), None, None);
-        assert!(row_folded(&rows_folded_at(0, &none), &[7]));
-        assert!(row_folded(&rows_folded_at(1, &none), &[7, 7]));
+        let none = unissued_positions(std::iter::empty(), None);
+        assert!(row_folded(&rows_without_pending_positions(0, &none), &[7]));
+        assert!(row_folded(
+            &rows_without_pending_positions(1, &none),
+            &[7, 7]
+        ));
     }
 
     /// A source that delivered row 1 before row 0 leaves row 1 unfolded and has no say about
@@ -13068,58 +12630,9 @@ mod tests {
     #[test]
     fn an_out_of_order_delivery_leaves_only_the_delivered_row_unfolded() {
         let delivered = [position_path(&[1, 0]), position_path(&[1, 1])];
-        let positions = undecided_positions(delivered.iter(), None, None);
-        let folded = rows_folded_at(0, &positions);
+        let positions = unissued_positions(delivered.iter(), None);
+        let folded = rows_without_pending_positions(0, &positions);
         assert!(row_folded(&folded, &[0]) && !row_folded(&folded, &[1]));
-    }
-
-    /// The rows under a frontier inside row R: the rows before R and rows holding no
-    /// position are folded; R is folded only when nothing under it is delivered or emitted
-    /// past the frontier.
-    #[test]
-    fn a_frontier_inside_a_row_folds_the_rows_before_it() {
-        let frontier = position_path(&[1, 2]);
-        let emitted = position_path(&[1, 2]);
-        let delivered = [position_path(&[1, 3])];
-        let positions = undecided_positions(delivered.iter(), Some(&emitted), Some(&frontier));
-        let folded = rows_folded_at(0, &positions);
-        assert!(row_folded(&folded, &[0]) && row_folded(&folded, &[2]));
-        assert!(
-            !row_folded(&folded, &[1]),
-            "position (1, 3) is still to run"
-        );
-        let positions = undecided_positions(std::iter::empty(), Some(&emitted), Some(&frontier));
-        assert!(row_folded(&rows_folded_at(0, &positions), &[1]));
-    }
-
-    /// Folding a row never shrinks as the frontier advances over a fixed delivery: a row
-    /// folded at one frontier is folded at every later one.
-    #[test]
-    fn a_row_folded_stays_folded_as_the_frontier_advances() {
-        let delivered = [position_path(&[2, 0])];
-        let emitted = position_path(&[1, 1]);
-        let frontiers = [
-            None,
-            Some(position_path(&[0, 5])),
-            Some(position_path(&[1, 1])),
-        ];
-        let mut folded_before: Vec<Vec<u64>> = Vec::new();
-        for frontier in &frontiers {
-            let positions =
-                undecided_positions(delivered.iter(), Some(&emitted), frontier.as_ref());
-            let folded = rows_folded_at(0, &positions);
-            for row in &folded_before {
-                assert!(
-                    row_folded(&folded, row),
-                    "row {row:?} was folded at an earlier frontier"
-                );
-            }
-            folded_before = (0..3u64)
-                .map(|r| vec![r])
-                .filter(|row| row_folded(&folded, row))
-                .collect();
-        }
-        assert_eq!(folded_before, vec![vec![0], vec![1]]);
     }
 
     /// A nested drive stays in a row until the source calls it complete: a position the row
@@ -13183,16 +12696,6 @@ mod tests {
                 tiling: pairs_tiling.clone(),
                 tile: Arc::new(RwLock::new(pairs_tile(vec![100, 100, 200]))),
             }),
-            // One reseed per enclosing position.
-            vec![Arc::new(SharedSource {
-                tiling: Tiling::data_function(uint.clone(), Tiling::Scalar(value_extent())),
-                tile: Arc::new(RwLock::new(Tile::data_function(
-                    Tile::from_uints(vec![0, 1]),
-                    Box::new(Tile::from_ints(vec![0, 0])),
-                    Predicate::True,
-                    BitSet::new(),
-                ))),
-            })],
             Vec::new(),
             &pair_extent,
         );
@@ -13206,6 +12709,16 @@ mod tests {
                 tile: source.clone(),
             }),
             Some(nested),
+            // One reseed per enclosing position.
+            vec![Arc::new(SharedSource {
+                tiling: Tiling::data_function(uint.clone(), Tiling::Scalar(value_extent())),
+                tile: Arc::new(RwLock::new(Tile::data_function(
+                    Tile::from_uints(vec![0, 1]),
+                    Box::new(Tile::from_ints(vec![0, 0])),
+                    Predicate::True,
+                    BitSet::new(),
+                ))),
+            })],
             vec![acc.clone()],
             vec![value_extent()],
             value_extent(),
@@ -13313,10 +12826,6 @@ mod tests {
                 tiling: pairs_tiling,
                 tile: Arc::new(RwLock::new(pairs)),
             }),
-            vec![Arc::new(SharedSource {
-                tiling: reseed_tiling,
-                tile: Arc::new(RwLock::new(reseed)),
-            })],
             Vec::new(),
             &pair_extent,
         );
@@ -13330,6 +12839,10 @@ mod tests {
                 tile: Arc::new(RwLock::new(source)),
             }),
             Some(nested),
+            vec![Arc::new(SharedSource {
+                tiling: reseed_tiling,
+                tile: Arc::new(RwLock::new(reseed)),
+            })],
             vec![acc],
             vec![value_extent()],
             value_extent(),
@@ -13441,6 +12954,7 @@ mod tests {
             fan.slot(),
             Arc::new(ItemSource::new(&items)),
             None,
+            vec![Arc::new(Constant::new(int(0), value_extent()))],
             vec![acc.clone()],
             vec![value_extent()],
             value_extent(),
