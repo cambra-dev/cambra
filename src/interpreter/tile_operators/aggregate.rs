@@ -3594,6 +3594,36 @@ mod aggregate_consuming_tests {
         );
     }
 
+    #[test]
+    fn a_sum_pipeline_stays_open_when_the_upper_morsel_arrives_first() {
+        use crate::interpreter::dispatcher::{Next, consume, finish_pipeline};
+        use crate::interpreter::tile_operators::growing::source_of;
+
+        let source = source_of(0..=10, |key| key as i64);
+        let sum = Arc::new(sum_over(&source));
+        sum.begin_run();
+        let breakers: [BreakerHandle; 1] = [sum.clone()];
+        let dispatcher = Dispatcher::new(vec![vec![]], usize::MAX);
+        let pipeline = PipelineId(0);
+        let deliver = |guard: &TileGuard| {
+            dispatcher.notify(pipeline, guard);
+            let package = dispatcher.claim_of(pipeline).expect("the delivered morsel");
+            consume(&dispatcher, &breakers, package);
+        };
+
+        let lower = keys_between(0, 4);
+        // The upper morsel holds 5 through 10 and settles the empty tail above 10.
+        deliver(&guard_minus(&ints().universal_guard(), &lower));
+        assert_eq!(held(&sum), (45, false));
+        assert!(sum.complete().is_empty());
+        assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
+
+        deliver(&lower);
+        finish_pipeline(&dispatcher, &breakers, pipeline);
+        assert!(matches!(dispatcher.try_claim(None), Next::Done));
+        assert_eq!(held(&sum), (55, true));
+    }
+
     /// A second disjoint region adds its rows, and an overlapping one adds only the rows the
     /// input still holds, so no row is folded twice.
     #[test]

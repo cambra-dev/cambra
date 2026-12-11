@@ -155,7 +155,6 @@ fn serves(names: &[Named], reader: SlotReader) -> bool {
 struct Subscription {
     consumer: SharedConsumer,
     release: TileGuard,
-    recurrence: bool,
     current_values: bool,
     /// The producer owns the strong token. Compaction writes its new index through this handle.
     subscriber: Weak<std::sync::atomic::AtomicUsize>,
@@ -560,7 +559,7 @@ fn reader_consumers(fan: &Weak<RwLock<FanOutShared>>) -> Vec<SharedConsumer> {
     shared
         .slots
         .iter()
-        .filter(|slot| slot.live() && !slot.recurrence)
+        .filter(|slot| slot.live())
         .map(|slot| slot.consumer.clone())
         .collect()
 }
@@ -1128,7 +1127,6 @@ impl TileOperator for FanOutSlot {
                 consumer: Arc::from(consumer),
                 release: seed.clone(),
                 history,
-                recurrence: matches!(self.hold, FanHold::Recurrence { .. }),
                 current_values: self.current_values,
             });
             (seed, inherited)
@@ -1958,6 +1956,12 @@ impl BreakingProducer for MemoProducer {
             false => released.clone(),
         };
         stated.union(&released)
+    }
+
+    /// While input is still arriving, the memo publishes the deltas from each append.
+    /// Once the input is released whole, include completed output its readers already released.
+    fn can_finish_early(&self) -> bool {
+        self.input.obsolete_guard().is_universal() && self.complete().is_universal()
     }
 
     /// Cut at the cached keys.
@@ -5305,10 +5309,9 @@ mod cycle_tests {
         assert_eq!(fan.cached_tile(), Some(int(2)));
     }
 
-    /// A push through a cyclic fan-out reaches its reader slots and skips its recurrence slots,
-    /// whose operators read the store within its own pipeline.
+    /// A push through a cyclic fan-out reaches its readers and its recurrence slots.
     #[test]
-    fn a_push_through_a_cyclic_fan_out_skips_its_recurrence_slots() {
+    fn a_push_through_a_cyclic_fan_out_reaches_its_recurrence_slots() {
         let (fan, wiring) = cyclic(int(2), |_| Box::new(Entry::new(PipelineId(2), ints())));
         let mut cx = SubscribeContext::new();
         let _reader = fan.slot().clone().subscribe(
@@ -5328,11 +5331,12 @@ mod cycle_tests {
             &Projection::Everything,
             &mut landing,
         );
-        let reached: Vec<_> = landing
+        let mut reached: Vec<_> = landing
             .arrivals()
             .into_iter()
             .map(|arrival| arrival.pipeline)
             .collect();
-        assert_eq!(reached, [PipelineId(1)]);
+        reached.sort_by_key(|id| id.0);
+        assert_eq!(reached, [PipelineId(1), PipelineId(2)]);
     }
 }

@@ -28,15 +28,15 @@ use intervalsets::Bounding;
 
 use crate::interpreter::tile_operators::InputId;
 use crate::interpreter::tile_operators::{
-    Breaker, BreakingProducer, FunctionGuard, Tiling, cut_before, guard_covers, guard_minus,
-    partition_gap, spelled_part,
+    Breaker, BreakingProducer, FunctionGuard, Tiling, cut_before, guard_minus, partition_gap,
+    spelled_part,
 };
 use crate::interpreter::{
     Consumer, Extent, Predicate, Projection, SharedConsumer, TileGuard, Value,
 };
 
-pub(crate) mod loop_scope;
-pub use loop_scope::{Offered, Offers};
+pub(crate) mod writer_body;
+pub use writer_body::{Offered, Offers};
 mod plan;
 mod scope;
 pub(crate) mod transaction_scope;
@@ -72,7 +72,8 @@ impl WorkPackage {
             self.pipeline.0,
             self.guard
         );
-        breaker.consume_for_dispatch(input, self.guard.clone(), pushes)
+        breaker.consume_for_dispatch(input, self.guard.clone(), pushes);
+        pushes.dispatcher.retire_if_complete(self.pipeline, breaker);
     }
 }
 
@@ -136,7 +137,10 @@ pub(crate) struct FollowersHold(u64);
 /// One scope body's follower hold: its inner pipelines and step, which a hold stops from taking
 /// a package while the round's pushes settle ([`Dispatcher::add_hold_group`]).
 #[derive(Clone, Copy)]
-pub(crate) struct HoldGroup(usize);
+pub(crate) struct HoldGroup {
+    index: usize,
+    step: PipelineId,
+}
 
 /// Where a pipeline is in the run. It is `Finishing` from the claim, or the
 /// [`Dispatcher::begin_finish`], until its owner calls [`Dispatcher::finish`].
@@ -332,9 +336,9 @@ impl Queue {
         self.reserved.load(Ordering::Acquire) & CLOSED != 0
     }
 
-    /// Close the queue, and answer whether it was open.
-    fn close(&self) -> bool {
-        self.reserved.fetch_or(CLOSED, Ordering::AcqRel) & CLOSED == 0
+    /// Freeze the reservation count. Packages already reserved still drain.
+    fn close(&self) {
+        self.reserved.fetch_or(CLOSED, Ordering::AcqRel);
     }
 }
 
@@ -376,13 +380,12 @@ struct PipelineInfo {
     hold: Option<HoldGroup>,
 }
 
-/// A pipeline's queue, progress counters, and published regions, completion and input waits for one run.
+/// The queue, publication phase, open input count and published output of one pipeline in a run.
 struct PipelineState {
     queue: Queue,
     phase: AtomicPhase,
-    /// How many of the pipelines it reads have not finished, plus one for the close of its
-    /// arrivals where it takes arrivals and reads pipelines ([`Dispatcher::take_arrivals`]).
-    /// Whichever brings it to zero closes the queue.
+    /// Open input feeds. Each upstream pipeline counts once, as do external arrivals for
+    /// a source or a pipeline that takes them alongside upstream pushes.
     unfinished: AtomicUsize,
     /// The region this pipeline's breaker has pushed to its reader, which each push grows by
     /// what it pushes. A push of a breaker's final guard pushes what is not in it.
@@ -398,9 +401,25 @@ impl PipelineState {
         Self {
             queue: Queue::new(),
             phase: AtomicPhase::new(Phase::Running),
-            unfinished: AtomicUsize::new(reads),
+            unfinished: AtomicUsize::new(reads.max(1)),
             pushed: Mutex::new(None),
             acknowledged: AtomicUsize::new(0),
+        }
+    }
+
+    fn retire_if_complete(&self, breaker: &dyn Breaker) {
+        if !self.queue.is_closed()
+            && breaker.inputs() == 1
+            && let Some(producer) = breaker.as_producer()
+            && (self
+                .pushed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(TileGuard::is_universal)
+                || producer.can_finish_early())
+        {
+            self.queue.close();
         }
     }
 
@@ -517,12 +536,11 @@ impl Dispatcher {
     /// # Panics
     ///
     /// When `morsel_rows` is zero, when a pipeline reads one that does not exist or reads one
-    /// pipeline twice, or when the graph has a cycle. Several pipelines may read one: a `FanOut`
+    /// pipeline twice. Several pipelines may read one: a `FanOut`
     /// between them keeps the release of one from removing what another has still to read. A
     /// pipeline may read several, and its queue closes at the finish of the last of them, and for
     /// one that takes arrivals beside them also at its close
-    /// ([`take_arrivals`](Self::take_arrivals)). A pipeline in a cycle would wait for itself to
-    /// finish.
+    /// ([`take_arrivals`](Self::take_arrivals)). A completed output can close a feedback cycle.
     pub(crate) fn new(reads: Vec<Vec<usize>>, morsel_rows: usize) -> Self {
         assert!(morsel_rows > 0, "a morsel holds at least one row");
         let count = reads.len();
@@ -540,10 +558,6 @@ impl Dispatcher {
                 readers[read].push(pipeline);
             }
         }
-        assert!(
-            acyclic(&reads),
-            "the pipelines read each other in a cycle: {reads:?}"
-        );
         let infos: Vec<_> = reads
             .into_iter()
             .zip(readers)
@@ -673,10 +687,14 @@ impl Dispatcher {
     pub(crate) fn add_hold_group(
         &mut self,
         pipelines: impl IntoIterator<Item = PipelineId>,
+        step: PipelineId,
     ) -> HoldGroup {
-        let group = HoldGroup(self.holds.len());
+        let group = HoldGroup {
+            index: self.holds.len(),
+            step,
+        };
         self.holds.push(AtomicU64::new(0));
-        for pipeline in pipelines {
+        for pipeline in pipelines.into_iter().chain([step]) {
             let hold = &mut self.infos[pipeline.0].hold;
             assert!(
                 hold.is_none(),
@@ -707,46 +725,39 @@ impl Dispatcher {
     /// pipeline it reads has drained too. Packages land their pushes before acknowledging. A
     /// closed pipeline must also have landed its finish's pushes.
     ///
-    /// One check reads each pipeline it reaches once, however many paths of reads reach it.
+    /// Recheck the reservation counts after the walk. Within a feedback cycle, one pipeline
+    /// can publish to an already visited reader before acknowledging its own package.
     fn quiescent(&self, pipelines: impl IntoIterator<Item = usize>) -> bool {
-        let mut quiescent = vec![false; self.infos.len()];
-        pipelines
+        let mut visited = vec![false; self.infos.len()];
+        let mut drained = Vec::new();
+        let mut pending = Vec::new();
+        for root in pipelines {
+            pending.push(root);
+            while let Some(p) = pending.pop() {
+                if std::mem::replace(&mut visited[p], true) {
+                    continue;
+                }
+                #[cfg(test)]
+                self.quiescence_reads.fetch_add(1, Ordering::Relaxed);
+                let state = &self.states[p];
+                let acknowledged = state.acknowledged.load(Ordering::SeqCst);
+                let reserved = state.queue.reserved.load(Ordering::SeqCst);
+                if acknowledged != reserved & !CLOSED || !state.finish_published(reserved) {
+                    return false;
+                }
+                drained.push((p, reserved));
+                pending.extend(&self.infos[p].reads);
+            }
+        }
+        // Reservation counts only grow. Every queue was drained at the end of the walk
+        // if its count stays equal from its observation until this second read.
+        drained
             .into_iter()
-            .all(|pipeline| self.quiescent_in(pipeline, &mut quiescent))
-    }
-
-    /// [`quiescent`](Self::quiescent) for one check, `found` marking the pipelines the check has
-    /// found quiescent. A check stops at the first pipeline it finds otherwise, so a pipeline
-    /// not marked has not been read.
-    fn quiescent_in(&self, pipeline: usize, found: &mut [bool]) -> bool {
-        if found[pipeline] {
-            return true;
-        }
-        #[cfg(test)]
-        self.quiescence_reads.fetch_add(1, Ordering::Relaxed);
-        // The pipelines it reads first: a push lands before the acknowledgement of the package
-        // that made it, so a read found quiescent has queued all it pushed before this pipeline's
-        // counts are read, and a package in flight on another thread is seen. A read marked
-        // found had its counts read earlier in this check, which is before this pipeline's too.
-        if !self.infos[pipeline]
-            .reads
-            .iter()
-            .all(|&read| self.quiescent_in(read, found))
-        {
-            return false;
-        }
-        // Acknowledged before reserved: the count only grows and never passes the reservations,
-        // so the two equal says no package of the pipeline was outstanding when the second was
-        // read.
-        let state = &self.states[pipeline];
-        let acknowledged = state.acknowledged.load(Ordering::SeqCst);
-        let reserved = state.queue.reserved.load(Ordering::SeqCst);
-        found[pipeline] = acknowledged == reserved & !CLOSED && state.finish_published(reserved);
-        found[pipeline]
+            .all(|(p, reserved)| self.states[p].queue.reserved.load(Ordering::SeqCst) == reserved)
     }
 
     /// Queue `guard`, a guard of the input of `reader`'s breaker, as a package of `reader`: at the
-    /// start, what a range brings that no push names ([`run_program`]), and a loop's round's row.
+    /// start, what a range brings that no push names ([`run_program`]), or a transaction writer's attempt.
     ///
     /// # Panics
     ///
@@ -760,7 +771,7 @@ impl Dispatcher {
         let queue = &self.states[reader.0].queue;
         let appended = queue.append(std::slice::from_ref(guard));
         assert!(
-            appended,
+            appended || self.states[reader.0].unfinished.load(Ordering::Acquire) != 0,
             "pipeline {} takes packages before the last pipeline it reads finishes",
             reader.0
         );
@@ -772,11 +783,8 @@ impl Dispatcher {
         self.infos[pipeline.0].reads.is_empty()
     }
 
-    /// Order `reader`'s rounds after `read`'s, a pipeline it reads, in a loop's scope: `reader`
-    /// takes no push of `read`'s, and takes a package only once `read` is quiescent
-    /// ([`quiescent`](Self::quiescent)), having run the round. A scope's planner orders two edges
-    /// so, where a pipeline cannot wait for input completion: a nested loop's scope after the pipelines its rounds pull,
-    /// and a reader after a nested loop's scope, which pushes its store only once it is terminal.
+    /// Schedule `reader` after the pipeline `read` is quiescent. Its work is supplied
+    /// separately, so a publication by `read` does not queue an extra package.
     ///
     /// # Panics
     ///
@@ -862,21 +870,25 @@ impl Dispatcher {
         self.infos[pipeline].reads.is_empty() || self.infos[pipeline].arrivals
     }
 
-    /// End the arrivals of `pipeline`, which takes arrivals: a source's queue closes, and a
-    /// pipeline that also reads pipelines counts the end toward its close
-    /// ([`count_toward_close`](Self::count_toward_close)).
-    fn end_arrivals(&self, pipeline: usize) {
-        match self.infos[pipeline].reads.is_empty() {
-            true => {
-                self.states[pipeline].queue.close();
-            }
-            false => self.count_toward_close(pipeline),
+    /// A transaction body can still receive attempts while its step accepts arrivals.
+    /// Once the step closes that feed, completed members can drain their queues.
+    fn retire_if_complete(&self, pipeline: PipelineId, breaker: &dyn Breaker) {
+        if let Some(group) = self.infos[pipeline.0].hold
+            && !self.states[group.step.0]
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .arrivals_closed
+        {
+            return;
         }
+        self.states[pipeline.0].retire_if_complete(breaker);
     }
 
     /// Whether the end of `pipeline`'s arrivals is the last feed its queue waits for: every
     /// pipeline it reads has finished and landed its final pushes. A scope that closes its intake
-    /// after its reads checks this on each admission ([`Body::intake`](loop_scope::Body::intake)).
+    /// after its reads checks this on each admission ([`Body::intake`](writer_body::Body::intake)).
     fn only_arrivals_remain(&self, pipeline: PipelineId) -> bool {
         debug_assert!(
             self.infos[pipeline.0].arrivals,
@@ -891,7 +903,7 @@ impl Dispatcher {
     ///
     /// # Panics
     ///
-    /// When the queue was closed already.
+    /// In a debug build, when more feeds close than the planner registered.
     fn count_toward_close(&self, reader: usize) {
         // The decrement orders the appends of every earlier event before the close.
         let unfinished = self.states[reader]
@@ -904,10 +916,7 @@ impl Dispatcher {
         if unfinished != 1 {
             return;
         }
-        let closed = self.states[reader].queue.close();
-        self.ensure(closed, || {
-            format!("pipeline {reader} receives packages once")
-        });
+        self.states[reader].queue.close();
     }
 
     /// Whether a claim may take `pipeline`'s packages: once every pipeline it follows
@@ -924,20 +933,16 @@ impl Dispatcher {
             || (self.quiescent(info.follows.iter().copied())
                 && info
                     .hold
-                    .is_none_or(|group| self.holds[group.0].load(Ordering::SeqCst) & 1 == 0))
+                    .is_none_or(|group| self.holds[group.index].load(Ordering::SeqCst) & 1 == 0))
     }
 
     /// Claimants release these holds after settling held pushes.
     /// A hold does not revoke a claim or wait for a worker already consuming a package.
     ///
-    /// Hold the pipelines of `group`, a scope body's, from taking a package that follows its
-    /// reads ([`follow`](Self::follow)). A loop's round holds them while the pipelines they follow
-    /// push what they complete. Each hold is counted, so a release that read the hold before
-    /// this one fails
-    /// ([`release_followers_if`](Self::release_followers_if)). See
-    /// `src/interpreter/design-dispatcher.md`, "A loop in rounds".
+    /// Keep a writer body's followers from claiming a package while their inputs publish.
+    /// Each hold is counted, so only a release that observed this hold can clear it.
     pub(crate) fn hold_followers(&self, group: HoldGroup) {
-        let _ = self.holds[group.0].fetch_update(Ordering::SeqCst, Ordering::SeqCst, |hold| {
+        let _ = self.holds[group.index].fetch_update(Ordering::SeqCst, Ordering::SeqCst, |hold| {
             Some((((hold >> 1) + 1) << 1) | 1)
         });
         self.advance();
@@ -946,7 +951,7 @@ impl Dispatcher {
     /// `group`'s follower hold as it stands, for a later
     /// [`release_followers_if`](Self::release_followers_if).
     pub(crate) fn followers_hold(&self, group: HoldGroup) -> FollowersHold {
-        FollowersHold(self.holds[group.0].load(Ordering::SeqCst))
+        FollowersHold(self.holds[group.index].load(Ordering::SeqCst))
     }
 
     /// Release `group` where its hold is still `read`: held, and held by no hold taken since. A
@@ -958,7 +963,7 @@ impl Dispatcher {
         if read.0 & 1 == 0 {
             return false;
         }
-        let released = self.holds[group.0]
+        let released = self.holds[group.index]
             .compare_exchange(read.0, read.0 & !1, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok();
         self.advance();
@@ -1108,7 +1113,7 @@ impl Dispatcher {
 
     /// Queue a source pipeline's input as [`start_source`](Self::start_source) does, and leave
     /// the source open: a scope's pipeline, a loop's or a transaction writer's, closes once no
-    /// position waits for inputs ([`Body::queue_offered`](loop_scope::Body::queue_offered)).
+    /// position waits for inputs ([`Body::queue_offered`](writer_body::Body::queue_offered)).
     ///
     /// # Panics
     ///
@@ -1224,17 +1229,16 @@ impl Dispatcher {
         if morsels.is_empty() {
             return;
         }
-        let appended = queue.append_locked(&mut admission, morsels);
-        self.ensure(appended, || {
-            format!("pipeline {p} is queued nothing once it is closed")
-        });
+        // The arrival feed is open under this lock. A closed queue has already produced
+        // its complete output and needs no package for the delivery.
+        queue.append_locked(&mut admission, morsels);
         self.advance();
     }
 
     /// Close a pipeline that takes arrivals: nothing more of its input arrives. A source's queue
     /// closes; one that takes arrivals beside the pipelines it reads counts the close toward its
-    /// queue's close. A claim never finishes a source before its close, so workers may claim
-    /// before the sources start; they wait until then.
+    /// queue's close. A source that finishes its output early can drain while arrivals remain
+    /// open. Subsequent deliveries create no package for it.
     ///
     /// # Panics
     ///
@@ -1259,7 +1263,7 @@ impl Dispatcher {
             format!("pipeline {p} closes its queue once")
         });
         admission.arrivals_closed = true;
-        self.end_arrivals(p);
+        self.count_toward_close(p);
         self.advance();
     }
 
@@ -1823,26 +1827,6 @@ fn unreleased(rows: &TileGuard, released: &TileGuard, input: &Tiling) -> Option<
     nonempty(guard_minus(&rows, released).closed_over(input))
 }
 
-/// Whether no pipeline reaches itself through what it reads.
-fn acyclic(reads: &[Vec<usize>]) -> bool {
-    // 0: not visited, 1: on the path, 2: done.
-    fn visit(pipeline: usize, reads: &[Vec<usize>], state: &mut [u8]) -> bool {
-        match state[pipeline] {
-            1 => return false,
-            2 => return true,
-            _ => {}
-        }
-        state[pipeline] = 1;
-        let below = reads[pipeline]
-            .iter()
-            .all(|read| visit(*read, reads, state));
-        state[pipeline] = 2;
-        below
-    }
-    let mut state = vec![0; reads.len()];
-    (0..reads.len()).all(|pipeline| visit(pipeline, reads, &mut state))
-}
-
 /// A handle on the dispatcher that fails the run when its thread unwinds: a worker holds one while
 /// it claims ([`Dispatcher::worker`]), and a call that publishes holds one while it publishes.
 pub struct Worker<'d>(&'d Dispatcher);
@@ -2230,7 +2214,7 @@ impl Landing<'_> {
             format!("pipeline {from} pushes to pipeline {r}, which reads it")
         });
         let info = &dispatcher.infos[r];
-        // A nested loop's scope, and a reader that waits for one, takes its rows in rounds.
+        // A follower's packages are scheduled separately.
         if info.follows.contains(&from) {
             return;
         }
@@ -2241,12 +2225,11 @@ impl Landing<'_> {
             )
         });
         let queue = &dispatcher.states[r];
-        dispatcher.ensure(queue.phase.load() == Phase::Running, || {
-            format!("pipeline {r} receives packages before it finishes")
-        });
-        dispatcher.ensure(queue.queue.append(std::slice::from_ref(guard)), || {
-            format!("pipeline {r} receives packages before the last pipeline it reads finishes")
-        });
+        dispatcher.ensure(
+            queue.queue.append(std::slice::from_ref(guard))
+                || queue.unfinished.load(Ordering::Acquire) != 0,
+            || format!("pipeline {r} receives packages before the last pipeline it reads finishes"),
+        );
     }
 
     /// Fail the run: the push re-entered a consumer it is passing through, so its chain is a
@@ -2283,18 +2266,7 @@ pub struct Entry {
     pipeline: Placement,
     inline: Option<Box<dyn Consumer>>,
     input: Tiling,
-    /// The scope an unplaced entry offers a push to ([`CompletionTarget`]).
-    completes: CompletionTarget,
 }
-
-/// The scope an unplaced [`Entry`] offers a push to, and the scope's input, which the entry's input
-/// keys name the same rows of: a scope's drive reads its source by pull, so the entry in front of
-/// the source queues nothing, but the positions or items the drive emits are the source's keys,
-/// so what the source pushes of its keys is what the scope's input can take. `None` where nothing
-/// is offered, as in front of any other pulled input.
-// shared-state-ok: the drive and the entry in front of its source both hold it, the planner
-// writes it before the run, and what crosses it is a scope's intake and a tiling, never a tile.
-pub type CompletionTarget = Arc<RwLock<Option<(Offers, Tiling)>>>;
 
 /// The pipeline an [`Entry`] queues for, which a planner sets once it has put the entry's breaker
 /// in one: `None` before, as in a run that only pulls, where the entry queues nothing.
@@ -2353,7 +2325,6 @@ impl Entry {
         Entry {
             pipeline: placement,
             input,
-            completes: CompletionTarget::default(),
             inline: None,
         }
     }
@@ -2363,25 +2334,21 @@ impl Entry {
     ///
     /// [`ProducerBase::placement`]: crate::interpreter::tile_operators::ProducerBase
     pub fn unplaced(input: Tiling) -> (Self, Placement) {
-        let pipeline = Placement::default();
-        let entry = Entry {
-            pipeline: pipeline.clone(),
+        let placement = Placement::default();
+        (Self::at(placement.clone(), input), placement)
+    }
+
+    pub(crate) fn at(pipeline: Placement, input: Tiling) -> Self {
+        Self {
+            pipeline,
             input,
-            completes: CompletionTarget::default(),
             inline: None,
-        };
-        (entry, pipeline)
+        }
     }
 
     pub(crate) fn inline_through(mut self, consumer: Box<dyn Consumer>) -> Self {
         self.inline = Some(consumer);
         self
-    }
-
-    /// The scope this entry offers a push to while it is unplaced, which the holder keeps for a
-    /// planner to set ([`CompletionTarget`]).
-    pub fn complete_target(&self) -> CompletionTarget {
-        self.completes.clone()
     }
 
     /// Offer the scope the entry sits in its positions waiting for inputs, for a push no pipeline
@@ -2433,7 +2400,6 @@ pub(crate) fn in_a_run<R>(run: impl FnOnce() -> R) -> R {
 }
 
 /// Whether this thread is inside a compiled program's dispatched run ([`in_a_run`]).
-#[cfg(any(test, feature = "test-helpers"))]
 pub(crate) fn is_in_a_run() -> bool {
     IN_A_RUN.with(Cell::get)
 }
@@ -2453,17 +2419,6 @@ impl Consumer for Entry {
         }
         if self.pipeline.get().is_some() {
             return;
-        }
-        // In front of a drive's source, a push offers its keys to the scope the drive runs in.
-        if landing.is_delivery()
-            && let Some((offers, input)) = &*self
-                .completes
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-            && let Some(guard) = pushed_guard(region, input)
-        {
-            let mut offered = offers.lock().unwrap_or_else(PoisonError::into_inner);
-            offered.offer(guard);
         }
         if landing.is_delivery()
             && let Some(inline) = &self.inline
@@ -2903,7 +2858,10 @@ fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: Pipelin
             dispatcher.ensure(left.is_none(), || {
                 format!(
                     "pipeline {p} finishes after its input has released every guard the \
-                     pipeline acknowledged: {left:?} is not released"
+                     pipeline acknowledged: {left:?} is not released by {}",
+                    breaker
+                        .as_producer()
+                        .map_or_else(|| "sink".to_owned(), |p| p.name())
                 )
             });
         }
@@ -3062,6 +3020,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_feedback_delivery_during_a_quiescence_check_requires_another_check() {
+        let dispatcher = Dispatcher::new(vec![vec![1], vec![0]], 1);
+        let roots = [0].into_iter().chain(std::iter::once_with(|| {
+            dispatcher.queue_for(PipelineId(0), &TileGuard::Scalar(Predicate::True));
+            1
+        }));
+        assert!(!dispatcher.quiescent(roots));
+    }
+
     /// A release decided against the hold read before a publication pass fails where a hold was
     /// taken since, as a worker's after a claim of the body, and leaves the body held. It succeeds
     /// against the hold as it stands; a released hold is not released twice.
@@ -3070,7 +3038,7 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
         let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
         let (body, step) = (PipelineId(0), PipelineId(1));
-        let group = dispatcher.add_hold_group([body, step]);
+        let group = dispatcher.add_hold_group([body], step);
         let held = || dispatcher.followers_hold(group).0 & 1 == 1;
         dispatcher.hold_followers(group);
         let read = dispatcher.followers_hold(group);
@@ -3097,7 +3065,7 @@ mod tests {
         let mut dispatcher = Dispatcher::new(vec![vec![], vec![0], vec![0]], usize::MAX);
         let (source, follower, step) = (PipelineId(0), PipelineId(1), PipelineId(2));
         dispatcher.follow(follower, source);
-        let group = dispatcher.add_hold_group([follower, step]);
+        let group = dispatcher.add_hold_group([follower], step);
         dispatcher.hold_followers(group);
         let stale = dispatcher.followers_hold(group);
         dispatcher.hold_followers(group);

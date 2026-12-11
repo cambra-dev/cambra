@@ -5512,11 +5512,15 @@ fn build_nested_induction_store(
     // where each accumulator restarts at an enclosing position boundary. The positions it
     // sequences are the inner half of the pair domain.
     let (nested, positions) =
-        InductionDriver::nested_parts(pairs_fan.slot(), seed_ops, standing, &pair_domain);
+        InductionDriver::nested_parts(pairs_fan.slot(), standing, &pair_domain);
     let driver = InductionDriver::new(
         fan.recurrence_slot(),
         nested_source,
         Some(nested),
+        seed_ops
+            .into_iter()
+            .map(|op| Arc::new(Memo::new(op)) as Arc<dyn TileOperator>)
+            .collect(),
         w.read_keys.iter().map(runtime_key).collect(),
         parts.read_extents,
         item_extent,
@@ -5659,6 +5663,19 @@ resolves to the other's value",
     // all minted after the writer's own subexpressions have been converted, so
     // they attribute to the writer rather than to the enclosing binding.
     let _writer_scope = crate::ccl::provenance::converting(w.body.node_id());
+    let read_keys: Vec<_> = w.read_keys.iter().map(runtime_key).collect();
+    let mut driver_seeds = HashMap::new();
+    for (key, seed) in &mut seed_ops {
+        if read_keys.contains(key) {
+            let shared = Arc::new(FanOut::new(seed.clone()));
+            *seed = shared.slot();
+            driver_seeds.insert(key.clone(), shared);
+        }
+    }
+    let driver_seeds = read_keys
+        .iter()
+        .map(|key| driver_seeds[key].slot())
+        .collect();
     let store = InductionStore::new(
         seed_ops,
         parts.write_keys,
@@ -5679,7 +5696,8 @@ resolves to the other's value",
         // No rows above it: the body takes the position alone and the accumulator carries
         // from the store's own seed at the first one.
         None,
-        w.read_keys.iter().map(runtime_key).collect(),
+        driver_seeds,
+        read_keys,
         parts.read_extents,
         item_extent,
         induction_extent.clone(),

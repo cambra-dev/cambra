@@ -8,11 +8,11 @@ use std::sync::{PoisonError, RwLock};
 
 use smol_str::SmolStr;
 
-use super::loop_scope::{self, Body, Member, induction};
 use super::scope::{Scope, ScopePipeline, ScopeSteps};
 #[cfg(test)]
 use super::transaction_scope::WriterPhase;
 use super::workers::{WorkerBreaker, WorkerPipeline, WorkerPool, WorkerTarget};
+use super::writer_body::{self, Body, Member};
 use super::*;
 use crate::ccl::context::CompiledProgram;
 use crate::interpreter::CurryLevel;
@@ -36,11 +36,10 @@ use crate::interpreter::{BaseType, DataSink, DataSourceDomainExtentImpl, Extent}
 /// `CompiledProgram::done` once every sink is. It answers what it planned for each pipeline, in
 /// pipeline order, and what the `main` output answered, merged ([`Run::main`]).
 ///
-/// An induction store exposes concrete run control (`TileProducer::as_induction_store_mut`).
-/// Request and ordered store-step pipelines target that same producer, whose body pipelines
-/// share the run's dispatcher. The planner first configures each scoped body with local indices,
-/// then appends those graph configurations with global pipeline IDs. Cross-scope dependencies are
-/// represented by scope request pipelines; body entries accept pushes only from their own body.
+/// A driver, its store and its body share one graph. The store is registered before its
+/// inputs so a feedback subscription refers to the same pipeline. Transaction writers have
+/// separate request and attempt handlers in the shared dispatcher.
+///
 ///
 /// [`SinkBreaker`]: crate::interpreter::tile_operators::SinkBreaker
 ///
@@ -463,16 +462,11 @@ fn run_targets(
         .scopes
         .iter()
         .enumerate()
-        .filter_map(|(scope, planned)| {
-            planned
-                .writer
-                .map(|writer| (scope, writer, planned.store.clone()))
-        })
-        .map(|(scope, writer, store)| {
+        .map(|(scope, planned)| {
             (
-                store,
-                writer,
-                planner.build_transaction(scope, morsel_rows, &mut runs),
+                planned.store.clone(),
+                planned.writer,
+                planner.build_transaction(scope, morsel_rows),
             )
         })
         .collect();
@@ -480,26 +474,6 @@ fn run_targets(
         runs.install_transaction(&store, writer, body);
     }
     let members = planner.members(None);
-    let scopes: Vec<Option<StoreCell>> = members
-        .located
-        .iter()
-        .map(|located| match located {
-            Located::Scope { scope, .. } => {
-                Some(planner.build_scope(*scope, morsel_rows, &mut runs))
-            }
-            _ => None,
-        })
-        .collect();
-    let scope_at = |pipeline: PipelineId| {
-        scopes[pipeline.0]
-            .as_ref()
-            .expect("a scope's pipeline holds its scope")
-    };
-    for scope in scopes.iter().flatten() {
-        {
-            induction(scope).decide_through_drive();
-        }
-    }
     let mut reach = |pipeline: PipelineId, call: &mut Call<'_>| match &members.located[pipeline.0] {
         Located::Sink(sink) => call(&*sink_breakers[*sink], InputId::ONLY),
         Located::Store { store, input, .. } => {
@@ -511,27 +485,20 @@ fn run_targets(
                 InputId(*input),
             )
         }
-        Located::Scope { .. } => call(&mut *induction(scope_at(pipeline)), InputId::ONLY),
+        Located::Induction { store, .. } => call(
+            store
+                .write()
+                .as_breaking()
+                .expect("an induction store is a breaker"),
+            InputId::ONLY,
+        ),
         Located::Chain(handle) => call(&**handle, InputId::ONLY),
     };
-    // Induction request and step roles target the same store producer.
-    let mut end_of = |pipeline: PipelineId| match &members.located[pipeline.0] {
-        Located::Scope { .. } => Some(induction(scope_at(pipeline)).pushing_end()),
-        _ => None,
-    };
-    // A scope or transaction writer with no live range of its own inherits ranges from pipelines
-    // whose pushes preserve its source keys. Seed-opening dependencies supply no source keys.
-    // A loop's scope, which reads only pipelines that
-    // range over one, as a loop over a let-bound source reads the source's memo, takes those
-    // ranges as its own where each read's pushes reach its drive as the drive's positions: the
-    // scope is then notified of each delivery as rounds, as over the source itself.
-    let one = Projection::admitting(Predicate::point(Value::UInt(0)));
     // Each inherited range with the pipeline whose chain holds it, which its keys are pushed as.
     let inherited: Vec<Vec<(PipelineId, LiveLeaf)>> = (0..members.live.len())
         .map(|pipeline| {
-            let scope = scopes[pipeline].as_ref();
             let store = matches!(members.located[pipeline], Located::Store { .. });
-            if scope.is_none() && !store {
+            if !store {
                 return Vec::new();
             }
             let mut input = None;
@@ -549,31 +516,14 @@ fn run_targets(
                 if members.live[read].is_empty() || !members.reads[read].is_empty() {
                     return Vec::new();
                 }
-                if store {
-                    let (pusher, _, pushed) = end_of(PipelineId(read))
-                        .unwrap_or_else(|| pushing_end(&mut reach, PipelineId(read)));
-                    let routes = routes_to(&pusher, &pushed, pipeline);
-                    if members.live[read].iter().any(|leaf| {
-                        let one = leaf.probe_region();
-                        let arrived = probe(&pusher, PipelineId(read), &one, pipeline);
-                        input.as_ref() != Some(&leaf.extent)
-                            || !keys_arrive_as_themselves(&routes, &arrived, &one)
-                    }) {
-                        return Vec::new();
-                    }
-                    leaves.extend(
-                        members.live[read]
-                            .iter()
-                            .map(|leaf| (PipelineId(read), leaf.clone())),
-                    );
-                    continue;
-                }
-                let (pusher, _, pushed) = end_of(PipelineId(read))
-                    .unwrap_or_else(|| pushing_end(&mut reach, PipelineId(read)));
-                let mut scope = induction(scope.expect("a non-store inherits through its scope"));
-                let routes = scope.routes(&pusher, &pushed);
-                let arrived = scope.arrivals(&pusher, &one);
-                if !keys_arrive_as_themselves(&routes, &arrived, &one) {
+                let (pusher, _, pushed) = pushing_end(&mut reach, PipelineId(read));
+                let routes = routes_to(&pusher, &pushed, pipeline);
+                if members.live[read].iter().any(|leaf| {
+                    let one = leaf.probe_region();
+                    let arrived = probe(&pusher, PipelineId(read), &one, pipeline);
+                    input.as_ref() != Some(&leaf.extent)
+                        || !keys_arrive_as_themselves(&routes, &arrived, &one)
+                }) {
                     return Vec::new();
                 }
                 leaves.extend(
@@ -583,30 +533,6 @@ fn run_targets(
                 );
             }
             leaves
-        })
-        .collect();
-    // A loop's scope that reads pipelines whose pushes all reach its drive as the drive's
-    // positions is offered its positions by those pushes ([`decide_through_drive`](loop_scope::InductionStoreProducer::decide_through_drive)), so it
-    // takes no start and closes its pipeline itself once what was offered is queued.
-    let offered_by_reads: Vec<bool> = (0..members.live.len())
-        .map(|pipeline| {
-            let Some(scope) = scopes[pipeline].as_ref() else {
-                return false;
-            };
-            if members.reads[pipeline].is_empty()
-                || !members.live[pipeline].is_empty()
-                || !inherited[pipeline].is_empty()
-            {
-                return false;
-            }
-            members.reads[pipeline].iter().all(|&read| {
-                let (pusher, _, pushed) = end_of(PipelineId(read))
-                    .unwrap_or_else(|| pushing_end(&mut reach, PipelineId(read)));
-                let mut scope = induction(scope);
-                let routes = scope.routes(&pusher, &pushed);
-                let arrived = scope.arrivals(&pusher, &one);
-                keys_arrive_as_themselves(&routes, &arrived, &one)
-            })
         })
         .collect();
     let arrivals: Vec<bool> = members
@@ -623,12 +549,10 @@ fn run_targets(
         &members.names,
         &members.leaves,
         &arrivals,
-        true,
         &members.kinds,
         &members.pushes_with,
         morsel_rows,
         &mut reach,
-        &mut end_of,
     );
     let mut live = Vec::new();
     for (pipeline, (own, inherited)) in members.live.iter().zip(&inherited).enumerate() {
@@ -652,14 +576,8 @@ fn run_targets(
         let mut starts: Vec<TileGuard> = Vec::new();
         let mut at_close: Vec<TileGuard> = Vec::new();
         let mut constants: Vec<SharedConsumer> = Vec::new();
-        let special = match (&members.located[pipeline], scopes[pipeline].as_ref()) {
-            // Inherited ranges reach the drive as its positions. Nonprefix ranges wait for
-            // completion; otherwise the scope holds each delivery on the pipelines it reads.
-            (Located::Store { .. }, _) if inherits => Some(Notifies::Items { arms: None }),
-            _ if inherits => leaves
-                .iter()
-                .all(|leaf| leaf.ordering_path().is_some())
-                .then_some(Notifies::Rounds),
+        let special = match members.located[pipeline] {
+            Located::Store { .. } if inherits => Some(Notifies::Items { arms: None }),
             // A transaction store places the entry before its writer's source, so its items are a
             // delivery's keys as its writer's source holds them: the source's own positions where
             // that source is the live source, and over a concatenation those positions under each
@@ -667,28 +585,10 @@ fn run_targets(
             // notification. The items are read off the extents (`store_items`), since a writer
             // may read its source through requests no push climbs. Any other shape takes the
             // arrivals the source's ranges bring, as any other pipeline does.
-            (Located::Store { .. }, _) => store_items(&input, leaves).map(|items| {
+            Located::Store { .. } => store_items(&input, leaves).map(|items| {
                 starts.extend(items.statics);
                 Notifies::Items { arms: items.arms }
             }),
-            // A loop's scope runs a round per position the drive emits. Its drive's positions are
-            // a delivery's keys where one key reaches the drive's entry as itself, over the
-            // source's domain. A source read otherwise, inside a loop nested in this one among
-            // them, brings the arrivals its ranges bring, as for any other pipeline.
-            (_, Some(scope)) => {
-                let keys_are_positions = leaves.iter().all(|leaf| {
-                    if leaf.ordering_path().is_none() {
-                        return false;
-                    }
-                    let one = leaf.probe_region();
-                    let mut scope = induction(scope);
-                    let routes = scope.routes(&leaf.consumer, &[leaf.probe_region()]);
-                    let arrived = scope.arrivals(&leaf.consumer, &one);
-                    input.domain_extent().as_ref() == Some(&leaf.extent)
-                        && keys_arrive_as_themselves(&routes, &arrived, &one)
-                });
-                keys_are_positions.then_some(Notifies::Rounds)
-            }
             _ => None,
         };
         let notifies = match special {
@@ -739,7 +639,7 @@ fn run_targets(
                             probe(&leaf.consumer, PipelineId(pipeline), &everything, pipeline)
                         })
                         .fold(input.empty_guard(), |region, arrival| {
-                            region.union(&arrival.guard)
+                            region.union(&rows_named_in(&input, &arrival.guard))
                         });
                     // What the arrivals, the pushes of the pipelines it reads and its constant
                     // domains name.
@@ -747,14 +647,15 @@ fn run_targets(
                         .iter()
                         .flat_map(|leaf| probe(leaf, PipelineId(pipeline), &everything, pipeline))
                         .fold(arrived_region.clone(), |named, arrival| {
-                            named.union(&arrival.guard)
+                            named.union(&rows_named_in(&input, &arrival.guard))
                         });
                     for &read in &members.reads[pipeline] {
-                        let (pusher, _, _) = end_of(PipelineId(read))
-                            .unwrap_or_else(|| pushing_end(&mut reach, PipelineId(read)));
+                        let (pusher, _, _) = pushing_end(&mut reach, PipelineId(read));
                         named = probe(&pusher, PipelineId(read), &everything, pipeline)
                             .into_iter()
-                            .fold(named, |named, arrival| named.union(&arrival.guard));
+                            .fold(named, |named, arrival| {
+                                named.union(&rows_named_in(&input, &arrival.guard))
+                            });
                     }
                     // A record of values is read field by field, so a field nothing above names,
                     // whose values its own chain computes as a constant's are, is read once at the
@@ -769,11 +670,9 @@ fn run_targets(
             }
         };
         planned[pipeline].live = true;
-        // A store or a loop's scope that reads pipelines takes its rows from their pushes.
-        if matches!(
-            members.located[pipeline],
-            Located::Store { .. } | Located::Scope { .. }
-        ) && !members.reads[pipeline].is_empty()
+        // A transaction store that reads pipelines takes its rows from their pushes.
+        if matches!(members.located[pipeline], Located::Store { .. })
+            && !members.reads[pipeline].is_empty()
         {
             planned[pipeline].held = true;
         }
@@ -802,44 +701,42 @@ fn run_targets(
     for pipeline in 0..members.names.len() {
         reach(PipelineId(pipeline), &mut |breaker, _| breaker.begin_run());
     }
-    let mut execution = Execution::new(&scopes, &mut dispatcher);
+    let mut execution = Execution::new(members.names.len());
     for (pipeline, located) in members.located.iter().enumerate() {
-        if let Located::Store { store, input, .. } = located {
+        if let Located::Induction { store, .. } = located {
+            execution.handlers[pipeline] = Handler::Store(store.clone(), InputId::ONLY);
+        } else if let Located::Store { store, input, .. } = located {
             let writer = transaction_scope::transaction(store).writer_of(InputId(*input));
             if let Some(writer) = writer {
                 execution.attach_transaction(store, writer, PipelineId(pipeline), &mut dispatcher);
             } else {
-                execution.handlers[pipeline] = Handler::Seed(store.clone(), InputId(*input));
+                execution.handlers[pipeline] = Handler::Store(store.clone(), InputId(*input));
             }
         }
     }
     // `Dispatcher::take_arrivals` requires that no queue holds a package, and attaching a writer
     // calls it for the writer's step, so the start regions are queued after every writer attaches.
-    // A scope's pipeline that reads pipelines and no live source, a loop's or a writer's, is closed
-    // by its scope once those reads have finished and no position waits for inputs
+    // A writer that reads pipelines closes once they finish and no attempt waits for input
     // (`Execution::close_on_reads`).
-    for pipeline in 0..members.reads.len() {
-        if offered_by_reads[pipeline] {
-            induction(
-                scopes[pipeline]
-                    .as_ref()
-                    .expect("a scope offered by its reads"),
-            )
-            .decide_through_drive();
-        }
+    for (pipeline, takes_arrivals) in arrivals.iter().enumerate() {
         let writer = matches!(
             &members.located[pipeline],
             Located::Store { store, input, .. }
                 if transaction_scope::transaction(store).writer_of(InputId(*input)).is_some()
         );
-        if (scopes[pipeline].is_some() || writer)
-            && !members.reads[pipeline].is_empty()
-            && !arrivals[pipeline]
-        {
+        if writer && !members.reads[pipeline].is_empty() && !takes_arrivals {
             execution.close_on_reads(&mut dispatcher, PipelineId(pipeline));
         }
     }
-    start_regions.retain(|reader, _| !offered_by_reads[*reader]);
+    for (id, plan) in planned.iter_mut().enumerate() {
+        reach(PipelineId(id), &mut |breaker, at| {
+            if breaker.poll_at_start() {
+                plan.started = true;
+                start_regions.remove(&id);
+                dispatcher.queue_for(PipelineId(id), &breaker.input_tiling(at).universal_guard());
+            }
+        });
+    }
     let inherited = Landing::inherited_arrivals(&dispatcher, &planner.inherited)
         .into_iter()
         // A finite source starts with its whole input when the dispatcher starts it.
@@ -900,11 +797,6 @@ fn run_targets(
     #[cfg(test)]
     workers.report(&mut planned, &execution.owners());
     drop(workers);
-    for (plan, scope) in planned.iter_mut().zip(&scopes) {
-        if let Some(scope) = scope {
-            plan.rounds = std::mem::take(&mut induction(scope).body_mut().planned);
-        }
-    }
     for (pipeline, located) in members.located.iter().enumerate() {
         if let Located::Store { store, input, .. } = located {
             let mut producer = transaction_scope::transaction(store);
@@ -926,14 +818,12 @@ fn run_targets(
 
 /// Owns installed scheduling metadata from planning through every run exit, including unwinding.
 pub(super) struct ScopeRuns {
-    stores: Vec<StoreCell>,
     transactions: Vec<StoreCell>,
 }
 
 impl ScopeRuns {
     pub(super) fn new() -> Self {
         Self {
-            stores: Vec::new(),
             transactions: Vec::new(),
         }
     }
@@ -955,14 +845,6 @@ impl ScopeRuns {
         );
         writers.push(body);
     }
-    fn install(&mut self, store: &StoreCell, run: loop_scope::InductionRun) {
-        assert!(
-            induction(store).run.is_none(),
-            "a store has one run owner at a time"
-        );
-        self.stores.push(store.clone());
-        induction(store).run = Some(run);
-    }
 }
 
 impl Drop for ScopeRuns {
@@ -974,9 +856,6 @@ impl Drop for ScopeRuns {
             }
             store.run = None;
         }
-        for store in &self.stores {
-            induction(store).clear_run();
-        }
     }
 }
 
@@ -984,7 +863,7 @@ impl Drop for ScopeRuns {
 // no handle to itself through its handlers.
 enum Handler {
     Root,
-    Seed(StoreCell, InputId),
+    Store(StoreCell, InputId),
     Body(BreakerHandle),
     /// A scope's own pipeline, whose claims are the scope's requests.
     Request(Arc<Scope>),
@@ -1002,27 +881,20 @@ pub(super) struct Execution {
 }
 
 impl Execution {
-    pub(super) fn new(scopes: &[Option<StoreCell>], dispatcher: &mut Dispatcher) -> Self {
-        let mut execution = Self {
-            handlers: (0..scopes.len()).map(|_| Handler::Root).collect(),
-            roots: scopes.len(),
+    pub(super) fn new(roots: usize) -> Self {
+        Self {
+            handlers: (0..roots).map(|_| Handler::Root).collect(),
+            roots,
             #[cfg(test)]
             bodies: Vec::new(),
-        };
-        for (pipeline, scope) in scopes.iter().enumerate() {
-            if let Some(store) = scope {
-                execution.attach_store(store, dispatcher, PipelineId(pipeline));
-            }
         }
-        execution
     }
 
-    /// The handlers of a scope's inner pipelines: a chain's breaker, or a placeholder for a nested
-    /// loop, whose attachment installs its request handler.
+    /// Each transaction body member runs its chain breaker or its induction store.
     fn member_handlers(members: &[Member]) -> impl Iterator<Item = Handler> + '_ {
         members.iter().map(|member| match member {
             Member::Chain(handle) => Handler::Body(handle.clone()),
-            Member::Scope(_) => Handler::Root,
+            Member::Induction(store) => Handler::Store(store.clone(), InputId::ONLY),
         })
     }
 
@@ -1045,24 +917,15 @@ impl Execution {
         );
         self.handlers.extend(Self::member_handlers(&members));
         let body: Vec<PipelineId> = (base..base + members.len()).map(PipelineId).collect();
-        for (member, &inner) in members.iter().zip(&body) {
+        for &inner in &body {
             dispatcher.restrict_ingress(inner, base..base + members.len());
-            if let Member::Scope(child) = member {
-                self.attach_store(child, dispatcher, inner);
-                // A nested loop's drive offers its source's pushes to the nested scope, which
-                // releases the rows the loop around it gives it.
-                let mut child = induction(child);
-                child.decide_through_drive();
-                let input = child.input_tiling(InputId::ONLY);
-                child.body_mut().take_rows_from_outer(input);
-            }
         }
         let step = dispatcher.add_pipeline(body.clone());
         // A scope runs one request at a time, and its step one round or attempt at a time.
         dispatcher.order(pipeline);
         dispatcher.order(step);
         assert_eq!(step.0, self.handlers.len(), "each step has one handler");
-        let hold = dispatcher.add_hold_group(body.iter().copied().chain([step]));
+        let hold = dispatcher.add_hold_group(body.iter().copied(), step);
         scope.with_body(|body| body.attach(dispatcher, pipeline, base, step, hold));
         #[cfg(test)]
         self.bodies
@@ -1079,7 +942,7 @@ impl Execution {
         request: PipelineId,
         dispatcher: &mut Dispatcher,
     ) {
-        let scope = Scope::Writer {
+        let scope = Scope {
             store: store.clone(),
             writer,
             phase: Mutex::default(),
@@ -1087,28 +950,6 @@ impl Execution {
         let step = self.attach_body(scope, request, dispatcher);
         // An attempt's step is closed once the finish's attempt has run (`WriterPhase::drain`).
         dispatcher.take_arrivals(step);
-    }
-
-    fn attach_store(
-        &mut self,
-        store: &StoreCell,
-        dispatcher: &mut Dispatcher,
-        pipeline: PipelineId,
-    ) {
-        let step = self.attach_body(
-            Scope::Loop {
-                store: store.clone(),
-                schedule: Mutex::default(),
-            },
-            pipeline,
-            dispatcher,
-        );
-        // The loop closes its step's arrivals once its finish begins. The step reads every inner
-        // pipeline, so its queue closes after their final pushes have landed.
-        dispatcher.take_arrivals(step);
-        // A drive's source offers its pushes only to a scope that takes its positions from them,
-        // which the run sets once its scopes are attached.
-        induction(store).forget_through_drive();
     }
 
     /// The scope whose own pipeline is `pipeline`.
@@ -1121,7 +962,11 @@ impl Execution {
 
     pub(super) fn reach(&self, pipeline: PipelineId, root: &mut Reach<'_>, call: &mut Call<'_>) {
         match &self.handlers[pipeline.0] {
-            Handler::Root | Handler::Seed(..) => root(pipeline, call),
+            Handler::Root => root(pipeline, call),
+            Handler::Store(store, input) => call(
+                store.write().as_breaking().expect("a store breaker"),
+                *input,
+            ),
             Handler::Body(handle) => call(&**handle, InputId::ONLY),
             Handler::Request(scope) => scope.reach(call),
             Handler::Step(id) => self.request_scope(*id).reach(call),
@@ -1202,9 +1047,7 @@ impl Execution {
                         };
                         WorkerPipeline::Scope(ScopePipeline::Step(scope.clone()))
                     }
-                    Handler::Seed(store, input) => {
-                        WorkerPipeline::Scope(ScopePipeline::Seed(store.clone(), *input))
-                    }
+                    Handler::Store(store, input) => WorkerPipeline::Store(store.clone(), *input),
                 })
             })
             .collect();
@@ -1237,7 +1080,7 @@ impl Execution {
         match &self.handlers[pipeline.0] {
             Handler::Request(scope) => scope.begin(dispatcher, package),
             Handler::Step(id) => self.request_scope(*id).step(dispatcher, package),
-            Handler::Root | Handler::Body(_) | Handler::Seed(..) => {
+            Handler::Root | Handler::Body(_) | Handler::Store(..) => {
                 consume_with(dispatcher, reach, package);
                 self.queue_scope_requests(dispatcher, pipeline);
             }
@@ -1266,7 +1109,7 @@ impl Execution {
             Handler::Step(owner) => {
                 self.request_scope(*owner).finish_step(dispatcher, pipeline);
             }
-            Handler::Root | Handler::Body(_) | Handler::Seed(..) => {
+            Handler::Root | Handler::Body(_) | Handler::Store(..) => {
                 finish_with(dispatcher, reach, pipeline);
                 self.queue_scope_requests(dispatcher, pipeline);
             }
@@ -1282,16 +1125,10 @@ impl Execution {
             .into_iter()
             .map(|(pipeline, claim)| {
                 let kind = match &self.handlers[pipeline] {
-                    Handler::Root | Handler::Seed(..) => "a pipeline of the program",
-                    Handler::Body(_) => "a loop body",
-                    Handler::Request(scope) => match scope.as_ref() {
-                        Scope::Loop { .. } => "a loop's store",
-                        Scope::Writer { .. } => "a transaction request",
-                    },
-                    Handler::Step(id) => match self.request_scope(*id) {
-                        Scope::Loop { .. } => "a loop's step",
-                        Scope::Writer { .. } => "a transaction attempt",
-                    },
+                    Handler::Root | Handler::Store(..) => "a pipeline of the program",
+                    Handler::Body(_) => "a body pipeline",
+                    Handler::Request(_) => "a transaction request",
+                    Handler::Step(_) => "a transaction attempt",
                 };
                 format!("pipeline {pipeline}, {kind}, holds {claim}")
             })
@@ -1315,7 +1152,7 @@ impl Execution {
 
     /// Have the scope's pipeline `pipeline`, which reads pipelines and no live source, close once
     /// those reads have finished and the scope has queued what was offered
-    /// ([`Body::close_after_reads`](loop_scope::Body::close_after_reads)). The pipeline takes
+    /// ([`Body::close_after_reads`](writer_body::Body::close_after_reads)). The pipeline takes
     /// arrivals beside its reads, so its queue stays open until the scope closes it.
     pub(super) fn close_on_reads(&self, dispatcher: &mut Dispatcher, pipeline: PipelineId) {
         if !dispatcher.takes_arrivals(pipeline.0) {
@@ -1328,8 +1165,8 @@ impl Execution {
     /// Start the source pipeline `pipeline` with its whole input less `released`. A scope's
     /// pipeline, a loop's or a transaction writer's, stays open until no position waits for
     /// inputs, and its scope then closes it
-    /// ([`Body::queue_offered`](loop_scope::Body::queue_offered)): both bodies park waiting
-    /// positions the same way ([`Body::set_waiting`](loop_scope::Body::set_waiting)), and a wake
+    /// ([`Body::queue_offered`](writer_body::Body::queue_offered)): both bodies park waiting
+    /// positions the same way ([`Body::set_waiting`](writer_body::Body::set_waiting)), and a wake
     /// queues their retry on that pipeline. Every other source closes at once
     /// ([`Dispatcher::start_source`]).
     pub(super) fn start_whole(
@@ -1346,20 +1183,6 @@ impl Execution {
             }
             _ => dispatcher.start_source(pipeline, input, released),
         }
-    }
-
-    /// The pipeline ids of the loops whose positions wait for inputs (`Offered::retry`).
-    fn waiting_loops(&self) -> Vec<usize> {
-        self.handlers
-            .iter()
-            .enumerate()
-            .filter_map(|(at, handler)| match handler {
-                Handler::Request(scope) if matches!(**scope, Scope::Loop { .. }) => scope
-                    .with_body(|body| body.waits_for_inputs())
-                    .then_some(at),
-                _ => None,
-            })
-            .collect()
     }
 
     /// Close the scope's pipeline `pipeline` once its scope has queued every request offered to
@@ -1388,15 +1211,12 @@ impl Execution {
                 );
             }
         }
-        workers.start_scopes(dispatcher);
+        workers.start_scopes();
         match self.claim_until_quiescent(dispatcher, reach, workers) {
             Claimed::Done | Claimed::Failed => {}
-            Claimed::Quiescent => panic!(
-                "an acyclic run with no pending loop has a pipeline that may finish; the \
-                 pipelines of loops whose positions wait for inputs, which a run with no live \
-                 source never wakes: {:?}",
-                self.waiting_loops()
-            ),
+            Claimed::Quiescent => {
+                panic!("a finite run reached quiescence with unfinished pipelines")
+            }
         }
     }
 
@@ -1429,7 +1249,7 @@ impl Execution {
                     } else {
                         self.consume(dispatcher, &mut claim_reach, package);
                     }
-                    workers.wake_scopes(dispatcher, pipeline);
+                    workers.wake_scopes(pipeline);
                 }
                 Next::Finish { pipeline } => {
                     if workers.admits(pipeline) {
@@ -1438,7 +1258,7 @@ impl Execution {
                         workers.finishing(pipeline, &mut claim_reach);
                         self.finish(dispatcher, &mut claim_reach, pipeline);
                     }
-                    workers.wake_scopes(dispatcher, pipeline);
+                    workers.wake_scopes(pipeline);
                 }
                 Next::Wait(generation) => {
                     if workers.drained(dispatcher, &generation) {
@@ -1510,12 +1330,8 @@ pub(super) enum Consumes {
     /// What the pipelines it reads push, as its edges' probes plan.
     Pushes,
     /// What the pipelines it reads push, as for [`Pushes`](Self::Pushes), one package at a time in
-    /// queue order: a store that steps itself decides its positions in order, and a loop's scope
-    /// steps its store in order.
+    /// queue order. Stores decide their positions in order.
     InOrder,
-    /// One row per round of the scope it runs in, which queues it the row, once every pipeline it
-    /// reads is quiescent: the scope of a loop nested in the scope's loop.
-    Rounds,
 }
 
 /// The dispatcher over the pipelines `reads` describes, with every pipeline that reads another
@@ -1525,30 +1341,23 @@ pub(super) enum Consumes {
 /// arrivals: [`Dispatcher::take_arrivals`] requires that no queue holds a package
 /// ([`run_program`] says how). `arrivals` says whether a
 /// pipeline takes a live source's arrivals beside the pipelines it reads
-/// ([`Dispatcher::take_arrivals`]). `opens` says the
-/// dispatcher is the run's, where a store or a loop's scope holds its deliveries; in a loop's
-/// scope it follows the pipelines it reads, round by round. `kinds` says how each
-/// pipeline takes its packages; `pushes_with` names, for each pipeline, the first pipeline of its
-/// breaker, whose record of what the breaker pushed it shares ([`Dispatcher::share_pushes`]);
-/// `end_of` answers the consumer a pipeline pushes to where its breaker is no producer that
-/// answers it.
+/// ([`Dispatcher::take_arrivals`]). `kinds` describes how each pipeline consumes packages.
+/// Pipelines listed under the same `pushes_with` entry share a record of what they published.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_edges(
     reads: &[Vec<usize>],
     names: &[String],
     leaves: &[Vec<RangeLeaf>],
     arrivals: &[bool],
-    opens: bool,
     kinds: &[Consumes],
     pushes_with: &[usize],
     morsel_rows: usize,
     reach: &mut Reach<'_>,
-    end_of: &mut dyn FnMut(PipelineId) -> Option<(SharedConsumer, bool, Vec<Projection>)>,
 ) -> (Dispatcher, Vec<Planned>, Starts) {
     let mut dispatcher = Dispatcher::new(reads.to_vec(), morsel_rows);
     // A store decides its positions in order; a scope steps its store in order.
     for (pipeline, kind) in kinds.iter().enumerate() {
-        if matches!(kind, Consumes::InOrder | Consumes::Rounds) {
+        if matches!(kind, Consumes::InOrder) {
             dispatcher.order(PipelineId(pipeline));
         }
     }
@@ -1588,17 +1397,8 @@ pub(super) fn plan_edges(
             continue;
         }
         if arrivals[reader] {
-            match kinds[reader] {
-                // A pipeline that pushes takes each delivery as it arrives.
-                Consumes::Pushes | Consumes::InOrder => {
-                    dispatcher.take_arrivals(PipelineId(reader));
-                    planned[reader].held = true;
-                }
-                // A store or a loop's scope over a live source takes each delivery as positions;
-                // the positions a request leaves undecided wait for inputs (`Offered::retry`),
-                // so it reads no row again.
-                Consumes::Rounds => dispatcher.take_arrivals(PipelineId(reader)),
-            }
+            dispatcher.take_arrivals(PipelineId(reader));
+            planned[reader].held = true;
         }
         let mut input = None;
         reach(PipelineId(reader), &mut |breaker, at| {
@@ -1610,22 +1410,6 @@ pub(super) fn plan_edges(
         // breaker's inputs, as a loop's seed does, or beneath a chain that reshapes this one; it
         // names these rows (`rows_named_in`).
         let changed = |arrival: Arrival| Some(rows_named_in(&input, &arrival.guard));
-        match kinds[reader] {
-            // A nested loop's scope takes the row the scope around it queues it once the pipelines
-            // it reads have finished the round, since its rounds pull them, and a store or a
-            // loop's scope over a live source takes each delivery so.
-            // In the run's dispatcher a store or a loop's scope over a live source holds each
-            // delivery on what the pipelines it reads have completed instead (`run_targets`).
-            Consumes::Rounds if opens => continue,
-            Consumes::Rounds => {
-                for &follow in read {
-                    dispatcher.follow(PipelineId(reader), PipelineId(follow));
-                    planned[reader].follows.push(follow);
-                }
-                continue;
-            }
-            Consumes::Pushes | Consumes::InOrder => {}
-        }
         // What the pushes of the pipelines it reads name of its input, `None` before any.
         let mut pushed: Option<TileGuard> = None;
         // Whether a pipeline it reads pushes along no route to it, so it reads that one by pull.
@@ -1640,8 +1424,7 @@ pub(super) fn plan_edges(
                 dispatcher.plan_route(PipelineId(reader), PipelineId(read), reached);
                 continue;
             }
-            let (pusher, _, one) =
-                end_of(PipelineId(read)).unwrap_or_else(|| pushing_end(reach, PipelineId(read)));
+            let (pusher, _, one) = pushing_end(reach, PipelineId(read));
             let reached = !routes_to(&pusher, &one, reader).is_empty();
             seen.push((pushes_with[read], reached));
             dispatcher.plan_route(PipelineId(reader), PipelineId(read), reached);
@@ -1854,7 +1637,7 @@ pub struct Planned {
     /// Whether the run queued it a region at the start: what the ranges under it (`IterateExtent`)
     /// bring, less what the pushes of the pipelines it reads name.
     pub started: bool,
-    /// The loop body's planning tree, and nothing for an ordinary pipeline. Indices inside this
+    /// The transaction writer's body, empty for an ordinary pipeline. Indices inside this
     /// list, including `follows`, refer to its siblings rather than runtime pipeline IDs.
     pub rounds: Vec<Planned>,
     /// Whether the run notifies it of what a live source yields.
@@ -2067,14 +1850,15 @@ enum Located {
         store: StoreCell,
         input: usize,
     },
-    /// The scope of the store of the cyclic fan-out `fan`, which runs in rounds: the planner's
-    /// scope of index `scope`.
-    Scope { fan: usize, scope: usize },
+    Induction {
+        fan: usize,
+        store: StoreCell,
+    },
 }
 
-/// A loop's scope as the planner walks it.
+/// A transaction writer's attempt body as the planner walks it.
 pub(super) struct PlannedScope {
-    writer: Option<usize>,
+    writer: usize,
     store: StoreCell,
     /// The id of the store's cyclic fan-out, which the breakers inside its cycle read through a
     /// recurrence slot.
@@ -2106,7 +1890,7 @@ pub(super) struct Members<'p> {
     pub(super) opens_before: Vec<bool>,
 }
 
-/// Pipelines discovered beneath a program's outputs, grouped by lexical loop scope during planning.
+/// Pipelines discovered beneath a program's outputs, grouped by transaction writer during planning.
 /// Indices in these arrays identify discovered pipelines. `local` indexes the root or body graph
 /// configured for each group; attachment later remaps those groups into the shared dispatcher.
 #[derive(Default)]
@@ -2181,37 +1965,7 @@ pub(super) struct LiveLeaf {
 }
 
 impl LiveLeaf {
-    /// The path, through nested records, to the field whose positions order this range's
-    /// positions, or `None` where the range need not yield a prefix of them.
-    ///
-    /// A record's positions are ordered by its first field in name order, as `Value::Record`
-    /// compares them, so they yield a prefix where that field does and no later field reads a
-    /// source. A range that reads no source yields all its positions at once. A round request must
-    /// not include a later position while an earlier one can still arrive, so only a range with an
-    /// ordering path is read in rounds.
-    fn ordering_path(&self) -> Option<Vec<SmolStr>> {
-        fn path(extent: &Extent) -> Option<Vec<SmolStr>> {
-            match extent {
-                Extent::DataSourceDomain(_) => Some(Vec::new()),
-                Extent::Record(fields) => {
-                    let mut fields: Vec<_> = fields.iter().collect();
-                    fields.sort_by_key(|(name, _)| *name);
-                    let Some(((first, extent), rest)) = fields.split_first() else {
-                        return Some(Vec::new());
-                    };
-                    if rest.iter().any(|(_, extent)| extent.reads_a_source()) {
-                        return None;
-                    }
-                    let mut path = path(extent)?;
-                    path.insert(0, (*first).clone());
-                    Some(path)
-                }
-                _ => (!extent.reads_a_source()).then(Vec::new),
-            }
-        }
-        path(&self.extent)
-    }
-
+    /// One position of this range for tracing its notification route during planning.
     fn probe_region(&self) -> Projection {
         fn probe(extent: &Extent) -> Predicate {
             match extent {
@@ -2232,32 +1986,6 @@ impl LiveLeaf {
     }
 }
 
-/// Whether `yielded`, the region a range has yielded, names a prefix of the positions of the field
-/// at `path` ([`LiveLeaf::ordering_path`]): every position or none, or every position at or below
-/// one. The other fields read no source, so their part of the region does not order rounds.
-#[cfg(debug_assertions)]
-fn yields_a_prefix(path: &[SmolStr], yielded: &Predicate) -> bool {
-    use crate::interpreter::RecordPredicate;
-
-    let mut at = yielded;
-    for field in path {
-        at = match at {
-            Predicate::Record(RecordPredicate::Factorized(fields)) => {
-                fields.get(field).unwrap_or_else(|| {
-                    panic!("a record range's yield names its field {field}: {yielded:?}")
-                })
-            }
-            Predicate::True | Predicate::False => break,
-            other => panic!(
-                "a record range's yield is a record of its fields' yields, not {other:?}, so the \
-                 prefix of field {field} has no spelling here"
-            ),
-        };
-    }
-    at.as_prefix_in(None).is_some()
-}
-
-/// A live source, as a range over its domain reads it.
 pub(super) type LiveSource = Arc<RwLock<dyn DataSourceDomainExtentImpl>>;
 
 impl Beneath {
@@ -2296,29 +2024,6 @@ impl Planner {
         }
     }
 
-    /// Plan a row-shaped root loop from a compiled sink graph with its inputs still undelivered.
-    #[cfg(test)]
-    pub(super) fn root_row_loop(program: &CompiledProgram, runs: &mut ScopeRuns) -> StoreCell {
-        let mut targets = Targets::default();
-        targets.add_sinks(program);
-        let mut planner = Self::default();
-        for (root, _, _) in &targets.0 {
-            let slot = root.read().unwrap();
-            planner.pipelines_under(&**slot.as_ref().unwrap(), "sink", None);
-        }
-        let root = planner
-            .scopes
-            .iter()
-            .position(|scope| {
-                scope
-                    .pipeline
-                    .is_some_and(|pipeline| planner.within[pipeline].is_none())
-                    && !matches!(scope.store.read().tiling(), Tiling::Store { .. })
-            })
-            .expect("a row-shaped root loop");
-        planner.build_scope(root, usize::MAX, runs)
-    }
-
     /// Discover the nearest breakers beneath `producer`, assigning each to its body planning
     /// scope ([`scope_of`](Self::scope_of)). A pipeline is numbered after its dependencies, and
     /// a shared breaker keeps its first index. A recurrence slot ends the walk: its reader pulls
@@ -2329,7 +2034,16 @@ impl Planner {
         role: &str,
         handle: Option<&BreakerHandle>,
     ) -> Beneath {
-        if self.refused.is_some() || producer.recurrence_of().is_some() {
+        if let Some(fan) = producer.recurrence_of() {
+            let pipeline = self.located.iter().position(
+                |located| matches!(located, Located::Induction { fan: id, .. } if *id == fan),
+            );
+            return Beneath {
+                pipelines: pipeline.into_iter().map(|p| (p, false)).collect(),
+                ..Beneath::default()
+            };
+        }
+        if self.refused.is_some() {
             return Beneath::default();
         }
         self.remember_inherited(producer);
@@ -2435,16 +2149,8 @@ impl Planner {
             .find(|&scope| reaches_recurrence(producer, self.scopes[scope].fan))
     }
 
-    /// The pipelines of the store `read` names, planning them the first time a reader reaches
-    /// it: the scope's of a store that runs in rounds ([`scope_pipeline`](Self::scope_pipeline)),
-    /// and otherwise the store's own, one per input (`Breaker::inputs`), a transaction store's
-    /// writers each the input of one. The store's pipeline of an input reads the pipelines
-    /// beneath the store's cycle under that input; the operators inside the cycle, its own
-    /// breakers among them, read their inputs within that pipeline.
-    ///
-    /// Empty where the planner refuses the store ([`refuse`](Self::refuse)): a nested
-    /// transaction store reached outside the scope of the loop around it; a store with no
-    /// breaker implementation; and a store inside the cycle of a store that steps itself.
+    /// Plan an induction store once and register it before walking its feedback edge.
+    /// A transaction store has one pipeline per input, including a request pipeline per writer.
     pub(super) fn store_pipeline(
         &mut self,
         read: crate::interpreter::tile_operators::StoreRead,
@@ -2453,7 +2159,7 @@ impl Planner {
             .filter(|&pipeline| {
                 matches!(
                     &self.located[pipeline],
-                    Located::Store { fan, .. } | Located::Scope { fan, .. } if *fan == read.fan
+                    Located::Store { fan, .. } | Located::Induction { fan, .. } if *fan == read.fan
                 )
             })
             .collect();
@@ -2461,16 +2167,47 @@ impl Planner {
             return planned;
         }
         let within = self.scope_of(&**read.store.read());
-        let is_induction = read.store.write().as_induction_store_mut().is_some();
+        let is_induction = read.store.read().as_induction_store().is_some();
         if is_induction {
-            return vec![self.scope_pipeline(read, within)];
+            let store = read.store.write();
+            let id = self.add(
+                Located::Induction {
+                    fan: read.fan,
+                    store: read.store.clone(),
+                },
+                store.name(),
+                within,
+                Beneath::default(),
+            );
+            let mut below = Beneath::default();
+            store.visit_chain_inputs(&mut |role, input| {
+                let found = self.pipelines_under(input, role, None);
+                below.read_once(found.pipelines);
+                below.leaves.extend(found.leaves);
+                below.live.extend(found.live);
+            });
+            for &(dep, direct) in &below.pipelines {
+                if direct {
+                    self.direct.push((dep, id));
+                }
+            }
+            self.reads[id] = below.pipelines.into_iter().map(|(dep, _)| dep).collect();
+            self.leaves[id] = below.leaves;
+            self.live[id] = below.live;
+            let breaker = store
+                .as_breaking()
+                .expect("induction stores consume body decisions");
+            let mut placements = breaker.entry_placements(InputId::ONLY);
+            placements.extend(breaker.seed_placements());
+            for place in &placements {
+                place.set(Some(PipelineId(self.local[id])));
+            }
+            self.placements[id] = placements;
+            return vec![id];
         }
-        // A nested transaction store runs in the scope of the loop around it, a row of its store
-        // per round of that loop.
         if within.is_none() && !matches!(read.store.read().tiling(), Tiling::Store { .. }) {
             self.refuse(format!(
-                "a nested transaction store, one per enclosing row, runs in no pipeline outside \
-                 its loop's scope: its frontier is per row: {}",
+                "a nested transaction store has a separate frontier per enclosing row: {}",
                 read.store.read().tiling()
             ));
             return Vec::new();
@@ -2480,8 +2217,7 @@ impl Planner {
         let name = store.name();
         assert!(
             within.is_none(),
-            "{name} steps itself and runs in no loop's scope: only an induction store, which runs \
-             in rounds, sits inside one"
+            "{name} must run outside other transaction writers"
         );
         let breaker = store
             .as_breaking()
@@ -2510,7 +2246,7 @@ impl Planner {
             }
             let scope = self.scopes.len();
             self.scopes.push(PlannedScope {
-                writer: Some(writer),
+                writer,
                 store: read.store.clone(),
                 fan: read.fan,
                 pipeline: None,
@@ -2595,62 +2331,6 @@ impl Planner {
                 pipeline
             })
             .collect()
-    }
-
-    /// Add the store's request pipeline to the enclosing scoped planning graph (`within`),
-    /// or the root graph when `within` is `None`. The walk of the store's chain
-    /// plans the breakers inside its cycle as a body graph for the run's dispatcher. The
-    /// store is in none, and its entry stays unplaced, so a push to it queues nothing. The
-    /// scope's pipeline reads the pipelines beneath the cycle.
-    fn scope_pipeline(
-        &mut self,
-        read: crate::interpreter::tile_operators::StoreRead,
-        within: Option<usize>,
-    ) -> usize {
-        let scope = self.scopes.len();
-        self.scopes.push(PlannedScope {
-            writer: None,
-            store: read.store.clone(),
-            fan: read.fan,
-            pipeline: None,
-            count: 0,
-        });
-        self.walking.push(scope);
-        let mut below = Beneath::default();
-        let name = {
-            let store = read.store.write();
-            store.visit_chain_inputs(&mut |role, input| {
-                below.read_once(self.pipelines_under(input, role, None).pipelines);
-            });
-            store.name()
-        };
-        self.walking.pop();
-        let pipeline = self.add(
-            Located::Scope {
-                fan: read.fan,
-                scope,
-            },
-            format!("InductionRequest({name})"),
-            within,
-            Beneath {
-                pipelines: below.pipelines,
-                ..Beneath::default()
-            },
-        );
-        self.scopes[scope].pipeline = Some(pipeline);
-        // The store's seeds reach the scope's pipeline through their entries, which record what
-        // each seed has completed; the scope takes no push of them.
-        let seeds = read
-            .store
-            .write()
-            .as_breaking()
-            .map(|store| store.seed_placements())
-            .unwrap_or_default();
-        for placement in &seeds {
-            placement.set(Some(PipelineId(self.local[pipeline])));
-        }
-        self.placements[pipeline].extend(seeds);
-        pipeline
     }
 
     /// What a store's input `producer`, inside the cycle of the fan-out `fan`, holds beneath it:
@@ -2840,13 +2520,11 @@ impl Planner {
                     Located::Store { .. } => {
                         debug_assert!(
                             within.is_none(),
-                            "a store that steps itself runs in the run's dispatcher; an induction \
-                             store inside a loop's scope is a nested loop's scope"
+                            "a transaction store runs in the root graph"
                         );
                         Consumes::InOrder
                     }
-                    Located::Scope { .. } if within.is_none() => Consumes::InOrder,
-                    Located::Scope { .. } => Consumes::Rounds,
+                    Located::Induction { .. } => Consumes::InOrder,
                     Located::Chain(_) | Located::Sink(_) => Consumes::Pushes,
                 })
                 .collect(),
@@ -2896,22 +2574,14 @@ impl Planner {
         }
     }
 
-    /// The inner pipelines of a scope's body, `pipelines`, as members: a chain's breaker, or the
-    /// scope of a nested loop, which this builds.
-    fn body_members(
-        &self,
-        pipelines: &Members<'_>,
-        morsel_rows: usize,
-        runs: &mut ScopeRuns,
-    ) -> Vec<Member> {
+    /// The subscribed breakers and induction stores inside a transaction writer.
+    fn body_members(&self, pipelines: &Members<'_>) -> Vec<Member> {
         pipelines
             .located
             .iter()
             .map(|located| match located {
                 Located::Chain(handle) => Member::Chain(handle.clone()),
-                Located::Scope { scope, .. } => {
-                    Member::Scope(self.build_scope(*scope, morsel_rows, runs))
-                }
+                Located::Induction { store, .. } => Member::Induction(store.clone()),
                 Located::Store { .. } | Located::Sink(_) => {
                     unreachable!("a scope's body has chains and nested loops")
                 }
@@ -2919,147 +2589,30 @@ impl Planner {
             .collect()
     }
 
-    /// The loop scope of the planner's scope `scope`.
-    pub(super) fn build_scope(
-        &self,
-        scope: usize,
-        morsel_rows: usize,
-        runs: &mut ScopeRuns,
-    ) -> StoreCell {
+    fn build_transaction(&self, scope: usize, morsel_rows: usize) -> Body {
         let pipelines = self.members(Some(scope));
-        let members = self.body_members(&pipelines, morsel_rows, runs);
-        let store = self.scopes[scope].store.clone();
-        let (inner, planned) = {
-            // Each pipeline's entries name its local index while the body is planned, so a probe
-            // takes a push for an arrival at the pipeline it reaches. `ClearsPlacements` unplaces
-            // them once planning is done; execution places them again at their global ids.
-            let placed = ClearsPlacements(&pipelines.placements);
-            for (local, placements) in pipelines.placements.iter().enumerate() {
-                for placement in placements {
-                    placement.set(Some(PipelineId(local)));
-                }
-            }
-            let mut reach = |pipeline: PipelineId, call: &mut Call<'_>| {
-                loop_scope::reach_member(&members[pipeline.0], call)
-            };
-            // A nested loop's drive records its source's complete pushes at the loop's pipeline,
-            // which execution sets once the body is attached (`Execution::attach_store`). The
-            // body's route walks pass that record, so it names the loop's pipeline here while they
-            // run.
-            let nested: Vec<&StoreCell> = members
-                .iter()
-                .filter_map(|member| match member {
-                    Member::Scope(scope) => Some(scope),
-                    Member::Chain(_) => None,
-                })
-                .collect();
-            for scope in &nested {
-                let mut scope = induction(scope);
-                debug_assert!(
-                    !scope.decides_through_drive(),
-                    "a nested loop's drive records at no pipeline between its own planning and its \
-                     enclosing body's"
-                );
-                scope.decide_through_drive();
-            }
-            // A live source read inside a scope is read by the scope's pipeline in the run's
-            // dispatcher, so no inner pipeline is live.
-            // A store inside a scope is a nested loop's, whose scope is one pipeline, so no two
-            // inner pipelines share a breaker's pushes.
-            let (inner, planned, starts) = plan_edges(
-                &pipelines.reads,
-                &pipelines.names,
-                &pipelines.leaves,
-                &vec![false; members.len()],
-                false,
-                &pipelines.kinds,
-                &(0..members.len()).collect::<Vec<_>>(),
-                morsel_rows,
-                &mut reach,
-                &mut |pipeline| match &members[pipeline.0] {
-                    Member::Scope(scope) => Some(induction(scope).pushing_end()),
-                    Member::Chain(_) => None,
-                },
-            );
-            queue_starts(&inner, &starts);
-            for scope in &nested {
-                induction(scope).forget_through_drive();
-            }
-            drop(placed);
-            (inner, planned)
-        };
-        let reads = &pipelines.reads;
-        assert!(
-            reads.iter().any(Vec::is_empty),
-            "{} has a pipeline inside its cycle that reads none, the drive's",
-            store.read().name()
-        );
-        // Reporting preserves the scope hierarchy; execution later remaps every body graph.
-        let mut planned = planned;
-        for (plan, member) in planned.iter_mut().zip(&members) {
-            if let Member::Scope(scope) = member {
-                plan.rounds = std::mem::take(&mut induction(scope).body_mut().planned);
-            }
-        }
-        let placements = pipelines.placements.clone();
-        let drive = driver_of(&members);
-        debug_assert!(
-            inner.is_source(drive),
-            "a loop's drive is a source of its body, whose entries stay unplaced while the body \
-             runs (`Body::attach`)"
-        );
-        assert!(
-            members.iter().all(|member| match member {
-                Member::Scope(child) => !Arc::ptr_eq(&store, child),
-                Member::Chain(_) => true,
-            }),
-            "run metadata does not retain its own store cell"
-        );
-        let body = Body::new(inner, members, placements, planned, drive);
-        let run = loop_scope::InductionRun::new(body, reads);
-        runs.install(&store, run);
-        store
-    }
-
-    fn build_transaction(&self, scope: usize, morsel_rows: usize, runs: &mut ScopeRuns) -> Body {
-        let pipelines = self.members(Some(scope));
-        let members = self.body_members(&pipelines, morsel_rows, runs);
+        let members = self.body_members(&pipelines);
         let placed = ClearsPlacements(&pipelines.placements);
         for (local, placements) in pipelines.placements.iter().enumerate() {
             for placement in placements {
                 placement.set(Some(PipelineId(local)));
             }
         }
-        for member in members.iter() {
-            if let Member::Scope(store) = member {
-                induction(store).decide_through_drive();
-            }
-        }
         let mut reach = |pipeline: PipelineId, call: &mut Call<'_>| {
-            loop_scope::reach_member(&members[pipeline.0], call)
+            writer_body::reach_member(&members[pipeline.0], call)
         };
         let (graph, planned, starts) = plan_edges(
             &pipelines.reads,
             &pipelines.names,
             &pipelines.leaves,
             &vec![false; members.len()],
-            false,
             &pipelines.kinds,
             &(0..members.len()).collect::<Vec<_>>(),
             morsel_rows,
             &mut reach,
-            &mut |pipeline| match &members[pipeline.0] {
-                Member::Scope(store) => Some(induction(store).pushing_end()),
-                _ => None,
-            },
         );
         queue_starts(&graph, &starts);
         let driver = driver_of(&members);
-        for member in &members {
-            if let Member::Scope(store) = member {
-                induction(store).forget_through_drive();
-            }
-        }
         drop(placed);
         Body::new(
             graph,
@@ -3071,24 +2624,14 @@ impl Planner {
     }
 }
 
-/// The body's driver: the one chain among `members` whose breaker answers
-/// `TileProducer::next_position`, a loop's drive or a writer's transaction driver.
-///
-/// # Panics
-///
-/// Where no chain answers a next position, or more than one does.
+/// The transaction driver among a writer's body pipelines.
 fn driver_of(members: &[Member]) -> PipelineId {
-    let drivers: Vec<usize> = (0..members.len())
-        .filter(|&local| {
-            let mut driver = false;
-            if let Member::Chain(_) = members[local] {
-                loop_scope::reach_member(&members[local], &mut |breaker, _| {
-                    driver = breaker
-                        .as_producer()
-                        .is_some_and(|producer| producer.next_position().is_some());
-                });
-            }
-            driver
+    let drivers: Vec<_> = members
+        .iter()
+        .enumerate()
+        .filter_map(|(id, member)| {
+            matches!(member, Member::Chain(producer) if producer.is_transaction_driver())
+                .then_some(id)
         })
         .collect();
     let [driver] = drivers.as_slice() else {
@@ -3263,8 +2806,6 @@ enum Notifies {
     /// Of the region a push of a delivery's keys through the range's consumer brings the
     /// pipeline's entry.
     Arrivals,
-    /// A loop's scope: of a delivery's keys as the positions of its rounds.
-    Rounds,
     /// A transaction store: of a delivery's keys as its items. The store has the writer's drive
     /// read its source again ([`Breaker::read_source_again`]): the drive reads its source only
     /// once told it gained items. `arms` names, per live range in order, the tags of a
@@ -3427,22 +2968,7 @@ impl LivePipeline {
                     note_sources(&leaf.extent, &mut fresh_sources);
                 }
                 Notifies::Arrivals => {}
-                Notifies::Rounds | Notifies::Items { arms: None } => {
-                    // A round runs once every position before it is complete, so a range read in
-                    // rounds must yield a prefix of the positions of the field that orders it. A
-                    // transaction store releases each item by its exact key and its drive attempts
-                    // the lowest item delivered, so its items need no order.
-                    #[cfg(debug_assertions)]
-                    if matches!(self.notifies, Notifies::Rounds) {
-                        let path = leaf.ordering_path().expect(
-                            "a scope is read in rounds only from ranges with an ordering path",
-                        );
-                        assert!(
-                            yields_a_prefix(&path, &yielded),
-                            "a range read in rounds yields a prefix of the positions of its \
-                             ordering field {path:?}: {yielded:?}"
-                        );
-                    }
+                Notifies::Items { arms: None } => {
                     note_sources(&leaf.extent, &mut fresh_sources);
                     positions = positions.union(&fresh);
                 }
@@ -3572,12 +3098,12 @@ fn drive_live(
         for at in live.iter_mut() {
             if at.poll(dispatcher, execution, reach) {
                 changed = true;
-                workers.wake_scopes(dispatcher, at.pipeline);
+                workers.wake_scopes(at.pipeline);
             }
         }
         if starting {
             starting = false;
-            workers.start_scopes(dispatcher);
+            workers.start_scopes();
         }
         match execution.claim_until_quiescent(dispatcher, reach, workers) {
             Claimed::Done => return true,
@@ -3740,46 +3266,6 @@ mod tests {
         );
     }
 
-    /// A record range over a source field yields a prefix where that field's yield is every
-    /// position at or below one, whatever its other fields hold.
-    #[test]
-    #[cfg(debug_assertions)]
-    fn a_record_range_yields_a_prefix_of_its_ordering_field() {
-        let source: LiveSource = crate::interpreter::TestDataSource::new(
-            "s",
-            crate::ccl::Type::Base(BaseType::Int),
-            Extent::Base(BaseType::Int),
-        )
-        .runtime();
-        let extent = Extent::Record(
-            [
-                (SmolStr::new("a"), Extent::DataSourceDomain(source)),
-                (SmolStr::new("b"), Extent::Base(BaseType::Int)),
-            ]
-            .into_iter()
-            .collect(),
-        );
-        let path = ordering_path_of(&extent);
-        assert_eq!(path, Some(vec![SmolStr::new("a")]));
-        let path = path.expect("ordered by `a`");
-        let yielded = |a: Predicate| {
-            Predicate::record(
-                [(SmolStr::new("a"), a), (SmolStr::new("b"), Predicate::True)]
-                    .into_iter()
-                    .collect(),
-            )
-        };
-        let upto = |last: u64| Predicate::at_or_below(Value::UInt(last));
-        assert!(yields_a_prefix(&path, &yielded(upto(2))));
-        assert!(!yields_a_prefix(
-            &path,
-            &yielded(upto(0).union(&Predicate::point(Value::UInt(2))))
-        ));
-        // A source whose only progress is its completion yields nothing, then everything.
-        assert!(yields_a_prefix(&path, &yielded(Predicate::False)));
-        assert!(yields_a_prefix(&path, &yielded(Predicate::True)));
-    }
-
     fn two_writer_fan() -> Arc<crate::interpreter::tile_operators::FanOut> {
         use crate::ccl::context::{GlobalContext, compile_program};
         use crate::ccl::load::LoadedProgram;
@@ -3820,11 +3306,8 @@ mod tests {
             fan: fan.id(),
             store: fan.store().unwrap(),
         });
-        let mut runs = ScopeRuns::new();
         let run = transaction_scope::TransactionRun {
-            writers: (0..2)
-                .map(|i| planner.build_transaction(i, 1, &mut runs))
-                .collect(),
+            writers: (0..2).map(|i| planner.build_transaction(i, 1)).collect(),
             progress: 0,
         };
         (fan.store().unwrap(), run)
@@ -3865,7 +3348,7 @@ mod tests {
             Arc::new(SendTile(sent)),
         ));
         let mut dispatcher = Dispatcher::new(vec![vec![], vec![source.0]], 1);
-        let execution = Execution::new(&[None, None], &mut dispatcher);
+        let execution = Execution::new(2);
         let workers = execution.worker_pool(&mut dispatcher, dop, |id| {
             Some(if id == source.0 {
                 chain.clone()
@@ -3929,10 +3412,7 @@ mod tests {
         let workers = WorkerPool::new(
             1,
             vec![
-                Some(WorkerPipeline::Scope(ScopePipeline::Seed(
-                    store.clone(),
-                    InputId::ONLY,
-                ))),
+                Some(WorkerPipeline::Store(store.clone(), InputId::ONLY)),
                 None,
             ],
             ScopeSteps::default(),
@@ -3960,14 +3440,8 @@ mod tests {
         let workers = WorkerPool::new(
             2,
             vec![
-                Some(WorkerPipeline::Scope(ScopePipeline::Seed(
-                    store.clone(),
-                    InputId::ONLY,
-                ))),
-                Some(WorkerPipeline::Scope(ScopePipeline::Seed(
-                    peer_store,
-                    InputId::ONLY,
-                ))),
+                Some(WorkerPipeline::Store(store.clone(), InputId::ONLY)),
+                Some(WorkerPipeline::Store(peer_store, InputId::ONLY)),
             ],
             ScopeSteps::default(),
         );
@@ -4033,10 +3507,7 @@ mod tests {
         let seed = PipelineId(0);
         let workers = WorkerPool::new(
             2,
-            vec![Some(WorkerPipeline::Scope(ScopePipeline::Seed(
-                store.clone(),
-                input,
-            )))],
+            vec![Some(WorkerPipeline::Store(store.clone(), input))],
             ScopeSteps::default(),
         );
         dispatcher.queue_for(seed, &guard);
@@ -4065,7 +3536,7 @@ mod tests {
         let fan = two_writer_fan();
         let (store, run) = plan_two_writers(&fan);
         let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
-        let mut execution = Execution::new(&[None], &mut dispatcher);
+        let mut execution = Execution::new(1);
         let mut runs = ScopeRuns::new();
         runs.install_transaction(&store, 0, run.writers.into_iter().next().unwrap());
         execution.attach_transaction(&store, 0, PipelineId(0), &mut dispatcher);
@@ -4088,7 +3559,7 @@ mod tests {
     #[test]
     fn wakes_during_a_claim_queue_exactly_one_more_visit() {
         let mut dispatcher = Dispatcher::new(vec![vec![], vec![]], 1);
-        let mut execution = Execution::new(&[None, None], &mut dispatcher);
+        let mut execution = Execution::new(2);
         let mut runs = ScopeRuns::new();
         for p in 0..2 {
             let (store, run) = two_writer_run();
@@ -4103,7 +3574,7 @@ mod tests {
             };
             (visit, activity)
         };
-        let wake = |p| workers.wake_scopes(&dispatcher, PipelineId(p));
+        let wake = |p| workers.wake_scopes(PipelineId(p));
         wake(0);
         let (first, first_activity) = claim_visit();
         let group = first.group;
@@ -4146,16 +3617,14 @@ mod tests {
 
         let request = PipelineId(0);
         let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
-        let mut execution = Execution::new(&[None], &mut dispatcher);
+        let mut execution = Execution::new(1);
         let (store, run) = two_writer_run();
         let mut runs = ScopeRuns::new();
         runs.install_transaction(&store, 0, run.writers.into_iter().next().unwrap());
         execution.attach_transaction(&store, 0, request, &mut dispatcher);
         let steps = execution.scope_steps(&dispatcher);
         let scope = execution.request_scope(request);
-        let Scope::Writer { phase, .. } = scope else {
-            unreachable!()
-        };
+        let Scope { phase, .. } = scope;
         let guard = keys_between(0, 0);
         *phase.lock().unwrap() = WriterPhase::Attempt {
             request: None,
@@ -4195,12 +3664,12 @@ mod tests {
                 assert!(entered, "the body member has an input");
             });
             ready.recv().unwrap();
-            steps.wake(&dispatcher, pipeline);
+            steps.wake(pipeline);
             while steps.run_next_visit(&dispatcher) {}
             assert_ne!(dispatcher.followers_hold(hold).0 & 1, 0);
             assert_eq!(dispatcher.outstanding(step), 0);
             dispatcher.acknowledge(package);
-            steps.wake(&dispatcher, pipeline);
+            steps.wake(pipeline);
             while steps.run_next_visit(&dispatcher) {}
             assert_eq!(dispatcher.followers_hold(hold).0 & 1, 0);
             assert_eq!(dispatcher.outstanding(step), 1);
@@ -4215,7 +3684,7 @@ mod tests {
     #[test]
     fn workers_rotate_connected_scopes_while_an_independent_scope_advances() {
         let mut dispatcher = Dispatcher::new(vec![vec![], vec![], vec![], vec![0, 2], vec![]], 1);
-        let mut execution = Execution::new(&[None, None, None, None, None], &mut dispatcher);
+        let mut execution = Execution::new(5);
         let mut runs = ScopeRuns::new();
         for roots in [&[0, 1][..], &[2], &[3], &[4]] {
             let (store, run) = two_writer_run();
@@ -4229,9 +3698,7 @@ mod tests {
         let controls: Vec<_> = (0..5)
             .map(|id| {
                 let scope = execution.request_scope(PipelineId(id));
-                let Scope::Writer { phase, store, .. } = scope else {
-                    unreachable!()
-                };
+                let Scope { phase, store, .. } = scope;
                 *phase.lock().unwrap() = WriterPhase::Attempt {
                     request: None,
                     guard: guard.clone(),
@@ -4246,7 +3713,7 @@ mod tests {
             .with_body(|body| body.global(body.driver));
         dispatcher.queue_for(driver, &guard);
         let package = dispatcher.claim_of(driver).expect("the writer's driver");
-        steps.wake(&dispatcher, driver);
+        steps.wake(driver);
         while steps.run_next_visit(&dispatcher) {}
         assert_eq!(
             dispatcher.outstanding(controls[4].1),
@@ -4254,7 +3721,7 @@ mod tests {
             "an unrelated group's state was never inspected"
         );
         let running = controls[0].0.write();
-        steps.start(&dispatcher);
+        steps.start();
         while steps.run_next_visit(&dispatcher) {}
         assert_eq!(dispatcher.outstanding(controls[4].1), 1);
         drop(running);
@@ -4266,7 +3733,7 @@ mod tests {
             "a connected decision would advance the driver's snapshot"
         );
         dispatcher.acknowledge(package);
-        steps.wake(&dispatcher, driver);
+        steps.wake(driver);
         // Keep every writer eligible. Each connected writer gets a turn before any repeats.
         let mut winners = Vec::new();
         for _ in 0..4 {
@@ -4285,7 +3752,7 @@ mod tests {
                 .claim_of(controls[id].1)
                 .expect("the admitted step");
             dispatcher.acknowledge(step);
-            steps.wake(&dispatcher, controls[id].1);
+            steps.wake(controls[id].1);
         }
     }
 
@@ -4322,7 +3789,7 @@ mod tests {
         let inner = (base..base + body.members.len()).map(PipelineId);
         let step = dispatcher.add_pipeline(inner.clone().collect());
         dispatcher.take_arrivals(step);
-        let hold = dispatcher.add_hold_group(inner.chain([step]));
+        let hold = dispatcher.add_hold_group(inner, step);
         body.attach(&dispatcher, scope, base, step, hold);
         let mut phase = WriterPhase::Inactive;
         assert_eq!(phase.take_finish(body, &dispatcher), None);
@@ -4341,32 +3808,62 @@ mod tests {
         assert_eq!(phase.take_finish(body, &dispatcher), None);
     }
 
-    /// A record with a source in a field after its first is ordered by no field.
     #[test]
-    fn a_record_with_a_later_source_field_has_no_ordering_path() {
-        let source: LiveSource = crate::interpreter::TestDataSource::new(
-            "s",
-            crate::ccl::Type::Base(BaseType::Int),
-            Extent::Base(BaseType::Int),
-        )
-        .runtime();
-        let extent = Extent::Record(
-            [
-                (SmolStr::new("a"), Extent::Base(BaseType::Int)),
-                (SmolStr::new("b"), Extent::DataSourceDomain(source)),
-            ]
-            .into_iter()
-            .collect(),
-        );
-        assert_eq!(ordering_path_of(&extent), None);
-    }
+    fn a_draining_writer_closes_completed_feedback_pipelines() {
+        use crate::ccl::context::{GlobalContext, compile_program};
+        use crate::ccl::load::LoadedProgram;
+        use crate::interpreter::tile_operators::test_helpers::drive_of;
 
-    fn ordering_path_of(extent: &Extent) -> Option<Vec<SmolStr>> {
-        LiveLeaf {
-            consumer: Arc::new(|| {}),
-            extent: extent.clone(),
+        let mut ctx = GlobalContext::default();
+        let mut program = compile_program(
+            &mut ctx,
+            &LoadedProgram::test(indoc::indoc! {"
+            n := 0
+            for x in [1, 2]:
+                n += x
+            n
+        "}),
+            Box::new(|| {}),
+        )
+        .unwrap();
+        let operators = ctx.take_operator_map();
+        let store = operators
+            .operators()
+            .into_iter()
+            .find_map(|fan| fan.store())
+            .unwrap();
+        let driver = drive_of(&**store.read());
+        run_program_with_workers(&mut program, 1, 1).unwrap();
+
+        let mut body = Body::new(
+            Dispatcher::new(vec![vec![1], vec![0]], 1),
+            vec![Member::Induction(store), Member::Chain(driver)],
+            vec![],
+            vec![],
+            PipelineId(1),
+        );
+        let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
+        let base = dispatcher.append_graph(body.take_graph());
+        let members = [PipelineId(base), PipelineId(base + 1)];
+        let step = dispatcher.add_pipeline(members.to_vec());
+        dispatcher.take_arrivals(step);
+        let hold = dispatcher.add_hold_group(members, step);
+        body.attach(&dispatcher, PipelineId(0), base, step, hold);
+        for (local, pipeline) in members.into_iter().enumerate() {
+            let state = &dispatcher.states[pipeline.0];
+            body.reach(PipelineId(local), &mut |breaker, _| {
+                dispatcher.retire_if_complete(pipeline, breaker)
+            });
+            assert!(!state.queue.is_closed());
         }
-        .ordering_path()
+        body.begin_drain(&dispatcher);
+        for _ in 0..3 {
+            let Next::Finish { pipeline } = dispatcher.try_claim(None) else {
+                panic!("the completed feedback cycle and the writer step drain");
+            };
+            dispatcher.finish(dispatcher.pushes(pipeline));
+        }
+        assert!(dispatcher.states[step.0].phase.load() == Phase::Finished);
     }
 
     /// A run that unwinds hands the `main` output's producer back to the program: here the run's
@@ -4436,7 +3933,7 @@ mod tests {
     }
 
     #[test]
-    fn a_late_planning_error_clears_installed_induction_control() {
+    fn planning_induction_places_its_seeds_without_a_scope() {
         use crate::ccl::context::{GlobalContext, compile_program};
         use crate::ccl::load::LoadedProgram;
         use indoc::indoc;
@@ -4461,25 +3958,21 @@ mod tests {
             .find(|fan| fan.cached_tile().is_some())
             .expect("one store");
         let store = fan.store().expect("one subscribed store");
-        let result: Result<(), &str> = {
-            let mut runs = ScopeRuns::new();
+        {
             let mut planner = Planner::default();
-            planner.store_pipeline(crate::interpreter::tile_operators::StoreRead {
+            let ids = planner.store_pipeline(crate::interpreter::tile_operators::StoreRead {
                 fan: fan.id(),
                 store: store.clone(),
             });
-            planner.build_scope(0, usize::MAX, &mut runs);
-            assert!(induction(&store).run.is_some());
-            Err("a later live-source check refuses the plan")
-        };
-        assert!(result.is_err());
-        assert!(induction(&store).run.is_none());
-        assert!(
-            induction(&store)
-                .seed_placements()
-                .iter()
-                .all(|placement| placement.get().is_none())
-        );
+            assert!(planner.scopes.is_empty());
+            let places = store.read().as_breaking().unwrap().seed_placements();
+            assert!(!places.is_empty());
+            assert!(
+                places
+                    .iter()
+                    .all(|p| p.get() == Some(PipelineId(planner.local[ids[0]])))
+            );
+        }
         drop(program);
     }
 }

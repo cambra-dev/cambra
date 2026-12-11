@@ -249,21 +249,6 @@ fn forwarding_subscription<P: TileProducer + 'static>(p: P) -> Box<dyn TileProdu
     Box::new(p)
 }
 
-/// Subscribe `op` at its universal guard with a consumer that forwards to `shared`, the
-/// consumer every input of one operator wakes
-/// ([`shared_consumer`](crate::interpreter::shared_consumer)).
-pub(crate) fn subscribe_forwarding(
-    op: &Arc<dyn TileOperator>,
-    shared: &SharedConsumer,
-    cx: &mut SubscribeContext,
-) -> Box<dyn TileProducer> {
-    op.clone().subscribe(
-        op.tiling().universal_guard(),
-        forwarding_consumer(shared),
-        cx,
-    )
-}
-
 /// The consumer an operator passes an input: `consumer` itself where the operator's outermost keys
 /// are the input's, so that the input's region reaches the operator's consumer as it is, and a
 /// widening consumer where the operator re-keys or reads the input whole. The rule is the
@@ -279,7 +264,7 @@ pub(crate) fn consumer_keeping_keys_if(
     }
 }
 
-/// [`subscribe_forwarding`] for an input whose outermost keys are the operator's: the input's
+/// Subscribe an input whose outermost keys are the operator's. The input's
 /// region reaches the operator's consumer as it is.
 pub(crate) fn subscribe_forwarding_keeping_keys(
     op: &Arc<dyn TileOperator>,
@@ -1910,6 +1895,11 @@ impl InputId {
 ///
 /// [`consume_impl`]: Self::consume_impl
 pub trait Breaker {
+    /// Whether a pipeline takes an initial poll to observe input already available at startup.
+    fn poll_at_start(&self) -> bool {
+        false
+    }
+
     /// Whether packages naming disjoint regions of the input may run this breaker's consume at
     /// once. The dispatcher runs a package beside others only where the input is also keyed by
     /// ordered keys (`src/interpreter/design-dispatcher.md`, "Shared native pipeline execution").
@@ -2003,6 +1993,12 @@ pub trait BreakingProducer: TileProducer + Breaker {
     /// derive from it; reclaiming payloads must preserve the statement.
     fn complete(&self) -> TileGuard;
 
+    /// Whether the producer can finish before its input closes, even when some complete
+    /// output has not been published. A universal publication already proves completion.
+    fn can_finish_early(&self) -> bool {
+        self.complete().is_universal()
+    }
+
     /// The keys under which the producer holds a cell, and the ends of the rows it completed:
     /// [`complete`](Self::complete) less the keys its readers have released whole
     /// ([`keys_released_whole`]), closed over the producer's tiling
@@ -2032,7 +2028,6 @@ pub trait BreakingProducer: TileProducer + Breaker {
     /// Whether a driver publishes this producer's output after each consume. The default
     /// answers `true`. A producer whose publication waits for pipeline completion returns
     /// `false`; its output is published through [`finish`](Breaker::finish).
-    /// Loop rounds may publish completed round output through their scope-local pass.
     fn pushes_while_consuming(&self) -> bool {
         true
     }
@@ -2050,9 +2045,7 @@ pub trait BreakingProducer: TileProducer + Breaker {
         self.base().placement.clone()
     }
 
-    /// The placements of the entries the producer's seeds are subscribed behind, which a planner
-    /// sets to the pipeline of the loop's scope that runs it: an induction store's. Empty for
-    /// every other producer.
+    /// Extra entries that wake an induction store when a seed changes.
     fn seed_placements(&self) -> Vec<crate::interpreter::dispatcher::Placement> {
         Vec::new()
     }
@@ -2409,6 +2402,11 @@ pub trait TileProducer: Send + Sync {
                     completeness_violation(&self.name(), &last, &now, &withheld)
                 };
                 if let Some(violation) = violation {
+                    // Inspecting a feedback edge can reacquire the driver's lock while it
+                    // is reading this input. The violation already identifies the producer.
+                    if crate::interpreter::dispatcher::is_in_a_run() {
+                        panic!("{violation}");
+                    }
                     panic!(
                         "{violation}\nin the producer tree:\n{}",
                         crate::pretty_tree::render_with_max_depth(
@@ -2613,38 +2611,15 @@ pub trait TileProducer: Send + Sync {
         None
     }
 
-    /// The mutable induction state behind a cyclic store cell, where this is one.
-    fn as_induction_store_mut(
-        &mut self,
-    ) -> Option<&mut crate::interpreter::commit_operator::InductionStoreProducer> {
-        None
-    }
-
-    /// Have every operator inside this producer's cycle read again at its next pull
-    /// ([`read_again_toward`]), where it is a store that holds its cycle. A loop's scope has them
-    /// read again at the start of each round: the store's last step pulled the operators in pull
-    /// mode there, before the round's pipelines took its position.
-    fn read_cycle_again(&mut self) {}
-
     /// Read the input `input` (a role [`visit_input_producers`](Self::visit_input_producers)
     /// names) again at the next pull, where this producer caches what it read of it: a store's
     /// step, or a live source's arrivals, changed what that input answers. A no-op for a producer
     /// that caches nothing.
     fn read_again(&self, _input: &str) {}
 
-    /// Where this producer is the drive of a loop run in rounds, the path of the position it emits
-    /// next, the next its source delivers, from the outermost level down, and `None` once the
-    /// source delivers no more; `None` for any other producer. A loop's scope runs a round per
-    /// position the drive emits.
-    fn next_position(&self) -> Option<Option<Vec<Value>>> {
-        None
-    }
-
-    /// Where this producer is a loop's drive, the target the entry in front of its source records
-    /// a decided push at while the drive reads the source by pull, and `None` for any other
-    /// producer ([`CompletionTarget`](crate::interpreter::dispatcher::CompletionTarget)).
-    fn completes_through(&self) -> Option<crate::interpreter::dispatcher::CompletionTarget> {
-        None
+    /// Whether this producer drives a transaction writer's attempts.
+    fn is_transaction_driver(&self) -> bool {
+        false
     }
 
     /// Take `cycle`, the handle on the cyclic fan-out whose input this producer is. A store
