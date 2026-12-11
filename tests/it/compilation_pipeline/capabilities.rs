@@ -177,7 +177,7 @@ fn clauses_of(code: &str, member: &str) -> String {
                 out << x
     "},
     "report_all",
-    "requires r: Iterable(A), r::Elements <: C |=> D causes Append(out)"
+    "requires r: Iterable(A), r::Elements <: B |=> C causes Append(out)"
 )]
 #[case(
     indoc! {"
@@ -1076,6 +1076,44 @@ fn an_expression_statement_that_causes_nothing_is_refused(#[case] root: &str, #[
     let errors = super::modules::compile_errors(&program(root, modules));
     assert!(
         errors.contains("this statement causes nothing and its value is discarded"),
+        "{errors}"
+    );
+}
+
+// BUG: a loop whose body only computes causes nothing, so it does nothing (`docs/chl-spec.md`, "4.9
+// Expression statement"). Its body's last statement is the body's value, which is not judged on its
+// own, and nothing judges the loop as a whole yet, so the program compiles. Remove `should_panic`
+// when a loop is judged as a statement.
+#[test]
+#[should_panic(expected = "expected the program not to compile")]
+fn a_loop_whose_body_only_computes_is_refused() {
+    let errors = super::modules::compile_errors(&program(
+        indoc! {"
+            for x in [1, 2]:
+                x + 1
+            2
+        "},
+        &[],
+    ));
+    assert!(errors.contains("this statement causes nothing"), "{errors}");
+}
+
+/// An inert statement's refusal says what to write instead.
+#[test]
+fn an_inert_statements_refusal_says_what_to_write_instead() {
+    let errors = super::modules::compile_errors(&program(
+        indoc! {"
+            out: Feed(_)
+            if 1 > 0:
+                2
+                out << 1
+            out << 1
+            sum(out)
+        "},
+        &[],
+    ));
+    assert!(
+        errors.contains("so it does nothing: remove it, or write `_ = …`"),
         "{errors}"
     );
 }

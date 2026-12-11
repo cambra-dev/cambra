@@ -5685,12 +5685,15 @@ pub(super) fn writer_tap_histories(
     enclosing: Option<(&Name, &Type)>,
     node_id: NodeId,
 ) -> Vec<(Label, Type)> {
+    // A body generic in its rows' domain, a writer over a group-by's groups say, is read at its
+    // body (`src/ccl/design/type-parameters.md`, "Generalized types").
+    let body_ty = crate::ccl::generalize::opened(body_ty);
     let Type::Fun {
         binder,
         domain: body_dom,
         codomain,
         ..
-    } = body_ty.peel_refinements()
+    } = body_ty
     else {
         return Vec::new();
     };

@@ -2952,6 +2952,20 @@ fn test_block_right_hand_side_writes_its_own_mutable(#[case] code: &str) {
             acc += i
         yield 0
     acc"}, Value::int(5))]
+// A loop after an `if` whose branch holds a loop: the merged value seeds the later loop from a
+// binding ahead of it, not inside its positions.
+#[case(indoc! {"
+    acc := 0
+    for x in [1, 2]:
+        if x > 0:
+            if x > 1:
+                acc += 5
+            else:
+                for y in [1]:
+                    acc += 1
+            for z in [1]:
+                acc += 1
+    acc"}, Value::int(8))]
 fn test_statement_if_write_carries_past_the_conditional(
     #[case] code: &str,
     #[case] expected: Value,
@@ -3210,7 +3224,8 @@ fn a_writing_branch_value_merges_as_a_variable(#[case] code: &str, #[case] expec
     bump(&acc, 0)
     acc
 "}, Value::int(108))]
-// A written map is a sum, so this `if` keeps taking the statements after it into each branch.
+// A written map is a sum, so these `if`s do not merge in place. A statement `if` runs at the top
+// level's one position, and a bound one takes the statements after it into each branch.
 #[case::writing_a_map(indoc! {"
     m: Mut(Map(Int, Int)) := box(map([(1, 10)]))
     i = 3

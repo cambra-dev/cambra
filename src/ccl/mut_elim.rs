@@ -434,9 +434,9 @@ impl Spine {
     }
 }
 
-/// Whether some branch of a `Case` writes a mutable variable: the test for the rewrites that
-/// take what follows a `Case` into its branches ([`push_binding_into_case`],
-/// [`push_continuation_into_case`], [`splice_branch_value`]).
+/// Whether some branch of a `Case` writes a mutable variable: the test for the rewrites of a
+/// writing `Case` outside a writer body ([`push_binding_into_case`],
+/// [`put_case_in_top_position`], [`splice_branch_value`]).
 ///
 /// [`Spine::OutsideLoops`] on purpose: a branch that only feeds does not count. These rewrites
 /// run only outside writer bodies (`push_writing_cases` stops at a loop body or a
@@ -488,11 +488,12 @@ fn splice_branch_value(name: &Name, branch: Expr, cont: Expr) -> Expr {
         } if some_branch_writes(&branches) => {
             for br in branches.iter_mut() {
                 let body = std::mem::take(&mut br.body);
-                br.body = splice_branch_value(name, body, cont.duplicate());
+                br.body = splice_branch_value(name, body, placed_copy(&cont));
             }
             let ty = branches
                 .first()
                 .map_or_else(|| branch.ty.clone(), |b| b.body.ty.clone());
+            // The branches now do what the continuation does as well.
             Expr {
                 node: TypedExprNode::Case {
                     scrutinee,
@@ -502,6 +503,7 @@ fn splice_branch_value(name: &Name, branch: Expr, cont: Expr) -> Expr {
                 ty,
                 ..branch
             }
+            .absorbing_children_capabilities()
         }
         other => {
             let terminal = Expr {
@@ -609,7 +611,7 @@ fn hoist_writer_body(binding: TypedBinding, writer_body: Expr, body: Expr, spine
 /// the branch's writes lift onto its own spine and its terminal is substituted
 /// into the continuation.
 ///
-/// **Not applied inside a writer body**, as [`push_continuation_into_case`] is not:
+/// **Not applied inside a writer body**, as [`put_case_in_top_position`] is not:
 /// [`WriterWalk`] merges the bound value there (`walk_value_case`). Outside one it is
 /// applied only to a `Case` that does not merge in place ([`merges_in_place`]).
 ///
@@ -651,6 +653,15 @@ fn push_binding_into_case(e: &mut Expr) -> Option<Expr> {
     None
 }
 
+/// A copy of the continuation `cont` for one branch, binding names of its own: each branch is a
+/// second place for every binder `cont` holds (`src/ccl/design/type-inference.md`, "Every binder
+/// is bound in one place").
+fn placed_copy(cont: &Expr) -> Expr {
+    let mut copy = cont.duplicate();
+    crate::ccl::scope::freshen_bound_names(&mut copy, crate::ccl::Ids::Fresh);
+    copy
+}
+
 /// Splice `cont` into every branch of a writing `case`, with the branch's
 /// terminal substituted for `name`, and give the `Case` `cont`'s type.
 ///
@@ -672,9 +683,11 @@ fn push_binding_into_branches(name: &Name, mut case: Expr, cont: Expr) -> Expr {
     };
     for br in branches.iter_mut() {
         let branch_body = std::mem::take(&mut br.body);
-        br.body = splice_branch_value(name, branch_body, cont.duplicate());
+        br.body = splice_branch_value(name, branch_body, placed_copy(&cont));
     }
     case.ty = cont.ty.clone();
+    // The branches now do what the continuation does as well.
+    case.absorb_children_capabilities();
     if matches!(case.ty, Type::Base(BaseType::Unit)) {
         Expr::expr_stmt(case, unit_expr())
     } else {
@@ -682,21 +695,20 @@ fn push_binding_into_branches(name: &Name, mut case: Expr, cont: Expr) -> Expr {
     }
 }
 
-/// Put the continuation of a statement-position `Case` whose branches write
-/// inside those branches, so each write's advance scopes over it.
+/// Put a statement-position `Case` whose branches write in the top position
+/// ([`in_top_position`]; `src/ccl/design/mutability.md`, "The top position"), with the
+/// statements after it outside.
 ///
-/// The statement-position sibling of [`push_binding_into_case`]. `if p: acc +=
-/// e else: acc += f` lowers to `Case[…]; rest`, and a write in a branch advances
-/// the variable only to the end of that branch, so `rest` reads the entering
-/// value. Splicing `rest` onto each branch's terminal — the branches are
-/// statement chains, so [`splice_after_unit`] does it — makes the `Case` yield
-/// what `rest` yields and puts every write ahead of it.
+/// `if p: acc += e else: acc += f` lowers to `Case[…]; rest`. In the top position the `Case` is
+/// a loop body, where [`WriterWalk`] merges its branches' writes into one decision and the
+/// writes leave the loop before `rest` reads them. A branch's feeds are the loop's, keyed by the
+/// loops around them alone.
 ///
-/// **Not applied inside a writer body** — a for-loop body or a `with begin():` block —
-/// where this exact shape is what `WriterWalk` merges into one writer decision. The
-/// rewrite is for the positions no writer walks, the top level and a function body, and
-/// there only for a `Case` that does not merge in place ([`merges_in_place`]).
-fn push_continuation_into_case(e: &mut Expr) -> Option<Expr> {
+/// **Not applied inside a writer body** — a for-loop body or a `with begin():` block — where
+/// the `Case` already stands at the positions of the loop around it. The rewrite is for the
+/// positions no writer walks, the top level and a function body, and there only for a `Case`
+/// that does not merge in place ([`merges_in_place`]).
+fn put_case_in_top_position(e: &mut Expr) -> Option<Expr> {
     let applies = matches!(&e.node, TypedExprNode::ExprStmt { expr: effect, .. }
         if matches!(&effect.node, TypedExprNode::Case { branches, .. }
             if some_branch_writes(branches))
@@ -709,26 +721,84 @@ fn push_continuation_into_case(e: &mut Expr) -> Option<Expr> {
     let TypedExprNode::ExprStmt { expr: effect, body } = taken.node else {
         unreachable!("guarded by the match above")
     };
-    // Recorded as `push_binding_into_case` does, the `ExprStmt` standing in for
-    // the `Let` as the node being dissolved.
-    let pushed = {
-        let _g = provenance::enter(
-            stmt_id,
-            "letrec.push_continuation_into_case",
-            provenance::Nature::Machinery,
-        );
-        let mut case = *effect;
-        let TypedExprNode::Case { branches, .. } = &mut case.node else {
-            unreachable!("guarded by the match above")
-        };
-        for br in branches.iter_mut() {
-            let branch_body = std::mem::take(&mut br.body);
-            br.body = splice_after_unit(branch_body, body.as_ref().duplicate());
-        }
-        case.ty = body.ty.clone();
-        case
+    let _g = provenance::enter(
+        stmt_id,
+        "letrec.top_position_scope",
+        provenance::Nature::Machinery,
+    );
+    Some(Expr::expr_stmt(in_top_position(*effect), *body))
+}
+
+/// The statement `case` run at the top position, the one position of the scope it stands in:
+/// `for _ in top_position(): case` (`src/ccl/design/mutability.md`, "The top position").
+///
+/// A loop body is a scope over its loop's positions, and a branch in it runs at the positions its
+/// guard keeps. Stating the top position puts a branch there in the same place: [`WriterWalk`]
+/// merges it as it merges a loop body's, its writes leave it as a loop's do, and the statements
+/// after it run once. A loop in it is nested in that position, and a feed in it is keyed by the
+/// loops around it alone ([`keyed_by_loops`]).
+fn in_top_position(case: Expr) -> Expr {
+    let unit_ty = Type::Base(BaseType::Unit);
+    let body = Expr::expr_stmt(case, unit_expr());
+    Expr::new(TypedExprNode::For {
+        position: Box::new(Name::fresh("__position")),
+        target: binding(Name::fresh("__top"), unit_ty.clone()),
+        iter: Box::new(top_position()),
+        body: Box::new(body),
+    })
+    .with_ty(unit_ty)
+}
+
+/// The top position as a collection, `λ __top : Unit ⤇ ()`, whose binder marks it
+/// ([`Name::top_position`]; `src/ccl/design/mutability.md`, "The top position").
+pub(crate) fn top_position() -> Expr {
+    let unit_ty = Type::Base(BaseType::Unit);
+    Expr::lambda(
+        Name::top_position(),
+        Occurrence::mint(),
+        unit_ty.clone(),
+        unit_expr(),
+    )
+    .with_ty(Type::data_fun(unit_ty.clone(), unit_ty))
+}
+
+/// Whether `iter` is the top position's collection ([`top_position`]), read off its binder
+/// ([`Name::top_position`]; `src/ccl/design/mutability.md`, "The top position").
+pub(crate) fn is_top_position(iter: &Expr) -> bool {
+    let TypedExprNode::Lambda { params, body } = &iter.node else {
+        return false;
     };
-    Some(pushed)
+    let [param] = params.as_slice() else {
+        return false;
+    };
+    if !param.name.is_top_position() {
+        return false;
+    }
+    debug_assert!(
+        param.ty == Type::Base(BaseType::Unit)
+            && matches!(body.node, TypedExprNode::Lit(Lit::Unit)),
+        "the top position's collection is `λ __top : Unit ⤇ ()`: {}",
+        symbolic(iter)
+    );
+    true
+}
+
+/// `value`, a contribution of the loop over `sources` keyed by `levels` levels, keyed by the
+/// positions of the loops around its feed (`src/ccl/design/mutability.md`, "The top position").
+/// A feed in a loop nested in the top position is keyed by that loop's positions alone, without
+/// the `()` level ([`FeedValue::without_unit_level`]). A feed in the top position itself is keyed
+/// by `()`, as a feed outside every loop is.
+pub(crate) fn keyed_by_loops(
+    value: FeedValue,
+    levels: usize,
+    sources: &[Expr],
+) -> (FeedValue, usize) {
+    match sources {
+        [source] if levels >= 2 && is_top_position(source) => {
+            (value.without_unit_level(), levels - 1)
+        }
+        _ => (value, levels),
+    }
 }
 
 /// Lift a statement's leading bindings out of **effect** position:
@@ -819,7 +889,7 @@ pub(crate) fn sequence_bound_writes(mut expr: Expr) -> Expr {
     Expr::expr_stmt_preserving(id, *bound_expr, *body)
 }
 
-/// Apply [`push_binding_into_case`] and [`push_continuation_into_case`]
+/// Apply [`push_binding_into_case`] and [`put_case_in_top_position`]
 /// everywhere in `expr`.
 ///
 /// `transact_phase` runs before the letrec phase and walks a `with begin():`
@@ -845,10 +915,18 @@ fn push_writing_cases(mut expr: Expr, in_writer_body: bool) -> Expr {
         **body = push_writing_cases(taken_body, true);
         return expr;
     }
-    if let TypedExprNode::Begin { body, .. } = &mut expr.node {
+    // A lambda's body is a function's, not a statement of the scope around it: a feeding loop
+    // reaches this phase in the loop form lowering gives it, `λ 𝑟 → (𝑟 ▷ iter) ▷ (λ 𝑥 → body)`,
+    // and its body is a loop body as a `For`'s is.
+    if let TypedExprNode::Begin { body, .. } | TypedExprNode::Lambda { body, .. } = &mut expr.node {
         let taken_body = std::mem::take(&mut **body);
         **body = push_writing_cases(taken_body, true);
         return expr;
+    }
+    // This node before its children: a `Case` put in the top position takes the `Case`s in its
+    // branches with it, and they filter that position rather than standing in one of their own.
+    if !in_writer_body && let Some(placed) = put_case_in_top_position(&mut expr) {
+        return push_writing_cases(placed, in_writer_body);
     }
     // Children before this node: pushing a nested `Case` lifts its writes onto
     // the branch spine of the `Case` enclosing it.
@@ -857,9 +935,6 @@ fn push_writing_cases(mut expr: Expr, in_writer_body: bool) -> Expr {
         return expr;
     }
     if let Some(pushed) = push_binding_into_case(&mut expr) {
-        return push_writing_cases(pushed, in_writer_body);
-    }
-    if let Some(pushed) = push_continuation_into_case(&mut expr) {
         return push_writing_cases(pushed, in_writer_body);
     }
     expr
@@ -1320,11 +1395,12 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
 
 /// Whether a writing `Case` outside a writer body merges where it stands
 /// ([`merge_writing_case`]) rather than taking the statements after it into each branch
-/// ([`push_binding_into_case`], [`push_continuation_into_case`]). A branch that feeds,
-/// defines, runs a loop or a transaction, or writes a key keeps the push: the merge
-/// puts the branch in value position, where those statements have no reading. So does a
-/// `Case` whose value or a written value holds a sum ([`holds_a_sum`]): the merge's tuple
-/// would carry the sum in a slot, and the `Case`'s value does not tile as one there.
+/// ([`push_binding_into_case`]) or running at its scope's one position
+/// ([`put_case_in_top_position`]). A branch that feeds, defines, runs a loop or a
+/// transaction, or writes a key is not merged: the merge puts the branch in value position,
+/// where those statements have no reading. Nor is a `Case` whose value or a written value
+/// holds a sum ([`holds_a_sum`]): the merge's tuple would carry the sum in a slot, and the
+/// `Case`'s value does not tile as one there.
 fn merges_in_place(case: &Expr) -> bool {
     fn writes_a_sum(e: &Expr) -> bool {
         matches!(&e.node, TypedExprNode::MutWrite { value, .. } if holds_a_sum(&value.ty))
@@ -2468,7 +2544,14 @@ fn transform_loop(
     // Fold the accumulators into a decision-factored history binding, then wrap it
     // in a nested `LetRec`: re-point the continuation's trailing reads at the
     // extracted finals, recurse into it, prepend the reads, and hoist the feeds.
-    let fold = fold_induction_loop(&position, &target, &iter, loop_body, declared);
+    let mut fold = fold_induction_loop(&position, &target, &iter, loop_body, declared);
+    for feed in &mut fold.feed_views {
+        let view = std::mem::replace(
+            &mut feed.view,
+            FeedValue::new(Expr::default(), Type::Base(BaseType::Unit)),
+        );
+        (feed.view, feed.levels) = keyed_by_loops(view, feed.levels, std::slice::from_ref(&iter));
+    }
     let mut cont = cont;
     for (acc, x_final) in &fold.renames {
         rename_uses(&mut cont, acc, x_final);
@@ -3073,6 +3156,7 @@ fn collect_feed_only(expr: Expr, prefix: &mut Vec<Kept>, out: &mut Vec<FedAt>) {
 /// so one map built over the whole tree serves every loop in it. A phase that advances a
 /// variable to a fresh name, after a loop or a write outside one, records the new name as the
 /// same variable ([`Declared::advance`]).
+#[derive(Clone)]
 pub(crate) struct Declared(HashMap<Name, Type>);
 
 impl Declared {
@@ -3185,8 +3269,10 @@ fn strip_trailing_unit(expr: Expr) -> Expr {
     // `src/ccl/design/provenance.md`, "Node identity".
     let node_id = expr.node_id();
     match expr.node {
+        // Only a statement whose value is `unit` is that `unit`: a loop's is its collection.
         TypedExprNode::ExprStmt { expr: effect, body }
-            if matches!(body.node, TypedExprNode::Lit(Lit::Unit)) =>
+            if matches!(body.node, TypedExprNode::Lit(Lit::Unit))
+                && matches!(effect.ty, Type::Base(BaseType::Unit)) =>
         {
             strip_trailing_unit(*effect)
         }
@@ -3242,74 +3328,6 @@ fn body_has_statement_case(expr: &Expr) -> bool {
         return true;
     }
     expr.any_child(body_has_statement_case)
-}
-
-/// Replace the terminal `Unit` of a statement chain with `tail` — splicing the
-/// post-`Case` remainder onto the end of a branch's chain (both end in `Unit`).
-fn splice_after_unit(chain: Expr, tail: Expr) -> Expr {
-    match chain.node {
-        TypedExprNode::Lit(Lit::Unit) => tail,
-        TypedExprNode::Let {
-            binding,
-            bound_expr,
-            body,
-        } => Expr::let_in(binding, *bound_expr, splice_after_unit(*body, tail)),
-        TypedExprNode::ExprStmt { expr, body } => {
-            Expr::expr_stmt(*expr, splice_after_unit(*body, tail))
-        }
-        // A mutable variable the branch introduces scopes over the rest of that branch,
-        // so the splice goes inside it as it does inside a `Let`. Splicing after it
-        // instead leaves the whole introduction in *effect* position, where a statement
-        // walk meets a `MutDecl` as an `ExprStmt`'s effect and has no arm for it.
-        TypedExprNode::MutDecl {
-            storage,
-            binding,
-            init,
-            body,
-        } => {
-            let spliced = splice_after_unit(*body, tail);
-            let ty = spliced.ty.clone();
-            Expr::preserve(
-                chain.node_id,
-                TypedExprNode::MutDecl {
-                    binding,
-                    init,
-                    body: Box::new(spliced),
-                    storage,
-                },
-            )
-            .with_ty(ty)
-        }
-        // A `Unit`-valued terminal that is not the sentinel — a branch whose last
-        // statement is a bare write or feed, which lowering leaves unwrapped
-        // (`{p → acc := e; true → unit}`). It is a statement, so `tail` sequences
-        // after it.
-        other if matches!(chain.ty, Type::Base(BaseType::Unit)) => {
-            let terminal = Expr {
-                node: other,
-                ty: chain.ty,
-                user_annotation: chain.user_annotation,
-                capabilities: chain.capabilities,
-                own_capabilities: chain.own_capabilities,
-                node_id: chain.node_id,
-                site: chain.site,
-            };
-            Expr::expr_stmt(terminal, tail)
-        }
-        // A non-chain terminal: recursion has reached a leaf that is not the
-        // `Unit` sentinel a lowered chain ends in, so there is nowhere to splice
-        // `tail`. This is reachable only if `tail` is itself empty — otherwise we
-        // would silently drop continuation code (the worst failure for a
-        // statement chain). Lowering guarantees every spliceable branch ends in
-        // `Unit`, so assert the tail is trivial here rather than discarding it.
-        other => {
-            debug_assert!(
-                matches!(tail.node, TypedExprNode::Lit(Lit::Unit)),
-                "splice_after_unit would drop a non-trivial tail onto a non-`Unit` terminal"
-            );
-            Expr::new(other)
-        }
-    }
 }
 
 /// One binding a [`WriterWalk`] keeps: a `let`, or the recurrence group an inner loop
@@ -3383,7 +3401,8 @@ trait Closable {
     /// Whether the value or its types read `name`.
     fn reads(&self, name: &Name) -> bool;
     /// Whether a `let` of `name` is substituted for its read rather than kept: the value reads
-    /// `name` at most once, and no type in the value reads it.
+    /// `name` at most once, outside every lambda ([`read_in_a_lambda`]), and no type in the
+    /// value reads it.
     fn substitutable(&self, name: &Name) -> bool;
     fn discharge(&mut self, name: &Name, definition: &Expr);
     /// Under `binding` renamed to a fresh name.
@@ -3399,7 +3418,7 @@ impl Closable for Expr {
     fn substitutable(&self, name: &Name) -> bool {
         use crate::ccl::free_names::{EVERY_READ, VALUE_READS, count};
         let in_term = count(name, self, VALUE_READS);
-        in_term <= 1 && count(name, self, EVERY_READ) == in_term
+        in_term <= 1 && count(name, self, EVERY_READ) == in_term && !read_in_a_lambda(name, self)
     }
 
     fn discharge(&mut self, name: &Name, definition: &Expr) {
@@ -3452,6 +3471,16 @@ impl Closable for FeedValue {
             self.row
         );
         self.value.under_group(bindings);
+    }
+}
+
+/// Whether `e` reads `name` inside a lambda. A read there is computed at each of the lambda's
+/// positions, such as each position of a loop's history, so a definition substituted for it
+/// moves from where its `let` stands into every application of the lambda.
+fn read_in_a_lambda(name: &Name, e: &Expr) -> bool {
+    match &e.node {
+        TypedExprNode::Lambda { .. } => reads(name, e),
+        _ => e.any_child(|c| read_in_a_lambda(name, c)),
     }
 }
 
@@ -3865,6 +3894,39 @@ impl<'a> WriterWalk<'a> {
                         let mut inner_accs = Vec::new();
                         collect_writes(&inner_body, self.declared, &mut inner_accs);
                         if inner_accs.is_empty() && !feeds(&inner_body) {
+                            return self.walk_chain(*body, kept);
+                        }
+                        // One whose calls inlined to feeds and no write is a feed-only loop,
+                        // as `transform_loop` makes a flat one: the loop
+                        // `λ 𝑟 → (𝑟 ▷ 𝑠) ▷ (λ 𝑥 → body)`, whose feeds ride this decision as
+                        // taps, as the arm above takes one lowering built.
+                        if inner_accs.is_empty() {
+                            let mut declared = self.declared.clone();
+                            let inner_body =
+                                strip_trailing_unit(rewrite(*inner_body, &mut declared));
+                            let body_ty = inner_body.ty.clone();
+                            let mut lambda = Expr::lambda(
+                                target.name.clone(),
+                                target.occurrence.duplicate(),
+                                target.ty.clone(),
+                                inner_body,
+                            );
+                            lambda.ty = Type::fun(target.ty.clone(), body_ty);
+                            let feed_loop = crate::ccl::ccl_utils::indexed_loop(
+                                Some(*position),
+                                unboxed_source(&iter),
+                                lambda,
+                            );
+                            for LoopFeed {
+                                defer,
+                                view,
+                                levels,
+                                site: fed_at,
+                            } in crate::ccl::channelize::loop_contributions(feed_loop)
+                            {
+                                let value = view.discharge_env(&self.env);
+                                self.feed(defer, value, site, levels, fed_at);
+                            }
                             return self.walk_chain(*body, kept);
                         }
                         let fold = fold_induction_loop(
@@ -4671,7 +4733,7 @@ fn joined_ty<'a>(values: impl IntoIterator<Item = &'a Type>) -> Type {
 }
 
 /// `{ fire → feed; true → () }`: a feed that fires on a condition of its own within the
-/// iteration, which `channelize` turns into a gated one-shot contribution.
+/// iteration, which `channelize` restricts to the positions where it fires.
 fn gated_feed(fire: Expr, feed: Expr) -> Expr {
     let unit_ty = Type::Base(BaseType::Unit);
     let mut unit = Expr::lit(Lit::Unit);
@@ -4727,6 +4789,11 @@ fn has_own_domain(e: &Expr) -> bool {
 /// ([`close_over`]). `in_history` says whether `e` is inside one. A copy holds each binding
 /// once, so it is linear in the length of `scope`.
 ///
+/// Only the node's term takes the copy. Its types keep naming the binding, which stays bound
+/// around the node, so they agree with the types outside it: the history's domain, and its
+/// binder's type, read a filter on the inner loop's source as the source's own type does. A
+/// filter read in a type completes where it stands, at the inner loop's positions.
+///
 /// The writer lambda of the history (`λ __pos → let __prev = … ▷ get_prev_seq in (…) ▷ (λ __p
 /// → …)`) takes the copy rather than reading the binding where it stands: a binding of the
 /// enclosing writer that combines one of the writer around it with the enclosing loop's own
@@ -4752,15 +4819,23 @@ fn copy_into_inner_writers(e: &mut Expr, scope: &mut Vec<Kept>, in_history: bool
         let copies: HashMap<Name, Expr> = scope
             .iter()
             .filter_map(|entry| match entry {
-                Kept::Let(_, b, _) if reads(&b.name, e) => Some((
-                    b.name.clone(),
-                    close_over(tvar(&b.name, b.ty.clone()), scope),
-                )),
+                Kept::Let(_, b, _)
+                    if crate::ccl::free_names::count(
+                        &b.name,
+                        e,
+                        crate::ccl::free_names::VALUE_READS,
+                    ) > 0 =>
+                {
+                    Some((
+                        b.name.clone(),
+                        close_over(tvar(&b.name, b.ty.clone()), scope),
+                    ))
+                }
                 _ => None,
             })
             .collect();
         if !copies.is_empty() {
-            *e = Subst::discharge_env_in_place(std::mem::take(e), &copies, crate::ccl::Ids::Fresh);
+            replace_term_reads(e, &copies);
         }
         return;
     }
@@ -4783,6 +4858,19 @@ fn copy_into_inner_writers(e: &mut Expr, scope: &mut Vec<Kept>, in_history: bool
         return;
     }
     e.walk_children_mut(|c| copy_into_inner_writers(c, scope, in_history));
+}
+
+/// `e` with each read of a name in `copies`, in its term, replaced by a copy of that name's
+/// value that binds names of its own ([`placed_copy`]). Its type slots are left as they are
+/// ([`copy_into_inner_writers`]).
+fn replace_term_reads(e: &mut Expr, copies: &HashMap<Name, Expr>) {
+    if let TypedExprNode::Var(name) = &e.node
+        && let Some(copy) = copies.get(name)
+    {
+        *e = placed_copy(copy);
+        return;
+    }
+    e.walk_children_mut(|c| replace_term_reads(c, copies));
 }
 
 /// `e` with every transparent `let` whose binder nothing in its body reads, in a term or

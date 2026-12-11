@@ -207,6 +207,7 @@ fn lower_tx_block_scoped(
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
     refuse_nested_cells(stmts)?;
+    ctx.note_block(stmts);
     // Multiple `if` guards, `elif` chains, `else` branches and `match` arms are all
     // supported: `transact_phase`'s path walk scopes each write to its own
     // control-flow path, rejoins each key with a carry-forward `Case`, and commits
@@ -220,12 +221,19 @@ fn lower_tx_block_scoped(
         (Some(first), Some(last)) => first.span.join(last.span),
         _ => fallback_span,
     };
-    let mut contributing = contributing_stmts(stmts).rev();
+    let mut contributing = contributing_stmts(stmts).rev().peekable();
+    // Where `valued`, an expression ending the block is its value ([`lower_tx_tail`]). Any other
+    // last statement is not an expression, so the block's value is `()`, and the statement lowers
+    // over it as one above the last does.
     let mut chain = if valued {
-        let (_, last) = contributing
-            .next()
-            .ok_or_else(|| block_contributes_nothing(stmts))?;
-        lower_tx_tail(last, outer_bindings, ctx)?
+        match contributing.peek() {
+            Some((_, last)) if is_tx_tail(last) => {
+                let (_, last) = contributing.next().expect("peeked");
+                lower_tx_tail(last, outer_bindings, ctx)?
+            }
+            Some(_) => ctx.tag_machinery(Expr::lit(Lit::Unit), block_span, "lower.txn_unit"),
+            None => pass_block_value(stmts, ctx),
+        }
     } else {
         ctx.tag_machinery(Expr::lit(Lit::Unit), block_span, "lower.txn_unit")
     };
@@ -381,11 +389,8 @@ fn lower_tx_block_scoped(
             ChlStmt::Error { .. } => return Err(LoweringError::parse_hole(stmt.span)),
             ChlStmt::Expr(value) => {
                 let effect = lower_expr(value, ctx)?;
-                ctx.tag_machinery(
-                    Expr::expr_stmt(effect, chain),
-                    stmt.span,
-                    EXPRESSION_STATEMENT,
-                )
+                let label = ctx.expression_statement(stmt.span);
+                ctx.tag_machinery(Expr::expr_stmt(effect, chain), stmt.span, label)
             }
             _ => {
                 return Err(LoweringError::unsupported(
@@ -402,9 +407,20 @@ fn lower_tx_block_scoped(
     Ok(chain)
 }
 
-/// The last statement of a `with begin():` block in value position, as the chain's terminal:
-/// a bare expression is the value, and an `if`, `match` or `try` is a `Case` whose blocks
-/// each end in one. Every other statement leaves the block without a value.
+/// Whether `stmt`, ending a `with begin():` block whose value is used, is an expression
+/// [`lower_tx_tail`] lowers as the block's value: a bare expression other than a feed, or an
+/// `if`, `match` or `try`.
+fn is_tx_tail(stmt: &Spanned<ChlStmt>) -> bool {
+    match &stmt.node {
+        ChlStmt::Expr(value) => !matches!(&value.node, ChlExpr::Feed { .. }),
+        ChlStmt::If { .. } | ChlStmt::Match { .. } | ChlStmt::Try { .. } => true,
+        _ => false,
+    }
+}
+
+/// The last statement of a `with begin():` block in value position, as the chain's terminal
+/// ([`is_tx_tail`]): a bare expression is the value, and an `if`, `match` or `try` is a `Case`
+/// whose blocks each end in their value, a missing `else` being `()`.
 fn lower_tx_tail(
     stmt: &Spanned<ChlStmt>,
     outer_bindings: &HashSet<String>,
@@ -416,13 +432,8 @@ fn lower_tx_tail(
         }
         ChlStmt::If {
             branches,
-            else_body: Some(else_body),
-        } => lower_tx_if(branches, Some(else_body), outer_bindings, true, ctx),
-        ChlStmt::If { .. } => Err(LoweringError::unsupported(
-            stmt.span,
-            "a `with begin():` block whose value is used ends in an `if` with an `else`; \
-             without one the block has no value where no guard holds",
-        )),
+            else_body,
+        } => lower_tx_if(branches, else_body.as_deref(), outer_bindings, true, ctx),
         ChlStmt::Match { scrutinee, arms } => lower_match_over(
             stmt.span,
             scrutinee,
@@ -439,11 +450,7 @@ fn lower_tx_tail(
             ctx,
             |body, scope, ctx| lower_tx_block_inner(body, scope, stmt.span, true, ctx),
         ),
-        _ => Err(LoweringError::unsupported(
-            stmt.span,
-            "a `with begin():` block whose value is used ends in an expression, or in an \
-             `if`, `match` or `try` whose blocks each end in one",
-        )),
+        _ => unreachable!("lower_tx_tail: `is_tx_tail` admits only an expression"),
     }
 }
 

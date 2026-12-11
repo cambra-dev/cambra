@@ -448,11 +448,26 @@ fn value_match(o: &TypedBinding, arms: Vec<(Label, TypedBinding, Expr)>, result:
 /// the dispatch moved into its branches, where each selects its own arm: no arm is copied,
 /// and no value passes through the sum. One that ends in `𝑎 ▷ (λ 𝑥 → 𝑏)`, which binds `𝑥` as
 /// `let` does, has it moved into `𝑏`.
+///
+/// A selection drops the arms it does not select, so it is made only where none of them feeds:
+/// a feed is a site, which counts toward its channel's sites where it never fires
+/// (`src/ccl/design/sites.md`, "Channel tags"), as one under a constant `if` does.
 fn dispatch(scrutinee: Expr, mut arms: Vec<(Label, TypedBinding, Expr)>, result: &Type) -> Expr {
     let result = result.clone();
     let scrutinee = apart_from(scrutinee, &arms);
+    // Whether selecting only the arms `selected` drops no feed.
+    let selects = |arms: &[(Label, TypedBinding, Expr)], selected: &[Label]| {
+        !arms
+            .iter()
+            .any(|(tag, _, body)| !selected.contains(tag) && holds_feed(body))
+    };
     at_terminal(scrutinee, |value| {
-        if let TypedExprNode::VariantCtor { tag, payload, .. } = value.node {
+        if matches!(&value.node, TypedExprNode::VariantCtor { tag, .. }
+            if selects(&arms, std::slice::from_ref(tag)))
+        {
+            let TypedExprNode::VariantCtor { tag, payload, .. } = value.node else {
+                unreachable!("matched as a `VariantCtor`")
+            };
             let at = arms
                 .iter()
                 .position(|(t, ..)| *t == tag)
@@ -460,7 +475,9 @@ fn dispatch(scrutinee: Expr, mut arms: Vec<(Label, TypedBinding, Expr)>, result:
             let (_, binder, body) = arms.swap_remove(at);
             return Expr::let_in(binder, *payload, body).with_ty(result);
         }
-        if let Some(tags) = branch_constructors(&value) {
+        if let Some(tags) = branch_constructors(&value)
+            && selects(&arms, &tags)
+        {
             let kept = Kept::of(&value);
             let TypedExprNode::Case {
                 scrutinee,
@@ -530,6 +547,11 @@ fn dispatch(scrutinee: Expr, mut arms: Vec<(Label, TypedBinding, Expr)>, result:
         let case = value_match(&o, arms, &result);
         Expr::let_in(o, value, case).with_ty(result)
     })
+}
+
+/// Whether `e` holds a feed.
+fn holds_feed(e: &Expr) -> bool {
+    matches!(e.node, TypedExprNode::Feed { .. }) || e.any_child(holds_feed)
 }
 
 /// The function type `ty` with `codomain` for its codomain, a type its parameter `param` may

@@ -1424,18 +1424,27 @@ impl LocatedInferError {
     }
 }
 
-/// `debug` with every `node_id: NodeId(…)` field removed.
+/// `debug` with every `node_id: NodeId(…)` and `occurrence: Occurrence(NodeId(…))` field
+/// removed: an occurrence compares equal to any other ([`crate::ccl::Occurrence`]).
 fn without_node_ids(debug: &str) -> String {
-    const FIELD: &str = "node_id: NodeId(";
-    let mut out = String::with_capacity(debug.len());
-    let mut rest = debug;
-    while let Some(start) = rest.find(FIELD) {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + FIELD.len()..];
-        rest = after.find(')').map_or("", |end| &after[end + 1..]);
-    }
-    out.push_str(rest);
-    out
+    [
+        ("node_id: NodeId(", ")"),
+        ("occurrence: Occurrence(NodeId(", "))"),
+    ]
+    .into_iter()
+    .fold(debug.to_string(), |debug, (field, close)| {
+        let mut out = String::with_capacity(debug.len());
+        let mut rest = debug.as_str();
+        while let Some(start) = rest.find(field) {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + field.len()..];
+            rest = after
+                .find(close)
+                .map_or("", |end| &after[end + close.len()..]);
+        }
+        out.push_str(rest);
+        out
+    })
 }
 
 /// The hidden structural difference between types whose text in the message is identical.

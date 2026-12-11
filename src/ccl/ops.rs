@@ -595,6 +595,12 @@ pub enum Builtin {
     /// ([`OperatorSchemes`](crate::ccl::infer::OperatorSchemes) builds the scheme for each
     /// arity).
     Uncurry(usize),
+    /// `drop_unit_level : ((𝑘 : ()) ⤇ 𝐶) ⇒ 𝐶[𝑘 ↦ ()]`, `𝐶` a collection — the collection a
+    /// level keyed by `()` holds, and none where the level holds no entry. The level has one key
+    /// at most, so the keys of `𝐶` stand for themselves. A loop in the top position is keyed by
+    /// its own positions through it (`src/ccl/design/mutability.md`, "The top position"). Stamped
+    /// where it is built, after inference, as `flatten_domain` is.
+    DropUnitLevel,
     /// `restrict : (D ⤇ Bool) ⇒ (D ⤇ T) ⇒ ({d: D | p(d)} ⤇ T)` —
     /// mid-chain filter step.
     ///
@@ -1146,6 +1152,7 @@ impl Builtin {
             Self::Compose => "compose",
             Self::Converse => "converse",
             Self::Uncurry(_) => "uncurry",
+            Self::DropUnitLevel => "drop_unit_level",
             Self::Restrict => "restrict",
             Self::Iterate => "iterate",
             Self::PermuteDomain => "permute_domain",
@@ -1263,6 +1270,7 @@ impl Builtin {
                 Self::Converse
                     | Self::MapDomain
                     | Self::Uncurry(_)
+                    | Self::DropUnitLevel
                     | Self::PermuteDomain
                     | Self::FlattenDomain
                     | Self::Copair

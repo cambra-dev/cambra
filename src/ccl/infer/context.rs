@@ -5537,7 +5537,10 @@ impl Typing for InferCtx {
     }
 
     fn statement<R>(&mut self, node: NodeId, f: impl FnOnce(&mut Self) -> R) -> R {
-        if self.marks.get(&node) != Some(&crate::ccl::lower::Mark::ExpressionStatement) {
+        if !matches!(
+            self.marks.get(&node),
+            Some(crate::ccl::lower::Mark::ExpressionStatement)
+        ) {
             return f(self);
         }
         // The statement's own variable, which keeps everything it does, the enclosing

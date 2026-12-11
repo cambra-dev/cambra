@@ -919,13 +919,6 @@ fn declaration_errors_name_what_is_wrong() {
         ),
         (
             indoc! {r#"
-                x = 1
-                type Price = Int
-            "#},
-            "`type Price` binds no value, so it cannot end a module",
-        ),
-        (
-            indoc! {r#"
                 limit := 10
                 type Rate = {Int where _ <= limit}
 

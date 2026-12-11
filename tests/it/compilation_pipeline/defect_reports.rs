@@ -550,11 +550,11 @@ fn underlined_by_phase(code: &str) -> Vec<(&'static str, String)> {
 #[case::a_join_past_a_failed_function(
     indoc! {r#"
         def f(a):
-            pass
+            x: Mut(Int) = a
         y = [1, "a"]
         f(1)
     "#},
-    &[("lower", "pass"), ("infer", r#"[1, "a"]"#)],
+    &[("lower", "x: Mut(Int) = a"), ("infer", r#"[1, "a"]"#)],
 )]
 #[case::a_join_past_a_failed_last_statement(
     indoc! {r#"

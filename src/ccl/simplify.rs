@@ -1086,6 +1086,7 @@ fn builtin_preserves_domain(builtin: &Builtin) -> bool {
         | Builtin::Compose
         | Builtin::Converse
         | Builtin::Uncurry(_)
+        | Builtin::DropUnitLevel
         | Builtin::Restrict
         | Builtin::Iterate
         | Builtin::PermuteDomain
@@ -1697,7 +1698,8 @@ fn try_partial_lookup(expr: &mut Expr) -> bool {
 /// strands the consumer that recognizes it.
 ///
 /// **One occurrence** makes the rewrite a move rather than a copy, so it duplicates
-/// nothing and drops nothing — which is what makes it safe on a subtree holding an
+/// nothing and drops nothing, and the moved definition keeps its node ids
+/// ([`crate::ccl::Ids::Kept`]) — which is what makes it safe on a subtree holding an
 /// `iterate` ([`is_iteration`]).
 ///
 /// **Either function kind.** A collection is a data function, and a collection standing
@@ -1735,9 +1737,12 @@ fn try_let_morphism_inline(expr: &mut Expr) -> bool {
     else {
         unreachable!("matched above");
     };
-    let mut body = *body;
-    crate::ccl::subst::Subst::discharge_in_place(&mut body, &binding.name, &bound_expr);
-    *expr = body;
+    // A move keeps the definition's node ids, its `iterate` sources' among them.
+    *expr = crate::ccl::subst::Subst::discharge_env_in_place(
+        *body,
+        &std::collections::HashMap::from([(binding.name, *bound_expr)]),
+        crate::ccl::Ids::Kept,
+    );
     true
 }
 

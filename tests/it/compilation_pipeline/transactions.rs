@@ -8604,24 +8604,35 @@ fn a_block_reading_another_blocks_value_over_a_concatenation_is_refused() {
     );
 }
 
-/// A block in value position ends in a value on every path.
-#[rstest]
-#[case::a_write(indoc! {"
-    pool: Cell(Int) := 100
-    x = with begin():
-        pool := pool - 1
-    x
-"}, "ends in an expression, or in an `if`, `match` or `try` whose blocks each end in one")]
-#[case::an_if_with_no_else(indoc! {"
-    pool: Cell(Int) := 100
-    x = with begin():
-        if pool > 1:
-            pool := pool - 1
-            pool
-    x
-"}, "ends in an `if` with an `else`")]
-fn a_block_value_without_a_value_is_refused(#[case] code: &str, #[case] needle: &str) {
-    check_compile_error(code, needle);
+/// A block's value is its last statement's, as any block's is: a write is `()`.
+#[test]
+fn a_block_value_ending_in_a_write_is_unit() {
+    check_scalar(
+        indoc! {"
+            pool: Cell(Int) := 100
+            x = with begin():
+                pool := pool - 1
+            x
+        "},
+        Value::Unit,
+    );
+}
+
+/// An `if` ending a block whose value is used is an expression like any other: a missing `else`
+/// is `()`, which does not join a branch ending in `Int`.
+#[test]
+fn an_if_without_else_ending_a_block_value_joins_its_branches() {
+    check_compile_error(
+        indoc! {"
+            pool: Cell(Int) := 100
+            x = with begin():
+                if pool > 1:
+                    pool := pool - 1
+                    pool
+            x
+        "},
+        "The values that meet here have no common type",
+    );
 }
 
 /// A block's value is final at its item's commit: each request is answered while the source is

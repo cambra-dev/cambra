@@ -1091,6 +1091,295 @@ impl UncurryProducer {
     }
 }
 
+/// Takes out a collection's level keyed by `()`: `() ⤇ 𝐶` becomes `𝐶`, and none where the level
+/// holds no entry.
+///
+/// The level has one key at most, so the keys of `𝐶` stand for themselves beneath it, and a
+/// region of the output is the same region under the `()` key. `drop_unit_level`
+/// ([`crate::ccl::Builtin::DropUnitLevel`]) compiles to it.
+pub struct DropUnitLevel {
+    /// Output tiling: the input's with the collection at `level` replaced by its values.
+    base: OperatorBase,
+    /// The input, a collection keyed by `()` at `level`.
+    input: Arc<dyn TileOperator>,
+    /// The level taken out — see [`DropUnitLevel::new_at`].
+    level: CurryLevel,
+}
+
+impl DropUnitLevel {
+    /// Create a `DropUnitLevel` operator that takes out the outermost level.
+    pub fn new(input: Arc<dyn TileOperator>) -> Self {
+        Self::new_at(input, CurryLevel::OUTERMOST)
+    }
+
+    /// [`DropUnitLevel::new`] at `level`, leaving every level above it standing.
+    pub fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
+        let Tiling::DataFunction {
+            domain: units,
+            codomain: inner,
+        } = input.tiling().values_at(level)
+        else {
+            panic!(
+                "DropUnitLevel expected a collection at {level}, got {:?}",
+                input.tiling()
+            )
+        };
+        assert!(
+            is_unit_extent(units),
+            "DropUnitLevel takes out a level keyed by `()`, got {units:?}"
+        );
+        assert!(
+            matches!(**inner, Tiling::DataFunction { .. }),
+            "DropUnitLevel takes out a level whose values are a collection, got {inner:?}"
+        );
+        let tiling = with_values_at(input.tiling(), level, (**inner).clone());
+        Self {
+            base: OperatorBase::new(tiling),
+            input,
+            level,
+        }
+    }
+}
+
+/// Whether `extent` holds `()` alone, restricted or not.
+fn is_unit_extent(extent: &Extent) -> bool {
+    match extent {
+        Extent::Base(crate::ccl::BaseType::Unit) => true,
+        Extent::Restricted { base, .. } => is_unit_extent(base),
+        _ => false,
+    }
+}
+
+impl TileOperator for DropUnitLevel {
+    impl_operator_base!();
+
+    fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
+        visit(value("input", &*self.input));
+    }
+
+    fn subscribe(
+        self: Arc<Self>,
+        _intent_guard: TileGuard,
+        consumer: Box<dyn Consumer>,
+        cx: &mut SubscribeContext,
+    ) -> Box<dyn TileProducer> {
+        // Above the level the input's keys are the result's. A region naming the `()` key names
+        // every key beneath it, and a region beneath it is the same region without it.
+        let level = self.level;
+        let consumer = crate::interpreter::notifications::restating(
+            Box::new(move |region| unit_dropped(region, level)),
+            consumer,
+        );
+        forwarding_subscription(DropUnitLevelProducer {
+            base: ProducerBase::new(
+                DropUnitLevelProducer::alloc_id(),
+                self.tiling(),
+                self.clone(),
+                cx,
+            ),
+            input: self
+                .input
+                .clone()
+                .subscribe(self.tiling().universal_guard(), consumer, cx),
+            level: self.level,
+            empty_level: self.tiling().values_at(self.level).empty_at_no_rows(),
+        })
+    }
+}
+
+/// The region of a `DropUnitLevel`'s output that `region`, a region of its input, names, where the
+/// level keyed by `()` stands at `unit`: keys above it stand as they are, the `()` key heads every
+/// key beneath it, and each key beneath it stands one level higher.
+fn unit_dropped(region: &Projection, unit: CurryLevel) -> Projection {
+    match region {
+        Projection::Keys { level, keys } if *level == unit => Projection::Keys {
+            level: unit,
+            keys: keys.with_component_restated(unit.index(), unit.index(), &|units| match units
+                .is_false()
+            {
+                true => Predicate::False,
+                false => Predicate::True,
+            }),
+        },
+        Projection::Keys { level, keys } if level.index() > unit.index() => Projection::Keys {
+            level: CurryLevel::new(level.index() - 1),
+            keys: keys.without_unit_level(level.index(), unit.index()),
+        },
+        standing_or_whole => standing_or_whole.clone(),
+    }
+}
+
+/// Producer for [`DropUnitLevel`].
+struct DropUnitLevelProducer {
+    base: ProducerBase,
+    /// The upstream producer whose level keyed by `()` is taken out.
+    input: Box<dyn TileProducer>,
+    /// The level taken out — see [`DropUnitLevel::new_at`].
+    level: CurryLevel,
+    /// The output level to answer with where no enclosing row has been reached.
+    empty_level: Tile,
+}
+
+impl TileProducer for DropUnitLevelProducer {
+    impl_producer_base!();
+
+    fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
+        visit("input", &*self.input);
+    }
+
+    /// It restates every level: a standing level's keys are its input's, and a key at or beneath
+    /// the level taken out stands under the `()` key one input level deeper.
+    fn restates(&self) -> Restates {
+        Restates::Every
+    }
+
+    /// At and beneath the level taken out, the input is pulled one level deeper; above it, at the
+    /// same level.
+    fn input_level(&self, _role: &str, level: CurryLevel) -> Option<CurryLevel> {
+        Some(match level.index() < self.level.index() {
+            true => level,
+            false => CurryLevel::new(level.index() + 1),
+        })
+    }
+
+    /// A projection at or beneath the level taken out pulls the same keys under the `()` key
+    /// ([`Predicate::with_level_inserted`]); above it the input keeps its keys.
+    fn get_impl(&self, projection_guard: TileGuard) -> Tile {
+        let projection = projection_guard.projection_for(self);
+        if projection == Projection::Nothing {
+            return self.tiling().empty_tile();
+        }
+        let pulled = match &projection {
+            Projection::Keys { level, keys } if *level >= self.level => Projection::keys_at(
+                CurryLevel::new(level.index() + 1),
+                keys.with_level_inserted(level.index(), self.level.index()),
+            ),
+            above => above.clone(),
+        };
+        let input_tile = self.input.get(pulled.guard(self.input.tiling()));
+        let mut result =
+            input_tile.map_groups(self.level, self.empty_level.clone(), &mut |_, group| {
+                without_unit_level(group.into_owned())
+            });
+        result.restrict_to(&projection, self.tiling());
+        result
+    }
+
+    fn forward_release(&self, guard: TileGuard) {
+        assert!(
+            guard.check_from(self.tiling()),
+            "{guard:?} vs {:?}",
+            self.tiling()
+        );
+        self.release_impl(guard);
+    }
+
+    fn obsolete_guard(&self) -> TileGuard {
+        let at = self.level.index();
+        crate::interpreter::tiling::through_standing_levels(
+            self.input.obsolete_guard(),
+            at,
+            self.tiling(),
+            &mut |guard| match guard {
+                // A released `()` key covers every key beneath it.
+                TileGuard::Function(FunctionGuard::Domain(units)) => TileGuard::Function(
+                    FunctionGuard::Domain(units.with_component_restated(at, at, &|units| {
+                        match units.is_false() {
+                            true => Predicate::False,
+                            false => Predicate::True,
+                        }
+                    })),
+                ),
+                // The keys beneath the `()` key, and everything below them, move up one level.
+                TileGuard::Function(FunctionGuard::Codomain(inner)) => {
+                    inner.map_level_predicates(&mut |depth, keys| {
+                        keys.without_unit_level(at + 1 + depth, at)
+                    })
+                }
+                other => unreachable!("a collection release at the unit level: {other:?}"),
+            },
+        )
+    }
+
+    /// A region of the output is the same region under the `()` key.
+    fn release_impl(&self, obsolete_guard: TileGuard) {
+        let at = self.level.index();
+        let input_guard = crate::interpreter::tiling::through_standing_levels(
+            obsolete_guard,
+            at,
+            self.input.tiling(),
+            &mut |guard| match guard {
+                TileGuard::Function(FunctionGuard::Codomain(inner)) => {
+                    let inner = inner.map_level_predicates(&mut |depth, pred| {
+                        pred.with_level_inserted(at + 1 + depth, at)
+                    });
+                    TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
+                        FunctionGuard::Codomain(Box::new(inner)),
+                    ))))
+                }
+                TileGuard::Function(FunctionGuard::Domain(keys)) => {
+                    TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
+                        FunctionGuard::Domain(keys.with_level_inserted(at, at)),
+                    ))))
+                }
+                g => unreachable!(
+                    "DropUnitLevel's tiling is a collection at {}, released by {g:?}",
+                    self.level
+                ),
+            },
+        );
+        trace!("{} releasing up with: {input_guard:?}", self.name());
+        self.input.release(input_guard);
+    }
+}
+
+/// A collection keyed by `()` taken out: the collection its one entry holds, or an empty one
+/// where it holds none.
+///
+/// The whole of what [`DropUnitLevel`] does to a tile that is exactly that level. Beneath
+/// standing levels it is done to each enclosing row's group.
+fn without_unit_level(tile: Tile) -> Tile {
+    let Tile::DataFunction {
+        domain: units,
+        codomain: inner,
+        domain_predicate: unit_statement,
+        deleted: unit_deleted,
+        ..
+    } = tile
+    else {
+        panic!("DropUnitLevel expected a collection, got {tile:?}")
+    };
+    let Tile::DataFunction {
+        domain,
+        mut codomain,
+        domain_predicate: inner_statement,
+        deleted: inner_deleted,
+        ..
+    } = *inner
+    else {
+        panic!("DropUnitLevel takes out a level whose values are a collection")
+    };
+    assert!(
+        units.len() <= 1,
+        "a level keyed by `()` holds one entry at most, got {}",
+        units.len()
+    );
+    // Everything beneath the inner level named its paths through the `()` key.
+    codomain.map_level_predicates(&mut |depth, pred| pred.without_unit_level(depth + 2, 0));
+    // The keys beneath the `()` key are complete where it is, complete beneath by the closure,
+    // or where the inner level called them complete under it.
+    let statement = match unit_statement.contains(&Value::Unit) {
+        true => Predicate::True,
+        false => inner_statement.without_unit_level(1, 0),
+    };
+    // A deleted `()` key deletes its group with it.
+    let deleted = match units.len() == 1 && unit_deleted.contains(0) {
+        true => (0..domain.len()).collect(),
+        false => inner_deleted,
+    };
+    Tile::data_function(*domain, codomain, statement, deleted)
+}
+
 /// Filters a collection by a predicate over its keys, keeping the entries the predicate
 /// maps to `true` together with their values.
 ///
@@ -2527,6 +2816,142 @@ mod correlation_tests {
             second.result_correlation(),
             Some(vec![TilePathStep::Codomain])
         );
+    }
+}
+
+#[cfg(test)]
+mod drop_unit_level_tests {
+    use super::*;
+    use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
+    use crate::interpreter::{BaseType, ColumnValue, Extent, FunctionGuard, Predicate, Value};
+
+    fn uint() -> Extent {
+        Extent::UInt
+    }
+
+    /// A collection of `UInt` keys holding `UInt`s.
+    fn collection() -> Tiling {
+        Tiling::data_function(uint(), Tiling::cells(uint()))
+    }
+
+    /// A level keyed by `()` holding `units` entries, each the keys `0..3`, with `statement` the
+    /// level's own and `deleted` its deleted entries.
+    fn unit_level(units: usize, statement: Predicate, deleted: BitSet) -> Tile {
+        Tile::data_function(
+            Tile::Scalar(ColumnValue::Units(units)),
+            Box::new(Tile::grouped(
+                vec![0; units],
+                Tile::Scalar(ColumnValue::UInts([0, 1, 2].repeat(units))),
+                Box::new(Tile::Scalar(ColumnValue::UInts([10, 11, 12].repeat(units)))),
+                Predicate::False,
+                BitSet::new(),
+            )),
+            statement,
+            deleted,
+        )
+    }
+
+    fn rows_and_statement(tile: &Tile) -> (usize, &Predicate) {
+        let Tile::DataFunction {
+            domain,
+            domain_predicate,
+            ..
+        } = tile
+        else {
+            panic!("a collection, got {tile:?}")
+        };
+        (domain.len(), domain_predicate)
+    }
+
+    /// A `()` level with no entry holds no rows: all of them where it states that `()` has none,
+    /// and none known yet where it does not.
+    #[test]
+    fn a_unit_level_with_no_entry_holds_no_rows() {
+        let complete = without_unit_level(unit_level(0, Predicate::True, BitSet::new()));
+        let (rows, statement) = rows_and_statement(&complete);
+        assert_eq!(rows, 0, "{complete:?}");
+        assert!(statement.is_true(), "{complete:?}");
+        let undecided = without_unit_level(unit_level(0, Predicate::False, BitSet::new()));
+        let (rows, statement) = rows_and_statement(&undecided);
+        assert_eq!(rows, 0, "{undecided:?}");
+        assert!(statement.is_false(), "{undecided:?}");
+    }
+
+    /// A deleted `()` key deletes every key beneath it.
+    #[test]
+    fn a_deleted_unit_key_deletes_its_group() {
+        let out = without_unit_level(unit_level(1, Predicate::True, BitSet::from_iter([0])));
+        let Tile::DataFunction { deleted, .. } = &out else {
+            panic!("a collection, got {out:?}")
+        };
+        assert_eq!(*deleted, BitSet::from_iter(0..3), "{out:?}");
+        let kept = without_unit_level(unit_level(1, Predicate::True, BitSet::new()));
+        let Tile::DataFunction { deleted, .. } = &kept else {
+            panic!("a collection, got {kept:?}")
+        };
+        assert!(deleted.is_empty(), "{kept:?}");
+    }
+
+    /// A `DropUnitLevel` taking out the `()` level beneath a standing level of rows: its input is
+    /// `UInt ⤇ () ⤇ UInt ⤇ UInt`, and its output `UInt ⤇ UInt ⤇ UInt`.
+    fn beneath_a_row() -> DropUnitLevelProducer {
+        let input_tiling = Tiling::data_function(
+            uint(),
+            Tiling::data_function(Extent::Base(BaseType::Unit), collection()),
+        );
+        let output_tiling = Tiling::data_function(uint(), collection());
+        let level = CurryLevel::new(1);
+        DropUnitLevelProducer {
+            base: ProducerBase::unowned(DropUnitLevelProducer::alloc_id(), &output_tiling),
+            input: Box::new(TestTileProducer::new(
+                input_tiling.empty_at_no_rows(),
+                input_tiling,
+            )),
+            level,
+            empty_level: output_tiling.values_at(level).empty_at_no_rows(),
+        }
+    }
+
+    fn under_a_row(guard: TileGuard) -> TileGuard {
+        TileGuard::Function(FunctionGuard::Codomain(Box::new(guard)))
+    }
+
+    /// Keys released beneath a standing row reach the input as the same keys under that row's
+    /// `()` key, and the input's obsolete guard restates back to exactly the release.
+    #[test]
+    fn a_release_beneath_a_standing_level_reaches_the_input_under_the_unit_key() {
+        let producer = beneath_a_row();
+        let released = under_a_row(TileGuard::Function(FunctionGuard::Domain(
+            Predicate::exactly(&[Value::UInt(1), Value::UInt(2)]),
+        )));
+        producer.release(released.clone());
+        let upstream = producer.input.obsolete_guard();
+        let at = |row: u64, key: u64| {
+            upstream.covers_path(&[Value::UInt(row), Value::Unit, Value::UInt(key)])
+        };
+        assert!(at(1, 2), "{upstream:?}");
+        assert!(!at(1, 1) && !at(2, 2), "{upstream:?}");
+        let reported = producer.obsolete_guard();
+        assert!(
+            reported.subsumes(&released) && released.subsumes(&reported),
+            "{reported:?} vs {released:?}"
+        );
+    }
+
+    /// A `()` key its input released beneath a standing row covers every key beneath it, under
+    /// that row alone.
+    #[test]
+    fn a_released_unit_key_beneath_a_standing_level_obsoletes_its_group() {
+        let producer = beneath_a_row();
+        producer
+            .input
+            .release(under_a_row(TileGuard::Function(FunctionGuard::Domain(
+                Predicate::exactly(&[Value::UInt(1), Value::Unit]),
+            ))));
+        let obsolete = producer.obsolete_guard();
+        let at = |row: u64, key: u64| obsolete.covers_path(&[Value::UInt(row), Value::UInt(key)]);
+        assert!(at(1, 0) && at(1, 7), "{obsolete:?}");
+        assert!(!at(2, 0), "{obsolete:?}");
     }
 }
 

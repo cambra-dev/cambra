@@ -1135,6 +1135,49 @@ impl Predicate {
         }
     }
 
+    /// This predicate, over the paths reaching level `level`, with component `at` (`at < level`)
+    /// removed, where every key at `at` is `()`. A path admitting `()` there keeps its other
+    /// components, and one admitting nothing there admits nothing.
+    ///
+    /// The inverse of [`with_level_inserted`](Self::with_level_inserted) for a level of one key,
+    /// which a statement can name only whole: what an operator owes the values beneath a level
+    /// keyed by `()` that it takes out.
+    pub(crate) fn without_unit_level(&self, level: usize, at: usize) -> Predicate {
+        debug_assert!(at < level, "component {at} is not above level {level}");
+        match self {
+            Predicate::Or(arms) => arms
+                .iter()
+                .map(|arm| arm.without_unit_level(level, at))
+                .collect(),
+            Predicate::Qualified { enclosing, here } => {
+                let enclosing = match level - 1 == at {
+                    true => enclosing.without_last_unit_component(),
+                    false => enclosing.without_unit_level(level - 1, at),
+                };
+                Predicate::qualified(enclosing, (**here).clone())
+            }
+            unqualified => unqualified.clone(),
+        }
+    }
+
+    /// This predicate, a union of paths ending at a level keyed by `()`, without that last
+    /// component: each path's enclosing components where it admits `()`.
+    fn without_last_unit_component(&self) -> Predicate {
+        match self {
+            Predicate::Or(paths) => paths
+                .iter()
+                .map(Predicate::without_last_unit_component)
+                .collect(),
+            path => {
+                let (above, unit) = path.split_qualification();
+                match unit.contains(&Value::Unit) {
+                    true => above.clone(),
+                    false => Predicate::False,
+                }
+            }
+        }
+    }
+
     /// This predicate, over the paths reaching level `level`, restated after components
     /// `at` and `at + 1` merge into one pair record. A path ending at `at` covers every
     /// inner key paired with its last component.

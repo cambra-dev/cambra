@@ -274,6 +274,24 @@ fn test_block_if_chain_aligns_with_the_statement() {
     );
 }
 
+// An `if` is an expression wherever it stands, and a missing `else` is a branch whose value is
+// `()` (`docs/chl-spec.md`, "4.5 `if` / `elif` / `else`"). The branches join even when nothing
+// reads the `if`'s value, so a branch ending in `2` meets the missing `else`'s `()`.
+#[test]
+fn a_discarded_ifs_branches_still_join() {
+    check_compile_error(
+        indoc! {"
+            out: Feed(_)
+            if 1 > 0:
+                out << 1
+                2
+            out << 1
+            sum(out)
+        "},
+        "The values that meet here have no common type",
+    );
+}
+
 // The off-path arm is **not evaluated**: a guard-protected partial expression
 // (`//` by a value the guard proves non-zero) must not fault on the path its
 // guard excludes. The scalar C-form lifts each arm over a gated `Units(1)`
@@ -945,6 +963,466 @@ fn test_conditional_feed_skips_partial_off_path_arm(
 "}, Value::int(40))]
 fn feed_from_a_match_arm(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
+}
+
+// A branch keeps the positions of its scope where its guard holds and adds no key level
+// (`src/ccl/design/lowering.md`, "The `channelize` step (feed channelization)"). A feed in a loop
+// in an arm is keyed by its loops alone: at the top level, which has the one position `()`, under
+// a nested `match`, and in a loop body.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::loop_in_an_if(indoc! {"
+    out = test_sink()
+    if 1 > 0:
+        for x in [7, 8]:
+            out << x
+    out << 0"}, "[`out<<(0): 7, `out<<(1): 8, `out<<#1(()): 0]")]
+#[case::loop_in_a_match_arm(indoc! {"
+    out = test_sink()
+    m = `a(1) if 1 > 0 else `b(2)
+    match m:
+        case `a(p):
+            for x in [7, 8]:
+                out << x
+        case `b(q):
+            out << q
+    out << 0"}, "[`out<<(0): 7, `out<<(1): 8, `out<<#2(()): 0]")]
+#[case::loop_in_a_nested_match_arm(indoc! {"
+    out = test_sink()
+    w = `c(3) if 1 > 0 else `d(4)
+    m = `a(w) if 1 > 0 else `b(0)
+    match m:
+        case `a(inner):
+            match inner:
+                case `c(n):
+                    for x in [7, 8]:
+                        out << x + n
+                case `d(_):
+                    out << 1
+        case `b(k):
+            out << k
+    out << 0"}, "[`out<<(0): 10, `out<<(1): 11, `out<<#3(()): 0]")]
+#[case::nested_match_in_a_loop(indoc! {"
+    out = test_sink()
+    for i in [0, 1, 2]:
+        w = `c(i) if i > 0 else `d(i)
+        m = `a(w) if i < 2 else `b(i)
+        match m:
+            case `a(inner):
+                match inner:
+                    case `c(n):
+                        for x in [7, 8]:
+                            out << x * n
+                    case `d(_):
+                        out << 1
+            case `b(k):
+                out << k"},
+    "[`out<<((_0: 1, _1: 0)): 7, `out<<((_0: 1, _1: 1)): 8, `out<<#1(0): 1, `out<<#2(2): 2]"
+)]
+#[case::loop_in_an_if_in_a_loop(indoc! {"
+    out = test_sink()
+    for i in [1, 2]:
+        if i > 1:
+            for x in [7, 8]:
+                out << x * i"}, "[(_0: 1, _1: 0): 14, (_0: 1, _1: 1): 16]")]
+#[case::loop_in_a_match_arm_in_a_loop(indoc! {"
+    out = test_sink()
+    for i in [1, 2, 3]:
+        v = `a(i * 10) if i != 2 else `b(i)
+        match v:
+            case `a(n):
+                out << n
+            case `b(k):
+                for x in [1, 2]:
+                    out << k + x"},
+    "[`out<<(0): 10, `out<<(2): 30, `out<<#1((_0: 1, _1: 0)): 3, `out<<#1((_0: 1, _1: 1)): 4]"
+)]
+// The condition reads a value an expression-position branch chose.
+#[case::if_on_a_chosen_value(indoc! {"
+    out = test_sink()
+    n = 5 if 1 > 0 else 6
+    if n > 2:
+        out << n
+    out << 0"}, "[`out<<(()): 5, `out<<#1(()): 0]")]
+fn a_branch_adds_no_key_level(#[case] code: &str, #[case] expected: &str) {
+    check_sink(code, expected);
+}
+
+// A branch whose arms feed, under a condition that reads a map lookup. The map is a group-by
+// planning rewrites, and the channel's type reads the lookup, so the program's type holds the
+// map's definition: the check after planning reads the rewritten group-by back as the one the
+// type holds.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_match_on_the_lookup(
+    indoc! {r#"
+        out = test_sink()
+        m = map(["a": 1])
+        match m["a"]:
+            case Option::some(v):
+                out << v
+            case Option::none:
+                out << 0"#},
+    "[`out<<(()): 1]"
+)]
+#[case::an_if_reading_the_lookup(
+    indoc! {r#"
+        out = test_sink()
+        m = map(["a": 1])
+        if m["a"] == Option::some(1):
+            out << 1
+        else:
+            out << 0"#},
+    "[`out<<(()): 1]"
+)]
+#[case::a_match_in_a_loop(
+    indoc! {r#"
+        out = test_sink()
+        m = map(["a": 1])
+        for i in [1, 2]:
+            match m["a"]:
+                case Option::some(v):
+                    out << v + i
+                case Option::none:
+                    out << 0"#},
+    "[`out<<(0): 2, `out<<(1): 3]"
+)]
+#[case::an_if_in_a_loop(
+    indoc! {r#"
+        out = test_sink()
+        m = map(["a": 1])
+        for i in [1, 2]:
+            if m["a"] == Option::some(1):
+                out << i"#},
+    "[1, 2]"
+)]
+fn a_feeding_branch_on_a_map_lookup(#[case] code: &str, #[case] expected: &str) {
+    check_sink(code, expected);
+}
+
+// An arm binds the result of a call that feeds, then feeds it: the `let`'s bound value feeds
+// the defer, and the arm's later feed reads the binding.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::in_a_loop_body(
+    indoc! {"
+        def emit(o: Feed(Int), n: Int):
+            o << n
+            n
+        out: Feed(Int)
+        for i in [1, 2]:
+            if i > 1:
+                r = emit(&out, i)
+                out << r
+            else:
+                out << 0
+        sum(out)"},
+    4
+)]
+#[case::at_the_top_level(
+    indoc! {"
+        def emit(o: Feed(Int), n: Int):
+            o << n
+            n
+        out: Feed(Int)
+        i = 3
+        if i > 1:
+            r = emit(&out, i)
+            out << r
+        else:
+            out << 0
+        out << 1
+        sum(out)"},
+    7
+)]
+fn an_arm_binding_a_call_that_feeds(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+// A statement `match` arm's statements run where its guard holds, and they read its payload only
+// there. Each arm holds an `if` with no `else`, a nested `match`, a loop that writes, a loop over
+// a comprehension filtered on the payload, or a call to a function whose loop is a `groupby`.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::if_with_no_else_in_an_arm(indoc! {"
+    out = test_sink()
+    m = `a(8) if 0 > 7 else `b(7)
+    match m:
+        case `a(p):
+            if p > 3:
+                out << p
+        case `b(q):
+            out << q
+    out << 0"}, "[`out<<#1(()): 7, `out<<#2(()): 0]")]
+#[case::untaken_arm_s_loop_writes(indoc! {"
+    out = test_sink()
+    acc := 0
+    m = `a(8 // 1) if acc > 2 else `b(acc - 9)
+    match m:
+        case `a(p):
+            pass
+        case `b(q):
+            for x in []:
+                acc += 0
+    out << 0"}, "[(): 0]")]
+#[case::nested_match_in_a_pass_arm_s_sibling(indoc! {"
+    out = test_sink()
+    m = `a(3 + 1) if 9 == 3 else `b(3 - 0)
+    match m:
+        case `a(p):
+            pass
+        case `b(_):
+            inner = `a(0 - 1) if 2 > 5 else `b(5 // 2)
+            match inner:
+                case `a(r):
+                    out << 0
+                case `b(_):
+                    v = 0
+    out << 0"}, "[`out<<#1(()): 0]")]
+#[case::nested_match_reads_the_outer_payload(indoc! {"
+    out = test_sink()
+    m = `a(1 + 1) if 0 == 9 else `b(5 + 1)
+    match m:
+        case `a(p):
+            v = 0
+        case `b(q):
+            w = q
+            inner = `a(w + 7) if 7 > 5 else `b(7)
+            match inner:
+                case `a(r):
+                    if r > r:
+                        out << 0
+                case `b(s):
+                    t = `yes if w == s else `no
+    out << 0"}, "[`out<<#1(()): 0]")]
+#[case::loop_over_a_comprehension_filtered_on_the_payload(indoc! {"
+    out = test_sink()
+    m = `a(5 + 1) if 3 > 8 and 6 > 1 else `b(8 + 7)
+    match m:
+        case `a(p):
+            for x in [p for y in [] if p > y]:
+                out << 0
+        case `b(q):
+            out << 0"}, "[`out<<#1(()): 0]")]
+#[case::nested_match_in_an_else(indoc! {"
+    out = test_sink()
+    if True:
+        out << 0
+    else:
+        m = `a(9 + 0) if 5 > 7 else `b(6 + 6)
+        match m:
+            case `a(p):
+                t = `yes if p > 3 else `no
+            case `b(q):
+                inner = `a(q) if 9 == q else `b(q * 2)
+                match inner:
+                    case `a(r):
+                        out << r * 2
+                    case `b(s):
+                        v = 0
+    m2 = `a(1) if 0 < 1 else `b(0 // 1)
+    match m2:
+        case `a(p):
+            out << 0
+        case `b(_):
+            out << 0"}, "[`out<<(()): 0, `out<<#2(()): 0]")]
+#[case::nested_match_in_an_untaken_else(indoc! {"
+    out = test_sink()
+    if True:
+        pass
+    else:
+        m = `a(7) if 9 > 8 else `b(8 + 1)
+        match m:
+            case `a(p):
+                inner = `a(1) if p > 3 else `b(p)
+                match inner:
+                    case `a(r):
+                        out << 0
+                    case `b(s):
+                        out << 0
+            case `b(q):
+                pass
+    out << 0"}, "[`out<<#2(()): 0]")]
+#[case::nested_match_in_an_if(indoc! {"
+    out = test_sink()
+    if True:
+        m = `a(6 + 1) if 3 < 5 else `b(4)
+        match m:
+            case `a(p):
+                pass
+            case `b(q):
+                inner = `a(q) if 7 > q else `b(q // 2)
+                match inner:
+                    case `a(r):
+                        out << r
+                    case `b(s):
+                        v = 0
+    out << 0"}, "[`out<<#1(()): 0]")]
+#[case::if_reads_both_payloads(indoc! {"
+    out = test_sink()
+    m = `a(2) if 6 > 9 and 4 > 1 else `b(1 + 7)
+    match m:
+        case `a(p):
+            inner = `a(8 - 0) if p == p and 0 > 1 else `b(6 + 6)
+            match inner:
+                case `a(r):
+                    out << 0
+                case `b(s):
+                    if s > p:
+                        out << 0
+        case `b(q):
+            out << 0
+    out << 0"}, "[`out<<#2(()): 0, `out<<#3(()): 0]")]
+#[case::call_whose_loop_is_a_groupby(indoc! {r#"
+    def emit(o: Feed(Int), n: Int):
+        for g in groupby([], \k -> k // 2):
+            s = sum(g)
+            if s == n:
+                o << n
+    out = test_sink()
+    if True:
+        m = `a(0) if 7 > 3 else `b(1 + 6)
+        match m:
+            case `a(p):
+                inner = `a(p // 3) if p > p else `b(p * 3)
+                match inner:
+                    case `a(r):
+                        emit(&out, r // 3)
+                    case `b(_):
+                        out << 0
+            case `b(_):
+                try:
+                    raise 0
+                except Int as e:
+                    emit(&out, 5 - 4)
+        try:
+            raise 0
+        except Int as e2:
+            out << 0
+    out << 0"#}, "[`out<<(()): 0, `out<<#1(()): 0, `out<<#2(()): 0]")]
+fn a_match_arm_s_statements_run_where_its_guard_holds(#[case] code: &str, #[case] expected: &str) {
+    check_sink(code, expected);
+}
+
+// A `try` body, an `except` clause, or a function called from one, holding a statement branch,
+// a loop or a feed beside a `raise`. A feed site that never runs, such as one after a `raise`,
+// still counts among the feed's sites, so a row's tag names the site that ran.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::feed_after_a_raise(indoc! {"
+    out = test_sink()
+    try:
+        raise 0
+        out << 0
+    except Int as e:
+        pass
+    out << 0"}, "[`out<<#1(()): 0]")]
+#[case::if_on_the_exception(indoc! {"
+    out = test_sink()
+    try:
+        if True:
+            raise 0
+        out << 0
+        raise 0
+    except Int as e:
+        if 3 > e:
+            out << 0
+    out << 0"}, "[`out<<#1(()): 0, `out<<#2(()): 0]")]
+#[case::nested_try_then_a_loop_in_the_clause(indoc! {"
+    out = test_sink()
+    try:
+        try:
+            raise 0
+        except Int as inner:
+            out << 0
+        if True:
+            raise 0
+        out << 0
+    except Int as e:
+        for x in []:
+            out << e"}, "[`out<<(()): 0]")]
+#[case::loop_over_a_comprehension_filtered_on_the_exception(indoc! {"
+    out = test_sink()
+    try:
+        if True:
+            raise 5 + 1
+    except Int as e:
+        for x in [e for y in [] if e < y and e > 1]:
+            out << 0
+    out << 0"}, "[`out<<#1(()): 0]")]
+#[case::loop_over_a_mutable_read_before_a_try(indoc! {"
+    out = test_sink()
+    acc := 0
+    for x in [acc for y in [] if 5 == y]:
+        if False:
+            out << x
+    try:
+        out << 0
+        raise 0
+    except Int as e:
+        pass
+    acc := 0"}, "[`out<<#1(()): 0]")]
+#[case::elif_declares_in_a_clause(indoc! {"
+    def emit(o: Feed(Int), n: Int):
+        o << 0
+    out = test_sink()
+    acc := 0
+    try:
+        raise 0
+    except Int as e:
+        if True:
+            v = 0
+        elif True:
+            acc := 0
+    for x in []:
+        for y in []:
+            emit(&out, y + 1)
+        if True:
+            w = 0
+        else:
+            acc := 0"}, "[]")]
+#[case::calls_whose_try_holds_a_loop(indoc! {"
+    def bump(c: Mut(Int), n: Int):
+        for x in []:
+            try:
+                raise 0
+            except Int as e:
+                c += 0
+        try:
+            if True:
+                raise 0
+        except Int as e2:
+            for y in []:
+                c += 0
+        c += 0
+    out = test_sink()
+    acc := 0
+    for z in []:
+        if True:
+            v = 0
+        else:
+            bump(&acc, 5 // 2)
+            bump(&acc, 8)
+    out << 0"}, "[(): 0]")]
+#[case::call_in_a_nested_clause(indoc! {"
+    def emit(o: Feed(Int), n: Int):
+        o << 0
+    out = test_sink()
+    try:
+        if True:
+            raise 0
+        for x in []:
+            raise 0
+    except Int as e:
+        v = 0
+        try:
+            if e > v:
+                raise 0
+        except Int as e2:
+            emit(&out, e + 0)
+    out << 0"}, "[`out<<(()): 0]")]
+fn statements_beside_a_raise(#[case] code: &str, #[case] expected: &str) {
+    check_sink(code, expected);
 }
 
 // ---------------------------------------------------------------------------

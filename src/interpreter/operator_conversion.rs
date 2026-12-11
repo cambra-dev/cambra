@@ -45,13 +45,13 @@ use crate::{
         operator_graph::{record_kept_operators, record_sink},
         scalar_expr,
         tile_operators::{
-            Aggregate, CheckedLookup, Constant, Converse, ExtractAggregate, ExtractFinal, FanOut,
-            Filter, FlattenTupleDomain, IterateExtent, Lookup, MakeRecord, MapAggregate, MapDomain,
-            MapExtractAggregate, MapResult, MapResultToConst, MapResultToConstMode,
-            MapResultWithSource, MaterializeValue, Memo, PermuteRecordDomain, Product,
-            ReadingSource, Readings, Restrict, SelectField, SlotReader, TileOperator, Tiling,
-            Uncurry, UnionOperator, VariantIs, VariantProject, VariantWrap, Version, zip_arms_at,
-            zip_arms_named_at,
+            Aggregate, CheckedLookup, Constant, Converse, DropUnitLevel, ExtractAggregate,
+            ExtractFinal, FanOut, Filter, FlattenTupleDomain, IterateExtent, Lookup, MakeRecord,
+            MapAggregate, MapDomain, MapExtractAggregate, MapResult, MapResultToConst,
+            MapResultToConstMode, MapResultWithSource, MaterializeValue, Memo, PermuteRecordDomain,
+            Product, ReadingSource, Readings, Restrict, SelectField, SlotReader, TileOperator,
+            Tiling, Uncurry, UnionOperator, VariantIs, VariantProject, VariantWrap, Version,
+            zip_arms_at, zip_arms_named_at,
         },
         tuple_field,
         uint_of_row,
@@ -2645,6 +2645,17 @@ fn convert_impl_inner(
             Ok(op)
         }
 
+        // drop_unit_level takes out a collection's level keyed by `()`, leaving the collection
+        // its one entry holds. With an input it is read at the input's keys, as `uncurry` is.
+        TypedExprNode::Apply { argument, function }
+            if input.is_none()
+                && let Some(Builtin::DropUnitLevel) = as_builtin(function) =>
+        {
+            Ok(Arc::new(DropUnitLevel::new(convert_impl(
+                argument, None, ctx,
+            )?)))
+        }
+
         // iterate(p): the chain-head iteration-source marker emitted by
         // planning at every iteration site.
         //
@@ -3428,6 +3439,9 @@ fn convert_impl_inner(
                     }
                     Ok(op)
                 }
+                // Composed, `drop_unit_level` takes out the level keyed by `()` in each row's
+                // collection, beneath the levels that stand above it.
+                Builtin::DropUnitLevel => Ok(Arc::new(DropUnitLevel::new_at(input, ctx.level()))),
                 // `apply` over `(key, collection)` rows reads each key in its row's collection.
                 // A collection is a data function, so applying one at a key its type keeps in
                 // the domain is the total lookup. A compute function has no compiled form as a

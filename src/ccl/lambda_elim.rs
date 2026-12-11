@@ -1095,7 +1095,10 @@ fn build_value_case_cform(
         let refined_dom = refine_with(driver_dom.clone(), &gate_fn);
         arm_domains.push(refined_dom.clone());
         if i == last {
-            default_body = Some(body.duplicate());
+            // A second place for every binder the body holds, so the copy binds its own.
+            let mut copy = body.duplicate();
+            crate::ccl::scope::freshen_bound_names(&mut copy, crate::ccl::Ids::Fresh);
+            default_body = Some(copy);
         }
         // const(eᵢ) : {UIntRange(1) | π̂ᵢ} ⤇ V — lift the value over the gated driver.
         let arm = apply_primitive(
@@ -1707,6 +1710,40 @@ fn refined_lambda(value: Expr, target: &Type, ty: Type) -> Expr {
     .with_ty(ty)
 }
 
+/// Whether `e` reads a payload, `𝑠 ▷ variant_project(𝑡)`, outside every lambda in it, where `𝑠`
+/// is a sum with an arm besides `𝑡` or with no arm `𝑡`.
+///
+/// A payload has a value only where `𝑠` carries `𝑡`: a `match` arm binds it, and the arm's
+/// positions are those where its tag test holds. A sum whose one arm is `𝑡` carries it everywhere,
+/// and so does a nominal value, whose type is its own and not a sum. Lifted out of a lambda as a
+/// constant, any other payload would be computed once, where nothing establishes the tag, and a
+/// payload of an arm that does not hold has no value to compute. Kept a stage over the lambda's
+/// positions, `(λ 𝑥 → 𝑠) ≫ variant_project(𝑡)`, it has a value at each position where the tag holds
+/// and none elsewhere. A lambda in `e` is eliminated on its own, so a payload under one is that
+/// lambda's, except under a lambda `e` applies in place.
+fn projects_a_payload(e: &Expr) -> bool {
+    match &e.node {
+        TypedExprNode::Lambda { .. } => false,
+        TypedExprNode::Apply { function, argument } => {
+            let partial = match &function.node {
+                TypedExprNode::Builtin(Builtin::VariantProject(tag)) => matches!(
+                    argument.ty.peel_refinements(),
+                    Type::Variant(arms, _) if !matches!(arms.as_slice(), [(only, _)] if only == tag)
+                ),
+                _ => false,
+            };
+            partial
+                || projects_a_payload(argument)
+                || match &function.node {
+                    // A lambda applied here runs here: `𝑎 ▷ (λ 𝑥 → 𝑏)` is `let 𝑥 = 𝑎 in 𝑏`.
+                    TypedExprNode::Lambda { body, .. } => projects_a_payload(body),
+                    _ => projects_a_payload(function),
+                }
+        }
+        _ => e.any_child(projects_a_payload),
+    }
+}
+
 fn elim_lambda_impl(
     ctx: &mut ElimContext,
     param: &Name,
@@ -1751,7 +1788,11 @@ fn elim_lambda_impl(
     // reference param should also be treated as a constant. A reading under a loop's `λ 𝑟` names
     // `𝑟` in its position operand (`src/ccl/observe_world.rs`), so it is never constant in a
     // loop's position.
-    if !is_free(param, &body) {
+    //
+    // A payload, `𝑠 ▷ variant_project(𝑡)`, is not constant: it has a value only at the
+    // positions where `𝑠` carries `𝑡`, so it stays a stage over the positions
+    // ([`projects_a_payload`]).
+    if !is_free(param, &body) && !projects_a_payload(&body) {
         // const: T → (A → T) where T = body.ty and result_ty = A → T
         let const_fn_ty = Type::compute_fun_or_hole(&body.ty, &result_ty);
         let const_var = Expr::builtin(Builtin::Const).with_ty(const_fn_ty);
@@ -1791,6 +1832,7 @@ fn elim_lambda_impl(
     if !body_is_cast_lambda
         && !in_value
         && in_body_type
+        && !projects_a_payload(&body)
         && !reads_in_collection_domain(param, &body.ty)
         && !builds_domain_reading(param, &body)
     {
@@ -3356,6 +3398,24 @@ fn elim_lambdas_impl(ctx: &mut ElimContext, expr: Expr) -> Result<Expr, LambdaEl
         // A binding whose body type does not name the binder keeps the recorded
         // type verbatim, so elimination changes a node's type only where the
         // term it holds changed.
+        // A compute lambda applied outside every lambda, `𝑎 ▷ (λ 𝑥 → 𝑏)`, is `let 𝑥 = 𝑎 in 𝑏`:
+        // `𝑎` has one value here, and the `let` binds it for `𝑏`, as a binding outside every
+        // lambda is bound. Eliminated as an application instead, a function returning a
+        // collection would become `𝑎 ▷ curry(…)`, which pairs the rows of a collection and has
+        // none to pair. Under a lambda the redex stays one, and `𝑎`'s stage composes with the
+        // function. A data lambda is a collection, and applying it is a lookup.
+        TypedExprNode::Apply { argument, function }
+            if matches!(&function.node, TypedExprNode::Lambda { .. })
+                && matches!(function.ty.fun_kind(), Some(FunKind::Compute)) =>
+        {
+            let TypedExprNode::Lambda { params, body } = function.node else {
+                unreachable!("the guard matched a lambda")
+            };
+            let mut bound = Expr::let_in(crate::ccl::into_one_param(params), *argument, *body);
+            bound.ty = ty;
+            bound.user_annotation = user_annotation;
+            return elim_lambdas(ctx, bound);
+        }
         TypedExprNode::Let {
             binding,
             bound_expr,
