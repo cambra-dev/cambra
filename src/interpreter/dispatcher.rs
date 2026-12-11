@@ -424,6 +424,8 @@ pub struct Dispatcher {
     infos: Vec<PipelineInfo>,
     /// What each pipeline has done, which the workers change.
     states: Vec<PipelineState>,
+    /// A release sends an input here for the coordinator to admit between drained boundaries.
+    deferred: Option<std::sync::mpsc::Sender<Arrival>>,
     /// How many pipelines have not finished. The finish that brings it to zero ends the run.
     unfinished: AtomicUsize,
     /// The run's shutdown state, shared by claimants and publishers.
@@ -558,6 +560,7 @@ impl Dispatcher {
             unfinished: AtomicUsize::new(infos.len()),
             infos,
             states,
+            deferred: None,
 
             run_state: AtomicU8::new(RunState::Running as u8),
             failure: Mutex::new(None),
@@ -614,6 +617,13 @@ impl Dispatcher {
         drained
             .into_iter()
             .all(|(p, reserved)| self.states[p].queue.reserved.load(Ordering::SeqCst) == reserved)
+    }
+
+    /// The coordinator receives deferred inputs here for the lifetime of this run.
+    fn receive_deferred(&mut self) -> std::sync::mpsc::Receiver<Arrival> {
+        let (send, receive) = std::sync::mpsc::channel();
+        self.deferred = Some(send);
+        receive
     }
 
     /// Queue `guard`, a guard of the input of `reader`'s breaker, as a package of `reader`: at the
@@ -1619,6 +1629,23 @@ pub struct Pushes<'d> {
     unspelled: bool,
 }
 
+/// One input to reconsider after a release. Only the coordinator admits it to the work queue,
+/// so a worker cannot claim it while a drained observer inspects the graph.
+pub(crate) struct DeferredPackage {
+    sender: std::sync::mpsc::Sender<Arrival>,
+    arrival: Arrival,
+    wake: std::task::Waker,
+}
+
+impl DeferredPackage {
+    /// Notify the coordinator if this run is still receiving deferred inputs.
+    pub(crate) fn queue(self) {
+        if self.sender.send(self.arrival).is_ok() {
+            self.wake.wake();
+        }
+    }
+}
+
 /// One push a [`Pushes`] holds until it lands.
 enum Push {
     /// A region of the breaker's keys, which climbs the breaker's consumer.
@@ -1629,6 +1656,17 @@ enum Push {
 }
 
 impl Pushes<'_> {
+    /// Prepare a package for this pipeline's input. The breaker queues it when the input can run.
+    pub(crate) fn defer(&self, guard: TileGuard) -> DeferredPackage {
+        DeferredPackage {
+            sender: self.dispatcher.deferred.as_ref().expect(
+                "the coordinator receives deferred inputs before a worker can consume a package",
+            ).clone(),
+            arrival: Arrival { pipeline: PipelineId(self.pipeline), guard },
+            wake: self.dispatcher.claimant_waker(),
+        }
+    }
+
     /// Complete a breaker package. A follower can observe the body's last acknowledgement,
     /// so all pending output must land and a previous release decision must expire first.
     fn acknowledge(self, package: WorkPackage) {
@@ -1807,7 +1845,7 @@ enum Target<'d> {
     Route { routes: Vec<Route> },
 }
 
-/// A region that reached an [`Entry`] during planning or startup.
+/// An input region and the pipeline that will consume it.
 pub(crate) struct Arrival {
     /// The pipeline whose entry it reached.
     pub(crate) pipeline: PipelineId,
@@ -2824,6 +2862,50 @@ mod tests {
             let (package, ()) = queue.claim(0, false, || Some(())).expect("disjoint field");
             assert_eq!(package.guard, guard);
         }
+    }
+
+    #[test]
+    fn a_deferred_input_wakes_the_sleeping_coordinator_before_admission() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        use std::time::{Duration, Instant};
+
+        let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
+        let received = dispatcher.receive_deferred();
+        let pipeline = PipelineId(0);
+        let guard = keys_between(1, 1);
+        let package = dispatcher.pushes(pipeline).defer(guard.clone());
+        let generation = Generation(dispatcher.changes());
+        let (resumed, wake) = std::sync::mpsc::channel();
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                dispatcher.wait(generation);
+                resumed.send(()).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while dispatcher.waiting() == 0 && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            let asleep = dispatcher.waiting() > 0;
+            package.queue();
+            let woke = wake.recv_timeout(Duration::from_secs(5)).is_ok();
+            if !woke {
+                dispatcher.stop_claims();
+            }
+            assert!(
+                asleep && woke,
+                "a deferred input wakes the sleeping coordinator"
+            );
+        });
+        let arrival = received
+            .try_recv()
+            .expect("the release sends the pending input");
+        assert_eq!((arrival.pipeline, arrival.guard), (pipeline, guard));
+        assert_eq!(
+            dispatcher.outstanding(pipeline),
+            0,
+            "only the coordinator admits the input"
+        );
     }
 
     /// The acknowledgement that frees a package waiting on an overlapping one wakes a claimant

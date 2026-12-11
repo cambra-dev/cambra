@@ -329,7 +329,10 @@ store can validate that writer's proposals directly.
 The driver holds one source item and emits a row containing the item and its snapshot. The
 proposal records the snapshot and the versions read by the body. The store serializes validation
 and allocates a commit tick on success. Releasing the proposal acknowledges the attempt to the
-driver. It can then release the source item and take the next one.
+driver, which releases the source item. A body reader can still hold an attempt row for that item.
+The driver takes the next delivered item once the attempt window is empty. If the next item has
+already arrived, the release of the last row sends its input guard to the coordinator. The
+coordinator queues that guard when it resumes dispatching.
 
 A rejection leaves the item held. After publishing its snapshot the store delivers a retry to
 that writer's driver. This delivery is independent of commit-clock progress. A commit by a peer

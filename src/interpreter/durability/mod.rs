@@ -1005,6 +1005,129 @@ mod tests {
     use crate::interpreter::tile_operators::{InputId, MemoProducer, share_breaker};
     use crate::interpreter::{FunctionGuard, Predicate, TileGuard, Value};
 
+    /// A gated lookup holds the first attempt past its commit. Its later release admits the
+    /// second item while the source stays open and makes no further delivery.
+    #[rstest::rstest]
+    #[case(1)]
+    #[case(4)]
+    fn releasing_the_last_attempt_wakes_the_driver_for_an_already_delivered_item(
+        #[case] workers: usize,
+    ) {
+        use crate::ccl::{
+            Type,
+            context::{GlobalContext, compile_program},
+            load::LoadedProgram,
+        };
+        use crate::interpreter::dispatcher::{Ended, RunObserver, Targets};
+        use crate::interpreter::{BaseType, Extent, TestDataSource, TestSink};
+        use std::ops::ControlFlow;
+
+        struct OnDrain<F>(F);
+        impl<F: FnMut() -> ControlFlow<()>> RunObserver for OnDrain<F> {
+            fn drained(&mut self, _: bool) -> ControlFlow<()> {
+                (self.0)()
+            }
+        }
+
+        let mut ctx = GlobalContext::default();
+        let lookup = TestDataSource::new(
+            "lookup",
+            Type::Base(BaseType::Int),
+            Extent::Base(BaseType::Int),
+        );
+        let feed = TestDataSource::new(
+            "source1",
+            Type::DataSource("lookup".into()),
+            Extent::DataSourceDomain(lookup.runtime()),
+        );
+        lookup.write().unwrap().add_data(&[
+            (Value::UInt(0), Value::Int(7)),
+            (Value::UInt(1), Value::Int(8)),
+        ]);
+        lookup.write().unwrap().set_yield_predicate(Predicate::True);
+        feed.write().unwrap().add_data(&[
+            (Value::UInt(0), Value::UInt(0)),
+            (Value::UInt(1), Value::UInt(1)),
+        ]);
+        feed.write()
+            .unwrap()
+            .set_yield_predicate(Predicate::at_or_below(Value::UInt(1)));
+        ctx.register_source(lookup);
+        ctx.register_source(feed);
+        let source = indoc::indoc! {"
+            pool: Cell(Int) := 0
+            for x in source1():
+                with begin():
+                    y = lookup()(x)
+                    pool := y + y
+            await_final(pool)
+        "};
+        let mut program =
+            compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+        let root = Arc::new(RwLock::new(program.main_mut().unwrap().producer.take()));
+        let mut targets = Targets::default();
+        targets.add_main(&program, root.clone(), Arc::new(TestSink::default()));
+        let roots = [root];
+        let committer = Arc::new(CheckpointCommitter::in_memory());
+        let run = DurableRun::start(committer.clone(), 1, &roots).unwrap();
+        let mut paused = run.forwarder.graph.lock().unwrap().take();
+        let driver = || {
+            let mut observed = None;
+            assert!(
+                super::walk_roots(&roots, &mut |breaker| {
+                    if breaker.name().starts_with("TransactDriver") {
+                        observed = Some((
+                            breaker.state_info().values,
+                            breaker.input_released(InputId::ONLY).whole_keys(),
+                        ));
+                    }
+                }),
+                "the drained graph is available"
+            );
+            observed.expect("the transaction has a driver")
+        };
+        let mut resumed = false;
+        let mut observer = OnDrain(|| {
+            let (held, released) = driver();
+            if let Some(graph) = paused.take() {
+                assert!(
+                    held > 0
+                        && released.contains(&Value::UInt(0))
+                        && !released.contains(&Value::UInt(1)),
+                    "the first item committed while its attempt row was still held"
+                );
+                committer.flush();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        *run.forwarder.graph.lock().unwrap() = Some(graph);
+                        for _ in 0..=run.gates().len() {
+                            run.pass_over(&roots);
+                            committer.flush();
+                        }
+                        run.stop_passes();
+                    });
+                });
+                let (held, released) = driver();
+                assert!(
+                    held == 0 && !released.contains(&Value::UInt(1)),
+                    "the release empties the window while the drained observer still holds the graph"
+                );
+                return ControlFlow::Continue(());
+            }
+            assert!(
+                released.contains(&Value::UInt(1)),
+                "the release alone wakes the pending second item"
+            );
+            resumed = true;
+            ControlFlow::Break(())
+        });
+        assert!(matches!(
+            targets.run_with_workers(1, workers, &mut observer).unwrap(),
+            Ended::Paused(_)
+        ));
+        assert!(resumed, "the same dispatcher processes both items");
+    }
+
     /// A root reading a memo that has consumed two rows of three ints.
     fn memo_root() -> ProducerSlot {
         let (tile, tiling) = two_levels_of_ints();

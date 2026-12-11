@@ -6766,6 +6766,7 @@ impl TileOperator for TransactDriver {
             retry_consumer,
             read_keys: self.read_keys.clone(),
             state: std::sync::Mutex::new(TransactionDriverState {
+                after_release: None,
                 retry,
                 rendered: self.tiling().empty_tile(),
                 store_producer: inputs.store_producer,
@@ -6808,6 +6809,9 @@ struct TransactDriverProducer {
     state: std::sync::Mutex<TransactionDriverState>,
 }
 struct TransactionDriverState {
+    /// The input guard to send to this run’s coordinator when the last held attempt row leaves.
+    /// A new run polls the driver at startup and prepares its own guard.
+    after_release: Option<crate::interpreter::dispatcher::DeferredPackage>,
     retry: crate::interpreter::tile_operators::Arrivals,
     rendered: Tile,
     store_producer: Box<dyn TileProducer>,
@@ -6901,7 +6905,13 @@ impl TransactDriverProducer {
 }
 
 impl TransactDriverProducer {
-    fn advance(&self, state: &mut TransactionDriverState) -> Tile {
+    fn advance(&self, pushes: Option<&crate::interpreter::dispatcher::Pushes<'_>>) {
+        let mut locked = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = &mut *locked;
+        state.after_release = None;
         state.restored_unemitted = false;
         // Read the source after a notification or consuming delivery. Between those arrivals
         // and the drive's own releases its tile does not grow, so the last decode still answers.
@@ -6997,7 +7007,18 @@ impl TransactDriverProducer {
             {
                 Some((row.item_position.clone(), &row.item))
             }
-            Some(_) => None,
+            Some((_, row)) => {
+                if state.source_released.contains(row.item_position.value())
+                    && let Some((path, _)) = state.source.items.first_key_value()
+                    && let Some(pushes) = pushes
+                {
+                    let guard = TileGuard::Function(FunctionGuard::Domain(Predicate::point(
+                        path[0].clone(),
+                    )));
+                    state.after_release = Some(pushes.defer(guard));
+                }
+                None
+            }
             None => state
                 .source
                 .items
@@ -7070,7 +7091,7 @@ impl TransactDriverProducer {
         let mut tile = state.window.render(done, &[], &Predicate::False);
         tile.remove_guarded(self.reclaimed_guard().clone());
         tile.compact();
-        tile
+        state.rendered = tile;
     }
 }
 
@@ -7109,13 +7130,17 @@ impl Breaker for TransactDriverProducer {
     }
 
     fn consume_impl(&self, _: InputId, _: TileGuard) {
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
+        self.advance(None);
+    }
 
-        state.rendered = self.advance(state);
+    fn consume_for_dispatch(
+        &self,
+        _: InputId,
+        _: TileGuard,
+        pushes: &mut crate::interpreter::dispatcher::Pushes<'_>,
+    ) {
+        self.advance(Some(pushes));
+        pushes.push_final(self);
     }
 }
 
@@ -7177,6 +7202,7 @@ impl Checkpointed for TransactDriverProducer {
         state.window.resume(saved.window);
         state.latest_emit = saved.latest_emit;
         state.source_released = saved.source_released;
+        state.after_release = None;
         state.restored_unemitted = true;
     }
 }
@@ -7374,6 +7400,11 @@ impl TileProducer for TransactDriverProducer {
         // release names of a row's values is withheld from the output (`get_impl`).
         let pred = &obsolete_guard.whole_keys();
         state.window.acknowledge(pred);
+        if state.window.newest().is_none()
+            && let Some(package) = state.after_release.take()
+        {
+            package.queue();
+        }
         self.debug_assert_window_invariants(state);
     }
 }
