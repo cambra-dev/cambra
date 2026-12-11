@@ -267,7 +267,7 @@ fn writes_a_root_cell(e: &Expr) -> bool {
 /// Whether evaluating `e` causes an effect `target` picks out on a variable `e` does not bind
 /// itself ([`Expr::capabilities`]). A write to a mutable variable `e` declares, or a feed to a
 /// feed it binds, is `e`'s own and reaches nothing past it.
-fn causes_past(
+pub(crate) fn causes_past(
     e: &Expr,
     target: impl Fn(&crate::ccl::capabilities::Effect) -> Option<&Name>,
 ) -> bool {
@@ -280,14 +280,7 @@ fn causes_past(
     if targets.is_empty() {
         return false;
     }
-    fn bound(e: &Expr, names: &mut HashSet<Name>) {
-        e.walk_binders(|b| {
-            names.insert(b.name.clone());
-        });
-        e.walk_children(|c| bound(c, names));
-    }
-    let mut own = HashSet::new();
-    bound(e, &mut own);
+    let own = e.all_binder_names();
     targets.iter().any(|x| !own.contains(x))
 }
 
