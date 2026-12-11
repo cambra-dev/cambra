@@ -38,7 +38,7 @@ use super::typing::{LetScheme, MethodCallsEnd, Typing};
 use super::{coalesce_for_error, map_constrain_err};
 use crate::ccl::Duplicate;
 use crate::ccl::infer::solver::traits::{
-    Assoc, InstanceTable, MethodCall, MethodRow, StdTrait, Trait, TraitObligation,
+    Assoc, InstanceTable, MethodCall, MethodRow, StdTrait, Trait, TraitInstance, TraitObligation,
 };
 use crate::ccl::mut_read::selections::Selecting;
 use crate::ccl::ty::{KindPin, TraitRequirement};
@@ -2124,28 +2124,16 @@ impl InferCtx {
         if self.settle(link) {
             return;
         }
-        {
-            for instance in link.obligation.candidates() {
-                if let Some((_, own)) = instance
-                    .effect_assocs
-                    .iter()
-                    .find(|(id, _)| *id == link.assoc)
-                {
-                    let effect = self.instance_effect(own);
-                    link.target
-                        .flows_from(&mut self.solver, &effect, Filter::default());
-                }
+        for instance in link.obligation.candidates() {
+            if let Some(effect) = self.link_instance_effect(link, &instance) {
+                link.target
+                    .flows_from(&mut self.solver, &effect, Filter::default());
             }
-            for assumption in link.obligation.assumptions() {
-                if let Some((_, member)) = assumption
-                    .effect_assoc
-                    .iter()
-                    .find(|(id, _)| *id == link.assoc)
-                    && let Some(var) = self.opened_clause_params.get(&member.param.id)
-                {
-                    link.target
-                        .flows_from(&mut self.solver, var, Filter::default());
-                }
+        }
+        for requirement in link.obligation.assumptions() {
+            if let Some(effect) = self.link_requirement_effect(link, &requirement) {
+                link.target
+                    .flows_from(&mut self.solver, &effect, Filter::default());
             }
         }
     }
@@ -2175,12 +2163,7 @@ impl InferCtx {
     /// effect type, or the one a requirement in scope gives it. Whether it is settled.
     fn settle(&mut self, link: &EffectLink) -> bool {
         if let Some(instance) = link.obligation.selected_instance() {
-            if let Some((_, own)) = instance
-                .effect_assocs
-                .iter()
-                .find(|(id, _)| *id == link.assoc)
-            {
-                let effect = self.instance_effect(own);
+            if let Some(effect) = self.link_instance_effect(link, &instance) {
                 link.target
                     .flows_from(&mut self.solver, &effect, Filter::default());
             }
@@ -2189,18 +2172,41 @@ impl InferCtx {
         if let [assumption] = link.obligation.assumptions().as_slice()
             && link.obligation.candidates().is_empty()
         {
-            if let Some((_, member)) = assumption
-                .effect_assoc
-                .iter()
-                .find(|(id, _)| *id == link.assoc)
-                && let Some(var) = self.opened_clause_params.get(&member.param.id)
-            {
+            if let Some(effect) = self.link_requirement_effect(link, assumption) {
                 link.target
-                    .flows_from(&mut self.solver, var, Filter::default());
+                    .flows_from(&mut self.solver, &effect, Filter::default());
             }
             return true;
         }
         false
+    }
+
+    /// The variable `instance`'s associated effect type for `link`'s member collects on, where
+    /// the instance defines that member.
+    fn link_instance_effect(
+        &mut self,
+        link: &EffectLink,
+        instance: &TraitInstance,
+    ) -> Option<Rc<CapabilityVar>> {
+        let (_, own) = instance
+            .effect_assocs
+            .iter()
+            .find(|(id, _)| *id == link.assoc)?;
+        Some(self.instance_effect(own))
+    }
+
+    /// The opened parameter `requirement` gives `link`'s member, where the requirement is in
+    /// scope.
+    fn link_requirement_effect(
+        &self,
+        link: &EffectLink,
+        requirement: &TraitRequirement,
+    ) -> Option<Rc<CapabilityVar>> {
+        let (_, member) = requirement
+            .effect_assoc
+            .iter()
+            .find(|(id, _)| *id == link.assoc)?;
+        self.opened_clause_params.get(&member.param.id).cloned()
     }
 
     /// Record on `var` the items `written` lists, and bound it by them where a clause is
