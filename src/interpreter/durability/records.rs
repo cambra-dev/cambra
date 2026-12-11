@@ -6,6 +6,19 @@ use std::collections::HashMap;
 
 use crate::interpreter::tile_operators::{KeyFilter, Part};
 
+/// Which file of the storage holds a record. A breaker's records are in the file of its group: the
+/// file of the store it sits beneath, named by the store's position in the durable run's walk of
+/// the graph, or its own where it is in no group (`crate::interpreter::durability::capture`). Each
+/// root's record is in a file of its own. A commit makes batches of one file durable, so a group's
+/// batch is durable whole, and no two groups or roots share a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum CheckpointFile {
+    /// The file of the group of the breaker at this position, which heads the group or is in none.
+    Group(usize),
+    /// The file of the root at this index among the run's roots.
+    Sink(usize),
+}
+
 /// What a checkpoint record is of: a breaker's identity, the guards it released, or a part of its
 /// state, by the breaker's position in the durable run's walk of the graph
 /// (`crate::interpreter::durability`), or a sink, by its root's index among the run's roots. A
@@ -26,6 +39,17 @@ pub(crate) enum CheckpointKey {
 }
 
 impl CheckpointKey {
+    /// The position of the breaker the record is of, `None` for a root's.
+    #[cfg(test)]
+    pub(crate) fn breaker(&self) -> Option<usize> {
+        match self {
+            Self::Identity(breaker) | Self::Released(breaker) | Self::Part { breaker, .. } => {
+                Some(*breaker)
+            }
+            Self::Sink(_) => None,
+        }
+    }
+
     /// The key of `breaker`'s unkeyed part.
     pub(crate) fn unkeyed(breaker: usize) -> Self {
         Self::Part {
