@@ -19,12 +19,14 @@ cargo clippy --release --all-targets -- -D warnings  # Lint (release) — CI run
 ./ci.sh --fix    # Authoritative gate: fmt + ALL THREE clippy passes + doc + formal + tests + the frontend, auto-formatting first. Run when asked; GitHub CI runs the same gates on every push.
 cargo test -q --no-fail-fast      # Run all tests
 cargo test <name>  # Run a specific test by name
+cargo it <name>    # Run the tests matching <name> in cambra's library test build (unit tests and tests/it/), with the executable they spawn
 ```
 
 `cargo test --lib` builds no `cambra` executable. The tests that run the command line spawn
 `target/<profile>/cambra` (`tests/it/cli.rs`), so under `--lib` they find the executable an
 earlier build of that profile left, and fail when there is none or when a source it compiles from
-changed since. Adding `--test cli` builds it.
+changed since. Adding `--test cli` builds it: `cargo it <name>` (`.cargo/config.toml`) is
+`cargo test -p cambra --lib --test cli <name>`.
 
 The local default is `./ci.sh fast` (or a bare `cargo test <name>`), including before pushing. Run the full `./ci.sh` when asked.
 

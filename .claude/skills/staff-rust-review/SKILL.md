@@ -107,10 +107,13 @@ A review runs no builds and no existing tests: GitHub CI runs every gate on each
 exception is a test the review writes for an `incorrect` finding (step 4), which the review runs
 to confirm that it fails against the change and passes against its parent.
 
-Run that test with `cargo test`, scoped to the one binary that holds it:
+Run that test scoped to the test build that holds it:
 
-- `cargo test -p <crate> --lib <name>` for a unit test, and in `cambra` for an integration test
-  under `tests/it/` too, which is part of the library's test build.
+- `cargo it <name>` in `cambra`, for a unit test or an integration test under `tests/it/`, which
+  is part of the library's test build. The alias (`.cargo/config.toml`) is `cargo test -p cambra
+  --lib --test cli`: `--test cli` builds the `cambra` executable that the suite's command-line
+  tests spawn, which `--lib` alone does not;
+- `cargo test -p <crate> --lib <name>` for a unit test in another crate.
 
 A bare `cargo test <name>` builds every test binary of every default member before it filters, and
 `./ci.sh fast` also runs the full suite and the frontend's checks.
