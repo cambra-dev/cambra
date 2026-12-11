@@ -2099,7 +2099,7 @@ fn a_set_of_key_dependent_elements(#[case] code: &str) {
     "",
     r"[[x + sum(g) for x in g] for g in groupby([1, 2, 3, 4, 5], \x -> x // 2)]",
     "[(): [[2], [1: 7, 2: 8], [3: 13, 4: 14]]]",
-    "id ▷ strength_over"
+    "(id, sum) ▷ strength_over"
 )]
 #[case::a_group_filter_is_the_only_read_of_the_outer_row(
     r#"rows = [(n=1, ok=True, s="a"), (n=2, ok=False, s="bb"), (n=3, ok=True, s="a"), (n=4, ok=True, s="ccc")]"#,
