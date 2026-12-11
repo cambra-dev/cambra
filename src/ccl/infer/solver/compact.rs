@@ -88,9 +88,8 @@ pub enum AtomKey {
     Family(ClosedAtom),
 }
 
-/// A type held whole as an [`AtomKey`]: a [`Type::WitnessProjection`] or a
-/// [`Type::FamilyApp`]. It holds no inference variable, so the solver has nothing to
-/// relate inside it, and it matches only a type equal to it up to binder names, which
+/// A type held whole as an [`AtomKey`]. It holds no inference variable, so the solver has nothing
+/// to relate inside it. It matches only a type equal to it up to binder names, which
 /// [`Type::without_pi_names`] strips (references are indices, so nothing else names a binder).
 ///
 /// A held term reading a definition a compaction holds ([`CompactLets`]) is the term with the
@@ -149,9 +148,11 @@ impl ClosedAtom {
                         state.write_u64(terms.term(&a.term));
                     }
                 }
-                other => unreachable!(
-                    "only a projection or a family application is a closed atom: {other}"
-                ),
+                Type::Txn(realm) => {
+                    2u8.hash(&mut state);
+                    realm.hash(&mut state);
+                }
+                other => unreachable!("unexpected closed atom: {other}"),
             }
             state.finish()
         };
@@ -5668,6 +5669,26 @@ mod expansions_probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transaction_domain_atoms_keep_their_realms() {
+        let default = Type::default_txn_for_tests();
+        let inventory = NominalDecl::declared(
+            "Inventory".into(),
+            Vec::new(),
+            chl_parser::ast::Span::new(chl_parser::FileId::ROOT, 0, 0),
+            false,
+        );
+        let named = Type::txn(Type::Nominal(inventory, Vec::new()));
+        let mut solver = Solver::new();
+        let [default_atom, named_atom] =
+            [&default, &named].map(|ty| AtomKey::from_type(&mut solver, ty).unwrap());
+        assert_ne!(default_atom, named_atom);
+        assert_eq!(default_atom.to_type(), default);
+        assert_eq!(named_atom.to_type(), named);
+        assert_eq!(AtomKey::from_type(&mut solver, &named), Some(named_atom));
+    }
+
     #[test]
     fn a_bound_naming_an_enclosing_binder_keeps_it_in_the_key() {
         fn rendered(order: &[&str], through_partner: bool) -> String {
