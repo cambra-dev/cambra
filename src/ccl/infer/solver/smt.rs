@@ -473,7 +473,10 @@ pub fn defined_as(solver: &mut Solver, ty: Type, definition: &TypedExpr) -> Type
         obligation: crate::ccl::expr::CallObligation::default(),
     })
     .with_ty(Type::Base(BaseType::Bool));
-    Type::refined_one(ty, Refinement::born(std::rc::Rc::new(predicate)))
+    Type::refined_one(
+        ty,
+        Refinement::born(crate::ccl::ty::HeldTerm::new(predicate)),
+    )
 }
 
 /// Whether `e` is built only from the node forms [`Encode::expr`] translates: integer and boolean
@@ -664,7 +667,7 @@ pub(crate) fn equal_to(term: &TypedExpr) -> Refinement {
         obligation: crate::ccl::expr::CallObligation::default(),
     })
     .with_ty(Type::Base(BaseType::Bool));
-    Refinement::born(std::rc::Rc::new(predicate))
+    Refinement::born(crate::ccl::ty::HeldTerm::new(predicate))
 }
 
 /// The type at `key` of a product or a nominal value, or `None` when `ty` carries no such
@@ -674,7 +677,7 @@ pub(crate) fn equal_to(term: &TypedExpr) -> Refinement {
 /// A constructor's payload is read at the declaration's own payload type, refinements
 /// included: what [`Encode::assume_along`] assumes of it, under the constructor's tag.
 fn field_type(solver: &mut Solver, ty: &Type, key: &Key) -> Option<Type> {
-    match (ty.peel_refinements(), key) {
+    match (ty.lets_distributed().peel_refinements(), key) {
         (Type::Record(fields), Key::Proj(ProjKey::Field(name))) => fields
             .iter()
             .find(|(field, _)| field == name)
@@ -690,7 +693,7 @@ fn field_type(solver: &mut Solver, ty: &Type, key: &Key) -> Option<Type> {
 
 /// The position of the constructor `ctor` of the nominal type `ty`.
 fn ctor_position(ty: &Type, ctor: &str) -> Option<usize> {
-    match ty.peel_refinements() {
+    match ty.lets_distributed().peel_refinements() {
         Type::Nominal(decl, _) => decl.ctor_index(ctor),
         _ => None,
     }
@@ -819,7 +822,7 @@ pub fn refuted(solver: &mut Solver, scope: &dyn ScopeEnv) -> Entailment {
 fn try_refuted(solver: &mut Solver, scope: &dyn ScopeEnv) -> Result<bool, SmtError> {
     let goal = TypedExpr::throwaway(TypedExprNode::Lit(Lit::Bool(false)))
         .with_ty(Type::Base(BaseType::Bool));
-    let goal = Refinement::born(std::rc::Rc::new(goal));
+    let goal = Refinement::born(crate::ccl::ty::HeldTerm::new(goal));
     let base = Type::Base(BaseType::Bool);
     with_smt(solver, |solver, smt| {
         check(
@@ -833,6 +836,49 @@ fn try_refuted(solver: &mut Solver, scope: &dyn ScopeEnv) -> Result<bool, SmtErr
             scope,
         )
     })
+}
+
+/// `inner` with the binders of the type `let`s a query's refinements read, each assumed equal to
+/// its definition ([`defined_as`]), as a transparent `let`'s binder is where a tree binds it.
+/// The refinements read a binder by name in place of the definition
+/// ([`super::constrain::Ambient`]).
+pub struct UnderLets<'a> {
+    inner: &'a dyn ScopeEnv,
+    lets: Vec<crate::ccl::ty::TypeLetExit>,
+}
+
+impl<'a> UnderLets<'a> {
+    /// `inner` under the `let`s of `sides`, whose binders are apart: one name, one definition.
+    pub(super) fn of(inner: &'a dyn ScopeEnv, sides: &[&super::constrain::Ambient]) -> Self {
+        let mut lets: Vec<crate::ccl::ty::TypeLetExit> = Vec::new();
+        for l in sides.iter().flat_map(|s| &s.lets) {
+            if !lets.iter().any(|(n, _)| *n == l.0) {
+                lets.push(l.clone());
+            }
+        }
+        UnderLets { inner, lets }
+    }
+}
+
+impl ScopeEnv for UnderLets<'_> {
+    fn binder_type(&self, solver: &mut Solver, name: &Name) -> Option<Type> {
+        match self.lets.iter().find(|(n, _)| n == name) {
+            // The definition's type read as a scope reads a binder's: a variable as what it
+            // resolves to so far ([`crate::ccl::infer::solve::value_type`]).
+            Some((_, definition)) => {
+                let ty = crate::ccl::infer::solve::value_type(solver, &definition.ty)
+                    .unwrap_or_else(|| definition.ty.clone());
+                Some(defined_as(solver, ty, definition))
+            }
+            None => self.inner.binder_type(solver, name),
+        }
+    }
+    fn facts(&self) -> Vec<TypedExpr> {
+        self.inner.facts()
+    }
+    fn is_skip_smt(&self) -> bool {
+        self.inner.is_skip_smt()
+    }
 }
 
 /// `inner` with `facts` added to the ones it holds.
@@ -1328,7 +1374,7 @@ impl<'a> Encode<'a> {
     /// otherwise translate must not fail because of what else is in scope.
     fn assume_refinements(&mut self, solver: &mut Solver, path: &Path, ty: &Type) {
         let enclosing = self.subject.replace(path.clone());
-        for r in ty.refinements() {
+        for r in &ty.standalone_refinements() {
             let e = self.claim(solver, &r.predicate);
             self.assumptions.push(e);
         }
@@ -1420,7 +1466,7 @@ impl<'a> Encode<'a> {
     /// Cambra type, which [`Sort::declare`] asserts: non-negativity for `UInt`,
     /// non-negativity and the upper bound for `UIntRange`.
     fn sort(&self, ty: &Type) -> Option<Sort> {
-        match ty.peel_refinements() {
+        match ty.lets_distributed().peel_refinements() {
             Type::Base(BaseType::Int) => Some(Sort::Int),
             Type::Base(BaseType::UInt) => Some(Sort::UInt),
             Type::UIntRange(n) => Some(Sort::UIntRange(*n)),
@@ -1597,7 +1643,7 @@ impl<'a> Encode<'a> {
         r: &Path,
         ty: &Type,
     ) -> Result<SExpr, String> {
-        let components: Vec<(Key, Type)> = match ty.peel_refinements() {
+        let components: Vec<(Key, Type)> = match ty.lets_distributed().peel_refinements() {
             Type::Record(fields) => fields
                 .iter()
                 .map(|(name, ty)| (Key::Proj(ProjKey::Field(name.clone())), ty.clone()))
@@ -1929,7 +1975,6 @@ fn is_int_literal(e: &TypedExpr) -> bool {
 mod tests {
     use super::*;
     use crate::ccl::{ArithmeticKind, BinOpKind, CompareKind, TypedExpr};
-    use std::rc::Rc;
 
     fn int() -> Type {
         Type::Base(BaseType::Int)
@@ -1937,7 +1982,7 @@ mod tests {
 
     /// `__elem <op> rhs` as a refinement over `Int`.
     fn elem_cmp(op: CompareKind, rhs: TypedExpr) -> Refinement {
-        Refinement::born(Rc::new(
+        Refinement::born(crate::ccl::ty::HeldTerm::new(
             TypedExpr::binop(
                 TypedExpr::var(Name::elem()).with_ty(int()),
                 BinOpKind::Compare(op),
@@ -1964,7 +2009,7 @@ mod tests {
         let boolean = || Type::Base(BaseType::Bool);
         let flag = |name: &str| TypedExpr::var(Name::raw(name)).with_ty(boolean());
         let equal_to = |base: Type, operation: TypedExpr| {
-            Refinement::born(Rc::new(
+            Refinement::born(crate::ccl::ty::HeldTerm::new(
                 TypedExpr::binop(
                     TypedExpr::var(Name::elem()).with_ty(base.clone()),
                     BinOpKind::Compare(CompareKind::Equals),
@@ -2144,7 +2189,7 @@ mod tests {
 
     /// `__elem ⊙ x`, both at the unsolved variable `var`.
     fn unsolved_cmp(var: &Type, op: CompareKind) -> Refinement {
-        Refinement::born(Rc::new(
+        Refinement::born(crate::ccl::ty::HeldTerm::new(
             TypedExpr::binop(
                 TypedExpr::var(Name::elem()).with_ty(var.clone()),
                 BinOpKind::Compare(op),
@@ -2179,7 +2224,7 @@ mod tests {
             matches!(&err, SmtError::Encoding { .. }),
             "expected an encoding error, got: {err:?}"
         );
-        let integer = [Refinement::born(Rc::new(
+        let integer = [Refinement::born(crate::ccl::ty::HeldTerm::new(
             TypedExpr::binop(
                 TypedExpr::var(Name::elem()).with_ty(var.clone()),
                 BinOpKind::Compare(CompareKind::Equals),
@@ -2323,7 +2368,7 @@ mod tests {
     fn a_body_that_is_not_a_proposition_is_not_encoded() {
         let solver = &mut Solver::new();
         let string = Type::Base(BaseType::String);
-        let subject = Refinement::born(Rc::new(
+        let subject = Refinement::born(crate::ccl::ty::HeldTerm::new(
             TypedExpr::var(Name::elem()).with_ty(string.clone()),
         ));
         let err = try_sub(solver, &string, &[], &[subject], &NoScope).unwrap_err();
@@ -2338,7 +2383,7 @@ mod tests {
     #[test]
     fn an_operand_of_another_sort_is_not_encoded() {
         let solver = &mut Solver::new();
-        let not_zero = Refinement::born(Rc::new(
+        let not_zero = Refinement::born(crate::ccl::ty::HeldTerm::new(
             TypedExpr::new(TypedExprNode::UnaryOp(
                 UnaryOpKind::Not,
                 Box::new(lit(0)),
@@ -2488,7 +2533,7 @@ mod tests {
     fn a_product_subject_is_read_through_its_fields() {
         let solver = &mut Solver::new();
         let base = Type::Record(vec![("x".into(), singleton(1)), ("y".into(), singleton(0))]);
-        let refutes = [Refinement::born(Rc::new(
+        let refutes = [Refinement::born(crate::ccl::ty::HeldTerm::new(
             TypedExpr::binop(
                 subject_field("y"),
                 BinOpKind::Compare(CompareKind::NotEquals),
@@ -2496,7 +2541,7 @@ mod tests {
             )
             .with_ty(Type::Base(BaseType::Bool)),
         ))];
-        let holds = [Refinement::born(Rc::new(
+        let holds = [Refinement::born(crate::ccl::ty::HeldTerm::new(
             TypedExpr::binop(
                 subject_field("y"),
                 BinOpKind::Compare(CompareKind::Equals),
@@ -2516,7 +2561,7 @@ mod tests {
         let solver = &mut Solver::new();
         let refined_rec = Type::refined(
             Type::Record(vec![("b".into(), int())]),
-            Refinement::born(Rc::new(
+            Refinement::born(crate::ccl::ty::HeldTerm::new(
                 TypedExpr::binop(
                     subject_field("b"),
                     BinOpKind::Compare(CompareKind::Equals),
@@ -2593,7 +2638,7 @@ mod tests {
         .with_ty(int());
         let unencodable = Type::refined(
             int(),
-            Refinement::born(Rc::new(
+            Refinement::born(crate::ccl::ty::HeldTerm::new(
                 TypedExpr::binop(quotient, BinOpKind::Compare(CompareKind::Equals), lit(1))
                     .with_ty(Type::Base(BaseType::Bool)),
             ))

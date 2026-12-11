@@ -3,10 +3,9 @@
 
 use cambra::ccl::infer::solver::traits::unify_all;
 use cambra::ccl::{
-    BaseType, BinOpKind, CompareKind, Lit, Name, Refinement, RefinementSet, Type, TypeParam,
-    TypedExpr, application_elem_types,
+    BaseType, BinOpKind, CompareKind, HeldTerm, Lit, Name, Refinement, RefinementSet, Type,
+    TypeParam, TypedExpr, application_elem_types,
 };
-use std::rc::Rc;
 
 /// A predicate that reads a narrowed value applies after that narrowing when the narrowed
 /// type sits inside another type, and when the predicates' content alone would order them
@@ -15,7 +14,7 @@ use std::rc::Rc;
 fn a_narrowing_read_inside_a_component_type_orders_the_predicate_after_it() {
     let base = Type::Base(BaseType::Int);
     let compare = |elem: TypedExpr, n: i64| {
-        Refinement::born(Rc::new(TypedExpr::binop(
+        Refinement::born(HeldTerm::new(TypedExpr::binop(
             elem,
             BinOpKind::Compare(CompareKind::Equals),
             TypedExpr::lit(Lit::Int(n)),

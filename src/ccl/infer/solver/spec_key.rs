@@ -17,11 +17,11 @@ use std::rc::Rc;
 
 use crate::ccl::nominal::Variance;
 use crate::ccl::subst::{RefinementScope, Subst};
-use crate::ccl::{FieldKey, HistoryKind, InferVarId, Type};
+use crate::ccl::{FieldKey, HistoryKind, InferVarId, Refinement, Type};
 
 use super::compact::{AtomKey, COMPONENT_ROUNDS, ConsultedNames, stands_for_a_variable};
 use super::component_walk::{ComponentWalk, Exit};
-use crate::ccl::ty::{KindPin, RefinementSet};
+use crate::ccl::ty::KindPin;
 
 type FunctionHead = (KindPin, Option<usize>);
 
@@ -64,10 +64,10 @@ struct KeyView {
     /// that recorded nothing would merge a position that is a binder with one that is an
     /// ordinary domain.
     witness: bool,
-    /// Refinements at this position, deduplicated by [`crate::ccl::Refinement`]'s
-    /// type-blind structural equality. Order is insertion order, so equality
-    /// compares these as a set.
-    refinements: RefinementSet,
+    /// Refinements at this position, deduplicated by [`Refinement`]'s
+    /// type-blind structural equality under the type `let`s each reads ([`KeyRefinement`]).
+    /// Order is insertion order, so equality compares these as a set.
+    refinements: Vec<KeyRefinement>,
     /// What a function at this position requires and causes, resolved: a clone has one set of
     /// capabilities at each node, so uses whose functions do different things share none
     /// (`src/ccl/design/type-inference.md`, "Capabilities on every expression"). Compared as a set.
@@ -124,6 +124,26 @@ struct KeyView {
     nominal: crate::ccl::nominal::DeclMap<Vec<KeyView>>,
 }
 
+/// A refinement a key states, and the type `let`s it reads, outermost first
+/// ([`Subst::force_refinement_holding`]). Two are one where they are equal with each read of a
+/// binder taken as its definition ([`crate::ccl::ty::refinement_eq_under_lets`]).
+#[derive(Debug, Clone)]
+struct KeyRefinement {
+    refinement: Refinement,
+    lets: Vec<crate::ccl::ty::TypeLetExit>,
+}
+
+impl PartialEq for KeyRefinement {
+    fn eq(&self, other: &Self) -> bool {
+        crate::ccl::ty::refinement_eq_under_lets(
+            &self.refinement,
+            &self.lets,
+            &other.refinement,
+            &other.lets,
+        )
+    }
+}
+
 /// Structural equality, with `refinements` compared as a set.
 ///
 /// Refinements accumulate in first-insertion order, which depends on the order the
@@ -133,6 +153,9 @@ struct KeyView {
 /// insertion, so equal lengths plus containment is set equality.
 impl PartialEq for KeyView {
     fn eq(&self, other: &Self) -> bool {
+        fn same_refinements(a: &[KeyRefinement], b: &[KeyRefinement]) -> bool {
+            a.len() == b.len() && a.iter().all(|w| b.contains(w))
+        }
         fn same_kinds(a: &[crate::ccl::ty::TypeKind], b: &[crate::ccl::ty::TypeKind]) -> bool {
             a.len() == b.len() && a.iter().all(|k| b.contains(k))
         }
@@ -145,7 +168,7 @@ impl PartialEq for KeyView {
         self.atoms == other.atoms
             && self.witness == other.witness
             && same_kinds(&self.type_kinds, &other.type_kinds)
-            && self.refinements == other.refinements
+            && same_refinements(&self.refinements, &other.refinements)
             && same_capabilities(&self.capabilities, &other.capabilities)
             && self.fun == other.fun
             && self.rec == other.rec
@@ -172,7 +195,11 @@ impl KeyView {
                 self.type_kinds.push(k);
             }
         }
-        self.refinements.extend(other.refinements);
+        for r in other.refinements {
+            if !self.refinements.contains(&r) {
+                self.refinements.push(r);
+            }
+        }
         for e in other.capabilities {
             if !self.capabilities.contains(&e) {
                 self.capabilities.push(e);
@@ -256,7 +283,11 @@ impl KeyView {
             "a barrier resolution reads each side of a bipolar argument at its own variance"
         );
         if position == Variance::Covariant {
-            self.refinements.hide_opaque(opaque);
+            self.refinements.retain(|r| {
+                std::iter::once(&r.refinement.predicate)
+                    .chain(r.lets.iter().map(|(_, definition)| definition))
+                    .all(|term| crate::ccl::ccl_utils::free_among(opaque, term).is_empty())
+            });
         }
         let at = |inner: Variance| position.compose(inner);
         for v in self
@@ -402,7 +433,7 @@ impl fmt::Display for KeyView {
             let preds: Vec<String> = self
                 .refinements
                 .iter()
-                .map(|w| crate::ccl::symbolic::symbolic(&w.predicate))
+                .map(|w| crate::ccl::symbolic::symbolic(&w.refinement.predicate))
                 .collect();
             write!(f, "{{{base} | {}}}", preds.join(", "))
         }
@@ -629,6 +660,12 @@ fn key_go(
         // a run reads an imported one as a variable (`normalize_annotation`).
         Type::Undetermined(_) => unreachable!("an undetermined type reached `spec_key`: {ty}"),
         Type::Poly(_) => unreachable!("a polymorphic type reached `spec_key`"),
+        // A type `let` stands for its body with the definition discharged, read as compaction
+        // reads it.
+        Type::Let(l) => {
+            let acc = subst_acc.under_type_let(solver, l);
+            key_go(solver, &l.body, pol, &acc, ctx)
+        }
         // A `Hole` contributes nothing — the same "no information here" the
         // default key denotes, so a `Hole` keys identically to an
         // under-determined `Infer`. That collision cannot merge two uses that
@@ -702,12 +739,26 @@ fn key_go(
         Type::Refinement(inner, refinements) => {
             let mut k = key_go(solver, inner, pol, subst_acc, ctx);
             for r in refinements {
-                let r = subst_acc.force_refinement(solver, r);
+                // The type `let`s the substitution holds stay held: the key reads each one's
+                // binder, beside its definition ([`KeyRefinement`]).
+                let (r, lets) = subst_acc.force_refinement_holding(solver, r);
                 // Closed against the walk's enclosing binders, as in `compact_go`:
                 // the key stores the index-spelled refinement, so α-variant
-                // instantiations key together.
-                let r = ctx.scope.close(solver, &r);
-                k.refinements.insert(r);
+                // instantiations key together. A definition stands where the refinement does,
+                // so it closes alike.
+                let r = KeyRefinement {
+                    refinement: ctx.scope.close(solver, &r),
+                    lets: lets
+                        .into_iter()
+                        .map(|(n, d)| {
+                            let closed = ctx.scope.close(solver, &Refinement::born(d));
+                            (n, closed.predicate)
+                        })
+                        .collect(),
+                };
+                if !k.refinements.contains(&r) {
+                    k.refinements.push(r);
+                }
             }
             k
         }
@@ -1038,7 +1089,7 @@ mod tests {
     use super::*;
     use crate::ccl::infer::solver::{ConstrainCache, constrain_subtype, fresh_var};
     use crate::ccl::infer_var::Bound;
-    use crate::ccl::{BaseType, Lit, Refinement, TypedExpr};
+    use crate::ccl::{BaseType, Lit, TypedExpr};
 
     fn int() -> Type {
         Type::Base(BaseType::Int)
@@ -1051,7 +1102,9 @@ mod tests {
     }
 
     fn refined(marker: i64) -> Refinement {
-        Refinement::born(Rc::new(TypedExpr::lit(Lit::Int(marker))))
+        Refinement::born(crate::ccl::ty::HeldTerm::new(TypedExpr::lit(Lit::Int(
+            marker,
+        ))))
     }
 
     #[test]
@@ -1074,6 +1127,26 @@ mod tests {
         assert_eq!(spec_key(solver, &barrier), spec_key(solver, &visible));
         assert_ne!(spec_key(solver, &barrier), spec_key(solver, &singleton(4)));
 
+        // A shared definition can read the snapshot through another definition.
+        let alias = |name: &str, read: &str, body| {
+            Type::Let(Rc::new(crate::ccl::ty::TypeLet::new(
+                Name::raw(name),
+                crate::ccl::HeldTerm::new(TypedExpr::var(Name::raw(read))),
+                body,
+            )))
+        };
+        let chained = Type::refined_one(visible.clone(), Refinement::born(dep_pred("second")));
+        let chained = alias("first", "snapshot", alias("second", "first", chained));
+        let shared = Type::Infer(crate::ccl::infer_var::test_barrier(
+            solver,
+            Rc::from([hidden.clone()]),
+            vec![Bound::conc(chained)],
+            vec![],
+        ));
+        let graph = compact_type(solver, &shared);
+        assert_eq!(coalesce_compact(solver, &graph).unwrap(), visible);
+        assert_eq!(spec_key(solver, &shared), spec_key(solver, &visible));
+
         // An outside renaming cannot make the barrier's private name visible.
         let under = Subst::rename(hidden, Name::raw("outside"));
         assert_eq!(
@@ -1092,7 +1165,7 @@ mod tests {
                 BinOpKind::Compare(CompareKind::Equals),
                 TypedExpr::var(Name::from(name)).with_ty(int()),
             );
-            Type::refined_one(int(), Refinement::born(Rc::new(pred)))
+            Type::refined_one(int(), Refinement::born(crate::ccl::ty::HeldTerm::new(pred)))
         };
         let a = fresh_var(solver, 0);
         let b = fresh_var(solver, 0);
@@ -1363,7 +1436,7 @@ mod tests {
             0,
             &crate::ccl::infer_var::Telescope::empty(),
         );
-        let collection = Rc::new(TypedExpr::var("xs"));
+        let collection = crate::ccl::ty::HeldTerm::new(TypedExpr::var("xs"));
         let edge = Subst::kind_elim(&kind, &collection);
         let (root, nodes) =
             super::super::test_helpers::diamond_bound_graph(solver, 16, int(), &edge);

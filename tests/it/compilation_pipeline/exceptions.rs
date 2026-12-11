@@ -1482,7 +1482,7 @@ fn each_nested_specialization_has_one_exception_per_use() {
                 ..
             } = &binding.name
             && matches!(src.base(), "relay" | "fail")
-            && let Type::Fun { capabilities, .. } = bound_expr.ty.peel_refinements()
+            && let Type::Fun { capabilities, .. } = bound_expr.ty.former()
         {
             out.push((
                 src.base().to_string(),

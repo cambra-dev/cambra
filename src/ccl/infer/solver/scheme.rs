@@ -415,7 +415,7 @@ pub(crate) fn assert_copied_apart_from(
                 }
             }
         }
-        fn term(&mut self, term: &Rc<TypedExpr>) {
+        fn term(&mut self, term: &Rc<crate::ccl::ty::HeldTerm>) {
             if !self.terms.insert(Rc::as_ptr(term)) {
                 return;
             }
@@ -471,7 +471,7 @@ pub(crate) fn assert_copied_apart_from(
                     );
                 }
             }
-            for r in ty.refinements() {
+            for r in ty.own_refinements() {
                 self.term(&r.predicate);
             }
             ty.held_terms().for_each(|term| self.term(term));
@@ -1754,14 +1754,14 @@ fn freshen_family_app(
     target: FreshenLevel,
     cache: &mut FreshenCache,
 ) -> Type {
-    let args: Vec<Rc<TypedExpr>> = app
+    let args: Vec<Rc<crate::ccl::ty::HeldTerm>> = app
         .args
         .iter()
         .map(|a| {
             let _f = crate::ccl::provenance::copy_frame("infer.freshen_family_arg");
-            let mut term = (*a.term).duplicate();
+            let mut term = a.term.term().duplicate();
             freshen_expr_type_slots(solver, &mut term, lim, target, cache);
-            Rc::new(term)
+            crate::ccl::ty::HeldTerm::derived(term, &a.term)
         })
         .collect();
     let param = &app.param;
@@ -2164,14 +2164,7 @@ pub(crate) fn rename_instance_binders(solver: &mut Solver, cache: &FreshenCache)
         let guarded = guarded
             .iter()
             .map(|g| crate::ccl::infer_var::GuardedBound {
-                guard: {
-                    let refined = Type::refined(Type::Hole, g.guard.clone());
-                    instance_type(solver, &refined, &renames)
-                        .refinements()
-                        .iter()
-                        .cloned()
-                        .collect()
-                },
+                guard: instance_type(solver, &g.guard, &renames),
                 bound: instance_bound(solver, &g.bound, &renames),
             })
             .collect();
@@ -2294,7 +2287,7 @@ fn read_shared_under(solver: &mut Solver, ty: &mut Type, renames: &crate::ccl::s
             (!under.is_id()).then(|| under.apply_type_in(self.solver, ty))
         }
 
-        fn held_term(&mut self, held: &mut dyn crate::ccl::ty::HeldTerm) -> bool {
+        fn held_term(&mut self, held: &mut dyn crate::ccl::ty::TermHolder) -> bool {
             let memo = self.memo;
             crate::ccl::infer::solver::held::rewrite_held_term(memo, held, |term| {
                 term.rewrite_held(self)
@@ -2456,36 +2449,21 @@ impl Copied for Type {
         let guarded = original.bounds(solver).guarded_upper.clone();
         let new_guarded: Vec<_> = guarded
             .iter()
-            .map(|g| {
-                let guarded_ty = freshen_above(
-                    solver,
-                    lim,
-                    &Type::refined(Type::Infer(Rc::clone(original)), g.guard.clone()),
-                    target,
-                    cache,
-                );
-                crate::ccl::infer_var::GuardedBound {
-                    guard: guarded_ty.refinements().iter().cloned().collect(),
-                    bound: Bound {
-                        origin: g.bound.origin,
-                        self_subst: freshen_subst_payloads(
-                            solver,
-                            lim,
-                            &g.bound.self_subst,
-                            target,
-                            cache,
-                        ),
-                        ty: freshen_above(solver, lim, &g.bound.ty, target, cache),
-                        ty_subst: freshen_subst_payloads(
-                            solver,
-                            lim,
-                            &g.bound.ty_subst,
-                            target,
-                            cache,
-                        ),
-                        rendered: Default::default(),
-                    },
-                }
+            .map(|g| crate::ccl::infer_var::GuardedBound {
+                guard: freshen_above(solver, lim, &g.guard, target, cache),
+                bound: Bound {
+                    origin: g.bound.origin,
+                    self_subst: freshen_subst_payloads(
+                        solver,
+                        lim,
+                        &g.bound.self_subst,
+                        target,
+                        cache,
+                    ),
+                    ty: freshen_above(solver, lim, &g.bound.ty, target, cache),
+                    ty_subst: freshen_subst_payloads(solver, lim, &g.bound.ty_subst, target, cache),
+                    rendered: Default::default(),
+                },
             })
             .collect();
         let s = copy.bounds_mut(solver);
@@ -2752,9 +2730,11 @@ fn seed_pairings_go(
     out: &mut HashMap<crate::ccl::Name, crate::ccl::Name>,
     seen: &mut std::collections::HashSet<BoundHolder>,
 ) {
+    // A type `let` decorates the shape under it, as a refinement does.
     fn peel(ty: &Type) -> &Type {
         match ty {
             Type::Refinement(inner, _) => peel(inner),
+            Type::Let(l) => peel(&l.body),
             _ => ty,
         }
     }
@@ -2888,6 +2868,30 @@ fn freshen_subst_payload_terms(
 mod tests {
     use super::super::type_level;
     use super::*;
+
+    #[test]
+    fn an_instance_suspends_shared_variables_in_held_terms() {
+        let solver = &mut Solver::new();
+        let x = crate::ccl::Name::raw("x");
+        let y = crate::ccl::Name::raw("y");
+        let telescope = Telescope::empty().extended(x.clone());
+        let v = InferVar::fresh_in(solver, 0, &telescope);
+        let term = crate::ccl::ty::HeldTerm::new(
+            TypedExpr::var(x.clone()).with_ty(Type::Infer(Rc::clone(&v))),
+        );
+        let ty = Type::WitnessProjection(crate::ccl::ty::WitnessProjection::new(term, 0));
+        let renamed = instance_type(solver, &ty, &[(x.clone(), y.clone())].into_iter().collect());
+        let Type::WitnessProjection(p) = renamed else {
+            panic!("expected a projection")
+        };
+        let Type::Infer(held) = &p.term.ty else {
+            panic!("expected a suspended variable")
+        };
+        assert!(!Rc::ptr_eq(held, &v));
+        assert!(held.telescope.contains(&y));
+        assert!(!held.telescope.contains(&x));
+    }
+
     use crate::ccl::Refinement;
     use crate::ccl::ty::{FunKind, FunKindVar, KindPin};
     use crate::ccl::{BaseType, InferVar};
@@ -2989,27 +2993,6 @@ mod tests {
         assert!(first.resolved(solver).contains(&raised));
         assert!(second.resolved(solver).is_empty());
         assert!(receiver.resolved(solver).is_empty());
-    }
-
-    #[test]
-    fn an_instance_suspends_shared_variables_in_held_terms() {
-        let solver = &mut Solver::new();
-        let x = crate::ccl::Name::raw("x");
-        let y = crate::ccl::Name::raw("y");
-        let telescope = Telescope::empty().extended(x.clone());
-        let v = InferVar::fresh_in(solver, 0, &telescope);
-        let term = Rc::new(TypedExpr::var(x.clone()).with_ty(Type::Infer(Rc::clone(&v))));
-        let ty = Type::WitnessProjection(crate::ccl::ty::WitnessProjection::new(term, 0));
-        let renamed = instance_type(solver, &ty, &[(x.clone(), y.clone())].into_iter().collect());
-        let Type::WitnessProjection(p) = renamed else {
-            panic!("expected a projection")
-        };
-        let Type::Infer(held) = &p.term.ty else {
-            panic!("expected a suspended variable")
-        };
-        assert!(!Rc::ptr_eq(held, &v));
-        assert!(held.telescope.contains(&y));
-        assert!(!held.telescope.contains(&x));
     }
 
     #[test]
@@ -3250,7 +3233,7 @@ mod tests {
         let solver = &mut Solver::new();
         let quantified = InferVar::fresh(solver, 5);
         // A predicate term whose *type slot* holds the quantified variable.
-        let predicate = Rc::new(
+        let predicate = crate::ccl::ty::HeldTerm::new(
             TypedExpr::lit(crate::ccl::Lit::Bool(true))
                 .with_ty(Type::Infer(Rc::clone(&quantified))),
         );
@@ -3402,7 +3385,7 @@ mod copy_audit_tests {
     fn the_copy_audit_enters_every_held_term() {
         let solver = &mut Solver::new();
         let variable = super::super::fresh_var(solver, 1);
-        let held = Rc::new(Expr::var("condition").with_ty(variable));
+        let held = crate::ccl::HeldTerm::new(Expr::var("condition").with_ty(variable));
         let roots = [
             Type::refined_one(
                 Type::Base(BaseType::Int),

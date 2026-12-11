@@ -157,6 +157,8 @@ fn blame_node_for_place(expr: &Expr, uids: &[crate::ccl::InferVarId]) -> Option<
             Type::Record(fields) => fields.iter().any(|(_, t)| mentions(t, uid)),
             Type::Variant(arms, _) => arms.iter().any(|(_, t)| mentions(t, uid)),
             Type::WitnessRef(_) | Type::WitnessProjection(_) | Type::FamilyApp(_) => false,
+            // The definition is a held term, which a node's type is not written in terms of.
+            Type::Let(l) => mentions(&l.body, uid),
             Type::Base(_)
             | Type::UIntRange(_)
             | Type::Hole
@@ -375,9 +377,13 @@ pub(super) fn resolve_predicate_types(solver: &mut Solver, ty: &mut Type) {
 fn resolve_predicate_types_inside(
     solver: &mut Solver,
     ty: &mut Type,
-    path: &mut Vec<Rc<TypedExpr>>,
+    path: &mut Vec<Rc<crate::ccl::HeldTerm>>,
 ) {
-    fn resolve_expr(solver: &mut Solver, e: &mut TypedExpr, path: &mut Vec<Rc<TypedExpr>>) {
+    fn resolve_expr(
+        solver: &mut Solver,
+        e: &mut TypedExpr,
+        path: &mut Vec<Rc<crate::ccl::HeldTerm>>,
+    ) {
         // A collection's `elements` call is the identity, which coalescing drops; the message
         // reads the collection as the program spells it.
         while let Some(collection) = solve::elements_of_a_collection(e) {
@@ -392,16 +398,16 @@ fn resolve_predicate_types_inside(
     // A copy of `term`, its types resolved.
     fn resolved(
         solver: &mut Solver,
-        term: &Rc<TypedExpr>,
-        path: &mut Vec<Rc<TypedExpr>>,
-    ) -> Rc<TypedExpr> {
+        term: &Rc<crate::ccl::HeldTerm>,
+        path: &mut Vec<Rc<crate::ccl::HeldTerm>>,
+    ) -> Rc<crate::ccl::HeldTerm> {
         solve::assert_resolution_not_repeated(path, term);
         let _frame = crate::ccl::provenance::copy_frame("infer.error_predicate_types");
-        let mut copy = (**term).duplicate();
+        let mut copy = term.term().duplicate();
         path.push(Rc::clone(term));
         resolve_expr(solver, &mut copy, path);
         path.pop();
-        Rc::new(copy)
+        crate::ccl::HeldTerm::derived(copy, term)
     }
     match ty {
         Type::Refinement(_, refinements) => {
@@ -414,6 +420,10 @@ fn resolve_predicate_types_inside(
         Type::WitnessProjection(p) => {
             *p =
                 crate::ccl::ty::WitnessProjection::new(resolved(solver, &p.term, path), p.position);
+        }
+        Type::Let(l) => {
+            let l = Rc::make_mut(l);
+            l.definition = resolved(solver, &l.definition, path);
         }
         _ => {}
     }
@@ -552,7 +562,7 @@ pub(super) fn map_constrain_err(
         } => InferError::NoJoinOverBinder {
             binders,
             reads: Vec::new(),
-            predicate: refinement.predicate,
+            predicate: Rc::new(refinement.predicate.clone_preserving_ids()),
             position: solver::compact::JoinedPosition::Keys,
             site,
             fed_elsewhere: false,
@@ -662,7 +672,7 @@ pub(super) fn map_coalesce_err(err: CoalesceError, ctx_label: &str) -> InferErro
         } => InferError::NoJoinOverBinder {
             binders,
             reads: Vec::new(),
-            predicate: refinement.predicate,
+            predicate: Rc::new(refinement.predicate.clone_preserving_ids()),
             position,
             site,
             fed_elsewhere: false,
@@ -722,12 +732,12 @@ pub fn lit_singleton(lit: &Lit) -> Type {
 /// literal value (`InferCtx::lit_singleton`) — nothing about an occurrence can
 /// make its singleton resolve differently, because there is nothing left to
 /// resolve.
-pub(crate) fn singleton_predicate(lit: &Lit) -> Option<Rc<TypedExpr>> {
+pub(crate) fn singleton_predicate(lit: &Lit) -> Option<Rc<crate::ccl::HeldTerm>> {
     if matches!(lit, Lit::Unit) {
         return None;
     }
     let base = lit_base(lit);
-    Some(Rc::new(
+    Some(crate::ccl::HeldTerm::new(
         TypedExpr::binop(
             TypedExpr::var(Name::elem()).with_ty(base.clone()),
             BinOpKind::Compare(CompareKind::Equals),
@@ -1389,7 +1399,7 @@ fn values_ending_function_blocks(expr: &TypedExpr) -> Vec<NodeId> {
                     }
                 }
                 N::Raise { .. } => {}
-                _ if !matches!(expr.ty.peel_refinements(), Type::Base(BaseType::Unit)) => {
+                _ if !matches!(expr.ty.former(), Type::Base(BaseType::Unit)) => {
                     out.push(e.node_id());
                 }
                 _ => {}
@@ -2063,13 +2073,16 @@ pub(crate) mod test_helpers {
     /// Used by scope-validation and type-comparison tests.
     pub(crate) fn refined_int(rhs: TypedExpr) -> Type {
         use crate::ccl::{BinOpKind, CompareKind, Refinement};
-        use std::rc::Rc;
+
         let pred = TypedExpr::binop(
             TypedExpr::var(Name::elem()),
             BinOpKind::Compare(CompareKind::Greater),
             rhs,
         );
-        Type::refined_one(Type::Base(BaseType::Int), Refinement::born(Rc::new(pred)))
+        Type::refined_one(
+            Type::Base(BaseType::Int),
+            Refinement::born(crate::ccl::ty::HeldTerm::new(pred)),
+        )
     }
 
     /// Walk `expr`, counting `Let` bindings minted by specialization (their
@@ -2173,7 +2186,6 @@ mod tests {
     fn an_edge_past_the_resource_limit_is_refused_as_not_proven() {
         use crate::ccl::ty::Refinement;
         use crate::ccl::{BinOpKind, CompareKind, Lit, LogicKind, Name};
-        use std::rc::Rc;
         let int = || Type::Base(BaseType::Int);
         let bool_ = || Type::Base(BaseType::Bool);
         let fields: Vec<String> = (0..9).map(|i| format!("p{i}")).collect();
@@ -2206,7 +2218,10 @@ mod tests {
                 .collect(),
         );
         let refined = |predicate: TypedExpr| {
-            Type::refined_one(holes.clone(), Refinement::born(Rc::new(predicate)))
+            Type::refined_one(
+                holes.clone(),
+                Refinement::born(crate::ccl::ty::HeldTerm::new(predicate)),
+            )
         };
         let lhs = refined(pigeons);
         let rhs = refined(TypedExpr::lit(Lit::Bool(false)).with_ty(bool_()));
