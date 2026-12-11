@@ -27,9 +27,9 @@ pub struct TestDataSource {
     has_data: bool,
     data: BTreeMap<Position, Value>,
     releases: ProducerReleases,
-    listeners: super::SourceListeners,
+    changes: super::SourceChanges,
     #[cfg(test)]
-    pub(crate) full_key_reads: std::sync::atomic::AtomicUsize,
+    pub(crate) key_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl TestDataSource {
@@ -45,9 +45,9 @@ impl TestDataSource {
                 has_data: false,
                 data: BTreeMap::new(),
                 releases: ProducerReleases::default(),
-                listeners: super::SourceListeners::default(),
+                changes: super::SourceChanges::default(),
                 #[cfg(test)]
-                full_key_reads: std::sync::atomic::AtomicUsize::new(0),
+                key_reads: std::sync::atomic::AtomicUsize::new(0),
             },
             output_type,
         )
@@ -55,8 +55,8 @@ impl TestDataSource {
 
     /// Extend the settled region over gaps. Passing `True` closes the source.
     pub fn set_yield_predicate(&mut self, predicate: Predicate) {
-        self.has_data |= !self.listeners.membership.decided.subsumes(&predicate);
-        self.listeners.settle(&predicate);
+        self.has_data |= !self.changes.membership.decided.subsumes(&predicate);
+        self.changes.settle(&predicate);
     }
 
     pub fn set_has_data(&mut self, has_data: bool) {
@@ -74,7 +74,7 @@ impl TestDataSource {
             .map(|position| {
                 let key = position.value();
                 assert!(
-                    !self.listeners.membership.decided.contains(key),
+                    !self.changes.membership.decided.contains(key),
                     "source position {key:?} is already decided"
                 );
                 key.clone()
@@ -83,9 +83,7 @@ impl TestDataSource {
         let tile = Tile::from_values(keys, &self.element_extent());
         self.has_data |= !rows.is_empty();
         self.data.extend(rows);
-        self.listeners.append(tile, Predicate::False, |name| {
-            self.releases.of(name).unwrap_or(Predicate::True)
-        });
+        self.changes.append(tile, Predicate::False);
     }
 
     /// Returns a predicate corresponding to the data that has been entirely released from the source.
@@ -95,12 +93,16 @@ impl TestDataSource {
 }
 
 impl DataSourceDomainExtentImpl for TestDataSource {
-    fn listeners(&self) -> &super::SourceListeners {
-        &self.listeners
+    fn changes(&self) -> &super::SourceChanges {
+        &self.changes
     }
 
-    fn listeners_mut(&mut self) -> &mut super::SourceListeners {
-        &mut self.listeners
+    fn changes_mut(&mut self) -> &mut super::SourceChanges {
+        &mut self.changes
+    }
+
+    fn reader_release(&self, producer: &str) -> Predicate {
+        self.releases.of(producer).unwrap_or(Predicate::True)
     }
 
     fn get_id(&self) -> &str {
@@ -114,13 +116,13 @@ impl DataSourceDomainExtentImpl for TestDataSource {
     }
 
     fn get_elements(&self, producer: &str) -> Tile {
-        #[cfg(test)]
-        self.full_key_reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.get_elements_in(producer, &Predicate::True)
     }
 
     fn get_elements_in(&self, producer: &str, region: &Predicate) -> Tile {
+        #[cfg(test)]
+        self.key_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let obsolete = self
             .releases
             .of(producer)

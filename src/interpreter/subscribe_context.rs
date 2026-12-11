@@ -1,5 +1,6 @@
 //! What a `TileOperator::subscribe` records about the producers it builds.
 
+use super::source_delivery::RunSources;
 use super::{
     Extent, Predicate, Projection, SharedConsumer, SourceRegistry, Tile, value_probe::ProbeSlot,
 };
@@ -50,28 +51,37 @@ impl SourceSubscription {
         }
     }
 
-    pub(super) fn bind(&self) -> super::source_delivery::ExtentSubscription {
-        let reader = match &self.input {
+    fn key_reader(&self) -> Option<&str> {
+        match &self.input {
             SourceInput::Field(field) => field.key_reader(),
             SourceInput::Range(_) => None,
-        };
-        super::source_delivery::ExtentSubscription::new(self.source.as_ref(), reader)
+        }
+    }
+
+    pub(super) fn bind(
+        &self,
+        sources: &mut RunSources,
+    ) -> super::source_delivery::ExtentSubscription {
+        super::source_delivery::ExtentSubscription::new(
+            self.source.as_ref(),
+            self.key_reader(),
+            sources,
+        )
     }
 
     pub(super) fn deliver(
         &self,
         subscription: &mut super::source_delivery::ExtentSubscription,
+        sources: &RunSources,
         landing: &mut super::dispatcher::Landing<'_>,
     ) {
         if !landing.is_delivery() {
             return;
         }
-        let keep_keys =
-            matches!(&self.input, SourceInput::Field(field) if field.key_reader().is_some());
         let Some(super::source_delivery::Delta {
             present: keys,
             membership,
-        }) = subscription.take(keep_keys)
+        }) = subscription.take(self.key_reader(), sources)
         else {
             return;
         };
@@ -103,18 +113,11 @@ pub(crate) struct RangeDelivery<'a> {
 }
 
 impl RangeDelivery<'_> {
-    pub(crate) fn sources(&self) -> impl Iterator<Item = &Extent> {
-        self.range
-            .inputs
-            .iter()
-            .filter_map(|input| input.source.as_ref())
-    }
-
-    pub(crate) fn poll(&mut self) {
+    pub(crate) fn deliver(&mut self, sources: &RunSources) {
         let published =
             super::dispatcher::Landing::range_deliveries(&self.range.reader, |landing| {
                 for (input, subscription) in self.range.inputs.iter().zip(&mut self.inputs) {
-                    input.deliver(subscription, landing);
+                    input.deliver(subscription, sources, landing);
                 }
             });
         self.published = self.published.union(&published);
@@ -158,8 +161,10 @@ impl SourceSubscriptions {
         }
     }
 
-    pub(crate) fn deliveries(&self) -> HashMap<usize, RangeDelivery<'_>> {
-        self.groups()
+    pub(crate) fn deliveries(&self) -> (RunSources, HashMap<usize, RangeDelivery<'_>>) {
+        let mut sources = RunSources::default();
+        let ranges = self
+            .groups()
             .into_iter()
             .flat_map(|group| &group.ranges)
             .map(|range| {
@@ -167,12 +172,17 @@ impl SourceSubscriptions {
                     Arc::as_ptr(&range.reader) as *const () as usize,
                     RangeDelivery {
                         range,
-                        inputs: range.inputs.iter().map(SourceSubscription::bind).collect(),
+                        inputs: range
+                            .inputs
+                            .iter()
+                            .map(|input| input.bind(&mut sources))
+                            .collect(),
                         published: Predicate::False,
                     },
                 )
             })
-            .collect()
+            .collect();
+        (sources, ranges)
     }
 
     #[cfg(test)]

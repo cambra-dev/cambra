@@ -2954,22 +2954,13 @@ fn drive_live(
     subscriptions: &SourceSubscriptions,
     observer: &mut dyn RunObserver,
 ) -> bool {
-    let mut deliveries = subscriptions.deliveries();
-    let mut sources = Vec::new();
-    for extent in deliveries.values().flat_map(RangeDelivery::sources) {
-        note_sources(extent, &mut sources);
-    }
+    let (mut sources, mut deliveries) = subscriptions.deliveries();
     let mut starting = true;
     loop {
-        for source in &sources {
-            source
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .check_for_new_data();
-        }
+        sources.poll();
         observer.polled();
         for delivery in deliveries.values_mut() {
-            delivery.poll();
+            delivery.deliver(&sources);
         }
         let mut changed = false;
         for at in live.iter_mut() {
@@ -3034,7 +3025,7 @@ mod tests {
         let id = Arc::as_ptr(&reader) as *const () as usize;
         let mut range = LiveLeaf::new(reader, extent);
         let mut replay = range.clone();
-        let mut deliveries = subscriptions.deliveries();
+        let (mut sources, mut deliveries) = subscriptions.deliveries();
         let delivery = deliveries.get_mut(&id).unwrap();
         for (source, keys) in [(&x, &[1][..]), (&b, &[0, 1][..])] {
             let mut source = source.write().unwrap();
@@ -3046,13 +3037,15 @@ mod tests {
             );
             source.set_yield_predicate(Predicate::at_or_below(Value::UInt(1)));
         }
-        delivery.poll();
+        sources.poll();
+        delivery.deliver(&sources);
         let first = range.receive(&delivery.published);
         assert!(!first.is_false() && !first.is_true());
         for source in [x, b] {
             source.write().unwrap().set_yield_predicate(Predicate::True);
         }
-        delivery.poll();
+        sources.poll();
+        delivery.deliver(&sources);
         assert!(!range.receive(&delivery.published).is_false());
         assert!(range.notified.is_true());
         assert!(range.receive(&delivery.published).is_false());
@@ -3089,10 +3082,11 @@ mod tests {
 
         source.write().unwrap().set_yield_predicate(Predicate::True);
         for selected in [&*first, &*second, &both] {
-            let mut deliveries = selected.deliveries();
+            let (mut sources, mut deliveries) = selected.deliveries();
             assert_eq!(deliveries.len(), 1);
             let range = deliveries.values_mut().next().unwrap();
-            range.poll();
+            sources.poll();
+            range.deliver(&sources);
             assert!(range.published.is_true());
         }
     }

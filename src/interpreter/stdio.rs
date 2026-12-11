@@ -162,12 +162,16 @@ impl DataSourceDomainExtentImpl for StdinDataSource {
         self.buf.get_elements(producer)
     }
 
-    fn listeners(&self) -> &crate::interpreter::SourceListeners {
-        &self.buf.listeners
+    fn changes(&self) -> &crate::interpreter::SourceChanges {
+        &self.buf.changes
     }
 
-    fn listeners_mut(&mut self) -> &mut crate::interpreter::SourceListeners {
-        &mut self.buf.listeners
+    fn changes_mut(&mut self) -> &mut crate::interpreter::SourceChanges {
+        &mut self.buf.changes
+    }
+
+    fn reader_release(&self, producer: &str) -> Predicate {
+        self.buf.releases.of(producer).unwrap_or(Predicate::True)
     }
 
     fn get_elements_in(&self, producer: &str, region: &Predicate) -> Tile {

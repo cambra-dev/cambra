@@ -51,7 +51,7 @@ pub(crate) struct UIntStreamBuffer<T = SmolStr> {
     /// What each producer has released, and where one registering from now on
     /// starts.
     pub(crate) releases: ProducerReleases,
-    pub(crate) listeners: super::SourceListeners,
+    pub(crate) changes: super::SourceChanges,
 }
 
 impl<T> UIntStreamBuffer<T> {
@@ -63,7 +63,7 @@ impl<T> UIntStreamBuffer<T> {
             eof_reached: false,
             closed: false,
             releases: ProducerReleases::default(),
-            listeners: super::SourceListeners::default(),
+            changes: super::SourceChanges::default(),
         }
     }
 
@@ -83,15 +83,12 @@ impl<T> UIntStreamBuffer<T> {
         } else {
             Predicate::False
         };
-        self.listeners
-            .append(Tile::from_uints(vec![index]), gaps, |name| {
-                self.releases.of(name).unwrap_or(Predicate::True)
-            });
+        self.changes.append(Tile::from_uints(vec![index]), gaps);
     }
 
     pub(crate) fn finish(&mut self) {
         self.eof_reached = true;
-        self.listeners.settle(&Predicate::True);
+        self.changes.settle(&Predicate::True);
     }
 
     pub(crate) fn get_opt(&self, i: u64) -> Option<&T> {

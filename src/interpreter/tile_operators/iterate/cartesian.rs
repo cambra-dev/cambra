@@ -1,6 +1,7 @@
 mod tests {
     use super::super::*;
     use crate::interpreter::RecordPredicate;
+    use crate::interpreter::source_delivery::RunSources;
     use crate::{ccl::Type, interpreter::TestDataSource};
 
     fn source(name: &str) -> crate::ccl::SourceDefinition<TestDataSource> {
@@ -60,14 +61,14 @@ mod tests {
         head: &dyn TileProducer,
         subscriptions: &crate::interpreter::SourceSubscriptions,
     ) -> Predicate {
-        crate::interpreter::dispatcher::Landing::range_deliveries(
-            head.base().downstream.as_ref().unwrap(),
-            |landing| {
-                for input in subscriptions.inputs(head.base().downstream.as_ref().unwrap()) {
-                    input.deliver(&mut input.bind(), landing);
-                }
-            },
-        )
+        let (mut sources, mut deliveries) = subscriptions.deliveries();
+        sources.poll();
+        let reader = head.base().downstream.as_ref().unwrap();
+        let delivery = deliveries
+            .get_mut(&(Arc::as_ptr(reader) as *const () as usize))
+            .unwrap();
+        delivery.deliver(&sources);
+        delivery.published.clone()
     }
     fn rows(
         head: &mut dyn TileProducer,
@@ -491,10 +492,11 @@ mod tests {
             &dispatcher,
             crate::interpreter::dispatcher::PipelineId(0),
         );
+        let mut sources = RunSources::default();
         let mut subscriptions_in_run: Vec<_> = subscriptions
             .inputs(p.base().downstream.as_ref().unwrap())
             .iter()
-            .map(|input| input.bind())
+            .map(|input| input.bind(&mut sources))
             .collect();
         for key in [0, 1] {
             if key == 1 {
@@ -506,12 +508,13 @@ mod tests {
                     );
                 }
             }
+            sources.poll();
             for (input, delivered) in subscriptions
                 .inputs(p.base().downstream.as_ref().unwrap())
                 .iter()
                 .zip(&mut subscriptions_in_run)
             {
-                input.deliver(delivered, &mut landing);
+                input.deliver(delivered, &sources, &mut landing);
             }
             let tile = p.read_in_pipeline(all.clone());
             assert_eq!(tile.row_paths_at(1).len(), 4 * (key as usize + 1));
@@ -609,34 +612,38 @@ mod tests {
             ),
         ]));
         let (p, subscriptions) = head(field, Extent::uint_range(1));
-        let mut deliveries = subscriptions.deliveries();
+        let (mut sources, mut deliveries) = subscriptions.deliveries();
         let delivery = deliveries.values_mut().next().unwrap();
         let count = || p.get(p.tiling().universal_guard()).row_paths_at(1).len();
-        let full_reads = || {
+        let source_reads = || {
             a.read()
                 .unwrap()
-                .full_key_reads
+                .key_reads
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
-        delivery.poll();
+        sources.poll();
+        delivery.deliver(&sources);
         assert_eq!(count(), 2);
-        let initial_reads = full_reads();
+        let initial_reads = source_reads();
         for (key, rows) in [(0, 3), (1, 4)] {
             add(&a, &[key], Predicate::False);
-            delivery.poll();
+            sources.poll();
+            delivery.deliver(&sources);
             assert_eq!(count(), rows);
-            assert_eq!(full_reads(), initial_reads);
-            let before_idle = full_reads();
-            delivery.poll();
+            assert_eq!(source_reads(), initial_reads);
+            let before_idle = source_reads();
+            sources.poll();
+            delivery.deliver(&sources);
             assert_eq!(
-                full_reads(),
+                source_reads(),
                 before_idle,
                 "an idle poll keeps the compound keys"
             );
             assert_eq!(count(), rows);
         }
         add(&a, &[], Predicate::True);
-        delivery.poll();
+        sources.poll();
+        delivery.deliver(&sources);
         assert!(delivery.published.is_true());
         assert_eq!(count(), 4);
     }
@@ -645,7 +652,7 @@ mod tests {
     fn appended_keys_decide_their_product_rows() {
         let a = source("a");
         let (p, subscriptions) = head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(2));
-        let mut deliveries = subscriptions.deliveries();
+        let (mut sources, mut deliveries) = subscriptions.deliveries();
         let delivery = deliveries.values_mut().next().unwrap();
         let read = || {
             let tile = p.get(p.tiling().universal_guard());
@@ -654,11 +661,13 @@ mod tests {
             };
             domain.len()
         };
-        delivery.poll();
+        sources.poll();
+        delivery.deliver(&sources);
         assert_eq!(read(), 0);
         for (key, count) in [(10, 2), (5, 4)] {
             add(&a, &[key], Predicate::False);
-            delivery.poll();
+            sources.poll();
+            delivery.deliver(&sources);
             assert!(delivery.published.contains(&Value::Record(HashMap::from([
                 ("a".into(), Value::UInt(key)),
                 ("b".into(), Value::UInt(0))
@@ -668,11 +677,13 @@ mod tests {
                 ("b".into(), Value::UInt(0)),
             ]))));
             assert_eq!(read(), count);
-            delivery.poll();
+            sources.poll();
+            delivery.deliver(&sources);
             assert_eq!(read(), count);
         }
         add(&a, &[], Predicate::True);
-        delivery.poll();
+        sources.poll();
+        delivery.deliver(&sources);
         assert!(delivery.published.is_true());
         assert_eq!(read(), 4);
     }
@@ -751,7 +762,10 @@ mod tests {
         );
         consumer.notify(&Projection::Everything, &mut probe);
         for input in subscriptions.inputs(p.base().downstream.as_ref().unwrap()) {
-            input.deliver(&mut input.bind(), &mut probe);
+            let mut sources = RunSources::default();
+            let mut subscription = input.bind(&mut sources);
+            sources.poll();
+            input.deliver(&mut subscription, &sources, &mut probe);
         }
         let before = p.read_in_pipeline(p.tiling().universal_guard());
         let Tile::DataFunction { domain, .. } = before else {

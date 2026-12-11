@@ -116,8 +116,9 @@ impl Extent {
             Self::DataSourceDomain(source) => source
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
-                .listeners()
+                .changes()
                 .membership
+                .as_ref()
                 .clone(),
             Self::Record(fields) => {
                 let parts: Vec<_> = fields
@@ -398,14 +399,16 @@ pub fn project_leaves(mut values: Tile, paths: &[FieldPath]) -> Tile {
 /// An append-only domain. Appending a row decides that key and fixes its value for the
 /// lifetime of the source. Releases limit what readers retain.
 pub trait DataSourceDomainExtentImpl: Send + Sync {
-    /// Subscriptions that receive each append and each newly settled region.
-    fn listeners(&self) -> &crate::interpreter::SourceListeners;
-    fn listeners_mut(&mut self) -> &mut crate::interpreter::SourceListeners;
+    /// Membership and pending changes for this physical source.
+    fn changes(&self) -> &crate::interpreter::SourceChanges;
+    fn changes_mut(&mut self) -> &mut crate::interpreter::SourceChanges;
+    /// Positions released by this producer, including the release inherited on registration.
+    fn reader_release(&self, producer: &str) -> Predicate;
     fn get_id(&self) -> &str;
     fn check_for_new_data(&mut self) -> bool;
     /// Every position settled as present or absent, including positions readers have released.
     fn get_yield_predicate(&self) -> Predicate {
-        self.listeners().membership.decided.clone()
+        self.changes().membership.decided.clone()
     }
     /// Partition a receiving input's `region` in this source's key space. A source with known
     /// cut points places at most `rows` held keys in each piece, in key order. The default keeps
