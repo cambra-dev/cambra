@@ -572,34 +572,15 @@ fn is_mut_written(name: &Name, expr: &Expr) -> bool {
     }
 }
 
-/// Whether `definiens` reads a mutable variable that `body` writes.
-///
 /// Whether `definiens` writes a mutable variable it does not declare itself, by its
 /// capabilities. A write stands on the statement spine, where A-normalization put the call
 /// that makes it; moved into its use, into an operand or a declaration's value, it is off
 /// the spine, where `mut_elim` reads no write (`crate::ccl::mut_elim`, `flatten_spine`).
 fn writes_a_variable_bound_outside(definiens: &Expr) -> bool {
-    let set = definiens.capabilities.set();
-    let written: Vec<&Name> = set
-        .causes
-        .iter()
-        .filter_map(|e| match e {
-            crate::ccl::capabilities::Effect::Write(x) => Some(&x.root),
-            _ => None,
-        })
-        .collect();
-    if written.is_empty() {
-        return false;
-    }
-    fn bound(e: &Expr, names: &mut HashSet<Name>) {
-        e.walk_binders(|b| {
-            names.insert(b.name.clone());
-        });
-        e.walk_children(|c| bound(c, names));
-    }
-    let mut own = HashSet::new();
-    bound(definiens, &mut own);
-    written.iter().any(|x| !own.contains(*x))
+    crate::ccl::mut_elim::causes_past(definiens, |e| match e {
+        crate::ccl::capabilities::Effect::Write(x) => Some(&x.root),
+        _ => None,
+    })
 }
 
 /// A read moved past a write reports the variable's value at the wrong position:

@@ -1127,9 +1127,7 @@ fn run_memoized(expr: Expr) -> Result<Expr, Located<DeferError>> {
     // walk handles. The former Phase-1 chain rewriter and the call-site smart
     // walker that existed for the un-inlined higher-order case are retired.
     let rewritten = channelize_expr(expr, &mut ctx)?;
-    let mut binders = HashSet::new();
-    all_binders(&rewritten, &mut binders);
-    check_unrouted_feeds(&rewritten, &bound, &binders)?;
+    check_unrouted_feeds(&rewritten, &bound, &rewritten.all_binder_names())?;
     let mut rewritten = drop_expr_stmts(rewritten);
     assert_no_defer_residue(&rewritten)?;
     // With nominal channel domains, every consumer of a defer read typed
@@ -1842,14 +1840,6 @@ fn recursive_values(expr: &Expr) -> HashSet<Name> {
     let mut out = HashSet::new();
     walk(expr, &mut out);
     out
-}
-
-/// Every name a binder in `expr` binds, of any kind.
-fn all_binders(expr: &Expr, out: &mut HashSet<Name>) {
-    expr.walk_binders(|b| {
-        out.insert(b.name.clone());
-    });
-    expr.walk_children(|child| all_binders(child, out));
 }
 
 /// Collapse every `ExprStmt(e, b)` to `b`, recursing structurally.
