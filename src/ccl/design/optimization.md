@@ -804,15 +804,18 @@ join is left out, and one that can decides the whole comparison. A comparison de
 record against a non-record, a union read from the input, and an ordering of records or of variants
 have no program, and the prefix ends before them.
 
-A ``variant_wrap(`𝑐)`` or a variant constant yields a union column with the one arm `𝑐`, which
-holds every row. An absent arm reads as an empty one, so the program builds no other arm. A union
-with an arm that holds a collection is a union of tiles, not a column, so its wrap and its
-constants stay operators. The union's extent comes from the node's codomain
-(`OpConversionContext::extent_of`), since the payload names only its own arm. No operation reads a
-union column, so the prefix ends before a `variant_project`, a `variant_is`, or a comparison that
-reads a union from the input. A primitive answering an `Option` yields a union column with the arms
-`none` and `some`. It is the prefix's result, a field or payload of a product or variant the prefix
-builds, or the input of a conditional.
+A ``variant_wrap(`𝑐)`` or a variant constant yields a union column with the one arm `𝑐`, which holds
+every row. An absent arm reads as an empty one, so the program builds no other arm. A union with an
+arm that holds a collection is a union of tiles, not a column, so its wrap and its constants stay
+operators. The union's extent comes from the node's codomain (`OpConversionContext::extent_of`),
+since the payload names only its own arm. A ``variant_is(`𝑡)`` of a union read from the input is the
+one operation that reads a union column: `Instr::Is` answers, row by row, whether the row carries
+`𝑡`, from the rows its arm lists. A test of a union that the prefix built is decided while parsing,
+since such a union holds one arm. No other operation reads a union column, so the prefix ends before
+a `variant_project` outside a conditional, or a comparison that reads a union from the input. A
+primitive answering an `Option` yields a union column with the arms `none` and `some`. It is the
+prefix's result, a field or payload of a product or variant the prefix builds, or the input of a
+conditional.
 
 The prefix ends before the first element outside that set. An aggregate, a lookup, a store read,
 a constant that is not closed, and a conditional whose arms are not proved to split the rows

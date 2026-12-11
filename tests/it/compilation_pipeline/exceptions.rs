@@ -1517,3 +1517,30 @@ fn each_nested_specialization_has_one_exception_per_use() {
     assert_eq!(keys("relay"), keys("fail"), "{instances:?}");
     check_scalar(code, Value::Int(1));
 }
+
+/// A `try` around a sum of calls that may raise. Exception lowering filters each row by
+/// ``variant_is(`__ok)`` and its negation, and each test runs inside its `Filter` as a scalar
+/// program, so the program compiles to no `VariantIs` operator.
+#[rstest]
+#[case::none_raise("[1, 2, 3]", 6)]
+#[case::one_raises("[1, 30, 3]", -30)]
+fn a_try_around_raising_calls_tests_its_rows_inside_the_filters(
+    #[case] items: &str,
+    #[case] expected: i64,
+) {
+    let code = formatdoc! {r#"
+        def exc_big(n):
+            if n > 20:
+                raise n
+            n
+
+        y = try:
+                sum([exc_big(q) for q in {items}])
+            except Int as e:
+                0 - e
+        y
+    "#};
+    let kinds = operator_kinds_over_source1(&code);
+    assert!(!kinds.contains(&"VariantIs"), "{kinds:?}");
+    check_scalar(&code, Value::Int(expected));
+}
