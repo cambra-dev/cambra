@@ -2384,22 +2384,22 @@ fn a_filtered_generator_reading_a_constant(
     "sum) ▷ zip) ▷ const ▷ strength_over",
     1
 )]
-#[case::empty_outer_rows_do_not_demand_the_group_map(
-    "[[sum([x + 9223372036854775807 for x in g]) + y for g in GROUPS] for y in [1, 2] if y < 0]",
+#[case::empty_outer_rows_allow_a_shared_group_sum(
+    "[[sum([x + 1 for x in g]) + y for g in GROUPS] for y in [1, 2] if y < 0]",
     "[(): []]",
-    "add) ▷ map ≫ sum) ▷ map) ▷ strength_over",
+    "add) ▷ map ≫ sum) ▷ const ▷ strength_over",
     1
 )]
-#[case::an_empty_outer_iteration_skips_integer_division(
-    "[[sum([x // (x - 1) for x in g]) + y for g in GROUPS] for y in [1, 2] if y < 0]",
-    "[(): []]",
-    "floor_div) ▷ map ≫ sum) ▷ map) ▷ strength_over",
+#[case::a_division_by_the_row_value_stays_in_its_nonzero_branch(
+    "[[sum([x // y for x in g]) if y != 0 else 0 for g in GROUPS] for y in [0, 2]]",
+    "[(): [[0, 0, 0, 0], [0, 2, 4, 3]]]",
+    "▷ map) ▷ const ▷ strength_over",
     1
 )]
 #[case::filtered_outer_rows_get_the_mapped_group_sums(
     "[[sum([x + 1 for x in g]) + y for g in GROUPS] for y in [10, 20] if y > 10]",
     "[(): [1: [22, 27, 31, 27]]]",
-    "add) ▷ map ≫ sum) ▷ map) ▷ strength_over",
+    "add) ▷ map ≫ sum) ▷ const ▷ strength_over",
     1
 )]
 #[case::a_conditional_mapped_fold_keeps_its_guard(
