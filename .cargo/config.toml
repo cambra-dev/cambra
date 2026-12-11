@@ -1,0 +1,7 @@
+# The oldest macOS a build runs on. `z3-sys` builds Z3 with cmake (`Cargo.toml`), which
+# otherwise targets the macOS of the machine building it, while rustc targets 11.0: the
+# executable would then claim to run on releases `libz3.a` does not. Z3 is C++20, and 13.3 is
+# the target of Z3's own macOS release builds. Cargo does not rerun Z3's build when this value
+# changes; `cargo clean -p z3-sys` rebuilds it.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "13.3"

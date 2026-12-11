@@ -14,7 +14,7 @@ call_fanout-generic_depth4-3-infer	320
 instantiation_count-distinct_shapes-32-infer	128
 instantiation_count-same_shape-32-infer	128
 structural_width-binder_arity-32-infer	128
-structural_width-binder_arity-128-infer	128
+structural_width-binder_arity-128-infer	160
 structural_width-product_width-128-infer	128
 family_depth-bounded-1-infer	128
 higher_order_depth-pure-0-infer	128

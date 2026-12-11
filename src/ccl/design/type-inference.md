@@ -2156,11 +2156,17 @@ For a concrete base with a structural deficit, `smt_sub` in `infer/solver/smt.rs
 the producer's predicates entail the consumer's. For example,
 `{Int | __elem == 1 + 3 + 2} <: {Int | __elem == 1 + 5}` can succeed without structural equality.
 
-The query asks Z3 whether `Γ ∧ ⋀S₁ ∧ ¬⋀S₂` is unsatisfiable. `Γ` contains supported assumptions
+The query asks whether `Γ ∧ ⋀S₁ ∧ ¬⋀S₂` is unsatisfiable. `Γ` contains supported assumptions
 from the caller's scope. The predicates have already been transported by
 `Subst::force_refinement`; both sides refer to the same subject and ambient free names.
 An unsatisfiable result proves entailment; a satisfying model refutes it under the encoded
-assumptions. `unknown`, process failures, and solver errors return `SmtError`, not `false`.
+assumptions. `unknown` and a script the solver rejects return `SmtError`, not `false`.
+
+Z3, built from source by the `z3-sys` crate and linked into the compiler, decides each query in
+process as one self-contained SMT-LIB script. Each typing run's solver holds one Z3 context, created
+at the run's first query, and runs each script between a `push` and a `pop`, so no query sees
+another's declarations. A query has a fixed Z3 resource limit (`:rlimit`) and answers `unknown` past
+it. Running the compiler needs no external solver.
 
 The expression encoder accepts integer and boolean literals, scalar variables and projected
 fields, unary negation and boolean negation, addition and subtraction, multiplication with a
