@@ -10,7 +10,8 @@ Slot rules and comparison exclusions are specified in `formal/design.md`,
 
 Recursion decreases `(depth t, phase)`: `coalesce` has phase 1, and same-position shape
 helpers have phase 0. Calls back into `coalesce` use shallower children.
-The function slot has one domain; no folded-domain recursion occurs.
+Function-slot recursion reads the operands' merged domain and codomain, no deeper than the
+operands themselves (`depth_opsDomain_lt`, `depth_opsCodomain_lt`).
 -/
 
 namespace CclFormal
@@ -117,43 +118,392 @@ def nameKeys : List (FieldKey × CompactTy) → Option (List String)
   | (.name s, _) :: rest => (nameKeys rest).map (s :: ·)
   | (.idx _, _) :: _ => none
 
+/-! ### A function slot's operands
+
+A function slot keeps each operand's domain and codomain (`MergeTree`). It materializes as one
+function. The domain is the operands' domains merged at the domain's polarity (`opsDomain`). At
+positive polarity the codomain is the operands' codomains merged. At negative polarity a `compute`
+slot's codomain is the meet of each operand's codomain conditioned on that operand's domain: where
+the argument lies in the operand's domain, the operand's codomain, and elsewhere no constraint
+(`conditionedOperand`). Each condition is read off its own operand alone, so the meet does not
+depend on the other operands' domains. The materialized codomain is then read under the merged
+domain's facts (`Ty.underFacts`), which drops what every argument satisfies. See
+`formal/design.md`, "The function slot keeps its operands". -/
+
+/-- `p` where `g` holds, and true elsewhere: `not g or p`. -/
+def _root_.CclFormal.Predicate.implies (g p : Predicate) : Predicate :=
+  .binop "or" (.unop "not" g) p
+
+/-- The bounds of the widest atom of the `Int` chain among `atoms`, where that atom is a range. A
+position's range leaf is that atom at positive polarity and a narrower one at negative polarity
+(`absorbUIntRanges`), so its values satisfy these bounds at either. -/
+def widestBound (atoms : List Atom) : List Predicate :=
+  match widestRank atoms with
+  | some (.range n) => rangeBound n
+  | _ => []
+
+mutual
+
+/-- What a position states about its value, read at its root: its refinements, the bounds of its
+widest range atom (`widestBound`), and for a product each field's description at the field's path
+beside the refinements its rows give (`rowsRefinements`). The `CompactTy` counterpart of
+`type_description` (`rows.rs`) on the materialized type. -/
+def description : CompactTy → List Predicate
+  | .mk atoms recF _ _ c _ => c.getD [] ++ widestBound atoms ++ recordDescription recF
+
+/-- A record slot's description: its fields', then what its rows give beside them. -/
+def recordDescription :
+    Option (List (FieldKey × CompactTy) × List (List Predicate)) → List Predicate
+  | none => []
+  | some (m, L) => fieldsDescription m ++ rowsRefinements (mapHasPath m) (fieldsDescription m) L
+
+/-- Each field's and position's description, read at the root (`Predicate.liftPart`). -/
+def fieldsDescription : List (FieldKey × CompactTy) → List Predicate
+  | [] => []
+  | (k, v) :: m => (description v).map (Predicate.liftPart k) ++ fieldsDescription m
+
+end
+
+/-- What a domain states about its function's argument, read in the codomain's frame: its
+description at the binder. -/
+def binderFacts (d : CompactTy) : List Predicate := d.description.map Predicate.atBinder
+
+/-- A range atom released to `Int`, every other atom as it is. -/
+def releaseRange : Atom → Atom
+  | .uintRange _ => .prim .int
+  | a => a
+
+/-- The bounds of every range atom of a list. -/
+def rangeBounds : List Atom → List Predicate
+  | [] => []
+  | .uintRange n :: as => rangeBound n ++ rangeBounds as
+  | _ :: as => rangeBounds as
+
+/-- A domain restricted to where `g` holds: `g` joins its refinements. -/
+def restrictedTo (g : Predicate) : CompactTy → CompactTy
+  | .mk atoms recF varT fn c wd => .mk atoms recF varT fn (c.map (g :: ·)) wd
+
+mutual
+
+/-- A negative position constraining its value where `g` holds and nowhere else. Each refinement
+`p` becomes `not g or p`. A range atom is released to `Int` beside its bounds conditioned the same
+way, because a range leaf has no spelling for a condition. Fields, positions and arms are
+conditioned in turn, a tuple's position `𝑖` under the `𝑖` positions before it
+(`Predicate.weakenAt`). A function's codomain is conditioned under its binder (`Predicate.weaken`),
+and a `compute` function's domain is restricted to `g` (`restrictedTo`). A `data` function's domain
+is the map's own and is kept as it is, so there the result constrains more than `g` names. -/
+def conditioned (g : Predicate) : CompactTy → CompactTy
+  | .mk atoms recF varT fn c wd =>
+    .mk (atoms.map releaseRange) (conditionedRecord g recF) (conditionedVariant g varT)
+      (conditionedFn g fn) (c.map fun ps => (ps ++ rangeBounds atoms).map (Predicate.implies g)) wd
+
+def conditionedRecord (g : Predicate) :
+    Option (List (FieldKey × CompactTy) × List (List Predicate)) →
+      Option (List (FieldKey × CompactTy) × List (List Predicate))
+  | none => none
+  | some (m, L) => some (conditionedFields g m, L.map (·.map (Predicate.implies g)))
+
+def conditionedVariant (g : Predicate) :
+    Option (List (FieldKey × CompactTy)) → Option (List (FieldKey × CompactTy))
+  | none => none
+  | some m => some (conditionedArms g m)
+
+def conditionedFields (g : Predicate) : List (FieldKey × CompactTy) → List (FieldKey × CompactTy)
+  | [] => []
+  | (k, v) :: m => (k, conditioned (g.weakenAt k) v) :: conditionedFields g m
+
+def conditionedArms (g : Predicate) : List (FieldKey × CompactTy) → List (FieldKey × CompactTy)
+  | [] => []
+  | (k, v) :: m => (k, conditioned g v) :: conditionedArms g m
+
+def conditionedFn (g : Predicate) :
+    Option (KindMerge × MergeTree (CompactTy × CompactTy)) →
+      Option (KindMerge × MergeTree (CompactTy × CompactTy))
+  | none => none
+  | some (k, t) => some (k, conditionedOps g (k == .data) t)
+
+def conditionedOps (g : Predicate) (data : Bool) :
+    MergeTree (CompactTy × CompactTy) → MergeTree (CompactTy × CompactTy)
+  | .leaf (d, c) => .leaf (if data then d else restrictedTo g d, conditioned g.weaken c)
+  | .node l r => .node (conditionedOps g data l) (conditionedOps g data r)
+
+end
+
+/-- An operand's codomain conditioned on its domain `d`'s binder facts, and as it is where `d`
+states nothing. -/
+def conditionedOperand (d c : CompactTy) : CompactTy :=
+  match binderFacts d with
+  | [] => c
+  | gs => conditioned (andAll gs) c
+
+/-- The operands' domains, merged at polarity `pol`, the domain's. -/
+def opsDomain (pol : Bool) : MergeTree (CompactTy × CompactTy) → CompactTy
+  | .leaf (d, _) => d
+  | .node l r => merge pol (opsDomain pol l) (opsDomain pol r)
+
+/-- The operands' codomains merged at polarity `pol`, the slot's. At negative polarity a slot of
+any kind but `data` conditions each on its own domain (`conditionedOperand`). -/
+def opsCodomain (pol : Bool) (k : KindMerge) : MergeTree (CompactTy × CompactTy) → CompactTy
+  | .leaf (d, c) => if pol || k == .data then c else conditionedOperand d c
+  | .node l r => merge pol (opsCodomain pol k l) (opsCodomain pol k r)
+
+/-! ### Reading a codomain under its binder's facts
+
+Where the argument lies in the merged domain, every one of the domain's binder facts holds, so a
+condition's conjunct that one of them entails holds as well. Reading the codomain under those facts
+drops such conjuncts; where a condition is left with none, the conditioned refinement is the
+refinement alone. A range bound released by a condition the facts discharge (`conditioned`) goes
+back into its leaf, so a function whose operands' domains agree materializes as the unconditioned
+meet would. -/
+
+/-- Whether one of `facts` entails `q` propositionally (`propEntails`). A merged domain's facts
+are joins, each the disjunction of what the operands' domains state there, so an operand's own
+predicate is rarely one of them but is entailed by one where every operand states it. -/
+def discharges (facts : List Predicate) (q : Predicate) : Bool :=
+  facts.any fun f => propEntails [f] [q]
+
+/-- `p` read with every part that one of `facts` discharges (`discharges`) taken as true, where it
+stands under `and`, `or` and `not`: `.inl b` where that settles `p` to `b`, and otherwise `.inr` of
+what remains. Any other predicate is an atom, read as itself. -/
+def _root_.CclFormal.Predicate.underFacts (facts : List Predicate) :
+    Predicate → Bool ⊕ Predicate
+  | .binop op a b =>
+    if discharges facts (.binop op a b) then .inl true
+    else if op = "and" then
+      match a.underFacts facts, b.underFacts facts with
+      | .inl false, _ => .inl false
+      | _, .inl false => .inl false
+      | .inl true, r => r
+      | r, .inl true => r
+      | .inr a', .inr b' => .inr (.binop "and" a' b')
+    else if op = "or" then
+      match a.underFacts facts, b.underFacts facts with
+      | .inl true, _ => .inl true
+      | _, .inl true => .inl true
+      | .inl false, r => r
+      | r, .inl false => r
+      | .inr a', .inr b' => .inr (.binop "or" a' b')
+    else .inr (.binop op a b)
+  | .unop op a =>
+    if discharges facts (.unop op a) then .inl true
+    else if op = "not" then
+      match a.underFacts facts with
+      | .inl v => .inl (!v)
+      | .inr a' => .inr (.unop "not" a')
+    else .inr (.unop op a)
+  | p => if discharges facts p then .inl true else .inr p
+
+/-- The `𝑛` of a range's upper bound `ltBound 𝑛`. -/
+def _root_.CclFormal.Predicate.rangeLimit? : Predicate → Option Nat
+  | .binop "lt" .elem (.litInt (.ofNat n)) => some n
+  | _ => none
+
+/-- Whether reading `p` under the facts left one of a range's bounds that `p` was not as written: a
+bound a discharged condition released. -/
+def freedBound (p : Predicate) : Bool ⊕ Predicate → Bool
+  | .inr q => q != p && (q == geZero || q.rangeLimit?.isSome)
+  | .inl _ => false
+
+/-- A refinement as the facts leave it: dropped where they settle it true, kept as written where
+they settle it false, and otherwise what remains of it. -/
+def settled : Predicate × (Bool ⊕ Predicate) → Option Predicate
+  | (_, .inl true) => none
+  | (p, .inl false) => some p
+  | (_, .inr q) => some q
+
+/-- A leaf of the `Int` chain, with its range's limit: `some none` for `Int`, `some (some 𝑛)` for
+`0..𝑛`, and `none` off the chain. -/
+def chainLimit : Ty → Option (Option Nat)
+  | .base .int => some none
+  | .uintRange n => some (some n)
+  | _ => none
+
+/-- A refinement layer over `b` read under the facts. Where the facts free both of a range's bounds
+at a leaf of the `Int` chain, the leaf becomes the narrowest range they and the leaf name, and the
+freed bounds leave the refinements. -/
+def refinedUnder (facts : List Predicate) (b : Ty) (ps : List Predicate) : Ty :=
+  let read := ps.map fun p => (p, p.underFacts facts)
+  let freed := read.filter fun e => freedBound e.1 e.2
+  let limits := freed.filterMap fun e => match e.2 with
+    | .inr q => q.rangeLimit?
+    | .inl _ => none
+  let freesFloor := freed.any fun e => match e.2 with
+    | .inr q => q == geZero
+    | .inl _ => false
+  match chainLimit b, limits.min?, freesFloor with
+  | some leaf, some n, true =>
+    attachRefinements (.uintRange (match leaf with | none => n | some m => min m n))
+      (some ((read.filter fun e => !freedBound e.1 e.2).filterMap settled))
+  | _, _, _ => attachRefinements b (some (read.filterMap settled))
+
+mutual
+
+/-- A materialized type read under `facts`, predicates about the binders around it: each refinement
+layer by `refinedUnder`, and a function's codomain and a tuple's position after the first under the
+facts read one binder further out than the one before (`Predicate.weaken`). -/
+def _root_.CclFormal.Ty.underFacts (facts : List Predicate) : Ty → Ty
+  | .refined b ps => refinedUnder facts (Ty.underFacts facts b) ps
+  | .fn n k d c => .fn n k (Ty.underFacts facts d) (Ty.underFacts (facts.map Predicate.weaken) c)
+  | .tuple ts => .tuple (Ty.underFactsSeq facts ts)
+  | .openTuple ts => .openTuple (Ty.underFactsSeq facts ts)
+  | .record fs => .record (Ty.underFactsFields facts fs)
+  | .variant kvs => .variant (Ty.underFactsTags facts kvs)
+  | .base b => .base b
+  | .uintRange n => .uintRange n
+  | .dataSource s => .dataSource s
+  | .txn => .txn
+
+def _root_.CclFormal.Ty.underFactsSeq (facts : List Predicate) : List Ty → List Ty
+  | [] => []
+  | t :: ts => Ty.underFacts facts t :: Ty.underFactsSeq (facts.map Predicate.weaken) ts
+
+def _root_.CclFormal.Ty.underFactsFields (facts : List Predicate) :
+    List (String × Ty) → List (String × Ty)
+  | [] => []
+  | (n, t) :: fs => (n, Ty.underFacts facts t) :: Ty.underFactsFields facts fs
+
+def _root_.CclFormal.Ty.underFactsTags (facts : List Predicate) :
+    List (FieldKey × Ty) → List (FieldKey × Ty)
+  | [] => []
+  | (k, t) :: kvs => (k, Ty.underFacts facts t) :: Ty.underFactsTags facts kvs
+
+end
+
+/-- A materialized codomain read under its function's binder: a negative `compute` slot's under the
+merged domain `dm`'s binder facts, and every other as it is. -/
+def codomainUnder (pol : Bool) (k : KindMerge) (dm : CompactTy) (c : Ty) : Ty :=
+  if pol || k == .data then c else c.underFacts (binderFacts dm)
+
 /-! ### Depth bounds for recursive child materialization
 
 Shape helpers use these strict child-depth bounds. Same-position helper calls instead
 decrease the second component of the lexicographic termination measure.
 -/
 
-theorem depth_cod_lt {a : List Atom}
+theorem depth_restrictedTo (g : Predicate) (d : CompactTy) : depth (restrictedTo g d) = depth d := by
+  rcases d with ⟨a, r, v, f, c, wd⟩
+  rfl
+
+mutual
+
+theorem depth_conditioned (g : Predicate) : (t : CompactTy) → depth (conditioned g t) = depth t
+  | .mk a r v f c wd => by
+    simp only [conditioned, depth]
+    rw [optRecDepth_conditionedRecord g r, optMapDepth_conditionedVariant g v,
+      optFnDepth_conditionedFn g f]
+
+theorem optRecDepth_conditionedRecord (g : Predicate) :
+    (r : Option (List (FieldKey × CompactTy) × List (List Predicate))) →
+      optRecDepth (conditionedRecord g r) = optRecDepth r
+  | none => rfl
+  | some (m, L) => by
+    simp only [conditionedRecord, optRecDepth]
+    exact mapDepth_conditionedFields g m
+
+theorem optMapDepth_conditionedVariant (g : Predicate) :
+    (v : Option (List (FieldKey × CompactTy))) →
+      optMapDepth (conditionedVariant g v) = optMapDepth v
+  | none => rfl
+  | some m => by
+    simp only [conditionedVariant, optMapDepth]
+    exact mapDepth_conditionedArms g m
+
+theorem mapDepth_conditionedFields (g : Predicate) :
+    (m : List (FieldKey × CompactTy)) → mapDepth (conditionedFields g m) = mapDepth m
+  | [] => rfl
+  | (k, w) :: m => by
+    simp only [conditionedFields, mapDepth]
+    rw [depth_conditioned (g.weakenAt k) w, mapDepth_conditionedFields g m]
+
+theorem mapDepth_conditionedArms (g : Predicate) :
+    (m : List (FieldKey × CompactTy)) → mapDepth (conditionedArms g m) = mapDepth m
+  | [] => rfl
+  | (k, w) :: m => by
+    simp only [conditionedArms, mapDepth]
+    rw [depth_conditioned g w, mapDepth_conditionedArms g m]
+
+theorem optFnDepth_conditionedFn (g : Predicate) :
+    (f : Option (KindMerge × MergeTree (CompactTy × CompactTy))) →
+      optFnDepth (conditionedFn g f) = optFnDepth f
+  | none => rfl
+  | some (k, t) => by
+    simp only [conditionedFn, optFnDepth]
+    exact opsDepth_conditionedOps g _ t
+
+theorem opsDepth_conditionedOps (g : Predicate) (data : Bool) :
+    (t : MergeTree (CompactTy × CompactTy)) → opsDepth (conditionedOps g data t) = opsDepth t
+  | .leaf (d, c) => by
+    simp only [conditionedOps, opsDepth]
+    rw [depth_conditioned g.weaken c]
+    split <;> simp [depth_restrictedTo]
+  | .node l r => by
+    simp only [conditionedOps, opsDepth]
+    rw [opsDepth_conditionedOps g data l, opsDepth_conditionedOps g data r]
+
+end
+
+theorem depth_conditionedOperand (d c : CompactTy) :
+    depth (conditionedOperand d c) = depth c := by
+  unfold conditionedOperand
+  split
+  · rfl
+  · exact depth_conditioned _ c
+
+theorem depth_opsDomain_le (pol : Bool) :
+    (t : MergeTree (CompactTy × CompactTy)) → depth (opsDomain pol t) ≤ opsDepth t
+  | .leaf (d, c) => by simp only [opsDomain, opsDepth]; exact Nat.le_max_left _ _
+  | .node l r => by
+    simp only [opsDomain, opsDepth]
+    have hl := depth_opsDomain_le pol l
+    have hr := depth_opsDomain_le pol r
+    exact Nat.le_trans (merge_depth_le pol (opsDomain pol l) (opsDomain pol r))
+      (Nat.max_le.mpr ⟨Nat.le_trans hl (Nat.le_max_left _ _), Nat.le_trans hr (Nat.le_max_right _ _)⟩)
+
+theorem depth_opsCodomain_le (pol : Bool) (k : KindMerge) :
+    (t : MergeTree (CompactTy × CompactTy)) → depth (opsCodomain pol k t) ≤ opsDepth t
+  | .leaf (d, c) => by
+    simp only [opsCodomain, opsDepth]
+    split
+    · exact Nat.le_max_right _ _
+    · rw [depth_conditionedOperand]; exact Nat.le_max_right _ _
+  | .node l r => by
+    simp only [opsCodomain, opsDepth]
+    have hl := depth_opsCodomain_le pol k l
+    have hr := depth_opsCodomain_le pol k r
+    exact Nat.le_trans (merge_depth_le pol (opsCodomain pol k l) (opsCodomain pol k r))
+      (Nat.max_le.mpr ⟨Nat.le_trans hl (Nat.le_max_left _ _), Nat.le_trans hr (Nat.le_max_right _ _)⟩)
+
+theorem opsDepth_lt {a : List Atom}
     {r : Option (List (FieldKey × CompactTy) × List (List Predicate))}
     {v : Option (List (FieldKey × CompactTy))}
-    {c : Option (List Predicate)} {k : KindMerge} {ds cod : CompactTy} :
-    depth cod < depth (CompactTy.mk a r v (some (k, ds, cod)) c wd) := by
-  have h1 : depth cod ≤ optFnDepth (some (k, ds, cod)) := by
-    simp only [optFnDepth]
-    exact Nat.le_max_right _ _
-  have h2 : optFnDepth (some (k, ds, cod))
-      ≤ Nat.max (optRecDepth r) (Nat.max (optMapDepth v) (optFnDepth (some (k, ds, cod)))) :=
+    {c : Option (List Predicate)} {k : KindMerge} {t : MergeTree (CompactTy × CompactTy)} :
+    opsDepth t < depth (CompactTy.mk a r v (some (k, t)) c wd) := by
+  have h2 : optFnDepth (some (k, t))
+      ≤ Nat.max (optRecDepth r) (Nat.max (optMapDepth v) (optFnDepth (some (k, t)))) :=
     Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)
   rw [depth]
+  simp only [optFnDepth] at h2 ⊢
   omega
 
-theorem depth_dom_lt {a : List Atom}
+theorem depth_opsDomain_lt {a : List Atom}
     {r : Option (List (FieldKey × CompactTy) × List (List Predicate))}
     {v : Option (List (FieldKey × CompactTy))}
-    {c : Option (List Predicate)} {k : KindMerge} {cod d : CompactTy} :
-    depth d < depth (CompactTy.mk a r v (some (k, d, cod)) c wd) := by
-  have h1 : depth d ≤ optFnDepth (some (k, d, cod)) := by
-    simp only [optFnDepth]
-    exact Nat.le_max_left _ _
-  have h2 : optFnDepth (some (k, d, cod))
-      ≤ Nat.max (optRecDepth r) (Nat.max (optMapDepth v) (optFnDepth (some (k, d, cod)))) :=
-    Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)
-  rw [depth]
-  omega
+    {c : Option (List Predicate)} {k : KindMerge} {t : MergeTree (CompactTy × CompactTy)}
+    (pol : Bool) :
+    depth (opsDomain pol t) < depth (CompactTy.mk a r v (some (k, t)) c wd) :=
+  Nat.lt_of_le_of_lt (depth_opsDomain_le pol t) opsDepth_lt
+
+theorem depth_opsCodomain_lt {a : List Atom}
+    {r : Option (List (FieldKey × CompactTy) × List (List Predicate))}
+    {v : Option (List (FieldKey × CompactTy))}
+    {c : Option (List Predicate)} {k : KindMerge} {t : MergeTree (CompactTy × CompactTy)}
+    (pol : Bool) (k' : KindMerge) :
+    depth (opsCodomain pol k' t) < depth (CompactTy.mk a r v (some (k, t)) c wd) :=
+  Nat.lt_of_le_of_lt (depth_opsCodomain_le pol k' t) opsDepth_lt
 
 theorem depth_recordPayload_lt {a : List Atom} {m : List (FieldKey × CompactTy)}
     {L : List (List Predicate)}
-    {v : Option (List (FieldKey × CompactTy))} {f : Option (KindMerge × CompactTy × CompactTy)}
+    {v : Option (List (FieldKey × CompactTy))} {f : Option (KindMerge × MergeTree (CompactTy × CompactTy))}
     {c : Option (List Predicate)} {p : FieldKey × CompactTy} (h : p ∈ m) :
     depth p.2 < depth (CompactTy.mk a (some (m, L)) v f c wd) := by
   have h1 : depth p.2 ≤ optRecDepth (some (m, L)) := by
@@ -167,7 +517,7 @@ theorem depth_recordPayload_lt {a : List Atom} {m : List (FieldKey × CompactTy)
 
 theorem depth_variantPayload_lt {a : List Atom} {m : List (FieldKey × CompactTy)}
     {r : Option (List (FieldKey × CompactTy) × List (List Predicate))}
-    {f : Option (KindMerge × CompactTy × CompactTy)}
+    {f : Option (KindMerge × MergeTree (CompactTy × CompactTy))}
     {c : Option (List Predicate)} {p : FieldKey × CompactTy} (h : p ∈ m) :
     depth p.2 < depth (CompactTy.mk a r (some m) f c wd) := by
   have h1 : depth p.2 ≤ optMapDepth (some m) := by
@@ -184,14 +534,14 @@ find them without naming the lambda's binder. -/
 
 theorem depth_recordAttach_lt {a : List Atom} {m : List (FieldKey × CompactTy)}
     {L : List (List Predicate)}
-    {v : Option (List (FieldKey × CompactTy))} {f : Option (KindMerge × CompactTy × CompactTy)}
+    {v : Option (List (FieldKey × CompactTy))} {f : Option (KindMerge × MergeTree (CompactTy × CompactTy))}
     {c : Option (List Predicate)} (rp : {x : FieldKey × CompactTy // x ∈ m}) :
     depth rp.1.2 < depth (CompactTy.mk a (some (m, L)) v f c wd) :=
   depth_recordPayload_lt rp.2
 
 theorem depth_variantAttach_lt {a : List Atom} {m : List (FieldKey × CompactTy)}
     {r : Option (List (FieldKey × CompactTy) × List (List Predicate))}
-    {f : Option (KindMerge × CompactTy × CompactTy)}
+    {f : Option (KindMerge × MergeTree (CompactTy × CompactTy))}
     {c : Option (List Predicate)} (vp : {x : FieldKey × CompactTy // x ∈ m}) :
     depth vp.1.2 < depth (CompactTy.mk a r (some m) f c wd) :=
   depth_variantPayload_lt vp.2
@@ -304,34 +654,41 @@ decreasing_by all_goals (apply Prod.Lex.left; exact depth_variantAttach_lt _)
 
 /-- Whether this position **denotes several domains**: bare atoms, more than one distinct.
 A `data` domain's atoms are alternatives, one candidate each, so several is the domain join.
-Mirrors `denoted_domains` and `denotes_several_domains_ty` (`compact.rs`), including the shape
-they read it on — atoms and nothing else. -/
+Mirrors `denoted_domains` (`compact.rs`), including the shape it reads it on: atoms and nothing
+else. A refinement beside the atoms makes them one domain that collided, as a record or a function
+does; an empty refinement set refines nothing. -/
 def denotesSeveralDomains : CompactTy → Bool
-  | .mk atoms none none none _ _ => atoms.eraseDups.length > 1
+  | .mk atoms none none none none _ => atoms.eraseDups.length > 1
+  | .mk atoms none none none (some []) _ => atoms.eraseDups.length > 1
   | _ => false
 
 /-- Materialize the codomain, check the kind, then materialize the domain.
-Data functions reject bare domains with multiple distinct atoms. Rust's operand-level
-disagreement flag is omitted; see `formal/design.md`, "The fn slot holds one domain". -/
+The domain is the operands' domains merged (`opsDomain`), and the codomain the operands' codomains
+merged, each conditioned on its domain where the slot is a negative `compute` one (`opsCodomain`)
+and then read under the merged domain's binder facts (`codomainUnder`). Data functions reject a
+merged domain of several distinct bare atoms. Rust reads a disagreement off two operands' domains
+before they merge, which this test does not; see `formal/design.md`, "The function slot keeps its
+operands". -/
 def funShapes (pol : Bool) : CompactTy → Except CoalesceError (Option Ty)
   | .mk _ _ _ none _ _ => pure none
-  | .mk _ _ _ (some (k, d, cod)) _ _ => do
-    let c ← coalesce pol cod
+  | .mk _ _ _ (some (k, t)) _ _ => do
+    let c ← coalesce pol (opsCodomain pol k t)
     match k with
     | .conflict => .error .conflictedSlot
     | k =>
-      if k == .data && denotesSeveralDomains d then
+      if k == .data && denotesSeveralDomains (opsDomain (!pol) t) then
         .error .domainJoin
       else do
-        let dt ← coalesce (!pol) d
-        pure (funTy (if k == .data then .data else .compute) dt c)
+        let dt ← coalesce (!pol) (opsDomain (!pol) t)
+        pure (funTy (if k == .data then .data else .compute) dt
+          (c.map (codomainUnder pol k (opsDomain (!pol) t))))
 termination_by t => (depth t, 0)
 decreasing_by
   all_goals
     apply Prod.Lex.left
     first
-    | exact depth_cod_lt
-    | exact depth_dom_lt
+    | exact depth_opsCodomain_lt _ _
+    | exact depth_opsDomain_lt _
 
 end
 
@@ -498,14 +855,68 @@ theorem nameKeys_keys : ∀ {m : List (FieldKey × CompactTy)} {names : List Str
     simpa using nameKeys_keys hrest
   | (.idx n, v) :: m, names, h => by simp [nameKeys] at h
 
+/-! ## A negative function slot, materialized
+
+`x > 0 ⇒ 0..5` met with `x > 0 ⇒ 0..3` is `x > 0 ⇒ 0..3`: the merged domain's fact discharges both
+conditions, and their released bounds go back into the leaf. `x == 1 ⇒ r > 0` met with
+`x == -1 ⇒ r < 0` keeps each codomain under its own domain. -/
+
+private def gtZero : Predicate := .binop "gt" .elem (.litInt 0)
+private def intWith (ps : List Predicate) : CompactTy := .mk [.prim .int] none none none (some ps) none
+private def rangeWith (n : Nat) (ps : List Predicate) : CompactTy :=
+  .mk [.uintRange n] none none none (some ps) none
+private def computeFn (d c : CompactTy) : CompactTy :=
+  .mk [] none none (some (.compute, .leaf (d, c))) (some []) none
+private def materializes (t : CompactTy) (want : Ty) : Bool :=
+  match coalesce false t with
+  | .ok (some got) => got == want
+  | _ => false
+
+#guard materializes (merge false (computeFn (intWith [gtZero]) (rangeWith 5 []))
+    (computeFn (intWith [gtZero]) (rangeWith 3 [])))
+  (.fn none .compute (.refined (.base .int) [.binop "or" gtZero gtZero]) (.uintRange 3))
+#guard materializes (computeFn (intWith [gtZero]) (rangeWith 5 [.binop "eq" .elem (.litInt 2)]))
+  (.fn none .compute (.refined (.base .int) [gtZero])
+    (.refined (.uintRange 5) [.binop "eq" .elem (.litInt 2)]))
+#guard
+  let eqTo (n : Int) : Predicate := .binop "eq" .elem (.litInt n)
+  let cmp (op : String) : Predicate := .binop op .elem (.litInt 0)
+  materializes (merge false (computeFn (intWith [eqTo 1]) (intWith [cmp "gt"]))
+      (computeFn (intWith [eqTo (-1)]) (intWith [cmp "lt"])))
+    (.fn none .compute (.refined (.base .int) [.binop "or" (eqTo 1) (eqTo (-1))])
+      (.refined (.base .int)
+        [Predicate.implies (eqTo 1).atBinder (cmp "gt"),
+         Predicate.implies (eqTo (-1)).atBinder (cmp "lt")]))
+
 /-! ## The comparison the differential uses
 
-Refinements compare as propositions, each atom read as itself (`propEquiv`): the Rust's refinement
-set is deduplicated and insertion-ordered, and the model appends, so a positional comparison would
-report an order difference as a divergence. A product's rows reach both sides as one disjunction,
-which the comparison reads up to the order of its rows and conjuncts. Binders compare normally. The
-harness erases them on its side, because `CompactTy` has no binder slot and the model can only ever
-emit `none`. -/
+Refinements compare as propositions, `not` read as negation and every other atom as itself
+(`classicalEquiv`): the Rust's refinement set is deduplicated and insertion-ordered, and the model
+appends, so a positional comparison would report an order difference as a divergence. A conditioned
+codomain's condition is a conjunction under `not` (`conditioned`), and the two sides may order its
+conjuncts differently. A product's rows reach both sides as one disjunction,
+which the comparison reads up to the order of its rows and conjuncts. A record's fields and a
+variant's tags compare as keyed sets: the Rust keeps both in a `BTreeMap`, and the model's keyed
+merge (`unionMap`) appends the keys only its second operand holds, which coalesce reaches when it
+merges a function slot's operands (`opsCodomain`). Binders compare normally. The harness erases them
+on its side, because `CompactTy` has no binder slot and the model can only ever emit `none`. -/
+
+/-- `sizeOf` of a looked-up type is below the list's. -/
+theorem lookup_sizeOf_ty {α : Type} [BEq α] [SizeOf α] {m : List (α × Ty)} {k : α} {w : Ty}
+    (h : m.lookup k = some w) : sizeOf w < sizeOf m := by
+  induction m with
+  | nil => simp [List.lookup] at h
+  | cons hd tl ih =>
+    rw [List.lookup] at h
+    split at h
+    · cases h
+      cases hd
+      simp
+      omega
+    · have := ih h
+      cases hd
+      simp
+      omega
 
 mutual
 
@@ -517,9 +928,9 @@ def tyEquiv : Ty → Ty → Bool
   | .fn n0 k0 d0 c0, .fn n1 k1 d1 c1 => n0 == n1 && k0 == k1 && tyEquiv d0 d1 && tyEquiv c0 c1
   | .tuple a, .tuple b => tyEquivSeq a b
   | .openTuple a, .openTuple b => tyEquivSeq a b
-  | .record a, .record b => tyEquivRec a b
-  | .variant a, .variant b => tyEquivVar a b
-  | .refined b1 p1, .refined b2 p2 => tyEquiv b1 b2 && propEquiv p1 p2
+  | .record a, .record b => tyEquivRecIn a b && tyEquivRecIn b a
+  | .variant a, .variant b => tyEquivVarIn a b && tyEquivVarIn b a
+  | .refined b1 p1, .refined b2 p2 => tyEquiv b1 b2 && classicalEquiv p1 p2
   | _, _ => false
 termination_by a b => sizeOf a + sizeOf b
 
@@ -529,17 +940,123 @@ def tyEquivSeq : List Ty → List Ty → Bool
   | _, _ => false
 termination_by a b => sizeOf a + sizeOf b
 
-def tyEquivRec : List (String × Ty) → List (String × Ty) → Bool
-  | [], [] => true
-  | (n1, t1) :: xs, (n2, t2) :: ys => n1 == n2 && tyEquiv t1 t2 && tyEquivRec xs ys
-  | _, _ => false
+/-- Whether each field of `a` is a field of `b` at an equivalent type. -/
+def tyEquivRecIn : List (String × Ty) → List (String × Ty) → Bool
+  | [], _ => true
+  | (n, t) :: xs, b =>
+      (match h : b.lookup n with
+       | some u => tyEquiv t u
+       | none => false) && tyEquivRecIn xs b
 termination_by a b => sizeOf a + sizeOf b
+decreasing_by
+  · have := lookup_sizeOf_ty h
+    simp
+    omega
+  · simp
+    omega
 
-def tyEquivVar : List (FieldKey × Ty) → List (FieldKey × Ty) → Bool
-  | [], [] => true
-  | (k1, t1) :: xs, (k2, t2) :: ys => k1 == k2 && tyEquiv t1 t2 && tyEquivVar xs ys
-  | _, _ => false
+/-- Whether each tag of `a` is a tag of `b` with an equivalent payload. -/
+def tyEquivVarIn : List (FieldKey × Ty) → List (FieldKey × Ty) → Bool
+  | [], _ => true
+  | (k, t) :: xs, b =>
+      (match h : b.lookup k with
+       | some u => tyEquiv t u
+       | none => false) && tyEquivVarIn xs b
 termination_by a b => sizeOf a + sizeOf b
+decreasing_by
+  · have := lookup_sizeOf_ty h
+    simp
+    omega
+  · simp
+    omega
+
+end
+
+mutual
+
+/-- Whether `q` reads one of the `𝑤` binders nearest it. -/
+def predReadsWithin (w : Nat) : Predicate → Bool
+  | .piBound k => k < w
+  | .unop _ a => predReadsWithin w a
+  | .binop _ a b => predReadsWithin w a || predReadsWithin w b
+  | .proj a _ => predReadsWithin w a
+  | .app f a => predReadsWithin w f || predReadsWithin w a
+  | .lam b => predReadsWithin w b
+  | .cast v rs => predReadsWithin w v || predReadsWithinSeq w rs
+  | .elem | .var _ | .litInt _ | .litBool _ | .litStr _ | .litUnit | .boundVar _ => false
+
+def predReadsWithinSeq (w : Nat) : List Predicate → Bool
+  | [] => false
+  | q :: qs => predReadsWithin w q || predReadsWithinSeq w qs
+
+end
+
+mutual
+
+/-- Whether `t` reads one of the `𝑤` binders nearest it. A function's codomain sits under one
+more binder, and a tuple's position `𝑘` under `𝑘` more, one for each earlier position. -/
+def tyReadsWithin (w : Nat) : Ty → Bool
+  | .fn _ _ d c => tyReadsWithin w d || tyReadsWithin (w + 1) c
+  | .tuple ts => tyReadsWithinSeq w ts
+  | .openTuple ts => tyReadsWithinSeq w ts
+  | .record fs => tyReadsWithinFields w fs
+  | .variant tags => tyReadsWithinTags w tags
+  | .refined b ps => tyReadsWithin w b || predReadsWithinSeq w ps
+  | .base _ | .uintRange _ | .dataSource _ | .txn => false
+termination_by t => sizeOf t
+
+/-- A tuple's positions, the first under `𝑤` binders and each later one under one more. -/
+def tyReadsWithinSeq (w : Nat) : List Ty → Bool
+  | [] => false
+  | t :: ts => tyReadsWithin w t || tyReadsWithinSeq (w + 1) ts
+termination_by ts => sizeOf ts
+
+def tyReadsWithinFields (w : Nat) : List (String × Ty) → Bool
+  | [] => false
+  | (_, t) :: fs => tyReadsWithin w t || tyReadsWithinFields w fs
+termination_by fs => sizeOf fs
+
+def tyReadsWithinTags (w : Nat) : List (FieldKey × Ty) → Bool
+  | [] => false
+  | (_, t) :: tags => tyReadsWithin w t || tyReadsWithinTags w tags
+termination_by tags => sizeOf tags
+
+end
+
+/-- Whether a position of `ts` reads an earlier one, the first sitting under `𝑘` earlier
+positions. -/
+def positionsReadEarlier (k : Nat) : List Ty → Bool
+  | [] => false
+  | t :: ts => tyReadsWithin k t || positionsReadEarlier (k + 1) ts
+
+mutual
+
+/-- Whether `t` holds an open tuple a position of which reads an earlier one. Rust's
+`Type::OpenTuple` has no spelling for one, so its coalesce refuses one as `OpenDependentTuple`. -/
+def holdsOpenDependentTuple : Ty → Bool
+  | .fn _ _ d c => holdsOpenDependentTuple d || holdsOpenDependentTuple c
+  | .tuple ts => holdsOpenDependentTupleSeq ts
+  | .openTuple ts => positionsReadEarlier 0 ts || holdsOpenDependentTupleSeq ts
+  | .record fs => holdsOpenDependentTupleFields fs
+  | .variant tags => holdsOpenDependentTupleTags tags
+  | .refined b _ => holdsOpenDependentTuple b
+  | .base _ | .uintRange _ | .dataSource _ | .txn => false
+termination_by t => sizeOf t
+
+def holdsOpenDependentTupleSeq : List Ty → Bool
+  | [] => false
+  | t :: ts => holdsOpenDependentTuple t || holdsOpenDependentTupleSeq ts
+termination_by ts => sizeOf ts
+
+def holdsOpenDependentTupleFields : List (String × Ty) → Bool
+  | [] => false
+  | (_, t) :: fs => holdsOpenDependentTuple t || holdsOpenDependentTupleFields fs
+termination_by fs => sizeOf fs
+
+def holdsOpenDependentTupleTags : List (FieldKey × Ty) → Bool
+  | [] => false
+  | (_, t) :: tags => holdsOpenDependentTuple t || holdsOpenDependentTupleTags tags
+termination_by tags => sizeOf tags
 
 end
 
@@ -552,6 +1069,7 @@ inductive CoalesceOutcome where
 def coalesceAgrees (want : Except CoalesceError (Option Ty)) (got : CoalesceOutcome) : Bool :=
   match want, got with
   | .ok (some t), .ok u => tyEquiv t u
+  | .ok (some t), .err kind => kind == "OpenDependentTuple" && holdsOpenDependentTuple t
   | .ok none, .unresolved => true
   | .error e, .err kind =>
       match e with

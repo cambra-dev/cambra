@@ -65,6 +65,10 @@ than only in the build log.
 #guard_msgs in
 #print axioms CclFormal.CompactTy.merge_is_least_type_of_local
 
+/-- info: 'CclFormal.CompactTy.carriesThrough_of_codomainsCarry' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.CompactTy.carriesThrough_of_codomainsCarry
+
 /-- info: 'CclFormal.Admits.mono' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms CclFormal.Admits.mono

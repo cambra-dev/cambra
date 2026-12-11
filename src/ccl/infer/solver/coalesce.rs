@@ -148,6 +148,15 @@ pub enum CoalesceError {
         /// What the position was materializing, and which binder had no scope.
         details: String,
     },
+    /// An open tuple whose positions read earlier ones, as a join of a dependent tuple with an
+    /// open prefix of it leaves. [`Type::OpenTuple`]'s positions read no other position, and
+    /// no other type lists a prefix of a dependent tuple.
+    OpenDependentTuple {
+        /// The positions, as their tuple would print.
+        details: String,
+        /// The position that failed.
+        position: FailedPosition,
+    },
 }
 
 /// The position a [`CoalesceError`] failed at, as what identifies its defect: the inference
@@ -175,7 +184,8 @@ impl CoalesceError {
             | CoalesceError::TupleWidthConflict { position, .. }
             | CoalesceError::UnresolvedPartial { position, .. }
             | CoalesceError::DomainJoinConflict { position, .. }
-            | CoalesceError::KindConflict { position, .. } => Some(position),
+            | CoalesceError::KindConflict { position, .. }
+            | CoalesceError::OpenDependentTuple { position, .. } => Some(position),
             _ => None,
         }
     }
@@ -241,9 +251,6 @@ pub fn refuse_param_joined_with_outer_variable(
         for field in ct.rec.iter().flat_map(|rec| rec.fields.values()) {
             go(solver, field, polarity)?;
         }
-        for component in ct.dep_tuple.iter().flat_map(|d| &d.components) {
-            go(solver, component, polarity)?;
-        }
         if let Some(family) = &ct.family {
             for domain in &family.domains {
                 go(solver, domain, polarity)?;
@@ -253,9 +260,9 @@ pub fn refuse_param_joined_with_outer_variable(
         for payload in ct.var.iter().flat_map(|tags| tags.tags.values()) {
             go(solver, payload, polarity)?;
         }
-        if let Some(fun) = &ct.fun {
-            go(solver, &fun.domain, !polarity)?;
-            go(solver, &fun.codomain, polarity)?;
+        for o in ct.fun.iter().flat_map(|fun| fun.operands.iter()) {
+            go(solver, &o.domain, !polarity)?;
+            go(solver, &o.codomain, polarity)?;
         }
         if let Some(history) = &ct.history_slot {
             go(solver, &history.value, polarity)?;
@@ -673,23 +680,6 @@ fn coalesce_compact_go(
             scope,
         )?);
     }
-    // A dependent tuple's components arrive closed against the binders before them, so the
-    // tuple is the telescope of their materializations, or the plain tuple where no component
-    // reads an earlier one (`Type::dep_tuple`). A dependent tuple materializing to the plain
-    // tuple the position also holds is that tuple, not a second shape.
-    if let Some(dep) = &ct.dep_tuple {
-        let mut components = Vec::with_capacity(dep.components.len());
-        for (name, c) in dep.names.iter().zip(&dep.components) {
-            components.push((
-                name.clone(),
-                coalesce_compact_go(solver, c, polarity, scope)?,
-            ));
-        }
-        let tuple = Type::dep_tuple_in(solver, components);
-        if !shapes.contains(&tuple) {
-            shapes.push(tuple);
-        }
-    }
     // A family's body arrives closed against its binders, so the family is its
     // materialized parts as they stand.
     if let Some(family) = &ct.family {
@@ -720,19 +710,62 @@ fn coalesce_compact_go(
         let mut inner_scope = scope.to_vec();
         inner_scope.extend(binders.iter().cloned());
         let scope: &[crate::ccl::ty::Witness] = &inner_scope;
+        debug_assert!(
+            solver.pending_joins.is_none(),
+            "materialization merges a slot's operands outside every compaction fold, so the \
+             joins the merges form are built here"
+        );
+        // **A negative slot that is not a collection's meets its operands call by call.** A call
+        // gets the codomain of each operand whose domain holds its argument, so each codomain is
+        // conditioned on its own domain before the codomains meet, and the meet is read under
+        // the merged domain's facts (`src/ccl/design/type-inference.md`, "A function slot keeps
+        // its operands"). A collection's codomain is its values, whatever key is read, and a
+        // positive slot holds one of its operands, so there the codomains merge as they are.
+        let conditions = !polarity && !cf.kind.is_data();
+        // The conditions read the binder, so it gets a name where the slot gives it none.
+        let binder = if conditions {
+            super::operands::named(&cf.binder)
+        } else {
+            cf.binder.clone()
+        };
         // Materialize the codomain (covariant).
-        let c = coalesce_compact_go(solver, &cf.codomain, polarity, scope)?;
+        let codomains: Vec<CompactType> = cf
+            .operands
+            .iter()
+            .map(|o| {
+                if conditions {
+                    super::operands::conditioned_operand(solver, &binder, o)
+                } else {
+                    o.codomain.clone()
+                }
+            })
+            .collect();
+        let mut codomains = codomains.into_iter();
+        let first = codomains.next().expect("a slot holds a function");
+        let codomain = CompactType::merge_all(solver, polarity, first, codomains);
+        let c = coalesce_compact_go(solver, &codomain, polarity, scope)?;
+        // The domain: the operands' domains merged, and at a collection the first two that
+        // disagree. A merge of two domains unions a record's fields and a position's
+        // refinements, so `{a}` and `{b}` merge into `{a, b}`, a domain neither collection is
+        // over; the two are read before they merge (`data_domains_disagree`).
+        let (domain, met) = cf.operands.domain(solver, !polarity, cf.kind.is_data());
+        let c = if conditions {
+            let facts = super::operands::binder_facts(solver, &binder, &domain);
+            super::operands::under_facts(solver, &facts, c)
+        } else {
+            c
+        };
         // The domain, materialized contravariantly. At a `Data` position the atoms are
         // *alternatives* — one candidate each (see `denoted_domains`) — and a
         // `DomainJoinConflict` reads them the same way, since naming both is the whole content
         // of its diagnostic. Everywhere else they are a collision, which
         // `coalesce_compact_go` reports.
-        let candidates: Vec<Type> = if (cf.kind.is_data() || cf.domains_disagree)
-            && let Some(ds) = super::compact::denoted_domains(&cf.domain)
+        let candidates: Vec<Type> = if cf.kind.is_data()
+            && let Some(ds) = super::compact::denoted_domains(&domain)
         {
             ds
         } else {
-            vec![coalesce_compact_go(solver, &cf.domain, !polarity, scope)?]
+            vec![coalesce_compact_go(solver, &domain, !polarity, scope)?]
         };
         // Strip the Pi binder unless the codomain actually depends on it
         // (design §3.2 / O10): keeps ordinary functions `name: None` while a
@@ -741,31 +774,31 @@ fn coalesce_compact_go(
         // lets descent and application open the function later, so dropping it
         // on a codomain that references it strands the reference.
         debug_assert!(
-            !cf.binder.is_none() || !crate::ccl::subst::references_enclosing_function(&c),
+            !binder.is_none() || !crate::ccl::subst::references_enclosing_function(&c),
             "an index is only ever assigned pointing at a *named* function, so an \
              unnamed function's codomain cannot reference it",
         );
-        let kept_name = if crate::ccl::subst::binder_reads(&cf.binder, &c)
+        let kept_name = if crate::ccl::subst::binder_reads(&binder, &c)
             || cf
                 .capabilities
                 .names()
                 .iter()
                 .any(|n| n.pi_bound_index() == Some(0))
         {
-            cf.binder.clone()
+            binder.clone()
         } else {
-            cf.binder.unread()
+            binder.unread()
         };
-        // **Several domains at a data position are the conflict wherever they met.** Two
-        // function slots merging record it in `domains_disagree`; a domain variable meeting
-        // several collections does not pass through that merge. A consumer's parameter is
-        // the shape: each collection reaching it bounds its domain from above, and the
-        // bounds meet at the variable.
-        let domains_disagree = cf.domains_disagree || (cf.kind.is_data() && candidates.len() > 1);
+        // **Several domains at a data position are the conflict wherever they met**: two
+        // operands' domains that disagree, or several candidates at the merged domain. A domain
+        // variable meeting several collections is the second: a consumer's parameter is the
+        // shape, where each collection reaching it bounds its domain from above, and the bounds
+        // meet at the variable.
+        let domains_disagree = cf.kind.is_data() && (met.is_some() || candidates.len() > 1);
         let type_kind = crate::ccl::ty::TypeKind::Enumerated(candidates);
         match cf.kind {
-            // Each conflict reports the fact it is: the arms dispatch on `cf.kind` and
-            // `cf.domains_disagree`, not on the candidate count.
+            // Each conflict reports the fact it is: the arms dispatch on `cf.kind` and the
+            // operands' disagreement, not on the candidate count.
             KindPin::Conflict => {
                 assert!(
                     !matches!(&type_kind, crate::ccl::ty::TypeKind::Enumerated(ds) if ds.is_empty()),
@@ -781,17 +814,15 @@ fn coalesce_compact_go(
                     !matches!(&type_kind, crate::ccl::ty::TypeKind::Enumerated(ds) if ds.is_empty()),
                     "a kind naming candidates reaches materialization with at least one"
                 );
-                // The **operands** where a merge kept them. A contravariant meet unions a
-                // record's fields, so two domains that disagreed on their key sets leave as
-                // one and the position no longer holds either of the two the program wrote;
-                // `kind` would name the union. Where nothing was combined the position's own
-                // candidates are the conflicting domains and say it directly.
-                let domains = match &cf.combined {
-                    Some(combined) => {
-                        // An operand that is itself a merge of two filters names the two the
+                // The two domains that disagreed, where two operands' did. Merged, they leave
+                // one domain, which is neither of the two the program wrote; `kind` would name
+                // the union. Otherwise the position's own candidates are the conflicting
+                // domains and say it directly.
+                let domains = match &met {
+                    Some((a, b)) => {
+                        // A domain that is itself a merge of two filters names the two the
                         // program wrote rather than the set the merge formed
                         // ([`CompactType::combined_refinements`]).
-                        let (a, b) = combined.pair();
                         let mut domains: Vec<Type> = Vec::new();
                         for operand in [a, b] {
                             let written: Vec<CompactType> = match &operand.combined_refinements {
@@ -1054,7 +1085,15 @@ fn materialize_record(
     position: &FailedPosition,
     scope: &[crate::ccl::ty::Witness],
 ) -> Result<Type, CoalesceError> {
-    let bare = materialize_fields(solver, &record.fields, width, polarity, position, scope)?;
+    let bare = materialize_fields(
+        solver,
+        &record.fields,
+        &record.names,
+        width,
+        polarity,
+        position,
+        scope,
+    )?;
     let refinements = super::rows::rows_refinements(solver, &bare, &record.rows);
     Ok(Type::refined(bare, refinements.into_iter().collect()))
 }
@@ -1063,6 +1102,7 @@ fn materialize_record(
 fn materialize_fields(
     solver: &mut Solver,
     rec: &BTreeMap<FieldKey, CompactType>,
+    names: &BTreeMap<usize, crate::ccl::Name>,
     width: Option<&super::compact::TupleWidth>,
     polarity: bool,
     position: &FailedPosition,
@@ -1096,23 +1136,46 @@ fn materialize_fields(
             "tuple positions are a dense prefix: {:?}",
             rec.keys().collect::<Vec<_>>()
         );
-        let mut out = Vec::with_capacity(rec.len());
-        for v in rec.values() {
-            out.push(coalesce_compact_go(solver, v, polarity, scope)?);
+        // Position `𝑘` arrives under the `𝑘` positions before it, so the positions are a
+        // dependent tuple's components, which the plain tuple is where none reads an earlier
+        // one (`Type::closed_dep_tuple`).
+        let mut positions = Vec::with_capacity(rec.len());
+        for (k, v) in rec.values().enumerate() {
+            positions.push((
+                names.get(&k).cloned(),
+                coalesce_compact_go(solver, v, polarity, scope)?,
+            ));
         }
-        let out = crate::ccl::subst::tuple_of_components(
-            solver,
-            out.into_iter().map(|t| (None, t)).collect(),
-            crate::ccl::Ids::Fresh,
-        );
         match width {
             Some(TupleWidth::Exactly(n)) => {
-                debug_assert_eq!(*n, out.len(), "a closed tuple lists all its positions");
-                Ok(Type::Tuple(out))
+                debug_assert_eq!(
+                    *n,
+                    positions.len(),
+                    "a closed tuple lists all its positions"
+                );
+                Ok(Type::closed_dep_tuple(
+                    solver,
+                    positions,
+                    crate::ccl::Ids::Fresh,
+                ))
             }
             Some(TupleWidth::AtLeast { listed, .. }) => {
-                debug_assert_eq!(*listed, out.len(), "an open tuple lists its prefix");
-                Ok(Type::OpenTuple(out))
+                debug_assert_eq!(*listed, positions.len(), "an open tuple lists its prefix");
+                if positions
+                    .iter()
+                    .enumerate()
+                    .any(|(k, (_, t))| crate::ccl::subst::references_binder_within(t, k as u32))
+                {
+                    return Err(CoalesceError::OpenDependentTuple {
+                        details: Type::DepTuple(positions).to_string(),
+                        position: position.clone(),
+                    });
+                }
+                Ok(Type::OpenTuple(crate::ccl::subst::tuple_of_components(
+                    solver,
+                    positions,
+                    crate::ccl::Ids::Fresh,
+                )))
             }
             Some(conflict @ TupleWidth::Conflict(_)) => Err(CoalesceError::TupleWidthConflict {
                 position: position.clone(),
@@ -1287,7 +1350,7 @@ mod tests {
     #[test]
     fn coalesce_single_data_domain_is_plain_data_fun() {
         let solver = &mut Solver::new();
-        use crate::ccl::infer::solver::compact::{CompactFun, KindPin};
+        use crate::ccl::infer::solver::compact::{CompactFun, FunOperands, KindPin};
         // One surviving domain collapses to a plain `Data` fun (idempotence:
         // `xs if c else xs` types as `xs`).
         let graph = CompactGraph {
@@ -1297,10 +1360,10 @@ mod tests {
                     capabilities: Default::default(),
                     binder: crate::ccl::FunBinder::None,
                     kind: KindPin::Data,
-                    domains_disagree: false,
-                    domain: Box::new(compact_type(solver, &Type::UIntRange(2)).term),
-                    combined: None,
-                    codomain: Box::new(compact_type(solver, &prim(BaseType::Int)).term),
+                    operands: FunOperands::one(
+                        compact_type(solver, &Type::UIntRange(2)).term,
+                        compact_type(solver, &prim(BaseType::Int)).term,
+                    ),
                 }),
                 ..Default::default()
             },
@@ -1322,7 +1385,7 @@ mod tests {
     #[test]
     fn coalesce_domain_join_conflict_errs() {
         let solver = &mut Solver::new();
-        use crate::ccl::infer::solver::compact::{CompactFun, KindPin};
+        use crate::ccl::infer::solver::compact::{CompactFun, FunOperands, KindPin};
         // Two domains with no common answer is a loud coalesce error, never a silent
         // domain drop — and it reports as a *domain* conflict, which is the fact it is.
         // The kind collision (`KindPin::Conflict`, a collection demanded of a compute
@@ -1335,16 +1398,16 @@ mod tests {
                     capabilities: Default::default(),
                     binder: crate::ccl::FunBinder::None,
                     kind: KindPin::Plain,
-                    domains_disagree: true,
-                    // Two domains at one position: a `fun` slot holds one domain, so a
-                    // second one arriving there is the conflict.
-                    domain: Box::new({
-                        let two = compact_type(solver, &Type::UIntRange(2));
-                        let three = compact_type(solver, &Type::UIntRange(3));
-                        CompactType::merge(solver, true, two.term, three.term)
-                    }),
-                    combined: None,
-                    codomain: Box::new(compact_type(solver, &prim(BaseType::Int)).term),
+                    // Two range atoms in one data domain are two candidates, and a
+                    // collection is over one.
+                    operands: FunOperands::one(
+                        {
+                            let two = compact_type(solver, &Type::UIntRange(2));
+                            let three = compact_type(solver, &Type::UIntRange(3));
+                            CompactType::merge(solver, true, two.term, three.term)
+                        },
+                        compact_type(solver, &prim(BaseType::Int)).term,
+                    ),
                 }),
                 ..Default::default()
             },
@@ -1361,7 +1424,7 @@ mod tests {
     #[test]
     fn coalesce_single_domain_conflict_is_a_kind_conflict() {
         let solver = &mut Solver::new();
-        use crate::ccl::infer::solver::compact::{CompactFun, KindPin};
+        use crate::ccl::infer::solver::compact::{CompactFun, FunOperands, KindPin};
         // A `Conflict` over a *single* domain is one function slot demanded as a
         // data domain while being a compute function — the coalesce-time face
         // of a kind conflict, reported as `KindConflict` rather
@@ -1373,10 +1436,10 @@ mod tests {
                     capabilities: Default::default(),
                     binder: crate::ccl::FunBinder::None,
                     kind: KindPin::Conflict,
-                    domains_disagree: false,
-                    domain: Box::new(compact_type(solver, &prim(BaseType::Int)).term),
-                    combined: None,
-                    codomain: Box::new(compact_type(solver, &prim(BaseType::Int)).term),
+                    operands: FunOperands::one(
+                        compact_type(solver, &prim(BaseType::Int)).term,
+                        compact_type(solver, &prim(BaseType::Int)).term,
+                    ),
                 }),
                 ..Default::default()
             },
@@ -1478,6 +1541,50 @@ mod tests {
             }
             .unwrap(),
             fun(wide, int())
+        );
+    }
+
+    /// `(a : Int) × {Int | __elem == a} × Int` joined with the open `(Int, Int@7, ..)` is every
+    /// tuple of at least two positions whose second is the first or `7`. An open tuple's
+    /// positions read no other position, so coalesce refuses the join rather than drop the
+    /// reading.
+    #[test]
+    fn a_dependent_tuple_joined_with_an_open_prefix_is_refused() {
+        use crate::ccl::{BinOpKind, CompareKind, Lit, Name, Refinement, TypedExpr};
+        let solver = &mut Solver::new();
+        let int = || prim(BaseType::Int);
+        let a = Name::fresh("a");
+        let elem_is_a = TypedExpr::binop(
+            TypedExpr::var(Name::elem()).with_ty(int()),
+            BinOpKind::Compare(CompareKind::Equals),
+            TypedExpr::var(a.clone()).with_ty(int()),
+        )
+        .with_ty(prim(BaseType::Bool));
+        let dependent = Type::dep_tuple_in(
+            solver,
+            vec![
+                (Some(a), int()),
+                (
+                    None,
+                    Type::refined_one(int(), Refinement::born(Rc::new(elem_is_a))),
+                ),
+                (None, int()),
+            ],
+        );
+        let open = Type::OpenTuple(vec![int(), crate::ccl::infer::lit_singleton(&Lit::int(7))]);
+        let v = fresh_var(solver, 0);
+        let mut cache = ConstrainCache::new();
+        constrain_subtype(solver, &dependent, &v, &mut cache).unwrap();
+        constrain_subtype(solver, &open, &v, &mut cache).unwrap();
+        let err = {
+            let c = compact_type(solver, &v);
+            coalesce_compact(solver, &c)
+        }
+        .expect_err("an open tuple has no spelling for the reading");
+        assert!(
+            matches!(&err, CoalesceError::OpenDependentTuple { details, .. }
+                if details == "(a : Int) × {Int | __elem == 7 or __elem == a}"),
+            "{err:?}"
         );
     }
 

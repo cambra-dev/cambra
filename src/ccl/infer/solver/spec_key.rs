@@ -97,19 +97,15 @@ struct KeyView {
     /// (`Name::solver_arg`), which would split every use into its own key.
     fun: BTreeMap<FunctionHead, (Box<KeyView>, Box<KeyView>)>,
     /// Record/tuple fields, unioned. Tuples and records share this representation
-    /// keyed by `Index` / `Name`, exactly as `compact_type` normalizes them.
+    /// keyed by `Index` / `Name`, exactly as `compact_type` normalizes them: a tuple's position
+    /// `𝑘`, plain or dependent, keys under the `𝑘` positions before it, and a dependent
+    /// tuple's names are spellings and not part of the key.
     rec: BTreeMap<FieldKey, KeyView>,
     /// The width of each tuple contribution, beside its positions in [`rec`](Self::rec),
     /// as `compact_type` keeps a `TupleWidth` beside them. Without it a closed tuple and an
     /// open one listing the same positions would key alike, though a clone pinned at one
     /// fixes a width the other leaves open (`docs/chl-spec.md`, "Tuple width").
     tuple_widths: BTreeSet<TupleWidthKey>,
-    /// A dependent tuple's components, unioned position by position, each keyed under the
-    /// binders before it as `compact_go` compacts it. Kept apart from [`rec`](Self::rec) for
-    /// the reason compaction keeps its slots apart: the two close references to the
-    /// binders around the tuple at different depths. The names are spellings and not part
-    /// of the key.
-    dep_tuple: Vec<KeyView>,
     /// A family's domains and its body, keyed under the family's binders as `compact_go`
     /// compacts it. The names are spellings and not part of the key.
     family: Option<(Vec<KeyView>, Box<KeyView>)>,
@@ -153,7 +149,6 @@ impl PartialEq for KeyView {
             && self.fun == other.fun
             && self.rec == other.rec
             && self.tuple_widths == other.tuple_widths
-            && self.dep_tuple == other.dep_tuple
             && self.family == other.family
             && self.var == other.var
             && self.history == other.history
@@ -199,18 +194,6 @@ impl KeyView {
         }
         union_map(&mut self.rec, other.rec);
         self.tuple_widths.extend(other.tuple_widths);
-        if self.dep_tuple.is_empty() {
-            self.dep_tuple = other.dep_tuple;
-        } else if !other.dep_tuple.is_empty() {
-            assert_eq!(
-                self.dep_tuple.len(),
-                other.dep_tuple.len(),
-                "two dependent tuples of different lengths key one position"
-            );
-            for (mine, theirs) in self.dep_tuple.iter_mut().zip(other.dep_tuple) {
-                mine.union(theirs);
-            }
-        }
         match (&mut self.family, other.family) {
             (_, None) => {}
             (None, theirs) => self.family = theirs,
@@ -373,10 +356,6 @@ impl fmt::Display for KeyView {
                 fields.push("..".to_string());
             }
             parts.push(format!("({})", fields.join(", ")));
-        }
-        if !self.dep_tuple.is_empty() {
-            let components: Vec<String> = self.dep_tuple.iter().map(|v| format!("{v}")).collect();
-            parts.push(format!("({})", components.join(" × ")));
         }
         if let Some((domains, body)) = &self.family {
             let domains: Vec<String> = domains.iter().map(|v| format!("{v}")).collect();
@@ -799,13 +778,13 @@ fn key_go(
             }
             acc
         }
-        // Component `𝑘` keys under the binders of the `𝑘` components before it, as
+        // Position `𝑘` keys under the binders of the `𝑘` positions before it, as
         // `compact_go` compacts it.
         Type::DepTuple(cs) => {
             let mut acc = subst_acc.clone();
-            let mut components = Vec::with_capacity(cs.len());
-            for (name, t) in cs {
-                components.push(key_go(solver, t, pol, &acc, ctx));
+            let mut rec = BTreeMap::new();
+            for (k, (name, t)) in cs.iter().enumerate() {
+                rec.insert(FieldKey::Index(k), key_go(solver, t, pol, &acc, ctx));
                 ctx.scope.enter(name.clone().into());
                 if let Some(b) = name {
                     acc = acc.shadow(b);
@@ -813,7 +792,8 @@ fn key_go(
             }
             cs.iter().for_each(|_| ctx.scope.exit());
             KeyView {
-                dep_tuple: components,
+                rec,
+                tuple_widths: BTreeSet::from([TupleWidthKey::Exactly(cs.len())]),
                 ..Default::default()
             }
         }
@@ -838,19 +818,26 @@ fn key_go(
                 ..Default::default()
             }
         }
-        Type::Tuple(ts) | Type::OpenTuple(ts) => KeyView {
-            rec: ts
-                .iter()
-                .enumerate()
-                .map(|(i, t)| (FieldKey::Index(i), key_go(solver, t, pol, subst_acc, ctx)))
-                .collect(),
-            tuple_widths: BTreeSet::from([if matches!(ty, Type::OpenTuple(_)) {
-                TupleWidthKey::AtLeast(ts.len())
-            } else {
-                TupleWidthKey::Exactly(ts.len())
-            }]),
-            ..Default::default()
-        },
+        // A plain position reads no earlier one, and keys in a dependent tuple's coordinates,
+        // as `compact_go` compacts it.
+        Type::Tuple(ts) | Type::OpenTuple(ts) => {
+            let mut rec = BTreeMap::new();
+            for (i, t) in ts.iter().enumerate() {
+                let t = crate::ccl::subst::weaken_pi_binders_to_compare(solver, t, i as u32);
+                rec.insert(FieldKey::Index(i), key_go(solver, &t, pol, subst_acc, ctx));
+                ctx.scope.enter(crate::ccl::ty::FunBinder::None);
+            }
+            ts.iter().for_each(|_| ctx.scope.exit());
+            KeyView {
+                rec,
+                tuple_widths: BTreeSet::from([if matches!(ty, Type::OpenTuple(_)) {
+                    TupleWidthKey::AtLeast(ts.len())
+                } else {
+                    TupleWidthKey::Exactly(ts.len())
+                }]),
+                ..Default::default()
+            }
+        }
         Type::Record(fs) => KeyView {
             rec: fs
                 .iter()

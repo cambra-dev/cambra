@@ -18,7 +18,7 @@
 //! The model is `formal/CclFormal/Formula.lean`, "Rows", and `formal/CclFormal/Merge.lean`,
 //! "The rows of a product".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use crate::ccl::infer::solver::Solver;
@@ -173,7 +173,7 @@ fn restrict_row(row: &Row, keep: &dyn Fn(&[FieldKey]) -> bool) -> Row {
 }
 
 /// Whether every conjunct of `r` is one of `of`'s: `of` implies `r`.
-fn row_within(r: &Row, of: &Row) -> bool {
+pub(crate) fn row_within(r: &Row, of: &Row) -> bool {
     r.iter().all(|c| of.contains(c))
 }
 
@@ -264,8 +264,18 @@ pub(crate) fn fields_have_path(
 /// element it replaces keeps its type. `node` builds each node: [`TypedExpr::new`] for a term
 /// that reaches a tree, [`TypedExpr::throwaway`] for one that does not.
 fn path_term(path: &[FieldKey], ty: Type, node: fn(TypedExprNode) -> TypedExpr) -> TypedExpr {
+    path_term_from(Name::elem(), path, ty, node)
+}
+
+/// [`path_term`] read from `root` in place of the element.
+pub(crate) fn path_term_from(
+    root: Name,
+    path: &[FieldKey],
+    ty: Type,
+    node: fn(TypedExprNode) -> TypedExpr,
+) -> TypedExpr {
     path.iter()
-        .fold(node(TypedExprNode::Var(Name::elem())), |at, k| {
+        .fold(node(TypedExprNode::Var(root)), |at, k| {
             node(TypedExprNode::Apply {
                 argument: Box::new(at),
                 function: Box::new(node(TypedExprNode::Proj(match k {
@@ -277,8 +287,36 @@ fn path_term(path: &[FieldKey], ty: Type, node: fn(TypedExprNode) -> TypedExpr) 
         .with_ty(ty)
 }
 
+/// The type a read of `name` in `e` carries, the predicates in `e`'s type slots included: the
+/// first typed occurrence's, `Type::Hole` where no occurrence carries one, and `None` where `e`
+/// does not read `name`.
+fn read_type(e: &TypedExpr, name: &Name) -> Option<Type> {
+    fn go(
+        e: &TypedExpr,
+        name: &Name,
+        read: &mut Option<Type>,
+        visited: &mut std::collections::HashSet<crate::ccl::ty::PredicateId>,
+    ) {
+        if let TypedExprNode::Var(n) = &e.node
+            && n == name
+            && read.as_ref().is_none_or(|t| matches!(t, Type::Hole))
+        {
+            *read = Some(e.ty.clone());
+        }
+        e.walk_type_slots(|t| {
+            crate::ccl::ccl_utils::walk_refined_predicates(t, visited, &mut |p, visited| {
+                go(p, name, read, visited)
+            })
+        });
+        e.walk_children(|c| go(c, name, read, visited));
+    }
+    let mut read = None;
+    go(e, name, &mut read, &mut std::collections::HashSet::new());
+    read
+}
+
 /// The type a read of `e`'s element carries, where one does.
-fn elem_type(e: &TypedExpr) -> Option<Type> {
+pub(crate) fn elem_type(e: &TypedExpr) -> Option<Type> {
     if let TypedExprNode::Var(n) = &e.node
         && n.is_elem()
         && !matches!(e.ty, Type::Hole)
@@ -297,8 +335,9 @@ fn elem_type(e: &TypedExpr) -> Option<Type> {
 /// `r`, a refinement of the value at `path` stated `lower` crossings further in than the
 /// product, read at the product's root: its element reads the root through `path`, and its
 /// references to enclosing binders lose the `lower` crossings. A tuple's position `𝑘` is
-/// compacted under the `𝑘` positions before it, as a dependent tuple's component is
-/// (`weaken_pi_binders` in `compact_go`), which `lower` undoes.
+/// compacted under the `𝑘` positions before it (`compact_go`), so `lower` is `𝑘` there, and a
+/// reference to position `𝑗` reads the root through `.𝑗`, as the element and the opened
+/// positions are discharged at once ([`lift_to_compare_reading`]).
 pub(crate) fn lift(
     solver: &mut Solver,
     r: &Refinement,
@@ -319,16 +358,28 @@ pub(crate) fn lift(
             crate::ccl::provenance::Nature::Machinery,
         );
         let ty = elem_type(&r.predicate).unwrap_or(Type::Hole);
-        let at = Subst::discharge(Name::elem(), path_term(path, ty, TypedExpr::new))
-            .apply_expr_in(solver, &r.predicate);
         let at = if lower == 0 {
-            at
+            Subst::discharge(Name::elem(), path_term(path, ty, TypedExpr::new))
+                .apply_expr_in(solver, &r.predicate)
         } else {
-            crate::ccl::subst::shift_pi_binders_in_expr(
-                solver,
-                &at,
-                -i32::try_from(lower).expect("a tuple's width fits i32"),
-            )
+            let (last, product) = path.split_last().expect("a tuple's position has a path");
+            debug_assert_eq!(
+                *last,
+                FieldKey::Index(lower as usize),
+                "a refinement stated under earlier positions is stated at the position after them"
+            );
+            let names: Vec<Name> = (0..lower).map(|_| Name::fresh("__position")).collect();
+            let opened =
+                crate::ccl::subst::open_earlier_positions_in_expr(solver, &r.predicate, &names);
+            let mut env = HashMap::from([(Name::elem(), path_term(path, ty, TypedExpr::new))]);
+            for (j, name) in names.into_iter().enumerate() {
+                if let Some(read) = read_type(&opened, &name) {
+                    let mut earlier = product.to_vec();
+                    earlier.push(FieldKey::Index(j));
+                    env.insert(name, path_term(&earlier, read, TypedExpr::new));
+                }
+            }
+            Subst::discharging(&env, Ids::Fresh).apply_expr_in(solver, &opened)
         };
         Refinement::born(Rc::new(at))
     };
@@ -354,6 +405,36 @@ pub(crate) fn lift_to_compare(
     let at = Subst::discharge(Name::elem(), path_term(path, ty, TypedExpr::throwaway))
         .copying(Ids::Kept)
         .apply_expr_in(solver, &r.predicate);
+    Refinement::born(Rc::new(at))
+}
+
+/// [`lift_to_compare`] for a refinement that also reads the components of the dependent tuples
+/// around `path` by name: each name in `components` is read at its component's path, with the
+/// component's type. The element and the names are replaced at once, so a component's path term
+/// is not lifted again.
+pub(crate) fn lift_to_compare_reading(
+    solver: &mut Solver,
+    r: &Refinement,
+    path: &[FieldKey],
+    components: &[(Name, Vec<FieldKey>, Type)],
+) -> Refinement {
+    if components.is_empty() {
+        return lift_to_compare(solver, r, path);
+    }
+    let mut env: HashMap<Name, TypedExpr> = components
+        .iter()
+        .map(|(name, at, ty)| {
+            (
+                name.clone(),
+                path_term(at, ty.clone(), TypedExpr::throwaway),
+            )
+        })
+        .collect();
+    if !path.is_empty() {
+        let ty = elem_type(&r.predicate).unwrap_or(Type::Hole);
+        env.insert(Name::elem(), path_term(path, ty, TypedExpr::throwaway));
+    }
+    let at = Subst::discharging(&env, Ids::Kept).apply_expr_in(solver, &r.predicate);
     Refinement::born(Rc::new(at))
 }
 
@@ -493,6 +574,9 @@ fn type_has_path(ty: &Type, path: &[FieldKey]) -> bool {
         (Type::Tuple(ts) | Type::OpenTuple(ts), FieldKey::Index(i)) => {
             ts.get(*i).is_some_and(|t| type_has_path(t, rest))
         }
+        (Type::DepTuple(cs), FieldKey::Index(i)) => {
+            cs.get(*i).is_some_and(|(_, t)| type_has_path(t, rest))
+        }
         (Type::Record(fs), FieldKey::Name(n)) => fs
             .iter()
             .find(|(f, _)| f == n)
@@ -502,13 +586,15 @@ fn type_has_path(ty: &Type, path: &[FieldKey]) -> bool {
 }
 
 /// The description `ty`'s positions and fields give it, read at the root: every refinement in
-/// its product tree, and the bound of each of its range leaves. A materialized product's
-/// positions cross no binders, so nothing is lowered.
+/// its product tree, and the bound of each of its range leaves. A plain tuple's or record's
+/// positions cross no binders. A dependent tuple's component `𝑘` crosses the `𝑘` before it, so
+/// its description is read at the component and then lifted past them. `anchor` names the
+/// range bounds the solver has not built yet ([`range_bound_at`]).
 fn type_description(
     solver: &mut Solver,
     ty: &Type,
     path: &mut Path,
-    anchor: Option<crate::ccl::provenance::NodeId>,
+    anchor: crate::ccl::provenance::NodeId,
     out: &mut Vec<Refinement>,
 ) {
     for r in ty.refinements() {
@@ -525,6 +611,21 @@ fn type_description(
                 path.pop();
             }
         }
+        Type::DepTuple(cs) => {
+            for (k, (_, t)) in cs.iter().enumerate() {
+                let mut at_component = Vec::new();
+                type_description(solver, t, &mut Vec::new(), anchor, &mut at_component);
+                path.push(FieldKey::Index(k));
+                let lower = u32::try_from(k).expect("a tuple's width fits u32");
+                for r in &at_component {
+                    let lifted = lift(solver, r, path, lower);
+                    if !out.contains(&lifted) {
+                        out.push(lifted);
+                    }
+                }
+                path.pop();
+            }
+        }
         Type::Record(fs) => {
             for (n, t) in fs {
                 path.push(FieldKey::Name(n.clone()));
@@ -533,7 +634,7 @@ fn type_description(
             }
         }
         Type::UIntRange(n) => {
-            for b in range_bound_at(solver, *n, path, anchor) {
+            for b in range_bound_at(solver, *n, path, Some(anchor)) {
                 if !out.contains(&b) {
                     out.push(b);
                 }
@@ -545,7 +646,7 @@ fn type_description(
 
 /// A predicate's disjunctive normal form: its disjuncts, each a list of atoms. `and` and `or`
 /// are its connectives; every other predicate is an atom.
-fn dnf(e: &TypedExpr) -> Vec<Vec<Refinement>> {
+pub(crate) fn dnf(e: &TypedExpr) -> Vec<Vec<Refinement>> {
     if let Some((a, b)) = connective(e, LogicKind::And) {
         return conj_prod(&dnf(a), &dnf(b));
     }
@@ -582,21 +683,41 @@ fn prop_entails(held: &[Refinement], rows: &[Row]) -> bool {
 /// description already entails the rows; one row's conjuncts where one row is left; and
 /// otherwise the rows' disjunction (`formal/CclFormal/Formula.lean`, `rowsRefinements`).
 pub(crate) fn rows_refinements(solver: &mut Solver, bare: &Type, rows: &[Row]) -> Vec<Refinement> {
-    let anchor = rows.iter().flatten().next().map(|r| r.predicate.node_id());
+    // No rows, or an empty row, hold of every value, so the description is not read. Otherwise
+    // the first row's first predicate names the range bounds the description mints.
+    let Some(anchor) = rows
+        .first()
+        .and_then(|row| row.first())
+        .filter(|_| rows.iter().all(|row| !row.is_empty()))
+        .map(|r| r.predicate.node_id())
+    else {
+        return Vec::new();
+    };
     let mut described = Vec::new();
     type_description(solver, bare, &mut Vec::new(), anchor, &mut described);
-    let keep = |p: &[FieldKey]| type_has_path(bare, p);
+    rows_beside(&|p| type_has_path(bare, p), &described, rows)
+}
+
+/// The refinements `rows` give a product beside `described`, the description its positions and
+/// fields give: the rows read through the paths `keep` admits, without the conjuncts `described`
+/// holds. None where a row is left holding nothing, or where `described` already entails the
+/// rows; one row's conjuncts where one row is left; and otherwise the rows' disjunction.
+pub(crate) fn rows_beside(
+    keep: &dyn Fn(&[FieldKey]) -> bool,
+    described: &[Refinement],
+    rows: &[Row],
+) -> Vec<Refinement> {
     let restricted: Vec<Row> = rows
         .iter()
         .map(|row| {
-            restrict_row(row, &keep)
+            restrict_row(row, keep)
                 .into_iter()
                 .filter(|c| !described.contains(c))
                 .collect()
         })
         .collect();
     let rows = minimal_rows(restricted);
-    if rows.is_empty() || rows.iter().any(Vec::is_empty) || prop_entails(&described, &rows) {
+    if rows.is_empty() || rows.iter().any(Vec::is_empty) || prop_entails(described, &rows) {
         return Vec::new();
     }
     match rows.as_slice() {

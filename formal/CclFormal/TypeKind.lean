@@ -69,11 +69,12 @@ it classifies is what the question turns on (`constrain.rs :: admits`).
 Membership in a candidate list is **equality**, not subtyping: the list names its members,
 so being one of them is identity. At a Σ's witness that reading is also the one the position
 requires, since a data domain is invariant and a refined range is therefore a different
-candidate from the range it refines. Membership in a `subtypesOf` bound is subtyping. -/
+candidate from the range it refines. Membership in a `subtypesOf` bound is subtyping with no
+enclosing binder's domain. -/
 inductive Admits (T : Theory) : TypeKind → Ty → Prop where
   | everyType {d} : Admits T .everyType d
   | uintRanges {n} : Admits T .uintRanges (.uintRange n)
-  | subtypesOf {k d} : Subtyping T d k → Admits T (.subtypesOf k) d
+  | subtypesOf {k d} : Subtyping T [] d k → Admits T (.subtypesOf k) d
   | candidates {ds d} : d ∈ ds → Admits T (.candidates ds) d
 
 /-- The **kind premise** of the Σ rule: every type `sub` admits is admitted by `sup`.
@@ -92,7 +93,7 @@ inductive ContainedIn (T : Theory) : TypeKind → TypeKind → Prop where
   | candidates {ds sup} : (∀ d ∈ ds, Admits T sup d) → ContainedIn T (.candidates ds) sup
   /-- **Two bounds are ordered by their bounds.** Every type below `a` is below `b`
   exactly when `a <: b`, which is one ordinary covariant edge. -/
-  | subtypesOf {a b} : Subtyping T a b → ContainedIn T (.subtypesOf a) (.subtypesOf b)
+  | subtypesOf {a b} : Subtyping T [] a b → ContainedIn T (.subtypesOf a) (.subtypesOf b)
   | uintRanges : ContainedIn T .uintRanges .uintRanges
 
 /-- Containment **transports membership**: this is the sense in which the order really orders
@@ -128,7 +129,7 @@ def admitsCheck (ask : Ask) : TypeKind → Ty → Bool
   | .everyType, _ => true
   | .uintRanges, .uintRange _ => true
   | .uintRanges, _ => false
-  | .subtypesOf k, d => subtypeCheck ask d k
+  | .subtypesOf k, d => subtypeCheck ask [] d k
   | .candidates ds, d => ds.any (Ty.beq d ·)
 
 /-- **The check decides membership**: it accepts exactly the members, so a rejection never

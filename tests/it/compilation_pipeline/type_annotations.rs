@@ -264,6 +264,19 @@ fn a_string_argument_meets_a_refinement_by_its_value() {
     );
 }
 
+/// A refinement of a whole tuple reads a position that carries a refinement of its own, so the
+/// read's type holds the position's predicate, typed before the whole tuple's.
+#[test]
+fn a_refinement_reads_a_refined_position() {
+    check_scalar(
+        indoc! {r#"
+            x: {{{Int where _ >= 0}, Int} where _.1 == _.0} = (1, 1)
+            x.0
+        "#},
+        Value::int(1),
+    );
+}
+
 #[test]
 fn output_annotation_base() {
     check_scalar(
@@ -780,8 +793,118 @@ fn a_message_names_the_parameters_a_type_reads() {
     t: {(a: Int), (b: {Int where _ >= a})} = (1, 5)
     second(t)
 "#}, 5)]
+#[case::a_refinement_of_the_whole_tuple_supplies_a_component(indoc! {r#"
+    p: {{Int, Int} where _.0 < _.1} = (1, 5)
+    q: {(a: Int), (b: {Int where _ > a})} = p
+    q.1
+"#}, 5)]
+#[case::a_component_supplies_a_refinement_of_the_whole_tuple(indoc! {r#"
+    p: {(a: Int), (b: {Int where _ > a})} = (1, 5)
+    q: {{Int, Int} where _.0 < _.1} = p
+    q.1
+"#}, 5)]
+#[case::a_nested_dependent_tuple(indoc! {r#"
+    p: {{Int, {Int, Int}} where _.1.0 < _.1.1} = (0, (1, 5))
+    q: {Int, {(a: Int), (b: {Int where _ > a})}} = p
+    q.1.1
+"#}, 5)]
+#[case::a_component_reads_one_past_the_one_before_it(indoc! {r#"
+    p: {{Int, Int, Int} where _.0 < _.2} = (1, 0, 5)
+    q: {(a: Int), (b: Int), (c: {Int where _ > a})} = p
+    q.2
+"#}, 5)]
+#[case::a_component_reads_a_binder_around_the_tuple(indoc! {r#"
+    def f(n: Int, p: {{Int, Int} where _.0 > n and _.1 > _.0}) => {(a: {Int where _ > n}), (b: {Int where _ > a})}:
+        p
+    f(3, (4, 5)).1
+"#}, 5)]
+#[case::an_open_tuple_reads_a_component_past_the_one_it_lists(indoc! {r#"
+    p: {(a: {Int where _ >= 0}), (b: {Int where _ > a})} = (1, 5)
+    q <: {Int, {Int where _ > 0}, ..} = p
+    q.1
+"#}, 5)]
+#[case::a_function_component_reads_a_refinement_of_the_whole_tuple(indoc! {r#"
+    p: {{Int, {Int where _ > 0} => {Int where _ > 0}} where _.0 == 0} = (0, \x -> x)
+    q: {(n: Int), ({Int where _ > n} => {Int where _ > n})} = p
+    q.0
+"#}, 0)]
+#[case::a_nested_component_is_its_tuple_s_position(indoc! {r#"
+    f: {Int where _ > 0} => Int = \z -> 0
+    x: {{{Int where _ >= 0}, {(i: Int), ({Int where _ > i} => Int)}} where _.1.0 == _.0} = (1, (1, f))
+    y: {(o: {Int where _ >= 0}), {(i: Int), ({Int where _ > o} => Int)}} = x
+    y.0
+"#}, 1)]
+#[case::a_tuple_s_position_reads_a_binder_around_a_dependent_tuple(indoc! {r#"
+    def coerce(h: (x: Int) => {{Int where _ == 0}, {Int where _ >= x}}) => (x: Int) => {(a: {Int where _ == 0}), {Int where _ >= x + a}}:
+        h
+    0
+"#}, 0)]
+#[case::a_dependent_tuple_s_component_reads_a_binder_around_a_tuple(indoc! {r#"
+    def coerce(h: (x: Int) => {(a: {Int where _ == 0}), {Int where _ >= x + a}}) => (x: Int) => {{Int where _ == 0}, {Int where _ >= x}}:
+        h
+    0
+"#}, 0)]
+#[case::a_codomain_reads_a_dependent_input_s_components(indoc! {r#"
+    def coerce(h: (q: {Int, Int}) => {Int where _ > q.1}) => (p: {(x: Int), {Int where _ > x}}) => {Int where _ > p.0}:
+        h
+    0
+"#}, 0)]
 fn a_written_dependent_tuple(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::int(expected));
+}
+
+/// A dependent tuple's components are read at the product's root, so a refinement of the whole
+/// tuple that does not supply a component is refused, and so is the converse
+/// (`src/ccl/design/type-inference.md`, "A dependent tuple is read at the product's root").
+#[rstest]
+#[case::a_weaker_refinement_of_the_whole_tuple(indoc! {r#"
+    p: {{Int, Int} where _.0 <= _.1} = (1, 5)
+    q: {(a: Int), (b: {Int where _ > a})} = p
+    q
+"#}, "annotated as {(a: Int), {Int where _ > a}}, but inferred as {{Int, Int} where _.0 <= _.1}")]
+#[case::a_weaker_component(indoc! {r#"
+    p: {(a: Int), (b: {Int where _ >= a})} = (1, 5)
+    q: {{Int, Int} where _.0 < _.1} = p
+    q
+"#}, "annotated as {{Int, Int} where _.0 < _.1}, but inferred as {(a: Int), {Int where _ >= a}}")]
+#[case::a_fact_about_another_position(indoc! {r#"
+    p: {{Int, {Int, Int}} where _.0 < _.1.1} = (0, (1, 5))
+    q: {Int, {(a: Int), (b: {Int where _ > a})}} = p
+    q
+"#}, "annotated as {Int, {(a: Int), {Int where _ > a}}}, but inferred as {{Int, {Int, Int}} where _.0 < _.1.1}")]
+#[case::a_weaker_fact_about_a_binder_around_the_tuple(indoc! {r#"
+    def f(n: Int, p: {{Int, Int} where _.0 >= n and _.1 > _.0}) => {(a: {Int where _ > n}), (b: {Int where _ > a})}:
+        p
+    f(3, (4, 5))
+"#}, "annotated as {(a: {Int where _ > n}), {Int where _ > a}}, but inferred as {{Int, Int} where _.0 >= n and _.1 > _.0}")]
+#[case::an_open_tuple_demands_more_than_the_components_state(indoc! {r#"
+    p: {(a: Int), (b: {Int where _ > a})} = (1, 5)
+    q <: {Int, {Int where _ > 0}, ..} = p
+    q.1
+"#}, "annotated as <: {Int, {Int where _ > 0}, ..}, but inferred as {(a: Int), {Int where _ > a}}")]
+#[case::a_function_component_demands_more_than_the_whole_tuple_states(indoc! {r#"
+    p: {{Int, {Int where _ > 0} => {Int where _ > 0}} where _.0 == -1} = (-1, \x -> x)
+    q: {(n: Int), ({Int where _ > n} => {Int where _ > n})} = p
+    q.0
+"#}, "annotated as {(n: Int), {Int where _ > n} => {Int where _ > n}}, but inferred as {{Int, {Int where _ > 0} => {Int where _ > 0}} where _.0 == -1}")]
+#[case::a_nested_component_demands_more_than_its_tuple_states(indoc! {r#"
+    f: {Int where _ > 0} => Int = \z -> 0
+    x: {{{Int where _ >= 0}, {(i: Int), ({Int where _ > i} => Int)}} where _.1.0 >= _.0} = (1, (1, f))
+    y: {(o: {Int where _ >= 0}), {(i: Int), ({Int where _ > o} => Int)}} = x
+    y.0
+"#}, "annotated as {(o: {Int where _ >= 0}), {Int, {Int where _ > o} => Int}}")]
+#[case::a_component_demands_more_of_a_binder_around_the_tuple(indoc! {r#"
+    def coerce(h: (x: Int) => {{Int where _ == 0}, {Int where _ >= x}}) => (x: Int) => {(a: {Int where _ == 0}), {Int where _ > x + a}}:
+        h
+    0
+"#}, "annotated as (x: Int) => {(a: {Int where _ == 0}), {Int where _ > x + a}}, but inferred as (x: Int) => {{Int where _ == 0}, {Int where _ >= x}}")]
+#[case::a_codomain_demands_more_than_a_dependent_input_states(indoc! {r#"
+    def coerce(h: (q: {Int, Int}) => {Int where _ > q.1}) => (p: {(x: Int), {Int where _ >= x - 1}}) => {Int where _ > p.0}:
+        h
+    0
+"#}, "annotated as (p: {(x: Int), {Int where _ >= x - 1}}) => {Int where _ > p.0}, but inferred as (q: {Int, Int}) => {Int where _ > q.1}")]
+fn a_dependent_tuple_read_at_the_root_refuses(#[case] code: &str, #[case] message: &str) {
+    check_compile_error(code, message);
 }
 
 /// A function parameter called at a parameter whose type reads an earlier one: the call's
