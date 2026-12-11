@@ -1924,6 +1924,57 @@ fn test_feed_inside_a_match_arm_fans_out_per_arm(#[case] code: &str, #[case] exp
     check_scalar(code, expected);
 }
 
+// An arm's inner loop that reads nothing of the scrutinee runs only at the positions
+// carrying the arm's tag. The inner collection is constant in the outer element, and
+// simplification keeps the arm's lookup as a gate beside it rather than enumerating every
+// outer position (`simplify::narrows_keys`, `try_uncurry_curried`).
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::no_position_carries_the_tag(indoc! {"
+    vs = [`a(1) if x > 0 else `b(2) for x in [0]]
+    out: Feed(_)
+    for v in vs:
+        match v:
+            case `a(_):
+                for y in [10, 20]:
+                    out << y
+            case `b(_):
+                for _ in [0, 0]:
+                    pass
+    sum(out)"}, Value::Int(0))]
+#[case::some_positions_carry_the_tag(indoc! {"
+    vs = [`a(1) if x > 0 else `b(2) for x in [0, 1, 2, 0]]
+    out: Feed(_)
+    for v in vs:
+        match v:
+            case `a(_):
+                for y in [10, 20]:
+                    out << y
+            case `b(_):
+                for _ in [0, 0]:
+                    pass
+    sum(out)"}, Value::Int(60))]
+#[case::a_nest_of_two_inner_loops(indoc! {"
+    vs = [`a(1) if x > 0 else `b(2) for x in [0, 1, 0]]
+    out: Feed(_)
+    for v in vs:
+        match v:
+            case `a(_):
+                for y in [10, 20]:
+                    for z in [1, 2, 3]:
+                        out << y * z
+            case `b(_):
+                for _ in [0, 0]:
+                    for _ in [0, 0, 0]:
+                        pass
+    sum(out)"}, Value::Int(180))]
+fn test_an_arm_s_constant_inner_loop_runs_at_its_tag_only(
+    #[case] code: &str,
+    #[case] expected: Value,
+) {
+    check_scalar(code, expected);
+}
+
 // A feed and an accumulator in the same `match`. The accumulator makes the loop a
 // single writer and the feed becomes a `__to_<defer>` tap on its decision record,
 // gated by the arm's own `variant_is` test — so the tap fires on its arm's
