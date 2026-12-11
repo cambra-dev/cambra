@@ -36,8 +36,8 @@ serves.
   `fn`, `0`) where the consumer has two or more. A key under the graph explains its families, edges,
   marks and highlights, and folds to its title. Selecting an operator opens a panel beside the
   graph, or under it in the row of panes, with its full tiling, the source it came from, its inputs
-  and consumers, and, under `--inspect`, the rows it last produced. Probing runs only while a page
-  is connected, so a program that finishes before the page loads shows no rows.
+  and consumers, and, under `--inspect`, the rows it last produced. Without `--probe`, probing runs
+  only while a page is connected, so a program that finishes before the page loads shows no rows.
 - **IR panes** — one collapsible tree per pipeline pane, ordered
   upstream → downstream: **pre-inference**, **post-inference**,
   **post-channelize**, **post-lambda-elim** and
@@ -119,7 +119,10 @@ operator returns and publishes a probe frame after each pull that carried rows.
 With no client connected nothing is recorded, and a run costs what it does
 without `--inspect`
 ([design.md](../src/inspector_model/design.md#probing-follows-the-live-route)).
-The two modes are exclusive, and both serve the same panes.
+`--inspect --probe` records from the program's start whether or not a client is
+connected, so a page opened after a short program has finished still shows what
+flowed through each operator. The two modes are exclusive, and both serve the
+same panes.
 
 A probe frame's shape is defined by `ProbeFrame` in
 [`frame.rs`](../src/inspector_model/frame.rs), and pinned by

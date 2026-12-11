@@ -74,8 +74,8 @@ It does not reuse the static lookups. A live read is `node → readings` and a s
 
 ### Probing follows the live route
 
-Probing is on while at least one client holds `/api/live` open, and off otherwise. The switch is all
-or nothing: every producer holds a clone of one `ProbeSlot`, taken from the `SubscribeContext` it
+Without `--probe`, probing is on while at least one client holds `/api/live` open, and off
+otherwise. The switch is all or nothing: every producer holds a clone of one `ProbeSlot`, taken from the `SubscribeContext` it
 was subscribed under, and the slot is filled or emptied to match `LiveChannel::is_watched`. While the
 slot is empty a `get` costs one atomic load and no source window is sampled, so an unwatched
 `--inspect` run costs what a run without `--inspect` does.
@@ -86,6 +86,14 @@ channel's newest frame, which renders the dropped table, so a client that connec
 nothing until the fresh table's first flow. A client that connects after the run has finished
 receives the `final` frame. It carries readings when a client stayed connected through the end,
 and only the source windows otherwise: nothing pulls after the run.
+
+Under `--probe`, probing is on from the program's start to the end of the run, whatever the route's
+clients do. The slot is filled before `LiveProgram::start` subscribes the program, so the table
+holds a reading of every `get` from the first, and nothing switches it off. A client that connects
+after the run has finished receives a `final` frame carrying the run's readings. Frames are still
+rendered only while a client is connected, so an unwatched run under `--probe` pays for its readings
+and source-window samples and for no frame. The table's size does not grow with the run's length:
+it holds at most two readings per probe, of at most `ROWS_PER_READING` rows each.
 
 In pull mode the driver switches probing and publishes between pulls. In a dispatched run a
 publisher thread samples the probe table independently of execution. The execution thread samples

@@ -188,10 +188,11 @@ const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 /// A thread that publishes probe frames on a timer, independent of a dispatched run's boundaries
 /// (`src/inspector_model/design.md`, "Probing follows the live route").
 ///
-/// It switches probing to match whether a client is connected, and sends a frame where a probe took
-/// a reading that carried rows since the last frame, or where `main`'s version changed since it. It
-/// renders each frame from a copy of the table ([`ProbeSlot::snapshot`]), so no `get` waits on a
-/// render.
+/// Under [`Probing::WhileWatched`] it switches probing to match whether a client is connected. Under
+/// [`Probing::Always`] probing is on before the publisher starts, and the publisher never switches
+/// it off. It sends a frame while a client is connected, where a probe took a reading that carried
+/// rows since the last frame, or where `main`'s version changed since it. It renders each frame from
+/// a copy of the table ([`ProbeSlot::snapshot`]), so no `get` waits on a render.
 struct Publisher {
     shared: std::sync::Arc<Published>,
     thread: Option<thread::JoinHandle<()>>,
@@ -201,6 +202,7 @@ struct Publisher {
 struct Published {
     probes: ProbeSlot,
     channel: LiveChannel,
+    probing: Probing,
     /// Source windows and the publication boundary. Reload holds this lock through teardown,
     /// snapshot replacement and version advancement; a publisher holds it through publication.
     windows: std::sync::Mutex<Vec<SourceWindow>>,
@@ -215,10 +217,11 @@ struct Published {
 }
 
 impl Publisher {
-    fn start(probes: ProbeSlot, channel: LiveChannel) -> Self {
+    fn start(probes: ProbeSlot, channel: LiveChannel, probing: Probing) -> Self {
         let shared = std::sync::Arc::new(Published {
             probes,
             channel,
+            probing,
             windows: std::sync::Mutex::new(Vec::new()),
             followed: std::sync::atomic::AtomicBool::new(false),
             stop: std::sync::atomic::AtomicBool::new(false),
@@ -282,8 +285,9 @@ impl Published {
                 published_through = None;
             }
             let watched = self.channel.is_watched();
-            if watched != self.probes.is_enabled() {
-                if watched {
+            let wanted = watched || self.probing == Probing::Always;
+            if wanted != self.probes.is_enabled() {
+                if wanted {
                     self.probes.enable();
                 } else {
                     self.probes.disable();
@@ -323,13 +327,18 @@ impl Published {
 /// rows.
 fn run_program(
     loaded: &LoadedProgram,
-    inspect_port: Option<u16>,
+    inspect: Option<Inspect>,
     control_port: Option<u16>,
     rows: usize,
 ) -> Result<(), ()> {
     let main_consumer = || -> Box<dyn Consumer> { Box::new(|| {}) };
 
     let mut ctx = GlobalContext::default();
+    let probing = inspect.map_or(Probing::WhileWatched, |inspect| inspect.probing);
+    // Before the program starts, so every `get` it answers is read, the first included.
+    if probing == Probing::Always {
+        ctx.subscribe_context().probes().enable();
+    }
     let mut live = match LiveProgram::start(&mut ctx, loaded, &main_consumer) {
         Ok(p) => p,
         Err(errs) => {
@@ -351,8 +360,8 @@ fn run_program(
     // click in a pane names a node the running graph actually built. A reload
     // of `main` replaces both through `Inspection::follow`: see
     // `src/inspector_model/design.md`, "A reload of main is followed".
-    let mut inspection = match inspect_port {
-        Some(port) => {
+    let mut inspection = match inspect {
+        Some(Inspect { port, .. }) => {
             let (version, program) = live
                 .program(MAIN_BRANCH)
                 .expect("the process starts with `main`");
@@ -385,7 +394,11 @@ fn run_program(
     {
         let mut pending: Option<ControlMessage> = None;
         let publisher = inspection.as_ref().map(|inspection| {
-            Publisher::start(inspection.probes.clone(), inspection.channel.clone())
+            Publisher::start(
+                inspection.probes.clone(),
+                inspection.channel.clone(),
+                probing,
+            )
         });
         loop {
             if let Some(message) = pending.take() {
@@ -445,11 +458,10 @@ fn tile_is_empty(tile: &Tile) -> bool {
 }
 
 /// The `--inspect` side of a run: the channel frames go out on, and the probe
-/// slot a connected client switches on.
+/// slot that [`Probing`] switches.
 ///
-/// Probing is all or nothing, and follows `/api/live`: every producer takes
-/// readings while at least one client is connected, and none while no client
-/// is. See `src/inspector_model/design.md`, "Probing follows the live route".
+/// Probing is all or nothing: every producer takes readings, or none does. See
+/// `src/inspector_model/design.md`, "Probing follows the live route".
 struct Inspection {
     channel: LiveChannel,
     /// The `/api/snapshot` body, replaced whenever `main`'s version changes.
@@ -571,17 +583,36 @@ const DEFAULT_INSPECT_PORT: u16 = 8080;
 /// inspector's.
 const DEFAULT_CONTROL_PORT: u16 = 8081;
 
+/// What `--inspect` asks of a run.
+#[derive(Clone, Copy)]
+struct Inspect {
+    /// The port the inspector serves on. `0` lets the OS pick one.
+    port: u16,
+    probing: Probing,
+}
+
+/// When the producers of a run under `--inspect` take readings
+/// (`src/inspector_model/design.md`, "Probing follows the live route").
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Probing {
+    /// While at least one client holds `/api/live` open.
+    WhileWatched,
+    /// From the program's start to the end of the run, whether or not a client is connected
+    /// (`--probe`).
+    Always,
+}
+
 /// What the binary does with the program it was given.
 ///
 /// The modes are mutually exclusive by construction rather than by a check on
 /// two flags that each mean something: a program is either run or it is not, and
 /// `--inspect-only` is the not.
 enum Mode {
-    /// Run the program. With an inspect port, serve its panes and stream the
+    /// Run the program. Under `--inspect`, serve its panes and stream the
     /// values flowing through its operators; with a control port, accept the
     /// branch verbs against the running program (`src/control_port.rs`).
     Run {
-        inspect_port: Option<u16>,
+        inspect: Option<Inspect>,
         control_port: Option<u16>,
     },
     /// Compile the program and serve its panes, without running it — the
@@ -645,6 +676,7 @@ pub fn main() {
     let mut control_port: Option<u16> = None;
     let mut inspect_only_port: Option<u16> = None;
     let mut dump_snapshot = false;
+    let mut probing = Probing::WhileWatched;
 
     for arg in &args[1..] {
         if arg == "--inspect" {
@@ -661,18 +693,25 @@ pub fn main() {
             inspect_only_port = Some(port_str.parse().expect("Invalid port for --inspect-only"));
         } else if arg == "--dump-snapshot" {
             dump_snapshot = true;
+        } else if arg == "--probe" {
+            probing = Probing::Always;
         } else {
             input_file = Some(arg.clone());
         }
     }
 
-    let usage = "Usage: cambra [[--inspect[=PORT]] [--control[=PORT]] \
+    let usage = "Usage: cambra [[--inspect[=PORT] [--probe]] [--control[=PORT]] \
 | --inspect-only[=PORT] | --dump-snapshot] <input_file>\n       cambra check <input_file>\n       cambra --lsp";
+    if probing == Probing::Always && inspect_port.is_none() {
+        eprintln!("error: --probe needs --inspect, which serves the readings it takes");
+        eprintln!("{usage}");
+        std::process::exit(1);
+    }
     let mode = match (inspect_port, control_port, inspect_only_port, dump_snapshot) {
         (None, None, Some(port), false) => Mode::InspectOnly { port },
         (None, None, None, true) => Mode::DumpSnapshot,
         (inspect_port, control_port, None, false) => Mode::Run {
-            inspect_port,
+            inspect: inspect_port.map(|port| Inspect { port, probing }),
             control_port,
         },
         _ => {
@@ -706,12 +745,12 @@ pub fn main() {
             }
         }
         Mode::Run {
-            inspect_port,
+            inspect,
             control_port,
         } => {
-            let served = inspect_port.is_some() || control_port.is_some();
+            let served = inspect.is_some() || control_port.is_some();
             let result = if served {
-                run_program(&loaded, inspect_port, control_port, morsel_rows())
+                run_program(&loaded, inspect, control_port, morsel_rows())
             } else {
                 run_dispatched(&loaded)
             };
@@ -720,8 +759,8 @@ pub fn main() {
             }
 
             // The inspector's own startup line names the port it bound, which is
-            // not `inspect_port` under `--inspect=0`.
-            if inspect_port.is_some() {
+            // not the requested one under `--inspect=0`.
+            if inspect.is_some() {
                 eprintln!(
                     "Program finished. The inspector goes on serving — press Ctrl+C to exit."
                 );
@@ -797,6 +836,7 @@ mod tests {
         let published = Arc::new(Published {
             probes: probes.clone(),
             channel: channel.clone(),
+            probing: Probing::WhileWatched,
             windows: Mutex::new(vec![stale_window]),
             followed: AtomicBool::new(false),
             stop: AtomicBool::new(false),

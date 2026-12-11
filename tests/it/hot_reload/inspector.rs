@@ -383,6 +383,96 @@ fn a_finished_program_takes_no_reload() {
     );
 }
 
+/// The `final` probe frame on `socket`, failing the test if none arrives before `deadline`.
+/// Frames published during the run can arrive first.
+fn final_frame(socket: &mut WebSocket<TcpStream>, deadline: Instant) -> Value {
+    loop {
+        assert!(Instant::now() < deadline, "no final frame arrived in time");
+        match socket.read().expect("reading a frame") {
+            Message::Text(text) => {
+                let frame: Value = serde_json::from_str(&text).expect("a frame is JSON");
+                if frame["final"] == true {
+                    return frame;
+                }
+            }
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("expected a text frame, got {other:?}"),
+        }
+    }
+}
+
+/// The rendered values of each probe's rows in `frame`, one list per probe.
+fn probed_values(frame: &Value) -> Vec<Vec<String>> {
+    frame["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .flat_map(|node| node["probes"].as_array().expect("probes"))
+        .map(|probe| {
+            probe["rows"]
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|row| row["value"].as_str().expect("a rendered value").to_owned())
+                .collect()
+        })
+        .collect()
+}
+
+/// Under `--probe` the producers take readings from the program's start, so a client that connects
+/// only after the program has finished reads what flowed through them in the final frame. Without
+/// it the producers take readings only while a client is connected, and the final frame carries
+/// none (`src/inspector_model/design.md`, "Probing follows the live route").
+///
+/// A probe's rows are its last pull that carried rows, whose last row is the operator's last value
+/// at any morsel size: `x + 1` ends at `4`.
+#[rstest::rstest]
+#[case::probed(true)]
+#[case::unprobed(false)]
+fn a_client_connecting_after_the_run_reads_its_values_only_under_probe(#[case] probe: bool) {
+    let inspect = reserve_test_port();
+    let mut args = vec![format!("--inspect={inspect}")];
+    if probe {
+        args.push("--probe".to_owned());
+    }
+    let launched = launch_under_control_with("[x + 1 for x in [1, 2, 3]]\n", &args);
+    await_inspector(inspect);
+    launched.wait_until_finished(Duration::from_secs(30));
+
+    let mut socket = connect_live(inspect);
+    let frame = final_frame(&mut socket, Instant::now() + Duration::from_secs(10));
+    let values = probed_values(&frame);
+    assert_eq!(
+        values
+            .iter()
+            .any(|rows| rows.last().map(String::as_str) == Some("4")),
+        probe,
+        "{frame}"
+    );
+    if !probe {
+        assert!(values.is_empty(), "{frame}");
+    }
+}
+
+/// `--probe` names when the inspector's producers take readings, so it is refused without
+/// `--inspect`.
+#[test]
+fn probe_without_inspect_is_refused() {
+    let dir = std::env::temp_dir().join(format!("cambra-probe-alone-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let source = dir.join("program.cambra");
+    std::fs::write(&source, "[x + 1 for x in [1, 2, 3]]\n").expect("write the program");
+    let output = crate::it::cli::command()
+        .arg("--probe")
+        .arg(&source)
+        .output()
+        .expect("run cambra");
+    std::fs::remove_dir_all(&dir).expect("remove the scratch dir");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("--probe needs --inspect"), "{stderr}");
+}
+
 /// Under `--inspect=0 --control=0` the OS picks both ports, and each banner
 /// names the port it picked, so a reader of stderr can reach both servers.
 #[test]
