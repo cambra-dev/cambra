@@ -1649,9 +1649,9 @@ impl Subst {
 
     /// Compose two morphisms: `then(a, b)` is "apply `a`, then `b`" — the
     /// function `(a;b)(t) = b(a(t))`. The composite records its action on every
-    /// binder either map touches (so intermediate correspondence binders are
-    /// faithfully carried; see `src/ccl/design/type-inference.md`, "A composition
-    /// maps each binder one way").
+    /// binder either map touches (each of `a`'s entries is carried through `b`,
+    /// and a binder only `b` maps keeps `b`'s entry; see
+    /// `src/ccl/design/type-inference.md`, "A composition maps each binder one way").
     pub fn then(vars: &mut dyn Vars, a: &Subst, b: &Subst) -> Subst {
         if a.is_id() {
             return b.clone();
@@ -3351,10 +3351,11 @@ impl Subst {
     ) -> crate::ccl::Refinement {
         // A refinement predicate is a *denotational* term, so a substituted
         // value must not drag a term-tree `iterate` planning marker into it
-        // (the move-site discharge of a `let`-bound, iterate-marked
-        // collection into a refined domain). Strip the neutral marker so the
-        // predicate stays marker-free — otherwise it churns under `simplify`
-        // and diverges from inference's pre-marker copy.
+        // (the discharge `[x ↦ definition]` applied when a `let`-bound, iterate-marked
+        // collection's type leaves the `let`'s scope; see
+        // `src/ccl/design/type-inference.md`, "A type leaving a binder's scope").
+        // Strip the neutral marker so the predicate stays marker-free — otherwise
+        // it churns under `simplify` and diverges from inference's pre-marker copy.
         // **Recorded, not preserved.** `born` below installs a *new* `Rc` while
         // the source refinement stays alive behind `r`, so the two terms coexist
         // — this is a derivation, not the in-place replacement `PredMemo::rebuild`
