@@ -1,9 +1,7 @@
 //! Capture-avoiding substitutions over term binders — the context-morphism
 //! machinery for dependent refinements (Pi types).
 //!
-//! This is the load-bearing distinction from the internal design proposal
-//! for dependent refinements via Pi types (§3.5) and its executable
-//! substitution-prototype model:
+//! The module rests on one distinction:
 //!
 //! * A **context** annotates a type or metavariable — the binders it may
 //!   legitimately mention. It is a *checking* device only (free vars ⊆ context);
@@ -1651,8 +1649,9 @@ impl Subst {
 
     /// Compose two morphisms: `then(a, b)` is "apply `a`, then `b`" — the
     /// function `(a;b)(t) = b(a(t))`. The composite records its action on every
-    /// binder either map touches (so intermediate correspondence binders are
-    /// faithfully carried; design §3.6 "force before combine").
+    /// binder either map touches (each of `a`'s entries is carried through `b`,
+    /// and a binder only `b` maps keeps `b`'s entry; see
+    /// `src/ccl/design/type-inference.md`, "A composition maps each binder one way").
     pub fn then(vars: &mut dyn Vars, a: &Subst, b: &Subst) -> Subst {
         if a.is_id() {
             return b.clone();
@@ -1874,7 +1873,8 @@ impl Subst {
     /// Invert a **rename** (every entry a [`Mapping::Rename`], distinct
     /// targets). Returns `None` if any entry is a discharge or the map is not
     /// injective — the discipline that keeps only renames on bidirectional
-    /// edges (§3.6). Exact by construction: the variant carries the species,
+    /// edges (see `src/ccl/design/type-inference.md`, "Discharge is application").
+    /// Exact by construction: the variant carries the species,
     /// so no target-shape inspection is involved.
     ///
     /// There is deliberately no invert-or-fall-back-to-identity convenience:
@@ -1929,9 +1929,7 @@ impl Subst {
     /// slots (`expr.ty`, `user_annotation`, a `Cast`'s `target`) are rewritten
     /// by [`Self::apply_type`] in the same pass, so a substituted binder
     /// occurring inside a type-borne refinement predicate is discharged right
-    /// here rather than left dangling for the §6.2 scope-validity check to
-    /// catch. (That check accordingly demotes to a debug assert — see
-    /// `check_scope_valid`.)
+    /// here rather than left dangling.
     pub fn apply_expr_in(&self, vars: &mut dyn Vars, e: &TypedExpr) -> TypedExpr {
         if !self.elims.is_empty() {
             return self.without_elim(vars).apply_expr_in(vars, e);
@@ -1940,11 +1938,9 @@ impl Subst {
         // whatever tree holds it, so the result is a genuinely new node even
         // though the substitution changed nothing. It freshens and is **recorded**
         // as a copy of `e`, rather than keeping `e`'s ids: preserving would put
-        // one id-set on two live terms, which is the defect predicate rebuilding
-        // just had to be fixed for.
-        //
-        // Recording rather than simply freshening is the load-bearing half —
-        // with nothing recording, these produced 50 `DanglingParent` on `inner_join`.
+        // one id-set on two live terms. Freshening without recording leaves the
+        // fresh id unknown to the provenance fold, which reports a later record
+        // naming it as a `Leak::DanglingParent`.
         if self.is_id() {
             let _g = crate::ccl::provenance::enter(
                 e.node_id(),
@@ -3355,16 +3351,16 @@ impl Subst {
     ) -> crate::ccl::Refinement {
         // A refinement predicate is a *denotational* term, so a substituted
         // value must not drag a term-tree `iterate` planning marker into it
-        // (the §6.2 move-site discharge of a `let`-bound, iterate-marked
-        // collection into a refined domain). Strip the neutral marker so the
-        // predicate stays marker-free — otherwise it churns under `simplify`
-        // and diverges from inference's pre-marker copy.
+        // (the discharge `[x ↦ definition]` applied when a `let`-bound, iterate-marked
+        // collection's type leaves the `let`'s scope; see
+        // `src/ccl/design/type-inference.md`, "A type leaving a binder's scope").
+        // Strip the neutral marker so the predicate stays marker-free — otherwise
+        // it churns under `simplify` and diverges from inference's pre-marker copy.
         // **Recorded, not preserved.** `born` below installs a *new* `Rc` while
         // the source refinement stays alive behind `r`, so the two terms coexist
         // — this is a derivation, not the in-place replacement `PredMemo::rebuild`
-        // performs. Preserving here put the same ids on two simultaneously-live
-        // predicate terms, which nothing catches because predicate uniqueness is
-        // not asserted; measured at 53 such collisions on `inner_join` alone.
+        // performs. Preserving would put one id-set on two live predicate terms,
+        // and nothing asserts predicate uniqueness.
         //
         // The recording names the source predicate's own root, so the rewritten term
         // rows as derived from the term it was substituted out of.
@@ -6427,11 +6423,10 @@ mod tests {
         assert!(Subst::then(solver, &sigma, &dis).invert().is_none());
     }
 
-    // The value-only contract is retired: a binder occurring only in a *type
-    // slot's* refinement predicate is in contract — transport discharges it
-    // and rebuilds the changed predicate as a fresh `Rc`, leaving no dangling
-    // reference for the §6.2 walk to catch. A genuinely vacuous discharge still
-    // shares the predicate term (same `Rc`).
+    // A binder occurring only in a type slot's refinement predicate is
+    // discharged: transport rebuilds the changed predicate as a fresh `Rc`,
+    // leaving no dangling reference for `check_scope_valid` to report. A
+    // vacuous discharge shares the predicate term (same `Rc`).
     #[test]
     fn type_slot_occurrence_is_discharged() {
         let solver = &mut Solver::new();
