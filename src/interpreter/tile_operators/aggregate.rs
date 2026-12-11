@@ -193,6 +193,11 @@ impl TileProducer for AggregateProducer {
 
     fn get_impl(&self, guard: TileGuard) -> Tile {
         let projection = guard.projection_for(self);
+        if matches!(projection, Projection::Keys { .. })
+            && matches!(self.tiling(), Tiling::Scalar(_))
+        {
+            panic!("a scalar aggregate result has no keys to project: {guard:?}");
+        }
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         match &*state {
             AggregateState::Final(result) => projection.apply(result, self.tiling()),
