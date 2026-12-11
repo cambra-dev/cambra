@@ -3980,7 +3980,16 @@ fn exclusive_borrows(
                 }
             }
         }
-        if let Some(capabilities) = function_capabilities(&function.ty) {
+        if !borrowed.is_empty()
+            && let Some(capabilities) = function_capabilities(&function.ty)
+        {
+            let arguments = if matches!(function.ty.peel_refinements(), Type::Fun { binder, .. } if binder.parameter_count().is_some())
+            {
+                parts.clone()
+            } else {
+                vec![argument.as_ref()]
+            };
+            let capabilities = capabilities.at_arguments(&arguments);
             for (place, region) in &borrowed {
                 let cell = places.get(&place.root) == Some(&crate::ccl::place::PlaceKind::Cell);
                 if capabilities.accesses(region, cell, scope) {

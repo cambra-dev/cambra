@@ -771,6 +771,22 @@ impl FreshenCache {
         item.renamed(&|n| renames.get(n).cloned().unwrap_or_else(|| n.clone()))
     }
 
+    /// `key` with the copied definition's own binder it names under this copy's name for it
+    /// ([`Self::instance_renames`]).
+    fn renamed_key(
+        &mut self,
+        key: &crate::ccl::place::EvaluatedKey,
+    ) -> crate::ccl::place::EvaluatedKey {
+        use crate::ccl::place::EvaluatedKey;
+        match key {
+            EvaluatedKey::Value(name) => {
+                let renames = self.instance_renames([name.clone()]);
+                EvaluatedKey::Value(renames.get(name).cloned().unwrap_or_else(|| name.clone()))
+            }
+            other => other.clone(),
+        }
+    }
+
     /// Name afresh each of `names` that is the copied definition's own binder
     /// ([`is_definition_binder`]): a clone's term binders, named before its types are copied so
     /// the two agree.
@@ -1075,6 +1091,22 @@ fn freshen_filter(
             r
         })
         .collect();
+    // A function body's keys, restated at the function's parameters, name the binders of the
+    // body the copy renames: the copy's capabilities name the copy's.
+    if let Some(crate::ccl::capabilities::KeyTransport::Parameters(keys)) = filter.keys.as_deref() {
+        let keys = keys
+            .iter()
+            .map(|(from, to)| {
+                (
+                    cache.renamed_key(from),
+                    to.as_ref().map(|to| cache.renamed_key(to)),
+                )
+            })
+            .collect();
+        filter.keys = Some(Rc::new(crate::ccl::capabilities::KeyTransport::Parameters(
+            keys,
+        )));
+    }
     filter
 }
 
