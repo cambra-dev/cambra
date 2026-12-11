@@ -661,7 +661,7 @@ carries, it is compiled to point-free form and stays a statement: it holds no pl
 types stating one predicate compare equal. Where planning lifts it into the tree to run, it is a
 term like any other.
 
-Planning runs one list of phases, `PlanningPhase`: function pushdown, conditional realization, group-by recognition,
+Planning runs one list of phases, `PlanningPhase`: aggregate pushdown, conditional realization, group-by recognition,
 correlated filters, `simplify`, correlated pairing, constant folding, the iteration walk, predicate
 compilation (`compile_refinement_predicates`), per-group filters, and a last `simplify`. The
 program runs every phase (`run`). A term lifted into the tree during one of them runs, where it is
@@ -796,9 +796,9 @@ its parameter would be the source's where the body names its own. A composition 
 source makes the bodies of the strengths over its values generalized ([A generator over a dependent
 source composes with its source](#a-generator-over-a-dependent-source-composes-with-its-source)).
 
-### Function pushdown
+### Aggregate pushdown
 
-After loop recognition, function pushdown moves a total aggregate of each collection value before
+After loop recognition, aggregate pushdown moves a total aggregate of each collection value before
 the strength that pairs it with the enclosing row. Group-by recognition then plans the grouping
 inside the resulting producer. Correlated pairing applies the same rule to a strength it creates.
 If the body factors as `𝑏(𝑥, 𝑣) = ℎ(𝑥, 𝑞(𝑣))`, planning maps
@@ -806,12 +806,18 @@ If the body factors as `𝑏(𝑥, 𝑣) = ℎ(𝑥, 𝑞(𝑣))`, planning maps
 For a constant collection it composes the collection with `𝑞` inside the existing `const`.
 The broadcast still reads its constant only when a live enclosing row demands it.
 
+By planning, transaction and mutation lowering have encoded ordered reads and writes in the
+dataflow, and channelization has routed feeds ([Discharging capabilities](type-inference.md#discharging-capabilities)).
+The moved builtin consumes the group as data under its original keys. Its producer stays in its
+original scope, so a positional input reading keeps its position and a transaction read keeps
+its dependency on the writer. Independent folds may run in either order.
+
 ```text
 𝐶 ▷ const ▷ strength_over ≫ ((.1 ≫ sum, .0) ▷ zip ≫ add) ▷ map
     ⟹  (𝐶 ≫ sum) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map
 ```
 
-`function_pushdown` reads the head of compositions and the arms of eager zips. Every read
+`aggregate_pushdown` reads the head of compositions and the arms of eager zips. Every read
 starting with `.1` must directly apply an aggregate with a bounded scalar result and an
 identity on empty input. Each distinct aggregate is computed once. Operations following
 the aggregate stay in the mapped body. A plain field read, a conditional read, or a

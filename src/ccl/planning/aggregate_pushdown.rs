@@ -18,7 +18,7 @@ pub(super) fn at_chain(expr: &mut Expr) {
     if let Node::Compose(steps) = &mut expr.node {
         let _recording = provenance::enter(
             site,
-            "planning.function_pushdown",
+            "planning.aggregate_pushdown",
             provenance::Nature::Machinery,
         );
         for i in 1..steps.len() {
