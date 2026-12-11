@@ -3363,9 +3363,20 @@ fn a_live_product_as_a_loop_source(#[case] pairs: &str, #[values(1, usize::MAX)]
     );
 }
 
+/// When the first outer key is 1, the loop waits for the inner source to close because the
+/// Cartesian iterator leaves pairs with outer key 0 undecided. The follow-up “Wake induction
+/// from its inputs and stream sparse product rows” decides every pair whose outer key the
+/// source has ruled out.
 #[rstest_log::rstest]
-fn a_loop_over_two_open_product_dimensions(#[values(1, usize::MAX)] rows: usize) {
-    use crate::interpreter::{BaseType, Extent, Predicate};
+#[case::contiguous(0, &[10], &[10, 30])]
+#[case::missing_outer_prefix(1, &[], &[])]
+fn a_loop_over_two_open_product_dimensions(
+    #[case] first_outer_key: u64,
+    #[case] after_first_inner_delivery: &[i64],
+    #[case] after_second_inner_delivery: &[i64],
+    #[values(1, usize::MAX)] rows: usize,
+) {
+    use crate::interpreter::{BaseType, Extent, Predicate, SinkReadError};
     let mut ctx = GlobalContext::default();
     let a = TestDataSource::new(
         "source1",
@@ -3392,57 +3403,59 @@ fn a_loop_over_two_open_product_dimensions(#[values(1, usize::MAX)] rows: usize)
     a.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(0), Value::Int(1)),
-            (Value::UInt(1), Value::Int(2)),
+            (Value::UInt(first_outer_key), Value::Int(1)),
+            (Value::UInt(first_outer_key + 1), Value::Int(2)),
         ]);
     a.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .set_yield_predicate(Predicate::at_or_below(Value::UInt(1)));
+        .set_yield_predicate(Predicate::at_or_below(Value::UInt(first_outer_key + 1)));
     b.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[(Value::UInt(10), Value::Int(10))]);
     b.write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::UInt(10)));
+    let check_sums = |expected: &[i64]| {
+        let written = sink.written_so_far();
+        if expected.is_empty() {
+            assert_eq!(written, Err(SinkReadError::NothingWritten));
+        } else {
+            let written = written.expect("the safe prefix reaches the sink");
+            let sums: Vec<_> = written
+                .as_function()
+                .iter()
+                .map(|row| row.output.clone())
+                .collect();
+            assert_eq!(
+                sums,
+                expected.iter().copied().map(Value::Int).collect::<Vec<_>>()
+            );
+        }
+    };
     let mut stage = 0;
     let mut next = || {
-        let written = sink
-            .written_so_far()
-            .expect("the safe prefix reaches the sink");
-        let sums: Vec<_> = written
-            .as_function()
-            .iter()
-            .map(|row| row.output.clone())
-            .collect();
         match stage {
             0 => {
-                assert_eq!(sums, [Value::Int(10)]);
+                check_sums(after_first_inner_delivery);
                 let mut b = b.write().unwrap_or_else(PoisonError::into_inner);
                 b.add_data(&[(Value::UInt(20), Value::Int(20))]);
                 b.set_yield_predicate(Predicate::at_or_below(Value::UInt(20)));
             }
             1 => {
-                assert_eq!(sums, [Value::Int(10), Value::Int(30)]);
+                check_sums(after_second_inner_delivery);
                 b.write()
                     .unwrap_or_else(PoisonError::into_inner)
                     .set_yield_predicate(Predicate::True);
             }
             2 => {
-                assert_eq!(
-                    sums,
-                    [
-                        Value::Int(10),
-                        Value::Int(30),
-                        Value::Int(50),
-                        Value::Int(90)
-                    ]
-                );
+                check_sums(&[10, 30, 50, 90]);
                 let mut a = a.write().unwrap_or_else(PoisonError::into_inner);
-                a.add_data(&[(Value::UInt(2), Value::Int(3))]);
-                a.set_yield_predicate(Predicate::at_or_below(Value::UInt(2)));
+                let next_outer_key = Value::UInt(first_outer_key + 2);
+                a.add_data(&[(next_outer_key.clone(), Value::Int(3))]);
+                a.set_yield_predicate(Predicate::at_or_below(next_outer_key));
             }
             3 => {
-                assert_eq!(sums, [10, 30, 50, 90, 120, 180].map(Value::Int));
+                check_sums(&[10, 30, 50, 90, 120, 180]);
                 a.write()
                     .unwrap_or_else(PoisonError::into_inner)
                     .set_yield_predicate(Predicate::True);
