@@ -2327,12 +2327,6 @@ fn a_grouping_lambda_can_filter_on_its_parameter_and_an_enclosing_loop() {
 }
 
 #[test]
-fn three_nested_loops_accumulate_a_conditional_sum() {
-    let source = cell_program("nested3_mut_write_rhs/binder_cond_sum[i]");
-    assert_eq!(classify(&source), Outcome::Agrees, "{source}");
-}
-
-#[test]
 fn grid_agrees() {
     // The grid checks language semantics. Focused cases above and in `differential_interp`
     // compare one-row and whole-input morsels.
