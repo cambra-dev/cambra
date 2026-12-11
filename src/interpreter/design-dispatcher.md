@@ -327,13 +327,13 @@ store can validate that writer's proposals directly.
 
 The driver holds one source item and emits a row containing the item and its snapshot. The
 proposal records the snapshot and the versions read by the body. The store serializes validation
-and allocates a commit tick on success. Releasing the proposal acknowledges the attempt to the
-driver. It can then release the source item and take the next one.
+and allocates a commit tick on success. It releases every validated proposal through its writer
+and publishes the latest outcome for each writer in the store snapshot.
 
-A rejection leaves the item held. After publishing its snapshot the store delivers a retry to
-that writer's driver. This delivery is independent of commit-clock progress. A commit by a peer
-can precede the rejected proposal's arrival, and a closed source can still have an item to retry.
-A new source delivery or peer commit alone cannot supersede an unresolved attempt.
+An outcome notification follows the driver's store subscription and can arrive without a change
+to the commit clock. The driver reads the outcome for its pending item and snapshot. A commit
+lets it release that source item and advance. A rejection leaves the item held for another
+attempt at the current snapshot.
 
 The driver closes after its source is complete and its last item is acknowledged. The writer
 closes its proposal stream after draining its decisions. The store publishes each key's closure

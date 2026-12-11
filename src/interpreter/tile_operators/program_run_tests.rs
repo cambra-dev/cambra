@@ -4654,10 +4654,9 @@ fn a_waiting_attempt_reads_the_store_at_its_snapshot(#[values(1, usize::MAX)] ro
 /// A stale decision's retry that reads a dependency its first attempt did not read waits for that
 /// dependency, and commits once when it closes. Both writers read `pool` at 100 and decide without
 /// the sum. One commits 99, and the other's decision goes stale. Its retry reads 99, takes the
-/// branch over `sum(source1())`, and decides nothing while `source1` is open. The store releases
-/// the stale item only at a commit (`CommitProducer::commit_ready`), so the request waits for it,
-/// which a debug build checks (`CommitProducer::finish_request`). A delivery that leaves the sum
-/// open decides nothing, and the close decides the retry: 99 less 7 and 5, once.
+/// branch over `sum(source1())`, and decides nothing while `source1` is open. The rejected
+/// proposal is released, but its source item remains pending. The close decides the retry:
+/// 99 less 7 and 5, once.
 ///
 /// With `paused`, each drained boundary ends the run and a new run starts over the same program.
 /// The new run discards the wait, and the stale item, still unreleased, is offered again.

@@ -762,6 +762,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             },
         )),
         closures: crate::interpreter::StoreClosures::uniform(terminal),
+        attempts: Vec::new(),
     }
 }
 
@@ -954,8 +955,8 @@ fn proposal_input_tiling(writers: usize) -> Tiling {
     )
 }
 
-/// Seed and writer deliveries wake the store. A successful decision releases the writer's
-/// proposal step. A rejected decision wakes its driver for another attempt.
+/// Seed and writer deliveries wake the store. Every validation releases its proposal step
+/// and publishes the attempt's outcome.
 impl Breaker for CommitProducer {
     /// Commits are decided in transaction order.
     fn consumes_concurrently(&self) -> bool {
@@ -1019,10 +1020,16 @@ impl Breaker for CommitProducer {
         guard: TileGuard,
         pushes: &mut crate::interpreter::dispatcher::Pushes<'_>,
     ) {
-        for retry in self.validate_ready(&guard) {
-            pushes.push_to(retry, Projection::Everything);
-        }
+        let writers = self.validate_ready(&guard);
         self.push_store(pushes);
+        // A commit region already wakes every driver with a published outcome.
+        if !writers.is_false() && !pushes.has_completion_push() {
+            pushes.push_store_change(
+                self,
+                crate::interpreter::dispatcher::StoreReaders::Attempts(writers),
+                Projection::Everything,
+            );
+        }
     }
 }
 
@@ -1074,14 +1081,13 @@ impl BreakingProducer for CommitProducer {
 }
 impl CommitProducer {
     /// Validate each new proposal once, against the snapshot its writer actually read.
-    /// A rejection leaves the source item held. Deliver its retry after publishing the
-    /// current snapshot, even when validation itself did not advance the clock.
-    fn validate_ready(&self, guard: &TileGuard) -> Vec<SharedConsumer> {
+    /// Return the writers whose published outcomes changed.
+    fn validate_ready(&self, guard: &TileGuard) -> Predicate {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut retries = Vec::new();
+        let mut validated = Predicate::False;
         if self.open_store(&mut state) {
             let TileGuard::Function(FunctionGuard::Domain(keys)) = guard else {
                 unreachable!("the store's input guard names writer indices")
@@ -1095,18 +1101,16 @@ impl CommitProducer {
             for writer in (first..end).filter(|k| keys.contains(&Value::UInt(*k))) {
                 let writer = usize::try_from(writer).expect("a writer index fits usize");
                 let decisions = self.take(&mut state, writer);
-                if self.commit_ready(&mut state, writer, decisions) {
-                    retries.push(
-                        self.retries[writer]
-                            .clone()
-                            .expect("a transaction driver receives retries"),
-                    );
+                if !decisions.is_empty() {
+                    self.commit_ready(&mut state, writer, decisions);
+                    validated =
+                        validated.union(&Predicate::point(Value::UInt(uint_of_row(writer))));
                 }
             }
             let tile = self.render_store(&mut state);
             state.breaker.publish(tile);
         }
-        retries
+        validated
     }
 
     /// A key can close without a commit. Its change stream gains the rest of the clock as
@@ -1133,18 +1137,16 @@ impl CommitProducer {
             return;
         }
         let tail = Projection::admitting(Predicate::True.minus(&running_frontier(frontier)));
-        let cycle = breaker
-            .cycle
-            .as_ref()
-            .expect("a publishing store has a cycle");
-        for reader in cycle.readers() {
-            if let Some(key) = reader.as_ref().completion_key()
-                && closed_keys.contains(key)
-                && !state.pushed_closed.contains(key)
-            {
-                pushes.push_to(reader, tail.clone());
-            }
-        }
+        let newly_closed = closed_keys
+            .iter()
+            .filter(|key| !state.pushed_closed.contains(key))
+            .cloned()
+            .collect();
+        pushes.push_store_change(
+            self,
+            crate::interpreter::dispatcher::StoreReaders::ClosedKeys(newly_closed),
+            tail,
+        );
         state.pushed_closed.clone_from(closed_keys);
     }
 
@@ -2198,10 +2200,6 @@ impl TileOperator for CommitOperator {
                 producer
             })
             .collect::<Vec<_>>();
-        let retries = writer_producers
-            .iter()
-            .map(|p| p.transaction_retry())
-            .collect();
         let n = writer_producers.len();
         let base = ProducerBase::new(CommitProducer::alloc_id(), self.tiling(), self.clone(), cx);
         // Seed and writer entries all land on this store.
@@ -2212,7 +2210,6 @@ impl TileOperator for CommitOperator {
         Box::new(CommitProducer {
             base,
             seed_placements,
-            retries,
             writer_placements: placements,
             writer_write_keys: self.writer_write_keys.clone(),
             state: std::sync::Mutex::new(CommitState {
@@ -2220,6 +2217,7 @@ impl TileOperator for CommitOperator {
                 writer_producers,
                 consumed: vec![0; n],
                 writer_terminal: vec![false; n],
+                attempts: vec![None; n],
                 seed: self.seed.clone(),
                 seed_producers,
                 engine: None,
@@ -2237,8 +2235,6 @@ pub struct CommitProducer {
     /// Entry placements of the seed and proposal subscriptions.
     seed_placements: Vec<crate::interpreter::dispatcher::Placement>,
     writer_placements: Vec<crate::interpreter::dispatcher::Placement>,
-    /// A rejected proposal wakes the driver that holds the corresponding item.
-    retries: Vec<Option<SharedConsumer>>,
     /// Per writer, the keys it may write ([`CommitOperator::writer_write_keys`]),
     /// aligned with [`Self::writer_terminal`]. The two together give per-key
     /// closure: a key is closed once every writer listing it is terminal.
@@ -2255,6 +2251,7 @@ struct CommitState {
     /// finished all its transactions). The store is terminal — fully decided,
     /// no more commits coming — once every writer is.
     writer_terminal: Vec<bool>,
+    attempts: Vec<Option<crate::interpreter::StoreAttempt>>,
     /// The concrete part of the tick-0 state, which `seed_producers` completes. Emptied once
     /// the store opens, since the engine holds the seed from then on.
     seed: HashMap<Value, Value>,
@@ -2512,8 +2509,7 @@ impl CommitProducer {
             .collect()
     }
 
-    /// Release writer `k`'s proposal stream through `step`, whose decision committed. A step
-    /// below it is a superseded proposal, which the writer has already dropped.
+    /// Release validated proposals through step `step` of writer `k`.
     fn release_steps(&self, state: &mut CommitState, k: usize, step: u64) {
         state.writer_producers[k].release(TileGuard::Function(FunctionGuard::Domain(
             Predicate::at_or_below(Value::UInt(step)),
@@ -2551,7 +2547,11 @@ impl CommitProducer {
         // A store with **no** writers is trivially terminal (no commit can ever
         // happen) — `all()` over the empty writer set is `true`, which is what we
         // want, so there is no `is_empty()` guard.
-        if let Tile::Store { closures, .. } = &mut store {
+        if let Tile::Store {
+            closures, attempts, ..
+        } = &mut store
+        {
+            attempts.clone_from(&state.attempts);
             let terminal = closures.terminal() || state.writer_terminal.iter().all(|&t| t);
             // Per-key closure: a key is closed once every writer whose write set
             // contains it is terminal, which is no later than the whole store and
@@ -2588,8 +2588,7 @@ impl CommitProducer {
 
     /// Pull writer `k` and answer each decision it brings that the store has not attempted, with
     /// its proposal step and its item's position, in step order. Every decision retains its read
-    /// set for validation, including an empty write set. The take releases nothing: the writer's
-    /// proposal step is released once the decision commits ([`commit_ready`](Self::commit_ready)).
+    /// set for validation, including an empty write set. The take releases nothing.
     fn take(&self, state: &mut CommitState, k: usize) -> Vec<(u64, Position, Proposal)> {
         self.new_proposals(state, k)
             .into_iter()
@@ -2607,18 +2606,13 @@ impl CommitProducer {
             .collect()
     }
 
-    /// Attempt writer `k`'s `decisions` in step order, and report whether the driver must retry.
-    ///
-    /// A committed decision's proposal step is released to its writer, which acknowledges the
-    /// attempt to its drive, and the drive releases the item from its source. A stale decision is
-    /// released to nobody: its item stays in the drive's window and in its source, and the drive
-    /// emits it again at the frontier the store publishes next.
+    /// Record every validation outcome and release its proposal step.
     fn commit_ready(
         &self,
         state: &mut CommitState,
         k: usize,
         decisions: Vec<(u64, Position, Proposal)>,
-    ) -> bool {
+    ) {
         #[cfg(debug_assertions)]
         {
             let mut items = std::collections::HashSet::new();
@@ -2637,18 +2631,24 @@ impl CommitProducer {
             );
             #[cfg(debug_assertions)]
             let written: Vec<Value> = proposal.writes.keys().cloned().collect();
-            match self.open_engine(state).attempt(proposal) {
-                CommitOutcome::Committed { .. } => {
-                    #[cfg(debug_assertions)]
-                    self.debug_assert_committed(state, k, &written);
-                    self.release_steps(state, k, step);
-                }
-                CommitOutcome::Stale => {
-                    stale = true;
-                }
+            let snapshot = proposal.snapshot.clone();
+            let committed = matches!(
+                self.open_engine(state).attempt(proposal),
+                CommitOutcome::Committed { .. }
+            );
+            #[cfg(debug_assertions)]
+            if committed {
+                self.debug_assert_committed(state, k, &written);
             }
+            stale = !committed;
+            state.attempts[k] = Some(crate::interpreter::StoreAttempt {
+                step,
+                item,
+                snapshot,
+                committed,
+            });
+            self.release_steps(state, k, step);
         }
-        stale
     }
 }
 
@@ -4757,11 +4757,6 @@ impl DriverWindow {
 
     /// The newest live row with its absolute position, or `None` when the window
     /// is empty.
-    fn newest(&self) -> Option<(&Position, &DriverRow)> {
-        self.inner_rows().next_back().map(|r| (&r.position, r))
-    }
-
-    /// Drop the released attempt prefix of a window with no enclosing rows.
     fn acknowledge(&mut self, pred: &Predicate) {
         // A body that fans this input holds a `Memo`, which pulls it several times per round. A
         // released position must not re-emit, which would duplicate a domain position in that
@@ -5047,6 +5042,7 @@ fn subscribe_transaction_driver_inputs(
     store_op: &std::sync::Arc<dyn TileOperator>,
     source_op: &std::sync::Arc<dyn TileOperator>,
     item_level: CurryLevel,
+    writer: usize,
     consumer: Box<dyn Consumer>,
     cx: &mut SubscribeContext,
 ) -> TransactionDriverInputs {
@@ -5065,7 +5061,10 @@ fn subscribe_transaction_driver_inputs(
         crate::interpreter::dispatcher::Entry::at(placement.clone(), source_op.tiling().clone());
     let store_producer = store_op.clone().subscribe(
         store_op.tiling().universal_guard(),
-        crate::interpreter::notifications::widening(Box::new(store_entry)),
+        Box::new(AttemptReader {
+            writer,
+            downstream: store_entry,
+        }),
         cx,
     );
     TransactionDriverInputs {
@@ -5075,6 +5074,21 @@ fn subscribe_transaction_driver_inputs(
         store_producer,
         source_producer,
         source_news,
+    }
+}
+
+struct AttemptReader {
+    writer: usize,
+    downstream: crate::interpreter::dispatcher::Entry,
+}
+
+impl Consumer for AttemptReader {
+    fn attempt_writer(&self) -> Option<usize> {
+        Some(self.writer)
+    }
+
+    fn notify(&self, _: &Projection, landing: &mut crate::interpreter::dispatcher::Landing<'_>) {
+        self.downstream.notify(&Projection::Everything, landing);
     }
 }
 
@@ -6058,28 +6072,12 @@ impl InductionDriverProducer {
 /// item})` — the [`InductionDriver`]'s sibling, differing only in how the item
 /// advances.
 ///
-/// An induction position is decided by the store's frontier; a transaction's is
-/// not, because a commit is what *moves* the frontier. Its item is acknowledged by the
-/// **commit-ack**, delivered as a release. A release from the body alone is not
-/// that ack: a body that fans its input through a `Memo` releases a row as soon as
-/// it consumes it, before the attempt commits. The driver therefore sits behind
-/// a `FanOut` with two slots, the body and [`TransactWriter`], and reads the
-/// **intersection**: the body has consumed the row *and* the writer has finished
-/// the attempt. Without that the driver would advance past an item still in
-/// flight, or re-propose one that already committed — an attempt is emitted once
-/// per `(item, frontier)`, and a commit is what changes the frontier.
-///
-/// A row is a pure function of `(item, frontier)`: each read key's value folds
-/// out of the store at its decided frontier, so a retry at a new frontier is a
-/// fresh position and a re-pull at an unchanged one emits nothing.
-///
-/// Both halves of that intersection are load-bearing for the window bound
-/// ([`MAX_LIVE_ATTEMPTS`]), including the body's. The writer makes both: when it supersedes
-/// an attempt it releases the attempt on its slot and on the body, and the body passes the
-/// release down to its slot as it passes the commit-ack's. Without the body's half, a
-/// superseded row stays until its item finishes, and the window grows one row per retry.
+/// The store publishes the latest validation outcome for each writer. The driver reads the
+/// outcome for its pending item and snapshot before taking another item or retrying the same
+/// item. The writer releases validated attempt rows through both slots of the driver's fan-out.
 pub struct TransactDriver {
     base: OperatorBase,
+    writer: usize,
     /// The source positions the retired drive this one replaces had released, exactly, or
     /// `None` for a fresh drive. Those items are finished, so this drive does not attempt them
     /// again, and the items between them are not, so it does.
@@ -6103,6 +6101,7 @@ impl TransactDriver {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         store_op: std::sync::Arc<dyn TileOperator>,
+        writer: usize,
         source_op: std::sync::Arc<dyn TileOperator>,
         read_keys: Vec<Value>,
         read_extents: Vec<Extent>,
@@ -6137,6 +6136,7 @@ impl TransactDriver {
                 Some(&item_positions),
             )),
             store_op,
+            writer,
             source_op,
             read_keys,
             read_extents,
@@ -6170,6 +6170,7 @@ impl TileOperator for TransactDriver {
             &self.store_op,
             &self.source_op,
             CurryLevel::new(1),
+            self.writer,
             consumer,
             cx,
         );
@@ -6182,12 +6183,6 @@ impl TileOperator for TransactDriver {
                 .source_producer
                 .release(TileGuard::Function(FunctionGuard::Domain(released.clone())));
         }
-        let retry = crate::interpreter::tile_operators::Arrivals::new();
-        let entry = crate::interpreter::dispatcher::Entry::at(
-            inputs.placement.clone(),
-            self.source_op.tiling().clone(),
-        );
-        let retry_consumer = shared_consumer(retry.consumer(Box::new(entry)));
         crate::interpreter::tile_operators::share_breaker(TransactDriverProducer {
             base: ProducerBase::new(
                 TransactDriverProducer::alloc_id(),
@@ -6196,10 +6191,9 @@ impl TileOperator for TransactDriver {
                 cx,
             )
             .breaking(inputs.consumer, inputs.placement),
-            retry_consumer,
+            writer: self.writer,
             read_keys: self.read_keys.clone(),
             state: std::sync::Mutex::new(TransactionDriverState {
-                retry,
                 rendered: self.tiling().empty_tile(),
                 store_producer: inputs.store_producer,
                 source_producer: inputs.source_producer,
@@ -6214,7 +6208,7 @@ impl TileOperator for TransactDriver {
                     self.item.clone(),
                     Some(self.item_positions.clone()),
                 ),
-                latest_emit: None,
+                pending_attempt: None,
                 source_released: self.resumed_from.clone().unwrap_or(Predicate::False),
             }),
         })
@@ -6222,14 +6216,13 @@ impl TileOperator for TransactDriver {
 }
 
 struct TransactDriverProducer {
-    retry_consumer: SharedConsumer,
+    writer: usize,
     base: ProducerBase,
     /// Keys captured in each attempt row, in body parameter order.
     read_keys: Vec<Value>,
     state: std::sync::Mutex<TransactionDriverState>,
 }
 struct TransactionDriverState {
-    retry: crate::interpreter::tile_operators::Arrivals,
     rendered: Tile,
     store_producer: Box<dyn TileProducer>,
     source_producer: Box<dyn TileProducer>,
@@ -6237,34 +6230,17 @@ struct TransactionDriverState {
     source_news: crate::interpreter::tile_operators::Arrivals,
     /// The source as of its last read, with a position a path of one component.
     source: DecodedSource,
-    /// The emitted rows — the attempts in flight, including superseded retries
-    /// not yet reclaimed.
-    ///
-    /// O(1), not O(retries): the writer releases everything below the position it
-    /// decides, so a superseded row is reclaimed on the next release rather than
-    /// waiting for the item to finish. The distinction matters because the body
-    /// re-renders this whole window each pull, so a window that grew with retries
-    /// would make a contended item quadratic.
+    /// Attempt rows retained until both the writer and body slots release them.
     window: DriverWindow,
-    /// `(item, frontier)` of the latest emit — the retry-suppression key. A row
-    /// is a pure function of that pair, so re-emitting at an unchanged pair would
-    /// duplicate a domain position against a `Memo` in the body.
-    latest_emit: Option<(Position, Position)>,
+    /// The source item and snapshot of the attempt awaiting an outcome.
+    pending_attempt: Option<(Position, Position)>,
     /// The exact source region released by acknowledgements or decided-absent rows.
     source_released: Predicate,
 }
 
-/// The most rows this driver's live window may hold: the attempt the writer has
-/// decided, plus at most one newer row emitted since it decided.
-///
-/// This bound *is* the O(1) claim the writer's supersession release exists for,
-/// and it holds only because of it. Rows are added at most one per pull and only
-/// for one source item; they leave on the release intersection. The writer contributes
-/// two releases — everything below the position it decides (supersession) and
-/// `≤ attempt` when the item finishes (the ack) — and it is the first that caps
-/// the window. Drop it and the window instead holds one row per retry between
-/// acks: O(retries) rows retained and, because the body re-renders the whole
-/// window each pull, O(retries²) body rows evaluated.
+/// A driver holds at most the pending attempt and one earlier row. A body can defer its
+/// release while a consume is in flight, so the two fan-out slots can release at different
+/// times. The next writer consume repeats the release of the older row through both slots.
 const MAX_LIVE_ATTEMPTS: usize = 2;
 
 impl TransactDriverProducer {
@@ -6378,23 +6354,6 @@ impl TransactDriverProducer {
         // finished starts at its release, promises to read nothing more, and pulls nothing.
         let source_complete =
             state.source.terminal || state.source_producer.obsolete_guard().is_universal();
-        // Positioned, so an item is named by where it sits in the source's own
-        // domain rather than by where it sits in the columns still on offer. The item in
-        // flight, the one whose rows the window holds, is the only item the drive may emit
-        // until its acknowledgement removes it; then the smallest delivered item is next. An
-        // item delivered below the one in flight waits. A concatenation delivers out of position
-        // order: its list arm is whole at once, and its live arm arrives later. Emitting a second
-        // item would put two items in the window, and the writer, which takes the newest attempt
-        // and supersedes every older live one, would abandon one. The drive releases an item from
-        // its source only at its acknowledgement, so the source offers every item in flight.
-        let next_item = match state.window.inner_rows().next() {
-            Some(row) => Some(one_component(row.item_position.clone()))
-                .filter(|path| state.source.items.contains_key(path)),
-            None => state.source.next_delivered(None).cloned(),
-        };
-        // The store publishes its snapshot before signaling rejection. A rejection delivered
-        // after this take belongs to the next consume, even if this read sees the older tick.
-        let retry = state.retry.take() != Projection::Nothing;
         let store = state
             .store_producer
             .get(state.store_producer.tiling().universal_guard());
@@ -6417,20 +6376,42 @@ impl TransactDriverProducer {
             release_store_below(&mut *state.store_producer, &store, f);
         }
 
-        // Only a rejection reissues an item. A peer can advance the frontier while this
-        // item's body still waits for input.
-        if let Some(path) = &next_item
-            && (state.window.inner_row_count() == 0 || retry)
-            && let Some(frontier) = frontier
-            && let pos = Position::new(path[0].clone())
-            && state.latest_emit.as_ref() != Some(&(pos.clone(), frontier.clone()))
+        let mut rejected = None;
+        if let Some((item, snapshot)) = &state.pending_attempt
+            && let Tile::Store { attempts, .. } = &store
+            && let Some(Some(outcome)) = attempts.get(self.writer)
+            && &outcome.item == item
+            && &outcome.snapshot == snapshot
         {
+            let item = item.clone();
+            state.pending_attempt = None;
+            if outcome.committed {
+                let path = one_component(item.clone());
+                state.source.items.remove(&path);
+                state.source.held.remove(&path);
+                self.release_source_region(state, Predicate::point(item.into_value()));
+            } else {
+                debug_assert!(
+                    frontier.as_ref().is_some_and(|at| at > &outcome.snapshot),
+                    "a rejected attempt has a newer published snapshot"
+                );
+                rejected = Some(item);
+            }
+        }
+        let next_item = if state.pending_attempt.is_some() {
+            None
+        } else if let Some(item) = &rejected {
+            Some(one_component(item.clone()))
+        } else {
+            state.source.next_delivered(None).cloned()
+        };
+
+        if let Some(path) = &next_item
+            && let Some(frontier) = frontier
+        {
+            let pos = Position::new(path[0].clone());
             #[cfg(test)]
-            if state
-                .latest_emit
-                .as_ref()
-                .is_some_and(|(item, _)| item == &pos)
-            {
+            if rejected.is_some() {
                 RETRIES.with(|retries| retries.set(retries.get() + 1));
             }
             let item = state.source.items[path].clone();
@@ -6461,15 +6442,14 @@ impl TransactDriverProducer {
                 Some(frontier.clone()),
             );
 
-            state.latest_emit = Some((pos, frontier));
+            state.pending_attempt = Some((pos, frontier));
         }
         self.debug_assert_window_invariants(state);
-        // Every item has been acked and no more can arrive. An item is acked only once its
-        // decision commits, so an exhausted drive has none in flight.
-        let exhausted = source_complete && next_item.is_none();
+        // Exhaustion requires every source item to have committed and the source to have closed.
+        let exhausted = source_complete && next_item.is_none() && state.pending_attempt.is_none();
         debug_assert!(
             !exhausted || state.window.inner_row_count() == 0,
-            "an exhausted drive holds no row: the ack of an item's newest row drops every row"
+            "the last validation releases the last attempt before the drive closes"
         );
         // Terminal once every item has finished. This is the writer's completeness signal
         // too: it owns no source of its own, so "all transactions attempted" is exactly this
@@ -6570,10 +6550,6 @@ impl TileProducer for TransactDriverProducer {
         Some(self)
     }
 
-    fn transaction_retry(&self) -> Option<SharedConsumer> {
-        Some(self.retry_consumer.clone())
-    }
-
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         let mut state_guard = self
             .state
@@ -6617,33 +6593,9 @@ impl TileProducer for TransactDriverProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        // The commit-ack, because this producer sits behind a `FanOut` whose slots are the body
-        // and the writer, so what arrives here is their intersection. A body that fans its input
-        // through a `Memo` releases a row as soon as it has consumed it, which is not an ack. The
-        // writer releases its newest row once the store commits the row's decision
-        // (`CommitProducer::commit_ready`), so the intersection's release of the newest row
-        // finishes the item. Superseded retries for the same item share an attempt prefix and
-        // give the same answer, so the rule is idempotent under any order.
-        //
-        // The window holds rows, so it acts on the rows the release names whole. What the
-        // release names of a row's values is withheld from the output (`get_impl`).
-        let pred = &obsolete_guard.whole_keys();
-        // Only the **newest** live row's release is the item's finish. An older row is a
-        // superseded retry, which the writer releases as soon as a newer attempt replaces it.
-        // Reclaiming that row must not acknowledge an item still in flight, which is the same
-        // mistake as taking an ack from a body that fans its input and releases a row as it
-        // consumes it. The window is all one item, so the newest row is the last, and superseded
-        // rows are exactly the prefix compacted below.
-        if let Some((pos, row)) = state.window.newest()
-            && pred.contains(pos.value())
-        {
-            let finished = row.item_position.clone();
-            let path = one_component(finished.clone());
-            state.source.items.remove(&path);
-            state.source.held.remove(&path);
-            self.release_source_region(state, Predicate::point(finished.into_value()));
-        }
-        state.window.acknowledge(pred);
+        // A release reclaims an attempt row. The store's published outcome determines
+        // whether its source item can also be released.
+        state.window.acknowledge(&obsolete_guard.whole_keys());
         self.debug_assert_window_invariants(state);
     }
 }
@@ -7180,7 +7132,7 @@ impl TileOperator for TransactWriter {
                 driver_producer,
                 last_decided_pos: None,
                 driver_terminal: false,
-                committed_base: 0,
+                validated_base: 0,
                 emitted: Vec::new(),
             }),
         })
@@ -7189,16 +7141,8 @@ impl TileOperator for TransactWriter {
 
 /// A proposal awaiting the operator's verdict.
 ///
-/// The facts travel together because they are views of one attempt, and the
-/// release that finishes it uses both: `snapshot`/`reads`/`writes` are what the
-/// operator validates and commits, and `attempt` is the driver row to ack so the
-/// driver advances past the item with it.
-///
-/// The item's source position rides along as the driver's row stated it
-/// ([`F_ITEM_POSITION`]): the writer copies it into the proposal for a store that keys its
-/// takes by it. The driver owns the transaction source and acknowledges its items. The writer
-/// names an attempt by the driver position it came from, which is the identity the driver
-/// itself uses.
+/// The snapshot, read set and write set describe what the store validates. The source position
+/// identifies the item in the published outcome. The driver position names the row to release.
 struct InFlightProposal {
     /// The store frontier this proposal was built against — the read set is
     /// current iff no read key was overwritten after it.
@@ -7209,8 +7153,7 @@ struct InFlightProposal {
     reads: HashMap<Value, Value>,
     /// The multi-key write set, mutable variable writes then fired taps.
     writes: HashMap<Value, Value>,
-    /// The [`TransactDriver`] position this attempt was decided from. Acking it
-    /// is how the driver learns the item is finished.
+    /// The [`TransactDriver`] position this proposal was decided from.
     attempt: Position,
     /// The source position of the attempt's item, as the driver's row states it.
     item: Position,
@@ -7240,14 +7183,14 @@ struct TransactionWriterState {
     /// completeness signal.
     driver_terminal: bool,
     /// Absolute proposal-stream position of `emitted[0]` — the number of leading
-    /// proposals the consumer has committed-and-released, which `release_impl`
+    /// proposals the consumer has validated and released, which `release_impl`
     /// has compacted away. The proposal stream is an **offset window**: its
     /// positions are absolute and consumer-indexed (`CommitProducer` reads them
     /// by value), so the released prefix is dropped without renumbering the live
     /// suffix. Bounds the writer's retained state on a long-lived store.
-    committed_base: u64,
+    validated_base: u64,
     /// Proposals not yet released — append-only within the live window. The
-    /// entry at vector index `i` is absolute position `committed_base + i`.
+    /// entry at vector index `i` is absolute position `validated_base + i`.
     emitted: Vec<InFlightProposal>,
 }
 
@@ -7272,10 +7215,10 @@ impl TransactWriterProducer {
         // not prematurely declared complete.
         let terminal = state.driver_terminal && state.emitted.is_empty();
         Tile::data_function(
-            // Absolute positions: the live window is `[committed_base, …)`; the
+            // Absolute positions: the live window is `[validated_base, …)`; the
             // released prefix has been compacted away. Positions never renumber.
             Tile::from_uints(
-                (state.committed_base..state.committed_base + uint_of_row(n)).collect(),
+                (state.validated_base..state.validated_base + uint_of_row(n)).collect(),
             ),
             Box::new(Tile::record(HashMap::from([
                 (
@@ -7318,15 +7261,8 @@ impl TransactWriterProducer {
         )
     }
 
-    /// Ack every attempt at or below `pos` — issued when an attempt finishes: a
-    /// deny (no proposal to commit) or a commit-ack on the proposal it produced.
-    ///
-    /// It releases the prefix on this writer's own driver slot and on the body, which
-    /// forwards it to the body's driver slot. The driver reads the intersection of the two
-    /// slots' releases, so the two releases together make the ack; either alone leaves the
-    /// item in flight. Positions are absolute, so the windows slide forward without
-    /// renumbering.
-    fn ack_through(&self, state: &mut TransactionWriterState, pos: &Position) {
+    /// Release validated attempt rows through both slots of the driver's fan-out.
+    fn release_attempts_through(&self, state: &mut TransactionWriterState, pos: &Position) {
         let guard = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
             pos.value().clone(),
         )));
@@ -7378,39 +7314,6 @@ impl TransactWriterProducer {
                 Some((key, pair))
             })
             .collect()
-    }
-
-    /// Drop the live window's superseded proposals, which deciding driver position
-    /// `attempt` makes dead — keeping writer state O(1) under sustained contention.
-    ///
-    /// The driver emits a fresh position for an item only at a *new* frontier (a
-    /// retry after a stale grant, or a grant→deny flip), and its whole live window
-    /// belongs to one item. So every proposal still here when a newer position is
-    /// decided is provably dead: the `CommitProducer` owns this writer directly (no
-    /// intervening fan-out), so it attempted every prior-pull proposal in the pull
-    /// that rendered it; a *commit* would have released and prefix-compacted it
-    /// away, so one still live went stale. Drop it and advance `committed_base`;
-    /// the fresh proposal is appended at the next absolute position, so the
-    /// consumer-indexed positions never renumber. Without this, a never-winning
-    /// writer accumulates one lingering proposal per frontier for the store's
-    /// lifetime, one lingering proposal per frontier it lost at.
-    fn drop_superseded(&self, state: &mut TransactionWriterState, attempt: &Position) {
-        debug_assert!(
-            state.emitted.iter().all(|p| p.attempt < *attempt),
-            "drop_superseded: live window holds a proposal at or past the position being \
-             decided ({attempt}) — {:?}; a superseded proposal is one from a strictly \
-             earlier attempt",
-            state
-                .emitted
-                .iter()
-                .map(|p| p.attempt.clone())
-                .collect::<Vec<_>>()
-        );
-        let drop = state.emitted.len();
-        if drop > 0 {
-            state.emitted.clear();
-            state.committed_base += uint_of_row(drop);
-        }
     }
 }
 
@@ -7534,12 +7437,8 @@ impl Breaker for TransactWriterProducer {
         //    releases a version the attempt it decides reads. Its proposal reads at that snapshot
         //    (`olds` above), which another writer's commit can leave behind the frontier.
         //
-        // GC reclaims only the intersection of every slot's release, so one writer's release
-        // never strands another writer's or a reader's reads. The bound protects the newest
-        // attempt's snapshot, which is the one proposal the store has yet to attempt: the store
-        // attempts every proposal in the pass that takes it, and an older proposal still in this
-        // writer's window went stale and is never attempted again. Without this release a reading
-        // writer would release nothing and pin the commit log for its lifetime.
+        // The intersected release preserves snapshots still needed by other slots. The bound
+        // protects this attempt's read snapshot until its proposal can be validated.
         if self.read_keys.is_empty() {
             if let Some(through) = &frontier {
                 release_store_through(&mut *state.store_producer, through);
@@ -7554,15 +7453,8 @@ impl Breaker for TransactWriterProducer {
             release_store_below(&mut *state.store_producer, &store_tile, &bound);
         }
 
-        // The writer decides only the *newest* live driver position, and that
-        // **supersedes** every older live one. Sound because the driver's whole
-        // live window belongs to one item — it emits only for the item it has not
-        // yet acked (`TransactDriverProducer::debug_assert_window_invariants`). An older row
-        // is one whose proposal went stale, or whose decision was not ready, and that has since
-        // been re-posed at a newer frontier. A row whose proposal committed is not live: the
-        // store's commit acks it, and the ack releases the whole prefix. A superseded row is
-        // dead, since the newer attempt reads a newer snapshot. This mirrors `drop_superseded`
-        // on the proposal side.
+        // A newer attempt makes earlier driver rows reclaimable even if a body slot still
+        // holds them.
         debug_assert!(
             newest
                 .as_ref()
@@ -7570,15 +7462,7 @@ impl Breaker for TransactWriterProducer {
             "the driver's newest position {newest:?} went backwards past the decided watermark {:?}",
             state.last_decided_pos
         );
-        // Reclaim what supersession abandons, on this writer's driver slot. Every
-        // live position below `newest` is dead by the paragraph above, and saying so
-        // *here* is what keeps a contended item's cost flat: without it the driver's
-        // window grows one row per retry, and since the body re-renders its whole
-        // live window each pull, K retries cost K rows retained and K² body rows
-        // evaluated. The driver does not read this as the item's finish — only the
-        // release of its newest live row is that (see
-        // `TransactDriverProducer::release_impl`), which is what keeps the ack
-        // meaning "the attempt finished" rather than "some row of it was reclaimed".
+        // Release older rows through both slots of the driver's fan-out.
         if let Some(pos) = &newest
             && let Some(through) = last_position_below(domain_positions(&driver_tile), pos)
         {
@@ -7586,9 +7470,6 @@ impl Breaker for TransactWriterProducer {
                 through.value().clone(),
             )));
             state.driver_producer.release(superseded.clone());
-            // The body's decisions for those attempts are dead too, and their release is the
-            // body's half of the driver's release intersection. Without it a superseded row
-            // stays in the driver's window until the item's commit-ack releases the body.
             state.body_producer.release(superseded);
         }
         // Decide a position once. A *new* newest position is a fresh attempt (a
@@ -7640,14 +7521,13 @@ impl Breaker for TransactWriterProducer {
                     .zip(&olds)
                     .filter_map(|(k, o)| o.clone().map(|v| (k.clone(), v)))
                     .collect();
-                // Re-proposing this item at a new frontier supersedes its prior stale
-                // proposal(s), whichever way they decided; drop them so the window stays
-                // O(1).
-                self.drop_superseded(state, &pos);
+                // The store releases the preceding proposal before publishing its outcome.
+                debug_assert!(
+                    state.emitted.is_empty(),
+                    "a new attempt follows the release of its previous proposal"
+                );
                 state.last_decided_pos = Some(pos.clone());
-                // The body-input row stays live until the commit-ack: it is the attempt in
-                // flight, and releasing it now would tell the driver this item is finished
-                // before it has committed.
+                // The writer holds the attempt row until validation releases its proposal.
                 state.emitted.push(InFlightProposal {
                     snapshot: frontier,
                     reads,
@@ -7703,19 +7583,6 @@ impl TileProducer for TransactWriterProducer {
         Some(self)
     }
 
-    fn transaction_retry(&self) -> Option<SharedConsumer> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(
-            state
-                .driver_producer
-                .transaction_retry()
-                .expect("a proposal writer subscribes to a transaction driver"),
-        )
-    }
-
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         let mut state_guard = self
             .state
@@ -7767,41 +7634,38 @@ impl TileProducer for TransactWriterProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        // commit-ack: advance past the item each released proposal was for, then
-        // compact the released prefix out of the live window. Idempotent.
+        // Release the validated attempts' rows and compact the proposal prefix.
         self.debug_assert_position_invariant(state);
         //
         // The window holds rows, so it acts on the rows the release names whole. What the
         // release names of a row's values is withheld from the output (`get_impl`).
         let pred = &obsolete_guard.whole_keys();
-        // The entry at vector index `i` is absolute position `committed_base + i`
+        // The entry at vector index `i` is absolute position `validated_base + i`
         // (positions are stable; the consumer releases by that absolute value).
-        // A committed proposal finishes its item, so ack the driver row it was
-        // decided from — the driver acknowledges and removes the source item.
-        let ack = state
+        let last_attempt = state
             .emitted
             .iter()
             .enumerate()
-            .filter(|(i, _)| pred.contains(&Value::UInt(state.committed_base + uint_of_row(*i))))
+            .filter(|(i, _)| pred.contains(&Value::UInt(state.validated_base + uint_of_row(*i))))
             .map(|(_, p)| p.attempt.clone())
             .max();
-        if let Some(pos) = ack {
-            self.ack_through(state, &pos);
+        if let Some(pos) = last_attempt {
+            self.release_attempts_through(state, &pos);
         }
         // Drop the released leading prefix and advance the window base. Releases
-        // are prefixes (`at_or_below(step)`, accumulated across commits), so the
-        // released positions form a run from `committed_base` up. Dropping frees
+        // are prefixes (`at_or_below(step)`, accumulated across validations), so the
+        // released positions form a run from `validated_base` up. Dropping frees
         // the proposal records (their read/write maps) without renumbering the
         // live suffix — `CommitProducer` reads remaining positions by value.
         let mut drop = 0;
         while drop < state.emitted.len()
-            && pred.contains(&Value::UInt(state.committed_base + uint_of_row(drop)))
+            && pred.contains(&Value::UInt(state.validated_base + uint_of_row(drop)))
         {
             drop += 1;
         }
         if drop > 0 {
             state.emitted.drain(0..drop);
-            state.committed_base += uint_of_row(drop);
+            state.validated_base += uint_of_row(drop);
         }
     }
 }
@@ -10039,7 +9903,7 @@ mod tests {
         producer.release(TileGuard::Function(FunctionGuard::Domain(
             Predicate::at_or_below(Value::UInt(2)),
         )));
-        let retry = cell
+        let validated = cell
             .write()
             .as_transaction_store()
             .unwrap()
@@ -10050,8 +9914,125 @@ mod tests {
             ticks(&begun),
             "the release reclaims a tick during the attempt"
         );
-        assert!(retry.is_empty(), "reclamation retries no proposal");
+        assert!(validated.is_false(), "reclamation validates no proposal");
         assert_eq!(store_frontier(&completed), store_frontier(&begun));
+    }
+
+    #[test]
+    fn an_outcome_notification_reaches_only_its_writer_subscription() {
+        use crate::interpreter::dispatcher::{
+            Dispatcher, Entry, Landing, Next, PipelineId, StoreReaders,
+        };
+        use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, subscribed};
+
+        let tiling = store_tiling(&["n"]);
+        let (input, downstream) = NotifyingOp::new(tiling.empty_tile(), tiling.clone());
+        let fan = FanOut::new(Arc::new(input));
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0], vec![0], vec![0]], 1);
+        let mut cx = SubscribeContext::new();
+        let subscribe = |consumer: Box<dyn Consumer>, cx: &mut SubscribeContext| {
+            fan.slot().subscribe(tiling.universal_guard(), consumer, cx)
+        };
+        let _first = subscribe(
+            Box::new(AttemptReader {
+                writer: 0,
+                downstream: Entry::new(PipelineId(1), tiling.clone()),
+            }),
+            &mut cx,
+        );
+        let _second = subscribe(
+            Box::new(AttemptReader {
+                writer: 1,
+                downstream: Entry::new(PipelineId(2), tiling.clone()),
+            }),
+            &mut cx,
+        );
+        let _value = subscribe(Box::new(Entry::new(PipelineId(3), tiling.clone())), &mut cx);
+
+        let readers = StoreReaders::Attempts(Predicate::point(Value::UInt(1)));
+        crate::interpreter::notifications::notify_shared(
+            &subscribed(&downstream),
+            &Projection::Everything,
+            &mut Landing::store_change(&dispatcher, PipelineId(0), &readers),
+        );
+
+        let Next::Package(package) = dispatcher.try_claim(None) else {
+            panic!("the outcome queues a read");
+        };
+        assert_eq!(package.pipeline, PipelineId(2));
+        dispatcher.acknowledge(package);
+        assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
+    }
+
+    #[test]
+    fn a_rejected_proposal_is_released_without_advancing_the_commit_clock() {
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpy;
+
+        let (store, _reader, _) = finished_counter();
+        let cell = store.fan.store().unwrap();
+        let producer = cell.write();
+        let producer = producer.as_transaction_store().unwrap();
+        let uint = Extent::Base(BaseType::UInt);
+        let keys = Extent::Union(TagMap::from_arms(vec![(
+            FieldKey::Name(Label::new("n")),
+            Extent::Base(BaseType::Unit),
+        )]));
+        let tiling = proposal_stream_tiling(&keys, &value_extent(), &uint);
+        let step = 3;
+        let item = pos(4);
+        let proposal = Tile::data_function(
+            Tile::from_uints(vec![step]),
+            Box::new(Tile::record(HashMap::from([
+                (F_SNAP.into(), Tile::from_uints(vec![0])),
+                (
+                    F_READS.into(),
+                    Tile::Scalar(ColumnValue::Variants(vec![map_to_value(&balances(&[(
+                        "n", 0,
+                    )]))])),
+                ),
+                (
+                    F_WRITES.runtime_key(),
+                    Tile::Scalar(ColumnValue::Variants(vec![map_to_value(&balances(&[(
+                        "n", 1,
+                    )]))])),
+                ),
+                (F_POS.into(), Tile::from_uints(vec![4])),
+            ]))),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let (writer, _, released) = ProjectionSpy::new(proposal, tiling);
+        let before = {
+            let mut state = producer.state.lock().unwrap();
+            state.writer_producers[0] = Box::new(writer);
+            producer.open_engine(&mut state).watermark().clone()
+        };
+        let proposals = proposal_input_tiling(1).universal_guard();
+        assert_eq!(
+            producer.validate_ready(&proposals),
+            Predicate::point(Value::UInt(0))
+        );
+        assert!(producer.validate_ready(&proposals).is_false());
+        let tile = producer.state.lock().unwrap().breaker.offer();
+        assert_eq!(store_frontier(&tile), Some(before));
+        let Tile::Store { attempts, .. } = tile else {
+            panic!("a transaction store publishes attempt outcomes");
+        };
+        assert_eq!(
+            attempts,
+            vec![Some(crate::interpreter::StoreAttempt {
+                step,
+                item,
+                snapshot: pos(0),
+                committed: false,
+            })]
+        );
+        assert_eq!(
+            *released.read().unwrap(),
+            vec![TileGuard::Function(FunctionGuard::Domain(
+                Predicate::at_or_below(Value::UInt(step)),
+            ))]
+        );
     }
 
     /// A resumed drive skips the source prefix whose decisions committed before the reload
@@ -10065,6 +10046,7 @@ mod tests {
                 tiling,
                 tile: store,
             }),
+            0,
             Arc::new(ItemSource::new(&[1, 2])),
             vec![acct("pool")],
             vec![value_extent()],
@@ -10138,16 +10120,16 @@ mod tests {
         advance_drive_in_place(&**driver)
     }
 
-    fn reject_attempt(driver: &dyn TileProducer) {
-        use crate::interpreter::dispatcher::{Dispatcher, Landing, PipelineId};
-        let dispatcher = Dispatcher::new(vec![vec![]], 1);
-        driver.visit_chain_inputs(&mut |_, producer| {
-            let retry = producer.transaction_retry().expect("a transaction driver");
-            retry.notify(
-                &Projection::Everything,
-                &mut Landing::push(&dispatcher, PipelineId(0)),
-            );
-        });
+    fn set_test_outcome(tile: &mut Tile, step: u64, snapshot: u64, committed: bool) {
+        let Tile::Store { attempts, .. } = tile else {
+            panic!("an attempt outcome belongs to a store");
+        };
+        *attempts = vec![Some(crate::interpreter::StoreAttempt {
+            step,
+            item: pos(0),
+            snapshot: pos(snapshot),
+            committed,
+        })];
     }
 
     /// [`advance_drive`] of a drive reached through the producers above it.
@@ -10176,6 +10158,7 @@ mod tests {
         store.after_snapshot = Some(during_read.clone());
         let driver = Arc::new(TransactDriver::new(
             Arc::new(store),
+            0,
             Arc::new(ItemSource::new(&[-1])),
             vec![acct("pool")],
             vec![value_extent()],
@@ -10193,51 +10176,45 @@ mod tests {
                     engine.attempt(Proposal {
                         snapshot: pos(retry - 1),
                         reads: balances(&[("pool", 101 - retry as i64)]),
-                        writes: balances(&[("pool", 100 - retry as i64)])
+                        writes: balances(&[("pool", 100 - retry as i64)]),
                     }),
                     CommitOutcome::Committed { .. }
                 ));
-            }
-            let published = engine.render_full_store_tile(&tiling);
-            if retry == 1 {
-                // Capture tick 0, publish tick 1 and deliver rejection before that read returns.
-                let cell = snapshot.clone();
-                let reject = driver.transaction_retry().unwrap();
-                *during_read.lock().unwrap() = Some(Box::new(move || {
-                    *cell.write().unwrap() = published;
-                    crate::interpreter::dispatcher::notify_for_test(
-                        &reject,
-                        &Projection::Everything,
-                    );
-                }));
+                let mut published = engine.render_full_store_tile(&tiling);
+                if retry == 1 {
+                    // The read captures tick 0 before the verdict for its attempt is published.
+                    set_test_outcome(&mut published, retry - 1, retry - 1, false);
+                    let cell = snapshot.clone();
+                    let published = published.clone();
+                    *during_read.lock().unwrap() = Some(Box::new(move || {
+                        *cell.write().unwrap() = published;
+                    }));
+                } else {
+                    *snapshot.write().unwrap() = published.clone();
+                }
                 assert_eq!(
                     newest_body_position(&advance_drive(&mut driver)),
-                    Some(pos(0))
+                    Some(pos(retry - 1)),
+                    "the read has no verdict for the current attempt"
                 );
-            } else {
-                *snapshot.write().unwrap() = published;
                 if retry > 1 {
-                    assert_eq!(
-                        newest_body_position(&advance_drive(&mut driver)),
-                        Some(pos(retry - 1)),
-                        "a peer commit leaves the current attempt in flight"
-                    );
-                    reject_attempt(&*driver);
+                    set_test_outcome(&mut published, retry - 1, retry - 1, false);
+                    *snapshot.write().unwrap() = published;
                 }
+                driver.release(TileGuard::Function(FunctionGuard::Domain(
+                    Predicate::at_or_below(Value::UInt(retry - 1)),
+                )));
             }
             let rows = advance_drive(&mut driver);
             let Tile::DataFunction { domain, .. } = &rows else {
                 panic!("attempt rows")
             };
-            assert!(domain.len() <= MAX_LIVE_ATTEMPTS, "retry {retry}: {rows:?}");
+            assert_eq!(domain.len(), 1, "retry {retry}: {rows:?}");
             assert_eq!(newest_body_position(&rows), Some(pos(retry)));
-            // The writer decides the newest row and supersedes the rows below it.
-            if retry > 0 {
-                driver.release(TileGuard::Function(FunctionGuard::Domain(
-                    Predicate::at_or_below(Value::UInt(retry - 1)),
-                )));
-            }
         }
+        let mut published = engine.render_full_store_tile(&tiling);
+        set_test_outcome(&mut published, 8, 8, true);
+        *snapshot.write().unwrap() = published;
         driver.release(TileGuard::Function(FunctionGuard::Domain(
             Predicate::at_or_below(Value::UInt(8)),
         )));
@@ -10278,6 +10255,7 @@ mod tests {
         let store: Arc<dyn TileOperator> = Arc::new(store);
         let driver = Arc::new(TransactDriver::new(
             store.clone(),
+            0,
             Arc::new(ItemSource::new(&[-1])),
             vec![acct("pool")],
             vec![value_extent()],
@@ -10312,15 +10290,13 @@ mod tests {
                     CommitOutcome::Committed { .. }
                 ));
             }
-            *snapshot
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                engine.render_full_store_tile(&tiling);
+            let mut published = engine.render_full_store_tile(&tiling);
+            if retry > 0 {
+                set_test_outcome(&mut published, retry - 1, retry - 1, false);
+            }
+            *snapshot.write().unwrap() = published;
             let mut newest = None;
             drive_under_writer(&mut writer, &mut |drive| {
-                if retry > 0 {
-                    reject_attempt(drive);
-                }
                 newest = newest_body_position(&advance_drive_in_place(drive));
             });
             assert_eq!(newest, Some(pos(retry)), "the drive retries the item");
@@ -10361,6 +10337,7 @@ mod tests {
         let store: Arc<dyn TileOperator> = Arc::new(store);
         let driver = Arc::new(TransactDriver::new(
             store.clone(),
+            0,
             Arc::new(ItemSource::new(&[-1])),
             vec![acct("pool")],
             vec![value_extent()],
@@ -10399,8 +10376,11 @@ mod tests {
         ));
         // While the writer reads tick 0, publish tick 1 and emit the first attempt at tick 1.
         // This consume must keep the attempt it selected before the read.
+        let published = engine.render_full_store_tile(&tiling);
+        let resume_snapshot = snapshot.clone();
+        let during_read_snapshot = published.clone();
         *during_read.lock().unwrap() = Some(Box::new(move || {
-            *snapshot.write().unwrap() = engine.render_full_store_tile(&tiling);
+            *resume_snapshot.write().unwrap() = during_read_snapshot;
             let all = drive.input_tiling(InputId::ONLY).universal_guard();
             drive.consume_in_pipeline(InputId::ONLY, all);
         }));
@@ -10425,6 +10405,9 @@ mod tests {
             vec![pos(0)],
             "the body decides the attempt: {proposals:?}"
         );
+        let mut published = published;
+        set_test_outcome(&mut published, 0, 1, true);
+        *snapshot.write().unwrap() = published;
         writer.release(TileGuard::Function(FunctionGuard::Domain(
             Predicate::at_or_below(Value::UInt(0)),
         )));
@@ -11699,6 +11682,7 @@ mod tests {
                 _ => Tile::from_uints(vec![]),
             })),
             closures: crate::interpreter::StoreClosures::uniform(false),
+            attempts: Vec::new(),
         };
         assert!(validate_tile(&tile), "store_tile built an invalid tile");
         tile
@@ -11915,6 +11899,7 @@ mod tests {
             decided: Box::new(one_row_decided(Tile::from_uints(vec![]))),
             frontier: Box::new(one_row_decided(Tile::from_uints(vec![]))),
             closures: crate::interpreter::StoreClosures::uniform(false),
+            attempts: Vec::new(),
         };
         let one_key = |log: Tile| store(Tile::record(HashMap::from([("a".into(), log)])));
         // Non-ascending change ticks.
@@ -11930,6 +11915,7 @@ mod tests {
             decided: Box::new(one_row_decided(Tile::from_uints(decided))),
             frontier: Box::new(one_row_decided(Tile::from_uints(frontier))),
             closures: crate::interpreter::StoreClosures::uniform(false),
+            attempts: Vec::new(),
         };
         assert!(validate_tile(&decided_through(vec![0, 1], vec![1])));
         assert!(!validate_tile(&decided_through(vec![0, 2], vec![1])));

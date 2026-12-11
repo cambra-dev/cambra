@@ -2545,11 +2545,6 @@ pub trait TileProducer: Send + Sync {
         None
     }
 
-    /// The consumer a rejected transaction proposal wakes to retry its source item.
-    fn transaction_retry(&self) -> Option<SharedConsumer> {
-        None
-    }
-
     /// Take `cycle`, the handle on the cyclic fan-out whose input this producer is. A store
     /// keeps it to publish its snapshot and have its cycle read again while it steps itself as a
     /// pipeline breaker; every other producer ignores it. A cyclic fan-out calls this once, when

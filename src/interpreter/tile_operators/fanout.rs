@@ -458,11 +458,6 @@ pub struct Cycle {
 }
 
 impl Cycle {
-    /// The consumers of the fan-out's live reader slots, which the store's pushes reach.
-    pub(crate) fn readers(&self) -> Vec<SharedConsumer> {
-        reader_consumers(&self.shared)
-    }
-
     /// Make `tile` the snapshot a re-entrant pull of the fan-out is answered from, as a
     /// completed pull of the store does, and widen the release of every current-value slot by the
     /// history its reader no longer needs (`commit_operator::current_values_release`).
@@ -509,8 +504,11 @@ impl Consumer for FanOutInput {
         region: &Projection,
         landing: &mut crate::interpreter::dispatcher::Landing<'_>,
     ) {
-        for c in &reader_consumers(&self.shared) {
-            crate::interpreter::notifications::notify_shared(c, region, landing);
+        let selection = landing.take_store_readers();
+        for consumer in &reader_consumers(&self.shared) {
+            if selection.is_none_or(|readers| readers.includes(consumer.as_ref())) {
+                crate::interpreter::notifications::notify_shared(consumer, region, landing);
+            }
         }
     }
 }
@@ -1262,24 +1260,6 @@ impl TileProducer for FanOutProducer {
             .acknowledged
             .union(&obsolete_guard)
             .closed_over(tiling);
-    }
-
-    fn transaction_retry(&self) -> Option<SharedConsumer> {
-        let FanHold::Reader { shared, .. } = &self.hold else {
-            return None;
-        };
-        let input = shared
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .producer
-            .clone();
-        let Inner::Owned(input) = input? else {
-            return None;
-        };
-        input
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .transaction_retry()
     }
 
     fn inherited_completion(&self) -> Option<(SharedConsumer, Projection)> {

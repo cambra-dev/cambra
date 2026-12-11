@@ -62,6 +62,16 @@ pub enum KeysFollow {
     Unstated,
 }
 
+/// The latest validated proposal of one writer. An item and the snapshot it read identify
+/// an attempt within that writer. A rejection takes no position on the commit clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreAttempt {
+    pub(crate) step: u64,
+    pub(crate) item: Position,
+    pub(crate) snapshot: Position,
+    pub(crate) committed: bool,
+}
+
 /// Closure of one transactional store. Writes to an individual key can finish before its domain.
 ///
 /// Neither field derives from the other: `terminal` closes the commit-time domain and
@@ -314,6 +324,8 @@ pub enum Tile {
         frontier: Box<Tile>,
         /// Domain closure and the keys whose writers are finished, for each store row.
         closures: StoreClosures,
+        /// The latest validated attempt per writer of a flat transaction store.
+        attempts: Vec<Option<StoreAttempt>>,
     },
 }
 
@@ -1079,6 +1091,7 @@ impl Tile {
                     decided: s_decided,
                     frontier: s_frontier,
                     closures: s_closures,
+                    attempts: s_attempts,
                 },
                 Tile::Store {
                     state: o_state,
@@ -1086,9 +1099,21 @@ impl Tile {
                     decided: o_decided,
                     frontier: o_frontier,
                     closures: o_closures,
+                    attempts: o_attempts,
                 },
             ) => {
                 s_closures.merge(o_closures, s_frontier.rows(), o_frontier.rows(), whole);
+                if !o_attempts.is_empty() {
+                    s_attempts.resize_with(s_attempts.len().max(o_attempts.len()), || None);
+                    for (left, right) in s_attempts.iter_mut().zip(o_attempts) {
+                        if right.as_ref().is_some_and(|candidate| {
+                            left.as_ref()
+                                .is_none_or(|current| candidate.step >= current.step)
+                        }) {
+                            *left = right;
+                        }
+                    }
+                }
                 s_state.merge_part(*o_state, whole);
                 // The domain grows forward with the changelogs, so it appends the same
                 // way they do: a store gains positions as keys of its own run, and the
@@ -1272,12 +1297,18 @@ impl Tile {
                 decided,
                 frontier,
                 closures,
+                attempts,
             } => Tile::Store {
                 state: Box::new(state.select_rows(rows)),
                 seed: Box::new(seed.select_rows(rows)),
                 decided: Box::new(decided.select_rows(rows)),
                 frontier: Box::new(frontier.select_rows(rows)),
                 closures: closures.select(rows),
+                attempts: if rows.is_empty() {
+                    Vec::new()
+                } else {
+                    attempts.clone()
+                },
             },
         }
     }
@@ -4590,6 +4621,7 @@ fn valid_over_settled(
             decided,
             frontier,
             closures,
+            ..
         } => {
             if matches!(closures, StoreClosures::PerRow(ends) if ends.len() != rows) {
                 return false;
@@ -7545,6 +7577,7 @@ mod tests {
             decided: Box::new(one_row_decided(Tile::Scalar(ColumnValue::UInts(vec![0])))),
             frontier: Box::new(one_row_decided(Tile::Scalar(ColumnValue::UInts(vec![])))),
             closures: StoreClosures::uniform(false),
+            attempts: Vec::new(),
         };
         let mut tile = store();
         tile.merge(store());

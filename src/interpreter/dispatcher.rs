@@ -1323,8 +1323,15 @@ impl Dispatcher {
         let mut landing = Landing::push(self, PipelineId(pipeline));
         for push in pending {
             match (push, to) {
-                (Push::Reader(reader, region), _) => {
-                    crate::interpreter::notifications::notify_shared(reader, region, &mut landing);
+                (Push::StoreChange { readers, region }, Some(to)) => {
+                    let mut change = Landing::store_change(self, PipelineId(pipeline), readers);
+                    crate::interpreter::notifications::notify_shared(to, region, &mut change);
+                    self.ensure(change.store_readers.is_none(), || {
+                        format!("store pipeline {pipeline} publishes through its fan-out")
+                    });
+                }
+                (Push::StoreChange { .. }, None) => {
+                    unreachable!("a store change has a downstream consumer")
                 }
                 (Push::Morsel(morsel), Some(to)) => {
                     let region = Projection::of(morsel).unwrap_or_else(|why| {
@@ -1574,9 +1581,29 @@ pub struct Pushes<'d> {
 enum Push {
     /// A region of the breaker's keys, which climbs the breaker's consumer.
     Morsel(TileGuard),
-    /// A region one subscription takes as complete apart from the breaker's clock, as a closed
-    /// transaction key's readers do ([`Pushes::push_to`]).
-    Reader(SharedConsumer, Projection),
+    StoreChange {
+        readers: StoreReaders,
+        region: Projection,
+    },
+}
+
+/// The store subscriptions affected by a change independent of its commit clock.
+pub(crate) enum StoreReaders {
+    Attempts(Predicate),
+    ClosedKeys(Vec<Value>),
+}
+
+impl StoreReaders {
+    pub(crate) fn includes(&self, consumer: &dyn Consumer) -> bool {
+        match self {
+            Self::Attempts(writers) => consumer.attempt_writer().is_some_and(|writer| {
+                writers.contains(&Value::UInt(crate::interpreter::uint_of_row(writer)))
+            }),
+            Self::ClosedKeys(keys) => consumer
+                .completion_key()
+                .is_some_and(|key| keys.contains(key)),
+        }
+    }
 }
 
 impl Pushes<'_> {
@@ -1591,12 +1618,29 @@ impl Pushes<'_> {
         dispatcher.acknowledge(package);
     }
 
-    /// Push `region` to `reader` alone, through its usual notification path once the breaker has
-    /// released its borrow. The breaker's other readers keep their own frontier.
-    pub(crate) fn push_to(&mut self, reader: SharedConsumer, region: Projection) {
+    /// Deliver a store change through the store's fan-out to interested subscriptions.
+    pub(crate) fn push_store_change(
+        &mut self,
+        breaker: &dyn BreakingProducer,
+        readers: StoreReaders,
+        region: Projection,
+    ) {
         if self.has_readers() {
-            self.pending.push(Push::Reader(reader, region));
+            self.to = Some(
+                breaker
+                    .base()
+                    .downstream
+                    .clone()
+                    .expect("a publishing store has a consumer"),
+            );
+            self.pending.push(Push::StoreChange { readers, region });
         }
+    }
+
+    pub(crate) fn has_completion_push(&self) -> bool {
+        self.pending
+            .iter()
+            .any(|push| matches!(push, Push::Morsel(_)))
     }
 
     pub(crate) fn has_readers(&self) -> bool {
@@ -1737,6 +1781,8 @@ pub struct Landing<'d> {
     /// Per shared consumer this landing has notified, by address, the region it passed on
     /// ([`unjoined`](Self::unjoined)).
     joined: Vec<(usize, Projection)>,
+    /// The selection consumed by the first fan-out, before delivering to its subscribers.
+    store_readers: Option<&'d StoreReaders>,
 }
 
 /// What a [`Landing`] does with the regions that reach an [`Entry`].
@@ -1766,7 +1812,22 @@ pub(crate) struct Arrival {
     pub(crate) guard: TileGuard,
 }
 
-impl Landing<'_> {
+impl<'d> Landing<'d> {
+    pub(crate) fn store_change(
+        dispatcher: &'d Dispatcher,
+        from: PipelineId,
+        readers: &'d StoreReaders,
+    ) -> Self {
+        Self {
+            store_readers: Some(readers),
+            ..Self::push(dispatcher, from)
+        }
+    }
+
+    pub(crate) fn take_store_readers(&mut self) -> Option<&'d StoreReaders> {
+        self.store_readers.take()
+    }
+
     /// Whether consumers should process this notification as an actual delivery.
     pub(crate) fn is_delivery(&self) -> bool {
         matches!(self.target, Target::Queue { .. } | Target::Startup(..))
@@ -1777,6 +1838,7 @@ impl Landing<'_> {
             target,
             from,
             joined: Vec::new(),
+            store_readers: None,
         }
     }
 

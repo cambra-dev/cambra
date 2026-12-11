@@ -60,6 +60,11 @@ use std::sync::{Arc, Weak};
 /// is not walked. A delivery that reaches a reader the walk of its pipeline did not reach fails
 /// the run (`src/interpreter/design-dispatcher.md`, "Running a compiled program").
 pub trait Consumer: Send + Sync {
+    /// The writer whose attempt decisions this direct store subscription reads, if any.
+    fn attempt_writer(&self) -> Option<usize> {
+        None
+    }
+
     /// The transaction store key whose closure completes this direct subscription of the store,
     /// if any.
     fn completion_key(&self) -> Option<&Value> {

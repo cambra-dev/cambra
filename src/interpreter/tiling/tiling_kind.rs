@@ -274,6 +274,7 @@ impl Tiling {
                     Predicate::False,
                 )),
                 closures: crate::interpreter::StoreClosures::uniform(false),
+                attempts: Vec::new(),
             },
         }
     }
