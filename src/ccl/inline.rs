@@ -90,7 +90,7 @@ use crate::ccl::{
 };
 
 use crate::ccl::Duplicate;
-use crate::ccl::infer::solver::smt::{BinderScope, ScopeEnv, SmtError, smt_sub};
+use crate::ccl::infer::solver::smt::{BinderScope, ScopeEnv, smt_sub};
 use std::collections::HashSet;
 
 // ---------------------------------------------------------------------------
@@ -2148,16 +2148,9 @@ fn refinement_discharged_by(argument: &Expr, param_ty: &Type, scope: &dyn ScopeE
     // The base the query runs over is the argument's value, so the `Mut` stamp comes
     // off here for the reason it does above.
     let base = arg_ty.mut_value_type().unwrap_or(arg_ty).peel_refinements();
-    match smt_sub(&mut Solver::new(), base, &supplied, &demanded, scope) {
-        Ok(entailed) => entailed,
-        // A predicate the encoder cannot read leaves the entailment undecided, which
-        // is the structural answer: the demand is not discharged, and the caller's
-        // assert reports it.
-        Err(SmtError::Encoding { .. }) => false,
-        // A solver that is absent or broken decided nothing about this program, so
-        // reporting an undischarged refinement would name the wrong cause.
-        Err(error) => panic!("{error}"),
-    }
+    // A predicate the encoder cannot read, or a query the solver leaves undecided, leaves
+    // the demand undischarged, and the caller's assert reports it.
+    smt_sub(&mut Solver::new(), base, &supplied, &demanded, scope).proven()
 }
 
 // ---------------------------------------------------------------------------

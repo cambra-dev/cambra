@@ -226,16 +226,14 @@ impl Footprint {
             })
             .collect();
         equalities.is_empty()
-            || !matches!(
-                refuted(
-                    &mut solver,
-                    &WithFacts {
-                        inner: scope,
-                        facts: &equalities
-                    }
-                ),
-                Ok(true)
+            || !refuted(
+                &mut solver,
+                &WithFacts {
+                    inner: scope,
+                    facts: &equalities,
+                },
             )
+            .proven()
     }
 
     /// Restate key names in a destination scope. A name the scope cannot express becomes

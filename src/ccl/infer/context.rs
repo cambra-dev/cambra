@@ -2956,12 +2956,6 @@ impl InferCtx {
                 // The result is discarded because a fresh variable cannot conflict
                 // with its first upper bound; a genuine mismatch surfaces later,
                 // when a value flows in and fails against this bound.
-                //
-                // A `ConstrainError::SmtError` swallowed here is not local: a broken
-                // exchange poisons the thread's solver slot permanently
-                // (`smt::Slot::Poisoned`), so every later query returns the same
-                // failure and the first one that reaches `map_constrain_err` aborts
-                // naming a comparison that had nothing to do with it.
                 let _ = constrain_subtype_in(
                     &mut self.solver,
                     &v,
@@ -4668,7 +4662,7 @@ impl Typing for InferCtx {
             inner: &scope,
             facts: &facts,
         };
-        crate::ccl::infer::solver::smt::refuted(&mut self.solver, &scope).unwrap_or(false)
+        crate::ccl::infer::solver::smt::refuted(&mut self.solver, &scope).proven()
     }
 
     fn function_body<R>(

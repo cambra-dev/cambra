@@ -31,7 +31,7 @@ use crate::ccl::{
 };
 
 use super::barrier::EdgeReport;
-use super::smt::{ScopeEnv, SmtError};
+use super::smt::{Entailment, ScopeEnv, Undecided};
 use super::traits::{
     Trait, link_barrier_watches, link_watches, notify_barrier_lower, notify_lower, notify_upper,
 };
@@ -233,10 +233,9 @@ pub enum ConstrainError {
     /// nominal type reached a receiver the first had selected a method for. The error is
     /// the one the call would have raised had the types been known where the call stands.
     MethodCall(Box<crate::ccl::infer::InferError>),
-    /// An attempt to compare two refinement bodies using an SMT
-    /// solver failed, and the bodies could not be semantically
-    /// compared.
-    SmtError {
+    /// The SMT solver answered `unknown` for a refinement edge, so the entailment is
+    /// neither proven nor refuted ([`Entailment::NotProven`]).
+    NotProven {
         /// The supplied type, refinements included.
         lhs: Box<Type>,
         /// The type demanded at the position.
@@ -245,7 +244,7 @@ pub enum ConstrainError {
         /// threshold: `constrain` returns `Result<(), ConstrainError>` on every
         /// edge it walks, so the enum's size is on the hot path and the payload
         /// is not.
-        error: Box<SmtError>,
+        why: Box<Undecided>,
     },
 }
 
@@ -2238,7 +2237,7 @@ fn constrain_go_impl(
                     });
                     // Whichever edge found the two domains unequal, the report is the
                     // inequality and not the sub-comparison that exposed it — except for
-                    // an `SmtError`, which established nothing: relabelling it would claim
+                    // a `NotProven`, which established nothing: relabelling it would claim
                     // a conflict that no comparison decided. See [`super::smt`]. The
                     // sub-comparison rides along as the inequality's `cause`. A `NotOfKind`
                     // is not an inequality either: it says a domain is not of the kind a
@@ -2254,7 +2253,7 @@ fn constrain_go_impl(
                     // carried there by invariance, and that is the conflict a join reports.
                     if let Err(err) = decided {
                         return match err {
-                            ConstrainError::SmtError { .. }
+                            ConstrainError::NotProven { .. }
                             | ConstrainError::NotOfKind { .. }
                             | ConstrainError::ParamReadsBinder { .. }
                             | ConstrainError::NoTraitInstance { .. } => Err(err),
@@ -3280,33 +3279,33 @@ fn constrain_refined(
         Err(mismatch(solver, lhs, rhs, sl, sr))
     } else if range_demand {
         // Both bases are leaves, so the entailment is the whole edge.
-        let proven = super::smt::smt_sub_at(
+        let answer = super::smt::smt_sub_at(
             solver,
             lbase,
             rbase,
             &lrefs_in_ambient,
             &rrefs_in_ambient,
             scope,
-        )
-        .or_else(|error| smt_undecided_is_mismatch(solver, error, lhs, rhs, sl, sr))?;
-        if proven {
+        );
+        if entailed(solver, answer, lhs, rhs, sl, sr)? {
             Ok(())
         } else {
             Err(mismatch(solver, lhs, rhs, sl, sr))
         }
-    } else if super::smt::smt_sub_guarded(
-        solver,
-        lbase,
-        &lrefs_in_ambient,
-        guard,
-        &rrefs_in_ambient,
-        scope,
-    )
-    .or_else(|error| smt_undecided_is_mismatch(solver, error, lhs, rhs, sl, sr))?
-    {
-        constrain_go(solver, lbase, rbase, sl, sr, cache, scope)
     } else {
-        Err(mismatch(solver, lhs, rhs, sl, sr))
+        let answer = super::smt::smt_sub_guarded(
+            solver,
+            lbase,
+            &lrefs_in_ambient,
+            guard,
+            &rrefs_in_ambient,
+            scope,
+        );
+        if entailed(solver, answer, lhs, rhs, sl, sr)? {
+            constrain_go(solver, lbase, rbase, sl, sr, cache, scope)
+        } else {
+            Err(mismatch(solver, lhs, rhs, sl, sr))
+        }
     }
 }
 
@@ -3457,26 +3456,28 @@ fn mismatch(solver: &mut Solver, lhs: &Type, rhs: &Type, sl: &Subst, sr: &Subst)
     }
 }
 
-/// The deficit rule's reading of a solver query that did not answer.
+/// The deficit rule's reading of an entailment query: `Ok(true)` when it is proven.
 ///
-/// A predicate the encoder cannot read leaves the deficit undecided, and undecided is the
-/// answer structural matching already gave: a mismatch. Reporting the encoder's limit instead
-/// would turn an ill-typed program's diagnostic into a note about the encoder. Every other
-/// error is the solver failing, which is reported.
-fn smt_undecided_is_mismatch(
+/// A refuted query is a mismatch. So is one outside the encoded fragment: undecided is the
+/// answer structural matching already gave, and reporting the encoder's limit instead would
+/// turn an ill-typed program's diagnostic into a note about the encoder. An `unknown` is
+/// reported as not proven, with the solver's reason, since only the solver's answer is
+/// missing.
+fn entailed(
     solver: &mut Solver,
-    error: SmtError,
+    answer: Entailment,
     lhs: &Type,
     rhs: &Type,
     sl: &Subst,
     sr: &Subst,
 ) -> Result<bool, ConstrainError> {
-    match error {
-        SmtError::Encoding { .. } => Ok(false),
-        error => Err(ConstrainError::SmtError {
+    match answer {
+        Entailment::Proven => Ok(true),
+        Entailment::Refuted | Entailment::Unreadable => Ok(false),
+        Entailment::NotProven(why) => Err(ConstrainError::NotProven {
             lhs: Box::new(sl.apply_type_in(solver, lhs)),
             rhs: Box::new(sr.apply_type_in(solver, rhs)),
-            error: Box::new(error),
+            why: Box::new(why),
         }),
     }
 }
@@ -4851,7 +4852,7 @@ mod tests {
     }
 
     #[test]
-    fn solver_failures_report_the_substituted_sides() {
+    fn an_unproven_edge_reports_the_substituted_sides() {
         use crate::ccl::ty::{FamilyApp, TypeParam};
         let solver = &mut Solver::new();
         let ty = Type::FamilyApp(FamilyApp::new(
@@ -4860,11 +4861,11 @@ mod tests {
         ));
         let sl = Subst::discharge("n", TypedExpr::lit(Lit::Int(1)));
         let sr = Subst::discharge("n", TypedExpr::lit(Lit::Int(2)));
-        let error =
-            smt_undecided_is_mismatch(solver, SmtError::SolverReportedUnknown, &ty, &ty, &sl, &sr)
-                .expect_err("an unanswered query reports a solver failure");
-        let ConstrainError::SmtError { lhs, rhs, .. } = error else {
-            panic!("expected a solver failure, got {error:?}");
+        let answer = Entailment::NotProven(Undecided::ResourceLimit);
+        let error = entailed(solver, answer, &ty, &ty, &sl, &sr)
+            .expect_err("an unanswered query is not proven");
+        let ConstrainError::NotProven { lhs, rhs, .. } = error else {
+            panic!("expected a not-proven edge, got {error:?}");
         };
         assert_eq!(*lhs, sl.apply_type_in(solver, &ty));
         assert_eq!(*rhs, sr.apply_type_in(solver, &ty));
