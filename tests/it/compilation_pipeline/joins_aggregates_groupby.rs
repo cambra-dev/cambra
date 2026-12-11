@@ -2512,6 +2512,51 @@ fn a_generator_over_a_dependent_collection_composes_with_it(
     assert_eq!(planned.matches("converse").count(), converses, "{planned}");
 }
 
+/// Both sides project an amount from their group elements before pairing the sums.
+#[rstest]
+#[case::record("", "(amount=1)", "(amount=2)", "(amount=3)", "p.amount")]
+#[case::nominal(
+    "type Price = {amount: Int}",
+    "Price::new(amount=1)",
+    "Price::new(amount=2)",
+    "Price::new(amount=3)",
+    "p.extract().amount"
+)]
+fn field_sums_move_before_strength(
+    #[case] decl: &str,
+    #[case] first: &str,
+    #[case] second: &str,
+    #[case] third: &str,
+    #[case] amount: &str,
+) {
+    use cambra::ccl::context::{CompileResultExt, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    let setup = format!(
+        "{decl}\nprices = [{first}, {second}, {third}]\ngroups = groupby(prices, \\p -> {amount} // 2)"
+    );
+    let result = format!(
+        "[[sum([{amount} for p in g]) - sum([{amount} for p in h]) for h in groups] for g in groups]"
+    );
+    check_sink(
+        &format!("{setup}\nout = test_sink()\nout << {result}\n"),
+        "[(): [[0, -4], [4, 0]]]",
+    );
+    let program = LoadedProgram::test(format!("{setup}\n{result}"));
+    let compiled = compile_program(&mut GlobalContext::default(), &program, Box::new(|| {}))
+        .unwrap_or_render(&program);
+    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    let projection = if decl.is_empty() {
+        ".amount"
+    } else {
+        "(variant_project(`new) ≫ .amount)"
+    };
+    let fold = format!("{projection} ▷ map ≫ sum");
+    assert!(
+        planned.contains(&format!("{fold}) ▷ const, {fold}) ▷ strength_over")),
+        "{planned}"
+    );
+}
+
 /// Nested generators over one dependent source, read as a variable or as a projection, compose
 /// each with the source without one chain capturing the other's key: each chain rebinds the
 /// source's type under a fresh binder (`src/ccl/design/optimization.md`, "A generator over a

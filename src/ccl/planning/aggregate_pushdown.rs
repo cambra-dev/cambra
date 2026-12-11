@@ -100,6 +100,14 @@ fn prepares_group(expr: &Expr) -> bool {
     match &expr.node {
         Node::Proj(_)
         | Node::Builtin(Builtin::Id | Builtin::NotFn | Builtin::Neg | Builtin::BinOp(_)) => true,
+        // A single-constructor payload projection is total. Projecting one arm of a
+        // sum needs the branch guard that selected its tag.
+        Node::Builtin(Builtin::VariantProject(crate::ccl::FieldKey::Name(tag))) => {
+            expr.ty.domain().is_some_and(|domain| {
+                matches!(domain.peel_refinements(), Type::Nominal(decl, _)
+                    if decl.ctor_count() == 1 && decl.ctor(tag.name()).is_some())
+            })
+        }
         Node::Compose(steps) => steps.iter().all(prepares_group),
         Node::Apply { argument, function } => match &function.node {
             Node::Builtin(Builtin::Map | Builtin::FilterValues) => prepares_group(argument),
