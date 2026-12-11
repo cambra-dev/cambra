@@ -1543,6 +1543,42 @@ pub enum Phase {
     Convert,
 }
 
+/// Visit the terms a node holds in its types, its capabilities and its staged form.
+fn visit_provenance_terms(expr: &Expr, mut visit: impl FnMut(&Expr)) {
+    use crate::ccl::infer::solver::held::{Held, HeldVisitor, HoldsSolverState};
+
+    struct Terms<F> {
+        visit: F,
+        orderings: HashSet<*const crate::ccl::capabilities::OrderableIfRequiredBy>,
+    }
+
+    impl<F: FnMut(&Expr)> HeldVisitor for Terms<F> {
+        fn held(&mut self, _: Held) {}
+
+        fn enter_term(&mut self, term: &Rc<crate::ccl::ty::HeldTerm>) -> bool {
+            (self.visit)(term.term());
+            false
+        }
+
+        fn enter_ordering(&mut self, requirement: &crate::ccl::capabilities::Requirement) -> bool {
+            self.orderings.insert(Rc::as_ptr(
+                requirement.ordering().expect("conditional ordering"),
+            ))
+        }
+    }
+
+    let mut terms = Terms {
+        visit: &mut visit,
+        orderings: HashSet::new(),
+    };
+    expr.walk_type_slots(|ty| ty.walk_held(&mut terms));
+    expr.capabilities.walk_held(&mut terms);
+    expr.own_capabilities.walk_held(&mut terms);
+    if let TypedExprNode::Realized { staged, .. } = &expr.node {
+        visit(staged);
+    }
+}
+
 /// Find IDs shared by distinct predicate terms or by a predicate and the main tree.
 ///
 /// One shared predicate `Rc` may occur in several type slots. The walk collects one
@@ -1580,7 +1616,7 @@ pub(crate) fn predicate_id_collisions(expr: &Expr) -> Vec<(NodeId, &'static str)
         }
     }
     fn from_expr_ty(e: &Expr, acc: &mut HashMap<usize, HashSet<NodeId>>) {
-        e.walk_held_terms(&mut |term| from_term(term, acc));
+        visit_provenance_terms(e, |term| from_term(term, acc));
         e.walk_children(|c| from_expr_ty(c, acc));
     }
     let mut terms: HashMap<usize, HashSet<NodeId>> = HashMap::new();
@@ -1643,7 +1679,7 @@ pub(crate) fn collect_tree_ids(expr: &Expr) -> HashSet<NodeId> {
         // shared by `Rc` across slots carries the same ids wherever it is reached, so it is
         // walked once: walked again from every slot, the walk is exponential in how deeply
         // shared predicates nest.
-        e.walk_held_terms(&mut |term| {
+        visit_provenance_terms(e, |term| {
             if held.insert(std::ptr::from_ref(term)) {
                 from_expr(term, acc, held);
             }
@@ -2564,7 +2600,7 @@ fn check_modules(
         reported.extend(constant_capability_errors(
             &check.module,
             &check.interface,
-            &checked.contracts,
+            &checked.callable,
             &mut constant_status,
         ));
         // A module whose own check failed has its errors reported already.
@@ -2695,38 +2731,28 @@ fn own_const_calls(interface: &crate::ccl::lower::modules::Interface) -> HashSet
         .collect()
 }
 
-/// What a function `contract` states it requires and causes, written as its clauses are, when
-/// it states anything.
-fn stated_capabilities(contract: &Contract) -> Option<String> {
-    let ty = match contract {
-        Contract::Scheme(scheme) => &scheme.poly.body,
-        Contract::Type(Type::Poly(poly)) => &poly.body,
-        Contract::Type(ty) => ty,
-    };
-    let Type::Fun { capabilities, .. } = ty.peel_refinements() else {
-        return None;
-    };
-    let stated = capabilities.to_string().trim().to_owned();
-    (!stated.is_empty()).then_some(stated)
-}
-
 /// One error per read in `module`, declaring `interface`, that requires a constant and calls a
 /// function that requires or causes something, which inference has stated in `found`
 /// (`docs/chl-spec.md`, "9.19 Constants"). Records in `status` what the module's public
 /// functions and constants call, for the modules that read them.
-fn constant_capability_errors(
+fn constant_capability_errors<'a>(
     module: &ModulePath,
     interface: &crate::ccl::lower::modules::Interface,
-    found: &HashMap<Name, Contract>,
+    found: impl IntoIterator<Item = (&'a Name, &'a crate::ccl::capabilities::Capabilities)>,
     status: &mut ConstantStatus,
 ) -> Vec<CompileError> {
+    use crate::ccl::infer::solver::Closed;
     use crate::ccl::lower::constants::ConstCall;
+    let mut closed = Closed::default();
     let own: HashMap<SmolStr, String> = found
-        .iter()
+        .into_iter()
         .filter(|(name, _)| name.home().is_none())
-        .filter_map(|(name, contract)| {
-            let stated = stated_capabilities(contract)?;
-            Some((SmolStr::from(name.base()), stated))
+        .filter_map(|(name, clause)| {
+            if !clause.has_stated_items(&mut closed) {
+                return None;
+            }
+            let stated = crate::ccl::capabilities::clauses(&mut closed, Vec::new(), clause);
+            Some((SmolStr::from(name.base()), stated.trim().to_owned()))
         })
         .collect();
     let offending = |call: &ConstCall, status: &ConstantStatus| {
@@ -3334,22 +3360,25 @@ fn run_passes(
         return Err(check_errors);
     }
     // The root's reads that require a constant, checked as a module's are in its check, against
-    // the contracts of the root's own functions they call: a generalized one's scheme, and a
-    // monomorphic one's type on the linked program's spine.
+    // the settled clauses of the root's own functions they call.
     if let Some(interface) = ctx.lowering_ctx().root_interface.clone() {
         let reported = std::mem::take(&mut ctx.inference_ctx().root_reported);
-        let mut found: HashMap<Name, Contract> =
-            std::mem::take(&mut ctx.inference_ctx().root_schemes)
-                .into_iter()
-                .map(|(name, scheme)| (name, Contract::Scheme(scheme)))
-                .collect();
+        let mut found = std::mem::take(&mut ctx.inference_ctx().root_callable);
         for binding in expr.chain_binders() {
-            if reported.contains(&binding.name) && !found.contains_key(&binding.name) {
-                found.insert(binding.name.clone(), Contract::Type(binding.ty.clone()));
+            if reported.contains(&binding.name) {
+                found
+                    .entry(binding.name.clone())
+                    .or_insert_with(|| crate::ccl::infer::callable_capabilities(&binding.ty));
             }
         }
-        let errors =
-            constant_capability_errors(&interface.module, &interface, &found, &mut constant_status);
+        let errors = constant_capability_errors(
+            &interface.module,
+            &interface,
+            found
+                .iter()
+                .filter_map(|(name, clause)| Some((name, clause.as_ref()?))),
+            &mut constant_status,
+        );
         if !errors.is_empty() {
             return Err(errors);
         }
@@ -4039,28 +4068,9 @@ mod tests {
     use super::*;
     use rstest::rstest;
 
-    #[test]
-    fn a_failed_module_retains_only_established_export_contracts() {
-        let text = indoc::indoc! {r#"
-            pub def healthy(x: Int) => Int:
-                x
-            pub def generic(x):
-                x
-            pub known: Int = 1
-            pub bad = [1, "a"]
-            pub def broken(x):
-                (x + 1, x + "s")
-            pub def declared(x: Int) => String:
-                x
-            pub def indirect(x):
-                broken(x)
-            pub alias = indirect
-            pub def partial(x: Int, y):
-                bad
-            pub def dependent(x: Int) => String:
-                ignored = indirect
-                "s"
-        "#};
+    fn infer_module_contracts(
+        text: &str,
+    ) -> (LoadedProgram, CheckedModules, HashMap<SmolStr, Contract>) {
         let program = LoadedProgram::load(
             crate::ccl::load::RootFile {
                 path: "main.cambra".to_owned(),
@@ -4080,6 +4090,7 @@ mod tests {
             .collect();
         let (projection, leaks) = fold_lowering(&lowering.into_log(), &ids);
         gate_leaks(&leaks, "lowering");
+        ctx.inference_ctx().marks = crate::ccl::lower::marked_nodes(&projection);
         let blame = Blame::new(&projection, program.sources());
         let mut contracts = HashMap::new();
         let checked = check_modules(
@@ -4090,6 +4101,1324 @@ mod tests {
             &mut contracts,
             &mut None,
         );
+        (program, checked, contracts)
+    }
+
+    fn infer_definition_scheme(text: &str, name: &str) -> crate::ccl::ty::PolyType {
+        let (program, checked, mut contracts) = infer_module_contracts(text);
+        assert!(
+            checked.errors.is_empty(),
+            "{}",
+            render_errors(&checked.errors, program.sources())
+        );
+        let Some(Contract::Scheme(scheme)) = contracts.remove(name) else {
+            panic!("expected a scheme for {name}");
+        };
+        scheme.poly
+    }
+
+    #[test]
+    fn each_iterable_requirement_owns_its_associated_type_binders() {
+        use crate::ccl::infer::solver::traits::StdTrait;
+        use std::fmt::Write as _;
+
+        const TOTAL: &str = "pub def total(xs):\n    sum([x for x in xs])\n";
+        let size = |poly: &crate::ccl::ty::PolyType| {
+            assert_eq!(
+                poly.requires
+                    .iter()
+                    .filter(|r| r.trait_.is_std(StdTrait::Iterable))
+                    .count(),
+                1,
+                "only the argument of total requires Iterable"
+            );
+            (
+                poly.params.len(),
+                poly.subtypes.len(),
+                poly.function_kinds.parameters.len(),
+                poly.function_kinds.bounds.len(),
+            )
+        };
+        let isolated = size(&infer_definition_scheme(TOTAL, "total"));
+        let mut source = String::new();
+        for i in 0..4 {
+            writeln!(source, "def count{i}(xs):\n    sum([1 for _ in xs])").unwrap();
+        }
+        source.push_str(TOTAL);
+        assert_eq!(size(&infer_definition_scheme(&source, "total")), isolated);
+    }
+
+    #[test]
+    fn an_inferred_trait_function_operand_has_no_forwarding_type() {
+        use crate::ccl::infer::solver::traits::StdTrait;
+
+        let poly =
+            infer_definition_scheme("pub def total(xs):\n    sum([x for x in xs])\n", "total");
+        let domain = poly.body.domain().expect("a function domain");
+        let requirement = poly
+            .requires
+            .iter()
+            .find(|r| r.trait_.is_std(StdTrait::Iterable))
+            .expect("an Iterable requirement");
+        let [operand] = requirement.args.as_slice() else {
+            panic!("one Iterable operand");
+        };
+        assert!(
+            *operand == domain
+                || poly.subtypes.iter().any(|r| {
+                    r.lower == domain
+                        && &r.upper == operand
+                        && !r.defines_family
+                        && r.context
+                            .as_ref()
+                            .is_none_or(|c| c.guard.is_none() && c.lower.is_id() && c.upper.is_id())
+                }),
+            "the argument must flow directly into the trait's operand: {poly:?}"
+        );
+    }
+
+    #[test]
+    fn an_independent_trait_requirement_does_not_quantify_the_place_it_uses() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub type Pure = Int
+                pub trait Take(T):
+                    Writes <: Effect
+                    def take(t: T, s: Mut(Int), n: Int) => Int causes Writes
+                instance Take(Pure):
+                    def take(t, s, n):
+                        n
+                pub def checked(a, s: Mut(Int), n: Int):
+                    summon(Take(_))::take(a, &s, n)
+            "},
+            "checked",
+        );
+        let [requirement] = poly.requires.as_slice() else {
+            panic!("one trait requirement: {poly:?}");
+        };
+        assert!(requirement.binders.is_empty(), "{requirement:?}");
+        let [(_, member)] = requirement.effect_assoc.as_slice() else {
+            panic!("the requirement supplies one associated effect: {requirement:?}");
+        };
+        assert!(member.of_causes);
+        let Type::Fun { capabilities, .. } = &poly.body else {
+            panic!("a function contract: {poly:?}");
+        };
+        let clause = capabilities
+            .known_set()
+            .expect("the effect is an ordinary clause");
+        assert_eq!(
+            clause.params,
+            std::collections::BTreeSet::from([member.clone()])
+        );
+        assert!(poly.capability_scheme.is_empty());
+    }
+
+    #[test]
+    fn ordinary_subtypes_preserve_a_traits_non_function_operand() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                def add(V, a: V, b: V) => V requires r: Addable(V, V), r::Output <: V:
+                    a + b
+                pub def outer(x):
+                    def inner(U, y: U) => U requires r: Addable(U, U), r::Output <: U:
+                        add(y, y)
+                    inner(x) + x
+            "},
+            "outer",
+        );
+        let [first, second] = poly.requires.as_slice() else {
+            panic!("each addition stays a trait requirement: {poly:?}");
+        };
+        let [(_, first_result_bound)] = first.assoc.as_slice() else {
+            panic!("one associated result: {first:?}");
+        };
+        assert_eq!(first_result_bound, &first.args[0], "{poly:?}");
+        assert_eq!(poly.subtypes.len(), 1, "{poly:?}");
+        let [(_, Type::Param(result))] = second.assoc.as_slice() else {
+            panic!("one named result: {second:?}");
+        };
+        assert_eq!(
+            poly.body.codomain().as_ref(),
+            Some(&Type::Param(Rc::clone(result))),
+            "{poly:?}"
+        );
+        assert!(poly.is_member(result), "{poly:?}");
+        assert!(poly.function_kinds.is_empty(), "{poly:?}");
+        let operands = first.args.iter().chain(&second.args);
+        let domain = poly.body.domain().expect("a function domain");
+        for operand in operands.chain([&domain]) {
+            let Type::Param(p) = operand else {
+                panic!("an ordinary operand type: {operand:?}");
+            };
+            assert!(
+                poly.function_kinds
+                    .bindings
+                    .iter()
+                    .all(|b| b.parameter != p.id),
+                "no callable operand is admitted: {poly:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scoped_trait_operand_can_use_its_only_lower_bound() {
+        use crate::ccl::infer::solver::traits::StdTrait;
+
+        let poly = infer_definition_scheme("pub def inc_at(f, i: Int):\n    f(i) + 1\n", "inc_at");
+        let [requirement] = poly.requires.as_slice() else {
+            panic!("one addition requirement: {poly:?}");
+        };
+        assert!(requirement.trait_.is_std(StdTrait::Addable));
+        assert!(requirement.binders.is_empty());
+        assert!(requirement.reads_function_argument());
+        let [_, right] = requirement.args.as_slice() else {
+            panic!("two operands: {requirement:?}");
+        };
+        assert_eq!(right.former(), &Type::Base(crate::ccl::BaseType::Int));
+        assert_eq!(right.refinements().len(), 1);
+    }
+
+    #[test]
+    fn each_use_of_a_written_type_alias_owns_its_binders() {
+        const ALIAS: &str = "Series = _ |=> _\n";
+        const COUNT: &str = "def count(xs: Series):\n    sum([1 for _ in xs])\n";
+        const TOTAL: &str = "pub def total(xs: Series):\n    sum([x for x in xs])\n";
+        let isolated = infer_definition_scheme(&format!("{ALIAS}{TOTAL}"), "total");
+        let preceded = infer_definition_scheme(&format!("{ALIAS}{COUNT}{TOTAL}"), "total");
+        assert_eq!(preceded.params.len(), isolated.params.len());
+        assert_eq!(preceded.subtypes.len(), isolated.subtypes.len());
+        assert_eq!(
+            preceded.function_kinds.parameters.len(),
+            isolated.function_kinds.parameters.len()
+        );
+        assert_eq!(
+            preceded.function_kinds.bounds.len(),
+            isolated.function_kinds.bounds.len()
+        );
+    }
+
+    #[rstest]
+    #[case::literal(indoc::indoc! {"
+        pub def f(p: Int) => _ |=> Int:
+            box([1, 2, 3])
+    "})]
+    #[case::one_forwarder(indoc::indoc! {"
+        pub def f(m: Int) => _ |=> Int:
+            def g(p: Int) => _ |=> Int:
+                box([1, 2, 3])
+            g(m)
+    "})]
+    #[case::two_forwarders(indoc::indoc! {"
+        pub def f(n: Int) => _ |=> Int:
+            def g(m: Int) => _ |=> Int:
+                def k(p: Int) => _ |=> Int:
+                    box([1, 2, 3])
+                k(m)
+            g(n)
+    "})]
+    fn a_boxed_literal_result_has_one_concrete_witness(#[case] source: &str) {
+        let poly = infer_definition_scheme(source, "f");
+        let Type::Fun { codomain, .. } = &poly.body else {
+            panic!("expected a function");
+        };
+        let witnesses = codomain.sum_binders();
+        let [witness] = witnesses.as_slice() else {
+            panic!("expected a boxed result, got {codomain:?}");
+        };
+        assert_eq!(witness.sole_candidate(), Some(Type::UIntRange(3)));
+        let Type::Fun { domain, .. } = &**codomain else {
+            panic!("expected a collection");
+        };
+        assert_eq!(**domain, Type::WitnessRef(*witness.id()));
+        assert!(poly.subtypes.is_empty());
+        assert!(poly.params.is_empty());
+        assert!(poly.function_kinds.parameters.is_empty());
+        assert!(poly.function_kinds.bounds.is_empty());
+    }
+
+    #[test]
+    fn a_boxed_result_contract_prints_its_substitutions() {
+        let (program, checked, mut contracts) = infer_module_contracts(indoc::indoc! {r#"
+            c: Bool = True
+            pub def f(n) => _ |=> Int:
+                def g(m) => _ |=> Int:
+                    def k(p) => _ |=> Int:
+                        box([x for x in [1, 2, 3] if x > p]) if c else box([1, 2, 3])
+                    k(m)
+                g(n)
+        "#});
+        assert!(
+            checked.errors.is_empty(),
+            "{}",
+            render_errors(&checked.errors, program.sources())
+        );
+        let written = contracts
+            .remove("f")
+            .expect("an exported contract")
+            .written(&[]);
+        assert!(
+            written.contains(" under (["),
+            "expected explicit substitutions"
+        );
+        assert!(
+            written.len() < 512 * 1024,
+            "contract uses {} bytes",
+            written.len()
+        );
+    }
+
+    #[test]
+    fn a_callback_result_uses_only_the_callbacks_argument_as_an_index() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def call(f, x):
+                    f(x)
+            "},
+            "call",
+        );
+        let Type::Fun {
+            domain,
+            codomain,
+            capabilities: call_capabilities,
+            ..
+        } = &poly.body
+        else {
+            panic!("expected a function");
+        };
+        let Type::FamilyApp(result) = codomain.former() else {
+            panic!("expected the result of applying the callback, got {codomain:?}");
+        };
+        assert_eq!(result.args.len(), 1, "{poly:?}");
+        let callback = domain
+            .component_type(0, |_, _| {
+                unreachable!("the first component has no earlier binders")
+            })
+            .expect("the first parameter of call");
+        let Type::Fun {
+            capabilities: callback_capabilities,
+            ..
+        } = callback
+        else {
+            panic!("expected a callback function in {poly:?}");
+        };
+        let callback_clause = callback_capabilities
+            .stated_set()
+            .expect("the callback has a capability clause");
+        let call_clause = call_capabilities
+            .stated_set()
+            .expect("the calling function has a capability clause");
+        assert_eq!(callback_clause.params, call_clause.params);
+        assert_eq!(call_clause.params.len(), 2);
+        assert!(poly.capability_scheme.is_empty());
+        assert!(poly.function_kinds.is_empty());
+    }
+
+    #[test]
+    fn a_checked_unwrap_signature_keeps_only_its_written_refinements() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def f(x: {Option({Int where _ == 1}) where not _.is_none()}) => Bool:
+                    x1: {Int where _ == 1} = x!
+                    x1 == 1
+            "},
+            "f",
+        );
+        assert!(poly.params.is_empty());
+        assert!(poly.requires.is_empty());
+        assert!(poly.subtypes.is_empty());
+        assert!(poly.function_kinds.is_empty());
+        assert!(
+            poly.body
+                .domain()
+                .is_some_and(|ty| !ty.refinements().is_empty())
+        );
+    }
+
+    #[test]
+    fn a_module_check_infers_the_scheme_of_an_uncalled_collection_function() {
+        use crate::ccl::BaseType;
+
+        let program = indoc::indoc! {r#"
+            pub def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) V(k) <: _ |=> Int:
+                def sum_groups(h: FullMap(K, V)) => Int:
+                    sum([sum([x for x in grp]) for grp in h])
+                sum_groups(g)
+        "#};
+        let (poly, helper_bounds) =
+            crate::ccl::infer::test_helpers::count_definition_kind_bounds("sum_groups", || {
+                infer_definition_scheme(program, "total")
+            });
+        assert_eq!(helper_bounds, 0, "sum_groups retains kind bounds");
+        assert!(
+            poly.requires.is_empty(),
+            "the collection bound entails Iterable"
+        );
+        assert!(poly.subtypes.is_empty());
+        assert!(poly.function_kinds.bounds.is_empty());
+        assert!(poly.capability_scheme.is_empty());
+        let [key, group, ..] = poly.params.as_slice() else {
+            panic!("expected the key and group parameters");
+        };
+        let key = Type::Param(Rc::clone(&key.param));
+        let int = Type::Base(BaseType::Int);
+        let Type::Fun {
+            domain, codomain, ..
+        } = &poly.body
+        else {
+            panic!("expected a function");
+        };
+        assert_eq!(**codomain, int);
+        assert_eq!(domain.domain().as_ref(), Some(&key));
+        assert_eq!(
+            group.kind.family_domains(),
+            Some(std::slice::from_ref(&key))
+        );
+        assert!(matches!(
+            domain.codomain(),
+            Some(Type::FamilyApp(app)) if app.param.id == group.param.id
+        ));
+        let Some(Type::Family { body, .. }) = group.kind.family_bound() else {
+            panic!("expected a pointwise bound on the group type");
+        };
+        assert_eq!(body.codomain(), Some(int));
+    }
+
+    #[test]
+    fn a_grouped_sum_uses_one_family_for_the_inner_domains() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def sum_groups(K, groups: (k: K) |=> (_ |=> Int)) => Int:
+                    sum([sum([x for x in grp]) for grp in groups])
+            "},
+            "sum_groups",
+        );
+        assert_eq!(poly.subtypes.len(), 0, "equal domains need no comparisons");
+        let families = poly
+            .params
+            .iter()
+            .filter(|param| param.kind.family_domains().is_some())
+            .count();
+        assert!(families <= 1, "only the inner domains depend on the key");
+    }
+
+    #[test]
+    fn counting_nested_collections_discards_private_key_comparisons() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def count(groups: (k: _) |=> (_ |=> Int)):
+                    sum([1 for grp in groups])
+            "},
+            "count",
+        );
+        assert!(poly.params.is_empty(), "both domains can use a hole");
+        assert!(
+            poly.subtypes.is_empty(),
+            "the key projections are equal throughout their scopes"
+        );
+        assert!(poly.function_kinds.is_empty());
+    }
+
+    #[test]
+    fn a_grouped_sum_with_inferred_domains_has_no_key_premises() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def sum_groups(groups: (k: _) |=> (_ |=> Int)) => Int:
+                    sum([sum([x for x in grp]) for grp in groups])
+            "},
+            "sum_groups",
+        );
+        assert!(poly.params.is_empty());
+        assert!(poly.requires.is_empty());
+        assert!(poly.subtypes.is_empty());
+        assert!(poly.function_kinds.is_empty());
+    }
+
+    #[test]
+    fn a_pure_grouped_sum_keeps_no_capability_premises() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def sum_groups(groups):
+                    sum([sum([x for x in grp]) for grp in groups])
+            "},
+            "sum_groups",
+        );
+        assert!(poly.capability_scheme.is_empty());
+        let Type::Fun {
+            domain,
+            capabilities,
+            ..
+        } = &poly.body
+        else {
+            panic!("expected a function");
+        };
+        assert!(capabilities.known_set().is_some_and(|set| set.is_empty()));
+        let outer = poly
+            .requires
+            .iter()
+            .find(|r| matches!(r.args.as_slice(), [argument] if argument == &**domain))
+            .expect("the outer Iterable requirement");
+        assert!(outer.binders.is_empty());
+        assert!(matches!(outer.assoc.as_slice(), [(_, Type::Param(p))] if poly.is_member(p)));
+        assert!(poly.requires.iter().any(|requirement| {
+            matches!(requirement.args.as_slice(), [Type::FamilyApp(app)] if app.lookup_arguments().is_some())
+        }), "the inner Iterable proof reads the collection at its own key: {poly:?}");
+        assert!(poly.subtypes.is_empty(), "{poly:?}");
+    }
+
+    #[test]
+    fn forwarding_a_grouped_sum_keeps_the_exact_lookup() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def sum_groups(groups):
+                    sum([sum([x for x in grp]) for grp in groups])
+
+                pub def forwarded(groups):
+                    sum_groups(groups)
+            "},
+            "forwarded",
+        );
+        let annotation = crate::ccl::chl_print::chl_type(&Type::Poly(Rc::new(poly.clone())));
+        assert_eq!(poly.requires.len(), 2, "{annotation}");
+        assert!(poly.subtypes.is_empty(), "{annotation}");
+        assert!(poly.function_kinds.is_empty(), "{annotation}");
+        assert!(annotation.contains("Codomain("), "{annotation}");
+    }
+
+    #[rstest::rstest]
+    #[case::implicit("xs")]
+    #[case::explicit("r::elements(xs)")]
+    fn iterating_with_a_written_elements_bound_reads_its_associated_type(#[case] source: &str) {
+        let poly = infer_definition_scheme(
+            &format!(
+                indoc::indoc! {"
+                    pub def total(C, xs: C) => Int requires r: Iterable(C), r::Elements <: _ |=> Int:
+                        sum([x for x in {source}])
+                "},
+                source = source,
+            ),
+            "total",
+        );
+        assert_eq!(poly.requires.len(), 1, "{poly:?}");
+        assert!(poly.requires[0].written_at().is_some());
+        assert!(poly.subtypes.is_empty(), "{poly:?}");
+    }
+
+    #[test]
+    fn iterating_over_a_family_reads_its_written_requirement_at_each_key() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) (s: Iterable(V(k)), s::Elements <: _ |=> Int):
+                    sum([sum([x for x in grp]) for grp in g])
+            "},
+            "total",
+        );
+        assert_eq!(poly.requires.len(), 1, "{poly:?}");
+        assert_eq!(poly.requires[0].binders.len(), 1);
+        assert!(poly.requires[0].written_at().is_some());
+        assert!(poly.subtypes.is_empty(), "{poly:?}");
+        assert!(poly.function_kinds.is_empty(), "{poly:?}");
+    }
+
+    #[test]
+    fn a_nominal_extractor_exports_its_declared_collection_type() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                type Bag = List(Int)
+                pub def unpack(bag: Bag):
+                    bag.extract()
+            "},
+            "unpack",
+        );
+        assert!(poly.is_trivial(), "{poly:?}");
+        let result = poly.body.codomain().expect("a function result");
+        assert_eq!(crate::ccl::chl_print::chl_type(&result), "List(Int)");
+    }
+
+    #[test]
+    fn a_collection_with_proved_orderable_keys_needs_no_ordering_premise() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def scaled(k: Int):
+                    xs: Array(2, Int) = [1, 2]
+                    [v * k for v in xs]
+            "},
+            "scaled",
+        );
+        assert!(poly.capability_scheme.orderings.is_empty(), "{poly:?}");
+        let result = poly.body.codomain().expect("the type of scaled's result");
+        assert_eq!(result.domain(), Some(Type::index_range(2)));
+        assert_eq!(
+            result.codomain(),
+            Some(Type::Base(crate::ccl::BaseType::Int))
+        );
+        assert!(poly.params.is_empty(), "{poly:?}");
+        assert!(poly.subtypes.is_empty(), "{poly:?}");
+    }
+
+    #[test]
+    fn a_forwarded_list_result_does_not_keep_unread_substitutions() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                type Bag = List(Int)
+                pub def shifted(k: Int):
+                    xs: Array(2, Int) = [1, 2]
+                    input = Bag::new(box([v * k for v in xs]))
+                    output = Bag::new(box([x + 1 + sum(input.extract()) for x in input.extract()]))
+                    output.extract()
+            "},
+            "shifted",
+        );
+        assert!(poly.is_trivial(), "{poly:?}");
+        assert_eq!(
+            crate::ccl::chl_print::chl_type(&poly.body),
+            "Int => List(Int)"
+        );
+    }
+
+    #[test]
+    fn a_boxed_result_uses_its_closed_element_bound() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def scaled(k: Int):
+                    xs: Array(2, Int) = [1, 2]
+                    box([v * k for v in xs])
+            "},
+            "scaled",
+        );
+        let result = poly.body.codomain().expect("a function result");
+        assert!(matches!(result.former(),
+            Type::Fun { fun_kind: crate::ccl::ty::FunKind::Data(Some(_)), codomain, .. }
+            if **codomain == Type::Base(crate::ccl::BaseType::Int)));
+        assert!(
+            poly.params.is_empty(),
+            "the element type is fully determined"
+        );
+        assert!(
+            poly.subtypes.is_empty(),
+            "the remaining bounds are already proved"
+        );
+    }
+
+    #[test]
+    fn counting_iterable_elements_discards_the_unused_element_comparison() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def count(items):
+                    sum([1 for item in items])
+            "},
+            "count",
+        );
+        assert!(
+            poly.subtypes.iter().all(|premise| {
+                premise.lower.applied_parameter().is_none()
+                    || premise.upper.applied_parameter().is_none()
+            }),
+            "{poly:?}"
+        );
+    }
+
+    #[test]
+    fn a_collection_contract_shares_equivalent_witness_projections() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def total(xs):
+                    sum([x for x in xs])
+            "},
+            "total",
+        );
+        let projections = poly
+            .subtypes
+            .iter()
+            .filter(|relation| {
+                relation.defines_family
+                    && relation
+                        .context
+                        .as_deref()
+                        .is_some_and(|scope| scope.upper.top_elimination_term().is_some())
+            })
+            .count();
+        assert!(
+            projections <= 1,
+            "{projections} definitions project the same collection"
+        );
+    }
+
+    #[test]
+    fn a_call_reuses_the_callees_result_outside_its_parameter_scope() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def outer(x):
+                    def inner(U, y: U) => U:
+                        y
+                    inner(x)
+            "},
+            "outer",
+        );
+        let Type::Fun {
+            domain, codomain, ..
+        } = &poly.body
+        else {
+            panic!("expected a function type");
+        };
+        let [param] = poly.params.as_slice() else {
+            panic!("expected one type shared by the input and result");
+        };
+        assert_eq!(domain, codomain);
+        assert_eq!(domain.as_ref(), &Type::Param(Rc::clone(&param.param)));
+        assert!(poly.subtypes.is_empty());
+        assert!(poly.function_kinds.is_empty());
+    }
+
+    #[rstest]
+    #[case::written_collection("g: _ |=> Int")]
+    #[case::inferred_collection("g")]
+    fn a_module_check_discards_the_private_kind_demands_of_sum(#[case] parameters: &str) {
+        let poly = infer_definition_scheme(
+            &indoc::formatdoc! {"
+                pub def total({parameters}) => Int:
+                    sum(g)
+            "},
+            "total",
+        );
+        let Type::Fun { domain, .. } = &poly.body else {
+            panic!("expected a function");
+        };
+        assert!(matches!(domain.as_ref(),
+            Type::Fun { domain, fun_kind: crate::ccl::ty::FunKind::Var(k), .. }
+                if k.is_hole() && **domain == Type::Hole));
+        assert!(poly.params.is_empty());
+        assert!(poly.subtypes.is_empty());
+        assert!(poly.function_kinds.is_empty());
+    }
+
+    #[rstest]
+    #[case::direct("sum(xs)")]
+    #[case::through_a_comprehension("sum([x for x in xs])")]
+    fn a_module_check_discards_the_private_key_of_a_bounded_collection_sum(#[case] body: &str) {
+        let poly = infer_definition_scheme(
+            &indoc::formatdoc! {"
+                pub def total(T <: _ |=> Int, xs: T):
+                    {body}
+            "},
+            "total",
+        );
+        let [collection] = poly.params.as_slice() else {
+            panic!("only the written collection parameter should remain");
+        };
+        let crate::ccl::ty::TypeKind::SubtypesOf(bound) = &collection.kind else {
+            panic!("the collection parameter must keep its bound");
+        };
+        assert!(matches!(bound.as_ref(),
+            Type::Fun { domain, codomain, fun_kind: crate::ccl::ty::FunKind::Var(kind), .. }
+                if kind.is_hole()
+                    && **domain == Type::Hole
+                    && **codomain == Type::Base(crate::ccl::BaseType::Int)
+        ));
+        assert!(poly.requires.is_empty());
+        assert!(poly.subtypes.is_empty());
+        assert!(poly.function_kinds.bounds.is_empty());
+    }
+
+    #[test]
+    fn counting_a_declared_sum_projects_the_inputs_own_witness() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def count(values: List(_)):
+                    sum([1 for _ in values])
+            "},
+            "count",
+        );
+        assert!(poly.requires.is_empty(), "{poly:?}");
+        assert!(poly.subtypes.len() <= 4, "{poly:?}");
+        assert!(poly.function_kinds.parameters.len() <= 2, "{poly:?}");
+    }
+
+    #[rstest]
+    #[case::structural(indoc::indoc! {"
+        pub def copy(T <: _ |=> Int, xs: T):
+            [x for x in xs]
+    "})]
+    #[case::named_iterable(indoc::indoc! {"
+        pub def copy(C, xs: C) requires i: Iterable(C), i::Elements <: _ |=> Int:
+            [x for x in xs]
+    "})]
+    fn a_returned_comprehension_uses_its_input_keys_directly(#[case] source: &str) {
+        use crate::ccl::TypedExprNode;
+        use crate::ccl::subst::open_at_binder;
+
+        let poly = infer_definition_scheme(source, "copy");
+        // The scheme may still define a private view by projecting its collection.
+        // The returned collection itself uses the input's keys directly.
+        assert!(
+            poly.subtypes
+                .iter()
+                .filter(|p| p.defined_parameter().is_some())
+                .all(|p| p
+                    .context
+                    .as_ref()
+                    .is_some_and(|context| { context.upper.top_elimination_term().is_some() }))
+        );
+        let Type::Fun {
+            binder,
+            domain,
+            codomain,
+            ..
+        } = &poly.body
+        else {
+            panic!("expected a compute function");
+        };
+        let argument = binder;
+        let result = open_at_binder(argument, domain, codomain, crate::ccl::Ids::Fresh);
+        let Type::Fun {
+            binder,
+            domain,
+            codomain,
+            fun_kind: crate::ccl::ty::FunKind::Data(None),
+            ..
+        } = result.former()
+        else {
+            panic!("expected a plain collection result");
+        };
+        assert!(domain.holds_type(&|ty| {
+            matches!(ty, Type::CollectionProjection(p) if p.part == crate::ccl::ty::CollectionPart::Keys)
+        }));
+        let element = open_at_binder(binder, domain, codomain, crate::ccl::Ids::Fresh);
+        let Type::FamilyApp(element) = element.former() else {
+            panic!("expected a dependent element type");
+        };
+        assert!(matches!(&element.args.first().unwrap().term.node,
+            TypedExprNode::Var(name) if argument.binds(name)));
+        assert!(matches!(&element.args.last().unwrap().term.node,
+            TypedExprNode::Var(name) if binder.binds(name)));
+    }
+
+    #[test]
+    fn a_module_check_discards_the_private_constraints_of_structural_iteration() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def total(g: _ |=> Int) => Int:
+                    sum([x for x in g])
+            "},
+            "total",
+        );
+        let Type::Fun { domain, .. } = &poly.body else {
+            panic!("expected a function");
+        };
+        assert!(matches!(domain.as_ref(),
+            Type::Fun { domain, fun_kind: crate::ccl::ty::FunKind::Var(k), .. }
+                if k.is_hole() && **domain == Type::Hole));
+        assert!(poly.params.is_empty());
+        assert!(poly.subtypes.is_empty());
+        assert!(poly.function_kinds.is_empty());
+    }
+
+    #[test]
+    fn a_module_check_keeps_the_field_requirement_of_a_record_projection() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def select(r):
+                    r.name
+            "},
+            "select",
+        );
+        assert!(poly.subtypes.iter().any(|premise| {
+            matches!(premise.upper.former(), Type::Record(fields)
+                if fields.iter().any(|(field, _)| field.name() == "name"))
+        }));
+        assert_eq!(poly.subtypes.len(), 1);
+        assert!(poly.function_kinds.bounds.is_empty());
+    }
+
+    #[test]
+    fn a_module_check_discards_capability_flows_of_nested_record_projections() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def select(r):
+                    r.outer.name
+            "},
+            "select",
+        );
+        assert!(poly.capability_scheme.is_empty());
+        for field in ["outer", "name"] {
+            assert!(poly.subtypes.iter().any(|premise| {
+                matches!(premise.upper.former(), Type::Record(fields)
+                    if fields.iter().any(|(name, _)| name.name() == field))
+            }));
+        }
+    }
+
+    #[test]
+    fn a_module_check_discards_empty_capability_flows_in_a_comprehension() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def total(f: (Int => Int), xs: _ |=> Int) => Int:
+                    sum([f(x) for x in xs])
+            "},
+            "total",
+        );
+        assert!(
+            poly.capability_scheme.is_empty(),
+            "total retains {} capability premises",
+            poly.capability_scheme.premises.len()
+        );
+    }
+
+    #[test]
+    fn a_module_check_retains_ordering_for_an_effect_polymorphic_comprehension() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def total(f: (Int => Int causes _), xs: _ |=> Int) => Int:
+                    sum([f(x) for x in xs])
+            "},
+            "total",
+        );
+        assert_eq!(poly.capability_scheme.orderings.len(), 1);
+    }
+
+    #[test]
+    fn a_nested_callback_contract_retains_each_loops_condition() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def nested(f, xss):
+                    for xs in xss:
+                        for x in xs:
+                            f(x)
+                    0
+            "},
+            "nested",
+        );
+        let [first, second] = poly.capability_scheme.orderings.as_slice() else {
+            panic!("expected two ordering proofs in {poly:?}");
+        };
+        assert_ne!(first.ordering().unwrap().id, second.ordering().unwrap().id);
+        for order in [first, second].map(|r| r.ordering().unwrap()) {
+            let Type::Family { binders, body } = &order.positions else {
+                panic!("the ordering proof must quantify over the iteration source");
+            };
+            let [(Some(_), collection)] = binders.as_slice() else {
+                panic!("the ordering proof binds one collection");
+            };
+            let Type::CollectionProjection(keys) = body.as_ref() else {
+                panic!("the ordering proof must read the collection's domain");
+            };
+            assert_eq!(keys.part, crate::ccl::ty::CollectionPart::Keys);
+            assert_eq!(&keys.term.ty, collection);
+            assert!(matches!(&keys.term.node, TypedExprNode::Var(name)
+                if name.pi_bound_index() == Some(0) && name.pi_bound_component().is_none()));
+            assert!(order.iter.is_none());
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::list("List(Int)")]
+    #[case::map("Map(Int, Int)")]
+    fn a_projected_key_with_a_known_order_needs_no_ordering_premise(#[case] storage: &str) {
+        let source = format!(
+            indoc::indoc! {"
+                type Bag = {storage}
+                pub def transform(f: (Int => Int causes _), source: Bag):
+                    [f(x) for x in source.extract()]
+            "},
+            storage = storage,
+        );
+        let poly = infer_definition_scheme(&source, "transform");
+        assert!(poly.capability_scheme.orderings.is_empty(), "{poly:?}");
+        let Type::Fun { capabilities, .. } = &poly.body else {
+            panic!("expected the enclosing function");
+        };
+        assert!(
+            capabilities
+                .stated_set()
+                .is_some_and(|set| set.params.iter().any(|p| p.of_causes))
+        );
+    }
+
+    #[test]
+    fn a_plain_result_uses_the_actual_witness_of_a_boxed_source() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                type Bag = List(Int)
+                pub def transform(bag: Bag):
+                    [x + 1 for x in bag.extract()]
+            "},
+            "transform",
+        );
+        let result = poly.body.codomain().expect("a function result");
+        let Type::Fun {
+            fun_kind: crate::ccl::ty::FunKind::Data(None),
+            domain,
+            ..
+        } = result.former()
+        else {
+            panic!("expected the plain collection result: {result}");
+        };
+        assert!(
+            matches!(domain.former(), Type::CollectionProjection(p) if p.witness_position() == Some(0)),
+            "expected the source's witness as the result domain: {domain}"
+        );
+        assert!(poly.params.is_empty(), "{poly:?}");
+        assert!(poly.subtypes.is_empty(), "{poly:?}");
+    }
+
+    #[test]
+    fn a_plain_result_preserves_witnesses_through_nested_boxed_sources() {
+        use crate::ccl::{
+            BaseType,
+            ty::{FunKind, TypeLet},
+        };
+
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                type Bag = List(Int)
+                pub def transform(k: Int):
+                    xs: Array(2, Int) = [1, 2]
+                    first = Bag::new(box([v * k for v in xs]))
+                    second = Bag::new(box([x + 1 + sum(first.extract()) for x in first.extract()]))
+                    [x + 1 for x in second.extract()]
+            "},
+            "transform",
+        );
+        let result = poly.body.codomain().expect("a function result");
+        let (definitions, collection) = TypeLet::peel(&result);
+        let Type::Fun {
+            fun_kind: FunKind::Data(None),
+            domain,
+            codomain,
+            ..
+        } = collection
+        else {
+            panic!("expected a plain collection result: {result}");
+        };
+        let (key_definitions, key) = TypeLet::peel(domain);
+        let Type::CollectionProjection(key) = key else {
+            panic!("expected the source's projected witness: {domain}");
+        };
+        assert_eq!(key.witness_position(), Some(0));
+        let TypedExprNode::Var(source) = &key.term.node else {
+            panic!("expected the witness of the last bound collection");
+        };
+        assert!(
+            definitions
+                .into_iter()
+                .chain(key_definitions)
+                .any(|definition| &definition.name == source)
+        );
+        assert_eq!(codomain.former(), &Type::Base(BaseType::Int));
+        assert!(
+            poly.requires
+                .iter()
+                .all(|proof| proof.binders.is_empty() && proof.assoc.is_empty()),
+            "the concrete operators need no collection-local bounds: {poly:?}"
+        );
+        assert!(
+            poly.params.len() <= 1,
+            "only the array initializer still needs a type parameter: {poly:?}"
+        );
+        assert!(poly.capability_scheme.is_empty(), "{poly:?}");
+    }
+
+    #[test]
+    fn a_module_check_exposes_a_returned_comprehensions_collection_type() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def scale(k: Int):
+                    [v * k for v in [1, 2]]
+            "},
+            "scale",
+        );
+        let result = poly.body.codomain().expect("the type of scale's result");
+        assert!(matches!(
+            result.fun_kind(),
+            Some(crate::ccl::ty::FunKind::Data(None))
+        ));
+        assert_eq!(result.domain(), Some(Type::index_range(2)));
+    }
+
+    #[test]
+    fn a_module_check_uses_the_family_bound_of_a_group_at_one_key() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def total(K, V: K => Type, g: FullMap(K, V), key: K) => Int requires forall (k: K) V(k) <: _ |=> Int:
+                    sum([x for x in g[key]!])
+            "},
+            "total",
+        );
+        assert!(poly.subtypes.is_empty());
+        assert!(poly.function_kinds.bounds.is_empty());
+    }
+
+    #[test]
+    fn a_module_check_uses_the_family_bound_in_nested_comprehensions() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) V(k) <: _ |=> Int:
+                    sum([sum([x for x in grp]) for grp in g])
+            "},
+            "total",
+        );
+        assert!(poly.subtypes.is_empty());
+        assert!(poly.function_kinds.bounds.is_empty());
+    }
+
+    #[test]
+    fn a_module_check_keeps_the_result_family_of_a_known_helper() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def lookup(K, V: K => Type, xs: FullMap(K, V), key: K):
+                    def read(h: FullMap(K, V), k: K):
+                        h[k]!
+                    read(xs, key)
+            "},
+            "lookup",
+        );
+        let Type::Fun {
+            binder, codomain, ..
+        } = &poly.body
+        else {
+            panic!("expected a function");
+        };
+        let key = binder
+            .names()
+            .last()
+            .expect("the key is the last parameter");
+        let result = crate::ccl::subst::open_codomain_in(
+            &mut crate::ccl::infer::solver::Solver::new(),
+            &poly.body,
+            codomain,
+        );
+        let Type::FamilyApp(result) = result else {
+            panic!("expected the declared family at the key");
+        };
+        assert_eq!(result.param.id, poly.params[1].param.id);
+        assert!(matches!(result.args.as_slice(), [argument]
+            if matches!(&argument.term.node, TypedExprNode::Var(name) if name == key)));
+        assert!(poly.subtypes.is_empty());
+        assert!(poly.function_kinds.bounds.is_empty());
+        assert!(poly.capability_scheme.is_empty());
+    }
+
+    #[test]
+    fn a_codomain_requirement_keeps_the_collection_and_its_key() {
+        let source = indoc::indoc! {"
+            pub def total(C, groups: C) => Int requires r: Iterable(C), forall (G: Codomain(r::Elements)) (s: Iterable(G), s::Elements <: _ |=> Int):
+                sum([sum([x for x in grp]) for grp in groups])
+        "};
+        let poly = infer_definition_scheme(source, "total");
+        assert_eq!(
+            poly.requires.len(),
+            2,
+            "one Iterable requirement per collection"
+        );
+        assert!(poly.subtypes.is_empty());
+        assert!(!poly.has_native_premises());
+        let (requirement, app, collection, key) = poly
+            .requires
+            .iter()
+            .find_map(|row| {
+                let [Type::FamilyApp(app)] = row.args.as_slice() else {
+                    return None;
+                };
+                let (collection, key) = app.lookup_arguments()?;
+                (row.binders.len() == 2).then_some((row, app, collection, key))
+            })
+            .expect("the requirement quantifies over the collection and its key");
+        let [(c, source), (k, keys)] = requirement.binders.as_slice() else {
+            unreachable!("the lookup quantifies over two terms");
+        };
+        assert_eq!(&collection.ty, source);
+        assert_eq!(&key.ty, keys);
+        assert!(matches!(&collection.node, TypedExprNode::Var(name) if name == c));
+        assert!(matches!(&key.node, TypedExprNode::Var(name) if name == k));
+        assert!(matches!(keys, Type::CollectionProjection(p)
+            if p.part == crate::ccl::ty::CollectionPart::Keys && p.term.ty == *source
+                && matches!(&p.term.node, TypedExprNode::Var(name) if name == c)));
+        assert!(poly.params.iter().all(|p| p.param.id != app.param.id));
+    }
+
+    #[test]
+    fn an_uncalled_definition_keeps_the_maps_key_type_in_its_result_scheme() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {r#"
+                pub type Index(K):
+                    index(FullMap(K, Int))
+                pub def repack(K, entries: FullMap(K, Int)):
+                    Index::index(entries)
+            "#},
+            "repack",
+        );
+        let [key] = poly.params.as_slice() else {
+            panic!("expected only the key parameter");
+        };
+        let key = Type::Param(Rc::clone(&key.param));
+        let Type::Fun {
+            domain, codomain, ..
+        } = &poly.body
+        else {
+            panic!("expected a function");
+        };
+        assert_eq!(domain.domain().as_ref(), Some(&key));
+        let Type::Nominal(index, args) = codomain.former() else {
+            panic!(
+                "expected the nominal result Index, got {codomain:?} with {} subtype premises",
+                poly.subtypes.len()
+            );
+        };
+        assert_eq!(index.spelled(), "main::Index");
+        assert_eq!(args.as_slice(), std::slice::from_ref(&key));
+        assert!(poly.subtypes.is_empty());
+    }
+
+    #[test]
+    fn a_collection_lookup_does_not_leave_a_capability_premise() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub def total(xs):
+                    sum([x for x in xs])
+            "},
+            "total",
+        );
+        let Type::Fun { capabilities, .. } = &poly.body else {
+            panic!("expected a function");
+        };
+        assert!(
+            capabilities.stated_set().is_some_and(|s| s.is_empty()),
+            "{poly:?}"
+        );
+        assert!(poly.capability_scheme.is_empty());
+    }
+
+    #[test]
+    fn an_inferred_trait_requirement_uses_the_functions_operand_type() {
+        let poly = infer_definition_scheme(
+            indoc::indoc! {"
+                pub type Token = Int
+                pub trait Act(T):
+                    Does <: Effect
+                    def act(t: T) => Int causes Does
+                instance Act(Token):
+                    def act(t):
+                        1
+                pub def call(x):
+                    summon(Act(_))::act(x)
+            "},
+            "call",
+        );
+        let [requirement] = poly.requires.as_slice() else {
+            panic!("expected one trait requirement");
+        };
+        let Type::Fun {
+            domain,
+            capabilities,
+            ..
+        } = &poly.body
+        else {
+            panic!("expected a function");
+        };
+        assert_eq!(
+            requirement.args.as_slice(),
+            std::slice::from_ref(domain.as_ref())
+        );
+        assert!(poly.subtypes.is_empty());
+        assert!(poly.function_kinds.is_empty());
+        let [(_, effect)] = requirement.effect_assoc.as_slice() else {
+            panic!("expected the trait member's effect");
+        };
+        assert!(capabilities.stated_set().unwrap().params.contains(effect));
+    }
+
+    #[test]
+    fn an_uncalled_definition_keeps_independent_callback_effects_in_its_scheme() {
+        use std::collections::BTreeSet;
+
+        let poly = infer_definition_scheme(
+            indoc::indoc! {r#"
+                pub def both(f: (Int => Int causes _), g: (Int => Int causes _), x: Int):
+                    g(f(x))
+            "#},
+            "both",
+        );
+        let Type::Fun { domain, .. } = &poly.body else {
+            panic!("expected a function");
+        };
+        let Type::Tuple(arguments) = domain.as_ref() else {
+            panic!("expected the two callbacks and an integer");
+        };
+        let [f, g, _] = arguments.as_slice() else {
+            panic!("expected the two callbacks and an integer");
+        };
+        let effects = |ty: &Type| {
+            let Type::Fun { capabilities, .. } = ty else {
+                panic!("expected a function with a capability clause");
+            };
+            let clause = capabilities
+                .stated_set()
+                .unwrap_or_else(|| panic!("expected a capability clause, got {capabilities:?}"));
+            assert!(clause.causes.is_empty());
+            clause
+                .params
+                .iter()
+                .filter(|p| p.of_causes)
+                .map(|p| p.param.id)
+                .collect::<BTreeSet<_>>()
+        };
+        let f_effects = effects(f);
+        let g_effects = effects(g);
+        assert_eq!(f_effects.len(), 1);
+        assert_eq!(g_effects.len(), 1);
+        assert!(f_effects.is_disjoint(&g_effects));
+        assert_eq!(effects(&poly.body), &f_effects | &g_effects);
+    }
+
+    #[test]
+    fn an_alias_keeps_the_checked_contract_of_its_definition() {
+        let (program, checked, mut contracts) = infer_module_contracts(indoc::indoc! {"
+            pub def apply_twice(f, value, call: Bool):
+                f(f(value)) if call else 0
+            pub alias = apply_twice
+        "});
+        assert!(
+            checked.errors.is_empty(),
+            "{}",
+            render_errors(&checked.errors, program.sources())
+        );
+        let (Some(Contract::Scheme(definition)), Some(Contract::Scheme(alias))) =
+            (contracts.remove("apply_twice"), contracts.remove("alias"))
+        else {
+            panic!("expected the definition and its alias to have public contracts");
+        };
+        assert!(
+            definition.poly == alias.poly,
+            "the alias has {} type parameters and {} subtype premises, the definition has {} and {}",
+            alias.poly.params.len(),
+            alias.poly.subtypes.len(),
+            definition.poly.params.len(),
+            definition.poly.subtypes.len(),
+        );
+    }
+
+    #[test]
+    fn a_failed_module_retains_only_established_export_contracts() {
+        let (program, checked, contracts) = infer_module_contracts(indoc::indoc! {r#"
+            pub def healthy(x: Int) => Int:
+                x
+            pub def generic(x):
+                x
+            pub known: Int = 1
+            pub bad = [1, "a"]
+            pub def broken(x):
+                (x + 1, x + "s")
+            pub def declared(x: Int) => String:
+                x
+            pub def indirect(x):
+                broken(x)
+            pub alias = indirect
+            pub def partial(x: Int, y):
+                bad
+            pub def dependent(x: Int) => String:
+                ignored = indirect
+                "s"
+        "#});
         assert_eq!(
             checked.errors.len(),
             3,
@@ -4103,7 +5432,17 @@ mod tests {
         }));
         assert_eq!(contracts.len(), 5, "{contracts:?}");
         assert_eq!(contracts["dependent"].written(&[]), "Int => String");
-        assert_eq!(contracts["generic"].written(&[]), "forall (A) A => A");
+        let Contract::Scheme(generic) = &contracts["generic"] else {
+            panic!("the identity function has a polymorphic contract");
+        };
+        let [parameter] = generic.poly.params.as_slice() else {
+            panic!("the identity function has one type parameter");
+        };
+        let name = &parameter.param.spelling;
+        assert_eq!(
+            contracts["generic"].written(&[]),
+            format!("forall ({name}) {name} => {name}")
+        );
         assert_eq!(contracts["healthy"].written(&[]), "Int => Int");
         assert_eq!(contracts["known"].written(&[]), "Int");
         assert_eq!(contracts["declared"].written(&[]), "Int => String");

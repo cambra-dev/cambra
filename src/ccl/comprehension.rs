@@ -21,12 +21,10 @@
 //!
 //! # What the phase mints
 //!
-//! Every lambda is produced with `param.ty = Type::Hole`; inference converts
-//! the placeholder to a registered inference variable. The binders this phase
-//! introduces are minted [`Name::iter_record`]: the encoding's outer index
-//! position, and the binder of each generator source's annotation. Each is a
-//! [`Name::Synthetic`], because α-uniquification has already run and a raw
-//! spelling would shadow its twin in a nested comprehension. Every generator binder
+//! Lowering gives the generated key parameter the shared domain of the collection
+//! annotation, when one is present. Inference normalizes that domain when it binds the
+//! parameter. The generated key is a fresh [`Name::iter_record`] for each loop, so nested
+//! loops retain distinct key names after α-uniquification. Every generator binder
 //! is the one lowering put on the generator, so the element and the guards already
 //! reference it and nothing is renamed.
 //!
@@ -181,10 +179,18 @@ fn index_loop(e: &mut Expr) {
     };
     let _g = provenance::enter(id, "comprehension.loop_position", Nature::Machinery);
     let position = Name::iter_record();
+    let domain = match &annotation {
+        Some(Type::Fun {
+            fun_kind: FunKind::Data(None),
+            domain,
+            ..
+        }) if matches!(domain.as_ref(), Type::SharedHole(_)) => domain.as_ref().clone(),
+        _ => Type::Hole,
+    };
     let read = Expr::apply(Expr::var(position.clone()), source);
     let step = Expr::apply(read, body);
     let TypedExprNode::Lambda { params, body } =
-        Expr::lambda(position, Occurrence::mint(), Type::Hole, step).node
+        Expr::lambda(position, Occurrence::mint(), domain, step).node
     else {
         unreachable!("Expr::lambda builds a Lambda")
     };
@@ -274,23 +280,13 @@ fn encode(
     // the predicate-side refinements against the body-side ones.
     let pred_source = pred_op.as_ref().map(|_| source.duplicate());
 
-    // An **unfiltered** comprehension iterates exactly the domain of the collection its
-    // generator walks, and nothing in the encoded shape says so: the `▷` records only
-    // `__iter_record <: dom(source)`, the direction an argument flows. One `SharedHole` states
-    // the equality, on the two positions the claim is about: the comprehension's own
-    // `data_fun` domain and the walked collection's. The variable it normalizes to names one
-    // domain, so every edge relating it to a domain is an equation
-    // (`src/ccl/design/type-inference.md`, "A shared hole naming a domain states an
-    // equation"). A filtered comprehension's domain is `{D | pred}`, a strict subset of its
-    // source's, so it keeps its `Hole`.
-    //
-    // The position shared is the source read, `unbox(source)`, not the source: a sum's own
-    // domain is its binder, and the read's is the witness the value carries, so a name the
-    // source's annotation carries is not the read's.
-    let iter_dom = pred_op.is_none().then(|| holes.fresh());
-    // The source is read through `unbox`, whose result is plain data, so the result is.
-    let result_kind = FunKind::Data(None);
-    let unbox = |source: Expr| Expr::apply(source, Expr::builtin(crate::ccl::Builtin::Unbox));
+    // The lambda and each read walk the same opened source. A filter restricts this
+    // domain with its predicate, and retains the surviving keys.
+    let iter_dom = holes.fresh();
+    let unbox = |source: Expr| {
+        Expr::apply(source, Expr::builtin(crate::ccl::Builtin::Unbox))
+            .with_user_annotation(Type::loop_source(iter_dom.clone()))
+    };
     let body_expr = {
         // The generator's plumbing is its source's: the index read, the application of the
         // source, and the per-element lambda.
@@ -309,21 +305,7 @@ fn encode(
              unannotated, found {}",
             crate::ccl::symbolic::symbolic(&source)
         );
-        let read = unbox(source);
-        // Named, so a source whose element reads its key (a group-by's group) keeps that
-        // dependence under a binder: the annotation's codomain is minted where the key is in
-        // scope.
-        let read = match &iter_dom {
-            Some(shared) => read.with_user_annotation(Type::Fun {
-                binder: crate::ccl::FunBinder::Whole(Name::fresh("__src_k")),
-                fun_kind: FunKind::Data(None),
-                domain: Box::new(shared.clone()),
-                codomain: Box::new(Type::Hole),
-                capabilities: crate::ccl::capabilities::Capabilities::none(),
-            }),
-            None => read,
-        };
-        let indexed_source = Expr::apply(position, read);
+        let indexed_source = Expr::apply(position, unbox(source));
         // The lambda is the generator's binder, moved: it keeps the generator's occurrence.
         let occurrence = Occurrence::preserve(binding.occurrence.id());
         Expr::apply(
@@ -331,6 +313,8 @@ fn encode(
             per_element_lambda(&binding, occurrence, element),
         )
     };
+    let values = Expr::lambda(outer_var, Occurrence::mint(), iter_dom.clone(), body_expr)
+        .with_user_annotation(Type::data_fun(iter_dom.clone(), Type::Hole));
     let core = match (pred_op, pred_source) {
         (Some(pred_op), Some(pred_source)) => {
             // The refinement's element is the reserved `REFINEMENT_BINDER`, the position the
@@ -347,40 +331,10 @@ fn encode(
                 Expr::apply(Expr::var(Name::elem()), unbox(pred_source)),
                 pred_lambda,
             );
-            // A refined parameter is `cast(refined_data_fun, λ outer_var → body_expr)`, a
-            // type-level assertion of the predicate-refined domain. The refinement is carried
-            // by the cast's target type; the Cast arm in `infer::emit` constructs the refined
-            // result from it.
-            //
-            // The lambda under the cast is the same collection the cast re-views, so it
-            // carries the `Data` stamp the unfiltered branch puts on its lambda. The cast
-            // target's `Data` alone is not enough: a cast re-views its value at the target's
-            // kind, so a `Compute` lambda underneath is a second, contradictory answer to what
-            // this function is, one that survives into elimination, where the point-free form
-            // of the collection inherits the lambda's kind and reads as a compute function.
-            let unrefined_lambda =
-                Expr::lambda(outer_var, Occurrence::mint(), Type::Hole, body_expr)
-                    .with_user_annotation(Type::Fun {
-                        binder: crate::ccl::FunBinder::None,
-                        fun_kind: result_kind.clone(),
-                        domain: Box::new(Type::Hole),
-                        codomain: Box::new(Type::Hole),
-                        capabilities: crate::ccl::capabilities::Capabilities::none(),
-                    });
-            let target_ty = refined_data_fun(Type::Hole, pred_expr, Type::Hole, result_kind);
-            make_cast(unrefined_lambda, target_ty)
+            let target_ty = refined_data_fun(iter_dom, pred_expr, Type::Hole, FunKind::Data(None));
+            make_cast(values, target_ty)
         }
-        // A comprehension is a data collection, a map over its source's domain: the
-        // `data_fun(_, _)` annotation is a concrete-kind stamp (`emit_node`), the unfiltered
-        // counterpart of the filtered branch's `refined_data_fun` cast target.
-        _ => Expr::lambda(outer_var, Occurrence::mint(), Type::Hole, body_expr)
-            .with_user_annotation(Type::Fun {
-                binder: crate::ccl::FunBinder::None,
-                fun_kind: result_kind,
-                domain: Box::new(iter_dom.unwrap_or(Type::Hole)),
-                codomain: Box::new(Type::Hole),
-                capabilities: crate::ccl::capabilities::Capabilities::none(),
-            }),
+        _ => values,
     };
     match comprehension_id {
         Some(id) => at_id(core, id),
@@ -586,7 +540,7 @@ mod tests {
     #[case(
         "[x for x in [10, 20]]",
         indoc::indoc! {r#"
-            λ __iter_record → let __anf = [10, 20]
+            λ __iter_record : _#0 → let __anf = [10, 20]
             in let __anf = __anf ▷ Iterable::elements
             in let __anf = __iter_record ▷ (__anf ▷ unbox)
             in __anf ▷ (λ x → x)"#}
@@ -595,7 +549,7 @@ mod tests {
     #[case(
         "[42 for x in [10, 20]]",
         indoc::indoc! {r#"
-            λ __iter_record → let __anf = [10, 20]
+            λ __iter_record : _#0 → let __anf = [10, 20]
             in let __anf = __anf ▷ Iterable::elements
             in let __anf = __iter_record ▷ (__anf ▷ unbox)
             in __anf ▷ (λ x → 42)"#}
@@ -604,7 +558,7 @@ mod tests {
     #[case(
         "[x + 2 for x in [10, 20]]",
         indoc::indoc! {r#"
-            λ __iter_record → let __anf = [10, 20]
+            λ __iter_record : _#0 → let __anf = [10, 20]
             in let __anf = __anf ▷ Iterable::elements
             in let __anf = __iter_record ▷ (__anf ▷ unbox)
             in __anf ▷ (λ x → x + 2)"#}
@@ -616,7 +570,7 @@ mod tests {
             [x + y for x in [10, 20]]"#},
         indoc::indoc! {r#"
             let y = 5
-            in λ __iter_record → let __anf = [10, 20]
+            in λ __iter_record : _#0 → let __anf = [10, 20]
             in let __anf = __anf ▷ Iterable::elements
             in let __anf = __iter_record ▷ (__anf ▷ unbox)
             in __anf ▷ (λ x → x + y)"#}
@@ -625,7 +579,7 @@ mod tests {
     #[case(
         "[y for y in [x for x in [10, 20]]]",
         indoc::indoc! {r#"
-            λ __iter_record → let __anf = (λ __iter_record → let __anf = [10, 20]
+            λ __iter_record : _#1 → let __anf = (λ __iter_record : _#0 → let __anf = [10, 20]
             in let __anf = __anf ▷ Iterable::elements
             in let __anf = __iter_record ▷ (__anf ▷ unbox)
             in __anf ▷ (λ x → x)) ▷ Iterable::elements
@@ -637,7 +591,7 @@ mod tests {
     // of the source having to stay equal.
     #[case(
         "[x for x in [10, 20] if x > 10]",
-        "cast(({_ | __elem ▷ ([10, 20] ▷ Iterable::elements ▷ unbox) ▷ (λ x → x > 10)} ⤇ _), λ __iter_record → __iter_record ▷ ([10, 20] ▷ Iterable::elements ▷ unbox) ▷ (λ x → x))"
+        "cast(({_#0 | __elem ▷ ([10, 20] ▷ Iterable::elements ▷ unbox) ▷ (λ x → x > 10)} ⤇ _), λ __iter_record : _#0 → __iter_record ▷ ([10, 20] ▷ Iterable::elements ▷ unbox) ▷ (λ x → x))"
     )]
     // Two generators and an equality filter: the comprehension over `x` of the comprehensions
     // over `y`, flattened by `uncurry` into pairs of positions. The filter is the same nest over
@@ -646,24 +600,24 @@ mod tests {
     #[case(
         "[x + y for x in [1, 2] for y in [3, 4] if x == y]",
         indoc::indoc! {r#"
-            cast(({_ | __elem ▷ ((λ __iter_record → __iter_record ▷ ([1, 2] ▷ Iterable::elements ▷ unbox) ▷ (λ x → λ __iter_record → __iter_record ▷ ([3, 4] ▷ Iterable::elements ▷ unbox) ▷ (λ y → x == y))) ▷ uncurry)} ⤇ _), (λ __iter_record → __iter_record ▷ ([1, 2] ▷ Iterable::elements ▷ unbox) ▷ (λ x → let __anf = [3, 4] ▷ Iterable::elements
-            in λ __iter_record → __iter_record ▷ (__anf ▷ unbox) ▷ (λ y → x + y))) ▷ uncurry)"#}
+            cast(({_ | __elem ▷ ((λ __iter_record : _#3 → __iter_record ▷ ([1, 2] ▷ Iterable::elements ▷ unbox) ▷ (λ x → λ __iter_record : _#2 → __iter_record ▷ ([3, 4] ▷ Iterable::elements ▷ unbox) ▷ (λ y → x == y))) ▷ uncurry)} ⤇ _), (λ __iter_record : _#1 → __iter_record ▷ ([1, 2] ▷ Iterable::elements ▷ unbox) ▷ (λ x → let __anf = [3, 4] ▷ Iterable::elements
+            in λ __iter_record : _#0 → __iter_record ▷ (__anf ▷ unbox) ▷ (λ y → x + y))) ▷ uncurry)"#}
     )]
     // Three generators: three levels flattened by one `uncurry(3)` into the triples of
     // positions, the filter over all three.
     #[case(
         "[x + y + z for x in [1] for y in [2] for z in [3] if x < z]",
         indoc::indoc! {r#"
-            cast(({_ | __elem ▷ ((λ __iter_record → __iter_record ▷ ([1] ▷ Iterable::elements ▷ unbox) ▷ (λ x → λ __iter_record → __iter_record ▷ ([2] ▷ Iterable::elements ▷ unbox) ▷ (λ y → λ __iter_record → __iter_record ▷ ([3] ▷ Iterable::elements ▷ unbox) ▷ (λ z → x < z)))) ▷ uncurry(3))} ⤇ _), (λ __iter_record → __iter_record ▷ ([1] ▷ Iterable::elements ▷ unbox) ▷ (λ x → let __anf = [2] ▷ Iterable::elements
-            in λ __iter_record → __iter_record ▷ (__anf ▷ unbox) ▷ (λ y → let __anf = [3] ▷ Iterable::elements
-            in λ __iter_record → __iter_record ▷ (__anf ▷ unbox) ▷ (λ z → x + y + z)))) ▷ uncurry(3))"#}
+            cast(({_ | __elem ▷ ((λ __iter_record : _#5 → __iter_record ▷ ([1] ▷ Iterable::elements ▷ unbox) ▷ (λ x → λ __iter_record : _#4 → __iter_record ▷ ([2] ▷ Iterable::elements ▷ unbox) ▷ (λ y → λ __iter_record : _#3 → __iter_record ▷ ([3] ▷ Iterable::elements ▷ unbox) ▷ (λ z → x < z)))) ▷ uncurry(3))} ⤇ _), (λ __iter_record : _#2 → __iter_record ▷ ([1] ▷ Iterable::elements ▷ unbox) ▷ (λ x → let __anf = [2] ▷ Iterable::elements
+            in λ __iter_record : _#1 → __iter_record ▷ (__anf ▷ unbox) ▷ (λ y → let __anf = [3] ▷ Iterable::elements
+            in λ __iter_record : _#0 → __iter_record ▷ (__anf ▷ unbox) ▷ (λ z → x + y + z)))) ▷ uncurry(3))"#}
     )]
     // A per-element conditional stays a value `Case` in the per-element lambda,
     // which lambda elimination compiles over the element stream.
     #[case(
         "[x if x > 1 else 0 for x in [1, 2]]",
         indoc::indoc! {r#"
-            λ __iter_record → let __anf = [1, 2]
+            λ __iter_record : _#0 → let __anf = [1, 2]
             in let __anf = __anf ▷ Iterable::elements
             in let __anf = __iter_record ▷ (__anf ▷ unbox)
             in __anf ▷ (λ x → { x > 1 → x; true → 0 })"#}

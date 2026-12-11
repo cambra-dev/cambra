@@ -2621,6 +2621,67 @@ fn an_annotated_parameter_is_fed(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::Int(expected));
 }
 
+#[rstest]
+#[case::argument(indoc! {"
+    def write(out: Feed(_), x):
+        out << x
+    def forward(out: Feed(_), x):
+        write(&out, x)
+    out: Feed(String)
+    forward(&out, 3)
+    sum([1 for x in out])
+"})]
+#[case::arithmetic_result(indoc! {"
+    def write(out: Feed(_), x):
+        out << x
+    def forward(out: Feed(_), x):
+        write(&out, x + 10)
+    out: Feed(String)
+    forward(&out, 3)
+    sum([1 for x in out])
+"})]
+#[case::closed_arithmetic(indoc! {"
+    def write(out: Feed(_)):
+        out << 2 + 3 * 4
+    def forward(out: Feed(_)):
+        write(&out)
+    out: Feed(String)
+    forward(&out)
+    sum([1 for x in out])
+"})]
+#[case::shared_operand(indoc! {"
+    def write(out: Feed(_), x):
+        out << x * x + x
+    def forward(out: Feed(_), x):
+        write(&out, x)
+    out: Feed(String)
+    forward(&out, 3)
+    sum([1 for x in out])
+"})]
+fn a_forwarded_write_checks_the_feed_element_type(#[case] code: &str) {
+    check_compile_error(
+        code,
+        "Type mismatch for this call: expected String, found Int",
+    );
+}
+
+#[test]
+fn a_forwarded_write_keeps_the_result_of_dependent_operators() {
+    check_scalar(
+        indoc! {"
+            def write(out: Feed(_), x):
+                out << x * x + x
+            def forward(out: Feed(_), x):
+                write(&out, x)
+            out: Feed(Int)
+            forward(&out, 2)
+            forward(&out, 3)
+            sum(out)
+        "},
+        Value::Int(18),
+    );
+}
+
 /// A module declares a Feed whose values are forwarded to its borrowed outputs.
 #[test]
 fn a_module_feed_fans_out() {

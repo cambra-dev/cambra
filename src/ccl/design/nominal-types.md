@@ -317,14 +317,14 @@ result.
 
 The receiver's type reaches the obligation as an operand's does, from below, and a nominal type
 bounding the receiver from above reaches it too (`traits::notify_upper`), since only that type is
-below it. The first nominal head selects its row (`TraitObligation::select_method`). A scheme is
-instantiated there (`TraitObligation::instantiate_method`), at the call's level and telescope, as
-the `Var` rule instantiates a use. Each bound it opens is checked, each requirement becomes a
-condition answered by the assumptions in scope at the call, and its type flows into the
-placeholder's variable. A function of a block is left to emission, which emits it and instantiates
-it as the rule that selected it ends (`instantiate_selected_methods`, from `emit_node`), and before
-a definition is generalized. A rule that fails drops the calls it selected, which report nothing,
-as a failed statement's waiting calls do.
+below it. The first nominal head selects its row (`TraitObligation::select_method`).
+Emission instantiates the selected scheme when the rule that selected it finishes, before a
+definition generalizes. It first emits a pending group member. The method uses the level,
+telescope, assumptions and instantiation site of the original call. The same rule as a direct
+function use checks the bounds and requirements and links their associated effects. The
+instance flows into the pending function variable. Specialization reads the selected instance's
+domain, including constraints supplied by the receiver and other arguments. A rule that fails
+drops the calls it selected, as a failed statement drops its waiting calls.
 
 A type with no row, a type that is not nominal and a type parameter fail the obligation where they
 arrive, with the error the call would raise where it stands. A row's error is raised as the row is
@@ -339,7 +339,7 @@ A waiting call resolves within the definition whose scheme carries it (`docs/chl
 "Associated functions and methods"). Each `let`'s right-hand side, `:=` initializer and expression
 statement collects the calls it defers (`Typing::open_method_calls`). At a `let`'s end
 (`Typing::close_method_calls`), a generalized definition refuses each call still waiting that its
-scheme carries (`display::scheme_obligations`), asking for an annotation on the receiver. A
+scheme carries (`generalize::scheme_obligations`), asking for an annotation on the receiver. A
 variable the scheme quantifies watches such a call's obligation, so each use would copy it and
 select its own method, making the definition polymorphic over every type declaring the method,
 which a trait states instead. So does a call whose receiver reaches, through variable bounds, no
@@ -348,8 +348,9 @@ uses settle it, though no type of the scheme names it, as an element of `i::Elem
 `forall (k: K) (i: Iterable(V(k)))`, whose holes stand in the member family's bound. Any other call
 the scheme does not carry waits with the enclosing definition's calls, at that definition's level
 and telescope, and its function's variable gets a variable of that level below it
-(`TraitObligation::pass_method_call`). The selected method's type
-flows into that variable, which no use of the definition copies, so it reaches every use's copy. A
+(`TraitObligation::pass_method_call`). A term held by that scheme retains the enclosing call while
+it waits. A term with a selected call names the selected function at the type checked at the call.
+The selected method's type flows into the enclosing variable shared by the definition's uses. A
 monomorphic definition's waiting calls wait with the enclosing one's, a failed statement's report
 nothing, and the program's own are refused once emission ends.
 
@@ -440,15 +441,15 @@ predicate demands a `some`.
 
 ### The constructor rule
 
-`emit_nominal_ctor` types a constructor `N::c(𝑒)` as `N(𝛼…)`, one fresh variable per type
-parameter, and constrains `𝑒` below the constructor's payload at `𝛼…`. A family parameter's
-argument is the family over fresh binders whose body is a variable minted under them
-(`fresh_nominal_args`), as a function's codomain variable is minted inside its binder, so it may
-read them; an application of the parameter in the payload renames them to its binders, and the
-variable resolves to the family a value's type determines. The payload is compared
-with its refinements stripped. The node is only ever the body of the constructor's function, whose
-parameter annotation already discharged them, or a constructor without parameters, whose payload
-is `unit`; the declaration's own predicates were never typed.
+`emit_nominal_ctor` types the body of a constructor function as `N(𝛼…)` using the function's
+ordinary type parameters as its arguments. Its result and payload refinements refer to those
+same parameters. A constructor with no value parameters has fresh arguments. A fresh family
+argument has a variable bound under the family's indices (`nominal_arguments`). A family
+application in the payload maps those indices to its own arguments.
+
+The constructor constrains its payload below the declared payload type at `𝛼…` with its
+refinements stripped. The constructor function's parameter annotation discharges the
+refinements at each call. A constructor without parameters has a `unit` payload.
 
 ### The constructor-pattern rule
 

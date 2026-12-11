@@ -594,7 +594,7 @@ durable forms are:
 | `Nominal` | An application of a `type` declaration to its type arguments ([nominal-types.md](nominal-types.md)). |
 | `Poly`, `Param` | A polymorphic type over type parameters, and a parameter ([type-parameters.md](type-parameters.md)). |
 | `WitnessRef` | Reference to a dependent-sum witness, inside the sum's own type; realization replaces it with the candidate a leg chose. |
-| `WitnessProjection` | `σᵢ(𝑐)`, the `i`th witness of the sum the term `𝑐` holds: how a type outside the sum names it ([Projecting a sum's witness](collections.md#projecting-a-sums-witness)). |
+| `CollectionProjection` | `Keys(𝑐)` names the collection's key type, and `σᵢ(𝑐)` names the `i`th witness of the sum the term `𝑐` holds ([Projecting a sum's witness](collections.md#projecting-a-sums-witness)). |
 | `FamilyApp` | A family parameter applied to terms, `𝐷₁(𝑘)` or `V(k)`: a type per value of the binders it is applied to ([Generalized types](type-parameters.md#generalized-types), [nominal-types.md, "Family parameters"](nominal-types.md#family-parameters)). |
 | `Family` | `\𝑘: 𝐾 -> 𝑇`, a type for each value of its binders: a nominal type's argument at a family parameter ([nominal-types.md, "Family parameters"](nominal-types.md#family-parameters)). |
 

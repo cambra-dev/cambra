@@ -410,9 +410,9 @@ pub(crate) fn refinements_under_lets(
 pub(crate) fn projection_under_lets(
     ty: &Type,
     held: &held::TypeLetRoles,
-) -> Option<crate::ccl::ty::WitnessProjection> {
+) -> Option<crate::ccl::ty::CollectionProjection> {
     let (lets, under) = TypeLet::peel(ty);
-    let Type::WitnessProjection(projection) = under else {
+    let Type::CollectionProjection(projection) = under else {
         return None;
     };
     let scope = TypeLetScope {
@@ -430,13 +430,10 @@ pub(crate) fn projection_under_lets(
         "planning.projection_under_lets",
         provenance::Nature::Machinery,
     );
-    Some(crate::ccl::ty::WitnessProjection::new(
-        crate::ccl::ty::HeldTerm::derived(
-            scope.compiled_form(projection.term.duplicate()),
-            &projection.term,
-        ),
-        projection.position,
-    ))
+    Some(projection.with_term(crate::ccl::ty::HeldTerm::derived(
+        scope.compiled_form(projection.term.duplicate()),
+        &projection.term,
+    )))
 }
 
 /// `ty`'s refined shape under the type `let`s at its root: the base, holding the `let`s it reads

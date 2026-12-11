@@ -68,9 +68,10 @@ pane-pair granularity. A rewrite crossing a pane boundary needs a distinct tag.
 
 ### Walking the ids
 
-`collect_tree_ids` enumerates the main tree and refinement-predicate interiors. It uses
-`walk_type_slots`, including user annotations and `Cast` targets, and recursively visits the
-predicates' own types. This is the ID domain used by expression-pane folds and source projections.
+`collect_tree_ids` enumerates the main tree and the interiors of its held terms. The
+`HoldsSolverState` walk reaches terms in type slots, including user annotations and `Cast` targets,
+and in capability clauses. It recursively visits the held terms' own types. This is the ID domain
+used by expression-pane folds and source projections.
 `collect_main_tree_ids` excludes predicates and supports the narrower audit mode.
 
 Every id walk reaches name occurrences through one enumeration ([Walking the ids with
@@ -737,7 +738,8 @@ projection. At the output boundary, the fold retains only entries for `output_id
 not create an entry for an output whose attribution is unknown.
 
 `SourceAttribution::rewritten` is mandatory. `RewriteTag::direct_image()` represents a lowered
-expression root with `{via: Lower, nature: Source, label: "lower.image"}`.
+expression root with `{via: Lower, nature: Source, label: "lower.image"}`. A call's root and a
+proven lookup's carry `"lower.call"` and `"lower.lookup"` instead (`tag_source`).
 A preserved ID can carry that tag through later panes. A new phase row must not use
 `Nature::Source`; `attribute` debug-asserts the restriction. Wire encoding is owned by
 [The inspector consumers](#the-inspector-consumers-srcinspector_model), not the fold.
@@ -855,7 +857,7 @@ Lowering uses these tags:
 
 | Helper | Nature | Label |
 |---|---|---|
-| `tag_source` | `Source` | `"lower.image"` |
+| `tag_source` | `Source` | `"lower.image"`; `"lower.call"` for a call's root and `"lower.lookup"` for a proven lookup's, which inference reads ([4.6 Data vs compute functions](type-inference.md#46-data-vs-compute-functions)) |
 | `tag_image` | `Machinery` | `"lower.image"` |
 | `tag_machinery` | `Machinery` | The supplied rule label. |
 
@@ -901,15 +903,11 @@ to source spans even when `compile_to` does not capture provenance rows.
 A module's check also runs inference under a derivation session. The check resolves errors
 against its tree before inference, which holds none of the nodes that inference mints.
 
-`fold_derivation(log, base, via)` processes closing order. It looks up an input in `base` first,
-then in the projection already built by this fold. A mint copies its named input's spans and
-uses the recording's nature and label with the supplied phase. A copy mirrors its origin's
-complete attribution. If neither lookup finds the named input or origin, the step adds no
-entries; there is no leak result from this fold.
-
-Dependencies must therefore be available in the base projection or from an earlier log step.
-An inner recording closes before its enclosing recording, so the latter can use the former's
-products. This is not the table fold's insertion-order-independent algorithm.
+`fold_derivation(log, base, via)` looks up an input in `base` first, then in the projection it
+has built. A mint copies its named input's spans and uses the recording's nature and label with
+the supplied phase. A copy mirrors its origin's complete attribution. When an inner recording
+closes before the enclosing recording that produced its input, its products wait for that
+input's attribution. Entries whose inputs never resolve contribute no source projection.
 
 Recordings under a derivation session must not add extra consumed IDs or blame.
 `log_derivation` debug-asserts that restriction because the derivation fold attributes births

@@ -128,7 +128,7 @@ fn instance_function(
         return Err(unsatisfiable_requirement(
             trait_,
             &instance.args,
-            instance.at.unwrap_or(function.span),
+            instance.written_at().unwrap_or(function.span),
         ));
     }
     let arity = declared.signature.inputs.len();
@@ -527,7 +527,7 @@ fn declare_trait(decl: &ChlTraitDecl, ctx: &mut LoweringContext) -> Result<Trait
 /// its clauses exactly, and they are the capabilities it has: the known set they list.
 fn settle_written_capabilities(ty: &mut Type) -> Result<(), String> {
     if let Type::Fun { capabilities, .. } = ty
-        && let crate::ccl::capabilities::Repr::Written(written) = capabilities.repr()
+        && let Some((written, _)) = capabilities.annotation_clause()
     {
         if written.open_requires || written.open_causes {
             return Err(
@@ -673,7 +673,7 @@ fn declare_function(
     ctx.in_signature = outer_signature.clone();
     let capabilities = capabilities?.map_or_else(
         crate::ccl::capabilities::Capabilities::none,
-        crate::ccl::capabilities::Capabilities::written,
+        crate::ccl::capabilities::Capabilities::from_clause,
     );
     // A trait is a contract over instances other modules may declare, so its signature names
     // no variable of one module's: an instance's writes are an associated effect type's.
@@ -718,7 +718,7 @@ fn declare_function(
     for t in &inputs {
         collect_params(t, &mut in_inputs);
     }
-    let determined = determined_params(in_inputs, &own, &requires);
+    let determined = determined_params(ParameterCheck::Declaration, in_inputs, &own, &requires);
     if let Some((tp, _)) = type_params
         .iter()
         .zip(&own)
@@ -988,6 +988,12 @@ fn declare_instance(
     ctx: &mut LoweringContext,
 ) -> Result<(), LoweringError> {
     let written = format!("{trait_}(…)");
+    if trait_.is_std(StdTrait::Join) {
+        return Err(LoweringError::unsupported(
+            span,
+            "Join is determined by the alternative types, so it has no declared instances",
+        ));
+    }
     if block.args.len() != trait_.arity() {
         return Err(LoweringError::unsupported(
             block.ty.span,
@@ -1219,7 +1225,7 @@ fn declare_instance(
         .find(|(n, _)| trait_.named.iter().any(|(m, _)| m == n))
     {
         return Err(LoweringError::unsupported(
-            r.at.unwrap_or(block.ty.span),
+            r.written_at().unwrap_or(block.ty.span),
             format!(
                 "`{name}` names a requirement of `{trait_}`, which the functions of \
                  `instance {head}` read by that name; name this one otherwise"
@@ -1510,7 +1516,7 @@ fn check_conditions_end(
             )
         };
         return Err(LoweringError::unsupported(
-            r.at.unwrap_or(block.ty.span),
+            r.written_at().unwrap_or(block.ty.span),
             format!(
                 "`instance {head}` requires `{condition}`, which is {} the head; {why}, so resolving \
                  an instance's conditions ends",
@@ -1912,6 +1918,8 @@ fn lower_instance_def(
             param: Rc::clone(p),
             kind: TypeKind::Type,
             bound_at: None,
+            lower: Vec::new(),
+            upper: Vec::new(),
         });
         spans.push(None);
     }
@@ -1968,6 +1976,8 @@ fn lower_instance_def(
         param: Rc::clone(p),
         kind: TypeKind::Type,
         bound_at: None,
+        lower: Vec::new(),
+        upper: Vec::new(),
     }));
     // The trait's signature at the instance's types.
     let mut at_instance = trait_.params_at(&instance.operands, &instance.assoc);
@@ -2146,8 +2156,8 @@ fn signature_bound(
     capabilities: &crate::ccl::capabilities::Capabilities,
     trait_: &Trait,
     instance: &TraitInstance,
-) -> crate::ccl::capabilities::Written {
-    let crate::ccl::capabilities::Repr::Written(written) = capabilities.repr() else {
+) -> crate::ccl::capabilities::CapabilityClause {
+    let Some((written, _)) = capabilities.annotation_clause() else {
         unreachable!("lowering writes every signature's clauses")
     };
     let mut set = written.set.clone();
@@ -2163,7 +2173,7 @@ fn signature_bound(
                 .map_or_else(|| p.clone(), |(_, own)| own.clone())
         })
         .collect();
-    crate::ccl::capabilities::Written {
+    crate::ccl::capabilities::CapabilityClause {
         set,
         open_requires: false,
         open_causes: false,

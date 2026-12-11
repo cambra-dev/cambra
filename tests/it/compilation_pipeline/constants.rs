@@ -593,7 +593,7 @@ fn a_method_reaches_a_constant_through_a_function() {
         indoc! {"
             import lib(k=1) as a
             import lib(k=2) as b
-            x: a::Box = b::Box::new(1)
+            x: a::Parcel = b::Parcel::new(1)
             x.extract()
         "},
         &[(
@@ -602,14 +602,14 @@ fn a_method_reaches_a_constant_through_a_function() {
                 const param k: Int
                 def plus(x):
                     x + k
-                pub type Box = Int
-                pub def Box::get(self) => Int:
+                pub type Parcel = Int
+                pub def Parcel::get(self) => Int:
                     plus(1)
             "},
         )],
     ));
     assert!(
-        errors.contains("annotated as lib(k=1)::Box, but inferred as lib(k=2)::Box"),
+        errors.contains("annotated as lib(k=1)::Parcel, but inferred as lib(k=2)::Parcel"),
         "{errors}"
     );
 }

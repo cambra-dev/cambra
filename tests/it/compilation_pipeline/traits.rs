@@ -35,6 +35,30 @@ fn repeated_instance_parameters_bind_consistently() {
     );
 }
 
+/// A whole-operand parameter in an instance can stand for a function, even when
+/// other instances of the trait ask for an ordinary value in that position.
+#[test]
+fn a_whole_operand_instance_admits_a_function_through_an_inferred_scheme() {
+    check_scalar(
+        indoc! {"
+            type Open = Int
+            type Closed = Int
+            trait Pick(Tag, T):
+                def keep(tag: Tag, x: T) => T
+            instance forall (T) Pick(Open, T):
+                def keep(tag, x):
+                    x
+            instance Pick(Closed, Int):
+                def keep(tag, x):
+                    x
+            def picked(tag, f, x: Int):
+                summon(Pick(_, _))::keep(tag, f)(x)
+            picked(Open::new(0), \\x -> x + 1, 3)
+        "},
+        Value::Int(4),
+    );
+}
+
 /// The declarations the declared-trait cases share: a shape with two nominal types, and a
 /// container over a list.
 const SHAPES: &str = indoc! {"
@@ -1291,8 +1315,8 @@ fn overlapping_heads_are_refused(#[case] code: &str) {
 )]
 #[case::forall_on_a_type_s_own_block(
     indoc! {"
-        type Box(T) = T
-        impl forall (T) Box(T):
+        type Parcel(T) = T
+        impl forall (T) Parcel(T):
             def get(self) => T:
                 self.extract()
         1
@@ -2155,6 +2179,95 @@ const BAG: &str = indoc! {"
             b.extract()
 "};
 
+#[test]
+fn a_nominal_iterable_can_expose_an_exact_box() {
+    let exact = BAG.replace("List(Int)", "Box(Array(2, Int))");
+    check_scalar(
+        &format!("{exact}\nsum([x for x in Bag::new(box([2, 3]))])"),
+        Value::Int(5),
+    );
+}
+
+#[test]
+fn a_loop_checks_its_operator_at_the_iterable_instances_element_type() {
+    let definition = indoc! {"
+        def total(xs):
+            sum([x * 2 for x in xs])
+    "};
+    check_scalar(
+        &format!("{BAG}\n{definition}\ntotal(Bag::new(box([1, 2]))) + total([3])"),
+        Value::Int(12),
+    );
+    check_compile_error(&format!("{definition}\ntotal([True])"), "Multipliable");
+}
+
+#[rstest]
+#[case::direct("copy")]
+#[case::forwarded("wrap")]
+fn a_returned_comprehension_gets_its_keys_from_the_selected_instance(#[case] call: &str) {
+    let definition = indoc! {"
+        def copy(xs):
+            [x for x in xs]
+    "};
+    let calls = formatdoc! {"
+        a = Bag::new(box([1, 2]))
+        b = Bag::new(box([3]))
+        sum({call}(a)) + sum({call}(b))
+    "};
+    let wrap = indoc! {"
+        def wrap(ys):
+            copy(ys)
+    "};
+    check_scalar(
+        &format!("{BAG}\n{definition}\n{wrap}\n{calls}"),
+        Value::Int(6),
+    );
+}
+
+#[test]
+fn a_returned_comprehension_keeps_the_keys_of_a_named_iterable_call() {
+    let body = indoc! {"
+        def copy(C, xs: C) requires i: Iterable(C), i::Elements <: _ |=> Int:
+            [x for x in xs]
+
+        c = 1 > 0
+        a = Bag::new(box([1, 2]) if c else box([3, 4, 5]))
+        b = Bag::new(box([5]))
+        sum(copy(a)) * 10 + sum(copy(b))
+    "};
+    check_scalar(&format!("{BAG}\n{body}"), Value::Int(35));
+}
+
+#[test]
+fn a_structural_key_projection_accepts_plain_and_boxed_collections() {
+    check_scalar(
+        indoc! {"
+            def copy(T <: _ |=> Int, xs: T):
+                [x for x in xs]
+
+            c = 1 > 0
+            sum(copy([4, 5])) + sum(copy(box([1, 2]) if c else box([3])))
+        "},
+        Value::Int(12),
+    );
+}
+
+#[test]
+fn a_generator_iterates_the_keys_of_the_selected_collection() {
+    let definition = indoc! {"
+        def doubles(xs):
+            for x in xs:
+                yield x * 2
+    "};
+    let calls = indoc! {"
+        c = 1 > 0
+        a = Bag::new(box([1, 2]) if c else box([3]))
+        b = Bag::new(box([4]))
+        sum(doubles(a)) + sum(doubles(b))
+    "};
+    check_scalar(&format!("{BAG}\n{definition}\n{calls}"), Value::Int(14));
+}
+
 /// A loop walks its source's `Elements`: an instance's `elements` for a nominal type, and the
 /// collection itself for a structural one, which the instance in scope does not answer for
 /// (`docs/chl-spec.md`, "Trait requirements").
@@ -2257,8 +2370,8 @@ fn a_loop_walks_its_sources_elements(#[case] code: &str, #[case] expected: i64) 
     total
 "})]
 #[case::a_nominal_type_without_an_instance(indoc::indoc! {r#"
-    type Box = Int
-    sum([x for x in Box::new(3)])"#})]
+    type Parcel = Int
+    sum([x for x in Parcel::new(3)])"#})]
 fn a_loop_over_a_type_without_an_iterable_instance(#[case] code: &str) {
     check_compile_error(
         code,
@@ -2312,9 +2425,8 @@ fn a_nominal_elements_is_refused_at_the_instance() {
     );
 }
 
-/// A requirement of `Iterable` reads its bounded `Elements` through the definition's type
-/// parameters: a hole in it, or `Elements` left unnamed, is a parameter of the definition, so a
-/// loop over the operand types inside the body (`docs/chl-spec.md`, "Trait requirements").
+/// A loop over an `Iterable` operand reads the bound on the associated `Elements` type,
+/// whether the requirement is named or unnamed (`docs/chl-spec.md`, "Trait requirements").
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::named_by_its_values(
@@ -2742,11 +2854,32 @@ fn an_unnamed_requirement_reads_a_sibling_its_bound_names() {
 fn a_hole_in_a_bound_is_spelled_by_its_member() {
     check_compile_error(
         indoc! {"
-            def first(C, c: C) => String requires Iterable(C):
-                sum([x for x in c])
+            trait PairOf(T):
+                Product <: {_, Int}
+                def pair(t: T) => Product
+            type Bag = {Int, Int}
+            instance PairOf(Bag):
+                Product = {Int, Int}
+                def pair(b):
+                    b.extract()
+            def first(C, c: C) => String requires PairOf(C):
+                p = summon(PairOf(C))::pair(c)
+                p.0
             1
         "},
-        "of _::Elements",
+        "of _::Product",
+    );
+}
+
+#[test]
+fn a_schematic_collection_bound_preserves_a_use_of_its_values() {
+    check_compile_error(
+        indoc! {r#"
+            def total(C, c: C) => Int requires Iterable(C):
+                sum([x for x in c])
+            total(["not an Int"])
+        "#},
+        "expected Int, found String",
     );
 }
 
@@ -2759,15 +2892,15 @@ fn a_hole_in_a_bound_is_spelled_by_its_member() {
 #[case::a_direct_call(
     indoc! {"
         stock: Cell(Int) := 10
-        type Box = Int
+        type Parcel = Int
         trait Take(T):
             def take(t: T, s: Mut(Int), n: Int) => Int
-        instance Take(Box):
+        instance Take(Parcel):
             def take(t, s, n):
                 s := s - n
                 n
         with begin():
-            summon(Take(Box))::take(Box::new(1), &stock, 3)
+            summon(Take(Parcel))::take(Parcel::new(1), &stock, 3)
         await_final(stock)
     "},
     7
@@ -2775,17 +2908,17 @@ fn a_hole_in_a_bound_is_spelled_by_its_member() {
 #[case::through_a_requirement(
     indoc! {"
         stock: Cell(Int) := 10
-        type Box = Int
+        type Parcel = Int
         trait Take(T):
             def take(t: T, s: Mut(Int), n: Int) => Int
-        instance Take(Box):
+        instance Take(Parcel):
             def take(t, s, n):
                 s := s - n
                 n
         def generic(T, a: T, st: Mut(Int), n: Int) requires t: Take(T):
             t::take(a, &st, n)
         with begin():
-            generic(Box::new(1), &stock, 3)
+            generic(Parcel::new(1), &stock, 3)
         await_final(stock)
     "},
     7
@@ -2793,32 +2926,32 @@ fn a_hole_in_a_bound_is_spelled_by_its_member() {
 #[case::a_requirement_passing_the_module_s_variable(
     indoc! {"
         stock: Cell(Int) := 10
-        type Box = Int
+        type Parcel = Int
         trait Take(T):
             def take(t: T, s: Mut(Int), n: Int) => Int
-        instance Take(Box):
+        instance Take(Parcel):
             def take(t, s, n):
                 s := s - n
                 n
         def generic(T, a: T, n: Int) requires t: Take(T):
             t::take(a, &stock, n)
         with begin():
-            generic(Box::new(1), 3)
+            generic(Parcel::new(1), 3)
         await_final(stock)
     "},
     7
 )]
 #[case::a_feed(
     indoc! {"
-        type Box = Int
+        type Parcel = Int
         trait Put(T):
             def put(t: T, o: Feed(Int), n: Int) => Int
-        instance Put(Box):
+        instance Put(Parcel):
             def put(t, o, n):
                 o << n
                 n
         out: Feed(Int)
-        summon(Put(Box))::put(Box::new(1), &out, 3)
+        summon(Put(Parcel))::put(Parcel::new(1), &out, 3)
         sum(out)
     "},
     3
@@ -2842,32 +2975,32 @@ fn a_hole_in_a_bound_is_spelled_by_its_member() {
 #[case::an_instance_restating_the_parameter(
     indoc! {"
         stock: Cell(Int) := 10
-        type Box = Int
+        type Parcel = Int
         trait Take(T):
             def take(t: T, s: Mut(Int), n: Int) => Int
-        instance Take(Box):
+        instance Take(Parcel):
             def take(t, s: Mut(Int), n):
                 s := s - n
                 n
         with begin():
-            summon(Take(Box))::take(Box::new(1), &stock, 3)
+            summon(Take(Parcel))::take(Parcel::new(1), &stock, 3)
         await_final(stock)
     "},
     7
 )]
 #[case::an_induction_variable(
     indoc! {"
-        type Box = Int
+        type Parcel = Int
         trait Add(T):
             def add(t: T, c: Mut(Int), n: Int) => Int
-        instance Add(Box):
+        instance Add(Parcel):
             def add(t, c, n):
                 c += n
                 n
         t := 0
-        x = summon(Add(Box))::add(Box::new(0), &t, 4)
+        x = summon(Add(Parcel))::add(Parcel::new(0), &t, 4)
         for y in [1, 2]:
-            summon(Add(Box))::add(Box::new(0), &t, y)
+            summon(Add(Parcel))::add(Parcel::new(0), &t, y)
         t + x
     "},
     11
@@ -2907,10 +3040,10 @@ fn a_trait_signature_refuses_history_types_beyond_parameters(#[case] code: &str)
 fn an_instance_restating_a_parameter_states_its_history() {
     check_compile_error(
         indoc! {"
-            type Box = Int
+            type Parcel = Int
             trait Take(T):
                 def take(t: T, s: Mut(Int), n: Int) => Int
-            instance Take(Box):
+            instance Take(Parcel):
                 def take(t, s: Mut(String), n):
                     n
             1

@@ -335,28 +335,20 @@ fn simplify_analyze(
         }
     }
     if let Some(cf) = &ct.fun {
-        simplify_analyze(
-            &cf.domain,
-            !pol,
-            input_rec_vars,
-            all_vars,
-            rec_processed,
-            co_occurrences,
-            invariant_sites,
-        );
-        // A data function's domain is invariant: the variables standing there are one type.
-        if is_data(cf) && !cf.domain.vars.is_empty() {
-            invariant_sites.push(cf.domain.vars.clone());
+        for (child, polarity, invariant) in function_positions(cf, pol) {
+            if invariant && !child.vars.is_empty() {
+                invariant_sites.push(child.vars.clone());
+            }
+            simplify_analyze(
+                child,
+                polarity,
+                input_rec_vars,
+                all_vars,
+                rec_processed,
+                co_occurrences,
+                invariant_sites,
+            );
         }
-        simplify_analyze(
-            &cf.codomain,
-            pol,
-            input_rec_vars,
-            all_vars,
-            rec_processed,
-            co_occurrences,
-            invariant_sites,
-        );
     }
     // A history's children (value + domain) recurse at the same polarity
     // (invariant payload, materialization-only depth; see
@@ -470,6 +462,7 @@ fn simplify_reconstruct(
             .into_iter()
             .map(|w| CompactWitness {
                 id: w.id,
+                aliases: w.aliases,
                 type_kind: reconstruct_type_kind(w.type_kind, var_subst),
             })
             .collect(),
@@ -593,13 +586,36 @@ fn stands_outside_invariant_sites(ct: &CompactType, v: InferVarId, invariant_sit
             .any(below)
         || ct.var.iter().flat_map(|tags| tags.tags.values()).any(below)
         || ct.fun.as_ref().is_some_and(|cf| {
-            stands_outside_invariant_sites(&cf.domain, v, is_data(cf)) || below(&cf.codomain)
+            function_positions(cf, true)
+                .any(|(child, _, invariant)| stands_outside_invariant_sites(child, v, invariant))
         })
         || ct
             .history_slot
             .as_ref()
             .is_some_and(|h| below(&h.value) || below(&h.domain))
         || ct.nominal.iter().flat_map(|(_, args)| args).any(below)
+}
+
+/// A concrete sum candidate is a data domain, so its variables are read
+/// invariantly just like the domain of the function the sum binds.
+fn function_positions(
+    fun: &CompactFun,
+    pol: bool,
+) -> impl Iterator<Item = (&CompactType, bool, bool)> {
+    fun.binders
+        .iter()
+        .flat_map(move |witness| {
+            let (children, invariant) = match &witness.type_kind {
+                CompactTypeKind::Enumerated(candidates) => (candidates.as_slice(), true),
+                CompactTypeKind::SubtypesOf(bound) => (std::slice::from_ref(bound.as_ref()), false),
+                CompactTypeKind::UIntRanges | CompactTypeKind::Type => (&[][..], false),
+            };
+            children.iter().map(move |child| (child, !pol, invariant))
+        })
+        .chain([
+            (fun.domain.as_ref(), !pol, is_data(fun)),
+            (fun.codomain.as_ref(), pol, false),
+        ])
 }
 
 /// Whether `cf` is a data function, whose domain is invariant.

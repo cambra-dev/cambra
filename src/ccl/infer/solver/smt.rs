@@ -321,14 +321,23 @@ impl BinderScope {
         });
     }
 
-    /// Enter a `let`'s binder: at its definition where it is transparent, and recorded past its
-    /// scope where it is opaque.
+    /// Enter a `let`'s binder at its checked definition.
     pub fn push_let(&mut self, binding: &crate::ccl::TypedBinding, definition: &crate::ccl::Expr) {
+        self.push_let_with_definition(binding, Some(definition));
+    }
+
+    /// Enter a `let` whose definition may be unavailable during recovery.
+    /// An opaque binder's type remains available past its scope.
+    pub(crate) fn push_let_with_definition(
+        &mut self,
+        binding: &crate::ccl::TypedBinding,
+        definition: Option<&crate::ccl::Expr>,
+    ) {
         match binding.transparency {
             crate::ccl::BindingTransparency::Transparent => self.frames.push(Frame {
                 name: binding.name.clone(),
                 ty: binding.ty.clone(),
-                definition: Some(definition.clone_preserving_ids()),
+                definition: definition.map(crate::ccl::Expr::clone_preserving_ids),
                 assumed: std::cell::OnceCell::new(),
             }),
             crate::ccl::BindingTransparency::Opaque => {

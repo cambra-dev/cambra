@@ -232,9 +232,8 @@ shares one when the specialization key matches (`infer/context.rs`, `infer/solve
 generalized definition, used or not, is also checked alone before its binding is removed (see
 [Checking a definition alone](#checking-a-definition-alone)). A use whose type
 remains unresolved can survive inference as `Type::Infer` and fail the strict post-inference check.
-Implicit generalization is represented by `PolyScheme`, not by a quantified type
-(`infer/solver/scheme.rs`); the one quantified `Type` is a written annotation, `Type::Poly`
-([type-parameters.md](type-parameters.md)).
+A `PolyScheme` holds a quantified `PolyType` (`infer/solver/scheme.rs`), as a written
+`Type::Poly` does ([type-parameters.md](type-parameters.md)).
 
 ### Roadmap and Current Prototype Status
 
@@ -297,7 +296,9 @@ The entry points are `infer` in `infer/api.rs` and `run` in `infer/mod.rs`. Thei
    materialization, while generalized definitions and their variables remain available for blame.
 3. Run `coalesce_pass`, including binder-slot resolution and specialization.
 4. Check writable-reference discipline and [reference lifetimes](mutability.md#feed-is-a-ccl-type)
-   on the specialized tree, before inlining erases parameter boundaries.
+   on the specialized tree, before inlining erases parameter boundaries. If coalescing failed,
+   these checks read the kind and capability variables still in the partial tree through the
+   same solver.
 5. In debug builds, check term-variable scope validity and the absence of free witnesses.
 6. On success, clear expression and binder annotations. On failure, retain
    them for diagnostics.
@@ -310,6 +311,12 @@ be an unwatched suspension of an earlier variable, with no additional nonbase up
 See [Requirements are read together, once](#requirements-are-read-together-once).
 
 ### Pass 1: Constraint Emission
+
+`emit_constraints` emits a lowered tree in its lexical environment. `validate_emission` takes a
+checkpoint on the solver. The operand sweep starts from variables minted since the checkpoint
+and follows their constraints. Capability checks and the watch audit start from records made
+since the same checkpoint. The barrier check follows changes throughout the graph. The program's
+initial checkpoint precedes all inference allocations.
 
 `emit_node` in `infer/emit.rs` traverses the expression tree, emits constraints through
 `InferCtx`, and stores the emitted type in each node's `expr.ty`. Annotation normalization
@@ -500,15 +507,12 @@ which is how every later pass passes several values; a predicate reads a list as
 
 #### A lambda applied where it stands binds its parameter first
 
-An application `𝑎 ▷ (λ 𝑥 → body)` whose parameter has no annotation relates `𝑎` to the
-parameter's slot before the body is emitted, as `let 𝑥 = 𝑎 in body` binds `𝑥` to `𝑎`. The
-application edge drawn afterwards states the same relation again. So the body reads `𝑥`'s type from
-the argument as it is emitted, which is what a method call on `𝑥` in the body needs to resolve
-(`nominal-types.md`, "Method calls"). Every comprehension's generator is such an application, so
-its element reads each binder's type from the source.
-
-The edge being drawn earlier also changes which rule a conflict is reported at: a comprehension
-whose element misuses its binder fails at the binder's slot rather than at the application.
+An application `𝑎 ▷ (λ 𝑥 → body)` binds an unannotated value parameter at `𝑎`'s structural type
+before it emits the body. If a comprehension's source has type `(k: K) |=> V(k)`, the binder at a
+key `j` has type `V(j)`. When the argument is an inference variable, a fresh parameter slot
+receives it as a lower bound. The slot can receive bounds in the binding's scope, which can name
+binders outside the argument's telescope. A borrowed parameter's slot receives the argument's
+place and records reads from that place.
 
 #### A definition group is emitted in the order its references need
 
@@ -696,9 +700,10 @@ Projection-domain specialization and binder-slot resolution are operations withi
 `coalesce_node`. They are not reverse constraints inserted during emission or a post-inference
 saturation pass.
 
-A projection requirement can omit fields that exist in its input. Resolving that requirement alone
-does not recover those fields. After the children resolve, `specialize_projection_domain` rebuilds
-a direct `Proj` function type from the resolved input and its existing codomain:
+A named projection takes the record that states its field requirement. A positional projection
+uses an open tuple as an upper bound so that the argument supplies the actual width. After the
+children resolve, `specialize_projection_domain` rebuilds a direct `Proj` function type from the
+resolved input and its existing codomain:
 
 - In `Apply`, the input is the resolved argument.
 - In `Compose`, the input is the preceding morphism's codomain. The walk also rebuilds the
@@ -754,13 +759,10 @@ the invariant data domain. Tests include `a_negative_position_meets_both_sides` 
 This resolves one position. Relating two spellings of an invariant domain is a separate constraint;
 see [A shared hole naming a domain states an equation](#a-shared-hole-naming-a-domain-states-an-equation).
 
-For an open variant demand nested under a structural child, the negative merge intersects tags and
-combines openness through `CompactVariant::meet_openness`. A closed producer can therefore close
-the demand's marker while unnamed producer tags are removed from this materialized view. This is
-the documented approximation, not an exact representation of open-variant intersection.
-`a_settled_negative_position_closes_an_open_child_demand` checks the reading.
-`test_default_arm_under_a_record_field` checks the default-arm execution, which is compiled from
-the `Case` rather than inferred from that narrowed view.
+For an open variant demand nested under a structural child, the negative merge keeps the closed
+producer's tag set. The demand narrows the payloads of the tags it names.
+`a_negative_variant_read_retains_the_closed_producers_tags` checks the reading.
+`test_default_arm_under_a_record_field` checks the default-arm execution.
 
 `compact_type_polarity_only` disables both opposite-side rules. It answers which information
 arrived along the selected bound direction, without resolving an uninhabited position from its
@@ -824,15 +826,21 @@ witness half, so witness eliminations along different paths do not disable shari
 graph.
 
 The dependency analysis collects each reached variable and position once, then propagates
-names through each bound's substitution until no summary grows. Witness dependence propagates
-with the names. This includes the names brought back by cycles: a rename cycle carrying `x`
-back as `y` makes both names consulted. The completed summaries are reusable from every entry
-into the graph; they carry no assumptions about which ancestors a query is already reading.
+names through each bound's substitution until no summary grows. A read of a held `let` binder
+includes what its definition reads, including other definitions it reads through the same
+substitution. A bound's witness operations
+can introduce projections and candidate types. The summary includes the names in those terms
+and types, including the scopes of their unresolved type slots. Witness dependence propagates
+with the names. A rename cycle carrying `x` back as `y` makes both names consulted. The completed
+summaries can be reused from any entry into the graph.
 Unknown reads propagate as unknown, and a propagation that does not settle within 64 rounds
 also returns unknown. Either case limits reuse to the same whole substitution.
 
 Closing rewrites references to enclosing binders in refinements and held terms
-(`RefinementScope::close` and `close_held`). When `consulted_below` finds that a substitution
+(`RefinementScope::close` and `close_held`). Compaction and specialization keying read
+refinements through `RefinementScope::read`. It reduces structural collection reads whose
+obligations have settled, then closes the resulting predicate. The original allocation retains
+its detached equality; the reading is memoized for the current walk. When `consulted_below` finds that a substitution
 leaves every read unchanged, the key represents each unread enclosing binder as an unnamed
 crossing. This preserves the distances to the binders the walk reads. The read summary includes
 incoming adjacency when compaction follows it.
@@ -860,6 +868,11 @@ result from the component's last round in the same substitution and binder conte
 the first. A return under a different context is truncated and is not a memoizable read of the
 target. A result depends on the variable, context and round; every path in a round reads the same
 one. The component's root is walked again until a round changes no member's result.
+
+Both walks use the kind facts fixed for that read to normalize the substitution they carry into a
+variable. A respelling into a kind with no witnesses is the identity, and a proxy and its owner
+share a respelling where both name the same positions with the same binders and arity. Equivalent
+respellings share the same entry in the component and in the memo.
 
 A back edge carries one round per edge, so a chain of `𝑛` variables equated in both directions would
 take `𝑛` rounds. A member whose result is the merge of its bounds' results, each carried unchanged,
@@ -1091,9 +1104,23 @@ rewrite with no reading leaves the two types unequal, and the check reports the 
 
 ## 3. Specialization and Predicate Ownership
 
-Generalization creates fresh bound-graph instances at uses. Coalescing specializes definitions
-using those live instances, and predicate-rebuild memos preserve sharing where the rewrite context
-permits it. These operations have separate scopes and lifetimes.
+Generalization forms a polymorphic type and its premises. Instantiation records those premises
+in the caller's graph. Coalescing specializes definitions using the live instance types, and
+predicate-rebuild memos preserve sharing under a common rewrite context.
+
+### A polymorphic join
+
+Emission records all the alternatives of a merge as lower bounds of one result
+variable. Generalization states the merge as the `std::Join` requirement where
+its alternatives still depend on the scheme's parameters. The requirement
+associates its result type where the scheme uses that type. A discarded result
+can leave a requirement with no associated type named.
+
+Instantiation emits the alternatives as lower bounds of a fresh variable at the
+use. The coalescer checks their join after emission, when application and the
+other constraints have supplied the operands' types. A written `Join`
+requirement uses the same premises. `Join` supplies no trait function or effect.
+
 
 ### Solver state a value holds
 
@@ -1130,8 +1157,9 @@ included, once the run is settled ([Settling capabilities](#settling-capabilitie
 
 ### Copying solver state
 
-An instantiation and a specialization clone each copy the solver state of a generalized definition
-above the binding's cutoff (`FreshenCache`). Every handle goes through one rule (`freshen_held`):
+Specialization clones and operator templates can copy solver state above a cutoff
+(`FreshenCache`). Ordinary polymorphic type instantiation does not copy definition-local solver
+records. Where state is copied, each handle goes through one rule (`freshen_held`):
 
 1. the copy this freshening already made of it, from one map keyed by the handle
    (`FreshenCache::copies`), so every occurrence of an original reads one copy;
@@ -1139,13 +1167,32 @@ above the binding's cutoff (`FreshenCache`). Every handle goes through one rule 
 3. otherwise a new copy, which records itself in the map before the original's recorded state
    is copied into it, so a cycle through the handle reaches the copy.
 
-An ordering requirement is the exception to the order of step 3: it is built from its copied
-positions, source and capabilities, so it records itself once built. A cycle back to it from those
-parts would copy it twice, so a capability naming it while it is built is recorded on its copy once
-it is registered (`FreshenCache::waiting`). In debug builds, `FreshenCache::record_copy` asserts
-that one freshening records one copy per original. Two copies of one original would leave one of
-them out of the map, and `rename_instance_binders`, which renames what the map holds, would leave
-that copy naming the definition's binders.
+A monomorphic lexical use reads the binding's type unchanged and makes no binder plan.
+Before an instance or specialization copies a definition, `BinderInventory` establishes the
+binder correspondence from its roots and recorded graph. A retained handle's records are not
+entered. A below-cutoff type retains its internal binder labels; a retained kind neighbor can
+contribute the names its edge reads. Parameter bounds, ordering operands, associated member
+requirements and the lexical scopes of copied definitions are inventoried. This correspondence
+is fixed before copying begins. A name introduced while opening a body already stands in the
+copy and does not extend the correspondence.
+The inventory visits each shared telescope entry once.
+With the binder correspondence fixed, copies of a shared scope reuse its renamed telescope.
+Renaming a copied bound edits each uniquely owned discharge template at its existing node IDs.
+Copying a concrete sum uses its witness correspondence for the binders, their ranges and the
+types under them. A copied function records its parameter domains at its copied names so a
+later generalization can declare the indices at those domains.
+
+A copy plan separates variable allocation from installation of recorded facts (`CopyPlan`). A
+variable and each handle in its fixed part are allocated and registered before the plan installs
+any of their recorded facts. The plan also registers the new names of a funkind variable's
+witnesses before installing its edges.
+
+An ordering requirement has immutable operands. While those operands are copied, the plan
+allocates the variables and obligations they reach but defers installation of their recorded
+facts. After the requirement's identity is registered, installation resumes. A capability or a
+bound naming the same proof during installation reaches that identity, regardless of which kind of
+record carries it. Nested ordering requirements share the deferred plan. `FreshenCache::record_copy`
+asserts that each original has one registered copy.
 
 A solver variable, an inference, barrier, funkind or capability variable, stands above the cutoff
 where its level is above it. A handle with no level is copied wherever freshening reaches it: an
@@ -1156,27 +1203,55 @@ copy keeps it. A copy of an ordering requirement its run has decided holds that 
 variable's copy is minted and registered by one function for every sort, and carries what its sort
 records (`copy_var`, [One solver variable](#one-solver-variable)). An ordering requirement's copy
 and an obligation's are their own (`copy_ordering`, `copy_obligation`). Each carries what is
-recorded on the original, copied through the same rule. A capability set a type or a node states is
-copied through the rule too (`transport_capabilities`, below): its variables, and a known set's
-requirements and raised types, as a copied variable's own capabilities are. Written clauses hold
-nothing of a run and are kept.
+recorded on the original, copied through the same rule. A capability set a type or a node states is copied through the same rule. Its variables, raised
+types, requirement operands, exclusions, and a union's catch types are held parts of that value.
 
-`freshen_level` returns a type unchanged when nothing it holds is above the cutoff, so it reads the
-same state the rule copies: a function's kind and capabilities, a known set's contents, where an
-ordering requirement counts as above every cutoff.
+Level calculations read the held-state walk, with two different questions. The highest level
+of a solver variable in the compared type is the minimum level at which a bound holding
+that type can be recorded (`type_level`). The contents of known capability sets count.
+A predicate, projection or other held term is a value read in its definition's frame; its
+own type slots annotate that value and are not positions of the surrounding bound.
+In particular, a projection does not move to another level just because the term it
+projects has a deeper annotation: proxying that annotation would create relations between
+distinct instances of the definition's frame. A rigid type parameter in the compared type
+reports its introduction level. A channel name crosses levels unchanged.
+
+The copying cutoff (`copy_level`) reads the same walk but enters held terms, including their
+type slots and rigid parameters, and counts channel introduction levels. Copying a definition
+must not leave a quantified annotation pointing at an instance of the original.
+An ordering requirement and a call obligation have no level of their own; their proof state
+belongs to the run. Crossing levels keeps that proof; copying counts it as above every cutoff.
+A monomorphic binding walks the held variables to lower them, including the terms' annotations,
+and enters the facts recorded on each variable it lowers. A transport query records child levels
+bottom-up over its borrowed input (`LevelSummary`). Transforming a child reuses its recorded level;
+opening a new body starts another query. Lowering a solver variable invalidates the summary.
 
 Freshening and extrusion walk a type, a term and a substitution by one structural walk
-(`transport` in `solver/transport.rs`). The walk fixes which positions each constructor has and
-the side each position stands on: a domain flips the side, a data domain, a history's function and
+(`transport` in `solver/transport.rs`). `Type::walk_positions`, `walk_positions_mut` and `map_structural_children` share the structural
+constructor description. `TypePosition` identifies the relative variance of each child; the
+transport resolves function domains and nominal arguments under the parent. The walk fixes which
+positions each constructor has and the side each position stands on: a domain flips the side, a data domain, a history's function and
 a sum's candidates stand on both sides, and a nominal argument stands where its variance puts it.
 A mode (`Transport`) decides what stands for each variable, name and held term. Freshening
 (`Copying`) copies each handle above the cutoff by the rule above, renames the binders its
 definition binds, and reads no side. Extrusion (`Extruding`) relates each variable deeper than its
 target to its proxy there on the position's side (`proxy_of`) and keeps every name, since a proxy
-is its original read at a shallower level. Freshening copies the held terms' solver state for each
-use. Extrusion checks the bound's level and keeps the same predicate and projection expressions.
-Their expression types describe values in their original scope. Both modes walk a known capability
-set's raised types and requirements. The walk carries a capability set the same way in both modes
+is its original read at a shallower level. Each mode uses its own level calculation to reach
+the positions it maps. Copying reaches a term's annotations even when nothing else is quantified.
+Extrusion keeps the existing expression and its annotations in their original scope.
+Within a freshening, a written sum binder takes one name wherever its sum is copied.
+Independent instantiations assign their own names. The range of a copied witness is the range
+the copied sum states at that position.
+A freshening shares the new allocation for a source term across its type slots and recorded
+facts (`FreshenCache::held_copies`). Its solver, cutoff and level placement are fixed. A retained
+neighbor's edge keeps its substitution names; the memo distinguishes this mode from an edge that
+renames them. A change to witness or binder correspondence or to the level revision clears the
+memo. A term whose transport changes this context is not memoized.
+`CapabilitySet::item_refs` enumerates the stored requirements, effects, clause parameters and tops.
+Inspection and transport use this enumeration; `map_items` replaces the items without normalizing
+the set or discarding its named and variable positions.
+
+The walk carries a capability set the same way in both modes
 (`transport_capabilities`): a raised type at the set's side, since `Raise` is covariant, and a trait
 requirement's types on both sides. A mode decides only what stands for a capability variable, for
 an ordering requirement, which it copies or keeps whole, and for a raised exception at its new
@@ -1201,6 +1276,10 @@ records the cutoff level. Instantiation freshens variables above that cutoff and
 captured variables at or below it. Each generalized `Var` use receives its own instantiation
 during emission.
 
+A use assigns lexical names to a quantified trait requirement's binders before
+instantiating its types. A family application in the requirement can then allocate a
+solver variable under those names. The proof checks the requirement in the same scope.
+
 Later compiler passes consume monomorphic expressions. `coalesce_node` therefore specializes a
 generalized binding when it reaches a use, rather than leaving a universal type for later passes.
 
@@ -1212,13 +1291,13 @@ of the same name. A frame retains the original definition until its body's walk 
 
 `specialize_use` performs these operations:
 
-1. Resolve the use's instantiation for structural checks and channel-domain pairing.
+1. Resolve the use's instantiation for its argument types and specialization scope.
 2. Compute its `SpecKey` from the still-live type before this use's pin.
 3. On a memo hit, rename the use to the existing specialization and copy its resolved type.
    A surviving use also marks a previously unreferenced specialization as referenced.
-4. On a miss, clone the definition and freshen its type slots with levels preserved.
-   `seed_chan_dom_pairings` aligns rigid channel-domain names with the use before freshening;
-   a two-way subtype pin cannot equate two different rigid names.
+4. On a miss, construct an independently typed copy of the definition. For an eligible
+   [lowered definition](#re-emitting-a-lowered-definition), emit its constraints at the use's
+   argument types. Reuse the quantified result channel names recorded by the use's instantiation.
 5. Pin the clone and live use type in both directions, using a fresh `ConstrainCache`.
    Pin errors are reported at the use site. A binding bound at its exact annotation is pinned one
    way, clone below use (`SpecializeFrame::bound_at_annotation`): the use is typed at an instance
@@ -1259,11 +1338,99 @@ already materialized types. Constraining that concrete result against another li
 stronger operation and can reject a use whose own clone would have coalesced compatibly.
 A separate non-recording subsumption check is not implemented for this purpose.
 
+#### Re-emitting a lowered definition
+
+An eligible function retains its lowered expression and defining telescope before emission.
+The run retains lexical binding records at retained definitions and at uses of generalized
+bindings, and records the bindings of group members when they are bound. A record holds the
+binding's scheme, scope exit, parameter group, place information and loop source. A retained place
+holds its binding, the read type of an open borrowed parameter, and the sites feeding the place.
+A specialization opens the definition's telescope over those records and enters the intervening
+binders of its placement ([A specialization stands where its types are in scope](#a-specialization-stands-where-its-types-are-in-scope)).
+It shares the run's source and operator schemes and instance table and emits a fresh copy with
+fresh binder names. A captured monomorphic variable or place retains its solver identity.
+The lexical record also retains the enclosing transaction scopes. Lowering marks and retained
+feed sites within the copied definition follow the copied nodes.
+
+An alias that shares a generator's scheme forwards its instance's result channels to the read
+of the aliased generator. The read instantiates the same quantified channels.
+
+When emission binds a value parameter, the call's live domain contributes to the parameter's
+normalized type. Its positive reading determines eligibility and the origin of the contribution.
+Constraining a materialized dependent collection domain a second time can give it a different
+set of refinements. A refinement or a type `let` held by the argument belongs to the call's
+instance, not the generic definition's graph. A borrowed parameter receives the positive reading
+of its storage contract. The live place can already hold contributions made under the original
+instance's formal parameter scopes; those scopes do not bind the new parameters. A written annotation keeps
+its normal meaning. The ordinary specialization pin relates the result and the remaining
+argument bounds to the original call. A definition bound at its exact annotation uses the
+one-way pin to that annotation's instance. The emission checkpoint limits post-pin validation
+to the new emission's records.
+Errors from this emission or validation follow the specialization's error attribution rules and
+are retained under the same pre-pin key for other uses.
+
+Initial emission retains eligible top-level definitions. Re-emission retains eligible functions
+defined inside its outermost lambda. A walk retains only definitions at its selected depth, so it
+does not retain separate copies of definitions nested deeper in those expressions. A specialization
+inside a re-emitted body reads the lexical binding records of that emission and its ancestors.
+The retained environment includes the enclosing type, family and capability parameter bindings
+and assumptions. Their solver identities are shared with the enclosing specialization.
+
+An eligible definition stands outside a scope with facts or narrowed reads. Its binding's
+annotation may declare type and family parameters and their subtype bounds, or capability
+parameters and their exclusions. Specialization allocates fresh parameter
+replacements in their respective lattices. Re-emission
+enters the retained parameter declarations in order and emits their written bounds through the
+same rules as the generic check ([type-parameters.md, "Specialization"](type-parameters.md#specialization)).
+The fresh bounds constrain the replacement at its own binders. A written family application
+applies the replacement while its argument binders are open. A trait requirement is checked at
+the use's instance, including one quantified over a family's arguments. Re-emission emits
+the body's own obligations; the specialization pin relates its associated types and effects to
+the selected instances. In the nested generic check, an assumption reads an enclosing ordinary
+parameter at its settled type when one is available
+([type-parameters.md, "Obligations under assumptions"](type-parameters.md#obligations-under-assumptions)).
+The requirement stored in the nested scheme retains its enclosing parameter's instance.
+A capability parameter's variable receives the declaration's exclusions before emission, and written clauses relate their positions to that variable as they do in a generic
+check. The definition may declare local places, borrow places, write captured places, and
+enter transaction blocks. A handler's reachability is checked at its generic definition. At an
+instance the handler still checks the types it catches and any partial catch, but need not catch
+an exception. Recursive definition groups retain graph freshening.
+
+Value parameters receive the live argument types, including unresolved variables. A dependent
+parameter list opens each argument type under the fresh parameters that precede it
+(`ParameterTypes::open`). The positive reading supplies each argument's contribution origin
+and checks that its free names are in the specialization's telescope and its witnesses are
+bound. Borrowed parameters require a settled positive storage type. An induction history's
+domain may remain unresolved because the enclosing loop determines it.
+
+A placed use needs a retained record for each intervening binder and stands outside local
+facts. A specialization reached in a held term or during a definition's standalone check uses
+the same emission and pin as a use in the main tree. The re-emission context adds the use site's
+trait assumptions to the definition's lexical assumptions. Both routes share the pre-pin key
+and the coalescing walk.
+
+The channel domains in a specialization's result must name the same channels as the use's
+instance. An instantiation records each quantified channel's name in the scheme and the name
+it receives at the use. Emission records the declaration or instantiation site that introduced
+each scheme channel. Re-emission assigns the copy of that site the instance's recorded result
+channel name. Channels supplied by the caller or captured by the definition remain shared;
+they have no quantified channel entry in the instance. A channel's domain name need not equal
+its fresh lexical binder's name.
+
+An exception's identity is its original raise and the path of uses that instantiated it.
+An instantiation site records the source node separately from its enclosing copies. Re-emission
+of a raise records the source raise under those copies. A written exception clause retains its
+own source and takes the enclosing copies of its annotation. Re-emission of a call uses its
+source node and inserts the use before any enclosing copies shared with the exception.
+A deferred method obligation retains that site until it instantiates its selected method.
+Copies share the method's candidate rows but each carries its own site.
+Diagnostics continue to identify the node where the operation was emitted.
+
 #### A specialization stands where its types are in scope
 
 A use instantiates the binding's scheme at the use site's telescope, with the binders the
 definition's own variables stood under inside the definition entered after it
-(`FreshenCache::use_telescope`). An argument whose type reads a binder entered between the
+(`FreshenScope::Instance`). An argument whose type reads a binder entered between the
 definition and the use flows into the instance: a definition applied to a group, whose domain
 reads the group's key.
 
@@ -1273,11 +1440,11 @@ the use that the resolved instance or an argument reaching it reads (`argument_r
 gives the clone each argument's type, so an argument whose candidates meet its parameter's kind at
 none, which leaves the resolved instance reading less, still places the clone where its membership
 is decided. Its variables stand where the definition's did, with every binder from the definition to
-that one entered (`FreshenCache::entered_binders`), and the walk of the clone sees those binders as
+that one entered (`FreshenScope::Specialization`), and the walk of the clone sees those binders as
 in scope, so a use inside the clone that reads one of them is placed there too. A variable the clone
 mints for one of the definition's own type parameters has no original to inherit a scope from. It
 stands in the scope emission recorded for the definition (`InferCtx::definition_telescopes`), with
-the same binders entered (`FreshenCache::param_telescope`). The clone is recorded on
+the same binders entered (`FreshenScope::parameter_telescope`). The clone is recorded on
 `CoalesceCtx::placed` with its binder. The walk leaving the binder's body splices the clones placed
 under it around that body (`splice_placed`), outermost first in the order they were made, so a clone
 that a later one calls encloses it. Uses under the same binder share a placed clone by the rules a
@@ -1322,6 +1489,341 @@ in such a copy is served by the specialization of the use it copies: the one wit
 instantiation, or one its key shares. One that neither serves panics: it would need a
 specialization the write pass never made.
 
+#### Generalization reduces native constraints
+
+The checked type is a root of the solver's constraint graph. Generalization can
+eliminate an internal variable by an equivalence on the relations it reaches. A direct variable endpoint remains an incidence when its bound carries a
+substitution. The substitution's payloads are ordinary uses of the types they hold.
+The type of a binder comes from its own occurrence. Emission mints a written type's binders
+after lexical resolution and before typing its predicates or holes. Two annotations can use
+one alias without sharing live index domains. Free references in the alias still name what
+its declaration resolved them to.
+An internal variable can take a lower relation as its witness if the other lowers are below
+that witness by retained relations. The dual rule uses an upper relation below every other upper.
+The proof composes stored bounds at equal typed views of each intermediate endpoint.
+A uniform bound can enter that proof at a recorded typed instance of its holder.
+Its other endpoint reads only names in the holder's scope. The search continues at a matching
+incidence of the instantiated type.
+A structural bound can serve as the endpoint of this proof. For a structural lower bound, the
+search starts from the variable witness and follows its lower bounds at their typed instances.
+The eliminated endpoint's frame must be invertible. The witness's frame may apply a family to
+terms. Every name the witness can read in that frame must be in the eliminated variable's
+telescope. The kind constraints and witness scopes must agree. A scope with no witness binders
+adds no names to that comparison.
+An unconstrained kind owned only by the eliminated variable can take the witness's kind.
+Generalization reads lexical index types alongside the retained constraints when checking kind and
+suspension uses, including the dependencies of the index types themselves. A family declaration
+and a comparison both form a telescope closed over those typed dependencies.
+A cached suspension outside both walks leaves the source eligible for elimination.
+An internal variable can also take a witness respelled into its scope when every incident bound
+relates the same two views. The two scopes must be in the same witness-name class and the
+respelling must target the internal variable's scope. The surviving kind retains the original
+kind constraints through its recorded edge. Generalization reads that edge in the same frame
+as subtyping, through `Bound::render_comparison`.
+The eliminated endpoint's substitutions
+must preserve subtyping for every type in its scope; joins and witness operations may require
+additional premises. Each incidence composes the witness's substitution into the original
+scope with its own endpoint substitution.
+A non-invertible application does not identify the whole variable with its instance. A scoped
+self-relation prevents this elimination: a lower or upper witness need not satisfy it.
+Mutual subtyping in the same typed scope identifies variables, including variables the body reads.
+Both variables must be generalized at the same boundary. Their levels within that boundary can
+differ. The two directions can relate a family to its copy under a binder rename. The rename must
+match their index telescopes, including the index types. Two aligned index types agree if
+unconditional bounds establish subtyping in both directions in the variable's own scope.
+A cycle of such relations proves equality of all of its families at corresponding indices.
+For renamed families, each function kind has its own representative. A path may pass through
+families of another kind while their range constraints remain attached to those families. The
+eliminated variable's subtype premises then constrain the representative at the renamed indices.
+The representative's index types must remain expressible after the replacement. A refinement's
+suspension retains its defining equality when a proxy joins the same variable class. The equality
+selects the suspension's source, and the class keeps its other subtype bounds.
+A view still needed by a premise follows its defining equalities to the lexical source before
+projecting the view. The source family is applied at the view's indices, where the refinement
+binds its element. Each retained premise is read in its own scope. A reflexive comparison
+disappears before it needs a premise scope.
+When a function result has a single source and no independent demand, its type can take that
+source directly. A compute codomain read only as the result can take the input variable as its
+lower witness when the comparison needs no substitution on the input. A type inside the source can be
+substituted when matching lower and upper bounds determine it. This also applies to an invariant
+type argument. Each source's term
+substitution is applied in its recorded scope. The result must fit the function's scope and
+preserve the constraints on kinds, capabilities and proofs.
+A closed bound can determine a covariant collection element type under a sum's witness binders.
+Generalization verifies that the comparison covers every declared index and that the element type's
+kind has no separate uses. The collection still carries its witnesses.
+An ordinary subtype comparison with a non-function type establishes that its other endpoint
+cannot be a function. A pointwise comparison establishes this over a type family's whole
+domain when it ranges over each declared index at the declared type. The fact follows through
+parameter comparisons and can discharge unobserved function-kind bindings. Projection can
+forward between two parameters with this evidence while retaining their structural bounds.
+The remaining variables become parameters of a `PolyType`. A variable with value indices becomes
+a family over their types. Generalization keeps a function parameter or transparent local binding
+as an index when a retained constraint or another index type reads it. The inventory restores
+those reads and follows their dependencies to a fixed point. A positional reference keeps the
+function's parameter indices available to the constraints that use it. A pointwise subtype premise
+holds both endpoints under one telescope of index binders. Replaying the premise records those
+binders' instantiated domains for later generalization. Transport of a type family renames the
+index domains to the copy's binders before recording the domains and transporting its body. The
+scheme inventory follows the index domains, including proofs in their refinements, before it assigns
+premise indices. If both endpoints rename the same
+local binders to refinement element indices, the premise can quantify those binders in their
+lexical scope when the rename is invertible and capture-free. An unconditional subtype premise
+connects two types under their endpoint substitutions. A closed atomic endpoint can be moved
+back across a witness rename when the rename is injective and its targets do not capture another
+witness in the variable's scope. This makes both directions of a closed equality available in
+the same scope. A witness respelling uses a kind proxy's
+binder owner when the two share their witness positions and arity. A kind with zero binders needs no respelling. The basis composes
+premises at equal endpoints in the same typed telescope. A premise with no index binders uses the
+ambient telescope, including when it carries endpoint substitutions. The basis keeps a cycle
+through each strongly connected component and the transitive reduction of the component graph.
+A pointwise equality can define a family using an equivalent family with fewer indices.
+Declaration order follows these dependencies as well as the types of the indices and the
+existing definitions, so an independent witness need not have been encountered first.
+Generalization records witness scopes that can bind a witness. When equality supplies a
+family's replacement, the same reduction checks which function-kind constraints the replacement
+must preserve. Several aliases can discharge a private kind component together when its
+retained boundary supplies its pin and range constraints.
+A premise also holds under a telescope that includes its binders in order with equal domains.
+A pointwise comparison under transparent definitions can be used at an application whose
+arguments supply those definitions. Extremal bounds and equalities use the same scoped
+comparison of the actual arguments. Both the argument and the instantiated definition are
+compared in normal form under the application's definitions, as collection projections and
+refinements are.
+A requirement at closed operands can leave an associated bound to an ordinary subtype premise
+when a concrete unconditional instance supplies its lower type and the premise holds in the same
+telescope. A fixed proof without further bounds or effects needs no local value quantifiers.
+When neither a held term nor a capability premise reads an inferred unconditional instance's
+proof, it can leave the scheme. Its remaining concrete associated type demands are ordinary
+subtype premises in their original typed telescope.
+A comparison can omit an unused binder if another binder in its scope has the same type.
+That other binder supplies a value even when the type is empty in some instantiations.
+A trait premise can also omit an unused binder if the call supplies a value of its type,
+or if an unconditional collection bound gives that type at a key already in scope.
+The collection and key used as evidence remain in scope.
+When a value only supplies the same argument to local families, they can all restrict
+that argument to a value supplied by the call. Generalization drops the corresponding
+indices together after checking the remaining type and term reads.
+A comparison against the plain data view of a bound collection determines its key type,
+since the data domain is invariant. Generalization can replace a private family in that
+domain with the existing key projection of the collection value. A direct read elsewhere,
+including an exposed result or another key comparison, can carry its own lexical witness
+and keeps the family in the scheme.
+When a retained trait premise supplies the collection's data shape, the projected comparison
+can supply the exact lookup as a pointwise bound on its result family. Its index must be a key
+of that same collection value. The usual bound projection checks whether the family's other
+uses can take that bound. The lookup retains the witnesses of the value at the key.
+The least type a trait's associated position can supply is the instance's actual type.
+When the other reads of a private associated demand occur only in covariant quantified
+domains and the typed terms reading those binders, they can all use the actual member.
+The same scoped read check verifies each family application at its substituted domains.
+The basis can use a pointwise family premise at recorded arguments whose types match the
+instantiated domains. Both endpoints of the resulting comparison must already be present
+in that telescope.
+The basis removes a comparison when retained premises give a path in its own telescope.
+The ordinary subtype rules can also prove a compound comparison from its component
+judgments. In a generalized graph the comparison reads the retained pointwise subtype
+premises at their typed arguments and the native capability premises in place of recording
+new bounds. Each proof excludes the comparison itself and any previously removed premises.
+Guarded premises retain their guards and are deduplicated.
+A retained `Join` emits each alternative below its named output in its own typed scope.
+Generalization uses the matching comparisons when choosing the subtype basis and then omits
+them from the scheme. Independent function-kind frames remain available for replay.
+After projection, a compute result parameter used only in the result and its sole unconditional
+lower bound can take that bound at its declared indices. The parameter's kind binding must have
+no other uses or witnesses. If the parameter has a kind constraint, the lower type must supply
+that kind. Generalization follows the same rule through a chain of parameters, applies each
+bound at the codomain's arguments, and preserves the type lets that scope those arguments.
+A bound can bring its own witness binders along. A witness reference outside the bound's scope
+prevents the move.
+For a collection in a covariant position, a single unframed lower sum supplies the witness
+range when the collection and that premise are the kind's only uses. The range takes the
+collection's witness names in order.
+A caller can widen the resulting codomain by subtyping.
+A family read only in inferred expression types can use a single closed lower bound as its
+witness. Each member of its equality class must have only subtype bounds, no independent kind
+or witness constraints, and no declared type reads. The lower bound holds over the family's whole
+scope, and the family has no upper bounds. Generalization substitutes the witness in those type
+slots.
+A bound throughout a variable's scope entails its instance at a typed argument. Generalization
+uses the bound's substitution to check that the instance relates the same typed endpoints.
+A strongly connected component of comparisons establishes equality of its types at the
+component's typed indices. Generalization uses the same graph for finding definitions and reducing
+subtype premises. A parameter can take another type in its component as its definition when the
+equality holds at all of its declared indices. A parameter with no indices needs an equality in
+the ambient telescope. In an identity frame a closed definition brings no witness scopes.
+An existential parameter read only at covariant positions apart from one lower bound can take
+that bound as its definition. The contravariant case takes the upper bound. The witness can be
+a closed type or an earlier ordinary parameter at its typed arguments. It must fit the bound's
+scope and supply the eliminated parameter's kind without identifying distinct kind declarations.
+A family's bound must cover all its declared index domains. The lower endpoint of an unconditional
+subtype premise is covariant and the upper endpoint is contravariant.
+An inferred family does not need an index whose domain admits only one value. Its remaining
+index domains are read at that value, and a pointwise definition replaces every application
+by the family with fewer indices.
+The type of a raised exception has the variance of its function's capability set, and the
+type in a premise contributing an exception to a capability variable is covariant. Projection
+uses those positions with the same occurrence check as the ordinary type positions.
+A pointwise alias can keep a shared function kind through the family it names.
+A key projection can keep that kind through the collection domain's declaration
+when their witness scopes agree. It still reads the witnesses from the collection value.
+An open definition must share the family's witness scopes. An equality under transparent let definitions also applies where its actual
+arguments satisfy those definitions. Generalization substitutes the equal type at those uses and
+keeps the parameter and its premises while other parts of the scheme read them.
+A view with no enclosing witness scope projects its witnesses through the collection value.
+A projection of an enclosing kind's witnesses preserves the family's function kind and witness
+placement, as a suspension does. Its defining equation carries the projection and any renaming
+of the value binders. A subsequent alias can read that kind and scope through the definition.
+The kind component must admit the projection described below, or the defining type must have
+no function kind at its root.
+In the latter case independent kind relations remain in the scheme without a binding to the
+defined family. The basis contracts defining equalities onto their defining types.
+A definition with a term substitution can replace each application of its family. Generalization
+applies the definition's frame, then substitutes the arguments for the indices the defining type
+can read. It substitutes the type throughout the scheme, including parameter bounds, held terms,
+comparisons, and the types carried by kind and capability premises. It then removes the family
+declaration and its defining equality. If substitution shortens a comparison's telescope,
+the same equality proof can identify a family that is now covered at every index.
+Families equal to the same witness projection throughout the same
+telescope share one definition. That definition retains its defining premise while a type,
+premise, or another retained definition reads the family.
+A component of private kind variables with at most one neighbor outside the component
+cannot contribute independent witness ranges to that neighbor. A range walk through the
+component would have to return to the same kind. When the component has a neighbor, its pin
+must cover the component's pins before generalization removes it. A concrete bound or
+construction supplies evidence of its own and retains the kinds it names. Binder-owner connections
+also count toward the boundary, since another kind can read the owner's witness names through a
+proxy.
+Retained frames and binder owners can also make a kind observable.
+An upper edge can deliver lower witness bounds to its target when the target moves shallower.
+A path of lower edges in the same direction preserves agreement and level lowering, but
+carries upper witness bounds. A reduction must preserve both the path used to lower levels
+and the delivery of range bounds under the resulting levels.
+
+Kinding premises hold a type and a kind under typed binders. Trait premises name the original
+operand and associated types. Equal trait premises share one index; each associated effect
+parameter names that premise. A call in a type's held term names its premise by index.
+Instantiation allocates every obligation before emitting any premises and binds each reference
+to that instance's obligation.
+An answered structural `Iterable` watch adds no premise when whole-scope upper bounds lead
+from its operand to a known collection. The associated result already has the subtype edge
+the rule emitted. Subtype reduction checks the retained watches when it selects a replacement
+for a variable. A call in a held term still names the premise that supplies its proof.
+
+A use instantiates the parameters once, shared by the body and the premises. Ordinary constraint
+emission records the premises in the caller's solver. Capture identities stay shared.
+Diagnostic materialization renders the scheme and does not construct its constraints.
+
+A subtype premise keeps the definitions its refinement comparisons can unfold, along with
+their dependencies. A projection or family application reads its operand in the type's own
+`let`s and substitution frame. A premise's scope can use a comparison from another scope
+when it holds that comparison's binder types and lexical definitions.
+
+Instantiation gives the lexical definitions the same copied names as their uses before any
+of the subtype premises are drawn. The premise compares its types and guard through the scope's
+`let` exits, so any bounds it records carry the definitions outside the comparison. Closing a
+bound can bring another binder into scope, where refinements can read its definition.
+
+A function-kind parameter declares a pin (possibly unpinned) and any names of
+its witness binders. Its declaration has no solver home. An indexed type parameter keeps its
+formal names alongside their domains. Its kind binding states the kind of its value and the
+kind-dependent or written witness scopes it may read. Generalization can remove a private kind
+whose telescope includes the definition and the parameter's indices when no independent fact
+observes its other scope or witness ranges. A pin supplied by an ordinary, pointwise function
+type comparison needs no separate kind declaration either.
+Instantiation supplies the default kind in the caller's scope under the copied indices.
+Each family application supplies the arguments for those indices.
+An index domain is scoped under just the preceding indices of its declaration.
+A result barrier has a separate premise that scopes the private reads in its bounds. The
+result parameter has no private indices. Generalization retains a private binder only where
+the scheme can still read it. An instance allocates a fresh barrier and re-emits the bounds
+in that scope.
+Subtyping two function types or recording a type-variable bound relates the kinds at their
+endpoints. Each variable kind records the other kind under the bound's substitution for that
+endpoint. At the holder of a type-variable bound, the kind reads the same scoped bound that
+subtype checking records. The kind premises retain the direction of these edges. A kind pinned
+to a plain collection or a compute function has no witness ranges to transport across its edges.
+Generalization visits the substitutions that its kind premises retain. Edges for other kinds
+retain the correspondence between their contexts. Construction premises state the sources of a
+collection, in generator order.
+An instance allocates every declared kind and its binders, then records the relations with
+the caller's solver. A kind's frames can read local value binders that occur nowhere in the
+ordinary subtype premises. The kind scheme declares each of their types once. Instantiation
+gives them the same copied names as the frames before recording the relations. A kind edge
+delivers range bounds to its shallower endpoint in that endpoint's scope. Lowering updates
+the levels of all reachable kinds before delivering
+range bounds on newly crossing edges. An identity edge within the same scope delivers
+directly when the receiver has no edge to the source's proxy on that side. Each edge resumes
+after its previously delivered bounds. A declaration with no initial bounds can therefore
+receive witness ranges after instantiation. Kind projection must preserve the delivery path
+in addition to the component's agreement.
+The variable edges of a locally quantified class pinned to plain or
+compute carry kind agreement. A chain through the kinds used by the scheme preserves this
+agreement. Kind declarations that supply evidence and relations to captured kinds stay in
+the class. A private kind vertex with only reciprocal identity-framed variable
+edges, no pin, binders or construction, can be removed when replacing its edges preserves
+both directed contribution reachability and undirected kind connectivity. Reciprocal
+identity-framed kind relations then use the same reachability basis as subtype premises.
+The scheme stores a reciprocal identity relation between its declared kinds once. Replay
+records both incidences in their original positions.
+An unguarded subtype premise supplies a kind incidence when its owner has an identity
+frame and the other endpoint supplies the recorded kind frame. The scheme stores the
+incidence's replay position with a reference to that premise. Instantiation reads the
+declared kinds and frame at that position, before checking the subtype premises. A rewrite
+that changes a premise first restores the kind incidences it supplies.
+
+Capability parameters declare capability sets at a scope. A capability premise states a
+contribution, an upper limit, a filtered flow, an open input, an input proxy, or the effect
+associated with a trait premise. The solver retains the incidence of each generating flow at
+both endpoints. Composed paths and pushed items implement propagation; generalization does not
+retain them. Trait instance selection contributes evidence to its effect variable. A uniquely
+determined source for that effect, including the effect parameter of an in-scope assumption,
+supplies it through an ordinary generating flow. Otherwise the generalized effect relation
+names the trait premise and the associated effect of that premise.
+
+A conditional ordering premise declares a proof identity and its typed operands. Multiple
+operand views can name the same proof. Instantiation allocates the proof identities before
+transporting their operands, and registers the instantiated premises with the ordinary ordering
+check. The defining run's decision does not carry into a use.
+
+An identity-framed capability flow component uses the same graph projection and reachability
+basis as identity-framed kind and subtype relations. A capability edge imposes only directed
+reachability. A kind edge also imposes undirected pin connectivity. Generalization retains the
+capability variables read by the whole scheme, including terms in subtype substitutions and
+associated types in trait premises. Upper limits, input proxies, and filters that change
+admission also retain the variables they read. A flow that preserves the capability can bypass
+a private variable when its telescope contains the entire telescope of the source or the
+target. Every place a capability could name at both ends is in scope along the resulting path.
+The bypass carries the last call site along the path. A cycle that would collapse to a
+self-flow retains its relay when the cycle changes the site. Generalization reduces unlocated
+transitive flows within each scope.
+An input proxy only relates the two open-input markers when an ordinary identity flow
+already carries its capabilities into its source. If those markers agree, that proxy
+adds no condition when translating the graph into ordinary clauses.
+
+Generalization declares a settled compute or plain collection kind with its pin. A concrete
+bound giving it that pin adds no premise. Relations between kind variables still specify which
+kinds agree when instantiated.
+
+When a component is expressible in ordinary clauses, generalization records the same
+capability clauses that annotation lowering produces, including the clauses of functions
+in unscoped trait operands and associated bounds. An exact callback clause checks what
+a caller supplies and provides the declared set, even when the definition never calls the
+callback. A filtered parameter occurrence retains the exclusions on its incoming paths.
+The effect from two paths naming one unquantified trait premise and member is one clause
+parameter. A separate upper limit remains a premise unless it follows from the retained
+contributions.
+The capability annotation of a held expression can store its fixed set once the retained
+premises entail that set. Such an annotation introduces no independent input.
+
+**Planned:** Upper limits that admit instantiated clause parameters require a native admission
+relation. Generalization must also cover the witness context when an internal written sum is
+absent from the retained type or premises, non-term subtype scope morphisms, quantified trait
+proof applications, nested quantified scopes, and the lexical facts under which bounds hold.
+Projection of nonidentity morphisms and concrete witness ranges is not yet minimized.
+Generalization must preserve these premises before discarding the historical records. A
+definition-local solver handle in a generalized type is an invalid scheme.
+
 #### A name of a generalized binding
 
 `should_generalize` also admits a `let` whose right-hand side is a `Var` naming a generalized
@@ -1342,7 +1844,7 @@ A `let` that `scoped_let` does not generalize is bound at its type as seen from 
 (`lower_levels` in `infer/solver/constrain.rs`): every variable the type reaches moves down to that
 level, transitively through bounds, kinds and capability edges, and a declared feed's channel name
 is at that level too. A capability variable moves with each deeper variable an edge stored on it
-reaches and with the types its capabilities name (`lower_capability_levels`), so an edge stored on
+reaches and with the types its capabilities name (`lower_var_levels`), so an edge stored on
 a variable still names nothing deeper than it. The right-hand side is emitted one level up, where a
 generalized sibling's is, so without the move the sibling's scheme would quantify the binding's
 variables and each of the sibling's uses would get a disconnected copy: beside `out: Feed(_)`, every
@@ -1445,13 +1947,8 @@ depth 𝑑 is walked 2^𝑑 times. Repeated
 diagnostics are deduplicated. Memo registration avoids cloning an outer callee independently for
 every dead use, but it does not remove the general specialization-growth problem.
 
-A failed use that returns before renaming can still refer to a binding dropped during the let
-rebuild. No pass reads that tree: `run_frontend` in `ccl/context.rs` resolves each inference
-error's blame node to a source span and then discards the tree. The fix is to replace the failed
-use with `TypedExprNode::Error`, keeping its `NodeId`, and to widen that node's contract from
-pending lowering errors to pending lowering or inference errors. The contract records how the node
-is used today. Its guarantee is that no pass running on an error-free tree meets the node, and a
-failed inference run keeps that guarantee.
+Stamping replaces a rejected use with `TypedExprNode::Error` at the same `NodeId`.
+The placeholder has no reference to the generalized binding removed when the let is rebuilt.
 
 Trait requirements need an additional check. Eager obligation narrowing depends on concrete
 types arriving, so resolving an unused definition alone does not establish satisfiability of all
@@ -1533,7 +2030,7 @@ kind, and witness/kind shape. It does not use fresh inference-variable identitie
 for those distinctions.
 
 A sum keys the kinds its binders range over. A funkind variable states none, so each of its
-positions keys what reaches it, by the relations `var_binder_kind` reads (`key_var_binder` in
+positions keys what reaches it through `kind_range::fold` (`key_var_binder` in
 `solver/spec_key.rs`). Without them, two uses whose sums range over different domains share a
 clone typed over one of them (`a_data_function_type_admits_both_collections` in
 `tests/it/compilation_pipeline/type_annotations.rs`).
@@ -1563,10 +2060,11 @@ is left to the use's later context by its own clone, which a shared clone cannot
 one shares by key only in a walk whose types are dropped
 ([Checking a definition alone](#checking-a-definition-alone)), where nothing later reads it.
 
-A definition checked alone is where this matters: each use inside it is at variables the
-definition leaves open, `f(x)` at `?𝑎 ⇒ ?𝑎` for a parameter `x`, and every such use of `f` reads
-alike. Without sharing, each use cloned `f`, and each clone of `f` cloned its own callees, which
-doubled the clones per level of a call graph whose definitions each call the next twice.
+A definition checked alone supplies one numbering for each read of its unanswered variables.
+The reads can reach different representatives of an unknown position after the pin connects it
+to another part of the graph. Each read retains variable identity within its own shape
+(`clone_key`). A chain whose definitions each call the preceding one twice shares the open
+specializations at each level.
 
 A copy of a use takes the clone of the use it copies, whether or not the key determines that
 clone. A refinement predicate holds the term it refines by, so a call in a group-by key or a
@@ -1576,6 +2074,10 @@ clone minted for the first occurrence already answer it. `specialize_use` record
 instantiation (`Specialization::instantiation`) and gives a use whose instantiation equals a
 recorded one that clone. Specializing each occurrence separately would pin every clone into the
 same variables, and each later key and compaction would walk all the earlier clones.
+
+The write pass records a rejected use by its definition and instantiation as well as its node.
+A copy with the same instantiation preserves the rejection, so stamping can continue to the
+original error.
 
 Equal instantiations identify copies only because inference instantiates each use with fresh
 variables. Two uses in the tree itself are distinct uses, so `specialize_use` asserts in debug
@@ -1600,10 +2102,10 @@ polarity, and enclosing binders, and keeps each result with the accumulated subs
 reached under, restricted to the names that substitution could act on below the variable
 (`ConsultedNames`, compaction's `consulted_below`). A later reach reuses a result whose restricted
 substitution is the same, as the identity's is wherever the substitution acts on none of those
-names. A witness half skips the memo only where the dependency summary retains witness dependence;
-unknown summaries also skip it. A cycle along one bound chain is finished as compaction finishes one
-([Cycles of variables](#cycles-of-variables)). This memo belongs to one `spec_key` calculation; it
-is distinct from the specialization list stored on a frame and from compaction's memo.
+names. The memo compares the whole substitution when the summary is unknown or the substitution
+has a witness half the variable may read. A cycle along one bound chain is finished as compaction
+finishes one ([Cycles of variables](#cycles-of-variables)). The memo belongs to one `spec_key`
+calculation. The specialization list stored on a frame and compaction each have their own memo.
 
 ##### Key timing and precision limits
 
@@ -1762,9 +2264,8 @@ rebuilt allocation; a vacuous rewrite retains the original. A substitution appli
 new term (`Subst::apply_type`, `apply_expr`) is such a pass for the length of one application, its
 context the active substitution. A walk that only reads predicates visits each allocation once.
 
-This is not a global interning rule for every structurally equal predicate. Different contexts can
-require different results, and [generic instantiation](#one-known-exception-scoped-and-unfixed-generic-instantiation)
-currently creates separate allocations even for occurrences that shared an allocation.
+Different contexts can require different predicate allocations. Coalescing can share matching
+reads of the same origin after it resolves those contexts.
 
 Sharing affects later compilation cost. Planning memoizes predicate compilation by allocation and
 base type. Splitting one predicate into several equivalent allocations can make it compile each
@@ -1803,23 +2304,6 @@ written in two places keep their own terms, and each term's nodes descend from i
 `equal_type_let_definitions_written_apart_resolve_to_their_own_source` in `src/ccl/panes.rs` checks
 this for two type `let`s.
 
-#### One known exception, scoped and unfixed: generic instantiation
-
-`transport_refinement` in `infer/solver/transport.rs` clones the predicate, freshens its type slots,
-and installs an unconditional new `Rc`. It does not use a `PredMemo`. Occurrences that shared an
-allocation before instantiation can therefore emerge as separate allocations, including inside one
-specialization clone. The copies keep the predicate's origin, and coalesce shares the equal ones
-it reaches ([Copies of one held term share after
-coalesce](#copies-of-one-held-term-share-after-coalesce)). Equal copies can retain separate
-allocations after two uses of a definition that holds a filter.
-
-The downstream cost of this exception is not established here.
-
-A possible remedy is memoizing freshening under an adequate context, which is not implemented. A fix
-must also preserve node identity: sharing one rebuilt term across slots is valid, but two distinct
-live terms must not carry equal `NodeId` sets. `distinct_predicate_terms_never_share_a_node_id` in
-`src/ccl/panes.rs` guards that distinction.
-
 #### Type-slot coverage
 
 A predicate walk must visit every carried type slot, not just `expr.ty`. The set includes
@@ -1850,6 +2334,7 @@ relevant distinction can reuse the wrong result.
 | --- | --- | --- |
 | `simplify` | `()` | The rewrite depends on the term |
 | `uniquify` | `()` | Shared occurrences preserve the same binding interpretation; copied subtrees are uniquified before copying |
+| `scope` | Renames of the term's free names | Two occurrences read the same binders under the same names |
 | `coalesce` | `()` | Shared occurrences are resolved under the walk's common graph and scope assumptions |
 | `inline` | `()` | The substitution is fixed for the sweep; shadowed subtrees are skipped |
 | `subst` | `Subst` | Different substitutions must not share a result merely because the allocation matches |
@@ -2046,11 +2531,15 @@ deeper variable stands there as its proxy, and every copy carries its edge to th
 reaches a copy's variable reaches the proxy. A type flowing into a shallower variable is extruded,
 and so is a capability ([Capabilities cross levels by push](#capabilities-cross-levels-by-push)).
 
+A freshening records the inference variables it allocates, including suspensions minted by
+substitutions during the copy (`FreshenCache::allocations`). When it copies a function, it enters
+the function's witness scope on those variables alone. Captured variables preserve their scopes,
+even if another operation allocated them after this freshening began.
+
 An inference variable's funkind variable is part of its handle, so the copy of the variable is
-minted over a copy of the funkind variable (`mint_copy`). Recording on the funkind variable's copy
-waits until the variable's copy is registered, and then precedes the variable's bounds: the bounds
-name the funkind variable's binders, which its copy renames. It is the copy any funkind variable
-gets, edges and their substitutions included.
+minted over a copy of the funkind variable (`CopyPlan::mint`). The plan installs the kind's facts
+before the inference variable's bounds. The bounds name the kind's binders, which allocation
+already registered under their new names.
 
 That order holds for every variable a handle holds, its holder's fixed-field dependency: an
 inference variable's funkind variable, and a proxy's binders owner. The dependency is minted with
@@ -2095,10 +2584,10 @@ the relation debug-asserts that no open variant reaches its left side.
 types. The rendered `| …` distinguishes an open demand from an exact arm set. Runtime extents
 have no openness marker.
 
-When variant contributions merge, openness remains open only if both contributions are open.
-The tag maps still use polarity-dependent intersection or union. With a mixture of open and closed
-contributions this is an approximation; the reachable nested-child case and its tests are specified
-under [The collapse happens at the position](#the-collapse-happens-at-the-position).
+A join of producers unions the tags. A meet of closed variants intersects their tags. A meet of
+open demands stays open and carries a payload demand for every tag either side names. In a
+mixed meet the closed side supplies the tag set. In each case shared payloads merge at the
+position's polarity.
 
 A union of lower bounds is a solver operation, not a positional variant. Incompatible primitive
 bounds do not invent tags: `Int` and `String` at one position produce `IncompatibleBounds`.
@@ -2138,12 +2627,12 @@ information their rules consume.
 
 Computing a result refinement is different from inheriting one. A refinable operator (`+`, `-`,
 `*`, `==`, `<`, `<=`, `>`, `>=`, `and`, `or`, `not`) refines its result by the operation it
-computes: `𝑎 - 𝑏` types as `{Int | __elem == 𝑎 - 𝑏}`. A trait-typed operator's obligation builds
-`__elem == 𝑎 - 𝑏` from its operands when it deposits `Output` (`OperatorResult::Associated`,
-`OutputRefinement`), so the refinement is the operator's whichever instance answers. It rides the
-deposited lower bound, on the base the instance settles, rather than wrapping the result variable:
-a refinement around a variable is dropped where the variable resolves, so a mutable variable's
-write would lose it, and a `let` chain's discharge reads it off the bound. A scheme-typed operator
+computes. Integer subtraction types as `{Int | __elem == 𝑎 - 𝑏}`. When the candidate instances
+agree on the output base and differ on the operation,
+the obligation records the base as an upper bound. Once the candidates agree on the primitive,
+the obligation contributes the base refined by the operation at its operands. A declared function
+contributes its declared output. A mutable variable's write and a `let` chain's discharge both
+read the refinement from the lower bound. A scheme-typed operator
 (`and`, `or`, `not`) refines its scheme's result base where `emit_binop` or `emit_unary` types the
 node. `RefinementTemplate::predicate` states the operation only of an `Int`, `UInt` or `Bool`
 result. These refinements do not establish that arbitrary arithmetic predicates are inferred. Any
@@ -2354,13 +2843,14 @@ encoder's term forms is stated.
 Lookups are demand-driven. For `x = 2`, the predicate `t + x == t + 2` needs the assumption
 `x == 2`. For `y = x + 1`, translating `y`'s refinement can trigger the lookup of `x`.
 Paths are marked before their assumptions are traversed, preventing recursive re-entry.
-The encoder does not enumerate unused binders or all fields of a product. Besides avoiding work,
-this prevents an unrelated contradictory binder from proving an otherwise unsupported query.
+The encoder visits the binders and product fields its query reads. An unrelated contradictory
+binder therefore contributes no proof. `BinderScope` prepares a transparent binder's definition
+once, at its first lookup, so checking an unused definition does not expand its local bindings.
 
 | Caller/environment | Available assumptions and policy |
 | --- | --- |
 | Emission through `constrain_subtype_in` | `InferCtx` supplies lexical and recorded opaque binder types. `value_type` resolves their positive contributions with opposite-side compaction disabled, so a use's demand cannot prove itself. |
-| Post-inference checks | `CheckCtx` supplies lexical and opaque binder types from the tree through `constrain_subtype_in` and `constrain_subtype_under_in`. Recorded `Var` types are trusted; a missing scope entry contributes no assumption rather than a name-resolution error. |
+| Post-inference checks | `CheckCtx` records checked lexical and opaque binder types and branch facts in `BinderScope`. A missing scope entry supplies no assumption. |
 | Inlining's discharge check | `BinderScope` supplies the `let` and lambda binders enclosing the call, the opaque binders met so far, and the facts of the `match` arms enclosing the call ([Arm facts](#arm-facts)). A loop target or pattern binder contributes no type. An argument that is a path is assumed equal to the parameter's value (`smt::equal_to`), which links the arm facts about the path to the query. |
 | Coalescing | `ResolvingScope` supplies the binders the walk has entered, resolved, and the facts of the `match` arms enclosing the position. A specialization decides both of its pin edges under it. |
 | `NoScope` | Supplies no binder types. Used by probes without a program scope. The query can prove less than one with lexical assumptions. |
@@ -2678,19 +3168,29 @@ set during structural normalization does not itself infer those expression trees
 
 #### A shared hole naming a domain states an equation
 
-Lowering uses a shared hole to identify a comprehension's domain with the domain of the
-collection it walks. The forward annotation constraint alone places one bound at the contravariant
-domain position; it does not establish equality between all domains mentioning that variable.
+A comprehension and a statement loop encoded as a collection visit the keys of their
+opened source. Lowering gives the generated key parameter, the source reads, and the result
+collection's annotation one domain hole. Inference allocates the shared variable when it
+binds the parameter, in the scope enclosing the body. A filter refines that same base
+domain with its predicate. Keeping the keys that pass preserves their positions, so
+filtering `box([0, 9])` by `x > 1` keeps the key `1`.
 
 The variable a shared hole normalizes to when it is written as a function annotation's domain
 names one domain (`InferVar::names_domain`, marked by `normalize_annotation`). An edge between
 two functions whose domain is that variable takes the invariant-domain path even while neither
 kind is known, so the domains are drawn in both directions
-([Data domains are invariant](#data-domains-are-invariant)). The mark is set when the variable is
-minted and copied when it is freshened, so the equation holds on whichever edge the domains meet.
+([Data domains are invariant](#data-domains-are-invariant)). Normalizing the annotation
+marks the shared variable. Instantiation copies the mark onto the new variable.
 The collection a comprehension walks is an `Iterable::elements` call, whose type is a variable
 until the [collection rule](#a-collection-is-answered-off-the-table) relates it to the source, and
 the source's domain reaches the annotation through that variable.
+
+When a closed type bounds a position on both sides, the position equals that type. The bounds
+can reach it through other variables, provided each edge relates the whole variables without
+a substitution. Compaction keeps that witness and omits other closed bounds when subtyping
+proves them redundant in their original direction. For example, a key proved to be in `0..3`
+is a lower bound on the shared key type, not another collection domain. Two distinct domains
+stated as equations still conflict.
 
 Negative compaction has a different responsibility: it reads constraints already admitted.
 A witness demand is checked against its candidates by `constrain_go`. A witness reference and
@@ -2752,7 +3252,7 @@ Three mechanisms have distinct responsibilities:
 - Pi closing and opening convert references between stored indices and the names or arguments
   used by a reader.
 
-Generalization freshens inference variables; it is not term substitution. Predicate allocation
+Instantiation allocates variables for the quantified parameters; it is not term substitution. Predicate allocation
 sharing is a separate contract described under
 [Predicate memo contexts](#predicate-memo-contexts).
 
@@ -2783,6 +3283,11 @@ Capture avoidance depends on the binder discipline and the substitution's scope 
 Assertions check violations instead of silently alpha-renaming arbitrary input trees. This is an
 implementation contract, not a proof that malformed substitutions cannot be represented.
 
+A replacement stands in the substitution's outer scope. Crossing a function codomain, a
+dependent tuple component, or a family body increases the distance of the replacement's
+references to enclosing type binders. References bound within the replacement keep their
+distances. A function codomain crosses a binder position even when the function is unnamed.
+
 #### Every binder is bound in one place
 
 A substitution is keyed by name and composes by name, so a name bound at two sites would be one key
@@ -2804,23 +3309,17 @@ for two binders. Every binding site inference sees binds a name that no other si
   name in a recorded bound must be in the holder's telescope, so a unique or synthetic
   binder in the copied state is either captured from that definition scope or introduced
   inside the definition. Ownership does not depend on the use site's telescope
-  (`is_definition_binder`). The instantiation gives each owned binder a fresh name
-  (`FreshenCache::binder_name`). The fresh name replaces the binder in each copied variable's
-  telescope, in each function, dependent-tuple and
-  family binder it copies, in each capability it copies (`Capability::renamed`), and in each
-  substitution it copies, a binder that a discharged term introduces included
-  (`Subst::mentioned_names`). Once the copy is complete, `rename_instance_binders` renames the
-  binders in every copied bound, kinding constraint, guarded bound, funkind edge and trait
-  obligation. A variable at or below the cutoff is not copied, and its bounds keep the
-  definition's names, so the instance reads it as `𝑉‹ρ›`, its suspension under the renames `ρ` of
-  the binders it stands under. An operator scheme's instantiation names its binders the same way.
-- A specialization clone binds its own copy of each binder its definition binds, as an
-  instantiation does. Its freshening names each binder the clone's tree binds afresh
-  (`FreshenCache::name_definition_binders`), and `scope::rename_binders` renames them in the
-  tree. Each type slot of the clone reads a variable the clone shares with the definition as its
-  suspension under the renames. What coalescing records of a binding by its name
-  (`definition_telescopes`, `bound_at_annotation`, `instance_functions`) is recorded again under
-  the clone's name (`specialize_use`).
+  (`is_definition_binder`). The instantiation names each owned binder in its source inventory
+  afresh (`FreshenCache::binder_name`). That name replaces the binder in copied variable
+  telescopes, type labels, capabilities and substitutions, including binders a discharged term
+  introduces (`Subst::mentioned_names`). Bounds, kinding constraints, guarded bounds, kind
+  edges and trait obligations enter the copy under the fixed correspondence.
+  A variable at or below the cutoff is not copied. Its bounds keep the definition's names, so
+  the instance reads it as `𝑉‹ρ›`, suspended under the renames `ρ` of the binders it stands under.
+  An operator template has no definition inventory and assigns its names as freshening reaches them.
+- Specialization re-emits the retained lowered definition in its lexical scope. It gives the
+  definition fresh binders and checks it at the type of the use. A nested definition records
+  the binders and the parameter values of that specialization.
 - A copy shares its origin's inference variables, and a variable's telescope names the origin's
   binders. A discharge copy placed during inference is therefore well scoped only while no
   variable it holds has a bound that names a binder the copy renamed. In debug builds,
@@ -2849,6 +3348,10 @@ elsewhere. An identity rename on either side leaves the binder in the frame. In 
 `then` panics on a binder for which `𝑎`'s mapping, carried through `𝑏`, and `𝑏`'s own entry
 disagree.
 
+When a composition returns a reference to its source binder, the reference still reads that
+binder whether the final step renames it or passes it as a value. If the second substitution
+holds the binder with a `let` exit, the composite holds that definition.
+
 A contribution's join can leave its binder in the frame. A place received through a parameter
 crosses the signature's earlier parameters, which the history's type stands under ([A contribution
 crosses the binders after its target](#a-contribution-crosses-the-binders-after-its-target)). The
@@ -2859,12 +3362,17 @@ is checked.
 
 A composition meets this where each half is read in the frame it acts on. A walk over the bound
 graph keeps the entries for the frame it reads in: `Subst::binders_in` at each variable, and
-`Bound::reading_subst` at a bound on an instance. Each half of a closure bridge keeps the entries
+`Bound::reading_subst` at a bound on an instance. `Subst::then_in` composes both halves in
+the source variable's scope. The corresponding concrete type operation, `then_on_types`,
+uses the type positions the substitution can act on. Each half of a closure bridge keeps the entries
 for its own edge's frame ([Native bound edges and closure](#native-bound-edges-and-closure)).
 
 A type `let` shadows an outer substitution's entry for its binder. The remaining substitution
 acts on the definition and the body. `Subst::under_type_let` carries this scope into the solver's
-type walks.
+type walks. Applying a substitution to a stored type rewrites the definition, then composes its
+local scope exit with the shadowed substitution before descending into the body. This makes the
+definition available to suspended variables and visits the body once. The result holds the
+definition where its binder is read.
 
 #### Native bound edges and closure
 
@@ -2881,6 +3389,10 @@ The codomain comparison aligns binder names with `Subst::aligned` when required.
 record the resulting relation in its native direction. Pre-inverting a discharge would lose the
 argument replacement, including when a concrete function reaches an earlier opaque application.
 
+When an edge discharges a witness, comparison and compaction apply the full substitution to the
+witness reference before reading the replacement type. If the discharge projects the witness of a
+local collection, the replacement holds the collection's definition under a [type `let`](#a-type-let).
+
 A variable's side of an edge keeps only the entries that can act on the variable
 (`Subst::acting_on`). A variable's content names only its telescope's binders and the witnesses its
 witness scopes may bind ([The invariant](#the-invariant)), so these entries leave it unchanged and
@@ -2888,8 +3400,11 @@ are dropped:
 
 - an entry, rename or discharge, for a binder outside the variable's telescope;
 - a witness entry, rename or discharge, for a witness no witness scope of the variable may bind;
-- a respelling (`Elim::Onto`) or witness map (`Elim::Map`) that relates to none of the variable's
-  witness scopes, when no entry applied before it acts on the variable.
+- an explicit witness map (`Elim::Map`) that relates to none of the variable's witness scopes,
+  when no entry applied before it acts on the variable.
+
+A kind respelling (`Elim::Onto`) stays on the edge. A later kind bound can relate the kinds and
+make the same respelling act on that edge's witnesses.
 
 `constrain_go` restricts each side that is a variable, on entry, so one constraint reached along
 several paths, each composing the binders of the dependent applications and lambdas it passed
@@ -2937,6 +3452,9 @@ two views:
    `[lo ↦ 0, y ↦ 0]` and a body's `[𝑎 ↦ y]` meet at `[lo ↦ 0, y ↦ 0, 𝑎 ↦ 0]`. A body reaching
    a copy of its definition, `[lo ↦ lo′, y ↦ y′, 𝑎 ↦ y′]`, meets the call at the same instance.
    This holds while at most one of the two discharge parts reads a binder the other maps.
+   A discharge view also meets a view that it becomes by taking the latter's entries for the
+   remaining binders. For `[record ↦ x]` and `[record → arg, x → arg]`, applying `[x → arg]`
+   to the first view gives the second view's image for both binders.
 5. Otherwise, split rename and discharge parts. Equal discharge parts, compared modulo term type
    slots, permit a bridge through an invertible rename part.
 6. Whole views equal modulo type slots also need no bridge.
@@ -2944,13 +3462,18 @@ two views:
    `L <: 𝑉[𝑥 ↦ 𝑎]` and `𝑉[𝑥 ↦ 𝑏] <: 𝑈` say nothing about `L` and `U`, and the closure draws no
    edge (`bridge_holder_gap` answers `None`).
 
+When closure renames a binder of the active comparison, the renamed binder carries that
+comparison's scope and domain into the common instance. The same scope-exit rule applies if a
+derived edge carries that binder out of its scope.
+
 `ConstrainCache` records the side-substitution pairs seen for each `(lhs, rhs)` type pair.
 Two applications such as `g(0)` and `g(1)` must not collapse solely because the underlying variable
 pair is equal. This cache breaks repeated edge processing; its existence alone is not a general
 termination proof for arbitrary substitution-bearing graphs.
 
-Rendering a bound is different from transporting an edge. `Bound::render_subst` combines the
-content substitution with the inverse of the holder substitution. If the latter is not invertible,
+`Bound::render_subst` combines the content substitution with the inverse of the holder
+substitution in the content type's scope. Closure and watch transport compose substitutions
+in the scope of each type the substitutions act on. If the holder substitution is not invertible,
 it preserves the invertible rename part and leaves the discharge part unapplied: the content is
 already in the post-discharge context. A non-injective rename part can also fall back to identity.
 Debug checks require every untransported binder to be absent from the content as the content
@@ -2968,7 +3491,7 @@ by holder and bound side. Different incoming substitutions reuse the flags, then
 eligible bound under their own accumulated substitution. A later walk checks eligibility again.
 
 `compact_go` accumulates these rendering substitutions while following bounds and forces the
-composite at refinement leaves. `RefinementScope` then closes references against the functions
+composite at refinement leaves. `RefinementScope` reads each predicate under the functions
 enclosing that position. Identity transport preserves an unchanged predicate.
 
 #### An edge through a discharge is a fact about an instance
@@ -3002,6 +3525,9 @@ half puts in. Each reader of a variable's bounds treats such an edge as follows:
   ([An elimination reads a sum through a term](#an-elimination-reads-a-sum-through-a-term)) acts
   on `𝑉` unless `𝑉`'s funkind settled plain. A fact about `𝑉[σ]` that these walks do not read
   stays out of `𝑉`'s answer and reaches the variable that stands for the instance.
+  When `σ` substitutes a value argument, a rename into a held type `let` can read that
+  definition specialized at the argument. A bound that depends on this read stays on the
+  instance.
 - **The domain join** over `𝑉`'s lower bounds (`distinct_data_domains`) compares two collections
   where they bound one type: both on `𝑉`, both on one instance, or one on `𝑉` and one on an
   instance, with the instance's substitution applied to the first's domain. Collections on two
@@ -3023,6 +3549,13 @@ A discharge-bearing bound represents applying a dependent type to a term argumen
 domain accounts for names permitted in the stored type before that application is forced.
 `Subst::invert` does not invert a discharge; it accepts only injective rename mappings.
 
+A compute application can use the callee's result variable directly when its telescope excludes
+the callee's arguments and it has no witness scope. Argument and capability checks still run
+against the callee's type. A dependent result retains its substitution.
+A call's demand can use the callee's scope when its domain is already known. Every additional
+caller binder that the domain can read must enter that scope before the demand's formal,
+including the binders needed by its index types.
+
 Pi indices do not eliminate every name-based transport operation. Live bounds still name
 telescope entries, and the closure bridge still uses `Subst::aligned`. The cases and failure mode
 are specified under [Native bound edges and closure](#native-bound-edges-and-closure).
@@ -3042,12 +3575,14 @@ suspensions it mints for the rest of the outermost read, so a walk that meets `�
 `𝛽`, which ends a walk through a cycle, and forgets them when it ends. A read then leaves nothing on
 `𝛼`, so what a later read or a freshening finds there does not depend on which reads came before.
 A constraint entered during a read opens a write scope (`Solver::write`), suspending the read's
-private map. It records its own suspensions on their variables.
+private map. It records its own suspensions on their variables. A further substitution on a view
+minted in the same read is composed directly on its source, because the view has no further
+constraints. A nested write ends that guarantee for the previous views.
 
-A substitution whose binder half names no binder in `𝛼`'s telescope, and which has no witness half,
-leaves `𝛼` unchanged. `𝛼` resolves to types naming its telescope's binders and nothing else
-([The invariant](#the-invariant)), so the binder half acts on none of them. A telescope does not
-list witnesses, so a witness half always suspends. The bound keeps `σ` whole: other bounds have
+A substitution whose entries act on neither the term nor the witness scopes of `𝛼` leaves `𝛼`
+unchanged, by the variable's scope invariant ([The invariant](#the-invariant)). A correspondence
+from a term binder to itself leaves no entry and creates no suspension. The suspension's bound
+keeps `σ` whole. Other bounds have
 their witness half applied when they are stored (`Bound::with_subst`), and here that application is
 `𝛼[σ]` again.
 
@@ -3066,16 +3601,31 @@ naming the variable once they resolve.
 
 ### Dependent application and reconstruction
 
-`InferCtx::apply` creates a fresh expected binder with `Name::solver_arg`, a domain variable, and
-a result variable. The result is the expected function's codomain, so it is minted under the
-binder, as an annotation's named function mints its codomain. It emits the one-way function-shape and argument constraints described under
-[Apply is one-way](#apply-is-one-way). A further fresh variable receives the result as a lower
-bound under the discharge mapping from the expected binder to the argument.
+A unary compute call with a known binder-free signature reads the function's codomain as its
+result. The function comparison checks the argument and delivers the call's capabilities.
+A materialized empty capability clause is checked directly. A clause that can still contribute
+capabilities gets a call-site variable that flows into the enclosing body through its filter.
+
+Other calls in `InferCtx::apply` create a fresh expected binder with `Name::solver_arg` and a result
+variable. The result is the expected function's codomain, so it is minted under the binder.
+When the application leaves its function kind to inference, a known compute callee supplies that
+kind. A unary compute call uses the argument's type as its expected domain. A known compute
+parameter list can use its actual argument types in the same way when no parameter domain reads
+an earlier formal, including through an unresolved type or capability. A unary lookup can use the
+argument type when a whole-scope plain collection bound gives it that same invariant domain.
+Other applications mint domain variables. The rule emits the constraints described under
+[Apply is one-way](#apply-is-one-way). When the codomain still needs inference, a fresh variable
+receives the result as a lower bound with the binder discharged to the argument.
+
+A lookup on a plain collection whose type already states a codomain reads that codomain at the
+argument. A compute call also reads the declared codomain at its arguments when that type is free
+of solver handles and free witness references. The shape, argument and capability checks still
+apply. A result of type `V(k)` thus stays a family application at the supplied key.
 
 The discharge stays suspended while the result's refinements are in the bound graph. Coalescing
 forces it after the function correspondence has reached the result. The expected binder is fresh
-even when the function type is already known; reusing the definition's binder would conflate the
-application's temporary correspondence with that binder's existing scope.
+even when the dependent function's type is already known. The application's temporary
+correspondence has its own scope.
 
 `CheckCtx::apply` reads the function through `Type::read_view` for all three operations: shape,
 argument constraint, and result discharge. For a dependent recorded function, `discharge_codomain`
@@ -3104,6 +3654,11 @@ decides a substitution leaves a variable alone rests on this: a binder outside t
 one the variable's content cannot name
 ([A substitution reaching a variable suspends on it](#a-substitution-reaching-a-variable-suspends-on-it)).
 
+A bound on a discharged instance may read the free names of the terms supplied for its binders,
+including the collection from which a witness elimination projects its witnesses.
+Codomain constraints check for escaping binders in that instance's context. A lower bound joins
+over a codomain binder only if the instance does not already name it.
+
 Two checks hold it, because no single point sees the whole of what a variable resolves to:
 
 - **At record time**, `bound_scope_gaps` reads a bound as its edge leaves it: each free term name
@@ -3124,28 +3679,36 @@ record time, both reported before the bound is recorded:
 - **A variable standing for a type chosen outside every binder of its type** records what it
   stands for (`InferVar::stands_for`), and so do its proxies and suspensions: a variable that
   instantiation or a specialization minted for a declared type parameter, and a hole in a constant
-  family. Such a type is chosen once, so a bound from the value's side of the edge naming one of
-  those binders is a program that gives it a value differing with the binder:
+  family. Such a type is chosen once. A lower contribution across a comparison binder first
+  takes the ordinary join, which can remove a covariant refinement of the argument or result.
+  A bound from the value's side of the edge that still reads an unavailable binder gives it
+  a value differing with the binder:
   `ConstrainError::ParamReadsBinder` (`docs/chl-spec.md`, "Family parameters"). The value is on
   the left of an edge the descent has swapped the sides of an even number of times, and on the
   right otherwise (`ConstrainCache::value_on_right`). Every edge that relates the sides the other
   way round swaps them, the second direction of an invariant pair included. A bound from the demand's side reads a binder
-  the value does not: the second exception where that binder is a codomain edge's, an internal
-  failure otherwise.
-- **A gap naming the binder of a function whose codomain edge records the bound**
-  (`ConstrainCache::codomain_binders`) is a variable that is one type for every value of the
-  binder, which the edge would bound at each value: a meet or a join over the binder. A lower bound
-  is the join. The bound is recorded with its content side composed with a `Mapping::Join` over
-  each such binder it can reach (`crossed_codomain_binders`), and compaction decides each
-  refinement naming one by its position in the bound
+  the value does not. The second exception applies if the comparison introduced that binder.
+- **A gap naming a binder introduced by the comparison** (`ConstrainCache::scoped_binders`)
+  can occur under a function's codomain, a quantified subtype premise, or a dependent tuple's
+  later component. A variable outside that scope has one type for every value of the binder.
+  A lower bound is the join over those values. Bound recording composes its content side with
+  a `Mapping::Join` over each such binder it can reach (`crossed_scoped_binders`). Compaction decides
+  each refinement naming one by its position in the bound
   ([A contribution crosses the binders after its target](#a-contribution-crosses-the-binders-after-its-target)).
+  If the joined bound still reads a comparison binder, the solver reports the unsupported edge
+  before recording it. For example, a single element type cannot stand for collections whose
+  invariant domains still depend on the outer key.
   A bound reaches a binder by naming it, or by holding a variable whose telescope holds it
   (`Bound::reachable_names`), since that variable's resolution can name it later.
   `max([x * x for x in xs])` bounds the aggregate's element below by
   `{Int | __elem == xs(𝑘) * xs(𝑘)}` at each key `𝑘`, and the element is `Int`.
   `set([(x ^+ 1, 0) for x in xs])` bounds the set's element below by `(?𝑒, Int@0)`, with `?𝑒` in
   the scope of `x`, and the element's first component is `Int`. An upper bound is a meet, which
-  the solver does not compute. It is reported as not compiled yet (`codomain_binder_gap`).
+  the solver does not compute. Before reporting `scoped_binder_gap`, the solver checks
+  whether the requested witness projection follows from an upper bound already valid
+  throughout the variable's scope. For example, a bound at every collection `c` also
+  holds at `elements(xs)`. A bound recorded at one particular collection proves nothing
+  about the projection at another.
   When closing a variable's bounds, including guarded bounds, a definite mismatch takes
   precedence over a not-compiled-yet edge. If no definite failure occurs, the first
   not-compiled-yet edge is reported.
@@ -3158,7 +3721,7 @@ An operator scheme's template stands nowhere but under its own functions, so a t
 telescope holds only the binders of the functions it stands under: `box`'s element variable
 stands under `__box_k`. Instantiation names each such binder afresh, and a copy stands at the use
 site's telescope with its template binders entered after it, as that instantiation names them
-(`FreshenCache::site_telescope`).
+(`FreshenScope::Template`).
 
 An opaque binder is bound by the function body, or the program's top level, whose `let` binds it.
 The walk enters each such binder where that body's walk starts (`body_opaque_binders`), so every
@@ -3250,6 +3813,13 @@ lower on exit:
 Element indices count refinement binders alone, so no lambda binds an element reference. A function
 made from a predicate binds a fresh parameter and renames the predicate's element to it, a nested
 refinement's `__elem^1` included (`fn_of_bare_predicate` in `src/ccl/planning/predicates.rs`).
+
+Constraint emission opens each predicate's element at a fresh lexical name. The solver records
+the element's type under that name. Emission closes the stored predicate back to element indices.
+The substitution acts on unresolved type slots as well as the predicate's explicit reads. A
+slot's telescope carries the element index at the slot's refinement depth. A slot defined by a
+suspension uses the source variable's scheme parameter at the substituted arguments. A recorded
+suspension can carry a lexical renaming alongside an element index it inherits from its source.
 
 ### Closing and opening stored binders
 
@@ -3358,9 +3928,8 @@ The same outer reference inside the inner codomain would have index 1.
 Freshening preserves these indices and function names while copying eligible inference variables.
 `transport_refinement` freshens predicate type slots without renaming its term structure.
 Captured outer names remain names and continue to reference the definition's environment.
-This does not guarantee predicate allocation sharing; the
-[generic-instantiation exception](#one-known-exception-scoped-and-unfixed-generic-instantiation)
-remains.
+Held predicates retain their origin so coalescing can share equivalent reads of one predicate
+([Copies of one held term share after coalesce](#copies-of-one-held-term-share-after-coalesce)).
 
 `SpecKey` closes references under the functions it walks and retains names outside that scope.
 Alpha-variant closed binders therefore need not split otherwise equal keys, while distinct captured
@@ -3397,11 +3966,19 @@ and discharges the name it left in the lifted types
 ([A read is named while inference runs](mutability.md#a-read-is-named-while-inference-runs)).
 
 For a transparent value binding, `InferCtx::close_let_type` runs after restoring the enclosing
-telescope. It creates the let
-node's result variable there and adds the body's type as a lower bound with the binder's exit
-`[𝑥 ↦ definition]`. A direct substitution into the body's variable would miss refinements
-stored on its bounds. Returning that variable unchanged would expose its local name outside
-the binder without a mediating edge.
+telescope. A result whose type and bounds cannot read the binder leaves the scope directly
+when its value-read type agrees.
+When a result still reads the binder, the let creates a result variable in the enclosing scope
+and adds the body's type as a lower bound with the binder's exit `[𝑥 ↦ definition]`. The edge
+carries the discharge to refinements stored on the body's variable. If both the fixed result and
+its value-read type are independent of the binder, their edges carry the identity substitution.
+This avoids preparing a transparent definition that the result never names.
+
+When inference quantifies a result, a transparent definition held by such an edge supplies a
+family index only if the contract still reads its binder. The dependency walk checks the retained
+premises and the types of the other indices. If one reads the binder, the walk retains its
+definition and checks what that definition reads in turn. This keeps predicates that depend on a
+local value and leaves out constraints reachable only through unused definitions.
 
 The implementation leaves the body type unchanged for `MutDecl` and `MutWrite` definitions.
 They do not denote the immutable value required by this substitution: a mutable history is not
@@ -3422,7 +3999,9 @@ reconstructs from the tree it receives, not from a pre-transformation held term.
 
 `Type::Let` (`TypeLet`) is `let 𝑥 = 𝑒 in 𝑇`: the values of `𝑇[𝑥 ↦ 𝑒]`, with the definition `𝑒`
 stored once rather than at each read of `𝑥`. No program writes one. A transparent `let`'s scope
-exit creates it ([`let` binders and scope exit](#let-binders-and-scope-exit)). A diagnostic writes
+exit creates it ([`let` binders and scope exit](#let-binders-and-scope-exit)). Inference keeps the
+checked definition with its local bindings. The first scope exit that needs to carry the
+definition in a type prepares its predicate form once for that binding. A diagnostic writes
 a binder the program named by its name and a binder the compiler minted as its definition, a term
 the program wrote once (`chl_print`).
 
@@ -3443,12 +4022,20 @@ reading the one before, grows quadratically in its length (`tests/it/let_definit
 and is gone where its body reads none (`TypeLet::innermost`). A definition moved under a function is
 closed against that function's binder. A definition that is a literal or a path of projections of
 a variable is discharged (`TypeLet::inline_atomic`), at each read raised by the binders between the
-`let` and the read, which its indices count (`TypeLet::discharged`).
+`let` and the read, which its indices count (`TypeLet::discharged`). A held definition may
+name a call of `Iterable::elements` whose obligation was unresolved when the definition was
+recorded. If the collection rule answers it, compaction reads the identity call as its argument.
+It discharges an atomic definition into its readers and holds the other definitions
+(`CompactLets::hold`).
+
+A dependent collection viewed at its projected witnesses gets a fresh key binder
+(`Subst::eliminate_top`). The projection holds the original collection and its codomain still
+reads the original binder. The solver records each binder with its own domain.
 
 **Reading a type's parts.** A part taken out of a type is read from `Type::lets_distributed`, which
 moves the `let`s at the root into the parts that read them, so the part stands with its
 definitions. A test of which former a type is reads `Type::former`. A projection's witness is read
-with its candidates under the `let`s of the projected term's type (`WitnessProjection::witness`).
+with its candidates under the `let`s of the projected term's type (`CollectionProjection::witness`).
 
 **Substitution.** A substitution acting on `let 𝑥 = 𝑒 in 𝑇` rewrites `𝑒` once and `𝑇` under `𝑥`.
 Composition stacks `let` exits rather than rewriting the first substitution's terms through them
@@ -3548,7 +4135,9 @@ of scope. A substitution acting on a binder in its telescope suspends on it, as 
 Inference records each edge into a barrier variable from a type other than an ordinary inference
 variable as a lower bound and each such edge out of it as an upper bound, and closes neither
 against the other. An edge between a barrier variable and an ordinary inference variable is
-recorded on the ordinary one, which closes it against its own bounds. A barrier variable resolves to
+recorded on the ordinary one, which closes it against its own bounds. If the barrier stands at a
+higher level, extrusion places its proxy at the ordinary variable's level before recording.
+A barrier variable resolves to
 the join of its lower bounds with opaque-dependent positive refinements removed
 (`CompactType::resolve_barrier_refinements` in `solver/compact.rs`). Its proxy in an extrusion is a
 barrier variable over the same opaque binders, and its copy in a freshening is one over the copies
@@ -3611,10 +4200,14 @@ the body's refinements, so a refinement naming a binder bound outside the functi
 A feed (`<<`), a define (`<<=`) and a mutable write (`:=`, keyed or not) contribute to a history
 whose value type stands where the target is bound. The write stands inside every binder entered
 since, so the contribution can name binders the history's type cannot, and no scope exit of the
-value path lies between them. `InferCtx::require_contribution` records the contribution on a
-variable minted in the target's scope, through a lower edge carrying one exit per crossed binder,
-innermost first. The crossed binders are the telescope entries entered after the target's own
+value path lies between them. The scope crossing carries one exit per crossed binder, innermost
+first. The crossed binders are the telescope entries entered after the target's own
 (`Telescope::split_at`).
+
+When an unkeyed feed crosses binders, the channel's domain stands on both sides of the
+constraint and the contributed value is checked under the exits. A define or a write through
+`InferCtx::require_contribution` records the contribution on a variable minted in the target's
+scope. Its lower edge carries the exits.
 
 Emission records each binder's exit as it enters the binder (`ScopeExit`), and `close_let_type`
 reads the same entry when it lifts a `let` body's type past its binding:
@@ -3811,8 +4404,16 @@ Concrete `Data` and `Compute` kinds are not interchangeable through subtyping.
 Lowering supplies kinds from constructs. Lists, comprehensions, groupings, and collection union
 are data functions. A lambda or `def` is a compute function, including a generator definition
 whose result is a collection. A function-valued parameter can carry a funkind variable until its
-argument determines the kind. Inference must preserve those declarations rather than infer kind
-solely from the domain's shape or a later consumer's intent.
+argument or a use determines the kind. Inference must preserve those declarations rather than
+infer kind solely from the domain's shape or a later consumer's intent.
+
+Uses decide kinds as well, so no value an operation consumes is left undecided between data and
+compute. A call the program writes applies a compute function, and its demand is `Compute`. A
+proven lookup `c[k]!` applies a collection, and each operand of `++` is one, so their demands carry
+a funkind variable pinned to data (`FunKind::fresh_data_at`). Lowering labels a call's root
+`lower.call` and a proven lookup's `lower.lookup`, every copy keeps the label, and inference reads
+it at the application (`Typing::kind_by_use`). A parameter a call applies is therefore a compute
+function, and one that is looked up in or joined with `++` is a collection.
 
 An annotation carries a funkind variable in one form: the **funkind hole** of a data-function type
 whose domain is a bare `_` (`_ |=> 𝑉`, `FunKind::data_hole`), which admits a plain collection and
@@ -3918,6 +4519,13 @@ restricted its data. SMT can establish supported predicate equivalences, but a f
 query does not authorize an implicit filter. `a_data_domain_relates_only_to_itself` tests refined
 and unrefined directions, reflexivity, and the compute-function contrast.
 
+At a keyed contribution, the predicate reads the contributed value at that key. Constraint
+comparison uses the same `Subst::in_data_domain` conversion as compaction to supply that value.
+When predicates read through type `let`s, the comparison also reads settled structural collection
+calls in their definitions through `RefinementScope::read_collection_calls`. Only the built-in
+collection rule identifies `Iterable::elements` with its receiver. A nominal implementation keeps
+its own application.
+
 Post-inference checks use the same constraint relation. Invariance is not confined to emission,
 and the known variable-accumulation cases do not establish general constraint-order independence.
 
@@ -4009,9 +4617,13 @@ containment may record constraints, whereas compact merging combines existing co
 
 `admits` in `infer/solver/constrain.rs` is the one membership judgment. A candidate that is an
 inference variable, refinements peeled, records the kind on that variable in
-`InferBounds::type_kinds`, in every kind. The record draws no bound: an edge whose presence
-depended on the kind would be a second definition of the kind algebra, and an eager bound would
-have to be met with every other bound the variable receives.
+`InferBounds::type_kinds`. An enumeration that already names the exact variable in the comparison
+scope admits it by equality. The record draws no bound: an edge whose presence
+depended on an arbitrarily selected member would have to be met with every other bound the
+variable receives. A singleton enumeration does give an equality. A variable naming the whole
+candidate receives an ordinary comparison in each direction, and keeps the membership record
+for exact equality at materialization. This also applies when the singleton's member is the
+variable: the same equality and membership are recorded with the roles exchanged.
 
 Recorded kinds have no polarity. Compaction joins them into the variable's compact type as a
 conjunction, and extrusion carries them at both polarities. A negative occurrence can carry a
@@ -4145,17 +4757,18 @@ names none of them, and nothing is minted before the binders exist.
 - a function whose funkind is a variable `κ`: the elimination becomes `Elim::Kind(κ, 𝑐)` for the
   function's parts, which discharges `κ`'s binders once its arity says which they are, and the
   function is plain;
-- a variable: it suspends. The suspension has a data funkind of its own, because what an
+- a variable: it suspends. The suspension has a plain collection kind of its own, because what an
   elimination leaves is plain whatever the variable turns out to be;
 - anything else is not a collection and is unchanged.
 
 The component is separate from the witness half, so storing a bound does not force it, and it
-acts on type structure only: a held term's type slots are what the term says. A chain of
-substitutions keeps its eliminations in order, so a group read out of a sum read out of another
-eliminates both. The solver eliminates on entry to an edge (`eliminate_at`), and a variable arm
-relates an eliminated end's funkind as plain. Compaction applies the kind's binder correspondence
-before the elimination, so every spelling reaching the function is renamed onto the binders the
-elimination discharges (`eliminated_acc`).
+acts on type structure only: a held term's type slots are what the term says. A substitution
+eliminates the outermost function at most once, since its result is already plain. A nested
+collection read has its own elimination when the graph walk reaches it. The solver eliminates
+on entry to an edge (`eliminate_at`), and a variable arm relates an eliminated end's funkind as
+plain. Subtyping and compaction project the witnesses of an aligned function through
+`Subst::project_witnesses_through`. Compaction adds the kind's binder correspondence before that
+operation, so each witness reaching it has the corresponding binder's spelling.
 
 `Elim::Kind(κ, 𝑐)` also acts on a binder of a sum a kind edge relates to `κ`, at the same
 position, since such a binder's occurrences reach a part of the function before the
@@ -4166,8 +4779,16 @@ A bound recorded on a variable read through `𝑐` is about `𝑣‹elim(𝑐)�
 `σᵢ(𝑐)`. The variable is a part of a function of kind `κ` and names that function's binders, never
 the witness one value carries. Rendering the bound in the holder's frame therefore reads `σᵢ(𝑐)`
 back as `κ`'s binder `σᵢ` (`Elim::ReadBack`, emitted by `Bound::render_subst` once `κ`'s arity is
-known). The record-time scope check reads it back the same way. An elimination and its read-back
-through one term compose to whichever acts later.
+known). Subtyping uses the same rendering when it records the kinds of the two types. The
+record-time scope check reads the projection back the same way. An elimination and its read-back
+through one term compose to whichever acts later. The first read-back for a given kind and
+term answers every projection a repeated entry for that pair could answer.
+
+The first elimination of a kind consumes its name class's witness references. A later elimination
+of that class contributes nothing unless an intervening operation can introduce another reference.
+Composition retains the first elimination across other kind eliminations and respellings. A
+read-back, a witness map, or an outermost-sum elimination can introduce references, so composition
+retains eliminations on both sides of those operations.
 
 The post-inference check types an `unbox` by its argument's settled sum instead
 ([collections.md, "Typing"](collections.md#typing)).
@@ -4230,23 +4851,28 @@ one bound is recorded once per path. `Elim::Onto` reads the position where a ref
 so it is one entry whether or not the arities are known. Two respellings onto kinds of one
 component compose to the later (`Subst::then`), so a chain of such edges carries one.
 
-A respelling and a witness mapping do not commute: a mapping of the binder a respelling lands
-on acts only after it, and a mapping of a binder it moves acts only before it. A substitution
-applies its own witness half before its eliminations, so composing one with a respelling and a
-later one with a witness half places the later half among the eliminations, after the
-respelling (`Elim::Map`), and two respellings with a witness half between them stay two. A sum's
-own binder moves by the same ordered application as its references.
+Composition preserves the order of witness maps, respellings and kind eliminations. A later map
+reads the names that the earlier respellings and eliminations leave (`Elim::Map`). Two respellings
+onto the same kind compose to the later one across a map that preserves each witness position in
+that kind.
+The map remains in the substitution because it also acts on the type slots of held terms.
+A sum's own binder moves by the same ordered application as its references.
 
 The correspondence applies to the codomain as well as the domain. Although generated
 collection sums normally share a witness-independent codomain, the representation does not
 enforce that restriction. Omitting the codomain rename would therefore make the rule depend
 on an unchecked invariant.
 
-A funkind variable's candidate kind is derived during compaction, not checked prematurely at
-an edge. `var_binder_kind` first follows the collection's source positions where present;
-otherwise it joins lower contributions, falling back to a meet of upper contributions.
-The choice of lower versus upper list determines the operation at either occurrence
-polarity. An upper demand reaches concrete values through ordinary bound closure.
+Compaction and specialization keys read a funkind variable's range through `kind_range::fold`.
+The fold follows the source owning the position where present. Otherwise it joins lower
+contributions, falling back to a meet of upper contributions. A variable upper demand states no
+range; following it would include sibling collections reaching the same consumer. Compaction
+uses the candidate lattice's join and meet, while a specialization key accumulates the evidence
+from both operations without merging it. The occurrence polarity applies to the candidate
+types, not to the choice of join or meet.
+
+Compaction computes the witness correspondence once per kind in a fixed graph read. Each
+position composes that correspondence with its own substitution.
 
 A kind edge carries the substitution of the type edge it was recorded at, rendered as the
 bound recorded beside it renders (`FunKindVar::record_under`). It keeps the entries that act on its
@@ -4450,10 +5076,9 @@ references become atoms. Keeping the complete domain allows a consumer's domain 
 to meet a witness occurrence rather than losing that position during compaction.
 
 [`CompactFun::merge`] combines the domain at opposite polarity and the codomain at
-the enclosing polarity. `merge_binders` pairs positions, retains the lesser existing ID
-at each pair, and merges their kinds. It does not mint a fresh binder. Unequal arities are
-reported through the function-kind conflict; unmatched positions remain available in the
-compact representation until that failure.
+the enclosing polarity. `merge_binders` pairs positions and merges their kinds. Each pair uses
+the lesser existing ID and retains the contributing IDs as aliases. The function-kind conflict
+reports unequal arities. Unmatched positions remain available until that failure.
 
 | Contributions | Result |
 | --- | --- |
@@ -4488,16 +5113,14 @@ membership rows do not interpret multiple shapes as a valid type.
 
 #### Materialization
 
-`coalesce_compact_go` settles the compact function's binders before materializing its
-domain and codomain under the extended scope. Candidate types are resolved and deduplicated
-by `coalesce_type_kind`, then sorted by their rendered type. Candidate order is therefore
-canonical, not first-contribution order. Containment quantifies over the candidates and
-does not depend on that order.
+`coalesce_compact_go` settles each binder's kind under the binders before it, then materializes
+the domain and codomain under all of them. `coalesce_type_kind` resolves and deduplicates candidate
+types and sorts them by their rendered type. Containment quantifies over those candidates.
 
 Witness atoms resolve against the enclosing scope:
 
-- If exactly one referenced ID is bound there, use it.
-- If two distinct referenced IDs are both bound there, report `CoalesceError::WitnessScope`.
+- If the IDs name one position directly or through an alias, use its canonical ID.
+- If the IDs name two distinct positions, report `CoalesceError::WitnessScope`.
 - If none is bound there yet, retain the least ID. The expression-tree scope check decides
   whether an enclosing type binds it.
 
@@ -4641,6 +5264,8 @@ funkind at or below the cutoff stops that path: its graph is shared by design.
 A copied function places only variables minted by that freshening under its witness scope.
 Captured variables retain their existing placement. Adding a new scope to a captured variable
 would change which substitutions act on it after earlier reads had already discarded them.
+Registration preserves the first occurrence of each scope. A concrete scope keeps its binder
+group so a suspension can leave that scope when it discharges one of the binders.
 
 
 Every copy of a variable or a funkind variable (freshening, and an extrusion's proxy) destructures
@@ -4806,8 +5431,8 @@ at run time. A feed under several loops takes its flat key
 Two dependent tuples of one length relate component by component (`constrain_go`). During
 inference a component reads the ones before it by name, as a codomain reads its function's
 binder, so each side's names are aligned onto the other's for the components after them, and a
-side closed to indices opens at its names where the other side holds variables. Compaction places
-every positional component `𝑘` under the `𝑘` components before it. A plain tuple introduces unnamed
+comparison opens both sides at their corresponding names when either side holds variables.
+Compaction places every positional component `𝑘` under the `𝑘` components before it. A plain tuple introduces unnamed
 crossings and weakens references to enclosing binders by `𝑘` (`subst::weaken_pi_binders`).
 A dependent tuple uses its component binders. Both presentations use the same coordinates.
 Equal closed widths merge component by component into `CompactType::dep_tuple`.
@@ -4924,11 +5549,17 @@ are stated at `𝑥`. A witness projection through the row, `σᵢ(𝑡(𝑥))`,
 shape, and a tuple of more than two components under one `curry`, are refused.
 
 A domain whose keys are a dependent tuple is enumerated as a family too, where an iteration site
-ranges over it, as a filtered flattening does (`iterate::domain_keys`). The first component's
+ranges over it, as a filtered flattening does (`iterate::domain_keys`). Predicates on the second
+component become pair filters when its keys can be enumerated before applying them, as at a
+curried site (`correlated::emit_component_filter`). The first component's
 keys, composed with the family `𝐹`, flatten with `uncurry(2)` and take their keys as their values
 by `map_domain`. A tuple of more components is the tuple of all but the last, as one component,
 and the last read at that prefix's projections; the pairs this enumerates splice back into one
 tuple through `[0] ▷ flatten_domain`.
+
+A closed sum with dependent arm keys enumerates each arm under its own type. A `Copair`
+tags the resulting keys, with `Unit` as its shared value type. `map_domain` yields the tagged
+keys as values for the iteration.
 
 A site over a plain pair whose element is read out of a collection the enclosing value carries,
 `(.1, .0 ≫ 𝑝) ▷ zip ≫ apply` for projections `𝑝`, takes that collection's keys per row as well: `𝐹`
@@ -5098,6 +5729,9 @@ variables become fresh variables `𝛼`, and:
 - each condition becomes an obligation of its own at `𝛼`, answered by the instances and by the
   assumptions in scope where the selecting obligation was minted.
 
+The fresh variables for the instance's parameters and its conditions inherit the operand scopes.
+A nominal argument can carry a refinement that refers to a collection key in one of those scopes.
+
 Selection waits for a contribution: a trait with one instance has not chosen it before anything is
 known about the operands, so a definition that calls the trait's function on a parameter states the
 requirement rather than the instance. An obligation an assumption still answers selects nothing.
@@ -5219,8 +5853,13 @@ one.
 - **The requirement sweep skips the obligation** while the rule may answer, as it skips one the
   product rule answered: the rule accepts every collection, which an intersection of bases cannot
   state.
-- **Coalescing removes the call.** `𝑐 ▷ Iterable::elements` whose obligation the rule answers is
-  replaced by `𝑐` before any other rule reads it, in the tree and in each predicate copy
+- **Emission removes a proved identity.** For `𝑐 ▷ Iterable::elements` with an inferred trait
+  operand, the type of `𝑐` or an upper bound in the same scope can establish a data kind.
+  Emission replaces the call with the typed `𝑐` when there is no annotation to apply.
+  An explicit `Iterable` assumption can constrain the associated type further, so a call under
+  such an assumption places its obligation.
+- **Coalescing carries out a later answer.** A call whose obligation the collection rule answers
+  is replaced by `𝑐` before any other rule reads it, in the tree and in each predicate copy
   (`elements_of_a_collection`; [A call reads its obligation's
   answer](#a-call-reads-its-obligations-answer)). A message's predicate copy drops it the same way,
   so a diagnostic spells the source as the program does. A call a declared instance answers is
@@ -5245,7 +5884,9 @@ Growing `𝐹` above zero would not change this. Choosing between two functions 
 
 ### Resolution is incremental
 
-An obligation is a monotone fact, resolved as the graph fills in rather than by a sweep at the end of solving — the shape [`FunKindVar`](#46-data-vs-compute-functions) already uses for kinds. Each operand position carries a **candidate set** of instances that only ever shrinks; each associated type is deposited on its position as an ordinary lower bound once every surviving candidate agrees on it. Order therefore does not matter.
+Each operand contribution narrows the candidate instances. The obligation deposits the
+associated type once the remaining candidates agree on it, including the value guarantee of
+a refining operator. Both the common base and the final result accumulate monotonically.
 
 A contribution arriving at a position is one of six things, and each has its own outcome:
 
@@ -5271,7 +5912,8 @@ A deposit records what every surviving instance agrees on. It reaches both kinds
 
 | position | bound | because |
 |---|---|---|
-| associated | **lower** | the obligation is its only source — nothing else constrains it from below |
+| associated | **lower** | the obligation supplies the result its candidates agree on |
+| associated, pending a choice of operation | **upper** | the result is a subtype of the base every candidate returns |
 | operand | **upper** | the table states what *may* reach the operand, not what does |
 
 A lower bound on an operand would invent a value the program never supplied, and would let an under-connected lowering pass by supplying the type its missing edge should have carried. An upper bound cannot: it gives coalesce nothing to resolve *to*.
@@ -5291,10 +5933,10 @@ its uses, and has to wait for the use's types.
 Until it is decided, a printed contract does not rely on a deposit
 ([type-parameters.md](type-parameters.md), "Printing an inferred polymorphic type"). The `Int`
 deposited on `inc`'s `Output` reaches its result, so `def inc(a): a + 1` prints as
-`forall (A, B) A => B ∨ Int requires r: Addable(A, Int), r::Output <: B`, with the join kept rather
-than read as implied by `Output`. That contract does not round-trip as an annotation, and neither
-does `forall (A) A => r::Output requires r: Addable(A, Int)`: the definition's result holds the
-deposited `Int`, which an abstract `r` does not promise.
+`forall (A, B, C) A => C requires r: Addable(A, Int), r::Output <: B, B <: C, Int <: C`, with the
+join kept rather than read as implied by `Output`. That contract, written back as an annotation,
+checks. `forall (A) A => r::Output requires r: Addable(A, Int)` does not: the definition's result
+holds the deposited `Int`, which an abstract `r` does not promise.
 
 ### Requirements are read together, once
 
@@ -5434,7 +6076,18 @@ family at, which resolves to a base.
 
 ### Requirements are generalized
 
-Obligations ride variables through `freshen_above`, so a generalized function carries its operators' requirements into its scheme. Each use instantiates and resolves its **own** copy — sharing one would let a `String` use empty an `Int` use's candidate set.
+Generalization records a trait requirement for each obligation the scheme needs. Calls in
+held terms refer to those requirements by index. At a use, `SchemeUse` connects those
+references to fresh obligations before instantiating the types that hold them. Each use
+then resolves its own obligations as its operand types reach them.
+
+A fixed-result operator checks scalar operands during emission. When their types fix an
+unconditional instance of a trait with no functions or associated members, the check discharges
+the obligation in place. A retained predicate then carries the checked operator without exporting
+its operand proxies or their proof.
+
+An unquantified requirement also proves the same judgment under binders it does not read.
+Generalization reuses the unquantified proof even when an unused binder has an empty domain.
 
 ### A call reads its obligation's answer
 
@@ -5502,9 +6155,10 @@ instance supplies the code once the operand types are known. Its IR node is
 states: a hole where a summon writes `_`, and the requirement's types, its associated types
 included, for a name.
 
-- **Emission** (`emit_trait_fn`) writes the stated operands into the node's operand slots, each
-  hole a fresh variable, places an obligation over them with a variable per associated type, and
-  types the node by the function's signature at those operands: `summon(Area(_))::area` is
+- **Emission** (`emit_trait_fn`) puts the stated operand types in the node's slots and places
+  an obligation with a watched position per operand and a variable per associated type. A stated
+  operand flows into the watched position; a hole supplies no bound and takes that position
+  itself as its type. The node takes the function's signature at those operands: `summon(Area(_))::area` is
   `𝑆 ⇒ Int` under `Area(𝑆)`. An associated type the node states bounds the one the obligation
   settles. A signature (`Signature`) is a type over the trait's operands, its associated types and
   the function's own type parameters; the last are fresh at each call, and the function's
@@ -5519,7 +6173,10 @@ included, for a name.
 - **A requirement's name** chooses no instance. Under `requires a: Area(S)`, `a::area` is the node
   at `Area(S)`, whose obligation the assumption `Area(S)` answers, as it answers
   `summon(Area(_))::area` applied to an `S`. Each use of the definition passes the instance its
-  types pick, so specialization chooses the instance either way.
+  types pick, so specialization chooses the instance either way. When a function takes the
+  trait's sole operand directly, its argument can supply that operand if a clause names the
+  same rigid type. An exact assumption supplies its associated type to both the call's
+  signature and the proof recorded for the call.
 - **Coalescing** carries out the answer of the node's obligation
   ([A call reads its obligation's answer](#a-call-reads-its-obligations-answer)). A generalized
   definition's specialization clone holds the use's copy of the obligation, so each clone carries
@@ -5614,8 +6271,9 @@ terms it builds, which read it from the `PlanningCtx`, since a term such as `con
 A `Type::Fun` carries what a call reads from its context and what it contributes besides its result,
 its `requires` and `causes` clauses ([chl-spec.md, "6.9
 Capabilities"](../../../docs/chl-spec.md#69-capabilities)). The `capabilities` slot holds a
-`Capabilities` (`src/ccl/capabilities.rs`): `Known` for a set a type states, and `Var` for one
-inference is still collecting. A data function's is always the empty set.
+`Capabilities` (`src/ccl/capabilities.rs`). A `Clause` states a set and a `Var` collects one during
+inference. A `Split` separates the contributions a type accepts from the capabilities it provides.
+A data function has the empty set.
 
 A requirement in a capability set is a `TraitRequirement` of one of the compiler's context traits
 (`Requirement` in `capabilities.rs`): `Transaction`, `ObserveWorld`, `ReadCell` or `Read`.
@@ -5634,7 +6292,40 @@ Module-typed parameter takes; one with no argument, a parameter of the module be
 own, stays a qualifier and holds only itself. A run's top holds `ReadCell(𝑥)` and `WriteCell(𝑥)` for
 each 𝑥 whose home is the run or a run below it (`RunPath::is_within`). A module's interface writes
 its own state, a private variable or one of a run it declares, as `Module::*`
-(`own_state_as_module`).
+(`own_state_as_module`). The export projection maps the contributions in a type's clauses and
+in a scheme's containment premises. Quantified capability identities, bounds, and flow filters
+retain their operands.
+
+Generalization propagates fixed contributions through the same graph used to infer clause
+parameters. A component with one provided position and fixed sources can become an ordinary
+clause. A definition's bound at a terminal output becomes a check on that clause when the output
+and allowance have the same contributions in each bounded direction. A fixed allowance subsumes
+a clause parameter whose bound, after exclusions, admits only capabilities it lists. Several
+provided positions can use ordinary fixed clauses when all incoming flows in each direction
+lead back to private sources or written empty bounds. An exposed source or an ungrounded flow
+cycle can still relate a use's contributions. A held expression's inferred type can write its
+clause directly when its accepted and provided ports have the same fixed contributions.
+Internal bounds and filters whose
+decisions depend on the use remain in the scheme. Closing the run fixes the sets captured from
+surrounding bindings. The same reduction turns their fixed contributions into ordinary clauses.
+
+A closed empty input can use its written clause at every occurrence of the same accepted and
+provided pair. A reference to either variable on its own still observes the underlying constraint.
+An open position in the result can retain its own `_` when its input contributes only to that
+position. A parameter used by two positions requires a direction in which a use supplies it.
+A polymorphic annotation uses the variance of its positions to collect clause parameters. The
+annotation's result reads each parameter. The initializer's result cannot supply it.
+
+A callback whose accepted capabilities are checked against a separately determined clause
+parameter can supply a parameter of its own. The scheme records the subset check in its parameter
+bounds, as `requires F <: E`. An instance uses the same subset check as a written capability
+bound. The bound contributes no capabilities to either parameter.
+
+An exact clause can still await argument evidence when its accepting port supplies an inferred
+effect parameter. A known empty argument supplies evidence too. When checking whether a catch
+can receive a raise from an unresolved input, inference follows the declared set's generating
+edges and checks its parameters' fixed bounds and occurrence exclusions. A rigid clause and an
+associated effect supplied by trait evidence do not acquire a new open callback input.
 
 ### Capability variables
 
@@ -5712,11 +6403,16 @@ A capability naming no variable passes
 every edge's scope. `Read(𝑥)` is scoped as `Write(𝑥)` is: inside the scope binding 𝑥, every call
 has a position in its history.
 
-**A call relates the callee's capabilities to the caller's.** `InferCtx::apply` puts a fresh call
-variable on the expected function type and an edge from it into the call's node. The
+**A call relates the callee's capabilities to the caller's.** A lookup imposes a data kind
+and contributes no capabilities. A data function runs where its collection is built.
+For a call, `InferCtx::apply` puts a capability variable on the expected function type and an
+edge from it into the call's node. An inferred compute function shares its latent capability
+variable across its calls at the callee's level and scope. Each call's node has the caller's
+scope and its own flow. The
 `Fun`/`Fun` arm of `constrain_go` relates capabilities covariantly: an edge from the left side's
-variable into the right side's, stamped with the value's node, or the left side's known capabilities
-recorded on the right side's variable. A known set is a type the compiler built or materialized,
+provided variable into the right side's accepted variable, stamped with the value's node, or the
+left side's known capabilities recorded on the right side's accepted variable. An inferred
+function type uses the same variable at both positions. A known set is a type the compiler built or materialized,
 and on the right it bounds nothing.
 
 **A collection runs where it is built.** A lambda, a `Compose` chain or a `Cast` whose kind is data
@@ -5729,14 +6425,114 @@ carries one, as `emit_node` applies it.
 
 ### Written clauses
 
-Lowering writes a function type's clauses as `Repr::Written`: the items, which clause contains a
-hole, and where the clauses are written (`lower/clauses.rs`). A function type with no clause is
-written too, with no item and neither clause open, since a written type's clauses are exact.
-`normalize_annotation` turns written clauses into a fresh variable holding the items, with an upper
-bound of the items over each clause without a hole (`InferCtx::normalize_capabilities`). A stated
-`Raise(𝑇)` bounds by subtyping, since `Raise` is covariant: an upper bound admits a `Raise(𝑆)` with
-𝑆 a subtype of a 𝑇 it states (`Upper::admits`), checked once inference is done and the types
-resolve. `uniquify` resolves the variables a clause names in the scope the clause is written in, and
+Written and inferred function types carry the items of their clauses in `Repr::Clause`.
+Each clause records which directions are open. A function type written without a clause has
+an empty set and both directions are exact. Lowering also records the source span
+(`lower/clauses.rs`). The span identifies an annotation for checking and locates its
+diagnostics. Type equality compares the clause's items and form.
+`normalize_annotation` gives a written type an accepted variable and a provided variable
+(`Capabilities::split`, `InferCtx::normalize_capabilities`). The provided variable holds the
+written declaration; the accepted variable collects what reaches the type from actual values.
+Each exact clause checks that the accepted set is a subset of the declaration. Each open clause
+has a flow from accepted to provided in its direction. A type with both directions open uses
+one variable. The subset check names a fixed set or a capability variable supplying the
+declaration (`Upper`).
+
+A subtype comparison also constrains the kinds of its endpoints. Those
+identity incidences do not count as independent observations when projecting
+a type bound that the use will elaborate again. A copied kind shares its
+declaration with the original when both directions compare their ranges
+under the same telescope and witness names. A one-way copy keeps its own
+declaration. The retained substitution frames keep the local binder domains
+they read, including the dependencies of those domains. A private common upper
+kind with no independent range or binder observation can take universal witness ranges if the retained boundary already agrees on
+kind and arity. This also satisfies framed incoming comparisons. The same
+component reduction runs after type and premise reductions remove observations.
+An otherwise unobserved kind on an unscoped trait operand is allocated with the
+parameter when it is used. A private domain of an arbitrary collection keeps the
+written `_ |=> V` form. Elaborating it creates the domain and the collection kind together.
+Under a named key it creates a domain family at that key. Generalization checks that
+the family is applied at the binders the hole would inherit and has the same
+witness scope. A single-read slot with an already default kind uses this same
+projection at its exact scoped indices. The plain view of a collection uses its own `Keys` projection,
+so an independently inferred result bound can be carried by the collection's
+arbitrary data-function shape. The same projection applies to an unscoped associated
+type bound and a family's declared bound on each value.
+A value-quantified bound can require one shared domain across all its values, so
+it keeps the domain parameter. An ordinary trait operand can
+likewise use its sole lower type when the discarded parameter has no other
+observation. Replaying the requirement creates the watched upper type.
+If the lower type also supplies the watched type's kind, generalization can
+remove its private kind views together. Those views must have one binder
+owner, with no independent type read, pin, witness name, or range.
+For two families applied to the same typed indices throughout the comparison,
+the two kind bounds may use the corresponding names of their declarations.
+An associated type's declared bound supplies the same private type and kind
+parameters and capability premises when the requirement is used. Generalization
+can omit them when the bound and its premises match the declaration and account
+for every read of those parameters.
+A retained type-only requirement can also prove the same judgment under additional
+value binders. Generalization compares the typed binders and the judgment under their
+correspondence, then removes an inferred duplicate with no independent proof reader.
+When the trait's operands are independent of a value quantifier, the call can
+supply the same associated type at every value in that scope. A family can
+take this lower bound if all its other occurrences accept the narrower type.
+The same variance proof narrows quantified domains when a parameter can take its
+sole lower bound. Every read must have a known variance, including a variable's
+typed references in family arguments, predicates and result refinements. The
+pointwise definition is applied to the affected argument types and their
+instantiated formal domains. A variable checked at a wider type must still
+accept its binder's domain after substitution, in each scope that reads its held
+term. An inferred private trait operand can use the same lower witness if this
+accounts for all of its reads. A fixed trait instance with no remaining proof
+reader supplies its associated type as an ordinary bound, including the same
+primitive result refinement computed during instance selection. A structural
+witness may read its declared value indices when its pointwise bound covers the
+whole family.
+The member's declared annotation also supplies a comparison with the same
+independent holes and function kind.
+When checking a written requirement, the compiler gives its member the trait's
+bound. In the exported scheme a retained requirement already supplies that
+bound. The extra declaration leaves the scheme when both forms reduce to the
+same bound and the rest of the scheme reads none of its private parameters.
+
+At a scheme's use, clause declarations allocate a variable per parameter. The call checks
+its type with those variables in scope. A callback argument supplies a named parameter in
+its clause, and the result clause reads the same parameter. Function types in ordinary
+subtype bounds provide clause positions too. A lower endpoint provides a type; an upper
+endpoint receives one. The use normalizes their clauses before emitting the subtype check.
+An unconditional comparison under a value quantifier exposes the same clause positions
+when the capability variables at those positions stand outside the quantified binders.
+A clause at several positions of the same variance uses one parameter when all its ports'
+occurrences belong to those positions. An additional observation keeps the native premise.
+
+Generalization expresses a capability flow component as clauses when each observed set is a
+union of the sets admitted at input positions. Each unrestricted input direction supplies one
+clause parameter. An exact empty bound supplies the empty set. An input's provided set must
+equal its admitted set. A scope on the path must admit every item admitted at the input.
+An extra input-scope binder of function type introduces a value, so it adds no named
+capabilities. The scheme retains a component with an additional observation or a premise
+outside this reduction.
+
+A stated `Raise(𝑇)` bounds by subtyping, since `Raise` is covariant. A subset check
+admits `Raise(𝑆)` where 𝑆 is below a 𝑇 in the allowed set (`Upper::admits`).
+An exact declared direction is defined by the union of its generating premises
+(`CapabilityPremise::Defined`). The actual set of a source variable is not its upper bound.
+
+The typed consequence of a subset check is a subtype relation where the allowed expression
+has one possible raised type for an unconditional contribution (`capabilities::admission`).
+The admissible alternatives come from the explicit literal sets, defined unions, and upper
+bounds on their sources. For example, a parameter bounded by `Effect except Raise(*)` supplies
+no exception alternative; the declared `Raise(𝑇)` beside it remains a typed target. An
+unbounded parameter, or a parameter with an upper bound admitting arbitrary raised types,
+keeps the alternative open. An empty current lower set does not prove that it cannot raise.
+A filter that might remove the actual contribution does not entail a subtype edge. When the
+allowed expression does not prove a unique target, the subset premise remains. Its final
+check does not select an alternative by constraining unresolved exception types.
+
+The scheme's instantiation emits its definitions and subset premises before checking their
+typed consequences. `uniquify` resolves the
+variables a clause names in the scope the clause is written in, and
 `Typing::check_written` refuses one that names no variable of the kind its item takes
 (`InferError::ClauseNamesNoVariable`). The Check mode reads no capabilities, and normalizes a
 written clause to none.
@@ -5750,14 +6546,16 @@ nothing as an annotation (`Written::of_def`), so the bound is checked once.
 for a clause (`LoweringContext::clause_params`), and a clause naming it carries it
 (`CapabilitySet::params`). Opening the definition's `Poly` gives it a capability variable holding a
 capability that names it rigidly (`Capability::Param`), as an opened type parameter stands for
-itself (`InferCtx::open_poly`). A written type naming it relates its own variable to the parameter's
-in both directions, and a `def`'s clause naming it has the parameter's variable flow into the
-body's. The edge into the parameter's variable leaves out the items the written type lists beside it
-(`Filter::stated`): in `h: Int => Int causes E, RunTransaction`, `E` stands for what `h` causes
-besides `RunTransaction`, so a construct that discharges a listed item from a call of `h` leaves
-none of it in `E`. So `causes only E` is checked once, at the definition, against what any use may
-pass. Instantiation drops the rigid capability, and a copied bound no longer bounds the part the
-parameter stands in (`copy_var`), so a use's copy holds what its arguments bring.
+itself (`InferCtx::open_poly`). A written clause naming the parameter has a flow from the
+parameter to its provided variable. At an input position the accepted variable also flows into
+the parameter, less the items the written type lists beside it (`Filter::stated`). In
+`h: Int => Int causes E, RunTransaction`, `E` stands for the part of what an actual `h` causes
+besides `RunTransaction`. An output position reads the parameter but does not infer its
+capabilities from the output. A `def`'s declared parameter flows into the body's variable.
+An exact clause naming a parameter checks inclusion in its declaration variable rather than
+dropping the limit at instantiation. A scheme retains these flows and subset checks as premises;
+each use instantiates the premises with its parameter values.
+
 
 **Tops.** A written clause's `Effect` or `Context`, and a family's top such as `Write(*)`, is an
 `Capability::Every`: its direction, its `Family` or none, and what its `except` takes away. A
@@ -5783,42 +6581,51 @@ associated effect type's, may take capabilities away (`TypeParam::clause_except`
 parameter, or an instance's variable for the associated type, bounds it by `Effect` or `Context`
 less them, which each use's copy keeps (`Blame::Bound`).
 
-**Upper bounds are checked once emission is complete.** A variable's capabilities are known only
-then, so `capabilities::exceeded_uppers` reads each bounded variable's resolution after the barrier
-variables' checks. The first capability beyond a bound is reported at the node where it entered: the
-statement recording it, or the call or argument an edge carried it through. The clause or the
+An exception exclusion removes the raises it covers. A catch edge also checks each raise on
+its input. The first handler that overlaps that exception's type must cover it
+(`partly_caught`). A path that bypasses the handler contributes to the result independently
+of this check.
+
+`CatchableBy` records that check as a capability premise. The same premise comes from a
+written bound and from reducing a handler's input to an effect parameter. Instantiation checks
+the effects supplied to that parameter. The output uses ordinary exclusions. A direct path can
+subsume the effects that pass through the handler while the bound remains in the scheme.
+
+**Upper bounds are checked after type demands have been delivered.** Definite raises constrain
+types before the trait requirement sweep. An associated effect with no selected evidence stays
+pending until the sweep and deferred operand delivery have run. Then it takes the effect of the
+selected evidence, or includes every candidate still possible. Catch and upper-bound checks read
+the resulting capabilities. The first capability beyond a bound is reported where it entered:
+the statement recording it, or the call or argument an edge carried it through. The clause or the
 written type is the secondary label (`InferError::CapabilityBeyondClause`,
-`InferError::CapabilityNotStated`). Instantiation copies a variable's bounds with its capabilities,
-so each use checks what its own arguments add. A `def` whose `requires` clause is bounded is also
+`InferError::CapabilityNotStated`). Instantiation emits a scheme's subset premises with its variables, so each use checks what its
+own arguments add. A `def` whose `requires` clause is bounded is also
 checked against the trait requirements its scheme reaches beyond those it writes
 (`InferCtx::requirements_beyond_clauses`).
 
-**A written type stops what exceeds it.** A variable a written function type bounds resolves to
-what the type states, and so does every edge out of it (`CapabilityVar::resolved`): the written type
-is the type of whatever meets it. A capability beyond it is reported once, where it meets the type,
-and no reader sees it past that point, neither a variable downstream, which would report it again,
-nor a type rendered from the bounded variable itself. Only the check of the bound reads what flows
-in beyond it (`CapabilityVar::resolved_unstopped`). Recording a bound is a fact like recording a
-capability, so no resolution read before it stands.
-
-Only a written function type stops, because only it defines the type at a position: what meets it is
-a separate value, which keeps its capabilities and is what the error reports. Every other bound
-asserts something of a type that is still inferred, and only checks it. A `def`'s `only` clause and
-a trait's signature bound the definition's own type, which an error beyond them spells
-(`InferCtx::item_beyond_clause`) and a caller's `try` reads; stopping there would rewrite the
-definition's type to agree with the clause it breaks. A clause variable's bound and a `with
-begin():` block's transaction bound check what each use or body brings.
+**Subset checks do not change what propagates.** A written type provides the declared
+capabilities rather than what exceeds its declaration. The accepted variable retains the actual
+capabilities and is the subject of the subset check. The distinction is in the constraint graph:
+there is no edge carrying the incoming capabilities into an exact declaration except through
+its declared parameter relations. A subset check on an inferred variable, such as a `def`'s
+`only` clause, does not define a separate provided type; it checks the inferred value. Other
+bounds, including clause parameter bounds and transaction bounds, likewise check the variables
+they constrain.
 
 **A hole that a bounded clause reaches takes its bound.** A written type whose clause ends in `_`
-marks its variable (`CapabilityVar::mark_hole`). Once a `def`'s body is emitted, each marked
-variable flowing into the body's bounded variable is bounded by its bounds, blamed at the written
-type, and holds what they admit, together with the requirements every path from it discharges
-(`CapabilityVar::bound_holes_reaching`). In `def p(f: (Int => Int causes _), x: Int) causes
-nothing`, `f`'s clause is then `causes nothing`: the contract prints `{Int => Int, Int} => Int`, and
-a use passing a function that appends is refused at the call. Each edge restates the bound
-in its source scope. A projected bound follows a named call argument back to its formal key
-when the edge supplies that correspondence. An exact callback clause can state a projected
-contract that the reverse correspondence cannot recover.
+marks its provided variable and records its accepted variable and open directions
+(`CapabilityVar::mark_hole`). Once a `def`'s body is emitted, a marked variable reaching a
+bounded clause receives a subset check on its accepted variable for the corresponding open
+direction, blamed at the written type. Its provided variable receives the enclosing declaration
+together with the requirements every path from it discharges
+(`CapabilityVar::bound_holes_reaching`). The edge from accepted to provided holds while the
+direction is open. Once the bound supplies the provided set, the accepted set is used only
+for the subset check. In `def p(f: (Int => Int causes _), x: Int) causes nothing` a call inside
+`p` sees `f`'s empty provided effect set. Passing a function that appends fails the subset
+check at the call to `p`.
+Each edge restates the bound in its source scope. A projected bound follows a named call argument
+back to its formal key when the edge supplies that correspondence. An exact callback clause can
+state a projected contract that the reverse correspondence cannot recover.
 
 ### Trait calls
 
@@ -5831,10 +6638,17 @@ trait (`TraitDecl::effect_assocs`). Each instance has its own parameter for it
 (`TraitInstance::effect_assocs`), on whose variable, minted once at the top level, the instance's
 functions' bodies collect (`Written::of_instance`). A requirement `t: Take(T)` gives the definition
 a member parameter for it, `t::Writes` (`TraitRequirement::effect_assoc`), which opens rigidly as a
-declared parameter does. A call stands a fresh variable for the trait's parameter, and a use of a
+declared parameter does. The parameter scope (`ParameterScope`) maps declared type and clause
+parameters to their values while their declaration is open. It retains a rigid clause's variable
+by its opened parameter identity for use after the declaration closes. Re-emission shares those
+identities with the run whose schemes it reads. A call stands a fresh variable for the trait's
+parameter, and a use of a
 definition requiring the trait links its copy of the member's; each is linked through the obligation
 the call or the use mints (`InferCtx::link_effect`): to the variable of the instance the obligation
-selects, or to the member of the requirement in scope that answers it. A link the obligation has not
+selects, or to the member of the requirement in scope that answers it. Selection of a concrete
+instance with no remaining premises gives a direct flow from that instance's effect variable.
+The scheme retains the trait judgment if a term or another effect still reads its proof.
+A link the obligation has not
 decided is settled when the definition minting it generalizes, before any use copies its variables
 (`InferCtx::settle_effect_links_since`). One whose obligation the scheme carries, a requirement
 inference adds, is left to the uses instead: its variable is the requirement's member, which the
@@ -5899,18 +6713,31 @@ through the function (`InferCtx::exported_capabilities`).
 
 ### Ordered loops
 
-Each loop records `OrderableIfRequiredBy(𝑃, 𝐸)` in its enclosing function's requirements
+A loop records `OrderableIfRequiredBy(𝑃, 𝐸)` in its enclosing function's requirements
 ([Conditional ordering requirements](../../../docs/chl-spec.md#conditional-ordering-requirements)).
 `𝑃` is the source's position type. `𝐸` collects the body's capabilities after excluding writes to
 variables declared in the iteration and exceptions caught in the body. The requirement keeps its
 own capability variable, independently of the capabilities an enclosing scope discharges. An inner
-loop's source evaluates in the outer body, before the inner body's frame opens.
+loop's source evaluates in the outer body, before the inner body's frame opens. A collection
+whose domain already has a comparison proof needs no conditional requirement.
+A dense range offers its `UInt` base to instance matching, and a keyed collection uses the
+order of its key bound.
+
+Emission relates a statement loop's source to a data-function bound whose domain is the loop
+position type. Generalization projects that source into the scheme's scope. An unresolved order
+premise over an abstract source binds a value of the projected type and reads `Keys(c)` at that
+value. The family holds the source's witness scope in its binder domain.
 
 `capabilities::Requirement` carries the conditional requirement's type and clause operands. Each
 instantiation copies both through the same `FreshenCache` as the function type, including its
 written upper bounds. The position variables retain their telescopes, and the requirement retains
 the trait assumptions available where it is used. A statement's frame passes the requirement
 outward even when its writes or exceptions stop at a surrounding scope.
+
+The condition reads provided effects; it cannot supply callback evidence. The same flow
+reduction that writes a function's clause can write the condition's fixed effects and reads of
+clause parameters. Instantiation restores those reads through ordinary capability edges.
+A step that needs the abstract proof's decision remains a solver premise.
 
 A requirement whose capabilities exclude ordering is discharged. Otherwise `check_loop_orders` uses
 the ordinary trait solver to require `Orderable(𝑃, 𝑃)`. An orderable position type also discharges a
@@ -5919,14 +6746,35 @@ stays in the inferred contract; a fully written contract must retain it. A keyed
 positions are ordered by the key bound of its source's witness, and an index ranging over
 `UIntRanges` has `UInt`'s order. A refusal names the effect and source at the loop.
 
-Loops whose ordering capabilities are already known during emission also place the ordinary
-`Orderable` obligation immediately. That obligation participates in the existing type-variable
-solver. Establishing an order never sets a loop's ordering flag: the body's capabilities determine
+Generalization can discharge a generated ordering requirement before inventorying its operands.
+It checks the sources of causes, including sources on edges whose filters may activate at a use.
+A clause that excludes both the write and raise families needs no types to prove this.
+An open input, pending trait effect, or source writable through the scheme's types can keep
+the requirement in the scheme. The definition's own ordering check still reads its original
+requirement.
+
+An ordered loop whose key types cannot yet be proved orderable places the ordinary
+`Orderable` obligation during emission. That obligation participates in the existing
+type-variable solver. Establishing an order never sets a loop's ordering flag: the body's capabilities determine
 it. Contract rendering compacts a conditional requirement's position operands with the function's
 other types, pins their identities, and names its clause variables with the callback's clauses.
 
 
 ### Exceptions
+
+An inferred function can handle exceptions raised by its callback. The capability graph
+already records each ordered list of catch types on the edge leaving the protected body.
+When naming a callback's effect parameter, generalization follows the edges from the function's
+result back to its inputs. Between the parameter and the result it retains the handlers in
+order and any path bypassing them. A raise introduced in a handler has its own source.
+At a use, the parameter and the result are linked through fresh capability variables for
+these handlers. The ordinary catch check therefore sees the actual raised type even when
+another path also lets it escape. The printed effect clause can exclude a caught type when
+every path from the parameter handles it. An intermediate written effect bound, an additional
+subtraction or an unresolved function kind on such a path still needs its own scheme constraint.
+Generalization declines a catch relation that also depends on one of these guards.
+A fixed exception can cross this reduction when its type and the handler types are independent
+of a use and the catch decides whether it passes or is covered. A partial match retains the check.
 
 **A `try` catches by type.** A `try` body collects on a frame of its own, and the edge out of it
 stops each `Raise(𝑆)` whose 𝑆 resolves to a subtype of a type a clause catches
@@ -5966,11 +6814,10 @@ it supplies to the proxy. A monomorphic binding lowers its capability variables 
 variables (`lower_levels`). Instantiation copies a capability variable above the scheme's cutoff
 with its capabilities, its upper bounds and the edges it stores (`copy_var`), so two uses of one
 polymorphic function collect their capabilities apart, and a proxy below the cutoff collects both.
-`freshen_level` counts a function type's capability variable, so a type whose only quantified part
-is its capabilities is copied rather than shared. The bound and copy levels read the same held-state inventory. Bound
-levels exclude held term annotations and run-global proofs, while copy levels include them.
-Raised types extrude with their polarity; requirement arguments, exclusions and catch types are
-invariant.
+`copy_level` counts a function type's capability variable, so a type whose only quantified part
+is its capabilities is copied rather than shared. Bound levels exclude held term annotations
+and run-global proofs, while copy levels include them. Raised types extrude with their polarity;
+requirement arguments, exclusions and catch types are invariant.
 
 **A clone takes its use's capabilities.** A clone's capability variables are its use's copies, and
 uses whose functions resolve to different capabilities get separate clones ([Capabilities on every
@@ -5985,15 +6832,23 @@ a negative one, except for the capability variables at a negative one, which it 
 is one call's expectation of the function value there. Coalesce writes the set into a compute
 function's type as `Known`.
 
-**Printing a capability variable.** A rendering of a polymorphic type (`poly_for_display`) compacts
-with `compact_type_for_display`, which also records the capability variables at each function
-position (`CapabilitySet::vars`): at an input the position's own variable, at an output every
-variable flowing into it. A variable above the cutoff that stands at both an input and an output
-relates them, and is printed: its requirements as a parameter `R <: Context` and its effects as `E
-<: Effect`, each where no exact clause closes that part (`CapabilityVar::closed`). A variable at
-inputs alone is dropped, as a type variable at one polarity is. The variables standing together at
-one input are printed as one: `def twice(f, x): f(f(x))` calls `f` twice, and each call's variable
-stands for what `f` does.
+**Rendering a capability variable.** Compaction records which variable belongs to each
+function position. At an output it also records the variables flowing into that position.
+A variable above the cutoff that occurs at both an input and an output relates their clauses.
+Its requirements have a parameter `R <: Context` and its effects have a parameter `E <: Effect`
+where no bound closes that direction. The variables standing together at one input share a
+name. For example, `def twice(f, x): f(f(x))` calls `f` twice, and both calls cause what `f` does.
+
+A result can depend on several callbacks in the same direction. For two input callbacks with
+effects `E` and `F`, invoking both produces `causes E, F`. Each input contributes its effects
+to the result. The union cannot determine either input separately. A bound on `E` therefore
+checks the first callback, while an upper bound on the result checks the effects of both.
+
+A written function type retains its limits at any depth. The variable at that position supplies
+the upper bound of each clause, including a bound inferred for a written `_`. A hole stays open
+where no bound or quantified relation determines it. Thus `def ignore(f: (Int => Int causes
+nothing)): 7` accepts a pure callback. Changing `nothing` to `_` also admits a raising
+callback. The interface prints the distinction and instantiating the scheme enforces it.
 
 #### Capabilities cross levels by push
 
@@ -6016,23 +6871,26 @@ stands there as its proxy, and an exception keeps its site and instance (`Extrud
 the steps it names, as a guarded bound keeps its guard (`extrude_guarded`). An open-input or hole
 marker keeps its variable. Each of these names the step or the variable whose state a check reads.
 
-What is pushed only grows: each step makes its decision as it is crossed, and what crosses forgets
+The evidence pushed only grows: each step makes its decision as it is crossed, and what crosses forgets
 the path it took (`Pushed`). A decision waiting on a fact still open rides along instead, as the
 step making it, in the entry's guard, and is made where the capability is read (`Step::waits`): an
-edge waiting on a kind not yet settled, an exception whose type a bound, a `try` or a stated clause
-decides, a requirement whose answer is open, and every step leaving a hole, whose bounds its
-definition sets when its body closes. An exception's current resolved type can change as a use
+edge waiting on a kind not yet settled, an exception whose type a `try` or a stated-clause
+subtraction decides, or a requirement whose answer is open. An exception's current resolved type can change as a use
 adds bounds, so a filter deciding it is deferred. A guard on an individual capability is a
 conjunction of tests (`Guard::Tests`). A top or clause parameter can also have items subtracted
 from it. Once a step on one is deferred, subsequent steps that subtract or read the result of a
 subtraction form an ordered composition (`Guard::Transformations`). A step that subtracts nothing
-and checks nothing a subtraction changes is decided as it is crossed (`Step::order_free`). A written bound
-precedes any outgoing edge from its variable, except on holes (`CapabilityVar::bound_above`).
+and checks nothing a subtraction changes is decided as it is crossed (`Step::order_free`).
+Subset checks are separate premises, not steps in a propagation guard.
 
 The checks that read the graph's shape read markers pushed beside the capabilities: an open input
 (`Pushed::Open`, with the steps an ordering input waits on) and a hole with what the edges crossed
 discharge (`Pushed::Hole`), for `reaches_open_input`, `has_open_ordering_input` and
-`holes_reaching`. A variable also records each variable with an edge stored on it into this one
+`holes_reaching`. The alternatives for an open ordering input are a disjunction of test
+conjunctions. A test reads only whether its edge holds and the source permits ordering,
+not a capability or where it arrived. A weaker conjunction subsumes each one that includes
+all its tests (`Pushed::covers`); only the minimal alternatives are retained.
+A variable also records each variable with an edge stored on it into this one
 (`pushed_from`), since it stores no edge from that variable. `reaching` walks back over these and
 over the shallower variables each variable reads, and reports the variables at the reader's level
 or shallower, since a type at that level names no deeper variable. `empty` counts them, so a
@@ -6066,7 +6924,7 @@ begin():` block's less `Transaction`, which the block supplies, and not into a l
 function does nothing. A function body's frame is its body node's variable seen through the frame's
 filter, which keeps out what names a variable the body binds, a parameter's included.
 
-A refinement predicate in a written type is part of that type (`Typing::in_written_type`), and the
+A refinement predicate in a written type is part of that type (`Typing::in_type_predicate`), and the
 type can be a parameter's, a result's, a `let`'s or a mutable variable's declaration. What the
 predicate requires is required where the type is written, and a bound on its root's variable
 refuses anything it causes (`Blame::Predicate`). A parameter's predicate is a child of its lambda,
@@ -6078,10 +6936,21 @@ version, and the type grants no access to the variable (`src/ccl/design/mutabili
 stands at a position of the variable's history, as a read in the body does. A comprehension's
 filter is not a written type: it runs, so its read is a read.
 
+A capability value occupies one pointer in an expression or type. Known and written sets store
+their sets separately from the representation tag. Every empty known set shares the same
+allocation. Live values naming one capability variable share one representation. The handle
+keeps a weak reference to the value, and the solver holds the variable's facts and revision.
+A union allocates its revision-stamped cache only when a solver reads it. It stores up to two
+parts in its own allocation when neither carries catch clauses.
+
 A node built over its children while one of them still holds a variable holds their union unread
 (`capabilities::Repr::Children`), so building a node reads no variable: a clone takes the copies of
 the variables in the union's parts too, and coalesce resolves the union where it resolves the node's
-type. Once the walk ends, coalesce gives every node's slots the set its variables and unions resolve
+type. A freshening reuses a live copy of a union made entirely of variable references, empty sets
+and uncaught unions. Those parts depend only on the variable copies the freshening has already
+chosen. A union holding catch clauses or a stated set is transported through those parts.
+
+Once the walk ends, coalesce gives every node's slots the set its variables and unions resolve
 to, children first, the nodes of each term a type holds included: a refinement's predicate, a
 projection's sum, a family's arguments (`settle_capabilities` in `solve.rs`). A run that fails
 before coalesce settles its tree the same way (`run_once` in `infer/mod.rs`), since the passes after
@@ -6092,7 +6961,10 @@ relates the clone to its use's instantiation for capabilities as for types (`spe
 the use's arguments bring where the definition's effect parameters stand reaches the clone's copies
 through it. Uses whose arguments bring different capabilities therefore share no clone: the
 specialization key holds, at each function position of the use's type, what the function there
-requires and causes, resolved (`spec_key`'s `KeyView::capabilities`).
+requires and causes, resolved (`spec_key`'s `KeyView::capabilities`). The key holds a raised
+exception by its site and resolved type, not by which copy it is (`KeyCapabilities`). Each use
+raises a copy of its own ([Exceptions](#exceptions)), so a key reading the copy would give every
+use of a raising definition a clone of its own, and a clone compiles an exception by its type.
 
 #### Settling capabilities
 
@@ -6112,8 +6984,11 @@ Settling is one rewrite of what each value holds (`Settler`, through `HoldsSolve
 - a requirement a run closed is entered like any other value.
 
 Every run, failed or not, also settles the types its errors hold, the schemes it records and the
-capabilities of its top level (`close_outputs`). Nothing of a run's capability variables or open
-ordering requirements leaves it, which debug builds check (`assert_settled`), and its type and
+capabilities of its top level (`close_outputs`). A reported definition supplies the settled
+clause of its checked function to constant validation. The check reads whether the clause
+requires or causes anything, and writes the clause in the error when a constant calls it.
+Nothing of a run's capability variables or open ordering requirements leaves it, which debug
+builds check (`assert_settled`), and its type and
 funkind variables are closed with the rest of what it hands back ([A run closes what it hands
 back](#a-run-closes-what-it-hands-back)).
 
@@ -6397,8 +7272,10 @@ is an upper bound and so the payload's position. Choosing `Unit` before reading 
 to the result join and conflict with the reachable arms.
 
 The pin is recorded on the variable, not only on the binding slot, because the scrutinee's expected
-variant holds the same variable. A debug-only `assert_pinned_tags_are_unreachable` checks, after
-the scrutinee resolves, that the scrutinee carries none of the pinned tags.
+variant holds the same variable. Before the first pin, a debug check records which tags received a
+value at the scrutinee. Pinning one of those tags would mean the width-rule edge to the arm was missing. It reads the scrutinee's value side, not its resolved type: a written variant domain carries
+every tag it lists, and at a use whose argument carries no value at one of them, that tag's arm is
+pinned.
 
 Unreachable arms remain in the tree. Their tag projections select no rows at that use;
 pruning the arms would also change the declared input type of an enclosing function.

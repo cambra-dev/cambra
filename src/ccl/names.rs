@@ -60,8 +60,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A globally-fresh binder identity. Minted only via [`Uid::fresh`]; nothing
-/// observes its numeric value (only `uid` *equality*), so non-determinism
-/// across process runs is fine — uniqueness is all that matters.
+/// observes its numeric value. Non-determinism across process runs is fine: identity depends on
+/// equality, and the source inventory check uses the relative order of allocation.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Uid(u64);
 
@@ -76,6 +76,25 @@ impl Uid {
 impl fmt::Debug for Uid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
+    }
+}
+
+/// A mark taken at the start of copying a source graph. A name minted after the mark cannot
+/// have been in that source graph. This checks the completeness of an established binder
+/// correspondence; it does not decide which source binders a definition owns.
+#[derive(Clone, Copy)]
+pub(crate) struct NameMintMark(Uid);
+
+impl NameMintMark {
+    pub(crate) fn now() -> Self {
+        Self(Uid(FRESH_UID.load(Ordering::Relaxed)))
+    }
+
+    pub(crate) fn minted_after(self, name: &Name) -> bool {
+        match name {
+            Name::Unique { uid, .. } | Name::Synthetic { uid, .. } => *uid >= self.0,
+            _ => false,
+        }
     }
 }
 

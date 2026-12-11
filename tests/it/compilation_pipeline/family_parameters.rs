@@ -200,9 +200,34 @@ fn a_function_type_names_its_domain_s_value_in_an_annotation() {
                 sum([sum(grp) for grp in g])
             f(groupby([1, 2, 3], \x -> x > 1))
         "#},
+        indoc! {"
+            def f(g: (k: _) |=> (_ |=> Int)) => Int:
+                sum([sum(grp) for grp in g])
+            f(box([box([1, 2]), box([3])]))
+        "},
     ] {
         check_scalar(program, Value::Int(6));
     }
+}
+
+/// An unnamed data-function binder still scopes its result's holes. Each
+/// group may supply a different plain or boxed domain.
+#[test]
+fn anonymous_collection_domains_are_inferred_at_each_enclosing_key() {
+    let definition = indoc! {r#"
+        def total(g: _ |=> (_ |=> Int)) => Int:
+            sum([sum(grp) for grp in g])
+    "#};
+    check_scalar(
+        &format!(
+            "{definition}total(groupby([1, 2, 3], \\x -> x > 1)) + total(box([box([1, 2]), box([3])]))"
+        ),
+        Value::Int(12),
+    );
+    check_compile_error(
+        &format!("{definition}total(box([box([\"wrong\"])]))"),
+        "expected Int, found String",
+    );
 }
 
 /// Not compiled yet: a collection whose values are one type for every key, below a type whose
@@ -951,13 +976,9 @@ fn a_join_of_family_values_does_not_retain_one_keys_type() {
     );
 }
 
-/// A join of a family parameter's values at two keys, `g(a) if c else g(b)`, moves a fact about
-/// the instance at `a` to the instance at `b`, which `src/ccl/design/type-inference.md`, "An edge
-/// through a discharge is a fact about an instance", rules out; the record-time scope check
-/// panics on it. Without the join, `sum(g(a)) + sum(g(b))` stops at the call, whose `True` is not
-/// proven a key of the collection, and this program should stop there too.
+/// Joining two values of a family still requires each lookup to be total. The call's `True`
+/// does not carry a proof of membership in the collection's domain.
 #[test]
-#[should_panic(expected = "open bound recorded on an instance of")]
 fn a_join_of_a_family_parameter_s_values_at_two_keys() {
     check_compile_error(
         indoc! {"
@@ -985,6 +1006,30 @@ fn a_join_of_family_values_does_not_retain_one_keys_type_through_an_annotated_st
     );
 }
 
+#[test]
+fn a_family_range_binder_is_local_to_its_quantifier() {
+    check_compile_error(
+        indoc! {"
+            def f(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (G: V) G <: Int, Equatable(G, G):
+                0
+            1
+        "},
+        "unknown type annotation: G",
+    );
+}
+
+#[test]
+fn one_iterable_element_type_cannot_hold_key_dependent_groups() {
+    check_compile_error(
+        indoc! {r#"
+            def sum_groups(G, E, groups: G) => Int requires r: Iterable(G), r::Elements <: _ |=> E, s: Iterable(E), s::Elements <: _ |=> Int:
+                sum([sum([x for x in grp]) for grp in groups])
+            sum_groups(groupby([1, 2, 3], \x -> x > 1))
+        "#},
+        "a value that is one type for every key of the collection it is part of",
+    );
+}
+
 /// A nominal type a module makes `Iterable`, whose `Elements` is the list it wraps.
 const BAG: &str = indoc! {"
     type Bag = List(Int)
@@ -996,6 +1041,173 @@ const BAG: &str = indoc! {"
 
 /// Bags of `Int`s, a family that is `Bag` at every key.
 const BAGS: &str = "[Bag::new(box([1, 2])), Bag::new(box([3]))]";
+
+#[rstest]
+#[case::trait_bound("Iterable(C)")]
+#[case::written_bound("r: Iterable(C), r::Elements <: _ |=> _")]
+fn a_schematic_collection_bound_accepts_key_dependent_elements(#[case] requirement: &str) {
+    check_scalar(
+        &formatdoc! {r"
+            {BAG}
+            def count(C, items: C) => Int requires {requirement}:
+                sum([1 for item in items])
+            count(groupby([1, 2, 3], \x -> x > 1)) + count(Bag::new(box([1, 2])))
+        "},
+        Value::Int(4),
+    );
+}
+
+#[test]
+fn a_quantified_iterable_requirement_accepts_the_key_of_a_boxed_collection() {
+    let definition = format!(
+        "{BAG}\n{}",
+        indoc! {"
+            def total(C, V: _ => Type, groups: C) => Int requires r: Iterable(C), r::Elements <: (k: _) |=> V(k), forall (k: _) (s: Iterable(V(k)), s::Elements <: _ |=> Int):
+                sum([sum([x for x in grp]) for grp in groups])
+        "}
+    );
+    check_scalar(
+        &format!("{definition}total(box({BAGS})) + total(groupby([1, 2, 3], \\x -> x > 1))"),
+        Value::Int(12),
+    );
+    check_compile_error(
+        &format!("{definition}total(box([box([\"wrong\"])]))"),
+        "expected Int, found String",
+    );
+}
+
+/// A `forall` may bind a family's result type without naming its indices.
+/// Both the associated type bound and the trait are checked pointwise.
+#[test]
+fn a_requirement_can_quantify_over_a_family_s_range() {
+    let definition = format!(
+        "{BAG}\n{}",
+        indoc! {"
+            def total(C, V: _ => Type, groups: C) => Int requires r: Iterable(C), r::Elements <: (k: _) |=> V(k), forall (G: V) (s: Iterable(G), s::Elements <: _ |=> Int):
+                sum([sum([x for x in grp]) for grp in groups])
+        "}
+    );
+    check_scalar(
+        &format!("{definition}total(box({BAGS})) + total(groupby([1, 2, 3], \\x -> x > 1))"),
+        Value::Int(12),
+    );
+    check_compile_error(
+        &format!("{definition}total(box([box([\"wrong\"])]))"),
+        "expected Int, found String",
+    );
+}
+
+#[test]
+fn a_requirement_can_quantify_over_a_collection_s_codomain() {
+    let definition = format!(
+        "{BAG}\n{}",
+        indoc! {"
+            def total(C, groups: C) => Int requires r: Iterable(C), forall (G: Codomain(r::Elements)) (s: Iterable(G), s::Elements <: _ |=> Int):
+                sum([sum([x for x in grp]) for grp in groups])
+        "}
+    );
+    check_scalar(
+        &format!("{definition}total(box({BAGS})) + total(groupby([1, 2, 3], \\x -> x > 1))"),
+        Value::Int(12),
+    );
+    check_compile_error(
+        &format!("{definition}total(box([box([\"wrong\"])]))"),
+        "expected Int, found String",
+    );
+    check_compile_error(&format!("{definition}total([1, 2, 3])"), "Iterable");
+}
+
+#[test]
+fn a_forwarded_codomain_uses_the_actual_nominal_element_type() {
+    let definition = indoc! {r#"
+        type Row(A, B) = {A, B}
+        instance forall (T) Iterable(Row(T, T)):
+            Elements = List(Int)
+            def elements(row):
+                box([1, 2, 3])
+
+        WideRow = Row({a: Int, b: Int}, {a: Int})
+        CommonRow = Row({a: Int}, {a: Int})
+        row: WideRow = Row::new(((a=1, b=2), (a=3,)))
+        rows: List(WideRow) = box([row, row])
+
+        def total(C, groups: C) => Int requires r: Iterable(C), forall (G: Codomain(r::Elements)) (s: Iterable(G), s::Elements <: _ |=> Int):
+            sum([sum([x for x in group]) for group in groups])
+        def forwarded(groups):
+            total(groups)
+    "#};
+    check_compile_error(
+        &format!("{definition}forwarded(rows)"),
+        "No Iterable instance",
+    );
+    check_scalar(
+        &format!("{definition}common: List(CommonRow) = rows\nforwarded(common)"),
+        Value::Int(12),
+    );
+}
+
+#[test]
+fn structurally_bounded_codomain_ranges() {
+    for source in ["C", "C <: _ |=> _"] {
+        check_scalar(
+            &formatdoc! {r#"
+                def total({source}, groups: C) => Int requires forall (G: Codomain(C)) G <: _ |=> Int:
+                    sum([sum(grp) for grp in groups])
+                total(groupby([1, 2, 3], \x -> x > 1)) + total(box([box([1, 2]), box([3])]))
+            "#},
+            Value::Int(12),
+        );
+    }
+}
+
+#[test]
+fn a_family_range_can_have_a_structural_upper_bound() {
+    check_scalar(
+        indoc! {r#"
+            def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (G: V) G <: _ |=> Int:
+                sum([sum(grp) for grp in g])
+            total(groupby([1, 2, 3], \x -> x > 1))
+        "#},
+        Value::Int(6),
+    );
+}
+
+#[rstest]
+#[case::a_helper("sum([total(grp) for grp in groups])")]
+#[case::inlined("sum([sum([x for x in grp]) for grp in groups])")]
+fn a_dependent_collection_contract_accepts_an_inferred_function(
+    #[case] body: &str,
+    #[values(
+        "forall (C, V: _ => Type) C => Int requires r: Iterable(C), r::Elements <: (k: _) |=> V(k), forall (k: _) (s: Iterable(V(k)), s::Elements <: _ |=> Int)",
+        "forall (C) C => Int requires r: Iterable(C), forall (G: Codomain(r::Elements)) (s: Iterable(G), s::Elements <: _ |=> Int)"
+    )]
+    scheme: &str,
+) {
+    let definition = format!(
+        "{BAG}\n{}",
+        indoc! {r"
+            type Batches = List(Bag)
+            instance Iterable(Batches):
+                Elements = List(Bag)
+                def elements(b):
+                    b.extract()
+            def total(grp):
+                sum([x for x in grp])
+            def grouped_total(groups):
+                GROUP_BODY
+            checked: SCHEME = grouped_total
+
+            grouped = groupby([1, 2, 3], \x -> x > 1)
+            nested = box([box([1, 2]), box([3])])
+            batches = Batches::new(box(BAGS))
+            checked(grouped) + checked(nested) + checked(box(BAGS)) + checked(batches)
+        "}
+        .replace("GROUP_BODY", body)
+        .replace("SCHEME", scheme)
+        .replace("BAGS", BAGS)
+    );
+    check_scalar(&definition, Value::Int(24));
+}
 
 /// A trait requirement under `forall` holds at every value of its binders, so the body iterates
 /// a family's value at whichever key it is at, through the instance its use passes: a nominal
@@ -1044,6 +1256,22 @@ const BAGS: &str = "[Bag::new(box([1, 2])), Bag::new(box([3]))]";
     "},
     "double([1, 2, 3])",
     12
+)]
+#[case::a_family_of_two_indices(
+    indoc! {"
+        def total(A, B, V: {A, B} => Type, n: (a: A) |=> (b: B) |=> V(a, b)) => Int requires forall (G: V) (r: Addable(G, G), r::Output <: Int):
+            sum([sum([x + x for x in row]) for row in n])
+    "},
+    "total([[1, 2], [3, 4]])",
+    20
+)]
+#[case::independent_family_ranges(
+    indoc! {"
+        def add(A, B, V: A => Type, W: B => Type, left: (a: A) |=> V(a), right: (b: B) |=> W(b)) => Int requires forall (G: V, H: W) (r: Addable(G, H), r::Output <: Int):
+            sum([sum([x + y for y in right]) for x in left])
+    "},
+    "add([1, 2], [3, 4])",
+    20
 )]
 #[case::two_binders(
     indoc! {"
@@ -1233,6 +1461,45 @@ fn a_loop_over_a_family_s_value_reads_its_bound(#[case] call: &str, #[case] expe
     check_scalar(&format!("{def}{call}\n"), Value::Int(expected));
 }
 
+#[rstest]
+#[case::plain("total([1, 2, 3])")]
+#[case::boxed("total(box([1, 2, 3]))")]
+fn a_sum_accepts_the_collection_kind_at_each_use(#[case] call: &str) {
+    let def = indoc! {"
+        def total(g: _ |=> Int) => Int:
+            sum(g)
+    "};
+    check_scalar(&format!("{def}{call}\n"), Value::Int(6));
+}
+
+#[rstest]
+#[case::a_group_by(r"total(groupby([1, 2, 3], \x -> x > 1))")]
+#[case::boxed_groups("total([box([1, 2]), box([3])])")]
+fn a_nested_sum_over_family_values_reads_the_bound(#[case] call: &str) {
+    let def = indoc! {"
+        def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) V(k) <: _ |=> Int:
+            def sum_groups(h: FullMap(K, V)) => Int:
+                sum([sum([x for x in grp]) for grp in h])
+            sum_groups(g)
+    "};
+    check_scalar(&format!("{def}{call}\n"), Value::Int(6));
+}
+
+#[test]
+fn a_boxed_collection_result_keeps_each_calls_lexical_witness() {
+    check_scalar(
+        indoc! {"
+            type Bag = List(Int)
+            def f(k):
+                b0 = Bag::new(box([v * k for v in [1, 2]]))
+                b1 = Bag::new(box([x + 1 + sum(b0.extract()) for x in b0.extract()]))
+                [z + 1 for z in b1.extract()]
+            sum(f(1)) + sum(f(3))
+        "},
+        Value::Int(44),
+    );
+}
+
 /// An element of a family's value is typed through the bound on the family's values, a hole in
 /// it inferred at each value, so arithmetic on it resolves.
 #[rstest]
@@ -1328,10 +1595,10 @@ fn a_type_declaration_s_requirements_hold_at_every_application(
 #[case::a_constructor_call_with_no_instance(
     indoc! {"
         type Groups(K, V: K => Type) requires forall (k: K) Iterable(V(k)) = (k: K) |=> V(k)
-        type Box = Int
+        type Parcel = Int
     "},
-    "Groups::new([Box::new(1)])",
-    "No Iterable instance for this call: operand 1 is Box"
+    "Groups::new([Parcel::new(1)])",
+    "No Iterable instance for this call: operand 1 is Parcel"
 )]
 #[case::an_annotation_outside_the_bound(
     BOUNDED_GROUPS,
@@ -1349,13 +1616,13 @@ fn a_type_declaration_s_requirements_hold_at_every_application(
 #[case::an_annotation_with_no_instance(
     indoc! {"
         type Groups(K, V: K => Type) requires forall (k: K) Iterable(V(k)) = (k: K) |=> V(k)
-        type Box = Int
+        type Parcel = Int
     "},
     indoc! {r"
-        def f(gs: Groups(UInt, \k -> Box)) => Int:
+        def f(gs: Groups(UInt, \k -> Parcel)) => Int:
             1
     "},
-    "no instance of `Iterable` accepts (Box)"
+    "no instance of `Iterable` accepts (Parcel)"
 )]
 #[case::an_annotation_mixing_a_parameter_and_a_family_outside_the_bound(
     BOUNDED_GROUPS,

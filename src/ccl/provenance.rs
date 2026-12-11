@@ -1164,12 +1164,20 @@ impl Drop for TableSession {
 /// Group captured `(origin, fresh)` pairs into per-origin produced-lists,
 /// preserving first-seen origin order for a deterministic log.
 fn group_copies(copies: &[(NodeId, NodeId)]) -> Vec<(NodeId, Vec<NodeId>)> {
-    let mut out: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
+    match copies {
+        [] => return Vec::new(),
+        [(origin, fresh)] => return vec![(*origin, vec![*fresh])],
+        _ => {}
+    }
+    let mut positions = HashMap::new();
+    let mut out = Vec::new();
     for &(origin, fresh) in copies {
-        match out.iter_mut().find(|(o, _)| *o == origin) {
-            Some((_, freshs)) => freshs.push(fresh),
-            None => out.push((origin, vec![fresh])),
-        }
+        let index = *positions.entry(origin).or_insert_with(|| {
+            let index = out.len();
+            out.push((origin, Vec::new()));
+            index
+        });
+        out[index].1.push(fresh);
     }
     out
 }
@@ -1498,9 +1506,9 @@ impl Drop for DerivationSession {
     }
 }
 
-/// Attribute derivation products in log order, consulting `base` before entries
-/// already computed here. Mints copy named-input spans with a new tag; copies
-/// mirror origins. Unknown inputs contribute no entries, not a leak report.
+/// Attribute each derivation product from its source. A nested recording can close before the
+/// recording that produced its source, so keep its products pending until the source is known.
+/// Unknown inputs contribute no entries.
 ///
 /// See `src/ccl/design/provenance.md`, "The derivation log".
 pub(crate) fn fold_derivation(
@@ -1509,38 +1517,39 @@ pub(crate) fn fold_derivation(
     via: Phase,
 ) -> SourceProjection {
     let mut out = SourceProjection::new();
+    let mut pending = HashMap::<NodeId, Vec<&DerivationStep>>::new();
+    let mut ready = Vec::new();
     for step in log {
-        match step {
-            DerivationStep::Mint {
-                named,
-                produced,
-                nature,
-                label,
-            } => {
-                let Some(spans) = base(named)
-                    .or_else(|| out.get(named).cloned())
-                    .map(|a| a.spans)
-                else {
-                    continue;
-                };
-                let attr = SourceAttribution {
-                    spans,
-                    rewritten: RewriteTag {
+        let source = match step {
+            DerivationStep::Mint { named, .. } => named,
+            DerivationStep::Copy { origin, .. } => origin,
+        };
+        let Some(attr) = base(source).or_else(|| out.get(source).cloned()) else {
+            pending.entry(*source).or_default().push(step);
+            continue;
+        };
+        ready.push((step, attr));
+        while let Some((step, mut attr)) = ready.pop() {
+            let produced = match step {
+                DerivationStep::Mint {
+                    produced,
+                    nature,
+                    label,
+                    ..
+                } => {
+                    attr.rewritten = RewriteTag {
                         via,
                         nature: *nature,
                         label,
-                    },
-                };
-                for p in produced {
-                    out.insert(*p, attr.clone());
+                    };
+                    produced
                 }
-            }
-            DerivationStep::Copy { origin, produced } => {
-                let Some(attr) = base(origin).or_else(|| out.get(origin).cloned()) else {
-                    continue;
-                };
-                for p in produced {
-                    out.insert(*p, attr.clone());
+                DerivationStep::Copy { produced, .. } => produced,
+            };
+            for product in produced {
+                out.insert(*product, attr.clone());
+                if let Some(dependents) = pending.remove(product) {
+                    ready.extend(dependents.into_iter().map(|step| (step, attr.clone())));
                 }
             }
         }
@@ -1632,6 +1641,15 @@ mod tests {
 
     fn ids<const N: usize>() -> [NodeId; N] {
         std::array::from_fn(|_| NodeId::fresh())
+    }
+
+    #[test]
+    fn copy_groups_keep_first_seen_origins_and_products_in_order() {
+        let [a, b, x, y, z, w] = ids();
+        assert_eq!(
+            group_copies(&[(b, x), (a, y), (b, z), (a, w)]),
+            [(b, vec![x, z]), (a, vec![y, w])]
+        );
     }
 
     fn set(items: impl IntoIterator<Item = NodeId>) -> HashSet<NodeId> {

@@ -79,6 +79,11 @@ pub(crate) fn requantify(params: &[crate::ccl::ty::PolyParam], body: Type) -> Ty
         return body;
     }
     Type::Poly(Rc::new(crate::ccl::ty::PolyType {
+        subtypes: Vec::new(),
+        result_barriers: Vec::new(),
+        memberships: Vec::new(),
+        function_kinds: Default::default(),
+        capability_scheme: Default::default(),
         params: kept,
         requires: Vec::new(),
         body,
@@ -102,6 +107,11 @@ fn instantiate_with(
         return body;
     }
     Type::Poly(Rc::new(crate::ccl::ty::PolyType {
+        subtypes: Vec::new(),
+        result_barriers: Vec::new(),
+        memberships: Vec::new(),
+        function_kinds: Default::default(),
+        capability_scheme: Default::default(),
         params: unbound,
         requires: Vec::new(),
         body,
@@ -1581,6 +1591,11 @@ fn product_hoisted(ty: Type) -> Type {
         _ => return ty,
     };
     Type::Poly(Rc::new(crate::ccl::ty::PolyType {
+        subtypes: Vec::new(),
+        result_barriers: Vec::new(),
+        memberships: Vec::new(),
+        function_kinds: Default::default(),
+        capability_scheme: Default::default(),
         params,
         requires: Vec::new(),
         body: rebuilt,
@@ -1712,6 +1727,8 @@ fn quantified(
             param,
             kind,
             bound_at: None,
+            lower: Vec::new(),
+            upper: Vec::new(),
         });
     }
     let body = drop_facts_naming(&body, out_of_scope, at)?;
@@ -1719,6 +1736,11 @@ fn quantified(
         return Ok(body);
     }
     Ok(Type::Poly(Rc::new(crate::ccl::ty::PolyType {
+        subtypes: Vec::new(),
+        result_barriers: Vec::new(),
+        memberships: Vec::new(),
+        function_kinds: Default::default(),
+        capability_scheme: Default::default(),
         params,
         requires: Vec::new(),
         body,
@@ -1881,7 +1903,7 @@ fn part_range(
         ),
         _ => group.clone(),
     };
-    if let Type::WitnessProjection(p) = base.former() {
+    if let Type::CollectionProjection(p) = base.former() {
         let kind = p
             .witness()
             .map(|w| w.type_kind())
@@ -1968,12 +1990,12 @@ fn refined_parts_naming(
 ) {
     let names = match ty {
         Type::Refinement(_, refinements) => refinements.iter().any(|r| reads(r, out_of_scope)),
-        Type::WitnessProjection(_) => crate::ccl::subst::type_free_vars(ty)
+        Type::CollectionProjection(_) => crate::ccl::subst::type_free_vars(ty)
             .iter()
             .any(out_of_scope),
         _ => false,
     };
-    if !matches!(ty, Type::WitnessProjection(_)) {
+    if !matches!(ty, Type::CollectionProjection(_)) {
         ty.walk_children(|c| refined_parts_naming(c, out_of_scope, definitions, out));
     }
     if names && !out.iter().any(|g| definitions.same(g, ty)) {
@@ -2303,6 +2325,8 @@ fn close_type(ty: &mut Type, declared: &HashMap<TypeParamId, crate::ccl::ty::Pol
                         None => crate::ccl::ty::TypeKind::Type,
                     },
                     bound_at: None,
+                    lower: Vec::new(),
+                    upper: Vec::new(),
                 })
         })
         .collect();
@@ -2313,6 +2337,11 @@ fn close_type(ty: &mut Type, declared: &HashMap<TypeParamId, crate::ccl::ty::Pol
             Type::Poly(Rc::new(inner))
         }
         other => Type::Poly(Rc::new(crate::ccl::ty::PolyType {
+            subtypes: Vec::new(),
+            result_barriers: Vec::new(),
+            memberships: Vec::new(),
+            function_kinds: Default::default(),
+            capability_scheme: Default::default(),
             params,
             requires: Vec::new(),
             body: other.clone(),
@@ -2348,10 +2377,45 @@ fn params_renamed_apart(
                     None => q.kind.clone(),
                 },
                 bound_at: q.bound_at,
+                lower: q
+                    .lower
+                    .iter()
+                    .map(|(t, at)| (substitute(t, &fresh), *at))
+                    .collect(),
+                upper: q
+                    .upper
+                    .iter()
+                    .map(|(t, at)| (substitute(t, &fresh), *at))
+                    .collect(),
             }
         })
         .collect();
     Rc::new(crate::ccl::ty::PolyType {
+        function_kinds: p.map_function_kind_types(|t| substitute(t, &fresh)),
+        capability_scheme: p.capability_scheme.map_types(|t| substitute(t, &fresh)),
+        memberships: p
+            .memberships
+            .iter()
+            .map(|r| r.map_types(|t| substitute(t, &fresh)))
+            .collect(),
+        subtypes: p
+            .subtypes
+            .iter()
+            .map(|r| r.map_types(|t| substitute(t, &fresh)))
+            .collect(),
+        result_barriers: p
+            .result_barriers
+            .iter()
+            .map(|check| {
+                let Instance::Param(parameter) = &fresh[&check.parameter] else {
+                    unreachable!("renaming preserves a checked result's declaration")
+                };
+                crate::ccl::ty::ResultBarrier {
+                    parameter: parameter.id,
+                    private: check.private.clone(),
+                }
+            })
+            .collect(),
         params,
         requires: p.requires.clone(),
         body: substitute(&p.body, &fresh),
@@ -2569,7 +2633,7 @@ mod tests {
     /// over the rows of `𝑟`, each with domains of its own, its binder spelled `k`.
     fn uncurry_over_rows_of(r: &str, k: &str) -> Type {
         let projected = |term: Expr| {
-            Type::WitnessProjection(crate::ccl::ty::WitnessProjection::new(
+            Type::CollectionProjection(crate::ccl::ty::CollectionProjection::witness_at(
                 crate::ccl::HeldTerm::new(term),
                 0,
             ))

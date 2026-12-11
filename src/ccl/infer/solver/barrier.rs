@@ -124,6 +124,7 @@ fn check_barrier(
     // nothing determines: it materializes as a variable minted for it alone, and afresh
     // each time, so a check records bounds on that variable and nothing else, and the memo
     // would never match it.
+    // A resolution includes the type `let` definitions read by its refinements.
     let materialized = coalesce_compact(solver, &own)
         .ok()
         .filter(|resolved| !matches!(resolved, Type::Infer(_)));

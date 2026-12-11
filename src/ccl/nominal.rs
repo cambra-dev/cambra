@@ -1071,9 +1071,7 @@ impl NominalDecl {
         let mut seen: HashMap<TypeParamId, Variance> = HashMap::new();
         for ctor in &ctors {
             for (_, ty) in &ctor.params {
-                occurrences(vars, ty, Variance::Covariant, &mut |id, v| {
-                    seen.entry(id).and_modify(|w| *w = w.join(v)).or_insert(v);
-                });
+                collect_parameter_variances(vars, ty, &mut seen);
             }
         }
         let variances = self
@@ -1515,6 +1513,17 @@ impl<'a, V> IntoIterator for &'a DeclMap<V> {
     fn into_iter(self) -> Self::IntoIter {
         self.0.iter().map(|(d, v)| (d, v))
     }
+}
+
+/// The combined variance of each parameter's structural occurrences in these types.
+pub(crate) fn collect_parameter_variances(
+    vars: &mut dyn Vars,
+    ty: &Type,
+    seen: &mut HashMap<TypeParamId, Variance>,
+) {
+    occurrences(vars, ty, Variance::Covariant, &mut |id, v| {
+        seen.entry(id).and_modify(|w| *w = w.join(v)).or_insert(v);
+    });
 }
 
 /// Report each type parameter occurring in `ty`, with the variance of its position

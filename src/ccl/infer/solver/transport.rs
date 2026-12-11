@@ -8,13 +8,14 @@
 //! definition binds, and an extrusion maps each variable deeper than its target to the variable's
 //! proxy there and keeps every name. A position a mode would map nothing in is left as it is.
 
-use super::Solver;
+use super::{Solver, levels::LevelSummary};
 use crate::ccl::capabilities::{
-    Capabilities, Capability, CapabilityVar, Effect, Raised, Repr, Requirement,
+    Capabilities, Capability, CapabilityRef, CapabilitySet, CapabilityVar, Effect, Raised, Repr,
+    Requirement,
 };
 use crate::ccl::nominal::Variance;
-use crate::ccl::subst::Subst;
-use crate::ccl::ty::{FunKind, FunKindVar, WitnessId};
+use crate::ccl::subst::{DischargeSlot, Subst};
+use crate::ccl::ty::{FunKind, FunKindVar, TypeChildMapper, TypePosition, WitnessId};
 use crate::ccl::{Duplicate, InferVar, Name, Refinement, Type, TypedExpr};
 use std::rc::Rc;
 
@@ -42,6 +43,69 @@ impl Side {
         }
     }
 
+    /// The side of a direct type position under this one.
+    pub(super) fn at_position(
+        self,
+        solver: &Solver,
+        parent: &Type,
+        role: TypePosition,
+        child: &Type,
+    ) -> Side {
+        if self == Self::Both {
+            return Self::Both;
+        }
+        match role {
+            TypePosition::Covariant => self,
+            TypePosition::Contravariant => self.flip(),
+            TypePosition::Invariant => Self::Both,
+            TypePosition::FunctionDomain => {
+                let Type::Fun { fun_kind, .. } = parent else {
+                    unreachable!("function domain")
+                };
+                if fun_kind.resolved_in(solver).is_data()
+                    || matches!(child, Type::Infer(v) if v.names_domain(solver))
+                {
+                    Self::Both
+                } else {
+                    self.flip()
+                }
+            }
+            TypePosition::NominalArgument(index) => {
+                let Type::Nominal(decl, _) = parent else {
+                    unreachable!("nominal argument")
+                };
+                match (decl.body().variances[index], child) {
+                    (Variance::Covariant, _) | (Variance::Bipolar, Type::Split { .. }) => self,
+                    (Variance::Contravariant, _) => self.flip(),
+                    (Variance::Invariant | Variance::Bipolar, _) => Self::Both,
+                }
+            }
+        }
+    }
+
+    /// Visit a scheme's covariant and contravariant positions. A function domain is
+    /// contravariant once its kind is known compute. A nested scheme has its own positions.
+    pub(super) fn walk_scheme_positions(
+        self,
+        solver: &Solver,
+        ty: &Type,
+        visit: &mut impl FnMut(&Type, Side),
+    ) {
+        if self == Self::Both || matches!(ty, Type::Poly(_)) {
+            return;
+        }
+        visit(ty, self);
+        ty.walk_positions(&mut |role, child| {
+            if let (TypePosition::FunctionDomain, Type::Fun { fun_kind, .. }) = (role, ty)
+                && fun_kind.resolved_in(solver) != crate::ccl::ty::KindPin::Compute
+            {
+                return;
+            }
+            self.at_position(solver, ty, role, child)
+                .walk_scheme_positions(solver, child, visit);
+        });
+    }
+
     /// The directions a proxy for this side is related to its original in.
     pub(crate) fn directions(self) -> &'static [bool] {
         match self {
@@ -55,13 +119,20 @@ impl Side {
 /// What stands for each variable, name and held term a walk meets ([`transport`]).
 pub(crate) trait Transport {
     /// Whether `ty` holds anything this mode maps: a type that holds nothing is left as it is.
-    fn reaches(&mut self, solver: &mut Solver, ty: &Type) -> bool;
-    fn carries_written(&self) -> bool {
-        false
-    }
-    /// Whether this walk copies the term whose value a type holds.
-    fn copies_held_terms(&self) -> bool {
+    fn level_summary<'a>(&mut self, solver: &Solver, ty: &'a Type) -> LevelSummary<'a>;
+    fn reaches(&mut self, ty: &Type, level: crate::ccl::Level) -> bool;
+    /// Whether a held term needs a new allocation. A copy can change binders and node identities
+    /// even where no variable changes.
+    fn reaches_held_term(&mut self, _solver: &Solver, _term: &crate::ccl::ty::HeldTerm) -> bool {
         true
+    }
+    fn held_term(
+        &mut self,
+        solver: &mut Solver,
+        term: &Rc<crate::ccl::ty::HeldTerm>,
+        label: crate::ccl::provenance::RewriteLabel,
+    ) -> Rc<crate::ccl::ty::HeldTerm> {
+        copy_held_term(solver, term, label, self)
     }
     /// What stands for the inference variable `v` at a position on `side`.
     fn var(&mut self, solver: &mut Solver, v: &Rc<InferVar>, side: Side) -> Type;
@@ -74,6 +145,15 @@ pub(crate) trait Transport {
         v: &Rc<CapabilityVar>,
         side: Side,
     ) -> Rc<CapabilityVar>;
+    fn capability_union(
+        &mut self,
+        solver: &mut Solver,
+        value: &Capabilities,
+        side: Side,
+        summary: Option<&LevelSummary<'_>>,
+    ) -> Capabilities {
+        transport_capability_union(solver, value, side, self, summary)
+    }
     /// What stands for `r`, an ordering requirement, whole: its proof state is a run's, so a mode
     /// copies it or keeps it rather than walking it ([`transport_requirement`]).
     fn ordering(&mut self, solver: &mut Solver, r: &Requirement) -> Requirement;
@@ -83,6 +163,8 @@ pub(crate) trait Transport {
     fn label(&mut self, name: &Name) -> Name;
     /// The binder a witness reference names.
     fn witness(&mut self, w: &WitnessId) -> WitnessId;
+    /// Enter a function's own witness binders before transporting their ranges and references.
+    fn bind_witness(&mut self, _w: &WitnessId) {}
     /// A channel domain introduced at `at`.
     fn chan_dom(&mut self, solver: &mut Solver, ty: &Type) -> Type;
     /// An opened type parameter.
@@ -90,11 +172,27 @@ pub(crate) trait Transport {
     /// An application of an opened family parameter.
     fn family_app(&mut self, solver: &mut Solver, ty: &Type) -> Type;
     /// A polymorphic annotation in a type slot.
-    fn poly(&mut self, solver: &mut Solver, ty: &Type) -> Type;
+    fn poly(&mut self, solver: &mut Solver, ty: &Type, summary: &LevelSummary<'_>) -> Type;
     /// A family: its binders, its body. A copy names each binder anew.
-    fn family(&mut self, solver: &mut Solver, ty: &Type, side: Side) -> Type;
-    /// A function's codomain, `c`, under the function's binder `name`: a copy opens one holding
-    /// a family application at the binder, so the application discharges by name.
+    fn family(
+        &mut self,
+        solver: &mut Solver,
+        ty: &Type,
+        side: Side,
+        summary: &LevelSummary<'_>,
+    ) -> Type;
+    /// A dependent tuple whose components need their binders while being transported.
+    fn dependent_tuple(
+        &mut self,
+        _solver: &mut Solver,
+        _ty: &Type,
+        _side: Side,
+        _summary: &LevelSummary<'_>,
+    ) -> Option<Type> {
+        None
+    }
+    /// Transport a function's codomain under the destination binder. The domain is still
+    /// in the source types so any terms introduced by the transport can be copied once.
     fn codomain(
         &mut self,
         solver: &mut Solver,
@@ -102,9 +200,10 @@ pub(crate) trait Transport {
         domain: &Type,
         c: &Type,
         side: Side,
+        summary: &LevelSummary<'_>,
     ) -> Type {
         let _ = (binder, domain);
-        transport(solver, c, side, self)
+        transport_at(solver, c, side, self, summary)
     }
     /// A function this walk built, finished as the mode needs: a copy places its parts under its
     /// kind's binders and gives a written sum binders of its own.
@@ -112,12 +211,11 @@ pub(crate) trait Transport {
         out
     }
     /// The trait obligation a term's call holds.
-    fn obligation(
+    fn call_obligation(
         &mut self,
         _solver: &mut Solver,
-        obligation: &Rc<crate::ccl::infer::solver::traits::TraitObligation>,
-    ) -> Rc<crate::ccl::infer::solver::traits::TraitObligation> {
-        Rc::clone(obligation)
+        _slot: &mut crate::ccl::expr::CallObligation,
+    ) {
     }
     /// The names a substitution's binders and terms take ([`transport_subst`]).
     fn rename_subst(&mut self, subst: Subst) -> Subst {
@@ -133,8 +231,51 @@ pub(crate) fn transport<T: Transport + ?Sized>(
     side: Side,
     t: &mut T,
 ) -> Type {
-    if !t.reaches(solver, ty) {
+    let summary = t.level_summary(solver, ty);
+    transport_at(solver, ty, side, t, &summary)
+}
+
+struct StructuralTransport<'a, 'root, T: ?Sized> {
+    solver: &'a mut Solver,
+    parent: &'a Type,
+    side: Side,
+    mode: &'a mut T,
+    summary: &'a LevelSummary<'root>,
+}
+
+impl<T: Transport + ?Sized> TypeChildMapper for StructuralTransport<'_, '_, T> {
+    fn child(&mut self, role: TypePosition, child: &Type) -> Type {
+        let side = self.side.at_position(self.solver, self.parent, role, child);
+        transport_at(self.solver, child, side, self.mode, self.summary)
+    }
+    fn label(&mut self, label: &Name) -> Name {
+        self.mode.label(label)
+    }
+}
+
+pub(super) fn transport_at<T: Transport + ?Sized>(
+    solver: &mut Solver,
+    ty: &Type,
+    side: Side,
+    t: &mut T,
+    summary: &LevelSummary<'_>,
+) -> Type {
+    if !t.reaches(ty, summary.level(solver, ty)) {
         return ty.clone();
+    }
+    if matches!(ty, Type::DepTuple(_))
+        && let Some(mapped) = t.dependent_tuple(solver, ty, side, summary)
+    {
+        return mapped;
+    }
+    if let Some(mapped) = ty.map_structural_children(&mut StructuralTransport {
+        solver,
+        parent: ty,
+        side,
+        mode: t,
+        summary,
+    }) {
+        return mapped;
     }
     match ty {
         // A pre-inference annotation marker: `normalize_annotation` erases it before any
@@ -153,19 +294,14 @@ pub(crate) fn transport<T: Transport + ?Sized>(
             unreachable!("a generalized family is born after inference")
         }
         // A declared family parameter, as a declared parameter is, names no solver content.
-        Type::FamilyApp(app) if app.param.opened_at.is_none() => ty.clone(),
+        Type::FamilyApp(app) if app.param.opened_at.is_none() => {
+            Type::FamilyApp(crate::ccl::ty::FamilyApp::new(
+                Rc::clone(&app.param),
+                transport_family_args(solver, app, t),
+            ))
+        }
         Type::FamilyApp(_) => t.family_app(solver, ty),
-        Type::Family { .. } => t.family(solver, ty, side),
-        // Componentwise, as a tuple is; each component's name is a binder the type labels.
-        Type::DepTuple(components) => Type::DepTuple(
-            components
-                .iter()
-                .map(|(name, c)| {
-                    let name = name.as_ref().map(|n| t.label(n));
-                    (name, transport(solver, c, side, t))
-                })
-                .collect(),
-        ),
+        Type::Family { .. } => t.family(solver, ty, side, summary),
         Type::ChanDom(..) => t.chan_dom(solver, ty),
         Type::Fun {
             binder,
@@ -175,106 +311,58 @@ pub(crate) fn transport<T: Transport + ?Sized>(
             capabilities,
         } => {
             let label = binder.map_names(|n| t.label(n));
-            // A data function's domain is invariant (`src/ccl/design/type-inference.md`, "Data
-            // domains are invariant"), as a sum's candidates are; a compute function's is a
-            // parameter, contravariant.
-            let domain_side = if fun_kind.resolved_in(solver).is_data()
-                || matches!(&**domain, Type::Infer(v) if v.names_domain(solver))
-            {
-                Side::Both
-            } else {
-                side.flip()
-            };
-            let fun_kind = transport_fun_kind(solver, fun_kind, side, t);
-            let domain = transport(solver, domain, domain_side, t);
-            let codomain = t.codomain(solver, &label, &domain, codomain, side);
+            let domain_side = side.at_position(solver, ty, TypePosition::FunctionDomain, domain);
+            for witness in fun_kind.witnesses() {
+                t.bind_witness(witness.id());
+            }
+            let fun_kind = transport_fun_kind_at(solver, fun_kind, side, t, Some(summary));
+            let copied_domain = transport_at(solver, domain, domain_side, t, summary);
+            let codomain = t.codomain(solver, &label, domain, codomain, side, summary);
             // A function's capabilities are what calling it does, so they cross at the
             // function's side.
-            let capabilities = transport_capabilities(solver, capabilities, side, t);
+            let capabilities =
+                transport_capabilities_at(solver, capabilities, side, t, Some(summary));
             let out = Type::Fun {
                 binder: label,
                 fun_kind,
-                domain: Box::new(domain),
+                domain: Box::new(copied_domain),
                 codomain: Box::new(codomain),
                 capabilities,
             };
             t.function(solver, out)
         }
-        Type::Tuple(ts) => Type::Tuple(ts.iter().map(|c| transport(solver, c, side, t)).collect()),
-        Type::OpenTuple(ts) => {
-            Type::OpenTuple(ts.iter().map(|c| transport(solver, c, side, t)).collect())
+        Type::Tuple(_)
+        | Type::OpenTuple(_)
+        | Type::DepTuple(_)
+        | Type::Nominal(..)
+        | Type::Split { .. }
+        | Type::Record(_)
+        | Type::Variant(..)
+        | Type::History { .. } => {
+            unreachable!("ordinary structural children were mapped")
         }
-        // Each argument at the side its variance gives it, an invariant one on both.
-        Type::Nominal(decl, args) => Type::Nominal(
-            decl.clone(),
-            args.iter()
-                .zip(&decl.body().variances)
-                .map(|(a, v)| match (v, a) {
-                    (Variance::Covariant, _) => transport(solver, a, side, t),
-                    (Variance::Contravariant, _) => transport(solver, a, side.flip(), t),
-                    (Variance::Bipolar, Type::Split { .. }) => transport(solver, a, side, t),
-                    (Variance::Invariant | Variance::Bipolar, _) => {
-                        transport(solver, a, Side::Both, t)
-                    }
-                })
-                .collect(),
-        ),
-        // A bipolar argument's input side is read where its output side's polarity flips.
-        Type::Split { input, output } => Type::Split {
-            input: Box::new(transport(solver, input, side.flip(), t)),
-            output: Box::new(transport(solver, output, side, t)),
-        },
-        Type::Record(fs) => Type::Record(
-            fs.iter()
-                .map(|(n, f)| (n.clone(), transport(solver, f, side, t)))
-                .collect(),
-        ),
-        // Variant payloads are covariant.
-        Type::Variant(tags, openness) => Type::Variant(
-            tags.iter()
-                .map(|(k, p)| (k.clone(), transport(solver, p, side, t)))
-                .collect(),
-            *openness,
-        ),
-        // A history is read and written, so its function stands on both sides.
-        Type::History {
-            function,
-            history_kind,
-        } => Type::history_over(transport(solver, function, Side::Both, t), *history_kind),
         // A projection holds a term as a predicate does.
-        Type::WitnessProjection(_) if !t.copies_held_terms() => ty.clone(),
-        Type::WitnessProjection(p) => {
-            let _f = crate::ccl::provenance::copy_frame("infer.transport_projection");
-            let mut term = (*p.term).duplicate();
-            transport_term(solver, &mut term, t);
-            Type::WitnessProjection(crate::ccl::ty::WitnessProjection::new(
-                crate::ccl::ty::HeldTerm::derived(term, &p.term),
-                p.position,
-            ))
-        }
+        Type::CollectionProjection(p) => Type::CollectionProjection(p.with_term(
+            transport_held_term(solver, &p.term, "infer.transport_projection", t),
+        )),
         Type::WitnessRef(w) => Type::WitnessRef(t.witness(w)),
-        // A type `let`: its definition is a held term, mapped as a projection's is, standing
-        // where the `let` does, and its body is read at the `let`'s side. The binder is one the
-        // type labels, so a copy that names it afresh renames what the body reads of it.
+        // Move the definition and its binder with the body. The exit also reaches a live
+        // variable whose eventual type may read the binder.
         Type::Let(l) => {
             let name = t.label(&l.name);
-            let definition = {
-                let _f = crate::ccl::provenance::copy_frame("infer.transport_let_definition");
-                let mut term = l.definition.term().duplicate();
-                transport_term(solver, &mut term, t);
-                crate::ccl::ty::HeldTerm::derived(term, &l.definition)
-            };
-            let body = transport(solver, &l.body, side, t);
+            let exit = Subst::let_exit(name.clone(), Rc::clone(&l.definition));
+            let exit = transport_subst(solver, &exit, t);
+            let body = transport_at(solver, &l.body, side, t, summary);
             let body = if name == l.name {
                 body
             } else {
-                crate::ccl::ty::TypeLet::new(l.name.clone(), Rc::clone(&definition), body)
+                crate::ccl::ty::TypeLet::new(l.name.clone(), Rc::clone(&l.definition), body)
                     .body_as(&name)
             };
-            crate::ccl::ty::TypeLet::wrap(name, definition, body)
+            exit.apply_type_in(solver, &body)
         }
         Type::Refinement(inner, refinements) => Type::refined(
-            transport(solver, inner, side, t),
+            transport_at(solver, inner, side, t, summary),
             refinements
                 .iter()
                 .map(|r| transport_refinement(solver, r, t))
@@ -283,8 +371,21 @@ pub(crate) fn transport<T: Transport + ?Sized>(
         // A declared parameter names no solver content.
         Type::Param(param) if param.opened_at.is_none() => ty.clone(),
         Type::Param(_) => t.param(solver, ty),
-        Type::Poly(_) => t.poly(solver, ty),
+        Type::Poly(_) => t.poly(solver, ty, summary),
         Type::Infer(v) => t.var(solver, v, side),
+    }
+}
+
+fn transport_in<T: Transport + ?Sized>(
+    solver: &mut Solver,
+    ty: &Type,
+    side: Side,
+    t: &mut T,
+    summary: Option<&LevelSummary<'_>>,
+) -> Type {
+    match summary {
+        Some(summary) => transport_at(solver, ty, side, t, summary),
+        None => transport(solver, ty, side, t),
     }
 }
 
@@ -296,16 +397,42 @@ pub(crate) fn transport_fun_kind<T: Transport + ?Sized>(
     side: Side,
     t: &mut T,
 ) -> FunKind {
+    transport_fun_kind_at(solver, kind, side, t, None)
+}
+
+fn transport_fun_kind_at<T: Transport + ?Sized>(
+    solver: &mut Solver,
+    kind: &FunKind,
+    side: Side,
+    t: &mut T,
+    summary: Option<&LevelSummary<'_>>,
+) -> FunKind {
     match kind {
         FunKind::Compute | FunKind::Data(None) => kind.clone(),
         FunKind::Data(Some(witnesses)) => FunKind::Data(Some(Rc::new(
             witnesses
                 .iter()
-                .map(|w| w.map_types(|c| transport(solver, c, Side::Both, t)))
+                .map(|w| {
+                    let binder = t.witness(w.id());
+                    w.map_types(|c| transport_in(solver, c, Side::Both, t, summary))
+                        .renamed(binder)
+                })
                 .collect(),
         ))),
         FunKind::Var(k) => FunKind::Var(t.kind(solver, k, side)),
     }
+}
+
+/// The arguments of a family application under the same transport as a held predicate.
+pub(crate) fn transport_family_args<T: Transport + ?Sized>(
+    solver: &mut Solver,
+    app: &crate::ccl::ty::FamilyApp,
+    t: &mut T,
+) -> Vec<Rc<crate::ccl::ty::HeldTerm>> {
+    app.args
+        .iter()
+        .map(|arg| transport_held_term(solver, &arg.term, "infer.transport_family_arg", t))
+        .collect()
 }
 
 /// A refinement whose predicate's type slots `t` maps: a predicate is a term riding a type slot,
@@ -315,116 +442,155 @@ pub(crate) fn transport_refinement<T: Transport + ?Sized>(
     r: &Refinement,
     t: &mut T,
 ) -> Refinement {
-    if !t.copies_held_terms() {
-        return r.clone();
-    }
-    // A duplication with nothing rewritten: each copied node descends from the node it copies.
-    let _f = crate::ccl::provenance::copy_frame("infer.transport_predicate");
-    let mut pred = (*r.predicate).duplicate();
-    transport_term(solver, &mut pred, t);
-    Refinement::born(crate::ccl::ty::HeldTerm::derived(pred, &r.predicate))
+    Refinement::born(transport_held_term(
+        solver,
+        &r.predicate,
+        "infer.transport_predicate",
+        t,
+    ))
 }
 
-/// `capabilities` as `t` makes them stand. A capability variable stands through
-/// [`Transport::capability_var`]. A known set's raised types and requirements stand where the set
-/// does: a raised type at the set's side, since `Raise` is covariant, and a requirement as
-/// [`transport_requirement`] makes it. Written clauses are kept: lowering wrote them, and they hold
-/// nothing of a run.
+/// Transport one held allocation. Where the mode keeps it, every existing node and cached read
+/// remains valid.
+pub(crate) fn transport_held_term<T: Transport + ?Sized>(
+    solver: &mut Solver,
+    original: &Rc<crate::ccl::ty::HeldTerm>,
+    label: crate::ccl::provenance::RewriteLabel,
+    t: &mut T,
+) -> Rc<crate::ccl::ty::HeldTerm> {
+    t.held_term(solver, original, label)
+}
+
+pub(super) fn copy_held_term<T: Transport + ?Sized>(
+    solver: &mut Solver,
+    original: &Rc<crate::ccl::ty::HeldTerm>,
+    label: crate::ccl::provenance::RewriteLabel,
+    t: &mut T,
+) -> Rc<crate::ccl::ty::HeldTerm> {
+    if !t.reaches_held_term(solver, original) {
+        return Rc::clone(original);
+    }
+    let _f = crate::ccl::provenance::copy_frame(label);
+    let mut term = original.term().duplicate();
+    transport_term(solver, &mut term, t);
+    crate::ccl::ty::HeldTerm::derived(term, original)
+}
+
+/// Map the variables, types and exclusions of a capability value. A catch or exclusion
+/// is a test of a type, so its slots are invariant.
 pub(crate) fn transport_capabilities<T: Transport + ?Sized>(
     solver: &mut Solver,
     capabilities: &Capabilities,
     side: Side,
     t: &mut T,
 ) -> Capabilities {
+    transport_capabilities_at(solver, capabilities, side, t, None)
+}
+
+fn transport_capabilities_at<T: Transport + ?Sized>(
+    solver: &mut Solver,
+    capabilities: &Capabilities,
+    side: Side,
+    t: &mut T,
+    summary: Option<&LevelSummary<'_>>,
+) -> Capabilities {
     match capabilities.repr() {
-        Repr::Var(v) => Capabilities::var(t.capability_var(solver, v, side)),
-        Repr::Known(set) => Capabilities::known(transport_capability_set(solver, set, side, t)),
-        Repr::Written(written) if t.carries_written() => {
-            let mut written = written.clone();
-            written.set = transport_capability_set(solver, &written.set, side, t);
-            Capabilities::written(written)
+        Repr::Var(v) => {
+            let copy = t.capability_var(solver, v, side);
+            if Rc::ptr_eq(v, &copy) {
+                capabilities.clone()
+            } else {
+                Capabilities::var(copy)
+            }
         }
-        Repr::Written(_) => capabilities.clone(),
-        Repr::Children(_) => capabilities.map_children(|part, catches| {
-            let part = transport_capabilities(solver, part, side, t);
-            let catches = catches.map(|types| {
-                Rc::from(
-                    types
-                        .iter()
-                        .map(|ty| transport(solver, ty, Side::Both, t))
-                        .collect::<Vec<_>>(),
-                )
-            });
-            (part, catches)
-        }),
+        Repr::Split { accepted, provided } => {
+            // The port roles, not the type's covariance, determine which
+            // direction a proxy must relate at a written position.
+            let a = t.capability_var(solver, accepted, Side::Neg);
+            let d = t.capability_var(solver, provided, Side::Pos);
+            if Rc::ptr_eq(accepted, &a) && Rc::ptr_eq(provided, &d) {
+                capabilities.clone()
+            } else {
+                Capabilities::split(a, d)
+            }
+        }
+        Repr::Clause(clause) if clause.set.is_empty() => capabilities.clone(),
+        Repr::Clause(clause) => capabilities.with_stated_set(transport_capability_set(
+            solver,
+            &clause.set,
+            side,
+            t,
+            summary,
+        )),
+        Repr::Children(_) => t.capability_union(solver, capabilities, side, summary),
     }
+}
+
+pub(super) fn transport_capability_union<T: Transport + ?Sized>(
+    solver: &mut Solver,
+    value: &Capabilities,
+    side: Side,
+    t: &mut T,
+    summary: Option<&LevelSummary<'_>>,
+) -> Capabilities {
+    value.map_children(|part, catches| {
+        let part = transport_capabilities_at(solver, part, side, t, summary);
+        let catches = catches.map(|types| {
+            Rc::from(
+                types
+                    .iter()
+                    .map(|ty| transport_in(solver, ty, Side::Both, t, summary))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        (part, catches)
+    })
 }
 
 fn transport_capability_set<T: Transport + ?Sized>(
     solver: &mut Solver,
-    set: &crate::ccl::capabilities::CapabilitySet,
+    set: &CapabilitySet,
     side: Side,
     t: &mut T,
-) -> crate::ccl::capabilities::CapabilitySet {
-    let mut out = set.clone();
-    out.requires = set
-        .requires
-        .iter()
-        .map(|r| transport_requirement(solver, r, t))
-        .collect();
-    out.causes = set
-        .causes
-        .iter()
-        .map(|e| transport_effect(solver, e, side, t))
-        .collect();
-    out.vars = set
-        .vars
-        .values()
-        .map(|v| {
-            let v = t.capability_var(solver, v, side);
-            (v.uid, v)
-        })
-        .collect();
-    out.params = set
-        .params
-        .iter()
-        .map(|p| {
-            let mut p = p.clone();
-            p.except = p
-                .except
-                .iter()
-                .map(|item| transport_capability(solver, item, Side::Both, t))
-                .collect();
-            p
-        })
-        .collect();
-    out.tops = set
-        .tops
-        .iter()
-        .map(|top| {
-            let mut top = top.clone();
-            top.except = top
-                .except
-                .iter()
-                .map(|item| transport_capability(solver, item, Side::Both, t))
-                .collect();
-            top
-        })
-        .collect();
+    summary: Option<&LevelSummary<'_>>,
+) -> CapabilitySet {
+    let mut out = set.map_items(|item| transport_capability_ref(solver, item, side, t, summary));
+    out.vars.clear();
+    for source in set.vars.values() {
+        let var = t.capability_var(solver, &source.var, side);
+        crate::ccl::capabilities::CapabilitySource::insert(&mut out.vars, &var, source.at_position);
+    }
     out
+}
+
+#[expect(
+    clippy::mutable_key_type,
+    reason = "capability ordering does not read solver caches"
+)]
+fn transport_exclusions<T: Transport + ?Sized>(
+    solver: &mut Solver,
+    exclusions: &std::collections::BTreeSet<Capability>,
+    t: &mut T,
+    summary: Option<&LevelSummary<'_>>,
+) -> std::collections::BTreeSet<Capability> {
+    exclusions
+        .iter()
+        .map(|item| transport_capability_ref(solver, item.as_ref(), Side::Both, t, summary))
+        .collect()
 }
 
 /// `e` as `t` makes it stand on `side`: an exception's type through `t`, its site and instance as
 /// [`Transport::raised`] keeps them. Every other effect names no type.
-pub(crate) fn transport_effect<T: Transport + ?Sized>(
+fn transport_effect<T: Transport + ?Sized>(
     solver: &mut Solver,
     e: &Effect,
     side: Side,
     t: &mut T,
+    summary: Option<&LevelSummary<'_>>,
 ) -> Effect {
     match e {
         Effect::Raise(raised) => {
-            let ty = transport(solver, &raised.ty, side, t);
+            let ty = transport_in(solver, &raised.ty, side, t, summary);
             Effect::Raise(t.raised(raised, ty))
         }
         e => e.clone(),
@@ -439,27 +605,33 @@ pub(crate) fn transport_capability<T: Transport + ?Sized>(
     side: Side,
     t: &mut T,
 ) -> Capability {
+    transport_capability_ref(solver, item.as_ref(), side, t, None)
+}
+
+fn transport_capability_ref<T: Transport + ?Sized>(
+    solver: &mut Solver,
+    item: CapabilityRef<'_>,
+    side: Side,
+    t: &mut T,
+    summary: Option<&LevelSummary<'_>>,
+) -> Capability {
     match item {
-        Capability::Requires(r) => Capability::Requires(transport_requirement(solver, r, t)),
-        Capability::Causes(e) => Capability::Causes(transport_effect(solver, e, side, t)),
-        Capability::Param(p) => {
+        CapabilityRef::Requires(r) => {
+            Capability::Requires(transport_requirement_at(solver, r, t, summary))
+        }
+        CapabilityRef::Causes(e) => {
+            Capability::Causes(transport_effect(solver, e, side, t, summary))
+        }
+        CapabilityRef::Param(p) => {
             let mut p = p.clone();
-            p.except = p
-                .except
-                .iter()
-                .map(|item| transport_capability(solver, item, Side::Both, t))
-                .collect();
+            p.except = transport_exclusions(solver, &p.except, t, summary);
+            p.map_catch_types(|ty| transport_in(solver, ty, Side::Both, t, summary));
             Capability::Param(p)
         }
-        Capability::Every(top) => {
-            let mut top = top.clone();
-            top.except = top
-                .except
-                .iter()
-                .map(|item| transport_capability(solver, item, Side::Both, t))
-                .collect();
-            Capability::Every(top)
-        }
+        CapabilityRef::Every(top) => Capability::Every(crate::ccl::capabilities::Every {
+            except: transport_exclusions(solver, &top.except, t, summary),
+            ..top.clone()
+        }),
     }
 }
 
@@ -470,10 +642,19 @@ pub(crate) fn transport_requirement<T: Transport + ?Sized>(
     r: &Requirement,
     t: &mut T,
 ) -> Requirement {
+    transport_requirement_at(solver, r, t, None)
+}
+
+fn transport_requirement_at<T: Transport + ?Sized>(
+    solver: &mut Solver,
+    r: &Requirement,
+    t: &mut T,
+    summary: Option<&LevelSummary<'_>>,
+) -> Requirement {
     if r.ordering().is_some() {
         t.ordering(solver, r)
     } else {
-        r.map_types(|ty| transport(solver, ty, Side::Both, t))
+        r.map_types(|ty| transport_in(solver, ty, Side::Both, t, summary))
     }
 }
 
@@ -490,10 +671,8 @@ pub(crate) fn transport_term<T: Transport + ?Sized>(
     for slot in [&mut expr.capabilities, &mut expr.own_capabilities] {
         *slot = transport_capabilities(solver, slot, Side::Pos, t);
     }
-    if let Some(slot) = expr.node.call_obligation_mut()
-        && let Some(obligation) = slot.get().cloned()
-    {
-        *slot = crate::ccl::expr::CallObligation::placed(t.obligation(solver, &obligation));
+    if let Some(slot) = expr.node.call_obligation_mut() {
+        t.call_obligation(solver, slot);
     }
     expr.walk_children_mut(|c| transport_term(solver, c, t));
 }
@@ -507,43 +686,76 @@ pub(crate) fn transport_subst<T: Transport + ?Sized>(
     t: &mut T,
 ) -> Subst {
     let mut subst = t.rename_subst(subst.clone());
-    // A payload is a template, so it is copied at its own identities, as a discharge's is.
-    subst.replace_discharge_terms(&mut |term| {
-        let mut copy = term.clone_preserving_ids();
-        transport_term(solver, &mut copy, t);
-        Some(copy)
+    subst.visit_discharge_slots(|slot| match slot {
+        slot @ DischargeSlot::Template(_) => slot.edit(|term| {
+            transport_term(solver, term, t);
+            true
+        }),
+        DischargeSlot::Held(term) => {
+            *term = transport_held_term(solver, term, "infer.transport_discharge", t);
+        }
     });
-    // The witness half's three parts are mapped in turn: `map_witness_half` reads them through
-    // shared closures, so the kinds and binders it names are collected and mapped first.
-    let kinds = std::cell::RefCell::new(std::collections::HashMap::new());
-    let witnesses = std::cell::RefCell::new(std::collections::HashSet::new());
-    let _ = subst.map_witness_half(
-        |w| {
-            witnesses.borrow_mut().insert(*w);
-            *w
-        },
-        |k| {
-            kinds
-                .borrow_mut()
-                .entry(k.uid)
-                .or_insert_with(|| Rc::clone(k));
-            Rc::clone(k)
-        },
-        |c| c.clone(),
-    );
-    let kinds: std::collections::HashMap<_, _> = kinds
-        .into_inner()
-        .into_iter()
-        .map(|(uid, k)| (uid, t.kind(solver, &k, Side::Both)))
-        .collect();
-    let witnesses: std::collections::HashMap<_, _> = witnesses
-        .into_inner()
-        .into_iter()
-        .map(|w| (w, t.witness(&w)))
-        .collect();
+    // Copy kinds before reading the witness renames: a kind's copy assigns the identities
+    // its witnesses take. Map each name before transporting the candidate types.
+    let mut kinds = std::collections::HashMap::new();
+    for k in subst.eliminated_kinds() {
+        kinds
+            .entry(k.uid)
+            .or_insert_with(|| t.kind(solver, k, Side::Both));
+    }
+    let mut witnesses = std::collections::HashMap::new();
+    for w in subst.witness_names() {
+        witnesses.entry(w).or_insert_with(|| t.witness(&w));
+    }
     subst.map_witness_half(
         |w| *witnesses.get(w).unwrap_or(w),
         |k| kinds.get(&k.uid).cloned().unwrap_or_else(|| Rc::clone(k)),
         |c| transport(solver, c, Side::Both, t),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ccl::BaseType;
+
+    #[test]
+    fn structural_walks_and_mapping_agree_on_type_positions() {
+        let mut split = Type::Split {
+            input: Box::new(Type::Base(BaseType::Int)),
+            output: Box::new(Type::Base(BaseType::Bool)),
+        };
+        let mut read = Vec::new();
+        split.walk_positions(&mut |role, _| read.push(role));
+        let mut write = Vec::new();
+        split.walk_positions_mut(&mut |role, _| write.push(role));
+        assert_eq!(read, [TypePosition::Contravariant, TypePosition::Covariant]);
+        assert_eq!(write, read);
+        struct Mapper(Vec<TypePosition>);
+        impl TypeChildMapper for Mapper {
+            fn child(&mut self, role: TypePosition, child: &Type) -> Type {
+                self.0.push(role);
+                child.clone()
+            }
+            fn label(&mut self, label: &Name) -> Name {
+                label.clone()
+            }
+        }
+        let mut mapper = Mapper(Vec::new());
+        assert_eq!(split.map_structural_children(&mut mapper), Some(split));
+        assert_eq!(mapper.0, read);
+        let function = Type::data_fun(Type::Base(BaseType::Int), Type::Base(BaseType::Bool));
+        read.clear();
+        function.walk_positions(&mut |role, _| read.push(role));
+        assert_eq!(
+            read,
+            [TypePosition::FunctionDomain, TypePosition::Covariant]
+        );
+        let solver = &Solver::new();
+        let domain = function.domain().unwrap();
+        assert_eq!(
+            Side::Pos.at_position(solver, &function, TypePosition::FunctionDomain, &domain),
+            Side::Both
+        );
+    }
 }

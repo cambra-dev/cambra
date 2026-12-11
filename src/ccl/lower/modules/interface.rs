@@ -662,13 +662,9 @@ impl Interface {
     /// or one of those runs', which has its own. A Module-typed parameter's entry, `p::stock`,
     /// is the state of the run the parameter takes, which the interface names through it.
     fn written_contract(&self, contract: &Contract) -> String {
-        contract
-            .map_type(|ty| {
-                crate::ccl::capabilities::own_state_as_module(&mut Closed::default(), ty, &|x| {
-                    x.home().is_some() || !(self.is_public(x.base()) || x.base().contains("::"))
-                })
-            })
-            .written(self.module.segments())
+        contract.written_with_module_state(self.module.segments(), &|x| {
+            x.home().is_some() || !(self.is_public(x.base()) || x.base().contains("::"))
+        })
     }
 
     /// The interface as `cambra check` prints it (`docs/chl-spec.md`, "9.14

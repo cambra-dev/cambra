@@ -48,8 +48,11 @@ mod component_walk;
 pub mod constrain;
 pub(crate) mod containment;
 pub mod display;
+pub(crate) mod generalize;
 pub mod held;
+mod kind_range;
 mod levels;
+mod presentation;
 pub(crate) mod proxies;
 pub mod scheme;
 pub mod simplify_type;
@@ -71,15 +74,12 @@ pub use constrain::{
     ConstrainCache, ConstrainError, Derivation, constrain_subtype, constrain_subtype_in,
     constrain_subtype_under_in, constrain_subtype_under_lets_in, extrude,
 };
-pub use scheme::{
-    FreshenCache, FreshenLevel, PolyScheme, freshen_above, freshen_expr_type_slots,
-    seed_chan_dom_pairings,
-};
+pub use scheme::{FreshenCache, FreshenLevel, PolyScheme, freshen_above, freshen_expr_type_slots};
 pub use simplify_type::simplify_type;
 pub use spec_key::{SpecKey, spec_key};
 pub use state::{Closed, Solver, Vars};
 
-/// The deepest level a bound containing this type must stand at.
+/// The deepest level a bound carrying this type must stand at.
 pub fn type_level(solver: &Solver, ty: &Type) -> Level {
     levels::bound_level(solver, ty)
 }

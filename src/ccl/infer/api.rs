@@ -52,8 +52,8 @@ pub struct TypeInferenceContext {
     /// The program's trait instances, which lowering builds.
     pub(crate) instances: Rc<InstanceTable>,
 
-    /// What lowering marks each marked node as: an expression statement or a sink binding
-    /// ([`crate::ccl::lower::marked_nodes`]).
+    /// What lowering marks each marked node as: an expression statement, a sink binding, or a
+    /// call's or a proven lookup's application ([`crate::ccl::lower::marked_nodes`]).
     pub(crate) marks: HashMap<NodeId, crate::ccl::lower::Mark>,
 
     /// The binders of the root's public members, which the linked program's inference holds
@@ -64,12 +64,11 @@ pub struct TypeInferenceContext {
     /// once the checks that diagnose a statement more precisely have run.
     pub(crate) inert: Vec<LocatedInferError>,
 
-    /// The binders of the root's own functions a constant calls, whose schemes [`infer`] notes
-    /// in [`Self::root_schemes`], as a module check notes its reported bindings'.
+    /// The binders of the root's own functions a constant calls.
     pub(crate) root_reported: HashSet<Name>,
 
-    /// The scheme each generalized binder in [`Self::root_reported`] is bound at.
-    pub(crate) root_schemes: super::NotedSchemes,
+    /// The settled callable clauses of generalized binders in [`Self::root_reported`].
+    pub(crate) root_callable: HashMap<Name, Option<crate::ccl::capabilities::Capabilities>>,
 }
 
 /// RAII guard returned by [`TypeInferenceContext::enter_scope`].
@@ -112,7 +111,7 @@ impl TypeInferenceContext {
             root_public: HashSet::new(),
             inert: Vec::new(),
             root_reported: HashSet::new(),
-            root_schemes: Default::default(),
+            root_callable: HashMap::new(),
         }
     }
 
@@ -324,7 +323,11 @@ pub enum InferError {
     ExceptCatchesNothing { ty: String },
     /// An `except` clause, the first not to exclude the type of an exception its `try` block
     /// raises, that does not cover that type either.
-    ExceptTakesPart { clause: String, raised: String },
+    ExceptTakesPart {
+        clause: String,
+        raised: String,
+        at_bound: bool,
+    },
     /// A `raise`, an `except` clause or a `Raise(T)` in a clause whose type holds a function that
     /// is not a collection, which the compiler does not carry as an exception yet
     /// ([`crate::ccl::capabilities::uncompiled_exception_part`]).
@@ -1789,11 +1792,27 @@ impl std::fmt::Debug for InferError {
                 f,
                 "an exception of type `{ty}`, which holds a function, is not compiled yet"
             ),
-            InferError::ExceptTakesPart { clause, raised } => write!(
-                f,
-                "this `except {clause}` would catch some exceptions of type `{raised}` and not \
-                 others; catch a type holding all of `{raised}`, and test the value in the clause"
-            ),
+            InferError::ExceptTakesPart {
+                clause,
+                raised,
+                at_bound,
+            } => {
+                if *at_bound {
+                    f.write_str("this call fails its `CatchableBy` bound because ")?;
+                }
+                write!(
+                    f,
+                    "this `except {clause}` would catch some exceptions of type `{raised}` \
+                     and leave others"
+                )?;
+                if !*at_bound {
+                    write!(
+                        f,
+                        ". Catch a type holding all of `{raised}` and test the value in the clause"
+                    )?;
+                }
+                Ok(())
+            }
             InferError::ExceptAroundEveryRaise {
                 clause,
                 top,
@@ -2520,7 +2539,10 @@ pub fn infer(
     );
     let (ty, inert, schemes) = ty?;
     ctx.inert = inert;
-    ctx.root_schemes = schemes;
+    ctx.root_callable = schemes
+        .into_iter()
+        .map(|noted| (noted.name, noted.callable))
+        .collect();
     // Every call's arity is checked, so its argument list is the tuple it passes from here on.
     expr.erase_argument_lists();
     // Only on success: an error path's tree is reported against, and the
@@ -2565,6 +2587,7 @@ pub fn check_module(
         return ModuleCheckResult {
             before: outcome.before,
             contracts: HashMap::new(),
+            callable: HashMap::new(),
             top_level: None,
             has_typed_tree: false,
             errors: outcome.errors,
@@ -2575,14 +2598,23 @@ pub fn check_module(
     // precisely, so an inert statement is reported here.
     let mut errors = outcome.errors;
     errors.extend(inert);
-    let mut contracts: HashMap<Name, Contract> = schemes
-        .into_iter()
-        .filter(|(name, _)| !outcome.unavailable.contains(name))
-        .map(|(name, mut scheme)| {
-            scheme.map_types(&mut |ty| write_opened(ty, &opened));
-            (name, Contract::Scheme(scheme))
-        })
-        .collect();
+    let mut contracts = HashMap::new();
+    let mut callable = HashMap::new();
+    for super::NotedScheme {
+        name,
+        mut scheme,
+        callable: clause,
+    } in schemes
+    {
+        if outcome.unavailable.contains(&name) {
+            continue;
+        }
+        scheme.map_types(&mut |ty| write_opened(ty, &opened));
+        if let Some(clause) = clause {
+            callable.insert(name.clone(), clause);
+        }
+        contracts.insert(name, Contract::Scheme(Box::new(scheme)));
+    }
     // A monomorphic binding's type is the one its uses settled.
     for statement in expr.chain_statements() {
         let binders: Vec<_> = match &statement.node {
@@ -2611,7 +2643,7 @@ pub fn check_module(
                         if ty.is_unresolved() {
                             collect_type_errors(
                                 ty,
-                                at,
+                                Checked::Binder(at),
                                 Strictness::Strict,
                                 errors,
                                 &mut HashSet::new(),
@@ -2630,6 +2662,9 @@ pub fn check_module(
             }
             let mut ty = binding.ty.clone();
             write_opened(&mut ty, &opened);
+            if let Some(clause) = super::callable_capabilities(&ty) {
+                callable.insert(binding.name.clone(), clause);
+            }
             contracts.insert(binding.name.clone(), Contract::Type(ty));
         }
     }
@@ -2637,6 +2672,7 @@ pub fn check_module(
     let complete = outcome.recovered.is_empty() && !super::holds_stand_in(&outcome.before);
     ModuleCheckResult {
         contracts,
+        callable,
         top_level: complete.then_some(top_level),
         before: outcome.before,
         has_typed_tree: true,
@@ -2650,6 +2686,8 @@ pub struct ModuleCheckResult {
     pub(crate) before: Expr,
     /// Contracts established by surviving definitions or complete declarations.
     pub contracts: HashMap<Name, Contract>,
+    /// The callable clauses of the definitions the check established.
+    pub(crate) callable: HashMap<Name, crate::ccl::capabilities::Capabilities>,
     /// What the module's top level requires and causes, less what its scopes discharge, each
     /// capability at the node where it entered, where the check leaves a typed tree.
     pub top_level: Option<Vec<crate::ccl::capabilities::LocatedCapability>>,
@@ -2664,7 +2702,7 @@ pub struct ModuleCheckResult {
 #[derive(Debug, Clone)]
 pub enum Contract {
     /// A generalized member's scheme.
-    Scheme(InferredPoly),
+    Scheme(Box<InferredPoly>),
     /// Another member's type.
     Type(Type),
 }
@@ -2677,6 +2715,32 @@ impl Contract {
                 crate::ccl::chl_print::chl_inferred_poly_in(scheme, Some(home))
             }
             Contract::Type(ty) => crate::ccl::chl_print::chl_type_in(ty, home),
+        }
+    }
+
+    pub(crate) fn written_with_module_state(
+        &self,
+        home: &[smol_str::SmolStr],
+        own: &impl Fn(&Name) -> bool,
+    ) -> String {
+        use crate::ccl::capabilities::own_state_as_module;
+        match self {
+            Contract::Scheme(scheme) => {
+                let mut ty = Type::Poly(Rc::new(scheme.poly.clone()));
+                own_state_as_module(&mut ty, own);
+                let Type::Poly(poly) = ty else {
+                    unreachable!("mapping transactional state preserves the scheme")
+                };
+                Contract::Scheme(Box::new(InferredPoly {
+                    poly: Rc::unwrap_or_clone(poly),
+                }))
+                .written(home)
+            }
+            Contract::Type(ty) => {
+                let mut ty = ty.clone();
+                own_state_as_module(&mut ty, own);
+                Contract::Type(ty).written(home)
+            }
         }
     }
 
@@ -3162,7 +3226,7 @@ fn collect_expr_errors(
 ) {
     collect_type_errors(
         &expr.ty,
-        &symbolic(expr),
+        Checked::Expr(expr),
         strictness,
         &mut NodeErrors::new(errors, expr.node_id()),
         seen_refinements,
@@ -3174,7 +3238,7 @@ fn collect_expr_errors(
             for param in params {
                 collect_type_errors(
                     &param.ty,
-                    param.name.base(),
+                    Checked::Binder(param.name.base()),
                     strictness,
                     &mut NodeErrors::new(errors, expr.node_id()),
                     seen_refinements,
@@ -3185,7 +3249,7 @@ fn collect_expr_errors(
         TypedExprNode::Let { binding, .. } => {
             collect_type_errors(
                 &binding.ty,
-                binding.name.base(),
+                Checked::Binder(binding.name.base()),
                 strictness,
                 &mut NodeErrors::new(errors, expr.node_id()),
                 seen_refinements,
@@ -3209,7 +3273,7 @@ fn collect_expr_errors(
                 if let Some(p) = &b.pattern {
                     collect_type_errors(
                         &p.binding.ty,
-                        p.binding.name.base(),
+                        Checked::Binder(p.binding.name.base()),
                         strictness,
                         &mut NodeErrors::new(errors, expr.node_id()),
                         seen_refinements,
@@ -3225,7 +3289,7 @@ fn collect_expr_errors(
             for (b, _) in bindings {
                 collect_type_errors(
                     &b.ty,
-                    b.name.base(),
+                    Checked::Binder(b.name.base()),
                     strictness,
                     &mut NodeErrors::new(errors, expr.node_id()),
                     seen_refinements,
@@ -3238,7 +3302,7 @@ fn collect_expr_errors(
         TypedExprNode::For { target, .. } => {
             collect_type_errors(
                 &target.ty,
-                target.name.base(),
+                Checked::Binder(target.name.base()),
                 strictness,
                 &mut NodeErrors::new(errors, expr.node_id()),
                 seen_refinements,
@@ -3267,16 +3331,35 @@ impl<'a> NodeErrors<'a> {
     }
 }
 
-/// Collect all holes and unresolved inference variables in `ty` into `errors`.
+/// What holds a type [`collect_type_errors`] checks: an expression, or a binder by its name. An
+/// error names it, rendering an expression symbolically.
 ///
-/// `context_sym` is the symbolic representation of the expression whose type
-/// is being checked, used as the context string in any error pushed.
+/// Rendered only where an error is built: rendering is linear in the expression's size, and the
+/// check visits every node of a tree, so rendering each node's expression up front costs the square
+/// of the tree's depth.
+#[derive(Clone, Copy)]
+enum Checked<'a> {
+    Expr(&'a Expr),
+    Binder(&'a str),
+}
+
+impl std::fmt::Display for Checked<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Checked::Expr(e) => f.write_str(&symbolic(e)),
+            Checked::Binder(name) => f.write_str(name),
+        }
+    }
+}
+
+/// Collect all holes and unresolved inference variables in `ty` into `errors`, each naming
+/// `checked`, what holds `ty`.
 ///
 /// `seen_refinements` breaks cycles through `Type::Refinement` predicates
 /// whose expression type slots contain the same refinement.
 fn collect_type_errors(
     ty: &Type,
-    context_sym: &str,
+    checked: Checked<'_>,
     strictness: Strictness,
     errors: &mut NodeErrors<'_>,
     seen_refinements: &mut HashSet<crate::ccl::PredicateId>,
@@ -3289,7 +3372,7 @@ fn collect_type_errors(
         // An output annotation's barrier is handled the same way.
         Type::Hole | Type::BarrierHole(_) | Type::SharedHole(_) => {
             errors.push(InferError::UnresolvedHole {
-                at: context_sym.to_string(),
+                at: checked.to_string(),
             })
         }
         // A bounded annotation inference never normalized. Reported at every
@@ -3298,12 +3381,12 @@ fn collect_type_errors(
         // A surviving marker is reported once, not again for each type inside it.
         Type::BoundedHole(_) => {
             errors.push(InferError::UnresolvedBoundedHole {
-                at: context_sym.to_string(),
+                at: checked.to_string(),
             });
             return;
         }
         Type::Infer(var) => panic!(
-            "the inference variable ?{} outlived its run at `{context_sym}`: a run closes every \
+            "the inference variable ?{} outlived its run at `{checked}`: a run closes every \
              variable it hands back",
             var.uid
         ),
@@ -3315,7 +3398,7 @@ fn collect_type_errors(
             if strictness.rejects_transients() {
                 errors.push(InferError::UnresolvedInfer {
                     id: *id,
-                    at: context_sym.to_string(),
+                    at: checked.to_string(),
                 });
             }
         }
@@ -3325,7 +3408,7 @@ fn collect_type_errors(
         Type::ChanDom(name, _) => {
             if strictness.rejects_transients() {
                 errors.push(InferError::Unsupported(format!(
-                    "channel domain chan({name}) survived channelize at `{context_sym}`"
+                    "channel domain chan({name}) survived channelize at `{checked}`"
                 )));
             }
         }
@@ -3340,18 +3423,18 @@ fn collect_type_errors(
         // A generalized family stays as its `Poly` does.
         Type::FamilyApp(app) if app.param.generalized => {}
         Type::Param(param) => errors.push(InferError::Unsupported(format!(
-            "type parameter `{}` survived inference at `{context_sym}`",
+            "type parameter `{}` survived inference at `{checked}`",
             param.spelling
         ))),
         Type::FamilyApp(app) => errors.push(InferError::Unsupported(format!(
-            "family parameter `{}` survived inference at `{context_sym}`",
+            "family parameter `{}` survived inference at `{checked}`",
             app.param.spelling
         ))),
         Type::Poly(poly) if poly.is_generalized() => {}
         // Reported once, like `BoundedHole`: its body and bounds are not walked.
         Type::Poly(_) => {
             errors.push(InferError::Unsupported(format!(
-                "polymorphic type `{ty}` survived inference at `{context_sym}`"
+                "polymorphic type `{ty}` survived inference at `{checked}`"
             )));
             return;
         }
@@ -3375,7 +3458,7 @@ fn collect_type_errors(
             // loudly rather than letting the wrong default ride downstream.
             debug_assert!(
                 !matches!(fun_kind, crate::ccl::ty::FunKind::Var(_)),
-                "unresolved FunKind::Var survived coalesce at `{context_sym}`"
+                "unresolved FunKind::Var survived coalesce at `{checked}`"
             );
         }
         // A product with no fields is `Unit` — the one empty-product type
@@ -3387,7 +3470,7 @@ fn collect_type_errors(
         Type::Tuple(elems) => {
             debug_assert!(
                 !elems.is_empty(),
-                "empty Tuple type at `{context_sym}`: the empty product is Unit \
+                "empty Tuple type at `{checked}`: the empty product is Unit \
                  (build products with Type::tuple)"
             );
         }
@@ -3406,7 +3489,7 @@ fn collect_type_errors(
             hole_for_undetermined(&mut open);
             errors.push(InferError::UnresolvedTupleWidth {
                 open: chl_type(&open),
-                at: context_sym.to_string(),
+                at: checked.to_string(),
             });
             return;
         }
@@ -3416,13 +3499,13 @@ fn collect_type_errors(
                     crate::ccl::subst::references_binder_within(t, k as u32)
                 }),
                 "a dependent tuple with no component reading an earlier one at \
-                 `{context_sym}`: it is the plain tuple (build with Type::dep_tuple)"
+                 `{checked}`: it is the plain tuple (build with Type::dep_tuple)"
             );
         }
         Type::Record(fields) => {
             debug_assert!(
                 !fields.is_empty(),
-                "empty Record type at `{context_sym}`: the empty product is Unit \
+                "empty Record type at `{checked}`: the empty product is Unit \
                  (build products with Type::record)"
             );
         }
@@ -3435,9 +3518,7 @@ fn collect_type_errors(
                     HistoryKind::Append => "feed place type survived channelize",
                     HistoryKind::Overwrite => "mutable place type survived the unified phase",
                 };
-                errors.push(InferError::Unsupported(format!(
-                    "{what} at `{context_sym}`"
-                )));
+                errors.push(InferError::Unsupported(format!("{what} at `{checked}`")));
             }
         }
         Type::Refinement(_, refinements) => {
@@ -3473,13 +3554,13 @@ fn collect_type_errors(
         }
         Type::Variant(..)
         | Type::WitnessRef(_)
-        | Type::WitnessProjection(_)
+        | Type::CollectionProjection(_)
         | Type::Base(_)
         | Type::UIntRange(_)
         | Type::DataSource(_)
         | Type::Txn(_) => {}
     }
-    ty.walk_children(|c| collect_type_errors(c, context_sym, strictness, errors, seen_refinements));
+    ty.walk_children(|c| collect_type_errors(c, checked, strictness, errors, seen_refinements));
 }
 
 /// Check that the types in a fully-annotated expression tree of a program declaring `instances`
@@ -3654,6 +3735,16 @@ fn has_pre_channelize_artifacts(expr: &Expr) -> bool {
 /// places declared outside it. Every binder is bound at one site, so one map from each name to
 /// its place's kind serves every tree.
 pub fn check_places(expr: &Expr, checked_alone: &[Expr]) -> Result<(), Vec<LocatedInferError>> {
+    check_places_in(&mut Closed::default(), expr, checked_alone)
+}
+
+// A failed coalesce still leaves a partial tree for placement diagnostics. Resolve any
+// kind and capability variables that remain through the run that owns them.
+pub(super) fn check_places_in(
+    vars: &mut dyn Vars,
+    expr: &Expr,
+    checked_alone: &[Expr],
+) -> Result<(), Vec<LocatedInferError>> {
     fn collect_places(
         expr: &Expr,
         places: &mut HashMap<Name, crate::ccl::place::PlaceKind>,
@@ -3709,9 +3800,9 @@ pub fn check_places(expr: &Expr, checked_alone: &[Expr]) -> Result<(), Vec<Locat
         let mut found = Vec::new();
         check_places_go(tree, false, &mut found);
         let mut scope = crate::ccl::infer::solver::smt::BinderScope::default();
-        exclusive_borrows(tree, &places, &mut found, &mut scope, indexed.loans);
+        exclusive_borrows(vars, tree, &places, &mut found, &mut scope, indexed.loans);
         unordered_accesses(tree, &places, &mut found, &mut scope, indexed.writes);
-        captured_mut_writes(tree, &places, &mut found);
+        captured_mut_writes(vars, tree, &places, &mut found);
         // A function returning a mutable variable carries it at the lambda, its binding and
         // each use, so a nested `Mut` is reported once per value.
         let (nested, found): (Vec<_>, Vec<_>) = found.into_iter().partition(|e| {
@@ -3758,25 +3849,27 @@ fn debug_assert_no_mut_var_let(expr: &Expr) {
 
 /// Find a capability of a compute function nested in a type, including nominal payloads.
 /// A data function's capabilities describe its construction, not its later use.
-fn find_latent_capability(
+fn find_latent_capability_in(
+    vars: &mut dyn Vars,
     ty: &Type,
     matches: &impl Fn(&crate::ccl::capabilities::Capability) -> bool,
 ) -> Option<crate::ccl::capabilities::Capability> {
     use crate::ccl::capabilities::Capability;
     fn go(
+        vars: &mut dyn Vars,
         ty: &Type,
         matches: &impl Fn(&Capability) -> bool,
         visiting: &mut HashSet<usize>,
     ) -> Option<Capability> {
-        if let Some(capabilities) = function_capabilities(ty)
-            && let Some(capability) = capabilities.set().items().find(matches)
+        if let Some(capabilities) = function_capabilities(vars, ty)
+            && let Some(capability) = capabilities.set_in(vars).items().find(matches)
         {
             return Some(capability);
         }
         let mut found = None;
         ty.walk_children(|part| {
             if found.is_none() {
-                found = go(part, matches, visiting);
+                found = go(vars, part, matches, visiting);
             }
         });
         if found.is_none()
@@ -3784,17 +3877,21 @@ fn find_latent_capability(
         {
             let identity = Rc::as_ptr(decl) as usize;
             if visiting.insert(identity) {
-                found = go(
-                    &decl.representation(&mut Closed::default(), args),
-                    matches,
-                    visiting,
-                );
+                let payload = decl.representation(vars, args);
+                found = go(vars, &payload, matches, visiting);
                 visiting.remove(&identity);
             }
         }
         found
     }
-    go(ty, matches, &mut HashSet::new())
+    go(vars, ty, matches, &mut HashSet::new())
+}
+
+fn find_latent_capability(
+    ty: &Type,
+    matches: &impl Fn(&crate::ccl::capabilities::Capability) -> bool,
+) -> Option<crate::ccl::capabilities::Capability> {
+    find_latent_capability_in(&mut Closed::default(), ty, matches)
 }
 
 /// Rule 2 on a type: a place type stands only where [`crate::ccl::place::visit_places`]
@@ -3936,13 +4033,16 @@ fn check_places_go(expr: &Expr, argument: bool, errors: &mut Vec<LocatedInferErr
 
 /// A compute function's latent capabilities. A collection's capabilities record what ran when
 /// it was built, rather than an access its value can perform during a later call.
-fn function_capabilities(ty: &Type) -> Option<&crate::ccl::capabilities::Capabilities> {
+fn function_capabilities<'t>(
+    vars: &dyn Vars,
+    ty: &'t Type,
+) -> Option<&'t crate::ccl::capabilities::Capabilities> {
     match ty.former() {
         Type::Fun {
             fun_kind,
             capabilities,
             ..
-        } if !fun_kind.resolved().is_data() => Some(capabilities),
+        } if !fun_kind.resolved_in(vars).is_data() => Some(capabilities),
         _ => None,
     }
 }
@@ -3951,13 +4051,14 @@ fn function_capabilities(ty: &Type) -> Option<&crate::ccl::capabilities::Capabil
 /// ordinary borrowed content cannot be written through a capture. Root cells and
 /// deferred places permit captured writes (`docs/chl-spec.md`, "Places and values").
 fn captured_mut_writes(
+    vars: &mut dyn Vars,
     expr: &Expr,
     places: &HashMap<Name, crate::ccl::place::PlaceKind>,
     errors: &mut Vec<LocatedInferError>,
 ) {
     if matches!(expr.node, TypedExprNode::Lambda { .. })
-        && let Some(capabilities) = function_capabilities(&expr.ty)
-        && let Some(name) = capabilities.set().items().find_map(|capability| {
+        && let Some(capabilities) = function_capabilities(vars, &expr.ty)
+        && let Some(name) = capabilities.set_in(vars).items().find_map(|capability| {
             let crate::ccl::capabilities::Capability::Causes(effect) = capability else {
                 return None;
             };
@@ -3976,7 +4077,7 @@ fn captured_mut_writes(
             expr.node_id(),
         ));
     }
-    expr.walk_children(|child| captured_mut_writes(child, places, errors));
+    expr.walk_children(|child| captured_mut_writes(vars, child, places, errors));
 }
 
 /// Check each call's exclusive borrows on the resolved tree: a mutable variable, induction or
@@ -3984,6 +4085,7 @@ fn captured_mut_writes(
 /// argument functions (`docs/chl-spec.md`, "Places and values"). A feed's borrows are shared:
 /// contributions need no order.
 fn exclusive_borrows(
+    vars: &mut dyn Vars,
     expr: &Expr,
     places: &HashMap<Name, crate::ccl::place::PlaceKind>,
     errors: &mut Vec<LocatedInferError>,
@@ -4052,7 +4154,7 @@ fn exclusive_borrows(
             }
         }
         if !borrowed.is_empty()
-            && let Some(capabilities) = function_capabilities(&function.ty)
+            && let Some(capabilities) = function_capabilities(vars, &function.ty)
         {
             let arguments = if matches!(function.ty.peel_refinements(), Type::Fun { binder, .. } if binder.parameter_count().is_some())
             {
@@ -4060,7 +4162,9 @@ fn exclusive_borrows(
             } else {
                 vec![argument.as_ref()]
             };
-            let capabilities = capabilities.at_arguments(&arguments);
+            let capabilities =
+                crate::ccl::capabilities::Capabilities::known(capabilities.set_in(vars))
+                    .at_arguments(&arguments);
             for (place, region) in &borrowed {
                 let cell = places.get(&place.root) == Some(&crate::ccl::place::PlaceKind::Cell);
                 if capabilities.accesses(region, cell, scope) {
@@ -4074,7 +4178,8 @@ fn exclusive_borrows(
         {
             if let Some((place, _)) = borrowed.iter().find(|(place, region)| {
                 let cell = places.get(&place.root) == Some(&crate::ccl::place::PlaceKind::Cell);
-                find_latent_capability(&part.ty, &|c| c.accesses(region, cell, scope)).is_some()
+                find_latent_capability_in(vars, &part.ty, &|c| c.accesses(region, cell, scope))
+                    .is_some()
             }) {
                 report(&place.root, PlaceDefect::BorrowedTwice);
             }
@@ -4084,7 +4189,7 @@ fn exclusive_borrows(
         }
     }
     walk_children_scoped(expr, scope, indexed, &mut |child, scope| {
-        exclusive_borrows(child, places, errors, scope, indexed);
+        exclusive_borrows(vars, child, places, errors, scope, indexed);
     });
 }
 
@@ -4659,7 +4764,14 @@ mod tests {
             ]);
             let call = Expr::apply(argument, Expr::var("invoke"));
             let mut errors = Vec::new();
-            exclusive_borrows(&call, &places, &mut errors, &mut Default::default(), false);
+            exclusive_borrows(
+                &mut Closed::default(),
+                &call,
+                &places,
+                &mut errors,
+                &mut Default::default(),
+                false,
+            );
             assert_eq!(errors.len(), usize::from(conflicts));
         }
     }
@@ -6945,6 +7057,11 @@ mod tests {
     #[test]
     fn test_check_fully_typed_survivor_children_not_reported() {
         let poly = Type::Poly(Rc::new(crate::ccl::ty::PolyType {
+            subtypes: Vec::new(),
+            result_barriers: Vec::new(),
+            memberships: Vec::new(),
+            function_kinds: Default::default(),
+            capability_scheme: Default::default(),
             params: vec![],
             requires: vec![],
             body: Type::Hole,

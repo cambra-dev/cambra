@@ -18,12 +18,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::ccl::Type;
 use crate::ccl::capabilities::{
     Capabilities, CapabilityRun, CapabilityState, CapabilityVar, OrderableIfRequiredBy,
-    OrderingState,
+    OrderingIdentity, OrderingState,
 };
 use crate::ccl::infer::solver::var::{Recorded, Solved, SolverVar, VarState, VarTable};
 use crate::ccl::infer_var::{InferBounds, InferState, InferVar, InferVarId, SuspendedMemberships};
 use crate::ccl::provenance::NodeId;
-use crate::ccl::ty::{FunKind, FunKindState, FunKindVar, RenderCtx};
+use crate::ccl::ty::{FunKind, FunKindState, FunKindVar, RenderCtx, TypeParam, TypeParamId};
 
 /// Identity of a [`Solver`], so a handle can tell the solver that minted it from any other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,6 +32,20 @@ pub struct SolverId(u64);
 /// Never wraps in practice: a process that made one solver per nanosecond would take 584 years.
 /// A wrapped counter would let a new solver read a finished run's handles as its own.
 static SOLVER_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Inference variables allocated by one operation, including variables its substitutions mint.
+#[derive(Clone, Default)]
+pub(crate) struct InferenceAllocations(Rc<std::cell::RefCell<HashSet<InferVarId>>>);
+
+impl InferenceAllocations {
+    pub(crate) fn contains(&self, variable: &InferVar) -> bool {
+        self.0.borrow().contains(&variable.uid)
+    }
+
+    fn record(&self, variable: InferVarId) {
+        self.0.borrow_mut().insert(variable);
+    }
+}
 
 /// How many facts a run has recorded, counted by what holds them: each kind of state some
 /// cached answer reads, and the run's own record of capabilities ([`CapabilityRun`]).
@@ -267,12 +281,14 @@ pub struct Solver {
     infer: VarTable<Type>,
     /// The slot of each inference variable this solver minted, by identity ([`Self::lookup`]).
     infer_slots: HashMap<InferVarId, usize>,
+    /// The operation receiving inference allocations made inside its current invocation.
+    inference_allocations: Option<InferenceAllocations>,
     /// What is recorded on each funkind variable.
     funkinds: VarTable<FunKind>,
     /// What is recorded on each capability variable.
     capabilities: VarTable<Capabilities>,
     /// What is recorded on each ordering requirement the run made.
-    orderings: Table<OrderableIfRequiredBy, OrderingState>,
+    orderings: Table<OrderingIdentity, OrderingState>,
     /// How many reads are in progress ([`Self::read`]).
     reading: u32,
     /// The suspensions the reads in progress have minted, by the variable each suspends on
@@ -298,15 +314,20 @@ pub struct Solver {
     pub(super) deferred_kind_deliveries: Option<Vec<super::constrain::KindRangeDelivery>>,
     /// How many facts the run has recorded, by what holds them ([`Revisions`]).
     revisions: Revisions,
+    /// Changes to the introduction levels visible to transport.
+    level_revision: u64,
     /// The memberships recorded on suspensions ([`crate::ccl::infer_var::SuspendedMembership`]).
     pub(crate) suspended_memberships: SuspendedMemberships,
     /// One list per materialization in progress, innermost last
     /// ([`crate::ccl::infer::solver::coalesce::collecting_memberships`]).
     pub(crate) pending_memberships:
         Vec<Vec<crate::ccl::infer::solver::coalesce::PendingMembership>>,
-    /// The variables whose sums are being read, so a cycle through them answers no
-    /// (`compact`'s `projects_a_uint_range`).
-    pub(crate) reading_sums: HashSet<InferVarId>,
+    /// Types of lexical indices, keyed by their uniquified binder names.
+    pub(crate) binder_domains: HashMap<crate::ccl::Name, Type>,
+    /// The definitions of transparent lexical binders, keyed by their uniquified names.
+    pub(crate) lexical_definitions: HashMap<crate::ccl::Name, Rc<super::held::LexicalDefinition>>,
+    /// The variables being read to establish a dense range. A cycle cannot establish one.
+    pub(crate) reading_ranges: HashSet<InferVarId>,
     /// The distinct closed atoms met with each hash, in the order met, each with the definitions
     /// it reads, which tells apart two unequal atoms whose hashes collide
     /// ([`crate::ccl::infer::solver::compact::ClosedAtom`]).
@@ -351,6 +372,14 @@ pub struct Solver {
     /// The state the run's SMT queries share (`smt::with_smt`): `None` until the run's first
     /// query. Boxed because its s-expression context is about 1KB.
     pub(crate) smt: Option<Box<crate::ccl::infer::solver::smt::Smt>>,
+    /// Each type parameter the run opened or re-minted whose `requires` clause states a type
+    /// below or above it ([`crate::ccl::ty::TypeParam::lower`],
+    /// [`crate::ccl::ty::TypeParam::upper`]): the parameters a join or meet with no other answer
+    /// may be (`coalesce`'s `relate_params_by_bounds`).
+    pub(crate) stated_params: Vec<Rc<TypeParam>>,
+    /// The bounds brought into a rigid checking scope by named trait members.
+    /// Generalization consumes the evidence when it exports those declarations.
+    pub(in crate::ccl::infer) written_associated_bounds: HashMap<TypeParamId, Type>,
 }
 
 /// The only code that makes a detached solver, so a rendering is the only reader of one: no
@@ -486,6 +515,44 @@ impl Default for Solver {
 }
 
 impl Solver {
+    /// Parameters above `start` under the stated subtyping bounds. A clause can store either
+    /// end of `A <: B` on its declaration, so the walk reads upper and reverse lower edges.
+    pub(crate) fn stated_param_supertypes(&self, start: &Rc<TypeParam>) -> HashSet<TypeParamId> {
+        self.stated_param_supertypes_in(start, |_| true)
+    }
+
+    /// Traverse stated bounds only through the parameters of the proof's scope.
+    pub(super) fn stated_param_supertypes_in(
+        &self,
+        start: &Rc<TypeParam>,
+        in_scope: impl Fn(TypeParamId) -> bool,
+    ) -> HashSet<TypeParamId> {
+        let mut reached = HashSet::new();
+        let mut pending = vec![Rc::clone(start)];
+        while let Some(param) = pending.pop() {
+            if !in_scope(param.id) || !reached.insert(param.id) {
+                continue;
+            }
+            for bound in param.bound.iter().chain(param.upper.iter().map(|(t, _)| t)) {
+                if let Type::Param(upper) = bound {
+                    pending.push(Rc::clone(upper));
+                }
+            }
+            pending.extend(
+                self.stated_params
+                    .iter()
+                    .filter(|upper| {
+                        upper
+                            .lower
+                            .iter()
+                            .any(|(t, _)| matches!(t, Type::Param(lower) if lower == &param))
+                    })
+                    .cloned(),
+            );
+        }
+        reached
+    }
+
     /// A solver with nothing recorded.
     pub fn new() -> Self {
         Solver {
@@ -493,6 +560,7 @@ impl Solver {
             detached: false,
             infer: Table::default(),
             infer_slots: HashMap::new(),
+            inference_allocations: None,
             funkinds: Table::default(),
             capabilities: Table::default(),
             orderings: Table::default(),
@@ -506,9 +574,12 @@ impl Solver {
             proxies: Default::default(),
             deferred_kind_deliveries: None,
             revisions: Revisions::default(),
+            level_revision: 0,
             suspended_memberships: SuspendedMemberships::default(),
             pending_memberships: Vec::new(),
-            reading_sums: Default::default(),
+            binder_domains: Default::default(),
+            lexical_definitions: Default::default(),
+            reading_ranges: Default::default(),
             closed_atoms: HashMap::new(),
             transport_memo: None,
             fixed_graph: None,
@@ -525,7 +596,22 @@ impl Solver {
             #[cfg(debug_assertions)]
             reading_saved_slots: HashSet::new(),
             smt: None,
+            stated_params: Vec::new(),
+            written_associated_bounds: HashMap::new(),
         }
+    }
+
+    /// Record each inference variable minted by `f` in `allocations`. A nested operation
+    /// receives its own allocations, not its enclosing operation's.
+    pub(crate) fn with_inference_allocations<R>(
+        &mut self,
+        allocations: InferenceAllocations,
+        f: impl FnOnce(&mut Solver) -> R,
+    ) -> R {
+        let previous = self.inference_allocations.replace(allocations);
+        let out = f(self);
+        self.inference_allocations = previous;
+        out
     }
 
     /// Keep each inference variable's bounds as they stand now, for the variables written until
@@ -582,6 +668,14 @@ impl Solver {
                 }
             });
         }
+    }
+
+    pub(crate) fn level_revision(&self) -> u64 {
+        self.level_revision
+    }
+
+    pub(crate) fn note_level_lowered(&mut self) {
+        self.level_revision += 1;
     }
 
     /// The revision a capability variable's resolution reads at: the facts recorded on
@@ -706,7 +800,10 @@ impl Solver {
         }
         let reading = std::mem::take(&mut self.reading);
         let suspensions = std::mem::take(&mut self.read_suspensions);
-        let memo = std::mem::take(&mut self.read_memo);
+        let mut memo = std::mem::take(&mut self.read_memo);
+        // A write can add constraints to a view created by the outer read. Those views
+        // continue to exist, but subsequent reads cannot compose through them as pure views.
+        memo.forget_suspension_sources();
         self.with_cleanup(
             |solver| {
                 solver.reading = reading;
@@ -839,8 +936,12 @@ impl Solver {
 
     /// Take ownership of a requirement made at [`Self::next_ordering_home`].
     pub(crate) fn adopt_ordering(&mut self, order: &Rc<OrderableIfRequiredBy>) {
+        self.adopt_ordering_identity(&order.identity);
+    }
+
+    pub(crate) fn adopt_ordering_identity(&mut self, identity: &Rc<OrderingIdentity>) {
         self.orderings
-            .adopt(self.id, order, OrderingState::default());
+            .adopt(self.id, identity, OrderingState::default());
     }
 
     /// What has been recorded on the ordering requirement `order`. A run's requirement leaves
@@ -848,7 +949,7 @@ impl Solver {
     /// wrote it, and then as unrecorded.
     pub(crate) fn ordering_state(&self, order: &OrderableIfRequiredBy) -> &OrderingState {
         self.own_ordering(order);
-        self.orderings.get(self.id, order)
+        self.orderings.get(self.id, &order.identity)
     }
 
     /// What has been recorded on the ordering requirement `order`, for recording more
@@ -859,7 +960,7 @@ impl Solver {
     ) -> &mut OrderingState {
         self.own_ordering(order);
         self.revisions.ordering += 1;
-        self.orderings.get_mut(self.id, order)
+        self.orderings.get_mut(self.id, &order.identity)
     }
 
     fn own_ordering(&self, order: &OrderableIfRequiredBy) {
@@ -928,6 +1029,9 @@ impl Recorded for Type {
         }
     }
     fn adopt(solver: &mut Solver, var: &Rc<InferVar>, state: VarState<Self>) {
+        if let Some(allocations) = &solver.inference_allocations {
+            allocations.record(var.uid);
+        }
         solver
             .infer_slots
             .insert(var.uid, solver.infer.handles.len());
@@ -987,7 +1091,7 @@ fn own_capability(solver: &Solver, var: &CapabilityVar) {
     );
 }
 
-impl Handle for OrderableIfRequiredBy {
+impl Handle for OrderingIdentity {
     fn key(&self) -> u32 {
         self.id
     }
