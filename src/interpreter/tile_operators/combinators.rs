@@ -1,4 +1,5 @@
 use crate::interpreter::Tile;
+use crate::interpreter::scalar_expr::ScalarProgram;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
@@ -12,8 +13,8 @@ use crate::interpreter::tiling::KeysFollow;
 use super::*;
 use crate::interpreter::operator_graph::value;
 use crate::interpreter::{
-    ColumnValue, Consumer, Extent, Projection, SubscribeContext, Value, live_keys, shared_consumer,
-    tuple_field,
+    ColumnValue, Consumer, Extent, FieldPath, Projection, SubscribeContext, Value, live_keys,
+    shared_consumer, tuple_field,
 };
 
 /// Inverts a function operator, producing a lookup-function from codomain to domain.
@@ -1077,8 +1078,11 @@ impl UncurryProducer {
 /// program: an entry's own values may be collections too, so the level to filter is not the
 /// innermost one. A `filter_values` masks the keys its elements stand at, and under `map`
 /// those are the keys of each element collection, one level further in. The predicate takes
-/// one of two forms.
+/// one of three forms.
 ///
+/// - **A scalar program over the input's own values** ([`Filter::over_values`]). The values
+///   beneath the masked level are a column, and the program maps it to one boolean per key
+///   there, so the filter reads its input once and needs no second stream.
 /// - **A function value**, at the outermost level. It is applied to the input's keys, and
 ///   the answer is the mask over them.
 /// - **A collection over the input's levels down to the masked one, with `Bool` beneath.**
@@ -1097,9 +1101,56 @@ pub struct Filter {
     /// The function input to filter.
     input: Arc<dyn TileOperator>,
     /// The boolean predicate applied to each domain element.
-    predicate: Arc<dyn TileOperator>,
+    predicate: FilterPredicate<Arc<dyn TileOperator>>,
     /// The level whose keys the mask names.
     level: CurryLevel,
+}
+
+/// What a [`Filter`] decides its keys by. `S` is the second stream: the predicate operator
+/// in a [`Filter`], and its producer once subscribed.
+enum FilterPredicate<S> {
+    /// A second stream: a function value, or a collection with `Bool` beneath.
+    Stream(S),
+    /// A program over the column of the input's values beneath the masked level.
+    Program(ScalarProgram),
+    /// A `Bool` in the column of the input's values beneath the masked level, at `path` through
+    /// its records. An empty path is the column itself.
+    Column(FieldPath),
+}
+
+impl<S> FilterPredicate<S> {
+    /// A copy of this predicate over the stream type `T`. Panics on a stream: only a predicate
+    /// that reads the input's own values carries over unchanged.
+    fn without_stream<T>(&self) -> FilterPredicate<T> {
+        match self {
+            FilterPredicate::Stream(_) => {
+                unreachable!("a stream predicate is subscribed, not copied")
+            }
+            FilterPredicate::Program(program) => FilterPredicate::Program(program.clone()),
+            FilterPredicate::Column(path) => FilterPredicate::Column(path.clone()),
+        }
+    }
+
+    /// One answer per row of `column`, the input's values beneath the masked level. Panics on
+    /// a stream, whose answers come from its own producer.
+    fn mask(&self, column: &Tile) -> Vec<bool> {
+        match self {
+            FilterPredicate::Stream(_) => unreachable!("a stream predicate answers on its own"),
+            // The program's answers are a fresh column, so the mask moves out of it.
+            FilterPredicate::Program(program) => match program.eval(column) {
+                Tile::Scalar(ColumnValue::Bools(answers)) => answers,
+                other => panic!("a filter's program answers booleans: {other:?}"),
+            },
+            // The answers borrow the input's column, so the mask copies them.
+            FilterPredicate::Column(path) => {
+                let answers = crate::interpreter::scalar_expr::field(column, path);
+                answers
+                    .as_bools()
+                    .unwrap_or_else(|| panic!("a filter's column holds booleans: {answers:?}"))
+                    .to_vec()
+            }
+        }
+    }
 }
 
 impl Filter {
@@ -1136,6 +1187,49 @@ impl Filter {
         Self {
             base: OperatorBase::new(tiling),
             input,
+            predicate: FilterPredicate::Stream(predicate),
+            level,
+        }
+    }
+
+    /// Retain the keys of `input` at `level` where `program`, applied to the column of
+    /// values beneath `level`, answers `true`.
+    ///
+    /// Panics unless `input` holds a collection at `level` whose values are a column, holding
+    /// no level of their own.
+    pub fn over_values(
+        input: Arc<dyn TileOperator>,
+        program: ScalarProgram,
+        level: CurryLevel,
+    ) -> Self {
+        Self::reading_values(input, FilterPredicate::Program(program), level)
+    }
+
+    /// Retain the keys of `input` at `level` whose value holds `true` at `path`: the value
+    /// itself where `path` is empty, and a field of its records otherwise.
+    ///
+    /// Panics unless `input` holds a collection at `level` whose values are a column.
+    pub fn over_column(input: Arc<dyn TileOperator>, path: FieldPath, level: CurryLevel) -> Self {
+        Self::reading_values(input, FilterPredicate::Column(path), level)
+    }
+
+    fn reading_values(
+        input: Arc<dyn TileOperator>,
+        predicate: FilterPredicate<Arc<dyn TileOperator>>,
+        level: CurryLevel,
+    ) -> Self {
+        let tiling = input.tiling().clone();
+        assert!(
+            level.index() < tiling.levels()
+                && !tiling
+                    .values_at(CurryLevel::new(level.index() + 1))
+                    .holds_a_level(),
+            "a filter over values masks the keys at {level}, whose values must be a column: \
+             {tiling}"
+        );
+        Self {
+            base: OperatorBase::new(tiling),
+            input,
             predicate,
             level,
         }
@@ -1147,7 +1241,9 @@ impl TileOperator for Filter {
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
         visit(value("input", &*self.input));
-        visit(value("predicate", &*self.predicate));
+        if let FilterPredicate::Stream(predicate) = &self.predicate {
+            visit(value("predicate", &**predicate));
+        }
     }
 
     fn subscribe(
@@ -1156,12 +1252,34 @@ impl TileOperator for Filter {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
+        let predicate = match &self.predicate {
+            FilterPredicate::Stream(predicate) => predicate,
+            values => {
+                // One input, so its notifications are the filter's.
+                let input = self.input.clone().subscribe(
+                    self.input.tiling().universal_guard(),
+                    forwarding_consumer_keeping_keys(&shared_consumer(consumer)),
+                    cx,
+                );
+                return forwarding_subscription(FilterProducer {
+                    base: ProducerBase::new(
+                        FilterProducer::alloc_id(),
+                        self.tiling(),
+                        self.clone(),
+                        cx,
+                    ),
+                    input,
+                    predicate: values.without_stream(),
+                    level: self.level,
+                });
+            }
+        };
         let shared = shared_consumer(consumer);
         // A side that is a collection is pulled at the projection and shares the mask's keys; a
         // side that is not is read whole. An entry exists once both sides have delivered it
         // (`AlignedInputs`).
         use crate::interpreter::notifications::{AlignedInputs, InputRows};
-        let aligned = AlignedInputs::new(self.level, [&self.input, &self.predicate]);
+        let aligned = AlignedInputs::new(self.level, [&self.input, predicate]);
         let side = |arm: usize, op: &Arc<dyn TileOperator>, cx: &mut SubscribeContext| {
             let rows = match op.tiling().is_data_function() {
                 true => InputRows::Keys,
@@ -1174,11 +1292,11 @@ impl TileOperator for Filter {
             )
         };
         let input_producer = side(0, &self.input, cx);
-        let predicate_producer = side(1, &self.predicate, cx);
+        let predicate_producer = side(1, predicate, cx);
         forwarding_subscription(FilterProducer {
             base: ProducerBase::new(FilterProducer::alloc_id(), self.tiling(), self.clone(), cx),
             input: input_producer,
-            predicate: predicate_producer,
+            predicate: FilterPredicate::Stream(predicate_producer),
             level: self.level,
         })
     }
@@ -1191,7 +1309,7 @@ impl TileOperator for Filter {
 struct FilterProducer {
     base: ProducerBase,
     input: Box<dyn TileProducer>,
-    predicate: Box<dyn TileProducer>,
+    predicate: FilterPredicate<Box<dyn TileProducer>>,
     level: CurryLevel,
 }
 
@@ -1200,18 +1318,25 @@ impl TileProducer for FilterProducer {
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("input", &*self.input);
-        visit("predicate", &*self.predicate);
+        if let FilterPredicate::Stream(predicate) = &self.predicate {
+            visit("predicate", &**predicate);
+        }
     }
 
-    /// The levels down to the masked one with a collection predicate, and every level with a
-    /// function predicate. A collection predicate holds no level beneath the masked one, so it
-    /// cannot be pulled at a projection there; a function predicate masks the outermost keys and
-    /// is read whole.
+    /// The levels down to the masked one with a collection predicate or one over the input's
+    /// values, and every level with a function predicate. A collection predicate holds no level
+    /// beneath the masked one, so it cannot be pulled at a projection there; a function predicate
+    /// masks the outermost keys and is read whole. A predicate over the values answers each key
+    /// from the value under that key.
     fn restates(&self) -> Restates {
-        match self.predicate_is_a_collection() {
+        let predicate = match &self.predicate {
+            FilterPredicate::Stream(predicate) => predicate,
+            _ => return Restates::Above(CurryLevel::new(self.level.index() + 1)),
+        };
+        match predicate.tiling().is_data_function() {
             true => {
                 debug_assert_eq!(
-                    CurryLevel::innermost_of(self.predicate.tiling()),
+                    CurryLevel::innermost_of(predicate.tiling()),
                     Some(self.level),
                     "a filter's collection predicate answers each key at its masked level"
                 );
@@ -1226,7 +1351,12 @@ impl TileProducer for FilterProducer {
     fn input_level(&self, role: &str, level: CurryLevel) -> Option<CurryLevel> {
         match role {
             "input" => Some(level),
-            "predicate" => self.predicate_is_a_collection().then_some(level),
+            "predicate" => match &self.predicate {
+                FilterPredicate::Stream(predicate) => {
+                    predicate.tiling().is_data_function().then_some(level)
+                }
+                _ => unreachable!("a filter's predicate over its input's values is no input"),
+            },
             other => unreachable!("a filter's inputs are `input` and `predicate`, not `{other}`"),
         }
     }
@@ -1238,8 +1368,10 @@ impl TileProducer for FilterProducer {
         if projection == Projection::Nothing {
             return self.tiling().empty_tile();
         }
-
-        self.filtered(&projection)
+        match &self.predicate {
+            FilterPredicate::Stream(predicate) => self.filtered(&**predicate, &projection),
+            values => self.filtered_by_values(values, &projection),
+        }
     }
 
     fn obsolete_guard(&self) -> TileGuard {
@@ -1252,42 +1384,62 @@ impl TileProducer for FilterProducer {
     }
 
     fn release_impl(&self, guard: TileGuard) {
-        if !self.predicate_is_a_collection() {
-            self.input.release(guard);
-            return;
-        }
+        let predicate = match &self.predicate {
+            FilterPredicate::Stream(predicate) if predicate.tiling().is_data_function() => {
+                predicate
+            }
+            // A function predicate is read whole, and one over the input's values holds nothing,
+            // so only the input has rows to release.
+            _ => {
+                self.input.release(guard);
+                return;
+            }
+        };
         // A whole outer key has the same meaning on both inputs. Send just the increment.
         if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
             self.input.release(guard.clone());
-            self.predicate.release(guard);
+            predicate.release(guard);
             return;
         }
         // Complementary field releases can finish a row. Its mask is needed until the
         // data input's accumulated release covers that row, regardless of delivery order.
         self.input.release(guard);
-        self.predicate.release(predicate_release(
+        predicate.release(predicate_release(
             self.input.obsolete_guard(),
-            self.predicate.tiling(),
+            predicate.tiling(),
         ));
     }
 }
 
 impl FilterProducer {
-    /// Whether the predicate is a collection over the input's levels down to the masked one,
-    /// rather than a function applied to the outermost keys.
-    fn predicate_is_a_collection(&self) -> bool {
-        self.predicate.tiling().is_data_function()
+    /// The input's rows `predicate`, which reads the input's own values, keeps for the keys
+    /// `projection` names.
+    fn filtered_by_values(
+        &self,
+        predicate: &FilterPredicate<Box<dyn TileProducer>>,
+        projection: &Projection,
+    ) -> Tile {
+        let mut input = self.input.get(projection.guard(self.input.tiling()));
+        let Tile::DataFunction { domain: keys, .. } = input.values_at(self.level) else {
+            unreachable!("the input's tiling holds a collection at {}", self.level)
+        };
+        if keys.is_empty() {
+            return input;
+        }
+        let mask = predicate.mask(input.values_at(CurryLevel::new(self.level.index() + 1)));
+        input.values_at_mut(self.level).retain_keys(&mask);
+        input
     }
 
-    /// The input's rows the predicate keeps, for the keys `projection` names.
-    fn filtered(&self, projection: &Projection) -> Tile {
+    /// The input's rows the stream `predicate` keeps, for the keys `projection` names.
+    fn filtered(&self, predicate: &dyn TileProducer, projection: &Projection) -> Tile {
         let guard_for = |tiling: &Tiling| match tiling.is_data_function() {
             true => projection.guard(tiling),
             false => tiling.universal_guard(),
         };
-        let pred_guard = guard_for(self.predicate.tiling());
+        let pred_guard = guard_for(predicate.tiling());
         let i_guard = guard_for(self.input.tiling());
-        let predicate_result = self.predicate.get(pred_guard);
+        let predicate_result = predicate.get(pred_guard);
         let input_result = self.input.get(i_guard);
 
         match (predicate_result, input_result) {
@@ -1300,7 +1452,7 @@ impl FilterProducer {
                     let Tiling::Scalar(Extent::Function {
                         domain: argument_extent,
                         ..
-                    }) = self.predicate.tiling()
+                    }) = predicate.tiling()
                     else {
                         unreachable!("a computable predicate has a function extent")
                     };
@@ -2495,7 +2647,7 @@ mod tests {
         let mut filter = FilterProducer {
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
             input: Box::new(TestTileProducer::new(input, tiling.clone())),
-            predicate: Box::new(predicate),
+            predicate: FilterPredicate::Stream(Box::new(predicate)),
             level: CurryLevel::new(1),
         };
         filter.read_in_pipeline(filter.tiling().universal_guard())
@@ -2684,11 +2836,11 @@ mod tests {
         let mut filter = FilterProducer {
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
             input: Box::new(TestTileProducer::new(input, tiling.clone())),
-            predicate: keep_false.subscribe(
+            predicate: FilterPredicate::Stream(keep_false.subscribe(
                 Tiling::cells(bool_to_bool()).universal_guard(),
                 Box::new(|| {}),
                 &mut SubscribeContext::new(),
-            ),
+            )),
             level: CurryLevel::OUTERMOST,
         };
         let mut answer = filter.read_in_pipeline(tiling.universal_guard());
@@ -4407,7 +4559,7 @@ mod filter_projection_tests {
             FilterProducer {
                 base: ProducerBase::unowned(FilterProducer::alloc_id(), &in_tiling),
                 input: Box::new(input),
-                predicate: Box::new(predicate),
+                predicate: FilterPredicate::Stream(Box::new(predicate)),
                 level: CurryLevel::OUTERMOST,
             },
             input_pulled,
@@ -4468,10 +4620,13 @@ mod filter_projection_tests {
             Predicate::True,
             BitSet::new(),
         );
+        let FilterPredicate::Stream(stream) = &filter.predicate else {
+            unreachable!("built with a stream predicate")
+        };
         let (predicate, _, predicate_released) =
-            ProjectionSpy::new(answers, filter.predicate.tiling().clone());
+            ProjectionSpy::new(answers, stream.tiling().clone());
         filter.input = Box::new(input);
-        filter.predicate = Box::new(predicate);
+        filter.predicate = FilterPredicate::Stream(Box::new(predicate));
         let kept = filter.read_in_pipeline(keys_between(0, ROWS - 1));
         assert_eq!(int_entries(&kept), [(0, 0), (2, 20), (4, 40), (6, 60)]);
         filter.release(kept.to_guard());
@@ -4554,7 +4709,7 @@ mod filter_projection_tests {
         let mut filter = FilterProducer {
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &in_tiling),
             input: Box::new(input),
-            predicate: Box::new(predicate),
+            predicate: FilterPredicate::Stream(Box::new(predicate)),
             level: CurryLevel::OUTERMOST,
         };
 
@@ -4649,7 +4804,7 @@ mod filter_projection_tests {
         FilterProducer {
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
             input: Box::new(input),
-            predicate: Box::new(predicate),
+            predicate: FilterPredicate::Stream(Box::new(predicate)),
             level: CurryLevel::new(1),
         }
     }
@@ -4699,7 +4854,7 @@ mod filter_projection_tests {
             Box::new(FilterProducer {
                 base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
                 input: Box::new(input),
-                predicate: Box::new(predicate),
+                predicate: FilterPredicate::Stream(Box::new(predicate)),
                 level: CurryLevel::new(2),
             }) as Box<dyn TileProducer>
         };
@@ -4730,7 +4885,7 @@ mod filter_projection_tests {
         let by_function = FilterProducer {
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
             input: Box::new(input),
-            predicate: Box::new(predicate),
+            predicate: FilterPredicate::Stream(Box::new(predicate)),
             level: CurryLevel::OUTERMOST,
         };
         assert!(matches!(by_function.restates(), Restates::Every));

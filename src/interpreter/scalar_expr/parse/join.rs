@@ -226,7 +226,6 @@ impl Parser<'_> {
         if let TypedExprNode::Apply { argument, function } = &first.node {
             match &function.node {
                 TypedExprNode::Builtin(Builtin::FilterValues) => {
-                    self.ops += 1;
                     let holds = self.step(argument, cur.clone())?;
                     let (b, extent) = self.column(&holds)?;
                     if !matches!(extent, Extent::Base(BaseType::Bool)) {
@@ -243,7 +242,6 @@ impl Parser<'_> {
                     if items.iter().filter(|item| projects(item)).count() != 1 {
                         return None;
                     }
-                    self.ops += 2;
                     let mut vals = Vec::with_capacity(items.len());
                     let mut opened = None;
                     for (i, item) in items.iter().enumerate() {
@@ -276,7 +274,6 @@ impl Parser<'_> {
         let scrutinee = elements[..k]
             .iter()
             .try_fold(cur, |cur, e| self.step(e, cur))?;
-        self.ops += 1;
         let rest = elements[k + 1..].to_vec();
         let (tags, union) = match &scrutinee {
             Val::Wrap(t, payload, _) => {

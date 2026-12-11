@@ -2406,3 +2406,15 @@ fn a_map_of_collections_correlated_two_levels_in_agrees_at_any_concurrency() {
         }
     }
 }
+
+/// A per-group filter whose predicate runs inside the `Filter`, over a source delivered in
+/// batches: a group that grows in a later batch is filtered by its new values too.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_per_group_filter_over_a_batched_source() {
+    let tile = run_in_batches(
+        "sum([sum([x for x in g if x > 12]) for g in groupby(source1(), \\x -> x // 10)])",
+        &[(&[(0, 5), (1, 15)], 1), (&[(2, 13), (3, 25)], 3)],
+    );
+    assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![53])));
+}

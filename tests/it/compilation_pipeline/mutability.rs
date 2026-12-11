@@ -3850,3 +3850,18 @@ fn a_variable_leaving_an_if_types_as_the_join_of_its_values(
 fn a_mut_parameter_writes_whatever_the_result(#[case] code: &str, #[case] value: i64) {
     check_scalar(code, Value::Int(value));
 }
+
+/// A `mut` loop over a `groupby` whose body filters each group with an element-wise
+/// predicate: the writer re-pulls the filtered group once per proposal.
+#[test]
+fn a_mut_loop_over_a_groupby_filters_each_group() {
+    check_scalar(
+        indoc! {r#"
+            total := 0
+            for g in groupby([1, 2, 3, 4, 5, 6], \e -> e // 2):
+                total += sum([x for x in g if x > 2])
+            total
+        "#},
+        Value::Int(18),
+    );
+}

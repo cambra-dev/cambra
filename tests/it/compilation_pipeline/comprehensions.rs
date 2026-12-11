@@ -2160,3 +2160,76 @@ fn a_strength_pairs_the_fields_its_body_reads(
     let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
     assert!(planned.contains(paired), "{code}: {planned}");
 }
+
+/// A `filter_values` whose predicate is element-wise over a column, or reads a `Bool` from each
+/// element, is one `Filter` over its input: nothing fans the input out to a separate predicate
+/// stream or maps the predicate on its own.
+#[rstest]
+#[case::per_group(
+    r"[[x for x in g if x > 2] for g in groupby(source1(), \x -> x // 2)]",
+    9
+)]
+#[case::per_group_bool_field(
+    r"[[r.n for r in g if r.ok] for g in groupby([(n=x, ok=x > 2) for x in source1()], \r -> r.n // 2)]",
+    16
+)]
+#[case::per_group_aggregate(
+    r"[[sum([x + y for x in g if x > 2]) for g in groupby([1,2,3,4,5,6], \x -> x // 2)] for y in [10, 20]]",
+    43
+)]
+fn an_element_wise_filter_predicate_runs_inside_the_filter(
+    #[case] code: &str,
+    #[case] operators: usize,
+) {
+    let kinds = operator_kinds_over_source1(code);
+    assert_eq!(kinds.len(), operators, "{kinds:?}");
+    assert_eq!(
+        kinds.iter().filter(|k| **k == "Filter").count(),
+        1,
+        "{kinds:?}"
+    );
+}
+
+/// The values a filter keeps, per group and per group beneath an outer loop, with a fused
+/// predicate, and with one reading the outer loop's variable, which stays a second stream.
+#[rstest]
+#[case::per_group(
+    indoc! {r"
+        out = test_sink()
+        out << [[x for x in g if x > 2] for g in groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)]
+    "},
+    "[(): [[], [2: 3], [3: 4, 4: 5], [5: 6]]]"
+)]
+#[case::per_group_sum(
+    indoc! {r"
+        out = test_sink()
+        out << [[sum([x + y for x in g if x > 2]) for g in groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)] for y in [10, 20]]
+    "},
+    "[(): [[0, 13, 29, 16], [0, 23, 49, 26]]]"
+)]
+#[case::bool_field(
+    indoc! {r"
+        out = test_sink()
+        rows = [(n=1, ok=True), (n=2, ok=False), (n=3, ok=True), (n=4, ok=True)]
+        out << [[r.n for r in g if r.ok] for g in groupby(rows, \r -> r.n // 2)]
+    "},
+    "[(): [[1], [2: 3], [3: 4]]]"
+)]
+#[case::negated_bool_field(
+    indoc! {r"
+        out = test_sink()
+        rows = [(n=1, ok=True), (n=2, ok=False), (n=3, ok=True), (n=4, ok=True)]
+        out << [[r.n for r in g if not r.ok] for g in groupby(rows, \r -> r.n // 2)]
+    "},
+    "[(): [[], [1: 2], []]]"
+)]
+#[case::reads_outer_variable(
+    indoc! {r"
+        out = test_sink()
+        out << [[sum([x for x in g if x > y]) for g in groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)] for y in [2, 4]]
+    "},
+    "[(): [[0, 3, 9, 6], [0, 0, 5, 6]]]"
+)]
+fn a_fused_filter_predicate_keeps_the_passing_values(#[case] code: &str, #[case] expected: &str) {
+    check_sink(code, expected);
+}
