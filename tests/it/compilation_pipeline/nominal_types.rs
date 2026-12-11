@@ -3230,7 +3230,7 @@ fn two_specializations_bind_their_own_held_definitions() {
                 sum(c.extract())
             f(1) * 100 + f(3)
         "},
-        Value::Int(927),
+        Value::int(927),
     );
 }
 

@@ -408,7 +408,8 @@ cast(λ k → (k ▷ g) ▷ f, {D | r} ⤇ V)   ⟹   cast(λ k → k ▷ g, {D 
 more conditions hold:
 - each refinement reads `g` only at its own element, `__elem ▷ g ▷ 𝑞`, and the filter function `𝑞`
   reads no name besides the program's constants: names a `let` outside every lambda binds to a
-  value that reads only constants;
+  value that reads only constants. Where `𝑞` reads the binder of a
+  [type `let`](type-inference.md#a-type-let), it reads what that `let`'s definition reads;
 - `g` reads the parameter of the innermost lambda around the generator;
 - the element function reads a name that is not a constant and that `g` does not read, as `y` in
   `x + y`.

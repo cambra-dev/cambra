@@ -3473,8 +3473,8 @@ held by the substitution. A comparison holds the `let` exit on a projection it s
 conditional it stages as on its legs (`Subst::apply_staged`).
 
 **Equality.** A type `let` is sharing. `Type`'s `==` and hash read `let 𝑥 = 𝑒 in 𝑇` as `𝑇` with `𝑒`
-discharged at each read of `𝑥` (`type_eq_go`, `type_hash_go`), so a type holding a definition and the
-type with the definition discharged are one type. A held term's read of `𝑥` compares as `𝑒` in
+discharged at each read of `𝑥` (`type_eq_go`, `type_hash_go`), so a type holding a definition and
+the type with the definition discharged are one type. A held term's read of `𝑥` compares as `𝑒` in
 normal form, raised by the binders between the `let` and the read, and the term's normal form has
 `𝑒` discharged where a reduction takes the read apart
 ([Predicates are compared by normal form](#predicates-are-compared-by-normal-form)). The hash builds

@@ -6417,46 +6417,10 @@ pub struct HeldOrigin(u64);
 
 static NEXT_HELD_ORIGIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Deterministic work metrics, independent of how many held allocations survive a pass.
-#[cfg(test)]
-pub(crate) mod held_cost_probe {
-    use std::cell::Cell;
-
-    #[derive(Clone, Copy, Debug, Default)]
-    pub(crate) struct Work {
-        pub allocations: usize,
-        pub normalizations: usize,
-        pub contextual_reads: usize,
-        pub hash_nodes: usize,
-    }
-
-    thread_local! {
-        static WORK: Cell<Option<Work>> = const { Cell::new(None) };
-    }
-
-    pub(super) fn record(change: impl FnOnce(&mut Work)) {
-        WORK.with(|work| {
-            if let Some(mut current) = work.get() {
-                change(&mut current);
-                work.set(Some(current));
-            }
-        });
-    }
-
-    pub(crate) fn count<T>(f: impl FnOnce() -> T) -> (T, Work) {
-        let previous = WORK.with(|work| work.replace(Some(Work::default())));
-        let result = f();
-        let measured = WORK.with(|work| work.replace(previous).expect("an active probe"));
-        (result, measured)
-    }
-}
-
 impl HeldTerm {
     /// `term` as a held term of its own origin: a term no type held before. A copy or rewrite of
     /// a held term takes that term's origin instead ([`Self::derived`]).
     pub fn new(term: TypedExpr) -> Rc<HeldTerm> {
-        #[cfg(test)]
-        held_cost_probe::record(|w| w.allocations += 1);
         Rc::new(HeldTerm {
             term,
             origin: HeldOrigin(NEXT_HELD_ORIGIN.fetch_add(1, Ordering::Relaxed)),
@@ -6467,8 +6431,6 @@ impl HeldTerm {
 
     /// `term`, a copy or rewrite of `from`, as a held term of `from`'s origin.
     pub fn derived(term: TypedExpr, from: &HeldTerm) -> Rc<HeldTerm> {
-        #[cfg(test)]
-        held_cost_probe::record(|w| w.allocations += 1);
         Rc::new(HeldTerm {
             term,
             origin: from.origin,
@@ -6489,8 +6451,6 @@ impl HeldTerm {
 
     fn cached(&self) -> &CachedNormal {
         self.normal.get_or_init(|| {
-            #[cfg(test)]
-            held_cost_probe::record(|w| w.normalizations += 1);
             let (normal, in_every_run, taken_apart) =
                 ccl_utils::normal_form_taking_apart(&self.term);
             CachedNormal {
@@ -6561,8 +6521,6 @@ impl HeldTerm {
         if let Some(read) = kept {
             return read;
         }
-        #[cfg(test)]
-        held_cost_probe::record(|w| w.contextual_reads += 1);
         let mut own = Lookups::new();
         let read = Rc::new(ccl_utils::normal_form_through(&raised(), &mut |n| {
             Some(read_defined(own.ask(scope, n)?, scope, &mut own))
@@ -9778,8 +9736,6 @@ impl TermHasher {
     /// `e`'s hash, where `scope` holds the binders `e`'s term introduced around it, innermost
     /// last, and `raise` is what `e`'s indices are raised by.
     fn node(&mut self, e: &TypedExpr, scope: &mut Vec<crate::ccl::Name>, raise: u32) -> u64 {
-        #[cfg(test)]
-        held_cost_probe::record(|w| w.hash_nodes += 1);
         use std::hash::{Hash, Hasher};
         if let TypedExprNode::Var(n) = &e.node
             && !scope.contains(n)
@@ -10945,7 +10901,7 @@ mod tests {
         let reading = normal(&TypedExpr::binop(
             TypedExpr::var(x.clone()),
             mul,
-            TypedExpr::lit(Lit::Int(3)),
+            TypedExpr::lit(Lit::int(3)),
         ));
         let discharged = normal(&TypedExpr::binop(
             TypedExpr::binop(
@@ -10954,7 +10910,7 @@ mod tests {
                 TypedExpr::var(Name::raw("y")),
             ),
             mul,
-            TypedExpr::lit(Lit::Int(3)),
+            TypedExpr::lit(Lit::int(3)),
         ));
         let mut below = TermHasher::default();
         below.enter_let(&held);
@@ -10981,7 +10937,7 @@ mod tests {
         let x = Name::raw("x");
         let pair = TypedExpr::tuple(vec![
             TypedExpr::var(Name::raw("g")),
-            TypedExpr::lit(Lit::Int(2)),
+            TypedExpr::lit(Lit::int(2)),
         ]);
         let first = |e: TypedExpr| {
             TypedExpr::apply(
@@ -11018,10 +10974,10 @@ mod tests {
         let solver = &mut Solver::new();
         let name = Name::raw("definition");
         let var = Type::Infer(InferVar::fresh(solver, 1));
-        let pair = |first| {
+        let pair = |first: i64| {
             TypedExpr::tuple(vec![
-                TypedExpr::lit(Lit::Int(first)).with_ty(var.clone()),
-                TypedExpr::lit(Lit::Int(2)),
+                TypedExpr::lit(Lit::int(first)).with_ty(var.clone()),
+                TypedExpr::lit(Lit::int(2)),
             ])
             .with_ty(var.clone())
         };
@@ -11052,7 +11008,7 @@ mod tests {
     #[test]
     fn a_definition_reading_an_outer_let_compares_through_it() {
         let (c, a) = (Name::raw("c"), Name::raw("a"));
-        let pair = |first: TypedExpr| TypedExpr::tuple(vec![first, TypedExpr::lit(Lit::Int(2))]);
+        let pair = |first: TypedExpr| TypedExpr::tuple(vec![first, TypedExpr::lit(Lit::int(2))]);
         let projection =
             |e: TypedExpr| Type::WitnessProjection(WitnessProjection::new(HeldTerm::new(e), 0));
         let inner = |first: TypedExpr| {
@@ -11064,10 +11020,10 @@ mod tests {
         };
         let held = Type::Let(Rc::new(TypeLet::new(
             c.clone(),
-            HeldTerm::new(TypedExpr::lit(Lit::Int(7))),
+            HeldTerm::new(TypedExpr::lit(Lit::int(7))),
             inner(TypedExpr::var(c.clone())),
         )));
-        let written = inner(TypedExpr::lit(Lit::Int(7)));
+        let written = inner(TypedExpr::lit(Lit::int(7)));
         assert!(held == written, "{held}\n  {written}");
         assert!(written == held, "{written}\n  {held}");
     }
@@ -11076,7 +11032,7 @@ mod tests {
     fn a_shared_definition_hashes_in_each_definition_context() {
         use std::hash::{Hash, Hasher};
         let c = Name::raw("c");
-        let pair = |first: TypedExpr| TypedExpr::tuple(vec![first, TypedExpr::lit(Lit::Int(2))]);
+        let pair = |first: TypedExpr| TypedExpr::tuple(vec![first, TypedExpr::lit(Lit::int(2))]);
         let projection =
             |e: TypedExpr| Type::WitnessProjection(WitnessProjection::new(HeldTerm::new(e), 0));
         let d = HeldTerm::new(pair(TypedExpr::var(c.clone())));
@@ -11090,12 +11046,12 @@ mod tests {
         };
         let bound = Type::Let(Rc::new(TypeLet::new(
             c.clone(),
-            HeldTerm::new(TypedExpr::lit(Lit::Int(7))),
+            HeldTerm::new(TypedExpr::lit(Lit::int(7))),
             read("a"),
         )));
         let held = Type::Tuple(vec![bound, read("b")]);
         let discharged = Type::Tuple(vec![
-            projection(pair(TypedExpr::lit(Lit::Int(7)))),
+            projection(pair(TypedExpr::lit(Lit::int(7)))),
             projection(pair(TypedExpr::var(c))),
         ]);
         assert_eq!(held, discharged);
@@ -11112,9 +11068,9 @@ mod tests {
         let c = Name::raw("c");
         let d = HeldTerm::new(TypedExpr::tuple(vec![
             TypedExpr::var(c.clone()),
-            TypedExpr::lit(Lit::Int(2)),
+            TypedExpr::lit(Lit::int(2)),
         ]));
-        let read = |value, name: &str| {
+        let read = |value: i64, name: &str| {
             let name = Name::raw(name);
             let inner = Type::Let(Rc::new(TypeLet::new(
                 name.clone(),
@@ -11126,7 +11082,7 @@ mod tests {
             )));
             Type::Let(Rc::new(TypeLet::new(
                 c.clone(),
-                HeldTerm::new(TypedExpr::lit(Lit::Int(value))),
+                HeldTerm::new(TypedExpr::lit(Lit::int(value))),
                 inner,
             )))
         };

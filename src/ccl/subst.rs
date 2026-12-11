@@ -6681,7 +6681,7 @@ mod tests {
         let solver = &mut Solver::new();
         let name = Name::fresh("local");
         let argument = Name::fresh("argument");
-        let value = |n| TypedExpr::lit(Lit::Int(n));
+        let value = |n: i64| TypedExpr::lit(Lit::int(n));
         let outer = Subst::then(
             solver,
             &Subst::let_exit(name.clone(), HeldTerm::new(value(2))),
