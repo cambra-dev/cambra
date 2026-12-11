@@ -1,7 +1,5 @@
-//! A store compiled from a program and consumed as a pipeline breaker with no notification
-//! delivered: an induction store outside its loop's scope, whose rounds are tested in
-//! `crate::interpreter::dispatcher::loop_scope`, and a transaction store of two writers, each
-//! writer's source an input of its own.
+//! An induction store and a transaction store with two writers, stepped directly through their
+//! pipeline breaker inputs.
 
 use indoc::indoc;
 
@@ -93,7 +91,7 @@ impl Compiled {
         test_helpers::drive_of(&**self.store.read())
     }
 
-    /// Step an induction store to `position` as its loop's scope does: open the store with a
+    /// Step an induction store to `position`: open the store with a
     /// consume at no position, consume the drive at the position, which emits it into the body
     /// once the store has decided the position before, then consume the store at it.
     fn step_to(&self, position: u64) {

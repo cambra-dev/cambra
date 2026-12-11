@@ -550,22 +550,11 @@ fn a_loop_over_a_literal() {
             out << total
         "},
         "6",
-        &["InductionRequest", "SinkBreaker"],
+        &["InductionDriver", "SinkBreaker"],
     );
 }
 
-/// The inner pipelines of the one loop scope `planned` holds.
-fn rounds(planned: &[Planned]) -> &[Planned] {
-    let scopes: Vec<_> = planned
-        .iter()
-        .filter(|plan| plan.name.starts_with("InductionRequest"))
-        .collect();
-    assert_eq!(scopes.len(), 1, "one loop scope: {planned:?}");
-    &scopes[0].rounds
-}
-
-/// A guarded loop puts `Memo`s inside the store's cycle, which are inner pipelines of the loop's
-/// scope, as the drive's is.
+/// A guarded loop puts its conditional body and its driver in the dispatch graph.
 #[test]
 fn a_guarded_loop() {
     let source = indoc! {"
@@ -576,10 +565,10 @@ fn a_guarded_loop() {
                 total += x
         out << total
     "};
-    answers(source, "5", &["InductionRequest", "SinkBreaker"]);
+    answers(source, "5", &["InductionDriver", "SinkBreaker"]);
     let (_, planned) = dispatched(source, 1);
     let kinds = |planned: &[Planned], kind: &str| {
-        rounds(planned)
+        planned
             .iter()
             .filter(|plan| plan.name.starts_with(kind))
             .count()
@@ -594,18 +583,18 @@ fn a_guarded_loop() {
         "},
         1,
     );
-    assert_eq!(
-        (
-            kinds(&unguarded, "InductionDriver"),
-            kinds(&unguarded, "Memo")
-        ),
-        (1, 0),
-        "a plain loop's one inner pipeline is its drive's: {unguarded:?}"
-    );
-    assert!(
-        kinds(&planned, "InductionDriver") == 1 && kinds(&planned, "Memo") >= 1,
-        "the drive and the guard's `Memo`s are inner pipelines: {planned:?}"
-    );
+    assert_eq!(kinds(&unguarded, "InductionDriver"), 1);
+    assert_eq!(kinds(&planned, "InductionDriver"), 1);
+    for kind in ["InductionDriver", "InductionStore"] {
+        assert!(
+            planned
+                .iter()
+                .find(|p| p.name.starts_with(kind))
+                .unwrap()
+                .started
+        );
+    }
+    assert!(kinds(&planned, "Memo") > kinds(&unguarded, "Memo"));
 }
 
 /// A loop over a filtered list runs a round per position its source delivers: the positions
@@ -647,7 +636,7 @@ fn a_guarded_loop() {
     out << total
 "}, "0")]
 fn a_loop_over_a_filtered_list(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionRequest", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
 }
 
 /// A loop over a let-bound list reads the list's memo, a pipeline beneath the store's cycle,
@@ -662,7 +651,7 @@ fn a_loop_over_a_let_bound_list() {
             total += x
         out << total
     "};
-    answers(source, "6", &["Memo", "InductionRequest", "SinkBreaker"]);
+    answers(source, "6", &["Memo", "InductionDriver", "SinkBreaker"]);
 }
 
 /// A loop's total and a sum both feed the sink.
@@ -678,15 +667,13 @@ fn a_loop_beside_a_sum() {
             out << total + sum(ys)
         "},
         "15",
-        &["InductionRequest", "Aggregate", "SinkBreaker"],
+        &["InductionDriver", "Aggregate", "SinkBreaker"],
     );
 }
 
-/// A reader inside a loop's scope whose pushes can name one row twice holds its rows until the
-/// pipelines it reads have decided them, as one in the run's dispatcher does, and reads no input
-/// whole outside its scheduled packages.
+/// A nested loop's readers run when their inputs change.
 #[test]
-fn a_reader_inside_a_loops_scope_waits_for_inputs() {
+fn a_nested_reader_waits_for_inputs() {
     let source = indoc! {"
         out = test_sink()
         total := 0
@@ -695,17 +682,16 @@ fn a_reader_inside_a_loops_scope_waits_for_inputs() {
                 total += x * y
         out << total
     "};
-    answers(source, "18", &["InductionRequest", "SinkBreaker"]);
+    answers(source, "18", &["InductionDriver", "SinkBreaker"]);
     let (_, planned) = dispatched(source, 1);
-    let inner = rounds(&planned);
+    let inner = &planned;
     assert!(
         inner.iter().any(|plan| plan.held),
-        "a reader in the outer loop's scope waits_for_inputs: {planned:?}"
+        "a reader waits for its inputs: {planned:?}"
     );
 }
 
-/// The inner loop of a nested pair runs as a scope inside the outer loop's scope, which queues it
-/// one row of its store per round of the outer loop.
+/// Both nested stores run in the same graph.
 #[test]
 fn a_nested_loop() {
     let source = indoc! {"
@@ -716,14 +702,15 @@ fn a_nested_loop() {
                 total += x * y
         out << total
     "};
-    answers(source, "18", &["InductionRequest", "SinkBreaker"]);
+    answers(source, "18", &["InductionDriver", "SinkBreaker"]);
     let (_, planned) = dispatched(source, 1);
     assert!(
-        rounds(&planned).iter().any(|plan| plan
-            .name
-            .starts_with("InductionRequest(InductionStore")
-            && !plan.rounds.is_empty()),
-        "the inner loop is a scope inside the outer loop's scope: {planned:?}"
+        planned
+            .iter()
+            .filter(|plan| plan.name.starts_with("InductionStore"))
+            .count()
+            == 2,
+        "both stores run in the same graph: {planned:?}"
     );
 }
 
@@ -742,7 +729,7 @@ fn two_loops_in_sequence() {
             out << b
         "},
         "9",
-        &["InductionRequest", "SinkBreaker"],
+        &["InductionDriver", "SinkBreaker"],
     );
 }
 
@@ -762,7 +749,7 @@ fn a_nested_loop_seeded_from_the_outer_position() {
             out << total
         "},
         "15",
-        &["InductionRequest", "SinkBreaker"],
+        &["InductionDriver", "SinkBreaker"],
     );
 }
 
@@ -825,7 +812,7 @@ fn a_nested_loop_seeded_from_the_outer_position() {
     out << total
 "}, "54")]
 fn a_nested_loop_answers(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionRequest", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
 }
 
 /// A loop nested twice over nested collections: each inner loop iterates the element of the loop
@@ -844,7 +831,7 @@ fn a_loop_nested_twice_over_nested_collections() {
             out << acc
         "},
         "36",
-        &["InductionRequest", "SinkBreaker"],
+        &["InductionDriver", "SinkBreaker"],
     );
 }
 
@@ -863,7 +850,7 @@ fn a_loop_nested_twice() {
             out << total
         "},
         "27",
-        &["InductionRequest", "SinkBreaker"],
+        &["InductionDriver", "SinkBreaker"],
     );
 }
 
@@ -888,7 +875,7 @@ fn a_loop_nested_twice() {
     out << total
 "}, "24")]
 fn a_nested_loop_aggregating_a_map_of_its_position(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionRequest", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
 }
 
 /// A nested loop with a condition in its body, on the inner and on the outer position, plans a
@@ -913,7 +900,7 @@ fn a_nested_loop_aggregating_a_map_of_its_position(#[case] source: &str, #[case]
     out << total
 "}, "3")]
 fn a_nested_loop_with_a_condition(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionRequest", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
 }
 
 /// Nested-loop bodies of the shapes the cases name: each plans a loop scope.
@@ -1010,7 +997,7 @@ fn a_nested_loop_with_a_condition(#[case] source: &str, #[case] expected: &str) 
     out << total
 "}, "54")]
 fn a_nested_loop_body_reading(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionRequest", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
 }
 
 /// A loop nested over the rows of a list, the inner source being the outer element, so each
@@ -1033,7 +1020,7 @@ fn a_nested_loop_body_reading(#[case] source: &str, #[case] expected: &str) {
     out << acc
 "}, "28")]
 fn a_loop_nested_over_rows(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionRequest", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
 }
 
 /// A condition on the inner position of a loop nested over rows. Its body selects a field of the
@@ -1059,11 +1046,10 @@ fn a_loop_nested_over_rows(#[case] source: &str, #[case] expected: &str) {
     out << acc
 "}, "30")]
 fn a_condition_in_a_loop_nested_over_rows(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionRequest", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
 }
 
-/// A store per row of a comprehension, from a function whose loop runs once per row, runs as a
-/// loop's scope in the run's dispatcher, its rounds at the paths of the row and the position.
+/// A function with a loop called from a comprehension keeps one store per enclosing row.
 #[rstest_log::rstest]
 #[case::one_loop(indoc! {"
     def fold_by(items) => Int:
@@ -1107,8 +1093,8 @@ fn a_store_per_row_of_a_comprehension(
     assert!(
         run.planned
             .iter()
-            .any(|plan| plan.name.starts_with("InductionRequest")),
-        "the store runs as a loop's scope: {:?}",
+            .any(|plan| plan.name.starts_with("InductionDriver")),
+        "the comprehension has a planned induction driver: {:?}",
         run.planned
     );
     let sink = crate::interpreter::TestSink::default();
@@ -1164,7 +1150,7 @@ fn compiling_a_program_does_not_execute_its_sinks() {
     out << acc
 "}, "27")]
 fn a_map_in_the_first_of_two_inner_loops(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionRequest", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
 }
 
 /// A transaction store of one writer is the breaker of a pipeline of its own; its input is the
@@ -1579,10 +1565,8 @@ fn a_loop_over_a_live_source(
         let (value, planned) = dispatched_live(source, rows, batches);
         assert_eq!(value, Value::Int(expected), "over {delivery}");
         assert!(
-            planned
-                .iter()
-                .any(|plan| plan.live && plan.name.starts_with("InductionRequest")),
-            "the loop's scope is the live source pipeline over {delivery}: {planned:?}"
+            planned.iter().any(|plan| plan.live),
+            "the graph has a pipeline observing the live input over {delivery}: {planned:?}"
         );
     }
 }
@@ -1729,8 +1713,8 @@ fn a_loop_over_a_let_bound_map_of_a_live_source(
     assert!(
         planned
             .iter()
-            .any(|plan| plan.name.starts_with("InductionRequest") && plan.live && plan.held),
-        "the loop's scope takes the deliveries as rounds, waiting for inputs on the `Memo`: {planned:?}"
+            .any(|plan| plan.name.starts_with("InductionDriver") && plan.held),
+        "the driver takes deliveries from the memo: {planned:?}"
     );
 }
 
@@ -2278,7 +2262,7 @@ fn a_feed_out_of_a_loop_over_a_live_source(
 
 /// A loop over a let-bound list of a live source steps at each position the list has decided,
 /// before the source yields everything: the list's memo pushes its decided keys, which the drive
-/// reads by pull, and the entry in front of the drive's source records them at the loop's scope as
+/// reads by pull, and the entry in front of the drive's source records them as
 /// decided positions. What shows the steps is the store's decided region at each idle, which grows
 /// a delivery at a time; the values it holds shrink where its readers release them.
 #[rstest_log::rstest]
@@ -2353,7 +2337,7 @@ fn a_guarded_loop_over_a_let_bound_list() {
             out << total
         "},
         "5",
-        &["Memo", "InductionRequest", "SinkBreaker"],
+        &["Memo", "InductionDriver", "SinkBreaker"],
     );
 }
 
@@ -2721,24 +2705,23 @@ fn out_of_order_batches() -> Vec<Batch> {
     ]
 }
 
-/// A loop's scope runs a round per position in order, so a range it reads in rounds yields a
-/// prefix of its positions; a source that yields a later position first fails the check
-/// `LivePipeline::poll` makes. A record range ordered by a source field is checked the same way
-/// (`dispatcher::plan`'s `a_record_range_yields_a_prefix_of_its_ordering_field`).
+/// A driver waits for a gap in its source before emitting the key beyond it.
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "a range read in rounds yields a prefix of the positions")]
-fn a_loop_over_a_source_yielding_out_of_order_fails_the_prefix_check() {
-    dispatched_live(
+fn a_loop_over_a_source_yielding_out_of_order() {
+    let (written, _) = dispatched_live_written(
         indoc! {"
-            out = test_sink()
-            total := 0
-            for x in source1():
-                total += x
+        out = test_sink()
+        total := 0
+        for x in source1():
+            total := total * 10 + x
             out << total
-        "},
+    "},
         1,
         out_of_order_batches(),
+    );
+    assert_eq!(
+        keyed_ints(&written),
+        [(0, 1), (1, 12), (2, 123), (3, 1234), (4, 12345)]
     );
 }
 
@@ -2802,8 +2785,8 @@ fn a_loop_over_a_source_completed_in_one_delivery(#[values(1, usize::MAX)] rows:
     assert!(
         planned
             .iter()
-            .any(|plan| plan.live && plan.name.starts_with("InductionRequest")),
-        "the loop's scope is the live source pipeline, read in rounds: {planned:?}"
+            .any(|plan| plan.live && plan.name.starts_with("InductionDriver")),
+        "the driver runs on live source arrivals: {planned:?}"
     );
 }
 
@@ -3402,7 +3385,7 @@ fn a_loop_over_two_open_product_dimensions(#[values(1, usize::MAX)] rows: usize)
         total := 0
         for pair in [(x, y) for x in source1() for y in source2()]:
             total += pair.0 * pair.1
-        out << total
+            out << total
     "};
     let mut program =
         compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
@@ -3417,28 +3400,198 @@ fn a_loop_over_two_open_product_dimensions(#[values(1, usize::MAX)] rows: usize)
         .set_yield_predicate(Predicate::at_or_below(Value::UInt(1)));
     b.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(0), Value::Int(10))]);
+        .add_data(&[(Value::UInt(10), Value::Int(10))]);
     b.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .set_yield_predicate(Predicate::at_or_below(Value::UInt(0)));
-    let mut delivered = false;
+        .set_yield_predicate(Predicate::at_or_below(Value::UInt(10)));
+    let mut stage = 0;
     let mut next = || {
-        assert!(!delivered, "the next delivery closes both sources");
-        delivered = true;
-        b.write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .add_data(&[(Value::UInt(1), Value::Int(20))]);
-        a.write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set_yield_predicate(Predicate::True);
-        b.write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set_yield_predicate(Predicate::True);
+        let written = sink
+            .written_so_far()
+            .expect("the safe prefix reaches the sink");
+        let sums: Vec<_> = written
+            .as_function()
+            .iter()
+            .map(|row| row.output.clone())
+            .collect();
+        match stage {
+            0 => {
+                assert_eq!(sums, [Value::Int(10)]);
+                let mut b = b.write().unwrap_or_else(PoisonError::into_inner);
+                b.add_data(&[(Value::UInt(20), Value::Int(20))]);
+                b.set_yield_predicate(Predicate::at_or_below(Value::UInt(20)));
+            }
+            1 => {
+                assert_eq!(sums, [Value::Int(10), Value::Int(30)]);
+                b.write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .set_yield_predicate(Predicate::True);
+            }
+            2 => {
+                assert_eq!(
+                    sums,
+                    [
+                        Value::Int(10),
+                        Value::Int(30),
+                        Value::Int(50),
+                        Value::Int(90)
+                    ]
+                );
+                let mut a = a.write().unwrap_or_else(PoisonError::into_inner);
+                a.add_data(&[(Value::UInt(2), Value::Int(3))]);
+                a.set_yield_predicate(Predicate::at_or_below(Value::UInt(2)));
+            }
+            3 => {
+                assert_eq!(sums, [10, 30, 50, 90, 120, 180].map(Value::Int));
+                a.write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .set_yield_predicate(Predicate::True);
+            }
+            _ => panic!("the loop finishes once A closes"),
+        }
+        stage += 1;
     };
     crate::interpreter::dispatcher::run_program_polling(&mut program, rows, &mut next).unwrap();
+    assert_eq!(stage, 4);
+    assert_eq!(sink.value().unwrap().as_function().len(), 6);
+}
+
+/// The first source position can arrive while the accumulator's seed is still open.
+#[rstest_log::rstest]
+fn a_flat_driver_wakes_when_its_seed_arrives(#[values(1, usize::MAX)] rows: usize) {
+    use crate::interpreter::{BaseType, Extent, Predicate};
+    let mut ctx = GlobalContext::default();
+    let mut feed = |name| {
+        let source = TestDataSource::new(
+            name,
+            crate::ccl::Type::Base(BaseType::Int),
+            Extent::Base(BaseType::Int),
+        );
+        ctx.register_source(source.clone());
+        source
+    };
+    let items = feed("source1");
+    let seed = feed("source2");
+    let sink = ctx.register_test_sink("out");
+    let mut program = compile_program(
+        &mut ctx,
+        &LoadedProgram::test(indoc! {"
+        out = test_sink()
+        total := sum(source2())
+        for x in source1():
+            total += x
+            out << total
+    "}),
+        Box::new(|| {}),
+    )
+    .unwrap();
+    {
+        let mut items = items.write().unwrap_or_else(PoisonError::into_inner);
+        items.add_data(&[
+            (Value::UInt(0), Value::Int(3)),
+            (Value::UInt(1), Value::Int(5)),
+        ]);
+        items.set_yield_predicate(Predicate::at_or_below(Value::UInt(1)));
+    }
+    let mut stage = 0;
+    crate::interpreter::dispatcher::run_program_polling(&mut program, rows, &mut || {
+        match stage {
+            0 => {
+                if let Ok(rows) = sink.written_so_far() {
+                    assert!(keyed_ints(&rows).is_empty());
+                }
+                let mut seed = seed.write().unwrap_or_else(PoisonError::into_inner);
+                seed.add_data(&[(Value::UInt(0), Value::Int(10))]);
+                seed.set_yield_predicate(Predicate::True);
+            }
+            1 => {
+                assert_eq!(
+                    keyed_ints(&sink.written_so_far().unwrap()),
+                    [(0, 13), (1, 18)]
+                );
+                items
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .set_yield_predicate(Predicate::True);
+            }
+            _ => panic!("the loop finishes after the last source closes"),
+        }
+        stage += 1;
+    })
+    .unwrap();
+    assert_eq!(stage, 2);
+    assert_eq!(keyed_ints(&sink.value().unwrap()), [(0, 13), (1, 18)]);
+}
+
+/// A store can receive its seed after the driver has emitted every position.
+#[rstest_log::rstest]
+#[case::flat(indoc! {"
+    out = test_sink()
+    total := sum(source2())
+    for x in source1():
+        total += x
+    out << total
+"}, false, 10)]
+#[case::nested(indoc! {"
+    out = test_sink()
+    total := 0
+    for x in [1, 2]:
+        count := x + sum(source2())
+        for y in source1():
+            count += y
+        total += count
+    out << total
+"}, false, 23)]
+#[case::unread_seed(indoc! {"
+    out = test_sink()
+    x := 0
+    y := sum(source2())
+    for item in source1():
+        x += item
+        y := x
+    out << x + y
+"}, true, 6)]
+fn a_store_can_receive_its_seed_after_its_source_closes(
+    #[case] source: &str,
+    #[case] singleton: bool,
+    #[case] expected: i64,
+) {
+    use crate::interpreter::{BaseType, Extent, Predicate};
+    let mut ctx = GlobalContext::default();
+    let mut feed = |name| {
+        let source = TestDataSource::new(
+            name,
+            crate::ccl::Type::Base(BaseType::Int),
+            Extent::Base(BaseType::Int),
+        );
+        ctx.register_source(source.clone());
+        source
+    };
+    let items = feed("source1");
+    let seed = feed("source2");
+    let sink = ctx.register_test_sink("out");
+    let mut program =
+        compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+    {
+        let mut items = items.write().unwrap_or_else(PoisonError::into_inner);
+        if singleton {
+            items.add_data(&[(Value::UInt(0), Value::Int(3))]);
+        }
+        items.set_yield_predicate(Predicate::True);
+    }
+    let mut delivered = false;
+    crate::interpreter::dispatcher::run_program_polling(&mut program, 1, &mut || {
+        assert!(!delivered, "the loop returns once its seed is available");
+        let mut seed = seed.write().unwrap_or_else(PoisonError::into_inner);
+        seed.add_data(&[(Value::UInt(0), Value::Int(10))]);
+        seed.set_yield_predicate(Predicate::True);
+        delivered = true;
+    })
+    .unwrap();
+    assert!(delivered);
     assert_eq!(
         sink.value().unwrap().as_function()[0].output,
-        Value::Int(90)
+        Value::Int(expected)
     );
 }
 
@@ -4264,7 +4417,7 @@ fn a_store_over_a_live_source_reading_a_pipeline(
         .iter()
         .filter(|plan| {
             plan.live
-                && (plan.name.starts_with("Commit") || plan.name.starts_with("InductionRequest"))
+                && (plan.name.starts_with("Commit") || plan.name.starts_with("InductionDriver"))
         })
         .collect();
     assert_eq!(
@@ -4862,7 +5015,7 @@ fn a_store_over_a_live_source_reading_a_sum_of_another(
             total += x
         total
     "},
-    "InductionRequest"
+    "InductionDriver"
 )]
 fn a_sum_over_a_live_source_at_main(
     #[case] source: &str,
