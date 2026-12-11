@@ -3490,11 +3490,11 @@ mod tests {
         }
     }
 
-    /// A growing constant whose held keys cover its domain keeps the completeness contract: its
-    /// copies are complete although the constant is not terminal (`Tile::is_terminal`), and the
-    /// answer states the rows that hold them rather than opening them.
-    #[test]
-    fn a_growing_constant_whose_held_keys_cover_its_domain_states_its_rows() {
+    /// Each row receiving the Boolean-keyed constant is complete once both keys hold values.
+    #[rstest::rstest]
+    fn a_bool_constant_states_its_rows_once_its_keys_cover_the_domain(
+        #[values(false, true)] both_keys: bool,
+    ) {
         let uint = Extent::Base(BaseType::UInt);
         let boolean = Extent::Base(BaseType::Bool);
         let in_tiling =
@@ -3507,13 +3507,19 @@ mod tests {
             Predicate::False,
             BitSet::new(),
         );
+        let keys = if both_keys {
+            vec![true, false]
+        } else {
+            vec![true]
+        };
+        let values = Tile::from_ints(vec![1; keys.len()]);
         let constant = Tile::data_function(
-            Tile::Scalar(ColumnValue::Bools(vec![true, false])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+            Tile::Scalar(ColumnValue::Bools(keys)),
+            Box::new(values),
             Predicate::point(Value::Bool(true)),
             BitSet::new(),
         );
-        assert!(!constant.is_terminal(), "the constant grows: {constant:?}");
+        assert_eq!(constant.is_terminal(), both_keys, "{constant:?}");
         let mut producer = MapResultToConstProducer {
             base: ProducerBase::unowned(MapResultToConstProducer::alloc_id(), &out_tiling),
             input: Box::new(TestTileProducer::new(input, in_tiling)),
@@ -3524,8 +3530,9 @@ mod tests {
         let out = producer.read_in_pipeline(producer.tiling().universal_guard());
         let stated = out.completion_at(CurryLevel::OUTERMOST);
         for key in [0, 1] {
-            assert!(
+            assert_eq!(
                 stated.contains_path(&[Value::UInt(key)]),
+                both_keys,
                 "row {key}: {out:?}"
             );
         }
