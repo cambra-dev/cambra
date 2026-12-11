@@ -209,7 +209,7 @@ fn is_elements_call(e: &Expr) -> bool {
     matches!(
         &e.node,
         TypedExprNode::Apply { function, .. }
-            if matches!(&function.node, TypedExprNode::TraitFn { trait_, .. } if trait_.reads_collections())
+            if matches!(&function.node, TypedExprNode::TraitFn { trait_, .. } if trait_.is_std(crate::ccl::infer::solver::traits::StdTrait::Iterable))
     )
 }
 
