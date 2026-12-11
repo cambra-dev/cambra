@@ -347,9 +347,8 @@ struct NodeInfo<'a> {
     /// `None` at the root.
     parent: Option<usize>,
     children: Vec<usize>,
-    /// `true` for the nodes whose children are a *set*, not a sequence
-    /// (`Record`, `DisjointJoin`) — the content hash folds them
-    /// permutation-invariantly, so reordering them is not a move.
+    /// [`TypedExprNode::has_unordered_children`](super::TypedExprNode::has_unordered_children):
+    /// reordering the children is not a move.
     unordered: bool,
 }
 
@@ -381,7 +380,7 @@ impl<'a> Indexed<'a> {
             depth,
             parent,
             children: Vec::new(),
-            unordered: has_unordered_children(e),
+            unordered: e.node.has_unordered_children(),
         });
         let child_refs = diff_children(e);
         let mut children = Vec::with_capacity(child_refs.len());
@@ -411,18 +410,6 @@ impl<'a> Indexed<'a> {
     fn is_descendant(&self, node: usize, root: usize) -> bool {
         root < node && node < self.subtree_end(root)
     }
-}
-
-/// Do this node's children denote a set rather than a sequence? Mirrors the
-/// `unordered` fold in `content_hash`'s `hash_rel`: if the hash is
-/// permutation-invariant over these children, the differ must not call a
-/// permutation of them a move.
-fn has_unordered_children(e: &TypedExpr) -> bool {
-    use super::TypedExprNode as N;
-    matches!(
-        e.node,
-        N::Record(_) | N::DisjointJoin(_) | N::Realized { .. }
-    )
 }
 
 /// The direct child expressions of `e`: [`TypedExpr::child_exprs`], plus a

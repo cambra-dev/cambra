@@ -792,8 +792,8 @@ fn hash_payload<'a>(
 /// Hash one subtree under its positional binder environment and free-name policy.
 ///
 /// `for_each_scoped_item` supplies term references, key references and scoped children.
-/// Each child restores the environment depth after recursion. Record fields and
-/// disjoint-join operands are sorted locally; other children retain traversal order.
+/// Each child restores the environment depth after recursion. Children of a node with
+/// [`TypedExprNode::has_unordered_children`] are sorted; others retain traversal order.
 /// See `src/ccl/design/diffing.md`, "Scoping comes from one place".
 fn hash_rel<'a>(
     e: &'a TypedExpr,
@@ -845,7 +845,7 @@ fn hash_rel<'a>(
         // position order with the ordered nodes below.
         // A realized conditional's legs are over distinct candidates, and which leg holds a
         // row is its gate's, not its position's, so they canonicalize the same way.
-        N::DisjointJoin(_) | N::Realized { .. } => {
+        node if node.has_unordered_children() => {
             children.sort_unstable();
             children.hash(&mut h);
         }

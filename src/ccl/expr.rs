@@ -433,6 +433,18 @@ impl CallObligation {
 }
 
 impl TypedExprNode {
+    /// The children denote a set, so the content hash is permutation-invariant over them and
+    /// the differ reports no permutation of them as a move. See `src/ccl/design/diffing.md`,
+    /// "Order-insensitivity where the language is".
+    pub fn has_unordered_children(&self) -> bool {
+        matches!(
+            self,
+            TypedExprNode::Record(_)
+                | TypedExprNode::DisjointJoin(_)
+                | TypedExprNode::Realized { .. }
+        )
+    }
+
     /// The slot holding the obligation of the call this node makes, for a node a trait
     /// answers: a trait function, an operator, a method.
     pub fn call_obligation(&self) -> Option<&CallObligation> {
