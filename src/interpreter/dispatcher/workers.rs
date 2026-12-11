@@ -247,6 +247,19 @@ impl WorkerPool {
         *counters += crate::interpreter::commit_operator::RETRIES.with(|c| c.replace(0));
     }
 
+    /// Queue inputs that releases made ready. Only the coordinator admits them, so workers
+    /// cannot claim one while the drained observer is inspecting the graph.
+    pub(super) fn admit_ready_inputs(&self, dispatcher: &Dispatcher) {
+        for (p, pipeline) in self.pipelines.iter().enumerate() {
+            if let Some(WorkerPipeline::Breaker(target)) = pipeline
+                && let Some(guard) = target.handle.take_ready_input()
+                && dispatcher.states[p].queue.append(&[guard])
+            {
+                dispatcher.wake_claimants();
+            }
+        }
+    }
+
     pub(super) fn drained(&self, dispatcher: &Dispatcher, generation: &Generation) -> bool {
         !self.may_progress(dispatcher) && !dispatcher.changed_since(generation)
     }

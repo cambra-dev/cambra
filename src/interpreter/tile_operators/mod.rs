@@ -1948,6 +1948,11 @@ pub trait Breaker {
         false
     }
 
+    /// Take an input that became ready between consumes. The coordinator asks before it waits.
+    fn take_ready_input(&self) -> Option<TileGuard> {
+        None
+    }
+
     /// Whether packages naming disjoint regions of the input may run this breaker's consume at
     /// once. The dispatcher runs a package beside others only where the input is also keyed by
     /// ordered keys (`src/interpreter/design-dispatcher.md`, "Shared native pipeline execution").

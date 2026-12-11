@@ -6766,7 +6766,7 @@ impl TileOperator for TransactDriver {
             retry_consumer,
             read_keys: self.read_keys.clone(),
             state: std::sync::Mutex::new(TransactionDriverState {
-                after_release: None,
+                release_waker: None,
                 retry,
                 rendered: self.tiling().empty_tile(),
                 store_producer: inputs.store_producer,
@@ -6809,9 +6809,9 @@ struct TransactDriverProducer {
     state: std::sync::Mutex<TransactionDriverState>,
 }
 struct TransactionDriverState {
-    /// The input guard to send to this run’s coordinator when the last held attempt row leaves.
-    /// A new run polls the driver at startup and prepares its own guard.
-    after_release: Option<crate::interpreter::dispatcher::DeferredPackage>,
+    /// A consume waiting for the last row of an acknowledged item leaves this run's waker.
+    /// Once the window empties, the coordinator can take the next key from `source`.
+    release_waker: Option<std::task::Waker>,
     retry: crate::interpreter::tile_operators::Arrivals,
     rendered: Tile,
     store_producer: Box<dyn TileProducer>,
@@ -6911,7 +6911,7 @@ impl TransactDriverProducer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *locked;
-        state.after_release = None;
+        state.release_waker = None;
         state.restored_unemitted = false;
         // Read the source after a notification or consuming delivery. Between those arrivals
         // and the drive's own releases its tile does not grow, so the last decode still answers.
@@ -7009,13 +7009,10 @@ impl TransactDriverProducer {
             }
             Some((_, row)) => {
                 if state.source_released.contains(row.item_position.value())
-                    && let Some((path, _)) = state.source.items.first_key_value()
+                    && !state.source.items.is_empty()
                     && let Some(pushes) = pushes
                 {
-                    let guard = TileGuard::Function(FunctionGuard::Domain(Predicate::point(
-                        path[0].clone(),
-                    )));
-                    state.after_release = Some(pushes.defer(guard));
+                    state.release_waker = Some(pushes.claimant_waker());
                 }
                 None
             }
@@ -7096,6 +7093,28 @@ impl TransactDriverProducer {
 }
 
 impl Breaker for TransactDriverProducer {
+    fn begin_run(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release_waker = None;
+    }
+
+    fn take_ready_input(&self) -> Option<TileGuard> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.window.newest().is_some() {
+            return None;
+        }
+        state.release_waker.take()?;
+        let (path, _) = state.source.items.first_key_value()?;
+        Some(TileGuard::Function(FunctionGuard::Domain(
+            Predicate::point(path[0].clone()),
+        )))
+    }
+
     fn poll_at_start(&self) -> bool {
         true
     }
@@ -7202,7 +7221,7 @@ impl Checkpointed for TransactDriverProducer {
         state.window.resume(saved.window);
         state.latest_emit = saved.latest_emit;
         state.source_released = saved.source_released;
-        state.after_release = None;
+        state.release_waker = None;
         state.restored_unemitted = true;
     }
 }
@@ -7399,11 +7418,13 @@ impl TileProducer for TransactDriverProducer {
         // The window holds rows, so it acts on the rows the release names whole. What the
         // release names of a row's values is withheld from the output (`get_impl`).
         let pred = &obsolete_guard.whole_keys();
+        let had_rows = state.window.newest().is_some();
         state.window.acknowledge(pred);
-        if state.window.newest().is_none()
-            && let Some(package) = state.after_release.take()
+        if had_rows
+            && state.window.newest().is_none()
+            && let Some(waker) = &state.release_waker
         {
-            package.queue();
+            waker.wake_by_ref();
         }
         self.debug_assert_window_invariants(state);
     }
@@ -11201,14 +11222,26 @@ mod tests {
     #[case::acknowledged(true)]
     #[case::not_acknowledged(false)]
     fn a_drive_finishes_an_item_on_the_acknowledgement_through_its_fan(#[case] acknowledged: bool) {
-        use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
+        use crate::interpreter::dispatcher::{Dispatcher, PipelineId, in_pipeline_for_test};
+        use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, keys_between};
         let tiling = store_tiling(&["pool"]);
         let engine = CommitEngine::new(balances(&[("pool", 100)]));
         let (store, _, _, _) =
             NotifyingOp::scripted(engine.render_full_store_tile(&tiling), tiling.clone());
         let fan = Arc::new(FanOut::new(Arc::new(TransactDriver::new(
             Arc::new(store),
-            Arc::new(ItemSource::new(&[-1, -2])),
+            Arc::new(FixedSource {
+                tiling: Tiling::data_function(
+                    Extent::Base(BaseType::UInt),
+                    Tiling::cells(value_extent()),
+                ),
+                tile: Tile::data_function(
+                    Tile::uints_from_rows([7, 17]),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![-1, -2]))),
+                    Predicate::True,
+                    BitSet::new(),
+                ),
+            }),
             vec![acct("pool")],
             vec![value_extent()],
             value_extent(),
@@ -11223,22 +11256,82 @@ mod tests {
         let mut body = subscribe();
         let mut writer = subscribe();
         let rows = advance_through(&mut writer);
-        assert_eq!(newest_item(&rows), Some(Value::UInt(0)));
+        assert_eq!(newest_item(&rows), Some(Value::UInt(7)));
         body.read_in_pipeline(body.tiling().universal_guard());
         if acknowledged {
             writer.reader_event(
                 crate::interpreter::tile_operators::ReaderEvent::Acknowledged(&through(0)),
             );
-            assert_eq!(
-                newest_item(&advance_through(&mut writer)),
-                Some(Value::UInt(0)),
-                "the drive keeps the finished item's row until the body releases it"
-            );
         }
+        let dispatcher = Dispatcher::new(vec![vec![]], 1);
+        let pipeline = PipelineId(0);
+        drive_breaker(&*writer, &mut |breaker| {
+            let mut pushes = dispatcher.pushes(pipeline);
+            in_pipeline_for_test(|| {
+                breaker.consume_held(
+                    InputId::ONLY,
+                    breaker.input_tiling(InputId::ONLY).universal_guard(),
+                    Some(&mut pushes),
+                )
+            });
+            dispatcher.land(pushes);
+        });
+        let held = writer.read_in_pipeline(writer.tiling().universal_guard());
+        assert_eq!(
+            newest_item(&held),
+            Some(Value::UInt(7)),
+            "the body still holds the first attempt"
+        );
         writer.release(through(0));
-        body.release(through(0));
+        drive_breaker(&*writer, &mut |breaker| {
+            assert!(
+                breaker.take_ready_input().is_none(),
+                "a held attempt keeps the next input pending"
+            );
+        });
+        if acknowledged {
+            use crate::interpreter::dispatcher::Next;
+            use std::time::{Duration, Instant};
+            let Next::Wait(generation) = dispatcher.try_claim(None) else {
+                panic!("the coordinator has no work before release")
+            };
+            let (resumed, wake) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    dispatcher.wait(generation);
+                    resumed.send(()).unwrap();
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while dispatcher.waiting() == 0 && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                let asleep = dispatcher.waiting() > 0;
+                body.release(through(0));
+                let woke = wake.recv_timeout(Duration::from_secs(5)).is_ok();
+                if !woke {
+                    dispatcher.stop_claims();
+                }
+                assert!(
+                    asleep && woke,
+                    "releasing the last acknowledged row wakes the sleeping coordinator"
+                );
+            });
+        } else {
+            body.release(through(0));
+        }
+        drive_breaker(&*writer, &mut |breaker| {
+            assert_eq!(
+                breaker.take_ready_input(),
+                acknowledged.then(|| keys_between(17, 17)),
+                "the last release of an acknowledged attempt makes exactly the pending source key ready"
+            );
+            assert!(
+                breaker.take_ready_input().is_none(),
+                "the coordinator takes the ready input once"
+            );
+        });
         let rows = advance_through(&mut writer);
-        let next = acknowledged.then(|| (pos(1), Value::UInt(1)));
+        let next = acknowledged.then(|| (pos(1), Value::UInt(17)));
         assert_eq!(
             newest_body_position(&rows).zip(newest_item(&rows)),
             next,

@@ -633,7 +633,6 @@ fn run_targets(
     if !live.is_empty() {
         in_a_run(|| replay_retained(&dispatcher, &mut reach));
     }
-    let deferred = dispatcher.receive_deferred();
     let done = thread::scope(|scope| {
         let threads = workers.start(scope, &dispatcher);
         // Caught so a worker's panic, which failed the run first, is the one resumed: the
@@ -643,17 +642,10 @@ fn run_targets(
             let _coordinator = dispatcher.worker();
             in_a_run(|| match live.is_empty() {
                 true => {
-                    drive(&dispatcher, &mut reach, &workers, &deferred, observer);
+                    drive(&dispatcher, &mut reach, &workers, observer);
                     true
                 }
-                false => drive_live(
-                    &dispatcher,
-                    &mut reach,
-                    &workers,
-                    &deferred,
-                    &mut live,
-                    observer,
-                ),
+                false => drive_live(&dispatcher, &mut reach, &workers, &mut live, observer),
             })
         }));
         // A run that ends at a drained boundary has no claim in flight and none a worker can take,
@@ -726,7 +718,6 @@ fn drive(
     dispatcher: &Dispatcher,
     reach: &mut Reach<'_>,
     workers: &WorkerPool,
-    deferred: &std::sync::mpsc::Receiver<Arrival>,
     observer: &mut dyn RunObserver,
 ) {
     for pipeline in 0..dispatcher.infos.len() {
@@ -741,9 +732,7 @@ fn drive(
     }
     loop {
         let settling = observer.settling();
-        match claim_until_quiescent(dispatcher, reach, workers, deferred, &mut || {
-            observer.stepped()
-        }) {
+        match claim_until_quiescent(dispatcher, reach, workers, &mut || observer.stepped()) {
             Claimed::Done | Claimed::Failed => return,
             Claimed::Quiescent(generation)
                 if settling || observer.settling() || dispatcher.changed_since(&generation) =>
@@ -766,22 +755,10 @@ fn claim_until_quiescent(
     dispatcher: &Dispatcher,
     reach: &mut Reach<'_>,
     workers: &WorkerPool,
-    deferred: &std::sync::mpsc::Receiver<Arrival>,
     stepped: &mut dyn FnMut(),
 ) -> Claimed {
     loop {
         let (next, (mut reserved, _activity)) = workers.next(dispatcher, None, &|_| true);
-        // A release may arrive on the commit thread. Admit its input only while driving, after
-        // the claim has sampled the generation, so a concurrent release ends a pending wait.
-        for arrival in deferred.try_iter() {
-            // Another notification may already have admitted the item and finished the pipeline.
-            if dispatcher.states[arrival.pipeline.0]
-                .queue
-                .append(&[arrival.guard])
-            {
-                dispatcher.wake_claimants();
-            }
-        }
         let mut claim_reach = |id: PipelineId, call: &mut Call<'_>| {
             if let Some(seed) = reserved.take() {
                 seed.reach(call);
@@ -804,6 +781,8 @@ fn claim_until_quiescent(
                 stepped();
             }
             Next::Wait(generation) => {
+                // A release after this check wakes the generation sampled by the claim.
+                workers.admit_ready_inputs(dispatcher);
                 if workers.drained(dispatcher, &generation) {
                     return Claimed::Quiescent(generation);
                 }
@@ -1889,7 +1868,6 @@ fn drive_live(
     dispatcher: &Dispatcher,
     reach: &mut Reach<'_>,
     workers: &WorkerPool,
-    deferred: &std::sync::mpsc::Receiver<Arrival>,
     live: &mut [LivePipeline],
     observer: &mut dyn RunObserver,
 ) -> bool {
@@ -1926,9 +1904,7 @@ fn drive_live(
             }
         }
         let settling = observer.settling();
-        match claim_until_quiescent(dispatcher, reach, workers, deferred, &mut || {
-            observer.stepped()
-        }) {
+        match claim_until_quiescent(dispatcher, reach, workers, &mut || observer.stepped()) {
             Claimed::Done => return true,
             Claimed::Failed => return false,
             Claimed::Quiescent(generation) => assert!(
@@ -2187,7 +2163,6 @@ mod tests {
             1,
             "retained output is queued before workers start"
         );
-        let deferred = dispatcher.receive_deferred();
         thread::scope(|threads| {
             let handles = workers.start(threads, &dispatcher);
             let _coordinator = dispatcher.worker();
@@ -2195,7 +2170,6 @@ mod tests {
                 &dispatcher,
                 &mut reach,
                 &workers,
-                &deferred,
                 &mut live,
                 &mut Idle(&mut || panic!("an exhausted source finishes on its first poll"))
             )));

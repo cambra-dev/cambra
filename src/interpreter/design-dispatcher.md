@@ -330,9 +330,9 @@ The driver holds one source item and emits a row containing the item and its sna
 proposal records the snapshot and the versions read by the body. The store serializes validation
 and allocates a commit tick on success. Releasing the proposal acknowledges the attempt to the
 driver, which releases the source item. A body reader can still hold an attempt row for that item.
-The driver takes the next delivered item once the attempt window is empty. If the next item has
-already arrived, the release of the last row sends its input guard to the coordinator. The
-coordinator queues that guard when it resumes dispatching.
+The driver takes the next delivered item once the attempt window is empty. If another item has arrived,
+the driver keeps its key and the last release wakes the coordinator. Before parking or reporting a
+drained graph, the coordinator takes the ready input from the driver and queues its guard.
 
 A rejection leaves the item held. After publishing its snapshot the store delivers a retry to
 that writer's driver. This delivery is independent of commit-clock progress. A commit by a peer
