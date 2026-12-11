@@ -12,7 +12,7 @@ use crate::ccl::infer::solver::var::{Recorded, SolverVar};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::traits::TraitObligation;
+use super::traits::{LowerDelivery, TraitObligation, Watch};
 use crate::ccl::Duplicate;
 use crate::ccl::capabilities::{Capabilities, Capability, CapabilityVar, CapabilityVarId, Repr};
 use crate::ccl::infer_var::Telescope;
@@ -2590,8 +2590,12 @@ impl Copied for Type {
                 solver,
                 lim,
                 watches,
-                &|solver, _, obligation, pos| {
-                    copy.watches_mut(solver).push((Rc::clone(obligation), pos))
+                &|solver, _, obligation, pos, lowers| {
+                    copy.watches_mut(solver).push(Watch {
+                        obligation: Rc::clone(obligation),
+                        pos,
+                        lowers,
+                    })
                 },
                 target,
                 cache,
@@ -2601,8 +2605,8 @@ impl Copied for Type {
                 solver,
                 lim,
                 watches,
-                &|solver, from, obligation, pos| {
-                    obligation.copy_watch(solver, from, pos, original.uid, copy)
+                &|solver, from, obligation, pos, lowers| {
+                    obligation.copy_watch(solver, from, pos, lowers, original.uid, copy)
                 },
                 target,
                 cache,
@@ -2612,8 +2616,10 @@ impl Copied for Type {
 }
 
 /// How [`freshen_watches`] records a copy's watch on the freshened variable: given the original
-/// obligation, its copy and the watched position.
-type AttachWatch<'a> = dyn Fn(&mut Solver, &TraitObligation, &Rc<TraitObligation>, u8) + 'a;
+/// obligation, its copy, the watched position and who delivers the variable's lower bounds to it
+/// ([`Watch::lowers`]).
+type AttachWatch<'a> =
+    dyn Fn(&mut Solver, &TraitObligation, &Rc<TraitObligation>, u8, LowerDelivery) + 'a;
 
 /// Copy the trait obligations in `watches`, a variable's watch list, onto its freshened
 /// counterpart: `attach` records the watch of each copy on it, given the original the copy
@@ -2633,14 +2639,19 @@ type AttachWatch<'a> = dyn Fn(&mut Solver, &TraitObligation, &Rc<TraitObligation
 fn freshen_watches(
     solver: &mut Solver,
     lim: Level,
-    watches: Vec<(Rc<TraitObligation>, u8)>,
+    watches: Vec<Watch>,
     attach: &AttachWatch<'_>,
     target: FreshenLevel,
     cache: &mut FreshenCache,
 ) {
-    for (obligation, pos) in watches {
+    for Watch {
+        obligation,
+        pos,
+        lowers,
+    } in watches
+    {
         let copy = freshen_handle(solver, lim, &obligation, target, cache);
-        attach(solver, &obligation, &copy, pos);
+        attach(solver, &obligation, &copy, pos, lowers);
     }
 }
 

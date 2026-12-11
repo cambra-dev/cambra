@@ -1254,7 +1254,7 @@ impl OccurrenceIndex {
                 let watching: Vec<_> = v
                     .watches(solver)
                     .iter()
-                    .map(|(o, _)| Rc::clone(o))
+                    .map(|w| Rc::clone(&w.obligation))
                     .collect();
                 for obligation in watching {
                     stack.extend(obligation.operands().into_iter().flatten());
@@ -1519,8 +1519,11 @@ fn position_obligations(
         }));
     }
     // An obligation whose candidates take any type at the position restricts nothing there.
-    watches.retain(|(obligation, pos)| !obligation.has_variable_at(*pos));
     watches
+        .into_iter()
+        .map(|watch| (watch.obligation, watch.pos))
+        .filter(|(obligation, pos)| !obligation.has_variable_at(*pos))
+        .collect()
 }
 
 /// The bases every watching obligation accepts, in instance-table order.
