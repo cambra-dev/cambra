@@ -459,7 +459,7 @@ fn copy_predicates(expr: &mut Expr, copies: &mut HashMap<PredicateId, (Rc<Expr>,
 }
 
 /// `chain`, a copy of the module that lowered in `scope` at `path`, with each top over a run's
-/// state, `WriteTxn(inv::*)`, holding the run its qualifier reaches in this copy: a run the
+/// state, `WriteCell(inv::*)`, holding the run its qualifier reaches in this copy: a run the
 /// module declares, at its path, or the run a Module-typed parameter takes, among `modules`. A
 /// parameter of the module being checked on its own takes none and stays abstract.
 pub(super) fn resolve_owners(

@@ -316,7 +316,7 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   one helper can take a local or a cell. A loan requires `Transaction`. `Place::root_ty` retains the
   root's storage type, `Mut(V, Txn)`, for substitution. When inlining retargets a borrowed
   parameter to a root cell, the capabilities on the parameter move to the cell's family:
-  `Write(p)` becomes `WriteTxn(c)` and a read of `p` becomes a read of `c`'s history
+  `Write(p)` becomes `WriteCell(c)` and a read of `p` becomes a read of `c`'s history
   (`Capabilities::in_cell_family`). The transaction phase collects cells by their declaration
   kind.
 - `MutWrite { place, value }` writes a place and yields `Unit`. The root must have type
@@ -502,8 +502,8 @@ its body, as a local variable's is, and the call records it for the place it len
 returned one is refused by the escape check (`InferCtx::escaping_results`), and one handed to a
 longer-lived place by the same check or by the clauses the place's function type states. Capture
 reaches through tuples, records, nominal wrappers and collections, since the check reads every
-function a value holds. A `Mut(V)` or `Feed(V)` type is well-formed only if no function type in `V`
-causes `Append`, `Write` or `WriteTxn`, so no place is inside a place. `check_no_nested_place`
+function a value holds. A `Mut(V)` or `Feed(V)` type is well-formed only if no function type in
+`V` causes `Append`, `Write` or `WriteCell`, so no place is inside a place. `check_no_nested_place`
 checks it on resolved types beside the rule that a place type nests in no other type
 (`InferError::PlaceValueActsOnPlace`). A write or an append handing a place such a function is
 refused at inference (`InferCtx::escaping_results`, `InferError::HandsOutAWriter`), since the

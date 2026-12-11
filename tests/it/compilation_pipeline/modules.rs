@@ -821,7 +821,7 @@ fn public_place_declarations_are_refused(#[case] declaration: &str) {
 #[case::a_transactional_variable(indoc! {"
     stock: Cell(Int) := 0
     pub n = 1
-"}, "its top level causes `WriteTxn(stock)`", "stock: Cell(Int) := 0")]
+"}, "its top level causes `WriteCell(stock)`", "stock: Cell(Int) := 0")]
 #[case::a_route(indoc! {"
     run std::http::serve(port=\"8080\", method=\"GET\", path=\"/x\") as server
     pub n = 1

@@ -30,7 +30,7 @@ const INVENTORY: &str = indoc! {"
         inv::hidden := 1
 "}, "`hidden` is private to module `inventory`")]
 #[case::a_private_variable_in_a_clause(indoc! {"
-    def f() causes WriteTxn(inv::hidden):
+    def f() causes WriteCell(inv::hidden):
         0
     f()
 "}, "`hidden` is private to module `inventory`")]

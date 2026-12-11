@@ -2618,7 +2618,7 @@ fn with_written_clauses(
         return Err(LoweringError::unsupported(
             item.span,
             "a function type's `requires` clause names only `Transaction`, `ObserveWorld`, \
-             `ReadTxn(x)`, `Read(x)`, the tops `Context`, `ReadTxn(*)` and `Read(*)`, \
+             `ReadCell(x)`, `Read(x)`, the tops `Context`, `ReadCell(*)` and `Read(*)`, \
              clause variables bounded by `Context` and `_`: \
              a function value's trait requirements are resolved where it is made, and a \
              polymorphic type `forall (…)` states its own",
@@ -3592,7 +3592,8 @@ pub(super) fn lower_trait_type(
             format!(
                 "`{name}` is not a trait; a requirement names a trait the module declares \
                  or one of Addable, Subtractable, Multipliable, Divisible, Exponentiable, \
-                 Negatable, Equatable, Orderable"
+                 Negatable, Equatable, Orderable, or a context requirement: `Transaction`, \
+                 `ObserveWorld`, `ReadCell(x)` or `Read(x)`"
             ),
         ));
     };

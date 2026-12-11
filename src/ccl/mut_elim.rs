@@ -261,7 +261,7 @@ fn writes_a_root_cell(e: &Expr) -> bool {
         .set()
         .causes
         .iter()
-        .any(|c| matches!(c, Effect::WriteTxn(_)))
+        .any(|c| matches!(c, Effect::WriteCell(_)))
 }
 
 /// Whether evaluating `e` causes an effect `target` picks out on a variable `e` does not bind
