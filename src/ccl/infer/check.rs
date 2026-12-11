@@ -649,7 +649,7 @@ impl Typing for CheckCtx {
             inner: &scope,
             facts: &facts,
         };
-        crate::ccl::infer::solver::smt::refuted(&mut self.solver, &scope).unwrap_or(false)
+        crate::ccl::infer::solver::smt::refuted(&mut self.solver, &scope).proven()
     }
 
     fn instantiate_generalized(&mut self, ty: &Type, incoming: &Type) -> Type {

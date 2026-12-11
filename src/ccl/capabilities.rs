@@ -738,7 +738,7 @@ fn refinements_exclude(
     a: &crate::ccl::Type,
     b: &crate::ccl::Type,
 ) -> bool {
-    use crate::ccl::infer::solver::smt::{NoScope, SmtError, smt_sub};
+    use crate::ccl::infer::solver::smt::{NoScope, smt_sub};
     use crate::ccl::{BaseType, Expr, Lit, Type, TypedExprNode, ty::Refinement};
     if a.refinements().is_empty() && b.refinements().is_empty() {
         return false;
@@ -753,12 +753,10 @@ fn refinements_exclude(
     let never = Refinement::born(Rc::new(
         Expr::throwaway(TypedExprNode::Lit(Lit::Bool(false))).with_ty(Type::Base(BaseType::Bool)),
     ));
-    match vars.solving(|solver| smt_sub(solver, base, &both, &[never], &NoScope)) {
-        Ok(entailed) => entailed,
-        // A predicate the encoder cannot read leaves the two undecided, so they overlap.
-        Err(SmtError::Encoding { .. }) => false,
-        Err(error) => panic!("{error}"),
-    }
+    // A predicate the encoder cannot read, or a query the solver leaves undecided, leaves
+    // the two overlapping.
+    vars.solving(|solver| smt_sub(solver, base, &both, &[never], &NoScope))
+        .proven()
 }
 
 impl PartialEq for Raised {

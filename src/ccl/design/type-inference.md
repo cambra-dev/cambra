@@ -2159,8 +2159,11 @@ the producer's predicates entail the consumer's. For example,
 The query asks whether `Γ ∧ ⋀S₁ ∧ ¬⋀S₂` is unsatisfiable. `Γ` contains supported assumptions
 from the caller's scope. The predicates have already been transported by
 `Subst::force_refinement`; both sides refer to the same subject and ambient free names.
-An unsatisfiable result proves entailment; a satisfying model refutes it under the encoded
-assumptions. `unknown` and a script the solver rejects return `SmtError`, not `false`.
+Each query answers an `Entailment`, and `smt.rs` alone reads the solver's outcome. An
+unsatisfiable result is `Proven`; a satisfying model is `Refuted` under the encoded assumptions. A
+query outside the encoded fragment is `Unreadable`, and an `unknown` is `NotProven`, with the
+solver's reason: its resource limit, or another reason Z3 names. A script the solver rejects is a
+misencoding in this compiler, and the query panics.
 
 Z3, built from source by the `z3-sys` crate and linked into the compiler, decides each query in
 process as one self-contained SMT-LIB script. Each typing run's solver holds one Z3 context, created
@@ -2183,14 +2186,20 @@ holds and the same type at `3` does not. When the entailment holds the edge hold
 are leaves, and `0..𝑚 <: 0..𝑛` for `𝑚 ≤ 𝑛` and `0..𝑛 <: UInt` are structural rules of
 `constrain_go`.
 
-An unsupported predicate produces `SmtError::Encoding`. The subtype deficit rule treats that
+An unsupported predicate makes the query `Unreadable`. The subtype deficit rule treats that
 outcome as a mismatch: failure to encode is not evidence of entailment. A guarded bound's guard is
 the exception (`smt_sub_guarded`): an unsupported guard predicate is left out of the antecedent, as
 an unsupported scope assumption is, since leaving it out only weakens the antecedent. Under the
 guard `__elem in kvs`, `{Int | __elem == 1} <: {Int | __elem > 0}` holds by its own predicate, and
-the membership has no encoding. Other SMT errors reach
-`map_constrain_err`, which currently panics. `TODO(smt-undecided)` records a proposed change to
-some of that policy; it is not implemented error recovery.
+the membership has no encoding. A `NotProven` query is `ConstrainError::NotProven`, which
+`map_constrain_err` reports as `InferError::NotProven`: the edge is neither proven nor refuted, so
+the program is refused, and the message names the solver's reason. Z3 is deterministic and
+`:rlimit` counts its own work rather than time, so the refusal is the same on every machine.
+
+Two other callers ask entailment queries after inference: the capability check's
+`refinements_exclude` and the inliner's `refinement_discharged_by`. Both read `Unreadable` and
+`NotProven` as not entailed. In the inliner, a demand left undischarged that way trips its assert
+as a plain mismatch, without the solver's reason.
 
 ##### A product is reached through its fields
 
@@ -3707,7 +3716,7 @@ invariant-domain path:
 
 1. Draw the reversed domain edge and the forward one, whatever the two domains are: invariance is
    two inequalities, and a variable on either side receives both bounds.
-2. Preserve `SmtError` as an undecided comparison. Where both domains are inference variables,
+2. Preserve `NotProven` as an undecided comparison. Where both domains are inference variables,
    report a failure as `DomainJoinConflict` over the two domains that disagreed: neither side is
    a stated demand, so the two reached one variable as contributions. Wrap any other domain
    failure in `DataDomainMismatch`, retaining its cause.

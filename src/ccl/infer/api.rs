@@ -383,6 +383,19 @@ pub enum InferError {
         /// supplies `type of` followed by the expression written in CCL.
         ctx: String,
     },
+    /// A refinement edge `found <: expected` the SMT solver decided neither way: it answered
+    /// `unknown`. The edge is not proven, so the program is refused, as a refuted one is, and
+    /// the message names the solver's reason.
+    NotProven {
+        /// The type that flowed in, refinements included.
+        found: Box<Type>,
+        /// The type demanded at the position.
+        expected: Box<Type>,
+        /// Why the solver answered `unknown`.
+        why: crate::ccl::infer::solver::smt::Undecided,
+        /// The failing value's role, printed in the message.
+        ctx: String,
+    },
     /// A product type lacked a field a structural edge required — the violation of
     /// width subtyping, whose rule is that the required shape's keys all appear in the
     /// one that flows into it.
@@ -1055,6 +1068,12 @@ impl InferError {
                 if let Some(expected) = expected {
                     each(expected);
                 }
+            }
+            InferError::NotProven {
+                found, expected, ..
+            } => {
+                each(found);
+                each(expected);
             }
             InferError::MissingField { found, .. } => each(found),
             InferError::ExpectedFunction { found, .. } => each(found),
@@ -1812,6 +1831,34 @@ impl std::fmt::Debug for InferError {
                  `Mut` parameter, feed its values out through a public feed, or bind its value at \
                  the position you want to a public member"
             ),
+            InferError::NotProven {
+                ctx,
+                found,
+                expected,
+                why,
+            } => {
+                use crate::ccl::infer::solver::smt::{RLIMIT, Undecided};
+                write!(
+                    f,
+                    "Could not prove the type of {ctx}: expected {}, found {}; ",
+                    w.ty(expected),
+                    w.ty(found),
+                )?;
+                match why {
+                    Undecided::ResourceLimit => write!(
+                        f,
+                        "the SMT solver did not decide this within its resource limit of \
+                         {RLIMIT} units"
+                    )?,
+                    Undecided::Incomplete(reason) => {
+                        write!(f, "the SMT solver could not decide this ({reason})")?
+                    }
+                }
+                write!(
+                    f,
+                    "\n  hint: simplify the refinement predicates on either side"
+                )
+            }
             InferError::TypeMismatch {
                 ctx,
                 found,

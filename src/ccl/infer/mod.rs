@@ -82,7 +82,6 @@ use crate::ccl::{BaseType, BinOpKind, CompareKind, Lit, Refinement, Type, TypedE
 use context::InferCtx;
 use emit::emit_node;
 use solve::{coalesce_pass, push_barrier_failures, resolve_var_type};
-use solver::smt::SmtError;
 
 // `Name` is no longer debug-only: `lit_singleton` builds its predicate over the
 // refinement binder in every build.
@@ -607,22 +606,11 @@ pub(super) fn map_constrain_err(
                 .join(" | "),
             origin: ctx_label.to_string(),
         },
-        // TODO(smt-undecided): every arm below aborts the compiler, which is a
-        // prototype tripwire rather than the policy. The policy this wants is the
-        // one `constrain`'s deficit rule already applies to a predicate the
-        // encoder cannot read — an undecided query is a structural mismatch —
-        // extended to `unknown`, which the solver answers for reasons outside this
-        // encoder's control, and to `SolverError`, which the variant's own doc
-        // calls a misencoding on this side.
-        ConstrainError::SmtError { lhs, rhs, error } => match error.as_ref() {
-            // `constrain` decides an unreadable predicate as a mismatch, so the
-            // variant reaches no caller.
-            SmtError::Encoding { .. } => {
-                unreachable!("an Encoding failure is decided at the deficit rule: {error}")
-            }
-            SmtError::SolverReportedUnknown | SmtError::SolverError { .. } => {
-                panic!("could not compare {lhs} <: {rhs}: {error}")
-            }
+        ConstrainError::NotProven { lhs, rhs, why } => InferError::NotProven {
+            found: Box::new(coalesce_for_error(solver, &lhs)),
+            expected: Box::new(coalesce_for_error(solver, &rhs)),
+            why: *why,
+            ctx: ctx_label.to_string(),
         },
     }
 }
@@ -2174,6 +2162,73 @@ mod tests {
         assert!(
             matches!(&error, InferError::TypeMismatch { ctx, .. } if ctx.starts_with("collection domain")),
             "{error:?}"
+        );
+    }
+
+    /// A refinement edge past the solver's resource limit reaches the diagnostic as not
+    /// proven, naming the limit. Nine pigeons in eight holes, as fields of one record, takes
+    /// Z3 far more than the limit to refute.
+    #[test]
+    fn an_edge_past_the_resource_limit_is_refused_as_not_proven() {
+        use crate::ccl::ty::Refinement;
+        use crate::ccl::{BinOpKind, CompareKind, Lit, LogicKind, Name};
+        use std::rc::Rc;
+        let int = || Type::Base(BaseType::Int);
+        let bool_ = || Type::Base(BaseType::Bool);
+        let fields: Vec<String> = (0..9).map(|i| format!("p{i}")).collect();
+        let field = |key: &str| {
+            TypedExpr::apply(TypedExpr::var(Name::elem()), TypedExpr::proj_field(key))
+                .with_ty(int())
+        };
+        let compare = |l: TypedExpr, op, r: TypedExpr| {
+            TypedExpr::binop(l, BinOpKind::Compare(op), r).with_ty(bool_())
+        };
+        let lit = |n| TypedExpr::lit(Lit::Int(n)).with_ty(int());
+        let mut atoms = Vec::new();
+        for (i, a) in fields.iter().enumerate() {
+            atoms.push(compare(lit(1), CompareKind::LessOrEq, field(a)));
+            atoms.push(compare(field(a), CompareKind::LessOrEq, lit(8)));
+            for b in &fields[i + 1..] {
+                atoms.push(compare(field(a), CompareKind::NotEquals, field(b)));
+            }
+        }
+        let pigeons = atoms
+            .into_iter()
+            .reduce(|l, r| {
+                TypedExpr::binop(l, BinOpKind::BoolLogic(LogicKind::And), r).with_ty(bool_())
+            })
+            .expect("nine pigeons make atoms");
+        let holes = Type::Record(
+            fields
+                .iter()
+                .map(|f| (crate::ccl::Label::new(f.as_str()), int()))
+                .collect(),
+        );
+        let refined = |predicate: TypedExpr| {
+            Type::refined_one(holes.clone(), Refinement::born(Rc::new(predicate)))
+        };
+        let lhs = refined(pigeons);
+        let rhs = refined(TypedExpr::lit(Lit::Bool(false)).with_ty(bool_()));
+
+        let solver = &mut Solver::new();
+        let error = solver::constrain::constrain_subtype_in(
+            solver,
+            &lhs,
+            &rhs,
+            &mut solver::constrain::ConstrainCache::new(),
+            &solver::smt::NoScope,
+        )
+        .expect_err("the solver neither proves nor refutes the edge");
+        let error = map_constrain_err(solver, error, "this argument");
+        let InferError::NotProven { why, ctx, .. } = &error else {
+            panic!("expected a not-proven refusal, got {error:?}");
+        };
+        assert_eq!(*why, solver::smt::Undecided::ResourceLimit);
+        assert_eq!(ctx, "this argument");
+        let message = format!("{error:?}");
+        assert!(
+            message.contains(&solver::smt::RLIMIT.to_string()),
+            "the message names the resource limit: {message}"
         );
     }
 
