@@ -1324,6 +1324,46 @@ fn an_inferred_requirement_does_what_each_use_selects(
     }
 }
 
+/// A trait call whose type no use decides does what every instance and every requirement still
+/// answering it does (`src/ccl/design/type-inference.md`, "Trait calls").
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::every_instance(
+    indoc! {"
+        instance Act(Box):
+            def act(t, n):
+                mark(n)
+        def amb(n: Int) causes only RunTransaction:
+            xs = []
+            sum([summon(Act(_))::act(x, n) for x in xs])
+    "},
+    "this has `AffectWorld`, which the definition's clause"
+)]
+#[case::every_requirement(
+    indoc! {"
+        def amb(T, a: T, n: Int) requires t: Act(T) causes only RunTransaction:
+            xs = []
+            sum([summon(Act(_))::act(x, n) for x in xs])
+    "},
+    "this has `t::Does`, which the definition's clause"
+)]
+fn an_undecided_trait_call_does_what_every_answer_does(#[case] code: &str, #[case] needle: &str) {
+    let head = indoc! {"
+        def mark(n: Int) => Int causes AffectWorld:
+            n
+        type Box = Int
+        type Pure = Int
+        trait Act(T):
+            Does <: Effect
+            def act(t: T, n: Int) => Int causes Does
+        instance Act(Pure):
+            def act(t, n):
+                n
+    "};
+    let errors = super::modules::compile_errors(&program(&format!("{head}\n{code}\n0\n"), &[]));
+    assert!(errors.contains(needle), "{errors}");
+}
+
 /// A program calling an instance whose function causes an associated effect, directly and through a
 /// requirement, compiles and runs.
 #[rstest]

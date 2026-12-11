@@ -38,7 +38,7 @@ use super::typing::{LetScheme, MethodCallsEnd, Typing};
 use super::{coalesce_for_error, map_constrain_err};
 use crate::ccl::Duplicate;
 use crate::ccl::infer::solver::traits::{
-    Assoc, InstanceTable, MethodCall, MethodRow, StdTrait, Trait, TraitObligation,
+    Assoc, InstanceTable, MethodCall, MethodRow, StdTrait, Trait, TraitInstance, TraitObligation,
 };
 use crate::ccl::ty::{KindPin, TraitRequirement};
 
@@ -2071,29 +2071,11 @@ impl InferCtx {
         if self.settle(link) {
             return;
         }
-        {
-            for instance in link.obligation.candidates() {
-                if let Some((_, own)) = instance
-                    .effect_assocs
-                    .iter()
-                    .find(|(id, _)| *id == link.assoc)
-                {
-                    let effect = self.instance_effect(own);
-                    link.target
-                        .flows_from(&mut self.solver, &effect, Filter::default());
-                }
-            }
-            for assumption in link.obligation.assumptions() {
-                if let Some((_, member)) = assumption
-                    .effect_assoc
-                    .iter()
-                    .find(|(id, _)| *id == link.assoc)
-                    && let Some(var) = self.opened_clause_params.get(&member.param.id)
-                {
-                    link.target
-                        .flows_from(&mut self.solver, var, Filter::default());
-                }
-            }
+        for instance in link.obligation.candidates() {
+            self.flow_from_instance(link, &instance);
+        }
+        for assumption in link.obligation.assumptions() {
+            self.flow_from_requirement(link, &assumption);
         }
     }
 
@@ -2122,32 +2104,43 @@ impl InferCtx {
     /// effect type, or the one a requirement in scope gives it. Whether it is settled.
     fn settle(&mut self, link: &EffectLink) -> bool {
         if let Some(instance) = link.obligation.selected_instance() {
-            if let Some((_, own)) = instance
-                .effect_assocs
-                .iter()
-                .find(|(id, _)| *id == link.assoc)
-            {
-                let effect = self.instance_effect(own);
-                link.target
-                    .flows_from(&mut self.solver, &effect, Filter::default());
-            }
+            self.flow_from_instance(link, &instance);
             return true;
         }
         if let [assumption] = link.obligation.assumptions().as_slice()
             && link.obligation.candidates().is_empty()
         {
-            if let Some((_, member)) = assumption
-                .effect_assoc
-                .iter()
-                .find(|(id, _)| *id == link.assoc)
-                && let Some(var) = self.opened_clause_params.get(&member.param.id)
-            {
-                link.target
-                    .flows_from(&mut self.solver, var, Filter::default());
-            }
+            self.flow_from_requirement(link, assumption);
             return true;
         }
         false
+    }
+
+    /// Give `link`'s target `instance`'s associated effect type for the link's member.
+    fn flow_from_instance(&mut self, link: &EffectLink, instance: &TraitInstance) {
+        if let Some((_, own)) = instance
+            .effect_assocs
+            .iter()
+            .find(|(id, _)| *id == link.assoc)
+        {
+            let effect = self.instance_effect(own);
+            link.target
+                .flows_from(&mut self.solver, &effect, Filter::default());
+        }
+    }
+
+    /// Give `link`'s target the opened parameter `requirement` gives the link's member, where the
+    /// requirement is in scope.
+    fn flow_from_requirement(&mut self, link: &EffectLink, requirement: &TraitRequirement) {
+        if let Some((_, member)) = requirement
+            .effect_assoc
+            .iter()
+            .find(|(id, _)| *id == link.assoc)
+            && let Some(var) = self.opened_clause_params.get(&member.param.id)
+        {
+            link.target
+                .flows_from(&mut self.solver, var, Filter::default());
+        }
     }
 
     /// Record on `var` the items `written` lists, and bound it by them where a clause is
