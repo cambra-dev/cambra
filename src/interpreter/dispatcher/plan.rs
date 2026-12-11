@@ -544,7 +544,7 @@ fn run_targets(
             (!leaves.is_empty() || !inherited.is_empty()) && !reads.is_empty()
         })
         .collect();
-    let (mut dispatcher, mut planned, mut start_regions) = plan_edges(
+    let (mut dispatcher, mut planned, start_regions) = plan_edges(
         &members.reads,
         &members.names,
         &members.leaves,
@@ -625,7 +625,12 @@ fn run_targets(
                 // An IterateExtent of the pipeline's own over a domain no source holds pushes its
                 // whole domain with the first poll ([`LivePipeline::poll`]).
                 for (leaf, _) in &members.leaves[pipeline] {
-                    constants.push(leaf.clone());
+                    if !planner
+                        .initial
+                        .contains_key(&(Arc::as_ptr(leaf) as *const () as usize))
+                    {
+                        constants.push(leaf.clone());
+                    }
                 }
                 // A pipeline notified of arrivals takes no package but theirs and its ranges', so
                 // a pipeline it reads whose pushes arrive as its own keys brings rows no arrival
@@ -728,19 +733,11 @@ fn run_targets(
             execution.close_on_reads(&mut dispatcher, PipelineId(pipeline));
         }
     }
-    let inherited = Landing::inherited_arrivals(&dispatcher, &planner.inherited)
+    let initial = Landing::initial_arrivals(&dispatcher, planner.initial.values())
         .into_iter()
         // A finite source starts with its whole input when the dispatcher starts it.
         .filter(|a| !dispatcher.is_source(a.pipeline) || planned[a.pipeline.0].live);
-    for id in 0..members.names.len() {
-        reach(PipelineId(id), &mut |breaker, at| {
-            if breaker.poll_at_start() {
-                start_regions.remove(&id);
-                dispatcher.queue_for(PipelineId(id), &breaker.input_tiling(at).universal_guard());
-            }
-        });
-    }
-    for (pipeline, guard) in startup_packages(&dispatcher, &start_regions, inherited) {
+    for (pipeline, guard) in startup_packages(&dispatcher, &start_regions, initial) {
         if !execution.offer_request(pipeline, &guard) {
             dispatcher.queue_for(pipeline, &guard);
         }
@@ -1516,7 +1513,7 @@ fn unnamed_fields(input: &Tiling, named: TileGuard) -> TileGuard {
 /// The regular start region of each reader, before cutting it into morsels.
 type Starts = std::collections::BTreeMap<usize, TileGuard>;
 
-/// Each root reader takes its inherited completion once, followed by its regular start morsels.
+/// Each root reader takes its initial subscriptions' decisions once, followed by its regular start morsels.
 /// Scope bodies supply only regular starts here. Their external arrivals go through their intake.
 fn startup_packages<'a>(
     dispatcher: &'a Dispatcher,
@@ -1886,8 +1883,8 @@ pub(super) struct Members<'p> {
 /// configured for each group; attachment later remaps those groups into the shared dispatcher.
 #[derive(Default)]
 pub(super) struct Planner {
-    /// Outstanding reader statements from a previous version, taken before any worker starts.
-    inherited: Vec<(SharedConsumer, Projection)>,
+    /// Finite input deliveries and retained reader statements to replay after placement.
+    initial: std::collections::BTreeMap<usize, (SharedConsumer, Projection)>,
     /// Per discovered pipeline, its dependencies before scoped graph projection.
     reads: Vec<Vec<usize>>,
     located: Vec<Located>,
@@ -1932,6 +1929,8 @@ impl Drop for Planner {
 /// What a chain holds beneath a producer, up to the nearest breakers.
 #[derive(Default)]
 struct Beneath {
+    /// Finite inputs with no intervening pipeline or live operand.
+    ready: Vec<SharedConsumer>,
     /// The pipelines of the nearest breakers, each once, and whether that breaker is the producer
     /// itself rather than beneath it.
     pipelines: Vec<(usize, bool)>,
@@ -1951,6 +1950,7 @@ pub(super) type RangeLeaf = (SharedConsumer, Vec<Projection>);
 /// A live iteration range: its consumer and the full extent whose complete region is announced.
 #[derive(Clone)]
 pub(super) struct LiveLeaf {
+    progress: Option<Arc<dyn Fn() -> Predicate + Send + Sync>>,
     pub(super) consumer: SharedConsumer,
     pub(super) extent: Extent,
 }
@@ -1998,20 +1998,29 @@ impl Planner {
         self.refused.get_or_insert(Refused(why));
     }
 
+    /// A finite source takes its input through `start_source`. A dependent breaker with an
+    /// independent finite input receives that subscription's initial delivery after placement.
+    fn remember_ready(&mut self, below: &mut Beneath) {
+        if below.pipelines.is_empty() {
+            return;
+        }
+        for reader in below.ready.drain(..) {
+            self.initial.insert(
+                Arc::as_ptr(&reader) as *const () as usize,
+                (reader, Projection::Everything),
+            );
+        }
+    }
+
     fn remember_inherited(
         &mut self,
         producer: &dyn crate::interpreter::tile_operators::TileProducer,
     ) {
         if let Some((reader, region)) = producer.inherited_completion() {
-            if let Some((_, known)) = self
-                .inherited
-                .iter_mut()
-                .find(|(seen, _)| Arc::ptr_eq(seen, &reader))
-            {
-                *known = known.union(&region);
-            } else {
-                self.inherited.push((reader, region));
-            }
+            self.initial
+                .entry(Arc::as_ptr(&reader) as *const () as usize)
+                .and_modify(|(_, known)| *known = known.union(&region))
+                .or_insert((reader, region));
         }
     }
 
@@ -2064,6 +2073,7 @@ impl Planner {
         producer.visit_chain_inputs(&mut |role, input| {
             inputs += 1;
             let under = self.pipelines_under(input, role, producer.shared_breaker());
+            below.ready.extend(under.ready);
             below.read_once(under.pipelines);
             below.leaves.extend(under.leaves);
             below.unprobed.extend(under.unprobed);
@@ -2094,13 +2104,26 @@ impl Planner {
             return Beneath::default();
         }
         let (leaf, live) = match (leaf, extent) {
-            (Some(consumer), Some(extent)) if !sources.is_empty() => {
-                (None, Some(LiveLeaf { consumer, extent }))
-            }
+            (Some(consumer), Some(extent)) if !sources.is_empty() => (
+                None,
+                Some(LiveLeaf {
+                    consumer,
+                    extent,
+                    progress: producer.source_progress(),
+                }),
+            ),
             (leaf, _) => (leaf, None),
         };
         below.live.extend(live);
+        if let Some(reader) = producer.ready_input() {
+            below.ready.push(reader);
+        }
         let Some(_) = producer.as_breaking() else {
+            // A literal inside a changing expression is an operand. The expression's reads
+            // supply its positions; only an independent finite input supplies its own.
+            if !below.live.is_empty() || !below.pipelines.is_empty() {
+                below.ready.clear();
+            }
             below
                 .leaves
                 .extend(leaf.map(|consumer| (consumer, pushes_of(producer.tiling()))));
@@ -2173,6 +2196,7 @@ impl Planner {
             let mut below = Beneath::default();
             store.visit_chain_inputs(&mut |role, input| {
                 let found = self.pipelines_under(input, role, None);
+                below.ready.extend(found.ready);
                 below.read_once(found.pipelines);
                 below.leaves.extend(found.leaves);
                 below.live.extend(found.live);
@@ -2182,6 +2206,7 @@ impl Planner {
                     self.direct.push((dep, id));
                 }
             }
+            self.remember_ready(&mut below);
             self.reads[id] = below.pipelines.into_iter().map(|(dep, _)| dep).collect();
             self.leaves[id] = below.leaves;
             self.live[id] = below.live;
@@ -2365,8 +2390,9 @@ impl Planner {
         located: Located,
         name: String,
         within: Option<usize>,
-        below: Beneath,
+        mut below: Beneath,
     ) -> usize {
+        self.remember_ready(&mut below);
         let pipeline = self.located.len();
         // A source reads its input whole, so it consumes whatever keys a constant brings. A
         // reader of pushes takes only what the pushes and the ranges' probes name.
@@ -2900,7 +2926,10 @@ impl LivePipeline {
         let mut positions = Predicate::False;
         let mut fresh_sources: Vec<LiveSource> = Vec::new();
         for (index, (holder, leaf, notified)) in self.leaves.iter_mut().enumerate() {
-            let yielded = leaf.extent.complete_region();
+            let yielded = leaf
+                .progress
+                .as_ref()
+                .map_or_else(|| leaf.extent.complete_region(), |capture| capture());
             debug_assert!(
                 notified.minus(&yielded).is_false(),
                 "a source's yield only grows: it yields {yielded:?}, short of {notified:?}"

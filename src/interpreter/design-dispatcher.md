@@ -627,8 +627,9 @@ therefore needs no copy of the regions the store has already released.
 
 A live run replays retained output before starting workers and polling sources.
 The run offers one initial readiness check for each scope group after starting its
-sources. An induction driver or store receives a single startup package to read inputs that
-are already available, including a constant seed.
+sources. A dependent pipeline receives a delivery for each independent finite input already
+available at placement. A constant seed can therefore open an induction store before the
+source yields its first position. A live seed delivers its value when it becomes available.
 
 The plan records which groups depend on each pipeline, including transitive reads, follows,
 nested bodies and writers sharing a store. Completing a package or finish, or a live source

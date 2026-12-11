@@ -1,6 +1,7 @@
 //! Uncurry the dimensions of an identity collection into one named record key.
 
 use super::*;
+use crate::interpreter::subscribe_context::RecordDimension;
 use crate::interpreter::tiling::RecordPredicate;
 use smol_str::SmolStr;
 
@@ -51,16 +52,18 @@ impl Uncurry {
             let dimensions = live.cloned().zip(consumers).collect();
             let empty_factor = parts.values().any(statically_empty);
             let field = Arc::new(RecordDelivery {
-                range: cx.record_dimensions.is_none().then_some(extent),
+                extent,
                 dimensions,
-                decided: RwLock::new(Predicate::False),
+                progress: RwLock::new(RecordProgress {
+                    axes: None,
+                    decided: Predicate::False,
+                }),
                 empty_factor,
-                consumer,
             });
             if let Some(parent) = &mut cx.record_dimensions {
                 parent.push(field.clone());
             }
-            base = base.leaf(field.clone());
+            base = base.leaf(shared_consumer(consumer));
             (input, Some(field))
         } else {
             let names: Vec<_> = fields.iter().map(|axis| axis[0].clone()).collect();
@@ -163,49 +166,109 @@ fn axis_predicate(parts: &HashMap<SmolStr, Predicate>, axis: &[SmolStr]) -> Pred
     Predicate::normalized_record(axis.iter().map(|n| (n.clone(), get(n))).collect())
 }
 
-/// Capture the dimensions before announcing the record region. A planning probe only routes it.
+/// Capture each dimension before its record subscriber receives the newly decided region.
 struct RecordDelivery {
-    /// The dispatcher sends the outer range a morsel. Its fields receive their whole decision.
-    range: Option<Extent>,
-    dimensions: Vec<(Vec<SmolStr>, SharedConsumer)>,
-    // shared-state-ok: this range consumer publishes its delivery to its own record reader.
-    decided: RwLock<Predicate>,
+    extent: Extent,
+    dimensions: Vec<(Vec<SmolStr>, Arc<dyn RecordDimension>)>,
+    // shared-state-ok: this range publishes the decision captured for its own record reader.
+    progress: RwLock<RecordProgress>,
     empty_factor: bool,
-    consumer: Box<dyn Consumer>,
 }
 
-impl Consumer for RecordDelivery {
-    fn notify(
-        &self,
-        region: &Projection,
-        landing: &mut crate::interpreter::dispatcher::Landing<'_>,
-    ) {
-        if landing.is_delivery() {
-            let mut held = self.decided.write().unwrap_or_else(PoisonError::into_inner);
-            let decided = match &self.range {
-                Some(extent) => extent.complete_region(),
-                None => match region {
-                    Projection::Everything => Predicate::True,
-                    Projection::Nothing => Predicate::False,
-                    Projection::Keys { keys, .. } => keys.clone(),
-                    _ => unreachable!("a record dimension receives its decided keys"),
-                },
-            };
-            for (axis, field) in &self.dimensions {
-                let part = match &decided {
-                    Predicate::Record(RecordPredicate::Factorized(fields)) => {
-                        axis_predicate(fields, axis)
-                    }
-                    Predicate::True | Predicate::False => decided.clone(),
-                    _ => unreachable!("a record range decides a region per dimension"),
-                };
-                // This is a private source registration. Every delivery captures its current
-                // keys, including a later record morsel within the same dispatcher landing.
-                field.as_ref().notify(&Projection::admitting(part), landing);
-            }
-            *held = decided;
+struct RecordProgress {
+    /// Each axis's last yield, including the yields of the partners of an empty axis.
+    axes: Option<Predicate>,
+    decided: Predicate,
+}
+
+impl RecordDimension for RecordDelivery {
+    fn capture(&self, decided: Predicate) -> Predicate {
+        self.capture_fields(decided).1
+    }
+}
+
+impl RecordDelivery {
+    /// An absent axis key decides its entire slice, including partners whose sources are still
+    /// open. Return the record's cumulative decision and the newly absent slices its enclosing
+    /// product can lift over its other dimensions.
+    fn capture_fields(&self, decided: Predicate) -> (Predicate, Predicate) {
+        let mut progress = self
+            .progress
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.empty_factor {
+            progress.decided = Predicate::True;
+            return (Predicate::True, Predicate::True);
         }
-        self.consumer.notify(region, landing);
+        if progress.axes.as_ref() == Some(&decided) {
+            return (progress.decided.clone(), Predicate::False);
+        }
+        let fields = self.extent.record_fields().expect("record range");
+        let mut absent = Predicate::False;
+        for (axis, field) in &self.dimensions {
+            let part = match &decided {
+                Predicate::Record(RecordPredicate::Factorized(fields)) => {
+                    // A suffix needs each field's yield even while its rectangular product is empty.
+                    if let [name] = axis.as_slice() {
+                        fields[name].clone()
+                    } else {
+                        Predicate::record(
+                            axis.iter()
+                                .map(|name| (name.clone(), fields[name].clone()))
+                                .collect(),
+                        )
+                    }
+                }
+                Predicate::True | Predicate::False => decided.clone(),
+                _ => unreachable!("a record range decides a region per dimension"),
+            };
+            let missing = field.capture(part);
+            if !missing.is_false() {
+                let slice = axis_slice(&missing, axis, fields);
+                absent = absent.union(&slice);
+            }
+        }
+        progress.decided = progress.decided.union(&decided).union(&absent);
+        progress.axes = Some(decided);
+        (progress.decided.clone(), absent)
+    }
+}
+
+/// A single field keeps its key intact, including a record-valued key. A suffix axis carries
+/// several fields of the result, so each product in its region extends over the other fields.
+fn axis_slice(keys: &Predicate, axis: &[SmolStr], fields: &HashMap<SmolStr, Extent>) -> Predicate {
+    if let [field] = axis {
+        return Predicate::normalized_record(
+            fields
+                .keys()
+                .map(|name| {
+                    (
+                        name.clone(),
+                        if name == field {
+                            keys.clone()
+                        } else {
+                            Predicate::True
+                        },
+                    )
+                })
+                .collect(),
+        );
+    }
+    if let Some(arms) = keys.alternatives() {
+        return arms
+            .iter()
+            .map(|arm| axis_slice(arm, axis, fields))
+            .collect();
+    }
+    match keys {
+        Predicate::True | Predicate::False => keys.clone(),
+        Predicate::Record(RecordPredicate::Factorized(parts)) => Predicate::normalized_record(
+            fields
+                .keys()
+                .map(|n| (n.clone(), parts.get(n).cloned().unwrap_or(Predicate::True)))
+                .collect(),
+        ),
+        _ => unreachable!("a suffix axis consists of record keys"),
     }
 }
 
@@ -275,6 +338,13 @@ impl RecordKeysProducer {
 }
 
 impl TileProducer for RecordKeysProducer {
+    fn source_progress(&self) -> Option<Arc<dyn Fn() -> Predicate + Send + Sync>> {
+        let field = self.delivered.clone()?;
+        Some(Arc::new(move || {
+            field.capture_fields(field.extent.complete_region()).0
+        }))
+    }
+
     impl_producer_base!();
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
@@ -315,7 +385,7 @@ impl TileProducer for RecordKeysProducer {
         let delivery = self
             .delivered
             .as_ref()
-            .map(|p| p.decided.read().unwrap_or_else(PoisonError::into_inner));
+            .map(|p| p.progress.read().unwrap_or_else(PoisonError::into_inner));
         let keys = if self.delivered.as_ref().is_some_and(|s| s.empty_factor) {
             Tile::from_values(
                 Vec::new(),
@@ -327,12 +397,15 @@ impl TileProducer for RecordKeysProducer {
         let mut out = Tile::data_function(
             keys.clone(),
             Box::new(keys),
-            delivery.as_deref().cloned().unwrap_or_else(|| {
-                self.tiling()
-                    .domain_extent()
-                    .expect("record keys")
-                    .complete_region()
-            }),
+            delivery
+                .as_deref()
+                .map(|p| p.decided.clone())
+                .unwrap_or_else(|| {
+                    self.tiling()
+                        .domain_extent()
+                        .expect("record keys")
+                        .complete_region()
+                }),
             BitSet::new(),
         );
         out.restrict_to(&asked, self.tiling());

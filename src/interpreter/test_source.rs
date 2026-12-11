@@ -1,7 +1,10 @@
 #[cfg(test)]
 use crate::interpreter::ColumnValue;
+use crate::interpreter::Position;
 use crate::interpreter::Tile;
-use std::collections::HashMap;
+use intervalsets::Bounding;
+use std::collections::BTreeMap;
+use std::ops::Bound;
 #[cfg(test)]
 use std::sync::PoisonError;
 
@@ -23,7 +26,7 @@ pub struct TestDataSource {
     output_extent: Extent,
     yield_predicate: Predicate,
     has_data: bool,
-    data: HashMap<Value, Value>,
+    data: BTreeMap<Position, Value>,
     releases: ProducerReleases,
 }
 
@@ -39,7 +42,7 @@ impl TestDataSource {
                 output_extent,
                 yield_predicate: Predicate::False,
                 has_data: false,
-                data: HashMap::new(),
+                data: BTreeMap::new(),
                 releases: ProducerReleases::default(),
             },
             output_type,
@@ -65,7 +68,7 @@ impl TestDataSource {
 
     pub fn add_data(&mut self, data: &[(Value, Value)]) {
         for (k, v) in data.iter() {
-            self.data.insert(k.clone(), v.clone());
+            self.data.insert(Position::new(k.clone()), v.clone());
         }
         // Mark that new data is available so check_for_new_data() returns true.
         self.has_data = true;
@@ -89,19 +92,38 @@ impl DataSourceDomainExtentImpl for TestDataSource {
     }
 
     fn get_elements(&self, producer: &str) -> Tile {
-        let filter = self
+        self.get_elements_in(producer, &Predicate::True)
+    }
+
+    fn get_elements_in(&self, producer: &str, region: &Predicate) -> Tile {
+        let obsolete = self
             .releases
             .of(producer)
-            .unwrap_or_else(|| panic!("Unknown producer: {}", producer));
-        trace!("Iterating test source elements with filter {filter:?}");
-        Tile::from_values(
-            self.data
-                .keys()
-                .filter(|k| !key_matches_predicate(k, &filter))
-                .cloned()
-                .collect(),
-            &self.element_extent(),
-        )
+            .unwrap_or_else(|| panic!("Unknown producer: {producer}"));
+        let keys = match region.minus(&obsolete) {
+            Predicate::False => Vec::new(),
+            Predicate::True => self.data.keys().map(|p| p.value().clone()).collect(),
+            Predicate::Intervals(set) => {
+                let mut keys = Vec::new();
+                for interval in set.intervals() {
+                    let bound = |v: Option<&intervalsets::Bound<Value>>| match v {
+                        None => Bound::Unbounded,
+                        Some(v) if v.is_closed() => {
+                            Bound::Included(Position::new(v.value().clone()))
+                        }
+                        Some(v) => Bound::Excluded(Position::new(v.value().clone())),
+                    };
+                    keys.extend(
+                        self.data
+                            .range((bound(interval.left()), bound(interval.right())))
+                            .map(|(p, _)| p.value().clone()),
+                    );
+                }
+                keys
+            }
+            other => panic!("a test source has UInt keys, got {other:?}"),
+        };
+        Tile::from_values(keys, &self.element_extent())
     }
 
     fn element_extent(&self) -> Extent {
@@ -111,7 +133,7 @@ impl DataSourceDomainExtentImpl for TestDataSource {
     fn morsels(&self, region: &Predicate, rows: usize) -> Vec<Predicate> {
         crate::interpreter::tile_operators::cut_region_at_keys(
             region,
-            self.data.keys().cloned(),
+            self.data.keys().map(|key| key.value().clone()),
             rows,
             &self.element_extent(),
         )
@@ -122,7 +144,7 @@ impl DataSourceDomainExtentImpl for TestDataSource {
             keys.drain_to_value_iter()
                 .map(|key| {
                     self.data
-                        .get(&key)
+                        .get(&Position::new(key.clone()))
                         .unwrap_or_else(|| panic!("Key {key:?} not found in TestDataSource"))
                 })
                 .cloned()
@@ -137,7 +159,7 @@ impl DataSourceDomainExtentImpl for TestDataSource {
         }
         let mut columns: Vec<Vec<Value>> = vec![Vec::new(); paths.len()];
         for key in keys.drain_to_value_iter() {
-            let Some(value) = self.data.get(&key) else {
+            let Some(value) = self.data.get(&Position::new(key.clone())) else {
                 panic!("key {key:?} not found in TestDataSource")
             };
             for (column, path) in columns.iter_mut().zip(paths) {
@@ -186,7 +208,8 @@ impl DataSourceDomainExtentImpl for TestDataSource {
         self.releases.record(producer, &obsolete);
         let agreed = self.releases.agreed();
         trace!("TestDataSource::release: intersected to {agreed:?}");
-        self.data.retain(|k, _| !key_matches_predicate(k, &agreed));
+        self.data
+            .retain(|k, _| !key_matches_predicate(k.value(), &agreed));
     }
 
     fn carry_release_to_new_producers(&mut self, predecessor: &std::collections::HashSet<String>) {
@@ -220,6 +243,7 @@ mod tests {
     use super::*;
     use crate::ccl::Type;
     use crate::interpreter::{BaseType, tiling::Predicate};
+    use std::collections::HashMap;
     use test_log::test;
 
     /// `get_fields` is what projecting `get`'s records gives: the whole value for no fields, one
@@ -421,13 +445,14 @@ mod tests {
             Type::Base(BaseType::Int),
             Extent::Base(BaseType::Int),
         );
-        source.write().unwrap_or_else(PoisonError::into_inner).data = vec![
-            (Value::UInt(0), Value::Int(100)),
-            (Value::UInt(1), Value::Int(200)),
-            (Value::UInt(2), Value::Int(300)),
-        ]
-        .into_iter()
-        .collect();
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add_data(&[
+                (Value::UInt(0), Value::Int(100)),
+                (Value::UInt(1), Value::Int(200)),
+                (Value::UInt(2), Value::Int(300)),
+            ]);
 
         // First release from producer A: value 0 is obsolete
         source
@@ -451,7 +476,7 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .data
                 .iter()
-                .all(|(k, _)| k != &Value::UInt(0)),
+                .all(|(k, _)| k.value() != &Value::UInt(0)),
             "Value 0 should be removed"
         );
 
@@ -477,7 +502,7 @@ mod tests {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .data
-                .contains_key(&Value::UInt(2)),
+                .contains_key(&Position::new(Value::UInt(2))),
             "Value 2 should remain"
         );
         assert!(
@@ -485,7 +510,7 @@ mod tests {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .data
-                .contains_key(&Value::UInt(0)),
+                .contains_key(&Position::new(Value::UInt(0))),
             "Value 0 should still be removed"
         );
         assert!(
@@ -493,7 +518,7 @@ mod tests {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .data
-                .contains_key(&Value::UInt(1)),
+                .contains_key(&Position::new(Value::UInt(1))),
             "Value 1 should be removed"
         );
     }
@@ -510,14 +535,15 @@ mod tests {
             Type::Base(BaseType::Int),
             Extent::Base(BaseType::Int),
         );
-        source.write().unwrap_or_else(PoisonError::into_inner).data = vec![
-            (Value::UInt(0), Value::Int(100)),
-            (Value::UInt(1), Value::Int(200)),
-            (Value::UInt(2), Value::Int(300)),
-            (Value::UInt(3), Value::Int(400)),
-        ]
-        .into_iter()
-        .collect();
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add_data(&[
+                (Value::UInt(0), Value::Int(100)),
+                (Value::UInt(1), Value::Int(200)),
+                (Value::UInt(2), Value::Int(300)),
+                (Value::UInt(3), Value::Int(400)),
+            ]);
 
         // Release from producer A
         source
@@ -583,13 +609,14 @@ mod tests {
             Type::Base(BaseType::Int),
             Extent::Base(BaseType::Int),
         );
-        source.write().unwrap_or_else(PoisonError::into_inner).data = vec![
-            (Value::UInt(0), Value::Int(100)),
-            (Value::UInt(1), Value::Int(200)),
-            (Value::UInt(2), Value::Int(300)),
-        ]
-        .into_iter()
-        .collect();
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add_data(&[
+                (Value::UInt(0), Value::Int(100)),
+                (Value::UInt(1), Value::Int(200)),
+                (Value::UInt(2), Value::Int(300)),
+            ]);
 
         // First release from producer A
         source

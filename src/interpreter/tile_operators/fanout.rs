@@ -2628,7 +2628,7 @@ mod tests {
         place.set(Some(pipeline));
         let announce = |plan: &Dispatcher| {
             let pending: Vec<_> = reader.inherited_completion().into_iter().collect();
-            Landing::inherited_arrivals(plan, &pending)
+            Landing::initial_arrivals(plan, &pending)
         };
         {
             let plan = Dispatcher::new(vec![vec![]], 1);

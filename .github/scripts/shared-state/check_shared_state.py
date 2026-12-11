@@ -194,7 +194,7 @@ EXPECTED_EXCEPTIONS = [
     ("src/interpreter/tile_operators/sink_breaker.rs", "shared cell of `HashMap<EntryKey, DeliveredIdentity>`"),
     # A range retains only its own state. The record's scheduling consumer publishes its
     # delivered predicate, and each live dimension captures its source keys for its own producer.
-    ("src/interpreter/tile_operators/combinators/record_keys.rs", "cell of `Predicate`"),
+    ("src/interpreter/tile_operators/combinators/record_keys.rs", "cell of `RecordProgress`"),
     ("src/interpreter/tile_operators/iterate.rs", "cell of `DeliveredKeys`"),
     # The direct iterator subtracts released indices from its own extent.
     ("src/interpreter/tile_operators/iterate.rs", "cell of `Extent`"),

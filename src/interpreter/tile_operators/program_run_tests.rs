@@ -3355,7 +3355,10 @@ fn a_live_product_as_a_loop_source(#[case] pairs: &str, #[values(1, usize::MAX)]
 }
 
 #[rstest_log::rstest]
-fn a_loop_over_two_open_product_dimensions(#[values(1, usize::MAX)] rows: usize) {
+fn a_loop_over_two_open_product_dimensions(
+    #[values(1, usize::MAX)] rows: usize,
+    #[values(0, 1)] first: u64,
+) {
     use crate::interpreter::{BaseType, Extent, Predicate};
     let mut ctx = GlobalContext::default();
     let a = TestDataSource::new(
@@ -3383,12 +3386,12 @@ fn a_loop_over_two_open_product_dimensions(#[values(1, usize::MAX)] rows: usize)
     a.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(0), Value::Int(1)),
-            (Value::UInt(1), Value::Int(2)),
+            (Value::UInt(first), Value::Int(1)),
+            (Value::UInt(first + 1), Value::Int(2)),
         ]);
     a.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .set_yield_predicate(Predicate::at_or_below(Value::UInt(1)));
+        .set_yield_predicate(Predicate::at_or_below(Value::UInt(first + 1)));
     b.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[(Value::UInt(10), Value::Int(10))]);
@@ -3439,6 +3442,53 @@ fn a_loop_over_two_open_product_dimensions(#[values(1, usize::MAX)] rows: usize)
     crate::interpreter::dispatcher::run_program_polling(&mut program, rows, &mut next).unwrap();
     assert_eq!(stage, 3);
     assert_eq!(sink.value().unwrap().as_function().len(), 4);
+}
+
+#[test]
+fn an_empty_outer_source_decides_a_live_product_before_its_partner_yields() {
+    use crate::interpreter::{BaseType, Extent, Predicate};
+    let mut ctx = GlobalContext::default();
+    let source = |name| {
+        TestDataSource::new(
+            name,
+            crate::ccl::Type::Base(BaseType::Int),
+            Extent::Base(BaseType::Int),
+        )
+    };
+    let outer = source("source1");
+    let inner = source("source2");
+    ctx.register_source(outer.clone());
+    ctx.register_source(inner.clone());
+    let sink = ctx.register_test_sink("out");
+    let mut program = compile_program(
+        &mut ctx,
+        &LoadedProgram::test(indoc! {"
+        out = test_sink()
+        total := 17
+        for pair in [(x, y) for x in source1() for y in source2()]:
+            total += pair.0 * pair.1
+        out << total
+    "}),
+        Box::new(|| {}),
+    )
+    .unwrap();
+    outer
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    let check = || {
+        let written = sink.written_so_far().unwrap();
+        assert_eq!(written.as_function()[0].output, Value::Int(17));
+    };
+    crate::interpreter::dispatcher::run_program_polling(&mut program, 1, &mut || {
+        check();
+        inner
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_yield_predicate(Predicate::True);
+    })
+    .unwrap();
+    check();
 }
 
 /// The first source position can arrive while the accumulator's seed is still open.

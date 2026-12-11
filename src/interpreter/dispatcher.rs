@@ -2042,7 +2042,7 @@ enum Target<'d> {
     Probe(Vec<Arrival>),
     /// Inherited input has no publishing pipeline in this plan. Collect root work and let
     /// body entries retain external arrivals until their scope opens a round.
-    Startup(&'d Dispatcher, Vec<Arrival>),
+    Startup(&'d Dispatcher, Vec<Arrival>, HashMap<usize, Projection>),
     /// Records each entry the push reaches, for a planner that reads a pusher's routes
     /// ([`Landing::route`]).
     Route { routes: Vec<Route> },
@@ -2066,7 +2066,7 @@ impl Landing<'_> {
                         .as_ref()
                         .is_none_or(|from| from.contains(&self.from))
             }
-            Target::Startup(dispatcher, _) => dispatcher.infos[pipeline.0].ingress.is_none(),
+            Target::Startup(dispatcher, ..) => dispatcher.infos[pipeline.0].ingress.is_none(),
             Target::Probe(_) | Target::Route { .. } => true,
         }
     }
@@ -2094,9 +2094,14 @@ impl Landing<'_> {
         if !self.is_delivery() {
             return Some(region.clone());
         }
-        let Some((_, passed)) = self.joined.iter_mut().find(|(at, _)| *at == join) else {
-            self.joined.push((join, region.clone()));
-            return Some(region.clone());
+        let passed = if let Target::Startup(_, _, joined) = &mut self.target {
+            joined.entry(join).or_insert(Projection::Nothing)
+        } else {
+            let Some((_, passed)) = self.joined.iter_mut().find(|(at, _)| *at == join) else {
+                self.joined.push((join, region.clone()));
+                return Some(region.clone());
+            };
+            passed
         };
         let new = region.minus(passed);
         if new == Projection::Nothing {
@@ -2114,16 +2119,16 @@ impl Landing<'_> {
     /// Deliver pending subscription statements after placement, before workers start.
     /// Root entries return startup work. An entry inside a scope remembers the same
     /// delivery in its intake for the next round or attempt.
-    pub(crate) fn inherited_arrivals(
+    pub(crate) fn initial_arrivals<'a>(
         dispatcher: &Dispatcher,
-        pending: &[(SharedConsumer, Projection)],
+        pending: impl IntoIterator<Item = &'a (SharedConsumer, Projection)>,
     ) -> Vec<Arrival> {
-        if pending.is_empty() {
-            return Vec::new();
-        }
         // All inherited regions are already readable before this delivery. Paths that
         // reconverge can announce their common region once, as in a single fan-out push.
-        let mut landing = Landing::new(Target::Startup(dispatcher, Vec::new()), usize::MAX);
+        let mut landing = Landing::new(
+            Target::Startup(dispatcher, Vec::new(), HashMap::new()),
+            usize::MAX,
+        );
         in_a_run(|| {
             for (reader, region) in pending {
                 crate::interpreter::notifications::notify_shared(reader, region, &mut landing);
@@ -2163,7 +2168,7 @@ impl Landing<'_> {
     /// Arrivals recorded by a probe or during startup.
     pub(crate) fn arrivals(self) -> Vec<Arrival> {
         match self.target {
-            Target::Probe(arrivals) | Target::Startup(_, arrivals) => arrivals,
+            Target::Probe(arrivals) | Target::Startup(_, arrivals, _) => arrivals,
             Target::Queue { .. } | Target::Route { .. } => {
                 panic!("only probe and startup landings record arrivals")
             }
@@ -2195,7 +2200,7 @@ impl Landing<'_> {
                 return;
             }
             Target::Queue { dispatcher, .. } => *dispatcher,
-            Target::Probe(arrivals) | Target::Startup(_, arrivals) => {
+            Target::Probe(arrivals) | Target::Startup(_, arrivals, _) => {
                 arrivals.push(Arrival {
                     pipeline: reader,
                     guard: guard.clone(),
@@ -2240,7 +2245,7 @@ impl Landing<'_> {
             self.from
         );
         match &self.target {
-            Target::Queue { dispatcher, .. } | Target::Startup(dispatcher, _) => {
+            Target::Queue { dispatcher, .. } | Target::Startup(dispatcher, ..) => {
                 dispatcher.ensure(false, || message)
             }
             Target::Probe(_) | Target::Route { .. } => {

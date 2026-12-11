@@ -1895,11 +1895,6 @@ impl InputId {
 ///
 /// [`consume_impl`]: Self::consume_impl
 pub trait Breaker {
-    /// Whether a pipeline takes an initial poll to observe input already available at startup.
-    fn poll_at_start(&self) -> bool {
-        false
-    }
-
     /// Whether packages naming disjoint regions of the input may run this breaker's consume at
     /// once. The dispatcher runs a package beside others only where the input is also keyed by
     /// ordered keys (`src/interpreter/design-dispatcher.md`, "Shared native pipeline execution").
@@ -2220,6 +2215,11 @@ pub trait TileProducer: Send + Sync {
     /// For example, `MapResultProducer` with id 3 → `"MapResult#3"`.
     fn name(&self) -> String {
         producer_name::<Self>(self.producer_id())
+    }
+
+    /// The subscription of a finite input whose value is available before its pipeline runs.
+    fn ready_input(&self) -> Option<SharedConsumer> {
+        None
     }
 
     /// Whole keys this subscription inherits as complete, with the reader to announce them to
@@ -2564,6 +2564,12 @@ pub trait TileProducer: Send + Sync {
     /// Empty for every other producer.
     fn data_sources(&self) -> Vec<Arc<RwLock<dyn DataSourceDomainExtentImpl>>> {
         Vec::new()
+    }
+
+    /// A range whose keys determine its completion captures its sources when polled. Other
+    /// ranges state their completion directly through their extent.
+    fn source_progress(&self) -> Option<Arc<dyn Fn() -> Predicate + Send + Sync>> {
+        None
     }
 
     /// The canonical subscription this forwarding reader exposes to the execution plan.

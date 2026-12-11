@@ -859,10 +859,6 @@ fn finish_store(store: &CommitProducer, state: &mut CommitState) {
 
 /// An induction store consumes the decisions its body publishes, in position order.
 impl Breaker for InductionStoreProducer {
-    fn poll_at_start(&self) -> bool {
-        true
-    }
-
     /// A store steps its positions in order.
     fn consumes_concurrently(&self) -> bool {
         false
@@ -6033,10 +6029,6 @@ impl TileProducer for InductionDriverProducer {
 
 /// A change to the source, seeds, enclosing parameters or store wakes the driver.
 impl Breaker for InductionDriverProducer {
-    fn poll_at_start(&self) -> bool {
-        true
-    }
-
     /// A loop drives its positions in order.
     fn consumes_concurrently(&self) -> bool {
         false

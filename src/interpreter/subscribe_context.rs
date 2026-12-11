@@ -1,6 +1,12 @@
 //! What a `TileOperator::subscribe` records about the producers it builds.
 
-use super::{SourceRegistry, notifications::SharedConsumer, value_probe::ProbeSlot};
+use super::{Predicate, SourceRegistry, value_probe::ProbeSlot};
+use std::sync::Arc;
+
+/// Capture one dimension's delivery and return the keys newly known to be absent in that dimension.
+pub(crate) trait RecordDimension: Send + Sync {
+    fn capture(&self, decided: Predicate) -> Predicate;
+}
 
 /// What a `subscribe` records about the producers it builds: the probe slot each takes, and the
 /// source producers each compilation and fan-out registered. A `GlobalContext` owns one as long
@@ -12,7 +18,7 @@ pub struct SubscribeContext {
     /// ([`begin_source_producers`](Self::begin_source_producers)).
     producer_frames: Vec<Vec<String>>,
     /// The live fields of the record being subscribed, in the order its products subscribe them.
-    pub(crate) record_dimensions: Option<Vec<SharedConsumer>>,
+    pub(crate) record_dimensions: Option<Vec<Arc<dyn RecordDimension>>>,
     /// Source lifetimes and notification registrations.
     sources: SourceRegistry,
 }

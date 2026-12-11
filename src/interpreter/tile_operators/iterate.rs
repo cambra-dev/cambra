@@ -206,7 +206,7 @@ impl TileOperator for IterateExtent {
                     reader: name.clone(),
                     keys: RwLock::new(DeliveredKeys {
                         tile: self.tiling().empty_tile(),
-                        released: Predicate::False,
+                        captured: Predicate::False,
                     }),
                 });
                 producer.delivered = Some(field.clone());
@@ -235,7 +235,7 @@ struct IterateExtentProducer {
 /// The keys a source has delivered to one dimension of a record range.
 struct DeliveredKeys {
     tile: Tile,
-    released: Predicate,
+    captured: Predicate,
 }
 
 /// The field's input boundary takes its keys from the source on delivery.
@@ -246,38 +246,45 @@ struct DimensionDelivery {
     keys: RwLock<DeliveredKeys>,
 }
 
-impl Consumer for DimensionDelivery {
-    fn notify(
-        &self,
-        region: &Projection,
-        landing: &mut crate::interpreter::dispatcher::Landing<'_>,
-    ) {
-        if landing.is_delivery() {
-            let decided = region.guard(self.op.tiling()).whole_keys();
-            let mut keys = self.keys.write().unwrap_or_else(PoisonError::into_inner);
-            keys.capture(&self.op, &self.reader, decided);
-        }
-    }
-}
-
-impl DeliveredKeys {
-    fn capture(&mut self, op: &IterateExtent, reader: &str, decided: Predicate) {
-        let pending =
-            Predicate::True.minus(&self.tile.to_guard().whole_keys().union(&self.released));
+impl crate::interpreter::subscribe_context::RecordDimension for DimensionDelivery {
+    fn capture(&self, decided: Predicate) -> Predicate {
+        let mut keys = self.keys.write().unwrap_or_else(PoisonError::into_inner);
+        let pending = Predicate::True.minus(&keys.captured);
+        let mut absent = Predicate::False;
         if !pending.is_false() {
-            let keys = iterate_extent(&op.extent, reader);
-            let mut arrived =
-                Tile::data_function(keys.clone(), Box::new(keys), decided.clone(), BitSet::new());
-            arrived.restrict_to(&Projection::admitting(pending), op.tiling());
-            self.tile.merge(arrived);
+            let values = match &self.op.extent {
+                Extent::DataSourceDomain(source) => source
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_elements_in(&self.reader, &pending),
+                extent => {
+                    let mut values = iterate_extent(extent, &self.reader);
+                    let keep: Vec<_> = (0..values.len())
+                        .map(|i| pending.contains(&values.index_at(i)))
+                        .collect();
+                    values.retain(&keep);
+                    values
+                }
+            };
+            let present = Predicate::from_column_value(&values);
+            absent = decided.minus(&keys.captured).minus(&present);
+            keys.captured = keys.captured.union(&decided).union(&present);
+            let arrived = Tile::data_function(
+                values.clone(),
+                Box::new(values),
+                decided.clone(),
+                BitSet::new(),
+            );
+            keys.tile.merge(arrived);
         }
         let Tile::DataFunction {
             domain_predicate, ..
-        } = &mut self.tile
+        } = &mut keys.tile
         else {
             unreachable!()
         };
         *domain_predicate = domain_predicate.union(&decided);
+        absent
     }
 }
 
@@ -453,6 +460,15 @@ fn iterate_record(fields: &HashMap<SmolStr, Extent>, producer: &str) -> Tile {
 }
 
 impl TileProducer for IterateExtentProducer {
+    fn ready_input(&self) -> Option<SharedConsumer> {
+        (!self
+            .extent
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reads_a_source())
+        .then(|| self.base.downstream.clone().expect("a range subscription"))
+    }
+
     impl_producer_base!();
 
     fn state_info(&self) -> ProducerStateInfo {
@@ -522,7 +538,7 @@ impl TileProducer for IterateExtentProducer {
         };
         if let Some(keys) = &self.delivered {
             let mut keys = keys.keys.write().unwrap_or_else(PoisonError::into_inner);
-            keys.released = keys.released.union(pred);
+            keys.captured = keys.captured.union(pred);
             keys.tile.remove_guarded(obsolete_guard.clone());
             keys.tile.compact();
         }

@@ -166,6 +166,10 @@ impl DataSourceDomainExtentImpl for StdinDataSource {
         self.buf.get_elements(producer)
     }
 
+    fn get_elements_in(&self, producer: &str, region: &Predicate) -> Tile {
+        self.buf.get_elements_in(producer, region)
+    }
+
     fn element_extent(&self) -> Extent {
         Extent::Base(BaseType::UInt)
     }

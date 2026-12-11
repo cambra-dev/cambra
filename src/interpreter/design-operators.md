@@ -41,16 +41,18 @@ keys maps back to paths through the dimensions. Tuple fields follow position ord
 fields follow name order. In a static extent, an empty dimension makes the product empty before any
 earlier dimensions are paired.
 
-A live record is one scheduling range. On a source delivery its `Uncurry` consumer asks each live
-dimension to retain the keys its source supplies and records the region the fields have decided
-together. The consumer then forwards the delivery. Reads and planning probes observe the last
-delivery. A live record with three or more fields pairs the first field with a flat product of the
-remaining fields, so an empty later dimension never expands a product of earlier keys. The products
-read the retained dimensions and the output maps each record key to itself.
+A live record is one scheduling range. A poll captures each live dimension's keys and decision.
+A record key is decided when every field is decided or any field's key is known to be absent.
+For instance, if A's first key is 1 and A has decided through 1, all pairs with outer key 0 are
+absent even while B is open. The range announces the newly decided region. Reads and planning
+probes observe the last capture. A live record with three or more fields pairs the first field with
+a flat product of the remaining fields, so an empty later dimension never expands a product of
+earlier keys. The products read the retained dimensions and the output maps each record key to
+itself.
 
-The dispatcher polls every physical source in a live range's extent once per pass. The extent's
-decided region is the conjunction of record fields or the tagged regions of a union. Each range
-announces its new region through its consumer; the receiving pipeline subtracts its input release.
+The dispatcher polls every physical source in a live range's extent once per pass. A union combines
+its arms' decided regions under their tags. The receiving pipeline subtracts its input release from
+each delivery.
 The iterator introduces no breaker or pipeline. When a product changes, an induction driver
 can emit the next delivered key once the source has decided all earlier keys in lexicographic
 order. A live trailing dimension can extend the current row. Closing that dimension allows

@@ -51,6 +51,7 @@ mod tests {
         )
     }
     fn deliver(head: &dyn TileProducer) {
+        head.source_progress().expect("a live record range")();
         // Deliver the sources' keys as source polling does, a push of the yielded region through
         // the iterator's consumer, before reading.
         let dispatcher = crate::interpreter::dispatcher::Dispatcher::new(vec![vec![]], 1);
@@ -215,11 +216,72 @@ mod tests {
         );
         assert_eq!(rows(&mut *p), 2);
         let held = p.read_in_pipeline(p.tiling().universal_guard()).to_guard();
-        let key = Value::Record(HashMap::from([
-            ("a".into(), Value::UInt(1)),
-            ("b".into(), Value::UInt(0)),
-        ]));
-        assert!(held.covers_path(&[key]));
+        let pair = |x, y| {
+            Value::Record(HashMap::from([
+                ("a".into(), Value::UInt(x)),
+                ("b".into(), Value::UInt(y)),
+            ]))
+        };
+        assert!(held.covers_path(&[pair(1, 0)]));
+        assert!(held.covers_path(&[pair(1, 20)]));
+        assert!(!held.covers_path(&[pair(0, 20)]));
+    }
+
+    #[test]
+    fn an_absent_key_in_a_record_valued_axis_decides_only_its_slice() {
+        let (x, b) = (source("x"), source("b"));
+        add(&x, &[1], prefix(1));
+        add(&b, &[10], prefix(10));
+        let p = head(
+            Extent::Record(HashMap::from([(
+                "x".into(),
+                Extent::DataSourceDomain(x.runtime()),
+            )])),
+            Extent::DataSourceDomain(b.runtime()),
+        );
+        let decided = p.source_progress().unwrap()();
+        let pair = |x| {
+            Value::Record(HashMap::from([
+                (
+                    "a".into(),
+                    Value::Record(HashMap::from([("x".into(), Value::UInt(x))])),
+                ),
+                ("b".into(), Value::UInt(20)),
+            ]))
+        };
+        assert!(decided.contains(&pair(0)));
+        assert!(!decided.contains(&pair(1)));
+    }
+
+    #[test]
+    fn a_statically_empty_axis_decides_every_pair_before_its_partner_yields() {
+        let b = source("b");
+        let p = head(Extent::uint_range(0), Extent::DataSourceDomain(b.runtime()));
+        assert!(p.source_progress().unwrap()().is_true());
+        assert!(
+            p.get(p.tiling().universal_guard())
+                .to_guard()
+                .is_universal()
+        );
+    }
+
+    #[test]
+    fn an_empty_suffix_axis_decides_the_three_field_range_while_its_partners_are_idle() {
+        let (a, b, c) = (source("a"), source("b"), source("c"));
+        let op = IterateExtent::over(Extent::Record(HashMap::from([
+            ("a".into(), Extent::DataSourceDomain(a.runtime())),
+            ("b".into(), Extent::DataSourceDomain(b.runtime())),
+            ("c".into(), Extent::DataSourceDomain(c.runtime())),
+        ])));
+        let p = op.clone().subscribe(
+            op.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let poll = p.source_progress().unwrap();
+        assert!(poll().is_false());
+        add(&b, &[], Predicate::True);
+        assert!(poll().is_true());
     }
 
     #[rstest::rstest]
@@ -424,6 +486,7 @@ mod tests {
                 ("b".into(), Predicate::True),
                 ("c".into(), Predicate::True),
             ])));
+            p.source_progress().expect("a live record range")();
             target.as_ref().notify(&region, &mut landing);
             let tile = p.read_in_pipeline(all.clone());
             assert_eq!(tile.row_paths_at(1).len(), 4 * (key as usize + 1));

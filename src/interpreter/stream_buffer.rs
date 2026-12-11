@@ -184,11 +184,18 @@ impl<T> UIntStreamBuffer<T> {
 
     /// Return the non-obsolete indices in `[start_idx, ready_size)` for `producer`.
     pub(crate) fn get_elements(&self, producer: &str) -> Tile {
+        self.get_elements_in(producer, &Predicate::True)
+    }
+
+    pub(crate) fn get_elements_in(&self, producer: &str, region: &Predicate) -> Tile {
         let obsolete = self
             .releases
             .of(producer)
             .unwrap_or_else(|| panic!("Unknown producer: {producer}"));
-        let live = self.live_window().difference(&Self::index_set(&obsolete));
+        let live = self
+            .live_window()
+            .intersection(&Self::index_set(region))
+            .difference(&Self::index_set(&obsolete));
         let mut indices = Vec::new();
         for iv in live.intervals() {
             match (iv.lval(), iv.rval()) {

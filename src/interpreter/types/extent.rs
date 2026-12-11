@@ -405,6 +405,15 @@ pub trait DataSourceDomainExtentImpl: Send + Sync {
     /// Returns the current set of domain elements as a Tile, according to the stored
     /// obsolete predicate of the producer.
     fn get_elements(&self, producer: &str) -> Tile;
+    /// The retained keys in `region`. A record dimension reads only keys it has yet to capture.
+    fn get_elements_in(&self, producer: &str, region: &Predicate) -> Tile {
+        let mut keys = self.get_elements(producer);
+        let keep: Vec<_> = (0..keys.len())
+            .map(|i| region.contains(&keys.index_at(i)))
+            .collect();
+        keys.retain(&keep);
+        keys
+    }
     /// Returns the [`Extent`] of each individual domain element.
     /// Used to construct a typed empty [`Tile`] when the domain is empty.
     fn element_extent(&self) -> Extent;
