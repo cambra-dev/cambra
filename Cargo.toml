@@ -68,6 +68,14 @@ z3-sys = { version = "=0.14.2", features = ["vendored"] }
 # The Z3 source `z3-sys` builds, Z3 5.4.1. Nothing names the crate; it is listed to pin it,
 # because `z3-sys` accepts any `504.x` and `Cargo.lock` is not committed.
 z3-src = "=504.1.0"
+# The other crates Z3's build depends on (`cargo tree -p z3-sys -e normal,build`), pinned for the
+# same reason: a new release of any of them changes Z3's build script inputs, and Cargo then
+# rebuilds Z3 in every CI job. Nothing names them.
+cc = "=1.13.0"
+cmake = "=0.1.58"
+find-msvc-tools = "=0.1.17"
+pkg-config = "=0.3.34"
+shlex = "=2.0.1"
 intervalsets = "0.1.0-alpha.2"
 # Pinned to the version `intervalsets` already pulls in, so the tree builds one copy.
 itertools = "0.13"
