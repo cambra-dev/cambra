@@ -171,9 +171,11 @@ refined, so layers never nest.
 
 The refinements are *represented* as a `List Predicate` and `Ty.beq` compares them positionally,
 which keeps `beq` propositional equality (`Ty.beq_iff`) and so keeps `DecidableEq`. The **relation**
-is what treats them as a set: `deficit` is containment, never list equality, so `Subtyping` cannot
-observe refinement order — stated and proved as `subtyping_refinements_perm` rather than left as a
-reading of the rules.
+reads them as a conjunction: a refinement demand is entailment in a theory (`Theory.Entails`), which
+reads a set through `Predicate.allHold` and never by list equality, so `Subtyping` cannot observe
+refinement order, repetition, or any rewriting that keeps the conjunction's meaning — stated and
+proved as `subtyping_refinements_perm` and `subtyping_refinements_perm_right` (for any two sets
+`propEquiv` relates) rather than left as a reading of the rules.
 
 Equality is hand-written (`Ty.beq` — the `BEq`/`DecidableEq` deriving handlers do not support this
 nested inductive) and proved equivalent to propositional equality by `Ty.beq_iff`, yielding lawful
@@ -372,5 +374,11 @@ theorem Ty.WellFormed.record_mem {fs : List (String × Ty)} {n t}
 theorem Ty.WellFormed.variant_mem {tags : List (FieldKey × Ty)} {k t}
     (h : Ty.WellFormed (.variant tags)) (hm : (k, t) ∈ tags) : t.WellFormed := by
   cases h with | variant _ ht => exact ht (k, t) hm
+
+/-- Whether a type is `Int` or a range: the types the chain `0..𝑚 <: 0..𝑛 <: Int` orders. -/
+def inIntChain : Ty → Bool
+  | .base .int => true
+  | .uintRange _ => true
+  | _ => false
 
 end CclFormal

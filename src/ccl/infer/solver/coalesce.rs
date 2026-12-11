@@ -594,6 +594,10 @@ fn coalesce_compact_go(
     polarity: bool,
     scope: &[crate::ccl::ty::Witness],
 ) -> Result<Type, CoalesceError> {
+    assert!(
+        ct.pending_join.is_none(),
+        "the fold that left a join pending at a position builds it before coalesce reads it"
+    );
     let related = relate_params_by_bounds(solver, ct, polarity);
     let ct = related.as_ref().unwrap_or(ct);
     // Count concrete (non-variable) contributions to pick the output
@@ -1743,15 +1747,10 @@ mod tests {
 
     /// The position where `parts` all contribute, at `polarity`.
     fn position(solver: &mut Solver, polarity: bool, parts: &[Type]) -> CompactType {
-        let mut out: Option<CompactType> = None;
-        for t in parts {
-            let term = compact_type(solver, t).term;
-            out = Some(match out {
-                Some(prev) => CompactType::merge(solver, polarity, prev, term),
-                None => term,
-            });
-        }
-        out.expect("at least one contribution")
+        let (first, rest) = parts.split_first().expect("at least one contribution");
+        let first = compact_type(solver, first).term;
+        let rest: Vec<CompactType> = rest.iter().map(|t| compact_type(solver, t).term).collect();
+        CompactType::merge_all(solver, polarity, first, rest)
     }
 
     /// A bounded parameter joined with a wider record widens to its bound.

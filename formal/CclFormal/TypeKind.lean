@@ -35,6 +35,8 @@ is the least kind containing it, the singleton candidate list.
 
 namespace CclFormal
 
+variable {T : Theory}
+
 /-- Mirror of `ccl::ty::TypeKind`.
 
 `candidates` is `Enumerated` under the name the Rust docs use for its contents, since
@@ -68,11 +70,11 @@ Membership in a candidate list is **equality**, not subtyping: the list names it
 so being one of them is identity. At a Σ's witness that reading is also the one the position
 requires, since a data domain is invariant and a refined range is therefore a different
 candidate from the range it refines. Membership in a `subtypesOf` bound is subtyping. -/
-inductive Admits : TypeKind → Ty → Prop where
-  | everyType {d} : Admits .everyType d
-  | uintRanges {n} : Admits .uintRanges (.uintRange n)
-  | subtypesOf {k d} : Subtyping d k → Admits (.subtypesOf k) d
-  | candidates {ds d} : d ∈ ds → Admits (.candidates ds) d
+inductive Admits (T : Theory) : TypeKind → Ty → Prop where
+  | everyType {d} : Admits T .everyType d
+  | uintRanges {n} : Admits T .uintRanges (.uintRange n)
+  | subtypesOf {k d} : Subtyping T d k → Admits T (.subtypesOf k) d
+  | candidates {ds d} : d ∈ ds → Admits T (.candidates ds) d
 
 /-- The **kind premise** of the Σ rule: every type `sub` admits is admitted by `sup`.
 
@@ -83,15 +85,15 @@ which types it classifies.
 `everyType` and `candidates` overlap on `ContainedIn (.candidates ds) .everyType`, which both
 derive. That is two derivations of one fact rather than an ambiguity — unlike `Subtyping`,
 whose constructors pin both sides' heads and so are disjoint. -/
-inductive ContainedIn : TypeKind → TypeKind → Prop where
+inductive ContainedIn (T : Theory) : TypeKind → TypeKind → Prop where
   /-- The universe admits every type, so nothing is left to ask. -/
-  | everyType {sub} : ContainedIn sub .everyType
+  | everyType {sub} : ContainedIn T sub .everyType
   /-- Candidates are members, so containment is membership, once per member. -/
-  | candidates {ds sup} : (∀ d ∈ ds, Admits sup d) → ContainedIn (.candidates ds) sup
+  | candidates {ds sup} : (∀ d ∈ ds, Admits T sup d) → ContainedIn T (.candidates ds) sup
   /-- **Two bounds are ordered by their bounds.** Every type below `a` is below `b`
   exactly when `a <: b`, which is one ordinary covariant edge. -/
-  | subtypesOf {a b} : Subtyping a b → ContainedIn (.subtypesOf a) (.subtypesOf b)
-  | uintRanges : ContainedIn .uintRanges .uintRanges
+  | subtypesOf {a b} : Subtyping T a b → ContainedIn T (.subtypesOf a) (.subtypesOf b)
+  | uintRanges : ContainedIn T .uintRanges .uintRanges
 
 /-- Containment **transports membership**: this is the sense in which the order really orders
 the classifiers, rather than being a relation that happens to be reflexive and transitive.
@@ -101,7 +103,7 @@ list hands over the member it already holds, a bound appeals to subtyping's tran
 and a kind naming no members has nothing to hand over but the property it states. -/
 theorem Admits.mono {M N : TypeKind} {d : Ty}
     (hM : M.WellFormed) (hN : N.WellFormed) (hd : Ty.WellFormed d)
-    (h : ContainedIn M N) (ha : Admits M d) : Admits N d := by
+    (h : ContainedIn T M N) (ha : Admits T M d) : Admits T N d := by
   cases h with
   | everyType => exact .everyType
   | candidates hall =>
@@ -127,17 +129,17 @@ predicate has been coalesced, so equality and subtyping read it whole.
 /-- `admits_resolved` on a resolved type: equality against the candidates, a dense range for
 `uintRanges` (a refinement over a range is not one), subtyping for a bound, anything for the
 universe. -/
-def admitsCheck : TypeKind → Ty → Bool
+def admitsCheck (ask : Ask) : TypeKind → Ty → Bool
   | .everyType, _ => true
   | .uintRanges, .uintRange _ => true
   | .uintRanges, _ => false
-  | .subtypesOf k, d => subtypeCheck d k
+  | .subtypesOf k, d => subtypeCheck ask d k
   | .candidates ds, d => ds.any (Ty.beq d ·)
 
 /-- **The check decides membership**: it accepts exactly the members, so a rejection never
 refuses a member and an acceptance never admits a non-member. -/
-theorem admitsCheck_iff_admits :
-    (K : TypeKind) → (d : Ty) → (admitsCheck K d = true ↔ Admits K d)
+theorem admitsCheck_iff_admits {ask : Ask} (hask : T.Decides ask) :
+    (K : TypeKind) → (d : Ty) → (admitsCheck ask K d = true ↔ Admits T K d)
   | .everyType, _ => by simp [admitsCheck, Admits.everyType]
   | .uintRanges, .uintRange _ => by simp [admitsCheck, Admits.uintRanges]
   | .uintRanges, .base _ | .uintRanges, .dataSource _ | .uintRanges, .txn
@@ -147,7 +149,7 @@ theorem admitsCheck_iff_admits :
       simp only [admitsCheck, Bool.false_eq_true, false_iff]
       intro ha; cases ha
   | .subtypesOf k, d => by
-      rw [admitsCheck, subtypeCheck_iff_subtyping]
+      rw [admitsCheck, subtypeCheck_iff_subtyping hask]
       exact ⟨Admits.subtypesOf, fun ha => by cases ha; assumption⟩
   | .candidates ds, d => by
       simp only [admitsCheck, List.any_eq_true]
@@ -161,7 +163,7 @@ theorem admitsCheck_iff_admits :
 
 /-- Containment is **reflexive** over well-formed kinds, so a Σ edge between two spellings
 of one kind carries no obligation. -/
-theorem ContainedIn.refl : (k : TypeKind) → k.WellFormed → ContainedIn k k
+theorem ContainedIn.refl : (k : TypeKind) → k.WellFormed → ContainedIn T k k
   | .everyType, _ => .everyType
   | .uintRanges, _ => .uintRanges
   | .subtypesOf _, .subtypesOf hw => .subtypesOf (Subtyping.refl _ hw)
@@ -171,7 +173,7 @@ theorem ContainedIn.refl : (k : TypeKind) → k.WellFormed → ContainedIn k k
 case is where the work is, and it is [`Admits.mono`] once per member. -/
 theorem ContainedIn.trans {A B C : TypeKind}
     (hA : A.WellFormed) (hB : B.WellFormed) (hC : C.WellFormed)
-    (h1 : ContainedIn A B) (h2 : ContainedIn B C) : ContainedIn A C := by
+    (h1 : ContainedIn T A B) (h2 : ContainedIn T B C) : ContainedIn T A C := by
   cases h1 with
   | everyType =>
       cases h2 with

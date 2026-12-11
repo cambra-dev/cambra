@@ -5469,8 +5469,24 @@ mod tests {
         )
     }
 
+    /// `{Int | 𝑝 or 𝑞}` for the predicates standing for `first` and `second`.
+    fn int_refined_either(first: &str, second: &str) -> Type {
+        let tag = |t: &str| Expr::var(Name::from(t)).with_ty(Type::Base(BaseType::Bool));
+        Type::refined_one(
+            Type::Base(BaseType::Int),
+            crate::ccl::Refinement::born(Rc::new(
+                Expr::binop(
+                    tag(first),
+                    crate::ccl::BinOpKind::BoolLogic(crate::ccl::LogicKind::Or),
+                    tag(second),
+                )
+                .with_ty(Type::Base(BaseType::Bool)),
+            )),
+        )
+    }
+
     /// The join keeps a refinement every incoming value carries at a component, at whatever depth
-    /// of tuple or record it stands, and drops one the values disagree on.
+    /// of tuple or record it stands, and joins the ones the values disagree on by disjunction.
     #[test]
     fn joined_ty_keeps_the_refinements_shared_at_each_component() {
         let value = |first: &str, field: &str| {
@@ -5489,9 +5505,12 @@ mod tests {
         };
         let expected = Type::refined_one(
             Type::Tuple(vec![
-                Type::Tuple(vec![Type::Base(BaseType::Int), int_refined("shared")]),
+                Type::Tuple(vec![
+                    int_refined_either("one", "two"),
+                    int_refined("shared"),
+                ]),
                 Type::Record(vec![
-                    ("a".into(), Type::Base(BaseType::Int)),
+                    ("a".into(), int_refined_either("one", "two")),
                     ("b".into(), int_refined("shared")),
                 ]),
             ]),

@@ -7,12 +7,15 @@ import CclFormal.TypeKindMerge
 /-!
 # The axiom gate
 
-Every headline result depends on `propext` and `Quot.sound`, most of them on `Classical.choice` as
+Every headline result depends on `propext`, most of them on `Quot.sound` and `Classical.choice` as
 well, and on nothing else. Those three are Lean's own classical axioms, shipped with the standard
 library; a fourth name in any list below would mean this development had assumed something of its
-own. The three merge-algebra results need only two of the three: over a one-domain function slot
-their proofs are `rw` plus a triple of componentwise facts, with no case analysis that reaches for
-choice.
+own. The three merge-algebra results need only `propext` and `Quot.sound`: over a one-domain
+function slot their proofs are `rw` plus a triple of componentwise facts, and a refinement slot's
+equivalence is decided on disjunctive normal forms, at a position of the `Int` chain at finitely
+many integers (`boundEntails`), with no case analysis that reaches for choice. `simp`'s
+string-literal simproc and `omega` on an `↔` both reach for choice, so those proofs decide operator
+names by `decide` and split each `↔` by hand.
 
 `#print axioms` reports the list and `#guard_msgs` compares it to the docstring, so `lake build`
 fails on a mismatch. Without the pairing the report is a build message nobody reads, and an axiom
@@ -66,30 +69,31 @@ than only in the build log.
 #guard_msgs in
 #print axioms CclFormal.ContainedIn.trans
 
-/-! The lattice rows need neither choice: each is two derivations exhibited and one
+/-! The three lattice rows need `propext` alone: each is two derivations exhibited and one
 inversion, with no case analysis over a quantifier. The two `subtypesOf` rows carry the
-type-order bound as a hypothesis rather than computing it. -/
+type-order bound as a hypothesis rather than computing it. The elementwise reading of `Σ` needs no
+choice. -/
 
-/-- info: 'CclFormal.lub_candidates_subtypesOf' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'CclFormal.lub_candidates_subtypesOf' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms CclFormal.lub_candidates_subtypesOf
 
-/-- info: 'CclFormal.glb_candidates_subtypesOf' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'CclFormal.glb_candidates_subtypesOf' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms CclFormal.glb_candidates_subtypesOf
 
-/-- info: 'CclFormal.lub_candidates_uintRanges_of_not_all' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'CclFormal.lub_candidates_uintRanges_of_not_all' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms CclFormal.lub_candidates_uintRanges_of_not_all
 
-/-- info: 'CclFormal.sigma_below_iff_elementwise' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'CclFormal.sigma_below_iff_elementwise' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms CclFormal.sigma_below_iff_elementwise
 
-/-! The one result below needs neither choice: it is two derivations exhibited and one
+/-! The one result below needs `propext` alone: it is two derivations exhibited and one
 refuted, with no case analysis over a quantifier. -/
 
-/-- info: 'CclFormal.swapped_premise_is_unsound' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'CclFormal.swapped_premise_is_unsound' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms CclFormal.swapped_premise_is_unsound
 

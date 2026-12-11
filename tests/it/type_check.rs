@@ -135,7 +135,7 @@ fn boxed_arm_dependent_filter_results_join() {
     "};
     assert_eq!(
         infer_program(code).to_string(),
-        "Σ (σ : SubtypesOf(0..3)). (σ ⤇ Int)"
+        "Σ (σ : SubtypesOf(0..3)). (σ ⤇ {Int | __elem == 1 or __elem == 2 or __elem == 3})"
     );
 }
 
@@ -1595,10 +1595,11 @@ fn test_unary_op(#[case] code: &str, #[case] expected: Type) {
 
 #[test]
 fn test_list_literal() {
-    // A list literal is a **data** function (collection domain).
+    // A list literal is a **data** function (collection domain), and its element type is the
+    // join of its elements.
     assert_eq!(
-        infer_program("[1, 2, 3]"),
-        Type::data_fun(Type::UIntRange(3), int())
+        infer_program("[1, 2, 3]").to_string(),
+        "(0..3 ⤇ {Int | __elem == 1 or __elem == 2 or __elem == 3})"
     );
 }
 
@@ -1606,18 +1607,17 @@ fn test_list_literal() {
 fn test_conditional_collection_forms_sigma() {
     // `box` introduces the sum; the control-flow join then relates two sums by
     // width and is lossless, keeping both domains (never a lossy meet-domain
-    // function). `box([1, 2])` is `Σ (σ : [0..2]). (σ ⤇ Int)`, `box([1, 2, 3])`
-    // is `Σ (σ : [0..3]). (σ ⤇ Int)`, so the join is `Σ (σ : [0..2, 0..3]).
-    // (σ ⤇ Int)` — the witness is the runtime branch discriminant (see
-    // type-inference.md §4.6). Without the `box`es the arms are plain data
+    // function). `box([1, 2])` is `Σ (σ : [0..2]). (σ ⤇ 𝐸₁)`, `box([1, 2, 3])`
+    // is `Σ (σ : [0..3]). (σ ⤇ 𝐸₂)`, so the join is `Σ (σ : [0..2, 0..3]).
+    // (σ ⤇ 𝐸)`, with 𝐸 the join of the elements — the witness is the runtime branch
+    // discriminant (see type-inference.md §4.6). Without the `box`es the arms are plain data
     // functions and their join is the domain conflict, which is the point of
     // making introduction a term.
-    // Compared modulo binder identity: the inferred sum and this hand-built one are two
-    // derivations, so their binders differ by construction while the types are the same.
+    // Compared as written: `Display` leaves out binder identity, which differs between the
+    // two derivations by construction.
     assert_eq!(
-        infer_program("box([1, 2]) if True else box([1, 2, 3])").without_witness_binders(),
-        boxed_collection_sum(vec![Type::UIntRange(2), Type::UIntRange(3)], int())
-            .without_witness_binders()
+        infer_program("box([1, 2]) if True else box([1, 2, 3])").to_string(),
+        "Σ (σ : [0..2, 0..3]). (σ ⤇ {Int | __elem == 1 or __elem == 2 or __elem == 3})"
     );
 }
 
@@ -1680,8 +1680,8 @@ fn test_conditional_collection_same_domain_collapses() {
     // to a plain data function — no spurious 2-choice Sigma (`join_domains`
     // dedups the shared domain).
     assert_eq!(
-        infer_program("[1, 2] if True else [3, 4]"),
-        Type::data_fun(Type::UIntRange(2), int())
+        infer_program("[1, 2] if True else [3, 4]").to_string(),
+        "(0..2 ⤇ {Int | __elem == 1 or __elem == 2 or __elem == 3 or __elem == 4})"
     );
 }
 
@@ -1700,10 +1700,11 @@ fn test_conditional_record_arms_join_by_field_intersection() {
         infer_program("(a=1, b=2) if True else (a=1, c=3)").to_string(),
         "{a: Int@1}"
     );
-    // Arms disagreeing on the shared field keep the field but not the witness.
+    // Arms disagreeing on the shared field keep the field, under the disjunction of the two
+    // singletons.
     assert_eq!(
         infer_program("(a=1, b=2) if True else (a=7, c=3)").to_string(),
-        "{a: Int}"
+        "{a: {Int | __elem == 1 or __elem == 7}}"
     );
 }
 
@@ -2512,14 +2513,8 @@ fn test_multiarg_def_param_annotation_enforced() {
 fn test_list_comp_identity() {
     // [x for x in [1, 2]] — element type inferred from inner list
     assert_eq!(
-        infer_program("[x for x in [1, 2]]"),
-        Type::Fun {
-            binder: cambra::ccl::FunBinder::None,
-            fun_kind: cambra::ccl::FunKind::Data(None),
-            domain: Box::new(Type::UIntRange(2)),
-            codomain: Box::new(int()),
-            capabilities: cambra::ccl::capabilities::Capabilities::none(),
-        }
+        infer_program("[x for x in [1, 2]]").to_string(),
+        "(0..2 ⤇ {Int | __elem == 1 or __elem == 2})"
     );
 }
 
@@ -2557,12 +2552,13 @@ fn test_list_comp_two_gens() {
 
 #[test]
 fn test_list_comp_with_filter() {
-    // [x for x in [1, 2, 3] if x > 1] — codomain is Int
+    // [x for x in [1, 2, 3] if x > 1] — the codomain is the source's element type: the filter
+    // refines the domain.
     let ty = infer_program("[x for x in [1, 2, 3] if x > 1]");
     assert_eq!(
-        ty.codomain(),
-        Some(int()),
-        "expected codomain Int, got {ty}"
+        ty.codomain().map(|c| c.to_string()).as_deref(),
+        Some("{Int | __elem == 1 or __elem == 2 or __elem == 3}"),
+        "got {ty}"
     );
 }
 
@@ -2584,12 +2580,14 @@ fn test_list_comp_non_bool_filter_rejected() {
 // Aggregate tests
 // ---------------------------------------------------------------------------
 
+/// `sum` computes a value of the element's base type; `max` and `min` answer one of the
+/// elements, so their type is the elements' join.
 #[rstest]
-#[case::sum("sum([1, 2, 3])", BaseType::Int)]
-#[case::max("max([1, 2, 3])", BaseType::Int)]
-#[case::min("min([1, 2, 3])", BaseType::Int)]
-fn test_aggregate(#[case] code: &str, #[case] expected: BaseType) {
-    assert_eq!(infer_program(code), Type::Base(expected));
+#[case::sum("sum([1, 2, 3])", "Int")]
+#[case::max("max([1, 2, 3])", "{Int | __elem == 1 or __elem == 2 or __elem == 3}")]
+#[case::min("min([1, 2, 3])", "{Int | __elem == 1 or __elem == 2 or __elem == 3}")]
+fn test_aggregate(#[case] code: &str, #[case] expected: &str) {
+    assert_eq!(infer_program(code).to_string(), expected);
 }
 
 // ---------------------------------------------------------------------------
@@ -3032,7 +3030,7 @@ fn assert_predicate_discharged(ty: &Type, binder: &str) {
 fn set_infers_deduped_keyed_unit_collection() {
     assert_eq!(
         infer_program("set([1,2,3])").to_string(),
-        "({Int | __elem ▷ ((λ __iter_record : 0..3 → __iter_record ▷ [1, 2, 3] ▷ (λ __set_key : Int → __set_key)) ▷ collection_contains)} ⤇ Unit)"
+        "({Int | __elem == 1 or __elem == 2 or __elem == 3, __elem ▷ ((λ __iter_record : 0..3 → __iter_record ▷ [1, 2, 3] ▷ (λ __set_key : {Int | __elem == 1 or __elem == 2 or __elem == 3} → __set_key)) ▷ collection_contains)} ⤇ Unit)"
     );
 }
 
@@ -3055,7 +3053,7 @@ fn set_injects_into_nominal_set_annotation() {
             x <: Set(Int) = box(set([1,2,3]))
             x"#})
         .to_string(),
-        "Σ (σ : [{Int | __elem ▷ ((λ __iter_record : 0..3 → __iter_record ▷ [1, 2, 3] ▷ (λ __set_key : Int → __set_key)) ▷ collection_contains)}]). (σ ⤇ Unit)"
+        "Σ (σ : [{Int | __elem == 1 or __elem == 2 or __elem == 3, __elem ▷ ((λ __iter_record : 0..3 → __iter_record ▷ [1, 2, 3] ▷ (λ __set_key : {Int | __elem == 1 or __elem == 2 or __elem == 3} → __set_key)) ▷ collection_contains)}]). (σ ⤇ Unit)"
     );
     // The **key type** flows too: it is a kind *parameter*, so the edge relates it
     // rather than ignoring it — and it survives the `box`, which reaches the annotation
@@ -3085,7 +3083,7 @@ fn set_injects_into_nominal_set_annotation() {
 fn map_infers_a_key_domain_over_the_value() {
     assert_eq!(
         infer_program("map([(1, 10), (2, 20)])").to_string(),
-        "({Int | __elem ▷ ((λ __iter_record : 0..2 → __iter_record ▷ [(1, 10), (2, 20)] ▷ (λ __map_kv : (Int, Int) → __map_kv.0)) ▷ collection_contains)} ⤇ Int)"
+        "({Int | __elem == 1 or __elem == 2, __elem ▷ ((λ __iter_record : 0..2 → __iter_record ▷ [(1, 10), (2, 20)] ▷ (λ __map_kv : ({Int | __elem == 1 or __elem == 2}, {Int | __elem == 10 or __elem == 20}) → __map_kv.0)) ▷ collection_contains)} ⤇ {Int | __elem == 10 or __elem == 20})"
     );
 }
 
@@ -3181,6 +3179,7 @@ fn test_groupby_partition_stores_an_index_and_renders_the_binder() {
 // Case / if expression tests
 // ---------------------------------------------------------------------------
 
+/// A value `if` is the join of its branches.
 #[rstest]
 #[case::int(
     indoc::indoc! {r#"
@@ -3190,7 +3189,7 @@ fn test_groupby_partition_stores_an_index_and_renders_the_binder() {
         else:
             0
         "#},
-    BaseType::Int
+    "{Int | __elem == 0 or __elem == 1}"
 )]
 #[case::string(
     indoc::indoc! {r#"
@@ -3200,7 +3199,7 @@ fn test_groupby_partition_stores_an_index_and_renders_the_binder() {
         else:
             "no"
         "#},
-    BaseType::String
+    r#"{String | __elem == "no" or __elem == "yes"}"#
 )]
 #[case::with_let(
     indoc::indoc! {r#"
@@ -3211,7 +3210,7 @@ fn test_groupby_partition_stores_an_index_and_renders_the_binder() {
         else:
             0
         "#},
-    BaseType::Int
+    "{Int | __elem == 0 or __elem == 10}"
 )]
 #[case::elif_chain(
     indoc::indoc! {r#"
@@ -3223,17 +3222,20 @@ fn test_groupby_partition_stores_an_index_and_renders_the_binder() {
         else:
             3
         "#},
-    BaseType::Int
+    "{Int | __elem == 1 or __elem == 2 or __elem == 3}"
 )]
-fn test_if_else(#[case] code: &str, #[case] expected: BaseType) {
-    assert_eq!(infer_program(code), Type::Base(expected));
+fn test_if_else(#[case] code: &str, #[case] expected: &str) {
+    assert_eq!(infer_program(code).to_string(), expected);
 }
 
 #[rstest]
-#[case::int("1 if True else 0", BaseType::Int)]
-#[case::string(r#""yes" if True else "no""#, BaseType::String)]
-fn test_ternary(#[case] code: &str, #[case] expected: BaseType) {
-    assert_eq!(infer_program(code), Type::Base(expected));
+#[case::int("1 if True else 0", "{Int | __elem == 0 or __elem == 1}")]
+#[case::string(
+    r#""yes" if True else "no""#,
+    r#"{String | __elem == "no" or __elem == "yes"}"#
+)]
+fn test_ternary(#[case] code: &str, #[case] expected: &str) {
+    assert_eq!(infer_program(code).to_string(), expected);
 }
 
 /// Arms of different types are rejected — as two incompatible lower-bound atoms
@@ -3410,7 +3412,11 @@ fn test_filtered_comprehension_has_refinement_on_domain() {
             matches!(&**dom, Type::Refinement(_, _)),
             "expected Refinement-wrapped domain, got {ty}"
         );
-        assert_eq!(**cod, int(), "expected codomain Int, got {ty}");
+        assert_eq!(
+            cod.to_string(),
+            "{Int | __elem == 1 or __elem == 2 or __elem == 3}",
+            "got {ty}"
+        );
     } else {
         panic!("expected Fun type, got {ty}");
     }
@@ -3481,7 +3487,11 @@ fn test_case_with_filtered_comprehension_arms_passes_consistency_wall() {
         matches!(&**domain, Type::Refinement(..)),
         "the filter both arms establish must survive the join, got {ty}"
     );
-    assert_eq!(**codomain, int(), "expected an Int codomain, got {ty}");
+    assert_eq!(
+        codomain.to_string(),
+        "{Int | __elem == 1 or __elem == 2 or __elem == 3}",
+        "got {ty}"
+    );
 }
 
 /// The same relation, one construct over: a `List`'s elements join into a shared
@@ -3514,27 +3524,27 @@ fn test_list_of_filtered_comprehensions_passes_consistency_wall() {
     );
 }
 
-/// A `Case`'s type is the **join** of its arms, so a refinement survives exactly
-/// when every arm establishes it. Two arms that are the same literal *are* that
-/// literal; two different ones are only their base.
+/// A `Case`'s type is the **join** of its arms: a refinement every arm establishes survives,
+/// and the others join by disjunction. Two arms that are the same literal are that literal;
+/// two different ones are either of them, at each component of a tuple.
 #[rstest]
 #[case::same_literal(indoc::indoc! {r#"
     c = 1 > 0
-    5 if c else 5"#}, int_lit(5))]
+    5 if c else 5"#}, "Int@5")]
 #[case::different_literals(indoc::indoc! {r#"
     c = 1 > 0
-    1 if c else 2"#}, int())]
+    1 if c else 2"#}, "{Int | __elem == 1 or __elem == 2}")]
 #[case::inside_a_tuple(indoc::indoc! {r#"
     c = 1 > 0
-    (1, 2) if c else (3, 4)"#}, Type::Tuple(vec![int(), int()]))]
+    (1, 2) if c else (3, 4)"#}, "({Int | __elem == 1 or __elem == 3}, {Int | __elem == 2 or __elem == 4})")]
 #[case::at_depth(
     indoc::indoc! {r#"
         c = 1 > 0
         ((1, 2), 3) if c else ((4, 5), 6)"#},
-    Type::Tuple(vec![Type::Tuple(vec![int(), int()]), int()])
+    "(({Int | __elem == 1 or __elem == 4}, {Int | __elem == 2 or __elem == 5}), {Int | __elem == 3 or __elem == 6})"
 )]
-fn test_case_arms_join(#[case] code: &str, #[case] expected: Type) {
-    assert_eq!(infer_and_check(code), expected);
+fn test_case_arms_join(#[case] code: &str, #[case] expected: &str) {
+    assert_eq!(infer_and_check(code).to_string(), expected);
 }
 
 /// Arms whose domains differ, both refinements of the *same* source domain. Two
@@ -3755,7 +3765,10 @@ fn test_defined_defer_is_feed_of_collection() {
         x: Feed(_)
         x <<= [1,2,3]
         x"#});
-    assert_eq!(feed_value(&ty), int());
+    assert_eq!(
+        feed_value(&ty).to_string(),
+        "{Int | __elem == 1 or __elem == 2 or __elem == 3}"
+    );
 }
 
 #[test]
@@ -3778,7 +3791,10 @@ fn test_fed_defer_is_feed_of_channel() {
         x: Feed(_)
         [x << i for i in [1,2,3]]
         x"#});
-    assert_eq!(feed_value(&ty), int());
+    assert_eq!(
+        feed_value(&ty).to_string(),
+        "{Int | __elem == 1 or __elem == 2 or __elem == 3}"
+    );
 }
 
 #[test]
@@ -3788,7 +3804,10 @@ fn test_scalar_feeds_join_in_channel() {
         x << 1
         x << 2
         x"#});
-    assert_eq!(feed_value(&ty), int());
+    assert_eq!(
+        feed_value(&ty).to_string(),
+        "{Int | __elem == 1 or __elem == 2}"
+    );
 }
 
 #[test]
@@ -3828,7 +3847,10 @@ fn test_defer_chain_flattens_feeds() {
         x <<= y
         y <<= [0, 1]
         x"#});
-    assert_eq!(feed_value(&ty), int());
+    assert_eq!(
+        feed_value(&ty).to_string(),
+        "{Int | __elem == 0 or __elem == 1}"
+    );
 }
 
 #[test]
@@ -3876,7 +3898,10 @@ fn test_feed_through_param_compatible_types_ok() {
             g(&x)
             x << 1
             x"#});
-    assert_eq!(feed_value(&ty), int());
+    assert_eq!(
+        feed_value(&ty).to_string(),
+        "{Int | __elem == 1 or __elem == 100}"
+    );
 }
 
 #[test]
@@ -4701,7 +4726,7 @@ fn a_tail_read_denotes_the_mut_vars_value() {
 /// reach positions rule 2 exists to keep it out of, which is what the tuple here pins.
 #[test]
 fn a_conditional_over_two_mut_vars_denotes_their_values() {
-    // `Int` in the first slot is the join of the two mutable variables' values (`1` ⊔ `2`); a
+    // The first slot is the join of the two mutable variables' values (`1` ⊔ `2`); a
     // surviving place type would render `Mut(…)` there. The literal keeps its singleton.
     assert_eq!(
         infer_program(indoc! {r#"
@@ -4710,7 +4735,7 @@ fn a_conditional_over_two_mut_vars_denotes_their_values() {
             (x if True else y, 0)
         "#})
         .to_string(),
-        "(Int, Int@0)"
+        "({Int | __elem == 1 or __elem == 2}, Int@0)"
     );
 }
 
@@ -5441,11 +5466,12 @@ fn a_conditional_collection_survives_every_shape_of_consumer() {
     // One spelling, whichever way the sum was reached. `box` boxes a data function's
     // *domain*, so the join of two boxed arms lists domains, and a consumer that rebuilds
     // the sum from what it named lists the same ones.
-    let sum = "Σ (σ : [0..2, 0..3]). (σ ⤇ Int)";
+    let elements = "{Int | __elem == 1 or __elem == 2 or __elem == 3}";
+    let sum = format!("Σ (σ : [0..2, 0..3]). (σ ⤇ {elements})");
     // Collapsing consumers discard the domain, so they never present one to be joined.
     assert_eq!(infer_program(&format!("{c}sum(x)")), int());
-    assert_eq!(infer_program(&format!("{c}max(x)")), int());
-    assert_eq!(infer_program(&format!("{c}min(x)")), int());
+    assert_eq!(infer_program(&format!("{c}max(x)")).to_string(), elements);
+    assert_eq!(infer_program(&format!("{c}min(x)")).to_string(), elements);
     // The binding alone is what the `box`es built.
     assert_eq!(infer_program(&format!("{c}x")).to_string(), sum);
     // A domain-preserving consumer is keyed by the witness the sum's value carries.
@@ -5513,11 +5539,14 @@ fn a_conditional_over_parameters_forms_its_sum_at_the_call_not_the_definition() 
             b if a else d
         "#};
     // Scalar arms: an ordinary join, no collection involved.
-    assert_eq!(infer_program(&format!("{f}f(True, 1, 2)")), int());
+    assert_eq!(
+        infer_program(&format!("{f}f(True, 1, 2)")).to_string(),
+        "{Int | __elem == 1 or __elem == 2}"
+    );
     // Collection arms: the candidates come from the *arguments*.
     assert_eq!(
         infer_program(&format!("{f}f(True, box([1,2]), box([1,2,3]))")).to_string(),
-        "Σ (σ : [0..2, 0..3]). (σ ⤇ Int)"
+        "Σ (σ : [0..2, 0..3]). (σ ⤇ {Int | __elem == 1 or __elem == 2 or __elem == 3})"
     );
     // And a domain-preserving consumer is keyed by its witness, exactly as over a
     // directly-bound one.
@@ -5824,7 +5853,7 @@ fn test_kinding_constraint_survives_instantiation() {
 fn box_builds_the_singleton_sum_over_its_argument() {
     assert_eq!(
         infer_program("box([1, 2, 3])").to_string(),
-        "Σ (σ : [0..3]). (σ ⤇ Int)"
+        "Σ (σ : [0..3]). (σ ⤇ {Int | __elem == 1 or __elem == 2 or __elem == 3})"
     );
 }
 
@@ -5838,7 +5867,7 @@ fn two_boxes_at_a_join_keep_both_candidates() {
                 c: Bool = True
                 box([1, 2]) if c else box([1, 2, 3])"#})
         .to_string(),
-        "Σ (σ : [0..2, 0..3]). (σ ⤇ Int)"
+        "Σ (σ : [0..2, 0..3]). (σ ⤇ {Int | __elem == 1 or __elem == 2 or __elem == 3})"
     );
 }
 
@@ -5974,7 +6003,7 @@ fn a_boxed_dependent_collection_declares_its_binder_on_the_witness() {
         "the Pi binder is declared on the witness domain, got {bare}"
     );
     assert!(
-        bare.ends_with("== __box_k} ⤇ Int))"),
+        bare.ends_with("== __box_k} ⤇ {Int | __elem == 1 or __elem == 2 or __elem == 3}))"),
         "and the element type names it, got {bare}"
     );
 }
@@ -6023,7 +6052,8 @@ fn a_boxed_conditional_collection_is_consumable() {
 }
 
 /// The join keeps both arms' domains rather than collapsing to one. The element type is
-/// shared across a sum's candidates, so the arms' `Int@1` and `Int` join there.
+/// shared across a sum's candidates, so the arms' `Int@1` and
+/// `{Int | __elem == 2 or __elem == 3}` join there.
 #[test]
 fn a_boxed_conditional_keeps_both_candidates() {
     assert_eq!(
@@ -6031,7 +6061,7 @@ fn a_boxed_conditional_keeps_both_candidates() {
             c: Bool = True
             box([1]) if c else box([2, 3])"#})
         .to_string(),
-        "Σ (σ : [0..1, 0..2]). (σ ⤇ Int)"
+        "Σ (σ : [0..1, 0..2]). (σ ⤇ {Int | __elem == 1 or __elem == 2 or __elem == 3})"
     );
 }
 
@@ -6336,8 +6366,8 @@ fn subscript_is_lookup_and_dot_is_projection() {
         "a tuple has no domain to look up in"
     );
 
-    // A key a range lookup proves inside the range has the list's value type, whichever of
-    // the three spellings applies it.
+    // A key a range lookup proves inside the range has the list's value type, the join of its
+    // elements, whichever of the three spellings applies it.
     for program in [
         indoc::indoc! {r#"
             xs = [10, 20, 30]
@@ -6351,8 +6381,8 @@ fn subscript_is_lookup_and_dot_is_projection() {
             xs(0)"#},
     ] {
         assert_eq!(
-            infer_program(program),
-            Type::Base(BaseType::Int),
+            infer_program(program).to_string(),
+            "{Int | __elem == 10 or __elem == 20 or __elem == 30}",
             "a range lookup at a key inside the range: {program}"
         );
     }
@@ -6367,7 +6397,7 @@ fn a_checked_lookup_is_not_an_application() {
     // A key that is certainly absent still type-checks: presence is not a typing question.
     assert_eq!(
         infer_program(&format!("{m}m[9]")).to_string(),
-        "Option(Int)"
+        "Option({Int | __elem == 10 or __elem == 20})"
     );
     // The proven form is the pair to it, and it still demands the membership its domain
     // states — the two are different rules, not one rule with a flag.
@@ -6444,13 +6474,13 @@ fn checked_lookup_boundaries() {
         );
     }
     // A list's key is an `Int`, the base of its range, so a key inside or outside the range
-    // types and the lookup answers `Option(Int)`.
+    // types and the lookup answers an option of the elements' join.
     assert_eq!(
         infer_program(indoc::indoc! {r#"
             xs = [10, 20, 30]
             xs[0]"#})
         .to_string(),
-        "Option(Int)"
+        "Option({Int | __elem == 10 or __elem == 20 or __elem == 30})"
     );
     // The exact form binds `m` at `Map(Int, Int)` itself, so the relaxation has a domain
     // to strip the token from and the lookup answers `Option(Int)`.
@@ -6497,10 +6527,10 @@ fn checked_lookup_on_a_set_is_membership_as_a_value() {
 /// the key's shape.
 ///
 /// Pinned: with the `map`'s entries bound once (`src/ccl/design/collections.md`, "A group-by's
-/// collection is bound once"), inferring through [`infer_program`] reaches the group predicate
-/// again while resolving its own type slots, and coalescing panics. Expected: `Option(Int)`.
-/// Compiled, the program answers it, under `cambra check` too, and
-/// `joins_aggregates_groupby.rs`'s `a_product_keys_a_collection` runs it.
+/// collection is bound once"), inferring the refused lookup `m[1]` through
+/// [`infer_program_err`] reaches the group predicate again while resolving its own type slots,
+/// and coalescing panics. Expected: a rejection. The three lookups before it are inferred, and
+/// `joins_aggregates_groupby.rs`'s `a_product_keys_a_collection` runs them compiled.
 #[test]
 #[should_panic(expected = "predicate resolution repeated inside its own type slots")]
 fn a_product_keys_a_collection() {
@@ -6510,7 +6540,7 @@ fn a_product_keys_a_collection() {
             m[(1, 2)]
         "#})
         .to_string(),
-        "Option(Int)"
+        "Option({Int | __elem == 10 or __elem == 20})"
     );
     assert_eq!(
         infer_program(indoc! {r#"
@@ -6518,7 +6548,7 @@ fn a_product_keys_a_collection() {
             m[(a=1, b=2)]
         "#})
         .to_string(),
-        "Option(Int)"
+        "Option({Int | __elem == 10 or __elem == 20})"
     );
     assert_eq!(
         infer_program(indoc! {r#"
@@ -6561,7 +6591,7 @@ fn checked_lookup_on_a_map_answers_an_option_of_the_value() {
             m = map([(1, 10), (2, 20)])
             m[1]"#})
         .to_string(),
-        "Option(Int)"
+        "Option({Int | __elem == 10 or __elem == 20})"
     );
     assert!(
         !infer_program_err(indoc::indoc! {r#"

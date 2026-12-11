@@ -14,12 +14,11 @@ function, so the range widens as the function does, and the premise is drawn uns
 the domain's is swapped (`TypeKind`'s `sigma_below_iff_elementwise` is why).
 
 Everything is judged up to [`equivTypeKind`], for the same reason `Merge.lean` judges its own
-laws up to `equiv`: a candidate list is a *set*, and the operation builds it by appending, so
-the two orders of one union are the same kind spelled two ways. That also absorbs the one
-place the Rust is finer than the model — it deduplicates candidates by structural
-`CompactType` equality while this deduplicates by `equiv`, so where two candidates are
-equivalent without being identical the Rust keeps both and the model keeps one. Both spell the
-same set, and `equivTypeKind` says so.
+laws up to `equiv`: a candidate list is a set, and the operation builds it by appending, so the
+two orders of one union are the same kind spelled two ways. The Rust compares candidates as
+`memEquiv` does: `CompactType::same_candidate` reads a refinement slot by `refinementsEquiv`, so a
+union keeps one of two equivalent candidates and an intersection keeps a candidate the other side
+spells differently.
 
 ## The two rows that decide a membership
 
@@ -483,23 +482,31 @@ theorem atomsOneRange_congr {a1 a2 : List Atom}
           have := hall x (List.mem_cons_of_mem _ hx)
           simp [this, hb]
 
-/-- Two refinement slots naming the same set agree on whether that set is empty. -/
-theorem refinementSlotEmpty_congr : (c1 c2 : Option (List Predicate)) →
-    refinementsEquiv c1 c2 = true → refinementSlotEmpty c1 = refinementSlotEmpty c2
+/-- Two equivalent refinement slots agree on whether the set is empty: the assignment making
+every atom false reads that. -/
+theorem refinementSlotEmpty_congr {ints : Bool} : (c1 c2 : Option (List Predicate)) →
+    refinementsEquiv ints c1 c2 = true → refinementSlotEmpty c1 = refinementSlotEmpty c2
   | none, none, _ => rfl
   | none, some _, hc => by simp [refinementsEquiv] at hc
   | some _, none, hc => by simp [refinementsEquiv] at hc
-  | some p, some q, hc => by
-      obtain ⟨hpq, hqp⟩ := refinementsEquiv_iff.mp hc
-      cases p with
-      | nil =>
-          cases q with
-          | nil => rfl
-          | cons y _ => simpa using hqp y (List.mem_cons_self ..)
-      | cons x _ =>
-          cases q with
-          | nil => simpa using hpq x (List.mem_cons_self ..)
-          | cons _ _ => rfl
+  | some _, some _, hc => by
+      have h := refinementsEquiv_iff.mp hc (fun _ => false) ⟨Coherent.allFalse, Or.inr (Or.inr rfl)⟩
+      simp only [slotRead, Option.map_some, allHold_allFalse, Option.some.injEq] at h
+      exact h
+
+/-- A list naming one range holds no atom off the `Int` chain. -/
+theorem any_offChain_of_atomsOneRange {a : List Atom} (h : atomsOneRange a = true) :
+    a.any (·.chainRank.isNone) = false := by
+  cases a with
+  | nil => simp [atomsOneRange] at h
+  | cons x rest =>
+      have hx : ∃ n, x = .uintRange n := by
+        cases x <;> simp_all [atomsOneRange]
+      obtain ⟨n, rfl⟩ := hx
+      rw [List.any_eq_false]
+      intro b hb
+      rw [eq_head_of_atomsOneRange h hb]
+      simp [Atom.chainRank]
 
 /-- The predicate is a fact about the position, so two spellings of one position agree on
 it. -/
@@ -524,7 +531,22 @@ theorem denotesAUIntRange_congr : (x y : CompactTy) → CompactTy.equiv x y = tr
       cases v1 <;> cases v2 <;> simp_all
     have hfs : f1.isNone = f2.isNone := by
       cases f1 <;> cases f2 <;> simp_all
-    simp only [denotesAUIntRange, hrange, hrs, hvs, hfs, refinementSlotEmpty_congr _ _ hc]
+    simp only [denotesAUIntRange, hrange, hrs, hvs, hfs]
+    by_cases hpre : (atomsOneRange a2 && r2.isNone && v2.isNone && f2.isNone) = true
+    · -- A lone range holds nothing off the `Int` chain, so `equiv` compares the slots.
+      simp only [Bool.and_eq_true] at hpre
+      obtain ⟨⟨⟨ha, hr2⟩, hv2⟩, hf2⟩ := hpre
+      have hg : (CompactTy.mk a1 r1 v1 f1 c1 wd1).chainBesideOther = false := by
+        rw [← hrange] at ha
+        rw [← hrs] at hr2
+        rw [← hvs] at hv2
+        rw [← hfs] at hf2
+        rcases r1 with _ | _ <;> rcases v1 with _ | _ <;> rcases f1 with _ | _ <;>
+          simp_all [CompactTy.chainBesideOther, CompactTy.offChain,
+            any_offChain_of_atomsOneRange ha]
+      rw [refinementSlotEmpty_congr _ _ (by simpa [hg] using hc)]
+    · simp only [Bool.not_eq_true] at hpre
+      simp [hpre]
 
 /-- Membership in the candidates a `uintRanges` meet keeps: those of `xs` that are ranges.
 Reads like the other two membership lemmas, and needs [`denotesAUIntRange_congr`] to move the

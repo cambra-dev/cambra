@@ -9,6 +9,10 @@ import CclFormal.SubtypingIsTransitive
 successfully materialized concrete operands also bounds their materialized merge.
 This does not assert that the merge bounds those operands.
 
+Both hold in every theory, with no hypothesis on the operands. A positive merge of two leaves keeps
+the wider and joins the refinement sets over it, keeping a narrower range's set under the range's
+bound (`widenSlot`), so every point of the join is a point of one operand's type (`bounds_atoms`).
+
 `coalesce_wellFormed` establishes candidate-pool well-formedness; `leastness_failures_eq_nil`
 then derives the sample's leastness assertion from the general theorem.
 See `formal/design.md`, "Bound and leastness hypotheses" and "Checked samples and their limits".
@@ -17,28 +21,31 @@ See `formal/design.md`, "Bound and leastness hypotheses" and "Checked samples an
 namespace CclFormal
 namespace CompactTy
 
+variable {T : Theory}
+
 /-! ## The side a bound sits on -/
 
 /-- `u` bounds `t` from above or from below, the side a parameter:
-`bounds true u t` is `Subtyping t u` and `bounds false u t` is `Subtyping u t`. In both, `u` is the
-bound and `t` the type it bounds.
+`bounds T true u t` is `Subtyping t u` and `bounds T false u t` is `Subtyping u t`. In both, `u` is
+the bound and `t` the type it bounds.
 
 The bound's side is independent of the merge's polarity. A positive merge's least bound is an upper
 one and a negative merge's is a lower one, so leastness is the diagonal. The off-diagonal is what a
 function's domains need, since a domain
 flips the polarity and the bound's side together. -/
-def bounds (above : Bool) (u t : Ty) : Prop := if above then Subtyping t u else Subtyping u t
+def bounds (T : Theory) (above : Bool) (u t : Ty) : Prop :=
+  if above then Subtyping T t u else Subtyping T u t
 
-theorem bounds_true {u t : Ty} (h : Subtyping t u) : bounds true u t := by
+theorem bounds_true {u t : Ty} (h : Subtyping T t u) : bounds T true u t := by
   simpa [bounds] using h
 
-theorem bounds_false {u t : Ty} (h : Subtyping u t) : bounds false u t := by
+theorem bounds_false {u t : Ty} (h : Subtyping T u t) : bounds T false u t := by
   simpa [bounds] using h
 
-theorem of_bounds_true {u t : Ty} (h : bounds true u t) : Subtyping t u := by
+theorem of_bounds_true {u t : Ty} (h : bounds T true u t) : Subtyping T t u := by
   simpa [bounds] using h
 
-theorem of_bounds_false {u t : Ty} (h : bounds false u t) : Subtyping u t := by
+theorem of_bounds_false {u t : Ty} (h : bounds T false u t) : Subtyping T u t := by
   simpa [bounds] using h
 
 /-! ## Refinements, on and off a materialized shape
@@ -82,25 +89,27 @@ own peel when its refinement set is empty, which `Ty.peel_nil_self` supplies for
 a well-formed type and `attachRefinements_peel_self` for a materialized one. -/
 theorem subtyping_of_peel {x y : Ty} (hx : x.peel.2 = [] → x.peel.1 = x)
     (hy : y.peel.2 = [] → y.peel.1 = y)
-    (hbase : Subtyping x.peel.1 y.peel.1) (href : ∀ p ∈ y.peel.2, p ∈ x.peel.2) : Subtyping x y :=
-      by
+    (hbase : Subtyping T x.peel.1 y.peel.1) (href : T.Entails x.peel.1 x.peel.2 y.peel.2) :
+    Subtyping T x y := by
   by_cases h : x.peel.2 = [] ∧ y.peel.2 = []
   · rw [← hx h.1, ← hy h.2]
     exact hbase
   · exact .refined rfl rfl (by
       rcases not_and_or' h with h' | h'
       · exact Or.inl h'
-      · exact Or.inr h') (deficit_eq_nil_iff.mpr href) hbase
+      · exact Or.inr h') href hbase
 
-/-- Peel inversion and reconstruction together: a subtyping edge is its peeled
-base edge and refinement containment, and nothing else. -/
+/-- Peel inversion and reconstruction together, where the peeled bases make no range demand: a
+subtyping edge is its peeled base edge and the entailment of the refinements, and nothing else. -/
 theorem subtyping_iff_peel {x y : Ty} (hx : x.peel.2 = [] → x.peel.1 = x)
-    (hy : y.peel.2 = [] → y.peel.1 = y) :
-    Subtyping x y ↔ (Subtyping x.peel.1 y.peel.1 ∧ ∀ p ∈ y.peel.2, p ∈ x.peel.2) := by
+    (hy : y.peel.2 = [] → y.peel.1 = y) (hrd : rangeDemand x.peel.1 y.peel.1 = false) :
+    Subtyping T x y ↔ (Subtyping T x.peel.1 y.peel.1 ∧ T.Entails x.peel.1 x.peel.2 y.peel.2) := by
   constructor
   · intro h
-    obtain ⟨hdef, hbase⟩ := subtyping_peel_inv h
-    exact ⟨hbase, deficit_eq_nil_iff.mp hdef⟩
+    rcases subtyping_peel_inv h with ⟨hent, hbase⟩ | ⟨hrd', _⟩
+    · exact ⟨hbase, hent⟩
+    · rw [hrd] at hrd'
+      cases hrd'
   · intro ⟨hbase, href⟩
     exact subtyping_of_peel hx hy hbase href
 
@@ -175,8 +184,8 @@ theorem productKind_named : ∀ {x : Ty}, productKind x = some .named → ∃ fs
 /-- The positional half of every tuple rule: each position the upper tuple lists resolves in the
 lower one, below it. -/
 theorem positions_edge {ts bs : List Ty} (hlen : bs.length ≤ ts.length)
-    (hget : ∀ (i : Nat) t0 t1, ts[i]? = some t0 → bs[i]? = some t1 → Subtyping t0 t1) :
-    ∀ (i : Nat) t, bs[i]? = some t → ∃ s, ts[i]? = some s ∧ Subtyping s t := by
+    (hget : ∀ (i : Nat) t0 t1, ts[i]? = some t0 → bs[i]? = some t1 → Subtyping T t0 t1) :
+    ∀ (i : Nat) t, bs[i]? = some t → ∃ s, ts[i]? = some s ∧ Subtyping T s t := by
   intro i t hk
   have hi : i < bs.length := by
     rcases Nat.lt_or_ge i bs.length with hlt | hge
@@ -192,11 +201,11 @@ product, both are, at the same spelling, every field the supertype demands resol
 the subtype, and the closure half holds. One statement for every product rule and for either
 operand being the known one, since whether the product under discussion is
 the subtype or the supertype depends on the bound's side. -/
-theorem product_subtyping_edge {x y : Ty} (h : Subtyping x y) (hx : x.peel.2 = [])
+theorem product_subtyping_edge {x y : Ty} (h : Subtyping T x y) (hx : x.peel.2 = [])
     (hy : y.peel.2 = [])
     (hprod : (productKind x).isSome = true ∨ (productKind y).isSome = true) :
     ∃ k, productKind x = some k ∧ productKind y = some k ∧
-      (∀ key t, productAt y key = some t → ∃ s, productAt x key = some s ∧ Subtyping s t) ∧
+      (∀ key t, productAt y key = some t → ∃ s, productAt x key = some s ∧ Subtyping T s t) ∧
       ClosedBelow x y := by
   cases h with
   | tuple hlen hget =>
@@ -233,7 +242,7 @@ theorem product_subtyping_edge {x y : Ty} (h : Subtyping x y) (hx : x.peel.2 = [
       have hmem := mem_of_lookup hk
       obtain ⟨s, hs⟩ := Option.isSome_iff_exists.mp (hpres n t hmem)
       exact ⟨s, by rw [← lookupBy_eq_lookup]; exact hs, hpay n s t hmem hs⟩
-  | refined hpl hpr hg _ _ =>
+  | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
     rw [hpl] at hx
     rw [hpr] at hy
     rcases hg with hg | hg
@@ -247,15 +256,15 @@ membership premise needs. -/
 theorem product_subtyping_of {x y : Ty} {k : KeyKind} (hx : productKind x = some k)
     (hy : productKind y = some k)
     (hndy : ∀ gs : List (String × Ty), y = .record gs → (gs.map (·.1)).Nodup)
-    (hfields : ∀ k t, productAt y k = some t → ∃ s, productAt x k = some s ∧ Subtyping s t)
+    (hfields : ∀ k t, productAt y k = some t → ∃ s, productAt x k = some s ∧ Subtyping T s t)
     (hcl : ClosedBelow x y) :
-    Subtyping x y := by
+    Subtyping T x y := by
   cases k
   · -- The positional fields give the upper tuple's positions in the lower one.
     have hpos : ∀ {ts bs : List Ty},
-        (∀ (i : Nat) (t : Ty), bs[i]? = some t → ∃ s, ts[i]? = some s ∧ Subtyping s t) →
+        (∀ (i : Nat) (t : Ty), bs[i]? = some t → ∃ s, ts[i]? = some s ∧ Subtyping T s t) →
         bs.length ≤ ts.length ∧
-          ∀ (i : Nat) t0 t1, ts[i]? = some t0 → bs[i]? = some t1 → Subtyping t0 t1 := by
+          ∀ (i : Nat) t0 t1, ts[i]? = some t0 → bs[i]? = some t1 → Subtyping T t0 t1 := by
       intro ts bs hf
       refine ⟨?_, fun i t0 t1 h0 h1 => ?_⟩
       · rcases Nat.lt_or_ge ts.length bs.length with hlt | hge
@@ -289,7 +298,7 @@ theorem product_subtyping_of {x y : Ty} {k : KeyKind} (hx : productKind x = some
   · obtain ⟨fs, rfl⟩ := productKind_named hx
     obtain ⟨gs, rfl⟩ := productKind_named hy
     have hnd : (gs.map (·.1)).Nodup := hndy gs rfl
-    have hstep : ∀ n t1, (n, t1) ∈ gs → ∃ s, lookupBy fs n = some s ∧ Subtyping s t1 := by
+    have hstep : ∀ n t1, (n, t1) ∈ gs → ∃ s, lookupBy fs n = some s ∧ Subtyping T s t1 := by
       intro n t1 hmem
       obtain ⟨s, hs, hsub⟩ := hfields (.name n) t1 (by
         rw [productAt, ← lookupBy_eq_lookup]
@@ -321,11 +330,11 @@ theorem isVariant_ex : ∀ {x : Ty}, isVariant x = true → ∃ tags, x = .varia
 /-- A variant edge, inverted: with neither operand refined and one of them a
 variant, both are, and every tag the subtype may produce the supertype accepts
 above it. -/
-theorem variant_subtyping_edge {x y : Ty} (h : Subtyping x y) (hx : x.peel.2 = [])
+theorem variant_subtyping_edge {x y : Ty} (h : Subtyping T x y) (hx : x.peel.2 = [])
     (hy : y.peel.2 = [])
     (hvar : isVariant x = true ∨ isVariant y = true) :
     isVariant x = true ∧ isVariant y = true ∧
-      ∀ k s, variantAt x k = some s → ∃ t, variantAt y k = some t ∧ Subtyping s t := by
+      ∀ k s, variantAt x k = some s → ∃ t, variantAt y k = some t ∧ Subtyping T s t := by
   cases h with
   | variant hacc hpay =>
     refine ⟨rfl, rfl, ?_⟩
@@ -334,7 +343,7 @@ theorem variant_subtyping_edge {x y : Ty} (h : Subtyping x y) (hx : x.peel.2 = [
     have hmem := mem_of_lookup hk
     obtain ⟨t, ht⟩ := Option.isSome_iff_exists.mp (hacc k s hmem)
     exact ⟨t, by rw [← lookupBy_eq_lookup]; exact ht, hpay k s t hmem ht⟩
-  | refined hpl hpr hg _ _ =>
+  | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
     rw [hpl] at hx
     rw [hpr] at hy
     rcases hg with hg | hg
@@ -347,12 +356,12 @@ supplies the unique tags the rule's membership premise needs, on the subtype
 this time. -/
 theorem variant_subtyping_of {x y : Ty} (hx : isVariant x = true) (hy : isVariant y = true)
     (hndx : ∀ tags : List (FieldKey × Ty), x = .variant tags → (tags.map (·.1)).Nodup)
-    (htags : ∀ k s, variantAt x k = some s → ∃ t, variantAt y k = some t ∧ Subtyping s t) :
-      Subtyping x y := by
+    (htags : ∀ k s, variantAt x k = some s → ∃ t, variantAt y k = some t ∧ Subtyping T s t) :
+      Subtyping T x y := by
   obtain ⟨tx, rfl⟩ := isVariant_ex hx
   obtain ⟨ty, rfl⟩ := isVariant_ex hy
   have hnd : (tx.map (·.1)).Nodup := hndx tx rfl
-  have hstep : ∀ k s, (k, s) ∈ tx → ∃ t, lookupBy ty k = some t ∧ Subtyping s t := by
+  have hstep : ∀ k s, (k, s) ∈ tx → ∃ t, lookupBy ty k = some t ∧ Subtyping T s t := by
     intro k s hmem
     obtain ⟨t, ht, hsub⟩ := htags k s (by
       rw [variantAt, ← lookupBy_eq_lookup]
@@ -376,10 +385,10 @@ def isFn : Ty → Bool
 /-- A function edge, inverted: with neither operand refined and one of them a
 function, both are, their kinds agree, the domain runs against the edge, a `data`
 domain runs both ways, and the codomains run with it. -/
-theorem fn_subtyping_edge {x y : Ty} (h : Subtyping x y) (hx : x.peel.2 = []) (hy : y.peel.2 = [])
+theorem fn_subtyping_edge {x y : Ty} (h : Subtyping T x y) (hx : x.peel.2 = []) (hy : y.peel.2 = [])
     (hfn : isFn x = true ∨ isFn y = true) :
     ∃ n0 n1 k d0 c0 d1 c1, x = .fn n0 k d0 c0 ∧ y = .fn n1 k d1 c1 ∧
-      Subtyping d1 d0 ∧ (k = .data → Subtyping d0 d1) ∧ Subtyping c0 c1 := by
+      Subtyping T d1 d0 ∧ (k = .data → Subtyping T d0 d1) ∧ Subtyping T c0 c1 := by
   cases h with
   | fnCompute hk hnd hdom hcod =>
     rename_i n0 n1 k0 k1 d0 c0 d1 c1
@@ -388,7 +397,7 @@ theorem fn_subtyping_edge {x y : Ty} (h : Subtyping x y) (hx : x.peel.2 = []) (h
     exact ⟨n0, n1, k0, d0, c0, d1, c1, rfl, rfl, hdom, fun h0 => absurd ⟨h0, h0⟩ hnd, hcod⟩
   | fnData hdom hinv hcod =>
     exact ⟨_, _, _, _, _, _, _, rfl, rfl, hdom, fun _ => hinv, hcod⟩
-  | refined hpl hpr hg _ _ =>
+  | refined hpl hpr hg _ _ | refinedRange hpl hpr hg _ _ =>
     rw [hpl] at hx
     rw [hpr] at hy
     rcases hg with hg | hg
@@ -398,8 +407,8 @@ theorem fn_subtyping_edge {x y : Ty} (h : Subtyping x y) (hx : x.peel.2 = []) (h
 
 /-- Construction: the same edge, assembled. -/
 theorem fn_subtyping_of {n0 n1 : Option String} {k : FunKind} {d0 c0 d1 c1 : Ty}
-    (hdom : Subtyping d1 d0) (hinv : k = .data → Subtyping d0 d1) (hcod : Subtyping c0 c1) :
-    Subtyping (.fn n0 k d0 c0) (.fn n1 k d1 c1) := by
+    (hdom : Subtyping T d1 d0) (hinv : k = .data → Subtyping T d0 d1) (hcod : Subtyping T c0 c1) :
+    Subtyping T (.fn n0 k d0 c0) (.fn n1 k d1 c1) := by
   cases k
   · exact .fnCompute trivial (by simp) hdom hcod
   · exact .fnData hdom (hinv rfl) hcod
@@ -671,45 +680,80 @@ Every case below ends the same way: the shapes are related and the refinement se
 bound's side. Both halves are stated once here, so the four cases
 differ only in what they do to the shape. -/
 
-/-- The refinement half of a bound: the demanded set is supplied, on whichever
-side the bound sits. -/
-def refinementsBound (above : Bool) (u : Ty) (c : Option (List Predicate)) : Prop :=
-  if above then ∀ x ∈ u.peel.2, x ∈ refinementsOf c else ∀ x ∈ refinementsOf c, x ∈ u.peel.2
+/-- The refinement half of a bound at a materialized shape `base`: on the bound's side, the
+supplied refinements entail the demanded ones, at the subtype's base. -/
+def refinementsBound (T : Theory) (above : Bool) (u base : Ty) (c : Option (List Predicate)) :
+    Prop :=
+  if above then T.Entails base (refinementsOf c) u.peel.2
+  else T.Entails u.peel.1 u.peel.2 (refinementsOf c)
 
-/-- A bound on a materialized type is a bound on its shape together with the
-refinement half, and nothing else. -/
+/-- A bound on a materialized type whose shape is not a leaf is a bound on its shape together
+with the refinement half, and nothing else: no range demand relates a shape that is not a leaf. -/
 theorem bounds_attach_iff (above : Bool) {base u : Ty} {c : Option (List Predicate)}
-    (hnr : base.isRefined = false) (hwu : u.WellFormed) :
-    bounds above u (attachRefinements base c) ↔
-      (bounds above u.peel.1 base ∧ refinementsBound above u c) := by
+    (hnr : base.isRefined = false) (hleaf : base.isLeaf = false) (hwu : u.WellFormed) :
+    bounds T above u (attachRefinements base c) ↔
+      (bounds T above u.peel.1 base ∧ refinementsBound T above u base c) := by
+  have hrl : ∀ b, rangeDemand b base = false := fun b => by
+    cases h : rangeDemand b base
+    · rfl
+    · rw [rangeDemand_leaf_right h] at hleaf
+      cases hleaf
+  have hrr : ∀ b, rangeDemand base b = false := fun b => by
+    cases h : rangeDemand base b
+    · rfl
+    · rw [rangeDemand_leaf_left h] at hleaf
+      cases hleaf
   cases above
   · simp only [bounds, refinementsBound, Bool.false_eq_true, if_false]
-    rw [subtyping_iff_peel (Ty.peel_nil_self hwu) (attachRefinements_peel_self hnr c),
-      attachRefinements_peel hnr]
+    rw [subtyping_iff_peel (Ty.peel_nil_self hwu) (attachRefinements_peel_self hnr c)
+      (by rw [attachRefinements_peel hnr]; exact hrl _), attachRefinements_peel hnr]
   · simp only [bounds, refinementsBound, if_true]
-    rw [subtyping_iff_peel (attachRefinements_peel_self hnr c) (Ty.peel_nil_self hwu),
-      attachRefinements_peel hnr]
+    rw [subtyping_iff_peel (attachRefinements_peel_self hnr c) (Ty.peel_nil_self hwu)
+      (by rw [attachRefinements_peel hnr]; exact hrr _), attachRefinements_peel hnr]
 
-/-- The refinement half survives the merge at either polarity: a positive merge
-intersects the two sets, so it is contained in each, and a negative one unites
-them, so it contains each — and that is the containment the bound's side wants. -/
-theorem refinementsBound_merge (pol above : Bool) {u : Ty} {p q : List Predicate}
-    (h1 : refinementsBound above u (some p)) (h2 : refinementsBound above u (some q)) :
-    refinementsBound above u (mergeRefinements pol (some p) (some q)) := by
-  simp only [refinementsBound, refinementsOf, mergeRefinements] at h1 h2 ⊢
-  cases above <;> cases pol <;>
-    simp only [Bool.false_eq_true, if_false, if_true] at h1 h2 ⊢
-  · exact fun x hx => (List.mem_append.mp hx).elim (h1 x) (h2 x)
-  · exact fun x hx => h1 x (List.mem_filter.mp hx).1
-  · exact fun x hx => List.mem_append.mpr (Or.inl (h1 x hx))
-  · exact fun x hx => List.mem_filter.mpr ⟨h1 x hx, by simpa using h2 x hx⟩
+/-- The refinement half survives the merge at either polarity, at shapes that are not leaves. A
+positive merge joins the two sets and a negative one conjoins them. Below the bound, the bound's
+refinements entail each set and so entail either merge. Above it, each set entails the bound's
+refinements at every point, since a theory reads no shape that is not a leaf, and so does either
+merge. -/
+theorem refinementsBound_merge (pol above : Bool) {u ba bb bm : Ty} {p q : List Predicate}
+    (hla : ba.isLeaf = false) (hlb : bb.isLeaf = false)
+    (h1 : refinementsBound T above u ba (some p)) (h2 : refinementsBound T above u bb (some q)) :
+    refinementsBound T above u bm (mergeRefinements pol (some p) (some q)) := by
+  cases above
+  · simp only [refinementsBound, Bool.false_eq_true, if_false, refinementsOf,
+      mergeRefinements] at h1 h2 ⊢
+    intro x hx hU
+    rw [allHold_mergeSets]
+    have hp := h1 x hx hU
+    have hq := h2 x hx hU
+    cases pol <;> simp [hp, hq]
+  · simp only [refinementsBound, if_true, refinementsOf, mergeRefinements] at h1 h2 ⊢
+    intro x _ hm
+    rw [allHold_mergeSets] at hm
+    cases pol
+    · simp only [Bool.false_eq_true, if_false, Bool.and_eq_true] at hm
+      exact h1 x (Theory.inBase_of_not_leaf hla x) hm.1
+    · simp only [if_true, Bool.or_eq_true] at hm
+      rcases hm with hm | hm
+      · exact h1 x (Theory.inBase_of_not_leaf hla x) hm
+      · exact h2 x (Theory.inBase_of_not_leaf hlb x) hm
+
+/-- A product shape is not a leaf. -/
+theorem isLeaf_of_productKind {x : Ty} (h : (productKind x).isSome = true) : x.isLeaf = false := by
+  cases x <;> simp_all [productKind, Ty.isLeaf]
+
+/-- A variant shape is not a leaf. -/
+theorem isLeaf_of_isVariant {x : Ty} (h : isVariant x = true) : x.isLeaf = false := by
+  cases x <;> simp_all [isVariant, Ty.isLeaf]
 
 /-! ## The merged position, slot by slot -/
 
 theorem merge_atoms_slot (pol : Bool) (as bs : List Atom) (c₁ c₂ : Option (List Predicate))
     (has : as ≠ []) (hbs : bs ≠ []) :
     merge pol (.mk as none none none c₁ wd₁) (.mk bs none none none c₂ wd₂)
-      = .mk (as ++ bs) none none none (mergeRefinements pol c₁ c₂) (mergeWidth pol wd₁ wd₂) := by
+      = .mk (as ++ bs) none none none
+        (mergeSlot pol true (widestRank as) c₁ true (widestRank bs) c₂) (mergeWidth pol wd₁ wd₂) := by
   rw [merge.eq_def]
   rcases as with _ | ⟨α, as⟩
   · exact absurd rfl has
@@ -724,7 +768,9 @@ theorem merge_record_slot (pol : Bool) (ma mb : List (FieldKey × CompactTy))
           else unionMapGo pol ma mb ++ mb.filter (fun kw => (ma.lookup kw.1).isNone)))
         none none (mergeRefinements pol c₁ c₂) (mergeWidth pol wd₁ wd₂) := by
   rw [merge.eq_def]
-  rfl
+  simp only [namesShape, widestRank, List.isEmpty_nil, Bool.not_true, Option.isSome_some,
+    Option.isSome_none, Bool.or_false, Bool.or_true, mergeSlot_unranked, contributed_shaped,
+    List.append_nil]
 
 theorem merge_variant_slot (pol : Bool) (ma mb : List (FieldKey × CompactTy))
     (c₁ c₂ : Option (List Predicate)) :
@@ -734,7 +780,9 @@ theorem merge_variant_slot (pol : Bool) (ma mb : List (FieldKey × CompactTy))
           else intersectMap pol ma mb)) none (mergeRefinements pol c₁ c₂)
         (mergeWidth pol wd₁ wd₂) := by
   rw [merge.eq_def]
-  rfl
+  simp only [namesShape, widestRank, List.isEmpty_nil, Bool.not_true, Option.isSome_some,
+    Option.isSome_none, Bool.or_false, Bool.or_true, mergeSlot_unranked, contributed_shaped,
+    List.append_nil]
 
 theorem merge_fn_slot (pol : Bool) (g₁ g₂ : KindMerge × CompactTy × CompactTy)
     (c₁ c₂ : Option (List Predicate)) :
@@ -742,7 +790,9 @@ theorem merge_fn_slot (pol : Bool) (g₁ g₂ : KindMerge × CompactTy × Compac
       = .mk [] none none (some (mergeFun pol g₁ g₂)) (mergeRefinements pol c₁ c₂)
         (mergeWidth pol wd₁ wd₂) := by
   rw [merge.eq_def]
-  rfl
+  simp only [namesShape, widestRank, List.isEmpty_nil, Bool.not_true, Option.isSome_some,
+    Option.isSome_none, Bool.or_false, Bool.or_true, mergeSlot_unranked, contributed_shaped,
+    List.append_nil]
 
 /-- Materializing the merge forces both operands to the same shape. The merge
 leaves a slot absent only when both operands do, so a slot only one of them
@@ -781,12 +831,12 @@ which of the two must resolve the other's keys flips — which is the whole diff
 side makes in the keyed
 cases. -/
 
-theorem product_bounds_edge (above : Bool) {P y : Ty} (h : bounds above y P)
+theorem product_bounds_edge (above : Bool) {P y : Ty} (h : bounds T above y P)
     (hP : (productKind P).isSome = true) (hpP : P.peel.2 = []) (hpy : y.peel.2 = []) :
     ∃ k, productKind P = some k ∧ productKind y = some k ∧
       (if above then ∀ key t, productAt y key = some t → (productAt P key).isSome = true
         else ∀ key s, productAt P key = some s → (productAt y key).isSome = true) ∧
-      (∀ key s t, productAt P key = some s → productAt y key = some t → bounds above t s) ∧
+      (∀ key s t, productAt P key = some s → productAt y key = some t → bounds T above t s) ∧
       (if above then ClosedBelow P y else ClosedBelow y P) := by
   cases above
   · obtain ⟨k, hky, hkP, hfields, hcl⟩ :=
@@ -820,9 +870,9 @@ theorem product_bounds_of (above : Bool) {P y : Ty} {k : KeyKind}
     (hndy : ∀ gs : List (String × Ty), y = .record gs → (gs.map (·.1)).Nodup)
     (hpres : if above then ∀ key t, productAt y key = some t → (productAt P key).isSome = true
       else ∀ key s, productAt P key = some s → (productAt y key).isSome = true)
-    (hpay : ∀ key s t, productAt P key = some s → productAt y key = some t → bounds above t s)
+    (hpay : ∀ key s t, productAt P key = some s → productAt y key = some t → bounds T above t s)
     (hcl : if above then ClosedBelow P y else ClosedBelow y P) :
-    bounds above y P := by
+    bounds T above y P := by
   cases above
   · simp only [Bool.false_eq_true, if_false] at hpres hcl
     refine bounds_false (product_subtyping_of hy hP hndP (fun key s hs => ?_) hcl)
@@ -833,12 +883,12 @@ theorem product_bounds_of (above : Bool) {P y : Ty} {k : KeyKind}
     obtain ⟨s, hs⟩ := Option.isSome_iff_exists.mp (hpres key t ht)
     exact ⟨s, hs, of_bounds_true (hpay key s t hs ht)⟩
 
-theorem variant_bounds_edge (above : Bool) {P y : Ty} (h : bounds above y P)
+theorem variant_bounds_edge (above : Bool) {P y : Ty} (h : bounds T above y P)
     (hP : isVariant P = true) (hpP : P.peel.2 = []) (hpy : y.peel.2 = []) :
     isVariant y = true ∧
       (if above then ∀ key s, variantAt P key = some s → (variantAt y key).isSome = true
         else ∀ key t, variantAt y key = some t → (variantAt P key).isSome = true) ∧
-      (∀ key s t, variantAt P key = some s → variantAt y key = some t → bounds above t s) := by
+      (∀ key s t, variantAt P key = some s → variantAt y key = some t → bounds T above t s) := by
   cases above
   · obtain ⟨hy, -, htags⟩ := variant_subtyping_edge (of_bounds_false h) hpy hpP (Or.inr hP)
     refine ⟨hy, ?_, ?_⟩
@@ -869,8 +919,8 @@ theorem variant_bounds_of (above : Bool) {P y : Ty}
     (hndy : ∀ tags : List (FieldKey × Ty), y = .variant tags → (tags.map (·.1)).Nodup)
     (hpres : if above then ∀ key s, variantAt P key = some s → (variantAt y key).isSome = true
       else ∀ key t, variantAt y key = some t → (variantAt P key).isSome = true)
-    (hpay : ∀ key s t, variantAt P key = some s → variantAt y key = some t → bounds above t s) :
-    bounds above y P := by
+    (hpay : ∀ key s t, variantAt P key = some s → variantAt y key = some t → bounds T above t s) :
+    bounds T above y P := by
   cases above
   · simp only [Bool.false_eq_true, if_false] at hpres
     refine bounds_false (variant_subtyping_of hy hP hndy fun key t ht => ?_)
@@ -948,12 +998,12 @@ theorem keyed_payload_bounds (intersectKeys pol above : Bool) {ma mb : List (Fie
     (ih : ∀ (v w : CompactTy) (tv tw tvw : Ty), ma.lookup k = some v → mb.lookup k = some w →
       coalesce pol v = .ok (some tv) → coalesce pol w = .ok (some tw) →
       coalesce pol (merge pol v w) = .ok (some tvw) →
-      bounds above t tv → bounds above t tw → bounds above t tvw)
+      bounds T above t tv → bounds T above t tw → bounds T above t tvw)
     (hM : (mergeKeyed intersectKeys pol ma mb).lookup k = some vw)
     (hsm : coalesce pol vw = .ok (some sm))
-    (hta : ∀ v, ma.lookup k = some v → ∃ sa, coalesce pol v = .ok (some sa) ∧ bounds above t sa)
-    (htb : ∀ w, mb.lookup k = some w → ∃ sb, coalesce pol w = .ok (some sb) ∧ bounds above t sb) :
-    bounds above t sm := by
+    (hta : ∀ v, ma.lookup k = some v → ∃ sa, coalesce pol v = .ok (some sa) ∧ bounds T above t sa)
+    (htb : ∀ w, mb.lookup k = some w → ∃ sb, coalesce pol w = .ok (some sb) ∧ bounds T above t sb) :
+    bounds T above t sm := by
   rw [mergeKeyed_lookup] at hM
   rcases hva : ma.lookup k with _ | v <;> rcases hvb : mb.lookup k with _ | w <;>
     rw [hva, hvb] at hM
@@ -1013,12 +1063,12 @@ theorem bounds_record (pol above : Bool) {ma mb : List (FieldKey × CompactTy)}
       ma.lookup k = some v → mb.lookup k = some w →
       coalesce pol v = .ok (some tv) → coalesce pol w = .ok (some tw) →
       coalesce pol (merge pol v w) = .ok (some tvw) →
-      t.WellFormed → bounds above t tv → bounds above t tw → bounds above t tvw)
+      t.WellFormed → bounds T above t tv → bounds T above t tw → bounds T above t tvw)
     (ha : coalesce pol (.mk [] (some ma) none none (some p) wda) = .ok (some ta))
     (hb : coalesce pol (.mk [] (some mb) none none (some q) wdb) = .ok (some tb))
     (hm : coalesce pol (merge pol (.mk [] (some ma) none none (some p) wda)
       (.mk [] (some mb) none none (some q) wdb)) = .ok (some tm))
-    (hba : bounds above u ta) (hbb : bounds above u tb) : bounds above u tm := by
+    (hba : bounds T above u ta) (hbb : bounds T above u tb) : bounds T above u tm := by
   obtain ⟨Pa, rfl, hnra, hnea, hkia, hfwa, hbwa, -, hwva⟩ := coalesce_record_view pol hnda ha
   obtain ⟨Pb, rfl, hnrb, hneb, hkib, hfwb, hbwb, -, hwvb⟩ := coalesce_record_view pol hndb hb
   rw [merge_record_slot, show (if pol then intersectMap pol ma mb
@@ -1029,10 +1079,15 @@ theorem bounds_record (pol above : Bool) {ma mb : List (FieldKey × CompactTy)}
     · exact nodupKeys_unionMap hnda hndb
     · exact nodupKeys_intersectMap hnda
   obtain ⟨Pm, rfl, hnrm, hnem, hkim, hfwm, hbwm, hnpm, hwvm⟩ := coalesce_record_view pol hndM hm
-  rw [bounds_attach_iff above hnra hwu] at hba
-  rw [bounds_attach_iff above hnrb hwu] at hbb
-  rw [bounds_attach_iff above hnrm hwu]
-  refine ⟨?_, refinementsBound_merge pol above hba.2 hbb.2⟩
+  have hlf : ∀ {m : List (FieldKey × CompactTy)} {P : Ty}, m ≠ [] →
+      (∀ k ∈ m.map Prod.fst, productKind P = some (keyKind k)) → P.isLeaf = false :=
+    fun hne hk => by
+      obtain ⟨k, hk'⟩ := exists_mem_keys hne
+      exact isLeaf_of_productKind (by rw [hk k hk']; rfl)
+  rw [bounds_attach_iff above hnra (hlf hnea hkia) hwu] at hba
+  rw [bounds_attach_iff above hnrb (hlf hneb hkib) hwu] at hbb
+  rw [bounds_attach_iff above hnrm (hlf hnem hkim) hwu]
+  refine ⟨?_, refinementsBound_merge pol above (hlf hnea hkia) (hlf hneb hkib) hba.2 hbb.2⟩
   -- The shape half. Both operands' products and `u`'s peel share a spelling, and
   -- the merged map's keys come from the operands, so it shares theirs.
   have hwup : u.peel.1.WellFormed := Ty.WellFormed.peel_fst hwu
@@ -1242,12 +1297,12 @@ theorem bounds_variant (pol above : Bool) {ma mb : List (FieldKey × CompactTy)}
       ma.lookup k = some v → mb.lookup k = some w →
       coalesce pol v = .ok (some tv) → coalesce pol w = .ok (some tw) →
       coalesce pol (merge pol v w) = .ok (some tvw) →
-      t.WellFormed → bounds above t tv → bounds above t tw → bounds above t tvw)
+      t.WellFormed → bounds T above t tv → bounds T above t tw → bounds T above t tvw)
     (ha : coalesce pol (.mk [] none (some ma) none (some p) wda) = .ok (some ta))
     (hb : coalesce pol (.mk [] none (some mb) none (some q) wdb) = .ok (some tb))
     (hm : coalesce pol (merge pol (.mk [] none (some ma) none (some p) wda)
       (.mk [] none (some mb) none (some q) wdb)) = .ok (some tm))
-    (hba : bounds above u ta) (hbb : bounds above u tb) : bounds above u tm := by
+    (hba : bounds T above u ta) (hbb : bounds T above u tb) : bounds T above u tm := by
   obtain ⟨Pa, rfl, hnra, hva, hfwa, hbwa, hnpa⟩ := coalesce_variant_view pol hnda ha
   obtain ⟨Pb, rfl, hnrb, hvb, hfwb, hbwb, hnpb⟩ := coalesce_variant_view pol hndb hb
   rw [merge_variant_slot, show (if pol then
@@ -1258,10 +1313,11 @@ theorem bounds_variant (pol above : Bool) {ma mb : List (FieldKey × CompactTy)}
     · exact nodupKeys_intersectMap hnda
     · exact nodupKeys_unionMap hnda hndb
   obtain ⟨Pm, rfl, hnrm, hvm, hfwm, hbwm, hnpm⟩ := coalesce_variant_view pol hndM hm
-  rw [bounds_attach_iff above hnra hwu] at hba
-  rw [bounds_attach_iff above hnrb hwu] at hbb
-  rw [bounds_attach_iff above hnrm hwu]
-  refine ⟨?_, refinementsBound_merge pol above hba.2 hbb.2⟩
+  rw [bounds_attach_iff above hnra (isLeaf_of_isVariant hva) hwu] at hba
+  rw [bounds_attach_iff above hnrb (isLeaf_of_isVariant hvb) hwu] at hbb
+  rw [bounds_attach_iff above hnrm (isLeaf_of_isVariant hvm) hwu]
+  refine ⟨?_, refinementsBound_merge pol above (isLeaf_of_isVariant hva)
+    (isLeaf_of_isVariant hvb) hba.2 hbb.2⟩
   have hwup : u.peel.1.WellFormed := Ty.WellFormed.peel_fst hwu
   have hpu : u.peel.1.peel.2 = [] := by rw [Ty.peel_fst_peel]
   have hpPa : Pa.peel.2 = [] := by rw [Ty.peel_of_not_refined hnra]
@@ -1328,6 +1384,129 @@ theorem coalesce_atoms_ok (pol : Bool) {as : List Atom} {c : Option (List Predic
     exact ⟨(atomTy_leaf α).1, atomTy_wellFormed α⟩
   · cases h
 
+/-- An edge out of a refined leaf survives strengthening the leaf's refinements. -/
+theorem up_strengthen {s u : Ty} {C M : List Predicate} (hs : s.isRefined = false)
+    (hwu : u.WellFormed) (hM : PropEntails M C)
+    (h : Subtyping T (attachRefinements s (some C)) u) :
+    Subtyping T (attachRefinements s (some M)) u := by
+  have hp := attachRefinements_peel hs (some C)
+  have hpM := attachRefinements_peel hs (some M)
+  rcases subtyping_peel_inv h with ⟨hent, hbase⟩ | ⟨hrd, hent⟩
+  · rw [hp] at hent hbase
+    refine subtyping_of_peel (attachRefinements_peel_self hs _) (Ty.peel_nil_self hwu)
+      (by rw [hpM]; exact hbase) ?_
+    rw [hpM]
+    exact fun x hx hm => hent x hx (hM _ hm)
+  · rw [hp] at hrd hent
+    refine Subtyping.of_peel_at (by rw [hpM]; exact hrd) ?_
+    rw [hpM]
+    exact fun x hx hm => hent x hx (hM _ hm)
+
+/-- An edge into a refined leaf entails the leaf's refinements, whichever refinement rule derives
+it. -/
+theorem entails_of_down {s u : Ty} {C : List Predicate} (hs : s.isRefined = false)
+    (h : Subtyping T u (attachRefinements s (some C))) : T.Entails u.peel.1 u.peel.2 C := by
+  have hp := attachRefinements_peel hs (some C)
+  rcases subtyping_peel_inv h with ⟨hent, _⟩ | ⟨_, hent⟩
+  · rw [hp] at hent
+    exact hent
+  · rw [hp] at hent
+    exact fun x hx hU => (hent x hx hU).2
+
+/-- An edge into a refined leaf survives replacing the leaf's refinements by any the edge's source
+entails together with them. -/
+theorem down_weaken {s u : Ty} {C D M : List Predicate} (hs : s.isRefined = false)
+    (hwu : u.WellFormed) (hD : T.Entails u.peel.1 u.peel.2 D)
+    (hM : ∀ v, Predicate.allHold v C = true → Predicate.allHold v D = true →
+      Predicate.allHold v M = true)
+    (h : Subtyping T u (attachRefinements s (some C))) :
+    Subtyping T u (attachRefinements s (some M)) := by
+  have hp := attachRefinements_peel hs (some C)
+  have hpM := attachRefinements_peel hs (some M)
+  rcases subtyping_peel_inv h with ⟨hent, hbase⟩ | ⟨hrd, hent⟩
+  · rw [hp] at hent hbase
+    refine subtyping_of_peel (Ty.peel_nil_self hwu) (attachRefinements_peel_self hs _)
+      (by rw [hpM]; exact hbase) ?_
+    rw [hpM]
+    exact fun x hx hU => hM _ (hent x hx hU) (hD x hx hU)
+  · rw [hp] at hrd hent
+    refine Subtyping.of_peel_at (by rw [hpM]; exact hrd) ?_
+    rw [hpM]
+    exact fun x hx hU => ⟨(hent x hx hU).1, hM _ (hent x hx hU).2 (hD x hx hU)⟩
+
+/-- An edge out of a refined leaf carries every point of the leaf where its refinements hold into the
+bound's base, where the bound's refinements hold. -/
+theorem points_of_up {t u : Ty} {P : List Predicate} (ht : t.isRefined = false)
+    (h : Subtyping T (attachRefinements t (some P)) u) :
+    ∀ x, T.inBase x t → Predicate.allHold (T.atom x) P = true →
+      T.inBase x u.peel.1 ∧ Predicate.allHold (T.atom x) u.peel.2 = true := by
+  have hp := attachRefinements_peel ht (some P)
+  have hnu := Ty.peel_fst_not_refined u
+  rcases subtyping_peel_inv h with ⟨hent, hbase⟩ | ⟨-, hent⟩
+  · rw [hp] at hent hbase
+    exact fun x hx hP => ⟨hbase.inBase_mono ht hnu hx, hent x hx hP⟩
+  · rw [hp] at hent
+    exact hent
+
+/-- Two edges out of refined leaves join over the second's leaf `s`: `s` refined by `M` is below the
+same bound when every point of `s` where `M` holds is a point of the first edge or of the second.
+The joined edge is derived by the rule that derives the second, since both leave `s`. -/
+theorem up_join_at {s t u : Ty} {P Q M : List Predicate} (hs : s.isRefined = false)
+    (ht : t.isRefined = false) (hwu : u.WellFormed)
+    (hM : ∀ x, T.inBase x s → Predicate.allHold (T.atom x) M = true →
+      (T.inBase x t ∧ Predicate.allHold (T.atom x) P = true) ∨
+        Predicate.allHold (T.atom x) Q = true)
+    (h1 : Subtyping T (attachRefinements t (some P)) u)
+    (h2 : Subtyping T (attachRefinements s (some Q)) u) :
+    Subtyping T (attachRefinements s (some M)) u := by
+  have hpQ := attachRefinements_peel hs (some Q)
+  have hpM := attachRefinements_peel hs (some M)
+  have hpts : ∀ x, T.inBase x s → Predicate.allHold (T.atom x) M = true →
+      T.inBase x u.peel.1 ∧ Predicate.allHold (T.atom x) u.peel.2 = true := by
+    intro x hx hm
+    rcases hM x hx hm with ⟨hxt, hP⟩ | hQ
+    · exact points_of_up ht h1 x hxt hP
+    · exact points_of_up hs h2 x hx hQ
+  rcases subtyping_peel_inv h2 with ⟨-, hb2⟩ | ⟨hd2, -⟩ <;> rw [hpQ] at *
+  · refine subtyping_of_peel (attachRefinements_peel_self hs _) (Ty.peel_nil_self hwu)
+      (by rw [hpM]; exact hb2) ?_
+    rw [hpM]
+    exact fun x hx hm => (hpts x hx hm).2
+  · refine Subtyping.of_peel_at (by rw [hpM]; exact hd2) ?_
+    rw [hpM]
+    exact hpts
+
+/-- At a positive merge, a point of the kept leaf where the merge keeps a narrower leaf's
+refinements is a point of that leaf: the merge keeps them under the narrower leaf's own bound. -/
+theorem inBase_of_keptBy {α β : Atom} {x : T.Point}
+    (hrel : subtypeCheck freeAsk (atomTy α) (atomTy β) = true) (hx : T.inBase x (atomTy β))
+    (hk : keptBy (T.atom x) true α.chainRank β.chainRank = true) : T.inBase x (atomTy α) := by
+  -- Distinct atoms are related only along the `Int` chain.
+  rcases α with (b | n | s | _) <;> rcases β with (b' | n' | s' | _) <;>
+    (try cases b') <;>
+    (try (simp [atomTy, subtypeCheck, Ty.peel] at hrel; done))
+  all_goals simp only [atomTy, subtypeCheck, beq_iff_eq, decide_eq_true_eq] at hrel
+  all_goals first
+    | (subst hrel; exact hx)
+    | exact hx
+    | skip
+  · -- `0..𝑛` below `Int`: the merge kept the range's refinements under its bound.
+    simp only [Atom.chainRank, keptBy, ChainRank.keepsBy, ChainRank.lt, Bool.not_true,
+      Bool.false_or, rankBound] at hk
+    exact T.below_of_rangeBound hx hk
+  · -- `0..𝑛` below `0..𝑛'`: a narrower range is kept under its bound, and an equal one shares its
+    -- points.
+    simp only [Atom.chainRank, keptBy, ChainRank.keepsBy, ChainRank.lt, rankBound] at hk
+    by_cases hlt : n < n'
+    · simp only [hlt, decide_true, Bool.not_true, Bool.false_or] at hk
+      exact T.below_of_rangeBound hx.1 hk
+    · obtain rfl : n = n' := by omega
+      exact hx
+
+/-- A merged position of atoms bounds what both operands bound. A positive merge keeps the widest
+leaf and joins the refinement sets over it, and keeps a narrower leaf's set under that leaf's bound
+(`widenSlot`), so every point of the join is a point of one operand's type. A negative merge keeps
+the narrowest leaf and appends the sets. -/
 theorem bounds_atoms (pol above : Bool) {as bs : List Atom} {p q : List Predicate}
     {u ta tb tm : Ty} (hane : as ≠ []) (hbne : bs ≠ [])
     (hwu : u.WellFormed)
@@ -1335,7 +1514,7 @@ theorem bounds_atoms (pol above : Bool) {as bs : List Atom} {p q : List Predicat
     (hb : coalesce pol (.mk bs none none none (some q) wdb) = .ok (some tb))
     (hm : coalesce pol (merge pol (.mk as none none none (some p) wda)
       (.mk bs none none none (some q) wdb)) = .ok (some tm))
-    (hba : bounds above u ta) (hbb : bounds above u tb) : bounds above u tm := by
+    (hba : bounds T above u ta) (hbb : bounds T above u tb) : bounds T above u tm := by
   obtain ⟨sa, hea, rfl, hnra, -⟩ := coalesce_atoms_ok pol ha
   obtain ⟨sb, heb, rfl, hnrb, -⟩ := coalesce_atoms_ok pol hb
   rw [merge_atoms_slot (has := hane) (hbs := hbne)] at hm
@@ -1360,13 +1539,68 @@ theorem bounds_atoms (pol above : Bool) {as bs : List Atom} {p q : List Predicat
     rcases List.mem_append.mp hγ with hγa | hγb
     · exact .inl (hpick as sa hea (fun x hx => List.mem_append_left _ hx) ⟨γ, hγa, hγm⟩)
     · exact .inr (hpick bs sb heb (fun x hx => List.mem_append_right _ hx) ⟨γ, hγb, hγm⟩)
-  rw [bounds_attach_iff above hnra hwu] at hba
-  rw [bounds_attach_iff above hnrb hwu] at hbb
-  rw [bounds_attach_iff above hnrm hwu]
-  refine ⟨?_, refinementsBound_merge pol above hba.2 hbb.2⟩
-  rcases hsm with rfl | rfl
-  · exact hba.1
-  · exact hbb.1
+  -- The merged slot is a set `M`, read as the merge reads the two sides' (`slotRead_mergeSlot`).
+  have hread := fun v => slotRead_mergeSlot v pol true (widestRank as) (some p) true
+    (widestRank bs) (some q)
+  obtain ⟨M, hMeq⟩ : ∃ M, mergeSlot pol true (widestRank as) (some p) true (widestRank bs)
+      (some q) = some M := by
+    rcases h : mergeSlot pol true (widestRank as) (some p) true (widestRank bs) (some q)
+      with _ | M
+    · have := hread (fun _ => false)
+      rw [h] at this
+      cases pol <;> simp [slotRead, contributed_shaped, mergeTruth] at this
+    · exact ⟨M, rfl⟩
+  rw [hMeq]
+  simp only [hMeq, slotRead, contributed_shaped, Option.map_some, mergeTruth,
+    Option.some.injEq] at hread
+  cases above
+  · -- Below both: the bound entails both sets, and a merge keeps at least one side's set whole,
+    -- so it entails the merged one at the leaf the merge kept, through that leaf's own edge.
+    simp only [bounds, Bool.false_eq_true, if_false] at hba hbb ⊢
+    have hP := entails_of_down hnra hba
+    have hQ := entails_of_down hnrb hbb
+    have hboth : ∀ v, Predicate.allHold v p = true → Predicate.allHold v q = true →
+        Predicate.allHold v M = true := by
+      intro v hp hq
+      rw [hread v, hp, hq]
+      cases pol
+      · simp [keptBy_false]
+      · simpa using keptBy_or v true (widestRank as) (widestRank bs)
+    rcases hsm with rfl | rfl
+    · exact down_weaken hnra hwu hQ (fun v hp hq => hboth v hp hq) hba
+    · exact down_weaken hnrb hwu hP (fun v hq hp => hboth v hp hq) hbb
+  · simp only [bounds, if_true] at hba hbb ⊢
+    cases pol
+    · -- A meet above which the bound sits: the merged set entails the kept leaf's own.
+      simp only [keptBy_false, Bool.and_true, Bool.false_eq_true, ↓reduceIte] at hread
+      rcases hsm with rfl | rfl
+      · refine up_strengthen hnra hwu (fun v hm => ?_) hba
+        rw [hread v, Bool.and_eq_true] at hm
+        exact hm.1
+      · refine up_strengthen hnrb hwu (fun v hm => ?_) hbb
+        rw [hread v, Bool.and_eq_true] at hm
+        exact hm.2
+    · -- A join: each side's leaf settles to its widest atom, which ranks the side, and a point of
+      -- the kept leaf holding a narrower side's set is a point of that side's leaf.
+      simp only [↓reduceIte] at hread
+      obtain ⟨⟨α, hα, rfl⟩, htopa⟩ := atomShapes_singleton hea
+      obtain ⟨⟨β, hβ, rfl⟩, htopb⟩ := atomShapes_singleton heb
+      obtain ⟨-, htopm⟩ := atomShapes_singleton hem
+      simp only [↓reduceIte] at htopa htopb htopm
+      rw [widestRank_of_top hα htopa, widestRank_of_top hβ htopb] at hread
+      rcases hsm with rfl | rfl
+      · have hrel := htopm β (List.mem_append_right _ hβ)
+        refine up_join_at hnra hnrb hwu (fun x hx hm => ?_) hbb hba
+        rw [hread, Bool.or_eq_true, Bool.and_eq_true, Bool.and_eq_true] at hm
+        rcases hm with hm | hm
+        · exact .inr hm.1
+        · exact .inl ⟨inBase_of_keptBy hrel hx hm.2, hm.1⟩
+      · have hrel := htopm α (List.mem_append_left _ hα)
+        refine up_join_at hnrb hnra hwu (fun x hx hm => ?_) hba hbb
+        rw [hread, Bool.or_eq_true, Bool.and_eq_true, Bool.and_eq_true] at hm
+        rcases hm with hm | hm
+        · exact .inl ⟨inBase_of_keptBy hrel hx hm.2, hm.1⟩
+        · exact .inr hm.1
 
 /-! ## The function case
 
@@ -1380,9 +1614,9 @@ alike and the `compute` reading folds
 them. Either way the merged domain is one the induction hypothesis reaches. -/
 
 theorem fn_bounds_edge (above : Bool) {n0 : Option String} {k : FunKind} {d0 c0 y : Ty}
-    (h : bounds above y (.fn n0 k d0 c0)) (hpy : y.peel.2 = []) :
-    ∃ n1 du cu, y = .fn n1 k du cu ∧ bounds (!above) du d0 ∧
-      (k = .data → bounds above du d0) ∧ bounds above cu c0 := by
+    (h : bounds T above y (.fn n0 k d0 c0)) (hpy : y.peel.2 = []) :
+    ∃ n1 du cu, y = .fn n1 k du cu ∧ bounds T (!above) du d0 ∧
+      (k = .data → bounds T above du d0) ∧ bounds T above cu c0 := by
   cases above
   · obtain ⟨n1, n0', k', du, cu, d0', c0', rfl, heq, hdom, hinv, hcod⟩ :=
       fn_subtyping_edge (of_bounds_false h) hpy rfl (Or.inr rfl)
@@ -1396,9 +1630,9 @@ theorem fn_bounds_edge (above : Bool) {n0 : Option String} {k : FunKind} {d0 c0 
       bounds_true hcod⟩
 
 theorem fn_bounds_of (above : Bool) {n0 n1 : Option String} {k : FunKind} {d0 c0 du cu : Ty}
-    (hdom : bounds (!above) du d0) (hinv : k = .data → bounds above du d0)
-    (hcod : bounds above cu c0) :
-    bounds above (.fn n1 k du cu) (.fn n0 k d0 c0) := by
+    (hdom : bounds T (!above) du d0) (hinv : k = .data → bounds T above du d0)
+    (hcod : bounds T above cu c0) :
+    bounds T above (.fn n1 k du cu) (.fn n0 k d0 c0) := by
   cases above
   · exact bounds_false (fn_subtyping_of (of_bounds_true hdom) (fun hk => of_bounds_false (hinv hk))
       (of_bounds_false hcod))
@@ -1437,16 +1671,16 @@ theorem bounds_fun (pol above : Bool) {k₁ k₂ : KindMerge} {d₁ d₂ cod₁ 
     (ihd : ∀ (above' : Bool) (tx ty' tz t : Ty),
       coalesce (!pol) d₁ = .ok (some tx) → coalesce (!pol) d₂ = .ok (some ty') →
       coalesce (!pol) (merge (!pol) d₁ d₂) = .ok (some tz) →
-      t.WellFormed → bounds above' t tx → bounds above' t ty' → bounds above' t tz)
+      t.WellFormed → bounds T above' t tx → bounds T above' t ty' → bounds T above' t tz)
     (ihc : ∀ (tx ty' tz t : Ty),
       coalesce pol cod₁ = .ok (some tx) → coalesce pol cod₂ = .ok (some ty') →
       coalesce pol (merge pol cod₁ cod₂) = .ok (some tz) →
-      t.WellFormed → bounds above t tx → bounds above t ty' → bounds above t tz)
+      t.WellFormed → bounds T above t tx → bounds T above t ty' → bounds T above t tz)
     (ha : coalesce pol (.mk [] none none (some (k₁, d₁, cod₁)) (some p) wda) = .ok (some ta))
     (hb : coalesce pol (.mk [] none none (some (k₂, d₂, cod₂)) (some q) wdb) = .ok (some tb))
     (hm : coalesce pol (merge pol (.mk [] none none (some (k₁, d₁, cod₁)) (some p) wda)
       (.mk [] none none (some (k₂, d₂, cod₂)) (some q) wdb)) = .ok (some tm))
-    (hba : bounds above u ta) (hbb : bounds above u tb) : bounds above u tm := by
+    (hba : bounds T above u ta) (hbb : bounds T above u tb) : bounds T above u tm := by
   rw [merge_fn_slot] at hm
   -- Concrete kinds that disagree join to `conflict`, which has no type.
   have hkk : k₁ = k₂ := by
@@ -1478,9 +1712,9 @@ theorem bounds_fun (pol above : Bool) {k₁ k₂ : KindMerge} {d₁ d₂ cod₁ 
     · exact coalesce_fun_data_ok pol (by simpa using hm)
     · exact coalesce_fun_compute_ok pol (by simpa using hm)
   -- The refinement half, and the edge's three parts.
-  rw [bounds_attach_iff above (by simp [Ty.isRefined]) hwu] at hba hbb
-  rw [bounds_attach_iff above (by simp [Ty.isRefined]) hwu]
-  refine ⟨?_, refinementsBound_merge pol above hba.2 hbb.2⟩
+  rw [bounds_attach_iff above (by simp [Ty.isRefined]) rfl hwu] at hba hbb
+  rw [bounds_attach_iff above (by simp [Ty.isRefined]) rfl hwu]
+  refine ⟨?_, refinementsBound_merge pol above rfl rfl hba.2 hbb.2⟩
   have hpu : u.peel.1.peel.2 = [] := by rw [Ty.peel_fst_peel]
   obtain ⟨n1, Du, Cu, hueq, hdoma, hinva, hcoda⟩ := fn_bounds_edge above hba.1 hpu
   obtain ⟨n1', Du', Cu', hueq', hdomb, hinvb, hcodb⟩ := fn_bounds_edge above hbb.1 hpu
@@ -1526,7 +1760,7 @@ theorem bounds_merge : ∀ (n : Nat) (pol above : Bool) (a b : CompactTy) (u : T
     ∀ (ta tb tm : Ty),
       coalesce pol a = .ok (some ta) → coalesce pol b = .ok (some tb) →
       coalesce pol (merge pol a b) = .ok (some tm) →
-      bounds above u ta → bounds above u tb → bounds above u tm := by
+      bounds T above u ta → bounds T above u tb → bounds T above u tm := by
   intro n
   induction n with
   | zero =>
@@ -1546,7 +1780,7 @@ theorem bounds_merge : ∀ (n : Nat) (pol above : Bool) (a b : CompactTy) (u : T
           ma.lookup k = some v → mb.lookup k = some w →
           coalesce pol v = .ok (some tv) → coalesce pol w = .ok (some tw) →
           coalesce pol (merge pol v w) = .ok (some tvw) →
-          t.WellFormed → bounds above t tv → bounds above t tw → bounds above t tvw := by
+          t.WellFormed → bounds T above t tv → bounds T above t tw → bounds T above t tvw := by
       intro ma mb hwa hwb hka hkb hsz k v w tv tw tvw t hv hw hcv hcw hcvw hwt hbv hbw
       have hsv := lookup_sizeOf hv
       have hsw := lookup_sizeOf hw
@@ -1762,7 +1996,7 @@ merge leastness is about upper bounds and that is about lower ones. -/
 
 /-- **Leastness, over types.** A type above both operands is above the merge at a
 positive position, and one below both is below it at a negative one — over every well-formed type,
-with no position standing in for it.
+with no position standing in for it, in every theory.
 
 `Ty.WellFormed` is the same invariant transitivity and reflexivity assume: uniquely-keyed records
 and variants, without which the find-first rules and the equality
@@ -1777,7 +2011,7 @@ theorem merge_is_least_type (pol : Bool) {a b : CompactTy} {u ta tb tm : Ty}
     (hga : concrete a = true) (hgb : concrete b = true) (hwu : u.WellFormed)
     (ha : coalesce pol a = .ok (some ta)) (hb : coalesce pol b = .ok (some tb))
     (hm : coalesce pol (merge pol a b) = .ok (some tm))
-    (h1 : bounds pol u ta) (h2 : bounds pol u tb) : bounds pol u tm :=
+    (h1 : bounds T pol u ta) (h2 : bounds T pol u tb) : bounds T pol u tm :=
   bounds_merge (sizeOf a + sizeOf b + 1) pol pol a b u (by omega) hga hgb hwu
     ta tb tm ha hb hm h1 h2
 
@@ -1787,14 +2021,15 @@ theorem merge_is_least_type_pos {a b : CompactTy} {u ta tb tm : Ty}
     (hga : concrete a = true) (hgb : concrete b = true) (hwu : u.WellFormed)
     (ha : coalesce true a = .ok (some ta)) (hb : coalesce true b = .ok (some tb))
     (hm : coalesce true (merge true a b) = .ok (some tm))
-    (h1 : Subtyping ta u) (h2 : Subtyping tb u) : Subtyping tm u :=
-  of_bounds_true (merge_is_least_type true hga hgb hwu ha hb hm (bounds_true h1) (bounds_true h2))
+    (h1 : Subtyping T ta u) (h2 : Subtyping T tb u) : Subtyping T tm u :=
+  of_bounds_true
+    (merge_is_least_type true hga hgb hwu ha hb hm (bounds_true h1) (bounds_true h2))
 
 theorem merge_is_least_type_neg {a b : CompactTy} {u ta tb tm : Ty}
     (hga : concrete a = true) (hgb : concrete b = true) (hwu : u.WellFormed)
     (ha : coalesce false a = .ok (some ta)) (hb : coalesce false b = .ok (some tb))
     (hm : coalesce false (merge false a b) = .ok (some tm))
-    (h1 : Subtyping u ta) (h2 : Subtyping u tb) : Subtyping u tm :=
+    (h1 : Subtyping T u ta) (h2 : Subtyping T u tb) : Subtyping T u tm :=
   of_bounds_false
     (merge_is_least_type false hga hgb hwu ha hb hm (bounds_false h1) (bounds_false h2))
 
@@ -1811,7 +2046,8 @@ theorem pool_wellFormed : ∀ u ∈ pool, u.WellFormed := by
   exact coalesce_wellFormed (depth t + 1) pol t u (by omega) hwt hct
 
 theorem merge_is_least_at_of_concrete (pol : Bool) {a b : CompactTy}
-    (hga : concrete a = true) (hgb : concrete b = true) : MergeIsLeastAt pol a b = true := by
+    (hga : concrete a = true) (hgb : concrete b = true) :
+    MergeIsLeastAt pol a b = true := by
   rw [MergeIsLeastAt]
   rcases ha : coalesce pol a with ea | oa
   · rfl
@@ -1828,27 +2064,49 @@ theorem merge_is_least_at_of_concrete (pol : Bool) {a b : CompactTy}
   refine List.all_eq_true.mpr fun u hu => ?_
   have hwu := pool_wellFormed u hu
   cases pol
-  · by_cases hcond : (subtypeCheck u ta && subtypeCheck u tb) = true
+  · by_cases hcond : (subtypeCheck freeAsk u ta && subtypeCheck freeAsk u tb) = true
     · obtain ⟨h1, h2⟩ := (Bool.and_eq_true _ _).mp hcond
-      have hsub := subtypeCheck_of_subtyping (merge_is_least_type_neg hga hgb hwu ha hb hm
-        (subtyping_of_subtypeCheck _ _ h1) (subtyping_of_subtypeCheck _ _ h2))
+      have hsub := subtypeCheck_of_subtyping freeAsk_decides
+        (merge_is_least_type_neg hga hgb hwu ha hb hm
+          (subtyping_of_subtypeCheck freeAsk_decides _ _ h1)
+          (subtyping_of_subtypeCheck freeAsk_decides _ _ h2))
       simp [hsub]
     · simp [hcond]
-  · by_cases hcond : (subtypeCheck ta u && subtypeCheck tb u) = true
+  · by_cases hcond : (subtypeCheck freeAsk ta u && subtypeCheck freeAsk tb u) = true
     · obtain ⟨h1, h2⟩ := (Bool.and_eq_true _ _).mp hcond
-      have hsub := subtypeCheck_of_subtyping (merge_is_least_type_pos hga hgb hwu ha hb hm
-        (subtyping_of_subtypeCheck _ _ h1) (subtyping_of_subtypeCheck _ _ h2))
+      have hsub := subtypeCheck_of_subtyping freeAsk_decides
+        (merge_is_least_type_pos hga hgb hwu ha hb hm
+          (subtyping_of_subtypeCheck freeAsk_decides _ _ h1)
+          (subtyping_of_subtypeCheck freeAsk_decides _ _ h2))
       simp [hsub]
     · simp [hcond]
 
-/-- The sample's leastness line, proved rather than evaluated: no gated pair of
-the sample has a candidate bound the merge fails to sit under. -/
+/-- The sample's leastness line, proved rather than evaluated: no gated pair of the sample has a
+candidate bound the merge fails to sit under. -/
 theorem leastness_failures_eq_nil :
     ((cases concrete).filter fun c => !MergeIsLeastAt c.1 c.2.1 c.2.2) = [] := by
   refine List.filter_eq_nil_iff.mpr fun c hc => ?_
   obtain ⟨pol, a, b⟩ := c
   obtain ⟨hga, hgb⟩ := mem_cases hc
   simp [merge_is_least_at_of_concrete pol hga hgb]
+
+/-! ## A widened leaf keeps its bound
+
+A positive merge keeps a narrower refined range's refinements under the range's bound. Even the free
+theory reads `0..0`, which has no element: `{0..0 | 𝑝}` and `{0..5 | 𝑞}` are both below
+`{0..5 | 𝑞}`, and so is their merge `{0..5 | (𝑝 ∧ 0 ≤ __elem ∧ __elem < 0) ∨ 𝑞}`. Joined
+without the bound, the merge would be `{0..5 | 𝑝 ∨ 𝑞}`, which is not below `{0..5 | 𝑞}`. -/
+
+#guard
+  let a : CompactTy := .mk [.uintRange 0] none none none (some [.var "p"]) none
+  let b : CompactTy := .mk [.uintRange 5] none none none (some [.var "q"]) none
+  let u : Ty := .refined (.uintRange 5) [.var "q"]
+  concrete a && concrete b &&
+    match coalesce true a, coalesce true b, coalesce true (merge true a b) with
+    | .ok (some ta), .ok (some tb), .ok (some tm) =>
+        subtypeCheck freeAsk ta u && subtypeCheck freeAsk tb u && subtypeCheck freeAsk tm u
+          && !subtypeCheck freeAsk (.refined (.uintRange 5) (mergeSets true [.var "p"] [.var "q"])) u
+    | _, _, _ => false
 
 end CompactTy
 end CclFormal

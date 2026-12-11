@@ -568,8 +568,9 @@ fn raise_clauses(#[case] code: &str, #[case] expected: i64) {
                 e
         r
     "},
-    "this loop runs in its source's position order, since an exception of type `Int` may escape \
-     its body, but this source has positions of type `{a: Int}`, which have no order"
+    "this loop runs in its source's position order, since an exception of type \
+     `{Int where _ == 10 or _ == 20}` may escape its body, but this source has positions of \
+     type `{a: Int}`, which have no order"
 )]
 #[case::a_raise_beyond_an_only_clause(
     indoc! {"

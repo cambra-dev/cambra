@@ -16,7 +16,7 @@ use super::panic_message::panic_message;
 
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::list_literal("xs = [1, 2, 3]", "Array(3, Int)")]
+#[case::list_literal("xs = [1, 2, 3]", "Array(3, {Int where _ == 1 or _ == 2 or _ == 3})")]
 #[case::mapped_comprehension(
     indoc! {"
         xs = [1, 2, 3]
@@ -29,14 +29,14 @@ use super::panic_message::panic_message;
         xs = [1, 2, 3]
         ys = [x for x in xs if x > 1]
     "},
-    "{Int where _ >= 0 and _ < 3 and xs[_]! > 1} |=> Int"
+    "{Int where _ >= 0 and _ < 3 and xs[_]! > 1} |=> {Int where _ == 1 or _ == 2 or _ == 3}"
 )]
 #[case::filtered_tuples(
     indoc! {"
         xs = [(1, 2), (3, 4)]
         ys = [p for p in xs if p.0 > 1]
     "},
-    "{Int where _ >= 0 and _ < 2 and xs[_]!.0 > 1} |=> {Int, Int}"
+    "{Int where _ >= 0 and _ < 2 and xs[_]!.0 > 1} |=> {{Int where _ == 1 or _ == 3}, {Int where _ == 2 or _ == 4}}"
 )]
 // A function the filter calls is a call; the collection it reads is an index.
 #[case::filter_calling_a_function(
@@ -46,7 +46,7 @@ use super::panic_message::panic_message;
         xs = [1, 2, 3]
         ys = [x for x in xs if big(x)]
     "},
-    "{Int where _ >= 0 and _ < 3 and big(xs[_]!)} |=> Int"
+    "{Int where _ >= 0 and _ < 3 and big(xs[_]!)} |=> {Int where _ == 1 or _ == 2 or _ == 3}"
 )]
 #[case::nested_comprehension(
     indoc! {"
@@ -54,19 +54,22 @@ use super::panic_message::panic_message;
         ys = [10, 20]
         ps = [(x, y) for x in xs for y in ys]
     "},
-    "{{Int where _ >= 0 and _ < 2}, {Int where _ >= 0 and _ < 2}} |=> {Int, Int}"
+    "{{Int where _ >= 0 and _ < 2}, {Int where _ >= 0 and _ < 2}} |=> {{Int where _ == 1 or _ == 2}, {Int where _ == 10 or _ == 20}}"
 )]
 #[case::map_literal(
     r#"m = map(["a": 1, "b": 2])"#,
-    r#"{String where _ in ["a", "b"]} |=> Int"#
+    r#"{{String where _ == "a" or _ == "b"} where _ in ["a", "b"]} |=> {Int where _ == 1 or _ == 2}"#
 )]
-#[case::set_literal("s = set([1, 2])", "{Int where _ in [1, 2]} |=> {}")]
+#[case::set_literal(
+    "s = set([1, 2])",
+    "{{Int where _ == 1 or _ == 2} where _ in [1, 2]} |=> {}"
+)]
 #[case::group_by(
     indoc! {"
         xs = [1, 2, 3]
         g = groupby(xs, \\x -> x > 1)
     "},
-    "(k: {Bool where _ in [x > 1 for x in xs]}) |=> {Int where _ >= 0 and _ < 3 and (xs[_]! > 1) == k} |=> Int"
+    "(k: {Bool where _ in [x > 1 for x in xs]}) |=> {Int where _ >= 0 and _ < 3 and (xs[_]! > 1) == k} |=> {Int where _ == 1 or _ == 2 or _ == 3}"
 )]
 // A key the compiler names is spelled apart from the program's own `k`.
 #[case::group_by_beside_k(
@@ -75,15 +78,18 @@ use super::panic_message::panic_message;
         xs = [1, 2, 3]
         g = groupby(xs, \\x -> x + k)
     "},
-    "(k1: {Int where _ in [x + k for x in xs]}) |=> {Int where _ >= 0 and _ < 3 and xs[_]! + k == k1} |=> Int"
+    "(k1: {Int where _ in [x + k for x in xs]}) |=> {Int where _ >= 0 and _ < 3 and xs[_]! + k == k1} |=> {Int where _ == 1 or _ == 2 or _ == 3}"
 )]
-#[case::boxed_literal("b = box([1, 2, 3])", "Box(Array(3, Int))")]
+#[case::boxed_literal(
+    "b = box([1, 2, 3])",
+    "Box(Array(3, {Int where _ == 1 or _ == 2 or _ == 3}))"
+)]
 #[case::boxed_alternatives(
     indoc! {"
         c = True
         b = box([1, 2, 3]) if c else box([4, 5])
     "},
-    "Box(Array(2, Int) | Array(3, Int))"
+    "Box(Array(2, {Int where _ == 1 or _ == 2 or _ == 3 or _ == 4 or _ == 5}) | Array(3, {Int where _ == 1 or _ == 2 or _ == 3 or _ == 4 or _ == 5}))"
 )]
 // An empty alternative takes its element type from the join, which nothing downstream
 // constrains (`src/ccl/design/type-inference.md`, "An unobservable variable takes the type
@@ -140,7 +146,7 @@ fn a_group_key_is_distinct_from_a_tuple_parameters_name() {
     "};
     check_compile_error(
         code,
-        "(k1: {Int where _ in [x + k for x in xs]}) |=> {Int where _ >= 0 and _ < 3 and xs[_]! + k == k1} |=> Int",
+        "(k1: {Int where _ in [x + k for x in xs]}) |=> {Int where _ >= 0 and _ < 3 and xs[_]! + k == k1} |=> {Int where _ == 1 or _ == 2 or _ == 3}",
     );
 }
 
@@ -159,7 +165,7 @@ fn a_collection_in_a_function_nothing_calls_is_written_in_chl() {
                 1
             1
         "},
-        "annotated as Int, but inferred as {Int where _ >= 0 and _ < 3 and xs[_]! > 1} |=> Int",
+        "annotated as Int, but inferred as {Int where _ >= 0 and _ < 3 and xs[_]! > 1} |=> {Int where _ == 1 or _ == 2 or _ == 3}",
     );
 }
 
@@ -174,6 +180,11 @@ fn a_collection_in_a_function_nothing_calls_is_written_in_chl() {
 #[case::xor_of_a_comparison(
     "z: {Bool where (_ == True) ^ True} = True",
     "annotated as {Bool where (_ == True) ^ True}"
+)]
+// A `where` predicate extends to the closing `}`, so a disjunction needs no parentheses.
+#[case::disjunction(
+    "z: {Int where _ == 1 or _ == 2} = 3",
+    "annotated as {Int where _ == 1 or _ == 2}"
 )]
 fn a_type_is_written_in_chl(#[case] code: &str, #[case] written: &str) {
     check_compile_error(&format!("{code}\n1\n"), written);

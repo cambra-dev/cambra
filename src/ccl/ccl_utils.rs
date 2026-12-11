@@ -1829,10 +1829,10 @@ impl Substitution<'_> {
 /// rather than comparing it: the SMT encoder's fragment has no `let`, eliminated combinator,
 /// or unreduced application.
 pub(crate) fn normal_refinement_in(solver: &mut Solver, r: &Refinement) -> Refinement {
-    Refinement::born(
-        r.normal_in_every_run()
-            .unwrap_or_else(|| Rc::new(normal_form_in(solver, &r.predicate))),
-    )
+    match r.normal_in_every_run() {
+        Some(normal) => Refinement::born_normal(normal),
+        None => Refinement::born(Rc::new(normal_form_in(solver, &r.predicate))),
+    }
 }
 
 /// `input ▷ f` as a term, the combinator shapes elimination writes read back to the term they
@@ -3916,6 +3916,15 @@ impl TermMemo {
 /// Keyed by the derived predicate's allocation; each entry keeps both terms alive, so neither
 /// address is reused while the run lasts.
 pub(crate) type Derivations = HashMap<PredicateId, (Rc<Expr>, Rc<Expr>)>;
+
+/// The first predicate a join built from one list of disjuncts, keyed by each conjunct's origin
+/// ([`derivation_origin`]) and its position among the terms its predicate's `and`s and `or`s split
+/// into (`None` for the whole predicate). A later join from the same parts' copies records its predicate as derived
+/// from the first, so coalesce shares the two where they are equal and read the same names
+/// (`src/ccl/design/type-inference.md`, "Copies of one predicate share after coalesce"). Each entry
+/// keeps the origins alive, so no key's address is reused while the run lasts.
+pub(crate) type JoinedByOrigins =
+    HashMap<Vec<Vec<(PredicateId, Option<usize>)>>, (Rc<Expr>, Vec<Rc<Expr>>)>;
 
 /// Record in `solver`'s run that `to` was derived from `from`.
 pub(crate) fn record_derivation(vars: &mut dyn Vars, from: &Rc<Expr>, to: &Rc<Expr>) {

@@ -677,13 +677,10 @@ fn a_provably_non_negative_exponent_is_accepted(#[case] code: &str, #[case] expe
     check_scalar(code, expected);
 }
 
-/// BUG: a valid comprehension loses the exponent's non-negative bound after inference.
-/// Each source element satisfies the bound, but their joined type is bare `Int`; the
-/// post-inference consistency check rejects the mapped call. The expected result is `14`.
-/// Remove `should_panic` when fixed; the assertion then checks the language result.
+/// A comprehension's exponent meets the non-negative bound by its source's element type:
+/// the join of the elements, `{Int where _ == 1 or _ == 2 or _ == 3}`.
 #[test]
-#[should_panic(expected = "post-inference produced an invalid tree: [Type mismatch")]
-fn bug_comprehension_exponent_loses_its_bound() {
+fn a_comprehension_exponent_meets_its_bound_by_the_elements_join() {
     check_scalar("sum([2 ** x for x in [1, 2, 3]])", Value::int(14));
 }
 
