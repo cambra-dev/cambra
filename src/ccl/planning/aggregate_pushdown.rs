@@ -1,4 +1,4 @@
-//! Aggregate collection values before strength when the mapped body only uses their aggregates.
+//! Compute aggregates of either side before strength pairs the enclosing row with each inner value.
 use crate::ccl::ccl_utils::{apply_primitive, is_builtin};
 use crate::ccl::generalize::{body as quantified_body, regeneralized};
 use crate::ccl::lambda_elim::typed_tuple;
@@ -24,9 +24,11 @@ pub(super) fn at_chain(expr: &mut Expr) {
         for i in 1..steps.len() {
             let (before, after) = steps.split_at_mut(i);
             let (strength, map) = (&mut before[i - 1], &mut after[0]);
-            if let Some((pushed, residual)) = factor(strength, map) {
-                *strength = pushed;
-                *map = residual;
+            for side in [Side::Inner, Side::Outer] {
+                if let Some((pushed, residual)) = factor(strength, map, side) {
+                    *strength = pushed;
+                    *map = residual;
+                }
             }
         }
     }
@@ -42,12 +44,34 @@ fn yielding(ty: &Type, result: Type) -> Option<Type> {
     ))
 }
 
-fn row_with_value(row: &Type, value: &Type) -> Option<Type> {
-    let Type::Tuple(pair) = row else { return None };
-    let [outer, _] = pair.as_slice() else {
-        return None;
-    };
-    Some(Type::Tuple(vec![outer.clone(), value.clone()]))
+#[derive(Clone, Copy)]
+enum Side {
+    Outer,
+    Inner,
+}
+
+impl Side {
+    fn index(self) -> usize {
+        match self {
+            Self::Outer => 0,
+            Self::Inner => 1,
+        }
+    }
+
+    fn reads(self, expr: &Expr) -> bool {
+        matches!(expr.node, Node::Proj(ProjKey::Index(i)) if i == self.index())
+    }
+
+    fn replace(self, row: &Type, value: &Type) -> Option<Type> {
+        let Type::Tuple(pair) = row else { return None };
+        let [outer, inner] = pair.as_slice() else {
+            return None;
+        };
+        Some(Type::Tuple(match self {
+            Self::Outer => vec![value.clone(), inner.clone()],
+            Self::Inner => vec![outer.clone(), value.clone()],
+        }))
+    }
 }
 
 /// A scalar whose size is bounded independently of the input.
@@ -70,7 +94,7 @@ fn eligible_aggregate(step: &Expr) -> bool {
 }
 
 /// The point-free value transformations that can travel with a group fold. The initial
-/// `.1` supplies the group, so projections and zipped arms here read that group or its
+/// pair projection supplies the group, so projections and zipped arms here read that group or its
 /// elements. A row-dependent map instead starts by pairing the enclosing row with them.
 fn prepares_group(expr: &Expr) -> bool {
     match &expr.node {
@@ -106,19 +130,21 @@ fn aggregate_prefix(steps: &[Expr]) -> Option<(&[Expr], &[Expr])> {
 }
 
 /// Distinct group-to-scalar chains used in eager arms of the body.
-#[derive(Default)]
-struct Reads<'a>(Vec<&'a [Expr]>);
+struct Reads<'a> {
+    side: Side,
+    chains: Vec<&'a [Expr]>,
+}
 
 impl<'a> Reads<'a> {
     fn collect(&mut self, body: &'a Expr) {
         match &body.node {
             Node::Compose(steps) => {
                 if let Some((head, rest)) = steps.split_first() {
-                    if matches!(head.node, Node::Proj(ProjKey::Index(1))) {
+                    if self.side.reads(head) {
                         if let Some((read, _)) = aggregate_prefix(rest)
                             && self.position(read).is_none()
                         {
-                            self.0.push(read);
+                            self.chains.push(read);
                         }
                     } else {
                         self.collect(head);
@@ -137,12 +163,12 @@ impl<'a> Reads<'a> {
     }
 
     fn position(&self, read: &[Expr]) -> Option<usize> {
-        self.0.iter().position(|other| *other == read)
+        self.chains.iter().position(|other| *other == read)
     }
 
     fn morphism(&self) -> Option<Expr> {
         let mut arms = Vec::new();
-        for &read in &self.0 {
+        for &read in &self.chains {
             let arm = match read {
                 [fold] => fold.duplicate(),
                 [first, .., fold] => {
@@ -181,26 +207,28 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
     {
         return None;
     }
-    let domain = row_with_value(&ty.domain()?, value)?;
+    let domain = reads.side.replace(&ty.domain()?, value)?;
     let retyped = regeneralized(&e.ty, Type::fun_like(ty, domain.clone(), ty.codomain()?));
     match &e.node {
-        Node::Proj(ProjKey::Index(0)) => Some(e.duplicate().with_ty(retyped)),
+        Node::Proj(ProjKey::Index(i @ (0 | 1))) if *i != reads.side.index() => {
+            Some(e.duplicate().with_ty(retyped))
+        }
         Node::Compose(steps) => {
             let (head, rest) = steps.split_first()?;
-            let (head, tail) = if matches!(head.node, Node::Proj(ProjKey::Index(1))) {
+            let (head, tail) = if reads.side.reads(head) {
                 let (read, tail) = aggregate_prefix(rest)?;
                 let position = reads.position(read)?;
                 let field_ty = quantified_body(&head.ty);
                 if is_dependent(field_ty) {
                     return None;
                 }
-                let field_domain = row_with_value(&field_ty.domain()?, value)?;
-                let field = Expr::proj_index(1).with_ty(regeneralized(
+                let field_domain = reads.side.replace(&field_ty.domain()?, value)?;
+                let field = Expr::proj_index(reads.side.index()).with_ty(regeneralized(
                     &head.ty,
                     Type::fun_like(field_ty, field_domain, value.clone()),
                 ));
                 let leaf = read.last()?.ty.codomain()?;
-                let project = match reads.0.len() {
+                let project = match reads.chains.len() {
                     1 => field,
                     _ => Expr::compose(vec![
                         field,
@@ -257,9 +285,9 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
 
 /// Retype both sides of the strength builtin under its own quantifier. In a generalized
 /// strength, the operand and result share the same enclosing type parameter.
-fn strength_type(ty: &Type, value: &Type) -> Option<Type> {
+fn strength_type(ty: &Type, side: Side, value: &Type) -> Option<Type> {
     let c = ty.codomain()?;
-    yielding(ty, yielding(&c, row_with_value(&c.codomain()?, value)?)?)
+    yielding(ty, yielding(&c, side.replace(&c.codomain()?, value)?)?)
 }
 
 fn source_type(ty: &Type, value: &Type) -> Option<Type> {
@@ -292,9 +320,9 @@ fn mapped_source(source: &Expr, step: &Expr, value: &Type) -> Option<Expr> {
     Some(Expr::compose(vec![source.duplicate(), map]).with_ty(output))
 }
 
-/// `strength_over(F) ≫ map(b)` with `b(x,v) = h(x,q(v))` becomes
-/// `strength_over(F ≫ map(q)) ≫ map(h)`, including a strength with an enclosing projection.
-fn factor(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
+/// Factor one side of the paired row at a time. An inner fold maps over the values of
+/// the collection source. An outer fold becomes the part strength pairs with those values.
+fn factor(strength: &Expr, map: &Expr, side: Side) -> Option<(Expr, Expr)> {
     let Node::Apply {
         argument,
         function: builtin,
@@ -318,44 +346,78 @@ fn factor(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
     if is_dependent(quantified_body(&map.ty)) || crate::ccl::simplify::narrows_keys(body) {
         return None;
     }
-    let mut reads = Reads::default();
+    let mut reads = Reads {
+        side,
+        chains: Vec::new(),
+    };
     reads.collect(body);
     let step = reads.morphism()?;
     let value = step.ty.codomain()?;
     let body = residual(body, &reads, &value)?;
-    let source = match &argument.node {
-        Node::Tuple(args) => {
-            let [source, part] = args.as_slice() else {
-                return None;
-            };
-            typed_tuple(vec![
-                mapped_source(source, &step, &value)?,
-                part.duplicate(),
-            ])
-        }
-        _ => mapped_source(argument, &step, &value)?,
-    };
-    let paired_collection = |c: &Type| yielding(c, row_with_value(&c.codomain()?, &value)?);
     let signature = quantified_body(&builtin.ty);
-    let operand = match signature.domain()? {
-        Type::Tuple(args) => {
+    let operand_ty = signature.domain()?;
+    let (source, source_ty, part) = match (&argument.node, &operand_ty) {
+        (Node::Tuple(args), Type::Tuple(types)) => {
             let [source, part] = args.as_slice() else {
                 return None;
             };
-            Type::Tuple(vec![source_type(source, &value)?, part.clone()])
+            let [source_ty, part_ty] = types.as_slice() else {
+                return None;
+            };
+            (source, source_ty, Some((part, part_ty)))
         }
-        source => source_type(&source, &value)?,
+        (Node::Tuple(_), _) | (_, Type::Tuple(_)) => return None,
+        _ => (argument.as_ref(), &operand_ty, None),
     };
+    let (source, operand) = match side {
+        Side::Inner => {
+            let mapped = mapped_source(source, &step, &value)?;
+            let ty = source_type(source_ty, &value)?;
+            match part {
+                Some((p, p_ty)) => (
+                    typed_tuple(vec![mapped, p.duplicate()]),
+                    Type::Tuple(vec![ty, p_ty.clone()]),
+                ),
+                None => (mapped, ty),
+            }
+        }
+        Side::Outer => {
+            // The collection source still consumes the original row, including when its
+            // keys or values depend on it. Only the part paired with each inner value changes.
+            let (part, ty) = match part {
+                Some((p, p_ty)) => {
+                    let ty = yielding(&p.ty, value.clone())?;
+                    (
+                        Expr::compose(vec![p.duplicate(), step]).with_ty(ty),
+                        yielding(p_ty, value.clone())?,
+                    )
+                }
+                None => {
+                    let ty = Type::fun_like(
+                        quantified_body(&step.ty),
+                        source_ty.domain()?,
+                        value.clone(),
+                    );
+                    (step, ty)
+                }
+            };
+            (
+                typed_tuple(vec![source.duplicate(), part]),
+                Type::Tuple(vec![source_ty.clone(), ty]),
+            )
+        }
+    };
+    let paired_collection = |c: &Type| yielding(c, side.replace(&c.codomain()?, &value)?);
     let signature = regeneralized(
         &builtin.ty,
         Type::fun_like(
             signature,
             operand,
-            strength_type(&signature.codomain()?, &value)?,
+            strength_type(&signature.codomain()?, side, &value)?,
         ),
     );
     let strength = Expr::apply(source, builtin.as_ref().duplicate().with_ty(signature))
-        .with_ty(strength_type(&strength.ty, &value)?);
+        .with_ty(strength_type(&strength.ty, side, &value)?);
     let mut map_ty = map.ty.clone();
     super::set_domain_ty(&mut map_ty, &paired_collection(&map.ty.domain()?)?);
     Some((strength, apply_primitive(body, Builtin::Map, map_ty)))
@@ -413,6 +475,39 @@ mod tests {
         assert_eq!(
             symbolic(&term),
             "(.1 ≫ sum ▷ map, .0) ▷ strength_over ≫ (.1, .0) ▷ zip ▷ map"
+        );
+    }
+
+    #[test]
+    fn outer_aggregate_follows_an_existing_part() {
+        let group = data_fun_ty(Type::UIntRange(2), int_ty());
+        let members = data_fun_ty(Type::UIntRange(3), int_ty());
+        let outer = tuple_ty(vec![group.clone(), members.clone()]);
+        let source = Expr::proj_index(1).with_ty(fun_ty(outer.clone(), members));
+        let part = Expr::proj_index(0).with_ty(fun_ty(outer.clone(), group.clone()));
+        let strength = crate::ccl::lambda_elim::strength_over_part(source, part, &FunKind::Compute);
+        let row = tuple_ty(vec![group.clone(), int_ty()]);
+        let sum = Expr::compose(vec![
+            Expr::proj_index(0).with_ty(fun_ty(row.clone(), group.clone())),
+            Expr::builtin(Builtin::Sum).with_ty(fun_ty(group, int_ty())),
+        ])
+        .with_ty(fun_ty(row.clone(), int_ty()));
+        let member = Expr::proj_index(1).with_ty(fun_ty(row, int_ty()));
+        let body = crate::ccl::lambda_elim::zip_pair(sum, member, &FunKind::Compute);
+        let result = data_fun_ty(Type::UIntRange(3), pair_ty());
+        let map = apply_primitive(
+            body,
+            Builtin::Map,
+            fun_ty(strength.ty.codomain().unwrap(), result.clone()),
+        );
+        let mut term = Expr::compose(vec![strength, map]).with_ty(fun_ty(outer, result));
+        run(&mut term);
+        super::super::FragmentChecker::default()
+            .check(&term)
+            .unwrap();
+        assert_eq!(
+            symbolic(&term),
+            "(.1, .0 ≫ sum) ▷ strength_over ≫ (.0, .1) ▷ zip ▷ map"
         );
     }
 

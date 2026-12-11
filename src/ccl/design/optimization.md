@@ -809,6 +809,13 @@ rows, including when a filter on the enclosing generator selects no rows. A filt
 group elements travels with their map and fold. A predicate that reads the enclosing
 row needs the paired input, and a fold used inside a conditional stays in that branch.
 
+The same rule applies to the enclosing row. If the body reads each side only through
+`𝑝(𝑥)` and `𝑞(𝑣)`, the strength pairs those two results. It computes `𝑝` on its row
+input and maps `𝑞` over the values of `𝐹(𝑥)`. The source `𝐹` still receives the
+original row, so a generator over the members of `g` can enumerate them while the
+row side computes `sum(g)`. If strength already projects a part of the row, the
+outer aggregate follows that projection.
+
 By planning, transaction and mutation lowering have encoded ordered reads and writes in the
 dataflow, and channelization has routed feeds ([Discharging capabilities](type-inference.md#discharging-capabilities)).
 The moved builtin consumes the group as data under its original keys. Its producer stays in its
@@ -820,16 +827,16 @@ its dependency on the writer. Independent folds may run in either order.
     ⟹  (𝐶 ≫ sum) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map
 ```
 
-`aggregate_pushdown` reads the head of compositions and the arms of eager zips. Every read
-starting with `.1` must reach an aggregate with a bounded scalar result and an identity on
+`aggregate_pushdown` reads the head of compositions and the arms of eager zips. For a side to move, each
+read of its pair field (`.0` or `.1`) must reach an aggregate with a bounded scalar result and an identity on
 empty input. The prefix can compose group-local projections, scalar primitives, eager zips,
 maps and filters. Identical typed prefixes share a result. Different element maps or filter
 predicates give distinct results even when they end in the same fold. Operations following
 the aggregate stay in the mapped body. A plain field read, a conditional read, or a
 narrowing in the body keeps the original plan.
 Each collection keeps its key binder and function kind. The strength builtin's input and
-result share its quantifier, and each retargeted body node keeps its own. A per-row source
-whose result type depends on the enclosing row keeps its original strength.
+result share its quantifier, and each retargeted body node keeps its own. An inner source whose result
+type depends on the enclosing row keeps its original collection type.
 
 ---
 
