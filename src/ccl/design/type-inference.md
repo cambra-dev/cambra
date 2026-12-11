@@ -2178,14 +2178,16 @@ at the run's first query, and runs each script between a `push` and a `pop`, so 
 another's declarations. A query has a fixed Z3 resource limit (`:rlimit`) and answers `unknown` past
 it. Running the compiler needs no external solver.
 
-The expression encoder accepts integer and boolean literals, scalar variables and projected
-fields, unary negation and boolean negation, addition and subtraction, multiplication with a
-literal factor, comparisons, boolean connectives, and `(𝑎, 𝑏) ▷ int_eq_uint`, which encodes as
-`𝑎 = 𝑏`. Supported sorts include `Int`, `UInt`, `UIntRange`, and `Bool`; every one of the three
-integer types encodes as SMT `Int`. The unsigned sorts assert `0 ≤ x ≤ 2⁶⁴ − 1` for `UInt` and
-`0 ≤ x < n` for `UIntRange(n)`. A named string sort does not provide string-literal or
-concatenation encoding. Other function applications, nonlinear
-multiplication, floor division, and exponentiation are outside this fragment.
+The expression encoder accepts integer, boolean and string literals, scalar variables and
+projected fields, unary negation and boolean negation, addition and subtraction, multiplication
+with a literal factor, comparisons, boolean connectives, and `(𝑎, 𝑏) ▷ int_eq_uint`, which encodes
+as `𝑎 = 𝑏`. Supported sorts include `Int`, `UInt`, `UIntRange`, `Bool` and `String`; every one of
+the three integer types encodes as SMT `Int`. The unsigned sorts assert `0 ≤ x ≤ 2⁶⁴ − 1` for
+`UInt` and `0 ≤ x < n` for `UIntRange(n)`. A `String` encodes at Z3's string sort with equality
+alone, so a term that orders, concatenates or computes with strings has no encoding. A string
+literal holding a character past U+2FFFF, the last character of SMT-LIB's string theory, has no
+encoding either. Other function applications, nonlinear multiplication, floor division, and
+exponentiation are outside this fragment.
 
 A refined `UInt`, or a refined range `0..𝑚` with `𝑚 > 𝑛`, against a `0..𝑛` base asks
 `smt_sub_at` instead, which declares the subject at the producer's base and adds its membership in
