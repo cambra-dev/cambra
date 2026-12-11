@@ -404,6 +404,25 @@ fn an_empty_re_keyed_literal_takes_its_key_from_its_uses(#[case] code: &str, #[c
     check_scalar(code, Value::Int(count));
 }
 
+/// `box(map([]))` as the initial value of a cell that a loop writes. The annotation gives the
+/// empty literal its key and value types
+/// (`src/ccl/design/collections.md`, "The empty collection's key type comes from its uses"), and
+/// the loop's one write is the map's one entry.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_cell_initialised_from_an_empty_literal() {
+    check_scalar(
+        indoc! {r#"
+            m: Cell(Map(String, Int)) := box(map([]))
+            for x in ["a"]:
+                with begin():
+                    m[x] := 1
+            sum([v for v in await_final(m)])
+        "#},
+        Value::Int(1),
+    );
+}
+
 // A collection literal's elements are compile-time values, so an element written as a
 // scaled constant reaches op conversion only because planning folded it
 // (`src/ccl/planning/const_fold.rs`). The chain cases pin that one pass folds a whole
