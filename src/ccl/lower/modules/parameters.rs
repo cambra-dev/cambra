@@ -220,6 +220,16 @@ impl LoweringContext {
                         };
                         return Err(LoweringError::unsupported(arg.value.span, message));
                     }
+                    if let Some(place) = super::super::exprs::borrowed_place(&arg.value)
+                        && self.is_root_cell(&place_root(&place))
+                    {
+                        return Err(LoweringError::unsupported(
+                            arg.value.span,
+                            "a cell's content is lent only to a call inside a transaction, so a \
+                             run cannot borrow it"
+                                .to_string(),
+                        ));
+                    }
                     let value = super::super::exprs::lower_call_arg(&arg.value, self)?;
                     arguments.values.push((arg.name.node.clone(), span, value));
                 }
@@ -738,4 +748,16 @@ pub(super) fn wrap_parameter(chain: &mut Expr, parameter: &str, wrap: impl FnOnc
     let at = parameter_let(chain, parameter);
     let this = std::mem::take(at);
     *at = wrap(this);
+}
+
+/// The name a place expression starts from: `x` in `x`, `x.f` and `x[k]`.
+fn place_root(place: &Spanned<ChlExpr>) -> String {
+    let mut place = place;
+    loop {
+        match &place.node {
+            ChlExpr::Attribute { target, .. } | ChlExpr::Subscript { target, .. } => place = target,
+            ChlExpr::Name(id) => return id.to_string(),
+            _ => return String::new(),
+        }
+    }
 }

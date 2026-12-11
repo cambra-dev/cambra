@@ -455,7 +455,7 @@ fn jagged_rows_merged_by_two_appends() {
 fn jagged_rows_merged_by_a_keyed_write() {
     check_scalar(
         indoc! {r#"
-            m: Mut(Map(String, List(Int)), Txn) := box(map([("a", box([1]))]))
+            m: Cell(Map(String, List(Int))) := box(map([("a", box([1]))]))
             with begin():
                 m["b"] := box([2, 3])
             sum([max(r) for r in await_final(m)])
@@ -857,7 +857,7 @@ fn a_loop_over_a_comprehension_over_a_sum(#[case] code: &str, #[case] expected: 
 "}, Value::Int(5))]
 #[case::a_boxed_comprehension_over_a_map_is_a_map(indoc! {r#"
     held = box(map([("btc", 2), ("eth", 1)]))
-    qty: Mut(Map(String, Int), Txn) := box([q * 10000 for q in held])
+    qty: Cell(Map(String, Int)) := box([q * 10000 for q in held])
     sum(await_final(qty))
 "#}, Value::Int(30000))]
 fn a_comprehension_over_a_box_is_keyed_like_it(#[case] code: &str, #[case] expected: Value) {

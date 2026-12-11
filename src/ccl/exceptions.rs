@@ -307,6 +307,7 @@ fn at_terminal(e: Expr, f: impl FnOnce(Expr) -> Expr) -> Expr {
                 .with_own_capabilities(kept.own.clone())
         }
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
@@ -314,6 +315,7 @@ fn at_terminal(e: Expr, f: impl FnOnce(Expr) -> Expr) -> Expr {
             let body = at_terminal(*body, f);
             let ty = body.ty.clone();
             kept.rebuild(TypedExprNode::MutDecl {
+                storage,
                 binding,
                 init,
                 body: Box::new(body),
@@ -650,11 +652,13 @@ fn statement_form(e: Expr) -> Expr {
             })
             .with_ty(ty),
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
         } => kept
             .rebuild(TypedExprNode::MutDecl {
+                storage,
                 binding,
                 init,
                 body: Box::new(statement_form(*body)),
@@ -984,6 +988,7 @@ impl Cx {
                 refuted,
             } => self.elim_case(kept, scrutinee, branches, refuted, &ty, arms),
             TypedExprNode::MutDecl {
+                storage,
                 binding: b,
                 init,
                 body,
@@ -992,6 +997,7 @@ impl Cx {
                 let body = self.elim(*body, arms);
                 let rebuild = |init: Expr, body: Expr, ty: Type| {
                     kept.rebuild(TypedExprNode::MutDecl {
+                        storage,
                         binding: b.duplicate(),
                         init: Box::new(init),
                         body: Box::new(body),

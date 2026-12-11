@@ -49,7 +49,7 @@ const DASHED_LOG: &str = indoc! {r#"
     http_get_resps_replies: Feed(http_api::Response)
     get_reqs = [request.body() for request in http_get_resps::requests]
 
-    log: Mut(String, Txn) := ""
+    log: Cell(String) := ""
 
     for msg in set_reqs:
         with begin():
@@ -73,7 +73,7 @@ const PLUSSED_LOG: &str = indoc! {r#"
     http_get_resps_replies: Feed(http_api::Response)
     get_reqs = [request.body() for request in http_get_resps::requests]
 
-    log: Mut(String, Txn) := ""
+    log: Cell(String) := ""
 
     for msg in set_reqs:
         with begin():

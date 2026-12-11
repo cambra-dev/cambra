@@ -81,7 +81,7 @@ fn time_respects_the_module_and_nominal_type_boundaries(#[case] expr: &str, #[ca
     total
 "}, 0)]
 #[case::a_transaction(indoc! {"
-    delay: Mut(time::Duration, Txn) := time::seconds(0)
+    delay: Cell(time::Duration) := time::seconds(0)
     for n in [1, 2, 3]:
         with begin():
             started = time::now()

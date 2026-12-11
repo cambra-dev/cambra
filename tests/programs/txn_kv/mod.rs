@@ -1,7 +1,6 @@
 //! Transactional KV store over HTTP, with a `/stats` endpoint.  `/get` and
 //! `/set` are handled concurrently, so the shared `store` must be
-//! transactional — it's mutable over the transaction time domain
-//! (`Mut(Map(...), Txn)`), and every access runs inside `with begin():`.  The
+//! transactional — it is a root cell (`Cell(Map(...))`), and every access runs inside `with begin():`.  The
 //! read-modify-write in `/set` (insert only if absent) is atomic because the
 //! read and write share one transaction.
 //!

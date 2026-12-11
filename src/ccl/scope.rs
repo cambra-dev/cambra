@@ -466,6 +466,7 @@ where
                 binding,
                 init: e,
                 body,
+                ..
             } => {
                 open(f, e);
                 under(f, body, Binders::One(binding));
