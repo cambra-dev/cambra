@@ -240,7 +240,7 @@ The connections between the layers above and the capabilities Cambra claims:
 | Streaming sources and sinks (`stdin`, `std::http`) | Implemented |
 | Generator functions | Implemented (single-`for` bodies; general shapes **[Planned]**) |
 | `:=` mutation and loop accumulators (induction histories) | Implemented |
-| Transactions: `with begin():` over `Cell(V)` variables | Implemented; naming a transaction, `with txn = begin():`, **[Decided]** |
+| Transactions: `with begin():` over `Cell(V)` variables | Implemented; naming a transaction, `with t = begin():`, **[Decided]** |
 | Aggregates | `sum`, `max`, `min` implemented; `count`/`avg`/`len` **[Planned]** |
 | Refinement typing | Machinery implemented (internal); surface syntax **[Decided]** |
 | Feed channels | `Feed(_)` declarations, `Feed(_)` parameters and `std::http` implemented |

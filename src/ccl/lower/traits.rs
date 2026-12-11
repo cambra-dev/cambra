@@ -948,6 +948,29 @@ pub(super) fn may_be_below(ty: &Type, bound: &Type) -> bool {
     }
 }
 
+/// Whether `trait_` is `std::txn`'s `Realm`.
+fn is_realm_trait(trait_: &Trait) -> bool {
+    trait_
+        .module
+        .iter()
+        .map(SmolStr::as_str)
+        .eq(crate::ccl::nominal::REALM_MODULE)
+        && trait_.name() == "Realm"
+}
+
+/// Whether `ty` is a nominal type declared as the unit type, `type R = {}`: the
+/// single-constructor form, whose one parameter is `{}`.
+fn is_unit_declaration(ty: &Type) -> bool {
+    let Type::Nominal(decl, _) = ty else {
+        return false;
+    };
+    decl.declares_extract
+        && matches!(
+            decl.body().ctors.as_slice(),
+            [ctor] if matches!(ctor.params.as_slice(), [(_, Type::Base(crate::ccl::BaseType::Unit))])
+        )
+}
+
 /// A trait at its operands, `Container(Bag(T))`, for diagnostics: an instance's head, or a
 /// requirement.
 fn head_spelling(trait_: &Trait, operands: &[Type]) -> String {
@@ -1048,6 +1071,24 @@ fn declare_instance(
                 "`instance {}` takes an exponent that is not `Int`; a `**`'s exponent is a \
                  non-negative `Int` whichever instance answers it",
                 head_spelling(&trait_, &operands)
+            ),
+        ));
+    }
+    // A realm only marks a commit order, so it has no values to tell apart: an instance of
+    // `std::txn::Realm` is for a type declared as the unit type, `type R = {}`
+    // (`docs/chl-spec.md`, "Named realms").
+    if is_realm_trait(&trait_)
+        && let Some(operand) = operands.first()
+        && !is_unit_declaration(operand)
+    {
+        return Err(LoweringError::unsupported(
+            block.args.first().map_or(block.ty.span, |a| a.span),
+            format!(
+                "`instance {}` makes `{}` a realm, which is declared as the unit type, \
+                 `type R = {{}}`: a realm only marks a commit order, so it has no values to tell \
+                 apart",
+                head_spelling(&trait_, &operands),
+                crate::ccl::chl_print::chl_type(operand)
             ),
         ));
     }
@@ -2251,6 +2292,37 @@ impl LoweringContext {
                 .unwrap_or_else(|| panic!("`std` declares `{}`", named.name()));
             self.instances.declare_std(named, trait_);
         }
+    }
+
+    /// Record `std::txn`'s `Realm` trait and its default realm, which a cell, a `with begin():`
+    /// block and a `Transaction` requirement naming no realm are in.
+    pub(super) fn declare_std_realms(&mut self) {
+        let realm = self
+            .traits
+            .iter()
+            .find(|t| is_realm_trait(t))
+            .cloned()
+            .expect("`std::txn` declares `Realm`");
+        let default = self
+            .nominal_types
+            .iter()
+            .find(|decl| decl.is_default_realm())
+            .expect("`std::txn` declares its default realm");
+        let default = Type::Nominal(Rc::clone(default), Vec::new());
+        self.instances.declare_realms(realm, default);
+    }
+
+    /// The realm a cell, a `with begin():` block or a `Transaction` requirement naming none is
+    /// in: `std::txn`'s default realm, which the prelude's import of `std::txn` lowers before
+    /// every module outside the std root.
+    pub(super) fn default_realm(&self, at: Span) -> Result<Type, LoweringError> {
+        self.instances.default_realm().cloned().ok_or_else(|| {
+            LoweringError::internal(
+                at,
+                "a cell, a transaction or a `Transaction` requirement names the default realm \
+                 before `std::txn` declares it",
+            )
+        })
     }
 }
 

@@ -2499,7 +2499,7 @@ marked one carries its status per "How to read this document".)
   lookup `m[k]` answers `{Option(V) where not _.is_none()}`, which `!` unwraps without a proof at
   the call.
 - `Time` — a position in the commit order (**[Tentative]**). A transaction's time is one, which
-  `txn::now()` answers for a transaction named `txn` (**[Decided]**, §8.7).
+  `t::now()` answers for a transaction named `t` (**[Decided]**, §8.7).
 - `{(i: T₀), (j: T₁(i)), …}` — a tuple whose later components read the earlier ones by name
   ([Named components](#named-components)).
 - `(T₀, T₁, …) => U` — function type over a parameter list ([Parameter lists](#parameter-lists)):
@@ -3835,8 +3835,8 @@ variable        ::= ( ident "::" )* ident
 ```
 
 `requirement`'s other alternatives are those of [Trait requirements](#trait-requirements).
-`txn: Transaction` names the transaction a call's block supplies `txn`, which the body uses only
-before `::`, as in `txn::now()` ([8.7 Transactions as contextual
+`t: Transaction` names the transaction a call's block supplies `t`, which the body uses only
+before `::`, as in `t::now()` ([8.7 Transactions as contextual
 parameters](#87-transactions-as-contextual-parameters)). A
 capitalized name standing alone in a clause, other than the built-in `Transaction`, `ObserveWorld`,
 `RunTransaction`, `AffectWorld`, `Context` and `Effect`, is a clause variable or an associated type
@@ -4007,10 +4007,10 @@ footprints and `await_final` dependencies even when the body makes no assignment
   public member is what leaves, and this rule is [9.10 Induction variables stay in their
   module](#910-induction-variables-stay-in-their-module).
 - **Nothing that leaves a block or a function names its transaction.** A function value whose
-  body names `txn`, a block's transaction named by `with txn = begin():` or a caller's named by
-  `requires txn: Transaction`, needs that transaction, which only that block or that call
+  body names `t`, a block's transaction named by `with t = begin():` or a caller's named by
+  `requires t: Transaction`, needs that transaction, which only that block or that call
   supplies. A result, an exception, a write or an append that hands such a function out of the
-  block, or out of the function whose requirement names `txn`, is an error there, as one that hands
+  block, or out of the function whose requirement names `t`, is an error there, as one that hands
   out a function naming a variable whose history the scope ends is. **[Decided]**
 - **Another module writes a run's state through the run.** A module calling `inv::reserve`, which
   writes `inv`'s private `stock`, cannot write `WriteCell(inv::stock)`, though its diagnostics print
@@ -5593,10 +5593,10 @@ balance: Cell(Int) := 0        # run-owned cell over the default realm's commit 
 - `Mut(V)` — the optional local mutability annotation (§6.2). A bare
   `cnt: Int := 0` is rejected, since the binder is mutable, not an Int value.
   The local sequencing domain is inferred.
-- `Cell(V)` — run-owned shared storage, declared explicitly at a module's
-  top level. Reads, writes and borrows of its content require a transaction.
-  A `Mut(V)` parameter takes a local accumulator or, in a transaction, a cell's
-  content.
+- `Cell(V)` or `Cell(V, R)` — run-owned shared storage, declared explicitly at a module's
+  top level. Reads, writes and borrows of its content require a transaction in the cell's realm.
+  Omitting `R` selects the default realm.
+  A `Mut(V)` parameter takes a local accumulator or, in a transaction, a cell's content.
 - `Mut(…)` is also legal as a function **parameter** annotation —
   a borrowed parameter, so a callee can write the caller's variable
   (§6.2). It carries a **downward-only, no-aliasing** discipline: a `Mut`
@@ -5691,6 +5691,37 @@ go inside `with begin():` — input validation before it, response
 assignment after it. The north-star handlers observe this throughout (e.g.
 `storefront`'s `/order` matches the catalog before opening the transaction
 around `reserve` + `quote` + the feed).
+
+#### Named realms
+
+A realm is a nominal type declared as the unit type, `type R = {}`, with an instance of
+`std::txn::Realm`. A realm only marks a commit order, so it has no values to tell apart, and an
+instance of `Realm` for any other type is an error. The annotation `Cell(V, R)` places a cell in
+realm `R`. The body of `with begin(R):` supplies
+`Transaction(R)`. A function that reads, writes or borrows a cell in that realm
+requires `Transaction(R)`, which its definition may state explicitly.
+
+```python
+import std::txn
+type Inventory = {}
+instance txn::Realm(Inventory)
+
+stock: Cell(Int, Inventory) := 0
+def add(n: Int) requires Transaction(Inventory):
+    stock += n
+
+with begin(Inventory):
+    add(5)
+await_final(stock)
+```
+
+A block reaches only the cells of its own realm: every read, write or borrow of a cell requires
+the cell's `Transaction(R)`, and a block supplies only its own. A call whose declared effects name
+more cells, such as `causes WriteCell(*)`, therefore writes only its block's realm's. The bare
+forms `Cell(V)`, `begin()` and `Transaction` select the default realm, `std::txn::Default`, which
+`std::txn` declares with its instance of `Realm`. `Cell(V)` and `Cell(V, txn::Default)` are one
+type. Each realm has its own commit order where cells interact. `await_final` uses the realm of
+its cell.
 
 #### A block is also the value it computes
 
@@ -6041,15 +6072,15 @@ transaction reaches a called function without a `Mut` parameter:
   transaction from context. A function reading or writing a root
   cell outside a block of its own requires one whether or not it
   says so, and a call of it that no block encloses is an error.
-- **A transaction is never a value, but it may be named.** `with txn = begin():` names the
-  block's transaction `txn`, and a requirement names the caller's, `requires txn: Transaction`.
+- **A transaction is never a value, but it may be named.** `with t = begin():` names the
+  block's transaction `t`, and a requirement names the caller's, `requires t: Transaction`.
   The name stands only before `::`, as a requirement's instance does
   ([Summoning an instance](#summoning-an-instance)): nothing passes, stores or returns a
   transaction, and a function value naming one does not leave the block or the function that names
-  it ([Discharging requirements and effects](#discharging-requirements-and-effects)). `txn::now()`
+  it ([Discharging requirements and effects](#discharging-requirements-and-effects)). `t::now()`
   is the function on a transaction that answers its time, so a called function reads it through
   its requirement rather than a parameter threading it there.
-  **[Decided]** — naming a transaction, and `txn::now()`.
+  **[Decided]** — naming a transaction, and `t::now()`.
 
 Supporting decisions (same source):
 
@@ -6061,17 +6092,16 @@ Supporting decisions (same source):
   enclosing block supplies ([6.9 Capabilities](#69-capabilities)).
 - **Locally-scoped transactions, not global coherence.** A fresh transaction is
   minted per `with begin():` block; many exist over a program's life.
-- **[Open] — domains.** Every transaction is the one global domain's. A domain index,
-  `Transaction(dom)` created with `with dom.begin()`, would partition the state into domains each
-  serializable on its own, for scale; nothing needs one yet.
+- **Named realms.** A block selects its realm with `begin(R)` and supplies `Transaction(R)`
+  to its body. The default realm uses `begin()` and `Transaction`
+  ([Named realms](#named-realms)).
 - **A commit is a data operation on a time-region**, not a control effect:
   block exit merges the region forward. A transaction that should not commit
   is written with a guard, the deny idiom of
   [8.2 Transactions: `with begin():`](#82-transactions-with-begin), or ends
   with an exception that escapes the block, which drops the region
   ([Exceptions](#exceptions)). There is no `abort()`.
-- **Terminology:** type `Transaction`; variable abbreviation `txn` (never
-  `tx`, which collides with "transmit"); operation `begin()`.
+- **Terminology:** type `Transaction`; operation `begin()`.
 - **Implicit *parameters* only — never implicit conversions**; where a requirement is
   discharged stays inspectable.
 - **One `requires` clause.** `Transaction` and trait requirements share it:

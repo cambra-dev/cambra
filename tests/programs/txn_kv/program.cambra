@@ -47,8 +47,8 @@ for req in get_route::requests:
 # not mutable state.  `set_route::requests` fans out to both the writer loop above and
 # this counter.
 for req in stats_route::requests:
-    with txn = begin():
-        num_writes = count(set_route::requests.restrict(\r -> r.time < txn::now()))
+    with t = begin():
+        num_writes = count(set_route::requests.restrict(\r -> r.time < t::now()))
         stats_route_replies[req.id] = str(num_writes) + "\n"
 get_route::respond(get_route_replies)
 set_route::respond(set_route_replies)

@@ -72,8 +72,8 @@ order_route::respond([http::ok_text("ok\n") for o in orders])
 run std::http::serve(port="8080", method="GET", path="/revenue") as revenue_route
 revenue_resps: Feed(http::Response)
 for req in revenue_route::requests:
-    with txn = begin():
-        so_far = orders.restrict(\o -> o.time < txn::now())
+    with t = begin():
+        so_far = orders.restrict(\o -> o.time < t::now())
         revenue = sum([p.price * o.qty for p in products for o in so_far if p.sku == o.sku])
         revenue_resps << http::ok_text(str(revenue) + "\n")
 revenue_route::respond(revenue_resps)

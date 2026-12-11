@@ -260,7 +260,10 @@ fn compile_blocks(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Locate
     let mut declared = Declared::of(&expr);
     // Keys are ordered as their variables are declared: a store's keys, and each site's.
     let order = declaration_order(&expr, root_cells);
-    let mut harvest = Stripped::default();
+    let mut harvest = Stripped {
+        domains: CellDomains::of(&expr, root_cells),
+        ..Stripped::default()
+    };
     let stripped = strip(expr, root_cells, None, &mut Path::default(), &mut harvest);
     // Post-strip invariants (release asserts, like the letrec-phase
     // post-conditions): every `Begin` was consumed (stripped into a site or
@@ -277,7 +280,7 @@ fn compile_blocks(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Locate
         "transact_phase: a `MutWrite` to a root cell survived stripping — a write outside any \
          transaction, which inference should have refused"
     );
-    let Stripped { mut sites } = harvest;
+    let Stripped { mut sites, .. } = harvest;
     let position = |k: &Name| order.iter().position(|d| d == k);
     for s in &mut sites {
         s.read_keys.sort_by_key(|k| position(k));
@@ -294,9 +297,6 @@ fn compile_blocks(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Locate
         }
     }
     key_names.sort_by_key(|k| position(k));
-    // One commit store per set of keys some transaction relates (see [`partition_keys`]),
-    // matching the induction path's one-letrec-per-loop.
-    let groups = partition_keys(&key_names, &sites);
 
     // A mutable variable **no site touches** has no commit history to complete, so its final
     // value is its seed — the empty-history case of `final_or_default`, with the
@@ -334,6 +334,9 @@ fn compile_blocks(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Locate
              declared at the top level)"
         );
     }
+    // One commit store per set of keys some transaction relates (see [`partition_keys`]). A
+    // site's keys are all of its own realm ([`CellDomains::reachable_from`]), so so are a store's.
+    let groups = partition_keys(&key_names, &sites);
 
     // A store's own bindings may not depend on the completion of that same store.
     // Checked here rather than before the phase because the rule is per store, and the
@@ -1466,6 +1469,8 @@ fn contains_begin(expr: &Expr) -> bool {
 #[derive(Default)]
 struct Stripped {
     sites: Vec<RawSite>,
+    /// Each root cell's commit domain, which decides the cells a block can reach.
+    domains: CellDomains,
 }
 
 /// Where [`strip`] stands in the code around a block: the branches it is in, and the bindings
@@ -1822,7 +1827,12 @@ fn strip(
         // a block keeps its own capabilities through every rebuild, a call's in it whose body
         // does less included.
         let footprint = effect.capabilities.clone();
-        let TypedExprNode::Begin { body: block, .. } = effect.node else {
+        let TypedExprNode::Begin {
+            domain,
+            body: block,
+            ..
+        } = effect.node
+        else {
             unreachable!("guarded above")
         };
         // ``match m: case `tag(w): <writes>`` in the block reaches here as a
@@ -1848,7 +1858,8 @@ fn strip(
                 *block,
             ))
         };
-        if is_site(&footprint, &block, root_cells) {
+        let reachable = out.domains.reachable_from(&domain);
+        if is_site(&footprint, &block, &reachable) {
             // A block that mentions a root cell → a commit-record site keyed on the
             // *enclosing* loop, or on a singleton outside one, restricted to the positions its
             // branches run at. A block that only reads is a transaction like any other: it takes a
@@ -1876,7 +1887,7 @@ fn strip(
                 let (txn_block, lifted) = partition_txn_by_domain(*block, root_cells);
                 let (target, source, txn_block, gate) =
                     restrict_to_path(path, &target, source, txn_block, &enclosing_writes);
-                let (read_keys, write_keys) = txn_keys(&footprint, &txn_block, root_cells);
+                let (read_keys, write_keys) = txn_keys(&footprint, &txn_block, &reachable);
                 out.sites.push(RawSite {
                     parent: stmt_id,
                     target,
@@ -2255,7 +2266,16 @@ pub fn refuse_uncompiled_aborting_blocks(
     expr: &Expr,
     root_cells: &HashSet<Name>,
 ) -> Result<(), Located<String>> {
+    refuse_uncompiled_aborting_blocks_in(expr, root_cells, &CellDomains::of(expr, root_cells))
+}
+
+fn refuse_uncompiled_aborting_blocks_in(
+    expr: &Expr,
+    root_cells: &HashSet<Name>,
+    domains: &CellDomains,
+) -> Result<(), Located<String>> {
     if let TypedExprNode::Begin {
+        domain,
         body,
         commits_on: Some(_),
     } = &expr.node
@@ -2276,7 +2296,7 @@ pub fn refuse_uncompiled_aborting_blocks(
             .causes
             .iter()
             .any(|c| matches!(c, crate::ccl::capabilities::Effect::Append(_)));
-        if !is_site(&expr.capabilities, body, root_cells) && sends {
+        if !is_site(&expr.capabilities, body, &domains.reachable_from(domain)) && sends {
             return Err(Located::new(
                 "a `with begin():` block an exception escapes that sends output and mentions no \
                  root cell is not compiled yet"
@@ -2287,7 +2307,7 @@ pub fn refuse_uncompiled_aborting_blocks(
     }
     let mut result = Ok(());
     expr.any_child(|c| {
-        result = refuse_uncompiled_aborting_blocks(c, root_cells);
+        result = refuse_uncompiled_aborting_blocks_in(c, root_cells, domains);
         result.is_err()
     });
     result
@@ -2318,6 +2338,7 @@ pub fn refuse_conditional_sites(
 ) -> Result<(), Located<String>> {
     struct Walk<'a> {
         root_cells: &'a HashSet<Name>,
+        domains: CellDomains,
         /// Names a condition cannot read: induction accumulators, and bindings of the value of a
         /// block that mentions no root cell or of a value reading one.
         opaque: HashSet<Name>,
@@ -2356,17 +2377,18 @@ pub fn refuse_conditional_sites(
             seen
         }
 
-        /// Check the block `begin`, whose body is `body` and whose capabilities are `footprint`,
-        /// and refuse it at `begin`.
+        /// Check the block `begin`, whose body is `body`, whose capabilities are `footprint` and
+        /// which commits in `domain`, and refuse it at `begin`.
         fn block(
             &self,
             begin: NodeId,
+            domain: &Type,
             body: &Expr,
             footprint: &crate::ccl::capabilities::Capabilities,
             conditions: &[HashSet<Name>],
             outside: usize,
         ) -> Result<(), Located<String>> {
-            if !is_site(footprint, body, self.root_cells) {
+            if !is_site(footprint, body, &self.domains.reachable_from(domain)) {
                 return Ok(());
             }
             // The first `outside` conditions are those of the branches around the block's loop.
@@ -2441,8 +2463,15 @@ pub fn refuse_conditional_sites(
             outside: usize,
         ) -> Result<(), Located<String>> {
             match &e.node {
-                TypedExprNode::Begin { body, .. } => {
-                    return self.block(e.node_id(), body, &e.capabilities, conditions, outside);
+                TypedExprNode::Begin { domain, body, .. } => {
+                    return self.block(
+                        e.node_id(),
+                        domain,
+                        body,
+                        &e.capabilities,
+                        conditions,
+                        outside,
+                    );
                 }
                 TypedExprNode::MutDecl { binding, .. }
                     if !self.root_cells.contains(&binding.name) =>
@@ -2460,10 +2489,20 @@ pub fn refuse_conditional_sites(
                     // The value of a site: a later block reads it from the values its site
                     // commits, which its own source carries.
                     let mut block_value = false;
-                    if let TypedExprNode::Begin { body: block, .. } = &bound_expr.node {
-                        block_value = is_site(&bound_expr.capabilities, block, self.root_cells);
+                    if let TypedExprNode::Begin {
+                        domain,
+                        body: block,
+                        ..
+                    } = &bound_expr.node
+                    {
+                        block_value = is_site(
+                            &bound_expr.capabilities,
+                            block,
+                            &self.domains.reachable_from(domain),
+                        );
                         self.block(
                             bound_expr.node_id(),
+                            domain,
                             block,
                             &bound_expr.capabilities,
                             conditions,
@@ -2558,6 +2597,7 @@ pub fn refuse_conditional_sites(
     }
     Walk {
         root_cells,
+        domains: CellDomains::of(expr, root_cells),
         opaque: HashSet::new(),
         escaping: HashSet::new(),
         local: HashMap::new(),
@@ -2597,13 +2637,16 @@ fn strip_valued_block(
     // What the block's transactions read and write, as its capabilities state it (`txn_keys`).
     let footprint = bound_expr.capabilities.clone();
     let TypedExprNode::Begin {
+        domain,
         body: block,
         commits_on,
+        ..
     } = bound_expr.node
     else {
         unreachable!("called on a `let` of a `Begin`")
     };
-    if !is_site(&footprint, &block, root_cells) {
+    let reachable = out.domains.reachable_from(&domain);
+    if !is_site(&footprint, &block, &reachable) {
         let g = provenance::enter(
             stmt_id,
             "transact.unwrap_txn",
@@ -2636,7 +2679,7 @@ fn strip_valued_block(
     // the bindings it reads and the values of earlier blocks ([`restrict_to_path`]).
     let (site_target, source, txn_block, gate) =
         restrict_to_path(path, &target, source, txn_block, &enclosing_writes);
-    let (read_keys, write_keys) = txn_keys(&footprint, &txn_block, root_cells);
+    let (read_keys, write_keys) = txn_keys(&footprint, &txn_block, &reachable);
     out.sites.push(RawSite {
         parent: stmt_id,
         target: site_target,
@@ -3553,6 +3596,44 @@ fn first_non_txn_write(block: &Expr, root_cells: &HashSet<Name>) -> Option<Name>
     found
 }
 
+/// Each root cell's commit domain, its history's: `Txn` for a cell of the default realm and
+/// `Txn(R)` for one of realm `R` (`src/ccl/design/mutability.md`, "Named realms").
+#[derive(Default)]
+struct CellDomains(HashMap<Name, Type>);
+
+impl CellDomains {
+    /// The domains of the `root_cells` that `expr` declares.
+    fn of(expr: &Expr, root_cells: &HashSet<Name>) -> Self {
+        fn go(e: &Expr, root_cells: &HashSet<Name>, out: &mut HashMap<Name, Type>) {
+            if let TypedExprNode::MutDecl { binding, .. } = &e.node
+                && root_cells.contains(&binding.name)
+            {
+                let (domain, ..) = binding
+                    .ty
+                    .history_parts()
+                    .expect("a root cell has a history");
+                out.insert(binding.name.clone(), domain.clone());
+            }
+            e.walk_children(|c| go(c, root_cells, out));
+        }
+        let mut out = HashMap::new();
+        go(expr, root_cells, &mut out);
+        Self(out)
+    }
+
+    /// The root cells a block committing in `domain` can reach: those of its own realm. Every
+    /// read, write or loan of a cell requires the `Transaction(R)` of the cell's realm `R`, and a
+    /// block discharges only its own realm's. So a top in a block's footprint, such as a call's
+    /// declared `WriteCell(*)`, reaches no other realm's cell, though it names every cell.
+    fn reachable_from(&self, domain: &Type) -> HashSet<Name> {
+        self.0
+            .iter()
+            .filter(|(_, d)| *d == domain)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+}
+
 /// Each of `root_cells` in the order `expr` declares them.
 fn declaration_order(expr: &Expr, root_cells: &HashSet<Name>) -> Vec<Name> {
     fn go(e: &Expr, root_cells: &HashSet<Name>, out: &mut Vec<Name>) {
@@ -3568,10 +3649,11 @@ fn declaration_order(expr: &Expr, root_cells: &HashSet<Name>) -> Vec<Name> {
     out
 }
 
-/// The keys a block's transactions read and write: each of `root_cells` whose read or write
-/// `footprint`, the block's capabilities, states (`docs/chl-spec.md`, "Discharging requirements
-/// and effects"), each in name order until `run` orders them as declared. A top in it holds every
-/// key it holds of its family, `WriteCell(*)` every key and `WriteCell(inv::*)` each of `inv`'s.
+/// The keys a block's transactions read and write: each of `root_cells`, the root cells of the
+/// block's realm ([`CellDomains::reachable_from`]), whose read or write `footprint`, the block's
+/// capabilities, states (`docs/chl-spec.md`, "Discharging requirements and effects"), each in name
+/// order until `run` orders them as declared. A top in it holds every key it holds of its family,
+/// `WriteCell(*)` every key and `WriteCell(inv::*)` each of `inv`'s.
 ///
 /// A key a transaction writes joins the read set where the transaction reads it, which the block's
 /// type may not state: a read after its own write within the transaction, or a keyed write
@@ -3613,8 +3695,9 @@ fn txn_keys(
 }
 
 /// Whether a `with begin():` block, `block` under the type that states `footprint`, reads or
-/// writes a root cell, which makes it a site of its store, a block that only reads
-/// included. A block's transactions read and write what its type states they do ([`txn_keys`]).
+/// writes one of `root_cells`, the root cells of its realm, which makes it a site of its store, a
+/// block that only reads included. A block's transactions read and write what its type states
+/// they do ([`txn_keys`]).
 fn is_site(
     footprint: &crate::ccl::capabilities::Capabilities,
     block: &Expr,
@@ -3865,6 +3948,7 @@ fn build_zip_source(
 
 /// A mutable variable key's `let` declaration, as the phase folds it away.
 struct MutVarDecl {
+    domain: Type,
     /// The `let` node that declared the key. [`walk_spine`] **drops** it —
     /// the key's history binding is what stands in its place — so it is the
     /// parent for everything built for this key.
@@ -3915,6 +3999,12 @@ fn collect_key_inits(expr: &Expr, keys: &[Name], out: &mut HashMap<Name, MutVarD
         out.insert(
             binding.name.clone(),
             MutVarDecl {
+                domain: binding
+                    .ty
+                    .history_parts()
+                    .expect("a transactional key has a history")
+                    .0
+                    .clone(),
                 decl: expr.node_id(),
                 occurrence: binding.occurrence.id(),
                 init: (**init).duplicate(),
@@ -3933,8 +4023,8 @@ fn collect_key_inits(expr: &Expr, keys: &[Name], out: &mut HashMap<Name, MutVarD
 /// **A collection**, for the same reason an induction history is one: the engine stores one
 /// value per commit time of the domain, and every read of it is a read at a position.
 /// `Type::fun` would declare it a compute function.
-fn history_ty(value_ty: &Type) -> Type {
-    Type::data_fun(Type::Txn, value_ty.clone())
+fn history_ty(domain: &Type, value_ty: &Type) -> Type {
+    Type::data_fun(domain.clone(), value_ty.clone())
 }
 
 /// `arg ▷ func : ty`.
@@ -4009,12 +4099,16 @@ fn per_key_view(
     // time leg: commits_j ≫ .time : dom ⇒ Txn.
     // Each leg is the commit log read through a projection, so it is a collection too,
     // and carries the log's kind.
+    let txn = rec_ty
+        .product_field(&ProjKey::Field(F_TIME))
+        .expect("a commit records its time")
+        .1;
     let time_view = crate::ccl::ccl_utils::chain_typed(
         vec![
             tvar(commits_j, commits_ty.clone()),
-            fproj(F_TIME, rec_ty, &Type::Txn),
+            fproj(F_TIME, rec_ty, txn),
         ],
-        Type::fun_like(&commits_ty, dom.clone(), Type::Txn),
+        Type::fun_like(&commits_ty, dom.clone(), txn.clone()),
     );
 
     // write leg: commits_j ≫ .decision ≫ .writes ≫ .k ≫ variant_project(`fired).
@@ -4104,6 +4198,11 @@ fn plan_store(
     site_feeds: Vec<Vec<FeedSite>>,
     site_values: Vec<Option<BlockValue>>,
 ) -> StorePlan {
+    let txn = &key_init[&key_names[0]].domain;
+    debug_assert!(
+        key_names.iter().all(|key| key_init[key].domain == *txn),
+        "a transaction store contains keys of one realm"
+    );
     let hist: HashMap<Name, Name> = key_names
         .iter()
         .map(|k| (k.clone(), all_hist[k].clone()))
@@ -4175,8 +4274,8 @@ fn plan_store(
         // begin(r) : Txn — the site's commit-time oracle.
         let begin = apply_ty(
             tvar(&r, dom.clone()),
-            builtin_ty(Builtin::BeginTxn, Type::fun(dom.clone(), Type::Txn)),
-            Type::Txn,
+            builtin_ty(Builtin::BeginTxn, Type::fun(dom.clone(), txn.clone())),
+            txn.clone(),
         );
 
         // Snapshot fed to the writer body — each read key's history at the
@@ -4186,8 +4285,8 @@ fn plan_store(
         for rk in &read_keys {
             let v = value_ty(rk);
             snap.push(apply_ty(
-                tvar(&t, Type::Txn),
-                tvar(&hist[rk], history_ty(&v)),
+                tvar(&t, txn.clone()),
+                tvar(&hist[rk], history_ty(txn, &v)),
                 v.clone(),
             ));
             snap_tys.push(v);
@@ -4206,7 +4305,7 @@ fn plan_store(
         let mut wt: Vec<Expr> = Vec::with_capacity(write_keys.len());
         let mut wt_tys: Vec<Type> = Vec::with_capacity(write_keys.len());
         for wk in &write_keys {
-            let ty = history_ty(&value_ty(wk));
+            let ty = history_ty(txn, &value_ty(wk));
             wt.push(tvar(&hist[wk], ty.clone()));
             wt_tys.push(ty);
         }
@@ -4218,12 +4317,12 @@ fn plan_store(
         };
 
         let rec_ty = Type::Record(vec![
-            (F_TIME, Type::Txn),
+            (F_TIME, txn.clone()),
             (F_WRITE_TARGETS, wt_tuple.ty.clone()),
             (F_DECISION, decision_ty.clone()),
         ]);
         let mut rec = Expr::new(TypedExprNode::Record(RecordEntry::minted([
-            (F_TIME, tvar(&t, Type::Txn)),
+            (F_TIME, tvar(&t, txn.clone())),
             (F_WRITE_TARGETS, wt_tuple),
             (F_DECISION, decision),
         ])));
@@ -4231,7 +4330,7 @@ fn plan_store(
         commit_rec_ty.push(rec_ty.clone());
 
         // commits_j = λ r → let t = begin(r) in {time, write_targets, decision}
-        let commit_body = Expr::let_in(binding(t, Type::Txn), begin, rec);
+        let commit_body = Expr::let_in(binding(t, txn.clone()), begin, rec);
         let mut commit_lambda = Expr::lambda(r, Occurrence::mint(), dom.clone(), commit_body);
         commit_lambda.ty = Type::data_fun(dom.clone(), rec_ty.clone());
         commit_bindings.push((
@@ -4331,7 +4430,7 @@ fn plan_store(
         // (`letrec::is_causal_history_slot`: they change what is read at each
         // position, never which positions the accessor consults), so the
         // `hist_k ↔ commits_j` cycles still cross the guard.
-        let view_rec_ty = Type::Record(vec![(F_TIME, Type::Txn), (F_WRITE, v.clone())]);
+        let view_rec_ty = Type::Record(vec![(F_TIME, txn.clone()), (F_WRITE, v.clone())]);
         let (view, view_ty) = match writers_of.get(k) {
             Some(sites) => {
                 let taps: Vec<Expr> = sites
@@ -4371,25 +4470,25 @@ fn plan_store(
                 }
             }
             None => {
-                let ty = history_ty(&v);
+                let ty = history_ty(txn, &v);
                 (tvar(&hist_k, ty.clone()), ty)
             }
         };
-        let arg_ty = Type::Tuple(vec![view_ty, Type::Txn, v.clone()]);
-        let mut arg = Expr::tuple(vec![view, tvar(&t, Type::Txn), init]);
+        let arg_ty = Type::Tuple(vec![view_ty, txn.clone(), v.clone()]);
+        let mut arg = Expr::tuple(vec![view, tvar(&t, txn.clone()), init]);
         arg.ty = arg_ty.clone();
         let gpt = apply_ty(
             arg,
             builtin_ty(Builtin::GetPrevTxn, Type::fun(arg_ty, v.clone())),
             v.clone(),
         );
-        let mut lam = Expr::lambda(t, Occurrence::mint(), Type::Txn, gpt);
-        lam.ty = history_ty(&v);
+        let mut lam = Expr::lambda(t, Occurrence::mint(), txn.clone(), gpt);
+        lam.ty = history_ty(txn, &v);
         // The history binding stands for the key's declaration, so it copies the
         // declaration's occurrence, and it takes the declaration's site.
         let mut history = TypedBinding {
             site: key_init[k].site.clone(),
-            ..binding(hist_k, history_ty(&v))
+            ..binding(hist_k, history_ty(txn, &v))
         };
         history.occurrence = Occurrence::copied_from(key_init[k].occurrence);
         hist_bindings.push((history, lam));
@@ -4855,11 +4954,13 @@ fn resolve_await_finals(
 /// site writes never reaches here at all: [`resolve_writer_free_awaits`] has replaced its
 /// await with the seed.
 fn final_key(k: &Name, hist: &HashMap<Name, Name>, key_init: &HashMap<Name, MutVarDecl>) -> Expr {
-    let v = key_init
-        .get(k)
-        .map(|d| d.value_ty.clone())
-        .expect("key init present");
-    sampling_read(&hist[k], v, Builtin::FinalRead)
+    let decl = &key_init[k];
+    sampling_read(
+        &hist[k],
+        &decl.domain,
+        decl.value_ty.clone(),
+        Builtin::FinalRead,
+    )
 }
 
 /// `⟨sample⟩(hist_k)` — a read of key `k`'s history that samples its carried value, applied
@@ -4867,8 +4968,8 @@ fn final_key(k: &Name, hist: &HashMap<Name, Name>, key_init: &HashMap<Name, MutV
 ///
 /// [`Builtin::FinalRead`] samples at the point the key's own writers finish. It takes no seed
 /// operand, tick 0 of every store being its keys' seeds.
-fn sampling_read(hist: &Name, value_ty: Type, sample: Builtin) -> Expr {
-    let stream = tvar(hist, history_ty(&value_ty));
+fn sampling_read(hist: &Name, domain: &Type, value_ty: Type, sample: Builtin) -> Expr {
+    let stream = tvar(hist, history_ty(domain, &value_ty));
     let mut sample = Expr::builtin(sample);
     sample.ty = Type::fun(stream.ty.clone(), value_ty.clone());
     let mut app = Expr::apply(stream, sample);
@@ -5103,7 +5204,7 @@ mod tests {
         let mut block = Expr::expr_stmt(write, unit);
         block.ty = Type::Base(BaseType::Unit);
         // The block sits as a `Begin` marker on the loop body: `ExprStmt(Begin{block}, unit)`.
-        let mut begin = Expr::begin(block);
+        let mut begin = Expr::begin(Type::default_txn_for_tests(), block);
         begin.ty = Type::Base(BaseType::Unit);
         let mut body_unit = Expr::new(TypedExprNode::Lit(Lit::Unit));
         body_unit.ty = Type::Base(BaseType::Unit);
@@ -5131,7 +5232,7 @@ mod tests {
             crate::ccl::StorageKind::Cell,
             pool.clone(),
             Occurrence::mint(),
-            Type::mutable(Type::Txn, Type::Base(BaseType::Int)),
+            Type::mutable(Type::default_txn_for_tests(), Type::Base(BaseType::Int)),
             init,
             stmt,
         );

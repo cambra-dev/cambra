@@ -2692,13 +2692,17 @@ impl Subst {
             .filter_map(|m| match m {
                 Mapping::Discharge(term) => match &term.node {
                     TypedExprNode::Var(x)
-                        if matches!(term.ty.history_parts(), Some((Type::Txn, _, _))) =>
+                        if term
+                            .ty
+                            .history_parts()
+                            .is_some_and(|(domain, _, _)| domain.is_txn()) =>
                     {
                         Some(x.clone())
                     }
                     TypedExprNode::Borrow(place)
                         if place.root_ty.as_deref().is_some_and(|ty| {
-                            matches!(ty.history_parts(), Some((Type::Txn, _, _)))
+                            ty.history_parts()
+                                .is_some_and(|(domain, _, _)| domain.is_txn())
                         }) =>
                     {
                         Some(place.root.clone())
@@ -3068,7 +3072,7 @@ impl Subst {
             | Type::UIntRange(_)
             | Type::DataSource(_)
             | Type::Undetermined(_)
-            | Type::Txn
+            | Type::Txn(_)
             | Type::Hole
             | Type::SharedHole(_)
             // A witness reference is a type-level binder occurrence, never a term
@@ -3530,7 +3534,7 @@ impl Subst {
             | Type::UIntRange(_)
             | Type::DataSource(_)
             | Type::Undetermined(_)
-            | Type::Txn
+            | Type::Txn(_)
             | Type::Hole
             | Type::SharedHole(_)
             | Type::Param(_)
@@ -5177,7 +5181,7 @@ impl<'a> PiWalk<'a> {
             | Type::DataSource(_)
             | Type::Undetermined(_)
             | Type::ChanDom(..)
-            | Type::Txn
+            | Type::Txn(_)
             | Type::Hole
             | Type::SharedHole(_)
             | Type::Param(_)
@@ -5647,7 +5651,7 @@ pub fn references_binder_within(ty: &Type, within: u32) -> bool {
             | Type::DataSource(_)
             | Type::Undetermined(_)
             | Type::ChanDom(..)
-            | Type::Txn
+            | Type::Txn(_)
             | Type::Hole
             | Type::BarrierHole(_)
             | Type::SharedHole(_)

@@ -66,6 +66,10 @@ const STD_MODULES: &[(&str, &str)] = &[
         "std::time",
         include_str!("../../../stdlib/src/std/time.cambra"),
     ),
+    (
+        "std::txn",
+        include_str!("../../../stdlib/src/std/txn.cambra"),
+    ),
 ];
 
 /// The prelude's source: the `import` statements whose `use` items every module outside

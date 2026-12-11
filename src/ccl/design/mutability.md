@@ -314,6 +314,29 @@ Two surface facts are load-bearing for the realization and worth restating here:
 > inter-transaction ordering to "fix" the early-read case; the unordering is the intended model, and
 > `await_final` is where determinism comes from when a program needs it.
 
+### Named realms
+
+Every realm `R` has commit domain `Type::Txn(R)`, where `R` is the concrete nominal type that
+`Cell(V, R)` and `begin(R)` name. Lowering refuses an instance of `Realm` for a type not declared
+as the unit type, `type R = {}` (`declare_instance`). The default realm is `std::txn::Default`, a nominal type that
+`stdlib/src/std/txn.cambra` declares with an instance of `Realm`. Lowering records it when
+`std::txn` lowers (`InstanceTable::declare_realms`), and the prelude imports `std::txn` so that it
+lowers before every module outside the std root. Lowering stamps it on `Cell(V)`, `begin()` and
+`Transaction`, so inference and the later passes read every realm off a type or a node. A default
+realm's domain renders `Txn`, and any other renders `Txn(R)`.
+
+Each block's domain travels on its `Begin` marker, and each cell's domain travels on its history
+type. Inference requires `std::txn::Realm(R)` of every cell's and block's realm through the trait
+solver, the default realm's included. A block discharges `Transaction(R)` for its own realm `R`.
+
+The transaction phase forms stores from connected cell footprints. A block's footprint keeps only
+the cells of its own realm: every read, write or loan of a cell requires the cell's
+`Transaction(R)`, which only a block of realm `R` discharges. A top such as a call's declared
+`WriteCell(*)` names every cell but reaches none of another realm's, so a store's cells share one
+realm. The cell's domain also types its split record-field histories, commit records and terminal
+reads. The interpreter runs the commit operator for each store, and each store has its
+own clock.
+
 ## CCL representation
 
 ### Surface-marker nodes: `For`, `MutWrite`, `Begin`, `Feed`
@@ -365,12 +388,12 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   receive whole-value writes. The commit planner projects the footprint onto its roots and obtains a
   snapshot for the reconstruction, so preserving untouched fields does not narrow the engine's
   validation set.
-- `Begin { body, commits_on }` — one `with begin():` transaction block, made a *single* statement
+- `Begin { domain, body, commits_on }` — one transaction block, made a *single* statement
   (`ExprStmt(Begin{block}, rest)`), or bound by a `let` in value position
   ([A block in value position](#a-block-in-value-position)), so a loop body may freely mix a
   per-iteration transaction, sibling induction writes, and feeds. `body` is the per-transaction
-  statement chain. The transaction phase strips it: a block reading or writing a `Mut(_, Txn)`
-  mutable variable becomes a commit site (partitioned by mutable variable domain — induction writes
+  statement chain. The transaction phase strips it: a block reading or writing a root
+  cell becomes a commit site (partitioned by mutable variable domain — induction writes
   lifted onto the enclosing loop); a block that mentions none is unwrapped where it stands. A
   standalone block lowers to a `Begin` on its statement chain, and the phase runs its site over the
   singleton `[unit]`. `commits_on` is `` `__ok `` on a block an exception escapes

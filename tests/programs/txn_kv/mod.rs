@@ -6,7 +6,7 @@
 //!
 //! `/stats` contrasts the two idioms: the store uses transactional *mutation*,
 //! while the write count is a *declarative aggregate* over the request stream
-//! (`count(set_reqs.restrict(\r -> r.time < txn::now()))`) — no mutable
+//! (`count(set_reqs.restrict(\r -> r.time < t::now()))`) — no mutable
 //! counter, no shared state to race on.
 //!
 //! `requires Transaction` makes the transaction a contextual requirement,
