@@ -156,7 +156,7 @@ fn blame_node_for_place(expr: &Expr, uids: &[crate::ccl::InferVarId]) -> Option<
             }
             Type::Record(fields) => fields.iter().any(|(_, t)| mentions(t, uid)),
             Type::Variant(arms, _) => arms.iter().any(|(_, t)| mentions(t, uid)),
-            Type::WitnessRef(_) | Type::WitnessProjection(_) | Type::FamilyApp(_) => false,
+            Type::WitnessRef(_) | Type::CollectionProjection(_) | Type::FamilyApp(_) => false,
             // The definition is a held term, which a node's type is not written in terms of.
             Type::Let(l) => mentions(&l.body, uid),
             Type::Base(_)
@@ -417,9 +417,8 @@ fn resolve_predicate_types_inside(
         }
         // A projection holds the sum it reads, which a loop source reads through its
         // `elements` call.
-        Type::WitnessProjection(p) => {
-            *p =
-                crate::ccl::ty::WitnessProjection::new(resolved(solver, &p.term, path), p.position);
+        Type::CollectionProjection(p) => {
+            *p = p.with_term(resolved(solver, &p.term, path));
         }
         Type::Let(l) => {
             let l = Rc::make_mut(l);
@@ -839,13 +838,18 @@ pub(crate) fn run(
 /// the first capability beyond it entered, with the clause or the written type as the secondary
 /// label.
 /// `beyond_clause` spells a capability a clause does not list ([`InferCtx::item_beyond_clause`]).
-fn push_capability_failures(errors: &mut Vec<LocatedInferError>, expr: &Expr, ctx: &mut InferCtx) {
+fn push_capability_failures(
+    errors: &mut Vec<LocatedInferError>,
+    expr: &Expr,
+    ctx: &mut InferCtx,
+    from: crate::ccl::capabilities::CapabilityCheckpoint,
+) {
     use crate::ccl::capabilities::Blame;
     use crate::ccl::infer_var::Origin;
     // Each use of a polymorphic definition checks its own copy of the definition's bounds,
     // and the copies name the definition's nodes, so one failure is reported once.
     let mut reported = HashSet::new();
-    for failure in crate::ccl::capabilities::exceeded_uppers(&mut ctx.solver) {
+    for failure in crate::ccl::capabilities::exceeded_uppers(&mut ctx.solver, from) {
         let item = match failure.blame {
             Blame::Clause(at) => ctx.item_beyond_clause(&failure.capability.item, at),
             _ => failure.capability.item.rendered(&mut ctx.solver),
@@ -917,8 +921,25 @@ fn push_capability_failures(errors: &mut Vec<LocatedInferError>, expr: &Expr, ct
     }
 }
 
-/// The scheme each generalized binding a module check reports was bound at.
-pub(crate) type NotedSchemes = Vec<(Name, solver::display::InferredPoly)>;
+/// A reported generalized binding and its callable clause from the checking run.
+pub(crate) struct NotedScheme {
+    pub(crate) name: Name,
+    pub(crate) scheme: solver::display::InferredPoly,
+    pub(crate) callable: Option<crate::ccl::capabilities::Capabilities>,
+}
+
+pub(crate) type NotedSchemes = Vec<NotedScheme>;
+
+pub(crate) fn callable_capabilities(ty: &Type) -> Option<crate::ccl::capabilities::Capabilities> {
+    let ty = match ty {
+        Type::Poly(poly) => &poly.body,
+        ty => ty,
+    };
+    match ty.peel_refinements() {
+        Type::Fun { capabilities, .. } => Some(capabilities.clone()),
+        _ => None,
+    }
+}
 
 /// The variable each [`ModuleCheckParam::Inferred`] parameter is opened as, with the
 /// parameter.
@@ -936,7 +957,7 @@ pub(crate) struct RunOutcome {
 
 /// [`run`] with a module's type parameters `params` open throughout `expr`, returning what it
 /// infers ([`Inferred`]): besides the type, the scheme each generalized binding in `reported` is
-/// bound at ([`typing::Typing::note_scheme`]), the variable each parameter with no kind written is
+/// bound at (when its scheme is formed), the variable each parameter with no kind written is
 /// opened as, what the top level requires and causes, and the expression statements that cause
 /// nothing.
 ///
@@ -1436,11 +1457,13 @@ fn run_once(
 ) -> Result<Inferred, RunFailure> {
     #[cfg(debug_assertions)]
     crate::ccl::scope::assert_binders_unique(expr);
+    let solver = Solver::new();
+    let emission_start = EmissionCheckpoint::of(&solver);
     // Convert source registry once; reuse across all node emissions.
     let mut sub_ctx = {
         // The run's solver: the sources' variables are minted in it, and the context that
         // types the tree takes it over, so the two share one graph.
-        let mut pre = InferCtx::new(Solver::new(), HashMap::new(), expr.node_id());
+        let mut pre = InferCtx::new(solver, HashMap::new(), expr.node_id());
         let translated: HashMap<String, Type> = sources
             .iter()
             .map(|(k, v)| (k.clone(), pre.normalize_annotation(v)))
@@ -1453,7 +1476,7 @@ fn run_once(
     };
     sub_ctx.public = public.clone();
     sub_ctx.enter_run_owned(expr);
-    let mut result = attempt_run(&mut sub_ctx, expr, params, reported, marks);
+    let mut result = attempt_run(&mut sub_ctx, expr, params, reported, marks, emission_start);
     match &mut result {
         Err(failure) => {
             if !failure.coalesced {
@@ -1473,7 +1496,7 @@ fn run_once(
     {
         solve::assert_capabilities_settled(expr);
         let mut seen = HashSet::new();
-        let (errors, schemes): (&[LocatedInferError], &[(Name, _)]) = match &result {
+        let (errors, schemes): (&[LocatedInferError], &[NotedScheme]) = match &result {
             Ok(inferred) => {
                 solve::assert_settled(&inferred.ty, &mut seen);
                 for capability in &inferred.top_level {
@@ -1490,15 +1513,10 @@ fn run_once(
                 ty.clone()
             });
         }
-        for (_, scheme) in schemes {
-            let scheme: &solver::display::InferredPoly = scheme;
-            for ty in scheme.poly.types() {
-                solve::assert_settled(ty, &mut seen);
-            }
-            for join in &scheme.joins {
-                for ty in &join.operands {
-                    solve::assert_settled(ty, &mut seen);
-                }
+        for noted in schemes {
+            solve::assert_settled(&Type::Poly(Rc::new(noted.scheme.poly.clone())), &mut seen);
+            if let Some(callable) = &noted.callable {
+                solve::assert_settled(callable, &mut seen);
             }
         }
         for ty in &types {
@@ -1524,12 +1542,18 @@ fn close_run(expr: &mut Expr, result: &mut Result<Inferred, RunFailure>) {
     match result {
         Ok(inferred) => {
             closer.ty(&mut inferred.ty);
-            for (_, scheme) in &mut inferred.schemes {
-                scheme.map_types(&mut |ty| {
-                    closer.ty(ty);
-                });
-            }
             use crate::ccl::infer::solver::held::HoldsSolverState;
+            for noted in &mut inferred.schemes {
+                let mut ty = Type::Poly(Rc::new(noted.scheme.poly.clone()));
+                closer.ty(&mut ty);
+                let Type::Poly(poly) = ty else {
+                    unreachable!("closing keeps the scheme's declarations")
+                };
+                noted.scheme.poly = (*poly).clone();
+                if let Some(callable) = &mut noted.callable {
+                    callable.rewrite_held(&mut closer);
+                }
+            }
             for capability in &mut inferred.top_level {
                 capability.item.rewrite_held(&mut closer);
             }
@@ -1545,26 +1569,8 @@ fn close_run(expr: &mut Expr, result: &mut Result<Inferred, RunFailure>) {
     }
 }
 
-/// [`run_once`] up to settling a failed run's capabilities, in `sub_ctx`, which holds the run's
-/// solver.
-fn attempt_run(
-    sub_ctx: &mut InferCtx,
-    expr: &mut Expr,
-    params: &[ModuleCheckParam],
-    reported: &HashSet<Name>,
-    marks: &HashMap<NodeId, crate::ccl::lower::Mark>,
-) -> Result<Inferred, RunFailure> {
-    let failed = |errors| RunFailure {
-        coalesced: false,
-        errors,
-        recovered: Vec::new(),
-    };
-    let opened = sub_ctx
-        .open_module_params(params)
-        .map_err(|e| failed(vec![e]))?;
-    sub_ctx.reported = reported.clone();
-    sub_ctx.marks = marks.clone();
-
+/// Emit constraints for a lowered expression in the supplied lexical context.
+fn emit_constraints(sub_ctx: &mut InferCtx, expr: &mut Expr) -> Result<(), RunFailure> {
     // Pass 1: emit constraints. The high-value variants
     // (`UnboundVariable`/`TypeMismatch`/`ExpectedFunction`) all originate here.
     // Emission recovers at each statement (`Typing::recover`), so it reports
@@ -1619,7 +1625,56 @@ fn attempt_run(
     if !failure.errors.is_empty() || !failure.recovered.is_empty() {
         return Err(failure);
     }
+    Ok(())
+}
+
+/// The solver records that precede an emission walk. The root walk checks the entire run;
+/// another walk can start at a checkpoint on a solver whose earlier emission was checked.
+#[derive(Clone, Copy)]
+struct EmissionCheckpoint {
+    first_var: usize,
+    capabilities: crate::ccl::capabilities::CapabilityCheckpoint,
+    #[cfg(debug_assertions)]
+    first_watch: usize,
+}
+
+impl EmissionCheckpoint {
+    fn of(solver: &Solver) -> Self {
+        Self {
+            first_var: solver.infer_vars().len(),
+            capabilities: crate::ccl::capabilities::CapabilityCheckpoint::of(solver),
+            #[cfg(debug_assertions)]
+            first_watch: solver.watch_log.len(),
+        }
+    }
+}
+
+/// A declaration's obligations hold for its generic body; a specialization checks
+/// the particular instance without requiring every generic alternative to be used.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmissionValidation {
+    Definition,
+    Specialization,
+}
+
+/// Check the constraints recorded by emission before the coalescing walk reads them.
+fn validate_emission(
+    sub_ctx: &mut InferCtx,
+    expr: &Expr,
+    from: EmissionCheckpoint,
+    validation: EmissionValidation,
+) -> Result<(), RunFailure> {
+    let failed = |errors| RunFailure {
+        coalesced: false,
+        errors,
+        recovered: Vec::new(),
+    };
     let mut errors = Vec::new();
+
+    let (_, join_errors) = sub_ctx.check_joins_since(0, None);
+    if !join_errors.is_empty() {
+        return Err(sub_ctx.failure(join_errors));
+    }
 
     // Check each barrier variable's upper bounds against its resolution. The checks add
     // bounds, so they run before anything reads the graph: compaction reads a barrier
@@ -1634,46 +1689,20 @@ fn attempt_run(
         return Err(sub_ctx.failure(errors));
     }
 
-    // Each capability variable's capabilities are complete once emission is, so its upper bounds are
-    // checked here (`src/ccl/design/type-inference.md`, "Written clauses"), after each
-    // associated effect type is given what the obligation standing for it selected.
-    sub_ctx.settle_effect_links();
-    // Which exceptions each `try` catches depends on their types, which emission has now
-    // finished constraining; every check reading labels below sees what is left.
-    errors.extend(sub_ctx.uncompiled_exceptions());
-    errors.extend(sub_ctx.settle_catches());
-    errors.extend(
-        crate::ccl::capabilities::partly_caught(&mut sub_ctx.solver)
-            .into_iter()
-            .map(|p| {
-                LocatedInferError::new(
-                    InferError::ExceptTakesPart {
-                        clause: crate::ccl::chl_print::chl_type_in_run(
-                            &mut sub_ctx.solver,
-                            &p.clause,
-                        ),
-                        raised: crate::ccl::chl_print::chl_type_in_run(
-                            &mut sub_ctx.solver,
-                            &p.raised,
-                        ),
-                    },
-                    p.node,
-                )
-            }),
-    );
-    errors.extend(sub_ctx.escaping_results());
-    if !errors.is_empty() {
-        return Err(sub_ctx.failure(errors));
-    }
+    // Definite effects can constrain types; preserve that information for the sweep.
+    // Pending trait effects must not include all candidates while type demands can
+    // still select a particular instance.
+    sub_ctx.settle_ready_effect_links();
+    crate::ccl::capabilities::constrain_typed_subsets(&mut sub_ctx.solver, from.capabilities);
 
-    // The graph is complete here and nothing has been materialized yet — the one
-    // point at which eager trait narrowing can be checked against the ground truth
-    // it was approximating incrementally. Debug-only, and it leaves the graph as it
-    // found it.
+    // Eager narrowing has seen what reached each operand as a value. An operand
+    // determined only by its upper bounds is offered after the requirement sweep.
     #[cfg(debug_assertions)]
-    solver::traits::verify_narrowing_is_complete(&mut sub_ctx.solver, |solver, ty| {
-        resolve_var_type(solver, ty).ok()
-    });
+    solver::traits::verify_narrowing_is_complete(
+        &mut sub_ctx.solver,
+        from.first_watch,
+        solve::value_type,
+    );
 
     // Every requirement a definition places on one of its own values is recorded by
     // now, so this is where they can be read *together* — the step narrowing cannot
@@ -1700,8 +1729,11 @@ fn attempt_run(
             }
         }
         let mut cache = solver::ConstrainCache::new();
-        let failures =
-            solver::traits::resolve_operand_requirements(&mut sub_ctx.solver, &mut cache);
+        let failures = solver::traits::resolve_operand_requirements(
+            &mut sub_ctx.solver,
+            from.first_var,
+            &mut cache,
+        );
         let located = failures.into_iter().map(|failure| {
             let (blame_vars, error, origins) = match failure {
                 OperandFailure::Unsatisfiable { vars, requirements } => (
@@ -1772,7 +1804,7 @@ fn attempt_run(
     // own deposits can determine, so this follows the sweep.
     {
         let mut cache = solver::ConstrainCache::new();
-        let vars = sub_ctx.solver.infer_vars().to_vec();
+        let vars = sub_ctx.solver.infer_vars()[from.first_var..].to_vec();
         if let Err((error, node)) = solver::traits::deliver_resolutions(
             &mut sub_ctx.solver,
             &vars,
@@ -1808,21 +1840,104 @@ fn attempt_run(
             ]));
         }
     }
+    // Type demands have been delivered. Account for each pending trait effect from
+    // the selected evidence, or from all the alternatives that remain.
+    sub_ctx.settle_effect_links();
+    crate::ccl::capabilities::constrain_typed_subsets(&mut sub_ctx.solver, from.capabilities);
+    // Which exceptions each `try` catches depends on their types, which emission has now
+    // finished constraining; every check reading labels below sees what is left.
+    errors.extend(sub_ctx.uncompiled_exceptions());
+    errors.extend(sub_ctx.settle_catches(validation));
+    for (node, clause, top, variable) in
+        crate::ccl::capabilities::unbounded_catch_inputs(&mut sub_ctx.solver, from.capabilities)
+    {
+        errors.push(LocatedInferError::new(
+            InferError::ExceptAroundEveryRaise {
+                clause: crate::ccl::chl_print::chl_type_in_run(&mut sub_ctx.solver, &clause),
+                top,
+                variable,
+            },
+            node,
+        ));
+    }
+    errors.extend(
+        crate::ccl::capabilities::partly_caught(&mut sub_ctx.solver, from.capabilities)
+            .into_iter()
+            .map(|p| {
+                LocatedInferError::new(
+                    InferError::ExceptTakesPart {
+                        at_bound: p.at_bound,
+                        clause: crate::ccl::chl_print::chl_type_in_run(
+                            &mut sub_ctx.solver,
+                            &p.clause,
+                        ),
+                        raised: crate::ccl::chl_print::chl_type_in_run(
+                            &mut sub_ctx.solver,
+                            &p.raised,
+                        ),
+                    },
+                    p.node,
+                )
+            }),
+    );
+    errors.extend(sub_ctx.escaping_results());
+    if !errors.is_empty() {
+        return Err(sub_ctx.failure(errors));
+    }
+
+    // Deferred delivery has now also offered operands determined by their demands.
+    #[cfg(debug_assertions)]
+    solver::traits::verify_narrowing_is_complete(
+        &mut sub_ctx.solver,
+        from.first_watch,
+        |solver, ty| resolve_var_type(solver, ty).ok(),
+    );
     // A loop's refusal moves to its written source, and a use's stays at the use; a
     // capability's failure stays where it is raised, at a use of a definition among them.
     let mut conditional: Vec<_> = sub_ctx
-        .check_loop_orders()
+        .check_loop_orders(from.capabilities)
         .into_iter()
         .map(|e| match e.error {
             InferError::UnorderedLoop { at_use: true, .. } => e,
             _ => at_written_source(expr, e),
         })
         .collect();
-    push_capability_failures(&mut conditional, expr, sub_ctx);
+    push_capability_failures(&mut conditional, expr, sub_ctx, from.capabilities);
     conditional.extend(sub_ctx.requirements_beyond_clauses());
     if !conditional.is_empty() {
         return Err(failed(conditional));
     }
+    Ok(())
+}
+
+/// [`run_once`] up to settling a failed run's capabilities, in `sub_ctx`, which holds the run's
+/// solver.
+fn attempt_run(
+    sub_ctx: &mut InferCtx,
+    expr: &mut Expr,
+    params: &[ModuleCheckParam],
+    reported: &HashSet<Name>,
+    marks: &HashMap<NodeId, crate::ccl::lower::Mark>,
+    emission_start: EmissionCheckpoint,
+) -> Result<Inferred, RunFailure> {
+    let failed = |errors| RunFailure {
+        coalesced: false,
+        errors,
+        recovered: Vec::new(),
+    };
+    let opened = sub_ctx
+        .open_module_params(params)
+        .map_err(|e| failed(vec![e]))?;
+    sub_ctx.reported = reported.clone();
+    sub_ctx.marks = Rc::new(marks.clone());
+
+    emit_constraints(sub_ctx, expr)?;
+    validate_emission(
+        sub_ctx,
+        expr,
+        emission_start,
+        EmissionValidation::Definition,
+    )?;
     // Sealed *after* the requirement sweep, not before: the sweep itself narrows, and
     // legitimately so. What must not happen is a later pass narrowing a definition's
     // obligation, which would leave the sweep's verdict stale.
@@ -1842,12 +1957,14 @@ fn attempt_run(
     // state, so nothing needs to be kept in sync across them.
     // Each coalesce error arrives blamed on the node whose rule raised it, so
     // this pass's (potentially several) errors need no post-hoc attribution.
+    let retained_emission = sub_ctx.take_retained_emission();
     let (mut errors, checked_alone) = coalesce_pass(
         &mut sub_ctx.solver,
         expr,
         std::mem::take(&mut sub_ctx.bound_at_annotation),
         std::mem::take(&mut sub_ctx.definition_telescopes),
         Rc::clone(&sub_ctx.instances),
+        retained_emission,
     );
     let failed = |errors| RunFailure {
         coalesced: true,
@@ -1858,7 +1975,13 @@ fn attempt_run(
     sub_ctx.name_other_feed_places(&mut errors);
     // The mutability rules on resolved types read the tree coalesce left, which is
     // whole past a node coalesce failed at, and each definition it checked alone.
-    errors.extend(check_places(expr, &checked_alone).err().unwrap_or_default());
+    errors.extend(
+        sub_ctx
+            .solver
+            .read(|solver| check_places_in(solver, expr, &checked_alone))
+            .err()
+            .unwrap_or_default(),
+    );
     if !errors.is_empty() {
         return Err(failed(errors));
     }
@@ -2053,6 +2176,34 @@ pub(crate) mod test_helpers {
     use crate::ccl::TypedExpr;
     use crate::ccl::infer::TypeInferenceContext;
     use crate::ccl::{Name, TypedExprNode};
+
+    thread_local! {
+        static KIND_BOUND_COUNT: std::cell::RefCell<Option<(String, Option<usize>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) fn note_kind_bound_count(name: &Name, bounds: usize) {
+        KIND_BOUND_COUNT.with_borrow_mut(|pending| {
+            if let Some((target, count)) = pending
+                && target.as_str() == name.base()
+            {
+                count.get_or_insert(bounds);
+            }
+        });
+    }
+
+    pub(crate) fn count_definition_kind_bounds<T>(
+        name: &str,
+        check: impl FnOnce() -> T,
+    ) -> (T, usize) {
+        KIND_BOUND_COUNT.set(Some((name.to_owned(), None)));
+        let result = check();
+        let count = KIND_BOUND_COUNT.take().and_then(|(_, count)| count);
+        (
+            result,
+            count.unwrap_or_else(|| panic!("expected a scheme for {name}")),
+        )
+    }
 
     pub(crate) fn lit_int(n: i64) -> TypedExpr {
         TypedExpr::new(TypedExprNode::Lit(Lit::Int(n)))

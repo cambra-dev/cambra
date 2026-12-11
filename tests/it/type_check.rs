@@ -17,7 +17,6 @@ use crate::ccl::Duplicate;
 use cambra::ccl::{
     Expr, FieldKey, HistoryKind, Lit, PredicateId, Type, TypeKind, TypedExprNode, anf,
     ccl_utils::walk_refined_predicates,
-    chl_print::NOT_PRINTABLE,
     comprehension,
     infer::{
         InferError, LocatedInferError, PlaceDefect, TypeInferenceContext, infer, lit_singleton,
@@ -65,7 +64,7 @@ fn projected_kinds(ty: &Type) -> Vec<TypeKind> {
     positions
         .iter()
         .map(|d| match d.former() {
-            Type::WitnessProjection(p) => p
+            Type::CollectionProjection(p) => p
                 .witness()
                 .unwrap_or_else(|| panic!("the projected term is a sum, got {ty}"))
                 .type_kind(),
@@ -103,13 +102,6 @@ fn arm_dependent_filter_result_is_rejected_as_keyed_by_an_arm_binder() {
     "};
     let errs = infer_program_err(code);
     assert!(!errs.is_empty());
-    let expected = format!(
-        "Collection domains have no common answer\n\
-         The keys of a collection a `match` arm results in depend on `p`, bound in the arm\n\
-         Keys: {NOT_PRINTABLE} > p.1\n\
-         A collection's domain is its data, so a join may not narrow it. Wrap each arm in \
-         `box` to keep them."
-    );
     for e in &errs {
         assert!(
             matches!(
@@ -119,7 +111,20 @@ fn arm_dependent_filter_result_is_rejected_as_keyed_by_an_arm_binder() {
             ),
             "expected the keys to join over the arm binder `p`, got {e:?}"
         );
-        assert_eq!(format!("{e:?}"), expected);
+        let message = format!("{e:?}");
+        let lines: Vec<_> = message.lines().collect();
+        assert!(
+            matches!(
+                lines.as_slice(),
+                [
+                    "Collection domains have no common answer",
+                    "The keys of a collection a `match` arm results in depend on `p`, bound in the arm",
+                    keys,
+                    "A collection's domain is its data, so a join may not narrow it. Wrap each arm in `box` to keep them."
+                ] if keys.starts_with("Keys: ") && keys.ends_with("[_]! > p.1")
+            ),
+            "{message}"
+        );
     }
 }
 
@@ -2214,8 +2219,8 @@ fn keyed_entry_checks_the_annotated_key_type() {
 }
 
 /// `Set(𝐾)` lowers to `Map(𝐾, unit)` — a map whose payload is the single
-/// `unit` a present key carries (`src/ccl/design/collections.md`, "The six collection
-/// types"). The annotation is the only surface naming one here; the `set(…)` constructor
+/// `unit` a present key carries (`src/ccl/design/collections.md`, "Collection type
+/// annotations"). The annotation is the only surface naming one here; the `set(…)` constructor
 /// that *produces* one arrives later in the stack, so this pins the lowering arm on the
 /// parameter form, which needs no producer.
 ///
@@ -5503,7 +5508,7 @@ fn a_conditional_collection_survives_every_shape_of_consumer() {
     };
     assert!(
         !domain.standalone_refinements().is_empty()
-            && matches!(domain.former(), Type::WitnessProjection(_)),
+            && matches!(domain.former(), Type::CollectionProjection(_)),
         "the restriction rides the witness, got {filtered}"
     );
     // And a collapsing consumer wrapping a domain-preserving one collapses the sum.
@@ -6506,14 +6511,7 @@ fn checked_lookup_on_a_set_is_membership_as_a_value() {
 /// `Equatable` obligation a product now answers componentwise
 /// ([`products_are_equatable_componentwise`]). Nothing else about a keyed collection reads
 /// the key's shape.
-///
-/// Pinned: with the `map`'s entries bound once (`src/ccl/design/collections.md`, "A group-by's
-/// collection is bound once"), inferring through [`infer_program`] reaches the group predicate
-/// again while resolving its own type slots, and coalescing panics. Expected: `Option(Int)`.
-/// Compiled, the program answers it, under `cambra check` too, and
-/// `joins_aggregates_groupby.rs`'s `a_product_keys_a_collection` runs it.
 #[test]
-#[should_panic(expected = "predicate resolution repeated inside its own type slots")]
 fn a_product_keys_a_collection() {
     assert_eq!(
         infer_program(indoc! {r#"
@@ -6555,9 +6553,12 @@ fn a_product_keys_a_collection() {
         m[(1, 2, 3)]
     "#});
     assert!(
-        errs.iter().any(|e| format!("{e:?}").contains(
-            "operand 2 is {{Int where _ == 1}, {Int where _ == 2}, {Int where _ == 3}}, but the \
-             only type accepted there is {Int, Int}"
+        errs.iter().any(|error| matches!(
+            error,
+            InferError::TypeMismatch { ctx, found, expected: Some(expected) }
+                if ctx == "checked lookup key"
+                    && matches!(found.former(), Type::Tuple(parts) if parts.len() == 2)
+                    && matches!(expected.former(), Type::Tuple(parts) if parts.len() == 3)
         )),
         "a 3-tuple key must not reach a pair-keyed map, got {errs:?}"
     );
@@ -6665,4 +6666,42 @@ fn an_unrelated_defect_of_the_same_content_is_reported() {
         .filter(|e| matches!(e, InferError::UnresolvedPartial { at, .. } if at == "r"))
         .count();
     assert!(at_r > 0, "`r`'s own conflict must be reported: {errs:?}");
+}
+
+/// Two calls of a raising definition at one argument type share a specialization. Each call
+/// raises its own copy of the definition's exception, and a specialization key reads an
+/// exception by its site and type, which is all a clone compiles from it.
+#[test]
+fn calls_raising_one_exception_type_share_a_specialization() {
+    let code = indoc! {r#"
+        def f(x):
+            if x < 0:
+                raise 0
+            x + 1
+        try:
+            f(1) + f(1)
+        except Int as e:
+            e
+    "#};
+    let mut lctx = LoweringContext::default();
+    let mut expr = lower_uniquified(code, &mut lctx);
+    let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
+    infer(&mut expr, &mut ictx).expect("inference failed");
+    // `f`'s are the program's only calls, each naming the specialization it was given.
+    fn callees(e: &Expr, out: &mut Vec<cambra::ccl::Name>) {
+        if let TypedExprNode::Apply { function, .. } = &e.node
+            && let TypedExprNode::Var(name) = &function.node
+            && !out.contains(name)
+        {
+            out.push(name.clone());
+        }
+        e.walk_children(|c| callees(c, out));
+    }
+    let mut named = Vec::new();
+    callees(&expr, &mut named);
+    assert_eq!(
+        named.len(),
+        1,
+        "both calls of `f` name one specialization: {named:?}"
+    );
 }

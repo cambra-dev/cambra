@@ -816,6 +816,22 @@ fn test_match_on_parameter(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
 
+/// A written variant domain carries every tag it lists. At a use whose argument carries no value
+/// at `` `b ``, the scrutinee still carries `` `b ``, and the arm's payload is pinned.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_written_variant_domain_carries_a_tag_its_argument_does_not() {
+    let code = indoc::indoc! {r#"
+        def pick(A, B, x: {`a{A} | `b{B}}) => Int:
+            match x:
+                case `a(v):
+                    1
+                case `b(w):
+                    2
+        pick(`a(1))"#};
+    check_scalar(code, Value::Int(1));
+}
+
 /// A function-typed parameter applied to a payload taken out of a `match` on another
 /// parameter.
 ///
@@ -920,10 +936,8 @@ fn test_function_parameter_beside_a_compound_argument(#[case] code: &str, #[case
 ///
 /// The parameter's domain is a negative position, so its reading is the meet of both
 /// sides (`src/ccl/design/type-inference.md`, "The collapse happens at the position"),
-/// and that meet closes an open demand's marker and intersects its tags
-/// (`a_settled_negative_position_closes_an_open_child_demand`). The default arm fires
-/// regardless, being compiled from the `Case` — `final_or_default`'s default, as above —
-/// rather than from the domain's reading.
+/// and the meet retains the producer's tags. The `Case` dispatches the unlisted tag
+/// to the default arm.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case(
@@ -938,7 +952,7 @@ fn test_function_parameter_beside_a_compound_argument(#[case] code: &str, #[case
     "#},
     Value::Int(0)
 )]
-// The named arm still matches, so the narrowed reading does not cost the tag it keeps.
+// A named tag still gets the payload demand of its arm.
 #[case(
     indoc! {r#"
         def pick(r):
@@ -953,6 +967,51 @@ fn test_function_parameter_beside_a_compound_argument(#[case] code: &str, #[case
 )]
 fn test_default_arm_under_a_record_field(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
+}
+
+#[test]
+fn the_default_of_a_polymorphic_match_retains_its_singleton() {
+    check_scalar(
+        indoc! {r#"
+            def pick(r):
+                match r.v:
+                    case `a(n):
+                        n
+                    case _:
+                        0
+
+            match_value = pick((v=`a(5)))
+            default_value: {Int where _ == 0} = pick((v=`c("other")))
+            match_value + default_value
+        "#},
+        Value::Int(5),
+    );
+}
+
+#[test]
+fn two_open_matches_check_their_own_tags_across_calls() {
+    check_scalar(
+        indoc! {r#"
+            def both(r, yes, no):
+                x = match r.v:
+                    case `a(flag):
+                        yes if flag else no
+                    case _:
+                        no
+                y = match r.v:
+                    case `b(payload):
+                        yes if payload.ok else no
+                    case _:
+                        no
+                (x, y)
+
+            a = both((v=`a(True)), 1, 10)
+            b = both((v=`b((ok=True))), 2, 20)
+            c = both((v=`c("other")), 3, 30)
+            a.0 + a.1 + b.0 + b.1 + c.0 + c.1
+        "#},
+        Value::Int(93),
+    );
 }
 
 // ---------------------------------------------------------------------------

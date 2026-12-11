@@ -232,11 +232,13 @@ fn hash_capabilities(
     free: FreeVars<'_>,
     state: &mut DefaultHasher,
 ) {
-    let crate::ccl::capabilities::Repr::Known(set) = capabilities.repr() else {
+    let Some(clause) = capabilities.clause() else {
         0u8.hash(state);
         return;
     };
     1u8.hash(state);
+    clause.form().hash(state);
+    let set = &clause.set;
     set.requires.len().hash(state);
     for r in &set.requires {
         r.trait_().hash(state);
@@ -385,8 +387,8 @@ fn hash_type<'a>(
             }
         }
         // The projected sum is a term the type holds, hashed as a predicate is.
-        T::WitnessProjection(p) => {
-            p.position.hash(state);
+        T::CollectionProjection(p) => {
+            p.part.hash(state);
             hash_rel(&p.term, env, wenv, free).hash(state);
         }
         T::Tuple(tys) | T::OpenTuple(tys) => {

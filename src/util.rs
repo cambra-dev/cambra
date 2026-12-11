@@ -298,7 +298,7 @@ pub(crate) fn cyclic_components(successors: &[Vec<usize>]) -> Vec<Vec<usize>> {
 /// search, which takes roots by ascending vertex and successors in list order,
 /// finishes them. A component's members come out in stack-pop order, not
 /// sorted.
-fn strongly_connected(successors: &[Vec<usize>]) -> Vec<Vec<usize>> {
+pub(crate) fn strongly_connected(successors: &[Vec<usize>]) -> Vec<Vec<usize>> {
     struct Tarjan<'a> {
         successors: &'a [Vec<usize>],
         index: Vec<Option<usize>>,

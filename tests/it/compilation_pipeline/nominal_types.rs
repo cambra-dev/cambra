@@ -317,11 +317,11 @@ fn an_annotation_names_a_nominal_type() {
 fn a_parameterised_constructor_is_polymorphic() {
     check_scalar(
         indoc! {r#"
-            type Box(T):
+            type Parcel(T):
                 boxed(T)
 
-            a: Box(Int) = Box::boxed(1)
-            b: Box(String) = Box::boxed("x")
+            a: Parcel(Int) = Parcel::boxed(1)
+            b: Parcel(String) = Parcel::boxed("x")
             b
         "#},
         ctor("boxed", Value::String("x".into())),
@@ -351,14 +351,14 @@ fn a_parameterised_constructor_without_parameters_is_polymorphic() {
 fn a_polymorphic_def_builds_a_nominal_value() {
     check_scalar(
         indoc! {r#"
-            type Box(T):
+            type Parcel(T):
                 boxed(T)
 
-            def wrap(T, x: T) => Box(T):
-                Box::boxed(x)
+            def wrap(T, x: T) => Parcel(T):
+                Parcel::boxed(x)
 
-            a: Box(Int) = wrap(1)
-            b: Box(String) = wrap("s")
+            a: Parcel(Int) = wrap(1)
+            b: Parcel(String) = wrap("s")
             b
         "#},
         ctor("boxed", Value::String("s".into())),
@@ -474,13 +474,13 @@ fn two_nominal_types_of_one_shape_are_distinct() {
 fn a_covariant_parameter_follows_its_argument() {
     check_scalar(
         indoc! {r#"
-            type Box(T):
+            type Parcel(T):
                 boxed(T)
 
-            def widen(b: Box({a: Int})) => Box({a: Int}):
+            def widen(b: Parcel({a: Int})) => Parcel({a: Int}):
                 b
 
-            widen(Box::boxed((a=1, b=2)))
+            widen(Parcel::boxed((a=1, b=2)))
         "#},
         ctor(
             "boxed",
@@ -489,19 +489,19 @@ fn a_covariant_parameter_follows_its_argument() {
     );
 }
 
-/// A covariant parameter refuses the opposite direction: a `Box({a: Int})` is not a
-/// `Box({a: Int, b: Int})`.
+/// A covariant parameter refuses the opposite direction: a `Parcel({a: Int})` is not a
+/// `Parcel({a: Int, b: Int})`.
 #[test]
 fn a_covariant_parameter_refuses_a_narrower_argument() {
     check_compile_error(
         indoc! {r#"
-            type Box(T):
+            type Parcel(T):
                 boxed(T)
 
-            def narrow(b: Box({a: Int, b: Int})) => Int:
+            def narrow(b: Parcel({a: Int, b: Int})) => Int:
                 1
 
-            narrow(Box::boxed((a=1)))
+            narrow(Parcel::boxed((a=1)))
         "#},
         "No field .b: {a: {Int where _ == 1}} has no such field",
     );
@@ -554,16 +554,16 @@ fn a_contravariant_parameter_refuses_a_wider_argument() {
 fn a_parameter_inside_another_nominal_type_takes_its_variance() {
     check_scalar(
         indoc! {r#"
-            type Box(T):
+            type Parcel(T):
                 boxed(T)
 
             type Outer(T):
-                wrapped(Box(T))
+                wrapped(Parcel(T))
 
             def take(x: Outer({a: Int})) => Int:
                 1
 
-            take(Outer::wrapped(Box::boxed((a=1, b=2))))
+            take(Outer::wrapped(Parcel::boxed((a=1, b=2))))
         "#},
         Value::Int(1),
     );
@@ -813,7 +813,7 @@ fn declaration_errors_name_what_is_wrong() {
         ),
         (
             indoc! {r#"
-                type Box(Int):
+                type Parcel(Int):
                     boxed(Int)
 
                 1
@@ -831,7 +831,7 @@ fn declaration_errors_name_what_is_wrong() {
         ),
         (
             indoc! {r#"
-                type Box:
+                type Parcel:
                     boxed(_)
 
                 1
@@ -840,12 +840,12 @@ fn declaration_errors_name_what_is_wrong() {
         ),
         (
             indoc! {r#"
-                type Box(T):
+                type Parcel(T):
                     empty
 
-                Box::empty
+                Parcel::empty
             "#},
-            "type parameter `T` of `Box` appears in no constructor",
+            "type parameter `T` of `Parcel` appears in no constructor",
         ),
         // A declaration naming one that failed reports the first failure alone.
         (
@@ -999,13 +999,13 @@ fn constructor_use_errors_name_what_is_wrong() {
         ),
         (
             indoc! {r#"
-                type Box(T):
+                type Parcel(T):
                     boxed(T)
 
-                b: Box = Box::boxed(1)
+                b: Parcel = Parcel::boxed(1)
                 b
             "#},
-            "`Box` takes 1 type argument, got 0",
+            "`Parcel` takes 1 type argument, got 0",
         ),
     ] {
         check_compile_error(src, needle);
@@ -1697,27 +1697,27 @@ fn a_receiver_outside_self_s_refinement_is_refused() {
 )]
 #[case::other_parameters_in_a_block(
     indoc! {r#"
-        type Box(T) = T
+        type Parcel(T) = T
 
-        impl Box(T):
-            def f(self: {Box(Int) where True}) => Int:
+        impl Parcel(T):
+            def f(self: {Parcel(Int) where True}) => Int:
                 1
 
         1
     "#},
-    "`self` of `Box::f` is the `Box(T)` the block declares functions of, and an annotation \
-     only refines it: `self: {Box(T) where …}`"
+    "`self` of `Parcel::f` is the `Parcel(T)` the block declares functions of, and an annotation \
+     only refines it: `self: {Parcel(T) where …}`"
 )]
 #[case::other_parameters_outside_a_block(
     indoc! {r#"
-        type Box(T) = T
+        type Parcel(T) = T
 
-        def Box::f(T, self: {Box(Int) where True}) => Int:
+        def Parcel::f(T, self: {Parcel(Int) where True}) => Int:
             1
 
         1
     "#},
-    "`self` of `Box::f` is `Box` at type parameters of the function's own, each named once"
+    "`self` of `Parcel::f` is `Parcel` at type parameters of the function's own, each named once"
 )]
 fn a_refinement_of_self_keeps_its_base(#[case] code: &str, #[case] expected: &str) {
     check_compile_error(code, expected);
@@ -1823,15 +1823,15 @@ fn a_receivers_type_comes_from_what_precedes_the_call() {
     );
     check_scalar(
         indoc! {r#"
-            type Box(T):
+            type Parcel(T):
                 boxed(T)
 
-            def Box::get(T, self: Box(T)) => T:
+            def Parcel::get(T, self: Parcel(T)) => T:
                 match self:
-                    case Box::boxed(v):
+                    case Parcel::boxed(v):
                         v
 
-            Box::boxed(5).get()
+            Parcel::boxed(5).get()
         "#},
         Value::Int(5),
     );
@@ -2017,15 +2017,15 @@ fn method_errors_name_what_is_wrong() {
         ),
         (
             indoc! {r#"
-                type Box(T):
+                type Parcel(T):
                     boxed(T)
 
-                def Box::get(self) => Int:
+                def Parcel::get(self) => Int:
                     1
 
                 1
             "#},
-            "`self` of `Box::get` needs its type",
+            "`self` of `Parcel::get` needs its type",
         ),
         (
             indoc! {r#"
@@ -2071,16 +2071,16 @@ fn method_errors_name_what_is_wrong() {
         ),
         (
             indoc! {r#"
-                type Box(T):
+                type Parcel(T):
                     boxed(T)
 
-                impl Box:
+                impl Parcel:
                     def get(self) => Int:
                         1
 
                 1
             "#},
-            "`Box` takes 1 type parameter, and `impl Box` names 0",
+            "`Parcel` takes 1 type parameter, and `impl Parcel` names 0",
         ),
         (
             indoc! {r#"
@@ -2149,15 +2149,15 @@ fn method_errors_name_what_is_wrong() {
         ),
         (
             indoc! {r#"
-                type Box(T) = T
+                type Parcel(T) = T
 
-                def Box::f(T, self: Box(Int)) => Int:
+                def Parcel::f(T, self: Parcel(Int)) => Int:
                     1
 
                 1
             "#},
-            "`self` of `Box::f` is `Box` at type parameters of the function's own, each named \
-             once: `self: Box(T)`",
+            "`self` of `Parcel::f` is `Parcel` at type parameters of the function's own, each named \
+             once: `self: Parcel(T)`",
         ),
         (
             indoc! {r#"
@@ -2559,10 +2559,9 @@ fn a_waiting_call_reports_what_its_receivers_type_lacks() {
     }
 }
 
-/// A second nominal type reaching a waiting call's receiver after the first selected its
-/// method states the receiver to be two types, as a join where the call stands does: through a
-/// function both types are passed to, in either order of its uses, and through a definition
-/// whose scheme keeps the selected call.
+/// A callback whose receiver gets two nominal types reports an ambiguous method in either
+/// order of use. A receiver already fixed by another call determines the signature of its
+/// enclosing function.
 #[test]
 fn a_second_type_reaching_a_selected_call_is_ambiguous() {
     let with_types = |body: &str| {
@@ -2597,18 +2596,25 @@ fn a_second_type_reaching_a_selected_call_is_ambiguous() {
 
             both(\p -> p.cents(), Price::new(1), Cost::new(2))
         "#},
-        indoc! {r#"
-            def g(p) => Int:
-                p.cents() + takes(p)
-
-            g(Cost::new(3))
-        "#},
     ] {
         check_compile_error(
             &with_types(body),
             "`.cents(…)` is called on a value stated to be both `Price` and `Cost`",
         );
     }
+    let fixed = indoc! {r#"
+        def g(p) => Int:
+            p.cents() + takes(p)
+
+    "#};
+    check_scalar(
+        &with_types(&format!("{fixed}g(Price::new(3))")),
+        Value::Int(6),
+    );
+    check_compile_error(
+        &with_types(&format!("{fixed}g(Cost::new(3))")),
+        "expected Price, found Cost",
+    );
 }
 
 /// A waiting call a type reaching its receiver has failed reports that failure alone, not
@@ -2677,7 +2683,7 @@ fn a_method_named_as_a_trait_is_no_requirement_of_it() {
     check_compile_error(
         indoc! {r#"
             type Price = Int
-            type Box = Int
+            type Parcel = Int
 
             def Price::Cents(self) => Int:
                 self.extract()
@@ -2685,8 +2691,8 @@ fn a_method_named_as_a_trait_is_no_requirement_of_it() {
             trait Cents(T):
                 def get(x: T) => Int
 
-            instance Cents(Box):
-                def get(x: Box) => Int:
+            instance Cents(Parcel):
+                def get(x: Parcel) => Int:
                     x.extract()
 
             def apply_to(f, x):
@@ -2695,7 +2701,7 @@ fn a_method_named_as_a_trait_is_no_requirement_of_it() {
             def f(T, x: T) => Int requires Cents(T):
                 apply_to(\p -> p.Cents(), x)
 
-            f(Box::new(7))
+            f(Parcel::new(7))
         "#},
         "`T` is not a nominal type, so it has no methods",
     );

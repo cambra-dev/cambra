@@ -71,7 +71,7 @@ struct KeyView {
     /// What a function at this position requires and causes, resolved: a clone has one set of
     /// capabilities at each node, so uses whose functions do different things share none
     /// (`src/ccl/design/type-inference.md`, "Capabilities on every expression"). Compared as a set.
-    capabilities: Vec<crate::ccl::capabilities::CapabilitySet>,
+    capabilities: Vec<KeyCapabilities>,
     /// Function contributions, keyed by kind and parameter count so a compute function and a data
     /// collection at one position stay distinguishable rather than one shadowing
     /// the other — exactly as [`history`](Self::history) is keyed by
@@ -144,6 +144,48 @@ impl PartialEq for KeyRefinement {
     }
 }
 
+/// What a function at one position requires and causes, as a key reads it: each raised
+/// exception by its site and resolved type, not by which copy it is
+/// ([`crate::ccl::capabilities::ExceptionInstance`]), and the rest of the set as is
+/// (`src/ccl/design/type-inference.md`, "Capabilities on every expression").
+#[derive(Debug, Clone)]
+struct KeyCapabilities {
+    /// The set, with no `Raise`.
+    set: crate::ccl::capabilities::CapabilitySet,
+    /// Each raised exception's site and resolved type, deduplicated, compared as a set.
+    raised: Vec<(crate::ccl::provenance::NodeId, Type)>,
+}
+
+impl KeyCapabilities {
+    fn of(solver: &mut Solver, mut set: crate::ccl::capabilities::CapabilitySet) -> Self {
+        use crate::ccl::capabilities::Effect;
+        let mut raised = Vec::new();
+        set.causes.retain(|e| {
+            let Effect::Raise(r) = e else {
+                return true;
+            };
+            raised.push((r.site, r.ty.clone()));
+            false
+        });
+        let mut keyed: Vec<(crate::ccl::provenance::NodeId, Type)> = Vec::new();
+        for (site, ty) in raised {
+            let ty = crate::ccl::infer::solve::resolve_var_type(solver, &ty).unwrap_or(ty);
+            if !keyed.contains(&(site, ty.clone())) {
+                keyed.push((site, ty));
+            }
+        }
+        KeyCapabilities { set, raised: keyed }
+    }
+}
+
+impl PartialEq for KeyCapabilities {
+    fn eq(&self, other: &Self) -> bool {
+        self.set == other.set
+            && self.raised.len() == other.raised.len()
+            && self.raised.iter().all(|r| other.raised.contains(r))
+    }
+}
+
 /// Structural equality, with `refinements` compared as a set.
 ///
 /// Refinements accumulate in first-insertion order, which depends on the order the
@@ -159,10 +201,7 @@ impl PartialEq for KeyView {
         fn same_kinds(a: &[crate::ccl::ty::TypeKind], b: &[crate::ccl::ty::TypeKind]) -> bool {
             a.len() == b.len() && a.iter().all(|k| b.contains(k))
         }
-        fn same_capabilities(
-            a: &[crate::ccl::capabilities::CapabilitySet],
-            b: &[crate::ccl::capabilities::CapabilitySet],
-        ) -> bool {
+        fn same_capabilities(a: &[KeyCapabilities], b: &[KeyCapabilities]) -> bool {
             a.len() == b.len() && a.iter().all(|e| b.contains(e))
         }
         self.atoms == other.atoms
@@ -489,14 +528,8 @@ struct KeyCtx {
     /// the walk truncates it, and no variable from that innermost one up is memoized.
     visiting_barriers: HashMap<InferVarId, Option<usize>>,
     /// Completed keys per `(variable, polarity, enclosing binders)`, each with the
-    /// substitution it was reached under, restricted to the names that substitution could
-    /// act on below the variable ([`ConsultedNames`]).
-    ///
-    /// Sound because a variable's directed key depends only on the variable, the
-    /// direction, the binders the refinement-closing runs against, and what the
-    /// substitution does to the predicates the walk materializes, which is what its
-    /// restriction says. A substitution with a witness half bypasses the memo, as does a
-    /// variable whose names are not known.
+    /// substitution it was reached under. Where [`ConsultedNames`] accounts for every
+    /// read, the memo keeps only the part of the substitution those reads can use.
     memo: HashMap<KeyMemoKey, Vec<(Subst, KeyView, usize)>>,
     /// The names below each variable a substitution could act on.
     consulted: ConsultedNames,
@@ -560,13 +593,7 @@ fn key_type_kind(
     }
 }
 
-/// What the binder at `position` of a kind **variable** ranges over, keyed into `acc`, by the
-/// relations `compact`'s `var_binder_kind` reads — **change the two together**: every kind
-/// below, else the demands above, read and not continued through. Whether anything answered.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the run's solver, the question, and the key's accumulators"
-)]
+/// Accumulate the evidence for a variable kind's witness range.
 fn key_var_binder(
     solver: &mut Solver,
     k: &Rc<crate::ccl::ty::FunKindVar>,
@@ -574,58 +601,16 @@ fn key_var_binder(
     pol: bool,
     subst_acc: &Subst,
     ctx: &mut KeyCtx,
-    seen: &mut Vec<crate::ccl::ty::FunKindVarId>,
     acc: &mut KeyView,
-) -> bool {
-    if seen.contains(&k.uid) {
-        return false;
-    }
-    seen.push(k.uid);
-    // The walk reads `k`'s edges in `k`'s scope, so it carries only the entries acting there.
-    let subst_acc = &*subst_acc.binders_in(&k.telescope);
-    let mut answered = false;
-    for (f, edge) in k.lower_edges(solver) {
-        let composed = Subst::then(solver, &edge, subst_acc);
-        answered |= key_kind_at(solver, &f, position, pol, true, &composed, ctx, seen, acc);
-    }
-    if !answered {
-        for (f, edge) in k.upper_edges(solver) {
-            let composed = Subst::then(solver, &edge, subst_acc);
-            answered |= key_kind_at(solver, &f, position, pol, false, &composed, ctx, seen, acc);
-        }
-    }
-    answered
-}
-
-/// [`key_var_binder`]'s question of one kind, concrete or variable, as `compact`'s `kind_at`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the mirror of `kind_at`, plus the key's sink"
-)]
-fn key_kind_at(
-    solver: &mut Solver,
-    f: &crate::ccl::ty::FunKind,
-    position: usize,
-    pol: bool,
-    through: bool,
-    subst_acc: &Subst,
-    ctx: &mut KeyCtx,
-    seen: &mut Vec<crate::ccl::ty::FunKindVarId>,
-    acc: &mut KeyView,
-) -> bool {
-    match f {
-        crate::ccl::ty::FunKind::Var(v) if through => {
-            key_var_binder(solver, v, position, pol, subst_acc, ctx, seen, acc)
-        }
-        crate::ccl::ty::FunKind::Var(_) => false,
-        other => match other.witnesses().get(position) {
-            Some(w) => {
-                key_type_kind(solver, &w.type_kind(), pol, subst_acc, ctx, acc);
-                true
-            }
-            None => false,
-        },
-    }
+) {
+    let _ = super::kind_range::fold(
+        solver,
+        k,
+        position,
+        subst_acc,
+        |solver, kind, subst| key_type_kind(solver, kind, pol, subst, ctx, acc),
+        |_, _, (), ()| (),
+    );
 }
 
 fn key_go(
@@ -718,14 +703,14 @@ fn key_go(
         // would make two keys for one specialization. Erased on the key rather than
         // substituted with a sentinel binder, which would be a third case in the id space
         // that everything else has to know not to mean anything.
-        Type::WitnessRef(_) | Type::WitnessProjection(_) => KeyView::anonymous_witness(),
+        Type::WitnessRef(_) | Type::CollectionProjection(_) => KeyView::anonymous_witness(),
         Type::FamilyApp(app) if app.param.generalized => {
             unreachable!("a generalized family is born after inference")
         }
         // An opened family parameter's application is rigid inside the definition it is
         // opened for, as the parameter is, and keys as the atom compaction makes of it.
         Type::FamilyApp(_) => {
-            let applied = subst_acc.apply_type_in(solver, ty);
+            let applied = ctx.scope.read_atom(subst_acc.apply_type_in(solver, ty));
             KeyView::from_atom(
                 AtomKey::from_type(solver, &applied)
                     .expect("a family application classifies as an AtomKey"),
@@ -747,7 +732,7 @@ fn key_go(
                 // instantiations key together. A definition stands where the refinement does,
                 // so it closes alike.
                 let r = KeyRefinement {
-                    refinement: ctx.scope.close(solver, &r),
+                    refinement: ctx.scope.read(solver, &r),
                     lets: lets
                         .into_iter()
                         .map(|(n, d)| {
@@ -806,7 +791,7 @@ fn key_go(
                 capabilities: if does.is_empty() {
                     Vec::new()
                 } else {
-                    vec![does]
+                    vec![KeyCapabilities::of(solver, does)]
                 },
                 ..Default::default()
             };
@@ -830,16 +815,7 @@ fn key_go(
             match fun_kind {
                 crate::ccl::ty::FunKind::Var(v) => {
                     for position in 0..v.arity(solver).unwrap_or(0) {
-                        key_var_binder(
-                            solver,
-                            v,
-                            position,
-                            pol,
-                            subst_acc,
-                            ctx,
-                            &mut Vec::new(),
-                            &mut acc,
-                        );
+                        key_var_binder(solver, v, position, pol, subst_acc, ctx, &mut acc);
                     }
                 }
                 stated => {
@@ -968,22 +944,20 @@ fn key_go(
         Type::Infer(state) => {
             // The walk reads this variable in its scope, so it carries only the entries acting
             // there, as compaction's `expand_variable` does.
-            let in_scope = subst_acc.binders_in(&state.telescope);
+            let in_scope = subst_acc.for_bound_walk(solver, &state.telescope);
             let subst_acc: &Subst = &in_scope;
             let visit_key = (state.uid, pol);
             let memo_key = (state.uid, pol, ctx.scope.enclosing().to_vec());
             let under = if subst_acc.is_id() {
-                Some(Subst::id())
+                Subst::id()
             } else {
                 ctx.consulted
                     .below(solver, state, pol)
                     .filter(|reads| !subst_acc.has_witnesses() || !reads.witnesses)
                     .map(|reads| subst_acc.restricted_to(&reads.names))
+                    .unwrap_or_else(|| subst_acc.clone())
             };
-            let context = (
-                ctx.scope.enclosing().to_vec(),
-                under.clone().unwrap_or_else(|| subst_acc.clone()),
-            );
+            let context = (ctx.scope.enclosing().to_vec(), under);
             if ctx.walk.expanding(&visit_key) {
                 if ctx.walk.entered_at(&visit_key) < ctx.chain_from {
                     // Reached again across a structural boundary: a recursive type. Truncated,
@@ -1002,11 +976,10 @@ fn key_go(
                 );
                 return ctx.walk.back_edge(&visit_key, &context).unwrap_or_default();
             }
-            if let Some(under) = &under
-                && let Some((_, k, index)) = ctx
-                    .memo
-                    .get(&memo_key)
-                    .and_then(|done| done.iter().find(|(at, _, _)| at == under))
+            if let Some((_, k, index)) = ctx
+                .memo
+                .get(&memo_key)
+                .and_then(|done| done.iter().find(|(at, _, _)| *at == context.1))
                 && ctx.walk.reuse(*index)
             {
                 return k.clone();
@@ -1024,7 +997,7 @@ fn key_go(
             };
             // A value read under no substitution is the union of its bounds' values, each
             // carried unchanged ([`ComponentWalk::exit`]).
-            let uniform = under.as_ref().is_some_and(Subst::is_id);
+            let uniform = context.1.is_id();
             let (acc, index, complete) = loop {
                 ctx.walk.enter(visit_key, &context);
                 let mut acc = KeyView::default();
@@ -1042,7 +1015,7 @@ fn key_go(
                     // Compose the edge's morphism before descending, as `compact_go`
                     // does: a bound reached transitively arrives with every edge's
                     // substitution composed.
-                    let inner_acc = b.reading_subst(solver, under.as_ref().unwrap_or(subst_acc));
+                    let inner_acc = b.reading_subst(solver, &context.1);
                     // A bound that is not a variable is a structural boundary, behind which
                     // reaching a variable being expanded is a recursive type.
                     let chain_from = ctx.chain_from;
@@ -1063,13 +1036,11 @@ fn key_go(
             };
             #[cfg(debug_assertions)]
             ctx.visiting_scopes.remove(&visit_key);
-            if let Some(under) = under
-                && complete
-            {
+            if complete {
                 let entries = ctx.memo.entry(memo_key).or_default();
-                match entries.iter_mut().find(|(at, _, _)| *at == under) {
-                    Some(stale) => *stale = (under, acc.clone(), index),
-                    None => entries.push((under, acc.clone(), index)),
+                match entries.iter_mut().find(|(at, _, _)| *at == context.1) {
+                    Some(stale) => *stale = (context.1, acc.clone(), index),
+                    None => entries.push((context.1, acc.clone(), index)),
                 }
             }
             acc
@@ -1451,6 +1422,29 @@ mod tests {
             "{} expansions for {nodes} variables",
             ctx.visits
         );
+    }
+
+    #[test]
+    fn equal_witness_operations_share_a_key_read() {
+        use crate::ccl::ty::{FunKindVar, HeldTerm, TypeKind};
+
+        let solver = &mut Solver::new();
+        let kind = FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty());
+        let collection = HeldTerm::new(TypedExpr::var("xs"));
+        let edge = Subst::kind_elim(&kind, &collection);
+        let leaf = Type::sum_over(
+            TypeKind::Enumerated(vec![Type::UIntRange(3)]),
+            crate::ccl::FunBinder::None,
+            int(),
+        );
+        let (root, nodes) =
+            super::super::test_helpers::diamond_bound_graph(solver, 8, leaf.clone(), &edge);
+        let mut ctx = fresh_ctx();
+        assert_eq!(
+            key_go(solver, &root, true, &Subst::id(), &mut ctx),
+            key_go(solver, &leaf, true, &edge, &mut fresh_ctx())
+        );
+        assert_eq!(ctx.visits, nodes);
     }
 
     /// A cycle of variables reached along many paths is expanded at most twice per variable,

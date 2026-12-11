@@ -92,6 +92,7 @@
 use super::{Generator, Label, Name, Type, TypedBinding, TypedExpr, TypedExprNode};
 use crate::ccl::ccl_utils::PredMemo;
 use crate::ccl::place::Place;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -781,6 +782,42 @@ pub(crate) fn assert_binders_unique(e: &TypedExpr) {
 /// `ids` choosing whether the rebuild keeps its ids, and the rebuilt copy renames the binders it
 /// introduces in turn.
 pub(crate) fn freshen_bound_names(e: &mut TypedExpr, ids: crate::ccl::Ids) {
+    freshen_bound_names_with(e, &RenameWork::new(ids));
+}
+
+/// Give a rewritten held term its own binders once its type slots have no shared
+/// inference variables. Those variables still read the binders of the original.
+pub(super) fn freshen_rewritten_binders(e: &mut TypedExpr, work: &RenameWork) {
+    if !holds_infer_var(e) {
+        freshen_bound_names_with(e, work);
+    }
+}
+
+/// Whether a type slot of `e` or of a node below it holds an inference variable, a held
+/// term's slots included. A held term shared by allocation is walked once.
+fn holds_infer_var(e: &TypedExpr) -> bool {
+    holds_infer_var_in(e, &mut std::collections::HashSet::new())
+}
+
+fn holds_infer_var_in(
+    e: &TypedExpr,
+    seen: &mut std::collections::HashSet<*const TypedExpr>,
+) -> bool {
+    let mut found = false;
+    e.walk_type_slots(|t| {
+        if found || t.holds_type(&|t| matches!(t, Type::Infer(_))) {
+            found = true;
+            return;
+        }
+        t.walk_held_terms(&mut |q| {
+            found = found
+                || (seen.insert(std::ptr::from_ref::<TypedExpr>(q)) && holds_infer_var_in(q, seen));
+        });
+    });
+    found || e.any_child(|c| holds_infer_var_in(c, seen))
+}
+
+fn freshen_bound_names_with(e: &mut TypedExpr, work: &RenameWork) {
     let mut fresh = Renames::new();
     collect_bound_names(e, &mut fresh);
     if fresh.is_empty() {
@@ -792,7 +829,7 @@ pub(crate) fn freshen_bound_names(e: &mut TypedExpr, ids: crate::ccl::Ids) {
         .filter(|(from, _)| !read_from_outside.contains(*from))
         .map(|(from, to)| (from.clone(), to.clone()))
         .collect();
-    rename(e, Some(&fresh), Renames::new(), &escaped, ids);
+    rename(e, Some(&fresh), Renames::new(), &escaped, work);
 }
 
 /// Rename each binder `renames` maps, at every site `e` binds it, and retarget each reference
@@ -809,7 +846,13 @@ pub(crate) fn rename_binders(e: &mut TypedExpr, renames: &Renames, ids: crate::c
         .filter(|(from, _)| !read_from_outside.contains(*from))
         .map(|(from, to)| (from.clone(), to.clone()))
         .collect();
-    rename(e, Some(&fresh), Renames::new(), &escaped, ids);
+    rename(
+        e,
+        Some(&fresh),
+        Renames::new(),
+        &escaped,
+        &RenameWork::new(ids),
+    );
 }
 
 /// Retarget every mention in `ty` of a name `renames` maps: a free reference, a function type's
@@ -818,41 +861,19 @@ pub(crate) fn rename_binders(e: &mut TypedExpr, renames: &Renames, ids: crate::c
 /// renamed name is rebuilt as [`rename_binders`] rebuilds one; `ids` chooses whether it keeps its
 /// ids. Whether anything changed.
 pub(crate) fn rename_names_in_type(ty: &mut Type, renames: &Renames, ids: crate::ccl::Ids) -> bool {
-    let memo = PredMemo::copying(ids);
-    let mut renamer = Renamer {
-        fresh: None,
-        scoped: Renames::new(),
-        escaped: renames,
-        memo: &memo,
-        ids,
-        held_names: HashMap::new(),
-    };
-    let (local, scoped) = (Renames::new(), Renames::new());
-    let mut slots = SlotScope {
-        within: Vec::new(),
-        local: &local,
-        scoped: &scoped,
-        escaped: renames,
-    };
-    renamer.ty(ty, &mut slots)
+    RenameWork::new(ids).rename_type(ty, renames)
+}
+
+/// Give each binder of a copied source type a fresh identity and retarget its reads.
+/// Free names retain their identities. The copy does not hold live solver variables.
+pub(crate) fn freshen_type_binders(ty: &mut Type, ids: crate::ccl::Ids) {
+    RenameWork::new(ids).type_in_scope(ty, None);
 }
 
 /// [`rename_names_in_type`] for a term: every mention of a name `renames` maps, a binder the term
 /// introduces included, in the term and in its types.
 pub(crate) fn rename_names_in_term(e: &mut TypedExpr, renames: &Renames, ids: crate::ccl::Ids) {
-    let mut fresh = Renames::new();
-    collect_bound_names_by(e, &mut fresh, &|n| {
-        renames.get(n).cloned().unwrap_or_else(|| n.clone())
-    });
-    // `scoped` starts with the renames of the names `e` spells rather than all of `renames`: a
-    // copy's `renames` holds every binder of the copy, and it renames each term the copy holds.
-    let mut spelled = std::collections::HashSet::new();
-    spelled_names(e, &mut spelled);
-    let scoped: Renames = spelled
-        .into_iter()
-        .filter_map(|n| renames.get(n).map(|to| (n.clone(), to.clone())))
-        .collect();
-    rename(e, Some(&fresh), scoped, renames, ids);
+    RenameWork::new(ids).rename_term(e, renames);
 }
 
 /// Each name a reference or a key label in `e` spells, under `e`'s own binders too.
@@ -909,16 +930,13 @@ fn rename(
     fresh: Option<&Renames>,
     scoped: Renames,
     escaped: &Renames,
-    ids: crate::ccl::Ids,
+    work: &RenameWork,
 ) -> bool {
-    let memo = PredMemo::copying(ids);
     let mut renamer = Renamer {
         fresh,
         scoped,
         escaped,
-        memo: &memo,
-        ids,
-        held_names: HashMap::new(),
+        work,
     };
     renamer.term(e)
 }
@@ -935,16 +953,68 @@ fn each_bound_name(e: &TypedExpr, mut f: impl FnMut(&Name)) {
 /// Binder renames: each name to its new name.
 pub(crate) type Renames = HashMap<Name, Name>;
 
+/// A rename shares every rebuilt term across the scopes that give its reads the same names.
+/// Keep the source allocation alive while it keys a name query or a rebuilt term.
+pub(crate) struct RenameWork {
+    held: PredMemo<Vec<(Name, Name)>>,
+    reads: RefCell<crate::ccl::free_names::HeldNames>,
+}
+
+impl RenameWork {
+    pub(crate) fn new(ids: crate::ccl::Ids) -> Self {
+        Self {
+            held: PredMemo::copying(ids),
+            reads: RefCell::default(),
+        }
+    }
+
+    pub(crate) fn rename_term(&self, e: &mut TypedExpr, renames: &Renames) -> bool {
+        let mut fresh = Renames::new();
+        collect_bound_names_by(e, &mut fresh, &|n| {
+            renames.get(n).cloned().unwrap_or_else(|| n.clone())
+        });
+        // `scoped` starts with the renames of the names `e` spells rather than all of `renames`: a
+        // copy's `renames` holds every binder of the copy, and it renames each term the copy holds.
+        let mut spelled = std::collections::HashSet::new();
+        spelled_names(e, &mut spelled);
+        let scoped: Renames = spelled
+            .into_iter()
+            .filter_map(|n| renames.get(n).map(|to| (n.clone(), to.clone())))
+            .collect();
+        rename(e, Some(&fresh), scoped, renames, self)
+    }
+
+    pub(crate) fn rename_type(&self, ty: &mut Type, renames: &Renames) -> bool {
+        self.type_in_scope(ty, Some(renames))
+    }
+
+    fn type_in_scope(&self, ty: &mut Type, renames: Option<&Renames>) -> bool {
+        let empty = Renames::new();
+        let escaped = renames.unwrap_or(&empty);
+        let mut renamer = Renamer {
+            fresh: None,
+            scoped: Renames::new(),
+            escaped,
+            work: self,
+        };
+        let mut slots = SlotScope {
+            within: Vec::new(),
+            local: &empty,
+            scoped: &empty,
+            escaped,
+            mint_binders: renames.is_none(),
+        };
+        renamer.ty(ty, &mut slots)
+    }
+}
+
 /// One rename, with the renames of the binders in scope kept in one map that each scope extends
 /// on entry and restores on exit.
 struct Renamer<'m> {
     fresh: Option<&'m Renames>,
     scoped: Renames,
     escaped: &'m Renames,
-    memo: &'m PredMemo,
-    ids: crate::ccl::Ids,
-    /// The names each held term reads, by allocation, so a term riding many slots is read once.
-    held_names: HashMap<*const crate::ccl::ty::HeldTerm, Rc<std::collections::BTreeSet<Name>>>,
+    work: &'m RenameWork,
 }
 
 /// Where a type slot's names resolve: the binders a type binds within itself, then the node's
@@ -954,6 +1024,7 @@ struct SlotScope<'a> {
     local: &'a Renames,
     scoped: &'a Renames,
     escaped: &'a Renames,
+    mint_binders: bool,
 }
 
 impl SlotScope<'_> {
@@ -980,6 +1051,16 @@ impl SlotScope<'_> {
 
     fn renames_any<'n>(&self, mut names: impl Iterator<Item = &'n Name>) -> bool {
         names.any(|n| self.get(n).is_some_and(|to| to != n))
+    }
+
+    fn bind(&mut self, name: &Name) -> Name {
+        let to = if self.mint_binders {
+            Name::fresh_like(name)
+        } else {
+            self.get(name).cloned().unwrap_or_else(|| name.clone())
+        };
+        self.within.push((name.clone(), to.clone()));
+        to
     }
 }
 
@@ -1063,6 +1144,7 @@ impl Renamer<'_> {
             local: &local,
             scoped: &scoped,
             escaped,
+            mint_binders: false,
         };
         e.walk_type_slots_mut(|ty| changed |= self.ty(ty, &mut slots));
         changed |= rename_capability_names(&mut e.own_capabilities, &slots);
@@ -1077,19 +1159,11 @@ impl Renamer<'_> {
         let mut changed = false;
         match ty {
             Type::Refinement(_, refinements) => refinements.rewrite_each(|_, refinement| {
-                if self.held_reads_renamed(&refinement.predicate, slots) {
-                    changed |= self
-                        .memo
-                        .rebuild(refinement, &(), |term| self.retarget_held(term, slots));
-                }
+                changed |= self.retarget_held(refinement, slots);
             }),
             _ => {
                 for held in ty.held_terms_mut() {
-                    if self.held_reads_renamed(held.held(), slots) {
-                        changed |= self
-                            .memo
-                            .rebuild(held, &(), |term| self.retarget_held(term, slots));
-                    }
+                    changed |= self.retarget_held(held, slots);
                 }
             }
         }
@@ -1117,8 +1191,7 @@ impl Renamer<'_> {
                 let depth = slots.within.len();
                 let mut renamed = false;
                 let retargeted = binder.map_names(|n| {
-                    let to = slots.get(n).cloned().unwrap_or_else(|| n.clone());
-                    slots.within.push((n.clone(), to.clone()));
+                    let to = slots.bind(n);
                     renamed |= to != *n;
                     to
                 });
@@ -1136,8 +1209,7 @@ impl Renamer<'_> {
                 for (n, component) in components.iter_mut() {
                     changed |= self.ty(component, slots);
                     if let Some(n) = n {
-                        let to = slots.get(n).cloned().unwrap_or_else(|| n.clone());
-                        slots.within.push((n.clone(), to.clone()));
+                        let to = slots.bind(n);
                         if to != *n {
                             *n = to;
                             changed = true;
@@ -1147,16 +1219,28 @@ impl Renamer<'_> {
                 slots.within.truncate(depth);
                 return changed;
             }
+            Type::Family { binders, body } => {
+                let depth = slots.within.len();
+                for (name, domain) in binders.iter_mut() {
+                    changed |= self.ty(domain, slots);
+                    if let Some(name) = name {
+                        let to = slots.bind(name);
+                        if to != *name {
+                            *name = to;
+                            changed = true;
+                        }
+                    }
+                }
+                changed |= self.ty(body, slots);
+                slots.within.truncate(depth);
+                return changed;
+            }
             // A type `let`'s binder is bound over its body alone; its definition, renamed with
             // the held terms above, reads the scope around the `let`.
             Type::Let(l) => {
                 let l = Rc::make_mut(l);
                 let depth = slots.within.len();
-                let to = slots
-                    .get(&l.name)
-                    .cloned()
-                    .unwrap_or_else(|| l.name.clone());
-                slots.within.push((l.name.clone(), to.clone()));
+                let to = slots.bind(&l.name);
                 if to != l.name {
                     l.name = to;
                     changed = true;
@@ -1171,38 +1255,44 @@ impl Renamer<'_> {
         changed
     }
 
-    /// Whether the held term `q` reads a name `slots` renames.
-    fn held_reads_renamed(
-        &mut self,
-        q: &Rc<crate::ccl::ty::HeldTerm>,
+    /// Retarget a held term's references by `slots`, keeping the binders that its shared
+    /// inference variables still read.
+    fn retarget_held(
+        &self,
+        term: &mut dyn crate::ccl::ty::TermHolder,
         slots: &SlotScope<'_>,
     ) -> bool {
-        let names = self
-            .held_names
-            .entry(Rc::as_ptr(q))
-            .or_insert_with(|| {
-                Rc::new(crate::ccl::free_names::names(
-                    q,
-                    crate::ccl::free_names::EVERY_READ,
-                ))
-            })
-            .clone();
-        slots.renames_any(names.iter())
-    }
-
-    /// Retarget a held term's references by `slots`, and freshen what it binds: the rebuilt
-    /// term is a copy of the held one.
-    fn retarget_held(&mut self, term: &mut TypedExpr, slots: &SlotScope<'_>) -> bool {
-        let reads = crate::ccl::free_names::names(term, crate::ccl::free_names::EVERY_READ);
-        let scoped: Renames = reads
-            .iter()
-            .filter_map(|n| slots.get(n).map(|to| (n.clone(), to.clone())))
-            .collect();
-        let changed = rename(term, None, scoped, &Renames::new(), self.ids);
-        if changed {
-            freshen_bound_names(term, self.ids);
+        if slots.within.is_empty()
+            && slots.local.is_empty()
+            && slots.scoped.is_empty()
+            && slots.escaped.is_empty()
+        {
+            return false;
         }
-        changed
+        let context: Vec<_> = self
+            .work
+            .reads
+            .borrow_mut()
+            .read(term.held(), crate::ccl::free_names::EVERY_READ)
+            .iter()
+            .filter_map(|name| {
+                let to = slots.get(name)?;
+                (to != name).then(|| (name.clone(), to.clone()))
+            })
+            .collect();
+        if context.is_empty() {
+            return false;
+        }
+        let source = Rc::as_ptr(term.held());
+        self.work.held.rebuild(term, &context, |term| {
+            let scoped = context.iter().cloned().collect();
+            let changed = rename(term, None, scoped, &Renames::new(), self.work);
+            if changed {
+                freshen_rewritten_binders(term, self.work);
+            }
+            changed
+        });
+        source != Rc::as_ptr(term.held())
     }
 }
 
@@ -1221,10 +1311,10 @@ fn rename_capability_names(
     capabilities: &mut crate::ccl::capabilities::Capabilities,
     slots: &SlotScope<'_>,
 ) -> bool {
-    let Some(set) = capabilities.known_set() else {
+    let Some(clause) = capabilities.clause() else {
         return false;
     };
-    if !slots.renames_any(set.names().into_iter()) {
+    if !slots.renames_any(clause.set.names().into_iter()) {
         return false;
     }
     let renamed = |n: &Name| slots.get(n).cloned().unwrap_or_else(|| n.clone());
@@ -1318,6 +1408,96 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copied_type_binders_keep_their_reads_and_share_only_free_names() {
+        let index = Name::fresh("index");
+        let dependent = Name::fresh("dependent");
+        let captured = Name::fresh("captured");
+        let int = Type::Base(crate::ccl::BaseType::Int);
+        let read = |name: &Name| {
+            Type::refined_one(
+                int.clone(),
+                crate::ccl::Refinement::born(crate::ccl::ty::HeldTerm::new(TypedExpr::var(
+                    name.clone(),
+                ))),
+            )
+        };
+        let template = Type::Family {
+            binders: vec![
+                (Some(index.clone()), read(&captured)),
+                (Some(dependent.clone()), read(&index)),
+            ],
+            body: Box::new(read(&dependent)),
+        };
+        let mut copy = Type::Tuple(vec![template.clone(), template]);
+        freshen_type_binders(&mut copy, crate::ccl::Ids::Fresh);
+        let Type::Tuple(parts) = &copy else {
+            panic!("a tuple of copied families");
+        };
+        let names: Vec<_> = parts
+            .iter()
+            .map(|family| {
+                let Type::Family { binders, body } = family else {
+                    panic!("a copied family");
+                };
+                let [(Some(copied), _), (Some(copied_dependent), domain)] = binders.as_slice()
+                else {
+                    panic!("two named indices");
+                };
+                assert_ne!(copied, &index);
+                assert_ne!(copied_dependent, &dependent);
+                assert_eq!(
+                    crate::ccl::free_names::names_in_type(domain),
+                    [copied.clone()].into()
+                );
+                assert_eq!(
+                    crate::ccl::free_names::names_in_type(body),
+                    [copied_dependent.clone()].into()
+                );
+                copied
+            })
+            .collect();
+        assert_ne!(names[0], names[1]);
+        assert_eq!(
+            crate::ccl::free_names::names_in_type(&copy),
+            [captured].into()
+        );
+    }
+
+    #[test]
+    fn renaming_keeps_nested_terms_shared_under_equal_names() {
+        use crate::ccl::ty::HeldTerm;
+        use crate::ccl::{BaseType, Refinement};
+
+        let from = Name::fresh("from");
+        let to = Name::fresh_like(&from);
+        let refined = |e| {
+            let predicate = Refinement::born(HeldTerm::new(e));
+            Type::refined_one(Type::Base(BaseType::Int), predicate)
+        };
+        let inner = refined(TypedExpr::var(from.clone()));
+        let mut ty = Type::Tuple(vec![
+            refined(TypedExpr::var(from.clone()).with_ty(inner.clone())),
+            refined(TypedExpr::var(from.clone()).with_ty(inner)),
+        ]);
+        let renames = Renames::from([(from, to.clone())]);
+        assert!(rename_names_in_type(
+            &mut ty,
+            &renames,
+            crate::ccl::Ids::Fresh
+        ));
+
+        let Type::Tuple(parts) = ty else {
+            unreachable!()
+        };
+        let nested: Vec<_> = parts
+            .iter()
+            .map(|part| &part.refinements()[0].predicate.ty.refinements()[0].predicate)
+            .collect();
+        assert!(Rc::ptr_eq(nested[0], nested[1]));
+        assert!(matches!(&nested[0].node, N::Var(name) if *name == to));
+    }
+
     #[test]
     #[should_panic(expected = "freshening a copied term requires one binding site for each name")]
     fn a_copied_term_must_have_distinct_binding_sites() {

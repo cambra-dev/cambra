@@ -1975,7 +1975,7 @@ the compilation declined outlives it here"
     /// prefix yields against its last element's codomain, and so reads a bound wherever the
     /// codomain holds a dependent tuple. A component that reads an earlier one does so in which
     /// keys it holds, not in its bound: a projected witness's bound is its kind's (the
-    /// `WitnessProjection` arm of [`Self::extent_in`]). So a dependent tuple is bounded as a
+    /// `CollectionProjection` arm of [`Self::extent_in`]). So a dependent tuple is bounded as a
     /// tuple is, component by component.
     fn bound_of(&self, ty: &Type) -> Result<Extent, ConversionError> {
         self.extent_in(ty, DependentTuples::Bound)
@@ -2108,7 +2108,7 @@ the compilation declined outlives it here"
             // A witness projected through its sum: the bound its kind gives, which the sum's
             // own term carries in its type (`src/ccl/design/collections.md`, "A projection
             // at runtime").
-            Type::WitnessProjection(p) => match p.witness() {
+            Type::CollectionProjection(p) => match p.witness() {
                 Some(witness) => self.witness_domain_extent(&witness.type_kind(), ty),
                 None => Err(ConversionError::TypeError(format!(
                     "a witness projection through a term binding no witness at its position: \
@@ -3087,7 +3087,7 @@ fn convert_impl_inner(
                     // A witness ranging over every type bounds no key type, so there is nothing
                     // to re-view the keys at: they keep the extent the input gives them, which
                     // is the value's own.
-                    if let Some(Type::WitnessProjection(p)) =
+                    if let Some(Type::CollectionProjection(p)) =
                         unboxed.domain().as_ref().map(Type::peel_refinements)
                         && p.witness()
                             .is_some_and(|w| matches!(w.type_kind(), crate::ccl::TypeKind::Type))

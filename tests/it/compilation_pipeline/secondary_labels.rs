@@ -161,6 +161,24 @@ fn labels(code: &str) -> (String, Vec<(String, String)>) {
         ("h(1, 1, [1, 2, 3])", "contributes Array(3, Int)"),
     ],
 )]
+#[case::second_field_of_a_merged_record_demand(
+    indoc! {"
+        def both(p):
+            (p.left, p.right)
+        both((left=1))
+    "},
+    "both((left=1))",
+    &[("right", "required here")],
+)]
+#[case::first_field_of_a_merged_record_demand(
+    indoc! {"
+        def both(p):
+            (p.left, p.right)
+        both((right=1))
+    "},
+    "both((right=1))",
+    &[("left", "required here")],
+)]
 fn an_error_labels_the_positions_its_edge_involves(
     #[case] code: &str,
     #[case] primary: &str,

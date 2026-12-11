@@ -12,6 +12,65 @@ use rstest_log::rstest;
 use super::helpers::check_scalar;
 use super::modules::program;
 
+#[test]
+fn a_written_and_an_inferred_callback_contribute_independent_effects() {
+    let definitions = indoc! {"
+        stock: Cell(Int) := 0
+        def commits(x: Int) => Int:
+            with begin():
+                stock := x
+            x
+        def apply(E <: Effect except RunTransaction, f: (Int => Int causes E), g, x: Int) => Int:
+            g(f(x))
+    "};
+    check_scalar(
+        &format!("{definitions}apply(\\x -> x, commits, 7)"),
+        Value::Int(7),
+    );
+    super::helpers::check_compile_error(
+        &format!("{definitions}apply(commits, \\x -> x, 7)"),
+        "which the bound of the clause variable it reaches takes away",
+    );
+    let limited = indoc! {"
+        def limited(x: Int) => Int causes nothing:
+            apply(\\z -> z, commits, x)
+        limited(7)
+    "};
+    super::helpers::check_compile_error(&format!("{definitions}{limited}"), "does not list");
+}
+
+#[rstest]
+#[case::pure("Square", false)]
+#[case::raises("Circle", true)]
+fn effect_of_a_result_selected_trait(#[case] result: &str, #[case] raises: bool) {
+    let definitions = indoc! {"
+        pub type Circle = Int
+        pub type Square = Int
+        pub trait Make(T):
+            Does <: Effect
+            def make(n: Int) => T causes Does
+        instance Make(Circle):
+            def make(n):
+                if n > 0:
+                    Circle::new(n)
+                else:
+                    raise \"nonpositive\"
+        instance Make(Square):
+            def make(n):
+                Square::new(n)
+        pub def f(n: Int) => Int causes nothing:
+            x: RESULT = summon(Make(_))::make(n)
+            x.extract()
+        f(0)
+    "};
+    let source = definitions.replace("RESULT", result);
+    if raises {
+        super::helpers::check_compile_error(&source, "this has `Raise(");
+    } else {
+        check_scalar(&source, Value::Int(0));
+    }
+}
+
 /// The members the cases below share: a root cell, a feed, functions
 /// that commit a transaction, and a higher-order function.
 const PRELUDE: &str = indoc! {"
@@ -30,10 +89,362 @@ const PRELUDE: &str = indoc! {"
         f(x)
 "};
 
+#[rstest]
+#[case::excluded("Int", true)]
+#[case::admitted("String", false)]
+fn a_wildcard_excludes_the_raised_type_at_each_call(#[case] ty: &str, #[case] excluded: bool) {
+    let source = format!(
+        "{}pub def call(x: {ty}) => Int:\n    apply(thrower, x)\n",
+        indoc! {"
+        def thrower(x: Int) => Int:
+            raise 5
+        def apply(T, f: (Int => Int causes Effect except Raise(T)), x: T) => Int:
+            f(1)
+    "}
+    );
+    if excluded {
+        let errors = errors_of(&source);
+        assert!(errors.contains("this has `Raise({Int where _ == 5})`, which the function type it must have does not state"), "{errors}");
+    } else {
+        interface_of(&source);
+    }
+}
+
 /// The interface `code`, checked as a module, prints.
 fn interface_of(code: &str) -> String {
     check_program(&mut GlobalContext::default(), &program(code, &[]))
         .unwrap_or_else(|errors| panic!("{errors:?}"))
+}
+
+#[test]
+fn an_interface_names_written_and_inferred_effect_parameters_separately() {
+    let interface = interface_of(indoc! {"
+        pub def apply(E <: Effect, f: (Int => Int causes E), g, x: Int) => Int:
+            g(f(x))
+    "});
+    assert!(
+        interface.contains(
+            "pub apply: forall (E <: Effect, R <: Context, E1 <: Effect) ((Int => Int causes E), \
+         (Int => Int requires R causes E1), Int) => Int requires R causes E, E1"
+        ),
+        "{interface}"
+    );
+}
+
+/// Printing and reading a higher-order type preserves each clause even when the
+/// definition never calls its argument. Test the inferred and written calls independently.
+#[rstest]
+#[case::pure("causes nothing", "", &[])]
+#[case::integer_exceptions("causes Raise(Int)", " causes Raise(Int)", &["fail"])]
+#[case::effects("causes _", " causes _", &["fail", "fail_string"])]
+#[case::requirements("requires _", " requires _", &["read_stock"])]
+#[case::both("requires _ causes _", " requires _ causes _", &["fail", "fail_string", "read_stock"])]
+fn an_unused_callbacks_clauses_round_trip(
+    #[case] annotation: &str,
+    #[case] printed: &str,
+    #[case] allowed: &[&str],
+) {
+    let definition = format!("pub def ignore(f: (Int => Int {annotation})):\n    7\n");
+    let interface = interface_of(&definition);
+    let ty = interface
+        .lines()
+        .find_map(|l| l.strip_prefix("pub ignore: "))
+        .unwrap();
+    assert_eq!(ty, format!("(Int => Int{printed}) => {{Int where _ == 7}}"));
+    let callbacks = indoc! {"
+        stock: Cell(Int) := 0
+        def pure(x: Int) => Int:
+            x
+        def fail(x: Int) => Int:
+            raise x
+        def fail_string(x: Int) => Int:
+            raise \"failed\"
+        def read_stock(x: Int) => Int:
+            stock
+    "};
+    for (binding, call) in [
+        ("".to_owned(), "ignore"),
+        (format!("alias: {ty} = \\f -> 7\n"), "alias"),
+    ] {
+        for (callback, diagnostic) in [
+            ("pure", ""),
+            ("fail", "Raise(Int)"),
+            ("fail_string", "Raise({String"),
+            ("read_stock", "Transaction"),
+        ] {
+            let program_text = format!("{definition}{callbacks}{binding}{call}({callback})\n");
+            if callback == "pure" || allowed.contains(&callback) {
+                check_scalar(&program_text, Value::Int(7));
+            } else {
+                let errors = super::modules::compile_errors(&program(&program_text, &[]));
+                assert!(
+                    errors.contains(diagnostic)
+                        && errors.contains(&format!("{call}({callback})"))
+                        && errors.contains("required here"),
+                    "{errors}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_nested_callback_keeps_its_own_open_clause() {
+    let interface = interface_of(indoc! {"
+        pub def ignore(f: ((Int => Int causes _) => Int)):
+            7
+    "});
+    assert!(
+        interface.contains("pub ignore: ((Int => Int causes _) => Int) =>"),
+        "{interface}"
+    );
+}
+
+#[test]
+fn a_filtered_callback_input_checks_the_call_after_round_trip() {
+    let definition = indoc! {"
+        pub def ignore(E <: Effect, f: (Int => Int causes E except Raise(String))):
+            7
+    "};
+    let interface = interface_of(definition);
+    let ty = interface
+        .lines()
+        .find_map(|line| line.strip_prefix("pub ignore: "))
+        .unwrap();
+    assert_eq!(
+        ty,
+        "forall (E <: Effect) (Int => Int causes E except Raise(String)) => {Int where _ == 7}"
+    );
+    for (binding, call) in [
+        (String::new(), "ignore"),
+        (format!("alias: {ty} = \\f -> 7\n"), "alias"),
+    ] {
+        let good = indoc! {"
+            def fail(n: Int) => Int:
+                raise n
+        "};
+        let bad = indoc! {"
+            def fail(n: Int) => Int:
+                raise \"failed\"
+        "};
+        check_scalar(
+            &format!("{definition}{binding}{good}{call}(fail)\n"),
+            Value::Int(7),
+        );
+        let errors = errors_of(&format!("{definition}{binding}{bad}{call}(fail)\n"));
+        assert!(
+            errors.contains("Raise({String") && errors.contains("required here"),
+            "{errors}"
+        );
+    }
+}
+
+#[rstest]
+#[case::one(
+    indoc! {"
+        pub def forward(f: (Int => Int causes _), x: Int) => Int:
+            f(x)
+    "},
+    "forward",
+    "pure, 7",
+    &["fail, x"],
+)]
+#[case::inferred_return(
+    indoc! {"
+        pub def forward(f: ((n: Int) => _ causes _), x: Int) => Int:
+            f(x)
+    "},
+    "forward",
+    "pure, 7",
+    &["fail, x"],
+)]
+#[case::inferred_callback(
+    indoc! {"
+        pub def forward(f, x: Int) => Int:
+            f(x)
+    "},
+    "forward",
+    "pure, 7",
+    &["fail, x"],
+)]
+#[case::independent(TWO_CALLBACKS, "both", "pure, pure, 7", &["fail, pure, x", "pure, fail, x"])]
+fn forwarding_callbacks_preserves_the_callers_bound(
+    #[case] definition: &str,
+    #[case] name: &str,
+    #[case] allowed: &str,
+    #[case] refused: &[&str],
+) {
+    let interface = interface_of(definition);
+    let exported = format!("pub {name}: ");
+    let ty = interface
+        .lines()
+        .find_map(|line| line.strip_prefix(&exported))
+        .unwrap();
+    let callbacks = indoc! {"
+        def pure(x: Int) => Int:
+            x
+        def fail(x: Int) => Int:
+            raise x
+    "};
+    for (binding, call) in [
+        (String::new(), name),
+        (format!("written: {ty} = {name}\n"), "written"),
+    ] {
+        let prefix = format!("{definition}\n{callbacks}{binding}");
+        check_scalar(&format!("{prefix}{call}({allowed})\n"), Value::Int(7));
+        for args in refused {
+            let application = indoc::formatdoc! {"
+                def bounded(x: Int) => Int causes nothing:
+                    {call}({args})
+                bounded(7)
+            "};
+            let errors = errors_of(&format!("{prefix}{application}"));
+            assert!(
+                errors.contains("Raise(Int)") && errors.contains("does not list"),
+                "{errors}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_callback_with_a_record_result_round_trips() {
+    use cambra::ccl::load::{InMemory, LoadedProgram, RootFile};
+
+    let definition = indoc! {"
+        pub def forward(f, x: Int) => {value: Int}:
+            f(x)
+    "};
+    let declared = LoadedProgram::load(
+        RootFile {
+            path: "wrapper.cambra".to_owned(),
+            module: None,
+            text: definition.to_owned(),
+        },
+        &mut InMemory::default(),
+    );
+    let interface = check_program(&mut GlobalContext::default(), &declared).unwrap();
+    let ty = interface
+        .lines()
+        .find_map(|line| line.strip_prefix("pub forward: "))
+        .unwrap();
+    assert!(!ty.contains(" where ["), "{ty}");
+    for (binding, name) in [
+        (String::new(), "wrapper::forward"),
+        (
+            format!("written: {ty} = \\f, x -> wrapper::forward(f, x)\n"),
+            "written",
+        ),
+    ] {
+        let good = indoc::formatdoc! {"
+            import wrapper
+            {binding}{name}(\\x -> (wrapper::value=x), 7).wrapper::value
+        "};
+        super::helpers::check_program_scalar(
+            &program(&good, &[("wrapper", definition)]),
+            Value::Int(7),
+        );
+        let bad = indoc::formatdoc! {r#"
+            import wrapper
+            {binding}{name}(\x -> (wrapper::value="no"), 7).wrapper::value
+        "#};
+        let errors = super::modules::compile_errors(&program(&bad, &[("wrapper", definition)]));
+        assert!(
+            errors.contains("String") && errors.contains("Int"),
+            "{errors}"
+        );
+    }
+}
+
+#[test]
+fn a_generic_callback_contract_keeps_its_dependent_result_after_round_trip() {
+    let definition = indoc! {"
+        pub def call(f, x):
+            f(x)
+    "};
+    let interface = interface_of(definition);
+    let ty = interface
+        .lines()
+        .find_map(|line| line.strip_prefix("pub call: "))
+        .unwrap();
+    let callbacks = indoc! {"
+        def increment(x: Int):
+            x ^+ 1
+        def fail(x: Int) => Int:
+            raise x
+    "};
+    for (binding, call) in [
+        (String::new(), "call"),
+        (format!("written: {ty} = call\n"), "written"),
+    ] {
+        let prefix = format!("{definition}{callbacks}{binding}");
+        let allowed = indoc! {"
+            result: {Int where _ == 8} = {call}(increment, 7)
+            result
+        "}
+        .replace("{call}", call);
+        check_scalar(&format!("{prefix}{allowed}"), Value::Int(8));
+        let wrong_result = allowed.replace("_ == 8", "_ == 9");
+        let errors = errors_of(&format!("{prefix}{wrong_result}"));
+        assert!(errors.contains("Annotation mismatch"), "{errors}");
+        let refused = indoc! {"
+            def bounded(x: Int) => Int causes nothing:
+                {call}(fail, x)
+            bounded(7)
+        "}
+        .replace("{call}", call);
+        let errors = errors_of(&format!("{prefix}{refused}"));
+        assert!(
+            errors.contains("Raise(Int)") && errors.contains("does not list"),
+            "{errors}"
+        );
+    }
+}
+
+#[test]
+fn a_refined_exception_handler_checks_the_same_calls_after_round_trip() {
+    let definition = indoc! {"
+        pub def recover(f: (Int => Int causes _), x: Int) => Int:
+            try:
+                f(x)
+            except {Int where _ == 1}:
+                7
+    "};
+    let interface = interface_of(definition);
+    let ty = interface
+        .lines()
+        .find_map(|line| line.strip_prefix("pub recover: "))
+        .unwrap();
+    let callbacks = indoc! {"
+        def narrow(x: Int) => Int:
+            raise 1
+        def broad(x: Int) => Int:
+            raise x
+    "};
+    for (binding, call) in [
+        (String::new(), "recover"),
+        (format!("written: {ty} = recover\n"), "written"),
+    ] {
+        let prefix = format!("{definition}{callbacks}{binding}");
+        check_scalar(&format!("{prefix}{call}(narrow, 7)\n"), Value::Int(7));
+        let errors = errors_of(&format!("{prefix}{call}(broad, 7)\n"));
+        assert!(
+            errors.contains("this call fails its `CatchableBy` bound"),
+            "{errors}"
+        );
+    }
+}
+
+#[test]
+fn an_independent_hole_beside_a_declared_effect_stays_open() {
+    let interface = interface_of(indoc! {"
+        pub def unused(E <: Effect, f: (Int => Int causes E, _), g: (Int => Int causes E)):
+            7
+    "});
+    assert!(
+        interface.contains("((Int => Int causes E, _), (Int => Int causes E))"),
+        "{interface}"
+    );
 }
 
 #[test]
@@ -147,7 +558,7 @@ fn clauses_of(code: &str, member: &str) -> String {
             [take(x) for x in xs]
     "},
     "take_listed",
-    "requires r: Iterable(A), r::Elements <: C |=> D, ReadCell(Module::*) causes RunTransaction, \
+    "requires r: Iterable(A), r::Elements <: _ |=> Int, ReadCell(Module::*) causes RunTransaction, \
      WriteCell(Module::*)"
 )]
 // Each use of a polymorphic function collects its own capabilities, so a call that passes it a
@@ -181,8 +592,8 @@ fn clauses_of(code: &str, member: &str) -> String {
             t
     "},
     "total",
-    "requires r: Iterable(A), r::Elements <: C |=> D, r1: Addable(B ∨ Int, D), r1::Output <: B, \
-     Orderable(C, C)"
+    "requires r: Iterable(A), r::Elements <: D |=> E, r1: Addable(C, E), r1::Output <: B, \
+     Orderable(D, D), B <: C, Int <: C"
 )]
 #[case(
     indoc! {"
@@ -193,7 +604,7 @@ fn clauses_of(code: &str, member: &str) -> String {
             sum(g)
     "},
     "local_feed",
-    "requires r: Iterable(A), r::Elements <: B |=> C"
+    "requires r: Iterable(A), r::Elements <: B |=> Int"
 )]
 // A `Mut` parameter's history is its argument's, so the call writes the argument: the
 // caller's own variable here, which is no effect of the caller's…
@@ -326,6 +737,26 @@ fn a_function_type_with_clauses_is_parenthesized(#[case] code: &str, #[case] lin
     assert!(interface.lines().any(|l| l == line), "{interface}");
 }
 
+#[test]
+fn a_collection_contributes_its_effects_at_construction() {
+    check_scalar(
+        indoc! {"
+            out: Feed(_)
+            def report(n: Int) => Int:
+                out << n
+                n
+            def build(x: Int):
+                [report(x), report(x + 1)]
+            def read(xs: _ |=> Int) => Int causes nothing:
+                sum(xs)
+            out << 0
+            ys = build(1)
+            read(ys) * 100 + sum(out)
+        "},
+        Value::Int(303),
+    );
+}
+
 /// Borrowed Feed parameters retain their target's effects. Bindings and product fields
 /// contain ordinary collection reads and carry no append effect.
 #[rstest]
@@ -425,6 +856,27 @@ fn a_type_reading_a_transactional_variable_requires_a_transaction(#[case] code: 
     assert_eq!(clauses_of(code, "f"), "requires Transaction");
 }
 
+#[test]
+fn a_closed_comparison_in_an_annotation_round_trips() {
+    let definition = indoc! {"
+        pub def limit(n: {Int where _ < 10}) => Int:
+            n
+    "};
+    let interface = interface_of(definition);
+    let ty = interface
+        .lines()
+        .find_map(|line| line.strip_prefix("pub limit: "))
+        .unwrap();
+    assert_eq!(ty, "{Int where _ < 10} => Int");
+    for (binding, name) in [
+        (String::new(), "limit"),
+        (format!("written: {ty} = limit\n"), "written"),
+    ] {
+        check_scalar(&format!("{definition}{binding}{name}(3)"), Value::Int(3));
+        errors_of(&format!("{definition}{binding}{name}(12)"));
+    }
+}
+
 /// A `with begin():` block supplies the version a call's parameter types read.
 #[test]
 fn a_block_supplies_the_version_of_a_parameter_type() {
@@ -485,21 +937,26 @@ fn a_predicate_that_causes_something_is_refused(#[case] code: &str) {
         ),
         "{errors}"
     );
+    assert_eq!(
+        errors
+            .matches("which is part of a type and causes nothing")
+            .count(),
+        1,
+        "{errors}"
+    );
+    assert!(!errors.contains("no compact contract"), "{errors}");
 }
+
+const TWO_CALLBACKS: &str = indoc! {"
+    pub def both(f: (Int => Int causes _), g: (Int => Int causes _), x: Int):
+        g(f(x))
+"};
 
 /// A function whose capabilities are what a function argument's are is polymorphic in them, and
 /// its contract names each part a written clause leaves open (`docs/chl-spec.md`, "Writing
 /// requirements and effects").
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::a_called_parameter(
-    indoc! {"
-        pub def call(f, x):
-            f(x)
-    "},
-    "pub call: forall (A, B, R <: Context, E <: Effect) ((A => B requires R causes E), A) => \
-     B requires R causes E"
-)]
 #[case::a_hole_in_a_written_parameter_type(
     indoc! {"
         pub def call_with(f: (Int => Int causes _), x: Int):
@@ -520,7 +977,7 @@ fn a_predicate_that_causes_something_is_refused(#[case] code: &str) {
         pub def keep(f, x: Int):
             x
     "},
-    "pub keep: forall (A) (A, Int) => Int"
+    "pub keep: forall (T1) (T1, Int) => Int"
 )]
 #[case::a_returned_function(
     indoc! {"
@@ -573,14 +1030,15 @@ fn a_predicate_that_causes_something_is_refused(#[case] code: &str) {
             except Int as e:
                 e + 1
     "},
-    "pub recover: forall (E <: Effect) ((Int => Int causes Raise(Int), E), Int) => Int causes E"
+    "pub recover: forall (E <: Effect) ((Int => Int causes Raise(Int), E), Int) => Int \
+     requires E <: CatchableBy(Int) causes E"
 )]
 #[case::a_raised_parameter(
     indoc! {"
         pub def f(x):
             raise x
     "},
-    "pub f: forall (A, B) A => B causes Raise(A)"
+    "pub f: forall (T1, T2) T1 => T2 causes Raise(T1)"
 )]
 #[case::a_type_parameter_caught_by_itself(
     indoc! {"
@@ -601,6 +1059,11 @@ fn a_predicate_that_causes_something_is_refused(#[case] code: &str) {
     "},
     "pub h: Int => Int causes Raise(Array(2, Int))"
 )]
+#[case::two_callback_effects(
+    TWO_CALLBACKS,
+    "pub both: forall (E <: Effect, E1 <: Effect) \
+     ((Int => Int causes E), (Int => Int causes E1), Int) => Int causes E, E1"
+)]
 fn a_contract_names_the_effects_an_argument_brings(#[case] code: &str, #[case] line: &str) {
     let interface = interface_of(code);
     assert!(interface.lines().any(|l| l == line), "{interface}");
@@ -608,17 +1071,118 @@ fn a_contract_names_the_effects_an_argument_brings(#[case] code: &str, #[case] l
 
 /// A printed contract is an annotation a program can write: a function type with clauses in a
 /// tuple is parenthesized, so the comma after it ends its clause.
-#[test]
-fn a_printed_contract_annotates_its_definition() {
+#[rstest]
+#[case::one_callback(
+    "call_with",
+    indoc! {"
+        pub def call_with(f: (Int => Int causes _), x: Int):
+            f(x)
+    "},
+    "annotated(\\y -> y + 1, 4)",
+    5,
+    None,
+)]
+#[case::two_callbacks(
+    "both",
+    TWO_CALLBACKS,
+    "annotated(\\y -> y + 1, \\y -> y * 2, 4)",
+    10,
+    None
+)]
+#[case::a_callback_inside_try(
+    "recover",
+    indoc! {"
+        pub def recover(g: (Int => Int causes _), x: Int) => Int:
+            try:
+                g(x)
+            except Int:
+                7
+    "},
+    indoc! {"
+        def toss(x: Int) => Int:
+            raise x
+        annotated(toss, 4)
+    "},
+    7,
+    Some("requires E <: CatchableBy(Int) causes E except Raise(Int)"),
+)]
+#[case::a_callback_with_a_bypass(
+    "choose",
+    indoc! {"
+        pub def choose(g: (Int => Int causes _), x: Int, handled: Bool) => Int:
+            if handled:
+                try:
+                    g(x)
+                except Int:
+                    7
+            else:
+                g(x)
+    "},
+    indoc! {"
+        def toss(x: Int) => Int:
+            raise x
+        try:
+            annotated(toss, 4, False)
+        except Int as n:
+            n
+    "},
+    4,
+    Some("requires E <: CatchableBy(Int) causes E"),
+)]
+fn a_printed_contract_annotates_its_definition(
+    #[case] name: &str,
+    #[case] definition: &str,
+    #[case] call: &str,
+    #[case] expected: i64,
+    #[case] clauses: Option<&str>,
+) {
+    let interface = interface_of(definition);
+    let prefix = format!("pub {name}: ");
+    let contract = interface
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .expect("the interface declares the function");
+    if let Some(clauses) = clauses {
+        assert!(contract.ends_with(clauses), "{contract}");
+    }
     check_scalar(
-        indoc! {"
-            def call_with(f: (Int => Int causes _), x: Int):
-                f(x)
-            g: forall (E <: Effect) ((Int => Int causes E), Int) => Int causes E = call_with
-            g(\\y -> y + 1, 4)
-        "},
-        Value::Int(5),
+        &format!(
+            indoc! {"
+                {}
+                annotated: {} = {}
+                {}
+            "},
+            definition, contract, name, call,
+        ),
+        Value::Int(expected),
     );
+}
+
+#[rstest]
+#[case::covered("Int", false)]
+#[case::disjoint("String", false)]
+#[case::partial("{Int where _ > 0}", true)]
+#[case::first_handler_covers("Int, {Int where _ > 0}", false)]
+#[case::first_handler_partly_covers("{Int where _ > 0}, Int", true)]
+fn a_written_catchable_bound_checks_the_call(#[case] handler: &str, #[case] partial: bool) {
+    let source = format!(
+        indoc! {"
+            def forward(E <: Effect, g: (Int => Int causes E), x: Int) => Int requires E <: CatchableBy({handler}) causes E:
+                g(x)
+            def toss(x: Int) => Int causes Raise(Int):
+                raise x
+            try:
+                forward(toss, 4)
+            except Int as n:
+                n
+        "},
+        handler = handler,
+    );
+    if partial {
+        super::helpers::check_compile_error(&source, "this call fails its `CatchableBy` bound");
+    } else {
+        check_scalar(&source, Value::Int(4));
+    }
 }
 
 /// A clause bounding what a function may require or cause refuses a body or an argument that
@@ -749,12 +1313,224 @@ fn a_clause_refuses_what_exceeds_it(#[case] code: &str, #[case] needle: &str) {
         pub def s(E <: Effect, g: (Int => Int causes E), f: (Int => Int causes _), x: Int) => Int causes only E:
             g(f(x))
     "},
-    "pub s: forall (E <: Effect) ((Int => Int causes E), (Int => Int causes E), Int) => Int \
-     causes E"
+    "pub s: forall (E <: Effect, E1 <: Effect) ((Int => Int causes E), \
+     (Int => Int causes E1), Int) => Int requires E1 <: E causes E"
 )]
 fn a_hole_reaching_a_bounded_clause_takes_its_bound(#[case] code: &str, #[case] line: &str) {
     let interface = interface_of(&format!("{PRELUDE}\n{code}"));
     assert!(interface.lines().any(|l| l == line), "{interface}");
+}
+
+#[test]
+fn a_callback_in_a_parameter_bound_round_trips() {
+    let definition = indoc! {"
+        out: Feed(_)
+        pub def apply(E <: Effect, F <: (Int => Int causes E), f: F, x: Int) => Int causes only E:
+            f(x)
+    "};
+    let interface = interface_of(definition);
+    let ty = interface
+        .lines()
+        .find_map(|line| line.strip_prefix("pub apply: "))
+        .unwrap();
+    assert_eq!(
+        ty,
+        "forall (E <: Effect, F <: (Int => Int causes E)) (F, Int) => Int causes E"
+    );
+    let callbacks = indoc! {"
+        def pure(x: Int) => Int:
+            x
+        def append(x: Int) => Int:
+            out << x
+            x
+        out << 0
+    "};
+    for (binding, call) in [
+        (String::new(), "apply"),
+        (format!("written: {ty} = apply\n"), "written"),
+    ] {
+        let prefix = format!("{definition}{callbacks}{binding}");
+        check_scalar(&format!("{prefix}{call}(pure, 7)\n"), Value::Int(7));
+        check_scalar(
+            &format!("{prefix}n = {call}(append, 7)\nn + sum(out)\n"),
+            Value::Int(14),
+        );
+        let denied = indoc::formatdoc! {"
+            def denied(n: Int) causes nothing:
+                {call}(append, n)
+            denied(7)
+        "};
+        let errors = super::modules::compile_errors(&program(&format!("{prefix}{denied}"), &[]));
+        assert!(errors.contains("Append(out)"), "{errors}");
+    }
+}
+
+#[rstest]
+#[case::nothing("nothing", false)]
+#[case::append("only Append(out)", true)]
+fn a_fixed_callback_bound_checks_the_same_calls_after_round_trip(
+    #[case] bound: &str,
+    #[case] allows_append: bool,
+) {
+    let definition = indoc::formatdoc! {"
+        out: Feed(_)
+        pub def apply(f: (Int => Int causes _), x: Int) => Int causes {bound}:
+            f(x)
+    "};
+    let interface = interface_of(&definition);
+    let ty = interface
+        .lines()
+        .find_map(|line| line.strip_prefix("pub apply: "))
+        .unwrap();
+    let callbacks = indoc! {"
+        def pure(x: Int) => Int:
+            x
+        def append(x: Int) => Int:
+            out << x
+            x
+        def fail(x: Int) => Int:
+            raise x
+    "};
+    for (binding, call) in [
+        (String::new(), "apply"),
+        (format!("written: {ty} = apply\n"), "written"),
+    ] {
+        let seed = indoc! {"
+            out << 0
+        "};
+        let prefix = format!("{definition}{callbacks}{binding}{seed}");
+        check_scalar(&format!("{prefix}{call}(pure, 7)\n"), Value::Int(7));
+        if allows_append {
+            let application = indoc::formatdoc! {"
+                n = {call}(append, 7)
+                n + sum(out)
+            "};
+            check_scalar(&format!("{prefix}{application}"), Value::Int(14));
+        } else {
+            let errors = super::modules::compile_errors(&program(
+                &format!("{prefix}{call}(append, 7)\n"),
+                &[],
+            ));
+            assert!(errors.contains("Append(out)"), "{errors}");
+            assert_eq!(super::modules::report_count(&errors), 1, "{errors}");
+        }
+        let errors =
+            super::modules::compile_errors(&program(&format!("{prefix}{call}(fail, 7)\n"), &[]));
+        assert!(
+            errors.contains("Raise(Int)") && errors.contains("does not state"),
+            "{errors}"
+        );
+        assert_eq!(super::modules::report_count(&errors), 1, "{errors}");
+    }
+}
+
+#[test]
+fn an_effect_parameter_bound_checks_the_same_calls_after_round_trip() {
+    let definition = indoc! {"
+        out: Feed(_)
+        stock: Cell(Int) := 0
+        pub def apply(E <: Effect except RunTransaction, f: (Int => Int causes E), x: Int) => Int causes only E:
+            f(x)
+    "};
+    let interface = interface_of(definition);
+    let ty = interface
+        .lines()
+        .find_map(|line| line.strip_prefix("pub apply: "))
+        .unwrap();
+    let callbacks = indoc! {"
+        def append(x: Int) => Int:
+            out << x
+            x
+        def commit(x: Int) => Int:
+            with begin():
+                stock := x
+            x
+    "};
+    for (binding, call) in [
+        (String::new(), "apply"),
+        (format!("written: {ty} = apply\n"), "written"),
+    ] {
+        let positive = indoc::formatdoc! {"
+            n = {call}(append, 7)
+            n + sum(out)
+        "};
+        check_scalar(
+            &format!("{definition}{callbacks}{binding}{positive}"),
+            Value::Int(14),
+        );
+        let errors = super::modules::compile_errors(&program(
+            &format!("{definition}{callbacks}{binding}{call}(commit, 7)\n"),
+            &[],
+        ));
+        assert!(
+            errors.contains("RunTransaction") && errors.contains("bound"),
+            "{errors}"
+        );
+        assert_eq!(super::modules::report_count(&errors), 1, "{errors}");
+    }
+}
+
+#[test]
+fn a_callback_checked_against_another_callbacks_effects_cannot_widen_them() {
+    let definition = indoc! {"
+        out: Feed(_)
+        pub def apply(E <: Effect, g: (Int => Int causes E), f: (Int => Int causes _), x: Int) => Int causes only E:
+            g(f(x))
+    "};
+    let interface = interface_of(definition);
+    let ty = interface
+        .lines()
+        .find_map(|line| line.strip_prefix("pub apply: "))
+        .unwrap();
+    let callbacks = indoc! {"
+        def pure(x: Int) => Int:
+            x
+        def append(x: Int) => Int:
+            out << x
+            x
+        out << 0
+    "};
+    let inline = "forall (E <: Effect, F <: E) ((Int => Int causes E), (Int => Int causes F), Int) => Int causes E";
+    let reversed = "forall (F <: Effect, E <: Effect) ((Int => Int causes E), (Int => Int causes F), Int) => Int requires F <: E causes E";
+    for (binding, call) in [
+        (String::new(), "apply"),
+        (format!("written: {ty} = apply\n"), "written"),
+        (format!("inline: {inline} = apply\n"), "inline"),
+        (format!("reversed: {reversed} = apply\n"), "reversed"),
+    ] {
+        let prefix = format!("{definition}{callbacks}{binding}");
+        let allowed = indoc::formatdoc! {"
+            first = {call}(append, append, 7)
+            second = {call}(pure, pure, 3)
+            third = {call}(append, pure, 2)
+            first + second + third + sum(out)
+        "};
+        check_scalar(&format!("{prefix}{allowed}"), Value::Int(28));
+        let errors = super::modules::compile_errors(&program(
+            &format!("{prefix}{call}(pure, append, 7)\n"),
+            &[],
+        ));
+        assert!(errors.contains("Append(out)"), "{errors}");
+        assert_eq!(super::modules::report_count(&errors), 1, "{errors}");
+    }
+}
+
+#[test]
+fn a_polymorphic_annotation_cannot_determine_its_effect_from_the_initializer() {
+    let source = indoc! {"
+        out: Feed(_)
+        def append(x: Int) => Int:
+            out << x
+            x
+        written: forall (E <: Effect) Int => Int causes E = \\x -> append(x)
+        out << 0
+        sum(out)
+    "};
+    let errors = super::modules::compile_errors(&program(source, &[]));
+    assert!(
+        errors.contains("Append(out)") && errors.contains("the function type it must have"),
+        "{errors}"
+    );
 }
 
 /// A use passing a function beyond the bound a hole takes is refused at the call.
@@ -1115,13 +1891,13 @@ fn a_public_function_naming_an_induction_variable_is_refused(
 const TAKE: &str = indoc! {"
     def mark(n: Int) => Int causes AffectWorld:
         n
-    type Box = Int
+    type Parcel = Int
 
     trait Take(T):
         Writes <: Effect
         def take(t: T, n: Int) => Int causes RunTransaction, Writes
 
-    instance Take(Box):
+    instance Take(Parcel):
         def take(t, n):
             mark(n)
 
@@ -1140,11 +1916,11 @@ fn a_checked_module_prints_what_its_traits_cause() {
     let interface = interface_of(indoc! {"
         def mark(n: Int) => Int causes AffectWorld:
             n
-        pub type Box = Int
+        pub type Parcel = Int
         pub trait Take(T):
             Writes <: Effect except RunTransaction
             def take(t: T, n: Int) => Int causes RunTransaction, Writes
-        instance Take(Box):
+        instance Take(Parcel):
             def take(t, n):
                 mark(n)
         pub def generic(T, a: T, n: Int) requires t: Take(T):
@@ -1154,7 +1930,7 @@ fn a_checked_module_prints_what_its_traits_cause() {
         interface,
         indoc! {"
             module main
-            pub type Box = Int
+            pub type Parcel = Int
             pub trait Take(T):
                 Writes <: Effect except RunTransaction
                 take: (T, Int) => Int causes RunTransaction, Writes
@@ -1197,11 +1973,11 @@ fn an_operator_instance_beyond_its_signature_is_refused_at_the_call() {
 #[timeout(Duration::from_secs(10))]
 fn a_checked_module_names_each_unnamed_requirement() {
     let interface = interface_of(indoc! {"
-        pub type Box = Int
+        pub type Parcel = Int
         pub trait Act(T):
             Does <: Effect
             def act(t: T) => Int causes Does
-        instance Act(Box):
+        instance Act(Parcel):
             def act(t):
                 1
         pub def go(T, U, x: T, y: U) => Int requires Act(T), Act(U):
@@ -1224,14 +2000,14 @@ fn a_checked_module_names_each_unnamed_requirement() {
 #[case::a_call_at_an_instance(
     indoc! {"
         def direct(n: Int) causes only RunTransaction:
-            summon(Take(Box))::take(Box::new(1), n)
+            summon(Take(Parcel))::take(Parcel::new(1), n)
     "},
     "this has `AffectWorld`, which the definition's clause"
 )]
 #[case::a_call_through_a_requirement(
     indoc! {"
         def through(n: Int) causes only RunTransaction:
-            generic(Box::new(1), n)
+            generic(Parcel::new(1), n)
     "},
     "this has `AffectWorld`, which the definition's clause"
 )]
@@ -1242,7 +2018,7 @@ fn a_checked_module_names_each_unnamed_requirement() {
         def inferred(a, n: Int):
             summon(Take(_))::take(a, n)
         def through_inferred(n: Int) causes only RunTransaction:
-            inferred(Box::new(1), n)
+            inferred(Parcel::new(1), n)
     "},
     "this has `AffectWorld`, which the definition's clause"
 )]
@@ -1256,6 +2032,78 @@ fn a_checked_module_names_each_unnamed_requirement() {
 fn a_trait_call_does_what_its_instance_does(#[case] code: &str, #[case] needle: &str) {
     let errors = super::modules::compile_errors(&program(&format!("{TAKE}\n{code}\n0\n"), &[]));
     assert!(errors.contains(needle), "{errors}");
+}
+
+#[rstest]
+#[case::direct("d: Dispatch", "Parcel", None, true)]
+#[case::deferred("d", "Parcel", None, true)]
+#[case::pure("d", "Pure", None, false)]
+#[case::caught("d", "Parcel", Some("Int"), false)]
+#[case::other_exception("d", "Parcel", Some("String"), true)]
+fn a_method_checks_the_effect_of_its_selected_requirement(
+    #[case] receiver: &str,
+    #[case] argument: &str,
+    #[case] catches: Option<&str>,
+    #[case] raises: bool,
+    #[values(" => Int", "")] result: &str,
+) {
+    let call = "summon(Take(_))::take(a)";
+    let body = match catches {
+        Some(ty) => format!("try:\n        {call}\n    except {ty}:\n        0"),
+        None => call.to_string(),
+    };
+    let definitions = indoc::formatdoc! {"
+        type Pure = Int
+        type Parcel = Int
+        type Dispatch = Int
+        trait Take(T):
+            Does <: Effect except RunTransaction
+            def take(t: T) => Int causes Does
+        instance Take(Pure):
+            def take(t):
+                0
+        instance Take(Parcel):
+            def take(t):
+                raise 1
+        def Dispatch::go(self, a){result}:
+            {body}
+        def known(d: Dispatch) => Int:
+            0
+    "};
+    let program = format!(
+        "{definitions}pub def via({receiver}) => Int causes nothing:\n    y = d.go({argument}::new(1))\n    known(d) + y\n"
+    );
+    if raises {
+        let errors = errors_of(&program);
+        assert!(
+            errors.contains("this has `Raise(") && errors.contains("which the definition's clause"),
+            "{errors}"
+        );
+    } else {
+        interface_of(&program);
+    }
+}
+
+#[test]
+fn a_handler_cannot_catch_an_exception_excluded_by_the_trait() {
+    let errors = errors_of(indoc! {"
+        trait Probe(T):
+            Does <: Effect except Raise(Int)
+            def read(t: T) => Int causes Does
+        type Token = Int
+        instance Probe(Token):
+            def read(t):
+                0
+        pub def recover(a):
+            try:
+                summon(Probe(_))::read(a)
+            except Int:
+                0
+    "});
+    assert!(
+        errors.contains("this `except Int` catches nothing"),
+        "{errors}"
+    );
 }
 
 /// A module whose `inferred` leaves its `Take` requirement to inference, and an instance that
@@ -1272,6 +2120,37 @@ const INFERRED_LIB: &str = indoc! {"
         summon(Take(_))::take(a, n)
 "};
 
+#[test]
+fn repeated_calls_share_the_associated_effect_of_their_requirement() {
+    let definitions = indoc! {"
+        pub type Pure = Int
+        pub trait Take(T):
+            Writes <: Effect
+            def take(t: T, s: Mut(Int), n: Int) => Int causes Writes
+        instance Take(Pure):
+            def take(t, s, n):
+                n
+        pub def twice(a, s: Mut(Int), n: Int):
+            first = summon(Take(_))::take(a, &s, n)
+            summon(Take(_))::take(a, &s, first)
+    "};
+    let interface = interface_of(definitions);
+    let (param, signature) = interface
+        .lines()
+        .find_map(|line| line.strip_prefix("pub twice: forall ("))
+        .and_then(|signature| signature.split_once(") "))
+        .unwrap_or_else(|| panic!("{interface}"));
+    assert_eq!(
+        signature,
+        format!("({param}, Mut(Int), Int) => Int requires r: Take({param}) causes r::Writes")
+    );
+    let calls = indoc! {"
+        state: Mut(Int) := 1
+        twice(Pure::new(0), &state, 1)
+    "};
+    check_scalar(&format!("{definitions}{calls}"), Value::Int(1));
+}
+
 /// A requirement inference adds to a definition states a member for each associated effect type
 /// of its trait, as a written one does, so the interface shows that a call does what the instance
 /// it selects does (`docs/chl-spec.md`, "Effects in traits").
@@ -1279,11 +2158,13 @@ const INFERRED_LIB: &str = indoc! {"
 #[timeout(Duration::from_secs(10))]
 fn an_inferred_requirement_states_its_associated_effect_types() {
     let interface = interface_of(INFERRED_LIB);
+    let contract = interface
+        .lines()
+        .find_map(|line| line.strip_prefix("pub inferred: "))
+        .expect("an exported contract for inferred");
     assert!(
-        interface.contains(
-            "pub inferred: forall (A) (A, Int) => Int requires r: Take(A) causes r::Writes"
-        ),
-        "{interface}"
+        contract.contains("requires r: Take(") && contract.ends_with("causes r::Writes"),
+        "{contract}"
     );
 }
 
@@ -1294,7 +2175,7 @@ fn an_inferred_requirement_states_its_associated_effect_types() {
 #[timeout(Duration::from_secs(10))]
 #[case::the_pure_instance("lib::Pure::new(1)", None)]
 #[case::the_committing_instance(
-    "Box::new(1)",
+    "Parcel::new(1)",
     Some("this has `RunTransaction`, which the definition's clause")
 )]
 fn an_inferred_requirement_does_what_each_use_selects(
@@ -1307,8 +2188,8 @@ fn an_inferred_requirement_does_what_each_use_selects(
             import lib
             def commit(n: Int) => Int causes RunTransaction:
                 n
-            type Box = Int
-            instance lib::Take(Box):
+            type Parcel = Int
+            instance lib::Take(Parcel):
                 def take(t, n):
                     commit(n)
             def via(n: Int) causes only WriteCell(*):
@@ -1328,8 +2209,8 @@ fn an_inferred_requirement_does_what_each_use_selects(
 /// requirement, compiles and runs.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::directly("summon(Take(Box))::take(Box::new(1), 3)")]
-#[case::through_a_requirement("generic(Box::new(1), 3)")]
+#[case::directly("summon(Take(Parcel))::take(Parcel::new(1), 3)")]
+#[case::through_a_requirement("generic(Parcel::new(1), 3)")]
 fn a_trait_with_an_associated_effect_runs(#[case] call: &str) {
     super::helpers::check_program_scalar(
         &program(&format!("{TAKE}\n{call}\n"), &[]),
@@ -1345,10 +2226,10 @@ fn a_trait_with_an_associated_effect_runs(#[case] call: &str) {
     indoc! {"
         def commit(n: Int) => Int causes RunTransaction:
             n
-        type Box = Int
+        type Parcel = Int
         trait Take(T):
             def take(t: T, n: Int) => Int causes WriteCell(*)
-        instance Take(Box):
+        instance Take(Parcel):
             def take(t, n):
                 commit(n)
     "},
@@ -1364,10 +2245,10 @@ fn a_trait_with_an_associated_effect_runs(#[case] call: &str) {
 )]
 #[case::an_instance_writing_a_clause(
     indoc! {"
-        type Box = Int
+        type Parcel = Int
         trait Take(T):
             def take(t: T, n: Int) => Int
-        instance Take(Box):
+        instance Take(Parcel):
             def take(t, n) causes nothing:
                 n
     "},
@@ -2252,14 +3133,14 @@ fn a_read_is_its_mentions_effect() {
 )]
 #[case::a_trait_signature(
     indoc! {"
-        type Box = Int
+        type Parcel = Int
         trait Take(T):
             def take(t: T, n: Int) => Int requires ReadCell(*) causes WriteCell(*), RunTransaction
-        instance Take(Box):
+        instance Take(Parcel):
             def take(t, n):
                 n
         pub def run_take(n: Int) => Int:
-            summon(Take(Box))::take(Box::new(1), n)
+            summon(Take(Parcel))::take(Parcel::new(1), n)
     "},
     "pub run_take: Int => Int requires ReadCell(*) causes RunTransaction, WriteCell(*)"
 )]
@@ -2327,14 +3208,27 @@ fn a_runs_state_bounds_a_clause(#[case] run: &str, #[case] refused: Option<&str>
 /// reaches the parameter's state, `p::*`, which its interface writes.
 #[test]
 fn a_parameters_state_is_written_through_it() {
-    let interface = interface_of(indoc! {"
+    let lib = indoc! {"
         param p: Module{f: Int => Int requires ReadCell(Module::*) causes WriteCell(Module::*), RunTransaction}
         pub def use_it(x: Int) => Int:
             p::f(x)
-    "});
-    assert!(
-        interface.lines().any(|l| l
-            == "pub use_it: Int => Int requires ReadCell(p::*) causes RunTransaction, WriteCell(p::*)"),
+    "};
+    let interface = interface_of(lib);
+    let ty = interface
+        .lines()
+        .find_map(|line| line.strip_prefix("pub use_it: "))
+        .unwrap();
+    assert_eq!(
+        ty,
+        "Int => Int requires ReadCell(p::*) causes RunTransaction, WriteCell(p::*)"
+    );
+    let annotated = format!("{lib}pub alias: {ty} = use_it\n");
+    let interface = interface_of(&annotated);
+    assert_eq!(
+        interface
+            .lines()
+            .find_map(|line| line.strip_prefix("pub alias: ")),
+        Some(ty),
         "{interface}"
     );
 }
@@ -2496,12 +3390,12 @@ fn a_runs_state_is_written_where_it_has_one(#[case] code: &str, #[case] needle: 
         trait Act(T):
             Does <: Effect except RunTransaction
             def act(t: T) => Int causes Does
-        type Box = Int
-        instance Act(Box):
+        type Parcel = Int
+        instance Act(Parcel):
             def act(t):
                 3
         pub def go(x: Int) => Int:
-            summon(Act(Box))::act(Box::new(x))
+            summon(Act(Parcel))::act(Parcel::new(x))
     "},
     "pub go: Int => Int"
 )]
@@ -2535,7 +3429,7 @@ fn a_runs_state_is_written_where_it_has_one(#[case] code: &str, #[case] needle: 
         pub def go(a, b) => Int:
             loop_over(\\y -> y, a ++ b)
     "},
-    "pub go: forall (A, B) (A => Int, B => Int) => Int causes Append(*)"
+    "pub go: forall (A, B) (A |=> Int, B |=> Int) => Int causes Append(*)"
 )]
 #[case::a_block_discharging_from_context(
     indoc! {"
@@ -2608,7 +3502,7 @@ fn a_runs_state_is_written_where_it_has_one(#[case] code: &str, #[case] needle: 
         pub def go(a, b) => Int:
             loop_over(\\y -> y, a ++ b)
     "},
-    "pub go: forall (A, B) (A => Int, B => Int) => Int causes Effect except (Write(*), Raise(*))"
+    "pub go: forall (A, B) (A |=> Int, B |=> Int) => Int causes Effect except (Write(*), Raise(*))"
 )]
 #[case::returned_raising(
     indoc! {"
@@ -2811,8 +3705,8 @@ fn a_top_is_written(#[case] code: &str, #[case] line: &str) {
         trait Act(T):
             Does <: Effect except Raise(*)
             def act(t: T) => Int causes Does
-        type Box = Int
-        instance Act(Box):
+        type Parcel = Int
+        instance Act(Parcel):
             def act(t):
                 raise 3
     "},

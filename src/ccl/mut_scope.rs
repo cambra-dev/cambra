@@ -155,8 +155,8 @@ pub fn may_call_writer(expr: &Expr) -> bool {
         } => trait_.function(function).is_none_or(|f| {
             use crate::ccl::capabilities::Repr;
             match f.signature.capabilities.repr() {
-                Repr::Var(_) => true,
-                Repr::Written(w) if w.open_causes => true,
+                Repr::Var(_) | Repr::Split { .. } => true,
+                Repr::Clause(w) if w.open_causes => true,
                 _ => !f.signature.capabilities.set().causes_nothing(),
             }
         }),

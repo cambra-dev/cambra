@@ -1005,6 +1005,15 @@ impl Tile {
     /// Drains `self` as a side effect (the column is left empty after the call).
     pub fn transform_by_map(&mut self, map_keys: Tile, map_values: Tile) -> Tile {
         let indices: Vec<usize> = match (self, map_keys) {
+            (Tile::Scalar(ColumnValue::Units(n)), Tile::Scalar(ColumnValue::Units(m))) => {
+                let n = take(n);
+                if n == 0 {
+                    Vec::new()
+                } else {
+                    let position = m.checked_sub(1).expect("the map has no entry for Unit");
+                    vec![position; n]
+                }
+            }
             (Tile::Scalar(ColumnValue::UInts(v)), Tile::Scalar(ColumnValue::UInts(mk))) => {
                 let pos: HashMap<u64, usize> =
                     mk.into_iter().enumerate().map(|(i, k)| (k, i)).collect();

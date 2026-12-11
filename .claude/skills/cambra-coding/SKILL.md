@@ -104,6 +104,17 @@ implemented, or syntax copied from a program that does not compile.
   `RunTransaction`, so blocks do not nest. A function-typed parameter annotated without clauses,
   `f: Int => Int`, admits only a function that requires and causes nothing
   ([6.9 Capabilities](../../../docs/chl-spec.md#69-capabilities)).
+- **`Join({A, B})` checks that alternative types have a common result.** Write
+  `requires j: Join({A, B})` to name that type as `j::Output`. An unnamed `requires Join({A, B})`
+  still checks the alternatives when the result is discarded
+  ([Joining the types of several values](../../../docs/chl-spec.md#joining-the-types-of-several-values)).
+- **`requires E <: CatchableBy(T)` checks a callback's effects.** An exception in `E` must be
+  wholly covered by `T` or disjoint from it. The result clause `causes E except Raise(T)`
+  describes the effects that pass through the handler
+  ([Exceptions](../../../docs/chl-spec.md#exceptions)).
+- **`requires F <: E` checks inclusion of two effect parameters.** Each callback supplies its
+  own effects. The callback that supplies `F` must stay within `E`
+  ([Kinds and bounds](../../../docs/chl-spec.md#kinds-and-bounds)).
 - **A file is a module.** `import` brings in a shareable module's `pub` members; `run` starts a
   module that holds state or serves routes, once per `run` statement. A module whose top level
   writes `Txn` state is run, never imported. A `Mut` or `Feed` declaration is never `pub`: a module

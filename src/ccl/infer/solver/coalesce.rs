@@ -224,7 +224,7 @@ pub enum PartialKind {
 /// Refuse a join of an unbounded type parameter with a variable of a lower level, one
 /// standing for a type chosen outside the parameter's definition: no such type is the
 /// parameter, since a parameter never reaches a variable below its level
-/// (`escaping_param`), and an unbounded parameter has no bound to widen to
+/// (`levels::placement`), and an unbounded parameter has no bound to widen to
 /// (`docs/chl-spec.md`, "Type parameters"). Seen when the definition is checked alone,
 /// where the enclosing definition's variables are still flexible.
 ///
@@ -381,11 +381,21 @@ fn relate_params_by_bounds(
         }
         out
     }
-    /// Whether `low`'s bound chain reaches `high`.
+    /// Whether `low`'s bound chain reaches `high`, or a `requires` clause states `low` below
+    /// `high`: `low` among `high`'s lower bounds or below one, or `high` among `low`'s upper
+    /// bounds or above one.
     fn below(low: &TypeParam, high: &Rc<TypeParam>) -> bool {
         chain(low)
             .iter()
             .any(|b| matches!(b, Type::Param(q) if q == high))
+            || high
+                .lower
+                .iter()
+                .any(|(l, _)| matches!(l, Type::Param(q) if q.id == low.id || below(low, q)))
+            || low
+                .upper
+                .iter()
+                .any(|(u, _)| matches!(u, Type::Param(q) if q == high || below(q, high)))
     }
 
     // **Otherwise a family application is widened to its bound**, at either polarity, as a
@@ -413,6 +423,83 @@ fn relate_params_by_bounds(
         joined = changed.then_some(at);
     }
     let ct = joined.as_ref().unwrap_or(ct);
+
+    // **A parameter stated above every contribution is their join**, at a positive position:
+    // the least parameter of the run whose `requires` clause states each contribution below it,
+    // `A <: 𝑃, Int <: 𝑃`, makes the join of `A` and `Int@1` `𝑃`. A parameter stated below every
+    // demand at a negative position is their meet, the greatest such
+    // (`src/ccl/design/type-parameters.md`, "Subtyping with a type parameter").
+    if ct.shapes() >= 2
+        && let Some(p) = stated_beside(solver, ct, polarity)
+    {
+        return Some(CompactType {
+            vars: ct.vars.clone(),
+            origins: ct.origins.clone(),
+            kinds: ct.kinds.clone(),
+            atoms: std::iter::once(AtomKey::Param(p)).collect(),
+            ..CompactType::default()
+        });
+    }
+    /// At a positive position, the least of the run's parameters that states each of `ct`'s
+    /// contributions below it: each parameter contribution is a lower bound or below one, and the
+    /// rest is below one lower bound. At a negative position, dually, the greatest that states
+    /// each demand above it. `None` where no parameter does, or no one of them is least.
+    fn stated_beside(
+        solver: &mut Solver,
+        ct: &CompactType,
+        polarity: bool,
+    ) -> Option<Rc<TypeParam>> {
+        fn stated(p: &TypeParam, polarity: bool) -> &[(Type, Option<chl_parser::ast::Span>)] {
+            if polarity { &p.lower } else { &p.upper }
+        }
+        let stated_params = solver.stated_params.clone();
+        let mut covering: Vec<Rc<TypeParam>> = Vec::new();
+        for p in stated_params {
+            if stated(&p, polarity).is_empty() || covering.contains(&p) {
+                continue;
+            }
+            let mut rest = ct.clone();
+            rest.vars.clear();
+            let params_covered = params(ct).into_iter().all(|q| {
+                rest.atoms.remove(&AtomKey::Param(Rc::clone(&q)));
+                stated(&p, polarity).iter().any(|(t, _)| {
+                    matches!(t, Type::Param(r) if *r == q
+                        || if polarity { below(&q, r) } else { below(r, &q) })
+                })
+            });
+            if !params_covered {
+                continue;
+            }
+            // Up to refinements: a join keeps only the refinements every contribution carries,
+            // so the literal `0` beside a parameter reads as `Int` here. Each value reaching the
+            // position was related to the parameter's lower bounds when its edge was drawn.
+            let rest_covered = rest.shapes() == 0 || {
+                rest.refinements = None;
+                rest.denotes_a_type()
+                    && stated(&p, polarity).iter().any(|(t, _)| {
+                        let bare = crate::ccl::ccl_utils::strip_refinements_in(solver, t);
+                        let t = super::compact::compact_type(solver, &bare);
+                        t.rec_vars.is_empty()
+                            && t.term.denotes_a_type()
+                            && if polarity {
+                                rest.is_below(solver, &t.term)
+                            } else {
+                                t.term.is_below(solver, &rest)
+                            }
+                    })
+            };
+            if rest_covered {
+                covering.push(p);
+            }
+        }
+        // The join is the least covering parameter, the meet the greatest.
+        covering.iter().find_map(|p| {
+            covering
+                .iter()
+                .all(|q| q == p || if polarity { below(p, q) } else { below(q, p) })
+                .then(|| Rc::clone(p))
+        })
+    }
 
     if params(ct).is_empty() || ct.shapes() < 2 {
         return joined;
@@ -478,6 +565,22 @@ fn relate_params_by_bounds(
 /// the position gets a fresh unresolved inference variable. Retained variables still reach
 /// their original bound graphs; materialization does not detach a polymorphic scheme.
 pub fn coalesce_compact(solver: &mut Solver, graph: &CompactGraph) -> Result<Type, CoalesceError> {
+    let ty = coalesce_compact_term(solver, graph)?;
+    Ok(graph.lets.over(ty))
+}
+
+#[derive(Clone, Copy, Default)]
+struct MaterializeScope<'a> {
+    witnesses: &'a [crate::ccl::ty::Witness],
+    witness_aliases: &'a [(crate::ccl::ty::WitnessId, crate::ccl::ty::WitnessId)],
+}
+
+/// Materialize the term under the graph's free type definitions. Each type taken
+/// out of the term must carry the definitions it reads.
+pub(super) fn coalesce_compact_term(
+    solver: &mut Solver,
+    graph: &CompactGraph,
+) -> Result<Type, CoalesceError> {
     if !graph.rec_vars.is_empty() {
         return Err(CoalesceError::RecursiveType {
             details: format!("{} recursive variable(s) in graph", graph.rec_vars.len()),
@@ -491,9 +594,7 @@ pub fn coalesce_compact(solver: &mut Solver, graph: &CompactGraph) -> Result<Typ
             site: violation.site,
         });
     }
-    // The predicates read each definition the walk held by name; the type holds them.
-    let ty = coalesce_compact_go(solver, &graph.term, true, &[])?;
-    Ok(graph.lets.over(ty))
+    coalesce_position(solver, &graph.term, true)
 }
 
 /// [`coalesce_compact`] of one position at `polarity`, outside any binder.
@@ -506,7 +607,7 @@ pub fn coalesce_position(
     ct: &CompactType,
     polarity: bool,
 ) -> Result<Type, CoalesceError> {
-    coalesce_compact_go(solver, ct, polarity, &[])
+    coalesce_compact_go(solver, ct, polarity, MaterializeScope::default())
 }
 
 /// A binder as the output spells it: the name its position answers to, over what the
@@ -521,7 +622,7 @@ fn settle(
     solver: &mut Solver,
     w: &super::compact::CompactWitness,
     polarity: bool,
-    scope: &[crate::ccl::ty::Witness],
+    scope: MaterializeScope<'_>,
 ) -> Result<crate::ccl::ty::Witness, CoalesceError> {
     Ok(crate::ccl::ty::Witness::bound_to(
         w.id.bound(),
@@ -538,7 +639,7 @@ fn coalesce_type_kind(
     solver: &mut Solver,
     type_kind: &super::compact::CompactTypeKind,
     polarity: bool,
-    scope: &[crate::ccl::ty::Witness],
+    scope: MaterializeScope<'_>,
 ) -> Result<crate::ccl::ty::TypeKind, CoalesceError> {
     use super::compact::CompactTypeKind;
     match type_kind {
@@ -596,7 +697,7 @@ fn coalesce_compact_go(
     solver: &mut Solver,
     ct: &CompactType,
     polarity: bool,
-    scope: &[crate::ccl::ty::Witness],
+    scope: MaterializeScope<'_>,
 ) -> Result<Type, CoalesceError> {
     let ty = coalesce_compact_shape(solver, ct, polarity, scope)?;
     Ok(ct.lets.wrap(ty))
@@ -607,7 +708,7 @@ fn coalesce_compact_shape(
     solver: &mut Solver,
     ct: &CompactType,
     polarity: bool,
-    scope: &[crate::ccl::ty::Witness],
+    scope: MaterializeScope<'_>,
 ) -> Result<Type, CoalesceError> {
     let related = relate_params_by_bounds(solver, ct, polarity);
     let ct = related.as_ref().unwrap_or(ct);
@@ -634,26 +735,31 @@ fn coalesce_compact_shape(
     }
     absorb_uint_ranges(&mut atoms, polarity);
     if !seen.is_empty() {
-        // **A reference is resolved against the scope, not against its neighbours.** The
-        // binders enclosing this position are settled before its parts materialize, so a
-        // reference naming one of them denotes it, and a reference naming anything else is
-        // a spelling from the route it arrived by — the same index, written in a scope that
-        // is not this one. Comparing the atoms to each other instead reports the *pair*,
-        // which says a position holds two indices where in fact it holds one and a stale
-        // name for it.
-        let mut bound = seen.iter().filter(|x| scope.iter().any(|b| b.id() == *x));
+        // Resolve each name against the binders and aliases in scope. Several names of
+        // one position materialize as its canonical name.
+        let mut bound = seen.iter().filter_map(|x| {
+            if scope.witnesses.iter().any(|b| b.id() == x) {
+                Some(*x)
+            } else {
+                scope
+                    .witness_aliases
+                    .iter()
+                    .rev()
+                    .find_map(|(from, to)| (from == x).then_some(*to))
+            }
+        });
         let resolved = match bound.next() {
             // Two binders **both in scope** is the real thing this rejects: one position
             // required to be two domains at once, which no rename reconciles.
             Some(first) => {
-                if let Some(other) = bound.find(|o| o != &first) {
+                if let Some(other) = bound.find(|o| *o != first) {
                     return Err(CoalesceError::WitnessScope {
                         details: format!(
                             "{first:?} and {other:?} are both in scope at one position"
                         ),
                     });
                 }
-                *first
+                first
             }
             // **Nothing here is bound yet**, so this walk cannot say which index the
             // position denotes — coalesce runs bottom-up, and what binds a node's type is
@@ -722,16 +828,26 @@ fn coalesce_compact_shape(
     }
     if let Some(cf) = &ct.fun {
         use crate::ccl::ty::KindPin;
-        // **The binders settle before the parts materialize**, so the domain and codomain
-        // come back naming them and there is nothing to rewrite afterwards.
-        let binders = cf
-            .binders
-            .iter()
-            .map(|w| settle(solver, w, !polarity, scope))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut inner_scope = scope.to_vec();
-        inner_scope.extend(binders.iter().cloned());
-        let scope: &[crate::ccl::ty::Witness] = &inner_scope;
+        // A witness scopes over later witness ranges and both parts of the function.
+        // Record the names from merged slots as each position takes its place in scope.
+        let mut inner_scope = scope.witnesses.to_vec();
+        let outer_count = inner_scope.len();
+        let mut aliases = scope.witness_aliases.to_vec();
+        for w in &cf.binders {
+            let preceding = MaterializeScope {
+                witnesses: &inner_scope,
+                witness_aliases: &aliases,
+            };
+            inner_scope.push(settle(solver, w, !polarity, preceding)?);
+            if let Some(names) = &w.aliases {
+                aliases.extend(names.iter().map(|&name| (name, w.id)));
+            }
+        }
+        let binders = &inner_scope[outer_count..];
+        let scope = MaterializeScope {
+            witnesses: &inner_scope,
+            witness_aliases: &aliases,
+        };
         // Materialize the codomain (covariant), with the type `let`s standing in it.
         let c = coalesce_compact_go(solver, &cf.codomain, polarity, scope)?;
         // The domain, materialized contravariantly. At a `Data` position the atoms are
@@ -746,12 +862,9 @@ fn coalesce_compact_shape(
         } else {
             vec![coalesce_compact_go(solver, &cf.domain, !polarity, scope)?]
         };
-        // Strip the Pi binder unless the codomain actually depends on it
-        // (design §3.2 / O10): keeps ordinary functions `name: None` while a
-        // genuinely dependent codomain keeps its binder. Closed or name-spelled
-        // both count (`subst::codomain_depends_on`) — the kept name slot is what
-        // lets descent and application open the function later, so dropping it
-        // on a codomain that references it strands the reference.
+        // A call compares its argument against this binder. Even a constant codomain
+        // needs the written name when the argument varies with the key. A resolved
+        // type only needs the binder when the codomain reads it.
         debug_assert!(
             !cf.binder.is_none() || !crate::ccl::subst::references_enclosing_function(&c),
             "an index is only ever assigned pointing at a *named* function, so an \
@@ -865,6 +978,7 @@ fn coalesce_compact_shape(
                 });
             }
             KindPin::Data | KindPin::Plain | KindPin::Sum(_) => {
+                use crate::ccl::FunKind;
                 // **A data function's domain is one domain.** A consumed sum *names* its
                 // witness rather than putting a sum where a domain belongs, and a join
                 // forms no sum at all — that is `box`'s job. Several candidates here are
@@ -884,18 +998,18 @@ fn coalesce_compact_shape(
                 // **A binder's name is the binder's**, minted on the kind variable
                 // ([`crate::ccl::ty::FunKindVar::binder_ids`]) and never read back off the
                 // domain: the domain *refers* to the binder, so taking a name from it inverts
-                // which of the two is the fact. Every occurrence reaching this position is
-                // renamed onto the binder by the correspondence the relating edge draws
-                // (`fun_kind_correspondence`), which is what has to be complete.
+                // which of the two is the fact. Edge correspondences and merged-slot aliases
+                // determine which witness each occurrence denotes.
                 // **The binders close the function.** They settled above, so the parts
                 // already name them; a plain collection has none and comes back as it is.
+                let fun_kind = if !binders.is_empty() {
+                    FunKind::Data(Some(std::rc::Rc::new(binders.to_vec())))
+                } else {
+                    FunKind::Data(None)
+                };
                 shapes.push(Type::Fun {
                     binder: kept_name,
-                    fun_kind: if binders.is_empty() {
-                        crate::ccl::ty::FunKind::Data(None)
-                    } else {
-                        crate::ccl::ty::FunKind::Data(Some(std::rc::Rc::new(binders.clone())))
-                    },
+                    fun_kind,
                     domain: Box::new(domains[0].clone()),
                     codomain: Box::new(c),
                     capabilities: crate::ccl::capabilities::Capabilities::none(),
@@ -1024,7 +1138,7 @@ fn coalesce_compact_shape(
     // reaches carries.
     if !matches!(out.former(), Type::Infer(_)) {
         for k in &ct.kinds {
-            record_membership(solver, &out, k, scope, FailedPosition::of(ct));
+            record_membership(solver, &out, k, scope.witnesses, FailedPosition::of(ct));
         }
     }
     Ok(out)
@@ -1047,7 +1161,7 @@ fn materialize_variant(
     solver: &mut Solver,
     variant: &CompactVariant,
     polarity: bool,
-    scope: &[crate::ccl::ty::Witness],
+    scope: MaterializeScope<'_>,
 ) -> Result<Type, CoalesceError> {
     let mut out = Vec::with_capacity(variant.tags.len());
     for (k, v) in &variant.tags {
@@ -1062,7 +1176,7 @@ fn materialize_record(
     width: Option<&super::compact::TupleWidth>,
     polarity: bool,
     position: &FailedPosition,
-    scope: &[crate::ccl::ty::Witness],
+    scope: MaterializeScope<'_>,
 ) -> Result<Type, CoalesceError> {
     // No zero-field product exists, and `Unit` is not one: it is a base type, and
     // a product reaches it only through an operation that says so
@@ -1788,7 +1902,10 @@ mod tests {
         );
         let at = record(&[field("at", prim(BaseType::Int))]);
         let ct = position(solver, true, &[Type::Param(t), at.clone()]);
-        assert_eq!(coalesce_compact_go(solver, &ct, true, &[]).unwrap(), at);
+        assert_eq!(
+            coalesce_compact_go(solver, &ct, true, MaterializeScope::default()).unwrap(),
+            at
+        );
     }
 
     /// Under `U <: T`, the join of the two is `T` and the meet `U`.
@@ -1801,7 +1918,7 @@ mod tests {
         assert_eq!(
             {
                 let at = position(solver, true, &parts);
-                coalesce_compact_go(solver, &at, true, &[])
+                coalesce_compact_go(solver, &at, true, MaterializeScope::default())
             }
             .unwrap(),
             Type::Param(t)
@@ -1809,7 +1926,7 @@ mod tests {
         assert_eq!(
             {
                 let at = position(solver, false, &parts);
-                coalesce_compact_go(solver, &at, false, &[])
+                coalesce_compact_go(solver, &at, false, MaterializeScope::default())
             }
             .unwrap(),
             Type::Param(u)
@@ -1832,7 +1949,7 @@ mod tests {
         let at = record(&[field("at", prim(BaseType::Int))]);
         let ct = position(solver, false, &[Type::Param(Rc::clone(&t)), at]);
         assert_eq!(
-            coalesce_compact_go(solver, &ct, false, &[]).unwrap(),
+            coalesce_compact_go(solver, &ct, false, MaterializeScope::default()).unwrap(),
             Type::Param(t)
         );
     }
@@ -1847,7 +1964,7 @@ mod tests {
         let mut settle = |polarity: bool, atoms: &[Type]| {
             {
                 let at = position(solver, polarity, atoms);
-                coalesce_compact_go(solver, &at, polarity, &[])
+                coalesce_compact_go(solver, &at, polarity, MaterializeScope::default())
             }
             .unwrap()
         };
@@ -1869,7 +1986,7 @@ mod tests {
         let t = crate::ccl::ty::TypeParam::opened("T", 1, None, None);
         let ct = position(solver, true, &[Type::Param(t), prim(BaseType::Int)]);
         assert!(matches!(
-            coalesce_compact_go(solver, &ct, true, &[]),
+            coalesce_compact_go(solver, &ct, true, MaterializeScope::default()),
             Err(CoalesceError::IncompatibleBounds { .. })
         ));
     }

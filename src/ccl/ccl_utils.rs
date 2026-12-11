@@ -561,7 +561,7 @@ pub(crate) fn strip_iterate_markers(e: &Expr, ids: Ids) -> Expr {
 ///
 /// The guard on [`discharge_transparent_lets`], so a predicate already in that
 /// form keeps its `Rc` rather than being rebuilt into an equal copy.
-fn binds_a_transparent_let(e: &Expr) -> bool {
+pub(crate) fn binds_a_transparent_let(e: &Expr) -> bool {
     matches!(
         &e.node,
         TypedExprNode::Let { binding, .. } if binding.transparency == BindingTransparency::Transparent
@@ -2040,20 +2040,25 @@ fn read_back_application(vars: &mut dyn Vars, input: &Expr, f: &Expr, ty: &Type)
 /// [`discharge_transparent_lets`] on a bare term, bottom-up so a chain of
 /// bindings collapses in one pass.
 fn discharge_transparent_lets_in_term(vars: &mut dyn Vars, e: &Expr) -> Expr {
-    let mut out = e.duplicate();
-    out.map_children(|c| discharge_transparent_lets_in_term(vars, &c));
-    if let TypedExprNode::Let {
-        binding,
-        bound_expr,
-        body,
-    } = &out.node
-        && binding.transparency == BindingTransparency::Transparent
-    {
-        let mut body = body.as_ref().duplicate();
-        Subst::discharge_in_place_in(vars, &mut body, &binding.name, bound_expr);
-        return body;
+    fn discharge(vars: &mut dyn Vars, mut term: Expr) -> Expr {
+        term.map_children(|child| discharge(vars, child));
+        match term {
+            Expr {
+                node:
+                    TypedExprNode::Let {
+                        binding,
+                        bound_expr,
+                        mut body,
+                    },
+                ..
+            } if binding.transparency == BindingTransparency::Transparent => {
+                Subst::discharge_in_place_in(vars, &mut body, &binding.name, &bound_expr);
+                *body
+            }
+            other => other,
+        }
     }
-    out
+    discharge(vars, e.duplicate())
 }
 
 /// The type of `let binding = bound_expr in body`, from `body_ty`: the body's type lifted out
@@ -3315,7 +3320,7 @@ pub(crate) fn strip_refinements_in(vars: &mut dyn Vars, ty: &Type) -> Type {
         | Type::Undetermined(_)
         | Type::ChanDom(..)
         | Type::WitnessRef(_)
-        | Type::WitnessProjection(_)
+        | Type::CollectionProjection(_)
         | Type::Param(_)
         | Type::FamilyApp(_)
         | Type::Txn(_) => ty.clone(),
@@ -3981,6 +3986,19 @@ impl<C: PartialEq + Clone> PredMemo<C> {
         context: &C,
         f: impl FnOnce(&mut Expr) -> bool,
     ) -> bool {
+        self.rebuild_if(refinement, context, |_| true, f)
+    }
+
+    /// Like [`Self::rebuild`], with a test on the original term before allocating a copy.
+    /// The test reads the original term without transforming it. A negative test is memoized
+    /// in the same context.
+    pub(crate) fn rebuild_if(
+        &self,
+        refinement: &mut (impl TermHolder + ?Sized),
+        context: &C,
+        needs_rebuild: impl FnOnce(&Expr) -> bool,
+        f: impl FnOnce(&mut Expr) -> bool,
+    ) -> bool {
         let (keepalive, before) = {
             let mut store = self.0.borrow_mut();
             let hit = store
@@ -4000,6 +4018,19 @@ impl<C: PartialEq + Clone> PredMemo<C> {
                 }
             }
         };
+        if !needs_rebuild(&keepalive) {
+            self.0
+                .borrow_mut()
+                .entries
+                .entry(Rc::as_ptr(&keepalive))
+                .or_default()
+                .push(Entry {
+                    rebuilt: Rc::clone(&keepalive),
+                    keepalive,
+                    context: context.clone(),
+                });
+            return false;
+        }
         // Replacing mode copies the predicate at its own ids and carries the full-traversal
         // obligation; deriving mode records the copy against the origin.
         let (pred, reported) = if self.is_replacing() {
@@ -4363,6 +4394,23 @@ mod tests {
     use crate::ccl::{AggregateKind, CompareKind};
 
     #[test]
+    fn a_negative_rebuild_test_is_memoized_without_a_copy() {
+        let original = Refinement::born(crate::ccl::ty::HeldTerm::new(Expr::var("predicate")));
+        let mut first = original.clone();
+        let mut second = original.clone();
+        let memo = PredMemo::new();
+        assert!(!memo.rebuild_if(&mut first, &(), |_| false, |_| panic!("must not copy")));
+        assert!(!memo.rebuild_if(
+            &mut second,
+            &(),
+            |_| panic!("memo hit"),
+            |_| panic!("must not copy")
+        ));
+        assert!(Rc::ptr_eq(&first.predicate, &original.predicate));
+        assert!(Rc::ptr_eq(&second.predicate, &original.predicate));
+    }
+
+    #[test]
     fn a_refinement_reads_past_its_type_let_only_through_its_definition() {
         use crate::ccl::ty::{HeldTerm, TypeLet};
 
@@ -4592,6 +4640,32 @@ mod tests {
             discharge_transparent_lets_in(solver, &named).predicate,
             collapsed.predicate
         );
+    }
+
+    #[test]
+    fn a_nested_let_discharge_copies_unchanged_nodes_once() {
+        use crate::ccl::provenance::{DerivationSession, DerivationStep};
+
+        let solver = &mut Solver::new();
+        let literal = Expr::lit(Lit::Int(1));
+        let origin = literal.node_id();
+        let term = (0..8).fold(literal, |body, _| {
+            Expr::let_bind(
+                Name::fresh("unused"),
+                Occurrence::mint(),
+                Expr::lit(Lit::Int(0)),
+                body,
+            )
+        });
+
+        let derivation = DerivationSession::install();
+        let discharged = predicate_term(solver, &term);
+        let log = derivation.into_log();
+        assert!(matches!(discharged.node, TypedExprNode::Lit(Lit::Int(1))));
+        assert!(log.iter().any(|step| {
+            matches!(step, DerivationStep::Copy { origin: from, produced }
+                if *from == origin && produced.contains(&discharged.node_id()))
+        }));
     }
 
     /// An opaque binding stays: it withholds its definiens because the definiens

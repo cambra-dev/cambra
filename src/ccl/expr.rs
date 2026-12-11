@@ -414,21 +414,28 @@ impl TypedBinding {
 /// variables. It is the solver's record of the call rather than part of the term, so it is
 /// excluded from value equality, as a node's id is.
 #[derive(Clone, Default)]
-pub struct CallObligation(
-    pub Option<std::rc::Rc<crate::ccl::infer::solver::traits::TraitObligation>>,
-);
+pub enum CallObligation {
+    #[default]
+    Unplaced,
+    Placed(std::rc::Rc<crate::ccl::infer::solver::traits::TraitObligation>),
+    /// The index of a trait premise in the enclosing polymorphic type.
+    Premise(usize),
+}
 
 impl CallObligation {
     /// The obligation `obligation` placed for a call.
     pub fn placed(
         obligation: std::rc::Rc<crate::ccl::infer::solver::traits::TraitObligation>,
     ) -> Self {
-        CallObligation(Some(obligation))
+        Self::Placed(obligation)
     }
 
-    /// The obligation, if emission placed one.
+    /// The obligation once inference places it.
     pub fn get(&self) -> Option<&std::rc::Rc<crate::ccl::infer::solver::traits::TraitObligation>> {
-        self.0.as_ref()
+        match self {
+            Self::Placed(obligation) => Some(obligation),
+            Self::Unplaced | Self::Premise(_) => None,
+        }
     }
 }
 
@@ -465,7 +472,7 @@ impl PartialEq for CallObligation {
 
 impl std::fmt::Debug for CallObligation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.0 {
+        match self.get() {
             Some(obligation) => write!(f, "{}#{}", obligation.trait_, obligation.uid.0),
             None => f.write_str("_"),
         }
@@ -1292,6 +1299,8 @@ pub enum TypedExprNode {
     /// - Inference inserts it in its own copy of the tree when restarting after a statement
     ///   failed (`infer::run_with_params`). The statement's rule types the placeholder as a
     ///   failed expression, retaining the statement's declared constraints.
+    /// - Stamping replaces a rejected use of a generalized binding with a placeholder at the
+    ///   use's node ID. The diagnostics retain that use's location.
     ///
     /// A successful lowering or inference result holds no placeholder. A compile with
     /// errors stops before the passes after inference, which treat it as unreachable.
@@ -1481,6 +1490,9 @@ pub struct TypedExpr {
     /// avoid the intermediate allocation, while field-wise rebuilds carry the existing ID.
     /// See `src/ccl/design/provenance.md`, "Duplication".
     pub(super) node_id: NodeId,
+    /// The lowering mark when this node is saved for inference in another scope.
+    /// Its copies keep the written operation even where their fresh IDs have no lowerer entry.
+    pub(crate) input_mark: Option<crate::ccl::lower::Mark>,
     /// Which place in the program this is, for a feed and a call of a function
     /// ([`crate::ccl::site`]). Unlike the node's id, a copy keeps it: a copy of a feed is the
     /// same feed. Excluded from value equality.
@@ -1506,6 +1518,7 @@ impl Duplicate for TypedExpr {
                 user_annotation: self.user_annotation.clone(),
                 capabilities: self.capabilities.clone(),
                 own_capabilities: self.own_capabilities.clone(),
+                input_mark: self.input_mark,
                 node_id,
                 site: self.site.clone(),
             }
@@ -1890,6 +1903,7 @@ impl TypedExpr {
             user_annotation: None,
             capabilities: crate::ccl::capabilities::Capabilities::none(),
             own_capabilities: crate::ccl::capabilities::Capabilities::none(),
+            input_mark: None,
             node_id,
             site: None,
         };
@@ -2002,6 +2016,7 @@ impl TypedExpr {
             user_annotation: None,
             capabilities: crate::ccl::capabilities::Capabilities::none(),
             own_capabilities: crate::ccl::capabilities::Capabilities::none(),
+            input_mark: None,
             node_id,
             site: None,
         };
@@ -2038,6 +2053,7 @@ impl TypedExpr {
             user_annotation: self.user_annotation.clone(),
             capabilities: self.capabilities.clone(),
             own_capabilities: self.own_capabilities.clone(),
+            input_mark: self.input_mark,
             node_id,
             site: self.site.clone(),
         }
@@ -3764,6 +3780,7 @@ impl Default for TypedExpr {
             user_annotation: None,
             capabilities: crate::ccl::capabilities::Capabilities::none(),
             own_capabilities: crate::ccl::capabilities::Capabilities::none(),
+            input_mark: None,
             node_id: NodeId::PLACEHOLDER,
             site: None,
         }

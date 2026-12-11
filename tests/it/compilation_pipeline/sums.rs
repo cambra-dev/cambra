@@ -864,6 +864,86 @@ fn a_comprehension_over_a_box_is_keyed_like_it(#[case] code: &str, #[case] expec
     check_scalar(code, expected);
 }
 
+#[test]
+fn an_inferred_collection_result_keeps_each_selected_domain() {
+    check_scalar(
+        indoc! {r"
+            def copy(xs):
+                [x for x in xs]
+            sum(copy(box([1, 2]))) + sum(copy(box([3])))
+        "},
+        Value::Int(6),
+    );
+}
+
+#[test]
+fn an_inferred_collection_result_reads_a_records_collection() {
+    check_scalar(
+        indoc! {r"
+            def copy_items(pair):
+                [x for x in pair.items]
+            sum(copy_items((items=box([1, 2])))) + sum(copy_items((items=box([3]))))
+        "},
+        Value::Int(6),
+    );
+}
+
+#[test]
+fn an_inferred_collection_result_can_read_the_second_argument() {
+    check_scalar(
+        indoc! {r"
+            def copy_second(first, second):
+                [x for x in second]
+            a = box([1, 2])
+            b = box([3])
+            sum(copy_second(b, a)) + sum(copy_second(a, b))
+        "},
+        Value::Int(6),
+    );
+}
+
+#[test]
+fn a_filter_keeps_the_surviving_positions_of_each_box() {
+    check_sink(
+        indoc! {r"
+            a = box([9])
+            b = box([0, 9])
+            out = test_sink()
+            out << ([x for x in a if x > 1], [x for x in b if x > 1])
+        "},
+        "[(): (_0: [9], _1: [1: 9])]",
+    );
+}
+
+#[test]
+fn an_inferred_filter_keeps_each_calls_keys_and_checks_its_predicate() {
+    check_sink(
+        indoc! {r"
+            keep = \x -> x > 1
+            select = \xs -> [x for x in xs if keep(x)]
+            a = box([9])
+            b = box([0, 9])
+            out = test_sink()
+            out << (select(a), select(b))
+        "},
+        "[(): (_0: [9], _1: [1: 9])]",
+    );
+}
+
+#[test]
+fn an_inferred_filter_checks_the_element_type_at_each_call() {
+    check_compile_error(
+        indoc! {r#"
+            keep = \x -> x > 1
+            select = \xs -> [x for x in xs if keep(x)]
+            good = select([2])
+            bad = select(["two"])
+            (good, bad)
+        "#},
+        "operand 1 is String, but the only type accepted there is Int",
+    );
+}
+
 /// A re-keying constructor over a **comprehension over a box**, which reads the box's witness.
 /// `groupby`, `map` and `set` place their collection in their type as well as in their value,
 /// and every copy reads the one binding lowering gives the comprehension
@@ -931,6 +1011,22 @@ fn a_set_takes_a_comprehension_over_a_box() {
     b1 = box([1, 2])
     b2 = box([1, 2, 3])
     sum([y for y in b1] if c else [z for z in b2])
+"}, "Wrap each arm in `box`")]
+#[case::inferred_call_results_over_two_boxes(indoc! {r"
+    def copy(xs):
+        [x for x in xs]
+    c: Bool = False
+    b1 = box([1, 2])
+    b2 = box([1, 2, 3])
+    sum(copy(b1) if c else copy(b2))
+"}, "Wrap each arm in `box`")]
+#[case::inferred_call_results_over_two_record_fields(indoc! {r"
+    def copy_items(pair):
+        [x for x in pair.items]
+    c: Bool = False
+    a = (items=box([1, 2]))
+    b = (items=box([1, 2, 3]))
+    sum(copy_items(a) if c else copy_items(b))
 "}, "Wrap each arm in `box`")]
 #[case::a_filtered_box_as_a_list(indoc! {r"
     xs = box([1, 2, 3])

@@ -412,6 +412,19 @@ fn comprehensions(#[case] code: &str, #[case] expected: i64) {
     check_scalar(&format!("{f}{code}"), Value::Int(expected));
 }
 
+#[test]
+fn a_pure_callback_does_not_order_a_comprehension() {
+    check_scalar(
+        indoc! {r#"
+            def total(f: (Int => Int), xs: _ |=> Int) => Int:
+                sum([f(x) for x in xs])
+            m = map([(a=1): 1, (a=2): 2, (a=3): 3])
+            total(\x -> x, m)
+        "#},
+        Value::Int(6),
+    );
+}
+
 /// A guard that raises is evaluated only where the guards before it failed.
 #[rstest]
 #[case::the_first_guard(indoc! {"
@@ -488,6 +501,93 @@ fn raising_guards(#[case] code: &str, #[case] expected: i64) {
             x > 1
     "};
     check_scalar(&format!("{p}{code}"), Value::Int(expected));
+}
+
+/// A callback's return and its handler still need a common type when the
+/// enclosing definition never reads the result.
+#[test]
+fn a_discarded_callback_result_must_join_its_handler() {
+    check_compile_error(
+        indoc! {r#"
+            def recover(f, x):
+                try:
+                    f(x)
+                except Int as e:
+                    e + 100
+
+            def throws(x: Int) => String:
+                if x > 0:
+                    raise x
+                "hello"
+
+            def test(ignored):
+                value = recover(throws, 2)
+                ignored
+
+            1
+        "#},
+        "Conflicting Types: Int | String",
+    );
+}
+
+/// Each callback use contributes the exceptions that escape its enclosing handlers.
+#[rstest]
+#[case::through_another_definition(indoc! {"
+    def recover(f, x):
+        try:
+            f(x)
+        except Int as e:
+            e + 100
+    def relay(g, x):
+        recover(g, x)
+    relay(throws, 2) + relay(\\x -> x, 3)
+"}, 105)]
+#[case::nested_handlers(indoc! {r#"
+    def recover(f, x):
+        try:
+            try:
+                f(x)
+            except Int as e:
+                raise "again"
+        except String:
+            9
+    recover(throws, 2)
+"#}, 9)]
+#[case::a_second_call_outside_the_try(indoc! {"
+    def choose(f, x, handled):
+        if handled:
+            try:
+                f(x)
+            except Int as e:
+                e + 100
+        else:
+            f(x)
+    y = try:
+            choose(throws, 2, False)
+        except Int as e:
+            e
+    y
+"}, 2)]
+#[case::a_new_exception_of_the_caught_type(indoc! {"
+    def again(f, x):
+        try:
+            f(x)
+        except Int as e:
+            raise e + 100
+    y = try:
+            again(throws, 2)
+        except Int as e:
+            e
+    y
+"}, 102)]
+fn inferred_callback_handlers(#[case] body: &str, #[case] value: i64) {
+    let throws = indoc! {"
+        def throws(x: Int) => Int:
+            if x > 0:
+                raise x
+            x
+    "};
+    check_scalar(&format!("{throws}{body}"), Value::Int(value));
 }
 
 /// `Raise(T)` in a `causes` clause: under `only`, a body raising a subtype of `T` fits.
@@ -570,6 +670,21 @@ fn raise_clauses(#[case] code: &str, #[case] expected: i64) {
     "},
     "this loop runs in its source's position order, since an exception of type `Int` may escape \
      its body, but this source has positions of type `{a: Int}`, which have no order"
+)]
+#[case::a_raising_callback_orders_a_comprehension(
+    indoc! {"
+        def total(f: (Int => Int causes _), xs: _ |=> Int) => Int:
+            sum([f(x) for x in xs])
+        m = map([(a=1): 1, (a=2): 2, (a=3): 3])
+        def toss(x: Int) => Int:
+            raise x
+        try:
+            total(toss, m)
+        except Int as n:
+            n
+    "},
+    "this call runs a loop in its source's position order, since the loop's body causes \
+     `Raise(Int)`, but the source this call gives it has positions of type `{a: Int}`, which have no order"
 )]
 #[case::a_raise_beyond_an_only_clause(
     indoc! {"
@@ -716,6 +831,42 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
             e + 1
     y
 "}, Value::Int(4))]
+// A raised type a clause writes over a type parameter is the type each use passes it.
+#[case::a_written_raise_of_a_type_parameter(indoc! {"
+    def f(T, x: T) => Int causes Raise(T):
+        raise x
+    y = try:
+            f(3)
+        except Int as e:
+            e + 1
+    y
+"}, Value::Int(4))]
+// So is one a parameter's function type writes: the function passed raises the type a use
+// gives `T`.
+#[case::a_written_raise_of_a_parameters_function(indoc! {"
+    def apply(T, f: (T => Int causes Raise(T)), x: T) => Int causes Raise(T):
+        f(x)
+    def boom(x: Int) => Int causes Raise(Int):
+        raise x
+    y = try:
+            apply(boom, 3)
+        except Int as e:
+            e + 1
+    y
+"}, Value::Int(4))]
+// The same, with the argument before the function: what the argument gives `T` arrives before
+// the function's raise, and `T` still widens to take it.
+#[case::a_written_raise_of_a_parameters_function_passed_last(indoc! {"
+    def apply(T, x: T, f: (T => Int causes Raise(T))) => Int causes Raise(T):
+        f(x)
+    def boom(x: Int) => Int causes Raise(Int):
+        raise x
+    y = try:
+            apply(3, boom)
+        except Int as e:
+            e + 1
+    y
+"}, Value::Int(4))]
 #[case::through_a_generic_caller(indoc! {"
     def g(x):
         raise x
@@ -853,6 +1004,26 @@ fn an_exception_holding_a_function_refused(#[case] code: &str) {
             1
     g(3)
 "}, "Int")]
+#[case::a_callback_declaring_an_exception_its_body_never_raises(indoc! {"
+    def recover(f, x):
+        try:
+            f(x)
+        except {Int where _ > 0}:
+            0
+    def identity(x: Int) => Int causes Raise(Int):
+        x
+    recover(identity, 2)
+"}, "{Int where _ > 0}")]
+#[case::the_caught_parameter_is_a_singleton_at_this_call(indoc! {"
+    def recover(A, f, x: A) => Int:
+        try:
+            f(x)
+        except A:
+            9
+    def identity(x: Int) => Int causes Raise(Int):
+        x
+    recover(identity, 3)
+"}, "{Int where _ == 3}")]
 fn a_clause_taking_part_of_a_type_refused(#[case] code: &str, #[case] clause: &str) {
     check_compile_error(
         code,
@@ -1414,6 +1585,36 @@ fn a_raising_filter_in_a_returned_comprehension() {
     );
 }
 
+/// Taking the function as an argument leaves its filter latent. Calling it in the
+/// same effect-free definition must report the exception at the call.
+#[test]
+fn a_returned_filters_effect_belongs_to_the_call() {
+    let defs = indoc! {"
+        def p(x):
+            if x == 3:
+                raise 100 + x
+            x > 1
+        ys = [0, 1, 2]
+        def keep(k: Int):
+            [x + k for x in ys if p(x + k)]
+        def discard(f, x: Int) => Int:
+            x
+    "};
+    let pure = indoc! {"
+        def pure(n: Int) => Int causes nothing:
+            discard(keep, n)
+        pure(7)
+    "};
+    check_scalar(&format!("{defs}{pure}"), Value::Int(7));
+
+    let calls = indoc! {"
+        def limited(n: Int) => Int causes nothing:
+            sum(keep(n))
+        limited(1)
+    "};
+    check_compile_error(&format!("{defs}{calls}"), "this has `Raise(");
+}
+
 /// An exception from a function passed as a value is raised where the function is applied. An
 /// unannotated parameter causes what each use passes, so a `try` around its call catches at the
 /// uses that raise and has no dead clause at the definition, whatever the uses pass.
@@ -1426,6 +1627,7 @@ fn a_raising_filter_in_a_returned_comprehension() {
 #[case::unannotated("def apply(g, x):", "apply(h, 7)", 107)]
 #[case::unannotated_passed_nothing_raising("def apply(g, x):", "apply(k, 7)", 7)]
 #[case::unannotated_and_unused("def apply(g, x):", "7", 7)]
+#[case::settled_pure("def apply(g, x):", "apply(pure, 7)", 7)]
 fn an_exception_through_a_function_parameter(
     #[case] head: &str,
     #[case] call: &str,
@@ -1444,6 +1646,8 @@ fn an_exception_through_a_function_parameter(
                 x
             def k(x):
                 x
+            def pure(x: Int) => Int:
+                x
             {call}
         "},
         Value::Int(expected),
@@ -1451,13 +1655,55 @@ fn an_exception_through_a_function_parameter(
 }
 
 #[test]
-fn each_nested_specialization_has_one_exception_per_use() {
-    use cambra::ccl::capabilities::Effect;
-    use cambra::ccl::context::{Phase, compile_to};
-    use cambra::ccl::names::SyntheticKind;
-    use cambra::ccl::{Expr, Name, Type, TypedExprNode};
+fn a_forwarded_callback_can_supply_an_exception_at_use() {
+    check_scalar(
+        indoc! {"
+            def once(f, x: Int) => Int:
+                f(x)
+            def handled(f, x: Int):
+                try:
+                    once(f, x)
+                except Int as e:
+                    100 + e
+            def fail(x: Int) => Int:
+                raise x
+            def pure(x: Int) => Int:
+                x
+            handled(fail, 1) + handled(pure, 2)
+        "},
+        Value::Int(103),
+    );
+    check_compile_error(
+        indoc! {"
+            def once(f, x: Int) => Int:
+                f(x)
+            def pure(x: Int) => Int:
+                x
+            try:
+                once(pure, 1)
+            except Int as e:
+                e
+        "},
+        "catches nothing its `try` block raises",
+    );
+    check_compile_error(
+        indoc! {"
+            def once(E <: Effect except Raise(*), f: (Int => Int causes E), x: Int) => Int causes E:
+                f(x)
+            def handled(f, x: Int):
+                try:
+                    once(f, x)
+                except Int as e:
+                    e
+            0
+        "},
+        "catches nothing its `try` block raises",
+    );
+}
 
-    let code = indoc! {"
+#[rstest]
+#[case::captured(
+    indoc! {"
         def fail(x):
             if x > 0:
                 raise x
@@ -1469,9 +1715,106 @@ fn each_nested_specialization_has_one_exception_per_use() {
             except Int as e:
                 e
         y
-    "};
+    "},
+    &["relay", "fail"], 1
+)]
+#[case::locally_defined(
+    indoc! {"
+        def fail(x):
+            if x > 0:
+                raise x
+            x
+        def relay(x):
+            def local(y):
+                fail(y)
+            local(x)
+        y = try:
+                relay(1) + relay(2)
+            except Int as e:
+                e
+        y
+    "},
+    &["relay", "local", "fail"], 1
+)]
+#[case::written(
+    indoc! {"
+        def fail(x) causes Raise(Int):
+            x
+        def relay(x):
+            fail(x)
+        y = try:
+                relay(1) + relay(2)
+            except Int as e:
+                e
+        y
+    "},
+    &["relay", "fail"], 3
+)]
+#[case::method(
+    indoc! {r#"
+        type Parcel(T) = T
+        def Parcel::fail(T, self: Parcel(T)) => Int:
+            raise 1
+        def relay(T, x: Parcel(T)) => Int:
+            x.fail()
+        y = try:
+                relay(Parcel::new(1)) + relay(Parcel::new("x"))
+            except Int as e:
+                e
+        y
+    "#},
+    &["relay", "Parcel::fail"], 1
+)]
+#[case::deferred_method(
+    indoc! {r#"
+        type Parcel(T) = T
+        def Parcel::fail(T, self: Parcel(T)) => Int:
+            raise 1
+        def constrain(T, x: Parcel(T)) => Int:
+            0
+        def relay(x) => Int:
+            y = x.fail()
+            y + constrain(x)
+        y = try:
+                relay(Parcel::new(1)) + relay(Parcel::new("x"))
+            except Int as e:
+                e
+        y
+    "#},
+    &["relay", "Parcel::fail"], 1
+)]
+#[case::lambda_method(
+    indoc! {r#"
+        type Parcel(T) = T
+        def Parcel::fail(T, self: Parcel(T)) => Int:
+            raise 1
+        def apply_to(T, f: (Parcel(T) => Int causes _), x: Parcel(T)) => Int:
+            f(x)
+        def relay(T, x: Parcel(T)) => Int:
+            apply_to(\p -> p.fail(), x)
+        y = try:
+                relay(Parcel::new(1)) + relay(Parcel::new("x"))
+            except Int as e:
+                e
+        y
+    "#},
+    &["relay", "Parcel::fail"], 1
+)]
+fn each_nested_specialization_has_one_exception_per_use(
+    #[case] code: &str,
+    #[case] names: &[&str],
+    #[case] expected: i64,
+) {
+    use cambra::ccl::capabilities::Effect;
+    use cambra::ccl::context::{Phase, compile_to};
+    use cambra::ccl::names::SyntheticKind;
+    use cambra::ccl::{Expr, Name, Type, TypedExprNode};
 
-    fn raises(e: &Expr, out: &mut Vec<(String, Vec<cambra::ccl::capabilities::Raised>)>) {
+    fn raises(
+        e: &Expr,
+        names: &[&str],
+        out: &mut Vec<(String, Vec<cambra::ccl::capabilities::Raised>)>,
+    ) {
         if let TypedExprNode::Let {
             binding,
             bound_expr,
@@ -1481,7 +1824,7 @@ fn each_nested_specialization_has_one_exception_per_use() {
                 kind: SyntheticKind::Mono(src),
                 ..
             } = &binding.name
-            && matches!(src.base(), "relay" | "fail")
+            && names.contains(&src.base())
             && let Type::Fun { capabilities, .. } = bound_expr.ty.former()
         {
             out.push((
@@ -1497,14 +1840,14 @@ fn each_nested_specialization_has_one_exception_per_use() {
                     .collect(),
             ));
         }
-        e.walk_children(|c| raises(c, out));
+        e.walk_children(|c| raises(c, names, out));
     }
 
     let loaded = cambra::ccl::load::LoadedProgram::test(code);
     let expr = compile_to(&loaded, Phase::Infer).expect("the program compiles");
     let mut instances = Vec::new();
-    raises(&expr, &mut instances);
-    assert_eq!(instances.len(), 4, "{instances:?}");
+    raises(&expr, names, &mut instances);
+    assert_eq!(instances.len(), names.len() * 2, "{instances:?}");
     assert!(instances.iter().all(|(_, r)| r.len() == 1), "{instances:?}");
     let keys = |name| -> std::collections::BTreeSet<_> {
         instances
@@ -1514,6 +1857,8 @@ fn each_nested_specialization_has_one_exception_per_use() {
             .collect()
     };
     assert_eq!(keys("relay").len(), 2);
-    assert_eq!(keys("relay"), keys("fail"), "{instances:?}");
-    check_scalar(code, Value::Int(1));
+    for name in names {
+        assert_eq!(keys("relay"), keys(name), "{instances:?}");
+    }
+    check_scalar(code, Value::Int(expected));
 }

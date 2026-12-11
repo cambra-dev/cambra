@@ -146,7 +146,7 @@ fn nominal_values_built_in_a_loop() {
             circle(radius: Int)
             rect(w: Int, h: Int)
 
-        type Box(T):
+        type Parcel(T):
             boxed(T)
 
         def square(n: Int) => Shape:
@@ -154,7 +154,7 @@ fn nominal_values_built_in_a_loop() {
 
         out = test_sink()
         for r in [1, 2]:
-            out << (square(r), Box::boxed(r), Box::boxed("x"))
+            out << (square(r), Parcel::boxed(r), Parcel::boxed("x"))
     "#});
 }
 

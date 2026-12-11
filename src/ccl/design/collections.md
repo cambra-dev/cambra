@@ -27,20 +27,21 @@ intervals, rendered as `1..3 ∪ 5..8`. An interval holding `u64::MAX` renders w
 endpoint, `start..=end`, because its exclusive endpoint does not fit in `u64`. Interval
 predicates (`src/interpreter/tiling/predicate.rs`) keep their bracket notation.
 
-## The six collection types
+## Collection type annotations
 
 The annotation forms lower through `lower_type_application` in `lower/stmts.rs`:
 
 | Annotation | CCL representation | Domain information |
 |---|---|---|
 | `Array(n, T)` | `UIntRange(n) ⤇ T` | A statically written length. `n` must be a non-negative integer literal representable as `usize`. |
+| `Box(C)` | `Σ (D : [K]). D ⤇ V` for `C = K ⤇ V` | Exactly the key domain of the plain collection type `C`. Alternatives separated by `|` enumerate several possible domains and share one element type. |
 | `List(T)` | `Σ (D : UIntRanges). D ⤇ T` | Some unsigned index range; the annotation does not name its length. |
 | `Set(K)` | `Σ (D : SubtypesOf(K)). D ⤇ unit` | A subset of key type `K`, with unit values. |
 | `Map(K, V)` | `Σ (D : SubtypesOf(K)). D ⤇ V` | A subset of key type `K` with values of type `V`. |
 | `FullMap(K, V)` | `K ⤇ V` | The domain is `K` itself, not a sum witness. |
 | `Collection(T)` | `Σ (D : Type). D ⤇ T` | An abstract domain without a narrower kind restriction. |
 
-`Array` and `FullMap` have explicit domains. The other four are sums. Introducing a sum
+`Array` and `FullMap` have explicit domains. The other forms are sums. Introducing a sum
 requires a term such as `box`; a subtype constraint does not insert one. For example,
 `box([1, 2])` can satisfy `List(Int)`, whereas the bare literal has a concrete range domain.
 Widening an existing sum follows the kind/body relation, not a collection-specific coercion.
@@ -63,6 +64,8 @@ A data-function type `𝐷 |=> 𝑉` lowers to `(k: 𝐷) ⤇ 𝑉` under a fres
 - A bare `_` domain gets a funkind hole (`FunKind::data_hole`), which normalization replaces with
   a fresh data funkind at each occurrence, plain or a sum. A lowered annotation is cloned by every
   use of an alias, so the hole is a marker rather than a variable the uses would share.
+  An exact binding annotation can take the initializer's known collection kind with its domain.
+  The kind binds the witnesses that domain can read.
 - Any written domain, a type parameter included, gets a plain collection's funkind.
 - An instance's associated type closes its funkind holes to a plain collection's
   (`close_kind_holes` in `lower/traits.rs`).
@@ -513,7 +516,7 @@ A sum `𝑐 : Σ (σ : 𝐾). 𝐷[σ] ⤇ 𝑉` is a pair of a witness and a co
 pair's two projections:
 
 - `σᵢ(𝑐)` is the `i`th witness, as a type, counting the sum's binders outermost first
-  (`Type::WitnessProjection`). It is how a type outside the sum names `σ`, which no reference to
+  (`Type::CollectionProjection`). It is how a type outside the sum names `σ`, which no reference to
   `σ` can do outside the sum's own type.
 - `unbox(𝑐)` is the collection, at the type `(𝐷 ⤇ 𝑉)[σ ↦ σ₁(𝑐)]` (`Builtin::Unbox`), every
   binder of the sum read as its projection.
@@ -521,10 +524,18 @@ pair's two projections:
 `unbox` inverts `box`: `box` pairs a collection with the one candidate its domain is, and
 `unbox(box(𝑥))` is `𝑥` over `σ₁(box(𝑥))`, which erasure rewrites to that candidate.
 
+The scheme's `Keys(𝑐)` projection names the whole key type of the value `𝑐`. The key type of a
+plain collection is its domain. The key type of a sum is that domain with its witnesses read
+through the value. A structural collection bound supplies the invariant domain of an abstract value.
+Generalization can replace a witness substitution on that domain with the collection projection.
+An upper collection type supplies the domain. If the stored comparison uses another witness
+scope, two bounds through the same positional rename establish equality after projection.
+The held term carries the upper collection type into scheme instantiation.
+
 A projection is a candidate like any other: the domain of `𝑐` outside its type is `𝐷[σ ↦ σ₁(𝑐)]`,
 built by the substitution realization and erasure already perform (`instantiate_witness`). So a
 sum over `σ` has domain `σ₁(𝑐)`, a filtered one `{σ₁(𝑐) | 𝑞}`, and one over a product of two
-binders `(σ₁(𝑐), σ₂(𝑐))`. A plain collection binds no witness and has no projection.
+binders `(σ₁(𝑐), σ₂(𝑐))`.
 
 The subscript counts the sum's binders, not its candidates, the term selects which value's witness
 is meant, and nesting adds no positions. Two examples:
@@ -560,13 +571,13 @@ term the projection holds, under the id that term was typed with.
 
 ### Typing
 
-`unbox` has no scheme: its result type is the sum's body as a function of the witness, which a
-scheme cannot quantify over. Inference types each use as an elimination
-([An elimination reads a sum through a term](type-inference.md#an-elimination-reads-a-sum-through-a-term)),
-and once every argument is settled the pipeline removes each `unbox` of a plain collection
-(`drop_plain_unboxes` in `src/ccl/context.rs`). The post-inference check, which knows the
-argument's sum, stamps `(𝑐 : Σ (σ : 𝐾). 𝐷[σ] ⤇ 𝑉) ⇒ 𝐷[σ ↦ σ₁(𝑐)] ⤇ 𝑉` (`ty::unbox_type`) and
-holds it to that rule (`check_unbox`), as it does `strength_over`'s. Applying either type
+A call to `unbox` on a known plain collection has the argument's exact type. A plain collection
+binds no witness. Inference types other uses as an
+[elimination](type-inference.md#an-elimination-reads-a-sum-through-a-term). Once every argument
+is settled, `drop_plain_unboxes` in `src/ccl/context.rs` removes calls over plain collections.
+For a sum argument, the post-inference check stamps
+`(𝑐 : Σ (σ : 𝐾). 𝐷[σ] ⤇ 𝑉) ⇒ 𝐷[σ ↦ σ₁(𝑐)] ⤇ 𝑉` (`ty::unbox_type`) and checks that type using
+`check_unbox`, as it does `strength_over`'s. Applying either type
 discharges `𝑐` to the argument. A determined witness projects to its one candidate
 (`ty::projected_witness`), so where every witness is determined the result reads no `𝑐`, and the
 type binds none. A key typed `σ₁(𝑐)` then applies to `unbox(𝑐)` as to any

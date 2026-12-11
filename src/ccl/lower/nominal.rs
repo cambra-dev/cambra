@@ -691,6 +691,24 @@ pub(super) fn declare_nominal_requirements(
     errors
 }
 
+fn nominal_poly_params(decl: &NominalDecl) -> Vec<PolyParam> {
+    decl.params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| PolyParam {
+            param: Rc::clone(p),
+            kind: if p.arity == 0 {
+                TypeKind::Type
+            } else {
+                TypeKind::family(decl.family_domains(i).to_vec(), None)
+            },
+            bound_at: None,
+            lower: Vec::new(),
+            upper: Vec::new(),
+        })
+        .collect()
+}
+
 /// `decl`'s `requires` clause, lowered over its type parameters, which are in scope
 /// (`docs/chl-spec.md`, "Declaring a nominal type"): what every application of the type requires
 /// of its arguments, as a `def`'s clause states what every call requires.
@@ -699,20 +717,7 @@ fn lower_decl_requirements(
     head: &Rc<NominalDecl>,
     ctx: &mut LoweringContext,
 ) -> Result<crate::ccl::nominal::DeclRequirements, LoweringError> {
-    let mut params: Vec<PolyParam> = head
-        .params
-        .iter()
-        .enumerate()
-        .map(|(i, p)| PolyParam {
-            param: Rc::clone(p),
-            kind: if p.arity == 0 {
-                TypeKind::Type
-            } else {
-                TypeKind::family(head.family_domains(i).to_vec(), None)
-            },
-            bound_at: None,
-        })
-        .collect();
+    let mut params = nominal_poly_params(head);
     if decl.requires.is_empty() {
         return Ok(crate::ccl::nominal::DeclRequirements::default());
     }
@@ -1860,6 +1865,12 @@ fn bind_extract(decl: &Rc<NominalDecl>, acc: Expr, ctx: &mut LoweringContext) ->
         }],
     );
     let case = ctx.tag_machinery(case, span, label);
+    // The declaration supplies the extractor's result type. Check the match
+    // through the same output annotation that a written function uses.
+    let result = Annotation::new(ctor.destructured(), Occurrence::mint());
+    let case = super::functions::annotate_result(case, result, |expr| {
+        ctx.tag_machinery(expr, span, label)
+    });
     let name = member_binding(decl, "extract");
     let self_ty = decl.applied_to_params(&mut Closed::default(), &mut |n, ty| {
         ctx.tag_machinery(Expr::var(n).with_ty(ty), span, label)
@@ -1910,17 +1921,7 @@ fn bind_function_of(
     // against it at its own types, and `extract` assumes it.
     let (params, requires) = match decl.requirements() {
         Some(r) => (r.params.clone(), r.requires.clone()),
-        None => (
-            decl.params
-                .iter()
-                .map(|p| PolyParam {
-                    param: Rc::clone(p),
-                    kind: TypeKind::Type,
-                    bound_at: None,
-                })
-                .collect(),
-            Vec::new(),
-        ),
+        None => (nominal_poly_params(decl), Vec::new()),
     };
     bind_function_over(
         params, requires, name, binder, arguments, value, acc, span, label, ctx,
@@ -1959,6 +1960,11 @@ fn bind_function_over(
         Expr::let_bind(name, binder, function, acc)
     } else {
         let poly = Type::Poly(Rc::new(PolyType {
+            subtypes: Vec::new(),
+            result_barriers: Vec::new(),
+            memberships: Vec::new(),
+            function_kinds: Default::default(),
+            capability_scheme: Default::default(),
             params,
             requires,
             body: Type::Hole,

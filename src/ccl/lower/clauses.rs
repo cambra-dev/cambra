@@ -1,5 +1,5 @@
-//! The `requires` and `causes` clauses of a `def` and of a written function type, lowered to
-//! the [`Written`] clauses a [`Type::Fun`](crate::ccl::Type::Fun) carries into inference
+//! Lowering the `requires` and `causes` clauses of a `def` or a written function type
+//! to the [`CapabilityClause`] that [`Type::Fun`](crate::ccl::Type::Fun) carries into inference
 //! (`docs/chl-spec.md`, "Writing requirements and effects").
 //!
 //! A `requires` clause holds trait requirements beside context requirements. The trait ones
@@ -11,19 +11,19 @@
 use crate::ccl::infer::solver::Closed;
 use chl_parser::ast::{
     Clause, Expr as ChlExpr, Lit as ChlLit, Requirement as ChlRequirement, Span, Spanned,
-    TraitType, UnaryOp,
+    TraitType, UnaryOp, is_type_name,
 };
 
 use super::modules::QualifierKind;
-use super::stmts::lower_type_expr;
+use super::stmts::{lower_requirement_binders, lower_type_expr};
 use super::{LoweringContext, LoweringError};
-use crate::ccl::Name;
 use crate::ccl::capabilities::{
-    Capability, CapabilitySet, ClauseParam, Effect, Every, Family, Owner, Raised, Requirement,
-    Written, pruned,
+    Capability, CapabilityClause, CapabilitySet, ClauseParam, Effect, Every, Family, Owner, Raised,
+    Requirement, pruned,
 };
 use crate::ccl::infer::solver::traits::Trait;
 use crate::ccl::provenance::NodeId;
+use crate::ccl::{Name, Type};
 
 /// Whether a `requires` item names a context trait or a parameter bounded by `Context`, or
 /// is `_`, rather than a trait instance search answers.
@@ -37,9 +37,10 @@ pub(super) fn is_context_item(item: &Spanned<ChlRequirement>, ctx: &LoweringCont
                 || Trait::context_named(&ty.name).is_some()
                 || ctx.clause_param(&ty.name, item.span).is_some()
         }
-        ChlRequirement::Bound { .. }
-        | ChlRequirement::Subtype { .. }
-        | ChlRequirement::Forall { .. } => false,
+        ChlRequirement::Forall { requirements, .. } => requirements
+            .iter()
+            .all(|item| matches!(item.node, ChlRequirement::OrderableIfRequiredBy { .. })),
+        ChlRequirement::Bound { .. } | ChlRequirement::Subtype { .. } => false,
     }
 }
 
@@ -79,7 +80,7 @@ pub(super) fn lower_clauses(
     site: Site,
     written_at: Span,
     ctx: &mut LoweringContext,
-) -> Result<Option<Written>, LoweringError> {
+) -> Result<Option<CapabilityClause>, LoweringError> {
     let at = match (requires.span, causes.span) {
         (None, None) if site == Site::Def => return Ok(None),
         (None, None) => written_at,
@@ -218,11 +219,12 @@ pub(super) fn lower_clauses(
         .collect();
     let open_requires = bound(requires, hole_requires, site)?;
     let open_causes = bound(causes, hole_causes, site)?;
-    Ok(Some(Written {
+    Ok(Some(CapabilityClause {
         set,
         open_requires,
         open_causes,
-        at,
+        at: Some(at),
+        check_input: false,
         of_def: site == Site::Def,
         of_instance: None,
     }))
@@ -522,6 +524,43 @@ fn context_requirements(
     item: &Spanned<ChlRequirement>,
     ctx: &mut LoweringContext,
 ) -> Result<Vec<(Span, Lowered<Requirement>)>, LoweringError> {
+    if let ChlRequirement::Forall {
+        binders,
+        requirements,
+    } = &item.node
+    {
+        if let Some((name, _)) = binders.iter().find(|(name, _)| is_type_name(&name.node)) {
+            return Err(LoweringError::unsupported(
+                name.span,
+                "a quantified ordering requirement binds values; write a lower-case name",
+            ));
+        }
+        let depth = ctx.type_binders.len();
+        let positions = (|| {
+            let scope = lower_requirement_binders(binders, &mut [], ctx)?;
+            requirements
+                .iter()
+                .map(|item| {
+                    let ChlRequirement::OrderableIfRequiredBy { positions, effects } = &item.node
+                    else {
+                        unreachable!(
+                            "a quantified context clause contains only ordering requirements"
+                        );
+                    };
+                    let positions = lower_type_expr(positions, ctx)?;
+                    let positions = Type::family(&mut Closed::default(), scope.clone(), positions);
+                    Ok((item.span, positions, effects))
+                })
+                .collect::<Result<Vec<_>, LoweringError>>()
+        })();
+        ctx.type_binders.truncate(depth);
+        return positions?
+            .into_iter()
+            .map(|(span, positions, effects)| {
+                Ok((span, ordering_requirement(positions, effects, span, ctx)?))
+            })
+            .collect();
+    }
     let ChlRequirement::Trait { binder, ty } = &item.node else {
         return Ok(vec![(item.span, context_requirement(item, ctx)?)]);
     };
@@ -626,16 +665,7 @@ fn context_requirement(
     ctx: &mut LoweringContext,
 ) -> Result<Lowered<Requirement>, LoweringError> {
     if let ChlRequirement::OrderableIfRequiredBy { positions, effects } = &item.node {
-        let positions = lower_type_expr(positions, ctx)?;
-        let mut written = lower_clauses(&Clause::default(), effects, Site::Type, item.span, ctx)?
-            .expect("a written requirement has an effect clause");
-        written.open_requires = true;
-        return Ok(Lowered::Capability(
-            Requirement::written_orderable_if_required_by(
-                positions,
-                crate::ccl::capabilities::Capabilities::written(written),
-            ),
-        ));
+        return ordering_requirement(lower_type_expr(positions, ctx)?, effects, item.span, ctx);
     }
     let ChlRequirement::Trait { binder, ty } = &item.node else {
         unreachable!("a bound is no context requirement");
@@ -678,6 +708,23 @@ fn context_requirement(
         ))),
         (name, _) => Err(arity(item.span, name)),
     }
+}
+
+fn ordering_requirement(
+    positions: Type,
+    effects: &Clause<TraitType>,
+    span: Span,
+    ctx: &mut LoweringContext,
+) -> Result<Lowered<Requirement>, LoweringError> {
+    let mut written = lower_clauses(&Clause::default(), effects, Site::Type, span, ctx)?
+        .expect("a written requirement has an effect clause");
+    written.open_requires = true;
+    Ok(Lowered::Capability(
+        Requirement::written_orderable_if_required_by(
+            positions,
+            crate::ccl::capabilities::Capabilities::from_clause(written),
+        ),
+    ))
 }
 
 /// The effect or the parameter `item` names.

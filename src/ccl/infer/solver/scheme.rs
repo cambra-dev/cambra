@@ -8,19 +8,115 @@
 
 use super::transport::Side;
 use crate::ccl::infer::solver::Solver;
-use crate::ccl::infer::solver::held::{Held, HeldKey, HeldKind};
+use crate::ccl::infer::solver::held::{Held, HeldKey, HeldKind, HeldVisitor, HoldsSolverState};
 use crate::ccl::infer::solver::var::{Recorded, SolverVar};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::traits::TraitObligation;
-use crate::ccl::Duplicate;
-use crate::ccl::capabilities::{Capabilities, Capability, CapabilityVar, CapabilityVarId, Repr};
+use super::traits::{InstanceTable, TraitObligation};
+#[cfg(debug_assertions)]
+use crate::ccl::InferVarId;
+#[cfg(any(debug_assertions, test))]
+use crate::ccl::capabilities::CapabilityVarId;
+#[cfg(test)]
+use crate::ccl::capabilities::Repr;
+use crate::ccl::capabilities::{
+    Capabilities, Capability, CapabilityFlow, CapabilityPremise, CapabilityScheme, CapabilityVar,
+    ExceptionInstance, Filter, OrderingIdentity, Raised, Requirement,
+};
 use crate::ccl::infer_var::Telescope;
+use crate::ccl::provenance::NodeId;
 use crate::ccl::subst::Subst;
-use crate::ccl::ty::TraitRequirement;
-use crate::ccl::ty::{FunKind, FunKindVar};
-use crate::ccl::{Bound, InferVar, InferVarId, Level, Type, TypedExpr};
+use crate::ccl::ty::{FunKind, FunKindVar, HeldTerm, WitnessId};
+use crate::ccl::ty::{
+    FunctionKindBound, FunctionKindScheme, PolyType, SubtypeRequirement, TraitRequirement,
+    TypeParameterBinding,
+};
+use crate::ccl::{Bound, Duplicate, InferVar, Level, Type, TypedExpr};
+
+/// One specialization's source-node correspondence, shared with emission of its body.
+#[derive(Clone)]
+pub(in crate::ccl::infer) struct InstanceCopy {
+    pub(in crate::ccl::infer) site: InstantiationSite,
+    pub(in crate::ccl::infer) origins: Rc<HashMap<NodeId, NodeId>>,
+}
+
+/// The source of a node in a specialization, and the instantiations enclosing it.
+#[derive(Clone)]
+struct InstanceOrigin {
+    source: NodeId,
+    enclosing: ExceptionInstance,
+}
+
+/// The node where a use or operation is checked and where it stands among copies.
+/// The source identifies its exceptions; diagnostics name the physical node.
+#[derive(Clone)]
+pub struct InstantiationSite {
+    pub(in crate::ccl::infer) node: NodeId,
+    origin: Option<InstanceOrigin>,
+}
+
+impl From<NodeId> for InstantiationSite {
+    fn from(node: NodeId) -> Self {
+        Self { node, origin: None }
+    }
+}
+
+impl InstantiationSite {
+    fn source(&self) -> NodeId {
+        self.origin
+            .as_ref()
+            .map_or(self.node, |origin| origin.source)
+    }
+
+    fn enclosing(&self) -> Option<&ExceptionInstance> {
+        self.origin.as_ref().map(|origin| &origin.enclosing)
+    }
+
+    fn instantiate(&self, instance: &ExceptionInstance) -> ExceptionInstance {
+        instance.under(self.source(), self.enclosing())
+    }
+
+    /// The same operation under a use of its definition.
+    pub(in crate::ccl::infer) fn copied_under(&self, use_site: &Self) -> Self {
+        let enclosing = self.enclosing().cloned().unwrap_or_default();
+        Self {
+            node: self.node,
+            origin: Some(InstanceOrigin {
+                source: self.source(),
+                enclosing: use_site.instantiate(&enclosing),
+            }),
+        }
+    }
+
+    /// The directly emitted exception, without a use step for the raise itself.
+    pub(in crate::ccl::infer) fn raised(&self, ty: Type) -> Raised {
+        Raised {
+            site: self.source(),
+            instance: self.enclosing().cloned().unwrap_or_default(),
+            ty,
+        }
+    }
+
+    /// An annotation's exception has its own site and takes the annotation's enclosing copies.
+    pub(in crate::ccl::infer) fn stated_raise(&self, mut raised: Raised) -> Raised {
+        if let Some(enclosing) = self.enclosing() {
+            raised.instance = raised.instance.in_enclosing(enclosing);
+        }
+        raised
+    }
+
+    pub(in crate::ccl::infer) fn in_copies(node: NodeId, copies: &[InstanceCopy]) -> Self {
+        for (i, copy) in copies.iter().enumerate().rev() {
+            if let Some(source) = copy.origins.get(&node) {
+                let mut site = Self::in_copies(*source, &copies[..i]).copied_under(&copy.site);
+                site.node = node;
+                return site;
+            }
+        }
+        node.into()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Polymorphic schemes
@@ -47,37 +143,38 @@ pub struct PolyScheme {
     /// Quantification cutoff: vars in `body` at level > `self.level`
     /// are universally quantified.
     pub level: Level,
-    /// Scheme body. May contain quantified vars (level > self.level)
-    /// and free vars (level ≤ self.level).
-    pub body: Type,
-    /// The `requires` clause of a binding annotated with a polymorphic type, over
-    /// its opened type parameters: what each use instantiates as trait obligations
-    /// beside the body (`src/ccl/design/type-parameters.md`, "Instantiation"). Empty
-    /// for every other scheme, whose obligations ride the body's variables.
-    pub requires: Vec<Rc<TraitRequirement>>,
+    /// The type the scheme instantiates, with its stated premises.
+    pub polymorphic: Rc<PolyType>,
     /// The lexical binders the definition captures, fixed when its scheme is formed.
     definition_scope: Telescope,
 }
 
-/// One use's copy of a [`PolyScheme`] ([`PolyScheme::instantiate_with_params`]).
+/// Read the definition's type in the scope of a single use. The cache maps its
+/// parameters and binders to the same variables and names wherever a premise refers to them.
+/// The type declares every solver handle above the cutoff. Transport rejects any such
+/// handle without a replacement before it can copy recorded facts.
+pub(in crate::ccl::infer) struct SchemeUse {
+    pub(in crate::ccl::infer) poly: Rc<PolyType>,
+    written_binders: Vec<Option<Vec<crate::ccl::Name>>>,
+    cutoff: Level,
+    at: FreshenLevel,
+    cache: FreshenCache,
+    renames: InstanceNames,
+}
+
+type ClauseParameters = HashMap<crate::ccl::ty::TypeParamId, Rc<CapabilityVar>>;
+
+/// The parts of one use inspected before they are installed by solver unit tests.
+#[cfg(test)]
 pub struct Instance {
-    /// The body, freshened.
     pub ty: Type,
-    /// Each type parameter's instantiation with its bound, freshened through the
-    /// same copy, and where the bound was written: the use records
-    /// `instantiation <: bound`.
-    pub bounds: Vec<(Type, Type, Option<chl_parser::ast::Span>)>,
-    /// The scheme's `requires` clause, freshened through the same copy: the use
-    /// mints an obligation for each.
+    pub bounds: Vec<SubtypeRequirement>,
+    pub memberships: Vec<crate::ccl::ty::MembershipRequirement>,
+    pub function_kinds: FunctionKindScheme,
+    pub capability_scheme: CapabilityScheme,
     pub requires: Vec<TraitRequirement>,
-    /// The copy of each capability variable the scheme reaches, by the original's id
-    /// ([`FreshenCache::copies`]), which the specialization the use mints takes: a
-    /// requirement's associated effect type is linked through it too.
-    pub capability_copies: HashMap<CapabilityVarId, Rc<CapabilityVar>>,
-    /// The use's copy of each trait obligation the scheme carries: the use answers each under
-    /// what it assumes, and links each to the instance it selects
-    /// ([`TraitObligation::effects`]).
-    pub obligations: Vec<Rc<TraitObligation>>,
+    pub clause_parameters: ClauseParameters,
+    pub channel_names: HashMap<crate::ccl::Name, crate::ccl::Name>,
 }
 
 impl PolyScheme {
@@ -89,11 +186,59 @@ impl PolyScheme {
 
     /// Construct a polytype with the given quantification cutoff.
     pub fn poly(level: Level, body: Type) -> Self {
+        Self::from_poly(
+            level,
+            PolyType {
+                params: Vec::new(),
+                requires: Vec::new(),
+                subtypes: Vec::new(),
+                result_barriers: Vec::new(),
+                memberships: Vec::new(),
+                function_kinds: Default::default(),
+                capability_scheme: Default::default(),
+                body,
+            },
+        )
+    }
+
+    pub(crate) fn from_poly(level: Level, polymorphic: PolyType) -> Self {
         Self {
             level,
-            body,
-            requires: Vec::new(),
+            polymorphic: Rc::new(polymorphic),
             definition_scope: Telescope::empty(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generalize(self, solver: &mut Solver) -> Self {
+        self.generalize_in(solver, &[], &crate::ccl::lower::std_instances())
+    }
+
+    pub(in crate::ccl::infer) fn generalize_in(
+        self,
+        solver: &mut Solver,
+        checks: &[TraitRequirement],
+        instances: &InstanceTable,
+    ) -> Self {
+        let Self {
+            level,
+            polymorphic,
+            definition_scope,
+        } = self;
+        let poly = crate::ccl::subst::with_conversion_memo(|| {
+            super::generalize::generalize(
+                solver,
+                level,
+                &definition_scope,
+                Rc::unwrap_or_clone(polymorphic),
+                checks,
+                instances,
+            )
+        });
+        Self {
+            level,
+            polymorphic: Rc::new(poly),
+            definition_scope,
         }
     }
 
@@ -105,8 +250,24 @@ impl PolyScheme {
     }
 
     /// This scheme stating `requires`, a polymorphic annotation's `requires` clause.
-    pub fn with_requires(self, requires: Vec<Rc<TraitRequirement>>) -> Self {
-        Self { requires, ..self }
+    pub fn with_requires(mut self, requires: Vec<Rc<TraitRequirement>>) -> Self {
+        Rc::make_mut(&mut self.polymorphic).requires = requires;
+        self
+    }
+
+    /// Read a monomorphic binding without allocating an instance of its solver state or
+    /// renaming any of the binders its type reads.
+    pub(crate) fn monomorphic_type(&self) -> Type {
+        assert!(
+            self.polymorphic.requires.is_empty()
+                && self.polymorphic.subtypes.is_empty()
+                && self.polymorphic.result_barriers.is_empty()
+                && self.polymorphic.memberships.is_empty()
+                && self.polymorphic.function_kinds.is_empty()
+                && self.polymorphic.capability_scheme.is_empty(),
+            "a monomorphic binding states no requirements"
+        );
+        self.polymorphic.body.clone()
     }
 
     /// Mint a fresh copy of `body` with quantified variables replaced
@@ -116,13 +277,22 @@ impl PolyScheme {
     /// gets independent constraints (e.g. two uses of `Compare` can
     /// compare `Int`s and `String`s respectively without conflict).
     pub fn instantiate(&self, solver: &mut Solver, current_level: Level) -> Type {
+        assert!(
+            self.polymorphic.subtypes.is_empty()
+                && self.polymorphic.result_barriers.is_empty()
+                && self.polymorphic.requires.is_empty()
+                && self.polymorphic.memberships.is_empty()
+                && self.polymorphic.function_kinds.is_empty()
+                && self.polymorphic.capability_scheme.is_empty(),
+            "a constrained scheme instantiates through at_use"
+        );
         #[cfg(debug_assertions)]
         let before = Minted::now();
         let mut cache = FreshenCache::new();
         let ty = freshen_above(
             solver,
             self.level,
-            &self.body,
+            &self.polymorphic.body,
             FreshenLevel::At(current_level),
             &mut cache,
         );
@@ -138,135 +308,209 @@ impl PolyScheme {
     }
 
     /// [`instantiate`](Self::instantiate) for a scheme that may quantify **type
-    /// parameters** and state a `requires` clause: the body, each parameter's
-    /// bound, and each requirement, freshened through one copy, so a parameter is
-    /// one variable across all three.
+    /// parameters** and state premises. The body, parameter bounds, and the
+    /// premises use one copy of each parameter.
     ///
-    /// The caller records `instantiation <: bound` for each bound and an obligation
-    /// for each requirement: both are checked at every use, at the use's types
+    /// The caller records each subtyping premise and an obligation for each trait
+    /// requirement: both are checked at every use, at the use's types
     /// (`src/ccl/design/type-parameters.md`, "Instantiation"). A variable minted for
     /// a parameter stands in `telescope`, the use site's, since a parameter has no
     /// variable a copy could inherit a scope from. Every other variable stands there too,
     /// under the binders its original stood under inside the definition
-    /// ([`FreshenCache::use_telescope`]).
-    pub fn instantiate_with_params(
+    /// ([`FreshenScope::Instance`]).
+    pub(in crate::ccl::infer) fn at_use(
         &self,
         solver: &mut Solver,
         current_level: Level,
         telescope: &Telescope,
-        use_at: crate::ccl::provenance::NodeId,
+        site: InstantiationSite,
         assumptions: &[Rc<TraitRequirement>],
+        channel_names: HashMap<crate::ccl::Name, crate::ccl::Name>,
+    ) -> SchemeUse {
+        let mut cache = FreshenCache::new();
+        cache.chan_doms = channel_names;
+        cache.site = Some(site);
+        cache.use_assumptions = assumptions.to_vec();
+        cache.scope = FreshenScope::Instance {
+            definition: self.definition_scope.clone(),
+            site: telescope.clone(),
+        };
+        cache.plan_binders(solver, self.level, |walk| {
+            walk.parameters
+                .extend(self.polymorphic.params.iter().map(|p| p.param.id));
+            self.polymorphic.walk_held(walk);
+            walk.premise_binders(&self.polymorphic);
+            for requirement in &self.polymorphic.requires {
+                walk.trait_requirement(requirement);
+            }
+        });
+        let kind_scheme = &self.polymorphic.function_kinds;
+        // Explicit sum binders in premises and in the body take the same name
+        // at this use, including in witness discharges and frame payloads.
+        for k in kind_scheme.bounds.iter().map(|b| &b.other) {
+            for w in k.witnesses() {
+                cache.reserve_sum_witness(*w.id());
+            }
+        }
+        for kind in &kind_scheme.parameters {
+            cache.instantiate_kind_parameter(solver, current_level, kind);
+        }
+        // Declared effects use the same parameter variable at every referring
+        // clause and associated constraint, independently of the local flow graph.
+        for (index, declaration) in self.polymorphic.params.iter().enumerate() {
+            cache
+                .declarations
+                .insert(declaration.param.id, (Rc::clone(&self.polymorphic), index));
+            if let Some(of_causes) = ParameterValue::clause_direction(declaration.bound()) {
+                cache.instantiate_clause_parameter(
+                    solver,
+                    current_level,
+                    &declaration.param,
+                    of_causes,
+                );
+            }
+        }
+        let cap_scheme = &self.polymorphic.capability_scheme;
+        // A rigid clause marker names the same variable that receives argument evidence.
+        let named = cap_scheme
+            .premises
+            .iter()
+            .filter_map(|p| {
+                let CapabilityPremise::Contains { owner, value } = p else {
+                    return None;
+                };
+                let Capability::Param(param) = &value.item else {
+                    return None;
+                };
+                if !param.except.is_empty() || param.catches.is_some() {
+                    return None;
+                }
+                let (_, value) = cache.params.get(&param.param.id)?;
+                Some((owner.uid, Rc::clone(value.capability()?)))
+            })
+            .collect::<HashMap<_, _>>();
+        for var in &cap_scheme.parameters {
+            let telescope = cache.copied_telescope(&var.telescope);
+            let actual = named
+                .get(&var.uid)
+                .filter(|actual| actual.telescope.iter().eq(telescope.iter()))
+                .cloned()
+                .unwrap_or_else(|| CapabilityVar::fresh(solver, current_level, &telescope));
+            assert!(var.is_quantified());
+            cache.record_copy(var, actual);
+        }
+        for requirement in &cap_scheme.orderings {
+            let formal = requirement.ordering().expect("ordering declaration");
+            let actual = requirement.instantiate_ordering_identity(solver);
+            cache.ordering_instances.insert(formal.id, actual);
+        }
+        for binding in &kind_scheme.bindings {
+            use crate::ccl::infer_var::WitnessScope;
+            let kind = cache
+                .copy_of(&binding.kind)
+                .unwrap_or_else(|| Rc::clone(&binding.kind));
+            let witness_scopes = binding
+                .witness_scopes
+                .iter()
+                .map(|s| match s {
+                    WitnessScope::Kind(k) => {
+                        WitnessScope::Kind(cache.copy_of(k).unwrap_or_else(|| Rc::clone(k)))
+                    }
+                    WitnessScope::Binders(ws) => WitnessScope::Binders(
+                        ws.iter()
+                            .map(|w| cache.witnesses.get(w).copied().unwrap_or(*w))
+                            .collect(),
+                    ),
+                })
+                .collect();
+            cache.type_bindings.insert(
+                binding.parameter,
+                TypeParameterBinding {
+                    parameter: binding.parameter,
+                    kind,
+                    witness_scopes,
+                },
+            );
+        }
+        for (index, relation) in self.polymorphic.subtypes.iter().enumerate() {
+            if let Some((parameter, _)) = relation.defined_parameter() {
+                cache.projected_families.insert(parameter.id, index);
+            }
+        }
+        for barrier in &self.polymorphic.result_barriers {
+            let private = barrier
+                .private
+                .iter()
+                .map(|name| cache.label_name(name))
+                .collect();
+            cache.result_barriers.insert(barrier.parameter, private);
+        }
+        SchemeUse {
+            poly: Rc::clone(&self.polymorphic),
+            written_binders: self
+                .polymorphic
+                .requires
+                .iter()
+                .map(|r| name_written_binders(r))
+                .collect(),
+            cutoff: self.level,
+            at: FreshenLevel::At(current_level),
+            cache,
+            renames: InstanceNames::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn instantiate_with_params(
+        &self,
+        solver: &mut Solver,
+        level: Level,
+        telescope: &Telescope,
+        site: InstantiationSite,
+        assumptions: &[Rc<TraitRequirement>],
+        channel_names: HashMap<crate::ccl::Name, crate::ccl::Name>,
     ) -> Instance {
         #[cfg(debug_assertions)]
         let before = Minted::now();
-        let mut cache = FreshenCache::new();
-        cache.use_at = Some(use_at);
-        cache.use_assumptions = assumptions.to_vec();
-        cache.param_telescope = Some(telescope.clone());
-        cache.use_telescope = Some(telescope.clone());
-        cache.definition_site = Some(self.definition_scope.clone());
-        let (ty, requires, bounds) =
-            super::constrain::with_deferred_kind_delivery(solver, |solver| {
-                let at = FreshenLevel::At(current_level);
-                let ty = freshen_above(solver, self.level, &self.body, at, &mut cache);
-                let requires: Vec<TraitRequirement> = self
-                    .requires
-                    .iter()
-                    .map(|r| r.map_types(|t| freshen_above(solver, self.level, t, at, &mut cache)))
-                    .collect();
-                // A bound can name a parameter nothing freshened yet, which the bound's own
-                // freshening then maps, so the parameters are drained until none is new.
-                let mut bounds = Vec::new();
-                let mut done = std::collections::HashSet::new();
-                loop {
-                    let mut pending: Vec<_> = cache
-                        .params
-                        .values()
-                        .filter(|(param, _)| !done.contains(&param.id))
-                        .cloned()
-                        .collect();
-                    if pending.is_empty() {
-                        break;
-                    }
-                    pending.sort_by(|a, b| a.0.cmp(&b.0));
-                    for (param, instantiation) in pending {
-                        done.insert(param.id);
-                        // A family parameter this freshening re-opens carries its bound on its own.
-                        if param.arity > 0 {
-                            continue;
-                        }
-                        if let Some(bound) = &param.bound {
-                            let bound = freshen_above(solver, self.level, bound, at, &mut cache);
-                            bounds.push((instantiation, bound, param.bound_at));
-                        }
-                    }
-                }
-                // An instantiated family parameter's variable is below its bound at the variable's own
-                // binders ([`FreshenCache::family_params`]).
-                let mut families: Vec<_> = cache.family_params.values().cloned().collect();
-                families.sort_by(|a, b| a.0.cmp(&b.0));
-                for (param, names, var) in families {
-                    if let Some(bound) = &param.bound {
-                        let fresh = freshen_above(solver, self.level, bound, at, &mut cache);
-                        let bound = crate::ccl::subst::family_at_names(solver, &fresh, &names);
-                        bounds.push((var, bound, param.bound_at));
-                    }
-                }
-                if cache.binders.is_empty() {
-                    (ty, requires, bounds)
-                } else {
-                    rename_instance_binders(solver, &cache);
-                    let _f = crate::ccl::provenance::copy_frame("infer.instance_binders");
-                    let renames: crate::ccl::scope::Renames =
-                        cache.binders.clone().into_iter().collect();
-                    (
-                        instance_type(solver, &ty, &renames),
-                        requires
-                            .iter()
-                            .map(|r| instance_requirement(solver, r, &renames))
-                            .collect(),
-                        bounds
-                            .iter()
-                            .map(|(v, b, at)| {
-                                (
-                                    instance_type(solver, v, &renames),
-                                    instance_type(solver, b, &renames),
-                                    *at,
-                                )
-                            })
-                            .collect(),
-                    )
-                }
-            });
-        // The instance is the body, each bound with its instantiation, and each requirement.
+        let mut scheme_use =
+            self.at_use(solver, level, telescope, site, assumptions, channel_names);
+        let ty = scheme_use.body(solver);
+        let requires = scheme_use.requirements(solver);
+        scheme_use.declare_premise_lets(solver);
+        let mut bounds: Vec<_> = (0..scheme_use.poly.subtypes.len())
+            .map(|i| scheme_use.subtype(solver, i))
+            .collect();
+        let function_kinds = scheme_use.function_kinds(solver);
+        let capability_scheme = scheme_use.capabilities(solver, |_| None);
+        let memberships = scheme_use.memberships(solver);
+        bounds.extend(scheme_use.parameter_bounds(solver));
         #[cfg(debug_assertions)]
-        assert_copied_apart_from(solver, self.level, &cache, before, &mut |visit| {
-            visit(&ty);
-            for (instantiation, bound, _) in &bounds {
-                visit(instantiation);
-                visit(bound);
-            }
-            for r in &requires {
-                r.args.iter().for_each(&mut *visit);
-                r.assoc.iter().for_each(|(_, t)| visit(t));
-                r.binders.iter().for_each(|(_, t)| visit(t));
-            }
-        });
+        assert_copied_apart_from(
+            solver,
+            self.level,
+            &scheme_use.cache,
+            before,
+            &mut |visit| {
+                visit(&ty);
+                for relation in &bounds {
+                    relation.types().for_each(&mut *visit);
+                }
+                for r in &requires {
+                    r.args.iter().for_each(&mut *visit);
+                    r.assoc.iter().for_each(|(_, t)| visit(t));
+                    r.binders.iter().for_each(|(_, t)| visit(t));
+                }
+            },
+        );
         Instance {
             ty,
             bounds,
+            memberships,
+            function_kinds,
+            capability_scheme,
             requires,
-            capability_copies: cache
-                .copies::<Rc<CapabilityVar>>()
-                .filter_map(|(key, copy)| match key {
-                    HeldKey::Capability(id) => Some((id, copy)),
-                    _ => None,
-                })
-                .collect(),
-            obligations: cache
-                .copies::<Rc<TraitObligation>>()
-                .map(|(_, copy)| copy)
-                .collect(),
+            clause_parameters: scheme_use.clause_parameters(),
+            channel_names: scheme_use.cache.chan_doms,
         }
     }
 
@@ -277,23 +521,34 @@ impl PolyScheme {
     /// instantiation's variables scope-free at a position that has scope, and
     /// a dependent refinement flowing into an operand variable would be an open
     /// record. A *let*-generalized scheme instantiates through
-    /// [`instantiate_with_params`](Self::instantiate_with_params), whose variables keep the
+    /// [`at_use`](Self::at_use), whose variables keep the
     /// binders the definition's own stood under, entered after the use site's
-    /// ([`FreshenCache::use_telescope`]).
+    /// ([`FreshenScope::Instance`]).
     pub fn instantiate_in(
         &self,
         solver: &mut Solver,
         current_level: Level,
         telescope: &Telescope,
     ) -> Type {
+        assert!(
+            self.polymorphic.subtypes.is_empty()
+                && self.polymorphic.result_barriers.is_empty()
+                && self.polymorphic.requires.is_empty()
+                && self.polymorphic.memberships.is_empty()
+                && self.polymorphic.function_kinds.is_empty()
+                && self.polymorphic.capability_scheme.is_empty(),
+            "a constrained scheme instantiates through at_use"
+        );
         #[cfg(debug_assertions)]
         let before = Minted::now();
         let mut cache = FreshenCache::new();
-        cache.site_telescope = Some(telescope.clone());
+        cache.scope = FreshenScope::Template {
+            site: telescope.clone(),
+        };
         let ty = freshen_above(
             solver,
             self.level,
-            &self.body,
+            &self.polymorphic.body,
             FreshenLevel::At(current_level),
             &mut cache,
         );
@@ -306,6 +561,376 @@ impl PolyScheme {
             before,
         );
         ty
+    }
+}
+
+impl SchemeUse {
+    /// A function used as a value is checked over its domain. Its own formal parameters supply
+    /// the arguments to the same premises a direct call can discharge to actual values.
+    pub(in crate::ccl::infer) fn under_formal_arguments(&mut self, solver: &mut Solver) {
+        use crate::ccl::{Ids, subst};
+
+        if !self
+            .poly
+            .requires
+            .iter()
+            .any(|r| r.reads_function_argument())
+        {
+            return;
+        }
+        let Type::Fun { binder, domain, .. } = self.poly.body.former() else {
+            unreachable!("a requirement reading an argument has a function binder");
+        };
+        let binder = subst::named_binder(binder);
+        let domain = (**domain).clone();
+        let arguments = subst::binder_scope(solver, &binder, &domain, Ids::Fresh);
+        let poly = Rc::make_mut(&mut self.poly);
+        for (r, written) in poly.requires.iter_mut().zip(&mut self.written_binders) {
+            if !r.reads_function_argument() {
+                continue;
+            }
+            let mut opened = r
+                .map_types(|ty| subst::open_at_binder_in(solver, &binder, &domain, ty, Ids::Fresh));
+            opened.binders.splice(..0, arguments.iter().cloned());
+            *written = name_written_binders(&opened);
+            *r = Rc::new(opened);
+        }
+    }
+
+    /// The telescope used to allocate a requirement's proof, before transporting its types.
+    pub(in crate::ccl::infer) fn requirement_binders(&self, index: usize) -> Vec<crate::ccl::Name> {
+        self.poly.requires[index]
+            .binders
+            .iter()
+            .enumerate()
+            .map(|(i, (formal, _))| {
+                let name = self.written_binders[index]
+                    .as_ref()
+                    .map_or(formal, |names| &names[i]);
+                self.cache.binders.get(name).unwrap_or(name).clone()
+            })
+            .collect()
+    }
+
+    /// Attach the call's proofs and retain the caller's handles before transporting the scheme.
+    /// Applying a type family can already record its index terms on an edge.
+    pub(in crate::ccl::infer) fn prepare_call(
+        &mut self,
+        proofs: &[Option<Rc<TraitObligation>>],
+        argument: Option<&crate::ccl::Expr>,
+    ) {
+        assert_eq!(proofs.len(), self.poly.requires.len());
+        let mut retained: Vec<_> = proofs.iter().flatten().map(HeldKind::held_key).collect();
+        if let Some(argument) = argument {
+            argument.walk_held(&mut super::held::visit_handles(1, |held| {
+                retained.push(held.key())
+            }));
+        }
+        if !retained.is_empty() {
+            self.cache.held_levels.retain(retained);
+        }
+        if proofs.iter().all(Option::is_none) {
+            return;
+        }
+        let mut rebind = super::generalize::bind_premises_to(|index| {
+            Rc::clone(
+                proofs[index]
+                    .as_ref()
+                    .expect("a call premise has a trait proof"),
+            )
+        });
+        Rc::make_mut(&mut self.poly).rewrite_held(&mut rebind);
+        for (source, _) in self.cache.declarations.values_mut() {
+            *source = Rc::clone(&self.poly);
+        }
+    }
+
+    fn read_type(&self, solver: &mut Solver, ty: &mut Type) {
+        self.renames.apply(solver, ty, &self.cache.binders);
+    }
+
+    pub(in crate::ccl::infer) fn body(&mut self, solver: &mut Solver) -> Type {
+        let mut ty = freshen_above(
+            solver,
+            self.cutoff,
+            &self.poly.body,
+            self.at,
+            &mut self.cache,
+        );
+        self.read_type(solver, &mut ty);
+        ty
+    }
+
+    #[cfg(test)]
+    pub(in crate::ccl::infer) fn requirements(
+        &mut self,
+        solver: &mut Solver,
+    ) -> Vec<TraitRequirement> {
+        self.requirements_at(solver, None)
+    }
+
+    pub(in crate::ccl::infer) fn requirements_at(
+        &mut self,
+        solver: &mut Solver,
+        argument: Option<&crate::ccl::Expr>,
+    ) -> Vec<TraitRequirement> {
+        self.poly
+            .requires
+            .iter()
+            .zip(&self.written_binders)
+            .map(|(r, written)| {
+                let instantiated;
+                let requirement = if r.reads_function_argument() {
+                    let Type::Fun { binder, .. } = self.poly.body.former() else {
+                        unreachable!("a requirement reading an argument has a function binder");
+                    };
+                    let argument = argument.expect("the call supplies the requirement's argument");
+                    instantiated = r.map_types(|ty| {
+                        crate::ccl::subst::discharge_at_binder_in(solver, binder, argument, ty)
+                    });
+                    &instantiated
+                } else {
+                    r
+                };
+                freshen_trait_requirement(
+                    solver,
+                    self.cutoff,
+                    requirement,
+                    self.at,
+                    &mut self.cache,
+                    &self.renames,
+                    written.as_deref(),
+                )
+            })
+            .collect()
+    }
+
+    /// Give each copied lexical name its definition before replaying any premise.
+    pub(in crate::ccl::infer) fn declare_premise_lets(&mut self, solver: &mut Solver) {
+        use super::transport::transport_held_term;
+
+        let mut seen = std::collections::HashSet::new();
+        let definitions = self
+            .poly
+            .subtypes
+            .iter()
+            .filter_map(|relation| relation.context.as_ref())
+            .flat_map(|context| &context.lexical)
+            .filter(|(name, _)| seen.insert(name))
+            .collect::<Vec<_>>();
+        if definitions.is_empty() {
+            return;
+        }
+        let renames = &self.renames;
+        Copying::with(
+            solver,
+            self.cutoff,
+            self.at,
+            &mut self.cache,
+            |solver, copying| {
+                for (name, term) in definitions {
+                    let name = copying.cache.label_name(name);
+                    let mut definition =
+                        transport_held_term(solver, term, "infer.transport_premise_let", copying);
+                    renames.apply_to_held(solver, &mut definition, &copying.cache.binders);
+                    solver
+                        .lexical_definitions
+                        .insert(name, super::held::LexicalDefinition::prepared(definition));
+                }
+            },
+        );
+    }
+
+    pub(in crate::ccl::infer) fn subtype(
+        &mut self,
+        solver: &mut Solver,
+        index: usize,
+    ) -> SubtypeRequirement {
+        let r = &self.poly.subtypes[index];
+        let mut relation = Copying::with(
+            solver,
+            self.cutoff,
+            self.at,
+            &mut self.cache,
+            |solver, copying| copying.subtype_requirement(solver, r),
+        );
+        self.read_relation(solver, &mut relation);
+        if let (Some(source), Some(instance)) = (&r.context, &mut relation.context) {
+            instance
+                .lexical
+                .extend(source.lexical.iter().map(|(name, _)| {
+                    let name = self.cache.label_name(name);
+                    let definition = Rc::clone(solver.lexical_definitions[&name].held());
+                    (name, definition)
+                }));
+        }
+        relation
+    }
+
+    fn read_relation(&self, solver: &mut Solver, relation: &mut SubtypeRequirement) {
+        if self.cache.binders.is_empty() {
+            return;
+        }
+        relation.map_types_in_place(|ty| self.read_type(solver, ty));
+    }
+
+    pub(in crate::ccl::infer) fn function_kinds(
+        &mut self,
+        solver: &mut Solver,
+    ) -> FunctionKindScheme {
+        // Proof identities are already attached and the body has declared its own binders.
+        // Supply the remaining domains before any kind relation uses their names.
+        for (name, domain) in &self.poly.function_kinds.term_binders {
+            let name = self.cache.label_name(name);
+            if !solver.binder_domains.contains_key(&name) {
+                let mut domain =
+                    freshen_above(solver, self.cutoff, domain, self.at, &mut self.cache);
+                self.read_type(solver, &mut domain);
+                solver.binder_domains.entry(name).or_insert(domain);
+            }
+        }
+        FunctionKindScheme {
+            parameters: Vec::new(),
+            term_binders: Vec::new(),
+            bindings: Vec::new(),
+            subtype_bounds: Vec::new(),
+            bounds: self
+                .poly
+                .kind_bounds()
+                .map(|b| {
+                    let owner =
+                        freshen_handle(solver, self.cutoff, &b.owner, self.at, &mut self.cache);
+                    let other =
+                        freshen_fun_kind(solver, &b.other, self.cutoff, self.at, &mut self.cache);
+                    let frame = freshen_subst_payloads(
+                        solver,
+                        self.cutoff,
+                        &b.frame,
+                        self.at,
+                        &mut self.cache,
+                    );
+                    let other = instance_kind(solver, other, &self.cache.binders);
+                    FunctionKindBound {
+                        owner,
+                        other,
+                        lower: b.lower,
+                        frame,
+                        reciprocal_at: b.reciprocal_at,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    pub(in crate::ccl::infer) fn capabilities(
+        &mut self,
+        solver: &mut Solver,
+        enclosing: impl Fn(crate::ccl::ty::TypeParamId) -> Option<Rc<CapabilityVar>>,
+    ) -> CapabilityScheme {
+        let mut scheme = instantiate_capability_scheme(
+            solver,
+            self.cutoff,
+            &self.poly.capability_scheme,
+            self.at,
+            &mut self.cache,
+        );
+        for declaration in &self.poly.params {
+            if let Some((_, value)) = self.cache.params.get(&declaration.param.id) {
+                scheme
+                    .premises
+                    .extend(value.clause_bounds(declaration, |id| {
+                        self.cache
+                            .params
+                            .get(&id)
+                            .and_then(|(_, value)| value.capability().cloned())
+                            .or_else(|| enclosing(id))
+                    }));
+            }
+        }
+        scheme
+    }
+
+    pub(in crate::ccl::infer) fn memberships(
+        &mut self,
+        solver: &mut Solver,
+    ) -> Vec<crate::ccl::ty::MembershipRequirement> {
+        self.poly
+            .memberships
+            .iter()
+            .map(|r| {
+                let mut r = r
+                    .map_types(|t| freshen_above(solver, self.cutoff, t, self.at, &mut self.cache));
+                if !self.cache.binders.is_empty() {
+                    for ty in r.types_mut() {
+                        self.renames.apply(solver, ty, &self.cache.binders);
+                    }
+                    for (name, _) in &mut r.binders {
+                        if let Some(actual) = self.cache.binders.get(name) {
+                            *name = actual.clone();
+                        }
+                    }
+                }
+                r
+            })
+            .collect()
+    }
+
+    pub(in crate::ccl::infer) fn parameter_bounds(
+        &mut self,
+        solver: &mut Solver,
+    ) -> Vec<SubtypeRequirement> {
+        let mut pending: Vec<_> = self
+            .poly
+            .params
+            .iter()
+            .filter(|p| {
+                p.bound().or_else(|| p.kind.family_bound()).is_some()
+                    || !p.lower.is_empty()
+                    || !p.upper.is_empty()
+            })
+            .collect();
+        pending.sort_by_key(|p| (p.param.arity != 0, p.param.id));
+        let mut bounds = Vec::new();
+        loop {
+            let ready: Vec<_> = pending
+                .extract_if(.., |p| {
+                    matches!(
+                        self.cache.params.get(&p.param.id),
+                        Some((_, ParameterValue::Inferred(_)))
+                    )
+                })
+                .collect();
+            if ready.is_empty() {
+                return bounds;
+            }
+            for parameter in ready {
+                let value = self.cache.params[&parameter.param.id].1.clone();
+                let stated = ParameterBounds::mapped(
+                    parameter.bound().or_else(|| parameter.kind.family_bound()),
+                    &parameter.lower,
+                    &parameter.upper,
+                    |ty| freshen_above(solver, self.cutoff, ty, self.at, &mut self.cache),
+                );
+                for mut relation in value.bound_edges(stated, parameter.bound_at) {
+                    self.read_relation(solver, &mut relation);
+                    bounds.push(relation);
+                }
+            }
+        }
+    }
+
+    pub(in crate::ccl::infer) fn clause_parameters(&self) -> ClauseParameters {
+        self.cache
+            .params
+            .iter()
+            .filter_map(|(&id, (_, value))| Some((id, Rc::clone(value.capability()?))))
+            .collect()
+    }
+
+    pub(in crate::ccl::infer) fn channel_names(
+        &self,
+    ) -> &HashMap<crate::ccl::Name, crate::ccl::Name> {
+        &self.cache.chan_doms
     }
 }
 
@@ -375,7 +1000,7 @@ pub(crate) fn assert_copied_apart_from(
         /// instantiation before `before` (`UseCapabilities::copies`).
         capability_copies: std::collections::HashSet<CapabilityVarId>,
         /// The binders the freshening renamed: a copy names their renames, never them.
-        renamed: std::collections::HashSet<crate::ccl::ty::WitnessId>,
+        renamed: std::collections::HashSet<WitnessId>,
     }
     impl Audit<'_> {
         /// A substitution a copy's bound or funkind edge carries: the kinds its eliminations name
@@ -384,7 +1009,7 @@ pub(crate) fn assert_copied_apart_from(
             for k in subst.eliminated_kinds() {
                 self.kind(&FunKind::Var(Rc::clone(k)));
             }
-            for w in subst.witness_ids() {
+            for w in subst.witness_names() {
                 assert!(
                     !self.renamed.contains(&w),
                     "an instantiation's bound names the binder {w:?}, which it renamed"
@@ -415,7 +1040,7 @@ pub(crate) fn assert_copied_apart_from(
                 }
             }
         }
-        fn term(&mut self, term: &Rc<crate::ccl::ty::HeldTerm>) {
+        fn term(&mut self, term: &Rc<HeldTerm>) {
             if !self.terms.insert(Rc::as_ptr(term)) {
                 return;
             }
@@ -461,14 +1086,16 @@ pub(crate) fn assert_copied_apart_from(
             } = ty
             {
                 self.kind(fun_kind);
-                if let Repr::Var(c) = capabilities.repr() {
-                    assert!(
-                        c.uid >= self.before.capability
-                            || c.level(self.solver) <= self.lim
-                            || self.capability_copies.contains(&c.uid),
-                        "an instantiation shares a capability variable above the cutoff {} with its scheme: {c:?}",
-                        self.lim
-                    );
+                if let Some((a, d)) = capabilities.variable_positions() {
+                    for c in [a, d] {
+                        assert!(
+                            c.uid >= self.before.capability
+                                || c.level(self.solver) <= self.lim
+                                || self.capability_copies.contains(&c.uid),
+                            "an instantiation shares a capability variable above the cutoff {} with its scheme: {c:?}",
+                            self.lim
+                        );
+                    }
                 }
             }
             for r in ty.own_refinements() {
@@ -500,24 +1127,540 @@ pub(crate) fn assert_copied_apart_from(
     }
 }
 
+/// The binder identities a graph copy will name, discovered before any copy is installed.
+/// The walk enters recorded facts only for handles above the cutoff.
+struct BinderInventory<'a> {
+    solver: &'a Solver,
+    lim: Level,
+    pending: Vec<Held>,
+    pending_bounds: Vec<Type>,
+    handles: std::collections::HashSet<HeldKey>,
+    telescope_entries: crate::ccl::infer_var::TelescopeEntries,
+    terms: HashMap<*const HeldTerm, Level>,
+    stack: Vec<Level>,
+    ordering_views:
+        std::collections::HashSet<*const crate::ccl::capabilities::OrderableIfRequiredBy>,
+    parameters: std::collections::HashSet<crate::ccl::ty::TypeParamId>,
+    names: std::collections::BTreeSet<crate::ccl::Name>,
+    sum_names: std::collections::BTreeSet<WitnessId>,
+}
+
+impl BinderInventory<'_> {
+    fn premise_binders(&mut self, poly: &PolyType) {
+        self.names.extend(
+            poly.params
+                .iter()
+                .flat_map(|p| p.param.index_names())
+                .cloned(),
+        );
+        self.names.extend(
+            poly.function_kinds
+                .term_binders
+                .iter()
+                .map(|(name, _)| name.clone()),
+        );
+        for context in poly.subtypes.iter().filter_map(|r| r.context.as_ref()) {
+            self.names
+                .extend(context.binders.iter().map(|(name, _)| name.clone()));
+        }
+        for barrier in &poly.result_barriers {
+            self.names.extend(barrier.private.iter().cloned());
+        }
+    }
+
+    fn include(&mut self, level: Level) {
+        if let Some(parent) = self.stack.last_mut() {
+            *parent = (*parent).max(level);
+        }
+    }
+
+    fn finish_position(&mut self) -> Level {
+        let level = self
+            .stack
+            .pop()
+            .expect("an inventoried position was entered");
+        self.include(level);
+        level
+    }
+}
+
+impl HeldVisitor for BinderInventory<'_> {
+    fn held(&mut self, held: Held) {
+        self.include(super::levels::handle_level(
+            self.solver,
+            &held,
+            super::levels::Purpose::Copy,
+        ));
+        self.pending.push(held);
+    }
+    fn type_node(&mut self, ty: &Type) {
+        self.stack
+            .push(super::levels::node_level(ty, super::levels::Purpose::Copy));
+        let param = match ty {
+            Type::Param(p) => Some(p),
+            Type::FamilyApp(app) => Some(&app.param),
+            _ => None,
+        };
+        if let Some(param) = param {
+            self.parameter(param);
+        }
+    }
+    fn leave_type(&mut self, ty: &Type) {
+        // A below-cutoff type is kept by transport. In particular, its internal binder labels
+        // may belong to a captured type, not to this definition.
+        if self.finish_position() <= self.lim {
+            return;
+        }
+        match ty {
+            Type::Fun {
+                binder, fun_kind, ..
+            } => {
+                self.names.extend(binder.names().cloned());
+                self.sum_names
+                    .extend(fun_kind.witnesses().iter().map(|w| *w.id()));
+            }
+            Type::DepTuple(components) => self
+                .names
+                .extend(components.iter().filter_map(|(n, _)| n.clone())),
+            Type::Family { binders, .. } => self
+                .names
+                .extend(binders.iter().filter_map(|(n, _)| n.clone())),
+            Type::Let(l) => {
+                self.substitution(&Subst::let_exit(l.name.clone(), Rc::clone(&l.definition)));
+            }
+            Type::Poly(poly) => {
+                // Copying::poly also visits declared parameters that do not occur in the body.
+                for p in &poly.params {
+                    self.parameter(&p.param);
+                }
+                self.premise_binders(poly);
+                for r in &poly.requires {
+                    self.trait_requirement(r);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn effect(&mut self, effect: &crate::ccl::capabilities::Effect) {
+        self.include(super::levels::effect_level(
+            effect,
+            super::levels::Purpose::Copy,
+        ));
+        self.names.extend(effect.variable().cloned());
+    }
+    fn trait_requirement(&mut self, requirement: &TraitRequirement) {
+        self.names.extend(requirement.terms.iter().cloned());
+        self.names
+            .extend(requirement.binders.iter().map(|(name, _)| name.clone()));
+    }
+    fn substitution(&mut self, subst: &Subst) {
+        subst.visit_mentioned_names(|name| {
+            self.names.insert(name);
+        });
+    }
+    fn enter_term(&mut self, term: &Rc<HeldTerm>) -> bool {
+        if let Some(level) = self.terms.get(&Rc::as_ptr(term)).copied() {
+            self.include(level);
+            false
+        } else {
+            self.stack.push(0);
+            true
+        }
+    }
+    fn leave_term(&mut self, term: &Rc<HeldTerm>) {
+        let level = self.finish_position();
+        self.terms.insert(Rc::as_ptr(term), level);
+    }
+    fn enter_ordering(&mut self, r: &Requirement) -> bool {
+        self.ordering_views
+            .insert(Rc::as_ptr(r.ordering().expect("an ordering requirement")))
+    }
+}
+
+impl<'a> BinderInventory<'a> {
+    fn new(solver: &'a Solver, lim: Level) -> Self {
+        Self {
+            solver,
+            lim,
+            pending: Vec::new(),
+            pending_bounds: Vec::new(),
+            handles: Default::default(),
+            telescope_entries: Default::default(),
+            terms: Default::default(),
+            stack: Vec::new(),
+            ordering_views: Default::default(),
+            parameters: Default::default(),
+            names: Default::default(),
+            sum_names: Default::default(),
+        }
+    }
+
+    fn telescope(&mut self, telescope: &Telescope) {
+        self.telescope_entries.visit(telescope, |name| {
+            self.names.insert(name.clone());
+        });
+    }
+
+    fn parameter(&mut self, param: &crate::ccl::ty::TypeParam) {
+        if param.opened_at.is_some_and(|level| level > self.lim) && self.parameters.insert(param.id)
+        {
+            self.pending_bounds
+                .extend(param.index_domains().iter().cloned());
+            self.pending_bounds.extend(param.bound.iter().cloned());
+            self.pending_bounds.extend(
+                param
+                    .lower
+                    .iter()
+                    .chain(&param.upper)
+                    .map(|(ty, _)| ty.clone()),
+            );
+        }
+    }
+
+    fn of(solver: &'a Solver, lim: Level, roots: impl FnOnce(&mut Self)) -> Self {
+        let mut inventory = Self::new(solver, lim);
+        roots(&mut inventory);
+        inventory.finish();
+        inventory
+    }
+
+    fn finish(&mut self) {
+        loop {
+            debug_assert!(self.stack.is_empty());
+            if let Some(bound) = self.pending_bounds.pop() {
+                bound.walk_held(self);
+                continue;
+            }
+            let Some(handle) = self.pending.pop() else {
+                break;
+            };
+            if !self.handles.insert(handle.key()) {
+                continue;
+            }
+            let copied = handle
+                .level(self.solver)
+                .is_none_or(|level| level > self.lim);
+            match &handle {
+                Held::Infer(v) if copied => self.telescope(&v.telescope),
+                // A copied kind edge may name the binders of a retained neighbor in its frame.
+                Held::FunKind(k) => self.telescope(&k.telescope),
+                Held::Capability(c) if copied => self.telescope(&c.telescope),
+                _ => {}
+            }
+            if copied {
+                handle.walk_copy_records(self.solver, self);
+            }
+        }
+    }
+}
+
+/// The definition's scope and the intervening binders a specialization enters.
+#[derive(Clone)]
+pub(crate) struct SpecializationScope {
+    pub(crate) definition: Telescope,
+    pub(crate) entered: Vec<crate::ccl::Name>,
+}
+
+impl SpecializationScope {
+    pub(crate) fn telescope(&self) -> Telescope {
+        self.definition.entered(self.entered.iter().cloned())
+    }
+}
+
+/// The definition a copy reads and the scope its copy stands in.
+#[derive(Clone, Default)]
+pub(crate) enum FreshenScope {
+    /// A copy that keeps its binders and scopes.
+    #[default]
+    Preserve,
+    /// An operator template: all its binders belong to the template.
+    Template { site: Telescope },
+    /// An instance of a let definition, placed at the use.
+    Instance {
+        definition: Telescope,
+        site: Telescope,
+    },
+    /// A specialization clone, placed at the definition with the binders its use entered.
+    Specialization {
+        scope: SpecializationScope,
+        own_params: Rc<[crate::ccl::ty::TypeParamId]>,
+    },
+}
+
+impl FreshenScope {
+    fn definition(&self) -> Option<&Telescope> {
+        match self {
+            Self::Instance { definition, .. } => Some(definition),
+            Self::Specialization { scope, .. } => Some(&scope.definition),
+            Self::Preserve | Self::Template { .. } => None,
+        }
+    }
+
+    /// A parameter has no original variable's telescope to inherit.
+    fn parameter_telescope(&self) -> Telescope {
+        match self {
+            Self::Instance { site, .. } => site.clone(),
+            Self::Specialization { scope, .. } => scope.telescope(),
+            Self::Preserve | Self::Template { .. } => Telescope::empty(),
+        }
+    }
+
+    fn own_params(&self) -> Option<Rc<[crate::ccl::ty::TypeParamId]>> {
+        match self {
+            Self::Specialization { own_params, .. } => Some(Rc::clone(own_params)),
+            _ => None,
+        }
+    }
+}
+
+/// A parameter's replacement. An inferred family is a variable standing under its index
+/// binders; the ordinary inferred type is the zero-binder case. A parameter that remains
+/// abstract is represented by its rigid type parameter.
+#[derive(Clone)]
+pub(crate) enum ParameterValue {
+    Rigid(Rc<crate::ccl::ty::TypeParam>),
+    Inferred(Type),
+    /// A parameter of the capability lattice. A rigid one also holds its opened identity.
+    Clause {
+        parameter: Option<Rc<crate::ccl::ty::TypeParam>>,
+        variable: Rc<CapabilityVar>,
+    },
+}
+
+impl ParameterValue {
+    /// The direction of a parameter bounded by one of the clause kinds.
+    pub(crate) fn clause_direction(bound: Option<&Type>) -> Option<bool> {
+        match bound {
+            Some(Type::Nominal(decl, _)) if *decl == crate::ccl::nominal::effect() => Some(true),
+            Some(Type::Nominal(decl, _)) if *decl == crate::ccl::nominal::context() => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Open a rigid parameter at its own lattice. A clause variable holds the rigid capability
+    /// and its declared exclusions, as a rigid type parameter holds its declared bounds.
+    pub(crate) fn opened(
+        solver: &mut Solver,
+        param: Rc<crate::ccl::ty::TypeParam>,
+        telescope: &Telescope,
+    ) -> Self {
+        let Some(of_causes) = Self::clause_direction(param.bound.as_ref()) else {
+            return Self::Rigid(param);
+        };
+        Self::clause(solver, &param, of_causes, param.level(), telescope, true)
+    }
+
+    fn clause(
+        solver: &mut Solver,
+        param: &Rc<crate::ccl::ty::TypeParam>,
+        of_causes: bool,
+        level: Level,
+        telescope: &Telescope,
+        rigid: bool,
+    ) -> Self {
+        use crate::ccl::capabilities::{ClauseParam, LocatedCapability};
+        let variable = CapabilityVar::fresh(solver, level, telescope);
+        variable.set_open_input(solver, of_causes);
+        let clause = ClauseParam::whole(Rc::clone(param), of_causes);
+        if rigid {
+            variable.record(
+                solver,
+                LocatedCapability {
+                    item: Capability::Param(clause.clone()),
+                    at: None,
+                },
+            );
+        }
+        clause.bound_variable(solver, &variable);
+        Self::Clause {
+            parameter: rigid.then(|| Rc::clone(param)),
+            variable,
+        }
+    }
+
+    pub(crate) fn capability(&self) -> Option<&Rc<CapabilityVar>> {
+        match self {
+            Self::Clause { variable, .. } => Some(variable),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn clause_bounds(
+        &self,
+        declaration: &crate::ccl::ty::PolyParam,
+        lookup: impl Fn(crate::ccl::ty::TypeParamId) -> Option<Rc<CapabilityVar>>,
+    ) -> Vec<CapabilityPremise> {
+        use crate::ccl::capabilities::{Blame, Upper};
+        let Some(variable) = self.capability() else {
+            return Vec::new();
+        };
+        let of_causes = Self::clause_direction(declaration.bound()).expect("a clause declaration");
+        let within = |owner, allowed, at: Option<_>| CapabilityPremise::Within {
+            owner,
+            upper: Upper {
+                allowed: Capabilities::var(allowed),
+                of_requires: !of_causes,
+                of_causes,
+                forbidden: Default::default(),
+                blame: at.map_or(Blame::Signature(None), Blame::Bound),
+            },
+        };
+        let bound = |(ty, at): &(Type, _)| {
+            let Type::Param(other) = ty else {
+                unreachable!("a clause subset bound names another clause parameter");
+            };
+            (
+                lookup(other.id).expect("the earlier clause parameter is in scope"),
+                *at,
+            )
+        };
+        declaration
+            .lower
+            .iter()
+            .map(bound)
+            .map(|(lower, at)| within(lower, Rc::clone(variable), at))
+            .chain(
+                declaration
+                    .upper
+                    .iter()
+                    .map(bound)
+                    .map(|(upper, at)| within(Rc::clone(variable), upper, at)),
+            )
+            .collect()
+    }
+
+    pub(crate) fn rigid_parameter(&self) -> Option<&Rc<crate::ccl::ty::TypeParam>> {
+        match self {
+            Self::Rigid(param)
+            | Self::Clause {
+                parameter: Some(param),
+                ..
+            } => Some(param),
+            _ => None,
+        }
+    }
+
+    /// An ordinary parameter at an opened type, with no index binders.
+    pub(crate) fn of_type(ty: Type) -> Self {
+        match ty {
+            Type::Param(param) => Self::Rigid(param),
+            body => Self::Inferred(body),
+        }
+    }
+
+    /// Read a parameter at its arguments. Inference suspends a family variable on the
+    /// substitution from its own binders to these terms.
+    pub(crate) fn apply(&self, solver: &mut Solver, args: Vec<Rc<HeldTerm>>) -> Type {
+        match self {
+            Self::Rigid(param) => {
+                debug_assert_eq!(
+                    param.arity,
+                    args.len(),
+                    "a parameter is applied to all its indices"
+                );
+                if args.is_empty() {
+                    Type::Param(Rc::clone(param))
+                } else {
+                    Type::FamilyApp(crate::ccl::ty::FamilyApp::new(Rc::clone(param), args))
+                }
+            }
+            Self::Inferred(family @ Type::Family { binders, .. }) => {
+                let names: Vec<_> = binders
+                    .iter()
+                    .map(|(name, _)| name.clone().expect("an inferred family names each index"))
+                    .collect();
+                let body = crate::ccl::subst::family_at_names(solver, family, &names);
+                crate::ccl::subst::discharge_binders(solver, &names, &body, &args)
+            }
+            Self::Inferred(ty) => {
+                assert!(args.is_empty(), "an ordinary parameter takes no arguments");
+                ty.clone()
+            }
+            Self::Clause { .. } => unreachable!("a clause parameter is not a type family"),
+        }
+    }
+
+    /// Bounds on the value of a parameter, at its index binders (none for an ordinary
+    /// parameter). The caller has already instantiated the types the declaration states.
+    pub(crate) fn bound_edges(
+        &self,
+        bounds: ParameterBounds,
+        bound_at: Option<chl_parser::ast::Span>,
+    ) -> Vec<SubtypeRequirement> {
+        let ty = match self {
+            Self::Inferred(ty) => ty,
+            _ => unreachable!("a rigid parameter carries its declared bounds"),
+        };
+        let written = |lower, upper, at: Option<chl_parser::ast::Span>| {
+            SubtypeRequirement::new(lower, upper)
+                .at((None, at.map(crate::ccl::infer_var::Origin::Written)))
+        };
+        let mut edges = Vec::new();
+        for (lower, at) in bounds.lower {
+            edges.push(written(lower, ty.clone(), at));
+        }
+        for (upper, at) in bounds
+            .upper
+            .into_iter()
+            .chain(bounds.bound.map(|ty| (ty, bound_at)))
+        {
+            edges.push(written(ty.clone(), upper, at));
+        }
+        edges
+    }
+
+    /// A zero-argument parameter's type. A family's body is not a type outside its binders.
+    pub(crate) fn ordinary_type(&self) -> Option<Type> {
+        match self {
+            Self::Rigid(param)
+            | Self::Clause {
+                parameter: Some(param),
+                ..
+            } if param.arity == 0 => Some(Type::Param(Rc::clone(param))),
+            Self::Inferred(ty) if !matches!(ty, Type::Family { .. }) => Some(ty.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// The types a parameter's kind and clause state, already read at the other parameters.
+pub(crate) struct ParameterBounds {
+    pub(crate) bound: Option<Type>,
+    pub(crate) lower: Vec<(Type, Option<chl_parser::ast::Span>)>,
+    pub(crate) upper: Vec<(Type, Option<chl_parser::ast::Span>)>,
+}
+
+impl ParameterBounds {
+    pub(crate) fn mapped(
+        bound: Option<&Type>,
+        lower: &[(Type, Option<chl_parser::ast::Span>)],
+        upper: &[(Type, Option<chl_parser::ast::Span>)],
+        mut f: impl FnMut(&Type) -> Type,
+    ) -> Self {
+        let mut edges = |types: &[(Type, Option<chl_parser::ast::Span>)]| {
+            types.iter().map(|(ty, at)| (f(ty), *at)).collect()
+        };
+        let lower = edges(lower);
+        let upper = edges(upper);
+        let bound = bound.map(f);
+        Self {
+            bound,
+            lower,
+            upper,
+        }
+    }
+}
+
 /// Cache for [`freshen_above`]: each original quantified variable maps to its
 /// single fresh replacement so multiple occurrences share the same fresh var,
 /// and each quantified channel-domain name ([`Type::ChanDom`]) maps to its
-/// single fresh (or pre-seeded — see [`seed_chan_dom_pairings`]) rename.
+/// single fresh or re-emission-supplied name.
 #[derive(Default)]
 pub struct FreshenCache {
-    /// The first variable this freshening can mint. Earlier variables keep their existing
-    /// witness scopes when a function carrying them is copied.
-    pub first_var: Option<InferVarId>,
-    /// When set, every variable this freshening mints stands at *this* telescope instead
-    /// of its original's — the operator-scheme instantiation mode
-    /// ([`PolyScheme::instantiate_in`]). A template's own variables stand nowhere but under
-    /// the template's own functions, so an original's telescope holds only those
-    /// functions' binders, and the copy enters each after the site's as this
-    /// instantiation names it ([`binders`](Self::binders)). Unset for specialization
-    /// clones, which stand where their definition stood or under the binders their use
-    /// entered ([`entered_binders`](Self::entered_binders)).
-    pub site_telescope: Option<Telescope>,
+    /// Inference variables this freshening minted. Other variables keep their witness scopes.
+    allocations: super::state::InferenceAllocations,
+    /// The definition's binders and the copy's placement.
+    scope: FreshenScope,
     /// Each solver handle this freshening copied, by the original's key, with its copy: an
     /// inference, barrier, kind or capability variable, an ordering requirement, a trait
     /// obligation ([`HeldKey`]). Every kind is copied once per freshening and the same copy is
@@ -525,22 +1668,20 @@ pub struct FreshenCache {
     /// constrained apart: a kind forced to `Data` at one use stays open at another, and a
     /// `String` use of `λ 𝑥 → 𝑥 + 1` does not narrow the `Int` use's obligation. A copy is
     /// recorded before the original's state is copied into it, so a cycle reaches the copy.
-    pub copies: HashMap<HeldKey, CopyEntry>,
-    pub(crate) orderings_building: Vec<HeldKey>,
-    pub(crate) waiting: Vec<WaitingCapability>,
-    /// Original quantified channel-domain name → its rename. Seeded by
-    /// `specialize_use` with use-site pairings; unpaired names mint fresh.
-    pub chan_doms: HashMap<crate::ccl::Name, crate::ccl::Name>,
-    /// Original kind-variable binder → the copy's binder at the same position.
+    copies: HashMap<HeldKey, CopyEntry>,
+    /// Original quantified channel-domain name → its instance name. Re-emission supplies
+    /// the names of result channels already minted by the use that it specializes.
+    chan_doms: HashMap<crate::ccl::Name, crate::ccl::Name>,
+    /// A witness binder's name in this copy.
     ///
     /// A kind variable's binders are quantified with it: they are the scope its edges
     /// rename into (`src/ccl/design/type-inference.md`, "A consumer's binders are a scope,
     /// not a name"), and the references naming them live in the bounds this freshening
     /// copies. Carrying a reference across without the rename leaves the copy's bounds
-    /// spelling the definition's binder, which nothing below the copy binds — the same
-    /// α-conversion [`Type::alpha_convert_sum`] performs for a written sum and
-    /// [`chan_doms`](Self::chan_doms) for a rigid channel name.
-    pub witnesses: HashMap<crate::ccl::ty::WitnessId, crate::ccl::ty::WitnessId>,
+    /// spelling the definition's binder. Written sums use the same correspondence for
+    /// their binders, ranges and the parts of the function that read them.
+    witnesses: HashMap<WitnessId, WitnessId>,
+    witness_revision: u64,
     /// Original type parameter → what this copy stands it at
     /// (`src/ccl/design/type-parameters.md`, "Instantiation" and "Specialization").
     ///
@@ -550,64 +1691,43 @@ pub struct FreshenCache {
     /// fresh variables its pin ties to the use's types; a parameter deeper than that
     /// belongs to a definition nested in the clone, which stays generic, so it is
     /// re-minted as a new parameter.
-    pub params: HashMap<crate::ccl::ty::TypeParamId, (Rc<crate::ccl::ty::TypeParam>, Type)>,
-    /// The scope a variable minted for a type parameter stands in: the use site's,
-    /// at instantiation, and the clone's, in a specialization clone. A parameter has no
-    /// variable of its own whose telescope a copy could inherit.
-    pub param_telescope: Option<Telescope>,
-    /// The scope a let-generalized binding's instantiation stands in: the use site's, which
-    /// holds the definition site's and every binder entered between the two. Each variable
-    /// minted stands there with the binders its original stood under inside the definition
-    /// entered after it, so an argument whose type reads a binder of the use site flows into
-    /// the instance ([`PolyScheme::instantiate_with_params`]).
-    pub use_telescope: Option<Telescope>,
-    /// The definition's enclosing scope, recorded at its binding. It determines which
-    /// binders a copy keeps, independent of the scope where the copy stands.
-    /// None for a copy that keeps every original name.
-    pub definition_site: Option<Telescope>,
-    /// The binders a specialization clone stands under besides its definition's: those
-    /// between the definition and the use that the use's instance reads, which the clone is
-    /// placed under (`infer::solve::specialize_use`). Each variable minted stands where its
-    /// original did with these entered.
-    pub entered_binders: Vec<crate::ccl::Name>,
-    /// The obligation copies a specialization clone reset, having assumed one of the
-    /// binding's own type parameters ([`Self::own_params`]): each resolves against its trait's
-    /// instances once the pin delivers the use's types (`infer::solve::specialize_use`).
+    params: HashMap<crate::ccl::ty::TypeParamId, (Rc<crate::ccl::ty::TypeParam>, ParameterValue)>,
+    declarations: HashMap<crate::ccl::ty::TypeParamId, (Rc<PolyType>, usize)>,
+    projected_families: HashMap<crate::ccl::ty::TypeParamId, usize>,
+    type_bindings: HashMap<crate::ccl::ty::TypeParamId, TypeParameterBinding>,
+    result_barriers: HashMap<crate::ccl::ty::TypeParamId, Rc<[crate::ccl::Name]>>,
+    /// Obligation copies reset because their assumptions named the specialized definition's
+    /// own type parameters. They resolve once the pin delivers the use's types.
     pub reset_obligations: Vec<Rc<TraitObligation>>,
-    /// For a specialization clone, the specialized binding's own type parameters:
-    /// an obligation copy assuming one is reset
-    /// ([`TraitObligation::reset_for_specialization`]), and the rest of its
-    /// assumptions are freshened with the clone. `None` for an instantiation.
-    pub own_params: Option<Rc<[crate::ccl::ty::TypeParamId]>>,
     /// The use an instantiation or a specialization clone is made for, where each copy of an
     /// ordering requirement is reported (`docs/chl-spec.md`, "Conditional ordering
     /// requirements"). `None` for a copy no use makes.
-    pub use_at: Option<crate::ccl::provenance::NodeId>,
+    site: Option<InstantiationSite>,
     /// The assumptions in scope at that use: each copy of a trait obligation or an ordering
     /// requirement made for the use is answered under them too, its instantiation's and its
     /// specialization's alike.
-    pub use_assumptions: Vec<Rc<TraitRequirement>>,
+    use_assumptions: Vec<Rc<TraitRequirement>>,
     /// An operator scheme's Pi binder → the name this instantiation gives it.
-    pub binders: HashMap<crate::ccl::Name, crate::ccl::Name>,
+    binders: crate::ccl::scope::Renames,
+    rename_work: Option<crate::ccl::scope::RenameWork>,
     /// The names in `binders`' values: each a name [`Self::binder_name`] minted.
-    pub(crate) minted_binders: std::collections::HashSet<crate::ccl::Name>,
-    /// Opened family parameter → what this instantiation stands it at: a variable that may
-    /// read the binders beside it, one per term the parameter is applied to. An application
-    /// is the variable with those binders discharged to its terms
-    /// (`src/ccl/design/nominal-types.md`, "Family parameters").
-    pub family_params: HashMap<
-        crate::ccl::ty::TypeParamId,
-        (Rc<crate::ccl::ty::TypeParam>, Vec<crate::ccl::Name>, Type),
-    >,
-    /// Fixed-field dependencies, each minted with its holder's fixed part, before the holder,
-    /// and installed once the holder is registered. Minting reads no recorded state.
-    pub(crate) pending_installation: Vec<Held>,
-    /// Type-variable records can wait until other records have named their copies.
-    pub(crate) deferred_installation: std::collections::VecDeque<Held>,
-    pub(crate) installing: bool,
+    minted_binders: std::collections::HashSet<crate::ccl::Name>,
+    /// Ordering operand construction must register its proof before the facts it reaches are
+    /// installed. Nested operands share the pending installation plan.
+    ordering_instances: HashMap<u32, Rc<OrderingIdentity>>,
+    assembling_orderings: Vec<HeldKey>,
+    deferred_records: CopyPlan,
+    deferred_installation: std::collections::VecDeque<Rc<InferVar>>,
+    installing: bool,
+    binder_plan: Option<crate::ccl::names::NameMintMark>,
+    copied_telescopes: crate::ccl::infer_var::CopiedTelescopes,
+    policy: Option<CopyPolicy>,
+    held_copies: HeldCopies,
+    held_levels: super::levels::HeldLevels,
+    capability_unions: crate::ccl::capabilities::CopiedCapabilityUnions,
 }
 
-pub enum CopyEntry {
+enum CopyEntry {
     Minting,
     Minted(Held),
     Installing(Held),
@@ -627,61 +1747,216 @@ impl FreshenCache {
         Self::default()
     }
 
-    /// The scope a copy of a variable standing in `original` stands in.
-    ///
-    /// An operator scheme's template stands nowhere but under its own functions' binders, so the
-    /// copy enters each, as this instantiation names it, after the site's
-    /// ([`Self::site_telescope`]). A let-generalized binding's instance stands at the use with
-    /// the binders its original stood under inside the definition entered after it, each of the
-    /// definition's own under the instance's name ([`Self::binders`]);
-    /// [`rename_instance_binders`] carries the renames into what the copies' bounds read. A
-    /// specialization clone stands where its original did, each of the definition's own binders
-    /// under the clone's name, with the binders its use entered ([`Self::entered_binders`]).
-    pub(crate) fn copied_telescope(&mut self, original: &Telescope) -> Telescope {
-        if let Some(site) = self.site_telescope.clone() {
-            let mut template: Vec<_> = original.iter().cloned().collect();
-            template.reverse();
-            return template
-                .into_iter()
-                .fold(site, |t, n| t.extended(self.binder_name(&n)));
+    pub(crate) fn for_specialization(
+        scope: SpecializationScope,
+        own_params: Rc<[crate::ccl::ty::TypeParamId]>,
+        site: InstantiationSite,
+        use_assumptions: Vec<Rc<TraitRequirement>>,
+        chan_doms: HashMap<crate::ccl::Name, crate::ccl::Name>,
+    ) -> Self {
+        Self {
+            scope: FreshenScope::Specialization { scope, own_params },
+            site: Some(site),
+            use_assumptions,
+            chan_doms,
+            ..Self::new()
         }
-        match self.use_telescope.clone() {
-            Some(site) => {
-                let definition = self
-                    .definition_site
-                    .clone()
-                    .expect("an instance knows the scope of its definition");
-                site.entered_from_as(original, |n| {
-                    if is_definition_binder(&definition, n) && !self.names_instance_binder(n) {
-                        self.binder_name(n)
-                    } else {
-                        n.clone()
-                    }
-                })
+    }
+
+    fn use_at(&self) -> Option<NodeId> {
+        self.site.as_ref().map(|site| site.node)
+    }
+
+    fn instantiated_raise(&self, raised: &Raised, ty: Type) -> Raised {
+        match &self.site {
+            Some(site) => Raised {
+                site: raised.site,
+                instance: site.instantiate(&raised.instance),
+                ty,
+            },
+            None => raised.instantiated(ty, None),
+        }
+    }
+
+    /// The fresh replacement re-emission binds in the source declaration. Clause positions
+    /// have not been emitted yet: allocate their parameter rather than copying a recorded
+    /// capability graph, which is what graph freshening does for those positions.
+    pub(crate) fn specialization_parameter(
+        &mut self,
+        solver: &mut Solver,
+        cutoff: Level,
+        target: FreshenLevel,
+        param: &Rc<crate::ccl::ty::TypeParam>,
+    ) -> ParameterValue {
+        Copying::with(solver, cutoff, target, self, |solver, copying| {
+            if let Some(value) = copying.cache.params.get(&param.id) {
+                return value.1.clone();
             }
-            None => {
-                let renamed = match self.definition_site.clone() {
-                    Some(site) => {
-                        let mut entries: Vec<crate::ccl::Name> = original
-                            .iter()
-                            .map(|n| {
-                                if is_definition_binder(&site, n) && !self.names_instance_binder(n)
-                                {
-                                    self.binder_name(n)
-                                } else {
-                                    n.clone()
-                                }
-                            })
-                            .collect();
-                        entries.reverse();
-                        entries
-                            .into_iter()
-                            .fold(Telescope::empty(), |t, n| t.extended(n))
-                    }
-                    None => original.clone(),
-                };
-                renamed.entered(self.entered_binders.iter().cloned())
+            if let Some(of_causes) = ParameterValue::clause_direction(param.bound.as_ref()) {
+                copying.cache.instantiate_clause_parameter(
+                    solver,
+                    target.level_of(param.level()),
+                    param,
+                    of_causes,
+                )
+            } else {
+                copying.parameter(solver, param)
             }
+        })
+    }
+
+    fn instantiate_clause_parameter(
+        &mut self,
+        solver: &mut Solver,
+        level: Level,
+        param: &Rc<crate::ccl::ty::TypeParam>,
+        of_causes: bool,
+    ) -> ParameterValue {
+        let value = ParameterValue::clause(
+            solver,
+            param,
+            of_causes,
+            level,
+            &self.scope.parameter_telescope(),
+            false,
+        );
+        let previous = self
+            .params
+            .insert(param.id, (Rc::clone(param), value.clone()));
+        debug_assert!(previous.is_none());
+        value
+    }
+
+    pub(crate) fn parameter_copy(&self, param: crate::ccl::ty::TypeParamId) -> Option<Type> {
+        self.params
+            .get(&param)
+            .and_then(|(_, value)| value.ordinary_type())
+    }
+
+    fn enter(&mut self, policy: CopyPolicy) {
+        assert_eq!(
+            *self.policy.get_or_insert(policy),
+            policy,
+            "one freshening cache has one solver, cutoff and level placement"
+        );
+    }
+
+    fn plan_binders(
+        &mut self,
+        solver: &Solver,
+        lim: Level,
+        roots: impl FnOnce(&mut BinderInventory<'_>),
+    ) {
+        if self.scope.definition().is_none() {
+            return;
+        }
+        let inventory = BinderInventory::of(solver, lim, roots);
+        assert!(
+            self.binder_plan.is_none(),
+            "one definition copy has one immutable binder plan"
+        );
+        let mark = crate::ccl::names::NameMintMark::now();
+        self.instance_renames(inventory.names);
+        if matches!(self.scope, FreshenScope::Instance { .. }) {
+            for w in inventory.sum_names {
+                self.reserve_sum_witness(w);
+            }
+        }
+        self.binder_plan = Some(mark);
+    }
+
+    fn definition_renames(&self) -> Option<&crate::ccl::scope::Renames> {
+        (self.binder_plan.is_some() && !self.binders.is_empty()).then_some(&self.binders)
+    }
+
+    /// The telescope of a copied variable, under the names its instance binds.
+    pub(crate) fn copied_telescope(&mut self, original: &Telescope) -> Telescope {
+        if self.binder_plan.is_none() {
+            return self.remap_telescope(original);
+        }
+        if let Some(copy) = self.copied_telescopes.get(original) {
+            return copy;
+        }
+        let copy = self.remap_telescope(original);
+        self.copied_telescopes.record(original, &copy);
+        copy
+    }
+
+    fn remap_telescope(&mut self, original: &Telescope) -> Telescope {
+        match self.scope.clone() {
+            FreshenScope::Preserve => original.clone(),
+            FreshenScope::Template { site } => {
+                let mut template: Vec<_> = original.iter().cloned().collect();
+                template.reverse();
+                template
+                    .into_iter()
+                    .fold(site, |t, n| t.extended(self.binder_name(&n)))
+            }
+            FreshenScope::Instance { definition, site } => {
+                site.entered_from_as(original, |n| self.definition_name(&definition, n))
+            }
+            FreshenScope::Specialization { scope, .. } => {
+                let mut entries: Vec<_> = original
+                    .iter()
+                    .map(|n| self.definition_name(&scope.definition, n))
+                    .collect();
+                entries.reverse();
+                entries
+                    .into_iter()
+                    .fold(Telescope::empty(), |t, n| t.extended(n))
+                    .entered(scope.entered)
+            }
+        }
+    }
+
+    fn instantiate_kind_parameter(
+        &mut self,
+        solver: &mut Solver,
+        level: Level,
+        formal: &Rc<FunKindVar>,
+    ) -> Rc<FunKindVar> {
+        if let Some(copy) = self.copy_of(formal) {
+            return copy;
+        }
+        if !formal.is_quantified() {
+            return Rc::clone(formal);
+        }
+        let owner = formal
+            .binders_of()
+            .map(|k| self.instantiate_kind_parameter(solver, level, k));
+        let telescope = self.copied_telescope(&formal.telescope);
+        let copy = formal.instantiate_quantified(solver, level, telescope, owner);
+        self.record_copy(formal, Rc::clone(&copy));
+        for (i, name) in formal.named_binder_ids(solver).into_iter().enumerate() {
+            self.record_witness(name, copy.binder_id_at(solver, i));
+        }
+        copy
+    }
+
+    fn reserve_sum_witness(&mut self, from: WitnessId) {
+        if !self.witnesses.contains_key(&from) {
+            self.record_witness(
+                from,
+                WitnessId(crate::ccl::infer_var::fresh_witness_binder_id()),
+            );
+        }
+    }
+
+    fn record_witness(&mut self, from: WitnessId, to: WitnessId) {
+        if self.witnesses.insert(from, to) != Some(to) {
+            self.witness_revision += 1;
+        }
+    }
+
+    fn definition_name(
+        &mut self,
+        definition: &Telescope,
+        name: &crate::ccl::Name,
+    ) -> crate::ccl::Name {
+        if is_definition_binder(definition, name) {
+            self.binder_name(name)
+        } else {
+            name.clone()
         }
     }
 
@@ -695,11 +1970,11 @@ impl FreshenCache {
     }
 
     /// Record `copy` as this freshening's copy of `original`.
-    pub fn record_copy<K: HeldKind>(&mut self, original: &K, copy: K) {
+    fn record_copy<K: HeldKind>(&mut self, original: &K, copy: K) {
         let previous = self
             .copies
             .insert(original.held_key(), CopyEntry::Installed(copy.into_held()));
-        debug_assert!(
+        assert!(
             previous.is_none(),
             "{:?} was copied twice by one freshening: a copy is registered before anything is \
              freshened from its original, so a cycle back to the original finds it",
@@ -720,13 +1995,11 @@ impl FreshenCache {
     /// ([`is_definition_binder`]), as it does in telescopes and substitutions: a label naming a
     /// binder bound outside the definition stays the one variables and substitutions read.
     fn label_name(&mut self, n: &crate::ccl::Name) -> crate::ccl::Name {
-        if self.site_telescope.is_some() {
+        if matches!(&self.scope, FreshenScope::Template { .. }) {
             return self.binder_name(n);
         }
-        match self.definition_site.clone() {
-            Some(site) if is_definition_binder(&site, n) => self.binder_name(n),
-            _ => n.clone(),
-        }
+        let definition = self.scope.definition().cloned();
+        definition.map_or_else(|| n.clone(), |site| self.definition_name(&site, n))
     }
 
     /// The renames this instance owes `names`: each of the definition's binders among them, to
@@ -736,7 +2009,7 @@ impl FreshenCache {
         &mut self,
         names: impl IntoIterator<Item = crate::ccl::Name>,
     ) -> crate::ccl::scope::Renames {
-        let Some(site) = self.definition_site.clone() else {
+        let Some(site) = self.scope.definition().cloned() else {
             return crate::ccl::scope::Renames::new();
         };
         let owed: Vec<crate::ccl::Name> = names
@@ -744,9 +2017,9 @@ impl FreshenCache {
             .filter(|n| is_definition_binder(&site, n) && !self.names_instance_binder(n))
             .collect();
         owed.into_iter()
-            .map(|n| {
+            .filter_map(|n| {
                 let to = self.binder_name(&n);
-                (n, to)
+                (n != to).then_some((n, to))
             })
             .collect()
     }
@@ -784,38 +2057,27 @@ impl FreshenCache {
         }
     }
 
-    /// Name afresh each of `names` that is the copied definition's own binder
-    /// ([`is_definition_binder`]): a clone's term binders, named before its types are copied so
-    /// the two agree.
-    pub fn name_definition_binders(&mut self, names: impl IntoIterator<Item = crate::ccl::Name>) {
-        if let Some(scope) = self.definition_site.clone() {
-            for n in names {
-                assert!(
-                    !scope.contains(&n),
-                    "a definition binds a name already in its enclosing scope"
-                );
-                if is_definition_binder(&scope, &n) {
-                    self.binder_name(&n);
-                }
-            }
-        }
-    }
-
-    /// The name this freshening gives the binder `n`, minted the first time it is asked. A name
-    /// this freshening minted is already the instance's and is its own.
+    /// A definition copy names only the binders registered by its source inventory. Opening a
+    /// body can introduce names not in that inventory; those names already stand in the copy.
+    /// A template (which has no definition inventory) assigns names at first use.
     fn binder_name(&mut self, n: &crate::ccl::Name) -> crate::ccl::Name {
         if self.names_instance_binder(n) {
             return n.clone();
         }
-        let minted = &mut self.minted_binders;
-        self.binders
-            .entry(n.clone())
-            .or_insert_with(|| {
-                let to = crate::ccl::Name::fresh_like(n);
-                minted.insert(to.clone());
-                to
-            })
-            .clone()
+        if let Some(to) = self.binders.get(n) {
+            return to.clone();
+        }
+        if let Some(mark) = self.binder_plan {
+            assert!(
+                mark.minted_after(n),
+                "the source binder {n:?} was absent from the definition's copy inventory"
+            );
+            return n.clone();
+        }
+        let to = crate::ccl::Name::fresh_like(n);
+        self.minted_binders.insert(to.clone());
+        self.binders.insert(n.clone(), to.clone());
+        to
     }
 }
 
@@ -831,7 +2093,7 @@ fn is_definition_binder(site: &Telescope, n: &crate::ccl::Name) -> bool {
 }
 
 /// The level [`freshen_above`] assigns to each fresh variable it mints.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FreshenLevel {
     /// Mint every fresh variable at this one level. Use-site instantiation
     /// wants the copy to live at the *use's* level so it integrates with that
@@ -872,27 +2134,92 @@ fn freshen_fun_kind(
     target: FreshenLevel,
     cache: &mut FreshenCache,
 ) -> FunKind {
-    match fun_kind {
-        FunKind::Compute | FunKind::Data(None) => fun_kind.clone(),
-        FunKind::Data(Some(witnesses)) => FunKind::Data(Some(Rc::new(
-            witnesses
-                .iter()
-                .map(|w| w.map_types(|t| freshen_above(solver, lim, t, target, cache)))
-                .collect(),
-        ))),
-        FunKind::Var(kv) => FunKind::Var(freshen_handle(solver, lim, kv, target, cache)),
-    }
+    Copying::with(solver, lim, target, cache, |solver, copying| {
+        super::transport::transport_fun_kind(solver, fun_kind, Side::Both, copying)
+    })
 }
 
 /// `r` as this freshening copies it ([`super::transport::transport_requirement`]).
 fn freshen_requirement(
     solver: &mut Solver,
     lim: Level,
-    r: &crate::ccl::capabilities::Requirement,
+    r: &Requirement,
     target: FreshenLevel,
     cache: &mut FreshenCache,
-) -> crate::ccl::capabilities::Requirement {
-    super::transport::transport_requirement(solver, r, &mut Copying::new(lim, target, cache))
+) -> Requirement {
+    Copying::with(solver, lim, target, cache, |solver, copying| {
+        super::transport::transport_requirement(solver, r, copying)
+    })
+}
+
+/// Written binders need identities before any of the premise's types can read them.
+fn name_written_binders(r: &TraitRequirement) -> Option<Vec<crate::ccl::Name>> {
+    r.binders.iter().any(|(name, _)| name.is_raw()).then(|| {
+        r.binders
+            .iter()
+            .map(|(name, _)| {
+                if name.is_raw() {
+                    crate::ccl::Name::fresh_like(name)
+                } else {
+                    name.clone()
+                }
+            })
+            .collect()
+    })
+}
+
+/// Copy a trait premise with the lexical binders its instantiated types read.
+fn freshen_trait_requirement(
+    solver: &mut Solver,
+    lim: Level,
+    r: &TraitRequirement,
+    target: FreshenLevel,
+    cache: &mut FreshenCache,
+    renames: &InstanceNames,
+    written_binders: Option<&[crate::ccl::Name]>,
+) -> TraitRequirement {
+    let named;
+    let r = if let Some(names) = written_binders {
+        // Family applications in the premise create solver variables under the
+        // argument's binders. Give written binders a scope before transporting them.
+        let _g = cache.use_at().map(|node_id| {
+            crate::ccl::provenance::enter(
+                node_id,
+                "infer.quantified_requirement",
+                crate::ccl::provenance::Nature::Machinery,
+            )
+        });
+        named = r.with_binders_named(solver, names);
+        &named
+    } else {
+        r
+    };
+    let mut r = r.map_types(|ty| {
+        let mut ty = freshen_above(solver, lim, ty, target, cache);
+        renames.apply(solver, &mut ty, &cache.binders);
+        ty
+    });
+    for name in r
+        .terms
+        .iter_mut()
+        .chain(r.binders.iter_mut().map(|(name, _)| name))
+    {
+        if let Some(actual) = cache.binders.get(name) {
+            *name = actual.clone();
+        }
+    }
+    if let Some(output) = &mut r.output_refinement {
+        for operand in &mut output.operands {
+            renames.rename_held(operand, &cache.binders);
+        }
+    }
+    for (name, domain) in &r.binders {
+        solver
+            .binder_domains
+            .entry(name.clone())
+            .or_insert_with(|| domain.clone());
+    }
+    r
 }
 
 /// A new copy of `r`, an ordering requirement, over its positions, source and capabilities
@@ -900,10 +2227,10 @@ fn freshen_requirement(
 fn copy_ordering(
     solver: &mut Solver,
     lim: Level,
-    r: &crate::ccl::capabilities::Requirement,
+    r: &Requirement,
     target: FreshenLevel,
     cache: &mut FreshenCache,
-) -> crate::ccl::capabilities::Requirement {
+) -> Requirement {
     let order = r
         .ordering()
         .expect("an ordering handle holds an ordering requirement");
@@ -912,15 +2239,29 @@ fn copy_ordering(
         .as_ref()
         .map(|t| freshen_above(solver, lim, t, target, cache));
     let positions = freshen_above(solver, lim, &order.positions, target, cache);
-    let capabilities = match order.capabilities.repr() {
-        Repr::Var(v) => Capabilities::var(freshen_handle(solver, lim, v, target, cache)),
-        _ => order.capabilities.clone(),
-    };
-    let assumptions = order.assumptions(solver).to_vec();
+    let capabilities = Copying::with(solver, lim, target, cache, |solver, copying| {
+        super::transport::transport_capabilities(solver, &order.capabilities, Side::Both, copying)
+    });
+    let names = InstanceNames::new();
+    let assumptions = order
+        .assumptions(solver)
+        .iter()
+        .map(|r| {
+            Rc::new(freshen_trait_requirement(
+                solver,
+                lim,
+                r,
+                target,
+                cache,
+                &names,
+                name_written_binders(r).as_deref(),
+            ))
+        })
+        .collect();
     let (node, source) = cache
-        .use_at
+        .use_at()
         .map_or((order.node, order.source), |at| (at, at));
-    let copy = crate::ccl::capabilities::Requirement::orderable_if_required_by(
+    let copy = Requirement::orderable_if_required_by(
         solver,
         positions,
         capabilities,
@@ -929,7 +2270,7 @@ fn copy_ordering(
         iter,
         assumptions,
     );
-    let copy = match cache.use_at {
+    let copy = match cache.use_at() {
         Some(_) => copy.at_use(),
         None => copy,
     };
@@ -941,8 +2282,8 @@ fn copy_ordering(
     }
     // Instantiation copies are checked after emission (`InferCtx::check_loop_orders`).
     // Specialization copies are made after that check and decided when settling.
-    if cache.use_at.is_some() {
-        if cache.own_params.is_none() {
+    if cache.use_at().is_some() {
+        if !matches!(cache.scope, FreshenScope::Specialization { .. }) {
             copy.record(solver);
         }
         copy.ordering()
@@ -953,42 +2294,278 @@ fn copy_ordering(
     copy
 }
 
+/// Instantiate the operands of a proof reference. Its identity was
+/// allocated from the declaration before any payload was transported.
+fn instantiate_ordering_view(
+    solver: &mut Solver,
+    lim: Level,
+    r: &Requirement,
+    target: FreshenLevel,
+    cache: &mut FreshenCache,
+) -> Requirement {
+    let order = r.ordering().expect("ordering view");
+    let identity = Rc::clone(
+        cache
+            .ordering_instances
+            .get(&order.id)
+            .expect("a quantified ordering has a declared proof identity"),
+    );
+    let positions = freshen_above(solver, lim, &order.positions, target, cache);
+    let iter = order
+        .iter
+        .as_ref()
+        .map(|t| freshen_above(solver, lim, t, target, cache));
+    let capabilities = Copying::with(solver, lim, target, cache, |solver, copying| {
+        super::transport::transport_capabilities(solver, &order.capabilities, Side::Both, copying)
+    });
+    let capabilities = instantiate_effect_read(solver, lim, target, cache, capabilities);
+    let names = InstanceNames::new();
+    let assumptions = order
+        .assumptions
+        .iter()
+        .map(|r| {
+            Rc::new(freshen_trait_requirement(
+                solver,
+                lim,
+                r,
+                target,
+                cache,
+                &names,
+                name_written_binders(r).as_deref(),
+            ))
+        })
+        .collect();
+    let at = cache.use_at().expect("a scheme proof belongs to a use");
+    r.instantiated_ordering_view(&identity, at, positions, capabilities, iter, assumptions)
+}
+
+/// Restore the provided set of an effect expression after substituting its
+/// parameters. It has no accepting port: a read cannot supply argument evidence.
+fn instantiate_effect_read(
+    solver: &mut Solver,
+    lim: Level,
+    target: FreshenLevel,
+    cache: &mut FreshenCache,
+    capabilities: Capabilities,
+) -> Capabilities {
+    let Some(set) = capabilities.known_set() else {
+        return capabilities;
+    };
+    if set.params.is_empty() {
+        return capabilities;
+    }
+    let definition = cache.scope.definition().cloned().unwrap_or_default();
+    let telescope = cache.copied_telescope(&definition);
+    let provided = CapabilityVar::fresh(solver, target.level_of(lim + 1), &telescope);
+    for item in set.items().filter(|item| item.of_causes()) {
+        if let Capability::Param(param) = item {
+            let source = cache.params[&param.param.id]
+                .1
+                .capability()
+                .expect("an effect expression reads a declared clause parameter");
+            param.link_to(solver, source, &provided);
+        } else {
+            provided.record(
+                solver,
+                crate::ccl::capabilities::LocatedCapability { item, at: None },
+            );
+        }
+    }
+    provided.define_direction(solver, false);
+    provided.define_direction(solver, true);
+    Capabilities::var(provided)
+}
+
+fn instantiate_capability_scheme(
+    solver: &mut Solver,
+    lim: Level,
+    scheme: &CapabilityScheme,
+    target: FreshenLevel,
+    cache: &mut FreshenCache,
+) -> CapabilityScheme {
+    use crate::ccl::capabilities::LocatedCapability;
+    let mut out = CapabilityScheme::default();
+    for p in &scheme.premises {
+        let instance = match p {
+            CapabilityPremise::Catchable { input, catch } => {
+                let variable = if let Some(var) = input.provided_var() {
+                    freshen_handle(solver, lim, var, target, cache)
+                } else {
+                    let parameter = CapabilityPremise::catchable_parameter(input)
+                        .expect("a written catch bound names its effect parameter");
+                    Rc::clone(
+                        cache.params[&parameter.param.id]
+                            .1
+                            .capability()
+                            .expect("catch bound parameter has an effect variable"),
+                    )
+                };
+                CapabilityPremise::Catchable {
+                    input: Capabilities::var(variable),
+                    catch: freshen_catch(solver, lim, catch, target, cache),
+                }
+            }
+            CapabilityPremise::Contains { owner, value } => {
+                let owner = freshen_handle(solver, lim, owner, target, cache);
+                let item = freshen_capability_item(solver, lim, value.item.clone(), target, cache);
+                if let Capability::Param(param) = &item
+                    && let Some((_, value)) = cache.params.get(&param.param.id)
+                    && let Some(source) = value.capability()
+                {
+                    if owner.uid == source.uid && param.except.is_empty() && param.catches.is_none()
+                    {
+                        continue;
+                    }
+                    if let Some(catches) = &param.catches {
+                        let relations = catches.relations(solver, source, &owner, param);
+                        out.premises
+                            .extend(relations.into_iter().map(CapabilityPremise::Flows));
+                        continue;
+                    }
+                    CapabilityPremise::Flows(CapabilityFlow {
+                        source: Rc::clone(source),
+                        target: owner,
+                        filter: Filter {
+                            of_causes: Some(param.of_causes),
+                            except: param.except.clone(),
+                            ..Filter::default()
+                        },
+                    })
+                } else {
+                    CapabilityPremise::Contains {
+                        owner,
+                        value: LocatedCapability { item, at: value.at },
+                    }
+                }
+            }
+            CapabilityPremise::Within { owner, upper } => CapabilityPremise::Within {
+                owner: freshen_handle(solver, lim, owner, target, cache),
+                upper: freshen_upper(solver, lim, upper, target, cache),
+            },
+            CapabilityPremise::Flows(flow) => {
+                CapabilityPremise::Flows(freshen_capability_flow(solver, lim, flow, target, cache))
+            }
+            CapabilityPremise::OpenInput(owner) => {
+                CapabilityPremise::OpenInput(freshen_handle(solver, lim, owner, target, cache))
+            }
+            CapabilityPremise::Defined { owner, of_causes } => CapabilityPremise::Defined {
+                owner: freshen_handle(solver, lim, owner, target, cache),
+                of_causes: *of_causes,
+            },
+            CapabilityPremise::InputProxy { source, proxy } => CapabilityPremise::InputProxy {
+                source: freshen_handle(solver, lim, source, target, cache),
+                proxy: freshen_handle(solver, lim, proxy, target, cache),
+            },
+            CapabilityPremise::TraitEffect {
+                owner,
+                premise,
+                assoc,
+            } => CapabilityPremise::TraitEffect {
+                owner: freshen_handle(solver, lim, owner, target, cache),
+                premise: *premise,
+                assoc: *assoc,
+            },
+        };
+        out.premises.push(instance);
+    }
+    for r in &scheme.orderings {
+        let r = instantiate_ordering_view(solver, lim, r, target, cache);
+        r.ordering()
+            .unwrap()
+            .assume_more(solver, cache.use_assumptions.iter().cloned());
+        out.orderings.push(r);
+    }
+    out.map_types(|t| instance_type(solver, t, &cache.binders))
+}
+
+fn freshen_upper(
+    solver: &mut Solver,
+    lim: Level,
+    upper: &crate::ccl::capabilities::Upper,
+    target: FreshenLevel,
+    cache: &mut FreshenCache,
+) -> crate::ccl::capabilities::Upper {
+    use crate::ccl::capabilities::{Blame, CapabilitySource};
+    let mut upper = upper.clone();
+    if let Blame::NestedTransaction { used_at, .. } = &mut upper.blame {
+        *used_at = None;
+    }
+    upper.allowed = if let Some(set) = upper.allowed.known_set() {
+        let mut set =
+            set.map_items(|item| freshen_capability_item(solver, lim, item.owned(), target, cache));
+        let sources = std::mem::take(&mut set.vars);
+        for source in sources.values() {
+            let var = freshen_handle(solver, lim, &source.var, target, cache);
+            CapabilitySource::insert(&mut set.vars, &var, source.at_position);
+        }
+        Capabilities::known(set)
+    } else {
+        Copying::with(solver, lim, target, cache, |solver, copying| {
+            super::transport::transport_capabilities(solver, &upper.allowed, Side::Both, copying)
+        })
+    };
+    upper.forbidden = upper
+        .forbidden
+        .into_iter()
+        .map(|effect| {
+            let Capability::Causes(effect) =
+                freshen_capability_item(solver, lim, Capability::Causes(effect), target, cache)
+            else {
+                unreachable!("an effect stays an effect")
+            };
+            effect
+        })
+        .collect();
+    upper
+}
+
+fn freshen_catch(
+    solver: &mut Solver,
+    lim: Level,
+    catch: &crate::ccl::capabilities::Catch,
+    target: FreshenLevel,
+    cache: &mut FreshenCache,
+) -> Rc<crate::ccl::capabilities::Catch> {
+    let clauses = catch
+        .clauses()
+        .iter()
+        .map(|t| freshen_above(solver, lim, t, target, cache))
+        .collect();
+    Rc::new(catch.instantiated(clauses))
+}
+
 /// `filter`, an edge of a copied capability variable's, as the copy's edge: it waits on the
 /// copy's kind, catches at the copy's types, and states or takes away the copy's capabilities.
 fn freshen_filter(
     solver: &mut Solver,
     lim: Level,
-    mut filter: crate::ccl::capabilities::Filter,
+    mut filter: Filter,
     target: FreshenLevel,
     cache: &mut FreshenCache,
-) -> crate::ccl::capabilities::Filter {
+) -> Filter {
     if let Some(kind) = &filter.when_data {
         filter.when_data = Some(freshen_handle(solver, lim, kind, target, cache));
     }
     if let Some(catch) = &filter.catches {
-        let clauses = catch
-            .clauses()
-            .iter()
-            .map(|c| freshen_above(solver, lim, c, target, cache))
-            .collect();
-        filter.catches = Some(Rc::new(catch.instantiated(clauses)));
+        filter.catches = Some(freshen_catch(solver, lim, catch, target, cache));
     }
     filter.stated = filter
         .stated
         .into_iter()
-        .map(|item| freshen_filter_item(solver, lim, item, target, cache))
+        .map(|item| freshen_capability_item(solver, lim, item, target, cache))
         .collect();
     filter.except = filter
         .except
         .into_iter()
-        .map(|item| freshen_filter_item(solver, lim, item, target, cache))
+        .map(|item| freshen_capability_item(solver, lim, item, target, cache))
         .collect();
     filter.discharges = filter
         .discharges
         .into_iter()
         .map(|r| {
+            let r = freshen_requirement(solver, lim, &r, target, cache);
             let Capability::Requires(r) = cache.renamed_capability(&Capability::Requires(r)) else {
-                unreachable!("renaming a discharged requirement keeps it a requirement")
+                unreachable!("a discharged requirement stays a requirement")
             };
             r
         })
@@ -1024,8 +2601,8 @@ fn freshen_filter(
     filter
 }
 
-/// A capability a copied edge states or takes away, at the instance's names and types.
-fn freshen_filter_item(
+/// A stored capability at the names and types of its instance, including its exclusions.
+fn freshen_capability_item(
     solver: &mut Solver,
     lim: Level,
     item: Capability,
@@ -1040,21 +2617,22 @@ fn freshen_filter_item(
         }
         Capability::Causes(Effect::Raise(raised)) => {
             let ty = freshen_above(solver, lim, &raised.ty, target, cache);
-            Capability::Causes(Effect::Raise(raised.instantiated(ty, cache.use_at)))
+            Capability::Causes(Effect::Raise(cache.instantiated_raise(&raised, ty)))
         }
         Capability::Every(mut top) => {
             top.except = top
                 .except
                 .into_iter()
-                .map(|item| freshen_filter_item(solver, lim, item, target, cache))
+                .map(|item| freshen_capability_item(solver, lim, item, target, cache))
                 .collect();
             Capability::Every(top)
         }
         Capability::Param(mut param) => {
+            param.map_catch_types(|ty| freshen_above(solver, lim, ty, target, cache));
             param.except = param
                 .except
                 .into_iter()
-                .map(|item| freshen_filter_item(solver, lim, item, target, cache))
+                .map(|item| freshen_capability_item(solver, lim, item, target, cache))
                 .collect();
             Capability::Param(param)
         }
@@ -1064,6 +2642,20 @@ fn freshen_filter_item(
 
 /// A copy of a capability variable carries its own capabilities, its edges and its bounds.
 /// `chain` freshened step by step: each variable it leaves, and each edge's filter.
+fn freshen_capability_flow(
+    solver: &mut Solver,
+    lim: Level,
+    flow: &CapabilityFlow,
+    target: FreshenLevel,
+    cache: &mut FreshenCache,
+) -> CapabilityFlow {
+    CapabilityFlow {
+        source: freshen_handle(solver, lim, &flow.source, target, cache),
+        target: freshen_handle(solver, lim, &flow.target, target, cache),
+        filter: freshen_filter(solver, lim, flow.filter.clone(), target, cache),
+    }
+}
+
 fn freshen_chain(
     solver: &mut Solver,
     lim: Level,
@@ -1095,11 +2687,12 @@ impl Copied for Capabilities {
         _solver: &mut Solver,
         _lim: Level,
         _original: &Rc<CapabilityVar>,
-        _level: Level,
         _telescope: &Telescope,
         _target: FreshenLevel,
         _cache: &mut FreshenCache,
-    ) {
+        _plan: &mut CopyPlan,
+    ) -> Self::Fixed {
+        Default::default()
     }
 
     fn copy_recorded(
@@ -1114,64 +2707,15 @@ impl Copied for Capabilities {
         copy.set_open_input(solver, open);
 
         for capability in original.own(solver) {
-            match copied_capability(solver, lim, capability, target, cache) {
-                CopiedCapability::Ready(capability) => copy.record(solver, capability),
-                CopiedCapability::Dropped => {}
-                CopiedCapability::Waits(on, capability) => cache.waiting.push(WaitingCapability {
-                    on,
-                    copy: Rc::clone(copy),
-                    capability,
-                    guard: None,
-                }),
+            if let Some(capability) = copied_capability(solver, lim, capability, target, cache) {
+                copy.record(solver, capability);
             }
         }
-        // Each use answers the bounds the definition states, recorded before any edge out of the
-        // copy pushes what it holds past them: a use's arguments can add capabilities
-        // its copy holds and the definition's variable never does. A part a parameter stands in
-        // admits whatever the use passes there, and the definition was checked against it, less
-        // what the clause takes from the parameter: the top of its direction less that.
-        for mut upper in original.uppers(solver) {
-            // The copy is noted by the use that makes it ([`CapabilityVar::note_use`]).
-            if let crate::ccl::capabilities::Blame::NestedTransaction { used_at, .. } =
-                &mut upper.blame
-            {
-                *used_at = None;
-            }
-            // The bound states the definition's own binders in its keys, which the copy names
-            // afresh.
-            upper.set.requires = upper
-                .set
-                .requires
-                .into_iter()
-                .map(|r| {
-                    let r = freshen_requirement(solver, lim, &r, target, cache);
-                    match cache.renamed_capability(&Capability::Requires(r)) {
-                        Capability::Requires(r) => r,
-                        _ => unreachable!("renaming a requirement keeps it a requirement"),
-                    }
-                })
-                .collect();
-            upper.set.causes = std::mem::take(&mut upper.set.causes)
-                .into_iter()
-                .map(|e| match cache.renamed_capability(&Capability::Causes(e)) {
-                    Capability::Causes(e) => e,
-                    _ => unreachable!("renaming an effect keeps it an effect"),
-                })
-                .collect();
-            for param in std::mem::take(&mut upper.set.params) {
-                if !param.except.is_empty() {
-                    let every = crate::ccl::capabilities::Every::of_direction(param.of_causes)
-                        .less(solver, param.except.iter().cloned());
-                    upper.set.add_every_in(solver, every);
-                } else if param.of_causes {
-                    upper.of_causes = false;
-                } else {
-                    upper.of_requires = false;
-                }
-            }
-            if upper.of_requires || upper.of_causes || !upper.forbidden.is_empty() {
-                copy.bound_above(solver, upper);
-            }
+        // A copy carries the actual upper relation, including its allowed
+        // variable; the bound is not opened at a use.
+        for upper in original.uppers(solver) {
+            let upper = freshen_upper(solver, lim, &upper, target, cache);
+            copy.bound_above(solver, upper);
         }
         // **The copy carries what the original stores, freshened**, as a type variable's copy
         // carries its bounds: each edge to the copy of the variable at its other end, or to that
@@ -1211,22 +2755,15 @@ impl Copied for Capabilities {
             use crate::ccl::capabilities::Pushed;
             let entry = match entry {
                 Pushed::Item(capability, guard) => {
-                    match copied_capability(solver, lim, capability, target, cache) {
-                        CopiedCapability::Ready(capability) => Pushed::Item(
-                            capability,
-                            freshen_guard(solver, lim, &guard, target, cache),
-                        ),
-                        CopiedCapability::Dropped => continue,
-                        CopiedCapability::Waits(on, capability) => {
-                            cache.waiting.push(WaitingCapability {
-                                on,
-                                copy: Rc::clone(copy),
-                                capability,
-                                guard: Some(guard),
-                            });
-                            continue;
-                        }
-                    }
+                    let Some(capability) =
+                        copied_capability(solver, lim, capability, target, cache)
+                    else {
+                        continue;
+                    };
+                    Pushed::Item(
+                        capability,
+                        freshen_guard(solver, lim, &guard, target, cache),
+                    )
                 }
                 Pushed::Open(v, guard) => Pushed::Open(
                     freshen_handle(solver, lim, &v, target, cache),
@@ -1247,6 +2784,25 @@ impl Copied for Capabilities {
         for sink in shared_targets {
             sink.note_copied_predecessor(solver, copy);
         }
+        for flow in original.generating_flows(solver) {
+            let flow = freshen_capability_flow(solver, lim, &flow, target, cache);
+            copy.remember_generator(solver, Rc::new(flow));
+        }
+        for catch in original.catch_bounds(solver) {
+            let catch = freshen_catch(solver, lim, &catch, target, cache);
+            copy.require_catchable(solver, catch);
+        }
+        let (requires, causes) = original.defined_directions(solver);
+        if requires {
+            copy.define_direction(solver, false);
+        }
+        if causes {
+            copy.define_direction(solver, true);
+        }
+        for (obligation, assoc) in original.trait_effects(solver) {
+            let obligation = freshen_obligation(solver, lim, &obligation, target, cache);
+            copy.bind_trait_effect(solver, &obligation, assoc);
+        }
         // A copied input proxy follows the copied declaration. An enclosing proxy is shared
         // by the uses and must not be changed by a copy's declaration.
         for proxy in original.input_proxies(solver) {
@@ -1266,117 +2822,42 @@ fn copied_capability(
     capability: crate::ccl::capabilities::LocatedCapability,
     target: FreshenLevel,
     cache: &mut FreshenCache,
-) -> CopiedCapability {
-    use crate::ccl::capabilities::{Effect, LocatedCapability};
-    if let Capability::Requires(r) = &capability.item
-        && r.ordering().is_some()
-        && cache.orderings_building.contains(&r.held_key())
-    {
-        return CopiedCapability::Waits(r.held_key(), capability);
+) -> Option<crate::ccl::capabilities::LocatedCapability> {
+    // A rigid clause parameter stands for what the definition accepts. The
+    // instance's variable receives the capabilities its own arguments supply.
+    if matches!(capability.item, Capability::Param(_)) {
+        return None;
     }
-    CopiedCapability::Ready(match &capability.item {
-        // A capability naming a parameter that stands for a clause is the definition's rigid
-        // stand-in for what each use passes (`InferCtx::open_poly`), as an opened type parameter
-        // stands for itself. A copy above the cutoff is the use's variable for the parameter, as a
-        // copied type parameter is a fresh variable, so it holds what the use's arguments bring
-        // instead.
-        Capability::Param(_) => return CopiedCapability::Dropped,
-        // A use raises the exception at its own instance of the definition's types, and as an
-        // exception of its own: two uses are two exceptions.
-        Capability::Causes(Effect::Raise(raised)) => {
-            let ty = freshen_above(solver, lim, &raised.ty, target, cache);
-            let raised = raised.instantiated(ty, cache.use_at);
-            LocatedCapability {
-                item: Capability::Causes(Effect::Raise(raised)),
-                ..capability.clone()
-            }
-        }
-        Capability::Requires(r) if r.ordering().is_some() => {
-            let requirement = freshen_requirement(solver, lim, r, target, cache);
-            LocatedCapability {
-                item: Capability::Requires(requirement),
-                ..capability
-            }
-        }
-        _ => {
-            let item = cache.renamed_capability(&capability.item);
-            LocatedCapability { item, ..capability }
-        }
+    Some(crate::ccl::capabilities::LocatedCapability {
+        item: freshen_capability_item(solver, lim, capability.item, target, cache),
+        ..capability
     })
-}
-
-/// What a copy holds for a capability its original holds ([`copied_capability`]).
-enum CopiedCapability {
-    /// The copy's capability.
-    Ready(crate::ccl::capabilities::LocatedCapability),
-    /// Nothing: a parameter's rigid stand-in, which the use's arguments replace.
-    Dropped,
-    /// The original's capability, naming the ordering requirement keyed here, whose copy is being
-    /// built: recorded once that copy is registered ([`record_waiting`]).
-    Waits(HeldKey, crate::ccl::capabilities::LocatedCapability),
-}
-
-/// A capability a copy holds once the ordering requirement it names is copied
-/// ([`CopiedCapability::Waits`]).
-pub(crate) struct WaitingCapability {
-    on: HeldKey,
-    copy: Rc<CapabilityVar>,
-    capability: crate::ccl::capabilities::LocatedCapability,
-    /// The guard it was pushed with, or `None` for the original's own.
-    guard: Option<crate::ccl::capabilities::Guard>,
-}
-
-/// Record on its copy each capability waiting on the requirement keyed `on`, now registered.
-fn record_waiting(
-    solver: &mut Solver,
-    lim: Level,
-    on: &HeldKey,
-    target: FreshenLevel,
-    cache: &mut FreshenCache,
-) {
-    let (ready, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut cache.waiting)
-        .into_iter()
-        .partition(|w| w.on == *on);
-    cache.waiting = rest;
-    for w in ready {
-        let CopiedCapability::Ready(capability) =
-            copied_capability(solver, lim, w.capability, target, cache)
-        else {
-            unreachable!("a registered requirement's capability is copied")
-        };
-        match w.guard {
-            None => w.copy.record(solver, capability),
-            Some(guard) => {
-                let guard = freshen_guard(solver, lim, &guard, target, cache);
-                w.copy.carry_copied(
-                    solver,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    vec![crate::ccl::capabilities::Pushed::Item(capability, guard)],
-                );
-            }
-        }
-    }
 }
 
 /// A sort of solver variable a freshening copies ([`copy_var`]).
 trait Copied: Recorded {
-    /// Whether copying other values can read this variable's installed state.
-    /// Kind copies bind witness names, for example, before a type names them.
-    const INSTALL_IMMEDIATELY: bool = true;
-
-    /// What the copy of `original` carries besides what every variable has, made before the copy
-    /// is minted at `level` in `telescope`.
+    /// Fixed dependencies have identities before this variable is minted.
     fn copy_fixed(
         solver: &mut Solver,
         lim: Level,
         original: &Rc<SolverVar<Self>>,
-        level: Level,
         telescope: &Telescope,
         target: FreshenLevel,
         cache: &mut FreshenCache,
+        plan: &mut CopyPlan,
     ) -> Self::Fixed;
+
+    /// Facts needed to name this copy before any of its edges are installed.
+    fn prepare_identity(
+        _solver: &mut Solver,
+        _lim: Level,
+        _original: &Rc<SolverVar<Self>>,
+        _copy: &Rc<SolverVar<Self>>,
+        _target: FreshenLevel,
+        _cache: &mut FreshenCache,
+        _plan: &mut CopyPlan,
+    ) {
+    }
 
     /// Carry what the run recorded on `original` to `copy`, which is registered in `cache`.
     fn copy_recorded(
@@ -1389,106 +2870,103 @@ trait Copied: Recorded {
     );
 }
 
-/// A new copy of the solver variable `original` with what the definition recorded on it
-/// ([`freshen_held`]). The copy stands at the target's level for the original's, in the copy of
-/// its telescope. It is registered before anything is freshened from the original: what the
-/// original records can reach it again, through a cycle of bounds or of edges, and the cache is
-/// what makes that reach find this copy rather than mint a second one.
-fn copy_var<V: Copied>(
-    solver: &mut Solver,
-    lim: Level,
-    original: &Rc<SolverVar<V>>,
-    target: FreshenLevel,
-    cache: &mut FreshenCache,
-) -> Rc<SolverVar<V>>
-where
-    Rc<SolverVar<V>>: HeldKind,
-{
-    if !cache.installing {
-        return super::constrain::with_deferred_kind_delivery(solver, |solver| {
+/// Allocated copies whose recorded facts have not been installed. Fixed dependencies precede
+/// their owners. Every identity in the plan is already registered when installation begins.
+#[derive(Default)]
+pub(crate) struct CopyPlan(Vec<Held>);
+
+impl CopyPlan {
+    fn mint<V: Copied>(
+        &mut self,
+        solver: &mut Solver,
+        lim: Level,
+        original: &Rc<SolverVar<V>>,
+        target: FreshenLevel,
+        cache: &mut FreshenCache,
+    ) -> Rc<SolverVar<V>>
+    where
+        Rc<SolverVar<V>>: HeldKind,
+    {
+        if let Some(existing) = cache.copy_of(original) {
+            return existing;
+        }
+        if original.level(solver) <= lim {
+            return Rc::clone(original);
+        }
+        let key = original.held_key();
+        assert!(
+            cache.copies.insert(key, CopyEntry::Minting).is_none(),
+            "a fixed-field dependency cannot cycle before registration"
+        );
+        let level = target.level_of(original.level(solver));
+        let telescope = cache.copied_telescope(&original.telescope);
+        let fixed = V::copy_fixed(solver, lim, original, &telescope, target, cache, self);
+        let copy = SolverVar::mint(solver, level, telescope, fixed, V::State::default());
+        let previous = cache
+            .copies
+            .insert(key, CopyEntry::Minted(Rc::clone(&copy).into_held()));
+        assert!(matches!(previous, Some(CopyEntry::Minting)));
+        V::prepare_identity(solver, lim, original, &copy, target, cache, self);
+        self.0.push(Rc::clone(original).into_held());
+        copy
+    }
+
+    fn install(
+        self,
+        solver: &mut Solver,
+        lim: Level,
+        target: FreshenLevel,
+        cache: &mut FreshenCache,
+    ) {
+        if !cache.assembling_orderings.is_empty() {
+            cache.deferred_records.0.extend(self.0);
+            return;
+        }
+        super::constrain::with_deferred_kind_delivery(solver, |solver| {
+            let outermost = !cache.installing;
             cache.installing = true;
-            let copy = copy_var(solver, lim, original, target, cache);
-            while let Some(pending) = cache.deferred_installation.pop_front() {
-                install_held(solver, lim, &pending, target, cache);
+            for original in self.0 {
+                match original {
+                    Held::Infer(v) => cache.deferred_installation.push_back(v),
+                    Held::FunKind(k) => install_variable(solver, lim, &k, target, cache),
+                    Held::Capability(c) => install_variable(solver, lim, &c, target, cache),
+                    Held::Obligation(o) => {
+                        let copy = cache
+                            .copy_of(&o)
+                            .expect("a planned obligation is registered");
+                        install_obligation(solver, lim, &o, &copy, target, cache);
+                    }
+                    Held::Ordering(_) => {
+                        unreachable!("an ordering proof is registered with its operands")
+                    }
+                }
             }
-            cache.installing = false;
-            copy
+            if outermost {
+                while let Some(v) = cache.deferred_installation.pop_front() {
+                    install_variable(solver, lim, &v, target, cache);
+                }
+                cache.installing = false;
+            }
         });
     }
-    let ahead = cache.pending_installation.len();
-    let copy = mint_copy(solver, lim, original, target, cache);
-    // The holder is registered before any of its fixed-field dependencies' records may reach
-    // it.
-    for dependency in cache.pending_installation.split_off(ahead) {
-        install_held(solver, lim, &dependency, target, cache);
-    }
-    if V::INSTALL_IMMEDIATELY {
-        install_copy(solver, lim, original, target, cache);
-    } else {
-        cache
-            .deferred_installation
-            .push_back(original.clone().into_held());
-    }
-    copy
 }
 
-/// Mint a fixed-field dependency, without installing what it records.
-fn mint_dependency<V: Copied>(
-    solver: &mut Solver,
-    lim: Level,
-    original: &Rc<SolverVar<V>>,
-    target: FreshenLevel,
-    cache: &mut FreshenCache,
-) -> Rc<SolverVar<V>>
-where
-    Rc<SolverVar<V>>: HeldKind + Clone,
-{
-    if let Some(existing) = cache.copy_of(original) {
-        return existing;
-    }
-    if original.level(solver) <= lim {
-        return Rc::clone(original);
-    }
-    let copy = mint_copy(solver, lim, original, target, cache);
-    cache
-        .pending_installation
-        .push(original.clone().into_held());
-    copy
-}
-
-fn install_held(
-    solver: &mut Solver,
-    lim: Level,
-    held: &Held,
-    target: FreshenLevel,
-    cache: &mut FreshenCache,
-) {
-    match held {
-        Held::Infer(v) => install_copy(solver, lim, v, target, cache),
-        Held::FunKind(k) => install_copy(solver, lim, k, target, cache),
-        Held::Capability(c) => install_copy(solver, lim, c, target, cache),
-        Held::Ordering(_) | Held::Obligation(_) => {
-            unreachable!("only solver variables have fixed fields")
-        }
-    }
-}
-
-fn install_copy<V: Copied>(
+fn install_variable<V: Copied>(
     solver: &mut Solver,
     lim: Level,
     original: &Rc<SolverVar<V>>,
     target: FreshenLevel,
     cache: &mut FreshenCache,
 ) where
-    Rc<SolverVar<V>>: HeldKind + Clone,
+    Rc<SolverVar<V>>: HeldKind,
 {
-    let key = original.held_key();
     let copy = cache
         .copy_of(original)
-        .expect("installation follows registration");
+        .expect("a planned variable is registered");
+    let key = original.held_key();
     let previous = cache
         .copies
-        .insert(key, CopyEntry::Installing(copy.clone().into_held()));
+        .insert(key, CopyEntry::Installing(Rc::clone(&copy).into_held()));
     assert!(
         matches!(previous, Some(CopyEntry::Minted(_))),
         "a solver-variable copy installs its recorded state exactly once"
@@ -1500,10 +2978,8 @@ fn install_copy<V: Copied>(
     assert!(matches!(previous, Some(CopyEntry::Installing(_))));
 }
 
-/// The first half of [`copy_var`]: the copy of `original` minted and registered, with nothing
-/// recorded on it yet. A variable whose fixed part holds another variable mints that one's copy
-/// here and records on it once its own copy is registered.
-fn mint_copy<V: Copied>(
+/// Allocate the variable and its fixed dependencies before installing any recorded facts.
+fn copy_var<V: Copied>(
     solver: &mut Solver,
     lim: Level,
     original: &Rc<SolverVar<V>>,
@@ -1513,19 +2989,9 @@ fn mint_copy<V: Copied>(
 where
     Rc<SolverVar<V>>: HeldKind,
 {
-    let key = original.held_key();
-    assert!(
-        cache.copies.insert(key, CopyEntry::Minting).is_none(),
-        "a fixed-field dependency cannot cycle before registration"
-    );
-    let level = target.level_of(original.level(solver));
-    let telescope = cache.copied_telescope(&original.telescope);
-    let fixed = V::copy_fixed(solver, lim, original, level, &telescope, target, cache);
-    let copy = SolverVar::mint(solver, level, telescope, fixed, V::State::default());
-    let previous = cache
-        .copies
-        .insert(key, CopyEntry::Minted(Rc::clone(&copy).into_held()));
-    assert!(matches!(previous, Some(CopyEntry::Minting)));
+    let mut plan = CopyPlan::default();
+    let copy = plan.mint(solver, lim, original, target, cache);
+    plan.install(solver, lim, target, cache);
     copy
 }
 
@@ -1540,12 +3006,20 @@ fn freshen_held(
     target: FreshenLevel,
     cache: &mut FreshenCache,
 ) -> Held {
+    if cache.held_levels.retains(held) {
+        return held.clone();
+    }
     if let Some(copy) = cache.copies.get(&held.key()).and_then(CopyEntry::held) {
         return copy.clone();
     }
     if !held_above(solver, lim, held) {
         return held.clone();
     }
+    assert!(
+        !matches!(cache.scope, FreshenScope::Instance { .. }),
+        "a polymorphic type contains unabstracted solver state: {:?}",
+        held.key()
+    );
     // A copy freshens the variables at the other end of what it carries, each copied the same
     // way, so a chain of edges is a chain of frames: grow on demand as the other deep walks do.
     stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
@@ -1566,10 +3040,16 @@ fn copy_held(
         Held::FunKind(k) => Held::FunKind(copy_var(solver, lim, k, target, cache)),
         Held::Capability(c) => Held::Capability(copy_var(solver, lim, c, target, cache)),
         Held::Ordering(r) => {
-            cache.orderings_building.push(held.key());
+            assert!(
+                !cache.assembling_orderings.contains(&held.key()),
+                "ordering operand structure is acyclic"
+            );
+            cache.assembling_orderings.push(held.key());
             let copy = copy_ordering(solver, lim, r, target, cache);
-            cache.orderings_building.retain(|k| *k != held.key());
-            record_waiting(solver, lim, &held.key(), target, cache);
+            assert_eq!(cache.assembling_orderings.pop(), Some(held.key()));
+            if cache.assembling_orderings.is_empty() {
+                std::mem::take(&mut cache.deferred_records).install(solver, lim, target, cache);
+            }
             Held::Ordering(copy)
         }
         Held::Obligation(o) => Held::Obligation(copy_obligation(solver, lim, o, target, cache)),
@@ -1590,10 +3070,9 @@ fn freshen_handle<K: HeldKind + Clone>(
         .clone()
 }
 
-/// Whether freshening copies `held`: a solver variable is copied where its level is above the
-/// cutoff, and an ordering requirement or an obligation, which has no level, wherever freshening
-/// reaches it. A funkind variable lowering minted is the program's, not a run's: it stands at
-/// level 0, so a copy keeps it.
+/// Keep the enclosing scope's variables and method calls. An ordering proof or trait instance
+/// has no level and is copied wherever freshening reaches it. A funkind variable lowering
+/// minted stands at level 0, so a copy keeps it.
 fn held_above(solver: &Solver, lim: Level, held: &Held) -> bool {
     held.level(solver).is_none_or(|level| level > lim)
 }
@@ -1605,10 +3084,10 @@ impl Copied for FunKind {
         solver: &mut Solver,
         lim: Level,
         original: &Rc<FunKindVar>,
-        _level: Level,
         _telescope: &Telescope,
         target: FreshenLevel,
         cache: &mut FreshenCache,
+        plan: &mut CopyPlan,
     ) -> crate::ccl::ty::FunKindVarFixed {
         // An annotation's funkind hole is normalized away before inference, so no funkind
         // variable a freshening copies is one.
@@ -1621,10 +3100,32 @@ impl Copied for FunKind {
         // itself where the freshening leaves it in place: the copied function type it stands in
         // names those binders.
         match original.binders_of() {
-            Some(owner) => {
-                fixed.binding_binders_of(mint_dependency(solver, lim, owner, target, cache))
-            }
+            Some(owner) => fixed.binding_binders_of(plan.mint(solver, lim, owner, target, cache)),
             None => fixed,
+        }
+    }
+
+    fn prepare_identity(
+        solver: &mut Solver,
+        _lim: Level,
+        original: &Rc<FunKindVar>,
+        copy: &Rc<FunKindVar>,
+        _target: FreshenLevel,
+        cache: &mut FreshenCache,
+        _plan: &mut CopyPlan,
+    ) {
+        let pin = original
+            .range_free_pin(solver)
+            .unwrap_or_else(|| original.stamped(solver));
+        copy.stamp_kind(solver, pin);
+        // **The binders come across renamed, before the edges.** A position the original has
+        // named is named in the bounds being copied, and the copy binds its own name there, so
+        // the rename has to be in the cache when those bounds are freshened. Every binder the
+        // original has named, arity known or not: a name is minted ahead of the arity
+        // ([`FunKindVar::binder_id_at`]).
+        let _ = original.binder_ids(solver);
+        for (i, from) in original.named_binder_ids(solver).into_iter().enumerate() {
+            cache.record_witness(from, copy.binder_id_at(solver, i));
         }
     }
 
@@ -1646,6 +3147,7 @@ impl Copied for FunKind {
             // The copy of the binders owner, or the binders owner itself where it stays
             // (`copy_fixed`).
             binders_of: (),
+            quantified_binders: (),
             // Minted by this solver.
             home: (),
             // The target's level for the original's.
@@ -1657,19 +3159,8 @@ impl Copied for FunKind {
         // definition site acquires later must not reach this instantiation, which a fresh `uid`
         // with copied state gives and a shared variable would not.
         //
-        // All three, because all three are what the definition said: the construction stamp
-        // (`fresh_data`'s `Data`, which no edge spells) and the bounds on either side.
         if original.stamped(solver) == crate::ccl::ty::KindPin::Data {
             copy.stamp_data(solver);
-        }
-        // **The binders come across renamed, before the edges.** A position the original has
-        // named is named in the bounds being copied, and the copy binds its own name there, so
-        // the rename has to be in the cache when those bounds are freshened. Every binder the
-        // original has named, arity known or not: a name is minted ahead of the arity
-        // ([`FunKindVar::binder_id_at`]).
-        let _ = original.binder_ids(solver);
-        for (i, from) in original.named_binder_ids(solver).into_iter().enumerate() {
-            cache.witnesses.insert(from, copy.binder_id_at(solver, i));
         }
         // Each edge's substitution comes across freshened, as a copied bound's does.
         for (lower, edges) in [
@@ -1710,6 +3201,12 @@ impl Copied for FunKind {
                     }
                 };
 
+                let neighbor = if let Some(renames) = cache.definition_renames() {
+                    let _f = crate::ccl::provenance::copy_frame("infer.instance_binders");
+                    instance_kind(solver, neighbor, renames)
+                } else {
+                    neighbor
+                };
                 copy.record_under(solver, neighbor, lower, edge);
             }
         }
@@ -1723,94 +3220,49 @@ impl Copied for FunKind {
     }
 }
 
-/// The level freshening compares with its cutoff: the highest level of the solver state `ty`
-/// holds that an instantiation copies ([`super::levels::copy_level`]). That is every type,
-/// funkind and capability variable, those in a capability set's payloads and in a held term's
-/// type slots included, each channel domain's introduction level, and each opened type
-/// parameter's level. A trait obligation or an ordering requirement has no level, and each use
-/// copies it, so a type holding one stands at
-/// [`Level::MAX`] and is always walked.
-///
-/// [`type_level`](super::type_level) is the bound's question instead: the level a bound holding
-/// `ty` must stand at, which a held term's slots and a channel's level do not raise
-/// ([`super::levels::bound_level`]).
-pub(crate) fn freshen_level(solver: &Solver, ty: &Type) -> Level {
-    super::levels::copy_level(solver, ty)
-}
-
 /// Whether `ty` holds an application of an opened family parameter.
 fn holds_family_app(ty: &Type) -> bool {
     ty.holds_type(&|t| matches!(t, Type::FamilyApp(app) if app.param.opened_at.is_some()))
 }
 
-/// An application of the opened family parameter `app.param`, freshened: the variable this
-/// instantiation stands the parameter at, its binders discharged to the application's terms
-/// ([`FreshenCache::family_params`]). A parameter this freshening does not instantiate, one
-/// deeper than the cutoff in a specialization clone, is re-minted as a parameter is.
-fn freshen_family_app(
-    solver: &mut Solver,
+/// A cache belongs to one freshening in one solver. The copy map would be invalid under a
+/// different cutoff or placement even without held-term memoization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CopyPolicy {
+    solver: super::state::SolverId,
     lim: Level,
-    app: &crate::ccl::ty::FamilyApp,
     target: FreshenLevel,
-    cache: &mut FreshenCache,
-) -> Type {
-    let args: Vec<Rc<crate::ccl::ty::HeldTerm>> = app
-        .args
-        .iter()
-        .map(|a| {
-            let _f = crate::ccl::provenance::copy_frame("infer.freshen_family_arg");
-            let mut term = a.term.term().duplicate();
-            freshen_expr_type_slots(solver, &mut term, lim, target, cache);
-            crate::ccl::ty::HeldTerm::derived(term, &a.term)
-        })
-        .collect();
-    let param = &app.param;
-    let instantiated = matches!(target, FreshenLevel::At(_)) || param.level() == lim + 1;
-    if !instantiated {
-        let fresh = match cache.params.get(&param.id) {
-            Some((_, Type::Param(p))) => Rc::clone(p),
-            _ => {
-                let bound = param
-                    .bound
-                    .as_ref()
-                    .map(|b| freshen_above(solver, lim, b, target, cache));
-                let p = crate::ccl::ty::TypeParam::opened_family(
-                    param.spelling.clone(),
-                    target.level_of(param.level()),
-                    bound,
-                    param.bound_at,
-                    param.arity,
-                );
-                cache
-                    .params
-                    .insert(param.id, (Rc::clone(param), Type::Param(Rc::clone(&p))));
-                p
-            }
-        };
-        return Type::FamilyApp(crate::ccl::ty::FamilyApp::new(fresh, args));
+}
+
+/// Correspondences a formerly copied held term may have read before they were complete.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HeldCopyContext {
+    witnesses: u64,
+    binders: usize,
+    levels: u64,
+}
+
+struct HeldCopy {
+    // Keep the source allocation alive while its address keys this entry.
+    _source: Rc<HeldTerm>,
+    result: Rc<HeldTerm>,
+}
+
+#[derive(Default)]
+struct HeldCopies {
+    context: Option<HeldCopyContext>,
+    // A retained neighbor's edge keeps its substitution names; other positions rename them.
+    entries: HashMap<(*const HeldTerm, bool), HeldCopy>,
+}
+
+impl HeldCopies {
+    fn at(&mut self, context: HeldCopyContext) -> &mut HashMap<(*const HeldTerm, bool), HeldCopy> {
+        if self.context != Some(context) {
+            self.entries.clear();
+            self.context = Some(context);
+        }
+        &mut self.entries
     }
-    if !cache.family_params.contains_key(&param.id) {
-        let names: Vec<crate::ccl::Name> = (0..param.arity)
-            .map(|_| crate::ccl::Name::fresh(format!("__{}_k", param.spelling.to_lowercase())))
-            .collect();
-        let telescope = names.iter().fold(
-            cache
-                .param_telescope
-                .clone()
-                .unwrap_or_else(Telescope::empty),
-            |t, n| t.extended(n.clone()),
-        );
-        let level = match target {
-            FreshenLevel::At(at) => at,
-            _ => target.level_of(param.level()),
-        };
-        let var = Type::Infer(InferVar::fresh_in(solver, level, &telescope));
-        cache
-            .family_params
-            .insert(param.id, (Rc::clone(param), names, var));
-    }
-    let (_, names, var) = &cache.family_params[&param.id];
-    crate::ccl::subst::discharge_binders(solver, names, var, &args)
 }
 
 /// The copy freshening makes: each solver handle above `lim` copied with what is recorded on it
@@ -1821,36 +3273,288 @@ pub(crate) struct Copying<'a> {
     lim: Level,
     target: FreshenLevel,
     cache: &'a mut FreshenCache,
-    /// The first variable this freshening minted: a part placed under a function's kind is one of
-    /// this instance's own.
-    first_var: InferVarId,
     /// Whether a substitution's binders and terms take the instance's names: not where the edge
     /// it rides keeps a neighbour that stays ([`freshen_subst_payload_terms`]).
     rename_names: bool,
 }
 
 impl<'a> Copying<'a> {
-    pub(crate) fn new(lim: Level, target: FreshenLevel, cache: &'a mut FreshenCache) -> Self {
-        let first_var = *cache
-            .first_var
-            .get_or_insert_with(crate::ccl::infer_var::next_infer_var_id);
-        Copying {
+    fn with<R>(
+        solver: &mut Solver,
+        lim: Level,
+        target: FreshenLevel,
+        cache: &'a mut FreshenCache,
+        f: impl FnOnce(&mut Solver, &mut Self) -> R,
+    ) -> R {
+        cache.enter(CopyPolicy {
+            solver: solver.id(),
+            lim,
+            target,
+        });
+        let allocations = cache.allocations.clone();
+        let mut copying = Copying {
             lim,
             target,
             cache,
-            first_var,
             rename_names: true,
+        };
+        crate::ccl::subst::with_conversion_memo(|| {
+            solver.with_inference_allocations(allocations, |solver| f(solver, &mut copying))
+        })
+    }
+    fn subtype_requirement(
+        &mut self,
+        solver: &mut Solver,
+        relation: &SubtypeRequirement,
+    ) -> SubtypeRequirement {
+        use super::transport::{transport, transport_subst};
+        let mut out = SubtypeRequirement::new(
+            transport(solver, &relation.lower, Side::Both, self),
+            transport(solver, &relation.upper, Side::Both, self),
+        )
+        .at(relation.origins);
+        if let Some(context) = &relation.context {
+            out.context = Some(Box::new(crate::ccl::ty::SubtypeContext {
+                lexical: Vec::new(),
+                binders: context
+                    .binders
+                    .iter()
+                    .map(|(name, ty)| {
+                        (
+                            self.cache.label_name(name),
+                            transport(solver, ty, Side::Both, self),
+                        )
+                    })
+                    .collect(),
+                guard: context
+                    .guard
+                    .as_ref()
+                    .map(|ty| transport(solver, ty, Side::Both, self)),
+                lower: transport_subst(solver, &context.lower, self),
+                upper: transport_subst(solver, &context.upper, self),
+            }));
+        }
+        out
+    }
+
+    fn parameter(
+        &mut self,
+        solver: &mut Solver,
+        param: &Rc<crate::ccl::ty::TypeParam>,
+    ) -> ParameterValue {
+        if let Some((_, value)) = self.cache.params.get(&param.id) {
+            return value.clone();
+        }
+        let (lim, target) = (self.lim, self.target);
+        let value = if matches!(target, FreshenLevel::At(_)) || param.level() == lim + 1 {
+            let kind_binding = self.cache.type_bindings.get(&param.id).cloned();
+            // A scheme's transformations rewrite its declaration's index types.
+            let declaration = self.cache.declarations.get(&param.id).cloned();
+            let domains = match &declaration {
+                Some((poly, index)) => poly.params[*index]
+                    .kind
+                    .family_domains()
+                    .unwrap_or_default(),
+                None => param.index_domains(),
+            };
+            let named = declaration.as_ref().map_or_else(
+                || param.index_names(),
+                |(poly, position)| poly.params[*position].param.index_names(),
+            );
+            let definition = self.cache.projected_families.get(&param.id).map(|&i| {
+                &declaration
+                    .as_ref()
+                    .expect("a projected family is declared")
+                    .0
+                    .subtypes[i]
+            });
+            let mut binders: Vec<_> = domains
+                .iter()
+                .enumerate()
+                .map(|(i, domain)| {
+                    (
+                        match (definition, named.get(i)) {
+                            (Some(definition), _) => {
+                                let (_, indices) = definition.defined_parameter().unwrap();
+                                let crate::ccl::TypedExprNode::Var(name) = &indices[i].term.node
+                                else {
+                                    unreachable!("the equation defines the family at its indices");
+                                };
+                                self.cache.label_name(name)
+                            }
+                            (None, Some(name)) => self.cache.label_name(name),
+                            (None, None) => crate::ccl::Name::fresh(format!(
+                                "__{}_k",
+                                param.spelling.to_lowercase()
+                            )),
+                        },
+                        super::transport::transport(solver, domain, Side::Both, self),
+                    )
+                })
+                .collect();
+            if !binders.is_empty() {
+                let names = InstanceNames::new();
+                for (_, ty) in &mut binders {
+                    names.apply(solver, ty, &self.cache.binders);
+                }
+            }
+            for (name, ty) in &binders {
+                solver.binder_domains.insert(name.clone(), ty.clone());
+            }
+            if let Some(relation) = definition {
+                let context = relation.context.as_ref().expect("a scoped definition");
+                let anchor = super::transport::transport(solver, &relation.upper, Side::Both, self);
+                let frame = super::transport::transport_subst(solver, &context.upper, self);
+                let mut body = frame.apply_type_in(solver, &anchor);
+                // Transport can share a closed type whose held term still reads a formal index.
+                // Rename that read before closing the family over the copied binders.
+                InstanceNames::new().apply(solver, &mut body, &self.cache.binders);
+                let value = ParameterValue::Inferred(if binders.is_empty() {
+                    body
+                } else {
+                    Type::family(solver, binders, body)
+                });
+                self.cache
+                    .params
+                    .insert(param.id, (Rc::clone(param), value.clone()));
+                return value;
+            }
+            let telescope = self
+                .cache
+                .scope
+                .parameter_telescope()
+                .entered(binders.iter().map(|(name, _)| name.clone()));
+            let level = target.level_of(param.level());
+            let private = self.cache.result_barriers.get(&param.id).cloned();
+            let var = match (kind_binding, private) {
+                (Some(binding), private) => {
+                    let var = match private {
+                        Some(names) => {
+                            InferVar::barrier_over(solver, level, &telescope, binding.kind, names)
+                        }
+                        None => InferVar::fresh_over(solver, level, &telescope, binding.kind),
+                    };
+                    for scope in binding.witness_scopes {
+                        var.place_under(solver, scope);
+                    }
+                    var
+                }
+                (None, Some(names)) => InferVar::barrier(solver, level, &telescope, names),
+                (None, None) => InferVar::fresh_in(solver, level, &telescope),
+            };
+            if binders.is_empty() {
+                var.mark_stands_for(
+                    solver,
+                    crate::ccl::infer_var::StandsFor::Param(param.spelling.clone()),
+                );
+            }
+            let body = Type::Infer(var);
+            ParameterValue::Inferred(if binders.is_empty() {
+                body
+            } else {
+                Type::family(solver, binders, body)
+            })
+        } else {
+            let bound = param
+                .bound
+                .as_ref()
+                .map(|b| super::transport::transport(solver, b, Side::Both, self));
+            let mut stated = |edges: &[(Type, Option<chl_parser::ast::Span>)]| {
+                edges
+                    .iter()
+                    .map(|(ty, at)| {
+                        (
+                            super::transport::transport(solver, ty, Side::Both, self),
+                            *at,
+                        )
+                    })
+                    .collect()
+            };
+            let lower = stated(&param.lower);
+            let upper = stated(&param.upper);
+            let domains = param
+                .index_domains()
+                .iter()
+                .map(|domain| super::transport::transport(solver, domain, Side::Both, self))
+                .collect();
+            let mut copy = crate::ccl::ty::TypeParam::opened_family(
+                param.spelling.clone(),
+                target.level_of(param.level()),
+                bound,
+                param.bound_at,
+                domains,
+            )
+            .with_index_names(
+                param
+                    .index_names()
+                    .iter()
+                    .map(|name| self.cache.label_name(name)),
+            );
+            crate::ccl::ty::TypeParam::set_stated(&mut copy, lower, upper);
+            if !copy.lower.is_empty() || !copy.upper.is_empty() {
+                solver.stated_params.push(Rc::clone(&copy));
+            }
+            ParameterValue::Rigid(copy)
+        };
+        self.cache
+            .params
+            .insert(param.id, (Rc::clone(param), value.clone()));
+        value
+    }
+
+    fn held_context(&self, solver: &Solver) -> HeldCopyContext {
+        HeldCopyContext {
+            witnesses: self.cache.witness_revision,
+            binders: self.cache.binders.len(),
+            levels: solver.level_revision(),
         }
     }
 }
 
 impl super::transport::Transport for Copying<'_> {
-    // The short-circuit asks [`freshen_level`], not `type_level`: a refinement's predicate holds
-    // type slots whose quantified variables a low base hides, and freshening has to copy them. A
-    // `WitnessRef` is exempt outright: it is a name holding no variable, so its level is 0 whether
-    // or not its binder is quantified, and what decides that is the cache [`Self::witness`] reads.
-    fn reaches(&mut self, solver: &mut Solver, ty: &Type) -> bool {
-        matches!(ty, Type::WitnessRef(_)) || freshen_level(solver, ty) > self.lim
+    // A witness reference may name a binder this copy renamed even though the reference holds
+    // no solver variable.
+    fn level_summary<'a>(
+        &mut self,
+        solver: &Solver,
+        ty: &'a Type,
+    ) -> super::levels::LevelSummary<'a> {
+        super::levels::LevelSummary::with_held_levels(
+            solver,
+            ty,
+            super::levels::Purpose::Copy,
+            &mut self.cache.held_levels,
+        )
+    }
+
+    fn reaches(&mut self, ty: &Type, level: Level) -> bool {
+        matches!(ty, Type::WitnessRef(_)) || level > self.lim
+    }
+
+    fn held_term(
+        &mut self,
+        solver: &mut Solver,
+        term: &Rc<HeldTerm>,
+        label: crate::ccl::provenance::RewriteLabel,
+    ) -> Rc<HeldTerm> {
+        let key = (Rc::as_ptr(term), self.rename_names);
+        let context = self.held_context(solver);
+        if let Some(copied) = self.cache.held_copies.at(context).get(&key) {
+            return Rc::clone(&copied.result);
+        }
+        let result = super::transport::copy_held_term(solver, term, label, self);
+        // A lookup before a correspondence was discovered is not an answer under the
+        // expanded map. Only an unchanged context can be reused.
+        if context == self.held_context(solver) {
+            self.cache.held_copies.at(context).insert(
+                key,
+                HeldCopy {
+                    _source: Rc::clone(term),
+                    result: Rc::clone(&result),
+                },
+            );
+        }
+        result
     }
 
     fn var(&mut self, solver: &mut Solver, v: &Rc<InferVar>, _side: Side) -> Type {
@@ -1870,31 +3574,49 @@ impl super::transport::Transport for Copying<'_> {
         freshen_handle(solver, self.lim, v, self.target, self.cache)
     }
 
-    // An ordering requirement is copied with its proof state, as a copied variable's is
-    // ([`freshen_held`]).
-    fn ordering(
+    fn capability_union(
         &mut self,
         solver: &mut Solver,
-        r: &crate::ccl::capabilities::Requirement,
-    ) -> crate::ccl::capabilities::Requirement {
+        value: &Capabilities,
+        side: Side,
+        summary: Option<&super::levels::LevelSummary<'_>>,
+    ) -> Capabilities {
+        use super::transport::transport_capability_union;
+        if !value.copies_only_variables() {
+            return transport_capability_union(solver, value, side, self, summary);
+        }
+        // The cutoff and each variable's copy are fixed throughout this freshening.
+        // With no catches or written facts, the union has no other correspondence to read.
+        if let Some(copy) = self.cache.capability_unions.get(value) {
+            return copy;
+        }
+        let copy = transport_capability_union(solver, value, side, self, summary);
+        self.cache.capability_unions.record(value, &copy);
+        copy
+    }
+
+    // An ordering requirement is copied with its proof state, as a copied variable's is
+    // ([`freshen_held`]).
+    fn ordering(&mut self, solver: &mut Solver, r: &Requirement) -> Requirement {
+        if r.ordering().is_some_and(|o| o.quantified)
+            && matches!(self.cache.scope, FreshenScope::Instance { .. })
+        {
+            return instantiate_ordering_view(solver, self.lim, r, self.target, self.cache);
+        }
         freshen_handle(solver, self.lim, r, self.target, self.cache)
     }
 
     // A use raises the exception at its own instance of the definition's types, and as an
     // exception of its own: two uses are two exceptions.
-    fn raised(
-        &mut self,
-        raised: &crate::ccl::capabilities::Raised,
-        ty: Type,
-    ) -> crate::ccl::capabilities::Raised {
-        raised.instantiated(ty, self.cache.use_at)
+    fn raised(&mut self, raised: &Raised, ty: Type) -> Raised {
+        self.cache.instantiated_raise(raised, ty)
     }
 
     // An operator scheme's binder names are the template's, like its witnesses, so each
     // instantiation names its own: two `box`es binding one name would put one binder at two
     // scopes. Cache-consistent, so the functions a scheme names alike stay alike. A specialization
     // clone names each of them afresh too, standing where the definition stood
-    // ([`FreshenCache::site_telescope`]); a definition's instantiation renames only the
+    // ([`FreshenScope::Template`]); a definition's instantiation renames only the
     // definition's own ([`FreshenCache::label_name`]). `uncurry`'s scheme names its components as
     // a function names its binder, and the variables under them follow
     // ([`FreshenCache::binders`]).
@@ -1902,20 +3624,20 @@ impl super::transport::Transport for Copying<'_> {
         self.cache.label_name(name)
     }
 
-    // A witness reference names a binder, not a variable, so what freshening owes it is the
-    // α-conversion its binder got. A written sum's binder is re-minted by
-    // [`Type::alpha_convert_sum`] on the way out of a function ([`Self::function`]); a kind
-    // variable's is re-minted with the variable ([`copy_var`]), and the cache is what carries that
-    // rename to the references, in this type and in the bounds copied with it.
-    fn witness(&mut self, w: &crate::ccl::ty::WitnessId) -> crate::ccl::ty::WitnessId {
+    // Scopes, ranges and references use the same correspondence.
+    fn witness(&mut self, w: &WitnessId) -> WitnessId {
         self.cache.witnesses.get(w).copied().unwrap_or(*w)
+    }
+
+    fn bind_witness(&mut self, w: &WitnessId) {
+        self.cache.reserve_sum_witness(*w);
     }
 
     // A channel domain minted inside the generalized definition (level > lim) is quantified
     // exactly like a variable: each instantiation is its own channel. A rigid name cannot be
     // identified through bounds the way a fresh var can, so instantiation renames it here,
-    // cache-consistently ([`FreshenCache::chan_doms`], pre-seeded by `specialize_use` so the clone
-    // agrees with the use site's pass-1 instantiation names). A free channel (level ≤ lim, a
+    // cache-consistently ([`FreshenCache::chan_doms`]). Re-emission passes the existing
+    // instance's names for its result channels. A free channel (level ≤ lim, a
     // captured outer defer) keeps its name: every instantiation's contributions union into the
     // one shared channel.
     fn chan_dom(&mut self, _solver: &mut Solver, ty: &Type) -> Type {
@@ -1938,50 +3660,33 @@ impl super::transport::Transport for Copying<'_> {
         let Type::Param(param) = ty else {
             unreachable!("a type parameter")
         };
-        let (lim, target) = (self.lim, self.target);
-        if let Some((_, existing)) = self.cache.params.get(&param.id) {
-            return existing.clone();
-        }
-        let telescope = self
-            .cache
-            .param_telescope
-            .clone()
-            .unwrap_or_else(Telescope::empty);
-        let mut for_param = |level| {
-            let v = InferVar::fresh_in(solver, level, &telescope);
-            v.mark_stands_for(
-                solver,
-                crate::ccl::infer_var::StandsFor::Param(param.spelling.clone()),
-            );
-            Type::Infer(v)
-        };
-        let out = match target {
-            FreshenLevel::At(at) => for_param(at),
-            _ if param.level() == lim + 1 => for_param(target.level_of(param.level())),
-            _ => {
-                let bound = param
-                    .bound
-                    .as_ref()
-                    .map(|b| super::transport::transport(solver, b, Side::Both, self));
-                Type::Param(crate::ccl::ty::TypeParam::opened(
-                    param.spelling.clone(),
-                    target.level_of(param.level()),
-                    bound,
-                    param.bound_at,
-                ))
-            }
-        };
-        self.cache
-            .params
-            .insert(param.id, (Rc::clone(param), out.clone()));
-        out
+        self.parameter(solver, param)
+            .ordinary_type()
+            .expect("an unapplied family is not an ordinary type")
     }
 
     fn family_app(&mut self, solver: &mut Solver, ty: &Type) -> Type {
-        let Type::FamilyApp(app) = ty else {
+        let mut ty = std::borrow::Cow::Borrowed(ty);
+        let FreshenCache {
+            binder_plan,
+            binders,
+            rename_work,
+            ..
+        } = &mut *self.cache;
+        if binder_plan.is_some() && !binders.is_empty() {
+            // A family application records its arguments in the instance's scope.
+            rename_work
+                .get_or_insert_with(|| crate::ccl::scope::RenameWork::new(crate::ccl::Ids::Fresh))
+                .rename_type(ty.to_mut(), binders);
+        }
+        let Type::FamilyApp(app) = &*ty else {
             unreachable!("a family application")
         };
-        freshen_family_app(solver, self.lim, app, self.target, self.cache)
+        let args = super::transport::transport_family_args(solver, app, self);
+        if app.lookup_arguments().is_some() {
+            return Type::FamilyApp(crate::ccl::ty::FamilyApp::new(Rc::clone(&app.param), args));
+        }
+        self.parameter(solver, &app.param).apply(solver, args)
     }
 
     // A `Poly` in a type slot is a definition's annotation, which `emit_let` opened in place,
@@ -1990,18 +3695,21 @@ impl super::transport::Transport for Copying<'_> {
     // in the copied body are, through the same cache. One that freshens to a variable, the
     // specialized binding's own or an instantiated one in a payload, keeps its name in the
     // `Poly`, whose types are what freshening made of it; nothing opens or instantiates that copy.
-    fn poly(&mut self, solver: &mut Solver, ty: &Type) -> Type {
+    fn poly(
+        &mut self,
+        solver: &mut Solver,
+        ty: &Type,
+        summary: &super::levels::LevelSummary<'_>,
+    ) -> Type {
         let Type::Poly(poly) = ty else {
             unreachable!("a polymorphic type")
         };
-        let mut out = poly.map_types(|t| super::transport::transport(solver, t, Side::Both, self));
+        let mut out = poly
+            .map_types(|t| super::transport::transport_at(solver, t, Side::Both, self, summary));
         for p in &mut out.params {
-            if let Type::Param(param) = super::transport::transport(
-                solver,
-                &Type::Param(Rc::clone(&p.param)),
-                Side::Both,
-                self,
-            ) {
+            if p.param.opened_at.is_some_and(|level| level > self.lim)
+                && let ParameterValue::Rigid(param) = self.parameter(solver, &p.param)
+            {
                 p.param = param;
             }
         }
@@ -2010,17 +3718,34 @@ impl super::transport::Transport for Copying<'_> {
 
     // Each binder renamed as a function's is, and the body freshened opened, so an application of
     // a family parameter in it discharges that parameter's binders to the terms by name.
-    fn family(&mut self, solver: &mut Solver, ty: &Type, _side: Side) -> Type {
+    fn family(
+        &mut self,
+        solver: &mut Solver,
+        ty: &Type,
+        _side: Side,
+        summary: &super::levels::LevelSummary<'_>,
+    ) -> Type {
         let Type::Family { binders, body } = ty else {
             unreachable!("a family")
         };
         let renamed: Vec<crate::ccl::Name> = binders
             .iter()
-            .map(|(n, _)| {
-                let n = n
-                    .clone()
-                    .unwrap_or_else(|| crate::ccl::Name::fresh("__family_k"));
-                self.cache.label_name(&n)
+            .map(|(n, _)| match n {
+                Some(n) => self.cache.label_name(n),
+                None => crate::ccl::Name::fresh("__family_k"),
+            })
+            .collect();
+        let fresh_binders: Vec<_> = renamed
+            .iter()
+            .zip(binders)
+            .map(|(name, (_, domain))| {
+                let domain =
+                    super::transport::transport_at(solver, domain, Side::Both, self, summary);
+                solver
+                    .binder_domains
+                    .entry(name.clone())
+                    .or_insert_with(|| domain.clone());
+                (name.clone(), domain)
             })
             .collect();
         let opened = crate::ccl::subst::open_family_body(
@@ -2031,12 +3756,51 @@ impl super::transport::Transport for Copying<'_> {
             crate::ccl::Ids::Fresh,
         );
         let fresh_body = super::transport::transport(solver, &opened, Side::Both, self);
-        let fresh_binders = renamed
-            .into_iter()
-            .zip(binders)
-            .map(|(n, (_, t))| (n, super::transport::transport(solver, t, Side::Both, self)))
-            .collect();
         Type::family(solver, fresh_binders, fresh_body)
+    }
+
+    // An applied family becomes a suspension. Its arguments must name the tuple's binders
+    // before it becomes part of the name-spelled solver graph.
+    fn dependent_tuple(
+        &mut self,
+        solver: &mut Solver,
+        ty: &Type,
+        side: Side,
+        _summary: &super::levels::LevelSummary<'_>,
+    ) -> Option<Type> {
+        let Type::DepTuple(components) = ty else {
+            unreachable!("transport visits this hook only for a dependent tuple");
+        };
+        if !holds_family_app(ty) {
+            return None;
+        }
+        let names: Vec<_> = components
+            .iter()
+            .map(|(name, _)| match name {
+                Some(name) => self.label(name),
+                None => crate::ccl::Name::fresh("__component"),
+            })
+            .collect();
+        let opened = crate::ccl::subst::open_tuple_components(
+            solver,
+            components,
+            |index, _| crate::ccl::subst::Mapping::Rename(names[index].clone()),
+            crate::ccl::Ids::Fresh,
+        );
+        let mut freshened: Vec<_> = names
+            .into_iter()
+            .zip(opened)
+            .map(|(name, ty)| {
+                let ty = super::transport::transport(solver, &ty, side, self);
+                solver
+                    .binder_domains
+                    .entry(name.clone())
+                    .or_insert_with(|| ty.clone());
+                (Some(name), ty)
+            })
+            .collect();
+        crate::ccl::subst::close_tuple_components(solver, &mut freshened, crate::ccl::Ids::Fresh);
+        Some(Type::DepTuple(freshened))
     }
 
     // An application of a family parameter discharges that parameter's binders to its terms by
@@ -2048,9 +3812,10 @@ impl super::transport::Transport for Copying<'_> {
         domain: &Type,
         c: &Type,
         side: Side,
+        summary: &super::levels::LevelSummary<'_>,
     ) -> Type {
         if binder.is_none() || !holds_family_app(c) {
-            return super::transport::transport(solver, c, side, self);
+            return super::transport::transport_at(solver, c, side, self, summary);
         }
         let b = crate::ccl::subst::named_binder(binder);
         let opened =
@@ -2060,38 +3825,52 @@ impl super::transport::Transport for Copying<'_> {
     }
 
     fn function(&mut self, solver: &mut Solver, out: Type) -> Type {
-        // The parts of a function whose kind may bind witnesses sit under those binders.
         if let Type::Fun {
+            binder,
             fun_kind,
             domain,
             codomain,
             ..
         } = &out
         {
-            let first_var = self.first_var;
-            let owned = |v: &InferVar| v.uid >= first_var;
+            // The copied parts stand under the copy's witnesses.
+            let owned = |v: &InferVar| self.cache.allocations.contains(v);
             InferVar::place_parts_under_where(solver, domain, fun_kind, &owned);
             InferVar::place_parts_under_where(solver, codomain, fun_kind, &owned);
+
+            // A later generalization can use a copied parameter as a family's index.
+            if binder
+                .names()
+                .any(|name| !solver.binder_domains.contains_key(name))
+            {
+                let binder = crate::ccl::subst::named_binder(binder);
+                for (name, ty) in
+                    crate::ccl::subst::binder_scope(solver, &binder, domain, crate::ccl::Ids::Fresh)
+                {
+                    solver.binder_domains.entry(name).or_insert(ty);
+                }
+            }
         }
-        // A scheme binds its witnesses, so each instantiation owes itself its own: `box`'s scheme
-        // is one sum, and sharing its binders would make every `box` in a program name the one
-        // the scheme was written with, joining two independent conditional collections onto a
-        // single witness.
-        if out.sum().is_some() {
-            out.alpha_convert_sum(solver)
-        } else {
-            out
-        }
+        out
     }
 
     // The obligation of the call a term makes: the use's copy of it, as its types hold the use's
     // copies of their variables.
-    fn obligation(
+    fn call_obligation(
         &mut self,
         solver: &mut Solver,
-        obligation: &Rc<TraitObligation>,
-    ) -> Rc<TraitObligation> {
-        freshen_obligation(solver, self.lim, obligation, self.target, self.cache)
+        slot: &mut crate::ccl::expr::CallObligation,
+    ) {
+        use crate::ccl::expr::CallObligation;
+        if let Some(o) = slot.get() {
+            *slot = CallObligation::placed(freshen_obligation(
+                solver,
+                self.lim,
+                o,
+                self.target,
+                self.cache,
+            ));
+        }
     }
 
     fn rename_subst(&mut self, subst: Subst) -> Subst {
@@ -2102,7 +3881,11 @@ impl super::transport::Transport for Copying<'_> {
         if renames.is_empty() {
             subst
         } else {
-            subst.rename_names(&renames, crate::ccl::Ids::Fresh)
+            let work = self
+                .cache
+                .rename_work
+                .get_or_insert_with(|| crate::ccl::scope::RenameWork::new(crate::ccl::Ids::Fresh));
+            subst.renaming_names_with(&renames, work)
         }
     }
 }
@@ -2118,111 +3901,79 @@ pub fn freshen_above(
     target: FreshenLevel,
     cache: &mut FreshenCache,
 ) -> Type {
-    super::transport::transport(
-        solver,
-        ty,
-        Side::Both,
-        &mut Copying::new(lim, target, cache),
+    Copying::with(solver, lim, target, cache, |solver, copying| {
+        super::transport::transport(solver, ty, Side::Both, copying)
+    })
+}
+
+/// Rename a kind edge's concrete candidates as the instance reads them, before the edge is
+/// recorded. A variable neighbor is read through the frame of the edge itself.
+fn instance_kind(
+    solver: &mut Solver,
+    kind: FunKind,
+    renames: &crate::ccl::scope::Renames,
+) -> FunKind {
+    match kind {
+        FunKind::Data(Some(ws)) => FunKind::Data(Some(Rc::new(
+            ws.iter()
+                .map(|w| w.map_types(|t| instance_type(solver, t, renames)))
+                .collect(),
+        ))),
+        other => other,
+    }
+}
+
+type BoundRecords = (
+    Vec<Bound>,
+    Vec<Bound>,
+    Vec<crate::ccl::ty::TypeKind>,
+    Vec<crate::ccl::infer_var::GuardedBound>,
+);
+
+fn instance_bound_records(
+    solver: &mut Solver,
+    (lows, ups, kinds, guarded): BoundRecords,
+    renames: &crate::ccl::scope::Renames,
+) -> BoundRecords {
+    (
+        lows.into_iter()
+            .map(|b| instance_bound(solver, b, renames))
+            .collect(),
+        ups.into_iter()
+            .map(|b| instance_bound(solver, b, renames))
+            .collect(),
+        kinds
+            .into_iter()
+            .map(|k| k.map_children(|ty| instance_type(solver, ty, renames)))
+            .collect(),
+        guarded
+            .into_iter()
+            .map(|g| crate::ccl::infer_var::GuardedBound {
+                guard: instance_type(solver, &g.guard, renames),
+                bound: instance_bound(solver, g.bound, renames),
+            })
+            .collect(),
     )
 }
 
-/// Rename, in every variable `cache` copied, each binder the definition binds to the name this
-/// instance gives it ([`FreshenCache::binders`]): in each bound's type and substitutions, in each
-/// kinding constraint and in each guarded bound.
-///
-/// A copy's telescope enters the instance's names as the copy is minted, but its bounds are
-/// copied before every binder they read is known, so the renames run once the copy is complete.
-/// Each binder is bound in one place, so every mention of a definition's binder is the
-/// definition's, and the rename needs no scope (`src/ccl/design/type-inference.md`, "Every binder
-/// is bound in one place").
-pub(crate) fn rename_instance_binders(solver: &mut Solver, cache: &FreshenCache) {
-    let _f = crate::ccl::provenance::copy_frame("infer.instance_binders");
-    let renames: crate::ccl::scope::Renames = cache.binders.clone().into_iter().collect();
-    let copies: Vec<Rc<InferVar>> = cache.copies::<Rc<InferVar>>().map(|(_, v)| v).collect();
-    for v in copies {
-        let (lows, ups, kinds, guarded) = {
-            let s = v.bounds(solver);
-            (
-                Rc::clone(s.lower()),
-                Rc::clone(s.upper()),
-                s.type_kinds.clone(),
-                s.guarded_upper.clone(),
-            )
-        };
-        let lows = lows
-            .iter()
-            .map(|b| instance_bound(solver, b, &renames))
-            .collect();
-        let ups = ups
-            .iter()
-            .map(|b| instance_bound(solver, b, &renames))
-            .collect();
-        let kinds = kinds
-            .iter()
-            .map(|k| k.map_children(|t| instance_type(solver, t, &renames)))
-            .collect();
-        let guarded = guarded
-            .iter()
-            .map(|g| crate::ccl::infer_var::GuardedBound {
-                guard: instance_type(solver, &g.guard, &renames),
-                bound: instance_bound(solver, &g.bound, &renames),
-            })
-            .collect();
-        let s = v.bounds_mut(solver);
-        s.set_lower(lows);
-        s.set_upper(ups);
-        s.type_kinds = kinds;
-        s.guarded_upper = guarded;
-    }
-    // A funkind copy's candidates read the definition's binders as the bounds do.
-    let kinds: Vec<Rc<FunKindVar>> = cache.copies::<Rc<FunKindVar>>().map(|(_, k)| k).collect();
-    for k in kinds {
-        k.map_edge_kinds(solver, |solver, kind| match kind {
-            FunKind::Data(Some(ws)) => FunKind::Data(Some(Rc::new(
-                ws.iter()
-                    .map(|w| w.map_types(|t| instance_type(solver, t, &renames)))
-                    .collect(),
-            ))),
-            other => other.clone(),
-        });
-    }
-    // An obligation's copy builds what it deposits from its refinement operands and its
-    // associated types, which read the definition's binders as the bounds do.
-    let obligations: Vec<Rc<TraitObligation>> = cache
-        .copies::<Rc<TraitObligation>>()
-        .map(|(_, o)| o)
-        .collect();
-    for o in obligations {
-        o.map_assumption_rows(|r| instance_requirement(solver, r, &renames));
-        o.map_frames(|frame| frame.rename_names(&renames, crate::ccl::Ids::Fresh));
-        o.map_held_apps(|app| {
-            match instance_type(solver, &Type::FamilyApp(app.clone()), &renames) {
-                Type::FamilyApp(renamed) => renamed,
-                other => unreachable!("renaming names keeps a family application one: {other}"),
-            }
-        });
-        let assoc = o
-            .assoc_types()
-            .iter()
-            .map(|t| instance_type(solver, t, &renames))
-            .collect();
-        o.set_assoc_types(assoc);
-        if let Some(operands) = o.refinement_operands() {
-            o.set_refinement_operands(
-                operands
-                    .into_iter()
-                    .map(|mut expr| {
-                        crate::ccl::scope::rename_names_in_term(
-                            &mut expr,
-                            &renames,
-                            crate::ccl::Ids::Fresh,
-                        );
-                        expr
-                    })
-                    .collect(),
-            );
+fn instance_obligation(
+    solver: &mut Solver,
+    obligation: &TraitObligation,
+    renames: &crate::ccl::scope::Renames,
+) {
+    obligation.map_assumption_rows(|r| instance_requirement(solver, r, renames));
+    obligation.map_held_apps(|app| {
+        match instance_type(solver, &Type::FamilyApp(app.clone()), renames) {
+            Type::FamilyApp(renamed) => renamed,
+            other => unreachable!("renaming a family application keeps it one: {other}"),
         }
-    }
+    });
+    let assoc = obligation
+        .assoc_types()
+        .iter()
+        .map(|ty| instance_type(solver, ty, renames))
+        .collect();
+    obligation.set_assoc_types(assoc);
 }
 
 /// `r` as an instance reads it: its types as [`instance_type`] reads them, and the names it reads
@@ -2237,13 +3988,13 @@ fn instance_requirement(
 }
 
 /// `b` as an instance reads it ([`instance_type`]), its substitutions' binders renamed.
-fn instance_bound(solver: &mut Solver, b: &Bound, renames: &crate::ccl::scope::Renames) -> Bound {
+fn instance_bound(solver: &mut Solver, b: Bound, renames: &crate::ccl::scope::Renames) -> Bound {
     let ids = crate::ccl::Ids::Fresh;
     Bound {
         origin: b.origin,
-        self_subst: b.self_subst.rename_names(renames, ids),
+        self_subst: b.self_subst.renaming_names(renames, ids),
         ty: instance_type(solver, &b.ty, renames),
-        ty_subst: b.ty_subst.rename_names(renames, ids),
+        ty_subst: b.ty_subst.renaming_names(renames, ids),
         rendered: Default::default(),
     }
 }
@@ -2261,62 +4012,111 @@ pub(crate) fn instance_type(
     renames: &crate::ccl::scope::Renames,
 ) -> Type {
     let mut ty = ty.clone();
-    crate::ccl::scope::rename_names_in_type(&mut ty, renames, crate::ccl::Ids::Fresh);
-    read_shared_under(solver, &mut ty, renames);
+    InstanceNames::new().apply(solver, &mut ty, renames);
     ty
+}
+
+/// Memoize both parts of a use's binder substitution across all its type positions.
+struct InstanceNames {
+    names: crate::ccl::scope::RenameWork,
+    reads: crate::ccl::ccl_utils::PredMemo,
+}
+
+impl InstanceNames {
+    fn new() -> Self {
+        Self {
+            names: crate::ccl::scope::RenameWork::new(crate::ccl::Ids::Fresh),
+            reads: Default::default(),
+        }
+    }
+
+    fn rename_held(&self, original: &mut Rc<HeldTerm>, renames: &crate::ccl::scope::Renames) {
+        let mut term = original.clone_preserving_ids();
+        if self.names.rename_term(&mut term, renames) {
+            *original = HeldTerm::derived(term, original);
+        }
+    }
+
+    fn apply_to_held(
+        &self,
+        solver: &mut Solver,
+        term: &mut Rc<HeldTerm>,
+        renames: &crate::ccl::scope::Renames,
+    ) {
+        use super::held::HeldRewriter;
+        if renames.is_empty() {
+            return;
+        }
+        let _f = crate::ccl::provenance::copy_frame("infer.instance_binders");
+        self.rename_held(term, renames);
+        SharedUnder {
+            solver,
+            renames,
+            memo: &self.reads,
+        }
+        .held_term(term);
+    }
+
+    fn apply(&self, solver: &mut Solver, ty: &mut Type, renames: &crate::ccl::scope::Renames) {
+        if renames.is_empty() {
+            return;
+        }
+        let _f = crate::ccl::provenance::copy_frame("infer.instance_binders");
+        self.names.rename_type(ty, renames);
+        read_shared_under(solver, ty, renames, &self.reads);
+    }
 }
 
 /// Replace each variable in `ty` whose telescope holds a binder `renames` maps by its suspension
 /// under those renames ([`instance_type`]).
-fn read_shared_under(solver: &mut Solver, ty: &mut Type, renames: &crate::ccl::scope::Renames) {
-    use crate::ccl::infer::solver::held::{HeldRewriter, HoldsSolverState};
-    struct SharedUnder<'a> {
-        solver: &'a mut Solver,
-        renames: &'a crate::ccl::scope::Renames,
-        memo: &'a crate::ccl::ccl_utils::PredMemo,
-    }
-
-    impl HeldRewriter for SharedUnder<'_> {
-        fn type_variable(&mut self, ty: &Type) -> Option<Type> {
-            let Type::Infer(v) = ty else { return None };
-            let under = v
-                .telescope
-                .iter()
-                .filter_map(|n| self.renames.get(n).map(|to| (n.clone(), to.clone())))
-                .fold(Subst::id(), |s, (from, to)| s.extended_rename(from, to));
-            (!under.is_id()).then(|| under.apply_type_in(self.solver, ty))
-        }
-
-        fn held_term(&mut self, held: &mut dyn crate::ccl::ty::TermHolder) -> bool {
-            let memo = self.memo;
-            crate::ccl::infer::solver::held::rewrite_held_term(memo, held, |term| {
-                term.rewrite_held(self)
-            })
-        }
-    }
-
-    let memo = crate::ccl::ccl_utils::PredMemo::new();
+fn read_shared_under(
+    solver: &mut Solver,
+    ty: &mut Type,
+    renames: &crate::ccl::scope::Renames,
+    memo: &crate::ccl::ccl_utils::PredMemo,
+) {
     ty.rewrite_held(&mut SharedUnder {
         solver,
         renames,
-        memo: &memo,
+        memo,
     });
+}
+
+struct SharedUnder<'a> {
+    solver: &'a mut Solver,
+    renames: &'a crate::ccl::scope::Renames,
+    memo: &'a crate::ccl::ccl_utils::PredMemo,
+}
+
+impl super::held::HeldRewriter for SharedUnder<'_> {
+    fn type_variable(&mut self, ty: &Type) -> Option<Type> {
+        let Type::Infer(v) = ty else { return None };
+        let under = v
+            .telescope
+            .iter()
+            .filter_map(|n| self.renames.get(n).map(|to| (n.clone(), to.clone())))
+            .fold(Subst::id(), |s, (from, to)| s.extended_rename(from, to));
+        (!under.is_id()).then(|| under.apply_type_in(self.solver, ty))
+    }
+
+    fn held_term(&mut self, held: &mut dyn crate::ccl::ty::TermHolder) -> bool {
+        let memo = self.memo;
+        super::held::rewrite_held_term(memo, held, |term| term.rewrite_held(self))
+    }
 }
 
 /// A copy of a type variable carries its funkind variable's copy, made before the copy is
 /// minted, and its bounds, kinding constraints, watches and suspended memberships, copied once
 /// it is registered.
 impl Copied for Type {
-    const INSTALL_IMMEDIATELY: bool = false;
-
     fn copy_fixed(
         solver: &mut Solver,
         lim: Level,
         original: &Rc<InferVar>,
-        _level: Level,
         telescope: &Telescope,
         target: FreshenLevel,
         cache: &mut FreshenCache,
+        plan: &mut CopyPlan,
     ) -> crate::ccl::infer_var::TypeVarFixed {
         debug_assert!(
             original.fun_kind().level(solver) <= original.level(solver),
@@ -2356,7 +4156,7 @@ impl Copied for Type {
         // Freshen the kind through the same cache as the bounds, so both retain their witness
         // correspondences. A type and its suspension share one kind. Lowering one of the type
         // variables into a monomorphic binding can leave that kind below the copy's cutoff.
-        let fun_kind = mint_dependency(solver, lim, original.fun_kind(), target, cache);
+        let fun_kind = plan.mint(solver, lim, original.fun_kind(), target, cache);
         // A barrier variable's copy is one, standing under the copies of its opaque binders: an
         // instance binds its own copy of each binder its definition binds. The copied telescope
         // holds them, as the original's holds the originals.
@@ -2374,19 +4174,20 @@ impl Copied for Type {
         crate::ccl::infer_var::TypeVarFixed::new(fun_kind, opaque)
     }
 
-    fn copy_recorded(
+    fn prepare_identity(
         solver: &mut Solver,
         lim: Level,
         original: &Rc<InferVar>,
         copy: &Rc<InferVar>,
         target: FreshenLevel,
         cache: &mut FreshenCache,
+        plan: &mut CopyPlan,
     ) {
         // The kinds the original sits under are this copy's kinds, whichever this walk
         // reaches first: a variable copied before the function it is a part of would
         // otherwise sit under the definition's kind, which nothing at the use relates to.
         for k in original.witness_scope_kinds(solver) {
-            freshen_handle(solver, lim, &k, target, cache);
+            plan.mint(solver, lim, &k, target, cache);
         }
         copy.inherit_witness_placement_renamed(
             solver,
@@ -2398,16 +4199,26 @@ impl Copied for Type {
             copy.mark_named_domain(solver);
         }
         copy.inherit_stands_for(solver, original);
+    }
 
+    fn copy_recorded(
+        solver: &mut Solver,
+        lim: Level,
+        original: &Rc<InferVar>,
+        copy: &Rc<InferVar>,
+        target: FreshenLevel,
+        cache: &mut FreshenCache,
+    ) {
         // Snapshot bounds before recursing — the recursion may touch
         // other variables but must not see partially-mutated state.
-        let (lows, ups, kinds, incoming) = {
+        let (lows, ups, kinds, incoming, guarded) = {
             let s = original.bounds(solver);
             (
                 Rc::clone(s.lower()),
                 Rc::clone(s.upper()),
                 s.type_kinds.clone(),
                 s.incoming_variables().to_vec(),
+                s.guarded_upper.clone(),
             )
         };
         // Freshen the bound's type *and* its edge substitutions' discharge
@@ -2446,7 +4257,6 @@ impl Copied for Type {
         // And of the guarded bounds, for the same reason: each instantiation's lower bounds
         // are checked under its own copy. The guard is freshened as the refinement it is, on
         // the copy of the variable it guards.
-        let guarded = original.bounds(solver).guarded_upper.clone();
         let new_guarded: Vec<_> = guarded
             .iter()
             .map(|g| crate::ccl::infer_var::GuardedBound {
@@ -2466,6 +4276,13 @@ impl Copied for Type {
                 },
             })
             .collect();
+        let (new_lows, new_ups, new_kinds, new_guarded) =
+            if let Some(renames) = cache.definition_renames() {
+                let _f = crate::ccl::provenance::copy_frame("infer.instance_binders");
+                instance_bound_records(solver, (new_lows, new_ups, new_kinds, new_guarded), renames)
+            } else {
+                (new_lows, new_ups, new_kinds, new_guarded)
+            };
         let s = copy.bounds_mut(solver);
         s.set_lower(new_lows);
         s.set_upper(new_ups);
@@ -2521,7 +4338,7 @@ impl Copied for Type {
                 solver,
                 lim,
                 watches,
-                &|solver, _, obligation, pos| {
+                &|solver, _, obligation, pos, _| {
                     copy.watches_mut(solver).push((Rc::clone(obligation), pos))
                 },
                 target,
@@ -2532,8 +4349,15 @@ impl Copied for Type {
                 solver,
                 lim,
                 watches,
-                &|solver, from, obligation, pos| {
-                    obligation.copy_watch(solver, from, pos, original.uid, copy)
+                &|solver, from, obligation, pos, cache| {
+                    obligation.copy_watch(
+                        solver,
+                        from,
+                        pos,
+                        original.uid,
+                        copy,
+                        cache.definition_renames(),
+                    )
                 },
                 target,
                 cache,
@@ -2544,7 +4368,8 @@ impl Copied for Type {
 
 /// How [`freshen_watches`] records a copy's watch on the freshened variable: given the original
 /// obligation, its copy and the watched position.
-type AttachWatch<'a> = dyn Fn(&mut Solver, &TraitObligation, &Rc<TraitObligation>, u8) + 'a;
+type AttachWatch<'a> =
+    dyn Fn(&mut Solver, &TraitObligation, &Rc<TraitObligation>, u8, &FreshenCache) + 'a;
 
 /// Copy the trait obligations in `watches`, a variable's watch list, onto its freshened
 /// counterpart: `attach` records the watch of each copy on it, given the original the copy
@@ -2571,7 +4396,7 @@ fn freshen_watches(
 ) {
     for (obligation, pos) in watches {
         let copy = freshen_handle(solver, lim, &obligation, target, cache);
-        attach(solver, &obligation, &copy, pos);
+        attach(solver, &obligation, &copy, pos, cache);
     }
 }
 
@@ -2585,72 +4410,90 @@ fn copy_obligation(
     target: FreshenLevel,
     cache: &mut FreshenCache,
 ) -> Rc<TraitObligation> {
-    {
-        // Phase 1: a copy carrying the original's candidate set, with the output
-        // position still pointing at the definition's — enough to be reachable.
-        let copy = TraitObligation::new_from(solver, obligation);
-        cache.record_copy(obligation, Rc::clone(&copy));
-        // A specialization clone turns the binding's own type parameters, the ones
-        // one level above the cutoff, into variables; an assumption about one of
-        // them no longer describes the copy. The parameters are told apart by identity:
-        // a sibling definition's parameters can sit at the same level.
-        let mut reset = false;
-        if let Some(own) = cache.own_params.clone() {
-            reset = copy.reset_for_specialization(&own);
-            if reset {
-                cache.reset_obligations.push(Rc::clone(&copy));
-            }
+    let copy = TraitObligation::new_from(solver, obligation, cache.site.as_ref());
+    cache.record_copy(obligation, Rc::clone(&copy));
+    CopyPlan(vec![Held::Obligation(Rc::clone(obligation))]).install(solver, lim, target, cache);
+    copy
+}
+
+fn install_obligation(
+    solver: &mut Solver,
+    lim: Level,
+    obligation: &Rc<TraitObligation>,
+    copy: &Rc<TraitObligation>,
+    target: FreshenLevel,
+    cache: &mut FreshenCache,
+) {
+    // A specialization clone turns the binding's own type parameters, the ones
+    // one level above the cutoff, into variables; an assumption about one of
+    // them no longer describes the copy. The parameters are told apart by identity:
+    // a sibling definition's parameters can sit at the same level.
+    let mut reset = false;
+    if let Some(own) = cache.scope.own_params() {
+        reset = copy.reset_for_specialization(&own);
+        if reset {
+            cache.reset_obligations.push(Rc::clone(copy));
         }
-        // What the copy assumes names enclosing definitions' parameters, which freshen to
-        // themselves, and nested definitions' ones, which the copy re-mints through this cache.
-        copy.map_assumptions(|t| freshen_above(solver, lim, t, target, cache));
-        // A copy made for a use is answered under what the use assumes, where nothing the
-        // definition assumed about its trait answers it: one assuming nothing, or one the reset
-        // took the definition's own assumptions from.
-        if reset || copy.assumptions().is_empty() {
-            copy.assume_more(&cache.use_assumptions);
-        }
-        // Phase 2: now that re-entry finds the copy, freshen every operand, and the
-        // output and the input expressions a refinement template builds from. An
-        // operand the definition's operator minted is above the cutoff, and its copy
-        // is reached here rather than only through the type being freshened: the
-        // variable a literal flows into is reached through no type, and the copy
-        // states its requirement whole only with it. An obligation the enclosing scope
-        // minted has its operands at or below the cutoff; they freshen to themselves,
-        // the copy watches none of them, and it states no requirement of the
-        // definition's.
-        for operand in obligation.operands().into_iter().flatten() {
-            freshen_above(solver, lim, &operand, target, cache);
-        }
-        copy.set_assoc_types(
-            obligation
-                .assoc_types()
-                .iter()
-                .map(|ty| freshen_above(solver, lim, ty, target, cache))
-                .collect(),
-        );
-        // What the copy selects is what its copies of the definition's associated effect types
-        // hold.
-        copy.set_effects(
-            obligation
-                .effects()
+    }
+    // What the copy assumes names enclosing definitions' parameters, which freshen to
+    // themselves, and nested definitions' ones, which the copy re-mints through this cache.
+    copy.map_assumptions(|t| freshen_above(solver, lim, t, target, cache));
+    // A copy made for a use is answered under what the use assumes, where nothing the
+    // definition assumed about its trait answers it: one assuming nothing, or one the reset
+    // took the definition's own assumptions from.
+    if reset || copy.assumptions().is_empty() {
+        copy.assume_more(&cache.use_assumptions);
+    }
+    // Phase 2: now that re-entry finds the copy, freshen every operand, and the
+    // output and the input expressions a refinement template builds from. An
+    // operand the definition's operator minted is above the cutoff, and its copy
+    // is reached here rather than only through the type being freshened: the
+    // variable a literal flows into is reached through no type, and the copy
+    // states its requirement whole only with it. An obligation the enclosing scope
+    // minted has its operands at or below the cutoff; they freshen to themselves,
+    // the copy watches none of them, and it states no requirement of the
+    // definition's.
+    for operand in obligation.operands().into_iter().flatten() {
+        freshen_above(solver, lim, &operand, target, cache);
+    }
+    copy.set_assoc_types(
+        obligation
+            .assoc_types()
+            .iter()
+            .map(|ty| freshen_above(solver, lim, ty, target, cache))
+            .collect(),
+    );
+    // What the copy selects is what its copies of the definition's associated effect types
+    // hold.
+    copy.set_effects(
+        obligation
+            .effects()
+            .into_iter()
+            .map(|(assoc, var)| (assoc, freshen_handle(solver, lim, &var, target, cache)))
+            .collect(),
+    );
+    if let Some(renames) = cache.definition_renames() {
+        let _f = crate::ccl::provenance::copy_frame("infer.instance_binders");
+        instance_obligation(solver, copy, renames);
+    }
+    let _f = crate::ccl::provenance::copy_frame("infer.freshen_obligation_inputs");
+    if let Some(operands) = copy.refinement_operands() {
+        copy.set_refinement_operands(
+            operands
                 .into_iter()
-                .map(|(assoc, var)| (assoc, freshen_handle(solver, lim, &var, target, cache)))
+                .map(|mut expr| {
+                    freshen_expr_type_slots(solver, &mut expr, lim, target, cache);
+                    if let Some(renames) = cache.definition_renames() {
+                        crate::ccl::scope::rename_names_in_term(
+                            &mut expr,
+                            renames,
+                            crate::ccl::Ids::Fresh,
+                        );
+                    }
+                    expr
+                })
                 .collect(),
         );
-        let _f = crate::ccl::provenance::copy_frame("infer.freshen_obligation_inputs");
-        if let Some(operands) = copy.refinement_operands() {
-            copy.set_refinement_operands(
-                operands
-                    .into_iter()
-                    .map(|mut expr| {
-                        freshen_expr_type_slots(solver, &mut expr, lim, target, cache);
-                        expr
-                    })
-                    .collect(),
-            );
-        }
-        copy
     }
 }
 
@@ -2674,7 +4517,9 @@ pub fn freshen_expr_type_slots(
     target: FreshenLevel,
     cache: &mut FreshenCache,
 ) {
-    super::transport::transport_term(solver, expr, &mut Copying::new(lim, target, cache));
+    Copying::with(solver, lim, target, cache, |solver, copying| {
+        super::transport::transport_term(solver, expr, copying);
+    });
 }
 
 /// The copy of `obligation` this freshening makes: one exists where a variable it watches is
@@ -2691,149 +4536,6 @@ fn freshen_obligation(
     freshen_handle(solver, lim, obligation, target, cache)
 }
 
-/// Structurally pair a use site's resolved instantiation type against the
-/// definition's type, seeding `out` with def-name → use-name entries for each
-/// *quantified* (level > `lim`) channel-domain name. Pass-1 instantiation
-/// minted the use side's names ([`freshen_above`]'s `ChanDom` arm); the
-/// specialization clone must reuse *those* names — a rigid name, unlike a
-/// variable, cannot be identified with its instantiation through the pin's
-/// bounds — so `specialize_use` seeds the clone's [`FreshenCache`] with these
-/// pairings before freshening.
-///
-/// Positions are matched constructor-wise through refinements; a position
-/// where the sides disagree structurally (an unexercised placeholder, a
-/// collapsed union) is skipped — the clone then mints a fresh name there and
-/// any stale consumer name surfaces at the post-channelize strict typecheck
-/// rather than silently.
-pub fn seed_chan_dom_pairings(
-    solver: &mut Solver,
-    use_ty: &Type,
-    def_ty: &Type,
-    lim: Level,
-    out: &mut HashMap<crate::ccl::Name, crate::ccl::Name>,
-) {
-    let mut seen = std::collections::HashSet::new();
-    seed_pairings_go(solver, use_ty, def_ty, lim, out, &mut seen);
-}
-
-/// A type holding bounds that [`seed_pairings_go`] descends through, once each.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum BoundHolder {
-    InferVar(InferVarId),
-}
-
-fn seed_pairings_go(
-    solver: &mut Solver,
-    use_ty: &Type,
-    def_ty: &Type,
-    lim: Level,
-    out: &mut HashMap<crate::ccl::Name, crate::ccl::Name>,
-    seen: &mut std::collections::HashSet<BoundHolder>,
-) {
-    // A type `let` decorates the shape under it, as a refinement does.
-    fn peel(ty: &Type) -> &Type {
-        match ty {
-            Type::Refinement(inner, _) => peel(inner),
-            Type::Let(l) => peel(&l.body),
-            _ => ty,
-        }
-    }
-    // The definition side is unresolved — a slot is often a *variable* whose
-    // bounds carry the structure (a lambda definition's type is a var bounded
-    // by its `Fun`). Descend through the bounds, once per var (`seen` guards
-    // the cyclic bound graph). The use side is resolved; a placeholder var
-    // there has no bounds and pairs nothing.
-    // A barrier variable resolves to the join of its lower bounds, so those carry its
-    // structure on either side; its upper bounds are checks against that join and add no
-    // position to pair.
-    if let Type::Infer(dv) = peel(def_ty) {
-        if seen.insert(BoundHolder::InferVar(dv.uid)) {
-            let (lows, ups) = {
-                let s = dv.bounds(solver);
-                let ups = if dv.is_barrier() {
-                    Rc::new(Vec::new())
-                } else {
-                    Rc::clone(s.upper())
-                };
-                (Rc::clone(s.lower()), ups)
-            };
-            for b in lows.iter().chain(ups.iter()) {
-                seed_pairings_go(solver, use_ty, &b.ty, lim, out, seen);
-            }
-        }
-        return;
-    }
-    if let Type::Infer(uv) = peel(use_ty) {
-        if seen.insert(BoundHolder::InferVar(uv.uid)) {
-            let (lows, ups) = {
-                let s = uv.bounds(solver);
-                let ups = if uv.is_barrier() {
-                    Rc::new(Vec::new())
-                } else {
-                    Rc::clone(s.upper())
-                };
-                (Rc::clone(s.lower()), ups)
-            };
-            for b in lows.iter().chain(ups.iter()) {
-                seed_pairings_go(solver, &b.ty, def_ty, lim, out, seen);
-            }
-        }
-        return;
-    }
-    match (peel(use_ty), peel(def_ty)) {
-        (Type::ChanDom(u, _), Type::ChanDom(d, dlvl)) if dlvl.0 > lim && u != d => {
-            let prev = out.insert(d.clone(), u.clone());
-            debug_assert!(
-                prev.is_none_or(|p| p == *u),
-                "seed_chan_dom_pairings: definition channel `{d}` paired against two \
-                 distinct use-site names"
-            );
-        }
-        (Type::ChanDom(..), Type::ChanDom(..)) => {}
-        (
-            Type::Fun {
-                domain: ud,
-                codomain: uc,
-                ..
-            },
-            Type::Fun {
-                domain: dd,
-                codomain: dc,
-                ..
-            },
-        ) => {
-            seed_pairings_go(solver, ud, dd, lim, out, seen);
-            seed_pairings_go(solver, uc, dc, lim, out, seen);
-        }
-        (Type::Tuple(us), Type::Tuple(ds)) => {
-            for (u, d) in us.iter().zip(ds) {
-                seed_pairings_go(solver, u, d, lim, out, seen);
-            }
-        }
-        (Type::Record(us), Type::Record(ds)) => {
-            for ((un, u), (dn, d)) in us.iter().zip(ds) {
-                if un == dn {
-                    seed_pairings_go(solver, u, d, lim, out, seen);
-                }
-            }
-        }
-        // Openness plays no part in *pairing* payloads: this walks two structurally
-        // corresponding types and matches arms by tag, which is the same work whether
-        // either side commits to further arms.
-        (Type::Variant(us, _), Type::Variant(ds, _)) => {
-            for ((uk, u), (dk, d)) in us.iter().zip(ds) {
-                if uk == dk {
-                    seed_pairings_go(solver, u, d, lim, out, seen);
-                }
-            }
-        }
-        (Type::History { function: uv, .. }, Type::History { function: dv, .. }) => {
-            seed_pairings_go(solver, uv, dv, lim, out, seen)
-        }
-        _ => {}
-    }
-}
-
 /// Freshen the payloads of a bound edge's substitution: each captured *term* has its type
 /// slots renamed through `cache`. Renames and an unkeyed join carry no term, so only
 /// [`crate::ccl::subst::Mapping::Discharge`] and keyed [`crate::ccl::subst::Mapping::Join`]
@@ -2845,9 +4547,9 @@ fn freshen_subst_payloads(
     target: FreshenLevel,
     cache: &mut FreshenCache,
 ) -> Subst {
-    let mut copying = Copying::new(lim, target, cache);
-    copying.rename_names = true;
-    super::transport::transport_subst(solver, subst, &mut copying)
+    Copying::with(solver, lim, target, cache, |solver, copying| {
+        super::transport::transport_subst(solver, subst, copying)
+    })
 }
 
 /// [`freshen_subst_payloads`] with no binder renamed: the payloads' type slots and the witness
@@ -2859,15 +4561,826 @@ fn freshen_subst_payload_terms(
     target: FreshenLevel,
     cache: &mut FreshenCache,
 ) -> Subst {
-    let mut copying = Copying::new(lim, target, cache);
-    copying.rename_names = false;
-    super::transport::transport_subst(solver, subst, &mut copying)
+    Copying::with(solver, lim, target, cache, |solver, copying| {
+        copying.rename_names = false;
+        super::transport::transport_subst(solver, subst, copying)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::type_level;
     use super::*;
+
+    fn checked_instance(solver: &mut Solver, scheme: &PolyScheme) -> Instance {
+        let instance = scheme.instantiate_with_params(
+            solver,
+            0,
+            &Telescope::empty(),
+            NodeId::fresh().into(),
+            &[],
+            Default::default(),
+        );
+        for relation in &instance.bounds {
+            super::super::constrain_subtype(
+                solver,
+                &relation.lower,
+                &relation.upper,
+                &mut super::super::ConstrainCache::new(),
+            )
+            .unwrap();
+        }
+        instance
+    }
+
+    #[test]
+    fn a_polymorphic_type_instantiates_its_subtype_relations() {
+        use crate::ccl::BaseType;
+        use crate::ccl::ty::{PolyParam, TypeParam};
+        let solver = &mut Solver::new();
+        let a = TypeParam::opened("A", 1, None, None);
+        let b = TypeParam::opened("B", 1, None, None);
+        let lower = Type::Param(Rc::clone(&a));
+        let upper = Type::Param(Rc::clone(&b));
+        let poly = PolyType {
+            params: [a, b]
+                .into_iter()
+                .map(|p| PolyParam::with_bound(p, None, None))
+                .collect(),
+            requires: Vec::new(),
+            subtypes: vec![SubtypeRequirement::new(lower.clone(), upper.clone())],
+            result_barriers: Vec::new(),
+            memberships: Vec::new(),
+            function_kinds: Default::default(),
+            capability_scheme: Default::default(),
+            body: Type::fun(lower, upper),
+        };
+        let scheme = PolyScheme::from_poly(0, poly);
+        for base in [BaseType::Int, BaseType::String] {
+            let instance = checked_instance(solver, &scheme);
+            let Type::Fun {
+                domain, codomain, ..
+            } = instance.ty
+            else {
+                panic!("function")
+            };
+            let ty = Type::Base(base);
+            super::super::constrain_subtype(
+                solver,
+                &ty,
+                &domain,
+                &mut super::super::ConstrainCache::new(),
+            )
+            .unwrap();
+            super::super::constrain_subtype(
+                solver,
+                &codomain,
+                &ty,
+                &mut super::super::ConstrainCache::new(),
+            )
+            .unwrap();
+            assert!(
+                super::super::constrain_subtype(
+                    solver,
+                    &codomain,
+                    &Type::Base(BaseType::Bool),
+                    &mut super::super::ConstrainCache::new()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn a_polymorphic_type_relates_families_at_each_argument() {
+        use crate::ccl::BaseType;
+        use crate::ccl::ty::{FamilyApp, PolyParam, TypeKind, TypeParam};
+        use crate::ccl::{Lit, Name};
+        let solver = &mut Solver::new();
+        let int = Type::Base(BaseType::Int);
+        let string = Type::Base(BaseType::String);
+        let f = TypeParam::opened_family("F", 1, None, None, vec![int.clone()]);
+        let g = TypeParam::opened_family("G", 1, None, None, vec![int.clone()]);
+        let app = |p: &Rc<TypeParam>, arg: TypedExpr| {
+            Type::FamilyApp(FamilyApp::new(
+                Rc::clone(p),
+                vec![HeldTerm::new(arg.with_ty(int.clone()))],
+            ))
+        };
+        let mut pointwise = |p: &Rc<TypeParam>| {
+            let k = Name::fresh("k");
+            Type::family(
+                solver,
+                vec![(k.clone(), int.clone())],
+                app(p, TypedExpr::var(k)),
+            )
+        };
+        let lower = pointwise(&f);
+        let upper = pointwise(&g);
+        let body = Type::Tuple(vec![
+            app(&f, TypedExpr::lit(Lit::Int(1))),
+            app(&g, TypedExpr::lit(Lit::Int(1))),
+            app(&f, TypedExpr::lit(Lit::Int(2))),
+            app(&g, TypedExpr::lit(Lit::Int(2))),
+        ]);
+        let poly = PolyType {
+            params: [f, g]
+                .into_iter()
+                .map(|param| PolyParam {
+                    param,
+                    kind: TypeKind::family(vec![int.clone()], None),
+                    bound_at: None,
+                    lower: Vec::new(),
+                    upper: Vec::new(),
+                })
+                .collect(),
+            requires: Vec::new(),
+            subtypes: vec![SubtypeRequirement::new(lower, upper)],
+            result_barriers: Vec::new(),
+            memberships: Vec::new(),
+            function_kinds: Default::default(),
+            capability_scheme: Default::default(),
+            body,
+        };
+        let scheme = PolyScheme::from_poly(0, poly);
+        let constrain = |solver: &mut Solver, a, b| {
+            super::super::constrain_subtype(solver, a, b, &mut super::super::ConstrainCache::new())
+        };
+        let Type::Tuple(parts) = checked_instance(solver, &scheme).ty else {
+            panic!("tuple")
+        };
+        constrain(solver, &int, &parts[0]).unwrap();
+        constrain(solver, &string, &parts[2]).unwrap();
+        constrain(solver, &parts[1], &int).unwrap();
+        constrain(solver, &parts[3], &string).unwrap();
+        assert!(constrain(solver, &parts[1], &string).is_err());
+    }
+
+    #[test]
+    fn calls_in_held_terms_read_their_own_instance_obligation() {
+        use crate::ccl::expr::CallObligation;
+        use crate::ccl::infer::solver::traits::StdTrait;
+        use crate::ccl::{BinOpKind, CompareKind, Expr};
+        let solver = &mut Solver::new();
+        let p = Type::Infer(InferVar::fresh(solver, 1));
+        let mut call = Expr::binop(
+            Expr::var("x").with_ty(p.clone()),
+            BinOpKind::Compare(CompareKind::Equals),
+            Expr::var("x").with_ty(p.clone()),
+        )
+        .with_ty(Type::Base(BaseType::Bool));
+        let instances = Rc::new(crate::ccl::lower::std_instances());
+        let trait_ = instances.std_trait(StdTrait::Equatable);
+        let original = TraitObligation::new(
+            &instances,
+            trait_,
+            vec![],
+            call.node_id(),
+            crate::ccl::infer_var::Origin::Node(call.node_id()),
+        );
+        original.watch(solver, &p, 0);
+        original.watch(solver, &p, 1);
+        *call.node.call_obligation_mut().unwrap() = CallObligation::placed(Rc::clone(&original));
+        let body = Type::Tuple(vec![
+            p,
+            Type::refined_one(
+                Type::Base(BaseType::Bool),
+                Refinement::born(HeldTerm::new(call)),
+            ),
+        ]);
+        let scheme = PolyScheme::poly(0, body).generalize(solver);
+        let mut at_use = || {
+            let at = NodeId::fresh();
+            let instance = scheme.instantiate_with_params(
+                solver,
+                0,
+                &Telescope::empty(),
+                at.into(),
+                &[],
+                Default::default(),
+            );
+            let [requirement] = instance.requires.as_slice() else {
+                panic!("one trait premise")
+            };
+            let proof = TraitObligation::new(
+                &instances,
+                requirement.trait_.clone(),
+                Vec::new(),
+                at,
+                crate::ccl::infer_var::Origin::Node(at),
+            );
+            for (i, arg) in requirement.args.iter().enumerate() {
+                proof.watch(solver, arg, i as u8);
+            }
+            let mut body = instance.ty;
+            super::super::generalize::bind_premises([&mut body], std::slice::from_ref(&proof));
+            let Type::Tuple(parts) = body else {
+                panic!("tuple")
+            };
+            let [refinement] = parts[1].refinements() else {
+                panic!("held operator")
+            };
+            let bound = refinement
+                .predicate
+                .node
+                .call_obligation()
+                .unwrap()
+                .get()
+                .unwrap();
+            assert!(Rc::ptr_eq(&proof, bound));
+            Rc::clone(bound)
+        };
+        assert!(!Rc::ptr_eq(&at_use(), &at_use()));
+    }
+
+    #[test]
+    fn parameter_bounds_reach_a_parameter_named_only_by_a_family_bound() {
+        let solver = &mut Solver::new();
+        let int = Type::Base(BaseType::Int);
+        let scalar = crate::ccl::ty::TypeParam::opened("T", 1, Some(int.clone()), None);
+        let key = crate::ccl::Name::fresh("k");
+        let bound = Type::family(
+            solver,
+            vec![(key, int.clone())],
+            Type::Param(Rc::clone(&scalar)),
+        );
+        let family =
+            crate::ccl::ty::TypeParam::opened_family("F", 1, None, None, vec![int.clone()]);
+        let mut scheme = PolyScheme::poly(0, Type::Hole);
+        Rc::make_mut(&mut scheme.polymorphic).params.extend([
+            crate::ccl::ty::PolyParam::with_bound(Rc::clone(&scalar), Some(int.clone()), None),
+            crate::ccl::ty::PolyParam {
+                param: Rc::clone(&family),
+                kind: crate::ccl::ty::TypeKind::family(vec![int.clone()], Some(bound)),
+                bound_at: None,
+                lower: Vec::new(),
+                upper: Vec::new(),
+            },
+        ]);
+        let mut scheme_use = scheme.at_use(
+            solver,
+            0,
+            &Telescope::empty(),
+            NodeId::fresh().into(),
+            &[],
+            Default::default(),
+        );
+        let target = FreshenLevel::At(0);
+        let ParameterValue::Inferred(family_value) = scheme_use
+            .cache
+            .specialization_parameter(solver, 0, target, &family)
+        else {
+            panic!("the family has an inferred type");
+        };
+        let Type::Family {
+            binders,
+            body: family_body,
+        } = &family_value
+        else {
+            panic!("the family has a typed index");
+        };
+        assert_eq!(binders[0].1, int);
+        let name = binders[0].0.as_ref().unwrap();
+        let bounds = scheme_use.parameter_bounds(solver);
+        let scalar_body = scheme_use
+            .cache
+            .parameter_copy(scalar.id)
+            .expect("family bound reaches T");
+        assert_eq!(bounds.len(), 2);
+        assert_eq!(bounds[0].lower, family_value);
+        let Type::Family { body, .. } = &bounds[0].upper else {
+            panic!("a bound on a family is pointwise");
+        };
+        assert_eq!(**body, scalar_body);
+        assert_eq!(bounds[1], SubtypeRequirement::new(scalar_body, int));
+        assert!(scheme_use.cache.parameter_copy(family.id).is_none());
+        let arg = HeldTerm::new(TypedExpr::var(name).with_ty(Type::Base(BaseType::Int)));
+        let app = Type::FamilyApp(crate::ccl::ty::FamilyApp::new(family, vec![arg]));
+        assert_eq!(
+            freshen_above(solver, 0, &app, target, &mut scheme_use.cache),
+            **family_body
+        );
+    }
+
+    #[test]
+    fn a_copied_family_index_reads_the_copied_collection() {
+        use crate::ccl::ty::{CollectionProjection, PolyParam, TypeParam};
+        use crate::ccl::{Name, TypedExprNode};
+        let solver = &mut Solver::new();
+        let collection = Name::fresh("collection");
+        let key = Name::fresh("key");
+        let parameter = TypeParam::opened("C", 1, None, None);
+        let collections = Type::Param(Rc::clone(&parameter));
+        let keys = Type::CollectionProjection(CollectionProjection::keys(HeldTerm::new(
+            TypedExpr::var(collection.clone()).with_ty(collections.clone()),
+        )));
+        let family = TypeParam::opened_family("F", 1, None, None, vec![collections, keys])
+            .with_index_names([collection.clone(), key]);
+        let mut scheme = PolyScheme::poly(0, Type::Hole);
+        Rc::make_mut(&mut scheme.polymorphic).params.extend([
+            PolyParam::with_bound(parameter, None, None),
+            PolyParam {
+                kind: crate::ccl::ty::TypeKind::family(family.index_domains().to_vec(), None),
+                ..PolyParam::with_bound(Rc::clone(&family), None, None)
+            },
+        ]);
+        let mut instance = scheme.at_use(
+            solver,
+            0,
+            &Telescope::empty(),
+            NodeId::fresh().into(),
+            &[],
+            Default::default(),
+        );
+        let ParameterValue::Inferred(Type::Family { binders, .. }) = instance
+            .cache
+            .specialization_parameter(solver, 0, FreshenLevel::At(0), &family)
+        else {
+            panic!("an inferred family");
+        };
+        let [(Some(copy), domain), (_, Type::CollectionProjection(keys))] = binders.as_slice()
+        else {
+            panic!("the collection and its key");
+        };
+        assert_ne!(copy, &collection);
+        assert!(matches!(&keys.term.node, TypedExprNode::Var(name) if name == copy));
+        assert_eq!(&keys.term.ty, domain);
+    }
+
+    #[test]
+    fn an_instantiated_bound_reads_its_capture_under_the_premise_binder() {
+        let solver = &mut Solver::new();
+        let local = crate::ccl::Name::fresh("local");
+        let telescope = Telescope::empty().extended(local.clone());
+        solver
+            .binder_domains
+            .insert(local.clone(), Type::Base(BaseType::Int));
+        let root = InferVar::fresh_in(solver, 1, &telescope);
+        let captured = InferVar::fresh_in(solver, 0, &telescope);
+        root.bounds_mut(solver)
+            .set_lower(vec![Bound::conc(Type::Infer(Rc::clone(&captured)))]);
+        let scheme = PolyScheme::poly(0, Type::Infer(root)).generalize(solver);
+        let instance = scheme.instantiate_with_params(
+            solver,
+            0,
+            &Telescope::empty(),
+            NodeId::fresh().into(),
+            &[],
+            Default::default(),
+        );
+        let [relation] = &instance.bounds[..] else {
+            panic!("one lower bound");
+        };
+        let Type::Infer(reading) = &relation.lower else {
+            panic!("a captured variable read under its new frame");
+        };
+        let [(renamed, _)] = &relation.context.as_ref().unwrap().binders[..] else {
+            panic!("one premise binder");
+        };
+        assert!(!Rc::ptr_eq(reading, &captured));
+        assert!(reading.telescope.contains(renamed));
+        assert!(!reading.telescope.contains(&local));
+    }
+
+    #[test]
+    fn binder_discovery_precedes_copying_and_stops_at_retained_records() {
+        let solver = &mut Solver::new();
+        let local = crate::ccl::Name::fresh("local");
+        let not_copied = crate::ccl::Name::fresh("not_copied");
+        let root = InferVar::fresh(solver, 1);
+        let nested = InferVar::fresh_in(solver, 1, &Telescope::empty().extended(local.clone()));
+        let captured = InferVar::fresh(solver, 0);
+        let hidden =
+            InferVar::fresh_in(solver, 1, &Telescope::empty().extended(not_copied.clone()));
+        captured
+            .bounds_mut(solver)
+            .set_lower(vec![Bound::conc(Type::Infer(hidden))]);
+        root.bounds_mut(solver)
+            .set_lower(vec![Bound::conc(Type::Tuple(vec![
+                Type::Infer(nested),
+                Type::Infer(captured),
+            ]))]);
+        let mut cache = FreshenCache {
+            scope: FreshenScope::Instance {
+                definition: Telescope::empty(),
+                site: Telescope::empty(),
+            },
+            ..Default::default()
+        };
+        cache.plan_binders(solver, 0, |walk| {
+            Type::Infer(Rc::clone(&root)).walk_held(walk)
+        });
+        assert!(cache.binders.contains_key(&local));
+        assert!(!cache.binders.contains_key(&not_copied));
+        assert!(cache.copies.is_empty());
+    }
+
+    #[test]
+    fn a_definition_plan_keeps_names_introduced_by_opening_in_the_copy() {
+        let solver = &mut Solver::new();
+        let source = crate::ccl::Name::fresh("source");
+        let definition = Telescope::empty();
+        let scope = definition.extended(source.clone());
+        solver
+            .binder_domains
+            .insert(source.clone(), Type::Base(BaseType::Int));
+        let body = Type::Infer(InferVar::fresh_in(solver, 1, &scope));
+        let family = Type::Family {
+            binders: vec![(None, Type::Base(BaseType::Int))],
+            body: Box::new(body),
+        };
+        let scheme = PolyScheme::poly(0, family).generalize(solver);
+        let mut scheme_use = scheme.at_use(
+            solver,
+            0,
+            &Telescope::empty(),
+            NodeId::fresh().into(),
+            &[],
+            Default::default(),
+        );
+        let plan = scheme_use.cache.binders.clone();
+        let Type::Family { binders, .. } = scheme_use.body(solver) else {
+            panic!("an opened family closes again");
+        };
+        assert_eq!(scheme_use.cache.binders, plan);
+        assert_ne!(plan[&source], source);
+        let name = binders[0].0.as_ref().expect("opening named the binder");
+        assert_eq!(scheme_use.cache.binder_name(name), *name);
+        assert_eq!(scheme_use.cache.binders, plan);
+        let renamed = scheme_use.cache.copied_telescope(&scope);
+        assert!(renamed.contains(&plan[&source]));
+        assert!(!renamed.contains(&source));
+        assert!(scheme_use.cache.copied_telescopes.get(&scope).is_some());
+        assert!(
+            scheme_use
+                .cache
+                .copied_telescope(&scope)
+                .contains(&plan[&source])
+        );
+    }
+
+    #[test]
+    fn a_scheme_instantiates_binders_named_only_in_a_requirement() {
+        let solver = &mut Solver::new();
+        let local = crate::ccl::Name::solver_arg(None);
+        solver
+            .binder_domains
+            .insert(local.clone(), Type::Base(BaseType::Int));
+        let captured = Type::Infer(InferVar::fresh_in(
+            solver,
+            1,
+            &Telescope::empty().extended(local.clone()),
+        ));
+        let member = Rc::new(TraitRequirement {
+            trait_: crate::ccl::infer::solver::traits::Trait::method("member"),
+            args: vec![captured],
+            terms: Vec::new(),
+            effect_assoc: Vec::new(),
+            assoc: Vec::new(),
+            binders: vec![(local.clone(), Type::Base(BaseType::Int))],
+            output_refinement: None,
+            at: None,
+            obligation_source: None,
+        });
+        let instance = PolyScheme::poly(0, Type::Base(BaseType::Int))
+            .with_requires(vec![member])
+            .generalize(solver)
+            .instantiate_with_params(
+                solver,
+                0,
+                &Telescope::empty(),
+                NodeId::PLACEHOLDER.into(),
+                &[],
+                HashMap::new(),
+            );
+        let Type::Infer(copy) = &instance.requires[0].args[0] else {
+            panic!("the requirement has one fresh operand");
+        };
+        let [(renamed, _)] = &instance.requires[0].binders[..] else {
+            panic!("one quantified requirement binder");
+        };
+        assert!(copy.telescope.contains(renamed));
+        assert!(!copy.telescope.contains(&local));
+    }
+
+    #[test]
+    fn an_ordering_copy_transports_known_capability_operands() {
+        use crate::ccl::capabilities::{CapabilitySet, Effect, Raised};
+        use crate::ccl::provenance::NodeId;
+        let solver = &mut Solver::new();
+        let original = InferVar::fresh(solver, 1);
+        let caps = Capabilities::known(CapabilitySet {
+            causes: [Effect::Raise(Raised::at(
+                NodeId::PLACEHOLDER,
+                Type::Infer(Rc::clone(&original)),
+            ))]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+        let ordering = Requirement::orderable_if_required_by(
+            solver,
+            Type::Base(BaseType::Int),
+            caps,
+            NodeId::PLACEHOLDER,
+            NodeId::PLACEHOLDER,
+            None,
+            Vec::new(),
+        );
+        let mut cache = FreshenCache::new();
+        let copy = freshen_requirement(solver, 0, &ordering, FreshenLevel::At(0), &mut cache);
+        let known = copy.ordering().unwrap().capabilities.known_set().unwrap();
+        let Some(Effect::Raise(raised)) = known.causes.iter().next() else {
+            panic!("copied raise")
+        };
+        let expected = cache
+            .copy_of(&original)
+            .expect("the raised type was copied");
+        assert_eq!(raised.ty, Type::Infer(expected));
+    }
+
+    #[test]
+    fn an_ordering_operand_can_have_a_bound_naming_the_same_proof() {
+        use crate::ccl::capabilities::CapabilitySet;
+        use crate::ccl::provenance::NodeId;
+        let solver = &mut Solver::new();
+        let positions = InferVar::fresh(solver, 1);
+        let requirement = Requirement::orderable_if_required_by(
+            solver,
+            Type::Infer(Rc::clone(&positions)),
+            Capabilities::none(),
+            NodeId::PLACEHOLDER,
+            NodeId::PLACEHOLDER,
+            None,
+            Vec::new(),
+        );
+        let bound = Type::Fun {
+            binder: crate::ccl::FunBinder::None,
+            fun_kind: FunKind::Compute,
+            domain: Box::new(Type::Base(BaseType::Int)),
+            codomain: Box::new(Type::Base(BaseType::Int)),
+            capabilities: Capabilities::known(CapabilitySet {
+                requires: [requirement.clone()].into_iter().collect(),
+                ..Default::default()
+            }),
+        };
+        positions
+            .bounds_mut(solver)
+            .set_lower(vec![Bound::conc(bound)]);
+        let mut cache = FreshenCache::new();
+        let copied = freshen_requirement(solver, 0, &requirement, FreshenLevel::At(0), &mut cache);
+        let Type::Infer(copy) = &copied.ordering().unwrap().positions else {
+            panic!("a copied operand is a variable");
+        };
+        assert!(!Rc::ptr_eq(copy, &positions));
+        let Type::Fun { capabilities, .. } = &copy.bounds(solver).lower()[0].ty else {
+            panic!("the copied operand carries its bound");
+        };
+        assert_eq!(
+            capabilities.known_set().unwrap().requires.iter().next(),
+            Some(&copied)
+        );
+        assert!(cache.assembling_orderings.is_empty() && cache.deferred_records.0.is_empty());
+    }
+
+    #[test]
+    fn one_invocation_reuses_the_transformed_annotation_of_a_shared_term() {
+        let solver = &mut Solver::new();
+        let original = InferVar::fresh(solver, 1);
+        let held = HeldTerm::new(TypedExpr::var("p").with_ty(Type::Infer(Rc::clone(&original))));
+        let ty = Type::Tuple(vec![
+            Type::refined_one(Type::Base(BaseType::Int), Refinement::sharing(&held)),
+            Type::refined_one(Type::Base(BaseType::Bool), Refinement::sharing(&held)),
+        ]);
+        let mut cache = FreshenCache::new();
+        let Type::Tuple(types) = freshen_above(solver, 0, &ty, FreshenLevel::At(0), &mut cache)
+        else {
+            panic!("a tuple copies to a tuple")
+        };
+        let a = &types[0].refinements()[0].predicate;
+        let b = &types[1].refinements()[0].predicate;
+        assert!(Rc::ptr_eq(a, b));
+        assert!(!Rc::ptr_eq(a, &held));
+        assert_eq!(a.ty, Type::Infer(cache.copy_of(&original).unwrap()));
+    }
+
+    #[test]
+    fn a_variable_only_capability_union_shares_within_one_freshening() {
+        use crate::ccl::capabilities::of_parts_in;
+        let solver = &mut Solver::new();
+        let cap = Capabilities::var(CapabilityVar::fresh(solver, 1, &Telescope::empty()));
+        let union = of_parts_in(solver, &[&cap, &Capabilities::none()]);
+        let copy = |solver: &mut Solver, cache: &mut FreshenCache| {
+            Copying::with(solver, 0, FreshenLevel::At(1), cache, |solver, copying| {
+                super::super::transport::transport_capabilities(solver, &union, Side::Both, copying)
+            })
+        };
+        let mut cache = FreshenCache::new();
+        let first = copy(solver, &mut cache);
+        let again = copy(solver, &mut cache);
+        let other = copy(solver, &mut FreshenCache::new());
+        assert!(std::ptr::eq(first.repr(), again.repr()));
+        assert!(!std::ptr::eq(first.repr(), other.repr()));
+        assert_ne!(first, other);
+    }
+
+    #[test]
+    fn independent_roots_share_the_held_copy_but_independent_freshenings_do_not() {
+        let solver = &mut Solver::new();
+        let source = InferVar::fresh(solver, 1);
+        let held = HeldTerm::new(TypedExpr::var("p").with_ty(Type::Infer(Rc::clone(&source))));
+        let predicate = |base| Type::refined_one(Type::Base(base), Refinement::sharing(&held));
+        let mut cache = FreshenCache::new();
+        let a = freshen_above(
+            solver,
+            0,
+            &predicate(BaseType::Int),
+            FreshenLevel::At(0),
+            &mut cache,
+        );
+        let b = freshen_above(
+            solver,
+            0,
+            &predicate(BaseType::Bool),
+            FreshenLevel::At(0),
+            &mut cache,
+        );
+        let c = freshen_above(
+            solver,
+            0,
+            &predicate(BaseType::Int),
+            FreshenLevel::At(0),
+            &mut FreshenCache::new(),
+        );
+        let a = &a.refinements()[0].predicate;
+        let b = &b.refinements()[0].predicate;
+        let c = &c.refinements()[0].predicate;
+        assert!(Rc::ptr_eq(a, b));
+        assert!(!Rc::ptr_eq(a, c));
+        assert_eq!(a.ty, Type::Infer(cache.copy_of(&source).unwrap()));
+    }
+
+    #[test]
+    fn a_discharge_shares_the_transport_of_its_held_term() {
+        let solver = &mut Solver::new();
+        let source = InferVar::fresh(solver, 1);
+        let term = HeldTerm::new(TypedExpr::var("sum").with_ty(Type::Infer(Rc::clone(&source))));
+        let frame = Subst::eliminating(Rc::clone(&term));
+        let cutoff = 0;
+        let at = FreshenLevel::At(0);
+        let mut cache = FreshenCache::new();
+        let left = freshen_subst_payloads(solver, cutoff, &frame, at, &mut cache);
+        let right = freshen_subst_payloads(solver, cutoff, &frame, at, &mut cache);
+        let (left, _) = left.top_elim().unwrap();
+        let (right, _) = right.top_elim().unwrap();
+        assert!(Rc::ptr_eq(&left, &right));
+        assert!(!Rc::ptr_eq(&term, &left));
+        assert_eq!(left.ty, Type::Infer(cache.copy_of(&source).unwrap()));
+    }
+
+    #[test]
+    fn held_copy_memo_distinguishes_edge_naming_modes_and_level_revisions() {
+        let solver = &mut Solver::new();
+        let term = HeldTerm::new(TypedExpr::var("p").with_ty(Type::Base(BaseType::Int)));
+        let mut cache = FreshenCache::new();
+        let copy = |solver: &mut Solver, cache: &mut FreshenCache, rename_names| {
+            Copying::with(solver, 0, FreshenLevel::At(0), cache, |solver, copying| {
+                copying.rename_names = rename_names;
+                super::super::transport::transport_held_term(
+                    solver,
+                    &term,
+                    "infer.transport_predicate",
+                    copying,
+                )
+            })
+        };
+        let a = copy(solver, &mut cache, true);
+        let b = copy(solver, &mut cache, false);
+        assert!(!Rc::ptr_eq(&a, &b));
+        assert!(Rc::ptr_eq(&a, &copy(solver, &mut cache, true)));
+        assert!(Rc::ptr_eq(&b, &copy(solver, &mut cache, false)));
+        let changed = InferVar::fresh(solver, 1);
+        changed.lower_level(solver, 0);
+        assert!(!Rc::ptr_eq(&a, &copy(solver, &mut cache, true)));
+    }
+
+    #[test]
+    fn a_written_sum_binder_is_renamed_once_in_each_freshening() {
+        let solver = &mut Solver::new();
+        let result = Type::Infer(InferVar::fresh(solver, 1));
+        let sum = Type::sum_over(
+            crate::ccl::ty::TypeKind::Enumerated(vec![Type::UIntRange(2), Type::UIntRange(3)]),
+            None,
+            result,
+        );
+        let mut cache = FreshenCache::new();
+        let first = freshen_above(solver, 0, &sum, FreshenLevel::At(1), &mut cache);
+        let again = freshen_above(solver, 0, &sum, FreshenLevel::At(1), &mut cache);
+        let other = freshen_above(
+            solver,
+            0,
+            &sum,
+            FreshenLevel::At(1),
+            &mut FreshenCache::new(),
+        );
+        let witness = |sum: &Type| *sum.sum().expect("a written sum")[0].id();
+        assert_eq!(witness(&first), witness(&again));
+        assert_ne!(witness(&first), witness(&sum));
+        assert_ne!(witness(&first), witness(&other));
+        assert_eq!(again.domain(), Some(Type::WitnessRef(witness(&first))));
+        let Some(Type::Infer(result)) = first.codomain() else {
+            panic!("the copied result is an inference variable");
+        };
+        assert_eq!(
+            result.witness_scopes(solver),
+            &[crate::ccl::infer_var::WitnessScope::Binders(vec![witness(
+                &first
+            )])]
+        );
+    }
+
+    #[test]
+    fn a_held_copy_is_shared_only_under_its_witness_correspondence() {
+        use crate::ccl::{TypeKind, Witness};
+        let solver = &mut Solver::new();
+        let from = *Witness::mint(TypeKind::UIntRanges).id();
+        let to = *Witness::mint(TypeKind::UIntRanges).id();
+        let term = HeldTerm::new(TypedExpr::var("p").with_ty(Type::WitnessRef(from)));
+        let mut cache = FreshenCache::new();
+        Copying::with(
+            solver,
+            0,
+            FreshenLevel::At(0),
+            &mut cache,
+            |solver, copying| {
+                let a = super::super::transport::transport_held_term(
+                    solver,
+                    &term,
+                    "infer.transport_predicate",
+                    copying,
+                );
+                let b = super::super::transport::transport_held_term(
+                    solver,
+                    &term,
+                    "infer.transport_predicate",
+                    copying,
+                );
+                assert!(Rc::ptr_eq(&a, &b));
+                copying.cache.record_witness(from, to);
+                let c = super::super::transport::transport_held_term(
+                    solver,
+                    &term,
+                    "infer.transport_predicate",
+                    copying,
+                );
+                assert!(!Rc::ptr_eq(&a, &c));
+                assert_eq!(c.ty, Type::WitnessRef(to));
+            },
+        );
+    }
+
+    #[test]
+    fn a_copy_places_only_variables_it_allocated() {
+        let solver = &mut Solver::new();
+        let mut cache = FreshenCache::new();
+        let original = InferVar::fresh(solver, 1);
+        let first = freshen_above(
+            solver,
+            0,
+            &Type::Infer(Rc::clone(&original)),
+            FreshenLevel::At(1),
+            &mut cache,
+        );
+        let unrelated = InferVar::fresh(solver, 0);
+        let kind = FunKindVar::fresh(solver, 1, &Telescope::empty());
+        let function = Type::Fun {
+            binder: crate::ccl::FunBinder::None,
+            fun_kind: FunKind::Var(Rc::clone(&kind)),
+            domain: Box::new(Type::Infer(Rc::clone(&unrelated))),
+            codomain: Box::new(Type::Infer(original)),
+            capabilities: Capabilities::none(),
+        };
+        let copied = freshen_above(solver, 0, &function, FreshenLevel::At(1), &mut cache);
+        let Type::Fun {
+            fun_kind: FunKind::Var(kind),
+            codomain,
+            ..
+        } = copied
+        else {
+            panic!("expected a copied function");
+        };
+        let Type::Infer(owned) = first else {
+            panic!("expected a copied variable")
+        };
+        assert_eq!(*codomain, Type::Infer(Rc::clone(&owned)));
+        assert!(
+            owned
+                .witness_scope_kinds(solver)
+                .iter()
+                .any(|k| Rc::ptr_eq(k, &kind))
+        );
+        assert!(unrelated.witness_scope_kinds(solver).is_empty());
+    }
 
     #[test]
     fn an_instance_suspends_shared_variables_in_held_terms() {
@@ -2876,12 +5389,11 @@ mod tests {
         let y = crate::ccl::Name::raw("y");
         let telescope = Telescope::empty().extended(x.clone());
         let v = InferVar::fresh_in(solver, 0, &telescope);
-        let term = crate::ccl::ty::HeldTerm::new(
-            TypedExpr::var(x.clone()).with_ty(Type::Infer(Rc::clone(&v))),
-        );
-        let ty = Type::WitnessProjection(crate::ccl::ty::WitnessProjection::new(term, 0));
+        let term = HeldTerm::new(TypedExpr::var(x.clone()).with_ty(Type::Infer(Rc::clone(&v))));
+        let ty =
+            Type::CollectionProjection(crate::ccl::ty::CollectionProjection::witness_at(term, 0));
         let renamed = instance_type(solver, &ty, &[(x.clone(), y.clone())].into_iter().collect());
-        let Type::WitnessProjection(p) = renamed else {
+        let Type::CollectionProjection(p) = renamed else {
             panic!("expected a projection")
         };
         let Type::Infer(held) = &p.term.ty else {
@@ -2895,6 +5407,53 @@ mod tests {
     use crate::ccl::Refinement;
     use crate::ccl::ty::{FunKind, FunKindVar, KindPin};
     use crate::ccl::{BaseType, InferVar};
+
+    #[rstest::rstest]
+    #[case::plain_before(KindPin::Plain, true)]
+    #[case::plain_after(KindPin::Plain, false)]
+    #[case::compute_before(KindPin::Compute, true)]
+    #[case::compute_after(KindPin::Compute, false)]
+    #[case::sum_before(KindPin::Sum(1), true)]
+    #[case::sum_after(KindPin::Sum(1), false)]
+    fn a_kind_proxy_preserves_the_pin_and_any_witness_range_at_instantiation(
+        #[case] pin: KindPin,
+        #[case] before: bool,
+    ) {
+        use crate::ccl::ty::{TypeKind, Witness};
+        let range = TypeKind::Enumerated(vec![Type::UIntRange(3)]);
+        let (kind, expected) = match pin {
+            KindPin::Plain => (FunKind::Data(None), None),
+            KindPin::Compute => (FunKind::Compute, None),
+            KindPin::Sum(1) => (
+                FunKind::Data(Some(Rc::new(vec![Witness::mint(range.clone())]))),
+                Some(range),
+            ),
+            _ => unreachable!(),
+        };
+        let solver = &mut Solver::new();
+        let original = FunKindVar::fresh(solver, 2, &Telescope::empty());
+        if before {
+            original.record(solver, kind.clone(), true);
+        }
+        let proxy = super::super::constrain::proxy_of(solver, &original, &[true], 1);
+        if !before {
+            original.record(solver, kind, true);
+        }
+        let check = |solver: &mut Solver, kind: &Rc<FunKindVar>| {
+            assert_eq!(kind.resolved_in(solver), pin);
+            let bounds = kind.lower(solver);
+            assert_eq!(bounds.len(), usize::from(expected.is_some()));
+            if let [source] = bounds.as_slice() {
+                assert_eq!(source.witnesses().first().map(|w| w.type_kind()), expected);
+            }
+        };
+        check(solver, &proxy);
+
+        let mut cache = FreshenCache::new();
+        let instance = freshen_handle(solver, 0, &proxy, FreshenLevel::At(1), &mut cache);
+        assert!(!Rc::ptr_eq(&instance, &proxy));
+        check(solver, &instance);
+    }
 
     #[test]
     fn freshening_mints_a_distinct_kind_var_per_instantiation() {
@@ -2943,7 +5502,7 @@ mod tests {
 
     #[test]
     fn a_copied_guard_reads_its_own_kind() {
-        use crate::ccl::capabilities::{Effect, Filter, LocatedCapability};
+        use crate::ccl::capabilities::{Effect, LocatedCapability};
         let solver = &mut Solver::new();
         let scope = Telescope::empty();
         let kind = FunKindVar::fresh(solver, 1, &scope);
@@ -3004,8 +5563,10 @@ mod tests {
         let definition = Telescope::empty().extended(captured.clone());
         let original = definition.extended(local.clone());
         let mut cache = FreshenCache {
-            definition_site: Some(definition.clone()),
-            use_telescope: Some(Telescope::empty().extended(use_binder.clone())),
+            scope: FreshenScope::Instance {
+                definition: definition.clone(),
+                site: Telescope::empty().extended(use_binder.clone()),
+            },
             ..FreshenCache::new()
         };
         let copied = cache.copied_telescope(&original);
@@ -3015,8 +5576,10 @@ mod tests {
         assert!(!copied.contains(&local));
         assert!(copied.contains(&cache.binders[&local]));
         let mut second = FreshenCache {
-            definition_site: Some(definition),
-            use_telescope: Some(Telescope::empty()),
+            scope: FreshenScope::Instance {
+                definition,
+                site: Telescope::empty(),
+            },
             ..FreshenCache::new()
         };
         let another = second.copied_telescope(&original);
@@ -3028,12 +5591,18 @@ mod tests {
     #[test]
     fn a_copied_filter_names_its_instance_types_and_places() {
         use crate::ccl::Name;
-        use crate::ccl::capabilities::{Effect, Every, Filter, Raised, Requirement};
+        use crate::ccl::capabilities::{Effect, Every, Raised};
         let solver = &mut Solver::new();
         let place = Name::fresh("place");
         let ty = Type::Infer(InferVar::fresh(solver, 1));
         let mut cache = FreshenCache {
-            definition_site: Some(Telescope::empty()),
+            scope: FreshenScope::Specialization {
+                scope: SpecializationScope {
+                    definition: Telescope::empty(),
+                    entered: Vec::new(),
+                },
+                own_params: Rc::from([]),
+            },
             ..FreshenCache::new()
         };
         let copied = freshen_filter(
@@ -3042,7 +5611,7 @@ mod tests {
             Filter {
                 discharges: [Requirement::read(place.clone())].into_iter().collect(),
                 stated: [Capability::Causes(Effect::Raise(Raised::at(
-                    crate::ccl::provenance::NodeId::fresh(),
+                    NodeId::fresh(),
                     ty.clone(),
                 )))]
                 .into_iter()
@@ -3137,7 +5706,7 @@ mod tests {
     /// a variable at the kept level that each instance's copy of the exception's type flows into.
     #[test]
     fn a_kept_variable_holds_the_exception_each_use_raises() {
-        use crate::ccl::capabilities::{Effect, Filter, LocatedCapability, Raised};
+        use crate::ccl::capabilities::{Effect, LocatedCapability, Raised};
         let solver = &mut Solver::new();
         let kept = CapabilityVar::fresh(solver, 0, &Telescope::empty());
         let quantified = CapabilityVar::fresh(solver, 1, &Telescope::empty());
@@ -3146,7 +5715,7 @@ mod tests {
             solver,
             LocatedCapability {
                 item: Capability::Causes(Effect::Raise(Raised::at(
-                    crate::ccl::provenance::NodeId::fresh(),
+                    NodeId::fresh(),
                     Type::Infer(Rc::clone(&raised)),
                 ))),
                 at: None,
@@ -3181,7 +5750,7 @@ mod tests {
     /// holds what the lowered one comes to hold later.
     #[test]
     fn lowering_a_capability_variable_lowers_what_it_pushes_into() {
-        use crate::ccl::capabilities::{Effect, Filter, LocatedCapability};
+        use crate::ccl::capabilities::{Effect, LocatedCapability};
         let solver = &mut Solver::new();
         let source = CapabilityVar::fresh(solver, 1, &Telescope::empty());
         let downstream = CapabilityVar::fresh(solver, 1, &Telescope::empty());
@@ -3214,33 +5783,18 @@ mod tests {
         );
     }
 
-    /// A quantified variable reachable *only* through a refinement predicate must
-    /// still be freshened.
-    ///
-    /// The shape is the one a comprehension produces: a `Fun` whose every
-    /// structural position is concrete (`[0,2] ⇒ Int`), carrying a refinement whose
-    /// base is also concrete — so `type_level` reports 0 for the whole thing — while
-    /// the predicate holds a level-5 variable. Short-circuiting on `type_level`
-    /// returns the type verbatim and the clone keeps pointing at the definition's
-    /// live variable, which shows up downstream as a *duplicate* specialization:
-    /// the clone reaches one generalized `let` through both the freshened variable
-    /// and the original.
-    ///
-    /// Guarding a top-level `Refinement` is not enough — one level of nesting is
-    /// what the real shape has, and what this pins.
+    /// A function with concrete structural positions still reports the level of a variable
+    /// in a nested refinement's predicate, and freshens it for a use.
     #[test]
     fn a_variable_reachable_only_through_a_predicate_is_freshened() {
         let solver = &mut Solver::new();
         let quantified = InferVar::fresh(solver, 5);
         // A predicate term whose *type slot* holds the quantified variable.
-        let predicate = crate::ccl::ty::HeldTerm::new(
+        let predicate = HeldTerm::new(
             TypedExpr::lit(crate::ccl::Lit::Bool(true))
                 .with_ty(Type::Infer(Rc::clone(&quantified))),
         );
-        let refined_domain = Type::refined_one(
-            Type::UIntRange(3), // concrete base: hides the predicate's level
-            Refinement::sharing(&predicate),
-        );
+        let refined_domain = Type::refined_one(Type::UIntRange(3), Refinement::sharing(&predicate));
         let ty = Type::Fun {
             binder: crate::ccl::FunBinder::None,
             fun_kind: FunKind::Compute,
@@ -3248,11 +5802,8 @@ mod tests {
             codomain: Box::new(Type::Base(BaseType::Int)),
             capabilities: Capabilities::none(),
         };
-        assert_eq!(
-            type_level(solver, &ty),
-            0,
-            "precondition: `type_level` cannot see the predicate's variable"
-        );
+        assert_eq!(type_level(solver, &ty), 0);
+        assert_eq!(super::super::levels::copy_level(solver, &ty), 5);
 
         let mut cache = FreshenCache::new();
         let fresh = freshen_above(solver, 0, &ty, FreshenLevel::At(1), &mut cache);
@@ -3362,7 +5913,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(types[0], Type::Infer(Rc::clone(&copy)));
-        assert!(cache.pending_installation.is_empty());
+        assert!(cache.deferred_records.0.is_empty());
         assert!(cache.deferred_installation.is_empty());
         assert!(!cache.installing);
         assert!(matches!(
@@ -3385,7 +5936,7 @@ mod copy_audit_tests {
     fn the_copy_audit_enters_every_held_term() {
         let solver = &mut Solver::new();
         let variable = super::super::fresh_var(solver, 1);
-        let held = crate::ccl::HeldTerm::new(Expr::var("condition").with_ty(variable));
+        let held = HeldTerm::new(Expr::var("condition").with_ty(variable));
         let roots = [
             Type::refined_one(
                 Type::Base(BaseType::Int),
@@ -3395,7 +5946,7 @@ mod copy_audit_tests {
                 crate::ccl::TypeParam::declared_family("V", 1),
                 vec![Rc::clone(&held)],
             )),
-            Type::WitnessProjection(crate::ccl::ty::WitnessProjection::new(held, 0)),
+            Type::CollectionProjection(crate::ccl::ty::CollectionProjection::witness_at(held, 0)),
         ];
         let before = Minted::now();
         for root in roots {

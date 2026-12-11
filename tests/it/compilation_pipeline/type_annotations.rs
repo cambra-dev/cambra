@@ -18,6 +18,22 @@ use cambra::ccl::{
 use cambra::interpreter::{BaseType, ColumnValue, Predicate, Tile, Value};
 
 #[test]
+fn a_caller_can_use_a_bound_shared_by_all_literal_elements() {
+    let source = indoc! {"
+        def make(dummy: Int):
+            [1, 2, 3]
+    "};
+    check_scalar(
+        &format!("{source}xs: Array(3, {{Int where _ >= 1}}) = make(0)\nsum(xs)\n"),
+        Value::Int(6),
+    );
+    check_compile_error(
+        &format!("{source}xs: Array(3, {{Int where _ > 1}}) = make(0)\nsum(xs)\n"),
+        "Annotation mismatch",
+    );
+}
+
+#[test]
 fn a_failed_open_key_membership_reports_the_collection_annotation() {
     check_compile_error(
         indoc! {r#"
@@ -104,7 +120,7 @@ fn an_unsolved_higher_order_callee_takes_its_arguments_whole() {
             h(x, y)
         apply(f, 1, 5)
     "#},
-        "expected {Int where _ >= x}, found {Int where _ == 5}",
+        "one type for every earlier argument",
     );
 }
 
@@ -2545,6 +2561,78 @@ i = f(1)
     )
 }
 
+#[test]
+fn a_returned_index_keeps_its_string_keys() {
+    check_scalar(
+        indoc! {r#"
+            type Index(K):
+                index(FullMap(K, Int))
+            def build(x: Int):
+                r ^= x
+                Index::index(map([("left", 10), ("right", 20)]))
+            match build(1):
+                case Index::index(entries):
+                    sum([v for v in entries])
+        "#},
+        Value::Int(30),
+    );
+}
+
+#[test]
+fn a_returned_index_has_the_same_keys_at_two_argument_types() {
+    check_scalar(
+        indoc! {r#"
+            type Index(K):
+                index(FullMap(K, Int))
+            def build(tag):
+                r ^= tag
+                Index::index(map([("left", 10), ("right", 20)]))
+            first = build(1)
+            second = build("two")
+            match first:
+                case Index::index(a):
+                    match second:
+                        case Index::index(b):
+                            sum([v for v in a]) + sum([v for v in b])
+        "#},
+        Value::Int(60),
+    );
+}
+
+#[test]
+fn a_polymorphic_result_keeps_the_index_beside_its_argument() {
+    check_scalar(
+        indoc! {r#"
+            type Index(K):
+                index(FullMap(K, Int))
+            def tagged(tag):
+                (tag, Index::index(map([("left", 10), ("right", 20)])))
+            first = tagged(1)
+            second = tagged("two")
+            match second.1:
+                case Index::index(entries):
+                    sum([v for v in entries]) + first.0
+        "#},
+        Value::Int(31),
+    );
+}
+
+#[test]
+fn a_returned_index_rejects_a_different_key_type() {
+    check_compile_error(
+        indoc! {r#"
+            type Index(K):
+                index(FullMap(K, Int))
+            def build(x: Int):
+                r ^= x
+                Index::index(map([("left", 10), ("right", 20)]))
+            i: Index(Int) = build(1)
+            7
+        "#},
+        r#"Annotation mismatch: annotated as Index(Int), but inferred as Index({String where _ in ["left", "right"]})"#,
+    );
+}
+
 /// A data-function type whose domain is a bare `_` admits a plain collection and a sum alike
 /// (`docs/chl-spec.md`, "6.3 Direction: collection types [Decided]").
 #[rstest]
@@ -2621,6 +2709,36 @@ i = f(1)
     "},
     6
 )]
+#[case::a_single_filtered_box_through_a_result_hole(
+    indoc! {"
+        def f(p: Int) => _ |=> Int:
+            box([x for x in [1, 2, 3] if x > p])
+        sum(f(1)) + 10 * sum(f(2))
+    "},
+    35
+)]
+#[case::a_forwarded_filtered_box_through_a_result_hole(
+    indoc! {"
+        def f(n: Int) => _ |=> Int:
+            def g(p: Int) => _ |=> Int:
+                box([x for x in [1, 2, 3] if x > p])
+            g(n)
+        sum(f(1)) + 10 * sum(f(2))
+    "},
+    35
+)]
+#[case::a_filtered_box_forwarded_through_two_result_holes(
+    indoc! {"
+        def f(n: Int) => _ |=> Int:
+            def g(m: Int) => _ |=> Int:
+                def k(p: Int) => _ |=> Int:
+                    box([x for x in [1, 2, 3] if x > p])
+                k(m)
+            g(n)
+        sum(f(1)) + 10 * sum(f(2))
+    "},
+    35
+)]
 // A sum whose filtered arm's domain reads the definition's own names, the parameter and the
 // filter's source, leaves the definition through the hole at its result. Each call reads the
 // domain at its own argument.
@@ -2684,11 +2802,8 @@ fn a_data_function_type_admits_both_collections(#[case] code: &str, #[case] expe
     check_scalar(code, Value::Int(expected));
 }
 
-/// A definition returning a lambda whose filter reads the lambda's parameter, and the
-/// definition's own where it does. The comprehension's elements carry the filter, which reads
-/// the source `xs`; resolving the type of `xs`'s elements meets that same filter again, so the
-/// resolution reads itself. Each case returns its sum once that resolution stays inside `xs`'s
-/// own type.
+/// The filter reads the returned lambda's parameter and the captured `k`. Resolving the
+/// source's elements encounters the filter in its own type slots.
 #[rstest]
 #[timeout(std::time::Duration::from_secs(10))]
 #[case::once(indoc! {"
@@ -2701,16 +2816,21 @@ fn a_data_function_type_admits_both_collections(#[case] code: &str, #[case] expe
         \\xs -> [y + k for y in xs if y > k]
     sum(mk(1)([1, 2, 3])) + sum(mk(2)([1, 5]))
 "}, 14)]
-#[case::a_filter_reading_a_constant(indoc! {"
-    def mk(k):
-        \\xs -> [y + k for y in xs if y > 1]
-    sum(mk(1)([1, 2, 3]))
-"}, 7)]
-// Pinned on the failure rather than ignored, so the case reports when the resolution stops
-// reading itself.
 #[should_panic(expected = "predicate resolution repeated inside its own type slots")]
 fn a_returned_lambda_filtering_its_parameter(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::Int(expected));
+}
+
+#[test]
+fn a_returned_lambda_filters_its_parameter_against_a_constant() {
+    check_scalar(
+        indoc! {"
+            def mk(k):
+                \\xs -> [y + k for y in xs if y > 1]
+            sum(mk(1)([1, 2, 3]))
+        "},
+        Value::Int(7),
+    );
 }
 
 /// A written domain, a type parameter included, names a plain collection, so a type parameter
@@ -2756,6 +2876,24 @@ fn a_returned_lambda_filtering_its_parameter(#[case] code: &str, #[case] expecte
 )]
 fn a_written_domain_admits_a_plain_collection(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::Int(expected));
+}
+
+/// The collection fixes the shared domain. The key must inhabit it, but its
+/// own (refined) type neither widens nor narrows the collection.
+#[test]
+fn a_key_argument_does_not_change_the_collection_domain() {
+    let source = indoc! {"
+        def read(K, V: K => Type, h: FullMap(K, V), k: K):
+            h[k]!
+    "};
+    check_scalar(
+        &format!("{source}read([1, 2, 3], int_to_uint(1))"),
+        Value::Int(2),
+    );
+    check_compile_error(
+        &format!("{source}read([1, 2, 3], int_to_uint(5))"),
+        "Type mismatch for this call",
+    );
 }
 
 /// A written domain admits no sum, whether it is a type, a type parameter at one position or at
@@ -3298,6 +3436,23 @@ f(Option::some(1)) == f(Option::none)
         "#},
         "Type mismatch for this call: expected {Option(Int) where not _.is_none()}, found {Option(",
     )
+}
+
+#[test]
+fn an_inferred_unwrap_preserves_the_payload_refinement() {
+    let function = indoc! {r#"
+        def f(x):
+            x1: {Int where _ == 1} = x!
+            x1 == 1
+    "#};
+    check_scalar(
+        &format!("{function}f(Option::some(1)) == f(Option::some(1))"),
+        Value::Bool(true),
+    );
+    check_compile_error(
+        &format!("{function}f(Option::some(1)) == f(Option::some(2))"),
+        "Type mismatch for this call: expected {Int where _ == 1}, found {Int where _ == 2}",
+    );
 }
 
 #[test]

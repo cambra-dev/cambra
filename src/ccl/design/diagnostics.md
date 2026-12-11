@@ -174,6 +174,10 @@ edge involves is a secondary label (`LocatedInferError::related`): `x = id((sku=
   closing an edge over a stored bound walks on with that bound's origin on its side. Freshening
   and extrusion copy origins, so a definition's bounds point into its body at every use. The
   first edge to fail records its two origins (`ConstrainCache::take_failure`).
+- **Named field demands.** In a projection's required record type, the field label carries the
+  projection's node. Compacting `(p.left, p.right)` into one record preserves the location of
+  each read. A call missing `right` points to `p.right` even through a forwarding definition.
+  Record labels compare by spelling and namespace; the location belongs to the occurrence.
 - **Trait obligations.** An obligation demands from where it was stated
   (`TraitObligation::required_at`): its operator, or the requirement it was instantiated from. A
   failed narrowing records the obligation as the demand and the contribution's origin as the

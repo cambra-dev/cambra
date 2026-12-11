@@ -97,6 +97,10 @@ type `let` ([A type `let`](type-inference.md#a-type-let)). The pass discharges e
 its binder's reads (`discharge_function_type_lets`), and a call there of a lambda of a parameter
 list then reduces as any call in a type does.
 
+A checked parameter list can occur as the tuple of its arguments or as a read of a binder that
+holds that tuple. Beta reduction reads each parameter from its component. A projection of the
+binder keeps the tuple's computation shared.
+
 An anonymous application is left for later passes: lambda elimination's rules read its shape,
 and a group-by's partition applied to its key is recognized as a lambda of its own.
 

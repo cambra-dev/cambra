@@ -14,7 +14,7 @@ pipeline. The mechanisms themselves are specified in the sections it links.
 | Refinement | `{𝐵 \| 𝑝}` | `__elem`, over the predicate | `__elem^𝑛`, `𝑛` counting the refinements crossed | nothing; a substitution reaching it rewrites the predicate (`Subst::force_refinement`) | [A refinement's element is referenced by index](type-inference.md#a-refinements-element-is-referenced-by-index) |
 | Dependent tuple | `(𝑎 : 𝐴) × 𝐷(𝑎)`: `Type::DepTuple` | each component, over the components after it | `Name::PiBound`, as in a Pi | projection `𝑝.𝑘`, which opens component `𝑘` at the projections before it | [4.8](type-inference.md#48-dependent-tuples) |
 | Dependent sum | `Σ (σ : 𝐾). 𝐷 ⤇ 𝑉`: a data `FunKind` carrying witnesses | the witness `σ`, over the sum's own type only | `Type::WitnessRef`, by id | `unbox(𝑐)` and `σᵢ(𝑐)`, through a term; planning realizes a conditional | [4.7](type-inference.md#47-dependent-sums) |
-| Witness projection | `σᵢ(𝑐)`: `Type::WitnessProjection` | nothing; it holds the term `𝑐` | the term, compared by normal form, and the binder's position | realization, which rewrites it in a leg to the candidate the leg chose | [Projecting a sum's witness](collections.md#projecting-a-sums-witness) |
+| Witness projection | `σᵢ(𝑐)`: `Type::CollectionProjection` | nothing; it holds the term `𝑐` | the term, compared by normal form, and the binder's position | realization, which rewrites it in a leg to the candidate the leg chose | [Projecting a sum's witness](collections.md#projecting-a-sums-witness) |
 | History | `(𝑘 : 𝐷) ⤇ 𝑉` inside `Type::History` | the position `𝑘`, over the value | as in a Pi | mutability elimination and `channelize`, which erase the history to its function | [A history's value may depend on its position](type-inference.md#a-historys-value-may-depend-on-its-position) |
 | Generalized type | `∀ (𝐷 <: 𝑇). …`: `Type::Poly` over generalized `Type::Param`s | its parameters, over the type | `Type::Param` | the check, which instantiates it at each use | [Generalized types](type-parameters.md#generalized-types) |
 | Family application | `𝐷₁(𝑘)` or `V(k)`: `Type::FamilyApp` | nothing; it applies a family parameter to binders of the type around it | the parameter and its argument terms | instantiation, which binds the family to a type over the binders it pairs with, or replaces it by its argument family with the binders renamed to the terms | [Generalized types](type-parameters.md#generalized-types), [Family parameters](nominal-types.md#family-parameters) |
@@ -25,7 +25,7 @@ own binders named, and two such terms compare with their interior binders paired
 ([Interior term binders stay named, and compare by position](type-inference.md#interior-term-binders-stay-named-and-compare-by-position)).
 
 `List`, `Set`, `Map` and `Collection` annotations are sums over a kind
-([The six collection types](collections.md#the-six-collection-types)).
+([Collection type annotations](collections.md#collection-type-annotations)).
 
 ## What binds where
 
