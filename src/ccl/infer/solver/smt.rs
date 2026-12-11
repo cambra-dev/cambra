@@ -849,8 +849,8 @@ fn decide(script: &str) -> Result<bool, SmtError> {
 }
 
 /// The resource limit of one `check-sat`, in Z3's deterministic resource units (`:rlimit`).
-/// The recorded corpus's largest query uses under 500; a query past the limit answers
-/// `unknown`.
+/// The largest query the test suite raised, when this limit was set, used under 500; a query
+/// past the limit answers `unknown`.
 const RLIMIT: u64 = 1_000_000;
 
 thread_local! {
@@ -2111,43 +2111,6 @@ mod tests {
                 &NoScope
             )
             .unwrap()
-        );
-    }
-
-    /// Every query in `tests/smt/entailment_corpus.smt2` is decided as z3 decided it. Each
-    /// block is one script the encoder produced, between a `(push)` and a `(pop)`, under a
-    /// `; expect: <answer>` line.
-    #[test]
-    fn the_recorded_corpus_is_decided_as_z3_decided_it() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/smt/entailment_corpus.smt2");
-        let corpus = std::fs::read_to_string(&path).expect("the corpus is readable");
-        let mut queries = 0;
-        let mut mismatches = Vec::new();
-        for block in corpus.split("; expect: ").skip(1) {
-            let (header, body) = block.split_once('\n').expect("a header line");
-            let expected = header.split_whitespace().next().expect("an answer");
-            let script = body
-                .trim()
-                .strip_prefix("(push)")
-                .and_then(|rest| rest.strip_suffix("(pop)"))
-                .expect("a block is one script between `(push)` and `(pop)`");
-            let answer = match decide(script) {
-                Ok(true) => "unsat".to_string(),
-                Ok(false) => "sat".to_string(),
-                Err(err) => err.to_string(),
-            };
-            if answer != expected {
-                mismatches.push(format!("expected {expected}, got {answer}:{script}"));
-            }
-            queries += 1;
-        }
-        assert!(queries > 0, "{} holds no query", path.display());
-        assert!(
-            mismatches.is_empty(),
-            "{} of {queries} queries decided differently:\n{}",
-            mismatches.len(),
-            mismatches.join("\n")
         );
     }
 

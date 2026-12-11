@@ -2166,8 +2166,7 @@ Z3, built from source by the `z3-sys` crate and linked into the compiler, decide
 process as one self-contained SMT-LIB script. Each thread owns one Z3 context and runs each script
 between a `push` and a `pop`, so no query sees another's declarations. A query has a fixed Z3
 resource limit (`:rlimit`) and answers `unknown` past it. Running the compiler needs no external
-solver. `tests/smt/entailment_corpus.smt2` records the distinct queries the suite raises with the
-answers of the `z3` 4.16.0 binary, and a unit test in `smt.rs` decides each with the linked Z3.
+solver.
 
 The expression encoder accepts integer and boolean literals, scalar variables and projected
 fields, unary negation and boolean negation, addition and subtraction, multiplication with a
