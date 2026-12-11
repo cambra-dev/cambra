@@ -1166,7 +1166,14 @@ impl<S> FilterPredicate<S> {
             }
         }
         let mask = self.mask(collection.deepest_values());
-        collection.retain_keys(&mask);
+        let Tile::DataFunction { deleted, .. } = collection else {
+            unreachable!("a filter masks the keys of a collection")
+        };
+        deleted.extend(
+            mask.into_iter()
+                .enumerate()
+                .filter_map(|(key, keep)| (!keep).then_some(key)),
+        );
     }
 
     /// One answer per row of `column`, the input's values beneath the masked level. Panics on
@@ -4719,11 +4726,14 @@ mod filter_projection_tests {
             assert!(waiting.row_paths_at(1).is_empty());
             assert!(waiting.complete_keys().is_false());
             *next.write().unwrap() = input_at(false);
-            let first = filter.read_in_pipeline(tiling.universal_guard());
+            let mut first = filter.read_in_pipeline(tiling.universal_guard());
+            assert!(first.to_guard().covers_path(&[Value::UInt(2)]));
+            first.compact();
             assert_eq!(first.row_paths_at(1), [vec![Value::UInt(1)]]);
             assert!(!first.complete_keys().contains(&Value::UInt(0)));
             *next.write().unwrap() = input_at(true);
-            let later = filter.read_in_pipeline(tiling.universal_guard());
+            let mut later = filter.read_in_pipeline(tiling.universal_guard());
+            later.compact();
             assert_eq!(
                 later.row_paths_at(1),
                 [vec![Value::UInt(0)], vec![Value::UInt(1)]]
@@ -4776,7 +4786,8 @@ mod filter_projection_tests {
             predicate: FilterPredicate::Program(program),
             level: CurryLevel::new(1),
         };
-        let answer = filter.read_in_pipeline(tiling.universal_guard());
+        let mut answer = filter.read_in_pipeline(tiling.universal_guard());
+        answer.compact();
         assert_eq!(
             answer.row_paths_at(2),
             [vec![Value::UInt(1), Value::UInt(1)]]

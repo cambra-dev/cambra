@@ -1666,49 +1666,7 @@ impl TileProducer for SelectFieldProducer {
             }
         };
         let mut tile = self.input.get(input_guard);
-        // A row holding no cell of this field gave that cell back to this reader's release
-        // (`Tile::Record`'s `absent`), and the field is the whole value here, so the row
-        // leaves with it. The record gathers its other fields' cells along.
-        let missing = match tile.deepest_values() {
-            Tile::Record { absent, .. } => absent.get(&self.name).cloned(),
-            _ => None,
-        };
-        if let Some(missing) = missing {
-            let rows = tile.deepest_values().rows();
-            let level = CurryLevel::innermost_of(self.input.tiling())
-                .expect("only a record beneath a level holds no cell at a row");
-            tile.values_at_mut(level).retain_keys(
-                &(0..rows)
-                    .map(|row| !missing.contains(row))
-                    .collect::<Vec<bool>>(),
-            );
-        }
-        // The record stands at the chain's deepest values, so the field takes its place and
-        // every level above it is left where it was.
-        let slot = tile.deepest_values_mut();
-        let Tile::Record { mut fields, .. } = std::mem::replace(slot, Tile::record(HashMap::new()))
-        else {
-            panic!("SelectField({}) expected a record tile", self.name);
-        };
-        *slot = fields.remove(&self.name).unwrap_or_else(|| {
-            panic!(
-                "SelectField({}) over a record tile with no such field",
-                self.name
-            )
-        });
-        // Rows already deleted by the input never reach this consumer ([`compact_answer`]).
-        compact_answer(&mut tile, || {
-            crate::interpreter::tiling::onto_record_field(
-                self.input.withheld_guard(),
-                self.input.tiling().levels(),
-                &self.name,
-                self.tiling(),
-            )
-        });
-        // A row is complete for this field once the field's value is, where the input states a
-        // row complete only once all its fields are. A plain field is complete once held, so each
-        // held row is; a field of any other value states nothing here.
-        tile.state_held_values_complete();
+        tile.select_record_field(&self.name);
         tile.restrict_to(&projection, self.tiling());
         tile
     }
@@ -2522,10 +2480,9 @@ mod tests {
         released.iter().any(|g| g.covers_path(&[Value::UInt(key)]))
     }
 
-    /// The field's rejected row is dropped from what `SelectField` emits and stays stated
-    /// complete, so a release of the answer names it, and a fresh producer releases it the same.
+    /// A release of a selected field's answer still names its rejected row on replay.
     #[test]
-    fn select_field_releases_a_rejected_row_it_drops() {
+    fn select_field_forwards_a_rejected_rows_release_on_replay() {
         let field_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
             Tiling::cells(Extent::Base(BaseType::Int)),
@@ -2602,10 +2559,14 @@ mod tests {
         assert_eq!(**codomain, Tile::Scalar(ColumnValue::Ints(vec![5])));
     }
 
-    /// What `SelectField(a)` states complete over key `0` of rows `{a, b}`, where `b` is a
+    /// The whole keys of `SelectField(a)` over key `0` of rows `{a, b}`, where `b` is a
     /// collection still growing: first with `a` holding `earlier`, then after the part of key
     /// `0` that holds `later` merges into its input.
-    fn stated_as_a_arrives(earlier: Tile, later: Tile, a_tiling: Tiling) -> (Predicate, Predicate) {
+    fn complete_as_a_arrives(
+        earlier: Tile,
+        later: Tile,
+        a_tiling: Tiling,
+    ) -> (Predicate, Predicate) {
         let uint = || Extent::Base(BaseType::UInt);
         let int = || Extent::Base(BaseType::Int);
         let row_tiling = Tiling::Record(HashMap::from([
@@ -2642,29 +2603,24 @@ mod tests {
             input: Box::new(input),
             name: "a".into(),
         };
-        let mut stated = || {
+        let mut complete = || {
             let out = producer.read_in_pipeline(producer.tiling().universal_guard());
             assert!(validate_tile(&out), "{out:?}");
-            let Tile::DataFunction {
-                domain_predicate, ..
-            } = out
-            else {
-                panic!("the field is a collection: {out:?}")
-            };
-            domain_predicate
+            assert!(out.level_statement().is_false());
+            out.complete_keys()
         };
-        let before = stated();
+        let before = complete();
         cell.write()
             .unwrap_or_else(PoisonError::into_inner)
             .merge(part(later, 1));
-        (before, stated())
+        (before, complete())
     }
 
     /// A selected scalar that has not arrived leaves its row open, and the row is complete once
     /// the scalar arrives.
     #[test]
     fn select_field_leaves_a_row_open_until_its_scalar_arrives() {
-        let (before, after) = stated_as_a_arrives(
+        let (before, after) = complete_as_a_arrives(
             Tile::Scalar(ColumnValue::Ints(vec![])),
             Tile::Scalar(ColumnValue::Ints(vec![5])),
             Tiling::cells(Extent::Base(BaseType::Int)),
@@ -2686,7 +2642,7 @@ mod tests {
                 ("y".into(), Tile::Scalar(ColumnValue::Ints(y))),
             ]))
         };
-        let (before, after) = stated_as_a_arrives(
+        let (before, after) = complete_as_a_arrives(
             record(vec![5], vec![]),
             record(vec![], vec![6]),
             record_tiling,
