@@ -1527,32 +1527,7 @@ fn check_slot_predicates(expr: &Expr, ctx: &mut CheckCtx) {
                 if !ctx.checked_predicates.insert(Rc::as_ptr(&r.predicate)) {
                     continue;
                 }
-                // **The scratch lambda never enters a tree, so it consumes no identity.**
-                // It exists only to give the predicate the binder it is open in — a bare
-                // predicate would report `__elem` unbound. Minting it would put a birth with
-                // no recording open into the record a phase scope is auditing, and duplicating
-                // its body or renaming its element with duplicating copies would put copies
-                // there too. A check reads, and must not perturb the record it may be
-                // reporting on ([`TypedExpr::throwaway`]), so both copies keep their ids.
-                let param = Name::fresh("elem");
-                let mut body = r.predicate.as_ref().clone_preserving_ids();
-                crate::ccl::subst::Subst::rename(Name::elem(), param.clone())
-                    .copying(crate::ccl::Ids::Kept)
-                    .rewrite_expr_in(ctx.solver(), &mut body);
-                let bound_ty = Type::fun((**base).clone(), body.ty.clone());
-                let mut bound = Expr::throwaway(TypedExprNode::Lambda {
-                    params: vec![TypedBinding {
-                        parameter_mode: Default::default(),
-                        name: param,
-                        occurrence: crate::ccl::Occurrence::PLACEHOLDER,
-                        ty: (**base).clone(),
-                        user_annotation: None,
-                        transparency: BindingTransparency::Transparent,
-                        site: None,
-                    }],
-                    body: Box::new(body),
-                })
-                .with_ty(bound_ty);
+                let mut bound = predicate_function(ctx.solver(), base, &r.predicate);
                 let before = ctx.errors.len();
                 if let Err(e) = check_node(&mut bound, ctx) {
                     ctx.errors.push(e);
@@ -1590,6 +1565,62 @@ fn check_slot_predicates(expr: &Expr, ctx: &mut CheckCtx) {
         }
     }
     expr.walk_type_slots(|ty| in_type(ty, ctx));
+}
+
+/// `predicate` as the function it denotes, `λ 𝑒 : base → predicate[__elem ↦ 𝑒]` with `𝑒`
+/// fresh: the form [`check_slot_predicates`] checks a slot's predicate in.
+///
+/// **The scratch lambda never enters a tree, so it consumes no identity.** It exists only to
+/// give the predicate the binder it is open in — a bare predicate would report `__elem`
+/// unbound. Minting it would put a birth with no recording open into the record a phase scope
+/// is auditing, and duplicating its body or renaming its element with duplicating copies would
+/// put copies there too. A check reads, and must not perturb the record it may be reporting on
+/// ([`TypedExpr::throwaway`]), so both copies keep their ids.
+fn predicate_function(solver: &mut Solver, base: &Type, predicate: &Expr) -> Expr {
+    let param = Name::fresh("elem");
+    let mut body = predicate.clone_preserving_ids();
+    crate::ccl::subst::Subst::rename(Name::elem(), param.clone())
+        .copying(crate::ccl::Ids::Kept)
+        .rewrite_expr_in(solver, &mut body);
+    let bound_ty = Type::fun(base.clone(), body.ty.clone());
+    Expr::throwaway(TypedExprNode::Lambda {
+        params: vec![TypedBinding {
+            parameter_mode: Default::default(),
+            name: param,
+            occurrence: crate::ccl::Occurrence::PLACEHOLDER,
+            ty: base.clone(),
+            user_annotation: None,
+            transparency: BindingTransparency::Transparent,
+            site: None,
+        }],
+        body: Box::new(body),
+    })
+    .with_ty(bound_ty)
+}
+
+/// Whether `predicate` types at `base`, by the rule [`check_slot_predicates`] checks a slot's
+/// predicate with, in a check of its own.
+///
+/// Check trusts every leaf's recorded type, so the predicate's free names stand at the types
+/// their occurrences record: what this decides is whether the predicate's own rules hold once
+/// its element ranges over `base`.
+pub(super) fn predicate_types_at(
+    base: &Type,
+    predicate: &Expr,
+    instances: &Rc<InstanceTable>,
+) -> bool {
+    crate::ccl::subst::with_conversion_memo(|| {
+        let mut solver = Solver::new();
+        let mut bound = predicate_function(&mut solver, base, predicate);
+        let mut ctx = CheckCtx::new(
+            solver,
+            bound.node_id(),
+            Rc::clone(instances),
+            CheckMode::Full,
+        );
+        let walked = check_node(&mut bound, &mut ctx);
+        walked.is_ok() && ctx.errors.is_empty()
+    })
 }
 
 /// The rule for [`Builtin::StrengthOver`]: `(𝐴 ⇒ 𝐶) ⇒ (𝐴 ⇒ 𝐶′)`, where `𝐶′` is `𝐶` over the same

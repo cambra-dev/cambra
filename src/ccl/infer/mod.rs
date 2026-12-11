@@ -792,6 +792,136 @@ pub(crate) fn case_result_ty<'a>(
     Ok(resolved)
 }
 
+/// Type `predicate` afresh with its element ranging over `base`, by a run of its own: the
+/// predicate as the function `λ 𝑒 : base → predicate[__elem ↦ 𝑒]`, under one parameter for
+/// each name it reads free, bound at the type that name's occurrences record. Whether the run
+/// typed it; `predicate` is left as it was where it did not.
+///
+/// A refinement's predicate is typed where it is made, at the element type it was made at. A
+/// refinement that coalesce carries to a wider base (a join keeps an arm's predicate) still
+/// holds there, but its own slots are the arm's: an operator instantiated at the arm's element
+/// type is applied to the wider one (`src/ccl/design/type-inference.md`, "A predicate is typed
+/// at its base"). The run instantiates every scheme again, at `base`, and trusts what the
+/// predicate reads from outside, as Check trusts every leaf.
+///
+/// A name the predicate reads only in a type, or reads at two types, has no one type to stand
+/// at. An element reference past the predicate's own reads a refinement outside it, and an
+/// index an enclosing function's parameter. In each case the run does not start, and the
+/// predicate is not retyped.
+pub(super) fn retype_predicate(
+    predicate: &mut Expr,
+    base: &Type,
+    instances: &Rc<solver::traits::InstanceTable>,
+) -> bool {
+    /// The type every occurrence of a name in `names` that `e` reads free records.
+    fn recorded(
+        e: &Expr,
+        names: &std::collections::BTreeSet<Name>,
+        out: &mut BTreeMap<Name, Vec<Type>>,
+    ) {
+        if let crate::ccl::TypedExprNode::Var(n) = &e.node {
+            if names.contains(n) {
+                out.entry(n.clone()).or_default().push(e.ty.clone());
+            }
+            return;
+        }
+        crate::ccl::scope::for_each_scoped_item(e, &mut |item| {
+            if let crate::ccl::scope::ScopedItem::Child { expr, binders } = item {
+                let free: std::collections::BTreeSet<Name> = names
+                    .iter()
+                    .filter(|n| !binders.shadows(n))
+                    .cloned()
+                    .collect();
+                recorded(expr, &free, out);
+            }
+        });
+    }
+    let mut free = crate::ccl::free_names::names(predicate, crate::ccl::free_names::EVERY_READ);
+    free.extend(crate::ccl::free_names::names_in_type(base));
+    free.remove(&Name::elem());
+    if free
+        .iter()
+        .any(|n| n.elem_index().is_some() || n.pi_bound_index().is_some())
+    {
+        return false;
+    }
+    let mut occurrences = BTreeMap::new();
+    recorded(predicate, &free, &mut occurrences);
+    let mut params = Vec::with_capacity(free.len());
+    for name in &free {
+        match occurrences.get(name).map(Vec::as_slice) {
+            Some([ty, rest @ ..]) if rest.iter().all(|t| t == ty) => {
+                params.push((name.clone(), ty.clone()))
+            }
+            _ => return false,
+        }
+    }
+    let lambda = |name: Name, ty: &Type, body: Expr| {
+        Expr::preserve(
+            NodeId::fresh(),
+            crate::ccl::TypedExprNode::Lambda {
+                params: vec![crate::ccl::TypedBinding {
+                    parameter_mode: Default::default(),
+                    name,
+                    occurrence: crate::ccl::Occurrence::mint(),
+                    ty: Type::Hole,
+                    user_annotation: Some(crate::ccl::Annotation::new(
+                        ty.clone(),
+                        crate::ccl::Occurrence::mint(),
+                    )),
+                    transparency: crate::ccl::BindingTransparency::Transparent,
+                    site: None,
+                }],
+                body: Box::new(body),
+            },
+        )
+    };
+    /// `e` with no capabilities recorded at any node, as emission finds a tree: a run
+    /// records each node's afresh, and settles every node's, the ones a failed emission did
+    /// not reach included.
+    fn without_capabilities(e: &mut Expr) {
+        e.capabilities = crate::ccl::capabilities::Capabilities::none();
+        e.own_capabilities = crate::ccl::capabilities::Capabilities::none();
+        e.walk_children_mut(without_capabilities);
+    }
+    let element = Name::fresh("elem");
+    let mut body = predicate.clone_preserving_ids();
+    without_capabilities(&mut body);
+    crate::ccl::subst::Subst::rename(Name::elem(), element.clone())
+        .copying(crate::ccl::Ids::Kept)
+        .rewrite_expr_in(&mut Solver::new(), &mut body);
+    let mut tree = lambda(element.clone(), base, body);
+    for (name, ty) in params.iter().rev() {
+        tree = lambda(name.clone(), ty, tree);
+    }
+    let typed = run_once(
+        &mut tree,
+        &HashMap::new(),
+        instances,
+        &[],
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+    );
+    if typed.is_err() {
+        return false;
+    }
+    for _ in 0..=params.len() {
+        let crate::ccl::TypedExprNode::Lambda { body, .. } = tree.node else {
+            unreachable!("a run keeps the lambdas it types")
+        };
+        tree = *body;
+    }
+    if !matches!(tree.ty.peel_refinements(), Type::Base(BaseType::Bool)) {
+        return false;
+    }
+    crate::ccl::subst::Subst::rename(element, Name::elem())
+        .copying(crate::ccl::Ids::Kept)
+        .rewrite_expr_in(&mut Solver::new(), &mut tree);
+    *predicate = tree;
+    true
+}
+
 /// Run Cambra's type inference on `expr`.
 ///
 /// Two-pass: emit constraints, then coalesce. Source types come from
