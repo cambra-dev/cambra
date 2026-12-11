@@ -297,7 +297,7 @@ pub(crate) fn paired_parts<'a>(left: &'a Type, right: &'a Type) -> Option<Pairin
         | Type::ChanDom(..)
         | Type::Txn(_)
         | Type::WitnessRef(_)
-        | Type::WitnessProjection(_)
+        | Type::CollectionProjection(_)
         | Type::Param(_)
         | Type::FamilyApp(_) => return None,
     }

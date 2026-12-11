@@ -20,9 +20,9 @@ use crate::ccl::{
     BaseType, HistoryKind, InferVarId, Name, Openness, RefinementSet, Type, fresh_infer_var_id,
 };
 
-use crate::ccl::FieldKey;
 use crate::ccl::FunBinder;
 pub use crate::ccl::ty::KindPin;
+use crate::ccl::{Duplicate, FieldKey};
 
 // ---------------------------------------------------------------------------
 // CompactType + compact_type: bound-graph flattening
@@ -79,7 +79,7 @@ pub enum AtomKey {
     /// `String` do (`src/ccl/design/type-parameters.md`, "Subtyping with a type
     /// parameter").
     Param(Rc<crate::ccl::ty::TypeParam>),
-    /// A witness projected through a sum's value ([`Type::WitnessProjection`]), which
+    /// A witness projected through a sum's value ([`Type::CollectionProjection`]), which
     /// matches only a projection equal to it: one witness, named the same way.
     Projection(ClosedAtom),
     /// A family applied to terms ([`Type::FamilyApp`]): a generalized one, or an opened family
@@ -126,19 +126,38 @@ impl ClosedAtom {
             !crate::ccl::subst::type_contains_infer(ty),
             "a closed atom holds no inference variable, so the solver holds it whole: {ty}"
         );
+        let mut definitions: Vec<_> = reads
+            .iter()
+            .map(|r| (r.name.clone(), Rc::clone(&r.definition), r.past))
+            .collect();
+        // Read the same value inside a transparent let as on a bound
+        // that crossed its scope. Explicit type lets take precedence.
+        if let Type::CollectionProjection(p) = ty
+            && !solver.lexical_definitions.is_empty()
+        {
+            use crate::ccl::free_names::{VALUE_READS, names};
+            let lexical = super::held::read_definitions(
+                names(&p.term, VALUE_READS),
+                VALUE_READS,
+                |name| {
+                    reads
+                        .iter()
+                        .find(|r| r.name == *name)
+                        .map(|r| Rc::clone(&r.definition))
+                },
+                |name| solver.source_definition(name).cloned(),
+            );
+            definitions.extend(lexical.into_iter().map(|(name, term)| (name, term, 0)));
+        }
         let unnamed = ty.without_pi_names();
         let hash = {
             use std::hash::{Hash, Hasher};
-            let mut terms = crate::ccl::ty::TermHasher::reading(
-                reads
-                    .iter()
-                    .map(|r| (r.name.clone(), Rc::clone(&r.definition), r.past)),
-            );
+            let mut terms = crate::ccl::ty::TermHasher::reading(definitions.iter().cloned());
             let mut state = std::collections::hash_map::DefaultHasher::new();
             match &unnamed {
-                Type::WitnessProjection(p) => {
+                Type::CollectionProjection(p) => {
                     0u8.hash(&mut state);
-                    p.position.hash(&mut state);
+                    p.part.hash(&mut state);
                     state.write_u64(terms.held_term(&p.term));
                 }
                 Type::FamilyApp(f) => {
@@ -156,13 +175,9 @@ impl ClosedAtom {
             }
             state.finish()
         };
-        let reads: AtomReads = reads
-            .iter()
-            .map(|r| (r.name.clone(), Rc::clone(&r.definition), r.past))
-            .collect();
         ClosedAtom {
             hash,
-            rank: rank_among_equal_hashes(solver, hash, unnamed, reads),
+            rank: rank_among_equal_hashes(solver, hash, unnamed, definitions.into()),
             ty: Rc::new(ty.clone()),
             solver: solver.id(),
         }
@@ -246,8 +261,23 @@ impl AtomKey {
             Type::WitnessRef(b) => Some(AtomKey::Witness(*b)),
             Type::ChanDom(n, l) => Some(AtomKey::ChanDom(n.clone(), *l)),
             Type::Param(p) => Some(AtomKey::Param(Rc::clone(p))),
-            Type::WitnessProjection(_) => Some(AtomKey::Projection(ClosedAtom::new(solver, ty))),
+            Type::CollectionProjection(_) => Some(AtomKey::Projection(ClosedAtom::new(solver, ty))),
             Type::FamilyApp(_) => Some(AtomKey::Family(ClosedAtom::new(solver, ty))),
+            // Applying the specialization's substitution can leave definitions
+            // around a family application. They stand at the atom's own depth,
+            // just like the local definitions compaction holds beside the atom.
+            Type::Let(_) => {
+                let (bindings, body) = crate::ccl::ty::TypeLet::peel(ty);
+                let reads = bindings
+                    .into_iter()
+                    .map(|l| LetRead {
+                        name: l.name.clone(),
+                        definition: Rc::clone(&l.definition),
+                        past: 0,
+                    })
+                    .collect::<Vec<_>>();
+                Self::held(solver, body, &reads)
+            }
             _ => None,
         }
     }
@@ -256,7 +286,7 @@ impl AtomKey {
     /// `reads` ([`ClosedAtom::held`]).
     fn held(solver: &mut Solver, ty: &Type, reads: &[LetRead]) -> Option<AtomKey> {
         match ty {
-            Type::WitnessProjection(_) => {
+            Type::CollectionProjection(_) => {
                 Some(AtomKey::Projection(ClosedAtom::held(solver, ty, reads)))
             }
             Type::FamilyApp(_) => Some(AtomKey::Family(ClosedAtom::held(solver, ty, reads))),
@@ -550,6 +580,8 @@ impl CompactTypeKind {
 pub struct CompactWitness {
     /// Which binder this is — the whole of its identity.
     pub id: crate::ccl::ty::WitnessId,
+    /// Other names of this position from function slots merged with this one.
+    pub aliases: Option<Rc<BTreeSet<crate::ccl::ty::WitnessId>>>,
     /// What it ranges over.
     pub type_kind: CompactTypeKind,
 }
@@ -601,10 +633,21 @@ pub(crate) fn bound_is_own(
             );
         }
     }
-    if !names.iter().all(|n| v.telescope.contains(n)) {
+    if !names.iter().all(|n| v.telescope.contains(n))
+        || acting.value_argument_reads().any(|n| names.contains(&n))
+        || content_mentions(solver, v, &acting, own_content)
+    {
         return false;
     }
-    !content_mentions(solver, v, &acting, own_content)
+    // A read can reach a definition through a rename. A frame that also supplies a value
+    // argument can hold that definition specialized at the argument.
+    let reads_specialized_definition = acting.discharges_a_value()
+        && own_content
+            .reads_of(solver, v)
+            .names
+            .iter()
+            .any(|name| b.self_subst.renames_to_let(name));
+    !reads_specialized_definition
 }
 
 /// Whether `acting` maps a name or witness `v`'s own content reads ([`ContentWalk::reads_of`]).
@@ -974,7 +1017,7 @@ fn denotes_a_uint_range(solver: &mut Solver, ct: &CompactType) -> bool {
         && ct.atoms.iter().all(|a| match a {
             AtomKey::UIntRange(_) => true,
             AtomKey::Projection(p) => match &*p.ty {
-                Type::WitnessProjection(p) => projects_a_uint_range(solver, p),
+                Type::CollectionProjection(p) => projects_a_uint_range(solver, p),
                 _ => false,
             },
             _ => false,
@@ -983,30 +1026,28 @@ fn denotes_a_uint_range(solver: &mut Solver, ct: &CompactType) -> bool {
 
 /// Whether `p` projects a dense range: its sum ranges over dense ranges alone. A term typed by
 /// a variable is read through the variable's compaction, at the binder `p` projects.
-fn projects_a_uint_range(solver: &mut Solver, p: &crate::ccl::ty::WitnessProjection) -> bool {
+fn projects_a_uint_range(solver: &mut Solver, p: &crate::ccl::ty::CollectionProjection) -> bool {
+    let Some(position) = p.witness_position() else {
+        return false;
+    };
     if let Some(w) = p.witness() {
         return ranges_over_uint_ranges(solver, &w.type_kind());
     }
     let Type::Infer(v) = p.term.ty.peel_refinements() else {
         return false;
     };
-    // A projection reached again on the same path cannot establish a dense range.
-    if !solver.reading_sums.insert(v.uid) {
-        return false;
-    }
-    let term = solver.with_cleanup(
-        |solver| {
-            solver.reading_sums.remove(&v.uid);
-        },
-        |solver| compact_type_with(solver, &p.term.ty, true, false, false).term,
-    );
-    term.fun
-        .and_then(|f| f.binders.get(p.position).map(|w| w.type_kind.clone()))
-        .is_some_and(|k| match k {
-            CompactTypeKind::UIntRanges => true,
-            CompactTypeKind::Enumerated(ds) => ds.iter().all(|x| denotes_a_uint_range(solver, x)),
-            CompactTypeKind::SubtypesOf(_) | CompactTypeKind::Type => false,
-        })
+    reading_range(solver, v.uid, |solver| {
+        let term = compact_type_with(solver, &p.term.ty, true, false, false).term;
+        term.fun
+            .and_then(|f| f.binders.get(position).map(|w| w.type_kind.clone()))
+            .is_some_and(|k| match k {
+                CompactTypeKind::UIntRanges => true,
+                CompactTypeKind::Enumerated(ds) => {
+                    ds.iter().all(|x| denotes_a_uint_range(solver, x))
+                }
+                CompactTypeKind::SubtypesOf(_) | CompactTypeKind::Type => false,
+            })
+    })
 }
 
 /// Whether every member of `k` is a dense prefix range: `UIntRanges` itself, or candidates
@@ -1017,7 +1058,16 @@ fn ranges_over_uint_ranges(solver: &mut Solver, k: &crate::ccl::ty::TypeKind) ->
         TypeKind::UIntRanges => true,
         TypeKind::Enumerated(ds) => ds.iter().all(|d| match d {
             Type::UIntRange(_) => true,
-            Type::WitnessProjection(p) => projects_a_uint_range(solver, p),
+            Type::CollectionProjection(p) => projects_a_uint_range(solver, p),
+            // A sum can already have its binder while its candidate is still
+            // a variable. Read what reaches the candidate. Its own demands
+            // cannot establish that it denotes a dense range.
+            Type::Infer(v) => reading_range(solver, v.uid, |solver| {
+                let graph = compact_type_polarity_only(solver, d);
+                graph.rec_vars.is_empty()
+                    && graph.join_violations.is_empty()
+                    && denotes_a_uint_range(solver, &graph.term)
+            }),
             _ => false,
         }),
         TypeKind::SubtypesOf(_) | TypeKind::Type => false,
@@ -1025,6 +1075,23 @@ fn ranges_over_uint_ranges(solver: &mut Solver, k: &crate::ccl::ty::TypeKind) ->
             unreachable!("a family's kind is a family parameter's, and no witness ranges over it")
         }
     }
+}
+
+/// A variable reached twice along a range check cannot establish a range.
+fn reading_range(
+    solver: &mut Solver,
+    variable: InferVarId,
+    check: impl FnOnce(&mut Solver) -> bool,
+) -> bool {
+    if !solver.reading_ranges.insert(variable) {
+        return false;
+    }
+    solver.with_cleanup(
+        |solver| {
+            solver.reading_ranges.remove(&variable);
+        },
+        check,
+    )
 }
 
 /// The domains a compacted **data**-function domain position denotes, as types.
@@ -1088,11 +1155,8 @@ pub(super) fn data_domains_disagree(a: &CompactType, b: &CompactType) -> bool {
     !a.equiv_in(b, Comparison::DataDomain)
 }
 
-/// Merge binder kinds positionally, retaining the lesser existing ID at each position.
-///
-/// The ID choice must agree with witness-atom resolution in coalesce. A minimum is stable
-/// under reordering of contributions; a first-arriving ID is not. This function does not
-/// rename occurrences or mint binders.
+/// Merge binder kinds positionally. Materialization uses the least existing name at each
+/// position and recognizes both operands' names there.
 ///
 /// Unmatched positions pass through. Unequal sum arities conflict in the adjacent kind
 /// merge and remain reportable at materialization.
@@ -1108,15 +1172,32 @@ fn merge_binders(
         .iter()
         .enumerate()
         .map(|(i, w)| match shorter.get(i) {
-            Some(other) => CompactWitness {
-                id: w.id.min(other.id),
-                type_kind: CompactTypeKind::merge(
-                    solver,
-                    pol,
-                    w.type_kind.clone(),
-                    other.type_kind.clone(),
-                ),
-            },
+            Some(other) => {
+                let id = w.id.min(other.id);
+                let aliases = if w.id == other.id && w.aliases == other.aliases {
+                    w.aliases.clone()
+                } else {
+                    Some(Rc::new(
+                        w.aliases
+                            .iter()
+                            .chain(&other.aliases)
+                            .flat_map(|aliases| aliases.iter().copied())
+                            .chain([w.id, other.id])
+                            .filter(|name| *name != id)
+                            .collect(),
+                    ))
+                };
+                CompactWitness {
+                    id,
+                    aliases,
+                    type_kind: CompactTypeKind::merge(
+                        solver,
+                        pol,
+                        w.type_kind.clone(),
+                        other.type_kind.clone(),
+                    ),
+                }
+            }
             None => w.clone(),
         })
         .collect()
@@ -1139,13 +1220,7 @@ impl CompactFun {
             a.capabilities.union(solver, &b.capabilities)
         } else {
             let mut meet = a.capabilities.intersection(solver, &b.capabilities);
-            meet.vars = a
-                .capabilities
-                .vars
-                .iter()
-                .chain(&b.capabilities.vars)
-                .map(|(id, v)| (*id, Rc::clone(v)))
-                .collect();
+            meet.vars = a.capabilities.combined_sources(&b.capabilities);
             meet
         });
         let codomain = Box::new(CompactType::merge(solver, pol, *a.codomain, *b.codomain));
@@ -1197,6 +1272,7 @@ impl CompactFun {
         CompactFun {
             binder,
             kind,
+
             binders,
             capabilities,
             domains_disagree,
@@ -2317,7 +2393,7 @@ impl CompactType {
     /// The variables themselves are still carried across by
     /// [`absorbing_vars_of`](Self::absorbing_vars_of); they are this
     /// contribution's only content, and they join at every polarity.
-    fn imposes_nothing(&self) -> bool {
+    pub(super) fn imposes_nothing(&self) -> bool {
         let CompactType {
             vars: _,
             atoms,
@@ -2391,6 +2467,11 @@ impl CompactType {
             }
             (false, Openness::Open, Openness::Closed) => {
                 Self::meet_into_closed(solver, rhs.tags, &lhs.tags, true)
+            }
+            // Two open demands each require nothing of the tags the other names, so their meet
+            // keeps every tag either names, with each payload met where both name it.
+            (false, Openness::Open, Openness::Open) => {
+                Self::merge_keyed(solver, false, pol, lhs.tags, rhs.tags)
             }
             // Variants invert the set-op vs records (so `!pol` selects
             // intersect-vs-union) but keep payload polarity at the outer
@@ -2590,26 +2671,47 @@ impl CompactLets {
     /// Hold `lets`, outermost first, as a forced term reads them
     /// ([`Subst::force_refinement_holding`]), each under the name the run holds its definition
     /// under ([`TypeLetNames`]), where the walk is inside the binders `enclosing` names and the
-    /// scopes `frames` opens over them. The renames returned are what the reading term takes.
+    /// scopes `frames` opens over them. The returned substitution acts on the reading term.
     fn hold(
         &mut self,
         solver: &mut Solver,
         lets: Vec<(Name, Rc<HeldTerm>)>,
         enclosing: &[FunBinder],
         frames: &[Frame],
-    ) -> (crate::ccl::scope::Renames, Vec<LetRead>) {
-        let mut renames = crate::ccl::scope::Renames::new();
+    ) -> (Subst, Vec<LetRead>) {
+        let mut subst = Subst::id();
         let mut reads = Vec::with_capacity(lets.len());
         for (name, definition) in lets {
             // Through a substitution rather than a rename of the term: a type slot still a
             // variable suspends on the rename, so what it resolves to reads the new name too.
-            let definition = if renames
-                .keys()
+            let definition = if subst
+                .binders()
                 .any(|n| crate::ccl::ccl_utils::is_free(n, &definition))
             {
-                Subst::renaming(&renames).apply_expr_shared(solver, &definition)
+                subst.apply_expr_shared(solver, &definition)
             } else {
                 definition
+            };
+            // An application held while its trait was unresolved can become a transparent
+            // identity in this instance. Read the settled definition, just as an identity
+            // known at emission exits its scope through its argument.
+            let mut reduced = definition.term();
+            while let Some(argument) =
+                crate::ccl::infer::solve::collection_elements_argument(reduced)
+            {
+                reduced = argument;
+            }
+            let definition = if std::ptr::eq(reduced, definition.term()) {
+                definition
+            } else {
+                let _f = crate::ccl::provenance::copy_frame("infer.settled_let_definition");
+                let reduced = HeldTerm::derived(reduced.duplicate(), &definition);
+                let exit = Subst::let_exit(name.clone(), Rc::clone(&reduced));
+                if !exit.has_lets() {
+                    subst = Subst::then(solver, &subst, &exit);
+                    continue;
+                }
+                reduced
             };
             // The innermost binder the definition reads, as a count of the binders up to it:
             // one it reads by name, or the end of the scope a type `let`'s definition it reads stands in.
@@ -2673,7 +2775,7 @@ impl CompactLets {
             };
             let (held, definition) = solver.type_let_names.held(&name, &definition);
             if held != name {
-                renames.insert(name, held.clone());
+                subst = subst.extended_rename(name, held.clone());
             }
             reads.push(LetRead {
                 name: held.clone(),
@@ -2704,7 +2806,7 @@ impl CompactLets {
                 }
             }
         }
-        (renames, reads)
+        (subst, reads)
     }
 
     /// The original opaque names a predicate reads, including through shared definitions.
@@ -2769,17 +2871,23 @@ impl CompactLets {
     /// under a function whose binder it reads was placed in that function's codomain
     /// ([`TypeLets::wrap`]).
     pub fn over(&self, ty: Type) -> Type {
-        let free: Vec<TypeLetDefinition> = self
-            .order
-            .iter()
-            .filter_map(|l| {
-                Some(TypeLetDefinition {
-                    name: l.name.clone(),
-                    definition: Rc::clone(l.free.as_ref()?),
+        self.free().wrap(ty)
+    }
+
+    /// The definitions whose terms read no enclosing function binder, in scope at
+    /// the root of every part materialized from this graph.
+    pub(super) fn free(&self) -> TypeLets {
+        TypeLets(
+            self.order
+                .iter()
+                .filter_map(|l| {
+                    Some(TypeLetDefinition {
+                        name: l.name.clone(),
+                        definition: Rc::clone(l.free.as_ref()?),
+                    })
                 })
-            })
-            .collect();
-        wrap_lets(free.iter(), ty)
+                .collect(),
+        )
     }
 }
 
@@ -2923,10 +3031,7 @@ impl TypeLetNames {
             Some(equal) => Rc::clone(&self.copies[&Rc::as_ptr(&equal)].1),
             None => {
                 let _f = crate::ccl::provenance::copy_frame("infer.type_let_definition");
-                HeldTerm::derived(
-                    crate::ccl::Duplicate::duplicate(definition.term()),
-                    definition,
-                )
+                HeldTerm::derived(definition.term().duplicate(), definition)
             }
         };
         self.copies.insert(
@@ -3011,11 +3116,156 @@ pub fn compact_type_polarity_only(solver: &mut Solver, ty: &Type) -> CompactGrap
     compact_type_with(solver, ty, false, false, false)
 }
 
+/// The same positive merge as a variable with these lower bounds. Once
+/// every alternative is closed the scheme needs no variable to hold them.
+pub(super) fn compact_closed_join(solver: &mut Solver, alternatives: &[Type]) -> CompactGraph {
+    solver.read(|solver| {
+        let mut state = CompactState::new(false);
+        let mut result = CompactType::empty();
+        for ty in alternatives {
+            let next = compact_walk(solver, ty, &mut state);
+            result = CompactType::merge(solver, true, result, next);
+        }
+        state.into_graph(result)
+    })
+}
+
+/// [`compact_type_polarity_only`], retaining where each value contribution was born.
+pub(crate) fn compact_positive_with_origins(solver: &mut Solver, ty: &Type) -> CompactGraph {
+    compact_type_with(solver, ty, false, false, true)
+}
+
 /// [`compact_type_polarity_only`], with each function position's capabilities also holding the
 /// capability variables standing at it, which a rendering of a polymorphic type names
 /// (`src/ccl/design/type-inference.md`, "Polymorphism and materialization").
 pub fn compact_type_for_display(solver: &mut Solver, ty: &Type) -> CompactGraph {
-    compact_type_with(solver, ty, false, true, false)
+    solver.read(|solver| {
+        let mut state = CompactState::new(false);
+        state.capability_vars = true;
+        compact_graph(solver, ty, state)
+    })
+}
+
+pub(super) struct UnboxedElements {
+    pub position_variables: BTreeSet<InferVarId>,
+    pub elements: CompactType,
+}
+
+/// The element demand imposed by a consumer of the unboxed collection at `ty`.
+///
+/// The consumer's domain may read a particular witness. The element demand can be stated
+/// on the collection when it covers the whole domain and its type is independent of the
+/// selected witness and the consumer's term scope.
+pub(super) fn unboxed_element_bound(
+    solver: &mut Solver,
+    ty: &Type,
+    cutoff: crate::ccl::Level,
+) -> Option<UnboxedElements> {
+    solver.read(|solver| {
+        let Type::Infer(root) = ty else { return None };
+        let mut pending = vec![Rc::clone(root)];
+        let mut seen = HashSet::new();
+        let mut own_content = ContentWalk::default();
+        let mut position_variables = BTreeSet::new();
+        let mut elements = CompactType::default();
+        while let Some(v) = pending.pop() {
+            if !seen.insert(v.uid) || v.fun_kind().resolved_in(solver) != KindPin::Data {
+                continue;
+            }
+            let upper = Rc::clone(v.bounds(solver).upper());
+            for b in upper.iter() {
+                let Some((_, rest)) = b.self_subst.top_elim() else {
+                    // Application may discharge its parameter before the collection is opened.
+                    if let Type::Infer(other) = &b.ty
+                        && b.ty_subst.is_id()
+                        && bound_is_own(solver, &v, b, &mut own_content)
+                    {
+                        pending.push(Rc::clone(other));
+                    }
+                    continue;
+                };
+                let acting = rest.acting_on(solver, &v);
+                if acting.invert().is_none()
+                    && (acting.eliminates_top()
+                        || content_mentions(solver, &v, &acting, &mut own_content))
+                {
+                    continue;
+                }
+                let mut st = CompactState::new(false);
+                let rendered = b.render_subst(solver);
+                let demand = compact_bound(
+                    solver,
+                    &b.ty,
+                    false,
+                    &rendered,
+                    Position::default(),
+                    &mut st,
+                );
+                let Some(fun) = demand.fun else { continue };
+                if !st.rec_vars.is_empty()
+                    || !st.join_violations.is_empty()
+                    || fun.kind != KindPin::Plain
+                    || fun.domain.shapes() != 0
+                    || fun
+                        .domain
+                        .refinements
+                        .as_ref()
+                        .is_some_and(|r| !r.is_empty())
+                    || !fun.domain.kinds.is_empty()
+                    || fun.domains_disagree
+                {
+                    continue;
+                }
+                let mut element = *fun.codomain;
+                if element.imposes_nothing() {
+                    // A parameter can be shared with an operator elsewhere in the contract
+                    // when the value it stands for reads no selector or local binder.
+                    if !element.vars.iter().all(|id| {
+                        solver.lookup(id).is_some_and(|var| {
+                            var.level(solver) > cutoff && {
+                                let reads = own_content.reads_of(solver, &var);
+                                reads.names.is_empty() && reads.witnesses.is_empty()
+                            }
+                        })
+                    }) {
+                        continue;
+                    }
+                    element = CompactType {
+                        vars: element.vars,
+                        ..Default::default()
+                    };
+                } else {
+                    let Ok(closed) = super::coalesce::coalesce_position(solver, &element, false)
+                    else {
+                        continue;
+                    };
+                    if !closed.names_no_variable()
+                        || !crate::ccl::free_names::names_in_type(&closed).is_empty()
+                        || crate::ccl::ty::has_free_witness_ref(&closed, &[])
+                        || crate::ccl::subst::references_enclosing_function(&closed)
+                    {
+                        continue;
+                    }
+                    // Export the closed type the consumer demands. Local variables in the
+                    // graph that established it do not become parameters of the contract.
+                    element = compact_go(
+                        solver,
+                        &closed,
+                        false,
+                        &Subst::id(),
+                        Position::default(),
+                        &mut st,
+                    );
+                }
+                position_variables.extend(fun.domain.vars);
+                elements = CompactType::merge(solver, false, elements, element);
+            }
+        }
+        (elements != CompactType::default()).then_some(UnboxedElements {
+            position_variables,
+            elements,
+        })
+    })
 }
 
 fn compact_type_with(
@@ -3075,8 +3325,8 @@ fn compact_type_reading(
     if collapse
         && !capability_vars
         && !origins
-        // A range projection cuts cycles at the variables on its current path.
-        && solver.reading_sums.is_empty()
+        // A range check cuts cycles at the variables on its current path.
+        && solver.reading_ranges.is_empty()
         && let Some(mut fixed) = solver.fixed_graph.take()
     {
         let term = compact_walk(solver, ty, &mut fixed.0);
@@ -3093,13 +3343,12 @@ fn compact_type_reading(
     let mut st = CompactState::new(collapse);
     st.capability_vars = capability_vars;
     st.origins = origins;
+    compact_graph(solver, ty, st)
+}
+
+fn compact_graph(solver: &mut Solver, ty: &Type, mut st: CompactState) -> CompactGraph {
     let term = compact_walk(solver, ty, &mut st);
-    CompactGraph {
-        term,
-        rec_vars: st.rec_vars,
-        join_violations: st.join_violations,
-        lets: st.scope_lets,
-    }
+    st.into_graph(term)
 }
 
 /// One compaction's walk of `ty` from its root.
@@ -3352,7 +3601,7 @@ struct ConsultedEdge {
     var: Rc<crate::ccl::InferVar>,
     pol: bool,
     at: (bool, bool),
-    image: NameImage,
+    frame: ConsultedFrame,
 }
 
 impl ConsultedEdge {
@@ -3368,13 +3617,16 @@ impl ConsultedInputs {
     }
 
     /// A bound's reads, spelled in its holder's frame.
-    fn under(mut self, image: &NameImage) -> Self {
-        if image.0.is_empty() {
+    fn under(mut self, subst: &Subst) -> Self {
+        let frame = ConsultedFrame::of(subst);
+        if frame.is_id() {
             return self;
         }
-        self.reads.names = image.image_of(&self.reads.names);
+        let mut reads = ConsultedReads::default();
+        frame.extend_reads(&self.reads, &mut reads);
+        self.reads = reads;
         for edge in &mut self.edges {
-            edge.image = image.after(&edge.image);
+            edge.frame = frame.after(&edge.frame);
         }
         self
     }
@@ -3405,6 +3657,21 @@ fn consulted_in(
                     .extend(crate::ccl::subst::refinement_free_vars(r));
             }
         }
+        Type::Let(l) => {
+            let mut body = ConsultedInputs::default();
+            consulted_in(solver, &l.body, pol, at, barriers, &mut body)?;
+            let discharge = Subst::let_exit(l.name.clone(), Rc::clone(&l.definition));
+            out.extend(body.under(&discharge));
+            out.reads
+                .names
+                .extend(crate::ccl::subst::infer_var_scopes(&l.definition));
+        }
+        Type::Family { binders, body } => {
+            for (_, domain) in binders {
+                consulted_in(solver, domain, pol, (true, true), barriers, out)?;
+            }
+            consulted_in(solver, body, pol, fresh, barriers, out)?;
+        }
         Type::Fun {
             fun_kind,
             domain,
@@ -3426,14 +3693,11 @@ fn consulted_in(
             consulted_in(solver, codomain, pol, fresh, barriers, out)?;
             // The capability graph is fixed for this compaction. Its captured key names
             // consult the same substitution as the type's refinement predicates.
-            out.reads.names.extend(
-                capabilities
-                    .set_in(solver)
-                    .key_names()
-                    .iter()
-                    .filter(|n| n.pi_bound_index().is_none())
-                    .map(|n| (*n).clone()),
-            );
+            capabilities.set_in(solver).for_each_key_name(|name| {
+                if name.pi_bound_index().is_none() {
+                    out.reads.names.insert(name.clone());
+                }
+            });
             out.reads.witnesses = true;
         }
         Type::Nominal(decl, args) => {
@@ -3459,7 +3723,7 @@ fn consulted_in(
             let read = lowers.iter().try_for_each(|b| {
                 let mut below = ConsultedInputs::default();
                 consulted_in(solver, &b.ty, true, fresh, barriers, &mut below)?;
-                out.extend(below.under(&NameImage::of(&b.render_subst(solver))));
+                out.extend(below.under(&b.render_subst(solver)));
                 Some(())
             });
             barriers.remove(&barrier.uid);
@@ -3469,10 +3733,10 @@ fn consulted_in(
             var: Rc::clone(state),
             pol,
             at,
-            image: NameImage::default(),
+            frame: ConsultedFrame::default(),
         }),
         Type::WitnessRef(_) => out.reads.witnesses = true,
-        Type::WitnessProjection(p) => {
+        Type::CollectionProjection(p) => {
             out.reads
                 .names
                 .extend(crate::ccl::subst::type_free_vars(ty));
@@ -3547,7 +3811,8 @@ fn consulted_below(
                 (uppers, lowers)
             };
             let read_opposite = st.collapse && (at.0 || (!pol && at.1));
-            let incoming = if pol || read_opposite {
+            let invariant_partners = at.1 && st.capability_vars;
+            let incoming = if pol || read_opposite || invariant_partners {
                 bounds.incoming_variables().to_vec()
             } else {
                 Vec::new()
@@ -3567,11 +3832,25 @@ fn consulted_below(
                         &mut below,
                     )?;
                     let rendered = b.render_subst(solver);
-                    out.extend(below.under(&NameImage::of(&rendered)));
+                    out.extend(below.under(&rendered));
                     Some(out)
                 });
             inputs.and_then(|mut out| {
-                for v in incoming {
+                if invariant_partners {
+                    out.edges.extend(
+                        opposite
+                            .iter()
+                            .filter_map(crate::ccl::Bound::same_scope_variable)
+                            .chain(incoming.iter().filter(|_| !pol))
+                            .map(|v| ConsultedEdge {
+                                var: Rc::clone(v),
+                                pol,
+                                at: (false, true),
+                                frame: ConsultedFrame::default(),
+                            }),
+                    );
+                }
+                for v in incoming.into_iter().filter(|_| pol || read_opposite) {
                     consulted_in(
                         solver,
                         &Type::Infer(v),
@@ -3610,8 +3889,7 @@ fn consulted_below(
                         Some(done) => done.as_deref(),
                         None => reads[indices[&key]].as_ref(),
                     }?;
-                    edge.image.extend_image(&below.names, &mut out.names);
-                    out.witnesses |= below.witnesses;
+                    edge.frame.extend_reads(below, &mut out);
                 }
                 Some(out)
             });
@@ -3633,21 +3911,47 @@ fn consulted_below(
     st.consulted[&root].clone()
 }
 
-/// What [`Subst::image_of`] does to each name, for one substitution or several in turn: the
-/// image of each name it moves, every other name being its own image. `Subst::image_of`
-/// takes each name on its own, so the images of a run of edges compose into one.
+/// How one or more substitutions change which names a bound reads. A witness operation may
+/// add reads by introducing a projection or a candidate type.
 #[derive(Clone, Default, PartialEq)]
-struct NameImage(BTreeMap<Name, BTreeSet<Name>>);
+struct ConsultedFrame {
+    names: BTreeMap<Name, BTreeSet<Name>>,
+    witness_reads: BTreeSet<Name>,
+}
 
-impl NameImage {
+impl ConsultedFrame {
     fn of(subst: &Subst) -> Self {
-        NameImage(
-            subst
+        use crate::ccl::subst::{infer_var_scopes, infer_var_scopes_in_type, type_free_vars};
+
+        let mut witness_reads = BTreeSet::new();
+        for term in subst.witness_terms() {
+            witness_reads.extend(crate::ccl::ccl_utils::free_names(term));
+            witness_reads.extend(infer_var_scopes(term));
+        }
+        for ty in subst.witness_types() {
+            witness_reads.extend(type_free_vars(ty));
+            witness_reads.extend(infer_var_scopes_in_type(ty));
+        }
+        Self {
+            names: subst
                 .binder_images()
                 .filter(|(n, image)| !(image.len() == 1 && image.contains(*n)))
                 .map(|(n, image)| (n.clone(), image))
                 .collect(),
-        )
+            witness_reads,
+        }
+    }
+
+    fn is_id(&self) -> bool {
+        self.names.is_empty() && self.witness_reads.is_empty()
+    }
+
+    fn extend_reads(&self, below: &ConsultedReads, out: &mut ConsultedReads) {
+        self.extend_image(&below.names, &mut out.names);
+        if below.witnesses {
+            out.names.extend(self.witness_reads.iter().cloned());
+            out.witnesses = true;
+        }
     }
 
     fn image_of(&self, names: &BTreeSet<Name>) -> BTreeSet<Name> {
@@ -3657,12 +3961,12 @@ impl NameImage {
     }
 
     fn extend_image(&self, names: &BTreeSet<Name>, out: &mut BTreeSet<Name>) {
-        if self.0.is_empty() && out.is_empty() {
+        if self.names.is_empty() && out.is_empty() {
             *out = names.clone();
             return;
         }
         for n in names {
-            match self.0.get(n) {
+            match self.names.get(n) {
                 Some(image) => out.extend(image.iter().cloned()),
                 None => {
                     out.insert(n.clone());
@@ -3671,21 +3975,26 @@ impl NameImage {
         }
     }
 
-    /// `below`'s image, then this one's.
-    fn after(&self, below: &NameImage) -> NameImage {
-        if below.0.is_empty() {
+    /// `below`'s reads under this substitution.
+    fn after(&self, below: &Self) -> Self {
+        if below.is_id() {
             return self.clone();
         }
-        let mut moved: BTreeMap<Name, BTreeSet<Name>> = below
-            .0
+        let mut names: BTreeMap<Name, BTreeSet<Name>> = below
+            .names
             .iter()
             .map(|(n, image)| (n.clone(), self.image_of(image)))
             .collect();
-        for (n, image) in &self.0 {
-            moved.entry(n.clone()).or_insert_with(|| image.clone());
+        for (n, image) in &self.names {
+            names.entry(n.clone()).or_insert_with(|| image.clone());
         }
-        moved.retain(|n, image| !(image.len() == 1 && image.contains(n)));
-        NameImage(moved)
+        names.retain(|n, image| !(image.len() == 1 && image.contains(n)));
+        let mut witness_reads = self.image_of(&below.witness_reads);
+        witness_reads.extend(self.witness_reads.iter().cloned());
+        Self {
+            names,
+            witness_reads,
+        }
     }
 }
 
@@ -3736,6 +4045,8 @@ struct Memoized {
     pure: bool,
 }
 
+type KindRenames = (Vec<crate::ccl::ty::WitnessId>, Subst);
+
 /// [`CompactState::consulted`]'s key: the variable, the polarity, whether the walk is at the
 /// position, and whether the position is invariant.
 type MemoKeyAt = (InferVarId, bool, bool, bool);
@@ -3774,6 +4085,10 @@ struct CompactState {
     memo_under: HashMap<MemoKey, Vec<(Subst, Memoized)>>,
     /// Complete dependency summaries for each variable and position in this walk.
     consulted: HashMap<MemoKeyAt, Option<Rc<ConsultedReads>>>,
+    /// The witness correspondences depend only on the fixed kind graph.
+    kind_renames: HashMap<crate::ccl::ty::FunKindVarId, Option<KindRenames>>,
+    /// An equality with a closed type holds independently of the read's frame and polarity.
+    exact_bounds: HashMap<InferVarId, Option<ExactBound<Type>>>,
     /// Placeholder ids minted for genuinely recursive revisits.
     recursive: HashMap<(InferVarId, bool), InferVarId>,
     /// Barrier variables whose lower bounds are currently being joined. Keyed on the
@@ -3987,17 +4302,13 @@ impl CompactState {
         }
         // The value reads definitions this compaction holds ([`Self::take_type_lets`]).
         self.impure += 1;
-        let (renames, _) = Rc::make_mut(&mut self.scope_lets).hold(
+        let (subst, _) = Rc::make_mut(&mut self.scope_lets).hold(
             solver,
             held,
             self.scope.enclosing(),
             &self.frames,
         );
-        if renames.is_empty() {
-            return r;
-        }
-        // Through a substitution, as a type `let`'s definition is ([`CompactLets::hold`]).
-        Subst::renaming(&renames).force_refinement(solver, &r)
+        subst.force_refinement(solver, &r)
     }
 
     fn new(collapse: bool) -> Self {
@@ -4010,6 +4321,8 @@ impl CompactState {
             memo: HashMap::new(),
             memo_under: HashMap::new(),
             consulted: HashMap::new(),
+            kind_renames: HashMap::new(),
+            exact_bounds: HashMap::new(),
             recursive: HashMap::new(),
             barriers_in_process: HashSet::new(),
             barrier_recursive: HashMap::new(),
@@ -4031,6 +4344,26 @@ impl CompactState {
             impure_entries: Vec::new(),
         }
     }
+
+    fn into_graph(self, term: CompactType) -> CompactGraph {
+        CompactGraph {
+            term,
+            rec_vars: self.rec_vars,
+            join_violations: self.join_violations,
+            lets: self.scope_lets,
+        }
+    }
+
+    fn kind_renames(
+        &mut self,
+        solver: &mut Solver,
+        kind: &Rc<crate::ccl::ty::FunKindVar>,
+    ) -> Option<&KindRenames> {
+        self.kind_renames
+            .entry(kind.uid)
+            .or_insert_with(|| kind_renames(solver, kind))
+            .as_ref()
+    }
 }
 
 /// The set `capabilities` states at a position of polarity `pol`, with the capability variables
@@ -4047,20 +4380,20 @@ fn capabilities_at(
     // Each exception stands at the type its bounds resolve to, whether or not the walk records
     // variables: a monomorphic function's contract states it too.
     let mut set = capabilities.set_in(solver).with_types_resolved(solver);
-    if !set.key_names().is_empty() {
+    if set.any_key(|_| true) {
         let mut known = crate::ccl::capabilities::Capabilities::known(set)
             .restate_keys(&|n| subst.footprint_key(n));
         st.scope.closed_capabilities(&mut known);
         set = known.set_in(solver);
     }
     if st.capability_vars
-        && let crate::ccl::capabilities::Repr::Var(v) = capabilities.repr()
-    {
-        set.vars = if pol {
-            v.reaching(solver)
+        && let Some(v) = if pol {
+            capabilities.provided_var()
         } else {
-            std::iter::once((v.uid, Rc::clone(v))).collect()
-        };
+            capabilities.accepted_var()
+        }
+    {
+        set.vars = v.sources(solver, pol);
     }
     set
 }
@@ -4139,28 +4472,7 @@ pub(super) fn barrier_resolution(
     };
     (graph, escaped)
 }
-/// What the binder at `position` of a kind **variable** ranges over, derived here from the
-/// relations the kind graph records.
-///
-/// Compaction is the one place a kind is merged, so this is where a variable's binder is
-/// answered too: it combines with [`CompactTypeKind::merge`], the same lattice a position
-/// meeting another uses, and compacts each concrete witness's kind once at the polarity a
-/// candidate takes. Answering it on [`crate::ccl::ty::FunKindVar`] instead put a second
-/// lattice beside this one, and the two then differ by whatever each did.
-///
-/// Two relations reach a binder and they are not the same relation:
-///
-/// * **Below** — a collection that flowed in contributes its own candidates, and several
-///   arriving is a conditional collection over all of them.
-/// * **Above** — a demand says what the position must satisfy rather than what it ranges
-///   over, so it answers only where nothing arrived. Merging it in would widen a position to
-///   whatever a consumer accepts; answering nothing leaves the consumer's own containment
-///   check with no candidates to check. **Read, never continued through**: what a demand
-///   states is a fact about this position, but its own lowers are the *other* collections
-///   reaching that consumer, which are siblings of this one rather than more of it. A demand
-///   that is a variable therefore answers nothing, since a variable states no range.
-///   `a_source_shared_between_two_joins_keeps_the_joins_apart` is the program that rule
-///   keeps apart.
+/// Compact a variable kind's witness range through the shared graph read.
 fn var_binder_kind(
     solver: &mut Solver,
     k: &Rc<crate::ccl::ty::FunKindVar>,
@@ -4168,84 +4480,15 @@ fn var_binder_kind(
     pol: bool,
     subst_acc: &Subst,
     st: &mut CompactState,
-    seen: &mut Vec<crate::ccl::ty::FunKindVarId>,
 ) -> Option<CompactTypeKind> {
-    if seen.contains(&k.uid) {
-        return None;
-    }
-    seen.push(k.uid);
-    // The walk reads `k`'s edges in `k`'s scope, so it carries only the entries acting there.
-    let subst_acc = &*subst_acc.binders_in(&k.telescope);
-    // **Which list decides the lattice operation, not where the position sits.** Everything
-    // in `lower` is below this kind, so combining them is a join at either polarity, and
-    // everything in `upper` is above it, so combining those is a meet. Reducing a list at
-    // the *position's* polarity instead intersected the arms of a conditional at every
-    // negative position — two collections below one kind are a conditional over both, so
-    // their candidate sets union, and a negative occurrence of that kind does not turn the
-    // union into the empty kind, which admits no type at all.
-    // Each kind is read across its edge under the substitution the edge was recorded under,
-    // composed before the walk's own, as a bound's content is
-    // ([`crate::ccl::ty::FunKindVar::record_under`]).
-    let merged = |solver: &mut Solver,
-                  ks: Vec<(crate::ccl::ty::FunKind, Subst)>,
-                  joining: bool,
-                  through: bool,
-                  st: &mut CompactState,
-                  seen: &mut _| {
-        let mut out: Option<CompactTypeKind> = None;
-        for (f, edge) in ks.iter() {
-            let acc = Subst::then(solver, edge, subst_acc);
-            if let Some(kind) = kind_at(solver, f, position, pol, through, &acc, st, seen) {
-                out = Some(match out {
-                    Some(prev) => CompactTypeKind::merge(solver, joining, prev, kind),
-                    None => kind,
-                });
-            }
-        }
-        out
-    };
-    let lower = k.lower_edges(solver);
-    match merged(solver, lower, true, true, st, seen) {
-        Some(kind) => Some(kind),
-        None => {
-            let upper = k.upper_edges(solver);
-            merged(solver, upper, false, false, st, seen)
-        }
-    }
-}
-
-/// The same question of one kind, concrete or variable — a concrete kind states its binders,
-/// a variable derives them from the relations it is in ([`var_binder_kind`]), where
-/// `through` permits it.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the run's solver, the question, and the walk's accumulators"
-)]
-fn kind_at(
-    solver: &mut Solver,
-    f: &crate::ccl::ty::FunKind,
-    position: usize,
-    pol: bool,
-    through: bool,
-    subst_acc: &Subst,
-    st: &mut CompactState,
-    seen: &mut Vec<crate::ccl::ty::FunKindVarId>,
-) -> Option<CompactTypeKind> {
-    match f {
-        // A variable states no range of its own, so `through` decides whether this asks the
-        // relations it is in. Off — at a demand — it answers nothing rather than the other
-        // collections that reach the consumer (see [`var_binder_kind`], *Above*).
-        crate::ccl::ty::FunKind::Var(v) if through => {
-            var_binder_kind(solver, v, position, pol, subst_acc, st, seen)
-        }
-        crate::ccl::ty::FunKind::Var(_) => None,
-        // A candidate takes the *kind's* polarity: it is a member of the kind's set, and the
-        // set is covariant with the function it kinds.
-        other => other
-            .witnesses()
-            .get(position)
-            .map(|w| compact_type_kind(solver, &w.type_kind(), pol, subst_acc, st)),
-    }
+    super::kind_range::fold(
+        solver,
+        k,
+        position,
+        subst_acc,
+        |solver, kind, subst| compact_type_kind(solver, kind, pol, subst, st),
+        CompactTypeKind::merge,
+    )
 }
 
 /// A [`TypeKind`] as a [`CompactTypeKind`]: every type it carries decomposed into the
@@ -4313,12 +4556,12 @@ fn compact_type_kind(
 pub fn dump_kind_correspondences(solver: &mut Solver) -> String {
     let mut out = String::new();
     for v in solver.funkind_vars().to_vec() {
-        let kind = crate::ccl::ty::FunKind::Var(Rc::clone(&v));
-        let corr = fun_kind_correspondence(solver, &kind, &Subst::id());
-        if corr.is_id() {
+        let Some((_, corr)) = kind_renames(solver, &v) else {
             continue;
+        };
+        if !corr.is_id() {
+            out.push_str(&format!("k{}: {}\n", v.uid.0, corr.render_witnesses()));
         }
-        out.push_str(&format!("k{}: {}\n", v.uid.0, corr.render_witnesses()));
     }
     out
 }
@@ -4337,33 +4580,14 @@ fn fun_kind_correspondence(
     solver: &mut Solver,
     fun_kind: &crate::ccl::ty::FunKind,
     acc: &Subst,
+    st: &mut CompactState,
 ) -> Subst {
     let crate::ccl::ty::FunKind::Var(k) = fun_kind else {
         return acc.clone();
     };
-    match kind_renames(solver, k) {
-        Some((mine, hop)) => Subst::then(solver, &acc.shadow_witnesses(&mine), &hop),
+    match st.kind_renames(solver, k) {
+        Some((mine, hop)) => Subst::then(solver, &acc.shadow_witnesses(mine), hop),
         None => acc.clone(),
-    }
-}
-
-/// The substitution below a function an elimination reads through `term`: a settled sum's
-/// binders discharged to the witnesses the value carries, or a variable kind's binders, once
-/// the correspondence has renamed every spelling reaching it onto them.
-fn eliminated_acc(
-    solver: &mut Solver,
-    fun_kind: &crate::ccl::ty::FunKind,
-    rest: &Subst,
-    term: &Rc<HeldTerm>,
-) -> Subst {
-    use crate::ccl::ty::FunKind;
-    match fun_kind {
-        FunKind::Data(Some(ws)) => rest.clone().discharged_through(ws, term),
-        FunKind::Var(k) => {
-            let correspondence = fun_kind_correspondence(solver, fun_kind, rest);
-            Subst::then(solver, &correspondence, &Subst::kind_elim(k, term))
-        }
-        FunKind::Data(None) | FunKind::Compute => rest.clone(),
     }
 }
 
@@ -4376,21 +4600,22 @@ fn part_correspondence(
     solver: &mut Solver,
     k: &Rc<crate::ccl::ty::FunKindVar>,
     acc: &Subst,
+    st: &mut CompactState,
 ) -> Subst {
-    match kind_renames(solver, k) {
-        Some((_, hop)) => Subst::then(solver, &hop, acc),
+    match st.kind_renames(solver, k) {
+        Some((_, hop)) => Subst::then(solver, hop, acc),
         None => acc.clone(),
     }
 }
 
 /// `k`'s binders, and the renames onto them of every binder related to `k` that a reference
-/// reaching a position of `k`'s function can be spelled in. `None` while `k`'s arity is
-/// unknown.
-fn kind_renames(
-    solver: &mut Solver,
-    k: &Rc<crate::ccl::ty::FunKindVar>,
-) -> Option<(Vec<crate::ccl::ty::WitnessId>, Subst)> {
+/// reaching a position of `k`'s function can be spelled in. A kind with zero or unknown
+/// arity has no correspondence to read.
+fn kind_renames(solver: &mut Solver, k: &Rc<crate::ccl::ty::FunKindVar>) -> Option<KindRenames> {
     let arity = k.arity(solver)?;
+    if arity == 0 {
+        return None;
+    }
     // Built on its own and **composed** onto the accumulator, not inserted into it: a
     // reference already renamed by an outer hop has to be carried on by this one. Inserting
     // leaves the outer entry pointing at a name this hop has since moved, so a chain
@@ -4432,7 +4657,7 @@ fn kind_renames(
             .take(arity)
         {
             if id != *mine {
-                hop = hop.extended_witness_rename(&id, mine);
+                hop.insert_witness_rename(&id, mine);
             }
         }
     }
@@ -4631,7 +4856,7 @@ fn compact_go_inner(
         //
         // A family's arguments are held terms, substituted and closed as a projection's is.
         // Only Check meets one: a generalized type is born after inference.
-        Type::WitnessProjection(_) | Type::FamilyApp(_) => {
+        Type::CollectionProjection(_) | Type::FamilyApp(_) => {
             // The held terms are substituted as terms; the witness half has nothing in them
             // to act on.
             // A `let` exit is held, as at a refinement: the term keeps reading the binder.
@@ -4639,6 +4864,18 @@ fn compact_go_inner(
                 .without_witnesses()
                 .unwrap_or_else(|| subst_acc.clone());
             let mut ty = acting.without_lets().apply_projection_shared(solver, ty);
+            if let Type::FamilyApp(app) = &ty
+                && let Some(result) = app.known_lookup(solver)
+            {
+                return compact_go(solver, &result, pol, &acting.only_lets(), pos, st);
+            }
+            if let Type::CollectionProjection(p) = &ty
+                && let Some((keys, frame)) = p.key_view(solver)
+            {
+                // The witness projection from the domain still reads the collection's definition.
+                let frame = Subst::then(solver, &frame, &acting.only_lets());
+                return compact_go(solver, &keys, pol, &frame, pos, st);
+            }
             let mut held = Vec::new();
             if acting.has_lets() {
                 let reads: Vec<Name> = ty
@@ -4648,15 +4885,15 @@ fn compact_go_inner(
                 let enclosing = st.scope.enclosing().to_vec();
                 let frames = st.frames.clone();
                 st.impure += 1;
-                let renames;
-                (renames, held) = Rc::make_mut(&mut st.scope_lets).hold(
+                let subst;
+                (subst, held) = Rc::make_mut(&mut st.scope_lets).hold(
                     solver,
                     acting.lets_read_by(reads),
                     &enclosing,
                     &frames,
                 );
-                if !renames.is_empty() {
-                    ty = Subst::renaming(&renames).apply_projection_shared(solver, &ty);
+                if !subst.is_id() {
+                    ty = subst.apply_projection_shared(solver, &ty);
                 }
             }
             // A projection a bound's holder side reads back is that holder's binder
@@ -4666,6 +4903,7 @@ fn compact_go_inner(
             }
             // Landing closes, as a refinement's does: references to the walk's enclosing
             // binders become indices.
+            let mut ty = st.scope.read_atom(ty);
             for term in ty.held_terms_mut() {
                 st.scope.close_held(solver, term);
             }
@@ -4686,20 +4924,10 @@ fn compact_go_inner(
         // accumulated substitution carries the correspondence each enclosing kind states
         // ([`fun_kind_correspondence`]), so an arm's binder reaching a consumer is the
         // consumer's by the time it lands in a position.
-        Type::WitnessRef(w) => match subst_acc.apply_witnesses(solver, ty) {
+        Type::WitnessRef(_) => match subst_acc.apply_type_in(solver, ty) {
             Type::WitnessRef(x) => CompactType::from_atom(AtomKey::Witness(x)),
-            // A witness discharged to a type is that type, read under the rest of the
-            // substitution.
-            Type::WitnessProjection(p) => {
-                compact_go(solver, &Type::WitnessProjection(p), pol, subst_acc, pos, st)
-            }
-            // Compaction's accumulated substitution discharges a witness only by an
-            // elimination, to a projection ([`eliminated_acc`]); a candidate is substituted by
-            // applying it ([`Type::instantiate_sum`]), never accumulated.
-            other => unreachable!(
-                "compaction accumulates a witness discharge only to a projection, got {w:?} ↦ \
-                 {other}"
-            ),
+            // The replacement carries the definitions read by a projected collection.
+            projected => compact_go(solver, &projected, pol, &Subst::id(), pos, st),
         },
         // Refinements ride the lattice as a refinement set: compact the underlying
         // type, then attach this layer's refinement. Walking a variable's bound
@@ -4775,7 +5003,7 @@ fn compact_go_inner(
                 let r = st.hold_lets_read_by_refinement(solver, held, r);
                 // References to the walk's enclosing binders become indices
                 // before the refinement is compared or stored.
-                let r = st.scope.close(solver, &r);
+                let r = st.scope.read(solver, &r);
                 ct.refinements
                     .get_or_insert_with(RefinementSet::default)
                     .insert(r);
@@ -4800,8 +5028,15 @@ fn compact_go_inner(
             // function binds none. The correspondence renames an arm's spelling onto this
             // kind's binders first, so the elimination then finds every occurrence.
             let (owned_acc, eliminated) = match subst_acc.top_elim() {
-                Some((term, rest)) => (eliminated_acc(solver, fun_kind, &rest, &term), true),
-                None => (fun_kind_correspondence(solver, fun_kind, subst_acc), false),
+                Some((term, rest)) => (
+                    fun_kind_correspondence(solver, fun_kind, &rest, st)
+                        .project_witnesses_through(solver, fun_kind, &term),
+                    true,
+                ),
+                None => (
+                    fun_kind_correspondence(solver, fun_kind, subst_acc, st),
+                    false,
+                ),
             };
             let subst_acc = &owned_acc;
             // Function: domain is contravariant, and each child is a new
@@ -4881,15 +5116,8 @@ fn compact_go_inner(
                     .map(|(i, id)| {
                         Some(CompactWitness {
                             id: moved(solver, id),
-                            type_kind: var_binder_kind(
-                                solver,
-                                v,
-                                i,
-                                pol,
-                                subst_acc,
-                                st,
-                                &mut Vec::new(),
-                            )?,
+                            aliases: None,
+                            type_kind: var_binder_kind(solver, v, i, pol, subst_acc, st)?,
                         })
                     })
                     .collect::<Option<Vec<_>>>()
@@ -4899,20 +5127,21 @@ fn compact_go_inner(
                     .iter()
                     .map(|w| CompactWitness {
                         id: moved(solver, *w.id()),
+                        aliases: None,
                         type_kind: compact_type_kind(solver, &w.type_kind(), pol, subst_acc, st),
                     })
                     .collect(),
             };
+            // A slot carrying binders is a sum by carrying them. The pin need only say data.
+            let kind = match fun_kind.resolved_in(solver) {
+                _ if eliminated => KindPin::Plain,
+                KindPin::Sum(_) => KindPin::Data,
+                other => other,
+            };
             CompactType {
                 fun: Some(CompactFun {
-                    // **Compute or data, never which index.** A slot carrying binders is a
-                    // sum by carrying them; the pin's own sum spelling says the same thing
-                    // twice and the two can then disagree.
-                    kind: match fun_kind.resolved_in(solver) {
-                        _ if eliminated => KindPin::Plain,
-                        KindPin::Sum(_) => KindPin::Data,
-                        other => other,
-                    },
+                    kind,
+
                     capabilities: Rc::new(capabilities_at(solver, capabilities, pol, &cod_acc, st)),
                     binder: binder.clone(),
                     binders,
@@ -5089,6 +5318,10 @@ fn compact_go_inner(
         }
         Type::Infer(state) => {
             let uid = state.uid;
+            // The expansion reads the variable's own telescope. Its memo and component keys
+            // describe the same substitution that the expansion receives.
+            let in_scope = subst_acc.for_bound_walk(solver, &state.telescope);
+            let subst_acc: &Subst = &in_scope;
             let at = (fallback_allowed(pos, st), pos.invariant);
             let names_enclosing = st
                 .scope
@@ -5272,6 +5505,183 @@ fn compact_go_inner(
     }
 }
 
+/// Read a unique type that bounds this variable on both sides. Only
+/// whole-variable edges without a substitution carry that proof unchanged.
+pub(super) fn exact_bound<T>(
+    solver: &Solver,
+    state: &Rc<crate::ccl::InferVar>,
+    read: impl FnMut(&Type) -> Option<T>,
+) -> Option<T> {
+    exact_bound_proof(solver, state, read).map(|proof| proof.value)
+}
+
+#[derive(Clone)]
+struct ExactBound<T> {
+    value: T,
+    // First stored edge toward the witness on each side. Incoming
+    // adjacency can establish the equality but carries no type to merge.
+    lower: Option<usize>,
+    upper: Option<usize>,
+}
+
+fn exact_bound_proof<T>(
+    solver: &Solver,
+    state: &Rc<crate::ccl::InferVar>,
+    mut read: impl FnMut(&Type) -> Option<T>,
+) -> Option<ExactBound<T>> {
+    fn walk<'s>(
+        solver: &'s Solver,
+        root: &crate::ccl::InferVar,
+        lower: bool,
+        mut visit: impl FnMut(&'s Type, Option<usize>) -> bool,
+    ) {
+        // Keep a shortest path. In a cycle every retained step must
+        // bring the walk closer to a concrete bound.
+        let mut pending = std::collections::VecDeque::from([(root, None)]);
+        let mut seen = HashSet::new();
+        while let Some((at, first)) = pending.pop_front() {
+            if at.is_barrier() || !seen.insert(at.uid) {
+                continue;
+            }
+            let bounds = at.bounds(solver);
+            let side = if lower {
+                bounds.lower()
+            } else {
+                bounds.upper()
+            };
+            for (i, edge) in side
+                .iter()
+                .enumerate()
+                .filter(|(_, edge)| edge.same_scope())
+            {
+                let via = if at.uid == root.uid { Some(i) } else { first };
+                if let Some(next) = edge.variable() {
+                    pending.push_back((next.as_ref(), via));
+                } else if !visit(&edge.ty, via) {
+                    return;
+                }
+            }
+            if lower {
+                pending.extend(
+                    bounds
+                        .incoming_variables()
+                        .iter()
+                        .map(|v| (v.as_ref(), None)),
+                );
+            }
+        }
+    }
+
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "type equality does not read solver state"
+    )]
+    let mut lower = HashMap::new();
+    walk(solver, state, true, |ty, edge| {
+        lower.entry(ty).or_insert(edge);
+        true
+    });
+    if lower.is_empty() {
+        return None;
+    }
+    let mut exact = None;
+    walk(solver, state, false, |ty, upper| {
+        if let Some(lower) = lower.remove(ty)
+            && let Some(value) = read(ty)
+            && exact
+                .replace(ExactBound {
+                    value,
+                    lower,
+                    upper,
+                })
+                .is_some()
+        {
+            // Two exact types cannot supply a unique witness.
+            exact = None;
+            return false;
+        }
+        !lower.is_empty()
+    });
+    exact
+}
+
+/// Test the inequality in its original direction. A key proved to lie in a
+/// collection's domain is a lower bound, not a second exact domain. A use
+/// accepting anything wider than the domain is likewise not a second domain.
+fn subsumed_by_witness(
+    solver: &mut Solver,
+    bound: &crate::ccl::Bound,
+    positive: bool,
+    exact: Option<&Type>,
+    compare_chain: Option<bool>,
+) -> bool {
+    let Some(exact) = exact else { return false };
+    // A closed witness can also satisfy an edge at a particular argument.
+    // A term substitution acts on neither the witness nor a closed endpoint.
+    // Joins and eliminations still need their own checks.
+    let preserves = |b: &crate::ccl::Bound| {
+        b.self_subst.is_term_substitution() && b.ty_subst.is_term_substitution()
+    };
+    if !preserves(bound) {
+        return false;
+    }
+    let subsumes = |solver: &mut Solver, ty: &Type, positive| {
+        if ty == exact {
+            return true;
+        }
+        if !super::generalize::closed_witness(ty) {
+            return false;
+        }
+        let (lower, upper) = if positive { (ty, exact) } else { (exact, ty) };
+        super::constrain::proves_closed_subtype(solver, lower, upper)
+    };
+    let Some(root) = bound.variable() else {
+        return bound.ty != *exact && subsumes(solver, &bound.ty, positive);
+    };
+    let Some(read_both_sides) = compare_chain else {
+        return false;
+    };
+
+    // The position already states its exact type on this side. A variable
+    // contributes no additional shape when all its comparisons
+    // hold of that type. Check both sides where an invariant read merges
+    // them. Memberships, joins and eliminations retain their own contributions.
+    let mut pending = vec![Rc::clone(root)];
+    let mut seen = HashSet::new();
+    let mut checked_a_bound = false;
+    while let Some(v) = pending.pop() {
+        if !seen.insert(v.uid) {
+            continue;
+        }
+        let bounds = v.bounds(solver);
+        if v.is_barrier() || !bounds.type_kinds.is_empty() {
+            return false;
+        }
+        if positive || read_both_sides {
+            pending.extend(bounds.incoming_variables().iter().cloned());
+        }
+        let sides = [Rc::clone(bounds.lower()), Rc::clone(bounds.upper())];
+        for (side, lower) in sides.into_iter().zip([true, false]) {
+            if lower != positive && !read_both_sides {
+                continue;
+            }
+            for bound in side.iter() {
+                if !preserves(bound) {
+                    return false;
+                }
+                if let Some(next) = bound.variable() {
+                    pending.push(Rc::clone(next));
+                } else if subsumes(solver, &bound.ty, lower) {
+                    checked_a_bound = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    checked_a_bound
+}
+
 /// A variable's value at polarity `pol`: its bounds, walked under `subst_acc`, merged with what
 /// it reads of the opposite side and its kinding constraints. The body of [`compact_go`]'s
 /// `Infer` arm, which decides where the value comes from.
@@ -5295,13 +5705,11 @@ fn expand_variable(
     // puts those binders in correspondence with the position's. Applied on the way
     // in, exactly as a function's own kind is, so every bound below arrives spelled
     // in the position's binders.
-    // The walk reads this variable's bounds in its scope, so it carries only the entries acting
-    // there: an entry for a binder outside the telescope is from a scope the walk has left.
-    let subst_acc = &*subst_acc.binders_in(&state.telescope);
     let mut owned_acc = fun_kind_correspondence(
         solver,
         &crate::ccl::ty::FunKind::Var(Rc::clone(state.fun_kind())),
         subst_acc,
+        st,
     );
     // **A part reads its function's binders too.** A variable that is a part of a
     // function over a funkind variable names that function's witnesses, spelled in
@@ -5309,7 +5717,7 @@ fn expand_variable(
     // them in its own binders, as entering the function does. A part reached along a
     // bound chain is never entered through the function, so it is applied here.
     for k in state.witness_scope_kinds(solver) {
-        owned_acc = part_correspondence(solver, &k, &owned_acc);
+        owned_acc = part_correspondence(solver, &k, &owned_acc, st);
     }
     let subst_acc = &owned_acc;
     // The opposite-polarity fallback below is monomorphization's
@@ -5364,6 +5772,20 @@ fn expand_variable(
     // one-way" and "Closing the single-sided blind spots (no separate
     // pass)").
     let opposite_bounds = Rc::clone(if pol { s.upper() } else { s.lower() });
+    // A same-level incoming edge can supply the proof of a lower bound.
+    let bound_count = primary_bounds.len() + opposite_bounds.len() + s.incoming_variables().len();
+    let proof = (bound_count > 2)
+        .then(|| {
+            st.exact_bounds
+                .entry(uid)
+                .or_insert_with(|| {
+                    exact_bound_proof(solver, state, |ty| {
+                        super::generalize::closed_witness(ty).then(|| ty.clone())
+                    })
+                })
+                .clone()
+        })
+        .flatten();
     let type_kinds = s.type_kinds.clone();
     let holder = solver.lookup(&uid);
     let own_content = Rc::clone(&st.own_content);
@@ -5399,9 +5821,46 @@ fn expand_variable(
         }
         Vec::new()
     };
+    let exact = proof.as_ref().map(|proof| &proof.value);
+    // Preserve the path supplying the exact domain. A sibling may
+    // contribute just a narrower key, even if the domain is several
+    // variable edges away. Check every such bound in its own direction.
+    let read_invariant = pos.invariant && !st.capability_vars;
+    let read_both = st.collapse;
+    let compare_chain = |positive: bool, own: &[bool], index: usize| {
+        let proof = proof.as_ref()?;
+        let source = if positive { proof.lower } else { proof.upper }?;
+        (read_invariant && own[source] && source != index).then_some(read_both)
+    };
     let primary_own = st.own_bound_flags(solver, uid, pol, &primary_bounds, renders_as_own);
+    // Closure checks P <: U for each demand U. When the same rigid or
+    // closed P supplies the position, take P & U = P before merging the
+    // demands. A result required at one input need not hold at another.
+    // Pinning a specialization can deliver the same P more than once.
+    let supplied_value = !pol
+        && allow_fallback
+        && !st.capability_vars
+        && !state.is_barrier()
+        && incoming.is_empty()
+        && opposite_bounds.split_first().is_some_and(|(first, rest)| {
+            first.same_scope()
+                && (matches!(first.ty, Type::Param(_))
+                    || super::generalize::closed_witness(&first.ty))
+                && rest.iter().all(|b| {
+                    b.same_scope() && crate::ccl::ty::cmp_type_for_term(&first.ty, &b.ty).is_eq()
+                })
+        });
     for (index, b) in primary_bounds.iter().enumerate() {
-        if !primary_own[index] {
+        if !primary_own[index]
+            || (supplied_value && b.same_scope())
+            || subsumed_by_witness(
+                solver,
+                b,
+                pol,
+                exact,
+                compare_chain(pol, &primary_own, index),
+            )
+        {
             continue;
         }
         // Compose this edge's morphisms onto the accumulator before
@@ -5437,11 +5896,8 @@ fn expand_variable(
         let s = state.bounds(solver);
         let mut partners: Vec<Rc<crate::ccl::InferVar>> = if pol { s.upper() } else { s.lower() }
             .iter()
-            .filter(|b| b.self_subst.is_id() && b.ty_subst.is_id())
-            .filter_map(|b| match &b.ty {
-                Type::Infer(v) => Some(Rc::clone(v)),
-                _ => None,
-            })
+            .filter_map(crate::ccl::Bound::same_scope_variable)
+            .cloned()
             .collect();
         if !pol {
             partners.extend(incoming.iter().cloned());
@@ -5546,11 +6002,18 @@ fn expand_variable(
     if read_opposite {
         let opposite_own = st.own_bound_flags(solver, uid, !pol, &opposite_bounds, renders_as_own);
         for (index, b) in opposite_bounds.iter().enumerate() {
-            if !opposite_own[index] {
+            if !opposite_own[index]
+                || subsumed_by_witness(
+                    solver,
+                    b,
+                    !pol,
+                    exact,
+                    compare_chain(!pol, &opposite_own, index),
+                )
+            {
                 continue;
             }
-            let rendered = b.render_subst(solver);
-            let inner_acc = Subst::then(solver, &rendered, subst_acc);
+            let inner_acc = b.reading_subst(solver, subst_acc);
             let mut bc =
                 compact_bound(solver, &b.ty, !pol, &inner_acc, pos.under(&new_parents), st);
             if st.origins && !stands_for_a_variable(&b.ty) {
@@ -5990,46 +6453,39 @@ mod tests {
     };
     use crate::ccl::{BaseType, Lit, Refinement, TypedExpr};
 
-    /// Compacting a chain of `.extract()` calls on a value nested eight deep composes
-    /// substitution entries as the walk crosses bounds, and none acts on a name the walk
-    /// below the variable it arrives at consults. The walk prunes what it carries to the
-    /// entries for the names below, so it carries none. Carrying them, it composed each at
-    /// every bound beneath, and the entries on a path grew with the nesting.
     #[test]
     fn a_walk_carries_no_entry_the_names_below_do_not_read() {
-        const DEPTH: usize = 8;
-        let mut program = String::from(indoc::indoc! {r#"
-            type One(T) = T
-            c0 = 1
-            "#});
-        for i in 1..=DEPTH {
-            program.push_str(&format!("c{i} = One::new(c{})\n", i - 1));
-        }
-        program.push_str(&format!("c{DEPTH}{}\n", ".extract()".repeat(DEPTH)));
-        let mut lctx = crate::ccl::lower::LoweringContext::default();
-        let lowered = crate::ccl::lower::modules::lower_program(
-            &crate::ccl::load::LoadedProgram::test(&program),
-            &mut lctx,
-        )
-        .into_result()
-        .expect("the chain lowers");
-        let mut expr = crate::ccl::opaque_output::run(crate::ccl::comprehension::run(
-            crate::ccl::mut_read::run(crate::ccl::anf::run(crate::ccl::uniquify::run(lowered))),
-            lctx.shared_holes(),
-        ));
-        let mut ictx =
-            crate::ccl::infer::TypeInferenceContext::with_instances(lctx.take_instances());
-        let mut typed = false;
-        let (arrived, carried) =
-            carried_probe::count(|| typed = crate::ccl::infer::infer(&mut expr, &mut ictx).is_ok());
-        assert!(typed, "the chain type-checks");
+        use crate::ccl::infer_var::{InferVar, Telescope};
+
+        let solver = &mut Solver::new();
+        let unused = Name::fresh("unused");
+        let scope = Telescope::empty().extended(unused.clone());
+        let var = InferVar::fresh_in(solver, 0, &scope);
+        var.bounds_mut(solver)
+            .lower_mut()
+            .push(crate::ccl::Bound::conc(Type::Base(BaseType::Int)));
+        let placed = Type::Infer(var);
+        let frame = Subst::discharge(unused, TypedExpr::lit(Lit::int(1)));
+        let mut read = |subst| {
+            compact_go(
+                solver,
+                &placed,
+                true,
+                subst,
+                Position::default(),
+                &mut CompactState::new(false),
+            )
+        };
+        let identity = Subst::id();
+        let plain = read(&identity);
+        let (arrived, carried) = carried_probe::count(|| assert_eq!(read(&frame), plain));
         assert!(
             arrived > 0,
-            "the walk composes entries as it crosses the chain's bounds"
+            "the variable is read under a nonempty substitution"
         );
         assert_eq!(
             carried, 0,
-            "of {arrived} entries brought to a variable, the walk carried {carried} below it"
+            "the variable's bounds read no substituted names"
         );
     }
 
@@ -6059,6 +6515,307 @@ mod tests {
         )
         .unwrap();
         assert!(reads.names.contains(&hidden));
+    }
+
+    #[test]
+    fn consulted_names_include_witness_substitution_payloads() {
+        use crate::ccl::infer_var::{InferVar, Telescope, WitnessScope};
+        use crate::ccl::ty::{CollectionProjection, TypeKind, Witness};
+
+        let solver = &mut Solver::new();
+        let name = Name::raw("collection");
+        let witness = *Witness::mint(TypeKind::UIntRanges).id();
+        let term = HeldTerm::new(TypedExpr::var(name.clone()));
+        let projection = Type::CollectionProjection(CollectionProjection::witness_at(term, 0));
+        let source = InferVar::fresh(solver, 0);
+        source.place_under(solver, WitnessScope::Binders(vec![witness]));
+        source
+            .bounds_mut(solver)
+            .lower_mut()
+            .push(crate::ccl::Bound::conc(Type::WitnessRef(witness)));
+        let root = InferVar::fresh_in(solver, 0, &Telescope::empty().extended(name.clone()));
+        root.bounds_mut(solver)
+            .lower_mut()
+            .push(crate::ccl::Bound::suspended_on(
+                &source,
+                Subst::discharge_witness(&witness, &projection),
+            ));
+
+        let reads = ConsultedNames::new().below(solver, &root, true).unwrap();
+        assert!(reads.names.contains(&name));
+    }
+
+    #[rstest::rstest]
+    #[case::transparent_let(true)]
+    #[case::premise(false)]
+    fn only_a_source_definition_identifies_a_free_collection_read(#[case] source: bool) {
+        use super::super::held::LexicalDefinition;
+        use crate::ccl::ty::CollectionProjection;
+
+        let solver = &mut Solver::new();
+        let name = Name::fresh("collection");
+        let sum = Type::list_of(Type::Base(BaseType::Int));
+        let input = Name::fresh("input");
+        let input_value = TypedExpr::var("source").with_ty(sum.clone());
+        let original = HeldTerm::new(input_value.clone_preserving_ids());
+        solver
+            .lexical_definitions
+            .insert(input.clone(), LexicalDefinition::source(input_value));
+        let value = TypedExpr::var(input).with_ty(sum.clone());
+        let definition = if source {
+            LexicalDefinition::source(value)
+        } else {
+            LexicalDefinition::prepared(HeldTerm::new(value))
+        };
+        let project = |term| Type::CollectionProjection(CollectionProjection::witness_at(term, 0));
+        let direct = project(original);
+        let read = project(HeldTerm::new(TypedExpr::var(name.clone()).with_ty(sum)));
+        solver.lexical_definitions.insert(name, definition);
+        assert_eq!(
+            super::super::constrain::projections_equal(solver, &direct, &read),
+            source
+        );
+        assert_eq!(
+            ClosedAtom::new(solver, &direct) == ClosedAtom::new(solver, &read),
+            source
+        );
+    }
+
+    #[test]
+    fn compacting_a_discharged_witness_keeps_its_collection_definition() {
+        use crate::ccl::ty::{CollectionProjection, TypeKind, Witness};
+
+        let solver = &mut Solver::new();
+        let witness = *Witness::mint(TypeKind::UIntRanges).id();
+        let sum = Type::list_of(Type::Base(BaseType::Int));
+        let name = Name::raw("collection");
+        let definition = HeldTerm::new(
+            TypedExpr::apply(
+                TypedExpr::var("source").with_ty(sum.clone()),
+                TypedExpr::var("elements").with_ty(Type::fun(sum.clone(), sum.clone())),
+            )
+            .with_ty(sum.clone()),
+        );
+        let projected = Type::CollectionProjection(CollectionProjection::witness_at(
+            HeldTerm::new(TypedExpr::var(name.clone()).with_ty(sum)),
+            0,
+        ));
+        let exit = Subst::let_exit(name, definition);
+        let discharge = Subst::then(
+            solver,
+            &Subst::discharge_witness(&witness, &projected),
+            &exit,
+        );
+        let held = exit.apply_type_in(solver, &projected);
+        assert!(matches!(held, Type::Let(_)));
+
+        let mut compact = |ty: &Type, subst: &Subst| {
+            compact_go(
+                solver,
+                ty,
+                true,
+                subst,
+                Position::default(),
+                &mut CompactState::new(false),
+            )
+        };
+        assert_eq!(
+            compact(&Type::WitnessRef(witness), &discharge),
+            compact(&held, &Subst::id()),
+        );
+    }
+
+    #[test]
+    fn compacting_a_type_let_through_a_bound_preserves_its_rename() {
+        use super::super::test_helpers::dep_pred;
+        use crate::ccl::infer_var::{InferVar, Telescope};
+        let solver = &mut Solver::new();
+        let x = Name::raw("outside");
+        let y = Name::raw("caller");
+        let predicate = Type::refined(
+            Type::Base(BaseType::Int),
+            RefinementSet::one(Refinement::born(dep_pred("alias"))),
+        );
+        let ty = Type::Let(Rc::new(crate::ccl::ty::TypeLet::new(
+            Name::raw("alias"),
+            HeldTerm::new(TypedExpr::var(x.clone())),
+            predicate,
+        )));
+        let var = InferVar::fresh_in(solver, 1, &Telescope::empty().extended(x.clone()));
+        var.bounds_mut(solver)
+            .lower_mut()
+            .push(crate::ccl::Bound::conc(ty.clone()));
+        let rename = Subst::rename(x.clone(), y.clone());
+        for ty in [ty, Type::Infer(var)] {
+            let mut st = CompactState::new(false);
+            st.capability_vars = true;
+            let result = compact_go(solver, &ty, true, &rename, Position::default(), &mut st);
+            let reads: BTreeSet<_> = result
+                .refinements
+                .unwrap()
+                .iter()
+                .flat_map(crate::ccl::subst::refinement_free_vars)
+                .collect();
+            assert!(
+                reads.contains(&y) && !reads.contains(&x),
+                "{ty:?}: {reads:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compacting_an_invariant_bound_preserves_its_refinement_rename() {
+        use super::super::test_helpers::dep_pred;
+        use crate::ccl::infer_var::{InferVar, Telescope};
+        let solver = &mut Solver::new();
+        let x = Name::raw("outside");
+        let y = Name::raw("caller");
+        let scope = Telescope::empty().extended(x.clone());
+        let lower = InferVar::fresh_in(solver, 1, &scope);
+        let upper = InferVar::fresh_in(solver, 1, &scope);
+        let ty = Type::refined(
+            Type::Base(BaseType::Int),
+            RefinementSet::one(Refinement::born(dep_pred("outside"))),
+        );
+        constrain_subtype(
+            solver,
+            &Type::Infer(Rc::clone(&lower)),
+            &Type::Infer(Rc::clone(&upper)),
+            &mut ConstrainCache::new(),
+        )
+        .unwrap();
+        constrain_subtype(
+            solver,
+            &ty,
+            &Type::Infer(Rc::clone(&upper)),
+            &mut ConstrainCache::new(),
+        )
+        .unwrap();
+        for ty in [Type::Infer(upper), Type::Infer(lower)] {
+            let mut st = CompactState::new(false);
+            st.capability_vars = true;
+            let result = compact_go(
+                solver,
+                &ty,
+                true,
+                &Subst::rename(x.clone(), y.clone()),
+                Position::invariant(),
+                &mut st,
+            );
+            let reads: BTreeSet<_> = result
+                .refinements
+                .unwrap()
+                .iter()
+                .flat_map(crate::ccl::subst::refinement_free_vars)
+                .collect();
+            assert!(
+                reads.contains(&y) && !reads.contains(&x),
+                "{ty:?}: {reads:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_data_domain_uses_the_exact_key_proved_by_an_incoming_edge() {
+        use crate::ccl::{Bound, InferVar};
+
+        let solver = &mut Solver::new();
+        let source = InferVar::fresh(solver, 1);
+        let domain = InferVar::fresh(solver, 1);
+        let keys = Type::UIntRange(2);
+        source
+            .bounds_mut(solver)
+            .lower_mut()
+            .push(Bound::conc(keys.clone()));
+        source
+            .bounds_mut(solver)
+            .upper_mut()
+            .push(Bound::conc(Type::Infer(Rc::clone(&domain))));
+        domain.record_incoming_variable(solver, source);
+        domain.bounds_mut(solver).upper_mut().extend([
+            Bound::conc(keys.clone()),
+            Bound::conc(Type::Base(BaseType::UInt)),
+        ]);
+
+        let int = Type::Base(BaseType::Int);
+        let ty = Type::data_fun(Type::Infer(domain), int.clone());
+        let graph = compact_type_polarity_only(solver, &ty);
+        assert_eq!(
+            coalesce_compact(solver, &graph).unwrap(),
+            Type::data_fun(keys, int),
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::same_scope(false)]
+    #[case::under_a_rename(true)]
+    fn a_data_domain_checks_transitive_upper_bounds_against_its_exact_key(#[case] renamed: bool) {
+        use crate::ccl::{Bound, InferVar, infer_var::Telescope};
+
+        let solver = &mut Solver::new();
+        let key = Name::fresh("k");
+        let domain = InferVar::fresh_in(solver, 1, &Telescope::empty().extended(key.clone()));
+        let index = if renamed {
+            Name::fresh("i")
+        } else {
+            key.clone()
+        };
+        let demand = InferVar::fresh_in(solver, 1, &Telescope::empty().extended(index.clone()));
+        let frame = if renamed {
+            Subst::rename(index, key)
+        } else {
+            Subst::id()
+        };
+        let use_bound = Bound::with_subst(solver, Type::Infer(Rc::clone(&demand)), frame);
+        let keys = Type::UIntRange(2);
+        domain
+            .bounds_mut(solver)
+            .lower_mut()
+            .push(Bound::conc(keys.clone()));
+        domain
+            .bounds_mut(solver)
+            .upper_mut()
+            .extend([Bound::conc(keys.clone()), use_bound]);
+        demand
+            .bounds_mut(solver)
+            .upper_mut()
+            .push(Bound::conc(Type::Base(BaseType::UInt)));
+
+        let int = Type::Base(BaseType::Int);
+        let ty = Type::data_fun(Type::Infer(Rc::clone(&domain)), int.clone());
+        let graph = compact_type_polarity_only(solver, &ty);
+        assert_eq!(
+            coalesce_compact(solver, &graph).unwrap(),
+            Type::data_fun(keys.clone(), int.clone()),
+        );
+
+        // The caller's keys may reach a fresh parameter through whole-variable
+        // edges in both directions. They still specify its exact domain.
+        let parameter = InferVar::fresh_in(solver, 1, &domain.telescope);
+        parameter
+            .bounds_mut(solver)
+            .lower_mut()
+            .push(Bound::conc(Type::Infer(Rc::clone(&domain))));
+        parameter.bounds_mut(solver).upper_mut().extend([
+            Bound::conc(Type::Infer(domain)),
+            Bound::conc(Type::Base(BaseType::UInt)),
+        ]);
+        let parameter = Type::data_fun(Type::Infer(parameter), int.clone());
+        let graph = compact_type(solver, &parameter);
+        assert_eq!(
+            coalesce_compact(solver, &graph).unwrap(),
+            Type::data_fun(keys, int),
+        );
+
+        demand
+            .bounds_mut(solver)
+            .upper_mut()
+            .push(Bound::conc(Type::UIntRange(1)));
+        let graph = compact_type_polarity_only(solver, &ty);
+        assert!(matches!(
+            coalesce_compact(solver, &graph),
+            Err(CoalesceError::DomainJoinConflict { .. }),
+        ));
     }
 
     #[test]
@@ -6355,6 +7112,41 @@ mod tests {
     }
 
     #[test]
+    fn an_opened_collections_element_bound_must_hold_at_every_key() {
+        use crate::ccl::{Bound, InferVar};
+
+        let solver = &mut Solver::new();
+        let collection = InferVar::fresh(solver, 1);
+        collection.fun_kind().stamp_data(solver);
+        let selected = HeldTerm::new(TypedExpr::var("xs"));
+        let view = InferVar::fresh(solver, 1);
+        let opened = Bound::edge(
+            solver,
+            Subst::eliminating(selected),
+            Type::Infer(Rc::clone(&view)),
+            Subst::id(),
+        );
+        collection.bounds_mut(solver).upper_mut().push(opened);
+        let source = Type::Infer(collection);
+        let int = Type::Base(BaseType::Int);
+        let mut demand = |domain, element| {
+            view.bounds_mut(solver)
+                .set_upper(vec![Bound::conc(Type::data_fun(domain, element))]);
+            unboxed_element_bound(solver, &source, 0)
+        };
+        assert!(demand(Type::UIntRange(1), int.clone()).is_none());
+        let witness = crate::ccl::ty::Witness::mint(crate::ccl::ty::TypeKind::UIntRanges);
+        assert!(demand(Type::Hole, Type::WitnessRef(*witness.id())).is_none());
+        assert!(
+            demand(Type::Hole, int)
+                .unwrap()
+                .elements
+                .atoms
+                .contains(&AtomKey::Prim(BaseType::Int))
+        );
+    }
+
+    #[test]
     fn an_unnamed_function_kind_still_reads_a_top_elimination() {
         let solver = &mut Solver::new();
         let shared = fresh_var(solver, 0);
@@ -6465,6 +7257,41 @@ mod tests {
             state.consulted_expanded, 2,
             "a completed cycle is shared by both queries"
         );
+    }
+
+    #[test]
+    fn a_cycle_can_reuse_a_read_through_a_kind_without_binders() {
+        use crate::ccl::infer_var::{Bound, Telescope, WitnessScope};
+        use crate::ccl::ty::{FunKind, FunKindVar, TypeKind, Witness};
+        let solver = &mut Solver::new();
+        let plain = FunKindVar::fresh(solver, 0, &Telescope::empty());
+        plain.record(solver, FunKind::Data(None), true);
+        let witness = *Witness::mint(TypeKind::UIntRanges).id();
+        let a = fresh_var(solver, 0);
+        let b = fresh_var(solver, 0);
+        let (Type::Infer(av), Type::Infer(bv)) = (&a, &b) else {
+            unreachable!()
+        };
+        for var in [av, bv] {
+            var.place_under(solver, WitnessScope::Binders(vec![witness]));
+        }
+        av.bounds_mut(solver)
+            .lower_mut()
+            .push(Bound::suspended_on(bv, Subst::onto(&plain)));
+        av.bounds_mut(solver)
+            .lower_mut()
+            .push(Bound::conc(Type::WitnessRef(witness)));
+        bv.bounds_mut(solver)
+            .lower_mut()
+            .push(Bound::conc(a.clone()));
+
+        let mut state = CompactState::new(false);
+        let first = compact_walk(solver, &a, &mut state);
+        let expanded = state.expanded;
+        let second = compact_walk(solver, &b, &mut state);
+        assert_eq!(second.atoms, BTreeSet::from([AtomKey::Witness(witness)]));
+        assert_eq!(second, first);
+        assert_eq!(state.expanded, expanded);
     }
 
     /// A dependent tuple compacts component by component: two α-variants of
@@ -6660,7 +7487,10 @@ mod tests {
             vec![arm("some", int()), arm("other", Type::Base(BaseType::Unit))],
             Openness::Closed,
         );
-        let demand = Type::Variant(vec![arm("some", int())], Openness::Open);
+        let demand = Type::Variant(
+            vec![arm("absent", int()), arm("some", int())],
+            Openness::Open,
+        );
         constrain_subtype(solver, &rec(value), &dom, &mut cache).expect("the value flows in");
         constrain_subtype(solver, &dom, &rec(demand), &mut cache).expect("and meets the demand");
         let read = compact_type(solver, &Type::fun(dom, int()))
@@ -6871,6 +7701,30 @@ mod tests {
         assert_eq!(candidates(domain), 2);
     }
 
+    #[test]
+    fn a_merged_sum_binds_a_domain_contributed_under_the_other_name() {
+        let solver = &mut Solver::new();
+        let sum = || {
+            Type::sum_over(
+                crate::ccl::ty::TypeKind::UIntRanges,
+                None,
+                Type::Base(BaseType::Int),
+            )
+        };
+        let first = sum();
+        let second = sum();
+        let domain = first.domain();
+        let mut first = compact_type(solver, &first).term;
+        let second = compact_type(solver, &second).term;
+        // The first slot states its kind before a bound has reached its domain.
+        *first.fun.as_mut().expect("sum function").domain = CompactType::empty();
+
+        let merged = CompactType::merge(solver, true, first, second);
+        let ty = super::super::coalesce::coalesce_position(solver, &merged, true).unwrap();
+        assert_eq!(ty.domain(), domain);
+        assert!(!crate::ccl::ty::has_free_witness_ref(&ty, &[]));
+    }
+
     /// Compact merge at positive polarity unions tags.
     #[test]
     fn compact_merge_variants_positive_unions() {
@@ -6989,6 +7843,45 @@ mod tests {
                 arms(Openness::Open)
             )),
             Openness::Open
+        );
+    }
+
+    #[test]
+    fn a_meet_of_open_variants_keeps_both_payload_demands() {
+        let solver = &mut Solver::new();
+        let open = |tag: &str, base| CompactType {
+            var: Some(CompactVariant {
+                tags: [(
+                    FieldKey::Name(tag.into()),
+                    CompactType {
+                        atoms: [AtomKey::Prim(base)].into_iter().collect(),
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                openness: Openness::Open,
+            }),
+            ..Default::default()
+        };
+        let merged = CompactType::merge(
+            solver,
+            false,
+            open("a", BaseType::Int),
+            open("b", BaseType::String),
+        );
+        let variant = merged.var.expect("a variant shape");
+        assert_eq!(variant.openness, Openness::Open);
+        assert_eq!(variant.tags.len(), 2);
+        assert!(
+            variant.tags[&FieldKey::Name("a".into())]
+                .atoms
+                .contains(&AtomKey::Prim(BaseType::Int))
+        );
+        assert!(
+            variant.tags[&FieldKey::Name("b".into())]
+                .atoms
+                .contains(&AtomKey::Prim(BaseType::String))
         );
     }
 

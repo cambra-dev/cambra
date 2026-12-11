@@ -824,11 +824,16 @@ with its type, bound, or Module type, then each public member in the order decla
 prints established contracts alongside its diagnostics and exits unsuccessfully. Values whose
 omitted definitions establish no complete contract are absent from this partial interface. A value's
 contract is its annotation or the type it infers, a generalized one's written as a diagnostic writes
-an inferred polymorphic type, joins and all. Inference notes a generalized member's scheme while it is live
-(`Typing::note_scheme`), and a monomorphic member's type is the one its uses settled. A type
+an inferred polymorphic type, joins and all. Inference records a generalized member's scheme
+when it generalizes the binding. A monomorphic member's type is the one its uses settled. A type
 parameter with no kind written is one inference variable for the whole check, and a contract writes
 that variable as the parameter (`write_opened`), so `def wrap(x): id(x)` over `def id(x: T) => T`
-prints `wrap: T => T`. Lowering expands an alias where it is written, so a type prints expanded:
+prints `wrap: T => T`. After restoring these names, `check_module` checks both kinds of contract
+for unresolved types. Only the file whose interface was requested must determine every shared
+type on its own. A linked module can use the calls in each run to determine the element type
+of a private feed that a public function writes.
+
+Lowering expands an alias where it is written, so a type prints expanded:
 `base: {Int where _ > 0}` for `base: Count`.
 
 ---

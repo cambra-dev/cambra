@@ -1,9 +1,11 @@
 //! Record field labels and variant tags.
 
 use crate::ccl::names::{RunPath, SharedImport};
+use crate::ccl::provenance::NodeId;
 use crate::chl_parser::ModulePath;
 use smol_str::SmolStr;
 use std::fmt;
+use std::sync::Arc;
 
 /// A record field label or a variant tag: a spelling and the module it belongs
 /// to (`docs/chl-spec.md`, "9.12 Field labels and tags belong to a module").
@@ -37,13 +39,56 @@ use std::fmt;
 #[derive(Clone)]
 pub struct Label {
     name: SmolStr,
-    space: Option<Space>,
+    occurrence: Occurrence,
+}
+
+/// A projection demands this occurrence of its field. Attaching the location to a root
+/// field needs no allocation. Copies of a qualified projection share its namespace.
+#[derive(Clone)]
+enum Occurrence {
+    Named(Option<Space>),
+    Projection {
+        at: NodeId,
+        space: Option<Arc<Space>>,
+    },
 }
 
 impl Label {
-    /// The part of the label that is its identity: everything but a constructor's declaration.
+    const fn named(name: SmolStr, space: Option<Space>) -> Self {
+        Self {
+            name,
+            occurrence: Occurrence::Named(space),
+        }
+    }
+
+    fn space(&self) -> Option<&Space> {
+        match &self.occurrence {
+            Occurrence::Named(space) => space.as_ref(),
+            Occurrence::Projection { space, .. } => space.as_deref(),
+        }
+    }
+
+    /// The field occurrence in the record required by this projection.
+    pub(crate) fn required_at(&self, at: NodeId) -> Self {
+        Self {
+            name: self.name.clone(),
+            occurrence: Occurrence::Projection {
+                at,
+                space: self.space().cloned().map(Arc::new),
+            },
+        }
+    }
+
+    pub(crate) fn projection(&self) -> Option<NodeId> {
+        match self.occurrence {
+            Occurrence::Projection { at, .. } => Some(at),
+            Occurrence::Named(_) => None,
+        }
+    }
+
+    /// The spelling and namespace shared by every occurrence of this label.
     fn identity(&self) -> (&SmolStr, Option<&Space>) {
-        let space = match &self.space {
+        let space = match self.space() {
             Some(Space::Decl(_)) | None => None,
             Some(space) => Some(space),
         };
@@ -82,7 +127,7 @@ impl Ord for Label {
 enum Space {
     Module(ModulePath),
     Run(RunPath),
-    Import(std::sync::Arc<ImportSpace>),
+    Import(Arc<ImportSpace>),
     Decl(crate::ccl::nominal::DeclId),
 }
 
@@ -131,26 +176,20 @@ impl Label {
     pub fn new(name: impl Into<SmolStr>) -> Self {
         let name = name.into();
         debug_assert_spelling(&name);
-        Label { name, space: None }
+        Self::named(name, None)
     }
 
     /// [`Label::new`] for a spelling known at compile time, so a label the
     /// compiler builds for itself can be a constant.
     pub const fn fixed(name: &'static str) -> Self {
-        Label {
-            name: SmolStr::new_static(name),
-            space: None,
-        }
+        Self::named(SmolStr::new_static(name), None)
     }
 
     /// The label spelled `name` that belongs to `module`.
     pub fn in_module(module: ModulePath, name: impl Into<SmolStr>) -> Self {
         let name = name.into();
         debug_assert_spelling(&name);
-        Label {
-            name,
-            space: Some(Space::Module(module)),
-        }
+        Self::named(name, Some(Space::Module(module)))
     }
 
     /// The tag of the constructor spelled `name` of the declaration `decl`
@@ -158,16 +197,13 @@ impl Label {
     pub fn in_decl(decl: crate::ccl::nominal::DeclId, name: impl Into<SmolStr>) -> Self {
         let name = name.into();
         debug_assert_spelling(&name);
-        Label {
-            name,
-            space: Some(Space::Decl(decl)),
-        }
+        Self::named(name, Some(Space::Decl(decl)))
     }
 
     /// The declaration whose constructor's tag the label is, or `None` for any other label
     /// ([`Label::in_decl`]).
     pub fn decl(&self) -> Option<crate::ccl::nominal::DeclId> {
-        match &self.space {
+        match self.space() {
             Some(Space::Decl(decl)) => Some(*decl),
             _ => None,
         }
@@ -178,10 +214,7 @@ impl Label {
     pub fn in_run(run: RunPath, name: impl Into<SmolStr>) -> Self {
         let name = name.into();
         debug_assert_spelling(&name);
-        Label {
-            name,
-            space: Some(Space::Run(run)),
-        }
+        Self::named(name, Some(Space::Run(run)))
     }
 
     /// The label spelled `name` of a top-level induction variable of the shared import
@@ -189,13 +222,13 @@ impl Label {
     pub fn in_import(shared: SharedImport, name: impl Into<SmolStr>) -> Self {
         let name = name.into();
         debug_assert_spelling(&name);
-        Label {
+        Self::named(
             name,
-            space: Some(Space::Import(std::sync::Arc::new(ImportSpace {
+            Some(Space::Import(Arc::new(ImportSpace {
                 spelled: smol_str::format_smolstr!("{shared}"),
                 shared: Some(shared),
             }))),
-        }
+        )
     }
 
     /// The label whose [`runtime_key`](Self::runtime_key) is `key`. A spelling holds
@@ -204,13 +237,13 @@ impl Label {
     /// a run, and a key without `::` is a root label's.
     pub fn from_runtime_key(key: &SmolStr) -> Self {
         match key.rsplit_once("::") {
-            Some((space, name)) if space.starts_with("@@") => Label {
-                name: SmolStr::from(name),
-                space: Some(Space::Import(std::sync::Arc::new(ImportSpace {
+            Some((space, name)) if space.starts_with("@@") => Self::named(
+                SmolStr::from(name),
+                Some(Space::Import(Arc::new(ImportSpace {
                     spelled: SmolStr::from(&space[2..]),
                     shared: None,
                 }))),
-            },
+            ),
             Some((space, name)) => match space.strip_prefix('@') {
                 Some(run) => Label::in_run(
                     run.split("::")
@@ -233,7 +266,7 @@ impl Label {
     /// The module the label belongs to, or `None` for the root's namespace and a
     /// run's.
     pub fn module(&self) -> Option<&ModulePath> {
-        match &self.space {
+        match self.space() {
             Some(Space::Module(module)) => Some(module),
             Some(Space::Run(_) | Space::Import(_) | Space::Decl(_)) | None => None,
         }
@@ -242,7 +275,7 @@ impl Label {
     /// The run whose top-level mutable variable the label is the store field of, or
     /// `None` for a root or a module's label ([`Label::in_run`]).
     pub fn run(&self) -> Option<&RunPath> {
-        match &self.space {
+        match self.space() {
             Some(Space::Run(run)) => Some(run),
             Some(Space::Module(_) | Space::Import(_) | Space::Decl(_)) | None => None,
         }
@@ -252,7 +285,7 @@ impl Label {
     /// field of, or `None` for any other label ([`Label::in_import`]). A label read
     /// back from a run-time key has none ([`ImportSpace`]), and nothing asks one.
     pub fn import(&self) -> Option<&SharedImport> {
-        match &self.space {
+        match self.space() {
             Some(Space::Import(space)) => Some(space.shared.as_ref().unwrap_or_else(|| {
                 panic!("`{self}` was read back from a run-time key, which keeps no shared import")
             })),
@@ -268,7 +301,7 @@ impl Label {
     /// is its spelling, shared rather than copied. A constructor's tag keys by its spelling
     /// too: a tag is never a store's or a record's key, which is what the key is for.
     pub fn runtime_key(&self) -> SmolStr {
-        match &self.space {
+        match self.space() {
             Some(Space::Decl(_)) => self.name.clone(),
             Some(Space::Module(module)) => smol_str::format_smolstr!("{module}::{}", self.name),
             Some(Space::Run(run)) => smol_str::format_smolstr!("@{run}::{}", self.name),
@@ -295,7 +328,7 @@ fn debug_assert_spelling(name: &str) {
 /// module's can print alike; [`Label::runtime_key`] tells them apart.
 impl fmt::Display for Label {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.space {
+        match self.space() {
             Some(Space::Module(module)) => write!(f, "{module}::{}", self.name),
             Some(Space::Run(run)) => write!(f, "{run}::{}", self.name),
             Some(Space::Import(space)) => write!(f, "{}::{}", space.spelled, self.name),
@@ -364,6 +397,19 @@ mod tests {
     }
 
     #[test]
+    fn a_projected_field_keeps_its_namespace() {
+        let field = Label::in_module(module("catalog"), "price");
+        let at = NodeId::fresh();
+        let required = field.required_at(at);
+        assert_eq!(required.projection(), Some(at));
+        assert_eq!(field.projection(), None);
+        assert_eq!(required, field);
+        assert_eq!(required.cmp(&field), std::cmp::Ordering::Equal);
+        assert_eq!(required.runtime_key(), field.runtime_key());
+        assert_ne!(required, Label::new("price"));
+    }
+
+    #[test]
     fn a_label_is_its_spelling_and_its_module() {
         let root = Label::new("price");
         let catalog = Label::in_module(module("catalog"), "price");
@@ -408,7 +454,7 @@ mod tests {
     fn scaled() -> SharedImport {
         SharedImport {
             module: module("scaled"),
-            arguments: std::sync::Arc::new([(
+            arguments: Arc::new([(
                 SmolStr::from("region"),
                 crate::ccl::names::KeyArgument::Lit(crate::ccl::Lit::String("a::b".into())),
             )]),

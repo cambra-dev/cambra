@@ -99,11 +99,9 @@ impl EvaluatedKey {
     pub(crate) fn of(expr: &Expr) -> Option<Self> {
         match &expr.node {
             TypedExprNode::Lit(lit) => Some(Self::Literal(lit.clone())),
-            TypedExprNode::Var(name)
-                if !expr.ty.is_place()
-                    && name.pi_bound_index().is_none()
-                    && name.elem_index().is_none() =>
-            {
+            // A parameter still names an immutable key when a type refers
+            // to it by its binder index.
+            TypedExprNode::Var(name) if !expr.ty.is_place() && name.elem_index().is_none() => {
                 Some(Self::Value(name.clone()))
             }
             _ => None,
@@ -126,6 +124,18 @@ impl EvaluatedKey {
             }
         };
         Some(Expr::throwaway(node).with_ty(ty))
+    }
+}
+
+impl std::fmt::Display for EvaluatedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Value(name) => write!(f, "{name}"),
+            Self::Literal(Lit::Int(n)) => write!(f, "{n}"),
+            Self::Literal(Lit::String(s)) => write!(f, "{s:?}"),
+            Self::Literal(Lit::Bool(b)) => write!(f, "{b}"),
+            Self::Literal(Lit::Unit) => f.write_str("unit"),
+        }
     }
 }
 
@@ -240,7 +250,7 @@ impl Footprint {
     /// a wildcard; `false` forbids widening an exclusion.
     pub(crate) fn mapped_key_terms(
         &self,
-        map: &impl Fn(&EvaluatedKey) -> Option<EvaluatedKey>,
+        map: &dyn Fn(&EvaluatedKey) -> Option<EvaluatedKey>,
         widen: bool,
     ) -> Option<Self> {
         let mut region = self.clone();
@@ -312,13 +322,7 @@ impl std::fmt::Display for Footprint {
         for step in &self.path {
             match step {
                 FootprintStep::Field(key) => write!(f, ".{key}")?,
-                FootprintStep::Index(Some(EvaluatedKey::Value(key))) => write!(f, "[{key}]")?,
-                FootprintStep::Index(Some(EvaluatedKey::Literal(key))) => match key {
-                    Lit::Int(n) => write!(f, "[{n}]")?,
-                    Lit::String(s) => write!(f, "[{s:?}]")?,
-                    Lit::Bool(b) => write!(f, "[{b}]")?,
-                    Lit::Unit => f.write_str("[unit]")?,
-                },
+                FootprintStep::Index(Some(key)) => write!(f, "[{key}]")?,
                 FootprintStep::Index(None) => f.write_str("[*]")?,
             }
         }

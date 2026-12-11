@@ -39,9 +39,8 @@ pub trait Solved: Sized + 'static {
 pub struct SolverVar<V: Solved> {
     /// Stable, globally unique identity.
     pub uid: V::Id,
-    /// The solver slot holding what is recorded on this variable: `None` for a variable minted
-    /// outside every run, which no run records on.
-    pub(crate) home: Option<Home>,
+    /// Whether this identity belongs to a run, a declaration, or lowering.
+    pub(crate) home: VariableHome,
     /// The scope level the variable was minted at. A monomorphic binding can lower it
     /// ([`SolverVar::lower_level`]); the lowered level is the solver's.
     pub(crate) initial_level: Level,
@@ -49,6 +48,13 @@ pub struct SolverVar<V: Solved> {
     pub telescope: Telescope,
     /// What this sort of variable carries besides ([`Solved::Fixed`]).
     pub(crate) fixed: V::Fixed,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum VariableHome {
+    Unowned,
+    Quantified,
+    Owned(Home),
 }
 
 /// What a run records on a solver variable of sort `V`: the level a binding lowered it to, and
@@ -103,7 +109,7 @@ impl<V: Solved> SolverVar<V> {
     pub(crate) fn unowned(fixed: V::Fixed) -> Rc<Self> {
         Rc::new(SolverVar {
             uid: V::next_id(),
-            home: None,
+            home: VariableHome::Unowned,
             initial_level: 0,
             telescope: Telescope::empty(),
             fixed,
@@ -112,7 +118,25 @@ impl<V: Solved> SolverVar<V> {
 
     /// The solver slot holding what is recorded on this variable, where a solver minted it.
     pub(crate) fn home(&self) -> Option<Home> {
-        self.home
+        match self.home {
+            VariableHome::Owned(home) => Some(home),
+            VariableHome::Quantified | VariableHome::Unowned => None,
+        }
+    }
+
+    /// A quantified declaration has an identity and scope, but no solving state.
+    pub(crate) fn declare(level: Level, telescope: Telescope, fixed: V::Fixed) -> Rc<Self> {
+        Rc::new(Self {
+            uid: V::next_id(),
+            home: VariableHome::Quantified,
+            initial_level: level,
+            telescope,
+            fixed,
+        })
+    }
+
+    pub(crate) fn is_quantified(&self) -> bool {
+        matches!(self.home, VariableHome::Quantified)
     }
 }
 
@@ -132,7 +156,7 @@ impl<V: Recorded> SolverVar<V> {
     ) -> Rc<Self> {
         let var = Rc::new(SolverVar {
             uid: V::next_id(),
-            home: Some(V::table(solver).next_home(solver.id())),
+            home: VariableHome::Owned(V::table(solver).next_home(solver.id())),
             initial_level: level,
             telescope,
             fixed,
@@ -145,6 +169,9 @@ impl<V: Recorded> SolverVar<V> {
     /// side's variables by lowering them
     /// ([`lower_levels`](crate::ccl::infer::solver::constrain::lower_levels)).
     pub fn level(&self, solver: &Solver) -> Level {
+        if self.is_quantified() {
+            return self.initial_level;
+        }
         solver
             .var_state(self)
             .lowered_to
@@ -155,7 +182,12 @@ impl<V: Recorded> SolverVar<V> {
     /// it: it is no longer local to the scope it was minted in, so an instantiation of that
     /// scope's scheme shares it rather than copying it. A higher level leaves it where it is.
     pub fn lower_level(&self, solver: &mut Solver, level: Level) {
+        assert!(
+            !self.is_quantified(),
+            "a declaration has no level to lower in a run"
+        );
         if self.level(solver) > level {
+            solver.note_level_lowered();
             solver.var_state_mut(self).lowered_to = Some(level);
             V::lowered(solver, self, level);
         }

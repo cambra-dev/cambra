@@ -26,6 +26,7 @@ mod scope;
 mod types;
 
 pub use check::*;
+pub(super) use imports::requirement_names;
 use imports::*;
 pub use interface::*;
 pub use link::*;

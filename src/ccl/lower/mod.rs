@@ -125,7 +125,7 @@ mod test_sink;
 mod traits;
 mod transactions;
 
-pub(crate) use functions::OUTPUT_BINDER;
+pub(crate) use functions::{OUTPUT_BINDER, ParameterCheck, collect_params, determined_params};
 pub(crate) use stmts::TUPLE_ASSIGNMENT_LABEL;
 /// The names a type alias may not rebind, re-exported so the test that pins the
 /// refusal iterates the same source [`is_builtin_type_name`] reads.
@@ -474,6 +474,14 @@ pub(super) struct TypeParamScope {
     families: usize,
 }
 
+/// A nominal declaration is checked here. A polymorphic annotation's
+/// applications are checked with its parameter bounds in scope during inference.
+struct FamilyParameter {
+    param: Rc<crate::ccl::ty::TypeParam>,
+    domains: Vec<Type>,
+    nominal: bool,
+}
+
 /// Context for CHL → CCL lowering that carries registered data sources and sinks.
 ///
 /// Zero-argument function calls whose name appears in `sources` are lowered to
@@ -635,7 +643,7 @@ pub struct LoweringContext {
     /// The family parameters in scope, of a type declaration or of a `def` or polymorphic type,
     /// each with its index types: a family parameter is written applied, `V(k)`
     /// (`docs/chl-spec.md`, "Family parameters").
-    pub(super) family_params: Vec<(SmolStr, Rc<crate::ccl::ty::TypeParam>, Vec<Type>)>,
+    family_params: Vec<FamilyParameter>,
 
     /// The value binders a type written here is inside, innermost last, each with the type it
     /// ranges over: `k` in `(k: K) |=> V(k)` and in `\k: K -> T`. A refinement and an
@@ -700,6 +708,9 @@ pub struct LoweringContext {
     /// The requirements the `requires` clauses around the expression being lowered name,
     /// innermost last, which `a::f` reads (`docs/chl-spec.md`, "Summoning an instance").
     pub(super) named_requirements: Vec<NamedRequirement>,
+
+    /// The value binders of enclosing requirement groups, including indices introduced by a range.
+    pub(super) requirement_binders: Vec<Name>,
 
     /// The trait function whose signature is being lowered, `App::app`. Its clauses, and those
     /// of every function type in it, are exact, so a `_` in one is refused
@@ -1013,6 +1024,24 @@ impl LoweringContext {
         self.sources.insert(name, source);
     }
 
+    /// Value parameters are in scope in the result and requirements of
+    /// both a definition and a written function type.
+    pub(super) fn with_type_binders<'a, T>(
+        &mut self,
+        binders: impl IntoIterator<Item = (&'a str, &'a Type)>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let depth = self.type_binders.len();
+        self.type_binders.extend(
+            binders
+                .into_iter()
+                .map(|(name, ty)| (name.into(), ty.clone())),
+        );
+        let result = f(self);
+        self.type_binders.truncate(depth);
+        result
+    }
+
     /// Lower with `f` a term a later pass copies into a type ([`Self::in_copied_term`]).
     pub(super) fn with_copied_term<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         self.in_copied_term += 1;
@@ -1254,14 +1283,14 @@ impl LoweringContext {
         std::mem::take(&mut self.sink_bindings)
     }
 
-    /// Tag the returned root of a lowered source expression as Source.
+    /// Tag the returned root of a lowered source expression as Source, under `label`.
     /// Called by `lower_expr` after its arm; the later leaf replaces any interim
     /// root tag when folded. Interior and statement-level images do not qualify.
     ///
     /// No effect without a lowering session. See `src/ccl/design/provenance.md`,
     /// "Lowering attribution".
-    pub(super) fn tag_source(&mut self, expr: Expr, span: Span) -> Expr {
-        crate::ccl::provenance::lowering_leaf(expr.node_id(), span, Nature::Source, "lower.image");
+    pub(super) fn tag_source(&mut self, expr: Expr, span: Span, label: RewriteLabel) -> Expr {
+        crate::ccl::provenance::lowering_leaf(expr.node_id(), span, Nature::Source, label);
         tag_held_occurrences(&expr, span, "lower.image");
         expr
     }
@@ -1454,9 +1483,14 @@ impl LoweringContext {
         name: &str,
         at: Span,
     ) -> Option<crate::ccl::capabilities::ClauseParam> {
-        let AliasAt::InScope(AliasType::Type(Type::Param(param))) = self.type_alias(name, at)
-        else {
-            return None;
+        let param = match self.type_alias(name, at) {
+            AliasAt::InScope(AliasType::Type(Type::Param(param))) => param,
+            _ => self
+                .family_params
+                .iter()
+                .rev()
+                .find(|family| family.param.spelling == name)
+                .map(|family| &family.param)?,
         };
         let of_causes = *self.clause_params.get(&param.id)?;
         Some(crate::ccl::capabilities::ClauseParam::whole(
@@ -1613,6 +1647,16 @@ pub(crate) const EXPRESSION_STATEMENT: RewriteLabel = "lower.expression_statemen
 /// keeps its label, so inference finds each run's sinks by it ([`marked_nodes`]).
 pub(crate) const SINK_BINDING: RewriteLabel = "lower.sink_binding";
 
+/// The rewrite label of the root a call the program writes lowers to, an application of a
+/// compute function. Every copy of the call keeps its label, so inference finds it
+/// ([`marked_nodes`]).
+pub(crate) const CALL: RewriteLabel = "lower.call";
+
+/// The rewrite label of the root a proven lookup `c[k]!` lowers to, an application of a
+/// collection. Every copy of the lookup keeps its label, so inference finds it
+/// ([`marked_nodes`]).
+pub(crate) const LOOKUP: RewriteLabel = "lower.lookup";
+
 /// What lowering marks a node as, for inference, which reads the node by the mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mark {
@@ -1620,6 +1664,10 @@ pub(crate) enum Mark {
     ExpressionStatement,
     /// A sink binding's `Defer` ([`SINK_BINDING`]).
     Sink,
+    /// A call's application ([`CALL`]).
+    Call,
+    /// A proven lookup's application ([`LOOKUP`]).
+    Lookup,
 }
 
 /// The mark of each marked node in the trees `projection` attributes.
@@ -1631,6 +1679,8 @@ pub(crate) fn marked_nodes(
         .filter_map(|(&id, attribution)| match attribution.rewritten.label {
             EXPRESSION_STATEMENT => Some((id, Mark::ExpressionStatement)),
             SINK_BINDING => Some((id, Mark::Sink)),
+            CALL => Some((id, Mark::Call)),
+            LOOKUP => Some((id, Mark::Lookup)),
             _ => None,
         })
         .collect()
@@ -1729,7 +1779,15 @@ pub fn lower_expr(
 ) -> Result<Expr, LoweringError> {
     // Nested CHL operands call lower_expr directly.
     let lowered = crate::util::ensure_sufficient_stack(|| lower_expr_inner(expr, ctx))?;
-    Ok(ctx.tag_source(lowered, expr.span))
+    // A call and a proven lookup decide the kind of the function they apply, which inference
+    // reads off the root's label (`src/ccl/design/type-inference.md`, "4.6 Data vs compute
+    // functions").
+    let label = match &expr.node {
+        ChlExpr::Call { .. } => CALL,
+        ChlExpr::Subscript { checked: false, .. } => LOOKUP,
+        _ => "lower.image",
+    };
+    Ok(ctx.tag_source(lowered, expr.span, label))
 }
 
 fn lower_expr_inner(

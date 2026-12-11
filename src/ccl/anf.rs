@@ -193,9 +193,8 @@ use crate::ccl::{
 /// value, a value-position `match`'s scrutinee, and a tupled builtin's
 /// argument).
 pub fn run(expr: Expr) -> Expr {
-    // One recording covers every `Let`/`Var` this pass mints: they are all
-    // the same kind of rewrite (hoisting a compound sub-expression into a
-    // fresh binding), so nothing inside needs its own narrower scope.
+    // A recording covers scaffolding between the more local recordings for
+    // individual hoisted definitions and reads.
     let root_id = expr.node_id();
     let out = {
         let _g = provenance::enter(root_id, "anf.hoist", Nature::Machinery);
@@ -1344,11 +1343,15 @@ fn atomize_stmt_effect(expr: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, E
 /// above accumulates them in.
 fn let_chain(binds: Vec<(TypedBinding, Expr)>, tail: Expr) -> Expr {
     binds.into_iter().rev().fold(tail, |body, (binding, def)| {
-        // A binding is minted where its binder was: this pass's own temps where it hoisted them,
-        // and the one lowering gives a group-by's collection at the group-by
-        // (`crate::ccl::lower::exprs`'s `bind_grouped`), so an error at that binding points at
-        // the call the program wrote.
-        let _g = provenance::enter(binding.occurrence.id(), "anf.hoist", Nature::Machinery);
+        // A temporary's occurrence was minted by this pass, which can start in a different
+        // file from the expression being hoisted. Attribute the binding to that expression.
+        // A binder supplied by lowering, such as a group-by's collection, has its own source.
+        let origin = if binding.name.is_anf_temp() {
+            def.node_id()
+        } else {
+            binding.occurrence.id()
+        };
+        let _g = provenance::enter(origin, "anf.hoist", Nature::Machinery);
         Expr::let_in(binding, def, body)
     })
 }

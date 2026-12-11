@@ -965,7 +965,7 @@ fn keys_only_in_the_data(expr: &Expr) -> bool {
             .iter()
             .any(|r| r.membership_collection().is_some())
             || match ty.lets_distributed().peel_refinements() {
-                Type::WitnessProjection(_) => true,
+                Type::CollectionProjection(_) => true,
                 Type::Tuple(cs) => cs.iter().any(in_the_data),
                 _ => false,
             }

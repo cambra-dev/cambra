@@ -106,6 +106,11 @@ pub def Option::unwrap_or(R, T <: R, self: Option(T), fallback: R):
         case Option::none:
             fallback
 
+# The type of a merge of two or more alternatives, listed in one tuple.
+@Builtin
+pub trait Join(Operands):
+    Output
+
 # --- Arithmetic ---------------------------------------------------------------------------------
 
 # Types `+` adds: `a + b` is `add(a, b)`, of type `Output`. On strings, `+` concatenates.

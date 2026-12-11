@@ -24,6 +24,57 @@ fn an_unresolved_public_member_is_not_exported() {
     assert!(check_program(&mut GlobalContext::default(), &program).is_err());
 }
 
+const WRITER: &str = indoc! {"
+    out: Feed(_)
+    pub def report_all(xs):
+        for x in xs:
+            out << x
+"};
+
+#[test]
+fn a_public_function_cannot_quantify_a_shared_feed_element_per_call() {
+    let source = format!("{WRITER}\npub healthy = 7\n");
+    let result = check_program(&mut GlobalContext::default(), &program(&source, &[])).unwrap_err();
+    assert_eq!(result.errors.len(), 1, "{result:?}");
+    assert!(
+        result.errors[0]
+            .message()
+            .contains("does not determine the full type of `report_all`"),
+        "{result:?}"
+    );
+    let interface = result.interface.expect("healthy member has a contract");
+    assert!(interface.contains("pub healthy:"), "{interface}");
+    assert!(!interface.contains("pub report_all:"), "{interface}");
+}
+
+#[test]
+fn a_later_write_can_determine_a_public_functions_shared_feed_element() {
+    let source = format!("param seed: Int\n{WRITER}\npub send = report_all\nout << seed\n");
+    let interface = check_program(&mut GlobalContext::default(), &program(&source, &[])).unwrap();
+    let contract = |name: &str| {
+        interface
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("pub {name}: ")))
+            .unwrap_or_else(|| panic!("missing {name} in {interface}"))
+    };
+    let writer = contract("report_all");
+    assert_eq!(contract("send"), writer);
+    assert!(
+        writer.ends_with("requires r: Iterable(T1), r::Elements <: _ |=> Int causes Append(out)"),
+        "{interface}"
+    );
+}
+
+#[test]
+fn a_concrete_run_can_determine_a_shared_feed_element() {
+    let root = indoc! {"
+        run writer as w
+        w::report_all([1, 2])
+        7
+    "};
+    check_program_scalar(&program(root, &[("writer", WRITER)]), Value::int(7));
+}
+
 #[test]
 fn a_concrete_run_can_settle_an_abstract_modules_public_member() {
     let module = indoc! {"
@@ -502,7 +553,7 @@ fn a_checked_module_prints_its_interface() {
             param T <: Int
             pub Count = {Int where _ > 0}
             pub base: {Int where _ > 0}
-            pub double: forall (A, B) A => B ∨ Int requires r: Multipliable(A, Int), r::Output <: B
+            pub double: forall (T3) T3 => r::Output requires r: Multipliable(T3, Int)
             pub first: forall (U) (U, U) => U
             pub keep: T => T
             pub total: Int
@@ -547,7 +598,7 @@ fn a_checked_module_prints_its_nominal_types() {
     let program = program(
         indoc! {"
             param Receipt
-            pub type Box(T):
+            pub type Parcel(T):
                 boxed(T)
                 empty
             pub type Price = Int
@@ -560,12 +611,12 @@ fn a_checked_module_prints_its_nominal_types() {
             pub abstract type Token:
                 issued(Int)
             pub abstract type Cents = Int
-            impl Box(T):
+            impl Parcel(T):
                 pub def or_else(self, d: T) => T:
                     match self:
-                        case Box::boxed(v):
+                        case Parcel::boxed(v):
                             v
-                        case Box::empty:
+                        case Parcel::empty:
                             d
         "},
         &[],
@@ -577,7 +628,7 @@ fn a_checked_module_prints_its_nominal_types() {
         indoc! {"
             module main
             param Receipt
-            pub type Box(T):  # covariant in T
+            pub type Parcel(T):  # covariant in T
                 boxed(T)
                 empty
             pub type Price = Int
@@ -586,7 +637,7 @@ fn a_checked_module_prints_its_nominal_types() {
                 placed(r: Receipt, total: Price)
             pub abstract type Token
             pub abstract type Cents
-            pub Box::or_else: forall (T) (Box(T), T) => T
+            pub Parcel::or_else: forall (T) (Parcel(T), T) => T
         "}
     );
 }
@@ -684,7 +735,34 @@ fn a_contract_writes_a_parameter_with_no_kind_by_name() {
             module main
             param T
             pub wrap: T => T
-            pub pick: forall (A) (T, A) => A
+            pub pick: forall (T1) (T, T1) => T1
+        "}
+    );
+}
+
+/// A proven lookup requires the element at its particular key. A call requires a compute
+/// function and passes its actual argument to both capability families
+/// (`src/ccl/design/type-inference.md`, "4.6 Data vs compute functions").
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_contract_writes_a_parameters_kind_as_its_use_decides() {
+    let program = program(
+        indoc! {"
+            pub def first(g) => Int:
+                g[0]!
+            pub def apply(f) => Int:
+                f(0)
+        "},
+        &[],
+    );
+    let interface = check_program(&mut GlobalContext::default(), &program)
+        .unwrap_or_else(|errors| panic!("{errors:?}"));
+    assert_eq!(
+        interface,
+        indoc! {"
+            module main
+            pub first: forall (T1) (g: T1) => Int requires Element(g, 0) <: Int
+            pub apply: forall (R: {Int where _ == 0} => Context, E: {Int where _ == 0} => Effect) ((x: {Int where _ == 0}) => Int requires R(x) causes E(x)) => Int requires R(0) causes E(0)
         "}
     );
 }
@@ -747,25 +825,34 @@ fn a_member_after_a_statement_has_its_contract(#[case] file: &str) {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 fn a_def_with_a_mut_parameter_is_written_uncurried() {
-    let program = program(
-        indoc! {"
-            pub def draw(p: Mut(Int), amt: Int):
-                p := p - amt
-            pub def reset(p: Mut(Int)):
-                p := 0
-        "},
-        &[],
-    );
+    let definition = indoc! {"
+        pub def draw(p: Mut(Int), amt: Int):
+            p := p - amt
+        pub def reset(p: Mut(Int)):
+            p := 0
+    "};
+    let program = program(definition, &[]);
     let interface = check_program(&mut GlobalContext::default(), &program)
         .unwrap_or_else(|errors| panic!("{errors:?}"));
     assert_eq!(
         interface,
         indoc! {"
             module main
-            pub draw: forall (A) (Mut(Int), Int) => {}
-            pub reset: forall (A) Mut(Int) => {}
+            pub draw: (Mut(Int), Int) => {}
+            pub reset: Mut(Int) => {}
         "}
     );
+    // The hidden history domain does not bind a public type parameter.
+    // Each call borrows its own argument's history.
+    let calls = indoc! {"
+        a := 10
+        b := 20
+        draw(&a, 3)
+        draw(&b, 5)
+        reset(&b)
+        a + b
+    "};
+    super::helpers::check_scalar(&format!("{definition}{calls}"), Value::int(7));
 }
 
 /// A file whose check fails reports its errors alongside its established interface.

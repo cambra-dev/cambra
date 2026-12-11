@@ -57,6 +57,7 @@ mod test_layout;
 mod test_sink;
 mod type_check;
 mod type_predicates;
+mod typed_tree_check_cost;
 
 /// The `cambra` command line, run as the package's own executable.
 ///
