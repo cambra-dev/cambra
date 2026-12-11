@@ -2562,9 +2562,6 @@ impl crate::ccl::infer::solver::smt::ScopeEnv for ResolvingScope<'_> {
     fn facts(&self) -> Vec<Expr> {
         self.0.facts()
     }
-    fn is_skip_smt(&self) -> bool {
-        false
-    }
 }
 
 /// Resolve expression and binder types while specializing generalized uses.
@@ -4682,17 +4679,9 @@ pub(super) fn specialize_use(
             pending.sort_by(|a, b| a.0.cmp(&b.0));
             for (param, standing) in pending {
                 done.insert(param.id);
-                // Under `NoScope`, as the outward pin is, so the solver decides a refined
-                // bound the use's types meet.
                 if let Some(bound) = &param.bound {
                     let bound = freshen_above(solver, cutoff, bound, target, &mut fresh);
-                    constrain_subtype_in(
-                        solver,
-                        &standing,
-                        &bound,
-                        &mut cache,
-                        &crate::ccl::infer::solver::smt::NoScope,
-                    )?;
+                    constrain_subtype(solver, &standing, &bound, &mut cache)?;
                 }
             }
         }
@@ -4716,13 +4705,7 @@ pub(super) fn specialize_use(
             if let Some(bound) = &param.bound {
                 let bound = freshen_above(solver, cutoff, bound, target, &mut fresh);
                 let bound = crate::ccl::subst::family_at_names(solver, &bound, &names);
-                constrain_subtype_in(
-                    solver,
-                    &var,
-                    &bound,
-                    &mut cache,
-                    &crate::ccl::infer::solver::smt::NoScope,
-                )?;
+                constrain_subtype(solver, &var, &bound, &mut cache)?;
             }
         }
         Ok(())

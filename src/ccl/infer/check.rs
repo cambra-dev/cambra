@@ -198,9 +198,6 @@ impl ScopeEnv for CheckScope<'_> {
     fn facts(&self) -> Vec<Expr> {
         self.facts.iter().map(Expr::clone_preserving_ids).collect()
     }
-    fn is_skip_smt(&self) -> bool {
-        false
-    }
 }
 
 impl CheckCtx {

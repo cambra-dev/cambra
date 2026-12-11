@@ -18,14 +18,16 @@ use cambra::ccl::infer::solver::coalesce::coalesce_position;
 use cambra::ccl::infer::solver::compact::{
     AtomKey, CompactType, CompactTypeKind, KindPin, TupleWidth, compact_type,
 };
-use cambra::ccl::infer::solver::constrain::{SkipSmtScope, admits_resolved};
+use cambra::ccl::infer::solver::constrain::{AskedBinder, EntailmentAsked, admits_resolved};
+use cambra::ccl::infer::solver::smt::NoScope;
 use cambra::ccl::infer::solver::{
     Closed, CoalesceError, ConstrainCache, Solver, constrain_subtype,
 };
 use cambra::ccl::subst::weaken_pi_binders_to_compare;
 use cambra::ccl::{
-    BaseType, BinOpKind, CompareKind, FieldKey, FunKind, Lit, LogicKind, Name, Openness, ProjKey,
-    Refinement, Type, TypeKind, TypedExpr, TypedExprNode, UnaryOpKind, ccl_utils,
+    ArithmeticKind, BaseType, BinOpKind, CompareKind, FieldKey, FunKind, Lit, LogicKind, Name,
+    Openness, ProjKey, Refinement, Type, TypeKind, TypedExpr, TypedExprNode, UnaryOpKind,
+    ccl_utils,
 };
 use type_gen::{Fragment, Rng, edit, env_or, gen_leaf, gen_pred, gen_ty, maybe_kind_var};
 
@@ -37,6 +39,56 @@ fn dep_pred(name: &str) -> Rc<TypedExpr> {
         BinOpKind::Compare(CompareKind::Equals),
         TypedExpr::var(Name::raw(name)),
     ))
+}
+
+/// A predicate the SMT solver decides: comparisons of the element, or of the element plus a small
+/// literal, with a small literal, under `not`, `and` and `or`. The solver proves almost no
+/// entailment between `gen_pred`'s predicates, so these supply the proofs `formal/Main.lean` checks
+/// against the theory of evaluation.
+fn int_pred(rng: &mut Rng, depth: u32) -> TypedExpr {
+    let lit = |rng: &mut Rng| TypedExpr::lit(Lit::int(rng.below(6) as i64 - 1));
+    if depth == 0 || rng.chance(1, 2) {
+        let compare = [
+            CompareKind::Equals,
+            CompareKind::NotEquals,
+            CompareKind::Less,
+            CompareKind::LessOrEq,
+            CompareKind::Greater,
+            CompareKind::GreaterOrEq,
+        ][rng.below(6) as usize];
+        let elem = TypedExpr::var(Name::elem());
+        let left = if rng.chance(1, 4) {
+            TypedExpr::binop(elem, BinOpKind::Arithmetic(ArithmeticKind::Add), lit(rng))
+        } else {
+            elem
+        };
+        return TypedExpr::binop(left, BinOpKind::Compare(compare), lit(rng));
+    }
+    match rng.below(3) {
+        0 => TypedExpr::unary(UnaryOpKind::Not, int_pred(rng, depth - 1)),
+        n => TypedExpr::binop(
+            int_pred(rng, depth - 1),
+            BinOpKind::BoolLogic(if n == 1 {
+                LogicKind::And
+            } else {
+                LogicKind::Or
+            }),
+            int_pred(rng, depth - 1),
+        ),
+    }
+}
+
+/// An integer base pair for [`int_pred`]. `Int` or a range above a narrower range puts the
+/// narrower range's bound on the pair as a demand.
+fn int_base_pair(rng: &mut Rng) -> (Type, Type) {
+    let range = |rng: &mut Rng| Type::UIntRange(1 + rng.below(4));
+    let int = Type::Base(BaseType::Int);
+    match rng.below(4) {
+        0 => (int.clone(), int),
+        1 => (int, range(rng)),
+        2 => (range(rng), int),
+        _ => (range(rng), range(rng)),
+    }
 }
 
 /// Generate a **correlated** pair: both sides are built together, usually
@@ -169,6 +221,25 @@ fn gen_pair(rng: &mut Rng, depth: u32) -> (Type, Type) {
                 Type::Variant(ls, Openness::Closed),
                 Type::Variant(rs, Openness::Closed),
             )
+        }
+        _ if rng.chance(1, 2) => {
+            let (mut l, mut r) = int_base_pair(rng);
+            let pl = Rc::new(int_pred(rng, 2));
+            let pr = if rng.chance(1, 3) {
+                Rc::clone(&pl)
+            } else {
+                Rc::new(int_pred(rng, 2))
+            };
+            if rng.chance(3, 4) {
+                l = Type::refined_one(l, Refinement::born(pl));
+            }
+            if rng.chance(3, 4) {
+                r = Type::refined_one(r, Refinement::born(pr));
+            }
+            if rng.chance(1, 4) {
+                l = Type::refined_one(l, Refinement::born(Rc::new(int_pred(rng, 1))));
+            }
+            (l, r)
         }
         _ => {
             let (bl, br) = gen_pair(rng, depth - 1);
@@ -464,6 +535,73 @@ fn gen_dep_pair(rng: &mut Rng) -> (Type, Type) {
     (wrap(lhs), wrap(rhs))
 }
 
+/// Where a recorded question's predicate or type is read: under its context, innermost first, and
+/// `depth` binders of the type being serialized ([`asked_json`]).
+///
+/// The Rust numbers a binder reference by the function binders between it and its binder. A plain
+/// tuple's positions read the binders around the tuple as the tuple does, and so do a dependent
+/// tuple's components once opened at names (`components_at_names`). The model also counts each
+/// earlier position of a tuple an alias crosses (`formal/design.md`, "Binder contexts"), and a
+/// root crosses none. A dependent tuple's component read by name is read at its alias's index.
+#[derive(Clone, Copy)]
+struct Reading<'c> {
+    context: &'c [AskedBinder],
+    depth: u32,
+}
+
+impl<'c> Reading<'c> {
+    /// Outside every context: each reference keeps its index.
+    const TOP: Reading<'static> = Reading {
+        context: &[],
+        depth: 0,
+    };
+
+    fn in_context(context: &'c [AskedBinder]) -> Self {
+        Reading { context, depth: 0 }
+    }
+
+    /// Read `by` binders further in.
+    fn under(self, by: u32) -> Self {
+        Reading {
+            depth: self.depth + by,
+            ..self
+        }
+    }
+
+    /// The model's index for the Rust's `PiBound(r)`.
+    fn index(self, r: u32) -> u32 {
+        let Some(mut left) = r.checked_sub(self.depth) else {
+            return r;
+        };
+        let mut index = self.depth;
+        for entry in self.context {
+            match entry {
+                AskedBinder::Dom(..) if left == 0 => return index,
+                AskedBinder::Dom(..) => {
+                    left -= 1;
+                    index += 1;
+                }
+                AskedBinder::Alias(..) => index += 1,
+                AskedBinder::Root(_) => {}
+            }
+        }
+        index + left
+    }
+
+    /// The model's index for a name a context entry binds.
+    fn named(self, name: &Name) -> Option<u32> {
+        let mut index = self.depth;
+        for entry in self.context {
+            match entry {
+                AskedBinder::Alias(_, Some(n)) if n == name => return Some(index),
+                AskedBinder::Dom(..) | AskedBinder::Alias(..) => index += 1,
+                AskedBinder::Root(_) => {}
+            }
+        }
+        None
+    }
+}
+
 /// Serialize a predicate into the model's `Predicate` wire schema. `None` means
 /// "outside the modeled vocabulary" — the case is refused rather than
 /// serialized wrongly (the generator never produces such a predicate, so a
@@ -499,18 +637,27 @@ fn name_identity(n: &Name) -> String {
 /// A free reference is spelled by `name_identity`, which carries what `Name`'s
 /// own equality carries.
 fn pred_json(e: &TypedExpr, scope: &mut Vec<Name>) -> Option<String> {
+    pred_json_in(e, scope, Reading::TOP)
+}
+
+/// [`pred_json`] read at `at`: each binder reference outside the predicate is numbered as the
+/// model numbers it there ([`Reading`]).
+fn pred_json_in(e: &TypedExpr, scope: &mut Vec<Name>, at: Reading) -> Option<String> {
     match &e.node {
         TypedExprNode::Var(n) if *n == Name::elem() => Some(r#"{"k":"elem"}"#.to_string()),
         // The index alone: the reference's spelling hint is display metadata the
         // oracle must not see, since identity ignores it (`PiRef`). The model's binders take
         // one parameter, so a read of a parameter list's parameter is outside it.
         TypedExprNode::Var(Name::PiBound(r)) if r.component.is_none() => {
-            Some(format!(r#"{{"k":"piBound","i":{}}}"#, r.index))
+            Some(format!(r#"{{"k":"piBound","i":{}}}"#, at.index(r.index)))
         }
         TypedExprNode::Var(Name::PiBound(_)) => None,
         TypedExprNode::Var(n) => Some(match scope.iter().rposition(|b| b == n) {
             Some(i) => format!(r#"{{"k":"boundVar","i":{}}}"#, scope.len() - 1 - i),
-            None => format!(r#"{{"k":"var","x":"{}"}}"#, name_identity(n)),
+            None => match at.named(n) {
+                Some(i) => format!(r#"{{"k":"piBound","i":{i}}}"#),
+                None => format!(r#"{{"k":"var","x":"{}"}}"#, name_identity(n)),
+            },
         }),
         // A cast's target contributes only its domain's refinement *predicates*
         // (`cast_target_refinement`), which is all `eq_term_modulo_ty_slots`
@@ -526,14 +673,14 @@ fn pred_json(e: &TypedExpr, scope: &mut Vec<Name>) -> Option<String> {
             let mut refs: Vec<String> = match ccl_utils::cast_target_refinement(target) {
                 Some(set) => set
                     .iter()
-                    .map(|r| pred_json(&r.predicate, scope))
+                    .map(|r| pred_json_in(&r.predicate, scope, at))
                     .collect::<Option<Vec<_>>>()?,
                 None => Vec::new(),
             };
             refs.sort();
             Some(format!(
                 r#"{{"k":"cast","v":{},"refs":[{}]}}"#,
-                pred_json(value, scope)?,
+                pred_json_in(value, scope, at)?,
                 refs.join(",")
             ))
         }
@@ -543,7 +690,7 @@ fn pred_json(e: &TypedExpr, scope: &mut Vec<Name>) -> Option<String> {
                 return None;
             };
             scope.push(param.name.clone());
-            let body = pred_json(body, scope);
+            let body = pred_json_in(body, scope, at);
             scope.pop();
             Some(format!(r#"{{"k":"lam","body":{}}}"#, body?))
         }
@@ -551,14 +698,14 @@ fn pred_json(e: &TypedExpr, scope: &mut Vec<Name>) -> Option<String> {
         TypedExprNode::Lit(Lit::Bool(b)) => Some(format!(r#"{{"k":"litBool","b":{b}}}"#)),
         TypedExprNode::Lit(Lit::String(s)) => Some(format!(r#"{{"k":"litStr","s":"{s}"}}"#)),
         TypedExprNode::Lit(Lit::Unit) => Some(r#"{"k":"litUnit"}"#.to_string()),
-        // `and` and `or` are the two connectives the model reads (`Predicate.holds`), spelled as
-        // it spells them; they are the two the join's structural entailment reads
-        // (`clauses_of`). `<`, `>=` and `>` are spelled `lt`, `ge` and `gt`, the names the model
-        // reads as comparisons of the element with an integer (`Predicate.boundAt`) and builds a
-        // widened range's bound from (`rangeBound`, mirroring `range_bound`). `==` is spelled
-        // `eq`, which the model reads `__elem == 𝑙` from (`Predicate.elemEquals`, mirroring
-        // `elem_equals`). Every other operation is an atom on both sides, compared by its
-        // spelling.
+        // `and` and `or` are the two connectives the model reads (`Predicate.holds`); they are
+        // the two the join's structural entailment reads (`clauses_of`). Every other operation
+        // is an atom on both sides, compared by its spelling. The operations the model evaluates
+        // (`Predicate.evalIn`) are spelled as it spells them, and every other one by its `Debug`
+        // form, which keeps each `^` sibling an atom of its own. Of these, `lt`, `ge` and `gt` are
+        // the comparisons the model reads at an integer (`Predicate.boundAt`) and builds a widened
+        // range's bound from (`rangeBound`, mirroring `range_bound`), and `eq` is the one the
+        // model reads `__elem == 𝑙` from (`Predicate.elemEquals`, mirroring `elem_equals`).
         TypedExprNode::BinOp {
             left, op, right, ..
         } => {
@@ -566,27 +713,34 @@ fn pred_json(e: &TypedExpr, scope: &mut Vec<Name>) -> Option<String> {
                 BinOpKind::BoolLogic(LogicKind::And) => "and".to_string(),
                 BinOpKind::BoolLogic(LogicKind::Or) => "or".to_string(),
                 BinOpKind::Compare(CompareKind::Equals) => "eq".to_string(),
+                BinOpKind::Compare(CompareKind::NotEquals) => "ne".to_string(),
                 BinOpKind::Compare(CompareKind::Less) => "lt".to_string(),
+                BinOpKind::Compare(CompareKind::LessOrEq) => "le".to_string(),
                 BinOpKind::Compare(CompareKind::Greater) => "gt".to_string(),
                 BinOpKind::Compare(CompareKind::GreaterOrEq) => "ge".to_string(),
+                BinOpKind::Arithmetic(ArithmeticKind::Add) => "add".to_string(),
+                BinOpKind::Arithmetic(ArithmeticKind::Sub) => "sub".to_string(),
+                BinOpKind::Arithmetic(ArithmeticKind::Mul) => "mul".to_string(),
                 op => format!("{op:?}"),
             };
             Some(format!(
                 r#"{{"k":"binop","op":"{op}","a":{},"b":{}}}"#,
-                pred_json(left, scope)?,
-                pred_json(right, scope)?
+                pred_json_in(left, scope, at)?,
+                pred_json_in(right, scope, at)?
             ))
         }
-        // `not` is spelled as the model spells the negation it reads (`Predicate.holds`); every
-        // other operation is an atom compared by its spelling.
+        // `not` and `neg` are spelled as the model spells the operations it reads
+        // (`Predicate.holds`, `Predicate.evalRead`); every other operation is an atom compared by
+        // its spelling.
         TypedExprNode::UnaryOp(op, inner, _) => {
             let op = match op {
                 UnaryOpKind::Not => "not".to_string(),
+                UnaryOpKind::Neg => "neg".to_string(),
                 op => format!("{op:?}"),
             };
             Some(format!(
                 r#"{{"k":"unop","op":"{op}","a":{}}}"#,
-                pred_json(inner, scope)?
+                pred_json_in(inner, scope, at)?
             ))
         }
         // Field and index access is an `Apply` of a `Proj` morphism, and the
@@ -596,13 +750,13 @@ fn pred_json(e: &TypedExpr, scope: &mut Vec<Name>) -> Option<String> {
         TypedExprNode::Apply { function, argument } => match &function.node {
             TypedExprNode::Proj(key) => Some(format!(
                 r#"{{"k":"proj","a":{},"key":{}}}"#,
-                pred_json(argument, scope)?,
+                pred_json_in(argument, scope, at)?,
                 key_json(&proj_field_key(key))
             )),
             _ => Some(format!(
                 r#"{{"k":"app","f":{},"a":{}}}"#,
-                pred_json(function, scope)?,
-                pred_json(argument, scope)?
+                pred_json_in(function, scope, at)?,
+                pred_json_in(argument, scope, at)?
             )),
         },
         _ => None,
@@ -686,6 +840,11 @@ fn close_all(solver: &mut Solver, ty: &Type) -> Type {
 /// Serialize a `Type` into the model's `Ty` wire schema; `None` for anything
 /// outside the concrete fragment.
 fn ty_json(t: &Type) -> Option<String> {
+    ty_json_in(t, Reading::TOP)
+}
+
+/// [`ty_json`] read at `at` ([`Reading`]).
+fn ty_json_in(t: &Type, at: Reading) -> Option<String> {
     Some(match t {
         Type::Base(b) => format!(r#"{{"k":"base","base":"{}"}}"#, base_json(b)),
         Type::UIntRange(n) => format!(r#"{{"k":"uintRange","n":{n}}}"#),
@@ -714,8 +873,8 @@ fn ty_json(t: &Type) -> Option<String> {
             };
             format!(
                 r#"{{"k":"fn","binder":{binder},"kind":"{kind}","dom":{},"cod":{}}}"#,
-                ty_json(domain)?,
-                ty_json(codomain)?
+                ty_json_in(domain, at)?,
+                ty_json_in(codomain, at.under(1))?
             )
         }
         Type::Tuple(_) | Type::OpenTuple(_) | Type::DepTuple(_)
@@ -727,22 +886,32 @@ fn ty_json(t: &Type) -> Option<String> {
         // `𝑘` sits under the `𝑘` positions before it (`Loc.telescope`). A plain tuple's positions
         // read the binders around the tuple where the tuple is, so each is raised past the
         // positions before it.
-        Type::Tuple(ts) => format!(r#"{{"k":"tuple","ts":[{}]}}"#, raised_positions_json(ts)?),
+        Type::Tuple(ts) => format!(
+            r#"{{"k":"tuple","ts":[{}]}}"#,
+            raised_positions_json(ts, at)?
+        ),
         Type::OpenTuple(ts) => {
             format!(
                 r#"{{"k":"openTuple","ts":[{}]}}"#,
-                raised_positions_json(ts)?
+                raised_positions_json(ts, at)?
             )
         }
         // A dependent tuple's components already sit under the components before them.
         Type::DepTuple(cs) => {
-            let ts: Option<Vec<_>> = cs.iter().map(|(_, t)| ty_json(t)).collect();
+            let ts: Option<Vec<_>> = cs
+                .iter()
+                .enumerate()
+                .map(|(k, (_, t))| {
+                    let k = u32::try_from(k).expect("a tuple's width fits u32");
+                    ty_json_in(t, at.under(k))
+                })
+                .collect();
             format!(r#"{{"k":"tuple","ts":[{}]}}"#, ts?.join(","))
         }
         Type::Record(fields) => {
             let fs: Option<Vec<_>> = fields
                 .iter()
-                .map(|(n, t)| Some(format!(r#"["{n}",{}]"#, ty_json(t)?)))
+                .map(|(n, t)| Some(format!(r#"["{n}",{}]"#, ty_json_in(t, at)?)))
                 .collect();
             format!(r#"{{"k":"record","fields":[{}]}}"#, fs?.join(","))
         }
@@ -752,7 +921,7 @@ fn ty_json(t: &Type) -> Option<String> {
         Type::Variant(tags, Openness::Closed) => {
             let ts: Option<Vec<_>> = tags
                 .iter()
-                .map(|(k, t)| Some(format!(r#"[{},{}]"#, key_json(k), ty_json(t)?)))
+                .map(|(k, t)| Some(format!(r#"[{},{}]"#, key_json(k), ty_json_in(t, at)?)))
                 .collect();
             format!(r#"{{"k":"variant","tags":[{}]}}"#, ts?.join(","))
         }
@@ -761,11 +930,11 @@ fn ty_json(t: &Type) -> Option<String> {
         Type::Refinement(base, refinements) => {
             let preds: Option<Vec<String>> = refinements
                 .iter()
-                .map(|r| pred_json(&r.predicate, &mut Vec::new()))
+                .map(|r| pred_json_in(&r.predicate, &mut Vec::new(), at))
                 .collect();
             format!(
                 r#"{{"k":"refined","base":{},"refinements":[{}]}}"#,
-                ty_json(base)?,
+                ty_json_in(base, at)?,
                 preds?.join(",")
             )
         }
@@ -773,14 +942,18 @@ fn ty_json(t: &Type) -> Option<String> {
     })
 }
 
-/// A plain tuple's positions in the model's numbering, each raised past the positions before it.
-fn raised_positions_json(ts: &[Type]) -> Option<String> {
+/// A plain tuple's positions in the model's numbering, each raised past the positions before it
+/// and read under them.
+fn raised_positions_json(ts: &[Type], at: Reading) -> Option<String> {
     let ts: Option<Vec<_>> = ts
         .iter()
         .enumerate()
         .map(|(k, t)| {
             let by = u32::try_from(k).expect("a tuple's width fits u32");
-            ty_json(&weaken_pi_binders_to_compare(&mut Closed::default(), t, by))
+            ty_json_in(
+                &weaken_pi_binders_to_compare(&mut Closed::default(), t, by),
+                at.under(by),
+            )
         })
         .collect();
     Some(ts?.join(","))
@@ -900,6 +1073,72 @@ fn dump_case(path: &std::path::Path, case: &str) {
 fn write_dump_case(writer: &mut impl Write, path: &std::path::Path, case: &str) {
     writeln!(writer, "{case}")
         .unwrap_or_else(|err| panic!("cannot write CAMBRA_DIFF_DUMP {}: {err}", path.display()));
+}
+
+/// Serialize the entailment questions a driver's Rust run asked the SMT solver
+/// ([`EntailmentAsked`]), with the answers, for the model's `ask` (`formal/Main.lean`). The model
+/// asks its theory where the Rust asks the solver, so the table is the theory the two runs
+/// share: each question the model asks is looked up here, by its context, its base with
+/// refinements erased and its two sets read as sets. The context and the question are written in
+/// the model's numbering ([`Reading`]).
+///
+/// A question the solver left undecided, with no encoding or an `unknown`, is refused, which is
+/// how the edge reads it. A script the solver rejects panics in the query (`Entailment::of` in
+/// `smt.rs`), so no question reads as refused because an earlier exchange failed.
+fn asked_json(asked: &[EntailmentAsked]) -> String {
+    let set = |refinements: &[Refinement], at: Reading| {
+        refinements
+            .iter()
+            .map(|r| {
+                pred_json_in(&r.predicate, &mut Vec::new(), at).unwrap_or_else(|| {
+                    panic!("an asked refinement outside the predicate wire schema: {r:?}")
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let ty = |t: &Type, at: Reading| {
+        ty_json_in(t, at)
+            .unwrap_or_else(|| panic!("an asked type outside the concrete wire schema: {t:?}"))
+    };
+    let entries: Vec<String> = asked
+        .iter()
+        .map(|a| {
+            let proven = a.answer.proven();
+            // The model lists a context innermost first, and reads each entry's type in the
+            // entries outside it.
+            let context: Vec<AskedBinder> = a.context.iter().rev().cloned().collect();
+            let entries: Vec<String> = context
+                .iter()
+                .enumerate()
+                .map(|(i, entry)| {
+                    let outside = Reading::in_context(&context[i + 1..]);
+                    match entry {
+                        AskedBinder::Dom(d) => {
+                            format!(r#"{{"k":"dom","ty":{}}}"#, ty(d, outside))
+                        }
+                        AskedBinder::Root(x) => {
+                            format!(r#"{{"k":"root","ty":{}}}"#, ty(x, outside))
+                        }
+                        AskedBinder::Alias(path, _) => {
+                            let keys: Vec<String> = path.iter().map(key_json).collect();
+                            format!(r#"{{"k":"alias","path":[{}]}}"#, keys.join(","))
+                        }
+                    }
+                })
+                .collect();
+            let at = Reading::in_context(&context);
+            format!(
+                r#"{{"ctx":[{}],"base":{},"held":[{}],"demanded":[{}],"proven":{}}}"#,
+                entries.join(","),
+                ty(&a.base, at),
+                set(&a.held, at),
+                set(&a.demanded, at),
+                proven
+            )
+        })
+        .collect();
+    format!("[{}]", entries.join(","))
 }
 
 /// Serialize an atom into the merge model's `Atom` schema. `None` for
@@ -1332,6 +1571,7 @@ fn gen_type_kind(rng: &mut Rng) -> TypeKind {
 
 fn admits_cases(seed: u64, n: usize) -> (Vec<String>, usize) {
     let solver = &mut Solver::new();
+    solver.record_entailments();
     let mut rng = Rng::new(seed);
     let mut cases = Vec::with_capacity(n);
     let mut admitted = 0usize;
@@ -1356,13 +1596,11 @@ fn admits_cases(seed: u64, n: usize) -> (Vec<String>, usize) {
                 cases.len()
             );
         };
-        // Under `SkipSmtScope`, as `constrain_subtype` runs the subtyping differential: a
-        // refinement demand the structure leaves unsupplied is refused, which is what the
-        // model's refusing `ask` answers (`formal/Main.lean`).
-        let got = admits_resolved(solver, &ty, &kind, &[], &SkipSmtScope);
+        let got = admits_resolved(solver, &ty, &kind, &[], &NoScope);
         admitted += usize::from(got);
+        let asked = asked_json(&solver.take_entailments());
         cases.push(format!(
-            r#"{{"op":"admits","kind":{k},"ty":{t},"got":{got}}}"#
+            r#"{{"op":"admits","kind":{k},"ty":{t},"got":{got},"asked":{asked}}}"#
         ));
     }
     (cases, admitted)
@@ -1642,6 +1880,7 @@ fn differential_concrete_subtype_vs_lean_model() {
     let n: usize = env_or("CAMBRA_DIFF_N", 4000);
 
     let solver = &mut Solver::new();
+    solver.record_entailments();
     let mut rng = Rng::new(seed);
     let mut cases = Vec::with_capacity(n);
     while cases.len() < n {
@@ -1666,15 +1905,14 @@ fn differential_concrete_subtype_vs_lean_model() {
         let (Some(lj), Some(rj)) = (ty_json(&lhs), ty_json(&rhs)) else {
             panic!("generator produced a type outside the concrete wire schema: {lhs:?} / {rhs:?}");
         };
-        if let Some(path) = std::env::var_os("CAMBRA_DIFF_DUMP") {
-            dump_case(
-                std::path::Path::new(&path),
-                &format!(r#"{{"op":"sub","lhs":{lj},"rhs":{rj}}}"#),
-            );
-        }
         let mut cache = ConstrainCache::new();
         let rust = constrain_subtype(solver, &lhs, &rhs, &mut cache).is_ok();
-        cases.push((format!(r#"{{"op":"sub","lhs":{lj},"rhs":{rj}}}"#), rust));
+        let asked = asked_json(&solver.take_entailments());
+        let line = format!(r#"{{"op":"sub","lhs":{lj},"rhs":{rj},"asked":{asked}}}"#);
+        if let Some(path) = std::env::var_os("CAMBRA_DIFF_DUMP") {
+            dump_case(std::path::Path::new(&path), &line);
+        }
+        cases.push((line, rust));
     }
 
     let lines: Vec<String> = cases.iter().map(|(line, _)| line.clone()).collect();

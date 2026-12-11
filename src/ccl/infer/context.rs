@@ -88,9 +88,6 @@ impl ScopeEnv for ScopeStack<Name, Binding> {
     fn binder_type(&self, solver: &mut Solver, name: &Name) -> Option<Type> {
         value_type(solver, &self.lookup(name)?.scheme.body)
     }
-    fn is_skip_smt(&self) -> bool {
-        false
-    }
 }
 
 /// Whether `def` is a generalizable definition at `level`: a polymorphic form whose
@@ -884,9 +881,6 @@ impl ScopeEnv for SolverScope<'_> {
     }
     fn facts(&self) -> Vec<Expr> {
         self.facts.iter().map(Expr::clone_preserving_ids).collect()
-    }
-    fn is_skip_smt(&self) -> bool {
-        false
     }
 }
 

@@ -21,7 +21,7 @@ equivalence, rather than comparing complete inference runs.
 
 | Solver component | Model and differential coverage | Proof coverage |
 | --- | --- | --- |
-| `constrain_subtype` | `Subtyping` / `subtypeCheck`; generated pairs in the modeled concrete fragment. | Reflexivity and transitivity for well-formed types, in every theory; checker soundness and completeness for an `ask` that decides the theory. |
+| `constrain_subtype` | `Subtyping` / `subtypeCheck`; generated pairs in the modeled concrete fragment. The solver's answers are checked against the facts every theory's answers share, and its proofs against the theory of evaluation. | Reflexivity and transitivity for well-formed types, in every theory; checker soundness for an `ask` that answers in the theory, and completeness for one that decides it. |
 | The Σ subtyping premise | `SigmaBelow` relates a candidate list, element types and a kind. No differential of the full Σ rule. | `sigma_below_iff_elementwise` and `swapped_premise_is_unsound` specify the kind-premise direction. Binder correspondence and sums nested in types are not modeled. |
 | `CompactType::merge` | `CompactTy.merge`, including the tuple width; each generated fold step is compared. | Commutativity, idempotence, associativity and congruence; leastness and uniqueness for the induced absorption order. |
 | `admits_resolved` | `admitsCheck`; generated concrete types and kinds. | `admitsCheck_iff_admits`: the check decides `Admits`. |
@@ -93,10 +93,11 @@ refinements is in `y` and satisfies `y`'s (`Theory.Within`).
 
 The checker asks one question per [frame](#frames) (`withinCheck`): whether `x`'s lifted refinements
 entail, at every point in `x` (`Theory.Entails`), what the deficit leaves of `y`'s lifted
-refinements and range demands. `constrain_refined` asks the solver the same question at a product's
-root (`smt_sub`); at a leaf it asks `smt_sub_guarded`, or `smt_sub_at` where the rhs is a narrower
-range. The checker takes an `ask` that answers it, and decides `Subtyping T` for every `ask` that
-decides `T` (`subtypeCheck_iff_subtyping`).
+refinements and range demands. `constrain_refined` asks the solver the same question (`smt_sub`).
+The checker takes an `ask` that answers it, and decides `Subtyping T` for every `ask` that decides
+`T` (`subtypeCheck_iff_subtyping`). Its acceptance needs half of that: where `ask` answers `true`
+only where `T` entails (`Theory.Answers`), every pair it accepts is related
+(`subtyping_of_subtypeCheck`).
 
 Every point assigns its atoms coherently at every path (`Theory.atom_coherent`, `PathCoherent`). Of
 the atoms about the value at a path, at most one `==` with a literal holds, and a bound below `𝑚`
@@ -117,6 +118,16 @@ satisfies the result (`consistentIn`). Each range leaf contributes its own bound
 so a `0..0` leaf entails everything. A derivation in the free theory is one in every theory
 (`Subtyping.of_free`), so a result proved with `freeAsk` holds in every theory.
 
+Every theory's entailments share two more facts. Each entailment survives a narrower type, a
+stronger held set and a weaker demanded set (`Theory.Entails.mono`), and each theory entails what
+the free theory does (`Theory.entails_of_freeAsk`).
+
+The theory of evaluation (`Theory.evaluation`,
+[`EvaluationTheory.lean`](CclFormal/EvaluationTheory.lean)) reads every predicate as
+`Predicate.evalRead` evaluates it. A point gives a literal, or none, at each location and to each
+free name. An atom holds where it evaluates to `true`. A point's integer at a path is the literal
+there where that literal is an `Int`.
+
 A tuple's width is part of its type
 ([Tuple width](../src/ccl/design/type-inference.md#tuple-width)). The `tuple` rule relates two
 closed tuples of equal width, `tupleOpen` a closed tuple below an open one listing at most its
@@ -128,10 +139,14 @@ and the semantic part reads the ranges. Where the lhs leaf at a path is wider th
 `0..𝑛` there, the rhs demands the range's bound read at the path (`rangeDemandsAt`). A range is
 therefore below every range that includes it and below `Int`, mirroring `constrain_go`'s
 `(UIntRange(a), UIntRange(b)) if a <= b` and `(UIntRange(_), Base(Int))` arms. A refined `Int` or
-wider range is below a range where its refinements put every value in the range, the question the
-Rust asks with `smt_sub_at`. A data domain stays invariant because the function edge relates two
-data domains in both directions. `absorbUIntRanges` mirrors coalesce's `absorb_uint_ranges`: where
-`Int` and ranges meet at a position, a join keeps the greatest and a meet the least.
+wider range is below a range where its refinements put every value in the range. An unrefined `Int`
+or wider range is below a narrower range only in a context with no point, since nothing else bounds
+its values. `constrain_go`'s base arm refuses that pair without a query, and the differential
+drivers record the refusal as the solver's answer
+([The differential oracles](#the-differential-oracles)). A data domain stays invariant because the
+function edge relates two data domains in both directions.
+`absorbUIntRanges` mirrors coalesce's `absorb_uint_ranges`: where `Int` and ranges meet at a
+position, a join keeps the greatest and a meet the least.
 
 The relation differs from the Rust implementation in three recorded ways: it has no trivial-equality
 shortcut, compares closed function codomains without binder correspondence, and has no
@@ -199,8 +214,8 @@ holds (`Binder.boundTypes`), each typed at its binder's type. A context with no 
 values.
 [`WellTypedTermsAreSafe.lean`](CclFormal/WellTypedTermsAreSafe.lean) proves `progress` in every
 theory, and `preservation` and `refinement_soundness` in every theory with a reading of the values
-(`Theory.ValueReading`): a point for each value, which holds an atom exactly where the atom
-evaluates to `true` on the value.
+(`Theory.ValueReading`): a point for each list of values, the element's first and each binder's
+after it, which holds an atom exactly where the atom evaluates to `true` on them.
 
 - `progress`: a closed well-typed term is a value, takes a step, or is filter-blocked.
 - `preservation`: a step preserves typing when the context's types are in the term fragment. A
@@ -209,9 +224,11 @@ evaluates to `true` on the value.
 - `refinement_soundness`: if a closed refined term evaluates to a value, its predicates hold on
   that value. This does not assert that evaluation terminates or that a filter never blocks. A
   theory without a reading may entail what no value satisfies; one with no points entails every
-  refinement. The free theory has a reading. Evaluation reads `and` and `or` as Kleene's
-  connectives, so it agrees with the propositional reading wherever it decides a predicate
-  (`Predicate.holds_eval`).
+  refinement. The free theory and the theory of evaluation have one, and
+  `refinement_soundness_in_evaluation` states the theorem in the latter. Evaluation reads `not` as
+  two-valued and `and` and `or` as Kleene's connectives, so a predicate evaluates to `true` exactly
+  where it holds propositionally under the truth evaluation gives its atoms
+  (`Predicate.holds_evalIn`).
 
 Composition, record terms, wildcard case arms and dependent term refinements remain outside this
 calculus. `case_binder_sound` covers tagged arms, not wildcards. Extending it to wildcard payloads
@@ -620,17 +637,48 @@ The compared fragment is bounded by the encoders, not just by whether Rust accep
   application, predicate-local lambdas and cast-domain refinements. Expression nodes without a
   corresponding predicate constructor, such as let-bindings and aggregates, are outside it.
 - `pred_json` spells `BoolLogic(And)` and `BoolLogic(Or)` as the model's connectives `and` and
-  `or`, the two Rust's structural entailment reads (`clauses_of`). It spells `Compare(Less)`,
-  `Compare(GreaterOrEq)` and `Compare(Greater)` as `lt`, `ge` and `gt`, the comparisons the model
-  reads at an integer and builds a widened range's bound from. It spells `Compare(Equals)` as `eq`,
-  which the model reads an atom `__elem == 𝑙` from. Every other operation is an atom on both sides,
-  compared by its Rust spelling.
+  `or`, the two Rust's structural entailment reads (`clauses_of`). It spells the operations
+  the model evaluates as `Predicate.evalRead` does: the six unrefined comparisons, `Add`, `Sub`,
+  `Mul`, `Not` and `Neg`. Of these, `lt`, `ge` and `gt` are the comparisons the model reads at an
+  integer and builds a widened range's bound from, and `eq` is the one the model reads an atom
+  `__elem == 𝑙` from. Every other operation is an atom on both sides, compared by its `Debug`
+  spelling, so each `^` sibling is an atom of its own.
 - The merge driver compares the Rust's merged bound with the model's by `equiv`, and compares the
   refinement slots `equiv` leaves uncompared by `slotsAgree` in `Main.lean`.
-- The subtype and membership drivers run Rust under `SkipSmtScope`, which refuses a refinement
-  demand the deficit leaves unsupplied, and a range demand, rather than asking the solver. The
-  model answers with `skipSmtAsk`, which refuses the same questions. The solver's own answers are
-  outside these comparisons.
+- The subtype and membership drivers record each entailment question `constrain_refined` asks the
+  SMT solver, with the answer (`Solver::record_entailments`), and send the table with the case.
+  The model's checker asks its theory through it (`recordedAsk`), so the comparison holds the
+  solver's answers fixed and checks where each side asks and what it does with the answer. A
+  question carries the context its edge is judged in (`AskedBinder`): the function binder of each
+  codomain around it at the right side's domain, the root of each product edge whose parts hold
+  it, and each earlier position of a tuple. The driver writes the context and the question in the
+  model's numbering ([Binder contexts](#binder-contexts)): the Rust numbers a reference by the
+  function binders it crosses, and the model also counts each earlier position. A question is
+  looked up by its context, its type with refinements erased, and its two sets read as sets. A
+  verdict that turns on a question the solver was not asked is an error. A question with no
+  encoding or an `unknown` answer is refused, as the edge reads it; a failed exchange with the
+  solver panics the driver.
+- The base arm refuses an unrefined `Int`, or a range wider than the right side's, below a range
+  without asking the solver. The model's checker asks whether the context entails the range's
+  bound, so the drivers record the refusal as the solver's answer to that question.
+- One oracle run checks all its answers together (`RunTable`). A refusal of what the free theory
+  entails in the context the solver declares is an error. The solver declares the binders a
+  question reads and those their types read, each with its type's facts, and no other
+  (`ScopeEnv`), so the free theory reads every other entry at its type's shape
+  (`Asked.declaredContext`). A proof beside a refusal of a question that asks at most as much in
+  the same context is an error too (`Asked.within`): every theory's answers share both facts. The
+  second compares questions about types of one shape (`Ty.shape`) only. A theory reads a type
+  through its leaves alone, so every point is in `()`, while the solver reads `()` as one value,
+  equal to any name typed beside it. Each proof is checked against the theory of evaluation.
+  `searchRefutation` tries points in the question's context that give each leaf the theory reads,
+  the binders' leaves included, a literal in it, from a few small `Int`s, the predicates' own
+  literals and their neighbours. A point that refutes the proof is an error. A point refutes only
+  where a demanded predicate evaluates to `false`, every `eq` and `ne` compares literals of one
+  type and every `not` negates a `Bool` (`Predicate.typedAt`), since the solver reasons about no
+  other point. A search that finds no refutation proves nothing.
+- The solver proves almost no entailment between `gen_pred`'s predicates, so the subtype
+  generator also refines `Int` and range bases by comparisons of the element with small literals
+  (`int_pred`), whose entailments the solver decides.
 
 All five drivers panic when a generated case unexpectedly falls outside their wire schema.
 The generators target the modeled fragment; encoding failures are not omitted from comparisons.

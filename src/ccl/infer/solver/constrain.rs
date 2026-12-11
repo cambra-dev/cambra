@@ -31,7 +31,7 @@ use crate::ccl::{
 };
 
 use super::barrier::EdgeReport;
-use super::smt::{Entailment, ScopeEnv, Undecided};
+use super::smt::{Entailment, NoScope, ScopeEnv, Undecided};
 use super::traits::{
     Trait, link_barrier_watches, link_watches, notify_barrier_lower, notify_lower, notify_upper,
 };
@@ -345,6 +345,10 @@ pub struct ConstrainCache {
     product_value: Option<(Name, Type)>,
     /// The path from the product edge's root to the part being walked.
     product_path: Vec<FieldKey>,
+    /// The context the edge being walked is judged in, innermost last, which each entailment
+    /// question records ([`EntailmentAsked::context`]).
+    #[cfg(any(test, feature = "test-helpers"))]
+    asked_context: Vec<AskedBinder>,
 }
 
 /// The derivation a [`ConstrainCache`] serves: what the solver is doing when it
@@ -403,6 +407,8 @@ impl ConstrainCache {
             next_within_product: false,
             product_value: None,
             product_path: Vec::new(),
+            #[cfg(any(test, feature = "test-helpers"))]
+            asked_context: Vec::new(),
         }
     }
 
@@ -563,6 +569,31 @@ impl ConstrainCache {
         self.value_on_right = !self.value_on_right;
         out
     }
+
+    /// Run `f` over a tuple's positions, and leave the recorded context as it was. Each position
+    /// `f` relates is an earlier position of the ones after it ([`Self::passed_position`]).
+    fn over_positions<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        #[cfg(any(test, feature = "test-helpers"))]
+        let depth = self.asked_context.len();
+        let out = f(self);
+        #[cfg(any(test, feature = "test-helpers"))]
+        self.asked_context.truncate(depth);
+        out
+    }
+
+    /// Position `𝑖` of the tuple at the product path is related: the positions after it are
+    /// judged with it as an earlier position, read by `name` where a dependent tuple names it.
+    fn passed_position(&mut self, i: usize, name: Option<&Name>) {
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            let mut at = self.product_path.clone();
+            at.push(FieldKey::Index(i));
+            self.asked_context
+                .push(AskedBinder::Alias(at, name.cloned()));
+        }
+        #[cfg(not(any(test, feature = "test-helpers")))]
+        let _ = (i, name);
+    }
 }
 
 /// Cache for [`extrude`], keyed by the polar pair (variable uid, polarity).
@@ -588,24 +619,6 @@ pub struct ExtrudeCache {
 impl ExtrudeCache {
     pub fn new() -> Self {
         Self::default()
-    }
-}
-
-/// The empty scope that also suppresses the deficit rule's semantic fallback, so a
-/// refinement deficit under it is decided structurally.
-///
-/// Caller policy rather than a lexical environment — see
-/// [`ScopeEnv::is_skip_smt`](super::smt::ScopeEnv::is_skip_smt), which names the
-/// argument this wants to be instead. [`NoScope`](super::smt::NoScope) is the other
-/// empty scope and differs only in letting the query run.
-pub struct SkipSmtScope;
-
-impl ScopeEnv for SkipSmtScope {
-    fn binder_type(&self, _solver: &mut Solver, _name: &Name) -> Option<Type> {
-        None
-    }
-    fn is_skip_smt(&self) -> bool {
-        true
     }
 }
 
@@ -661,9 +674,6 @@ impl ScopeEnv for ComponentScope<'_> {
             _ => self.outer.binder_type(solver, name),
         }
     }
-    fn is_skip_smt(&self) -> bool {
-        self.outer.is_skip_smt()
-    }
 }
 
 /// `outer` with a function's binder bound at the domain the right side states, so two codomains
@@ -682,13 +692,17 @@ struct CodomainScope<'a> {
 }
 
 impl<'a> CodomainScope<'a> {
-    /// The scope the codomains of `rhs_binder`'s function and of `lhs_binder`'s are compared in.
-    /// The left side's names are aligned onto the right side's (`Subst::aligned_binders`), so a
-    /// left name reads the input only where no right name stands at its position.
+    /// The scope the codomains `lhs` and `rhs`, of `lhs_binder`'s function and `rhs_binder`'s, are
+    /// compared in. A binder's name reads the input only where its side's codomain reads the input
+    /// by it. A closed codomain reads its binder as `PiBound` 0, so the binder's spelling in the
+    /// other side's codomain is a free name that the binder does not capture. The left side's names
+    /// are aligned onto the right side's (`Subst::aligned_binders`): a left name reads the input
+    /// only where no right name stands at its position, and a right name reads it where the left
+    /// name at its position does.
     fn new(
         outer: &'a dyn ScopeEnv,
-        lhs_binder: &FunBinder,
-        rhs_binder: &FunBinder,
+        (lhs_binder, lhs): (&FunBinder, &Type),
+        (rhs_binder, rhs): (&FunBinder, &Type),
         domain: &'a Type,
         subst: &'a Subst,
     ) -> Self {
@@ -706,15 +720,25 @@ impl<'a> CodomainScope<'a> {
                     .collect(),
             }
         };
-        let mut names = reads(rhs_binder);
+        let read_in =
+            |n: &Name, codomain: &Type| crate::ccl::ccl_utils::is_free_in_type(n, codomain);
         let aligned = match (lhs_binder, rhs_binder) {
             (FunBinder::Whole(_), FunBinder::Whole(_)) => true,
             (FunBinder::Parameters(ks), FunBinder::Parameters(xs)) => ks.len() == xs.len(),
             _ => false,
         };
-        for (n, component) in reads(lhs_binder) {
-            let renamed = aligned && names.iter().any(|(_, c)| *c == component);
-            if !renamed {
+        let (left, right) = (reads(lhs_binder), reads(rhs_binder));
+        let mut names: Vec<(Name, Option<u32>)> = right
+            .iter()
+            .filter(|(n, component)| {
+                read_in(n, rhs)
+                    || (aligned && left.iter().any(|(m, c)| c == component && read_in(m, lhs)))
+            })
+            .cloned()
+            .collect();
+        for (n, component) in left {
+            let renamed = aligned && right.iter().any(|(_, c)| *c == component);
+            if !renamed && read_in(&n, lhs) {
                 names.push((n, component));
             }
         }
@@ -787,9 +811,6 @@ impl ScopeEnv for CodomainScope<'_> {
         );
         facts
     }
-    fn is_skip_smt(&self) -> bool {
-        self.outer.is_skip_smt()
-    }
 }
 
 /// Constrain `lhs <: rhs`, mutating variable bounds in place.
@@ -798,18 +819,17 @@ impl ScopeEnv for CodomainScope<'_> {
 /// the top of each constraint emission and reuse it for the recursive
 /// subtyping the rule fires.
 ///
-/// Supplies [`SkipSmtScope`]: no scope to resolve a refinement's free names
-/// against, and no query raised either. A caller holding the lexical scope uses
-/// [`constrain_subtype_in`], or [`constrain_subtype_under_in`] where the two sides
-/// are parts of a type it has taken apart; a caller holding none that still wants
-/// the fallback passes [`NoScope`](super::smt::NoScope) to either.
+/// Supplies [`NoScope`]: no scope to resolve a refinement's free names against, so a
+/// refinement deficit's query assumes nothing about them. A caller holding the lexical
+/// scope uses [`constrain_subtype_in`], or [`constrain_subtype_under_in`] where the two
+/// sides are parts of a type it has taken apart.
 pub fn constrain_subtype(
     solver: &mut Solver,
     lhs: &Type,
     rhs: &Type,
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
-    constrain_subtype_in(solver, lhs, rhs, cache, &SkipSmtScope)
+    constrain_subtype_in(solver, lhs, rhs, cache, &NoScope)
 }
 
 /// [`constrain_subtype`] with the lexical scope the edge is drawn in.
@@ -817,9 +837,8 @@ pub fn constrain_subtype(
 /// The scope reaches exactly one rule: the refinement deficit's semantic
 /// fallback, where `Γ ⊢ ⋀S₁ ⇒ ⋀S₂` is decided against what the scope knows
 /// about the free names the two sides' predicates mention (see
-/// [`smt_sub`](super::smt::smt_sub)). A caller with no scope — a probe over
-/// types built outside any program — passes [`NoScope`](super::smt::NoScope), which
-/// only weakens what the fallback can prove.
+/// [`smt_sub`](super::smt::smt_sub)). A caller with no scope uses
+/// [`constrain_subtype`].
 pub fn constrain_subtype_in(
     solver: &mut Solver,
     lhs: &Type,
@@ -901,7 +920,7 @@ pub(super) fn constrain_opaque_upper(
         &bound.self_subst,
         &bound.ty_subst,
         cache,
-        &SkipSmtScope,
+        &NoScope,
     );
     if let Some(report) = &upper.report {
         cache.stamp_recorded(solver, report);
@@ -917,7 +936,7 @@ pub(super) fn constrain_opaque_upper(
 /// (`src/ccl/design/type-inference.md`, "The witness context").
 ///
 /// `scope` is the lexical environment the deficit rule's semantic fallback reads, exactly
-/// as in [`constrain_subtype_in`]; [`NoScope`](super::smt::NoScope) leaves the query
+/// as in [`constrain_subtype_in`]; [`NoScope`] leaves the query
 /// running with nothing assumed about the names its predicates mention.
 pub fn constrain_subtype_under_in(
     solver: &mut Solver,
@@ -2512,16 +2531,20 @@ fn constrain_go_impl(
                     .extend(n0.names().chain(n1.names()).cloned());
                 // A codomain is read at the inputs the right side accepts: the binder stands at
                 // the right side's domain.
-                let under = CodomainScope::new(scope, n0, n1, d1, sr);
-                let codomain = constrain_go(
-                    solver,
+                let (c0_walked, c1_walked) = (
                     c0_opened.as_ref().map_or(&**c0, |c| c),
                     c1_opened.as_ref().map_or(&**c1, |c| c),
-                    &cod_sl,
-                    sr,
-                    cache,
-                    &under,
                 );
+                let under = CodomainScope::new(scope, (n0, c0_walked), (n1, c1_walked), d1, sr);
+                #[cfg(any(test, feature = "test-helpers"))]
+                {
+                    let domain = sr.apply_type_in(solver, d1);
+                    cache.asked_context.push(AskedBinder::Dom(domain));
+                }
+                let codomain =
+                    constrain_go(solver, c0_walked, c1_walked, &cod_sl, sr, cache, &under);
+                #[cfg(any(test, feature = "test-helpers"))]
+                cache.asked_context.pop();
                 cache.codomain_binders.truncate(entered);
                 codomain
             })
@@ -2541,13 +2564,16 @@ fn constrain_go_impl(
             if a.len() != b.len() {
                 return Err(mismatch(solver, lhs, rhs, sl, sr));
             }
-            for (i, (t0, t1)) in a.iter().zip(b).enumerate() {
-                cache.product_path.push(FieldKey::Index(i));
-                let related = constrain_within_product(solver, t0, t1, sl, sr, cache, scope);
-                cache.product_path.pop();
-                related?;
-            }
-            Ok(())
+            cache.over_positions(|cache| {
+                for (i, (t0, t1)) in a.iter().zip(b).enumerate() {
+                    cache.product_path.push(FieldKey::Index(i));
+                    let related = constrain_within_product(solver, t0, t1, sl, sr, cache, scope);
+                    cache.product_path.pop();
+                    related?;
+                    cache.passed_position(i, None);
+                }
+                Ok(())
+            })
         }
 
         // An open tuple `{𝐵₀, …, 𝐵ₖ, ..}` is above every tuple, open or closed, that lists
@@ -2567,43 +2593,50 @@ fn constrain_go_impl(
                 });
             }
             let (names, opened) = components_at_names(solver, a, crate::ccl::Ids::Fresh);
-            for (i, t1) in b.iter().enumerate() {
-                let joined = names[..i].iter().flatten().fold(Subst::id(), |s, n| {
-                    Subst::then(solver, &s, &Subst::join_arm(n.clone()))
-                });
-                let opened_i = joined.apply_type_in(solver, &opened[i]);
-                cache.product_path.push(FieldKey::Index(i));
-                let related = constrain_within_product(solver, &opened_i, t1, sl, sr, cache, scope);
-                cache.product_path.pop();
-                related?;
-            }
-            Ok(())
+            cache.over_positions(|cache| {
+                for (i, t1) in b.iter().enumerate() {
+                    let joined = names[..i].iter().flatten().fold(Subst::id(), |s, n| {
+                        Subst::then(solver, &s, &Subst::join_arm(n.clone()))
+                    });
+                    let opened_i = joined.apply_type_in(solver, &opened[i]);
+                    cache.product_path.push(FieldKey::Index(i));
+                    let related =
+                        constrain_within_product(solver, &opened_i, t1, sl, sr, cache, scope);
+                    cache.product_path.pop();
+                    related?;
+                    cache.passed_position(i, None);
+                }
+                Ok(())
+            })
         }
         (Type::Tuple(a) | Type::OpenTuple(a), Type::OpenTuple(b)) => {
-            for (i, t1) in b.iter().enumerate() {
-                match a.get(i) {
-                    Some(t0) => {
-                        cache.product_path.push(FieldKey::Index(i));
-                        let related =
-                            constrain_within_product(solver, t0, t1, sl, sr, cache, scope);
-                        cache.product_path.pop();
-                        related?
-                    }
-                    None => {
-                        // A `Tuple` is **dense**, so the failure here is one of *width*
-                        // and the widest position rhs demands is its sharpest witness —
-                        // report that rather than the first absent one, which is just
-                        // `lhs`'s own width restated. This is what makes a positional
-                        // projection diagnosable: `t.99` requires a 100-wide tuple, so
-                        // the demand a 3-tuple fails is `.99`, not `.3`.
-                        return Err(ConstrainError::MissingField {
-                            key: FieldKey::Index(b.len() - 1),
-                            in_type: lhs.clone(),
-                        });
+            cache.over_positions(|cache| {
+                for (i, t1) in b.iter().enumerate() {
+                    match a.get(i) {
+                        Some(t0) => {
+                            cache.product_path.push(FieldKey::Index(i));
+                            let related =
+                                constrain_within_product(solver, t0, t1, sl, sr, cache, scope);
+                            cache.product_path.pop();
+                            related?;
+                            cache.passed_position(i, None);
+                        }
+                        None => {
+                            // A `Tuple` is **dense**, so the failure here is one of *width*
+                            // and the widest position rhs demands is its sharpest witness —
+                            // report that rather than the first absent one, which is just
+                            // `lhs`'s own width restated. This is what makes a positional
+                            // projection diagnosable: `t.99` requires a 100-wide tuple, so
+                            // the demand a 3-tuple fails is `.99`, not `.3`.
+                            return Err(ConstrainError::MissingField {
+                                key: FieldKey::Index(b.len() - 1),
+                                in_type: lhs.clone(),
+                            });
+                        }
                     }
                 }
-            }
-            Ok(())
+                Ok(())
+            })
         }
 
         // Dependent tuple: component by component, each side's components read at names in a
@@ -3380,6 +3413,23 @@ fn constrain_go_impl(
             )
         }
 
+        // An unrefined `Int`, or a range wider than the right side's, below a range: refused
+        // without asking whether the edge's context entails the range's bound. The model's
+        // checker asks that question, so the refusal is recorded as the solver's answer to it
+        // (`formal/design.md`, "The differential oracles").
+        #[cfg(any(test, feature = "test-helpers"))]
+        (Type::Base(BaseType::Int) | Type::UIntRange(_), Type::UIntRange(n)) => {
+            let demanded = super::rows::range_bound_to_compare(solver, *n, &[]).to_vec();
+            solver.note_entailment(|| EntailmentAsked {
+                context: cache.asked_context.clone(),
+                base: lhs.clone(),
+                held: Vec::new(),
+                demanded,
+                answer: Entailment::Refuted,
+            });
+            Err(mismatch(solver, lhs, rhs, sl, sr))
+        }
+
         _ => Err(mismatch(solver, lhs, rhs, sl, sr)),
     }
 }
@@ -3438,14 +3488,14 @@ fn constrain_refined(
         .map(|(r, _)| r.clone())
         .collect();
     // `0..𝑛` is the `Int`s from 0 up to and excluding `𝑛`, so a refined `Int` or wider range
-    // is below it exactly when its refinements entail the bounds. That bound is a demand the bases
-    // carry rather than a refinement layer, so no deficit records it and only the
-    // solver decides it. An unrefined pair never reaches this arm: no predicate bounds
-    // it, so the base arm's mismatch is already the answer.
-    let range_demand = match (lbase, rbase) {
-        (Type::Base(BaseType::Int), Type::UIntRange(_)) => true,
-        (Type::UIntRange(a), Type::UIntRange(b)) => a > b,
-        _ => false,
+    // is below it exactly when its refinements entail the range's bound. That bound is a demand
+    // the bases carry rather than a refinement layer, so no deficit records it. An unrefined pair
+    // never reaches this arm: no predicate bounds it, so the base arm's mismatch is already the
+    // answer.
+    let range_bound = match (lbase, rbase) {
+        (Type::Base(BaseType::Int), Type::UIntRange(n)) => Some(*n),
+        (Type::UIntRange(m), Type::UIntRange(n)) if m > n => Some(*n),
+        _ => None,
     };
     // Two refined variable bases within two data domains are two collections' domains, each
     // settled by its own collection, and the variable can hold filters in its own bounds: a
@@ -3461,7 +3511,7 @@ fn constrain_refined(
     {
         return Ok(());
     }
-    if deficit.is_empty() && !range_demand {
+    if deficit.is_empty() && range_bound.is_none() {
         // lhs's explicit layers already supply every refinement rhs requires.
         constrain_go(solver, lbase, rbase, sl, sr, cache, scope)
     } else if let Type::Infer(lv) = lbase {
@@ -3482,36 +3532,43 @@ fn constrain_refined(
             .chain(guard.iter().cloned())
             .collect();
         record_guarded_upper(solver, lv, &guard, rhs, sl, sr, cache, scope)
-    } else if scope.is_skip_smt() {
-        Err(mismatch(solver, lhs, rhs, sl, sr))
-    } else if range_demand {
-        // Both bases are leaves, so the entailment is the whole edge.
-        let answer = super::smt::smt_sub_at(
-            solver,
-            lbase,
-            rbase,
-            &lrefs_in_ambient,
-            &rrefs_in_ambient,
-            scope,
-        );
-        if entailed(solver, answer, lhs, rhs, sl, sr)? {
+    } else {
+        // A concrete base: the held refinements must entail what they do not supply of the
+        // rhs's refinements and the range's bound, the question the model's `withinCheck` asks
+        // (`formal/design.md`, "The declarative subtype relation").
+        let mut goals: Vec<Refinement> = rrefs_in_ambient
+            .iter()
+            .filter(|forced| !supplied(solver, &held, &mut joined, forced))
+            .cloned()
+            .collect();
+        if let Some(n) = range_bound {
+            for bound in super::rows::range_bound_to_compare(solver, n, &[]) {
+                if !supplied(solver, &held, &mut joined, &bound) {
+                    goals.push(bound);
+                }
+            }
+        }
+        if !goals.is_empty() {
+            let answer =
+                super::smt::smt_sub_guarded(solver, lbase, &lrefs_in_ambient, guard, &goals, scope);
+            #[cfg(any(test, feature = "test-helpers"))]
+            solver.note_entailment(|| EntailmentAsked {
+                context: cache.asked_context.clone(),
+                base: lbase.clone(),
+                held: held.clone(),
+                demanded: goals.clone(),
+                answer: answer.clone(),
+            });
+            if !entailed(solver, answer, lhs, rhs, sl, sr)? {
+                return Err(mismatch(solver, lhs, rhs, sl, sr));
+            }
+        }
+        // Where the range's bound is entailed, the two leaves of the `Int` chain are related: the
+        // base arm relates them only where the lhs is the narrower.
+        if range_bound.is_some() {
             Ok(())
         } else {
-            Err(mismatch(solver, lhs, rhs, sl, sr))
-        }
-    } else {
-        let answer = super::smt::smt_sub_guarded(
-            solver,
-            lbase,
-            &lrefs_in_ambient,
-            guard,
-            &rrefs_in_ambient,
-            scope,
-        );
-        if entailed(solver, answer, lhs, rhs, sl, sr)? {
             constrain_go(solver, lbase, rbase, sl, sr, cache, scope)
-        } else {
-            Err(mismatch(solver, lhs, rhs, sl, sr))
         }
     }
 }
@@ -3692,21 +3749,25 @@ fn constrain_components(
         components: Vec::new(),
         value,
     };
-    let mut aligned = sl.clone();
-    for (k, (t0, t1)) in a.iter().zip(&b).enumerate() {
-        cache.product_path.push(FieldKey::Index(k));
-        let related = constrain_within_product(solver, t0, t1, &aligned, sr, cache, &bound);
-        cache.product_path.pop();
-        related.map_err(|error| bound.mismatch_at_values(solver, error))?;
-        aligned = aligned.aligned(&a_names[k], &b_names[k]);
-        if let Some(name) = b_names[k].clone().or_else(|| a_names[k].clone()) {
-            let at_value = aligned.apply_type_in(solver, t0);
-            let mut at = cache.product_path.clone();
-            at.push(FieldKey::Index(k));
-            bound.components.push((name, at_value, at));
+    cache.over_positions(|cache| {
+        let mut aligned = sl.clone();
+        for (k, (t0, t1)) in a.iter().zip(&b).enumerate() {
+            cache.product_path.push(FieldKey::Index(k));
+            let related = constrain_within_product(solver, t0, t1, &aligned, sr, cache, &bound);
+            cache.product_path.pop();
+            related.map_err(|error| bound.mismatch_at_values(solver, error))?;
+            aligned = aligned.aligned(&a_names[k], &b_names[k]);
+            let name = b_names[k].clone().or_else(|| a_names[k].clone());
+            cache.passed_position(k, name.as_ref());
+            if let Some(name) = name {
+                let at_value = aligned.apply_type_in(solver, t0);
+                let mut at = cache.product_path.clone();
+                at.push(FieldKey::Index(k));
+                bound.components.push((name, at_value, at));
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// `ty` read as the value bound to `root`: [`root_view`], with each component name read at its
@@ -3956,7 +4017,14 @@ fn constrain_product_root(
     let outer_value = std::mem::replace(&mut cache.product_value, value);
     let outer_path = std::mem::take(&mut cache.product_path);
     cache.within_product = true;
+    #[cfg(any(test, feature = "test-helpers"))]
+    {
+        let root = sl.apply_type_in(solver, lhs);
+        cache.asked_context.push(AskedBinder::Root(root));
+    }
     let walked = constrain_go_impl(solver, lhs, rhs, sl, sr, cache, scope);
+    #[cfg(any(test, feature = "test-helpers"))]
+    cache.asked_context.pop();
     cache.within_product = false;
     cache.product_value = outer_value;
     cache.product_path = outer_path;
@@ -3988,12 +4056,9 @@ fn constrain_product_root(
             deficit.push((r, origin));
         }
     }
+    // A range demand stays a question even with nothing held: another leaf of the product may be
+    // `0..0`, which leaves the product no value and entails every demand.
     for (n, path, origin) in demands.ranges {
-        // With nothing held, the lhs leaf's own values include one outside `0..𝑛`: `Int` holds
-        // `-1`, and a wider range holds `𝑛`.
-        if held.is_empty() {
-            return Err(mismatch(solver, origin.0, origin.1, sl, sr));
-        }
         for bound in super::rows::range_bound_to_compare(solver, n, &path) {
             if !supplied(solver, &held, &mut joined, &bound) {
                 deficit.push((bound, origin));
@@ -4012,19 +4077,62 @@ fn constrain_product_root(
     } else {
         (lhs, rhs)
     };
-    if scope.is_skip_smt() {
-        return Err(mismatch(solver, l, r, sl, sr));
-    }
     // The base's refinements are in `held`, transported through `sl`; read untransported off
     // the base they would name the lhs's binders in the rhs's frame.
     let base = crate::ccl::ccl_utils::strip_refinements_in(solver, lread);
     let goals: Vec<Refinement> = deficit.into_iter().map(|(d, _)| d).collect();
     let answer = super::smt::smt_sub(solver, &base, &held, &goals, scope);
+    #[cfg(any(test, feature = "test-helpers"))]
+    solver.note_entailment(|| EntailmentAsked {
+        context: cache.asked_context.clone(),
+        base: base.clone(),
+        held: held.clone(),
+        demanded: goals.clone(),
+        answer: answer.clone(),
+    });
     if entailed(solver, answer, l, r, sl, sr)? {
         Ok(())
     } else {
         Err(mismatch(solver, l, r, sl, sr))
     }
+}
+
+/// One entailment question [`constrain_refined`] put to the SMT solver, and the solver's answer:
+/// whether `held` entails `demanded` at every value of `base`. Both sets are as asked, read at
+/// the root of `base` and in the ambient frame, so a concrete edge's question is spelled as the
+/// formal model asks it.
+///
+/// The differential oracle records these ([`Solver::record_entailments`]) and hands them to the
+/// formal model as its theory's answers (`formal/Main.lean`).
+#[cfg(any(test, feature = "test-helpers"))]
+#[derive(Debug, Clone)]
+pub struct EntailmentAsked {
+    /// The binders the edge is judged under, innermost last.
+    pub context: Vec<AskedBinder>,
+    /// The lhs base: a leaf, or a product with its refinements stripped.
+    pub base: Type,
+    /// The lhs refinements, its positions' and fields' among them at a product, and the guard an
+    /// edge under a guarded bound holds beside them.
+    pub held: Vec<Refinement>,
+    /// What the held set does not supply of the rhs refinements and range bounds.
+    pub demanded: Vec<Refinement>,
+    /// The solver's answer.
+    pub answer: Entailment,
+}
+
+/// An entry of the context an entailment question is asked in, as the formal model's `Binder`
+/// reads it (`formal/design.md`, "Binder contexts"). The walk enters a function's binder at its
+/// codomain, and a product edge's root and a tuple's earlier positions at the product's parts.
+#[cfg(any(test, feature = "test-helpers"))]
+#[derive(Debug, Clone)]
+pub enum AskedBinder {
+    /// A function's binder, at the right side's domain, read as `PiBound` 0.
+    Dom(Type),
+    /// The value side of the product edge whose parts are related.
+    Root(Type),
+    /// An earlier position of a tuple: the root's value at the path, read by the name a
+    /// dependent tuple's later components read it by. A plain tuple's positions read none.
+    Alias(Vec<FieldKey>, Option<Name>),
 }
 
 /// Record `{lv | guard}‹sl› <: rhs‹sr›` on `lv` ([`GuardedBound`]) and check each lower bound
@@ -5559,7 +5667,7 @@ mod tests {
                 &sl,
                 &sr,
                 &mut ConstrainCache::new(),
-                &SkipSmtScope,
+                &NoScope,
             )
             .expect_err("different family arguments, or an unbounded family meeting Int");
             let ConstrainError::Mismatch { lhs, rhs } = error else {
@@ -5856,12 +5964,11 @@ mod tests {
         ]);
         let mut cache = ConstrainCache::new();
         assert!(constrain_subtype(solver, &bounded, &ranged, &mut cache).is_ok());
-        let proven = constrain_subtype_in(
+        let proven = constrain_subtype(
             solver,
             &pair_refined(vec![position_0(CompareKind::Equals, 1)]),
             &ranged,
             &mut cache,
-            &super::super::smt::NoScope,
         );
         assert!(proven.is_ok(), "{proven:?}");
         let plain = Type::Tuple(vec![prim(BaseType::Int), prim(BaseType::Int)]);
@@ -5907,19 +6014,15 @@ mod tests {
     }
 
     /// A refined `Int` is below `0..𝑛` exactly when the solver proves its refinements entail
-    /// both bounds, and a caller that skips the solver gets the structural mismatch.
+    /// both bounds.
     #[test]
     fn a_refined_int_is_below_a_range_it_is_proven_inside() {
         let solver = &mut Solver::new();
         let range = Type::UIntRange(3);
         let mut cache = ConstrainCache::new();
-        let mut proven = |lhs: &Type, cache: &mut ConstrainCache| {
-            constrain_subtype_in(solver, lhs, &range, cache, &super::super::smt::NoScope)
-        };
-        assert!(proven(&int_eq(1), &mut cache).is_ok());
-        assert!(proven(&int_eq(3), &mut cache).is_err());
-        assert!(proven(&int_eq(-1), &mut cache).is_err());
-        assert!(constrain_subtype(solver, &int_eq(1), &range, &mut cache).is_err());
+        assert!(constrain_subtype(solver, &int_eq(1), &range, &mut cache).is_ok());
+        assert!(constrain_subtype(solver, &int_eq(3), &range, &mut cache).is_err());
+        assert!(constrain_subtype(solver, &int_eq(-1), &range, &mut cache).is_err());
     }
 
     /// A refined range is below a narrower range exactly when the solver proves its
@@ -5935,11 +6038,8 @@ mod tests {
             Type::Refinement(Box::new(Type::UIntRange(9)), refinements)
         };
         let mut cache = ConstrainCache::new();
-        let mut proven = |lhs: &Type, cache: &mut ConstrainCache| {
-            constrain_subtype_in(solver, lhs, &range, cache, &super::super::smt::NoScope)
-        };
-        assert!(proven(&within(1), &mut cache).is_ok());
-        assert!(proven(&within(3), &mut cache).is_err());
+        assert!(constrain_subtype(solver, &within(1), &range, &mut cache).is_ok());
+        assert!(constrain_subtype(solver, &within(3), &range, &mut cache).is_err());
     }
 
     /// A codomain is read at the inputs the right side accepts, so a codomain refinement that
@@ -5978,13 +6078,7 @@ mod tests {
         let mut cache = ConstrainCache::new();
         let mut below = |domain: Type| {
             let demand = Type::fun_over(x.clone(), domain, positive.clone(), FunKind::Compute);
-            constrain_subtype_in(
-                solver,
-                &echo,
-                &demand,
-                &mut cache,
-                &super::super::smt::NoScope,
-            )
+            constrain_subtype_in(solver, &echo, &demand, &mut cache, &NoScope)
         };
         let proven = below(positive.clone());
         assert!(proven.is_ok(), "{proven:?}");
@@ -6050,13 +6144,8 @@ mod tests {
         // are the same domain — pinned in all four directions, base and refinement.
         // Two collections that differ are not ordered either way; their join is a Σ,
         // not one of them.
-        use crate::ccl::{Lit, TypedExpr};
-        let refined_dom = || {
-            Type::refined_one(
-                Type::UIntRange(3),
-                Refinement::born(Rc::new(TypedExpr::lit(Lit::Bool(true)))),
-            )
-        };
+        // A refinement the solver cannot prove of a bare `0..3`, as it would prove `true`.
+        let refined_dom = || above(Type::UIntRange(3), 0);
         let refined = Type::data_fun(refined_dom(), prim(BaseType::Int));
         let bare = Type::data_fun(Type::UIntRange(3), prim(BaseType::Int));
         let wider = Type::data_fun(Type::UIntRange(9), prim(BaseType::Int));
@@ -6424,16 +6513,7 @@ mod tests {
             Subst::rename("x", "y"),
         ];
         for path in &paths {
-            constrain_go(
-                solver,
-                &int,
-                &v,
-                &Subst::id(),
-                path,
-                &mut cache,
-                &SkipSmtScope,
-            )
-            .unwrap();
+            constrain_go(solver, &int, &v, &Subst::id(), path, &mut cache, &NoScope).unwrap();
         }
         let Type::Infer(state) = &v else {
             unreachable!("a fresh variable")
