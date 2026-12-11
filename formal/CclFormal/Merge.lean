@@ -55,6 +55,32 @@ def mergeRefinements (pol : Bool) : Option (List Predicate) → Option (List Pre
   | c, none => c
   | some p1, some p2 => some (if pol then p1.filter (p2.contains ·) else p1 ++ p2)
 
+/-- The refinements a side contributes to a merge, given whether it names a shape (`own`) and
+whether the other side does (`other`), as Rust's `CompactType::contributed_refinements`. At a
+positive position, a side naming no shape contributes none beside a side that names one. Coalesce
+materializes such a position from the other side's shape and drops the variables this side stands
+for, so its refinements describe none of the type's values. The test reads `own` first, so a side
+naming a shape reduces to its own refinements whatever the polarity. -/
+def contributed (pol own other : Bool) (c : Option (List Predicate)) : Option (List Predicate) :=
+  if !own && pol && other then none else c
+
+/-- A side naming a shape contributes its refinements. -/
+theorem contributed_shaped (pol other : Bool) (c : Option (List Predicate)) :
+    contributed pol true other c = c := rfl
+
+/-- The refinement slot's merge between two positions, `s1` and `s2` saying whether each names a
+shape. -/
+def mergeSlot (pol s1 : Bool) (c1 : Option (List Predicate)) (s2 : Bool)
+    (c2 : Option (List Predicate)) : Option (List Predicate) :=
+  mergeRefinements pol (contributed pol s1 s2 c1) (contributed pol s2 s1 c2)
+
+theorem mergeRefinements_none_left (pol : Bool) (c : Option (List Predicate)) :
+    mergeRefinements pol none c = c := rfl
+
+theorem mergeRefinements_none_right (pol : Bool) (c : Option (List Predicate)) :
+    mergeRefinements pol c none = c := by
+  cases c <;> rfl
+
 /-- Set-semantic equality on the refinement slot, mirroring `RefinementSet`. -/
 def refinementsEquiv : Option (List Predicate) → Option (List Predicate) → Bool
   | none, none => true
@@ -163,6 +189,40 @@ theorem mergeRefinements_congr_left (pol : Bool) {a a' : Option (List Predicate)
   · exact hx.imp (hpp' x) id
   · exact ⟨hpp x hx.1, hx.2⟩
   · exact ⟨hpp' x hx.1, hx.2⟩
+
+theorem mergeSlot_comm (pol s1 s2 : Bool) (c1 c2 : Option (List Predicate)) :
+    refinementsEquiv (mergeSlot pol s1 c1 s2 c2) (mergeSlot pol s2 c2 s1 c1) = true :=
+  mergeRefinements_comm pol _ _
+
+theorem mergeSlot_idem (pol s : Bool) (c : Option (List Predicate)) :
+    refinementsEquiv (mergeSlot pol s c s c) c = true := by
+  have h : contributed pol s s c = c := by cases pol <;> cases s <;> rfl
+  rw [mergeSlot, h]
+  exact mergeRefinements_idem pol c
+
+/-- Merging names a shape where either operand does, so a slot merged first is a side naming a
+shape exactly when one of its operands names one. Every order then drops the refinements of the
+sides naming no shape, unless no side names one. -/
+theorem mergeSlot_assoc (pol s1 s2 s3 : Bool) (c1 c2 c3 : Option (List Predicate)) :
+    refinementsEquiv (mergeSlot pol (s1 || s2) (mergeSlot pol s1 c1 s2 c2) s3 c3)
+      (mergeSlot pol s1 c1 (s2 || s3) (mergeSlot pol s2 c2 s3 c3)) = true := by
+  cases pol <;> cases s1 <;> cases s2 <;> cases s3 <;>
+    simp only [mergeSlot, contributed, Bool.and_true, Bool.and_false, Bool.not_true,
+      Bool.not_false, Bool.or_true, Bool.or_false, Bool.false_eq_true, reduceIte,
+      mergeRefinements_none_left, mergeRefinements_none_right] <;>
+    first
+    | exact refinementsEquiv_refl _
+    | exact mergeRefinements_assoc _ _ _ _
+
+theorem mergeSlot_congr_left (pol s1 s2 : Bool) {c1 c1' : Option (List Predicate)}
+    (c2 : Option (List Predicate)) (h : refinementsEquiv c1 c1' = true) :
+    refinementsEquiv (mergeSlot pol s1 c1 s2 c2) (mergeSlot pol s1 c1' s2 c2) = true := by
+  unfold mergeSlot contributed
+  by_cases hc : (!s1 && pol && s2) = true
+  · simp only [hc, reduceIte]
+    exact refinementsEquiv_refl _
+  · simp only [hc, Bool.false_eq_true, reduceIte]
+    exact mergeRefinements_congr_left pol _ h
 
 /-- The kind join at the head of `CompactFun::merge`: `unknown` is the identity
 (nothing *required* a kind on that side, so the other side's answer stands), `conflict` is
@@ -287,6 +347,11 @@ deriving Repr
 
 namespace CompactTy
 
+/-- Whether a position names a shape (`CompactType::shapes` is not zero): an atom, a record, a
+variant or a function. A position naming none stands for variables alone. -/
+def namesShape : CompactTy → Bool
+  | .mk atoms recF varT fn _ _ => !atoms.isEmpty || recF.isSome || varT.isSome || fn.isSome
+
 /-- `sizeOf` of a looked-up payload is below the map's. -/
 theorem lookup_sizeOf {m : List (FieldKey × CompactTy)} {k : FieldKey} {w : CompactTy}
     (h : m.lookup k = some w) : sizeOf w < sizeOf m := by
@@ -372,7 +437,9 @@ mutual
 
 /-- Mirror of `CompactType::merge` (concrete fragment). `pol` is the polarity:
 positive merges are joins (types union, refinements/record-keys intersect, variant
-tags union), negative merges are meets (the duals). -/
+tags union), negative merges are meets (the duals). The refinement slots merge through
+`mergeSlot`, so at a positive merge a side naming no shape contributes no refinements beside one
+that names a shape. -/
 def merge (pol : Bool) : CompactTy → CompactTy → CompactTy
   | .mk a1 r1 v1 f1 c1 wd1, .mk a2 r2 v2 f2 c2 wd2 =>
     .mk (a1 ++ a2)
@@ -391,7 +458,8 @@ def merge (pol : Bool) : CompactTy → CompactTy → CompactTy
         (match f1, f2 with
          | none, f | f, none => f
          | some s1, some s2 => some (mergeFun pol s1 s2))
-        (mergeRefinements pol c1 c2)
+        (mergeSlot pol (CompactTy.mk a1 r1 v1 f1 c1 wd1).namesShape c1
+          (CompactTy.mk a2 r2 v2 f2 c2 wd2).namesShape c2)
         (mergeWidth pol wd1 wd2)
 termination_by a b => sizeOf a + sizeOf b
 
@@ -460,6 +528,52 @@ well-founded measure cannot see through a same-size wrapper;
 def unionMap (pol : Bool) (m1 m2 : List (FieldKey × CompactTy)) :
     List (FieldKey × CompactTy) :=
   unionMapGo pol m1 m2 ++ m2.filter (fun kw => (m1.lookup kw.1).isNone)
+
+/-! ## The refinement slot of a merge -/
+
+/-- A position's refinement slot. -/
+def refinementSlot : CompactTy → Option (List Predicate)
+  | .mk _ _ _ _ c _ => c
+
+/-- A merge names a shape where either operand does: atoms concatenate, and a shape slot is
+present where either operand's is. -/
+theorem namesShape_merge (pol : Bool) (a b : CompactTy) :
+    (merge pol a b).namesShape = (a.namesShape || b.namesShape) := by
+  rcases a with ⟨a1, r1, v1, f1, c1, wd1⟩
+  rcases b with ⟨a2, r2, v2, f2, c2, wd2⟩
+  have happ : (a1 ++ a2).isEmpty = (a1.isEmpty && a2.isEmpty) := by cases a1 <;> rfl
+  rw [merge.eq_def]
+  rcases r1 with _ | _ <;> rcases r2 with _ | _ <;> rcases v1 with _ | _ <;>
+    rcases v2 with _ | _ <;> rcases f1 with _ | _ <;> rcases f2 with _ | _ <;>
+    cases h1 : a1.isEmpty <;> cases h2 : a2.isEmpty <;>
+    simp [namesShape, happ, h1, h2]
+
+theorem refinementSlot_merge (pol : Bool) (a b : CompactTy) :
+    (merge pol a b).refinementSlot =
+      mergeSlot pol a.namesShape a.refinementSlot b.namesShape b.refinementSlot := by
+  rcases a with ⟨a1, r1, v1, f1, c1, wd1⟩
+  rcases b with ⟨a2, r2, v2, f2, c2, wd2⟩
+  rw [merge.eq_def]
+  rfl
+
+-- A position naming no shape beside one naming `Int`: a positive merge keeps `Int`'s refinements
+-- alone, in either order, and a negative merge keeps both sides'. Two positions naming no shape
+-- join their refinement sets.
+private def shapeless (c : List Predicate) : CompactTy := .mk [] none none none (some c) none
+private def refinedInt (c : List Predicate) : CompactTy :=
+  .mk [.prim .int] none none none (some c) none
+#guard refinementsEquiv
+  (merge true (shapeless [.var "p"]) (refinedInt [.var "p", .var "q"])).refinementSlot
+  (some [.var "p", .var "q"])
+#guard refinementsEquiv
+  (merge true (refinedInt [.var "p", .var "q"]) (shapeless [.var "p"])).refinementSlot
+  (some [.var "p", .var "q"])
+#guard refinementsEquiv
+  (merge false (shapeless [.var "r"]) (refinedInt [.var "q"])).refinementSlot
+  (some [.var "q", .var "r"])
+#guard refinementsEquiv
+  (merge true (shapeless [.var "p"]) (shapeless [.var "p", .var "r"])).refinementSlot
+  (some [.var "p"])
 
 /-! ## Pointwise readings
 
@@ -741,6 +855,27 @@ termination_by a _ c => sizeOf a + sizeOf c
 decreasing_by all_goals omega
 
 
+/-- Equivalent positions name a shape alike: `equiv` compares the atoms by membership, so one list
+is empty where the other is, and it refuses a shape slot present on one side only. -/
+theorem namesShape_of_equiv : (a b : CompactTy) → equiv a b = true → a.namesShape = b.namesShape
+  | .mk a1 r1 v1 f1 c1 wd1, .mk a2 r2 v2 f2 c2 wd2, h => by
+    rw [equiv.eq_def] at h
+    simp only [Bool.and_eq_true] at h
+    obtain ⟨⟨⟨⟨⟨h1, h2⟩, ⟨hr, -⟩⟩, hv⟩, hf⟩, -⟩ := h
+    have ha : a1.isEmpty = a2.isEmpty := by
+      rcases a1 with _ | ⟨x, xs⟩ <;> rcases a2 with _ | ⟨y, ys⟩
+      · rfl
+      · simp at h2
+      · simp at h1
+      · rfl
+    have hr' : r1.isSome = r2.isSome := by
+      rcases r1 with _ | _ <;> rcases r2 with _ | _ <;> simp_all
+    have hv' : v1.isSome = v2.isSome := by
+      rcases v1 with _ | _ <;> rcases v2 with _ | _ <;> simp_all
+    have hf' : f1.isSome = f2.isSome := by
+      rcases f1 with _ | _ <;> rcases f2 with _ | _ <;> simp_all
+    simp only [namesShape, ha, hr', hv', hf']
+
 /-! ## Pointwise readings of the merged maps -/
 
 /-- `intersectMap`, read through `lookup`: defined exactly when both sides have
@@ -837,7 +972,9 @@ theorem merge_slots (pol : Bool) (a1 a2 : List Atom)
     (r1 r2 v1 v2 : Option (List (FieldKey × CompactTy)))
     (f1 f2 : Option (KindMerge × CompactTy × CompactTy)) (c1 c2 : Option (List Predicate)) :
     ∃ r v f, merge pol (.mk a1 r1 v1 f1 c1 wd1) (.mk a2 r2 v2 f2 c2 wd2)
-        = .mk (a1 ++ a2) r v f (mergeRefinements pol c1 c2) (mergeWidth pol wd1 wd2) ∧
+        = .mk (a1 ++ a2) r v f
+          (mergeSlot pol (CompactTy.mk a1 r1 v1 f1 c1 wd1).namesShape c1
+            (CompactTy.mk a2 r2 v2 f2 c2 wd2).namesShape c2) (mergeWidth pol wd1 wd2) ∧
       (r = none ↔ r1 = none ∧ r2 = none) ∧ (v = none ↔ v1 = none ∧ v2 = none) ∧
       (f = none ↔ f1 = none ∧ f2 = none) := by
   rw [merge.eq_def]
@@ -1010,7 +1147,7 @@ theorem merge_comm (pol : Bool) : (a b : CompactTy) → equiv (merge pol a b) (m
           omega
         simpa using funClause_of_funEquiv
           (mergeFun_comm pol (k1, d1, cod1) (k2, d2, cod2))
-    · exact mergeRefinements_comm pol c1 c2
+    · exact mergeSlot_comm pol _ _ c1 c2
 termination_by a b => (sizeOf a + sizeOf b, 1)
 decreasing_by all_goals
   first
@@ -1551,7 +1688,7 @@ theorem merge_idem (pol : Bool) : (a : CompactTy) → wellFormed a = true → eq
         simpa [joinKind_idem] using funClause_of_funEquiv
           (s1 := (k1, merge (!pol) d1 d1, merge pol cod1 cod1))
           (s2 := (k1, d1, cod1)) ⟨rfl, hd, hcod⟩
-    · exact mergeRefinements_idem pol c1
+    · exact mergeSlot_idem pol _ c1
 termination_by a => sizeOf a
 decreasing_by all_goals (simp; omega)
 
@@ -1582,6 +1719,7 @@ theorem merge_congr_left (pol : Bool) :
     (a a' b : CompactTy) → equiv a a' = true → equiv (merge pol a b) (merge pol a' b) = true
   | .mk a1 r1 v1 f1 c1 wd1, .mk a1' r1' v1' f1' c1' wd1', .mk b1 rb vb fb cb wdb => by
     intro h
+    have hs := namesShape_of_equiv _ _ h
     rw [equiv.eq_def] at h
     simp only [Bool.and_eq_true] at h
     obtain ⟨⟨⟨⟨⟨h1, h2⟩, ⟨hr, hwd⟩⟩, hv⟩, hf⟩, hcl⟩ := h
@@ -1812,7 +1950,8 @@ theorem merge_congr_left (pol : Bool) :
           have hde : FunEquiv (k1, d1, cod1) (k1', d1', cod1') := ⟨hk', hd, hcod⟩
           simpa using funClause_of_funEquiv
             (mergeFun_congr_left pol (k1, d1, cod1) (k1', d1', cod1') sb hde)
-    · exact mergeRefinements_congr_left pol cb hcl
+    · rw [hs]
+      exact mergeSlot_congr_left pol _ _ cb hcl
 termination_by a a' b => (sizeOf a + sizeOf a' + sizeOf b, 1)
 decreasing_by all_goals
   first
@@ -1962,6 +2101,18 @@ theorem merge_assoc (pol : Bool) :
              first
              | exact equiv_refl _
              | exact equiv_symm _ _ (hassoc _ _ _ k h1 h2 h3))
+    -- The refinement slot, read off the merges before they unfold.
+    have hslot : refinementsEquiv
+        (merge pol (merge pol (.mk a1 r1 v1 f1 c1 wd1) (.mk a2 r2 v2 f2 c2 wd2))
+          (.mk a3 r3 v3 f3 c3 wd3)).refinementSlot
+        (merge pol (.mk a1 r1 v1 f1 c1 wd1)
+          (merge pol (.mk a2 r2 v2 f2 c2 wd2) (.mk a3 r3 v3 f3 c3 wd3))).refinementSlot
+        = true := by
+      rw [refinementSlot_merge, refinementSlot_merge, namesShape_merge, refinementSlot_merge,
+        refinementSlot_merge, namesShape_merge]
+      exact mergeSlot_assoc pol _ _ _ c1 c2 c3
+    rw [merge.eq_def, merge.eq_def, merge.eq_def, merge.eq_def] at hslot
+    dsimp only [refinementSlot] at hslot
     rw [merge.eq_def, merge.eq_def, merge.eq_def, merge.eq_def, equiv.eq_def]
     dsimp only
     simp only [Bool.and_eq_true]
@@ -2018,7 +2169,7 @@ theorem merge_assoc (pol : Bool) :
         omega
       simpa using funClause_of_funEquiv
         (mergeFun_assoc pol (k1, d1, cod1) (k2, d2, cod2) (k3, d3, cod3))
-    · exact mergeRefinements_assoc pol c1 c2 c3
+    · exact hslot
 termination_by a b c => (sizeOf a + sizeOf b + sizeOf c, 1)
 decreasing_by all_goals
   first
@@ -2123,7 +2274,8 @@ but nothing in the algebra requires that any more. -/
 theorem merge_cempty_left (pol : Bool) (a : CompactTy) : merge pol emptyPosition a = a := by
   rcases a with ⟨a1, r1, v1, f1, c1, wd1⟩
   rw [merge.eq_def]
-  rfl
+  dsimp only [emptyPosition]
+  cases pol <;> cases (CompactTy.mk a1 r1 v1 f1 c1 wd1).namesShape <;> rfl
 
 theorem merge_cempty_right (pol : Bool) (a : CompactTy) : equiv (merge pol a emptyPosition) a = true
     := by

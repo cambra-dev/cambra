@@ -1222,15 +1222,25 @@ theorem coalesce_monotone_atoms (pol : Bool) {as bs : List Atom} {ca cb : Option
   · exact absurd hwb.2 (by simp [hbsne])
   obtain ⟨hnra, -⟩ := atomTy_leaf a
   obtain ⟨hnrb, -⟩ := atomTy_leaf b
-  -- The refinement slots then compare by containment, in the polarity's direction:
-  -- a positive merge intersects and a negative one appends.
+  -- Both sides name a shape, so each contributes its refinements, and the slots then compare by
+  -- containment, in the polarity's direction: a positive merge intersects and a negative one
+  -- appends.
+  have hsa : (CompactTy.mk as none none none (some p) wda).namesShape = true := by
+    cases h : as.isEmpty
+    · simp [namesShape, h]
+    · exact absurd h hasne
+  have hsb : (CompactTy.mk bs none none none (some q) wdb).namesShape = true := by
+    cases h : bs.isEmpty
+    · simp [namesShape, h]
+    · exact absurd h hbsne
+  rw [hsa, hsb] at hcl
   cases pol
   · simp only [Bool.false_eq_true, ↓reduceIte] at hrel
-    simp only [mergeRefinements, refinementsEquiv_iff] at hcl
+    simp only [mergeSlot, contributed_shaped, mergeRefinements, refinementsEquiv_iff] at hcl
     simpa using subtypeCheck_attachRefinements hnrb hnra hrel fun x hx =>
       hcl.1 x (List.mem_append_left _ hx)
   · simp only [↓reduceIte] at hrel
-    simp only [mergeRefinements, refinementsEquiv_iff] at hcl
+    simp only [mergeSlot, contributed_shaped, mergeRefinements, refinementsEquiv_iff] at hcl
     simpa using subtypeCheck_attachRefinements hnra hnrb hrel fun x hx =>
       (List.mem_filter.mp (hcl.2 x hx)).1
 
