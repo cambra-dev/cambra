@@ -254,22 +254,26 @@ pub(super) fn declare_nominal_types(
     errors
 }
 
-/// A `def`'s or a `forall`'s family parameter, `V: K => Type`: its index types, or `None` for a
-/// parameter that takes a type, whose kind [`super::stmts::lower_kind`] reads
-/// (`docs/chl-spec.md`, "Family parameters"). A bound on its values is a requirement,
-/// `requires forall (k: K) V(k) <: U`.
-pub(super) fn family_kind(
-    param: &ChlTypeParam,
-) -> Result<Option<Vec<&Spanned<ChlExpr>>>, LoweringError> {
+/// A family indexed by values. Its result is a type, an effect or a context.
+pub(super) struct FamilyKind<'a> {
+    pub indices: Vec<&'a Spanned<ChlExpr>>,
+    /// An effect supplies `causes`, a context supplies `requires`, and a type supplies neither.
+    pub of_causes: Option<bool>,
+}
+
+/// The family kind of a `def` or `forall` parameter, if it has one. A bound on the
+/// types in a family is a requirement, `requires forall (k: K) V(k) <: U`
+/// (`docs/chl-spec.md`, "Family parameters").
+pub(super) fn family_kind(param: &ChlTypeParam) -> Result<Option<FamilyKind<'_>>, LoweringError> {
     match &param.annotation {
-        Some(KindAnnotation::Kind(kind)) => kind_arrow_indices(&param.name, kind),
+        Some(KindAnnotation::Kind(kind)) => kind_arrow(&param.name, kind, true),
         _ => Ok(None),
     }
 }
 
 /// The index types a type declaration's parameter declares, read off its kind: none for a
 /// parameter of kind `Type`, written or not, and for a family parameter its kind's domain
-/// ([`kind_arrow_indices`]).
+/// ([`kind_arrow`]).
 fn family_indices(param: &ChlTypeParam) -> Result<Vec<&Spanned<ChlExpr>>, LoweringError> {
     let kind = match &param.annotation {
         None => return Ok(Vec::new()),
@@ -284,8 +288,8 @@ fn family_indices(param: &ChlTypeParam) -> Result<Vec<&Spanned<ChlExpr>>, Loweri
             ));
         }
     };
-    match kind_arrow_indices(&param.name, kind)? {
-        Some(indices) => Ok(indices),
+    match kind_arrow(&param.name, kind, false)? {
+        Some(family) => Ok(family.indices),
         None if matches!(&kind.node, ChlExpr::Name(n) if n == "Type") => Ok(Vec::new()),
         None => Err(LoweringError::unsupported(
             kind.span,
@@ -301,10 +305,11 @@ fn family_indices(param: &ChlTypeParam) -> Result<Vec<&Spanned<ChlExpr>>, Loweri
 /// per component of a tuple domain, `K₁, K₂` in `V: {K₁, K₂} => Type`, as a function of two
 /// parameters takes their tuple, and `K` in `V: (k: K) => Type` (`docs/chl-spec.md`, "Family
 /// parameters"). `None` where `kind` is not an arrow to a kind.
-fn kind_arrow_indices<'a>(
+fn kind_arrow<'a>(
     name: &str,
     kind: &'a Spanned<ChlExpr>,
-) -> Result<Option<Vec<&'a Spanned<ChlExpr>>>, LoweringError> {
+    allow_clauses: bool,
+) -> Result<Option<FamilyKind<'a>>, LoweringError> {
     let ChlExpr::FunctionType {
         domain,
         arrow,
@@ -326,56 +331,62 @@ fn kind_arrow_indices<'a>(
             format!("`{name}`'s kind is a family's, which states no `requires` or `causes` clause"),
         ));
     }
-    if !is_kind(&codomain.node) {
-        return Ok(None);
-    }
-    if !matches!(&codomain.node, ChlExpr::Name(n) if n == "Type") {
-        let hint = if matches!(codomain.node, ChlExpr::FunctionType { .. }) {
-            format!(
-                "; a family over two values is `{name}: {{A, B}} => Type`, applied as \
+    let of_causes = match &codomain.node {
+        ChlExpr::Name(name) if allow_clauses && name == "Effect" => Some(true),
+        ChlExpr::Name(name) if allow_clauses && name == "Context" => Some(false),
+        ChlExpr::Name(name) if name == "Type" => None,
+        other if !is_kind(other) => return Ok(None),
+        _ => {
+            let hint = if matches!(codomain.node, ChlExpr::FunctionType { .. }) {
+                format!(
+                    "; a family over two values is `{name}: {{A, B}} => Type`, applied as \
                  `{name}(a, b)`"
-            )
-        } else {
-            String::new()
-        };
-        return Err(LoweringError::unsupported(
-            codomain.span,
-            format!(
-                "`{name}` is a type for each value it is indexed by, so its kind is \
+                )
+            } else {
+                String::new()
+            };
+            return Err(LoweringError::unsupported(
+                codomain.span,
+                format!(
+                    "`{name}` is a type for each value it is indexed by, so its kind is \
                  `K => Type`{hint}"
-            ),
-        ));
-    }
+                ),
+            ));
+        }
+    };
     if matches!(arrow, chl_parser::ast::Arrow::Data) {
         return Err(LoweringError::unsupported(
             kind.span,
             format!("the kind arrow is `=>`: `{name}: K => Type`"),
         ));
     }
-    match &domain.node {
+    let indices = match &domain.node {
         // The binder's name is a spelling: nothing in a kind reads it, so
         // `V: (k: K) => Type` is `V: K => Type`.
         ChlExpr::TypeBinder { name: binder, ty } => {
             refuse_misannotated_type_binder(binder, ty)?;
-            Ok(Some(vec![&**ty]))
+            vec![&**ty]
         }
-        d if is_kind(d) => Err(LoweringError::unsupported(
-            domain.span,
-            format!(
-                "`{name}` is indexed by values, so its kind's domain is a type, \
+        d if is_kind(d) => {
+            return Err(LoweringError::unsupported(
+                domain.span,
+                format!(
+                    "`{name}` is indexed by values, so its kind's domain is a type, \
                  `{name}: K => Type`, and not a kind"
-            ),
-        )),
+                ),
+            ));
+        }
         ChlExpr::BraceGroup(parts)
             if parts.len() > 1
                 && !parts
                     .iter()
                     .any(|p| matches!(p.node, ChlExpr::Rest) || p.node.is_variant_arms()) =>
         {
-            Ok(Some(parts.iter().collect()))
+            parts.iter().collect()
         }
-        _ => Ok(Some(vec![&**domain])),
-    }
+        _ => vec![&**domain],
+    };
+    Ok(Some(FamilyKind { indices, of_causes }))
 }
 
 /// Where `decl` writes its type parameter `spelling`: once, in its head.
@@ -715,11 +726,11 @@ fn with_decl_params<T>(
                 crate::ccl::module_type::AliasType::Type(Type::Param(Rc::clone(param))),
             );
         } else {
-            ctx.family_params.push((
-                param.spelling.clone(),
-                Rc::clone(param),
-                head.family_domains(i).to_vec(),
-            ));
+            ctx.family_params.push(super::FamilyParameter {
+                param: Rc::clone(param),
+                domains: head.family_domains(i).to_vec(),
+                nominal: true,
+            });
         }
         ctx.type_params_in_scope.push(param.spelling.to_string());
     }
@@ -751,6 +762,24 @@ pub(super) fn declare_nominal_requirements(
     errors
 }
 
+fn nominal_poly_params(decl: &NominalDecl) -> Vec<PolyParam> {
+    decl.params()
+        .iter()
+        .enumerate()
+        .map(|(i, p)| PolyParam {
+            param: Rc::clone(p),
+            kind: if p.arity == 0 {
+                TypeKind::Type
+            } else {
+                TypeKind::family(decl.family_domains(i).to_vec(), None)
+            },
+            bound_at: None,
+            lower: Vec::new(),
+            upper: Vec::new(),
+        })
+        .collect()
+}
+
 /// `decl`'s `requires` clause, lowered over its type parameters, which are in scope
 /// (`docs/chl-spec.md`, "Declaring a nominal type"): what every application of the type requires
 /// of its arguments, as a `def`'s clause states what every call requires.
@@ -759,20 +788,7 @@ fn lower_decl_requirements(
     head: &Rc<NominalDecl>,
     ctx: &mut LoweringContext,
 ) -> Result<crate::ccl::nominal::DeclRequirements, LoweringError> {
-    let mut params: Vec<PolyParam> = head
-        .params()
-        .iter()
-        .enumerate()
-        .map(|(i, p)| PolyParam {
-            param: Rc::clone(p),
-            kind: if p.arity == 0 {
-                TypeKind::Type
-            } else {
-                TypeKind::family(head.family_domains(i).to_vec(), None)
-            },
-            bound_at: None,
-        })
-        .collect();
+    let mut params = nominal_poly_params(head);
     if decl.requires.is_empty() {
         return Ok(crate::ccl::nominal::DeclRequirements::default());
     }
@@ -1920,6 +1936,12 @@ fn bind_extract(decl: &Rc<NominalDecl>, acc: Expr, ctx: &mut LoweringContext) ->
         }],
     );
     let case = ctx.tag_machinery(case, span, label);
+    // The declaration supplies the extractor's result type. Check the match
+    // through the same output annotation that a written function uses.
+    let result = Annotation::new(ctor.destructured(), Occurrence::mint());
+    let case = super::functions::annotate_result(case, result, |expr| {
+        ctx.tag_machinery(expr, span, label)
+    });
     let name = member_binding(decl, "extract");
     let self_ty = decl.applied_to_params(&mut Closed::default(), &mut |n, ty| {
         ctx.tag_machinery(Expr::var(n).with_ty(ty), span, label)
@@ -1970,17 +1992,7 @@ fn bind_function_of(
     // against it at its own types, and `extract` assumes it.
     let (params, requires) = match decl.requirements() {
         Some(r) => (r.params.clone(), r.requires.clone()),
-        None => (
-            decl.params()
-                .iter()
-                .map(|p| PolyParam {
-                    param: Rc::clone(p),
-                    kind: TypeKind::Type,
-                    bound_at: None,
-                })
-                .collect(),
-            Vec::new(),
-        ),
+        None => (nominal_poly_params(decl), Vec::new()),
     };
     bind_function_over(
         params, requires, name, binder, arguments, value, acc, span, label, ctx,
@@ -2019,6 +2031,11 @@ fn bind_function_over(
         Expr::let_bind(name, binder, function, acc)
     } else {
         let poly = Type::Poly(Rc::new(PolyType {
+            subtypes: Vec::new(),
+            result_barriers: Vec::new(),
+            memberships: Vec::new(),
+            function_kinds: Default::default(),
+            capability_scheme: Default::default(),
             params,
             requires,
             body: Type::Hole,

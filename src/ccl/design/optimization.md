@@ -97,6 +97,10 @@ type `let` ([A type `let`](type-inference.md#a-type-let)). The pass discharges e
 its binder's reads (`discharge_function_type_lets`), and a call there of a lambda of a parameter
 list then reduces as any call in a type does.
 
+A checked parameter list can occur as the tuple of its arguments or as a read of a binder that
+holds that tuple. Beta reduction reads each parameter from its component. A projection of the
+binder keeps the tuple's computation shared.
+
 An anonymous application is left for later passes: lambda elimination's rules read its shape,
 and a group-by's partition applied to its key is recognized as a lambda of its own.
 
@@ -413,6 +417,10 @@ more conditions hold:
 - `g` reads the parameter of the innermost lambda around the generator;
 - the element function reads a name that is not a constant and that `g` does not read, as `y` in
   `x + y`.
+
+The split checks each refinement under the domain's type lets. A definition that
+only the type of `g` reads stays with that type. If the filter function itself reads
+a name bound by a type let, the generator stays whole.
 
 Under these conditions elimination leaves the filtered group a read of `g` followed by `id ▷ map`,
 whose codomain carries the filter. `a_generator_source` admits a read followed by that `map`, so the

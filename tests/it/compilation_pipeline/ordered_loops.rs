@@ -3,6 +3,7 @@
 
 use super::helpers::*;
 use super::modules::program;
+use super::type_parameters::printed_annotation;
 use cambra::ccl::context::{GlobalContext, check_program};
 use cambra::interpreter::Value;
 use indoc::indoc;
@@ -266,6 +267,216 @@ fn a_raising_callback_requires_ordered_positions(#[case] source: &str, #[case] r
 }
 
 #[test]
+fn a_generic_writer_requires_orderable_boxed_keys() {
+    let definition = indoc! {"
+        def inc(x: Mut(Int)):
+            x += 1
+        def counted(xs):
+            c := 0
+            for x in xs:
+                inc(&c)
+            c
+    "};
+    check_scalar(
+        &format!("{definition}counted(box(map([2: 20, 1: 10])))"),
+        Value::int(2),
+    );
+    check_compile_error(
+        &format!("{definition}counted(box(map([(a=1): 10, (a=2): 20])))"),
+        "runs a loop in its source's position order",
+    );
+}
+
+#[test]
+fn a_counter_needs_addition_independently_of_the_key() {
+    let definition = indoc! {"
+        pub def count(xs):
+            n := 0
+            for x in xs:
+                n := n + 1
+            n
+    "};
+    let signature = printed_annotation(definition, "count");
+    let source = indoc::formatdoc! {"
+        {definition}
+        written: {signature} = count
+        written([4, 5]) + written([])
+    "};
+    check_scalar(&source, Value::int(2));
+}
+
+#[test]
+fn a_repeated_addition_can_use_its_accumulator_type() {
+    let definition = indoc! {"
+        pub def repeated(xs, y):
+            n := 0
+            for x in xs:
+                n += y
+            n
+    "};
+    let signature = printed_annotation(definition, "repeated");
+    let source = indoc::formatdoc! {"
+        {definition}
+        written: {signature} = repeated
+    "};
+    check_scalar(&format!("{source}written([1, 2], 3)"), Value::int(6));
+    for call in ["repeated", "written"] {
+        check_compile_error(
+            &format!(r#"{source}{call}([], "hello")"#),
+            "No Addable instance",
+        );
+    }
+}
+
+#[test]
+fn a_sum_uses_the_same_keys_for_addition_and_ordering() {
+    let definition = indoc! {"
+        pub def total(xs):
+            n := 0
+            for x in xs:
+                n += x
+            n
+    "};
+    let signature = printed_annotation(definition, "total");
+    assert!(signature.contains("OrderableIfRequiredBy("), "{signature}");
+    assert!(!signature.contains("Orderable("), "{signature}");
+    let source = indoc::formatdoc! {"
+        {definition}
+        written: {signature} = total
+    "};
+    for call in ["total", "written"] {
+        check_scalar(
+            &format!("{source}{call}(box(map([2: 20, 1: 10])))"),
+            Value::int(30),
+        );
+        check_compile_error(
+            &format!("{source}{call}(box(map([(a=1): 10, (a=2): 20])))"),
+            "runs a loop in its source's position order",
+        );
+        check_compile_error(
+            &format!(r#"{source}{call}(["hello"])"#),
+            "No Addable instance",
+        );
+    }
+}
+
+#[test]
+fn a_written_ordering_condition_supplies_a_writers_order() {
+    let definition = indoc! {"
+        def inc(x: Mut(Int)):
+            x += 1
+        pub def counted(T, xs: T) => Int requires only r: Iterable(T), forall (source: r::Elements) OrderableIfRequiredBy(Keys(source), Write(*)):
+            c := 0
+            for x in xs:
+                inc(&c)
+            c
+    "};
+    check_scalar(&format!("{definition}counted([1, 2])"), Value::int(2));
+    super::modules::assert_refused(
+        &program(&format!("{definition}counted(box(map([(a=1): 10])))"), &[]),
+        "have no order",
+    );
+    for condition in [
+        "",
+        ", OrderableIfRequiredBy(Int, Write(*))",
+        ", forall (source: r::Elements) OrderableIfRequiredBy(Keys(source), nothing)",
+    ] {
+        let replaced = definition.replace(
+            ", forall (source: r::Elements) OrderableIfRequiredBy(Keys(source), Write(*))",
+            condition,
+        );
+        super::modules::assert_refused(
+            &program(&format!("{replaced}counted([1, 2])"), &[]),
+            "does not list",
+        );
+    }
+}
+
+const STRUCTURAL_WRITER: &str = indoc! {"
+        def inc(x: Mut(Int)):
+            x += 1
+        pub def counted(xs: _ |=> Int):
+            c := 0
+            for x in xs:
+                inc(&c)
+            c
+    "};
+
+#[test]
+fn a_structural_writer_can_be_given_a_less_precise_contract() {
+    let code = indoc::formatdoc! {"
+        {STRUCTURAL_WRITER}
+        pub wider: forall (C <: _ |=> Int) C => Int requires forall (a: C) OrderableIfRequiredBy(Keys(a), Write(*)) causes Raise(Int) = counted
+    "};
+    let interface = check_program(&mut GlobalContext::default(), &program(&code, &[]))
+        .unwrap_or_else(|errors| panic!("{errors:?}"));
+    let wider = interface
+        .lines()
+        .find_map(|line| line.strip_prefix("pub wider: "))
+        .unwrap();
+    assert!(wider.contains("causes Raise(Int)"), "{interface}");
+    assert!(wider.contains("OrderableIfRequiredBy("), "{interface}");
+}
+
+#[test]
+fn a_structural_writer_checks_the_collections_boxed_keys() {
+    let definition = STRUCTURAL_WRITER;
+    let interface =
+        check_program(&mut GlobalContext::default(), &program(definition, &[])).unwrap();
+    let signature = interface
+        .lines()
+        .find_map(|line| line.strip_prefix("pub counted: "))
+        .expect("the public member has a contract");
+    assert_eq!(
+        signature,
+        "forall (T1 <: _ |=> Int) T1 => Int requires forall (c: T1) OrderableIfRequiredBy(Keys(c), Write(*))"
+    );
+    let code = indoc::formatdoc! {"
+        {definition}
+        pub checked: {signature} = counted
+    "};
+    let checked = check_program(&mut GlobalContext::default(), &program(&code, &[]))
+        .unwrap_or_else(|errors| panic!("{errors:?}"));
+    assert!(
+        checked
+            .lines()
+            .any(|l| l.strip_prefix("pub checked: ") == Some(signature)),
+        "{checked}"
+    );
+    for invalid in [
+        "forall (C <: _ |=> Int, D <: _ |=> Int) C => Int requires forall (a: D) OrderableIfRequiredBy(Keys(a), Write(*))".to_owned(),
+        signature.replace("Write(*)", "nothing"),
+        signature.split_once(" requires ").unwrap().0.to_owned(),
+    ] {
+        let source = format!("{definition}pub wrong: {invalid} = counted");
+        let errors = check_program(&mut GlobalContext::default(), &program(&source, &[]))
+            .expect_err("the ordering condition is required even without a call");
+        assert!(
+            errors
+                .errors
+                .iter()
+                .any(|e| e.message().contains("OrderableIfRequiredBy(")),
+            "{errors:?}"
+        );
+    }
+    let renamed = "forall (C <: _ |=> Int) C => Int requires forall (source: C) OrderableIfRequiredBy(Keys(source), Write(*))";
+    let code = indoc::formatdoc! {"
+        {code}
+        pub renamed: {renamed} = checked
+    "};
+    for name in ["counted", "checked", "renamed"] {
+        check_scalar(
+            &format!("{code}{name}(box(map([2: 20, 1: 10])))"),
+            Value::int(2),
+        );
+        check_compile_error(
+            &format!("{code}{name}(box(map([(a=1): 10, (a=2): 20])))"),
+            "runs a loop in its source's position order",
+        );
+    }
+}
+
+#[test]
 fn an_appending_callback_needs_no_ordered_positions() {
     check_scalar(
         indoc! {"
@@ -380,8 +591,42 @@ fn an_inferred_callback_contract_retains_orderable_if_required_by() {
     "};
     let interface = check_program(&mut GlobalContext::default(), &program(code, &[]))
         .unwrap_or_else(|errors| panic!("{errors:?}"));
-    assert!(interface.contains("OrderableIfRequiredBy("), "{interface}");
+    assert_eq!(
+        interface.matches("OrderableIfRequiredBy(").count(),
+        1,
+        "{interface}"
+    );
+    assert!(interface.contains("forall (c: r::Elements)"), "{interface}");
+    assert!(interface.contains("Elements <: _ |=> "), "{interface}");
+    assert!(!interface.contains("FunctionKind("), "{interface}");
+    assert!(!interface.contains(": Capabilities at"), "{interface}");
     assert!(!interface.contains("?"), "{interface}");
+}
+
+#[test]
+fn an_ordering_requirement_can_depend_on_a_joined_callback() {
+    let library = indoc! {"
+        def pure(y: Int) => Int:
+            0
+        pub def each(f, xs, enabled: Bool):
+            act = f if enabled else pure
+            for x in xs:
+                act(x)
+            0
+    "};
+    let caller = indoc! {"
+        import library
+        def fail(x: Int) => Int:
+            raise x
+        try:
+            library::each(fail, [1] ++ [2], True)
+        except Int as e:
+            e
+    "};
+    super::modules::assert_refused(
+        &program(caller, &[("library", library)]),
+        "this call runs a loop in its source's position order",
+    );
 }
 
 #[test]
@@ -395,6 +640,103 @@ fn a_written_callback_contract_states_orderable_if_required_by() {
     let interface = check_program(&mut GlobalContext::default(), &program(code, &[]))
         .unwrap_or_else(|errors| panic!("{errors:?}"));
     assert!(interface.contains("OrderableIfRequiredBy("), "{interface}");
+}
+
+#[rstest]
+#[case::ordered("Box(Array(2, Int))", "fail", true)]
+#[case::unordered_but_pure("Box(FullMap({key: Int}, Int))", "pure", true)]
+#[case::unordered_and_effectful("Box(FullMap({key: Int}, Int))", "fail", false)]
+#[case::one_unordered_alternative("Box(Array(2, Int) | FullMap({key: Int}, Int))", "fail", false)]
+fn a_quantified_ordering_requirement_checks_the_keys_of_its_collection(
+    #[case] collections: &str,
+    #[case] callback: &str,
+    #[case] accepted: bool,
+) {
+    let library = format!(
+        "pub def apply(E <: Effect, f: (Int => Int causes E)) => Int requires \
+         forall (c: {collections}) OrderableIfRequiredBy(Keys(c), E) causes E:\n    f(1)\n"
+    );
+    let caller = if callback == "pure" {
+        "import library\ndef pure(x: Int) => Int:\n    x\nlibrary::apply(pure)\n"
+    } else {
+        "import library\ndef fail(x: Int) => Int:\n    raise x\n\
+         try:\n    library::apply(fail)\nexcept Int as e:\n    e\n"
+    };
+    let program = program(caller, &[("library", &library)]);
+    if accepted {
+        check_program_scalar(&program, Value::int(1));
+    } else {
+        super::modules::assert_refused(&program, "which have no order");
+    }
+}
+
+#[rstest]
+#[case::nominal_ordered("Bag::new(box([1, 2]))", true)]
+#[case::structural_unordered("box(map([(key=1): 1, (key=2): 2]))", false)]
+fn a_quantified_ordering_requirement_reads_an_iterable_member(
+    #[case] source: &str,
+    #[case] accepted: bool,
+) {
+    let library = indoc! {"
+        pub def apply(C, E <: Effect, f: (Int => Int causes E), xs: C) => Int requires r: Iterable(C), forall (c: r::Elements) OrderableIfRequiredBy(Keys(c), E) causes E:
+            f(1)
+    "};
+    let caller = format!(
+        "{}\n{}",
+        indoc! {"
+            import library
+            type Bag = Box(Array(2, Int))
+            instance Iterable(Bag):
+                Elements = Box(Array(2, Int))
+                def elements(b):
+                    b.extract()
+            def fail(x: Int) => Int:
+                raise x
+        "},
+        format_args!("try:\n    library::apply(fail, {source})\nexcept Int as e:\n    e\n")
+    );
+    let program = program(&caller, &[("library", library)]);
+    if accepted {
+        check_program_scalar(&program, Value::int(1));
+    } else {
+        super::modules::assert_refused(&program, "which have no order");
+    }
+}
+
+#[rstest]
+#[case::ordered("Array(2, Int)", "fail", true)]
+#[case::unordered_but_pure("FullMap({key: Int}, Int)", "pure", true)]
+#[case::unordered_and_effectful("FullMap({key: Int}, Int)", "fail", false)]
+fn a_nested_ordering_requirement_reads_the_outer_iterable_member(
+    #[case] group: &str,
+    #[case] callback: &str,
+    #[case] accepted: bool,
+) {
+    let library = indoc! {"
+        pub def apply(C, E: Int => Effect, f: ((x: Int) => Int causes E(x)), xss: C) => Int requires r: Iterable(C), forall (G: Codomain(r::Elements)) (s: Iterable(G), forall (c: s::Elements) OrderableIfRequiredBy(Keys(c), E(_))) causes E(1):
+            f(1)
+    "};
+    let caller = indoc::formatdoc! {"
+        import library
+        def pure(x: Int) => Int:
+            x
+        def fail(x: Int) => Int:
+            raise x
+        pub def caller(groups: Box(Array(1, Box({group})))) => Int:
+            library::apply({callback}, groups)
+    "};
+    let program = program(&caller, &[("library", library)]);
+    if accepted {
+        check_program(&mut GlobalContext::default(), &program)
+            .unwrap_or_else(|errors| panic!("{errors:?}"));
+    } else {
+        let errors = check_program(&mut GlobalContext::default(), &program)
+            .expect_err("an effectful callback needs ordered positions");
+        assert!(
+            format!("{errors:?}").contains("which have no order"),
+            "{errors:?}"
+        );
+    }
 }
 
 #[test]
@@ -413,14 +755,42 @@ fn an_exact_callback_contract_must_retain_its_ordering_requirement() {
     );
 }
 
-#[test]
-fn importing_a_callback_function_preserves_its_ordering_requirement() {
-    let library = indoc! {"
-        pub def each(f, xs):
+#[rstest]
+#[case::source_collection("r::Elements", true)]
+#[case::unrelated_collection("Box(Array(2, Int))", false)]
+fn a_collection_key_requirement_can_annotate_the_loop_that_reads_them(
+    #[case] collection: &str,
+    #[case] accepted: bool,
+) {
+    let code = indoc! {"
+        pub def each(C, E <: Effect, f: (Int => Int causes E), xs: C) => Int requires only r: Iterable(C), r::Elements <: _ |=> Int, forall (c: r::Elements) OrderableIfRequiredBy(Keys(c), E) causes E:
             for x in xs:
                 f(x)
             0
-    "};
+    "}.replace("(c: r::Elements)", &format!("(c: {collection})"));
+    let checked = check_program(&mut GlobalContext::default(), &program(&code, &[]));
+    if accepted {
+        checked.unwrap_or_else(|errors| panic!("{errors:?}"));
+    } else {
+        let errors = checked.expect_err("an unrelated collection does not cover the loop");
+        assert!(
+            format!("{errors:?}").contains("does not list"),
+            "{errors:?}"
+        );
+    }
+}
+
+#[rstest]
+#[case::constant("0")]
+#[case::loop_element("x")]
+fn importing_a_callback_function_preserves_its_ordering_requirement(#[case] argument: &str) {
+    let library = indoc! {"
+        pub def each(f, xs):
+            for x in xs:
+                f(ARGUMENT)
+            0
+    "}
+    .replace("ARGUMENT", argument);
     let caller = indoc! {"
         import library
         def fail(x: Int) => Int:
@@ -431,9 +801,39 @@ fn importing_a_callback_function_preserves_its_ordering_requirement() {
             e
     "};
     super::modules::assert_refused(
-        &program(caller, &[("library", library)]),
+        &program(caller, &[("library", &library)]),
         "this call runs a loop in its source's position order",
     );
+}
+
+#[rstest]
+#[case::matching_domains("Int", true)]
+#[case::wrong_quantified_domain("String", false)]
+fn a_quantified_ordering_condition_uses_its_binders_in_both_operands(
+    #[case] domain: &str,
+    #[case] accepted: bool,
+) {
+    let source = indoc! {"
+        pub def invoke(E: Int => Effect, f: ((k: Int) => Int causes E(k)), arg: Int) => Int requires forall (lo: Int, key: DOMAIN) OrderableIfRequiredBy({Int where _ >= lo}, E(key), E(arg)) causes E(0):
+            f(0)
+    "}
+    .replace("DOMAIN", domain);
+    let program = program(&source, &[]);
+    let result = check_program(&mut GlobalContext::default(), &program);
+    if accepted {
+        let interface = result.unwrap_or_else(|errors| panic!("{errors:?}"));
+        assert!(
+            interface.contains("E(key)") && interface.contains("E(arg)"),
+            "{interface}"
+        );
+        assert!(!interface.contains("E(_)"), "{interface}");
+    } else {
+        let errors = result.expect_err("an ordering effect has a wrong family argument");
+        assert!(
+            format!("{errors:?}").contains("argument of the clause family `E`"),
+            "{errors:?}"
+        );
+    }
 }
 
 /// A loop's printed ordering contract, written back as an annotation of its function, is
@@ -445,6 +845,15 @@ fn importing_a_callback_function_preserves_its_ordering_requirement() {
         pub def each(f, xs):
             for x in xs:
                 f(x)
+            0
+    "}
+)]
+#[case::a_callback_at_a_constant(
+    "each",
+    indoc! {"
+        pub def each(f, xs):
+            for x in xs:
+                f(0)
             0
     "}
 )]
@@ -476,8 +885,13 @@ fn a_printed_ordering_contract_can_annotate_its_definition(
         .unwrap_or_else(|| panic!("{interface}"));
     let implementation = definition.replace(&format!("pub def {name}"), &format!("def {name}"));
     let code = format!("{implementation}\npub checked: {signature} = {name}\n");
-    check_program(&mut GlobalContext::default(), &program(&code, &[]))
+    let checked = check_program(&mut GlobalContext::default(), &program(&code, &[]))
         .unwrap_or_else(|errors| panic!("{errors:?}\n{interface}"));
+    let exported = checked
+        .lines()
+        .find_map(|line| line.strip_prefix("pub checked: "))
+        .expect("the checked alias has a contract");
+    assert_eq!(exported, signature);
 }
 
 #[rstest]
@@ -624,29 +1038,96 @@ fn a_written_ordering_requirement_is_checked_at_each_use(
     }
 }
 
-#[test]
-fn a_nested_callback_contract_retains_each_loops_condition() {
-    let definition = indoc! {"
+#[rstest]
+#[case::element(indoc! {"
         pub def nested(f, xss):
             for xs in xss:
                 for x in xs:
                     f(x)
             0
-    "};
+    "}, 1)]
+#[case::constant(indoc! {"
+        pub def nested(f, xss):
+            for xs in xss:
+                for x in xs:
+                    f(0)
+            0
+    "}, 1)]
+#[case::three_loops(indoc! {"
+        pub def nested(f, xsss):
+            for xss in xsss:
+                for xs in xss:
+                    for x in xs:
+                        f(x)
+            0
+    "}, 2)]
+fn a_printed_nested_callback_contract_can_annotate_its_definition(
+    #[case] definition: &str,
+    #[case] nested_ranges: usize,
+) {
     let interface = check_program(&mut GlobalContext::default(), &program(definition, &[]))
         .unwrap_or_else(|errors| panic!("{errors:?}"));
-    assert_eq!(
-        interface.matches("OrderableIfRequiredBy(").count(),
-        2,
-        "{interface}"
-    );
     assert!(!interface.contains('?'), "{interface}");
     let signature = interface
         .lines()
         .find_map(|line| line.strip_prefix("pub nested: "))
         .expect("the public member has a contract");
+    assert!(signature.contains("Codomain(r::Elements)"), "{interface}");
+    assert_eq!(
+        signature.matches("Codomain(").count(),
+        nested_ranges,
+        "{interface}"
+    );
+    assert!(
+        signature.contains("forall (c: r1::Elements)"),
+        "{interface}"
+    );
     let implementation = definition.replace("pub def nested", "def nested");
     let code = format!("{implementation}\npub checked: {signature} = nested\n");
-    check_program(&mut GlobalContext::default(), &program(&code, &[]))
+    let checked = check_program(&mut GlobalContext::default(), &program(&code, &[]))
         .unwrap_or_else(|errors| panic!("{errors:?}\n{interface}"));
+    let exported = checked
+        .lines()
+        .find_map(|line| line.strip_prefix("pub checked: "))
+        .expect("the checked alias has a contract");
+    assert_eq!(exported, signature);
+
+    let wrong_range = signature.replace("forall (c: r1::Elements)", "forall (c: r::Elements)");
+    let code = format!("{implementation}\npub checked: {wrong_range} = nested\n");
+    let errors = check_program(&mut GlobalContext::default(), &program(&code, &[]))
+        .expect_err("an order requirement on the outer collection cannot cover the inner one");
+    assert!(format!("{errors:?}").contains("OrderableIfRequiredBy("));
+}
+
+#[rstest]
+#[case::ordered(true, "[[1, 2]]", Some(1))]
+#[case::unordered_pure(false, "[map([(key=1): 1])]", Some(0))]
+#[case::unordered_effectful(true, "[map([(key=1): 1])]", None)]
+fn a_written_nested_callback_contract_is_checked_in_its_body_and_at_calls(
+    #[case] raises: bool,
+    #[case] source: &str,
+    #[case] result: Option<i64>,
+) {
+    let callback = if raises { "raise x" } else { "x" };
+    let call = format!("nested(callback, {source})");
+    let run = if raises {
+        format!("try:\n    {call}\nexcept Int as e:\n    e")
+    } else {
+        call
+    };
+    let code = indoc::formatdoc! {"
+        def nested(C, A, R: A => Context, E: A => Effect, f: ((x: A) => _ requires R(x) causes E(x)), xss: C) => Int requires r: Iterable(C), forall (G: Codomain(r::Elements)) (s: Iterable(G), s::Elements <: _ |=> A, forall (c: s::Elements) OrderableIfRequiredBy(Keys(c), E(_))), forall (c: r::Elements) OrderableIfRequiredBy(Keys(c), E(_)), R(_) causes E(_):
+            for xs in xss:
+                for x in xs:
+                    f(x)
+            0
+        def callback(x: Int) => Int:
+            {callback}
+        {run}
+    "};
+    if let Some(result) = result {
+        check_scalar(&code, Value::int(result));
+    } else {
+        super::modules::assert_refused(&program(&code, &[]), "which have no order");
+    }
 }

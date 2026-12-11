@@ -106,16 +106,19 @@ fn distinct_predicate_terms(expr: &Expr) -> Vec<Vec<crate::ccl::provenance::Node
         e.walk_children(|c| ids_of(c, out));
     }
     fn from_ty(t: &Type, acc: &mut HashMap<usize, Vec<NodeId>>, seen: &mut HashSet<usize>) {
-        if let Type::Refinement(_, rs) = t {
-            for r in rs.iter() {
-                let key = std::rc::Rc::as_ptr(&r.predicate) as usize;
-                if seen.insert(key) {
-                    let mut v = Vec::new();
-                    ids_of(&r.predicate, &mut v);
-                    v.sort_unstable();
-                    acc.insert(key, v);
-                    from_expr(&r.predicate, acc, seen);
-                }
+        for term in t
+            .own_refinements()
+            .iter()
+            .map(|r| &r.predicate)
+            .chain(t.held_terms())
+        {
+            let key = std::rc::Rc::as_ptr(term) as usize;
+            if seen.insert(key) {
+                let mut v = Vec::new();
+                ids_of(term, &mut v);
+                v.sort_unstable();
+                acc.insert(key, v);
+                from_expr(term, acc, seen);
             }
         }
         t.walk_children(|c| from_ty(c, acc, seen));
@@ -556,10 +559,10 @@ impl Uniquifier {
         // the scope the clause is written in (`docs/chl-spec.md`, "Writing requirements and
         // effects"). A name that resolves to no binder stays raw, and inference refuses it.
         if let Type::Fun { capabilities, .. } = t
-            && let crate::ccl::capabilities::Repr::Written(written) = capabilities.repr()
+            && let Some((written, _)) = capabilities.annotation_clause()
         {
             let resolved = written.map_names(|n| self.resolve(n).unwrap_or_else(|| n.clone()));
-            *capabilities = crate::ccl::capabilities::Capabilities::written(resolved);
+            *capabilities = crate::ccl::capabilities::Capabilities::from_clause(resolved);
         }
         if let Type::Refinement(_, refinements) = t {
             // A handle clone, so `self` stays freely borrowable for the rebuild —
@@ -573,6 +576,14 @@ impl Uniquifier {
                     true
                 });
             });
+        } else {
+            let memo = self.memo.clone();
+            for held in t.held_terms_mut() {
+                memo.rebuild(held, &(), |term| {
+                    self.expr(term);
+                    true
+                });
+            }
         }
         t.walk_children_mut(|c| self.ty(c));
     }

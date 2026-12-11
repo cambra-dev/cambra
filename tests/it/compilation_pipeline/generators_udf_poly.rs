@@ -33,6 +33,93 @@ fn test_function_def_scalar(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
 
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::result_context(
+    indoc! {"
+        def f(k: Int):
+            []
+        xs: _ |=> Int = f(2)
+        ys: _ |=> String = f(2)
+        sum(xs) + sum([1 for y in ys])
+    "},
+    Value::int(0),
+)]
+#[case::lexical_capture(
+    indoc! {"
+        base = 3
+        def f(k):
+            k + base
+        def g(base):
+            f(base)
+        g(4)
+    "},
+    Value::int(7),
+)]
+#[case::local_boxed_collection(
+    indoc! {"
+        def f(choice):
+            xs: List(Int) = box([1, 2]) if choice else box([4])
+            [x + 1 for x in xs]
+        sum(f(True)) + sum(f(False))
+    "},
+    Value::int(10),
+)]
+#[case::call_in_a_collection_predicate(
+    indoc! {"
+        def above(x, k):
+            x > k
+        def f(k):
+            [x for x in [1, 2, 3] if above(x, k)]
+        sum(f(1))
+    "},
+    Value::int(5),
+)]
+#[case::nested_capture(
+    indoc! {"
+        def f(a):
+            def g(b):
+                a + b
+            g(1)
+        f(2) + f(3)
+    "},
+    Value::int(7),
+)]
+fn specialization_with_a_scalar_input(#[case] code: &str, #[case] expected: Value) {
+    check_scalar(code, expected);
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::product(
+    indoc! {"
+        def f(p):
+            p.0 + p.1
+        f((1, 2))
+    "},
+    Value::int(3),
+)]
+#[case::collection(
+    indoc! {"
+        def f(xs):
+            sum(xs)
+        f([1, 2, 3])
+    "},
+    Value::int(6),
+)]
+#[case::nominal(
+    indoc! {"
+        type Counter = Int
+        def same(x):
+            x
+        same(Counter::new(3)).extract()
+    "},
+    Value::int(3),
+)]
+fn specialization_with_a_closed_structural_input(#[case] code: &str, #[case] expected: Value) {
+    check_scalar(code, expected);
+}
+
 // A function passed as an argument reaches its call. In a multi-argument function the
 // parameter is a component of the argument tuple, so the call's callee is a projection of
 // that tuple until the inliner folds it (`src/ccl/design/optimization.md`, "Functions held
@@ -125,6 +212,20 @@ fn a_callee_chosen_by_a_conditional_is_refused() {
             (inc if c else dbl)(5)
         "},
         "a called expression must be a name, a field (`(r.f)(x)`), a call",
+    );
+}
+
+/// A call applies a function, not a collection, even where the collection's keys fit the
+/// argument (`docs/chl-spec.md`, "3.8 Function calls"): a collection is looked up.
+#[test]
+fn calling_a_collection_is_refused() {
+    check_compile_error(
+        indoc! {"
+            pub def go(c: Int |=> Int) => Int:
+                c(1)
+            1
+        "},
+        "a compute function ⇒ and a data collection ⤇ met at one position",
     );
 }
 
@@ -636,6 +737,31 @@ fn an_error_a_use_causes_in_the_body_is_reported_at_the_use() {
     check_compile_error(code, "[<test>:4:1]");
 }
 
+#[test]
+fn a_reemitted_argument_keeps_its_contribution_origin() {
+    use cambra::ccl::context::CompileError;
+    let code = indoc! {r#"
+        def f(a):
+            x = a if a > 0 else "s"
+            1
+        f(1)
+    "#};
+    let mut ctx = GlobalContext::default();
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let Err(errors) = compile_program(&mut ctx, &LoadedProgram::test(code), consumer) else {
+        panic!("the inconsistent body must be rejected");
+    };
+    let [CompileError::Infer { related, .. }] = errors.as_slice() else {
+        panic!("expected one inference error, got {errors:?}");
+    };
+    let contributions: Vec<_> = related
+        .iter()
+        .filter(|(_, label)| label.starts_with("contributes {Int"))
+        .map(|(span, _)| span.start)
+        .collect();
+    assert_eq!(contributions, [code.rfind("f(1)").unwrap()]);
+}
+
 // A call that fails against a definition the definition alone already rejects reports the
 // definition's error, at the definition: `a` is read both as a tuple and as a record.
 #[rstest]
@@ -690,16 +816,100 @@ fn an_error_a_use_causes_through_another_definition_is_reported_at_the_outer_use
 // definition's, reported once at the call in its body rather than again at each use.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-fn an_error_the_enclosing_definition_causes_is_reported_in_its_body() {
-    let code = indoc! {r#"
+#[case::called("f(1)")]
+#[case::unused("1")]
+fn an_error_the_enclosing_definition_causes_is_reported_in_its_body(#[case] result: &str) {
+    let definition = indoc! {r#"
         def g(c, a):
             x = a if c else "s"
             a
         def f(b):
             g(True, 2)
-        f(1)
     "#};
-    assert_eq!(inference_error_sites(code), ["g"]);
+    let code = [definition, result].concat();
+    assert_eq!(inference_error_sites(&code), ["g"]);
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::different_widths("(4, 5, 6)", "Tuples of different widths meet")]
+#[case::different_field_types(r#"(4, "s")"#, "The values that meet here have no common type")]
+fn a_projection_in_an_unused_call_still_checks_the_whole_join(
+    #[case] argument: &str,
+    #[case] diagnostic: &str,
+) {
+    let code = indoc! {"
+        def g(c, a, b):
+            x = a if c else b
+            x.0
+        def f(unused):
+            g(True, (2, 3), ARGUMENT)
+        1
+    "};
+    check_compile_error(&code.replace("ARGUMENT", argument), diagnostic);
+}
+
+#[test]
+fn a_result_annotation_does_not_hide_a_conflicting_join_in_an_unused_call() {
+    check_compile_error(
+        indoc! {r#"
+            def g(c, a, b) => {x: Int}:
+                a if c else b
+            def f(unused):
+                g(True, (x=2, y=3), (x=4, y="s"))
+            1
+        "#},
+        "The values that meet here have no common type",
+    );
+}
+
+#[test]
+fn a_nested_definition_checks_its_captured_argument_in_an_unused_call() {
+    check_compile_error(
+        indoc! {r#"
+            def outer(a):
+                def nested(flag):
+                    b = a if flag else "s"
+                    flag
+                1
+            def f(unused):
+                outer(2)
+            1
+        "#},
+        "The values that meet here have no common type",
+    );
+}
+
+#[test]
+fn an_unused_nested_join_checks_the_full_types_of_captured_parameters() {
+    check_compile_error(
+        indoc! {r#"
+            def outer(R, A <: R, B <: R, a: A, b: B, witness: R) requires A <: R, B <: R:
+                def local(flag):
+                    selected = a if flag else b
+                    seen: R = selected
+                    flag
+                witness
+            def caller(unused):
+                x = outer((x=2, y=3), (x=4, y="s"), (x=5))
+                x.x
+            1
+        "#},
+        "Conflicting Types: Int | String",
+    );
+}
+
+#[test]
+fn written_subtype_bounds_only_require_the_common_supertype() {
+    check_scalar(
+        indoc! {r#"
+            def outer(R, A <: R, B <: R, a: A, b: B, witness: R):
+                witness
+            x = outer((x=2, y=3), (x=4, y="s"), (x=5))
+            x.x
+        "#},
+        Value::int(5),
+    );
 }
 
 // A use that shares another use's specialization reports that specialization's error
@@ -753,6 +963,32 @@ fn test_collection_udf_through_poly_wrapper_two_element_types() {
         g = \ys -> f(ys)
         sum(g([1, 2, 3])) + sum(g(["a", "b"]))"#};
     check_scalar(code, Value::int(5));
+}
+
+#[test]
+fn a_collection_wrapper_preserves_each_boxs_keys() {
+    check_scalar(
+        indoc! {r#"
+            copy = \xs -> [x for x in xs]
+            wrap = \ys -> copy(ys)
+            a = box([1, 2])
+            b = box([3, 4, 5])
+            sum(wrap(a)) + sum(wrap(b))
+        "#},
+        Value::int(15),
+    );
+}
+
+#[test]
+fn a_collection_wrapper_preserves_the_element_type_for_its_consumer() {
+    check_compile_error(
+        indoc! {r#"
+            copy = \xs -> [x for x in xs]
+            wrap = \ys -> copy(ys)
+            sum(wrap(["a", "b"]))
+        "#},
+        "Type mismatch for `sum`: expected Int, found String",
+    );
 }
 
 // Generator `def` chained through a poly wrapper at two element types — the
@@ -1122,6 +1358,21 @@ fn alias_of_a_generator() {
     );
 }
 
+#[test]
+fn chained_generator_aliases_keep_each_calls_channel() {
+    check_scalar(
+        indoc! {r#"
+            def ones(xs):
+                for x in xs:
+                    yield 1
+            first = ones
+            second = first
+            sum(second([1, 2, 3])) + 10 * sum(second(["a", "b"]))
+        "#},
+        Value::int(23),
+    );
+}
+
 // The alias carries the requirements of the binding it names, so a call through
 // it is checked against them at the call.
 #[rstest]
@@ -1136,6 +1387,43 @@ fn alias_carries_the_requirements_of_its_binding() {
         "#},
         "No Addable instance",
     );
+}
+
+/// Each call through the local alias supplies the values used by the filter and
+/// has the effect of evaluating it. The handler covers both calls.
+#[test]
+fn a_local_alias_keeps_the_returned_filter_and_its_effect() {
+    check_scalar(
+        indoc! {"
+            def p(x):
+                if x == 3:
+                    raise 100 + x
+                x > 1
+            def keep(xs, k):
+                [x + k for x in xs if p(x + k)]
+            def caught(n: Int) => Int causes nothing:
+                f = keep
+                try:
+                    sum(f([0, 1, 2], n))
+                except Int as e:
+                    e
+            caught(7) + caught(1)
+        "},
+        Value::int(127),
+    );
+}
+
+#[rstest]
+#[case::exact("numbers: Int => Int = id")]
+#[case::bounded("numbers <: (Int => Int) = id")]
+fn a_written_alias_checks_its_own_domain(#[case] binding: &str) {
+    let source = indoc::formatdoc! {r#"
+        def id(x):
+            x
+        {binding}
+        numbers("abc")
+    "#};
+    check_compile_error(&source, "expected Int, found String");
 }
 
 // An alias of a monomorphic binding stays monomorphic. `m`'s variables sit one
@@ -1286,11 +1574,89 @@ fn a_type_parameter_instantiated_at_nested_groups(#[case] code: &str) {
     );
 }
 
+#[rstest]
+#[case::constructor(indoc! {"
+    def read(o: Option(Int)):
+        match o:
+            case Option::some(n):
+                def add(x):
+                    x + o!
+                add(3)
+            case Option::none:
+                0
+    read(Option::some(4))
+"})]
+#[case::default_arm(indoc! {"
+    def read(o: Option(Int)):
+        match o:
+            case Option::none:
+                0
+            case _:
+                def add(x):
+                    x + o!
+                add(3)
+    read(Option::some(4))
+"})]
+fn a_local_function_keeps_the_facts_of_its_defining_arm(#[case] code: &str) {
+    check_scalar(code, Value::int(7));
+}
+
+#[test]
+fn a_call_in_an_arm_cannot_justify_an_unwrap_in_an_outer_definition() {
+    check_compile_error(
+        indoc! {"
+            def read(o: Option(Int)):
+                def add(x):
+                    x + o!
+                match o:
+                    case Option::some(n):
+                        add(n)
+                    case Option::none:
+                        0
+            read(Option::some(4))
+        "},
+        "where not _.is_none()",
+    );
+}
+
+#[rstest]
+#[case::payload(indoc! {"
+    def total(xs):
+        sum(xs)
+    def read(o: Option(Int)):
+        match o:
+            case Option::some(n):
+                total([x for x in [1, 2, 3, 4] if x > n])
+            case Option::none:
+                0
+    read(Option::some(2))
+"}, 7)]
+#[case::group(indoc! {r"
+    def total(xs):
+        sum(xs)
+    o = Option::some(1)
+    match o:
+        case Option::some(n):
+            sum([total(g) for g in groupby([1, 2, 3, 4], \e -> e // 3)])
+        case Option::none:
+            0
+"}, 10)]
+#[case::handler(indoc! {"
+    def total(xs):
+        sum(xs)
+    try:
+        raise 2
+    except Int as n:
+        total([x for x in [1, 2, 3, 4] if x > n])
+"}, 7)]
+fn a_specialization_in_an_arm_stands_under_the_binder_it_reads(
+    #[case] code: &str,
+    #[case] expected: i64,
+) {
+    check_scalar(code, Value::int(expected));
+}
+
 /// A definition applied under a `match` pattern's binder to a collection filtered by that binder.
-/// The specialization's resolved instance reads no binder between the definition and the use, so
-/// it is specialized at the definition rather than placed under the pattern binder, which takes
-/// no placed clone (`src/ccl/design/type-inference.md`, "A specialization stands where its types
-/// are in scope").
 #[rstest]
 #[case::applied_in_place(indoc! {r"
     def big(g):
@@ -1379,4 +1745,34 @@ fn a_returned_comprehension_reading_a_parameter_beside_its_source() {
         "},
         Value::int(9),
     );
+}
+
+#[test]
+fn repeated_polymorphic_filter_uses_share_their_specialization() {
+    use cambra::ccl::context::{Phase, compile_to};
+    use cambra::ccl::names::SyntheticKind;
+    use cambra::ccl::{Expr, Name, TypedExprNode};
+
+    let code = indoc! {r#"
+        p = \x -> x == x
+        g = \xs -> [x for x in xs if p(x)]
+        a = g([1, 2])
+        b = g([1, 2])
+        c = g(["a", "b"])
+        sum(a) + sum(b) + sum([1 for z in c])
+    "#};
+    let expr = compile_to(&LoadedProgram::test(code), Phase::Infer)
+        .expect("the repeated filter uses type-check");
+    fn count(expr: &Expr) -> usize {
+        let own = match &expr.node {
+            TypedExprNode::Let { binding, .. } => usize::from(matches!(
+                &binding.name,
+                Name::Synthetic { kind: SyntheticKind::Mono(source), .. } if source.base() == "p"
+            )),
+            _ => 0,
+        };
+        expr.fold_children(own, |total, child| total + count(child))
+    }
+    assert_eq!(count(&expr), 2);
+    check_scalar(code, Value::int(8));
 }

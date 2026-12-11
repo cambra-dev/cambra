@@ -264,33 +264,6 @@ fn writes_a_root_cell(e: &Expr) -> bool {
         .any(|c| matches!(c, Effect::WriteCell(_)))
 }
 
-/// Whether evaluating `e` causes an effect `target` picks out on a variable `e` does not bind
-/// itself ([`Expr::capabilities`]). A write to a mutable variable `e` declares, or a feed to a
-/// feed it binds, is `e`'s own and reaches nothing past it.
-fn causes_past(
-    e: &Expr,
-    target: impl Fn(&crate::ccl::capabilities::Effect) -> Option<&Name>,
-) -> bool {
-    let set = e.capabilities.set();
-    let targets: Vec<Name> = set
-        .causes
-        .iter()
-        .filter_map(|c| target(c).cloned())
-        .collect();
-    if targets.is_empty() {
-        return false;
-    }
-    fn bound(e: &Expr, names: &mut HashSet<Name>) {
-        e.walk_binders(|b| {
-            names.insert(b.name.clone());
-        });
-        e.walk_children(|c| bound(c, names));
-    }
-    let mut own = HashSet::new();
-    bound(e, &mut own);
-    targets.iter().any(|x| !own.contains(x))
-}
-
 /// Whether evaluating `e` feeds a feed ([`Expr::capabilities`]): one of the program's, or one
 /// bound to a sink, whose contributions cause `AffectWorld`
 /// ([`Effect::contributes_to_a_feed`](crate::ccl::capabilities::Effect::contributes_to_a_feed)
@@ -391,11 +364,6 @@ fn erase_mut(expr: &mut Expr) {
     expr.walk_children_mut(erase_mut);
 }
 
-/// Whether `e` is a bare mutable write.
-fn is_mut_write(e: &Expr) -> bool {
-    matches!(e.node, TypedExprNode::MutWrite { .. })
-}
-
 /// The statement spine [`flatten_spine`] normalizes, which fixes what it carries as direct
 /// `ExprStmt` effects: every mutable write, and in a for-loop body every feed too.
 ///
@@ -413,27 +381,37 @@ enum Spine {
 }
 
 impl Spine {
-    /// Whether `e` is one of this spine's statements.
-    fn statement(self, e: &Expr) -> bool {
-        is_mut_write(e) || (self == Spine::LoopBody && matches!(e.node, TypedExprNode::Feed { .. }))
+    fn target(self, e: &Expr) -> Option<&Name> {
+        match &e.node {
+            TypedExprNode::MutWrite { place, .. } => Some(&place.root),
+            TypedExprNode::Feed { name, .. } if self == Spine::LoopBody => Some(name),
+            _ => None,
+        }
     }
 
-    /// Whether evaluating `e` performs one of this spine's statements: writes an induction
-    /// variable, or on a loop body's spine feeds a feed. Read off `e`'s capabilities
-    /// ([`Expr::capabilities`]), so a write counts wherever inlining left it: past a leading
-    /// binding, in a nested binding's definiens, under a mutable variable the writer body
-    /// declares, in a statement `if` or `for`. Gates `flatten_spine`'s `Let`-hoist, so a pure
-    /// `Let` (a join subplan) is left undisturbed. A feed a sink binds is bound outside every loop,
-    /// so a contribution to it, `AffectWorld` ([`feeds_a_sink`]) or `Append` of it, always counts.
+    /// The capabilities rule out a write cheaply. A borrow admits a write even
+    /// when the inlined body never performs one. Only an actual statement whose
+    /// target is bound outside `e` has to move onto the surrounding spine.
+    /// Sink feeds are bound outside every loop and cause `AffectWorld`.
     fn performs(self, e: &Expr) -> bool {
-        use crate::ccl::capabilities::Effect;
-        self.statement(e)
-            || (self == Spine::LoopBody && feeds_a_sink(e))
-            || causes_past(e, |c| match c {
-                Effect::Write(x) => Some(&x.root),
-                Effect::Append(f) if self == Spine::LoopBody => Some(f),
-                _ => None,
-            })
+        if self.target(e).is_some() || (self == Spine::LoopBody && feeds_a_sink(e)) {
+            return true;
+        }
+        if !(writes_an_induction_variable(e) || self == Spine::LoopBody && feeds(e)) {
+            return false;
+        }
+        fn reaches(spine: Spine, e: &Expr, local: &mut HashSet<Name>) -> bool {
+            if matches!(e.node, TypedExprNode::Lambda { .. }) {
+                return false;
+            }
+            // Names are unique, so no other branch can target a binder seen here.
+            e.walk_binders(|b| {
+                local.insert(b.name.clone());
+            });
+            spine.target(e).is_some_and(|name| !local.contains(name))
+                || e.any_child(|child| reaches(spine, child, local))
+        }
+        reaches(self, e, &mut HashSet::new())
     }
 }
 
@@ -570,7 +548,7 @@ fn hoist_writer_body(binding: TypedBinding, writer_body: Expr, body: Expr, spine
         ),
         // A bare writer terminal: its value is `unit`. The write itself moves to
         // a new spine position, keeping its id, source span and provenance.
-        _ if spine.statement(&writer_body)
+        _ if spine.target(&writer_body).is_some()
             || matches!(writer_body.node, TypedExprNode::For { .. }) =>
         {
             Expr::expr_stmt(writer_body, Expr::let_in(binding, unit_expr(), body))
@@ -926,7 +904,7 @@ fn flatten_spine(mut e: Expr, spine: Spine) -> Expr {
     // Reassociate the sequence before descending so its writes reach the continuation.
     if let TypedExprNode::ExprStmt { expr: effect, .. } = &e.node
         && let TypedExprNode::ExprStmt { expr: first, .. } = &effect.node
-        && (spine.statement(first) || spine.performs(effect))
+        && (spine.target(first).is_some() || spine.performs(effect))
     {
         // Re-association is a 1:1 reparent (two `ExprStmt` wrappers in, two out):
         // carry both ids so the statements survive as self-edges, not fresh mints.
@@ -1023,7 +1001,7 @@ fn flatten_spine(mut e: Expr, spine: Spine) -> Expr {
     }
     // A bare write reached in value/terminal position: it is a `Unit`-valued
     // statement, not a value to bind.
-    if spine.statement(&e) {
+    if spine.target(&e).is_some() {
         // The write keeps its own id and becomes the effect; the `ExprStmt` and
         // the `unit` body are new, and they exist to put this write in statement
         // position. So the recording names the write.
@@ -3288,6 +3266,7 @@ fn splice_after_unit(chain: Expr, tail: Expr) -> Expr {
                 ty: chain.ty,
                 user_annotation: chain.user_annotation,
                 capabilities: chain.capabilities,
+                input_mark: chain.input_mark,
                 own_capabilities: chain.own_capabilities,
                 node_id: chain.node_id,
                 site: chain.site,
@@ -3852,6 +3831,7 @@ impl<'a> WriterWalk<'a> {
                             ty: effect.ty,
                             user_annotation: effect.user_annotation,
                             capabilities: effect.capabilities,
+                            input_mark: effect.input_mark,
                             own_capabilities: effect.own_capabilities,
                             node_id: effect_id,
                             site: effect.site,
@@ -3969,6 +3949,7 @@ impl<'a> WriterWalk<'a> {
                     ty: block.ty,
                     user_annotation: block.user_annotation,
                     capabilities: block.capabilities,
+                    input_mark: block.input_mark,
                     own_capabilities: block.own_capabilities,
                     node_id: stmt_id,
                     site: block.site,

@@ -591,7 +591,7 @@ fn a_checked_module_prints_its_traits() {
                 first: C => Elem
                 scaled: forall (R) (C, R) => Int requires Multipliable(Int, R)
             pub type Bag = Int
-            pub firsts: forall (C) C => Int requires r: Container(C), r::Elem <: Int
+            pub firsts: forall (C) C => Int requires Container(C)
         "}
     );
 }

@@ -425,48 +425,55 @@ pub(super) fn compound_const_reads(
         .collect()
 }
 
-/// `expr`, a copy of a module's chain, with each refinement predicate in its type slots
-/// copied too, once per predicate, so a term several slots share stays one term. A copy of
-/// a chain shares its predicates with the module's, and uniquifying rebuilds each with the
-/// ids it had, so two runs of the module in one tree would hold two predicates of one id.
-/// The first copy in a tree keeps the module's, which the declarations of its nominal types
-/// share, so a predicate inference reads off a declaration is one the tree holds
-/// ([`ProgramLowering::holding_predicates`]). Copied in the chain's copy frame, a
-/// predicate's nodes are copies of the module's, as the chain's are.
-/// `copies` holds each predicate copied, with the original, which keeps its address from
-/// being reused while it keys the map.
-fn copy_predicates(
-    expr: &mut Expr,
-    copies: &mut HashMap<PredicateId, (Rc<crate::ccl::ty::HeldTerm>, Rc<crate::ccl::ty::HeldTerm>)>,
-) {
-    fn in_type(
-        ty: &mut Type,
-        copies: &mut HashMap<
-            PredicateId,
-            (Rc<crate::ccl::ty::HeldTerm>, Rc<crate::ccl::ty::HeldTerm>),
-        >,
-    ) {
+/// Each run has its own predicates and shared holes. Within one copy, all
+/// occurrences of a hole still name one type, and a term several slots share
+/// stays one term. Duplicating a chain shares its predicates with the module.
+/// Renaming preserves ids, so without this copy two runs in one tree would
+/// hold two distinct predicates with the same id.
+/// The first run keeps the predicates that the module's nominal declarations
+/// share with its chain ([`ProgramLowering::holding_predicates`]). Each later
+/// run copies the predicates in the chain's copy frame.
+struct RunTypeCopy<'a> {
+    mint: &'a mut crate::ccl::ty::SharedHoleMint,
+    holes: HashMap<u32, Type>,
+    // Retain the original so its address cannot be reused as a predicate id.
+    predicates: HashMap<PredicateId, (Rc<crate::ccl::ty::HeldTerm>, Rc<crate::ccl::ty::HeldTerm>)>,
+}
+
+impl RunTypeCopy<'_> {
+    fn in_expr(&mut self, expr: &mut Expr) {
+        expr.walk_type_slots_mut(|ty| self.in_type(ty));
+        expr.walk_children_mut(|child| self.in_expr(child));
+    }
+
+    fn in_type(&mut self, ty: &mut Type) {
+        if let Type::SharedHole(id) = ty {
+            *ty = self
+                .holes
+                .entry(*id)
+                .or_insert_with(|| self.mint.fresh())
+                .clone();
+            return;
+        }
         if let Type::Refinement(_, refinements) = ty {
             refinements.rewrite_each(|_, refinement| {
                 let id = refinement.predicate_id();
-                let copy = match copies.get(&id) {
+                let copy = match self.predicates.get(&id) {
                     Some((_, copy)) => Rc::clone(copy),
                     None => {
                         let mut copy = refinement.predicate.term().duplicate();
-                        copy_predicates(&mut copy, copies);
+                        self.in_expr(&mut copy);
                         let copy = crate::ccl::ty::HeldTerm::derived(copy, &refinement.predicate);
                         let original = Rc::clone(&refinement.predicate);
-                        copies.insert(id, (original, Rc::clone(&copy)));
+                        self.predicates.insert(id, (original, Rc::clone(&copy)));
                         copy
                     }
                 };
                 refinement.predicate = copy;
             });
         }
-        ty.walk_children_mut(|child| in_type(child, copies));
+        ty.walk_children_mut(|child| self.in_type(child));
     }
-    expr.walk_type_slots_mut(|ty| in_type(ty, copies));
-    expr.walk_children_mut(|child| copy_predicates(child, copies));
 }
 
 /// `chain`, a copy of the module that lowered in `scope` at `path`, with each top over a run's
@@ -890,7 +897,7 @@ pub(super) struct ProgramLowering<'a> {
     /// variables' histories ([`crate::ccl::Label::in_import`]).
     pub(super) spelled: HashMap<SmolStr, SharedImport>,
     /// The modules a copy in the tree being assembled holds the own predicates of
-    /// ([`copy_predicates`]).
+    /// ([`RunTypeCopy`]).
     pub(super) holding_predicates: HashSet<FileId>,
     /// Each shared import's chain, as linking created it, in the order created,
     /// which a module's check copies ([`ProgramLowering::check`]).
@@ -1462,7 +1469,12 @@ impl<'a> ProgramLowering<'a> {
             let _copy = crate::ccl::provenance::copy_frame("link.run");
             let mut chain = lowered.chain.duplicate();
             if !first {
-                copy_predicates(&mut chain, &mut HashMap::new());
+                RunTypeCopy {
+                    mint: ctx.shared_holes(),
+                    holes: HashMap::new(),
+                    predicates: HashMap::new(),
+                }
+                .in_expr(&mut chain);
             }
             // Every binder is bound in one place (`src/ccl/design/type-inference.md`), and each
             // run is a copy of its module's definitions.

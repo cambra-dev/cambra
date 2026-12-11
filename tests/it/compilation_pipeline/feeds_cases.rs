@@ -2649,6 +2649,80 @@ fn an_annotated_parameter_is_fed(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::int(expected));
 }
 
+/// With a fixed element type the call must supply a Feed(Int). With a
+/// polymorphic one the supplied Feed(String) constrains the forwarded write.
+#[rstest]
+#[case::argument(indoc! {"
+    def write(out: Feed(_), x):
+        out << x
+    def forward(out: Feed(_), x):
+        write(&out, x)
+    out: Feed(String)
+    forward(&out, 3)
+    sum([1 for x in out])
+"}, "expected String, found Int")]
+#[case::arithmetic_result(indoc! {"
+    def write(out: Feed(_), x):
+        out << x
+    def forward(out: Feed(_), x):
+        write(&out, x + 10)
+    out: Feed(String)
+    forward(&out, 3)
+    sum([1 for x in out])
+"}, "expected Int, found String")]
+#[case::closed_arithmetic(indoc! {"
+    def write(out: Feed(_)):
+        out << 2 + 3 * 4
+    def forward(out: Feed(_)):
+        write(&out)
+    out: Feed(String)
+    forward(&out)
+    sum([1 for x in out])
+"}, "expected Int, found String")]
+#[case::shared_operand(indoc! {"
+    def write(out: Feed(_), x):
+        out << x * x + x
+    def forward(out: Feed(_), x):
+        write(&out, x)
+    out: Feed(String)
+    forward(&out, 3)
+    sum([1 for x in out])
+"}, "expected String, found Int")]
+fn a_forwarded_write_checks_the_feed_element_type(#[case] code: &str, #[case] mismatch: &str) {
+    check_compile_error(code, &format!("Type mismatch for this call: {mismatch}"));
+}
+
+#[test]
+fn a_fixed_write_determines_the_forwarders_feed_before_any_call() {
+    let source = indoc! {"
+        def write(out: Feed(_)):
+            out << 2 + 3 * 4
+        pub def forward(out: Feed(_)):
+            write(&out)
+    "};
+    assert_eq!(
+        super::type_parameters::printed_annotation(source, "forward"),
+        "Feed(Int) => {}"
+    );
+}
+
+#[test]
+fn a_forwarded_write_keeps_the_result_of_dependent_operators() {
+    check_scalar(
+        indoc! {"
+            def write(out: Feed(_), x):
+                out << x * x + x
+            def forward(out: Feed(_), x):
+                write(&out, x)
+            out: Feed(Int)
+            forward(&out, 2)
+            forward(&out, 3)
+            sum(out)
+        "},
+        Value::int(18),
+    );
+}
+
 /// A module declares a Feed whose values are forwarded to its borrowed outputs.
 #[test]
 fn a_module_feed_fans_out() {

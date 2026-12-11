@@ -29,7 +29,7 @@ const SHOP: &str = indoc! {"
     def Price::hidden(self) => Int:
         1
     type Secret = Int
-    pub type Box(T) = T
+    pub type Parcel(T) = T
     pub type Amount = {amount: Int}
     pub abstract type Token:
         revoked
@@ -138,7 +138,7 @@ fn a_module_uses_the_types_it_declares(#[case] root: &str, #[case] state: &str) 
 #[case::type_arguments(
     indoc! {"
         import shop
-        b: shop::Box(Int) = shop::Box::new(5)
+        b: shop::Parcel(Int) = shop::Parcel::new(5)
         b.extract()
     "},
     5
@@ -311,7 +311,7 @@ fn a_method_call_reaches_a_type_through_another_module(
     "run mid as m\n",
     indoc! {"
         run lib(T=Int) as l
-        pub p = l::Box::new(1)
+        pub p = l::Parcel::new(1)
     "}
 )]
 #[case::through_a_parameter(
@@ -319,7 +319,7 @@ fn a_method_call_reaches_a_type_through_another_module(
     indoc! {"
         param U
         run lib(T=U) as l
-        pub p = l::Box::new(1)
+        pub p = l::Parcel::new(1)
     "}
 )]
 #[timeout(Duration::from_secs(10))]
@@ -331,8 +331,8 @@ fn a_method_call_through_another_module_takes_the_values_instance(
     let lib = indoc! {"
         param T
         visits: Cell(Int) := 0
-        pub type Box = Int
-        pub def Box::wrap(self, x: T) => T:
+        pub type Parcel = Int
+        pub def Parcel::wrap(self, x: T) => T:
             x
     "};
     check_program_scalar(
@@ -589,23 +589,23 @@ fn imports_given_different_arguments_reach_different_types() {
 #[rstest]
 #[case::named(indoc! {"
     param T
-    pub type Box = Int
-    pub def Box::wrap(self, x: T) => T:
+    pub type Parcel = Int
+    pub def Parcel::wrap(self, x: T) => T:
         x
 "})]
 #[case::through_a_function(indoc! {"
     param T
     def id(x: T) => T:
         x
-    pub type Box = Int
-    pub def Box::wrap(self, x):
+    pub type Parcel = Int
+    pub def Parcel::wrap(self, x):
         id(x)
 "})]
 #[case::through_a_binding(indoc! {"
     param T
     ident: T => T = \\x -> x
-    pub type Box = Int
-    pub def Box::wrap(self, x):
+    pub type Parcel = Int
+    pub def Parcel::wrap(self, x):
         ident(x)
 "})]
 #[timeout(Duration::from_secs(10))]
@@ -615,12 +615,12 @@ fn a_type_reaches_what_its_functions_reach(#[case] boxes: &str) {
             indoc! {"
                 import boxes(T=Int) as eu
                 import boxes(T=String) as us
-                b: us::Box = eu::Box::new(1)
+                b: us::Parcel = eu::Parcel::new(1)
                 b.extract()
             "},
             &[("boxes", boxes)],
         ),
-        "annotated as boxes(T=String)::Box, but inferred as boxes(T=Int)::Box",
+        "annotated as boxes(T=String)::Parcel, but inferred as boxes(T=Int)::Parcel",
     );
 }
 
@@ -634,7 +634,7 @@ fn a_method_call_takes_its_receivers_copy() {
             indoc! {r#"
                 import boxes(T=Int) as eu
                 import boxes(T=String) as us
-                us::Box::new(1).wrap("s")
+                us::Parcel::new(1).wrap("s")
             "#},
             &[(
                 "boxes",
@@ -642,8 +642,8 @@ fn a_method_call_takes_its_receivers_copy() {
                     param T
                     def id(x: T) => T:
                         x
-                    pub type Box = Int
-                    pub def Box::wrap(self, x):
+                    pub type Parcel = Int
+                    pub def Parcel::wrap(self, x):
                         id(x)
                 "},
             )],

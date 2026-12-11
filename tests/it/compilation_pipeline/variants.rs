@@ -816,6 +816,22 @@ fn test_match_on_parameter(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
 
+/// A written variant domain carries every tag it lists. At a use whose argument carries no value
+/// at `` `b ``, the scrutinee still carries `` `b ``, and the arm's payload is pinned.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_written_variant_domain_carries_a_tag_its_argument_does_not() {
+    let code = indoc::indoc! {r#"
+        def pick(A, B, x: {`a{A} | `b{B}}) => Int:
+            match x:
+                case `a(v):
+                    1
+                case `b(w):
+                    2
+        pick(`a(1))"#};
+    check_scalar(code, Value::int(1));
+}
+
 /// A function-typed parameter applied to a payload taken out of a `match` on another
 /// parameter.
 ///
@@ -937,7 +953,7 @@ fn test_function_parameter_beside_a_compound_argument(#[case] code: &str, #[case
     "#},
     Value::int(0)
 )]
-// The named arm still matches.
+// A named tag still gets the payload demand of its arm.
 #[case(
     indoc! {r#"
         def pick(r):
@@ -952,6 +968,51 @@ fn test_function_parameter_beside_a_compound_argument(#[case] code: &str, #[case
 )]
 fn test_default_arm_under_a_record_field(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
+}
+
+#[test]
+fn the_default_of_a_polymorphic_match_retains_its_singleton() {
+    check_scalar(
+        indoc! {r#"
+            def pick(r):
+                match r.v:
+                    case `a(n):
+                        n
+                    case _:
+                        0
+
+            match_value = pick((v=`a(5)))
+            default_value: {Int where _ == 0} = pick((v=`c("other")))
+            match_value + default_value
+        "#},
+        Value::int(5),
+    );
+}
+
+#[test]
+fn two_open_matches_check_their_own_tags_across_calls() {
+    check_scalar(
+        indoc! {r#"
+            def both(r, yes, no):
+                x = match r.v:
+                    case `a(flag):
+                        yes if flag else no
+                    case _:
+                        no
+                y = match r.v:
+                    case `b(payload):
+                        yes if payload.ok else no
+                    case _:
+                        no
+                (x, y)
+
+            a = both((v=`a(True)), 1, 10)
+            b = both((v=`b((ok=True))), 2, 20)
+            c = both((v=`c("other")), 3, 30)
+            a.0 + a.1 + b.0 + b.1 + c.0 + c.1
+        "#},
+        Value::int(93),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2318,10 +2379,10 @@ fn structural_variants_compare_by_tag_and_payload() {
 fn structural_variants_compare_inside_covariant_nominal_types() {
     check_scalar(
         indoc! {"
-            type Box(T):
+            type Wrapper(T):
                 new(T)
-            instance forall (T) Equatable(Box(T), Box(T)) requires Equatable(T, T)
-            Box::new(`a(1)) == Box::new(`a(1)) and Box::new(`a(1)) != Box::new(`b(1))
+            instance forall (T) Equatable(Wrapper(T), Wrapper(T)) requires Equatable(T, T)
+            Wrapper::new(`a(1)) == Wrapper::new(`a(1)) and Wrapper::new(`a(1)) != Wrapper::new(`b(1))
         "},
         Value::Bool(true),
     );
