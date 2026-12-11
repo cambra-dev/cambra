@@ -62,14 +62,13 @@ case "${cmd}" in
       die "workspace ${name} already exists; run: workspace.sh remove ${short}"
     fi
     [[ -e "${dir}" ]] && die "${dir} exists but jj does not track it; inspect and delete it by hand"
-    # `workspace add` cannot check out under --ignore-working-copy: it registers the workspace
-    # at an empty root commit and then errors. Tolerate exactly that error, then move the new
-    # workspace onto <base> from inside it, which snapshots only the new (empty) checkout.
-    # The root-based commit is empty and undescribed, so `jj new` abandons it.
-    if ! err="$("${JJ[@]}" workspace add --name "${name}" "${dir}" 2>&1)"; then
-      grep -q 'must be able to update the working copy' <<< "${err}" || die "${err}"
-    fi
-    jj -R "${dir}" --config ui.editor=true new "${base}" >&2
+    # `workspace add` cannot run under --ignore-working-copy: jj 0.44 registers the workspace at an
+    # empty root commit and then errors, and later versions refuse before creating anything. So it
+    # runs without the flag, directly onto <base>, which creates the new working-copy commit atop
+    # it. The only cost is jj's usual snapshot of the default workspace (a no-op when it is
+    # clean). Everything else here still skips the default working copy.
+    jj -R "${REPO}" --config ui.editor=true --config ui.paginate=never \
+      workspace add --name "${name}" -r "${base}" "${dir}" >&2
     mkdir -p "${CACHE}/target-${short}"
     echo "${dir}"
     ;;
