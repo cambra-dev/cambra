@@ -139,17 +139,14 @@ impl TileOperator for Constant {
             cx,
         );
         let consumer = crate::interpreter::notifications::shared_consumer(consumer);
-        let mut base = if self.key_source {
+        let base = if self.key_source {
             base.leaf(consumer.clone())
         } else {
             base
         };
-        base.subscriptions.push(SourceSubscription::Available(
-            consumer,
-            Projection::Everything,
-        ));
         Box::new(ConstantProducer {
             base,
+            subscription: SourceSubscription::Available(consumer, Projection::Everything),
             operator: self.clone(),
         })
     }
@@ -166,10 +163,15 @@ impl TileOperator for Constant {
 
 struct ConstantProducer {
     base: ProducerBase,
+    subscription: SourceSubscription,
     operator: Arc<Constant>,
 }
 
 impl TileProducer for ConstantProducer {
+    fn source_subscriptions(&self) -> &[SourceSubscription] {
+        std::slice::from_ref(&self.subscription)
+    }
+
     fn state_info(&self) -> ProducerStateInfo {
         ProducerStateInfo::holding(self.operator.tile.cell_count())
     }
@@ -2008,16 +2010,17 @@ mod projection_tests {
     use crate::interpreter::{BaseType, FunctionGuard};
 
     /// The constant the literal `[10, 20, 30, 40, 50]` denotes.
-    fn list_literal() -> ConstantProducer {
+    fn list_literal() -> Box<dyn TileProducer> {
         let tile = ints_by_position(&[10, 20, 30, 40, 50], true);
         let tiling = Tiling::data_function(
             Extent::uint_range(5),
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
-        ConstantProducer {
-            base: ProducerBase::unowned(ConstantProducer::alloc_id(), &tiling),
-            operator: Arc::new(Constant::collection(tile, tiling)),
-        }
+        Arc::new(Constant::collection(tile, tiling.clone())).subscribe(
+            tiling.universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        )
     }
 
     fn completeness(tile: &Tile) -> Predicate {
@@ -2073,10 +2076,12 @@ mod projection_tests {
     #[test]
     fn a_scalar_constant_is_read_whole_or_not_at_all() {
         let tiling = Tiling::cells(Extent::Base(BaseType::Int));
-        let mut seven = ConstantProducer {
-            base: ProducerBase::unowned(ConstantProducer::alloc_id(), &tiling),
-            operator: Arc::new(Constant::new(Value::Int(7), Extent::Base(BaseType::Int))),
-        };
+        let mut seven = Arc::new(Constant::new(Value::Int(7), Extent::Base(BaseType::Int)))
+            .subscribe(
+                tiling.universal_guard(),
+                Box::new(|| {}),
+                &mut SubscribeContext::new(),
+            );
         assert_eq!(
             seven.read_in_pipeline(tiling.universal_guard()),
             Tile::Scalar(ColumnValue::Ints(vec![7]))

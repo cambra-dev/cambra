@@ -1007,7 +1007,7 @@ pub(crate) struct RecordedAnswer {
 /// A source and the subscriber to which it delivers its decisions. A finite input delivers
 /// everything when its subscription opens.
 #[derive(Clone)]
-pub(crate) enum SourceSubscription {
+pub enum SourceSubscription {
     /// A statement already decided when this input was subscribed.
     Available(SharedConsumer, Projection),
     /// A source supplies new statements as its extent advances.
@@ -1068,7 +1068,6 @@ pub struct ProducerBase {
     /// its reader's chain; for a range (`IterateExtent`), the consumer a planner pushes its region
     /// through once. `None` for every other producer.
     pub(crate) downstream: Option<SharedConsumer>,
-    pub(crate) subscriptions: Vec<SourceSubscription>,
     /// For a pipeline breaker, the pipeline the [`Entry`](crate::interpreter::dispatcher::Entry)
     /// at its input queues for, which a planner sets. `None` for every other producer.
     pub(crate) placement: Option<crate::interpreter::dispatcher::Placement>,
@@ -1140,7 +1139,6 @@ impl ProducerBase {
             last_output: RwLock::new(Vec::new()),
             answers_recorded: std::sync::atomic::AtomicU64::new(0),
             downstream: None,
-            subscriptions: Vec::new(),
             placement: None,
         }
     }
@@ -1187,7 +1185,6 @@ impl ProducerBase {
             last_output: RwLock::new(Vec::new()),
             answers_recorded: std::sync::atomic::AtomicU64::new(0),
             downstream: None,
-            subscriptions: Vec::new(),
             placement: Some(crate::interpreter::dispatcher::Placement::default()),
         }
     }
@@ -2584,6 +2581,11 @@ pub trait TileProducer: Send + Sync {
     /// edge and waits for access to an ordinary input.
     fn visit_chain_inputs(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         self.visit_input_producers(visit);
+    }
+
+    /// The source registrations this producer owns, in delivery order.
+    fn source_subscriptions(&self) -> &[SourceSubscription] {
+        &[]
     }
 
     /// The data sources this producer reads its keys from, where it is a range over a source's

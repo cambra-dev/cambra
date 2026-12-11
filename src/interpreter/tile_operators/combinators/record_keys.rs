@@ -33,6 +33,7 @@ impl Uncurry {
             self.clone(),
             cx,
         );
+        let mut subscriptions = Vec::new();
         let (input, delivered) = if extent.reads_a_source() {
             // The dispatcher polls a record as one range, so a round sees all of its dimensions
             // as of the same delivery. Products subscribe their outer input before their inner.
@@ -64,12 +65,7 @@ impl Uncurry {
             if let Some(parent) = &mut cx.record_dimensions {
                 parent.push(field.clone());
             } else {
-                field.subscribe_fields(
-                    &field.extent,
-                    &mut Vec::new(),
-                    &reader,
-                    &mut base.subscriptions,
-                );
+                field.subscribe_fields(&field.extent, &mut Vec::new(), &reader, &mut subscriptions);
             }
             base = base.leaf(reader);
             (input, Some(field))
@@ -88,6 +84,7 @@ impl Uncurry {
         };
         Box::new(RecordKeysProducer {
             base,
+            subscriptions,
             input,
             fields,
             delivered,
@@ -369,6 +366,7 @@ fn axis_slice(keys: &Predicate, axis: &[SmolStr], fields: &HashMap<SmolStr, Exte
 
 struct RecordKeysProducer {
     base: ProducerBase,
+    subscriptions: Vec<SourceSubscription>,
     input: Box<dyn TileProducer>,
     fields: Arc<[Vec<SmolStr>]>,
     delivered: Option<Arc<RecordDelivery>>,
@@ -433,6 +431,10 @@ impl RecordKeysProducer {
 }
 
 impl TileProducer for RecordKeysProducer {
+    fn source_subscriptions(&self) -> &[SourceSubscription] {
+        &self.subscriptions
+    }
+
     impl_producer_base!();
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {

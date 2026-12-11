@@ -175,6 +175,7 @@ impl TileOperator for IterateExtent {
             return record.clone().subscribe(intent_guard, consumer, cx);
         }
         let leaf = shared_consumer(consumer);
+        let live = self.extent.reads_a_source();
         let mut producer = Box::new(IterateExtentProducer {
             base: ProducerBase::new(
                 IterateExtentProducer::alloc_id(),
@@ -183,19 +184,16 @@ impl TileOperator for IterateExtent {
                 cx,
             )
             .leaf(leaf.clone()),
+            subscription: if live {
+                SourceSubscription::Live(leaf, self.extent.clone())
+            } else {
+                SourceSubscription::Available(leaf, Projection::Everything)
+            },
             _retirements: Vec::new(),
             extent: RwLock::new(self.extent.clone()),
             delivered: None,
         });
-        producer
-            .base
-            .subscriptions
-            .push(if self.extent.reads_a_source() {
-                SourceSubscription::Live(leaf, self.extent.clone())
-            } else {
-                SourceSubscription::Available(leaf, Projection::Everything)
-            });
-        if self.extent.reads_a_source() {
+        if live {
             Self::add_all_source_handles(&self.extent, cx);
             let name = producer.name();
             // Register this producer with every source in the extent before execution starts, so
@@ -234,6 +232,7 @@ impl TileOperator for IterateExtent {
 /// Producer for [`IterateExtent`]: emits an identity function tile.
 struct IterateExtentProducer {
     base: ProducerBase,
+    subscription: SourceSubscription,
     // shared-state-ok: this producer alone narrows its remaining extent on release.
     extent: RwLock<Extent>,
     delivered: Option<Arc<DimensionDelivery>>,
@@ -469,6 +468,10 @@ fn iterate_record(fields: &HashMap<SmolStr, Extent>, producer: &str) -> Tile {
 }
 
 impl TileProducer for IterateExtentProducer {
+    fn source_subscriptions(&self) -> &[SourceSubscription] {
+        std::slice::from_ref(&self.subscription)
+    }
+
     impl_producer_base!();
 
     fn state_info(&self) -> ProducerStateInfo {
@@ -552,6 +555,13 @@ impl TileProducer for IterateExtentProducer {
             release_extent(&mut extent, pred, &name);
         }
     }
+}
+
+#[cfg(test)]
+fn subscribed_extent(extent: Extent) -> Box<dyn TileProducer> {
+    let op = Arc::new(IterateExtent::new(extent));
+    let guard = op.tiling().universal_guard();
+    op.subscribe(guard, Box::new(|| {}), &mut SubscribeContext::new())
 }
 
 #[cfg(test)]
@@ -932,13 +942,7 @@ mod tests {
             let to_remove = IntervalSet::from(Interval::closed(1u64, 3u64));
             *set = set.difference(&to_remove);
         }
-        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.clone()));
-        let mut producer = IterateExtentProducer {
-            base: ProducerBase::unowned(0, &tiling),
-            _retirements: Vec::new(),
-            extent: RwLock::new(extent),
-            delivered: None,
-        };
+        let mut producer = subscribed_extent(extent);
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
         let Tile::DataFunction { domain, .. } = tile else {
             panic!()
@@ -1005,16 +1009,6 @@ mod projection_tests {
     use crate::interpreter::tile_operators::test_helpers::keys_between;
     use crate::interpreter::{DataSourceDomainExtentImpl, test_source::TestDataSource};
 
-    fn head(extent: Extent) -> IterateExtentProducer {
-        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.clone()));
-        IterateExtentProducer {
-            base: ProducerBase::unowned(0, &tiling),
-            _retirements: Vec::new(),
-            extent: RwLock::new(extent),
-            delivered: None,
-        }
-    }
-
     /// The positions a head tile holds, which it keys and values alike.
     fn positions(tile: &Tile) -> Vec<u64> {
         let Tile::DataFunction { domain, .. } = tile else {
@@ -1049,7 +1043,7 @@ mod projection_tests {
     /// positions and calls only them complete, and the morsels together are the whole range.
     #[test]
     fn a_range_head_answers_one_morsel_at_a_time() {
-        let mut head = head(Extent::uint_range(10));
+        let mut head = subscribed_extent(Extent::uint_range(10));
         let mut seen = Vec::new();
         for (first, last) in [(0, 3), (4, 7), (8, 9)] {
             let morsel = head.read_in_pipeline(keys_between(first, last));
@@ -1070,7 +1064,7 @@ mod projection_tests {
     /// has, and the range is complete over the rest of the morsel because nothing lies there.
     #[test]
     fn a_morsel_past_the_end_holds_what_the_range_holds() {
-        let mut head = head(Extent::uint_range(10));
+        let mut head = subscribed_extent(Extent::uint_range(10));
         let morsel = head.read_in_pipeline(keys_between(8, 20));
         assert_eq!(positions(&morsel), [8, 9]);
         assert_eq!(completeness(&morsel), between(8, 20));
@@ -1078,7 +1072,7 @@ mod projection_tests {
 
     #[test]
     fn a_released_morsel_is_not_answered_again() {
-        let mut head = head(Extent::uint_range(10));
+        let mut head = subscribed_extent(Extent::uint_range(10));
         head.read_in_pipeline(keys_between(0, 3));
         head.release(keys_between(0, 3));
         let rest = head.read_in_pipeline(head.tiling().universal_guard());
@@ -1089,7 +1083,7 @@ mod projection_tests {
     /// none of the released positions.
     #[test]
     fn a_pull_inside_a_release_answers_none_of_its_positions() {
-        let head = head(Extent::uint_range(10));
+        let head = subscribed_extent(Extent::uint_range(10));
         *head
             .base()
             .release_record()
@@ -1115,7 +1109,7 @@ mod projection_tests {
 
     #[test]
     fn nothing_names_no_positions() {
-        let mut head = head(Extent::uint_range(10));
+        let mut head = subscribed_extent(Extent::uint_range(10));
         assert_eq!(
             head.read_in_pipeline(head.tiling().empty_guard()),
             head.tiling().empty_tile()
@@ -1132,11 +1126,7 @@ mod projection_tests {
             Extent::Base(BaseType::Int),
         );
         let as_domain: Arc<RwLock<dyn DataSourceDomainExtentImpl>> = source.runtime();
-        let mut head = head(Extent::DataSourceDomain(as_domain));
-        source
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .release(&head.name(), Predicate::False);
+        let mut head = subscribed_extent(Extent::DataSourceDomain(as_domain));
         source
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1174,7 +1164,7 @@ mod projection_tests {
             .into_iter()
             .collect(),
         );
-        let mut head = head(extent);
+        let mut head = subscribed_extent(extent);
         let first_a = Predicate::record(
             [
                 (SmolStr::new("a"), Predicate::point(Value::UInt(0))),

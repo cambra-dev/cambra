@@ -57,7 +57,7 @@ mod tests {
             crate::interpreter::dispatcher::PipelineId(0),
             head.base().downstream.as_ref().unwrap(),
             |landing| {
-                for input in &head.base().subscriptions {
+                for input in head.source_subscriptions() {
                     input.deliver(&mut None, landing);
                 }
             },
@@ -487,7 +487,7 @@ mod tests {
             &dispatcher,
             crate::interpreter::dispatcher::PipelineId(0),
         );
-        let mut seen = vec![None; p.base().subscriptions.len()];
+        let mut seen = vec![None; p.source_subscriptions().len()];
         for key in [0, 1] {
             if key == 1 {
                 add(&c, &[1], prefix(1));
@@ -498,7 +498,7 @@ mod tests {
                     );
                 }
             }
-            for (input, delivered) in p.base().subscriptions.iter().zip(&mut seen) {
+            for (input, delivered) in p.source_subscriptions().iter().zip(&mut seen) {
                 input.deliver(delivered, &mut landing);
             }
             let tile = p.read_in_pipeline(all.clone());
@@ -633,7 +633,7 @@ mod tests {
             crate::interpreter::dispatcher::PipelineId(0),
         );
         consumer.notify(&Projection::Everything, &mut probe);
-        for input in &p.base().subscriptions {
+        for input in p.source_subscriptions() {
             input.deliver(&mut None, &mut probe);
         }
         let before = p.read_in_pipeline(p.tiling().universal_guard());

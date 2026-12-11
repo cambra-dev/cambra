@@ -2126,13 +2126,13 @@ impl Planner {
                 Some(LiveLeaf::new(
                     consumer,
                     extent,
-                    &producer.base().subscriptions,
+                    producer.source_subscriptions(),
                 )),
             ),
             (leaf, _) => (leaf, None),
         };
         if live.is_none() {
-            for subscription in &producer.base().subscriptions {
+            for subscription in producer.source_subscriptions() {
                 if let SourceSubscription::Available(reader, region) = subscription {
                     below.initial.push((reader.clone(), region.clone()));
                 }
@@ -3198,7 +3198,7 @@ mod tests {
         let mut range = LiveLeaf::new(
             p.base().downstream.clone().unwrap(),
             extent,
-            &p.base().subscriptions,
+            p.source_subscriptions(),
         );
         let mut replay = range.clone();
         let dispatcher = Dispatcher::new(vec![vec![]], 1);
