@@ -63,9 +63,8 @@
 //! renders them as text, which Z3 parses and decides ([`decide`]). No state carries
 //! from one query to the next.
 //!
-//! The scripts use quantifier-free linear integer arithmetic, `Bool`, and uninterpreted sorts
-//! with equality. `String` is one of those sorts, `Str`, since a predicate compares strings by
-//! equality only: a string literal and `++` have no encoding.
+//! The scripts use quantifier-free linear integer arithmetic, `Bool`, uninterpreted sorts with
+//! equality, and Z3's built-in `String` sort.
 
 use crate::ccl::infer::solver::Solver;
 use std::collections::{HashMap, HashSet};
@@ -130,10 +129,10 @@ pub enum Sort {
     UInt,
     /// Represented as `Int` where `_ >= 0 && _ < n`.
     UIntRange(u64),
-    /// The sort of a settled type that has equality and nothing else: an uninterpreted
-    /// sort, which [`script`] declares with `declare-sort`. `String` is the case, at the
-    /// sort `Str`; the module doc, "The solver", gives why that is exact. Unlike
-    /// [`Sort::Uninterpreted`], a value of it is settled.
+    /// A sort reached by the solver's own spelling for it, carrying no constraint
+    /// of its own. `String` is the case: z3's built-in string sort, used here as a
+    /// sort name. This reaches a built-in sort; [`Sort::Uninterpreted`] is the one
+    /// a query declares.
     Named(String),
     /// The sort of an unsolved inference variable: an uninterpreted sort, one per variable,
     /// which [`script`] declares with `declare-sort`. A value of it has equality and nothing
@@ -792,7 +791,7 @@ fn script(ctx: &Context, decls: Vec<Decl>, formula: SExpr) -> Vec<SExpr> {
     let mut commands = Vec::new();
     let mut declared_sorts = HashSet::new();
     for decl in &decls {
-        if let Sort::Named(name) | Sort::Uninterpreted(name) = &decl.sort
+        if let Sort::Uninterpreted(name) = &decl.sort
             && declared_sorts.insert(name.clone())
         {
             commands.push(ctx.list(vec![
@@ -1285,7 +1284,7 @@ impl<'a> Encode<'a> {
             Type::Base(BaseType::UInt) => Some(Sort::UInt),
             Type::UIntRange(n) => Some(Sort::UIntRange(*n)),
             Type::Base(BaseType::Bool) => Some(Sort::Bool),
-            Type::Base(BaseType::String) => Some(Sort::Named("Str".to_string())),
+            Type::Base(BaseType::String) => Some(Sort::Named("String".to_string())),
             Type::History { .. } => self.sort(ty.history_parts()?.1),
             Type::Infer(var) => Some(Sort::Uninterpreted(format!("T!{}", var.uid))),
             _ => None,
